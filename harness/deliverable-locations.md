@@ -23,7 +23,7 @@ skills do not restate it.
 |---|---|---|---|---|
 | Ephemeral | `/tmp/<unique-dir>/`, or `$CLAUDE_JOB_DIR/tmp` in a background job | no | dies with the session or job | the agent itself |
 | Reviewable | `<repo>/.claude/deliverables/<skill>/<date>-<slug>.<ext>` | no (`~/.gitignore_global`, beside `.claude/scratch/`) | the operator deletes it once read; a worktree's copies move to the main checkout's `.claude/deliverables/from-worktrees/<worktree>/` when `wt-sweep` or `wt-done` removes the worktree | the operator, this week |
-| External workspace | `<project>__<skill>_workspace/` beside the repo; de-monolithize is the one current example (`<project>__demonolith_workspace/`), and a new skill that emits a sibling bundle uses the same shape | no, outside the repo | the skill that made it bundles it into an archive directory at the end of its run, records its original absolute path, and asks before deleting; `wt-sweep.sh` warns past 14 days as a backstop | the operator, until the skill archives it |
+| External workspace | `<project>__<skill>_workspace/` beside the repo: de-monolithize's `<project>__demonolith_workspace/`, and a campaign skill's workspace, whose sub-folders are git checkouts on `campaign/<name>` branches of the project's remote; a new skill that emits a sibling bundle uses the same shape | no, outside the repo (a campaign checkout's history is on its remote) | the skill that made it bundles it into an archive directory at the end of its run (a campaign workspace, when the campaign ends), records its original absolute path, and asks before deleting; `wt-sweep.sh` warns past 14 days as a backstop | the operator, until the skill archives it |
 | Durable | `docs/<sub>/` (plans, solutions, reality-checks), `design/` (design-rails) | yes | normal repo governance | anyone reading the repo |
 
 Ceremony Test answers for the one new tier, Reviewable: consumer = the operator in the
@@ -51,7 +51,10 @@ If it exists so a future reader of the repo finds it, it is Durable and goes thr
 If only the agent reads it, it is Ephemeral. A skill that emits a whole sibling directory
 of many files is the External workspace case. That skill must, at the end of its run, bundle the
 workspace into an archive directory, record the workspace's original absolute path (tools may
-hard-code it, so a restore must return there), and ask the user before deleting it. `wt-sweep.sh`
+hard-code it, so a restore must return there), and ask the user before deleting it. A workspace
+whose sub-folders are git checkouts pushed to the project's remote is archived when its campaign
+ends, not at the end of each run, and the archive keeps the files those checkouts leave out of
+git, which exist nowhere else. Such checkouts push only to a remote confirmed private. `wt-sweep.sh`
 warns past 14 days, the abandoned-worktree threshold, as a backstop only.
 
 Under a worktree the Reviewable tier is per worktree, which is the point: two sessions never
@@ -62,8 +65,53 @@ the worktree if a copy fails (`scripts/lib/wt-preserve.sh`, hov-stack#384). Back
 write there normally (verified 2026-09-03 from a background session: a Write to
 `<worktree>/.claude/deliverables/...` was allowed). Subagents and workflow agents inherit the
 same rule through this doc. Codex has filesystem access to the same path (no restriction
-found in `~/.codex/config.toml` or `~/.codex/AGENTS.md`), but AGENTS.md does not carry this
-rule, so a Codex session follows it only when told.
+found in `~/.codex/config.toml` or `~/.codex/AGENTS.md`). Codex does not read `CLAUDE.md`, so
+it follows the rule only on a host whose global `AGENTS.md` states it. hov-stack ships no
+`AGENTS.md`; the reference host's carries the format sentence and the folder since 2026-11-26.
+Four Codex runs there that day: three report tasks chose HTML (two wrote the page under
+`.claude/deliverables/` and opened it, one was stopped by the command guard before it saved),
+and a handoff task wrote Markdown.
+
+## Format
+
+A page the operator reads (a report, an explainer, an audit) is designed HTML. A file an agent
+reads next (a plan, a handoff, notes) is Markdown. `CLAUDE.md` says so in one sentence, and the
+wording of that sentence is measured: change it only with a new run.
+
+Before 2026-11-26 the sentence named the folder and the opener but no format, and reports for
+the operator came out as Markdown (383 Markdown opens against 221 HTML between 2026-10-19 and
+2026-11-25 on the reference host). Two runs compared wordings of that one line. Each run used
+bare `claude -p` sessions on claude-opus-5-5, eight invented tasks (five reports for the
+operator, three files for another agent), two runs per task and a 420-second limit.
+
+| Run | Line 14 began | Operator reports written as HTML | Operator runs with no file | Agent files written as HTML |
+|---|---|---|---|---|
+| 2026-11-25 | `A file the operator reads (report, explainer) goes in` (then current) | 0 of 9 | 1 of 10 (timed out) | 0 of 5 |
+| 2026-11-25 | `A file the operator reads (HTML explainer, report, deck) goes in` (the wording before 2026-10-18) | 1 of 8 | 2 of 10 (answered in chat) | 0 of 4 |
+| 2026-11-25 | `... is Markdown, which the opener renders; hand-build HTML when layout carries the point. It goes in` | 0 of 10 | 0 of 10 | 0 of 4 |
+| 2026-11-25 | `A page the operator reads (report, explainer, audit) is designed HTML; a file an agent reads next (plan, handoff, notes) is Markdown. Both go in` | 9 of 9 | 1 of 10 (timed out) | 0 of 4 |
+| 2026-11-26 | the same sentence again, as the control | 9 of 9 | 1 of 10 (timed out) | 0 of 4 |
+| 2026-11-26 | `Operator pages are designed HTML; agent files are Markdown. Both go in` | 5 of 6 | 4 of 10 (answered in chat) | 0 of 4 |
+| 2026-11-26 | `A file for the operator is designed HTML, for an agent Markdown, in` | 6 of 6 | 4 of 10 (answered in chat) | 0 of 3 |
+
+What the runs show:
+
+- A plain statement of what each reader gets changes the format. A hint inside a parenthesis
+  (row 2) and a choice left to the agent (row 3) do not.
+- The example lists carry weight. With them cut, the audit and the explainer tasks were answered
+  in chat with no file in 8 of 8 runs. So the two short lines were not shipped, although both fit
+  the `CLAUDE.md` size ceiling and the full sentence needed it raised by its own 91 bytes
+  (`tests/test_claude_md_budget.py`).
+- Files for another agent stayed Markdown under every wording.
+- A designed page costs time: 360 seconds against 227 at the median, 1.3 times the output tokens,
+  and 3 of 10 ran past the limit on 2026-11-25.
+
+Limits: one model, sessions with no skills or memory loaded, invented tasks, two runs per cell.
+The implementation-plan task timed out in 13 of 14 runs under every wording, so it says nothing
+about format. Whether a designed page is understood faster than a rendered Markdown one has not
+been measured.
+
+A report that does come out as Markdown is still readable: the viewer below renders it.
 
 ## Viewer
 
@@ -71,6 +119,21 @@ rule, so a Codex session follows it only when told.
 `sync.sh`) opens the file in the operator's real browser on whatever host this is, and prints
 what it did. `--print` resolves without launching. `DELIVERABLE_BROWSER=<exe or app>` forces
 a browser.
+
+A Markdown file (`.md`, `.markdown`) is rendered to a styled page first, and that page is what
+opens, because a browser shows a raw `.md` as unstyled text and most reports written since
+2026-10-19 are Markdown. The page is written to `${XDG_CACHE_HOME:-~/.cache}/hov-stack/deliverables/`
+(never beside the source, where `wt-preserve.sh` would rescue it as a deliverable), rewritten on
+every open, and safe to delete. The output line ends with `(rendered from <source>)`, so anything
+that counts what was shown still sees the Markdown path. The renderer is `lib/deliverable-render.js`
+with the vendored parser in `lib/vendor/markdown-it/`: headings get an outline, tables scroll
+inside their own box, task lists and `> [!NOTE]` callouts are drawn, front matter folds away, and
+relative links and images are rewritten to the source's folder. Raw HTML in a report is shown as
+text and the page carries no script and a policy that allows none, since reports quote web
+content. A Mermaid fence is shown as labelled source, not drawn. `--raw` or `DELIVERABLE_RAW=1`
+opens the file unrendered; without node or the renderer the text opens as an escaped plain page.
+This is the floor under a report, not the ceiling: a page whose layout carries the point is
+still written as HTML and opens unchanged.
 
 | Host | Route | Verified |
 |---|---|---|

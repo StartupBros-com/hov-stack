@@ -50,3 +50,14 @@ OCR is a hook, not proof of editorial correctness. Read the contact sheet too.
 ## Final report
 
 A green report names every observed command and result. A skipped check is explicit. Do not infer that a video is correct from a green TypeScript build or a successful renderer exit.
+
+## RecordedTour checks
+
+`recorded:verify` checks the render against the resolved manifest and the normalized sources in `public/generated/recorded/<run-id>/`:
+
+- provenance: source and audio digests match the manifest;
+- H264, `yuv420p`, manifest dimensions, decoded frames equal to the manifest frame count, duration within tolerance, and a 48kHz audio stream;
+- frame match: at 20, 50 and 80 percent of every clip, the render's video rectangle is compared with the source frame the plan says is shown there, as SSIM of the two gray images after a 1.5 px blur (gray, because H264 cannot carry thin coloured text; blurred, because codec noise otherwise moves the score). It must reach the floor, and no neighbouring source frame (n-2 to n+2) that differs from n may score more than 0.002 higher. A neighbour is the same picture as n when no gray pixel differs by more than 8 levels; it carries no timing signal and may tie or edge past n. Captions and a full-layout heading chip are blacked out in both images before comparing. A point proves timing only when it beats a differing neighbour on both sides of n. Everything else is reported "timing not proven", with the scene not marked proven: a static source, a differing neighbour within 0.002 of n, or a source that changes on one side only, which bounds the timing in one direction;
+- required OCR (`--ocr required`) for every caption (read from the caption band crop) and every card title, with characters OCR cannot read, such as emoji, dropped from the expectation.
+
+A frame mismatch fails the run, and `VERIFY.md` is still written first so the numbers are readable. Existing evidence needs `--force`. Read the contact sheet as well: SSIM and OCR do not judge layout taste.

@@ -64,11 +64,14 @@
       "Bash(firecrawl-cli gov:*)",
       "Bash(firecrawl-cli developer:*)",
       "Bash(cass search:*)",
+      "Bash(cass health:*)",
       "Bash(supabase migration list:*)",
       "Bash(supabase projects list:*)",
       "Bash(supabase status:*)",
       "Bash(wsl-cdp text:*)",
       "Bash(wsl-cdp tabs:*)",
+      "Bash(wsl-cdp url)",
+      "Bash(hov ls:*)",
       "mcp__x__search_posts_all",
       "mcp__x__get_posts_by_ids",
       "WebSearch",
@@ -143,6 +146,7 @@
       "Bash(zip:*)",
       "Bash(gzip:*)",
       "Bash(gunzip:*)",
+      "Bash(zcat:*)",
       "Bash(source:*)",
       "Bash(git add:*)",
       "Bash(git commit:*)",
@@ -242,6 +246,11 @@
       "Bash(top:*)",
       "Bash(htop:*)",
       "Bash(free:*)",
+      "Bash(pstree:*)",
+      "Bash(findmnt:*)",
+      "Bash(lscpu:*)",
+      "Bash(dmesg)",
+      "Bash(mount)",
       "Bash(psql:*)",
       "Bash(redis-cli:*)",
       "Bash(sqlite3:*)",
@@ -249,6 +258,11 @@
       "Bash(docker logs:*)",
       "Bash(docker images:*)",
       "Bash(docker inspect:*)",
+      "Bash(docker image ls:*)",
+      "Bash(docker image inspect:*)",
+      "Bash(docker info:*)",
+      "Bash(docker version:*)",
+      "Bash(docker system df:*)",
       "Bash(docker compose:*)",
       "Bash(docker build:*)",
       "Bash(docker stop:*)",
@@ -502,16 +516,6 @@
           {
             "type": "command",
             "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/PreToolUse/canonical-worktree-route-guard.js\"",
-            "timeout": 10
-          }
-        ]
-      },
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/PreToolUse/codex-quota-guard.js\"",
             "timeout": 10
           }
         ]

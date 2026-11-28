@@ -4,8 +4,8 @@
 # The ccusage package spec is the CCUSAGE_SPEC module constant, which
 # follows the latest release. A flaky npx fetch stays an informational
 # line by design (an offline Monday must not page). Runs the REAL script
-# under a PATH-stubbed npx and a scratch HOME (so the ccflare ledger is
-# absent).
+# under a PATH-stubbed npx and a scratch HOME. The ledger starts absent;
+# case 6 adds only a synthetic ledger for the remaining checks.
 set -uo pipefail
 
 ROOT=$(git rev-parse --show-toplevel)
@@ -59,13 +59,27 @@ run_report flaky 7; RC=$?
 grep -qF 'ccusage rollup unavailable' "$TMP/out-flaky.log" && ok || bad "flaky npx: informational line missing: $(cat "$TMP/out-flaky.log")"
 grep -qE '^WARN spend report: ccusage' "$TMP/out-flaky.log" && bad "flaky npx: a WARN fired on a fetch failure" || ok
 
-echo "== 6: only an actual empty daily list reports zero days; numbers keep their format =="
+echo "== 6: reads the renamed default ledger under scratch HOME =="
+python3 - "$TMP/home" <<'PYDB'
+import pathlib, sqlite3, sys, time
+root = pathlib.Path(sys.argv[1]) / ".config" / "hov-router"
+root.mkdir(parents=True)
+with sqlite3.connect(root / "hov-router.db") as db:
+    db.execute("CREATE TABLE requests (timestamp INTEGER, cost_usd REAL, total_tokens INTEGER, model TEXT)")
+    db.execute("INSERT INTO requests VALUES (?, 42, 1000000, 'fixture-model')", (int(time.time() * 1000) - 1000,))
+PYDB
+run_report ledger; RC=$?
+[ "$RC" = 0 ] && ok || bad "ledger run: exit $RC"
+grep -qF 'fixture-model' "$TMP/out-ledger.log" && ok || bad "renamed ledger not read: $(cat "$TMP/out-ledger.log")"
+! grep -qF 'DB missing' "$TMP/out-ledger.log" && ok || bad "renamed ledger reported missing"
+
+echo "== 7: only an actual empty daily list reports zero days; numbers keep their format =="
 run_report empty 0 '{"daily":[]}'; RC=$?
 [ "$RC" = 0 ] && grep -qF '$0 across 0 day(s)' "$TMP/out-empty.log" && ok || bad "empty daily: expected successful zero-day rollup"
 run_report numbers 0 '{"daily":[{"totalCost":0},{"totalCost":-1},{"totalCost":3.25,"metadata":null}]}'; RC=$?
 [ "$RC" = 0 ] && grep -qF '$2 across 3 day(s)' "$TMP/out-numbers.log" && ok || bad "finite costs: expected the signed/fractional rollup"
 
-echo "== 7: malformed usage stays informational and never masquerades as zero =="
+echo "== 8: malformed usage stays informational and never masquerades as zero =="
 while IFS='|' read -r label payload; do
   run_report "$label" 0 "$payload"; RC=$?
   if [ "$RC" = 0 ] &&
