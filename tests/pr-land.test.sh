@@ -635,12 +635,31 @@ reset_case; mkdir -p "$FIX/freeze"; echo 'not json' >"$(frozen_file "$R")"
 refused 'a freeze file that does not parse holds the merge' 2 'does not parse' 7 --repo "$R"
 check 'unparseable freeze: says how to clear it' has "$OUT" 'release --repo startupbros-com/hov-stack --force'
 
-substitution_case() {
+historical_router_case() {
   reset_case
   export R=StartupBros-com/hov-router P=1060 H=fc70f3b3f9b37929739bce780b35cf213f90a34a
   echo "$H" >"$FIX/head"
   echo 6370cc6a40147a5e7a7af23e44886e7988373b53 >"$FIX/base"
   echo '[{"filename":".github/workflows/ci.yml"}]' >"$FIX/files.json"
+}
+
+# The shipped policy must no longer grant the completed PR its former exception.
+# reset_case copies the real production policy; no test grant is installed here.
+historical_router_case
+check 'production policy has no active substitutions' jq -e '.version == 1 and .substitutions == []' "$TMP/pr-land-review-substitutions.json"
+refused 'retired grant: historical tuple still requires Pro' 1 'no usable retained review' "$P" --repo "$R"
+check 'retired grant: no CE decision reported' test "${OUT#*operator-approved CE substitution}" = "$OUT"
+historical_router_case
+printf '1795000000\t0\t0\n' >"$FIX/rounds/StartupBros-com-hov-router-1060.last"
+run "$P" --repo "$R" --no-closeout
+landed 'retired grant: historical tuple may use normal completed Pro'
+check 'retired grant: normal Pro decision used' has "$ERR" 'last completed round left 0 open P0/P1'
+check 'retired grant: normal Pro does not report CE' test "${OUT#*operator-approved CE substitution}" = "$OUT"
+
+# Exercise future explicitly approved entries without keeping one in live policy.
+substitution_case() {
+  historical_router_case
+  cp "$ROOT/tests/fixtures/pr-land-review-substitutions.json" "$TMP/pr-land-review-substitutions.json"
 }
 substitution_case; run "$P" --repo "$R" --no-closeout
 landed 'approved CE substitution'
