@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // local-statusline: dependency-free replacement for `npx -y ccstatusline@latest`.
 // Reads Claude Code's session JSON on stdin and renders a HUD of up to three rows:
-//   1. ctx bar · prompt-cache TTL · model + effort · last reply · cost
+//   1. ctx bar · compaction count · prompt-cache TTL · model + effort · last reply · cost
 //   2. session name · repo › branch ±changes · last session route
 //   3. 5h and 7d quota bars (aligned under the ctx bar) · PR · session id
 // A session with no quota and no PR has no third row: its id joins row 2. PR
@@ -26,7 +26,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { sessionPrs, prStates, parsePr } from './pr-links.mjs';
+import { sessionPrs, prStates, parsePr, sessionCompactions } from './pr-links.mjs';
 
 // ---- ANSI helpers (256-color fg; no powerline bg so no Nerd-Font dependency) ----
 const e = (n, s) => `\x1b[38;5;${n}m${s}\x1b[0m`;
@@ -47,6 +47,17 @@ const WIDTH = (() => {
   const n = /^\d{1,5}$/.test(c ?? '') ? Number(c) : NaN;
   return n >= 40 ? n - 4 : 108;
 })();
+// Compaction count levels. A conversation that has been compacted this many
+// times draws its count in orange (WARN), then in red beside the words
+// "start fresh" (FRESH). Both are a judgment about how many times a
+// conversation should be rewritten from its own summary, not a measured
+// boundary. STATUSLINE_COMPACT_WARN and STATUSLINE_COMPACT_FRESH override them.
+const level = (name, fallback) => {
+  const raw = process.env[name];
+  return /^[1-9]\d{0,5}$/.test(raw ?? '') ? Number(raw) : fallback;
+};
+const COMPACT_WARN = level('STATUSLINE_COMPACT_WARN', 10);
+const COMPACT_FRESH = Math.max(COMPACT_WARN, level('STATUSLINE_COMPACT_FRESH', 20));
 const PROVENANCE_TTL_MS = 5000;
 const PROVENANCE_FALLBACK_BASE = 'http://127.0.0.1:8788';
 // Every glyph used is one column wide where the terminal draws East Asian
@@ -581,7 +592,7 @@ function main(raw) {
   const priv = isPrivate();
   const row = (items) => items.filter(Boolean).join(sep);
 
-  // ---- Line 1: ctx bar · prompt cache · model effort (last reply) · cost ----
+  // ---- Line 1: ctx bar · compaction count · prompt cache · model effort (last reply) · cost ----
   {
     const cw = d.context_window || {};
     const unavailable = usageUnavailable(cw);
@@ -618,22 +629,44 @@ function main(raw) {
       return `${dim('last reply')} ${e(ORANGE, served.model)}${s.age ? ` ${dim(`(${observationAge(served.timestamp)})`)}` : ''}`;
     };
     const cost = num(d.cost?.total_cost_usd) ? e(NEUTRAL, `$${d.cost.total_cost_usd.toFixed(2)}`) : null;
-    // Shrink order at narrow widths: reply age, miss text, tokens, idle time,
-    // "re-cache" word, effort, cache clock, ctx meter, cost, fast.
+    // How many times this conversation has been compacted. Nothing is drawn at
+    // zero. A `+` marks a lower bound while a large transcript is still being
+    // read. The count must never blank the HUD.
+    let compacted = null;
+    try { compacted = sessionCompactions(d); } catch { /* no count */ }
+    const times = compacted && Number.isSafeInteger(compacted.count) && compacted.count > 0 ? compacted.count : 0;
+    const warm = times >= COMPACT_WARN;
+    const hot = times >= COMPACT_FRESH;
+    const compact = (s) => {
+      if (!times || !s.compact) return null;
+      const n = e(hot ? RED : warm ? ORANGE : 244, `${times}${compacted.complete ? '' : '+'}×`);
+      if (s.compact === 1) return n;
+      return `${dim('compacted')} ${n}${hot && s.fresh ? `${dim(' · ')}${eb(RED, 'start fresh')}` : ''}`;
+    };
+    // Shrink order at narrow widths: a compaction count below the warning
+    // level, reply age, miss text, tokens, idle time, "re-cache" word, the
+    // words "start fresh", the word "compacted", effort, cache clock, ctx
+    // meter, cost, fast, and last a count at or past the warning level. The
+    // bare count goes last, so the narrowest row is the one drawn before the
+    // count existed.
     const line = shrink(
-      (s) => row([ctx(s), cacheSegment(d.prompt_cache, s.cache, unavailable), model(s), reply(s), s.cost ? cost : null]),
-      { age: true, cache: 0, tokens: true, effort: true, meter: true, cost: true, fast: true },
+      (s) => row([ctx(s), compact(s), cacheSegment(d.prompt_cache, s.cache, unavailable), model(s), reply(s), s.cost ? cost : null]),
+      { age: true, cache: 0, tokens: true, effort: true, meter: true, cost: true, fast: true, compact: 2, fresh: true },
       [
+        (s) => { if (!warm) s.compact = 0; },
         (s) => { s.age = false; },
         (s) => { s.cache = 1; },
         (s) => { s.tokens = false; },
         (s) => { s.cache = 3; },
         (s) => { s.cache = 4; },
+        (s) => { s.fresh = false; },
+        (s) => { if (s.compact) s.compact = 1; },
         (s) => { s.effort = false; },
         (s) => { s.cache = 5; },
         (s) => { s.meter = false; },
         (s) => { s.cost = false; },
         (s) => { s.fast = false; },
+        (s) => { s.compact = 0; },
       ],
     );
     if (line) lines.push(line);
