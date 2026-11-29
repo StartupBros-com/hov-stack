@@ -1071,6 +1071,41 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(hits[0]["id"], "codex/a.jsonl:30:0")
 
 
+    def test_file_grouping_keeps_siblings_versions_and_best_blocks_across_segments(self):
+        main = claude_file("a.jsonl")
+        sub = claude_file("a/sub.jsonl")
+        rewritten = claude_file("a.jsonl", 2)
+        removed = claude_file("gone.jsonl")
+        other = claude_file("b.jsonl")
+        base = self.docs("base.jsonl", [
+            (main, "sess-a", 1, "a quetzal among many ordinary words"),
+            (sub, "sess-a", 1, "quetzal quetzal"),
+            (rewritten, "sess-a", 1, "quetzal"),
+            (removed, "sess-a", 1, "quetzal quetzal quetzal"),
+        ])
+        self.assertEqual(backend("build", base, self.index)[0], 0)
+        more = self.docs("more.jsonl", [
+            (main, "sess-a", 2, "quetzal quetzal quetzal quetzal"),
+            (other, "sess-b", 1, "a quetzal in another session"),
+        ])
+        self.assertEqual(backend("update", more, self.index)[0], 0)
+        self.assertEqual(backend("remove", self.index, self.names(removed))[0], 0)
+        default = backend("query", self.index, "10", "quetzal")[1]
+        self.assertEqual([hit["session"] for hit in default], ["sess-a", "sess-b"])
+        self.assertEqual(backend("query", self.index, "10", "quetzal", "--group-by", "session")[1], default)
+        code, hits, err = backend("query", self.index, "10", "quetzal", "--group-by", "file")
+        self.assertEqual(code, 0, err)
+        self.assertEqual({hit["id"] for hit in hits}, {main + ":2:0", sub + ":1:0", rewritten + ":1:0", other + ":1:0"})
+        self.assertEqual(len(hits), 4)
+        self.assertEqual(backend("query", self.index, "2", "quetzal", "--group-by", "file")[1], hits[:2])
+        self.assertEqual(backend("query", self.index, "10", "absent", "--group-by", "file")[1], [])
+
+    def test_query_rejects_unknown_grouping(self):
+        code, hits, err = backend("query", self.index, "10", "quetzal", "--group-by", "block")
+        self.assertEqual(code, 2, err)
+        self.assertEqual(hits, [])
+        self.assertIn("invalid choice", err)
+
     def test_a_session_with_many_matches_does_not_hide_the_other_sessions(self):
         rows = [("codex/a.jsonl", "sess-a", n, "ibis ibis") for n in range(1, 901)]
         for n in range(12):
@@ -1207,6 +1242,32 @@ class SearchTests(Case):
         self.assertEqual(code, 0)
         self.assertIn("heron", out)
         self.assertEqual(self.cli("search", "nosuchwordanywhere")[1].strip(), "no match")
+
+    def test_file_search_finds_subagent_siblings_and_show_reads_each_hit(self):
+        main_key = U1 + ".jsonl"
+        sub_key = U1 + "/subagents/agent-x.jsonl"
+        self.put("proj/" + main_key, say("quetzal main reply", cwd="/work/main"))
+        self.put("proj/" + sub_key, say("quetzal subagent reply", cwd="/work/sub"))
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        default = self.find("quetzal")
+        self.assertEqual(len(default), 1)
+        self.assertEqual(self.find("quetzal", "--group-by", "session"), default)
+        hits = self.find("quetzal", "--group-by", "file")
+        self.assertEqual({h["stream"] for h in hits}, {main_key, sub_key})
+        self.assertEqual([h["session"] for h in hits], [U1, U1])
+        self.assertEqual(self.find("quetzal", "--group-by", "file", "--limit", "1"), hits[:1])
+        self.assertEqual([h["stream"] for h in self.find("quetzal", "--group-by", "file",
+                                                       "--workspace", "/work/sub")], [sub_key])
+        for hit in hits:
+            self.assertEqual(hit["ref"], claude_file(hit["stream"]) + ":1")
+            code, text, err = self.cli("show", hit["ref"], "--context", "0")
+            self.assertEqual(code, 0, err)
+            self.assertIn(hit["preview"], text)
+        self.assertEqual(self.find("quetzal"), default)
+        with self.assertRaises(SystemExit) as error:
+            self.cli("search", "quetzal", "--group-by", "block")
+        self.assertEqual(error.exception.code, 2)
 
     def test_filters(self):
         self.fill()

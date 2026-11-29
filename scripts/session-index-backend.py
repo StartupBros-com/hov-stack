@@ -5,7 +5,8 @@
     update <docs.jsonl> <dir>      add a batch (same code path as build)
     remove <dir> <files.txt>       drop every doc of the named files (one `file` value per line)
     query  <dir> <limit> <query>   the best doc of each of the `limit` best sessions, one JSON line
-                                   each: {"session", "id", "preview"}
+                                   each: {"session", "id", "preview"}; append --group-by file
+                                   for one hit per archived file version instead
     check  <dir>                   exit 0 when the folder is empty or holds an index this file
                                    reads, 4 when it holds an index in another format
 
@@ -41,6 +42,7 @@ levels, so docs that exact BM25 would order can tie.
 
 This is the docseg-bm25 line of the session-search index campaign (hov-stack issue 885).
 """
+import argparse
 import array
 import bisect
 import collections
@@ -956,7 +958,7 @@ class Seg:
         return json.loads(pu(self.rd(self.m["o_pdata"] + a, b - a)))[d % PREV_N]
 
 
-def query(index_dir, limit, q):
+def query(index_dir, limit, q, group_by="session"):
     load_dict(index_dir)
     words = []
     for w in TOKEN.findall(q.lower()):
@@ -1001,11 +1003,15 @@ def query(index_dir, limit, q):
         if fid in seg.dead:
             continue
         sname = seg.string(seg.m["o_sess"], seg.m["nsess"], sess)
-        if sname in seen:
+        if group_by == "session" and sname in seen:
             continue
-        seen.add(sname)
         entry = seg.string(seg.m["o_files"], seg.m["nfiles"], fid)
-        prefix = entry.split("\0", 1)[-1]
+        parts = entry.split("\0", 1)
+        prefix = parts[-1]
+        group = parts[0] if group_by == "file" else sname
+        if group in seen:
+            continue
+        seen.add(group)
         print(json.dumps({"session": sname, "id": "%s:%d:%d" % (prefix, ln, bi), "preview": seg.preview(d)}))
         out += 1
         if out >= limit:
@@ -1019,7 +1025,10 @@ def main():
     elif cmd == "remove":
         remove(sys.argv[2], sys.argv[3])
     elif cmd == "query":
-        query(sys.argv[2], int(sys.argv[3]), sys.argv[4])
+        parser = argparse.ArgumentParser(prog="session-index-backend query")
+        parser.add_argument("--group-by", choices=("session", "file"), default="session")
+        args = parser.parse_args(sys.argv[5:])
+        query(sys.argv[2], int(sys.argv[3]), sys.argv[4], args.group_by)
     elif cmd == "check":
         read_manifest(sys.argv[2])
     else:

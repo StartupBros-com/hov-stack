@@ -17,6 +17,9 @@ except `journal.jsonl`. Tool-result files, `*.meta.json` and workflow state are
 archived but not indexed. Each version of a rewritten file is its own stream.
 A root the archive follows by hand under a label like `pi-runtime` is read as
 that agent's (`--agent pi` finds it).
+Search returns one hit per session by default, so a main transcript and its
+subagents share a result. `search --group-by file` returns each matching archived
+file version separately, with the same ranking and `show` refs. No rebuild is needed.
 A doc is one text, thinking, tool-call or tool-result block; its id is
 `<agent>/<key>:<line>:<block>`, where line is the 1-based line of the
 transcript. Only whole lines are indexed: a last line with no newline yet waits
@@ -80,7 +83,7 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Callable, Iterator, Optional
+from typing import BinaryIO, Callable, Iterator, Optional
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ARCHIVE_SCRIPT = os.path.join(HERE, "session-archive.py")
@@ -339,7 +342,10 @@ def decode_from(archive, path: str, start: int, end: int) -> Iterator[bytes]:
         fh.close()
         raise archive.StoreError(f"cannot start zstd for {path}: {error}") from error
 
+    assert proc.stdout is not None and proc.stderr is not None
+
     def feed() -> None:
+        assert proc.stdin is not None
         left = end - start
         try:
             while left > 0:
@@ -524,7 +530,7 @@ class Indexer:
         self.batch_bytes = batch_bytes
         self.min_free = min_free            # 0: no floor
         self.n: collections.Counter = collections.Counter()
-        self.batch = None
+        self.batch: Optional[BinaryIO] = None
         self.batch_text = 0
         self.ready: list = []               # cursors whose docs are in the open batch
         self.removals: list = []            # files to take out of the index before the batch goes in
@@ -599,6 +605,7 @@ class Indexer:
 
     def discard(self, mark: tuple, reason: str, path: str) -> None:
         position, text, docs, bad = mark
+        assert self.batch is not None
         self.batch.seek(position)
         self.batch.truncate()
         self.batch_text = text
@@ -700,6 +707,7 @@ class Indexer:
         for block, (role, kind, text) in enumerate(PARSERS[base_agent(cursor.agent)](record)):
             doc = {"id": "%s:%d:%d" % (cursor.file, cursor.lines, block), "session": cursor.session,
                    "file": cursor.file, "agent": cursor.agent, "role": role, "kind": kind, "ts": ts, "text": text}
+            assert self.batch is not None
             self.batch.write(json.dumps(doc, ensure_ascii=False).encode("utf-8", "replace") + b"\n")
             self.batch_text += len(text)
             cursor.docs += 1
@@ -772,7 +780,7 @@ class Indexer:
             if self.batch_text >= self.batch_bytes:
                 self.flush()
         self.flush()
-        summary = {name: self.n[name] for name in COUNTERS}
+        summary: dict[str, int | float] = {name: self.n[name] for name in COUNTERS}
         summary["seconds"] = round(time.monotonic() - started, 2)
         summary["at"] = int(time.time())
         self.index.db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('last_run', ?)", (json.dumps(summary),))
@@ -800,7 +808,8 @@ def search(index: Index, args) -> int:
     filtered = bool(args.agent or args.workspace or since or until)
     ask = args.limit * OVERFETCH if filtered else args.limit
     hits = []
-    for line in index.run_backend("query", index.backend_dir, str(ask), args.query).splitlines():
+    grouping = ["--group-by", "file"] if args.group_by == "file" else []
+    for line in index.run_backend("query", index.backend_dir, str(ask), args.query, *grouping).splitlines():
         if not line.strip():
             continue
         found = json.loads(line)
@@ -945,6 +954,8 @@ def build_parser() -> argparse.ArgumentParser:
     find = sub.add_parser("search", help="the best-matching sessions for a query")
     find.add_argument("query")
     find.add_argument("--limit", type=int, default=10)
+    find.add_argument("--group-by", choices=("session", "file"), default="session",
+                      help="one hit per session (default) or per archived file version")
     find.add_argument("--json", action="store_true")
     find.add_argument("--agent", choices=sorted(PARSERS))
     find.add_argument("--workspace", help="only sessions whose working directory contains this text")
