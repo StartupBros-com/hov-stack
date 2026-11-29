@@ -1072,26 +1072,30 @@ class BackendTests(unittest.TestCase):
 
 
     def test_file_grouping_keeps_siblings_versions_and_best_blocks_across_segments(self):
+        main = claude_file("a.jsonl")
+        sub = claude_file("a/sub.jsonl")
+        rewritten = claude_file("a.jsonl", 2)
+        removed = claude_file("gone.jsonl")
+        other = claude_file("b.jsonl")
         base = self.docs("base.jsonl", [
-            ("claude/a.jsonl", "sess-a", 1, "a quetzal among many ordinary words"),
-            ("claude/a/sub.jsonl", "sess-a", 1, "quetzal quetzal"),
-            ("claude/a.jsonl@v2", "sess-a", 1, "quetzal"),
-            ("claude/gone.jsonl", "sess-a", 1, "quetzal quetzal quetzal"),
+            (main, "sess-a", 1, "a quetzal among many ordinary words"),
+            (sub, "sess-a", 1, "quetzal quetzal"),
+            (rewritten, "sess-a", 1, "quetzal"),
+            (removed, "sess-a", 1, "quetzal quetzal quetzal"),
         ])
         self.assertEqual(backend("build", base, self.index)[0], 0)
         more = self.docs("more.jsonl", [
-            ("claude/a.jsonl", "sess-a", 2, "quetzal quetzal quetzal quetzal"),
-            ("claude/b.jsonl", "sess-b", 1, "a quetzal in another session"),
+            (main, "sess-a", 2, "quetzal quetzal quetzal quetzal"),
+            (other, "sess-b", 1, "a quetzal in another session"),
         ])
         self.assertEqual(backend("update", more, self.index)[0], 0)
-        self.assertEqual(backend("remove", self.index, self.names("claude/gone.jsonl"))[0], 0)
+        self.assertEqual(backend("remove", self.index, self.names(removed))[0], 0)
         default = backend("query", self.index, "10", "quetzal")[1]
         self.assertEqual([hit["session"] for hit in default], ["sess-a", "sess-b"])
         self.assertEqual(backend("query", self.index, "10", "quetzal", "--group-by", "session")[1], default)
         code, hits, err = backend("query", self.index, "10", "quetzal", "--group-by", "file")
         self.assertEqual(code, 0, err)
-        self.assertEqual({hit["id"] for hit in hits}, {
-            "claude/a.jsonl:2:0", "claude/a/sub.jsonl:1:0", "claude/a.jsonl@v2:1:0", "claude/b.jsonl:1:0"})
+        self.assertEqual({hit["id"] for hit in hits}, {main + ":2:0", sub + ":1:0", rewritten + ":1:0", other + ":1:0"})
         self.assertEqual(len(hits), 4)
         self.assertEqual(backend("query", self.index, "2", "quetzal", "--group-by", "file")[1], hits[:2])
         self.assertEqual(backend("query", self.index, "10", "absent", "--group-by", "file")[1], [])
