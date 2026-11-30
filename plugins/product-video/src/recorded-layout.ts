@@ -281,7 +281,6 @@ function characterWidthEm(character: string) {
   return 0.58;
 }
 
-/** Estimated rendered width of one line of text, in the unit of `fontSize`. */
 export function estimateTextWidth(text: string, fontSize: number) {
   let em = 0;
   for (const character of text) {
@@ -312,7 +311,6 @@ export function estimateWrappedLines(
         used = wordWidth;
       }
       if (wordWidth > width) {
-        // A word wider than the line breaks anywhere.
         paragraphLines += Math.ceil(wordWidth / width) - 1;
         used = wordWidth % width;
       }
@@ -325,7 +323,6 @@ export function estimateWrappedLines(
 export type TextFit = {
   /** Font size at 1080p; callers scale it by `getRecordedScale`. */
   fontSize: number;
-  /** Estimated total lines at that size. */
   lines: number;
   /** True when even `minSize` needs more than `maxLines`, so the text wraps further. */
   overflow: boolean;

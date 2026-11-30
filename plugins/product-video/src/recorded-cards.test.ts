@@ -40,8 +40,6 @@ function planWithCard(change: (card: Json) => void) {
 const canvas1080 = { width: 1920, height: 1080 };
 const canvas720 = { width: 1280, height: 720 };
 
-// Schema
-
 test('card schema: every new field is optional and old cards parse unchanged', () => {
   const value = samplePlanJson() as Json;
   value.scenes[0] = {
@@ -234,8 +232,6 @@ test('getCardEmphasisProblem is silent without an emphasis', () => {
   );
 });
 
-// Prepare copies the fields
-
 test('prepare copies the card fields into the resolved scenes', () => {
   const scenes = resolvePlanScenes(samplePlan());
   const close = scenes.at(-1);
@@ -256,11 +252,8 @@ test('prepare copies the card fields into the resolved scenes', () => {
   assert.deepEqual(title.statement, []);
   assert.equal('emphasis' in title, false);
   assert.equal('note' in title, false);
-  // The result is a valid resolved manifest scene.
   assert.doesNotThrow(() => sampleManifest());
 });
-
-// Emphasis spans
 
 test('emphasis splits a line into before, accent and after', () => {
   assert.deepEqual(
@@ -275,8 +268,6 @@ test('emphasis splits a line into before, accent and after', () => {
   assert.equal(splitEmphasis('No match here', 'absent'), undefined);
   assert.equal(splitEmphasis('No emphasis set', undefined), undefined);
 });
-
-// Title fitting
 
 test('title fitting: a short title keeps 168 and a long one shrinks, never below 84', () => {
   const short = fitRecordedCardTitle('Quick tour', canvas1080);
@@ -328,8 +319,6 @@ test('fitTextSize returns the largest size that fits and counts lines', () => {
   assert.equal(estimateWrappedLines('a\nb\nc', 40, 1_000), 3);
   assert.equal(estimateWrappedLines('', 40, 1_000), 1);
 });
-
-// Captions
 
 test('caption fitting: short text keeps 56, long text shrinks toward 34 without clipping', () => {
   for (const canvas of [canvas1080, canvas720]) {
@@ -405,8 +394,6 @@ test('video rects stay inside the canvas and clear of the caption band with the 
     }
   }
 });
-
-// Hard swaps
 
 function cue(
   id: string,

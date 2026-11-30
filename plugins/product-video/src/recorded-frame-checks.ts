@@ -3,7 +3,6 @@ import { spawnSync } from 'node:child_process';
 import type { RecordedResolvedManifest } from './recorded-contracts';
 import { maxClosedCaptionGapMs } from './recorded-timeline';
 
-/** Size the first and last frames are decoded at for the emptiness check. */
 export const emptyFrameCheckSize = { width: 192, height: 108 } as const;
 
 /** A pixel counts as content when it differs from the median by more than this many levels. */
