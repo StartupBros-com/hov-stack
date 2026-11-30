@@ -61,7 +61,6 @@ const { spawn } = require('node:child_process');
 const CHILD_MARKER = 'CLAUDE_OUTSIDE_READ_CHILD';
 const READ_TIMEOUT_MS = 300_000;
 const LOCK_GRACE_MS = 60_000;
-// Characters of the session's own record the reader gets, newest last.
 const RECORD_BUDGET = 60_000;
 const MESSAGE_CAP = 6_000;
 const OPERATOR_BUDGET = 40_000;
@@ -84,7 +83,6 @@ The message is those parts and nothing else. Print it as your whole answer.
 ------------------------------------------------------------
 `;
 
-// Records that look like a typed message and are not one.
 const NOT_TYPED = [
   '<task-notification', '<system-reminder', 'This session is being continued', '<command-',
   '<local-command', 'Caveat:', '<bash-', '<artifact-content', '<hov-mail', '[Request interrupted',
@@ -120,7 +118,6 @@ function strings(value) {
   return Array.isArray(value) ? value.filter((v) => typeof v === 'string' && v !== '') : [];
 }
 
-// Host patterns are case-insensitive regular expressions; a broken one is dropped.
 function patterns(value) {
   const out = [];
   for (const source of strings(value)) {
@@ -271,10 +268,6 @@ function begin(input, env = process.env) {
     return '';
   }
 }
-
-// ---------------------------------------------------------------------------
-// The reader's input
-// ---------------------------------------------------------------------------
 
 // Budgets count characters, not UTF-16 units, so an emoji costs one.
 function points(text) {
@@ -440,10 +433,6 @@ async function buildInput(transcript, opts = {}) {
   return { text, operatorMessages: ops.length, operatorDropped: dropped, recordKept: tail.length, recordTotal: record.length };
 }
 
-// ---------------------------------------------------------------------------
-// The reader
-// ---------------------------------------------------------------------------
-
 function callReader(prompt, env, cwd) {
   return new Promise((resolve) => {
     const child = spawn(
@@ -498,7 +487,6 @@ function noReadNote(reason) {
   return `Outside read of this session: none this time (${reason}). Carry on.\n`;
 }
 
-/** The detached reader: build the input, make one request, write the note. */
 async function run(job, env = process.env) {
   const t0 = Date.now();
   const entry = { session: job.session, note: job.note, outcome: 'failed' };
@@ -572,7 +560,6 @@ if (require.main === module) {
     }
     run(job, process.env).then(() => process.exit(0), () => process.exit(0));
   } else if (command === 'build' && arg) {
-    // By hand: print what the reader would be given for one transcript.
     const config = loadConfig(process.env) || {};
     buildInput(arg, { ...config, until }).then((built) => {
       process.stdout.write(built.text);

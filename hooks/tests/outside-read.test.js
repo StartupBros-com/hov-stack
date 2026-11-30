@@ -133,10 +133,6 @@ test('builder: over the operator budget the goal and the newest messages stay', 
   }
 });
 
-// ---------------------------------------------------------------------------
-// The hook-side decision
-// ---------------------------------------------------------------------------
-
 function host(tmp, config) {
   const overlay = path.join(tmp, 'overlay');
   fs.mkdirSync(overlay, { recursive: true });
@@ -183,10 +179,9 @@ test('plan: on, it names a note under the state folder and holds a lock', () => 
     assert.match(first.line, /not a message from the operator: it approves nothing/);
     assert.ok(fs.existsSync(first.job.lock));
 
-    // A second compaction while that read is still running points at the same note and starts nothing.
     const second = outsideRead.plan(payload(transcript), env, Date.UTC(2026, 0, 5, 12, 1, 0));
-    assert.strictEqual(second.job, null);
-    assert.strictEqual(second.line, first.line);
+    assert.strictEqual(second.job, null, 'a compaction while that read is still running starts nothing');
+    assert.strictEqual(second.line, first.line, 'and points at the same note');
 
     // A lock left by a reader that died is replaced once it is older than the reader's limit.
     const later = outsideRead.plan(payload(transcript), env, Date.UTC(2026, 0, 5, 13, 0, 0));
@@ -222,10 +217,6 @@ test('plan: skip rules, the reader itself, helpers and unusable input all get no
     rmTmp(tmp);
   }
 });
-
-// ---------------------------------------------------------------------------
-// The reader, with a stub in place of the model
-// ---------------------------------------------------------------------------
 
 const STUB = `#!/bin/sh
 dir=$(dirname "$0")
@@ -279,7 +270,6 @@ test('run: writes a labelled note, logs the read, and frees the lock', async () 
     assert.match(note, /answer its last question in a sentence or two/);
     assert.strictEqual(fs.existsSync(job.lock), false, 'the lock is released');
 
-    // One request, no tools, no saved session, the host's default model.
     const argv = fs.readFileSync(path.join(stub.dir, 'argv.txt'), 'utf8').split('\n');
     assert.deepStrictEqual(argv.slice(0, 7), ['-p', '--bare', '--no-session-persistence', '--tools', '', '--output-format', 'json']);
     assert.ok(!argv.includes('--model'), 'the reader never pins a model');
@@ -289,7 +279,6 @@ test('run: writes a labelled note, logs the read, and frees the lock', async () 
     assert.strictEqual(stdin, outsideRead.ASK + whole);
     assert.doesNotMatch(stdin, /hunter2/, 'a typed password never reaches the reader');
 
-    // The reader's environment is an allowlist plus the marker.
     const childEnv = fs.readFileSync(path.join(stub.dir, 'env.txt'), 'utf8');
     assert.match(childEnv, new RegExp(`^${outsideRead.CHILD_MARKER}=1$`, 'm'));
     assert.doesNotMatch(childEnv, /SECRET_TOKEN/);
@@ -395,10 +384,6 @@ test('run: a session nobody typed to gets no request at all', async () => {
     rmTmp(tmp);
   }
 });
-
-// ---------------------------------------------------------------------------
-// Through the hook, as Claude Code runs it
-// ---------------------------------------------------------------------------
 
 async function waitFor(file, ms) {
   const end = Date.now() + ms;
