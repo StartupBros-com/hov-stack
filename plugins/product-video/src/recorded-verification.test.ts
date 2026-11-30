@@ -582,12 +582,12 @@ test('OCR check fails a missing or wrong caption and card title', () => {
   const card = manifest.scenes.find((scene) => scene.kind === 'card')!;
   assert.ok(card.kind === 'card');
   const texts = samples.map((sample) =>
-    sample.label === `scene-${card.id}-mid` ? 'RECORDED TOUR CHECK' : '',
+    sample.label === `scene-${card.id}-mid` ? card.title.toUpperCase() : '',
   );
   assert.doesNotThrow(() => assertCardTitleOcr(samples, texts, [card]));
   assert.throws(
     () => assertCardTitleOcr(samples, blank, [card]),
-    /did not recognize: Recorded tour check/,
+    /did not recognize: A neutral walkthrough/,
   );
 });
 

@@ -381,6 +381,9 @@ test('plan: captions in one scene are ordered and do not overlap', () => {
   assert.doesNotThrow(() =>
     parseRecordedPlan(
       plan((v) => {
+        v.captions = v.captions.filter(
+          (caption: { id: string }) => caption.id !== 'framed-follow-up',
+        );
         v.captions[0].endMs = 1_000;
         v.captions.push({
           id: 'second',
@@ -529,8 +532,8 @@ test('resolved manifest: captions are inside their clip, ordered, and unique', (
   );
   manifestRejects(
     manifest((v) => {
-      v.captions[1].startMs = 4_000;
-      v.captions[1].endMs = 4_500;
+      v.captions[2].startMs = 4_000;
+      v.captions[2].endMs = 4_500;
     }),
     /output range/,
   );

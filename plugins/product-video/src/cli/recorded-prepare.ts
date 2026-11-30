@@ -12,7 +12,8 @@ Run from the plugin root (plugins/product-video). Relative paths inside the plan
 against the plan file's directory. Every source is re-encoded to a constant-frame-rate
 H264 file and every audio track to 48kHz stereo WAV under
 public/generated/recorded/<run-id>/, and one resolved.v1.json is written there.
-The run id must be new. The command never uploads, publishes, or contacts a service.
+Caption gaps under one second inside a scene are closed into hard swaps and counted in the
+output (captionGapsClosed). The run id must be new. The command never uploads, publishes, or contacts a service.
 `;
 
 async function main() {
@@ -36,6 +37,7 @@ async function main() {
   process.stdout.write(
     `${JSON.stringify(
       {
+        captionGapsClosed: prepared.captionGapsClosed,
         durationFrames: prepared.manifest.durationFrames,
         durationMs: prepared.manifest.durationMs,
         manifestPath: prepared.manifestPath,

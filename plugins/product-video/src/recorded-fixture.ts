@@ -34,7 +34,10 @@ export const syntheticRecordedTheme = {
   captionForeground: '#ffffff',
 } as const;
 
-/** The smoke plan: every layout, a speed-up, a second frame rate, and an emoji caption. */
+/**
+ * The smoke plan: opens on a title card and closes on a closing card, uses every
+ * layout, a speed-up, a second frame rate, an emoji caption and a 400 ms caption gap.
+ */
 export function buildSyntheticRecordedPlan({
   runId,
   silent,
@@ -60,9 +63,9 @@ export function buildSyntheticRecordedPlan({
         kind: 'card',
         id: 'title',
         durationMs: 2_000,
-        eyebrow: 'Synthetic smoke',
-        title: 'Recorded tour check',
-        lines: ['Generated locally with neutral media'],
+        eyebrow: 'Synthetic smoke run with generated media',
+        title:
+          'A neutral walkthrough that checks every scene of the recorded tour',
       },
       {
         kind: 'clip',
@@ -93,7 +96,18 @@ export function buildSyntheticRecordedPlan({
         id: 'close',
         durationMs: 2_000,
         title: 'Closing card',
-        lines: ['Rendered and verified'],
+        statement: [
+          'Every scene is checked.',
+          'Every frame is measured.',
+          'Nothing leaves this machine.',
+        ],
+        emphasis: 'this machine',
+        lines: [
+          'Generated locally from neutral media.',
+          'Rendered, then verified against its sources.',
+          'No account, key or network needed.',
+        ],
+        note: 'Synthetic media only. Nothing here is a real product.',
       },
     ],
     captions: [
@@ -101,7 +115,7 @@ export function buildSyntheticRecordedPlan({
         id: 'framed-note',
         scene: 'framed',
         startMs: 200,
-        endMs: 2_800,
+        endMs: 1_500,
         text: 'Pair once with the code.',
       },
       {
@@ -117,6 +131,15 @@ export function buildSyntheticRecordedPlan({
         startMs: 1_200,
         endMs: 3_800,
         text: 'Two recordings side by side.',
+      },
+      // Last in the array so the first three captions keep their indexes in
+      // the tests; the 400 ms gap after framed-note is closed by prepare.
+      {
+        id: 'framed-follow-up',
+        scene: 'framed',
+        startMs: 1_900,
+        endMs: 2_800,
+        text: 'Then check it against the source.',
       },
     ],
   });

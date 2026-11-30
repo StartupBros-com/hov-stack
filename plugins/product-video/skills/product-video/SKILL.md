@@ -84,4 +84,24 @@ A delivered recorded render includes:
 - any skipped or non-pass check and its concrete reason;
 - confirmation that no upload or publishing occurred.
 
+### Cards, captions and the checks that guard them
+
+A `card` scene has `title` (80 characters), optional `eyebrow` (60), `lines` (up to 6, 140 each) and three optional fields: `statement` (up to 3 lines of 120 characters), `emphasis` (80) and `note` (160), plus `align` (`left`, the default, or `center`). All are plain text; existing plans keep working.
+
+- **Title card** (no `statement` and no `note`): a muted sentence-case eyebrow, then the title at 168 px on a 1080p canvas, then any `lines` as muted text. The title shrinks to fit two lines, never below 84 px; a title that still needs more wraps to a third line at 84.
+- **Closing card** (a `statement` or a `note`): a short accent rule, the title, the statement at 64 px bold, `lines` as a bullet list with accent dots, and the `note` small and muted near the bottom. Use `statement` for the one to three sentences the viewer should keep, `lines` for the supporting points, and `note` for a caveat or provenance line.
+- **`emphasis`** draws one phrase of the statement in the theme accent colour. It must occur verbatim exactly once in the `statement` lines, or, when there is no statement, exactly once in `lines`; `recorded:prepare` refuses it otherwise and names the phrase. Use one short phrase, not a whole line.
+- Cards show content on every frame: nothing fades in from or out to the background, so a cut that opens or ends on a card has a full first and last frame.
+- **Captions** are a full-width panel in the bottom band, left-aligned, 56 px on a 1080p canvas, shrinking toward 34 px for a long caption (the band holds two 56 px lines or three 34 px lines, so nothing is clipped). Captions swap instantly: when two captions of one scene leave a gap under 1,000 ms on the output clock, `recorded:prepare` extends the earlier one to the later one's start and reports `captionGapsClosed`. A gap of 1,000 ms or more is kept as deliberate silence.
+
+`recorded:verify` adds three checks and a row for each in `VERIFY.md`:
+
+| Row           | Passes when                                                                        | Failure message                                                       |
+| ------------- | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| First frame   | frame 0 is content                                                                 | `frame 0 is a flat background: open on content`                       |
+| Last frame    | the last frame is content                                                          | `the last frame is a flat background: hold content on the last frame` |
+| Caption swaps | no gap of more than one frame and under 1,000 ms between two captions of one scene | `caption <id> leaves an empty caption slot of <n> ms before <id>`     |
+
+A frame is a flat background when fewer than 0.5% of its pixels differ from the frame's median by more than 12 gray levels.
+
 Out of scope for V1, so do not promise them: picture-in-picture, a studio command, custom font files, music, sound effects, and transitions beyond a hard cut. `public/generated/recorded/<run-id>/` and `out/recorded/<run-id>/` are local, ignored, run-owned roots.

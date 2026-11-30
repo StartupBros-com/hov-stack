@@ -31,6 +31,7 @@ import {
   framesToMs,
   getTotalFrames,
   msToFrames,
+  closeShortCaptionGaps,
   resolveCaptionsToOutput,
   resolveSceneFrames,
 } from './recorded-timeline';
@@ -152,6 +153,8 @@ export type PreparedRecorded = {
   manifest: RecordedResolvedManifest;
   manifestPath: string;
   runId: string;
+  /** Caption gaps shorter than a second that were closed into hard swaps. */
+  captionGapsClosed: number;
 };
 
 /** Resolve plan scenes into frames; source windows are checked by the caller. */
@@ -169,6 +172,10 @@ export function resolvePlanScenes(plan: RecordedPlan): RecordedScene[] {
         ...(scene.eyebrow ? { eyebrow: scene.eyebrow } : {}),
         title: scene.title,
         lines: scene.lines,
+        statement: scene.statement,
+        ...(scene.emphasis ? { emphasis: scene.emphasis } : {}),
+        ...(scene.note ? { note: scene.note } : {}),
+        align: scene.align,
       };
     }
     const reference = (value: NonNullable<typeof scene.secondary>) => ({
@@ -350,6 +357,9 @@ export async function prepareRecordedPlan(
     }
     assertAudioFitsTimeline(audio, durationFrames, fps);
 
+    const captions = closeShortCaptionGaps(
+      resolveCaptionsToOutput(plan, sceneFrames, fps),
+    );
     const manifest = parseRecordedResolvedManifest({
       schemaVersion: recordedSchemaVersion,
       compositionId: recordedCompositionId,
@@ -362,13 +372,14 @@ export async function prepareRecordedPlan(
       sources,
       audio,
       scenes,
-      captions: resolveCaptionsToOutput(plan, sceneFrames, fps),
+      captions: captions.cues,
     });
     await writeNarratedJsonAtomically(paths.resolvedManifestPath, manifest);
     return {
       manifest,
       manifestPath: getRecordedRunPaths(plan.runId).resolvedManifestPath,
       runId: plan.runId,
+      captionGapsClosed: captions.closed,
     };
   } catch (error) {
     // The run directory was created by this call, so a failed prepare leaves
