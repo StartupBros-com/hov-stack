@@ -1,0 +1,56 @@
+A page for the operator can be written as Markdown. open-deliverable renders a .md file into a
+designed HTML page and opens that, so a .md page built from the parts below is the designed
+HTML the rules ask for. The .md file is the deliverable; the rendered copy is rebuilt on every
+open. Each part is a fenced code block whose first word names it: no HTML or CSS to write.
+A hand-written .html page opens unchanged and is measured the same way.
+
+Before opening, run `open-deliverable --measure page.md`. It opens nothing and prints what the
+reader faces, and what is past the budget: 700 words showing, the answer within the first 60,
+a picture once past 350 words, tables of at most 5 columns and 12 rows.
+
+Page shape
+  # The answer in one line          wrap one word in *asterisks* to colour it red, **two** for green
+  One short sentence under it.
+  (then a picture: one of the parts below)
+  ## Each second-level heading starts a card
+
+Rows are `cell | cell | cell`, one per line. Start a row with `good:`, `bad:`, `warn:` or
+`plain:` to colour it.
+
+  ```stats        big numbers          bad: 3.6 h | index stage on the 24th | was 1.4 h on the 18th
+                                       the number is at most 12 characters; the rest is its label
+  ```bars         bar chart            index | 12900
+  ```trend        line over time       18 Nov | 5150          (one point per line, two or more)
+  ```flow         steps in order       Fetch | 3 min          (five or more steps wrap into rows)
+  ```verdict      coloured answer      good: Publish | fine   (a few words each)
+  ```compare      side-by-side panels  first line of a panel is its title (`bad: Before`), a line
+                                       `---` separates panels, the rest of a panel is Markdown
+  ```ask          numbered decisions   The question? | what happens on a yes
+  ```svg          your own drawing     inline <svg>; classes f-good f-bad f-ink s-good s-bad s-ink
+                                       s-dash follow light and dark
+  ```fold Title   evidence, closed     stays on the page behind a click; body is Markdown; not
+                                       counted in the word budget
+
+Example
+  # The nightly job is slow because of *one* stage.
+
+  Three stages are flat. One has more than doubled in a week.
+
+  ```trend
+  18 Nov | 5150
+  21 Nov | 7810
+  24 Nov | 12900
+  ```
+
+  ## What I would do
+
+  ```flow
+  Stop the full check on every open | the log shows it running six times a night
+  Merge the small pieces | 318 of them now, 212 a week ago
+  ```
+
+  ```fold Every night's numbers
+  | Night | Stage | Seconds |
+  |---|---|---|
+  | 18 Nov | index | 5150 |
+  ```

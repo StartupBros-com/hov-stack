@@ -151,3 +151,128 @@ details.front-matter summary { cursor: pointer; }
   .layout, .layout.has-outline { display: block; max-width: none; padding: 0; }
   pre, .table-wrap, blockquote { break-inside: avoid; }
 }
+
+/* Everything below applies only to a page that uses a block (lib/deliverable-render.js puts
+   k-page on its body), so a plain Markdown report keeps the look above. */
+:root {
+  --good: #1b7a62;
+  --bad: #c5452a;
+  --tint-good: #e4f4ee;
+  --tint-bad: #fbebe5;
+  --tint-warn: #fbf1d8;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --good: #6dd1b6;
+    --bad: #f08c6e;
+    --tint-good: #14261f;
+    --tint-bad: #2b1b16;
+    --tint-warn: #2b2412;
+  }
+}
+body.k-page { font-size: 19px; line-height: 1.45; }
+.k-page .layout { max-width: 62rem; padding-top: 2.5rem; }
+.k-page h1 { font-size: clamp(2.4rem, 7.4vw, 5.2rem); line-height: 1; letter-spacing: -0.03em; margin: 0 0 0.9rem; }
+.k-page h1 em { font-style: normal; color: var(--bad); }
+.k-page h1 strong { font-weight: inherit; color: var(--good); }
+.k-page h1 + p { font-size: clamp(1.2rem, 2.8vw, 1.55rem); color: var(--muted); max-width: 34ch; margin-bottom: 1.6rem; }
+.k-page h2 { font-size: clamp(1.7rem, 4.6vw, 2.7rem); line-height: 1.08; letter-spacing: -0.02em; margin: 0 0 1.2rem; padding: 0; border: 0; }
+.k-card { background: var(--surface); border: 1px solid var(--rule); border-radius: 20px; padding: 1.8rem 1.6rem; margin-top: 1.3rem; }
+.k-card > :last-child { margin-bottom: 0; }
+.k-card > p { color: var(--muted); font-size: 1.05rem; }
+.k-card > p strong { color: var(--ink); }
+
+.t-good { --tone: var(--good); --tone-tint: var(--tint-good); }
+.t-bad { --tone: var(--bad); --tone-tint: var(--tint-bad); }
+.t-warn { --tone: var(--warn); --tone-tint: var(--tint-warn); }
+.t-plain { --tone: var(--ink); --tone-tint: var(--tint); }
+
+.k-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 1rem; margin-bottom: 1.1rem; }
+.k-stat { border: 1px solid var(--rule); border-radius: 16px; padding: 1.2rem; min-width: 0; container-type: inline-size; }
+/* --n is the number's length in characters: the type shrinks until it fits the card on one line. */
+.k-big { font-size: clamp(1.6rem, calc(30vw / var(--n, 4)), 5.6rem); line-height: 1; font-weight: 800; letter-spacing: -0.04em; color: var(--tone, var(--ink)); overflow-wrap: anywhere; }
+@supports (font-size: 1cqi) {
+  .k-big { font-size: clamp(1.6rem, calc(135cqi / var(--n, 4)), 5.6rem); }
+}
+.k-what { font-weight: 700; margin: 0.4rem 0 0.5rem; }
+.k-stat p { margin: 0; font-size: 0.95rem; color: var(--muted); }
+
+.k-bars { display: grid; gap: 0.5rem; margin-bottom: 1.1rem; }
+.k-bar { display: grid; grid-template-columns: minmax(6rem, 14rem) 1fr auto; gap: 0.8rem; align-items: center; font-size: 1rem; }
+.k-bar-label { font-weight: 600; }
+.k-bar-track { height: 1.5rem; background: var(--tint); border-radius: 6px; overflow: hidden; }
+.k-bar-fill { display: block; height: 100%; background: var(--tone, var(--muted)); border-radius: 6px; }
+.k-bar-value { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--tone, var(--ink)); }
+
+.k-trend { margin: 0 0 1.1rem; }
+.k-trend svg, .k-svg svg { display: block; width: 100%; height: auto; }
+.k-t-base { stroke: var(--rule); stroke-width: 2; }
+.k-t-line { fill: none; stroke: var(--bad); stroke-width: 5; stroke-linecap: round; stroke-linejoin: round; }
+.k-t-dot { fill: var(--surface); stroke: var(--bad); stroke-width: 3; }
+.k-t-end { fill: var(--ink); }
+.k-t-now { fill: var(--bad); }
+.k-t-val { font: 700 20px var(--sans); fill: var(--ink); }
+.k-t-x { font: 14px var(--sans); fill: var(--muted); }
+
+.k-flow { display: grid; grid-template-columns: 1fr; gap: 0.6rem; margin-bottom: 1.1rem; }
+.k-step { border: 2px solid var(--tone, var(--rule)); border-radius: 16px; padding: 1rem 1.1rem; background: var(--tone-tint, transparent); min-width: 0; }
+.k-step i { display: block; font-style: normal; font-size: 0.72rem; font-weight: 800; letter-spacing: 0.12em; color: var(--muted); margin-bottom: 0.35rem; }
+.k-step i::before { content: "STEP "; }
+.k-step b { display: block; font-size: 1.15rem; line-height: 1.2; overflow-wrap: anywhere; }
+.k-step span { display: block; color: var(--muted); font-size: 0.95rem; margin-top: 0.3rem; overflow-wrap: anywhere; }
+.k-arrow { text-align: center; font-size: 1.6rem; line-height: 1; color: var(--muted); }
+.k-arrow::before { content: "\2193"; }
+@media (min-width: 760px) {
+  .k-flow { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: auto; align-items: stretch; }
+  .k-flow .k-arrow { align-self: center; width: 1.6rem; }
+  .k-arrow::before { content: "\2192"; }
+  /* Five or more steps do not fit one row: lay them out in rows, in order by their numbers. */
+  .k-flow.k-many { grid-auto-flow: row; grid-template-columns: repeat(var(--cols, 3), minmax(0, 1fr)); }
+  .k-flow.k-many .k-arrow { display: none; }
+}
+
+.k-compare { display: grid; grid-template-columns: 1fr; gap: 1rem; margin-bottom: 1.1rem; }
+@media (min-width: 760px) {
+  .k-compare.k-n2 { grid-template-columns: 1fr 1fr; }
+  .k-compare.k-n3 { grid-template-columns: repeat(3, 1fr); }
+}
+.k-panel { border: 2px solid var(--tone, var(--rule)); background: var(--tone-tint, transparent); border-radius: 16px; padding: 1.2rem; min-width: 0; }
+.k-panel-title { font-size: 0.78rem; font-weight: 800; letter-spacing: 0.1em; text-transform: uppercase; color: var(--tone, var(--muted)); margin-bottom: 0.6rem; }
+.k-panel > p:first-of-type { font-size: 1.2rem; line-height: 1.3; font-weight: 650; }
+.k-panel > :last-child { margin-bottom: 0; }
+.k-panel img { border-radius: 8px; border: 1px solid var(--rule); }
+
+.k-verdict { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 0.8rem; margin-bottom: 1.1rem; }
+.k-v { border-radius: 14px; padding: 1rem; font-weight: 800; font-size: clamp(1.15rem, 3vw, 1.6rem); line-height: 1.1; background: var(--tone-tint, var(--tint)); color: var(--tone, var(--ink)); }
+.k-v span { display: block; font-size: 0.75rem; letter-spacing: 0.12em; text-transform: uppercase; margin-bottom: 0.4rem; }
+.k-v.k-long { font-size: 1.05rem; font-weight: 650; line-height: 1.35; }
+
+.k-asks { display: grid; gap: 0.9rem; margin-bottom: 1.1rem; }
+.k-ask { display: grid; grid-template-columns: auto 1fr; gap: 1rem; align-items: start; border: 1px solid var(--rule); border-radius: 16px; padding: 1.1rem; }
+.k-num { width: 2.6rem; height: 2.6rem; border-radius: 50%; background: var(--ink); color: var(--bg); font-weight: 800; font-size: 1.25rem; display: grid; place-items: center; }
+.k-ask b { display: block; font-size: 1.2rem; line-height: 1.15; margin-bottom: 0.25rem; }
+.k-ask span { color: var(--muted); font-size: 1rem; }
+
+.k-svg { margin: 0 0 1.1rem; }
+.k-svg text { font-family: var(--sans); fill: var(--ink); }
+.f-ink { fill: var(--ink); }
+.f-muted { fill: var(--muted); }
+.f-good { fill: var(--good); }
+.f-bad { fill: var(--bad); }
+.f-warn { fill: var(--warn); }
+.f-surface { fill: var(--surface); }
+.f-tint { fill: var(--tint); }
+.f-none { fill: none; }
+.s-ink { stroke: var(--ink); fill: none; stroke-width: 3; }
+.s-muted { stroke: var(--muted); fill: none; stroke-width: 3; }
+.s-good { stroke: var(--good); fill: none; stroke-width: 5; }
+.s-bad { stroke: var(--bad); fill: none; stroke-width: 7; stroke-linecap: round; }
+.s-dash { stroke: var(--muted); stroke-width: 3; stroke-dasharray: 3 11; stroke-linecap: round; fill: none; }
+
+.k-fold { border: 1px solid var(--rule); border-radius: 12px; padding: 0.7rem 1rem; font-size: 0.95rem; }
+.k-fold summary { cursor: pointer; font-weight: 650; }
+.k-fold[open] summary { margin-bottom: 0.8rem; }
+.k-fold > :last-child { margin-bottom: 0; }
+@media print {
+  .k-card, .k-stat, .k-step, .k-panel, .k-ask { break-inside: avoid; }
+}
