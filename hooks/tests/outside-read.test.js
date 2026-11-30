@@ -191,34 +191,6 @@ test('plan: on, it names a note under the state folder and holds a lock', () => 
   }
 });
 
-test('plan: a session that has not grown since its last read shares that note', () => {
-  const tmp = mkTmp();
-  try {
-    const transcript = writeTranscript(tmp, RECORDS);
-    const env = host(tmp, { enabled: true });
-    const first = outsideRead.plan(payload(transcript), env, Date.UTC(2026, 0, 5, 12, 0, 0));
-    fs.writeFileSync(first.job.note, 'the read\n');
-    fs.unlinkSync(first.job.lock);
-
-    const idle = outsideRead.plan(payload(transcript), env, Date.UTC(2026, 0, 5, 12, 8, 0));
-    assert.strictEqual(idle.job, null, 'the hook firing again over the same transcript starts no reader');
-    assert.strictEqual(idle.line, first.line, 'and the summary names the note the session already has');
-    assert.strictEqual(fs.existsSync(first.job.lock), false, 'no lock is taken for it');
-
-    fs.appendFileSync(transcript, JSON.stringify(human('2026-01-05T12:10:00.000Z', 'One more thing.')) + '\n');
-    const grown = outsideRead.plan(payload(transcript), env, Date.UTC(2026, 0, 5, 12, 11, 0));
-    assert.notStrictEqual(grown.job, null, 'new work gets a new read');
-    assert.notStrictEqual(grown.job.note, first.job.note);
-
-    // The reader died before writing: with no note to share, the next firing reads again.
-    fs.unlinkSync(grown.job.lock);
-    const again = outsideRead.plan(payload(transcript), env, Date.UTC(2026, 0, 5, 12, 12, 0));
-    assert.notStrictEqual(again.job, null);
-  } finally {
-    rmTmp(tmp);
-  }
-});
-
 test('plan: skip rules, the reader itself, helpers and unusable input all get nothing', () => {
   const tmp = mkTmp();
   try {
@@ -320,6 +292,47 @@ test('run: writes a labelled note, logs the read, and frees the lock', async () 
     assert.strictEqual(done.operator_messages, 2);
     assert.strictEqual(done.operator_messages_dropped, 1);
     assert.strictEqual(done.note, job.note);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('one read per compaction: firings before the summary lands share the note', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, 'why is the button not shipped?');
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+    const transcript = writeTranscript(tmp, RECORDS);
+    const at = (minute, second = 0) => Date.UTC(2026, 0, 5, 12, minute, second);
+    const fire = (when) => outsideRead.plan(payload(transcript), env, when);
+    const read = (job) => outsideRead.run(job, outsideRead.readerEnv({ ...process.env, ...env }));
+
+    // A read that failed is not shared: the next firing over the same file tries again.
+    fs.writeFileSync(path.join(stub.dir, 'exit'), '3');
+    const failed = fire(at(0));
+    await read(failed.job);
+    assert.match(fs.readFileSync(failed.job.note, 'utf8'), /none this time/);
+    fs.rmSync(path.join(stub.dir, 'exit'));
+    const first = fire(at(0, 30));
+    assert.notStrictEqual(first.job, null);
+    await read(first.job);
+
+    const idle = fire(at(8));
+    assert.strictEqual(idle.job, null, 'an idle session whose file has not changed is not read again');
+    assert.strictEqual(idle.line, first.line);
+    assert.strictEqual(fs.existsSync(first.job.lock), false, 'and no lock is taken for it');
+
+    fs.appendFileSync(transcript, JSON.stringify(say('2026-01-05T12:01:00.000Z', 'Still working.')) + '\n');
+    const early = fire(at(1, 39));
+    assert.strictEqual(early.job, null, 'nor is a working session whose compaction has not landed yet');
+    assert.strictEqual(early.line, first.line);
+    assert.notStrictEqual(fire(at(11)).job, null, 'past ten minutes of new work the note is stale, and the session is read again');
+    fs.unlinkSync(first.job.lock);
+
+    fs.appendFileSync(transcript, JSON.stringify({ type: 'system', subtype: 'compact_boundary', timestamp: '2026-01-05T12:02:00.000Z' }) + '\n');
+    const next = fire(at(3));
+    assert.notStrictEqual(next.job, null, 'once a compaction lands, the next one gets its own read');
+    assert.notStrictEqual(next.job.note, first.job.note);
   } finally {
     rmTmp(tmp);
   }

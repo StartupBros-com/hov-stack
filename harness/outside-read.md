@@ -45,9 +45,9 @@ A summary line that names a note with no `started` line in the log means the hoo
 
 ## What a read costs
 
-One request per compaction. The first live reads (2026-11-30, six of them) took 16,000 to 55,000 input tokens and 20 to 70 seconds each. A second compaction of the same session while a read is running points at the same note and starts nothing.
+One request per compaction. The first live reads (2026-11-30, twelve of them) took 16,000 to 56,000 input tokens and 20 to 96 seconds each.
 
-Claude Code can fire the compaction hook several times for an idle session whose transcript has not grown (seen 2026-11-30: three firings in nine minutes). Those firings point at the note the session already has and start nothing; `<session id>/last.json` records the transcript size each note was read at.
+Claude Code fires the compaction hook more often than it compacts. An idle session gets it again and again over an unchanged transcript (seen: four firings in fifteen minutes), and a working session gets it ahead of time, with the summary landing minutes later (seen: two firings 99 seconds apart, the compaction eleven minutes after). Until a compaction lands the session has not seen its last note, so those firings point at that note and start nothing. `<session id>/last.json` records the last real read; a failed read is not shared and is tried again, and after ten minutes of new work with no compaction the session is read afresh.
 
 ## Limits
 
