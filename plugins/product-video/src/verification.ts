@@ -7,6 +7,10 @@ export type ProbeResult = {
   };
   streams?: Array<{
     codec_name?: string;
+    color_primaries?: string;
+    color_range?: string;
+    color_space?: string;
+    color_transfer?: string;
     height?: number;
     nb_read_frames?: string;
     pix_fmt?: string;
@@ -16,6 +20,7 @@ export type ProbeResult = {
 
 export type VerifiedVideo = {
   codec: 'h264';
+  colorSpace: 'bt709';
   durationSeconds: number;
   frameCount: number;
   height: number;
@@ -76,6 +81,33 @@ export function validateProbe(
       `Expected yuv420p pixel format, received ${stream.pix_fmt ?? 'none'}`,
     );
   }
+  // An untagged file leaves the matrix to the player, and players disagree,
+  // so a brand colour shifts by up to ~19 levels from one player to the next.
+  const colourTags = {
+    color_space: stream.color_space,
+    color_primaries: stream.color_primaries,
+    color_transfer: stream.color_transfer,
+    color_range: stream.color_range,
+  };
+  const expectedColourTags = {
+    color_space: 'bt709',
+    color_primaries: 'bt709',
+    color_transfer: 'bt709',
+    color_range: 'tv',
+  };
+  const wrongTags = Object.entries(expectedColourTags).filter(
+    ([key, value]) => colourTags[key as keyof typeof colourTags] !== value,
+  );
+  if (wrongTags.length > 0) {
+    throw new Error(
+      `Expected BT.709 limited-range colour tags; ${wrongTags
+        .map(
+          ([key, value]) =>
+            `${key} is ${colourTags[key as keyof typeof colourTags] ?? 'unset'}, not ${value}`,
+        )
+        .join('; ')}. Render with product-video 0.3.3 or later.`,
+    );
+  }
 
   const frameCount = positiveNumber(stream.nb_read_frames);
   if (!frameCount) {
@@ -92,6 +124,7 @@ export function validateProbe(
 
   return {
     codec: 'h264',
+    colorSpace: 'bt709',
     durationSeconds,
     frameCount,
     height: stream.height,

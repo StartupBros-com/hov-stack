@@ -13,7 +13,7 @@ import {
   publishNarratedFileAtomically,
 } from '../narrated-files';
 import { loadValidatedNarratedManifest } from '../narrated-manifest';
-import { firstAvailableBrowser } from '../rendering';
+import { firstAvailableBrowser, renderColorSpace } from '../rendering';
 
 const HELP = `Render a resolved NarratedBrowserTour v1 manifest to its owned local H264 output.
 
@@ -74,6 +74,7 @@ async function main() {
       browserExecutable,
       chromiumOptions: { enableMultiProcessOnLinux: true },
       codec: 'h264',
+      colorSpace: renderColorSpace,
       composition,
       crf: 20,
       imageFormat: 'png',

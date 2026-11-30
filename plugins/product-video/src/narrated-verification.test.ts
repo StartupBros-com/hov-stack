@@ -20,6 +20,10 @@ const validProbe = {
     {
       codec_name: 'h264',
       codec_type: 'video',
+      color_primaries: 'bt709',
+      color_range: 'tv',
+      color_space: 'bt709',
+      color_transfer: 'bt709',
       height: 720,
       nb_read_frames: '180',
       pix_fmt: 'yuv420p',

@@ -35,7 +35,7 @@ export function probeMediaStreams(
     'error',
     ...(countFrames ? ['-count_frames'] : []),
     '-show_entries',
-    'stream=codec_type,codec_name,width,height,pix_fmt,nb_read_frames,sample_rate',
+    'stream=codec_type,codec_name,width,height,pix_fmt,color_space,color_primaries,color_transfer,color_range,nb_read_frames,sample_rate',
     '-show_entries',
     'format=duration,size',
     '-of',

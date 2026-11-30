@@ -62,7 +62,7 @@ A delivered narrated render includes:
 
 - the run ID, MP4 path, actual duration, and resolved V1 manifest path;
 - a finalized capture bundle whose source video and telemetry exactly bind the resolved manifest;
-- FFprobe evidence for H264, dimensions, `yuv420p`, duration, size, decoded frame count, audio stream, and 48kHz sample rate;
+- FFprobe evidence for H264, dimensions, `yuv420p`, BT.709 limited-range colour tags, duration, size, decoded frame count, audio stream, and 48kHz sample rate;
 - marker, semantic telemetry, and caption midpoint samples plus the contact sheet;
 - required caption OCR status when captions are expected;
 - any skipped or non-pass check and its concrete reason;
@@ -78,7 +78,7 @@ A delivered narrated render includes:
 A delivered recorded render includes:
 
 - the run ID, MP4 path, actual duration, and resolved manifest path;
-- FFprobe evidence for H264, dimensions, `yuv420p`, decoded frame count, duration and a 48kHz audio stream (silent when the plan has no audio);
+- FFprobe evidence for H264, dimensions, `yuv420p`, BT.709 limited-range colour tags, decoded frame count, duration and a 48kHz audio stream (silent when the plan has no audio);
 - the frame-match table: for every clip, SSIM against the exact source frame the plan says is shown at 20, 50 and 80 percent, and whether timing is proven for that scene. Static footage is reported as "timing not proven", never as a pass;
 - required OCR status for every caption and card title, plus the contact sheet;
 - any skipped or non-pass check and its concrete reason;

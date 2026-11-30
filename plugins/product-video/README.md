@@ -111,7 +111,7 @@ Both commands write only ignored local artifacts. They do not attach to CDP, cap
      --manifest tooling/product-video/public/generated/narrated/product-tour-v1/resolved.v1.json
    ```
 
-   Studio is a preview process, not a renderer. The render uses H264 and `yuv420p`; captions are output-space overlays so camera movement cannot crop them.
+   Studio is a preview process, not a renderer. The render uses H264, `yuv420p` and BT.709 limited-range colour, tagged in the file; captions are output-space overlays so camera movement cannot crop them.
 
 7. Verify the final owned MP4 and inspect the generated contact sheet:
 
@@ -122,7 +122,7 @@ Both commands write only ignored local artifacts. They do not attach to CDP, cap
      --ocr required
    ```
 
-   Verification proves capture/manifest binding, source and render duration, H264/`yuv420p`, decoded frames, 48kHz rendered audio, marker/semantic/caption samples, and required caption OCR. A successful renderer exit is not delivery evidence.
+   Verification proves capture/manifest binding, source and render duration, H264/`yuv420p`, BT.709 colour tags, decoded frames, 48kHz rendered audio, marker/semantic/caption samples, and required caption OCR. A successful renderer exit is not delivery evidence.
 
 ## ProductTour manifest
 
