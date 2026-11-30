@@ -7,6 +7,7 @@ import {
   decodeToWavArgs,
   loudnormArgs,
   narrationTrackDurationMs,
+  nextLoudnormAim,
   parseLoudnormJson,
 } from './narration-audio';
 import { assertAudioFitsTimeline } from './recorded-prepare';
@@ -90,6 +91,16 @@ test('loudnorm runs once, at the target, to 48 kHz PCM with the requested channe
     lra: 7,
   });
   assert.ok(custom.includes('loudnorm=I=-20:TP=-2:LRA=7:print_format=json'));
+});
+
+test('a short loudnorm pass is retried from the decoded read, aimed past the target by the miss', () => {
+  assert.equal(nextLoudnormAim(-16, -16.2), undefined);
+  assert.equal(nextLoudnormAim(-16, -15.75), undefined);
+  assert.equal(nextLoudnormAim(-16, -17.17), -14.83);
+  assert.equal(nextLoudnormAim(-14.83, -16.5), -14.33);
+  assert.equal(nextLoudnormAim(-16, -15.4), -16.6);
+  assert.equal(nextLoudnormAim(-6, -20), -5);
+  assert.equal(nextLoudnormAim(-16, Number.NEGATIVE_INFINITY), undefined);
 });
 
 test('the decode step makes plain PCM at the same rate and channels', () => {

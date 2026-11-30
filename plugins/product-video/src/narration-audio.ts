@@ -21,6 +21,34 @@ export const targetLoudnessRange = 11;
 export const maxNormalizeDriftMs = 5;
 export const clipFadeS = 0.015;
 
+/**
+ * A read whose peaks sit far above its loudness forces loudnorm into dynamic
+ * mode, which lands short of the target: 0.5 to 1.3 LU on six real reads.
+ * Each further pass starts again from the decoded read, aimed past the target
+ * by the last miss, so the compression never stacks.
+ */
+export const loudnessToleranceLu = 0.3;
+export const maxLoudnormPasses = 3;
+const loudnormHighestIntegrated = -5;
+
+/** The next pass's loudnorm target, or `undefined` when the last pass is close enough. */
+export function nextLoudnormAim(
+  aim: number,
+  achieved: number,
+  target = targetIntegratedLufs,
+) {
+  if (
+    !Number.isFinite(achieved) ||
+    Math.abs(achieved - target) <= loudnessToleranceLu
+  ) {
+    return undefined;
+  }
+  return Math.min(
+    loudnormHighestIntegrated,
+    Number((aim + target - achieved).toFixed(2)),
+  );
+}
+
 export type Loudness = {
   inputI: number;
   inputTp: number;
@@ -246,11 +274,20 @@ export async function normalizeReadLoudness(
       'ffmpeg',
       decodeToWavArgs({ input, output: decoded, channels }),
     );
-    const loudness = parseLoudnormJson(
-      runFfmpegCaptureStderr(
-        loudnormArgs({ input: decoded, output, channels }),
-      ),
-    );
+    let aim = targetIntegratedLufs;
+    let loudness: Loudness;
+    for (let pass = 1; ; pass += 1) {
+      loudness = parseLoudnormJson(
+        runFfmpegCaptureStderr(
+          loudnormArgs({ input: decoded, output, channels, integrated: aim }),
+        ),
+      );
+      const next = nextLoudnormAim(aim, loudness.outputI);
+      if (next === undefined || pass === maxLoudnormPasses) {
+        break;
+      }
+      aim = next;
+    }
     const decodedMs = probeLocalMedia(decoded).durationMs;
     const normalizedMs = probeLocalMedia(output).durationMs;
     if (Math.abs(decodedMs - normalizedMs) > maxNormalizeDriftMs) {

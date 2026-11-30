@@ -155,7 +155,7 @@ Verification proves, by pixels, that each clip shows the source frame the plan s
 
 ### RecordedTour narration
 
-`recorded:voice` voices a plan with one continuous ElevenLabs read: the whole script is read once with character timestamps, loudness-normalized once to -16 LUFS, and cut into one clip per scene at the midpoints between scenes' speech. Each narrated scene grows to fit its speech plus a pause (`padMs`, default 900); scenes never shrink. Captions are verbatim lines of the script, timed from the character timestamps, so the words on screen are the words spoken.
+`recorded:voice` voices a plan with one continuous ElevenLabs read: the whole script is read once with character timestamps, loudness-normalized as a whole to -16 LUFS (up to three loudnorm passes from the decoded read, until it is within 0.3 LU), and cut into one clip per scene at the midpoints between scenes' speech. Each narrated scene grows to fit its speech plus a pause (`padMs`, default 900); scenes never shrink. Captions are verbatim lines of the script, timed from the character timestamps, so the words on screen are the words spoken.
 
 ```bash
 pnpm voice:list --model eleven_v4          # pick a voice id
