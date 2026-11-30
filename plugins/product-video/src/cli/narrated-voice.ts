@@ -4,9 +4,17 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 
 import {
+  assertModelCanRead,
+  createElevenLabsClient,
+  defaultNarrationModel,
+  loadApiKeyFromEnv,
+} from '../elevenlabs';
+import { normalizeReadLoudness } from '../narration-audio';
+import {
   assertCueAudioFits,
   assertNarrationFitsTimeline,
   buildNarrationMixArgs,
+  narrationChannels,
   narrationSampleRate,
   planNarrationCues,
   runCommand,
@@ -20,29 +28,20 @@ Usage:
     --duration-ms <window-duration-ms> \\
     [--start-ms <window-start-ms>] \\
     --voice <elevenlabs-voice-id> \\
+    [--model ${defaultNarrationModel}] \\
     --out <narration.wav>
 
 Each caption cue is synthesized separately and placed at its own start time, so
-the voice cannot drift from the words on screen.
+the voice cannot drift from the words on screen. The voice's own saved settings
+apply, and the finished track is loudness-normalized to -16 LUFS / -1.5 dBTP.
 
 Captions are authored in capture time, the same as the SRT handed to prepare.
 When the deliverable trims a head (prepare does this to drop the alignment
 marker), pass that trim as --start-ms so the narration lands on the same frames
-the captions do. Requires ELEVENLABS_API_KEY.
+the captions do. Requires ELEVENLABS_API_KEY; ElevenLabs is the only voice source and
+the command never falls back to an operating-system voice.
 The command writes one local WAV. It never uploads, publishes, or sends.
 `;
-
-const TTS_BASE = 'https://api.elevenlabs.io/v1/text-to-speech';
-
-function loadApiKey() {
-  const key = process.env.ELEVENLABS_API_KEY?.trim();
-  if (!key) {
-    throw new Error(
-      'ELEVENLABS_API_KEY is required to synthesize narration; export it before running',
-    );
-  }
-  return key;
-}
 
 async function probeDurationMs(filePath: string) {
   const { spawnSync } = await import('node:child_process');
@@ -66,42 +65,6 @@ async function probeDurationMs(filePath: string) {
   return Math.round(seconds * 1_000);
 }
 
-async function synthesizeCue({
-  apiKey,
-  text,
-  voiceId,
-  outputPath,
-}: {
-  apiKey: string;
-  text: string;
-  voiceId: string;
-  outputPath: string;
-}) {
-  const response = await fetch(`${TTS_BASE}/${voiceId}`, {
-    method: 'POST',
-    headers: {
-      'xi-api-key': apiKey,
-      'content-type': 'application/json',
-      accept: 'audio/mpeg',
-    },
-    body: JSON.stringify({
-      text,
-      model_id: 'eleven_multilingual_v2',
-      voice_settings: { stability: 0.5, similarity_boost: 0.75 },
-    }),
-  });
-  if (!response.ok) {
-    throw new Error(
-      `Narration provider returned ${response.status}: ${(
-        await response.text()
-      ).slice(0, 300)}`,
-    );
-  }
-  await writeFile(outputPath, Buffer.from(await response.arrayBuffer()), {
-    mode: 0o600,
-  });
-}
-
 async function main() {
   const { values } = parseArgs({
     options: {
@@ -109,6 +72,7 @@ async function main() {
       'duration-ms': { type: 'string' },
       'start-ms': { type: 'string' },
       help: { type: 'boolean', default: false, short: 'h' },
+      model: { type: 'string' },
       out: { type: 'string' },
       voice: { type: 'string' },
     },
@@ -134,7 +98,8 @@ async function main() {
     throw new Error('--duration-ms must be a positive integer');
   }
 
-  const apiKey = loadApiKey();
+  const client = createElevenLabsClient({ apiKey: loadApiKeyFromEnv() });
+  const modelId = values.model ?? defaultNarrationModel;
   const startMs = Number(values['start-ms'] ?? 0);
   if (!Number.isInteger(startMs) || startMs < 0) {
     throw new Error('--start-ms must be a non-negative integer');
@@ -148,6 +113,11 @@ async function main() {
     endMs: cue.endMs - startMs,
   }));
   assertNarrationFitsTimeline(cues, durationMs);
+  assertModelCanRead(
+    await client.listModels(),
+    modelId,
+    Math.max(...cues.map((cue) => Array.from(cue.text).length)),
+  );
 
   const workDirectory = await mkdtemp(path.join(tmpdir(), 'narrated-voice-'));
   try {
@@ -155,12 +125,15 @@ async function main() {
     for (const cue of cues) {
       const mp3Path = path.join(workDirectory, `${cue.id}.mp3`);
       const wavPath = path.join(workDirectory, `${cue.id}.wav`);
-      await synthesizeCue({
-        apiKey,
-        text: cue.text,
-        voiceId: values.voice,
-        outputPath: mp3Path,
-      });
+      await writeFile(
+        mp3Path,
+        await client.synthesize({
+          voiceId: values.voice,
+          modelId,
+          text: cue.text,
+        }),
+        { mode: 0o600 },
+      );
       await runCommand('ffmpeg', [
         '-v',
         'error',
@@ -180,14 +153,31 @@ async function main() {
     }
 
     const outputPath = path.resolve(values.out);
+    const mixedPath = path.join(workDirectory, 'mixed.wav');
     await runCommand(
       'ffmpeg',
-      buildNarrationMixArgs({ cues, durationMs, segmentPaths, outputPath }),
+      buildNarrationMixArgs({
+        cues,
+        durationMs,
+        segmentPaths,
+        outputPath: mixedPath,
+      }),
+    );
+    const { loudness } = await normalizeReadLoudness(
+      mixedPath,
+      outputPath,
+      narrationChannels,
     );
     process.stdout.write(
       `${JSON.stringify({
         cues: cues.length,
         durationMs,
+        loudness: {
+          inputI: loudness.inputI,
+          outputI: loudness.outputI,
+          outputTp: loudness.outputTp,
+        },
+        model: modelId,
         outputPath,
         voice: values.voice,
       })}\n`,

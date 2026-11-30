@@ -3,9 +3,10 @@ import { spawn } from 'node:child_process';
 import { parseStrictSrt } from './narrated-media';
 
 /**
- * Narration is synthesized per caption cue and placed at that cue's start, so
- * the voice cannot drift from the words on screen. A single long take would
- * need hand-tuned offsets and silently desynchronizes whenever a cue moves.
+ * NarratedBrowserTour synthesizes narration per caption cue and places each at
+ * that cue's start, because the cue times are fixed by the capture: the voice
+ * cannot drift from the words on screen. RecordedTour stretches its scenes to
+ * fit the speech, so it uses one continuous read instead (recorded:voice).
  */
 export const narrationSampleRate = 48_000;
 export const narrationChannels = 2;

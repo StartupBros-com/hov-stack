@@ -24,11 +24,14 @@
     "recorded:render": "tsx src/cli/recorded-render.ts",
     "recorded:smoke": "tsx src/cli/recorded-smoke.ts",
     "recorded:verify": "tsx src/cli/recorded-verify.ts",
+    "recorded:voice": "tsx src/cli/recorded-voice.ts",
+    "recorded:voice-smoke": "tsx src/cli/recorded-voice-smoke.ts",
     "render": "tsx src/cli/render.ts",
     "studio": "remotion studio src/index.ts --no-open",
     "test": "tsx --test \"src/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "verify": "tsx src/cli/verify.ts"
+    "verify": "tsx src/cli/verify.ts",
+    "voice:list": "tsx src/cli/voice-list.ts"
   },
   "dependencies": {
     "@remotion/bundler": "4.0.545",
