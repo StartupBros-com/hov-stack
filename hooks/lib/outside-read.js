@@ -217,6 +217,8 @@ function plan(input, env = process.env, now = Date.now()) {
   const transcript = typeof input.transcript_path === 'string' ? input.transcript_path : '';
   if (!path.isAbsolute(transcript) || !transcript.endsWith('.jsonl')) return null;
   if (transcript.split(path.sep).includes('subagents')) return null;
+  // A helper's compaction arrives with the lead's session id and transcript path; agent_id alone marks it.
+  if (input.agent_id) return null;
   const cwd = typeof input.cwd === 'string' ? input.cwd : '';
   if (config.skip.some((part) => transcript.includes(part) || cwd.includes(part))) return null;
   let stat;

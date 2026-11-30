@@ -197,6 +197,7 @@ test('plan: skip rules, the reader itself, helpers and unusable input all get no
     const transcript = writeTranscript(tmp, RECORDS);
     const env = host(tmp, { enabled: true, skip_path_contains: ['client-work', '/private-sessions/'] });
     assert.ok(outsideRead.plan(payload(transcript), env), 'a session no rule names is read');
+    assert.ok(outsideRead.plan(payload(transcript, { agent_type: 'reviewer' }), env), 'and so is one started as a named agent');
     fs.rmSync(env.CLAUDE_OUTSIDE_READ_DIR, { recursive: true });
 
     const none = (input, extraEnv = {}) => assert.strictEqual(outsideRead.plan(input, { ...env, ...extraEnv }), null);
@@ -208,6 +209,8 @@ test('plan: skip rules, the reader itself, helpers and unusable input all get no
     const helpers = path.join(tmp, 'subagents');
     fs.mkdirSync(helpers);
     none(payload(writeTranscript(helpers, RECORDS)));
+    // What Claude Code sends when a helper compacts: the lead's session id and transcript, plus the helper's id.
+    none(payload(transcript, { agent_id: 'a1b2c3d4e5f607182', agent_type: 'general-purpose' }));
     none(payload(path.join(tmp, 'missing.jsonl')));
     none(payload('relative/path.jsonl'));
     none(payload(transcript, { transcript_path: undefined }));
