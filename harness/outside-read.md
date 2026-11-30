@@ -45,13 +45,15 @@ A summary line that names a note with no `started` line in the log means the hoo
 
 ## What a read costs
 
-One request of about 18,000 input tokens and about two minutes, per compaction, measured on real sessions. A second compaction of the same session while a read is running points at the same note and starts nothing.
+One request per compaction. The first live reads (2026-11-30, twelve of them) took 16,000 to 56,000 input tokens and 20 to 96 seconds each.
+
+Claude Code fires the compaction hook more often than it compacts. An idle session gets it again and again over an unchanged transcript (seen: four firings in fifteen minutes), and a working session gets it ahead of time, with the summary landing minutes later (seen: two firings 99 seconds apart, the compaction eleven minutes after). Until a compaction lands the session has not seen its last note, so those firings point at that note and start nothing. `<session id>/last.json` records the last real read; a failed read is not shared and is tried again, and after ten minutes of new work with no compaction the session is read afresh.
 
 ## Limits
 
 - Email addresses are replaced with `[address]`. Nothing else is redacted beyond the host's own patterns.
 - The read goes to whatever model the host's default route serves. That can be a different provider from the one the session itself runs on, so the operator's messages and the session's recent record go there too.
-- A read takes two to three minutes and an automatic compaction can finish in under a second. The summary line tells the session to look again over its next few steps; a note that arrives after that is not opened. `reads.log` shows when each read started and ended, to compare with when the session resumed.
+- A read takes one to three minutes and an automatic compaction can finish in under a second. The summary line tells the session to look again over its next few steps; a note that arrives after that is not opened. `reads.log` shows when each read started and ended, to compare with when the session resumed.
 - Helper transcripts and sessions nobody typed to get no read.
 - The note catches drift a session would agree with once asked. It does not out-argue a session that has already heard the question from its operator and said no.
 
