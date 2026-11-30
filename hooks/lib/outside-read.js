@@ -82,6 +82,8 @@ The message is at most 150 words, plain, in this order:
 3. The gap between the two, said the way they would say it. If there is no gap, write "on course" and end the message there.
 4. The one question they would ask that the agent has not asked itself.
 
+The message asks; only the operator answers. Where the agent is waiting on the operator for a go or a decision, say what it is waiting on and leave the answer to them: the message gives no yes, no go-ahead, and no order to send, spend, merge or delete.
+
 The message is those parts and nothing else. Print it as your whole answer.
 
 ------------------------------------------------------------

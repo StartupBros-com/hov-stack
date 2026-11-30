@@ -17,7 +17,7 @@ A manual `/compact` with the user's own focus starts no reader, like the preserv
 
 ## The note is a guess
 
-The note is written in the operator's voice and read by a session that has every tool. So the script, not the model, writes a header on it: it is not a message from the operator, it approves nothing, and no spend, send, merge or delete rests on it. The summary line says the same. The model's text is cut at 1,500 characters.
+The note is written in the operator's voice and read by a session that has every tool. So the script, not the model, writes a header on it: it is not a message from the operator, it approves nothing, and no spend, send, merge or delete rests on it. The summary line says the same. The model's text is cut at 1,500 characters. The reader is also told that a note asks and only the operator answers: where the session is waiting on a go, the note names the wait and gives none. The first day's notes showed why: on a session that had asked whether to send, the reader wrote "Yes. That was the point of my go." twice in two tries; with that instruction, neither of two tries did.
 
 ## Turning it on
 
