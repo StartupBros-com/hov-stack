@@ -172,6 +172,17 @@ const ALLOWLIST = [
     reason: 'deliberate injected text, never raw input',
   },
   {
+    file: 'PreCompact/compact-preserve.js',
+    text: "process.stdout.write(readLine + '\\n')",
+    reason: 'deliberate injected text: a fixed sentence around a note path built from the state folder and a '
+      + 'session id that lib/outside-read.js accepts only as [A-Za-z0-9_-]; never raw input',
+  },
+  {
+    file: 'lib/outside-read.js',
+    text: 'process.stdout.write(built.text)',
+    reason: 'CLI output (build, by hand), not a hook entry; the PreCompact path calls begin() and prints through compact-preserve.js',
+  },
+  {
     file: 'lib/live-sessions.js',
     text: "process.stdout.write(JSON.stringify(liveSessions(), null, 1) + '\\n')",
     reason: 'CLI output, not a hook entry',

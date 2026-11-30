@@ -1,0 +1,60 @@
+# Outside read at compaction
+
+A long session drifts from what its operator asked, and the summary it writes for itself at each compaction carries the drift into the next window. An outside read is a second opinion from a reader that has never seen the work.
+
+It is off unless a host turns it on. Code: `hooks/lib/outside-read.js`, started by `hooks/PreCompact/compact-preserve.js`.
+
+## What happens at a compaction
+
+1. The PreCompact hook starts one reader in the background and returns. It never blocks a compaction.
+2. The reader gets two things about the session and nothing else:
+   - every message the operator typed, word for word;
+   - the most recent 60,000 characters of what the session wrote and ran, with tool output and the session's own summaries left out.
+3. In one request on the host's default model, it writes at most 150 words: the outcome the operator wants (quoted), what the session spent the stretch on, the gap between the two or "on course", and the one question the operator would ask.
+4. The hook also adds one line to the compaction instructions, so the summary opens by naming the note. The next window opens the note and answers its question before it resumes.
+
+A manual `/compact` with the user's own focus starts no reader, like the preserve list.
+
+## The note is a guess
+
+The note is written in the operator's voice and read by a session that has every tool. So the script, not the model, writes a header on it: it is not a message from the operator, it approves nothing, and no spend, send, merge or delete rests on it. The summary line says the same. The model's text is cut at 1,500 characters.
+
+## Turning it on
+
+Put `outside-read.json` in the host overlay (`$HOV_STACK_OVERLAY`, else `${XDG_CONFIG_HOME:-~/.config}/hov-stack`). `config/outside-read.example.json` shows the shape.
+
+| Key | Meaning |
+| --- | --- |
+| `enabled` | `true` turns reads on. Anything else, or no file, leaves the hook exactly as it was. |
+| `skip_path_contains` | A session is never read when its working folder or its transcript path contains one of these strings. |
+| `drop_agent_lines_matching` | Case-insensitive patterns. A matching line of the session's own text never reaches the reader. |
+| `drop_operator_messages_matching` | Case-insensitive patterns. A matching operator message never reaches the reader. Default: `password`, `passphrase`. |
+
+The hook reads the file at each compaction, so a change reaches sessions that are already running.
+
+The reader runs `claude -p --bare`, which takes API-key or proxy auth and never reads OAuth or the keychain. On a host without that, each read fails and the note says there is none.
+
+## Where things land
+
+Under `~/.claude/run/outside-read/` (`CLAUDE_OUTSIDE_READ_DIR` overrides it):
+
+- `<session id>/<UTC time>.md` is one note per read. A read that could not be made leaves a one-line note saying so.
+- `reads.log` has one JSON line when a read starts and one when it ends: `written`, `failed` or `skipped`, the reason, seconds, the model that served it and its tokens.
+
+A summary line that names a note with no `started` line in the log means the hook never ran; a `started` line with no ending means the reader died.
+
+## What a read costs
+
+One request of about 18,000 input tokens and about two minutes, per compaction, measured on real sessions. A second compaction of the same session while a read is running points at the same note and starts nothing.
+
+## Limits
+
+- Email addresses are replaced with `[address]`. Nothing else is redacted beyond the host's own patterns.
+- The read goes to whatever model the host's default route serves. That can be a different provider from the one the session itself runs on, so the operator's messages and the session's recent record go there too.
+- A read takes two to three minutes and an automatic compaction can finish in under a second. The summary line tells the session to look again over its next few steps; a note that arrives after that is not opened. `reads.log` shows when each read started and ended, to compare with when the session resumed.
+- Helper transcripts and sessions nobody typed to get no read.
+- The note catches drift a session would agree with once asked. It does not out-argue a session that has already heard the question from its operator and said no.
+
+## By hand
+
+`node hooks/lib/outside-read.js build <transcript.jsonl>` prints what the reader would be given for one session.
