@@ -134,7 +134,6 @@ while now; do
   now || break
   left=$(( deadline - NOW ))
   [ "$left" -gt 0 ] || break
-  # Sleep the interval or what remains, whichever is shorter.
   if [ "$INTERVAL" -lt "$left" ]; then
     sleep "$INTERVAL"
   else

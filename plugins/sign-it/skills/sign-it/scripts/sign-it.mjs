@@ -233,7 +233,6 @@ function contentToDisplay(rot, pw, ph, b) {
   if (rot === 270) return { x: ph - y1, y: x0, width: y1 - y0, height: x1 - x0 };
   return { ...b };
 }
-// display box -> content box
 function displayToContent(rot, pw, ph, b) {
   const x0 = b.x, y0 = b.y, x1 = b.x + b.width, y1 = b.y + b.height;
   if (rot === 90) return { x: pw - y1, y: x0, width: y1 - y0, height: x1 - x0 };
