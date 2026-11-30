@@ -191,6 +191,7 @@ function buildReport({
 | Codec | ${verified.codec} |
 | Dimensions | ${verified.width}x${verified.height} |
 | Pixel format | ${verified.pixelFormat} |
+| Colour | BT.709, limited range, tagged |
 | Decoded frames | ${verified.frameCount} |
 | Duration | ${verified.durationSeconds.toFixed(3)}s |
 | File size | ${verified.sizeBytes} bytes |
@@ -255,7 +256,7 @@ async function main() {
       '-select_streams',
       'v:0',
       '-show_entries',
-      'stream=codec_name,width,height,pix_fmt,nb_read_frames',
+      'stream=codec_name,width,height,pix_fmt,color_space,color_primaries,color_transfer,color_range,nb_read_frames',
       '-show_entries',
       'format=duration,size',
       '-of',

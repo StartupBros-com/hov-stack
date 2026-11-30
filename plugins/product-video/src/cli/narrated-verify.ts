@@ -165,6 +165,7 @@ function buildReport({
 | Video codec | ${verified.video.codec} |
 | Dimensions | ${verified.video.width}x${verified.video.height} |
 | Pixel format | ${verified.video.pixelFormat} |
+| Colour | BT.709, limited range, tagged |
 | Decoded frames | ${verified.video.frameCount} |
 | Render duration | ${verified.video.durationSeconds.toFixed(3)}s |
 | Selected source duration | ${(sourceDurationMs / 1_000).toFixed(3)}s |

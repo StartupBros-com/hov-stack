@@ -12,9 +12,12 @@ The verifier must refuse:
 - empty files;
 - codecs other than H264 for the Phase 1 delivery profile;
 - dimensions that differ from the manifest;
-- pixel formats other than `yuv420p` for the delivery profile.
+- pixel formats other than `yuv420p` for the delivery profile;
+- colour tags other than BT.709 matrix, primaries and transfer at limited (`tv`) range. Remotion's default encode uses the
+  BT.601 matrix and writes no tags, so players that assume BT.709 for HD shift saturated colours by up to about 19 levels;
+  every render now encodes and tags BT.709, and an untagged file fails.
 
-Record codec, dimensions, pixel format, decoded frames, duration, and bytes in `VERIFY.md`.
+Record codec, dimensions, pixel format, colour, decoded frames, duration, and bytes in `VERIFY.md`.
 
 ## NarratedBrowserTour provenance and media checks
 

@@ -18,7 +18,7 @@ import {
   assertOutputPathsAvailable,
   assertOutputsDoNotAliasInputs,
 } from '../output-safety';
-import { firstAvailableBrowser } from '../rendering';
+import { firstAvailableBrowser, renderColorSpace } from '../rendering';
 
 const HELP = `Render a validated product-tour manifest to a local H264 MP4.
 
@@ -94,6 +94,7 @@ async function main() {
     browserExecutable,
     chromiumOptions: { enableMultiProcessOnLinux: true },
     codec: 'h264',
+    colorSpace: renderColorSpace,
     composition,
     crf: 20,
     imageFormat: 'png',
