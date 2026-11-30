@@ -12,7 +12,15 @@
 
 A doc is one JSON line: {"id": "<prefix>:<line>:<block>", "session", "file", "text", ...}. A doc
 matches when it holds every word of the query; words are runs of letters and digits, lower-cased.
-There are no phrases, prefixes or positions.
+There are no prefixes or positions in the postings.
+
+r4-ranking (format 3). Besides the postings every segment keeps a FORWARD store: for each doc the first
+MAXTOK tokens as one 16-bit fingerprint per token (low 2 bytes of the token's hash; SESSION_FWD_BYTES=1 at the first build keeps 1 byte), 32 docs to a zlib block, so a
+query can see the order of words in any candidate doc. Postings, doc lengths, idf and impacts are untouched, so
+SESSION_RANK=bm25 ranks exactly as format 2 does. SESSION_RANK=prox (default) re-ranks the best
+SESSION_PROX_TOPN AND candidates by in-order proximity of the query words read from the forward store (knobs in
+query()). A double-quoted run of two or more words in a query keeps only docs holding those tokens adjacent and in
+order (checked on the fingerprints, so a 1 in 65,536 chance per token that a wrong token passes; 1 in 256 at 1 byte).
 
 Layout (format 2). A segment is one file written once (tmp + rename) and listed in manifest.json,
 which is the commit point and names the format. Postings are positionless and sorted by a 48-bit
@@ -41,12 +49,18 @@ A query reads the whole postings list of its rarest word in every segment. An im
 levels, so docs that exact BM25 would order can tie.
 
 This is the docseg-bm25 line of the session-search index campaign (hov-stack issue 885).
+
+best4 (r4-query-ops + r4-ranking best3): plain queries use best3's array candidates and streamed, early-stopping rerank;
+operator queries keep the r4-query-ops Gen path. Output bytes are the r4-query-ops backend's (9049ef36).
 """
 import argparse
 import array
 import bisect
 import collections
+import concurrent.futures
 import hashlib
+import heapq
+import itertools
 import json
 import math
 import os
@@ -80,10 +94,15 @@ class _Doc:
 DOC = _Doc
 ZD = b""                    # zlib preset dictionary for previews, kept in the index folder (prev.dict)
 ZD_BYTES = 16384
-FMT = 2                       # on-disk format: 2 = Rice gaps, 4-bit impacts, packed dictionary, preview dictionary
+FMT = 3                       # on-disk format: 3 = format 2 + forward store; 2 = Rice gaps, 4-bit impacts, packed dictionary, preview dictionary
 STALE = 4                     # exit status when the folder holds an index in another format
 PREV_N = 32                   # docs per preview block
 PREV_CHARS = 200
+FCACHE_MAX = 20000
+PREFETCH_THREADS = int(os.environ.get("SESSION_PROX_THREADS", "16"))
+BATCH0 = int(os.environ.get("SESSION_PROX_BATCH0", "64"))      # first rerank batch (candidates); doubles each batch
+BATCH_MAX = int(os.environ.get("SESSION_PROX_BATCH_MAX", "512"))  # cap, which bounds the forward blocks held at once
+MAXTOK = int(os.environ.get("SESSION_FWD_MAXTOK", "4096"))   # tokens kept per doc in the forward store
 FANOUT = 24
 CAP_DOCS = 12_000_000         # merged segment never exceeds this (doc ids stay below 1 << 24)
 MAXDOCS = 1 << 24
@@ -248,6 +267,95 @@ def decode_list(buf, pos, df):
     return ids, imps
 
 
+# ------------------------------------------------------------------ vocabulary (r4-query-ops)
+# A section appended to the end of each segment file (meta "o_vocab", "vocab_len"; the files table before it is read
+# by offsets, so trailing bytes are harmless): the sorted distinct terms of the segment (every term up to VMAXB bytes;
+# S4's longest is 22151, so none is dropped), newline-joined, VGROUP terms to a zlib block. Layout: u32 ngroups, u32 nterms, (ngroups+1) u64 block
+# offsets, then per block a u16 length and the block's first term, then the blocks. A prefix wildcard bisects the
+# first-term table and reads the few blocks it names; any other wildcard scans the blocks with one regex per block.
+# A term whose docs are all dead stays listed: it widens an expansion and never loses a doc.
+VGROUP = 512
+VMAXB = 65535
+
+
+def vocab_bytes(terms):
+    """terms: sorted iterable of distinct str. -> (section bytes, number of terms)."""
+    blocks, firsts, cur, n = [], [], [], 0
+    for t in terms:
+        b = t.encode("utf-8", "surrogatepass")
+        if len(b) > VMAXB or b"\n" in b:
+            continue
+        if not cur:
+            firsts.append(b)
+        cur.append(b)
+        n += 1
+        if len(cur) == VGROUP:
+            blocks.append(zlib.compress(b"\n".join(cur), 6))
+            cur = []
+    if cur:
+        blocks.append(zlib.compress(b"\n".join(cur), 6))
+    offs = [0]
+    for b in blocks:
+        offs.append(offs[-1] + len(b))
+    head = struct.pack("<II", len(blocks), n) + struct.pack("<%dQ" % (len(blocks) + 1), *offs)
+    head += b"".join(struct.pack("<H", len(f)) + f for f in firsts)
+    return head + b"".join(blocks), n
+
+
+def vocab_append(path, terms, meta):
+    """Append the vocabulary section to the finished segment file at `path` and note it in `meta`."""
+    blob, n = vocab_bytes(terms)
+    with open(path, "ab") as fh:
+        meta["o_vocab"] = fh.tell()
+        fh.write(blob)
+        fh.flush()
+        os.fsync(fh.fileno())
+    meta["vocab_len"], meta["nvocab"] = len(blob), n
+
+
+class Vocab:
+    def __init__(self, fd, off, length):
+        self.fd, self.off = fd, off
+        ng, self.n = struct.unpack("<II", os.pread(fd, 8, off))
+        self.ng = ng
+        self.offs = struct.unpack("<%dQ" % (ng + 1), os.pread(fd, 8 * (ng + 1), off + 8))
+        pos = 8 + 8 * (ng + 1)
+        rest = os.pread(fd, length - pos - self.offs[-1], off + pos)
+        self.firsts = []
+        i = 0
+        for _ in range(ng):
+            ln = struct.unpack_from("<H", rest, i)[0]
+            self.firsts.append(rest[i + 2:i + 2 + ln])
+            i += 2 + ln
+        self.base = off + pos + i
+
+    def block(self, g):
+        return zlib.decompress(os.pread(self.fd, self.offs[g + 1] - self.offs[g], self.base + self.offs[g]))
+
+    def iter_terms(self):
+        for g in range(self.ng):
+            for b in self.block(g).split(b"\n"):
+                yield b.decode("utf-8", "surrogatepass")
+
+    def expand(self, parts, limit):
+        """parts: the pattern split on '*' (len >= 2). -> (matching terms in order, at most limit; truncated)."""
+        enc = [x.encode("utf-8", "surrogatepass") for x in parts]
+        pre = enc[0]
+        rx = re.compile(b"^" + b"[^\\n]*".join(re.escape(x) for x in enc) + b"$", re.M)
+        out = []
+        lo = 0
+        if pre:
+            lo = max(0, bisect.bisect_right(self.firsts, pre) - 1)
+        for g in range(lo, self.ng):
+            if pre and self.firsts[g] > pre and not self.firsts[g].startswith(pre):
+                break
+            for m in rx.finditer(self.block(g)):
+                out.append(m.group(0).decode("utf-8", "surrogatepass"))
+                if len(out) > limit:
+                    return out[:limit], True
+        return out, False
+
+
 def read_manifest(index_dir):
     """The manifest, its segment list under "segs". On disk the list is named "segments": the
     format 1 engine reads "segs" and checks no format, so on a format 2 folder it stops with a
@@ -301,6 +409,11 @@ class DocSide:
         self.pdata = bytearray()
         self.poffs = array.array("I", [0])
         self.pbuf = []
+        self.tbuf = []
+        self.tdata = bytearray()
+        self.toffs = array.array("I", [0])
+        self.tlen = 0
+        self.ft = None
         self.sessions, self.files = {}, {}
         self.sess_names, self.file_names = [], []
         self.n = 0
@@ -310,6 +423,7 @@ class DocSide:
         if spill_dir:
             self.fr = open(os.path.join(spill_dir, "recs.tmp"), "wb")
             self.fp = open(os.path.join(spill_dir, "pdata.tmp"), "wb")
+            self.ft = open(os.path.join(spill_dir, "tdata.tmp"), "wb")
 
     def sess(self, name):
         i = self.sessions.get(name)
@@ -325,9 +439,10 @@ class DocSide:
             self.file_names.append(entry)
         return i
 
-    def add(self, sid, fid, ln, bi, preview):
+    def add(self, sid, fid, ln, bi, preview, fwd=b""):
         self.recs += DOC.pack(sid, fid, ln, bi, 0)
         self.pbuf.append(preview)
+        self.tbuf.append(fwd)
         self.n += 1
         if len(self.pbuf) == PREV_N:
             self.flush_block()
@@ -340,6 +455,15 @@ class DocSide:
             return
         z = pz(json.dumps(self.pbuf).encode("ascii"))
         self.pbuf = []
+        tz = zlib.compress(struct.pack("<B%dI" % len(self.tbuf), len(self.tbuf), *map(len, self.tbuf))
+                           + b"".join(self.tbuf), 6)
+        self.tbuf = []
+        self.tdata += tz
+        self.tlen += len(tz)
+        self.toffs.append(self.tlen)
+        if self.spill and len(self.tdata) > SPILL:
+            self.ft.write(self.tdata)
+            self.tdata = bytearray()
         self.pdata += z
         self.plen += len(z)
         self.poffs.append(self.plen)
@@ -352,9 +476,11 @@ class DocSide:
         if self.spill:
             self.fr.write(self.recs)
             self.fp.write(self.pdata)
+            self.ft.write(self.tdata)
             self.fr.close()
             self.fp.close()
-            self.recs = self.pdata = None
+            self.ft.close()
+            self.recs = self.pdata = self.tdata = None
 
     def table(self, strs):
         offs = array.array("I")
@@ -393,6 +519,22 @@ class DocSide:
             pos += len(self.pdata)
         o["o_poffs"] = pos
         b = self.poffs.tobytes()
+        fo.write(b)
+        pos += len(b)
+        o["o_tdata"] = pos
+        if self.spill:
+            with open(os.path.join(self.spill, "tdata.tmp"), "rb") as fh:
+                while True:
+                    c = fh.read(1 << 24)
+                    if not c:
+                        break
+                    fo.write(c)
+                    pos += len(c)
+        else:
+            fo.write(self.tdata)
+            pos += len(self.tdata)
+        o["o_toffs"] = pos
+        b = self.toffs.tobytes()
         fo.write(b)
         pos += len(b)
         o["o_sess"] = pos
@@ -510,12 +652,12 @@ class SegWriter:
         self.fo.flush()
         os.fsync(self.fo.fileno())
         self.fo.close()
-        for t in ("ents.tmp", "recs.tmp", "pdata.tmp"):
+        for t in ("ents.tmp", "recs.tmp", "pdata.tmp", "tdata.tmp"):
             try:
                 os.unlink(os.path.join(self.spill_dir, t))
             except OSError:
                 pass
-        meta = {"ndocs": docside.n, "nb": nb, "o_post": 0, "o_dict": o_dict, "nterms": self.nterms,
+        meta = {"tlen": docside.tlen, "ndocs": docside.n, "nb": nb, "o_post": 0, "o_dict": o_dict, "nterms": self.nterms,
                 "post_len": post_len, "slices": self.slices, "dead": [], "size": pos}
         meta.update(o)
         return meta
@@ -541,6 +683,19 @@ def file_entry(rec):
     return rec["file"] if prefix == rec["file"] else rec["file"] + "\0" + prefix
 
 
+class FP(dict):
+    """token -> its fingerprint (low 8 or 16 bits of its 48-bit hash, as 1 or 2 bytes); once per distinct token."""
+
+    def __init__(self, width):
+        super().__init__()
+        self.width = width
+
+    def __missing__(self, t):
+        h = h48(t) & (255 if self.width == 1 else 65535)
+        v = self[t] = h if self.width == 1 else h.to_bytes(2, "little")
+        return v
+
+
 def build_segment(docs, index_dir, man):
     avgdl = man["avgdl"]
     seqno = man["next"]
@@ -549,13 +704,16 @@ def build_segment(docs, index_dir, man):
     ndocs = 0
     tokfind = TOKEN.findall
     counter = collections.Counter
+    fpw = man.get("fpw", 1)
+    fpm = FP(fpw)
     with open(docs, "rb") as fh:
         for line in fh:
             r = json.loads(line)
             text = r["text"]
             toks = tokfind(text.lower())
             _, ln, bi = r["id"].rsplit(":", 2)
-            ds.add(ds.sess(r["session"]), ds.file(file_entry(r)), int(ln), int(bi), text[:PREV_CHARS])
+            ds.add(ds.sess(r["session"]), ds.file(file_entry(r)), int(ln), int(bi), text[:PREV_CHARS],
+                   bytes([fpm[t] for t in toks[:MAXTOK]]) if fpw == 1 else b"".join([fpm[t] for t in toks[:MAXTOK]]))
             if toks:
                 dl = len(toks)
                 norm = K1 * (1 - B + B * dl / avgdl)
@@ -573,6 +731,7 @@ def build_segment(docs, index_dir, man):
     name = "seg-%05d.bin" % seqno
     tmp = os.path.join(index_dir, name + ".tmp")
     w = SegWriter(tmp, index_dir)
+    terms = sorted(P)
     order = sorted((h48(t), t) for t in P)
     i = 0
     while i < len(order):
@@ -593,12 +752,25 @@ def build_segment(docs, index_dir, man):
         w.add_term(h, ids, imps)
         i = j
     meta = w.finish(ds)
+    vocab_append(tmp, terms, meta)
     os.replace(tmp, os.path.join(index_dir, name))
     meta["name"] = name
     return meta
 
 
 # ------------------------------------------------------------------ segment reading helpers
+
+def fwd_split(raw):
+    """One decompressed forward block -> the per-doc fingerprint strings."""
+    n = raw[0]
+    lens = struct.unpack_from("<%dI" % n, raw, 1)
+    o = 1 + 4 * n
+    out = []
+    for ln in lens:
+        out.append(raw[o:o + ln])
+        o += ln
+    return out
+
 
 def read_table(fd, base, n, end):
     raw = os.pread(fd, end - base, base)
@@ -610,7 +782,7 @@ def read_table(fd, base, n, end):
 def seg_tables(index_dir, seg):
     fd = os.open(os.path.join(index_dir, seg["name"]), os.O_RDONLY)
     try:
-        size = os.fstat(fd).st_size
+        size = seg.get("o_vocab") or os.fstat(fd).st_size
         sess = read_table(fd, seg["o_sess"], seg["nsess"], seg["o_files"])
         files = read_table(fd, seg["o_files"], seg["nfiles"], size)
     finally:
@@ -698,6 +870,7 @@ def merge_segments(index_dir, srcs, seqno):
             fid_map = [ds.file(x) for x in files]
             nblk = (nd + PREV_N - 1) // PREV_N
             poffs = struct.unpack("<%dI" % (nblk + 1), os.pread(fd, 4 * (nblk + 1), s["o_poffs"]))
+            toffs = struct.unpack("<%dI" % (nblk + 1), os.pread(fd, 4 * (nblk + 1), s["o_toffs"]))
             d = 0
             blk = 0
             recs_it = iter_chunks(fd, s["o_docs"], s["o_docs"] + nd * DOC.size, DOC.size * 65536)
@@ -710,8 +883,12 @@ def merge_segments(index_dir, srcs, seqno):
                 prevs = []
                 for k in range(blk, b1):
                     prevs.extend(json.loads(pu(data[poffs[k] - poffs[blk]:poffs[k + 1] - poffs[blk]])))
+                tdat = os.pread(fd, toffs[b1] - toffs[blk], s["o_tdata"] + toffs[blk])
+                fws = []
+                for k in range(blk, b1):
+                    fws.extend(fwd_split(zlib.decompress(tdat[toffs[k] - toffs[blk]:toffs[k + 1] - toffs[blk]])))
                 blk = b1
-                for p in prevs:
+                for p, fw in zip(prevs, fws):
                     if rpos + DOC.size > len(recs_buf):
                         recs_buf = recs_buf[rpos:] + next(recs_it)
                         rpos = 0
@@ -720,7 +897,7 @@ def merge_segments(index_dir, srcs, seqno):
                     if fid not in dead:
                         if remap is not None:
                             remap[d] = ds.n
-                        ds.add(sid_map[sid], fid_map[fid], ln, bi, p)
+                        ds.add(sid_map[sid], fid_map[fid], ln, bi, p, fw)
                     d += 1
             remaps.append(remap)
         ds.finish()
@@ -768,6 +945,9 @@ def merge_segments(index_dir, srcs, seqno):
                     w.add_term(h, ids, imps)
             del tab, bufs
         meta = w.finish(ds)
+        if all(x.get("o_vocab") for x in srcs):
+            vs = [Vocab(fd, x["o_vocab"], x["vocab_len"]) for x, fd in zip(srcs, fds)]
+            vocab_append(tmp, _uniq(heapq.merge(*[v.iter_terms() for v in vs])), meta)
     finally:
         for fd in fds:
             os.close(fd)
@@ -776,24 +956,36 @@ def merge_segments(index_dir, srcs, seqno):
     return meta
 
 
+def _uniq(it):
+    last = None
+    for t in it:
+        if t != last:
+            yield t
+            last = t
+
+
 def tier(ndocs):
     return int(math.log(max(ndocs, 1), FANOUT) + 1e-9)
+
+
+TLEN_CAP = 3 << 30            # forward-store offsets are u32: a merged segment keeps its forward store under this
 
 
 def pick_merge(segs):
     by = collections.defaultdict(list)
     for s in segs:
-        if s["ndocs"] < CAP_DOCS // 2:
+        if s["ndocs"] < CAP_DOCS // 2 and s.get("tlen", 0) < TLEN_CAP // 2:
             by[tier(s["ndocs"])].append(s)
     for t in sorted(by):
         group = sorted(by[t], key=lambda s: s["ndocs"])
         if len(group) >= FANOUT:
-            pick, tot = [], 0
+            pick, tot, tt = [], 0, 0
             for s in group[:FANOUT]:
-                if tot + s["ndocs"] > CAP_DOCS:
+                if tot + s["ndocs"] > CAP_DOCS or tt + s.get("tlen", 0) > TLEN_CAP:
                     break
                 pick.append(s)
                 tot += s["ndocs"]
+                tt += s.get("tlen", 0)
             if len(pick) >= 2:
                 return pick
     return None
@@ -819,6 +1011,8 @@ def ingest(docs, index_dir):
         load_dict(index_dir)
     if man["avgdl"] is None:
         man["avgdl"] = sample_avgdl(docs)
+        man["fpw"] = int(os.environ.get("SESSION_FWD_BYTES", "2"))
+        assert man["fpw"] in (1, 2)
     meta = build_segment(docs, index_dir, man)
     man["segs"].append(meta)
     man["next"] += 1
@@ -851,6 +1045,15 @@ class Seg:
             pass
         self.dead = set(meta["dead"])
         self.pages = {}
+        self.fcache = {}
+        self.toffs = None
+        self.index_dir = index_dir
+        self._vocab = None
+
+    def vocab(self):
+        if self._vocab is None:
+            self._vocab = Vocab(self.fd, self.m["o_vocab"], self.m["vocab_len"])
+        return self._vocab
 
     def rd(self, off, n):
         return os.pread(self.fd, n, off)
@@ -952,19 +1155,550 @@ class Seg:
         a, b = struct.unpack("<II", self.rd(base + 4 * i, 8))
         return self.rd(base + 4 * (n + 1) + a, b - a).decode("utf-8", "surrogatepass")
 
+    def fblock(self, blk):
+        c = self.fcache.get(blk)
+        if c is None:
+            if self.toffs is None:
+                nblk = (self.m["ndocs"] + PREV_N - 1) // PREV_N
+                self.toffs = struct.unpack("<%dI" % (nblk + 1), self.rd(self.m["o_toffs"], 4 * (nblk + 1)))
+            a, b = self.toffs[blk], self.toffs[blk + 1]
+            c = fwd_split(zlib.decompress(self.rd(self.m["o_tdata"] + a, b - a)))
+            if len(self.fcache) > FCACHE_MAX:
+                self.fcache.clear()
+            self.fcache[blk] = c
+        return c
+
+    def full_arrays(self, ent):
+        """The whole list as (doc ids u32, impacts u8), ids ascending."""
+        df, off, imp = ent
+        if df == 1:
+            return array.array("I", (off,)), bytearray((imp,))
+        if df <= 128:
+            ids, im = self.single(df, off)
+            return array.array("I", ids), bytearray(im)
+        base = self.m["o_post"] + off
+        lasts, lens, starts = self.directory(df, off)
+        nblk = len(lasts)
+        data = self.rd(base + nblk * 6, starts[-1])
+        oi, om = array.array("I"), bytearray()
+        prev = 0
+        for i in range(nblk):
+            n = min(128, df - i * 128)
+            ids, im = decode_block(data[starts[i]:starts[i + 1]], n, prev)
+            prev = lasts[i]
+            oi.extend(ids)
+            om.extend(im)
+        return oi, om
+
+    def probe_arrays(self, ent, ids, imps, sc, wd, w):
+        """The candidates (ids ascending) holding this word, with score + w * impact; a candidate's score is
+        wd * imps[j] while sc is None. Same values, same order as best.py's dict probe."""
+        df, off, imp = ent
+        oi, osc = array.array("I"), array.array("d")
+
+        def take(j, q):
+            s = wd * imps[j] if sc is None else sc[j]
+            oi.append(ids[j])
+            osc.append(s + w * q)
+
+        if df == 1:
+            j = bisect.bisect_left(ids, off)
+            if j < len(ids) and ids[j] == off:
+                take(j, imp)
+            return oi, osc
+        if df <= 128:
+            bd = dict(zip(*self.single(df, off), strict=True))
+            for j in range(len(ids)):
+                q = bd.get(ids[j])
+                if q is not None:
+                    take(j, q)
+            return oi, osc
+        lasts, lens, starts = self.directory(df, off)
+        nblk = len(lasts)
+        base = self.m["o_post"] + off + nblk * 6
+        j, n = 0, len(ids)
+        while j < n:
+            i = bisect.bisect_left(lasts, ids[j])
+            if i >= nblk:
+                break
+            k = bisect.bisect_right(ids, lasts[i], j)
+            bids, bim = decode_block(self.rd(base + starts[i], lens[i]), min(128, df - i * 128),
+                                     lasts[i - 1] if i else 0)
+            bd = dict(zip(bids, bim, strict=True))
+            for jj in range(j, k):
+                q = bd.get(ids[jj])
+                if q is not None:
+                    take(jj, q)
+            j = k
+        return oi, osc
+
+    def load_toffs(self):
+        if self.toffs is None:
+            nblk = (self.m["ndocs"] + PREV_N - 1) // PREV_N
+            self.toffs = struct.unpack("<%dI" % (nblk + 1), self.rd(self.m["o_toffs"], 4 * (nblk + 1)))
+
+    def fblock_once(self, blk):
+        """One forward block, read and split, not kept: the rerank streams blocks so memory stays bounded."""
+        a, b = self.toffs[blk], self.toffs[blk + 1]
+        return fwd_split(zlib.decompress(self.rd(self.m["o_tdata"] + a, b - a)))
+
+    def fwd(self, d):
+        """The doc's fingerprint string (its first MAXTOK tokens, fpw bytes each)."""
+        return self.fblock(d // PREV_N)[d % PREV_N]
+
     def preview(self, d):
         blk = d // PREV_N
         a, b = struct.unpack("<II", self.rd(self.m["o_poffs"] + 4 * blk, 8))
         return json.loads(pu(self.rd(self.m["o_pdata"] + a, b - a)))[d % PREV_N]
 
 
+def envf(name, default):
+    v = os.environ.get(name)
+    return float(v) if v not in (None, "") else default
+
+
+def occs(b, f):
+    """Token indices where fingerprint f (1 or 2 bytes) occurs in the forward string b, aligned to its width."""
+    u = len(f)
+    out = []
+    i = b.find(f)
+    while i >= 0:
+        if u == 1 or not i & 1:
+            out.append(i // u)
+        i = b.find(f, i + 1)
+    return out
+
+
+def has_run(b, pat, u):
+    i = b.find(pat)
+    while i >= 0:
+        if u == 1 or not i & 1:
+            return True
+        i = b.find(pat, i + 1)
+    return False
+
+
+def evidence(fw, fps, win, decay, wp, wc):
+    """Word-order evidence in [0, 1] of one doc: pairs of consecutive query words (in query order, at most `win`
+    tokens apart) and the full chain, each worth 1 / (1 + decay * extra distance)."""
+    n = len(fps)
+    oc = [occs(fw, f) for f in fps]
+    pe = 0.0
+    for k in range(n - 1):
+        a, nx = oc[k], oc[k + 1]
+        best = None
+        for p in a:
+            i = bisect.bisect_right(nx, p)
+            if i < len(nx):
+                g = nx[i] - p
+                if g <= win and (best is None or g < best):
+                    best = g
+                    if g == 1:
+                        break
+        if best is not None:
+            pe += 1.0 / (1.0 + decay * (best - 1))
+    ce = 0.0
+    if n > 2:
+        best = None
+        for p0 in oc[0]:
+            cur = p0
+            for k in range(1, n):
+                i = bisect.bisect_right(oc[k], cur)
+                if i == len(oc[k]) or oc[k][i] - cur > win:
+                    break
+                cur = oc[k][i]
+            else:
+                if best is None or cur - p0 < best:
+                    best = cur - p0
+        if best is not None:
+            ce = 1.0 / (1.0 + decay * (best - (n - 1)))
+    den = wp * (n - 1) + (wc if n > 2 else 0.0)
+    return (wp * pe + wc * ce) / den if den else 0.0
+
+
+# ------------------------------------------------------------------ query syntax (r4-query-ops)
+# Matches `cass search --mode lexical` as its --dry-run --explain reports it: terms and "phrases" joined by
+# implicit AND; AND, OR, NOT in any case; a leading - on a term, phrase or group means NOT; ( ) group; precedence
+# NOT > AND > OR ("a b OR c d" is "(a b) OR (c d)"); a * inside a term is a wildcard (prefix foo*, suffix *foo,
+# substring *foo*, complex f*o). A hyphen inside a word is not an operator (zorbax-quuxel stays one run, which
+# splits into the words zorbax and quuxel exactly as before). A query with none of OR/AND/NOT/-x/* takes the
+# unchanged r4-ranking path, so its output is byte-identical to best.py.
+
+WORDRX = re.compile(r"(?:[^\W_]|\*)+")
+UPPER_OPS = os.environ.get("SESSION_OPS_UPPERCASE_ONLY", "1") != "0"   # lowercase and/or/not stay words (as in format 2); 0 reads them in any case, as cass does
+WILD_MAX = int(os.environ.get("SESSION_WILD_MAX", "20000"))     # expansions kept per wildcard term
+
+
+def lex_query(q):
+    """-> (tokens, syntax). Token: "(" ")" ("op", "and"|"or"|"not") ("phrase", [words]) ("run", text)."""
+    toks = []
+    syntax = False
+    i, n = 0, len(q)
+    while i < n:
+        c = q[i]
+        if c.isspace():
+            i += 1
+        elif c == "(" or c == ")":
+            toks.append(c)
+            i += 1
+        elif c == '"':
+            j = q.find('"', i + 1)
+            j = n if j < 0 else j
+            toks.append(("phrase", TOKEN.findall(q[i + 1:j].lower())))
+            i = j + 1
+        elif c == "-" and (i == 0 or q[i - 1].isspace() or q[i - 1] in "(") and i + 1 < n and (q[i + 1] in '"(*' or TOKEN.match(q, i + 1)):
+            toks.append(("op", "not"))
+            syntax = True
+            i += 1
+        else:
+            j = i
+            while j < n and not q[j].isspace() and q[j] not in '"()':
+                j += 1
+            run = q[i:j]
+            i = j
+            if run in ("AND", "OR", "NOT") or (run.lower() in ("and", "or", "not") and not UPPER_OPS):
+                toks.append(("op", run.lower()))
+                syntax = True
+            else:
+                toks.append(("run", run.lower()))
+                if "*" in run:
+                    syntax = True
+    return toks, syntax
+
+
+def parse_query(toks, info=None):
+    """Token list -> tree: ("t", w) ("p", [w]) ("w", pattern) ("and", [..]) ("or", [..]) ("not", x), or None."""
+    pos = [0]
+    info = {} if info is None else info
+    info.setdefault("ops", [])
+    info.setdefault("implicit", False)
+
+    def note(op):
+        if op not in info["ops"]:
+            info["ops"].append(op)
+
+    def peek():
+        return toks[pos[0]] if pos[0] < len(toks) else None
+
+    def is_op(t, name):
+        return isinstance(t, tuple) and t[0] == "op" and t[1] == name
+
+    def mk(kind, items):
+        items = [x for x in items if x is not None]
+        flat = []
+        for x in items:
+            flat.extend(x[1] if x[0] == kind else [x])
+        if not flat:
+            return None
+        return flat[0] if len(flat) == 1 else (kind, flat)
+
+    def p_or():
+        parts = [p_and()]
+        while is_op(peek(), "or"):
+            pos[0] += 1
+            note("OR")
+            parts.append(p_and())
+        return mk("or", parts)
+
+    def p_and():
+        items = []
+        explicit = False
+        while True:
+            t = peek()
+            if t is None or t == ")" or is_op(t, "or"):
+                break
+            if is_op(t, "and"):
+                pos[0] += 1
+                note("AND")
+                explicit = True
+                continue
+            if items and not explicit:
+                info["implicit"] = True
+            explicit = False
+            items.append(p_unary())
+        return mk("and", items)
+
+    def p_unary():
+        t = peek()
+        if is_op(t, "not"):
+            pos[0] += 1
+            note("NOT")
+            x = p_unary()
+            return None if x is None else ("not", x)
+        return p_atom()
+
+    def p_atom():
+        t = peek()
+        if t is None or t == ")" or (isinstance(t, tuple) and t[0] == "op"):
+            return None                      # a dangling operator: leave the token for the level that owns it
+        pos[0] += 1
+        if t == "(":
+            x = p_or()
+            if peek() == ")":
+                pos[0] += 1
+            return x
+        if t[0] == "phrase":
+            w = t[1]
+            return None if not w else (("t", w[0]) if len(w) == 1 else ("p", w))
+        if t[0] == "run":
+            parts = []
+            for piece in WORDRX.findall(t[1]):
+                if "*" in piece:
+                    if piece.strip("*"):
+                        parts.append(("w", piece))
+                else:
+                    parts.append(("t", piece))
+            return mk("and", parts)
+        return None
+
+    out = []
+    while pos[0] < len(toks):
+        out.append(p_or())
+        if pos[0] < len(toks) and toks[pos[0]] == ")":
+            pos[0] += 1
+    return mk("and", out)
+
+
+
+def render_tree(x):
+    k = x[0]
+    if k == "t" or k == "w":
+        return x[1]
+    if k == "p":
+        return '"%s"' % " ".join(x[1])
+    if k == "not":
+        r = render_tree(x[1])
+        return "NOT " + (r if x[1][0] not in ("and", "or") else "(" + r + ")")
+    sep = " AND " if k == "and" else " OR "
+    return sep.join("(" + render_tree(c) + ")" if c[0] in ("and", "or") and c[0] != k else render_tree(c) for c in x[1])
+
+
+def wild_kind(pat):
+    lead, trail = pat.startswith("*"), pat.endswith("*")
+    mid = "*" in pat.strip("*")
+    if mid:
+        return "complex (*)"
+    if lead and trail:
+        return "substring (*)"
+    return "suffix (*)" if lead else "prefix (*)"
+
+
+def explain(q):
+    """What `cass search --dry-run --explain` reports for q (fields seen on cass 0.11.0), from this file's parser."""
+    toks, _ = lex_query(q)
+    info = {}
+    tree = parse_query(toks, info)
+    terms, phrases = [], []
+
+    def walk(x, neg):
+        k = x[0]
+        if k == "t":
+            terms.append({"text": x[1], "negated": neg, "subterms": [{"text": x[1], "pattern": "exact"}]})
+        elif k == "w":
+            terms.append({"text": x[1], "negated": neg, "subterms": [{"text": x[1], "pattern": wild_kind(x[1])}]})
+        elif k == "p":
+            phrases.append(" ".join(x[1]))
+        elif k == "not":
+            walk(x[1], not neg)
+        else:
+            for c in x[1]:
+                walk(c, neg)
+
+    if tree is not None:
+        walk(tree, False)
+    kinds = [t["subterms"][0]["pattern"] for t in terms]
+    wilds = [k for k in kinds if k != "exact"]
+    ops = info["ops"]
+    n_items = len(terms) + len(phrases)
+    qtype = "wildcard" if wilds else "boolean" if ops else "simple"
+    leading = any(k.startswith(("suffix", "substring")) for k in wilds)
+    if n_items > 1 or ops:
+        strategy = "boolean_combination"
+    else:
+        strategy = "regex_scan" if leading else "edge_ngram"
+    warnings = []
+    if leading:
+        warnings.append("Leading wildcards (*foo) require regex scan and may be slow on large indexes")
+    cost = "high" if leading else "medium" if ("OR" in ops or n_items > 2 or wilds) else "low"
+    return {"original_query": q, "parsed": {"terms": terms, "phrases": phrases, "operators": [o for o in ops],
+            "implicit_and": info["implicit"], "structure": "" if tree is None else render_tree(tree)},
+            "query_type": qtype, "index_strategy": strategy, "wildcard_applied": False, "estimated_cost": cost,
+            "warnings": warnings}
+
+
+def plain_shape(tree):
+    """Tree of terms, phrases and negated terms/phrases under one AND -> (words, phrases, negs), else None."""
+    items = tree[1] if tree[0] == "and" else [tree]
+    words, phrases, negs = [], [], []
+    for x in items:
+        if x[0] == "t":
+            if x[1] not in words:
+                words.append(x[1])
+        elif x[0] == "p":
+            phrases.append(x[1])
+            for w in x[1]:
+                if w not in words:
+                    words.append(w)
+        elif x[0] == "not" and x[1][0] in ("t", "p"):
+            negs.append(x[1])
+        else:
+            return None
+    return words, phrases, negs
+
+
+class Gen:
+    """Evaluates a query tree segment by segment: {doc: score} with BM25 impacts summed over the matched terms."""
+
+    def __init__(self, segs, fpw, mask):
+        self.segs, self.fpw, self.mask = segs, fpw, mask
+        self.total = sum(s.m["ndocs"] for s in segs)
+        self.ents, self.idfs, self.exps, self.truncated = {}, {}, {}, False
+
+    def ent(self, si, w):
+        k = (si, w)
+        if k not in self.ents:
+            self.ents[k] = self.segs[si].lookup(w)
+        return self.ents[k]
+
+    def df(self, w):
+        return sum(e[0] for e in (self.ent(si, w) for si in range(len(self.segs))) if e)
+
+    def idf(self, w):
+        v = self.idfs.get(w)
+        if v is None:
+            d = self.df(w)
+            v = self.idfs[w] = math.log(1 + (self.total - d + 0.5) / (d + 0.5))
+        return v
+
+    def expand(self, pat):
+        if pat not in self.exps:
+            parts = pat.split("*")
+            terms = set()
+            for s in self.segs:
+                if not s.m.get("o_vocab"):
+                    sys.stderr.write("wildcard queries need the term vocabulary this index was built without: the index has to be built again\n")
+                    sys.exit(5)
+                got, trunc = s.vocab().expand(parts, WILD_MAX)
+                terms.update(got)
+                self.truncated |= trunc
+            ts = sorted(terms)
+            if len(ts) > WILD_MAX:
+                ts, self.truncated = ts[:WILD_MAX], True
+            self.exps[pat] = ts
+        return self.exps[pat]
+
+    def term(self, si, w, cands):
+        e = self.ent(si, w)
+        if e is None:
+            return {}
+        seg = self.segs[si]
+        got = seg.full_list(e) if cands is None else seg.probe(e, cands)
+        i = self.idf(w)
+        return {d: i * q for d, q in got.items()}
+
+    def phrase_bytes(self, words):
+        return b"".join((h48(t) & self.mask).to_bytes(self.fpw, "little") for t in words)
+
+    def ev(self, node, si, cands):
+        k = node[0]
+        if k == "t":
+            return self.term(si, node[1], cands)
+        if k == "p":
+            words = sorted(set(node[1]), key=self.df)
+            cur = None
+            for w in words:
+                r = self.term(si, w, cands if cur is None else cur)
+                cur = r if cur is None else {d: s + r[d] for d, s in cur.items() if d in r}
+                if not cur:
+                    return {}
+            pb, seg = self.phrase_bytes(node[1]), self.segs[si]
+            return {d: s for d, s in cur.items() if has_run(seg.fwd(d), pb, self.fpw)}
+        if k == "w":
+            out = {}
+            for t in self.expand(node[1]):
+                for d, s in self.term(si, t, cands).items():
+                    if s > out.get(d, 0.0):
+                        out[d] = s
+            return out
+        if k == "or":
+            out = {}
+            for c in node[1]:
+                for d, s in self.ev(c, si, cands).items():
+                    out[d] = out.get(d, 0.0) + s
+            return out
+        if k == "and":
+            pos = [c for c in node[1] if c[0] != "not"]
+            neg = [c[1] for c in node[1] if c[0] == "not"]
+            if not pos:
+                return {}
+            pos.sort(key=lambda c: self.df(c[1]) if c[0] == "t" else 1 << 60)
+            cur = None
+            for c in pos:
+                r = self.ev(c, si, cands if cur is None else cur)
+                cur = r if cur is None else {d: s + r[d] for d, s in cur.items() if d in r}
+                if not cur:
+                    return {}
+            for c in neg:
+                r = self.ev(c, si, cur)
+                cur = {d: s for d, s in cur.items() if d not in r}
+            return cur
+        if k == "not":
+            r = self.ev(node[1], si, cands)
+            universe = cands if cands is not None else range(self.segs[si].m["ndocs"])
+            return {d: 0.0 for d in universe if d not in r}
+        raise ValueError(k)
+
+
+def drop_negated(cand, segs, negs, words_unused, gen):
+    """Remove from cand [(score, si, d)] every doc matching a negated term or phrase."""
+    by = collections.defaultdict(dict)
+    for _, si, d in cand:
+        by[si][d] = 1
+    gone = set()
+    for si, docs in by.items():
+        for n in negs:
+            for d in gen.ev(n, si, docs):
+                gone.add((si, d))
+    return [c for c in cand if (c[1], c[2]) not in gone]
+
+
 def query(index_dir, limit, q, group_by="session"):
+    """SESSION_RANK=bm25 ranks as format 2 does. SESSION_RANK=prox (default) re-ranks the best
+    SESSION_PROX_TOPN (default 20000) AND candidates by word order, read from the forward store. Knobs, all read
+    here (no rebuild): SESSION_PROX_W max tokens between consecutive query words (32); SESSION_PROX_DECAY loss per
+    extra token of distance (0.15); SESSION_PROX_PAIR and SESSION_PROX_CHAIN weights of the pair and full-chain
+    parts (1, 1); SESSION_PROX_MODE add (score + BONUS * unit * E) or first (default: sort by E rounded to 3 places, then score);
+    SESSION_PROX_BONUS (1.0); unit = sum of idf * (QMAX + 1) / 2. A quoted run of two or more words keeps only
+    docs holding it adjacent and in order, in both modes. Query syntax with OR, AND, NOT, -x or * (see lex_query)
+    is evaluated by Gen and ranked by summed BM25 impacts; plus -x terms the AND path is kept, with the negated
+    docs dropped before the re-rank. group_by "doc" prints every matching doc; "count" prints one line,
+    {"counts": {file: matching docs}}, for the front end's --aggregate."""
     load_dict(index_dir)
-    words = []
-    for w in TOKEN.findall(q.lower()):
-        if w not in words:
-            words.append(w)
-    if not words:
+    toks, syntax = lex_query(q)
+    tree = parse_query(toks) if syntax else None
+    shape = plain_shape(tree) if tree is not None else None
+    negs = []
+    generic = syntax and shape is None
+    if syntax and shape is not None:
+        words, phrw, negs = shape
+        phrw = [p for p in phrw if len(p) > 1]
+        if not words:
+            return
+    elif generic:
+        words, phrw = [], []
+    else:
+        words = []
+        for w in TOKEN.findall(q.lower()):
+            if w not in words:
+                words.append(w)
+        if not words:
+            return
+        phrw = []
+        for m_ in re.finditer(r'"([^"]*)"', q):
+            pt = TOKEN.findall(m_.group(1).lower())
+            if len(pt) > 1:
+                phrw.append(pt)
+    if generic and tree is None:
         return
     for attempt in range(6):
         try:
@@ -974,48 +1708,249 @@ def query(index_dir, limit, q, group_by="session"):
         except FileNotFoundError:            # a merge committed and removed a segment under us
             if attempt == 5:
                 raise
+    fpw = man.get("fpw", 1)
+    mask = 255 if fpw == 1 else 65535
+    phr = [b"".join((h48(t) & mask).to_bytes(fpw, "little") for t in pt) for pt in phrw]
+    gen = Gen(segs, fpw, mask)
+    ok = {}                                  # (si, d) -> phrase test, for top docs whose forward string was read
+    out = Emitter(segs, limit, group_by, phr, fpw, ok)
+    if generic:
+        cand = []
+        for si in range(len(segs)):
+            cand.extend((s, si, d) for d, s in gen.ev(tree, si, None).items())
+        cand.sort(key=lambda x: -x[0])
+        if gen.truncated:
+            sys.stderr.write("wildcard_truncated: a wildcard matched more than %d terms; the first %d in sorted order were used\n" % (WILD_MAX, WILD_MAX))
+        for _, si, d in cand:
+            out.feed(si, d)
+            if out.done:
+                break
+        out.flush()
+        return
     total = sum(s.m["ndocs"] for s in segs)
     ents = [[s.lookup(w) for w in words] for s in segs]
     dfs = [sum(e[i][0] for e in ents if e[i]) for i in range(len(words))]
     if not dfs or min(dfs) == 0:
         return
     idf = [math.log(1 + (total - d + 0.5) / (d + 0.5)) for d in dfs]
-    cand = []
+    ranked = Ranked()
     for si, seg in enumerate(segs):
         es = ents[si]
         if any(e is None for e in es):
             continue
         order = sorted(range(len(words)), key=lambda i: es[i][0])
         drv = order[0]
-        sc = {d: idf[drv] * q_ for d, q_ in seg.full_list(es[drv]).items()}
+        ids, imps = seg.full_arrays(es[drv])
+        sc = None                            # None: score = idf[drv] * imps[j], as best.py computes it
         for i in order[1:]:
-            if not sc:
+            if not ids:
                 break
-            got = seg.probe(es[i], sc)
-            sc = {d: s + idf[i] * got[d] for d, s in sc.items() if d in got}
-        cand.extend((s, si, d) for d, s in sc.items())
-    cand.sort(key=lambda x: -x[0])
-    seen = set()
-    out = 0
-    for _, si, d in cand:
-        seg = segs[si]
+            ids, sc = seg.probe_arrays(es[i], ids, imps, sc, idf[drv], idf[i])
+            imps = None
+        if ids:
+            ranked.add(si, ids, imps, idf[drv], sc)
+    if negs:
+        ranked.drop(negs, gen)
+    start = 0
+    if os.environ.get("SESSION_RANK", "prox") == "prox" and len(words) > 1:
+        topn = int(envf("SESSION_PROX_TOPN", 20000))
+        win, decay = int(envf("SESSION_PROX_W", 32)), envf("SESSION_PROX_DECAY", 0.15)
+        wp, wc = envf("SESSION_PROX_PAIR", 1.0), envf("SESSION_PROX_CHAIN", 1.0)
+        bonus, first = envf("SESSION_PROX_BONUS", 1.0), os.environ.get("SESSION_PROX_MODE", "first") == "first"
+        fps = [(h48(w) & mask).to_bytes(fpw, "little") for w in words]
+        unit = sum(idf) * (QMAX + 1) / 2
+        top = ranked.prefix(topn)
+        keys = [None] * len(top)
+        by_blk = collections.defaultdict(list)
+        for k, (_, si, d) in enumerate(top):
+            by_blk[(si, d // PREV_N)].append(k)
+        for seg in segs:
+            seg.load_toffs()
+        pool = concurrent.futures.ThreadPoolExecutor(PREFETCH_THREADS) if PREFETCH_THREADS > 1 else None
+        early = Emitter(segs, limit, group_by, phr, fpw, ok)
+        stoppable = first and group_by != "count"
+        pos, step, nread, stopped = 0, BATCH0, 0, False
+        try:
+            while pos < len(top):
+                stop = min(len(top), pos + step)
+                need = sorted({(top[k][1], top[k][2] // PREV_N) for k in range(pos, stop) if keys[k] is None})
+                got = pool.map(lambda sb: segs[sb[0]].fblock_once(sb[1]), need) if pool and len(need) > 1 else \
+                    (segs[sb[0]].fblock_once(sb[1]) for sb in need)
+                for sb, blk in zip(need, got, strict=True):
+                    for k in by_blk[sb]:          # every top candidate in this block, so no block is read twice
+                        s, si, d = top[k]
+                        fw = blk[d % PREV_N]
+                        e = evidence(fw, fps, win, decay, wp, wc)
+                        keys[k] = (round(e, 3), s) if first else s + bonus * unit * e
+                        if phr:
+                            ok[(si, d)] = all(has_run(fw, pb, fpw) for pb in phr)
+                nread += len(need)
+                if stoppable:                     # candidates at the top key, in candidate order, are the head of the
+                    for k in range(pos, stop):    # final order: once they fill the output nothing later can enter it
+                        if keys[k][0] == 1.0:
+                            early.feed(top[k][1], top[k][2])
+                    if early.done:
+                        stopped = True
+                        break
+                pos = stop
+                step = min(2 * step, BATCH_MAX)
+        finally:
+            if pool:
+                pool.shutdown()
+        if os.environ.get("SESSION_PROX_STATS") == "1":
+            print(json.dumps({"topn": len(top), "evaluated": sum(k is not None for k in keys), "blocks_read": nread,
+                              "stopped": stopped, "candidates": ranked.n}), file=sys.stderr)
+        if stopped:
+            early.flush()
+            return
+        head = [(keys[k], si, d) for k, (_, si, d) in enumerate(top)]
+        if first:
+            head.sort(key=lambda x: (-x[0][0], -x[0][1]))
+        else:
+            head.sort(key=lambda x: -x[0])
+        for _, si, d in head:
+            out.feed(si, d)
+            if out.done:
+                break
+        start = len(top)
+        if out.done or len(top) < topn:
+            out.flush()
+            return
+    k = max(64, 2 * start)
+    while not out.done:                      # the rest of the candidates, in growing prefixes of best.py's order
+        chunk = ranked.prefix(k)
+        for _, si, d in chunk[start:]:
+            out.feed(si, d)
+            if out.done:
+                break
+        if len(chunk) < k:
+            break
+        start, k = k, 8 * k
+    out.flush()
+
+
+class Ranked:
+    """AND candidates per segment as parallel arrays, produced in best.py's order (score descending; equal scores in
+    segment order, then doc id: what its stable sort of the per-segment lists gives) one prefix at a time."""
+
+    def __init__(self):
+        self.parts = []                      # (si, ids u32, imps u8 or None, w, scores f64 or None)
+        self.n = 0
+
+    def add(self, si, ids, imps, w, sc):
+        self.parts.append((si, ids, imps, w, sc))
+        self.n += len(ids)
+
+    def prefix(self, k):
+        """The first k candidates of the order, as (score, si, doc)."""
+        if k <= 0 or not self.parts:
+            return []
+        if all(p[4] is None for p in self.parts):
+            return self._by_level(k)
+        assert all(p[4] is not None for p in self.parts)
+        return self._by_threshold(k)
+
+    def _by_level(self, k):
+        """One word: score = w * level with the same w in every segment, so the order is level descending, then
+        segment, then doc id."""
+        out = []
+        for lv in range(QMAX, -1, -1):
+            pat = bytes((lv,))
+            for si, ids, imps, w, _ in self.parts:
+                s = w * lv
+                j = imps.find(pat)
+                while j >= 0:
+                    out.append((s, si, ids[j]))
+                    if len(out) >= k:
+                        return out
+                    j = imps.find(pat, j + 1)
+        return out
+
+    def _by_threshold(self, k):
+        if self.n <= k:
+            allc = [(sc[j], si, ids[j]) for si, ids, _, _, sc in self.parts for j in range(len(ids))]
+            allc.sort(key=lambda x: -x[0])
+            return allc
+        t = heapq.nlargest(k, itertools.chain.from_iterable(p[4] for p in self.parts))[-1]
+        gt, eq = [], []
+        for si, ids, _, _, sc in self.parts:
+            for j, v in enumerate(sc):
+                if v > t:
+                    gt.append((v, si, ids[j]))
+                elif v == t and len(eq) < k:
+                    eq.append((v, si, ids[j]))
+        gt.sort(key=lambda x: -x[0])
+        return gt + eq[:k - len(gt)]
+
+    def drop(self, negs, gen):
+        """Remove every candidate matching a negated term or phrase (the worker's drop_negated, on the arrays)."""
+        parts, n = [], 0
+        for si, ids, imps, w, sc in self.parts:
+            docs = dict.fromkeys(ids)
+            gone = set()
+            for neg in negs:
+                gone.update(gen.ev(neg, si, docs))
+            if gone:
+                keep = [j for j in range(len(ids)) if ids[j] not in gone]
+                ids = array.array("I", (ids[j] for j in keep))
+                imps = None if imps is None else bytearray(imps[j] for j in keep)
+                sc = None if sc is None else array.array("d", (sc[j] for j in keep))
+            if ids:
+                parts.append((si, ids, imps, w, sc))
+                n += len(ids)
+        self.parts, self.n = parts, n
+
+
+class Emitter:
+    """The output filter of query(): skip dead docs, docs failing a quoted run, and groups already shown; stop after
+    `limit` rows (a row is kept before the count is checked, as format 2 does). group_by "count" tallies matching
+    docs per file prefix in first-seen order and never stops early; "doc" makes every doc its own group."""
+
+    def __init__(self, segs, limit, group_by, phr, fpw, ok):
+        self.segs, self.limit, self.group_by, self.phr, self.fpw, self.ok = segs, limit, group_by, phr, fpw, ok
+        self.seen, self.rows, self.done = set(), [], False
+        self.counts, self.prefixes = collections.Counter(), {}
+
+    def feed(self, si, d):
+        if self.done:
+            return
+        seg = self.segs[si]
         sess, fid, ln, bi, _ = seg.doc(d)
         if fid in seg.dead:
-            continue
+            return
+        if self.phr:
+            t = self.ok.get((si, d))
+            if t is None:
+                fw = seg.fwd(d)
+                t = all(has_run(fw, pb, self.fpw) for pb in self.phr)
+            if not t:
+                return
+        if self.group_by == "count":
+            key = (si, fid)
+            if key not in self.prefixes:
+                self.prefixes[key] = seg.string(seg.m["o_files"], seg.m["nfiles"], fid).split("\0", 1)[-1]
+            self.counts[self.prefixes[key]] += 1
+            return
         sname = seg.string(seg.m["o_sess"], seg.m["nsess"], sess)
-        if group_by == "session" and sname in seen:
-            continue
+        if self.group_by == "session" and sname in self.seen:
+            return
         entry = seg.string(seg.m["o_files"], seg.m["nfiles"], fid)
         parts = entry.split("\0", 1)
         prefix = parts[-1]
-        group = parts[0] if group_by == "file" else sname
-        if group in seen:
-            continue
-        seen.add(group)
-        print(json.dumps({"session": sname, "id": "%s:%d:%d" % (prefix, ln, bi), "preview": seg.preview(d)}))
-        out += 1
-        if out >= limit:
-            break
+        group = parts[0] if self.group_by == "file" else sname
+        if self.group_by == "doc":
+            group = "%s:%d:%d" % (prefix, ln, bi)
+        if group in self.seen:
+            return
+        self.seen.add(group)
+        self.rows.append(json.dumps({"session": sname, "id": "%s:%d:%d" % (prefix, ln, bi), "preview": seg.preview(d)}))
+        self.done = len(self.rows) >= self.limit
+
+    def flush(self):
+        for r in self.rows:
+            print(r)
+        if self.group_by == "count":
+            print(json.dumps({"counts": self.counts}))
 
 
 def main():
@@ -1026,9 +1961,11 @@ def main():
         remove(sys.argv[2], sys.argv[3])
     elif cmd == "query":
         parser = argparse.ArgumentParser(prog="session-index-backend query")
-        parser.add_argument("--group-by", choices=("session", "file"), default="session")
+        parser.add_argument("--group-by", choices=("session", "file", "doc", "count"), default="session")
         args = parser.parse_args(sys.argv[5:])
         query(sys.argv[2], int(sys.argv[3]), sys.argv[4], args.group_by)
+    elif cmd == "explain":
+        print(json.dumps(explain(sys.argv[2])))
     elif cmd == "check":
         read_manifest(sys.argv[2])
     else:
