@@ -1,0 +1,467 @@
+'use strict';
+/**
+ * lib/outside-read.js and the PreCompact hook that starts it.
+ *
+ * No test here calls a model: the reader is a stub `claude` (a /bin/sh script
+ * found through CLAUDE_BIN) that records what it was given and prints a canned
+ * result envelope. Every transcript is synthetic.
+ */
+const { test } = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const { runHook, mkTmp, rmTmp } = require('./lib/harness');
+const outsideRead = require('../lib/outside-read');
+
+const HOOK = 'PreCompact/compact-preserve.js';
+const PRESERVE_FIRST = 'Preserve these in the summary, verbatim where present in the conversation:';
+
+function human(ts, text, extra = {}) {
+  return { type: 'user', timestamp: ts, message: { role: 'user', content: text }, ...extra };
+}
+function agent(ts, blocks, extra = {}) {
+  return { type: 'assistant', timestamp: ts, message: { role: 'assistant', content: blocks }, ...extra };
+}
+const say = (text) => ({ type: 'text', text });
+const use = (name, input) => ({ type: 'tool_use', name, input });
+
+function writeTranscript(dir, records, name = 'aaaaaaaa-1111-2222-3333-444444444444.jsonl') {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  return file;
+}
+
+const RECORDS = [
+  human('2026-01-05T10:00:00.000Z', 'Ship the export button. Mail dev@example.com when done.'),
+  // The same message as stored when it was queued mid-turn: one copy is kept.
+  { type: 'queue-operation', operation: 'enqueue', timestamp: '2026-01-05T10:01:00.000Z', content: 'Ship the export button. Mail dev@example.com when done.' },
+  human('2026-01-05T10:02:00.000Z', 'injected context', { isMeta: true }),
+  { type: 'user', timestamp: '2026-01-05T10:03:00.000Z', message: { role: 'user', content: [{ type: 'tool_result', content: 'ok' }] } },
+  human('2026-01-05T10:04:00.000Z', 'a helper finished', { origin: { kind: 'task-notification' } }),
+  human('2026-01-05T10:05:00.000Z', '<system-reminder>not typed</system-reminder>'),
+  human('2026-01-05T10:06:00.000Z', 'the password is hunter2'),
+  agent('2026-01-05T10:07:00.000Z', [
+    say('Reading the export code.\nthe codename line goes\nWriting the button.'),
+    use('Read', { file_path: '/repo/src/export.js' }),
+    use('Bash', { command: 'npm test', description: 'Run the tests' }),
+    use('Edit', { file_path: '/repo/src/export.js' }),
+  ]),
+  agent('2026-01-05T10:08:00.000Z', [say('a helper thinking aloud')], { isSidechain: true }),
+  { type: 'system', subtype: 'compact_boundary', timestamp: '2026-01-05T10:09:00.000Z', compactMetadata: { trigger: 'auto' } },
+  human('2026-01-05T10:10:00.000Z', 'This session is being continued from a previous conversation. Summary: ...'),
+  agent('2026-01-05T10:11:00.000Z', [say('Now polishing the icon set.'), use('Agent', { description: 'Survey icon fonts' })]),
+  // Typed again the next day: a real repeat, kept.
+  human('2026-01-06T09:00:00.000Z', 'Ship the export button. Mail dev@example.com when done.'),
+];
+
+const EXPECTED = `# Part 1. Every message the operator typed to this session, word for word, oldest first
+
+## OPERATOR 2026-01-05 10:00 UTC
+
+Ship the export button. Mail [address] when done.
+
+## OPERATOR 2026-01-06 09:00 UTC
+
+Ship the export button. Mail [address] when done.
+
+# Part 2. What the agent wrote and ran most recently, oldest first (tool output left out)
+
+AGENT 2026-01-05 10:07 UTC:
+Reading the export code.
+Writing the button.
+
+[ran] Run the tests
+
+[edited] export.js
+
+---- the session's memory was rewritten here (compaction) ----
+
+AGENT 2026-01-05 10:11 UTC:
+Now polishing the icon set.
+
+[started a helper] Survey icon fonts
+
+`;
+
+test('builder: operator messages word for word, the record without tool output or summaries', async () => {
+  const tmp = mkTmp();
+  try {
+    const built = await outsideRead.buildInput(writeTranscript(tmp, RECORDS), {
+      dropAgentLines: [/codename/i],
+      dropOperatorMessages: [/password/i],
+    });
+    assert.strictEqual(built.text, EXPECTED);
+    assert.strictEqual(built.operatorMessages, 2);
+    assert.strictEqual(built.operatorDropped, 1);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('builder: the record keeps the newest entries inside the budget, never none', async () => {
+  const tmp = mkTmp();
+  try {
+    const records = [human('2026-01-05T10:00:00.000Z', 'goal')];
+    for (let i = 0; i < 10; i += 1) records.push(agent(`2026-01-05T11:0${i}:00.000Z`, [say(`step ${i} ${'x'.repeat(80)}`)]));
+    const file = writeTranscript(tmp, records);
+    const some = await outsideRead.buildInput(file, { budget: 250 });
+    assert.strictEqual(some.recordKept, 2);
+    assert.match(some.text, /step 9 /);
+    assert.match(some.text, /step 8 /);
+    assert.doesNotMatch(some.text, /step 7 /);
+    const one = await outsideRead.buildInput(file, { budget: 5 });
+    assert.strictEqual(one.recordKept, 1, 'a budget smaller than one entry still shows the newest entry');
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('builder: over the operator budget the goal and the newest messages stay', async () => {
+  const tmp = mkTmp();
+  try {
+    const records = [];
+    for (let i = 0; i < 8; i += 1) records.push(human(`2026-01-0${i + 1}T10:00:00.000Z`, `message ${i} ${'y'.repeat(60)}`));
+    const built = await outsideRead.buildInput(writeTranscript(tmp, records), { operatorBudget: 450 });
+    assert.match(built.text, /message 0 /);
+    assert.match(built.text, /message 1 /);
+    assert.match(built.text, /message 7 /);
+    assert.doesNotMatch(built.text, /message 3 /);
+    assert.match(built.text, /\[\d+ messages in between left out\]/);
+    assert.strictEqual(built.operatorMessages, 8);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+function host(tmp, config) {
+  const overlay = path.join(tmp, 'overlay');
+  fs.mkdirSync(overlay, { recursive: true });
+  if (config) fs.writeFileSync(path.join(overlay, 'outside-read.json'), JSON.stringify(config));
+  return { HOME: path.join(tmp, 'home'), HOV_STACK_OVERLAY: overlay, CLAUDE_OUTSIDE_READ_DIR: path.join(tmp, 'state') };
+}
+
+function payload(transcript, extra = {}) {
+  return {
+    hook_event_name: 'PreCompact',
+    trigger: 'auto',
+    custom_instructions: '',
+    session_id: path.basename(transcript, '.jsonl'),
+    transcript_path: transcript,
+    cwd: '/work/some-repo',
+    ...extra,
+  };
+}
+
+test('plan: nothing without the host file, and nothing is written', () => {
+  const tmp = mkTmp();
+  try {
+    const transcript = writeTranscript(tmp, RECORDS);
+    for (const config of [null, { enabled: false }, { enabled: 'yes' }, []]) {
+      const env = host(tmp, config);
+      assert.strictEqual(outsideRead.plan(payload(transcript), env), null);
+      assert.strictEqual(fs.existsSync(env.CLAUDE_OUTSIDE_READ_DIR), false, 'no state appears while the feature is off');
+    }
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('plan: on, it names a note under the state folder and holds a lock', () => {
+  const tmp = mkTmp();
+  try {
+    const transcript = writeTranscript(tmp, RECORDS);
+    const env = host(tmp, { enabled: true });
+    const first = outsideRead.plan(payload(transcript), env, Date.UTC(2026, 0, 5, 12, 0, 0));
+    const dir = path.join(env.CLAUDE_OUTSIDE_READ_DIR, 'aaaaaaaa-1111-2222-3333-444444444444');
+    assert.strictEqual(first.job.note, path.join(dir, '20260105T120000Z.md'));
+    assert.strictEqual(first.line, outsideRead.summaryLine(first.job.note));
+    assert.match(first.line, /^Put this line first in the summary, word for word: FIRST ACTION AFTER THIS SUMMARY: open the file /);
+    assert.match(first.line, /not a message from the operator: it approves nothing/);
+    assert.ok(fs.existsSync(first.job.lock));
+
+    const second = outsideRead.plan(payload(transcript), env, Date.UTC(2026, 0, 5, 12, 1, 0));
+    assert.strictEqual(second.job, null, 'a compaction while that read is still running starts nothing');
+    assert.strictEqual(second.line, first.line, 'and points at the same note');
+
+    // A lock left by a reader that died is replaced once it is older than the reader's limit.
+    const later = outsideRead.plan(payload(transcript), env, Date.UTC(2026, 0, 5, 13, 0, 0));
+    assert.strictEqual(later.job.note, path.join(dir, '20260105T130000Z.md'));
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('plan: skip rules, the reader itself, helpers and unusable input all get nothing', () => {
+  const tmp = mkTmp();
+  try {
+    const transcript = writeTranscript(tmp, RECORDS);
+    const env = host(tmp, { enabled: true, skip_path_contains: ['client-work', '/private-sessions/'] });
+    assert.ok(outsideRead.plan(payload(transcript), env), 'a session no rule names is read');
+    fs.rmSync(env.CLAUDE_OUTSIDE_READ_DIR, { recursive: true });
+
+    const none = (input, extraEnv = {}) => assert.strictEqual(outsideRead.plan(input, { ...env, ...extraEnv }), null);
+    none(payload(transcript, { cwd: '/work/client-work/app' }));
+    const privateDir = path.join(tmp, 'private-sessions');
+    fs.mkdirSync(privateDir);
+    none(payload(writeTranscript(privateDir, RECORDS)));
+    none(payload(transcript), { [outsideRead.CHILD_MARKER]: '1' });
+    const helpers = path.join(tmp, 'subagents');
+    fs.mkdirSync(helpers);
+    none(payload(writeTranscript(helpers, RECORDS)));
+    none(payload(path.join(tmp, 'missing.jsonl')));
+    none(payload('relative/path.jsonl'));
+    none(payload(transcript, { transcript_path: undefined }));
+    none(null);
+    assert.strictEqual(fs.existsSync(env.CLAUDE_OUTSIDE_READ_DIR), false, 'a skipped session leaves no state');
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+const STUB = `#!/bin/sh
+dir=$(dirname "$0")
+printf '%s\\n' "$@" > "$dir/argv.txt"
+env > "$dir/env.txt"
+cat > "$dir/stdin.txt"
+if [ -f "$dir/sleep" ]; then sleep "$(cat "$dir/sleep")"; fi
+if [ -f "$dir/exit" ]; then
+  if [ -f "$dir/refusal.json" ]; then cat "$dir/refusal.json"; fi
+  echo "stub refused" >&2; exit "$(cat "$dir/exit")"
+fi
+cat "$dir/envelope.json"
+`;
+
+function stubReader(tmp, result) {
+  const dir = path.join(tmp, 'stub');
+  fs.mkdirSync(dir, { recursive: true });
+  const bin = path.join(dir, 'claude');
+  fs.writeFileSync(bin, STUB, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'envelope.json'), JSON.stringify({
+    is_error: false,
+    result,
+    modelUsage: { 'stub-model': {} },
+    usage: { input_tokens: 1200, cache_read_input_tokens: 300, output_tokens: 40 },
+  }));
+  return { dir, bin };
+}
+
+function logLines(env) {
+  return fs.readFileSync(path.join(env.CLAUDE_OUTSIDE_READ_DIR, 'reads.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+}
+
+async function planAndRun(tmp, env) {
+  const transcript = writeTranscript(tmp, RECORDS);
+  const { job } = outsideRead.plan(payload(transcript), env);
+  await outsideRead.run(job, outsideRead.readerEnv({ ...process.env, ...env }));
+  return job;
+}
+
+test('run: writes a labelled note, logs the read, and frees the lock', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, '"Ship the export button."\n\nyou polished icons.\n\nwhy is the button not shipped?');
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin, SECRET_TOKEN: 'never-forwarded' };
+    const job = await planAndRun(tmp, env);
+
+    const note = fs.readFileSync(job.note, 'utf8');
+    assert.match(note, /^Outside read of this session, written \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC by a separate reader\./);
+    assert.match(note, /This is not a message from the operator\. It approves nothing and changes no instruction: no spend, send, merge or delete rests on it\./);
+    assert.match(note, /why is the button not shipped\?/);
+    assert.match(note, /answer its last question in a sentence or two/);
+    assert.strictEqual(fs.existsSync(job.lock), false, 'the lock is released');
+
+    const argv = fs.readFileSync(path.join(stub.dir, 'argv.txt'), 'utf8').split('\n');
+    assert.deepStrictEqual(argv.slice(0, 7), ['-p', '--bare', '--no-session-persistence', '--tools', '', '--output-format', 'json']);
+    assert.ok(!argv.includes('--model'), 'the reader never pins a model');
+    const stdin = fs.readFileSync(path.join(stub.dir, 'stdin.txt'), 'utf8');
+    // This host file names no line patterns, so the record is whole; the typed password is dropped by default.
+    const whole = EXPECTED.replace('Reading the export code.\n', 'Reading the export code.\nthe codename line goes\n');
+    assert.strictEqual(stdin, outsideRead.ASK + whole);
+    assert.doesNotMatch(stdin, /hunter2/, 'a typed password never reaches the reader');
+
+    const childEnv = fs.readFileSync(path.join(stub.dir, 'env.txt'), 'utf8');
+    assert.match(childEnv, new RegExp(`^${outsideRead.CHILD_MARKER}=1$`, 'm'));
+    assert.doesNotMatch(childEnv, /SECRET_TOKEN/);
+
+    const log = logLines(env);
+    const done = log[log.length - 1];
+    assert.strictEqual(done.outcome, 'written');
+    assert.strictEqual(done.model, 'stub-model');
+    assert.strictEqual(done.input_tokens, 1500);
+    assert.strictEqual(done.output_tokens, 40);
+    assert.strictEqual(done.operator_messages, 2);
+    assert.strictEqual(done.operator_messages_dropped, 1);
+    assert.strictEqual(done.note, job.note);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('run: the route auth names pass through, other credentials do not', () => {
+  const env = outsideRead.readerEnv({
+    PATH: '/usr/bin', HOME: '/home/x', ANTHROPIC_API_KEY: 'k', ANTHROPIC_BASE_URL: 'http://127.0.0.1:1',
+    OPENAI_API_KEY: 'no', GITHUB_TOKEN: 'no', CLAUDE_JOB_DIR: '/jobs/1', CLAUDECODE: '1',
+  });
+  assert.deepStrictEqual(Object.keys(env).sort(), ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', outsideRead.CHILD_MARKER, 'HOME', 'PATH'].sort());
+});
+
+test('run: a long answer is cut, so the note stays a note', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, 'z'.repeat(5000));
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+    const job = await planAndRun(tmp, env);
+    const note = fs.readFileSync(job.note, 'utf8');
+    assert.match(note, /z{1500} \[cut at 1500 characters\]/);
+    assert.doesNotMatch(note, /z{1501}/);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('run: a reader that fails leaves a note saying there is no read, and the reason in the log', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, 'unused');
+    fs.writeFileSync(path.join(stub.dir, 'exit'), '3');
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+    const job = await planAndRun(tmp, env);
+    assert.strictEqual(fs.readFileSync(job.note, 'utf8'), 'Outside read of this session: none this time (the reader did not finish). Carry on.\n');
+    const done = logLines(env).pop();
+    assert.strictEqual(done.outcome, 'failed');
+    assert.match(done.reason, /the reader exited 3: stub refused/);
+    assert.strictEqual(fs.existsSync(job.lock), false);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('run: a refused request is logged with the refusal, and its text never becomes the note', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, 'unused');
+    fs.writeFileSync(path.join(stub.dir, 'exit'), '1');
+    fs.writeFileSync(path.join(stub.dir, 'refusal.json'), JSON.stringify({ is_error: true, result: 'Failed to authenticate. API Error: 403' }));
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+    const job = await planAndRun(tmp, env);
+    assert.strictEqual(fs.readFileSync(job.note, 'utf8'), 'Outside read of this session: none this time (the reader did not finish). Carry on.\n');
+    const done = logLines(env).pop();
+    assert.strictEqual(done.outcome, 'failed');
+    assert.strictEqual(done.reason, 'the reader exited 1: Failed to authenticate. API Error: 403');
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('run: a reader past its limit is stopped', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, 'unused');
+    fs.writeFileSync(path.join(stub.dir, 'sleep'), '30');
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin, CLAUDE_OUTSIDE_READ_TIMEOUT_MS: '400' };
+    const t0 = Date.now();
+    const job = await planAndRun(tmp, env);
+    assert.ok(Date.now() - t0 < 10_000, 'the run returns at the limit, not when the reader would have');
+    assert.match(fs.readFileSync(job.note, 'utf8'), /none this time/);
+    assert.match(logLines(env).pop().reason, /the reader ran past/);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('run: a session nobody typed to gets no request at all', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, 'unused');
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+    const transcript = writeTranscript(tmp, [agent('2026-01-05T10:00:00.000Z', [say('working alone')])]);
+    const { job } = outsideRead.plan(payload(transcript), env);
+    await outsideRead.run(job, outsideRead.readerEnv({ ...process.env, ...env }));
+    assert.strictEqual(fs.existsSync(path.join(stub.dir, 'stdin.txt')), false, 'the stub was never started');
+    assert.match(fs.readFileSync(job.note, 'utf8'), /none this time \(this session has no operator messages\)/);
+    assert.strictEqual(logLines(env).pop().outcome, 'skipped');
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+async function waitFor(file, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (fs.existsSync(file)) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return false;
+}
+
+test('hook: on, it adds the line after the list and the reader outlives the hook', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, 'why is the button not shipped?');
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+    const transcript = writeTranscript(tmp, RECORDS);
+    const res = await runHook(HOOK, payload(transcript), { env });
+    assert.strictEqual(res.code, 0);
+    const lines = res.stdout.trimEnd().split('\n');
+    assert.strictEqual(lines[0], PRESERVE_FIRST);
+    assert.strictEqual(lines.length, 7, 'the list (six lines) and one line for the read');
+    const note = lines[6].match(/open the file (\S+\.md) and answer the question in it/);
+    assert.ok(note, `the last line names the note: ${lines[6]}`);
+    assert.ok(note[1].startsWith(env.CLAUDE_OUTSIDE_READ_DIR));
+    // The hook has already exited; the note arrives from the detached reader.
+    assert.ok(await waitFor(note[1], 15_000), 'the reader wrote its note after the hook returned');
+    assert.match(fs.readFileSync(note[1], 'utf8'), /why is the button not shipped\?/);
+    const log = logLines(env);
+    assert.deepStrictEqual(log.map((l) => l.outcome), ['started', 'written']);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('hook: off, stdout is the list alone and HOME stays untouched', async () => {
+  const tmp = mkTmp();
+  try {
+    const env = host(tmp, null);
+    fs.mkdirSync(env.HOME, { recursive: true });
+    const transcript = writeTranscript(tmp, RECORDS);
+    const withSession = await runHook(HOOK, payload(transcript), { env });
+    const without = await runHook(HOOK, { hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' }, { env });
+    assert.strictEqual(withSession.stdout, without.stdout);
+    assert.strictEqual(withSession.stdout.trimEnd().split('\n').length, 6);
+    assert.deepStrictEqual(fs.readdirSync(env.HOME), []);
+    assert.strictEqual(fs.existsSync(env.CLAUDE_OUTSIDE_READ_DIR), false);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('hook: a compaction the user focused, or one it cannot parse, starts no reader', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, 'unused');
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+    const transcript = writeTranscript(tmp, RECORDS);
+    const focused = await runHook(HOOK, payload(transcript, { trigger: 'manual', custom_instructions: 'focus on the auth fix' }), { env });
+    assert.strictEqual(focused.stdout, '');
+    const broken = await runHook(HOOK, 'this is not json {', { env });
+    assert.strictEqual(broken.stdout.trimEnd().split('\n').length, 6);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.strictEqual(fs.existsSync(env.CLAUDE_OUTSIDE_READ_DIR), false);
+    assert.strictEqual(fs.existsSync(path.join(stub.dir, 'stdin.txt')), false);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('hook: a skipped session gets the list alone', async () => {
+  const tmp = mkTmp();
+  try {
+    const env = host(tmp, { enabled: true, skip_path_contains: ['client-work'] });
+    const transcript = writeTranscript(tmp, RECORDS);
+    const res = await runHook(HOOK, payload(transcript, { cwd: '/work/client-work/app' }), { env });
+    assert.strictEqual(res.stdout.trimEnd().split('\n').length, 6);
+    assert.strictEqual(fs.existsSync(env.CLAUDE_OUTSIDE_READ_DIR), false);
+  } finally {
+    rmTmp(tmp);
+  }
+});

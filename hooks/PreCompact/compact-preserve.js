@@ -115,8 +115,15 @@
  *               the ledger shows no category losses without steering; or CC
  *               ships documented compaction-instruction config (upstream
  *               anthropics/claude-code#55905).
- * verified-at — 2.1.328 (re-run the marker test and bump this stamp when
- *               doctor check 24 flags a version change). 2.1.328 (2026-11-19):
+ * verified-at — 2.1.332 (re-run the marker test and bump this stamp when
+ *               doctor check 24 flags a version change). 2.1.332 (2026-11-30):
+ *               live in a scratch project with this hook registered through
+ *               the launcher, a `claude -p` turn then `/compact`; the last
+ *               line this hook printed (the outside-read line as it stood
+ *               that day, before its closing sentence was reworded) reached
+ *               the compact-summary record word for word, and the next turn
+ *               opened the file it names. The deny message is still in the
+ *               binary. 2.1.328 (2026-11-19):
  *               marker test re-run live in a scratch project, `claude -p` turn
  *               then `/compact`; XYZZY-MARKER-7734 appeared twice in the
  *               compact-summary record, which itself carries version 2.1.328.
@@ -160,6 +167,13 @@
  * compaction prompt, so every line competes with conversation content for the
  * summarizer's attention. Add a line only when its loss has actually hurt a
  * session (same evidence bar as a CLAUDE.md rule).
+ *
+ * OUTSIDE READ, OFF UNLESS A HOST TURNS IT ON: whenever the list is emitted,
+ * lib/outside-read.js may also start one detached reader and add one line
+ * telling the summary to open with a pointer to that reader's note. It does
+ * nothing without the host's `outside-read.json`, and a compaction that stays
+ * user-owned (above) or arrives unparseable starts no reader. That module's
+ * header carries its own consumer, defect and delete-when.
  */
 
 const PRESERVE_LIST = `Preserve these in the summary, verbatim where present in the conversation:
@@ -187,6 +201,18 @@ function main(raw) {
   const usersFocus = custom !== '' && !custom.startsWith(IDLE_COMPACT_OPENING);
   if (input.trigger === 'manual' && usersFocus) return; // user's focus wins
   process.stdout.write(PRESERVE_LIST + '\n');
+  const readLine = outsideReadLine(input);
+  if (readLine) process.stdout.write(readLine + '\n');
+}
+
+// Empty unless the host turned outside reads on (lib/outside-read.js). Any
+// failure there is silence, like every other failure in this hook.
+function outsideReadLine(input) {
+  try {
+    return require('../lib/outside-read').begin(input, process.env);
+  } catch {
+    return '';
+  }
 }
 
 let buf = '';
