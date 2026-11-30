@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # gh-repo-helpers.sh: sourced-only helpers shared by gh-templates-install.sh,
-# wt-new.sh and claude-loop.sh. Not executable on its own.
+# wt-new.sh, claude-loop.sh, needs-human.sh, pr-land.sh, merge-freeze.sh and
+# pro-gate-loop.sh. Not executable on its own.
 # wt-sweep.sh / branch-triage.sh keep their inline copies for now; migrating
 # them is a deferred pure-dedup refactor (see the harness-frontier blueprint in
 # docs/plans/), deliberately not bundled with new-feature work.
@@ -47,6 +48,39 @@ owner_repo_of() {
   [ -n "$owner" ] && [ -n "$base" ] || return 0
   printf '%s/%s\n' "$owner" "$base"
 }
+
+# gh_repo_slug [<dir>]: the GitHub "owner/name" a script should act on for the
+# checkout at <dir> (default: the current directory), canonical as gh reports it
+# (an org rename resolves to the new name). Prints nothing and returns 1 when it
+# cannot tell.
+#
+# A bare `gh repo view` is not enough: with no default set it picks among the
+# remotes itself, and in a fork checkout with an `upstream` remote it picked the
+# upstream (tombii/better-ccflare for a hov-router worktree, 2026-11-30), so
+# pr-land.sh looked for the PR in the wrong repository. The order here:
+#   1. the default `gh repo set-default` recorded, when one is set;
+#   2. else the origin remote, canonicalized by `gh repo view <origin-url>`. A
+#      failure there returns 1; it never falls through to another remote;
+#   3. else (no origin, or an origin that is a local path) gh's own guess, as
+#      before.
+# Callers keep their own refusal for an empty answer.
+gh_repo_slug() (
+  local dir="${1:-.}" slug="" url=""
+  cd "$dir" 2>/dev/null || return 1
+  slug=$(gh repo set-default --view 2>/dev/null) || slug=""
+  if [ -n "$slug" ]; then
+    slug=$(gh repo view "$slug" --json nameWithOwner --jq .nameWithOwner 2>/dev/null) || slug=""
+  else
+    url=$(git remote get-url origin 2>/dev/null) || url=""
+    case "$url" in
+      *://*|[!/]*@*:*)
+        slug=$(gh repo view "$url" --json nameWithOwner --jq .nameWithOwner 2>/dev/null) || slug="" ;;
+      *) slug=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) || slug="" ;;
+    esac
+  fi
+  [[ "$slug" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
+  printf '%s\n' "$slug"
+)
 
 # for_each_repo <root> <callback> [only]: call <callback> <repo-path> <name>
 # for each git repo directly under <root>, deduped by git-common-dir so multiple

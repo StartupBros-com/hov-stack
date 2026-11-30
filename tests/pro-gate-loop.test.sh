@@ -3574,6 +3574,7 @@ ORIGINAL_LOOPSH=$LOOPSH
 mkdir -p "$TMP/prose-driver/lib"
 cp "$LOOPSH" "$TMP/prose-driver/pro-gate-loop.sh"
 cp "$HERE/scripts/lib/ci-current-check-runs.sh" "$HERE/scripts/lib/ci-current-check-runs.jq" "$HERE/scripts/lib/ci-stall-classify.sh" "$HERE/scripts/lib/ci-stall-classify.jq" "$HERE/scripts/lib/headless-gateway-model.sh" "$TMP/prose-driver/lib/"
+cp "$HERE/scripts/lib/gh-repo-helpers.sh" "$TMP/prose-driver/lib/"
 cat > "$TMP/prose-driver/review-prose-exemption.py" <<'PY'
 import json
 import os
@@ -4338,6 +4339,7 @@ echo '== O13 (PLANTED NEGATIVE): a merge that replaces a file the owner runs sto
 mkdir -p "$TMP/code-driver/lib"
 cp "$ORIGINAL_LOOPSH" "$TMP/code-driver/"
 cp "$HERE/scripts/lib/pr-owner-state.sh" "$HERE/scripts/lib/ci-current-check-runs.sh" "$HERE/scripts/lib/ci-current-check-runs.jq" "$HERE/scripts/lib/ci-stall-classify.sh" "$HERE/scripts/lib/ci-stall-classify.jq" "$HERE/scripts/lib/headless-gateway-model.sh" "$TMP/code-driver/lib/"
+cp "$HERE/scripts/lib/gh-repo-helpers.sh" "$TMP/code-driver/lib/"
 ln -s "$HERE/scripts/review-prose-exemption.py" "$HERE/scripts/review-rounds.py" "$HERE/scripts/run-affected-suites.py" "$TMP/code-driver/"
 LOOPSH="$TMP/code-driver/pro-gate-loop.sh"
 export OWNER_TEST_CLOCK="$TMP/owner-clock"
@@ -4406,6 +4408,7 @@ mkdir -p "$TMP/ci-error-driver/lib"
 cp "$HERE/scripts/lib/ci-current-check-runs.sh" "$HERE/scripts/lib/ci-current-check-runs.jq" "$TMP/ci-error-driver/lib/"
 cp "$HERE/scripts/lib/ci-stall-classify.sh" "$HERE/scripts/lib/ci-stall-classify.jq" "$TMP/ci-error-driver/lib/"
 cp "$HERE/scripts/lib/headless-gateway-model.sh" "$TMP/ci-error-driver/lib/"
+cp "$HERE/scripts/lib/gh-repo-helpers.sh" "$TMP/ci-error-driver/lib/"
 ln -s "$HERE/scripts/review-prose-exemption.py" "$HERE/scripts/review-rounds.py" "$HERE/scripts/run-affected-suites.py" "$TMP/ci-error-driver/"
 cp "$LOOPSH" "$TMP/ci-error-driver/pro-gate-loop.sh"
 original_loop=$LOOPSH

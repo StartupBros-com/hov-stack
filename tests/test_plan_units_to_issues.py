@@ -38,8 +38,13 @@ if args[:len(config.get("fail", []))] == config.get("fail", ["never"]):
     sys.exit("stubbed gh failure")
 if args == ["--version"]:
     print(config.get("version", "gh version 2.94.0 (fixture)"))
+elif args == ["repo", "set-default", "--view"]:
+    print(config.get("default", ""), end="")
 elif args[:2] == ["repo", "view"]:
-    print(json.dumps({"nameWithOwner": config.get("repo", "example/plans")}))
+    # A bare view is gh's own guess among the remotes; config "guess" stands in
+    # for a fork checkout where that guess is the upstream.
+    bare = args[2] == "--json"
+    print(json.dumps({"nameWithOwner": config.get("guess" if bare else "repo", config.get("repo", "example/plans"))}))
 elif args[:2] == ["issue", "list"]:
     print(json.dumps(config.get("existing" if "--search" in args else "recent", [])))
 elif args[:2] == ["issue", "view"]:
@@ -443,7 +448,8 @@ class PlanUnitsToIssuesTests(unittest.TestCase):
         result = self.run_cli(CI_PLAN, "--dry-run", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [])
-        self.assertIn("gh repo view --json nameWithOwner", result.stderr)
+        self.assertIn("gh repo set-default --view", result.stderr)
+        self.assertIn("gh repo view <origin-url> --json nameWithOwner", result.stderr)
         self.assertIn("<plan-checkout-repo>", result.stderr)
         self.assertEqual(
             json.loads(result.stdout)["U4"],
@@ -462,6 +468,67 @@ class PlanUnitsToIssuesTests(unittest.TestCase):
         self.assertIn(
             "Plan: docs/plans/2026-10-14-1200-fix-fixture-plan.md\n", create["body"]
         )
+
+    def git_checkout(self, origin: str, upstream: str) -> None:
+        """Make the temp checkout a real git repo with these remotes."""
+        root = self.tmp / "checkout"
+        (root / ".git").rmdir()
+        for command in (
+            ["init", "-q"],
+            ["remote", "add", "origin", origin],
+            ["remote", "add", "upstream", upstream],
+        ):
+            subprocess.run(["git", *command], cwd=root, check=True, capture_output=True)
+
+    def test_fork_checkout_files_issues_in_origin_not_upstream(self) -> None:
+        # 2026-11-30: with no gh default, a bare `gh repo view` in a fork
+        # checkout answered with the upstream remote's repository.
+        plan = self.plan("### U1. First\n**Dependencies:** none\n")
+        self.git_checkout(
+            "git@github.com:fork-org/plans.git", "https://github.com/upstream-org/plans.git"
+        )
+        self.configure(repo="fork-org/plans", guess="upstream-org/plans")
+        result = self.run_cli(plan)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        view = self.calls("repo", "view")
+        self.assertEqual(
+            [call["args"] for call in view],
+            [["repo", "view", "git@github.com:fork-org/plans.git", "--json", "nameWithOwner"]],
+        )
+        for call in self.calls("issue"):
+            args = call["args"]
+            self.assertEqual(args[args.index("--repo") + 1], "fork-org/plans")
+
+    def test_origin_credentials_never_reach_gh(self) -> None:
+        plan = self.plan("### U1. First\n**Dependencies:** none\n")
+        self.git_checkout(
+            "https://x-access-token:secret-value@github.com/fork-org/plans.git",
+            "https://github.com/upstream-org/plans.git",
+        )
+        self.configure(repo="fork-org/plans", guess="upstream-org/plans")
+        result = self.run_cli(plan)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [call["args"] for call in self.calls("repo", "view")],
+            [["repo", "view", "https://github.com/fork-org/plans.git", "--json", "nameWithOwner"]],
+        )
+        self.assertNotIn("secret-value", json.dumps(self.calls()))
+
+    def test_recorded_gh_default_outranks_origin(self) -> None:
+        plan = self.plan("### U1. First\n**Dependencies:** none\n")
+        self.git_checkout(
+            "git@github.com:fork-org/plans.git", "https://github.com/upstream-org/plans.git"
+        )
+        self.configure(repo="chosen-org/plans", default="chosen-org/plans", guess="upstream-org/plans")
+        result = self.run_cli(plan)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        view = self.calls("repo", "view")
+        self.assertEqual(
+            [call["args"] for call in view],
+            [["repo", "view", "chosen-org/plans", "--json", "nameWithOwner"]],
+        )
+        create = self.calls("issue", "create")[0]
+        self.assertEqual(create["args"][create["args"].index("--repo") + 1], "chosen-org/plans")
 
     def test_body_preserves_prose_fences_deeper_headings_and_eof(self) -> None:
         section = (

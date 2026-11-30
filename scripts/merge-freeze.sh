@@ -13,7 +13,8 @@
 #   merge-freeze.sh release [--repo OWNER/NAME] [--force]
 #   merge-freeze.sh check    --repo OWNER/NAME [--pr N]
 #
-#   --repo       default: the current checkout's GitHub repo (`gh repo view`); check needs it given
+#   --repo       default: the current checkout's GitHub repo (the gh default if set, else
+#                origin, never an `upstream` remote gh might guess); check needs it given
 #   --minutes N  how long the freeze lasts, 1 to 1440; hold again to extend your own
 #   --reason     one line naming why, printed to every merge it holds
 #   --allow-pr N a PR that may merge through the freeze (repeatable), e.g. the fix being deployed
@@ -60,7 +61,12 @@ done
 if [ -z "$REPO" ]; then
   [ "$CMD" != check ] || usage
   if [ "$CMD" != show ]; then
-    REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) \
+    # origin, not gh's own guess: in a fork checkout that guess can be the upstream, and a
+    # freeze filed under it never holds pr-land's check of this repository.
+    # shellcheck source=SCRIPTDIR/lib/gh-repo-helpers.sh
+    . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/gh-repo-helpers.sh" \
+      || { say 'cannot load lib/gh-repo-helpers.sh beside this script'; exit 2; }
+    REPO=$(gh_repo_slug) \
       || { say 'no --repo given and the current directory is not a GitHub checkout'; exit 64; }
   fi
 fi

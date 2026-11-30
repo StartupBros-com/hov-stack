@@ -54,7 +54,8 @@
 #                   [--queue-wait SECONDS] [--updates N] [--no-closeout] [--allow-no-checks]
 #                   [--allow-prose-closes]
 #   <pr>               PR number (default: the open, else merged, PR of the current branch)
-#   --repo             default: the current checkout's GitHub repo
+#   --repo             default: the current checkout's GitHub repo: the gh default if one is
+#                      set, else origin (never an `upstream` remote gh might guess)
 #   --pro              a Pro round is due for a reason the paths cannot show
 #   --pro-fixed        the due round left open P0/P1 and the fixes are pushed (no second round)
 #   --wait N           wait up to N seconds for the checks (default 3600)
@@ -103,7 +104,10 @@ S=$(mktemp -d "${TMPDIR:-/tmp}/pr-land.XXXXXX") || exit 2
 trap 'rm -rf "$S"' EXIT
 
 if [ -z "$REPO" ]; then
-  REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) \
+  # origin, not gh's own guess, which in a fork checkout can be the upstream (gh-repo-helpers.sh).
+  # shellcheck source=SCRIPTDIR/lib/gh-repo-helpers.sh
+  . "$HERE/lib/gh-repo-helpers.sh" || refuse "cannot load $HERE/lib/gh-repo-helpers.sh"
+  REPO=$(gh_repo_slug) \
     || refuse 'no --repo given and the current directory is not a GitHub checkout'
 fi
 if [ -z "$PR" ]; then

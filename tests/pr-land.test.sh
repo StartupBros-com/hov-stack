@@ -38,7 +38,10 @@ serve() {
 count() { local n; n=$(($(cat "$FIX/$1.count" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FIX/$1.count"; echo "$n"; }
 head_now() { cat "$FIX/head"; }
 case "$*" in
-  "repo view --json nameWithOwner") printf '{"nameWithOwner":"%s"}\n' "$R" >"$FIX/repo.json"; serve "$FIX/repo.json" ;;
+  # gh's own guess among the remotes; STUB_GH_GUESS stands in for a fork whose upstream it picks.
+  "repo view --json nameWithOwner") printf '{"nameWithOwner":"%s"}\n' "${STUB_GH_GUESS:-$R}" >"$FIX/repo.json"; serve "$FIX/repo.json" ;;
+  "repo set-default --view") printf '%s' "${STUB_GH_DEFAULT:-}" ;;
+  "repo view https://github.com/$R.git --json nameWithOwner") printf '{"nameWithOwner":"%s"}\n' "$R" >"$FIX/repo.json"; serve "$FIX/repo.json" ;;
   "pr list --repo $R --head pr-land --state all --json number,state") serve "$FIX/list.json" ;;
   "pr view $P --repo $R --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit")
     jq --arg h "$(head_now)" '.headRefOid = $h' "$FIX/pr.json" >"$FIX/pr.now.json"; serve "$FIX/pr.now.json" ;;
@@ -144,6 +147,8 @@ for name in bash jq mktemp rm cat touch grep tr cut dirname date python3 sha256s
 done
 cp "$SCRIPT_SRC" "$TMP/pr-land.sh"
 cp "$ROOT/scripts/merge-freeze.sh" "$TMP/merge-freeze.sh"
+mkdir -p "$TMP/lib"
+cp "$ROOT/scripts/lib/gh-repo-helpers.sh" "$TMP/lib/"
 SCRIPT="$TMP/pr-land.sh"
 
 check_run() {   # name status conclusion [workflow] [completedAt]
@@ -221,9 +226,10 @@ durable_case() {
   export PRO_GATE_HOME="$FIX/runtime" PG_TEST_DECISION="$FIX/decision.json"
   SCRIPT="$FIX/scripts/pr-land.sh"
   local plugin="$FIX/plugins/pro-gate"
-  mkdir -p "$PRO_GATE_HOME" "$FIX/scripts" "$plugin/.claude-plugin" "$plugin/skills/pro-gate/scripts"
+  mkdir -p "$PRO_GATE_HOME" "$FIX/scripts/lib" "$plugin/.claude-plugin" "$plugin/skills/pro-gate/scripts"
   cp "$SCRIPT_SRC" "$SCRIPT"
   cp "$ROOT/scripts/merge-freeze.sh" "$ROOT/scripts/pr-land-review-substitutions.json" "$FIX/scripts/"
+  cp "$ROOT/scripts/lib/gh-repo-helpers.sh" "$FIX/scripts/lib/"
   cp "$ROOT/plugins/pro-gate/.claude-plugin/plugin.json" "$plugin/.claude-plugin/"
   cp "$ROOT/plugins/pro-gate/skills/pro-gate/review-decision-v1.json" "$plugin/skills/pro-gate/"
   cp "$ROOT/plugins/pro-gate/skills/pro-gate/scripts/resolve-identity.sh" "$plugin/skills/pro-gate/scripts/"
@@ -432,6 +438,15 @@ reset_case; echo '[{"number": 7, "state": "OPEN"}]' >"$FIX/list.json"; export ST
 run
 landed 'no PR or repo given: found by branch'
 check 'no PR given: never asked gh pr view without a number' bash -c '! grep -q -x -F "pr view --repo $2" "$1"' _ "$GH_LOG" "$R"
+
+# PLANTED NEGATIVE (2026-11-30): in a fork checkout with an `upstream` remote and no gh default,
+# gh's own guess is the upstream. The repo comes from origin, so the PR is found where it is.
+reset_case; echo '[{"number": 7, "state": "OPEN"}]' >"$FIX/list.json"; export STUB_GIT_BRANCH=pr-land STUB_GH_GUESS=Upstream-Org/hov-stack
+run
+landed 'no repo given in a fork checkout: found in origin, not the upstream'
+check 'fork checkout: never asked the upstream' bash -c '! grep -q -F "Upstream-Org/hov-stack" "$1"' _ "$GH_LOG"
+check 'fork checkout: the PR lookup named origin' grep -q -F "pr list --repo $R --head pr-land --state all --json number,state --jq" "$GH_LOG"
+unset STUB_GH_GUESS
 
 # Pro round due (.github/) and finished clean.
 reset_case; echo '[{"filename":".github/workflows/ci.yml"}]' >"$FIX/files.json"

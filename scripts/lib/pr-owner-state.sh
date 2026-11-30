@@ -35,7 +35,7 @@ pr_owner_unit_active() { systemctl --user is-active --quiet "$1" >/dev/null 2>&1
 pr_owner_code_id() {
   local dir=$1 file from over sum ids=''
   shift
-  for file in pr-owner.sh pr-owner-merge-evidence.sh lib/pr-owner-review-select.py pro-gate-loop.sh lib/pr-owner-state.sh lib/ci-current-check-runs.sh lib/ci-stall-classify.sh lib/headless-gateway-model.sh; do
+  for file in pr-owner.sh pr-owner-merge-evidence.sh lib/pr-owner-review-select.py pro-gate-loop.sh lib/pr-owner-state.sh lib/ci-current-check-runs.sh lib/ci-stall-classify.sh lib/headless-gateway-model.sh lib/gh-repo-helpers.sh; do
     from=$dir/$file sum=absent
     for over; do
       if [ "${over%%=*}" = "$file" ]; then from=${over#*=}; [ -e "$from" ] || return 0; fi
