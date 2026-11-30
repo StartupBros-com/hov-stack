@@ -88,8 +88,6 @@ def doc_row(i, text, file="f.jsonl", session=None):
     return {"id": f"claude:{file}:{i}:0", "session": session or f"s{i}", "file": file, "text": text}
 
 
-# ---- the front end ---------------------------------------------------------------------------
-
 def iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t))
 
@@ -109,8 +107,8 @@ class FrontEndTests(unittest.TestCase):
             os.makedirs(d)
         cls.store = os.path.join(cls.tmp, "store")
         cls.index_dir = os.path.join(cls.tmp, "index")
-        cls.rows = []        # one per doc: file, agent, cwd, text, tokens
-        cls.sessions = {}    # file -> agent, cwd, first, last, session
+        cls.rows = []
+        cls.sessions = {}
         rng = random.Random(5)
         for i in range(16):
             agent = "claude" if i < 12 else "codex"
@@ -186,8 +184,6 @@ class FrontEndTests(unittest.TestCase):
     def heron(self):
         return self.expect_files(lambda s: True, lambda t: "heron" in t)
 
-    # ---- filters ----
-
     def test_baseline_and_repeatable_filters(self):
         qp = lambda t: "heron" in t
         base = self.heron()
@@ -236,8 +232,6 @@ class FrontEndTests(unittest.TestCase):
             with self.subTest(flag=flag, value=val):
                 self.assertEqual(self.files_of(self.hits("heron", flag, val)), self.expect_files(pred, qp))
 
-    # ---- aggregates ----
-
     def test_aggregate_counts(self):
         want_a, want_w, want_d = collections.Counter(), collections.Counter(), collections.Counter()
         total = 0
@@ -277,8 +271,6 @@ class FrontEndTests(unittest.TestCase):
         self.assertIn("aggregations", got)
         self.assertTrue(all(h["ref"].rsplit(":", 1)[0] in scan for h in got["hits"]))
 
-    # ---- paging ----
-
     def full_ranking(self):
         code, out, err = self.cli("search", "otter OR heron", "--limit", "0", "--group-by", "file", "--json")
         self.assertEqual(code, 0, err)
@@ -315,8 +307,6 @@ class FrontEndTests(unittest.TestCase):
                 break
         self.assertEqual(pages, allhits)
 
-    # ---- chained sessions ----
-
     def test_sessions_robot_format_and_sessions_from(self):
         base = self.heron()
         code, out, err = self.cli("search", "heron", "--limit", "0", "--group-by", "file",
@@ -343,8 +333,6 @@ class FrontEndTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.files_of(json.loads(out)), want)
         self.assertGreaterEqual(len(want), 1)
-
-    # ---- explain, fields, output ----
 
     def test_dry_run_and_explain(self):
         code, out, err = self.cli("search", "heron OR otter -wagtail", "--dry-run")
@@ -433,8 +421,6 @@ class FrontEndTests(unittest.TestCase):
         self.assertEqual(set(j["hits"][0]), {"session", "agent", "workspace", "ref", "stream", "version", "line",
                                              "block", "last_active", "preview"})
 
-
-# ---- the backend's query operators -----------------------------------------------------------
 
 BASE = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "theta", "iota", "kappa", "lambda", "sigma", "omega",
         "config", "configure", "configured", "reconfig", "cfgfile", "tion", "nation", "station", "relation", "ration",
@@ -639,8 +625,6 @@ class OperatorTests(unittest.TestCase):
         self.assertGreater(nonempty, self.NRAND // 2)
 
 
-# ---- index format 3 --------------------------------------------------------------------------
-
 class FormatTests(unittest.TestCase):
     def setUp(self):
         patcher = clean_environ()
@@ -688,7 +672,6 @@ class FormatTests(unittest.TestCase):
         code, _out, err = run_backend("check", self.index)
         self.assertEqual(code, 4, err)
 
-        # through the front end: archive a transcript, index it, make the index format 2, index again
         store = os.path.join(self.tmp, "store")
         src = {a: os.path.join(self.tmp, "src-" + a) for a in ("claude", "codex", "pi", "factory")}
         for d in src.values():
