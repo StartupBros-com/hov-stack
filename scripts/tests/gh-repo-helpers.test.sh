@@ -69,6 +69,87 @@ check 'https://origin.cursor.com/acme/thing.git' \
 # URL" gate to this helper.
 check "$TMP/somewhere/fake/fake.git" 'fake/fake' 'local bare-repo path (wt-new fixture shape)'
 
+# --- gh_repo_slug: which repository a script acts on -------------------------
+# A stub gh stands in for GitHub. Its bare `repo view` answers with gh's own
+# guess among the remotes, which in a fork checkout was the upstream
+# (2026-11-30: a hov-router worktree resolved to tombii/better-ccflare and
+# pr-land.sh looked for its PR there).
+mkdir -p "$TMP/bin"
+cat >"$TMP/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$GH_LOG"
+case "$*" in
+  "repo set-default --view") printf '%s' "${STUB_DEFAULT:-}"; exit "${STUB_DEFAULT_RC:-0}" ;;
+  "repo view --json nameWithOwner --jq .nameWithOwner")
+    [ -n "${STUB_GUESS:-}" ] || { echo 'none of the git remotes point to a known GitHub host' >&2; exit 1; }
+    echo "$STUB_GUESS" ;;
+  "repo view "*" --json nameWithOwner --jq .nameWithOwner")
+    [ "${STUB_VIEW_RC:-0}" = 0 ] || { echo 'GraphQL: Could not resolve to a Repository' >&2; exit 1; }
+    arg=${3%.git}; arg=${arg#*github.com}; arg=${arg#:}; arg=${arg#/}
+    # The organisation was renamed; GitHub answers with the new name.
+    [ "${arg%%/*}" = OldOrg ] && arg="NewOrg/${arg#*/}"
+    echo "$arg" ;;
+  *) echo "unexpected gh call: $*" >&2; exit 91 ;;
+esac
+STUB
+chmod +x "$TMP/bin/gh"
+export GH_LOG="$TMP/gh.log"
+
+slug_case() {
+  local desc=$1 want=$2 origin=${3:-} upstream=${4:-} d got rc
+  d=$TMP/s$((pass + fail))
+  mkdir -p "$d"
+  git -C "$d" init -q
+  [ -z "$origin" ] || git -C "$d" remote add origin "$origin"
+  [ -z "$upstream" ] || git -C "$d" remote add upstream "$upstream"
+  : >"$GH_LOG"
+  got=$(PATH="$TMP/bin:$PATH" gh_repo_slug "$d"); rc=$?
+  if [ "$got" = "$want" ] && { [ -n "$want" ] || [ "$rc" != 0 ]; }; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    printf 'FAIL: gh_repo_slug: %s\n  got: %s (rc %s)\n  want: %s\n  gh calls: %s\n' \
+      "$desc" "${got:-<empty>}" "$rc" "${want:-<empty, nonzero>}" "$(tr '\n' ';' <"$GH_LOG")" >&2
+  fi
+}
+no_bare_guess() {
+  if grep -q -x -F 'repo view --json nameWithOwner --jq .nameWithOwner' "$GH_LOG"; then
+    fail=$((fail + 1)); printf 'FAIL: gh_repo_slug: %s\n  gh calls: %s\n' "$1" "$(tr '\n' ';' <"$GH_LOG")" >&2
+  else
+    pass=$((pass + 1))
+  fi
+}
+
+# The bug: origin is the fork, gh's guess is the upstream, no default is set.
+STUB_GUESS=Upstream/project slug_case 'fork with an upstream remote: origin wins over gh'"'"'s guess' \
+  Fork-Org/project git@github.com:Fork-Org/project.git https://github.com/Upstream/project.git
+no_bare_guess 'fork with an upstream remote: gh is never asked to guess'
+STUB_GUESS=Upstream/project slug_case 'https origin' Fork-Org/project \
+  https://github.com/Fork-Org/project.git https://github.com/Upstream/project.git
+STUB_GUESS=Upstream/project slug_case 'ssh:// origin' Fork-Org/project \
+  ssh://git@github.com/Fork-Org/project.git https://github.com/Upstream/project.git
+slug_case 'an origin under a renamed organisation answers with the new name' NewOrg/site.example \
+  git@github.com:OldOrg/site.example.git
+# A default someone recorded with `gh repo set-default` outranks origin.
+STUB_DEFAULT=Chosen/repo STUB_GUESS=Upstream/project slug_case 'gh default set: it wins' Chosen/repo \
+  git@github.com:Fork-Org/project.git https://github.com/Upstream/project.git
+# Failures never fall through to another remote.
+STUB_VIEW_RC=1 STUB_GUESS=Upstream/project slug_case 'origin GitHub cannot resolve: empty, nonzero' '' \
+  git@github.com:Gone/project.git https://github.com/Upstream/project.git
+no_bare_guess 'origin GitHub cannot resolve: never falls back to gh'"'"'s guess'
+# No origin, or a local-path origin (the hermetic fixtures' shape): gh's guess, as before.
+STUB_GUESS=Only/remote slug_case 'no origin: gh'"'"'s guess' Only/remote '' https://github.com/Only/remote.git
+STUB_GUESS=Org/repo slug_case 'local-path origin: gh'"'"'s guess' Org/repo "$TMP/remote.git"
+slug_case 'no origin and no GitHub remote: empty, nonzero' ''
+STUB_GUESS='not a slug' slug_case 'a guess that is not owner/name: empty, nonzero' '' "$TMP/remote.git"
+got=$(cd "$TMP" && PATH="$TMP/bin:$PATH" gh_repo_slug "$TMP/does-not-exist"); rc=$?
+if [ -z "$got" ] && [ "$rc" != 0 ]; then pass=$((pass + 1)); else
+  fail=$((fail + 1)); printf 'FAIL: gh_repo_slug: a missing directory: got %s rc %s\n' "$got" "$rc" >&2; fi
+here=$PWD
+PATH="$TMP/bin:$PATH" STUB_GUESS=Org/repo gh_repo_slug "$TMP/s0" >/dev/null
+if [ "$PWD" = "$here" ]; then pass=$((pass + 1)); else
+  fail=$((fail + 1)); printf 'FAIL: gh_repo_slug changed the caller'"'"'s directory to %s\n' "$PWD" >&2; fi
+
 if [ "$fail" -eq 0 ]; then
   echo "ok — gh-repo-helpers: $pass/$pass assertions passed"
 else

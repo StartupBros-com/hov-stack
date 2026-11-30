@@ -15,7 +15,11 @@ units, and cycles are rejected before any gh call. The type prefix comes
 from ``[YYYY-MM-DD-[HHMM-]]<type>-...md`` in the filename.
 
 The plan's nearest enclosing .git checkout supplies the repo-relative path
-and the cwd for default ``gh repo view --json nameWithOwner`` discovery.
+and the repository when --repo is not given: its ``gh repo set-default``
+choice, else its origin remote (canonicalized by ``gh repo view <url>``),
+else gh's own guess when origin is absent or a local path. A bare
+``gh repo view`` is never trusted while origin names GitHub, because in a
+fork checkout it can pick the upstream remote.
 Open AND closed issues are reused when their body carries this parent's
 ``Part of #N`` line and this plan's ``Plan:`` line: another plan under the
 same parent may reuse unit names, so parent and unit alone never identify an
@@ -182,8 +186,37 @@ def require_gh_version(cwd: Path) -> None:
         )
 
 
+def origin_url(cwd: Path) -> str:
+    result = subprocess.run(
+        ["git", "remote", "get-url", "origin"], cwd=cwd, text=True, capture_output=True
+    )
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def default_repo_target(cwd: Path) -> str | None:
+    """What `gh repo view` should be asked about when no --repo is given.
+
+    A bare `gh repo view` guesses among the remotes when no default is set,
+    and in a fork checkout it guessed the upstream (2026-11-30), so issues
+    would have been filed there. Same order as gh_repo_slug in
+    scripts/lib/gh-repo-helpers.sh: the recorded gh default, else origin's
+    URL (gh canonicalizes it), else gh's own guess (None) when origin is
+    absent or a local path.
+    """
+    chosen = gh(cwd, "repo", "set-default", "--view")
+    if chosen:
+        return chosen
+    # Drop any credentials in an https origin: FilingError prints the command.
+    url = re.sub(r"^(https?://)[^/@]*@", r"\1", origin_url(cwd))
+    if "://" in url or re.fullmatch(r"[^/\s]+@[^:\s]+:\S+", url):
+        return url
+    return None
+
+
 def resolve_repo(cwd: Path, repo: str | None) -> str:
     command = ["repo", "view"]
+    if repo is None:
+        repo = default_repo_target(cwd)
     if repo is not None:
         command.append(repo)
     payload = gh_json(cwd, *command, "--json", "nameWithOwner")
@@ -426,7 +459,11 @@ def main() -> int:
                 )
                 print("gh --version", file=stream)
                 if args.repo is None:
-                    print("gh repo view --json nameWithOwner", file=stream)
+                    print("gh repo set-default --view", file=stream)
+                    print(
+                        "# else origin: gh repo view <origin-url> --json nameWithOwner",
+                        file=stream,
+                    )
                 print(
                     shlex.join(
                         [
