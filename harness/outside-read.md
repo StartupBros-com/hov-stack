@@ -17,7 +17,7 @@ A manual `/compact` with the user's own focus starts no reader, like the preserv
 
 ## The note is a guess
 
-The note is written in the operator's voice and read by a session that has every tool. So the script, not the model, writes a header on it: it is not a message from the operator, it approves nothing, and no spend, send, merge or delete rests on it. The summary line says the same. The model's text is cut at 1,500 characters. The reader is also told that a note asks and only the operator answers: where the session is waiting on a go, the note names the wait and gives none. The first day's notes showed why: on a session that had asked whether to send, the reader wrote "Yes. That was the point of my go." twice in two tries; with that instruction, neither of two tries did.
+The note is written in the operator's voice and read by a session that has every tool. So the script, not the model, writes a header on it: it is not a message from the operator, it approves nothing, and no spend, send, merge or delete rests on it. The summary line says the same. The model's text is cut at 1,500 characters. The reader is also told that a note asks and only the operator answers: where the session is waiting on a go, the note names the wait and gives none. The first day's notes showed why: on a session that had asked whether to send, the reader answered yes in both of two tries ("Yes. That was the point of my go." and "Yes, send as soon as the capture finishes."); with that instruction, neither of two tries did.
 
 ## Turning it on
 
@@ -47,14 +47,14 @@ A summary line that names a note with no `started` line in the log means the hoo
 
 One request per compaction. The first live reads (2026-11-30, twelve of them) took 16,000 to 56,000 input tokens and 20 to 96 seconds each.
 
-Claude Code fires the compaction hook more often than it compacts. An idle session gets it again and again over an unchanged transcript (seen: four firings in fifteen minutes), and a working session gets it ahead of time, with the summary landing minutes later (seen: two firings 99 seconds apart, the compaction eleven minutes after). Until a compaction lands the session has not seen its last note, so those firings point at that note and start nothing. `<session id>/last.json` records the last real read; a failed read is not shared and is tried again, and after ten minutes of new work with no compaction the session is read afresh.
+The hook fires more often than the session compacts. A session's helpers compact too, and for those firings Claude Code gives the hook the lead session's id and transcript path, with the helper's id in `agent_id`. They start no read and add no line. On the first day, before that check, 31 of 96 reads were started by a helper's compaction, and each told the helper to open the lead's note. A firing is also not always followed by a summary that names the note (10 of those 96 were named by none). Until a compaction lands the session has not seen its last note, so a later firing points at that note and starts nothing. `<session id>/last.json` records the last real read; a failed read is not shared and is tried again, and after ten minutes of new work with no compaction the session is read afresh.
 
 ## Limits
 
 - Email addresses are replaced with `[address]`. Nothing else is redacted beyond the host's own patterns.
 - The read goes to whatever model the host's default route serves. That can be a different provider from the one the session itself runs on, so the operator's messages and the session's recent record go there too.
 - A read takes one to three minutes and an automatic compaction can finish in under a second. The summary line tells the session to look again over its next few steps; a note that arrives after that is not opened. `reads.log` shows when each read started and ended, to compare with when the session resumed.
-- Helper transcripts and sessions nobody typed to get no read.
+- A helper's compaction and a session nobody typed to get no read.
 - The note catches drift a session would agree with once asked. It does not out-argue a session that has already heard the question from its operator and said no.
 
 ## By hand
