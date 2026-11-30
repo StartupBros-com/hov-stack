@@ -45,13 +45,15 @@ A summary line that names a note with no `started` line in the log means the hoo
 
 ## What a read costs
 
-One request of about 18,000 input tokens and about two minutes, per compaction, measured on real sessions. A second compaction of the same session while a read is running points at the same note and starts nothing.
+One request per compaction. The first live reads (2026-11-30, six of them) took 16,000 to 55,000 input tokens and 20 to 70 seconds each. A second compaction of the same session while a read is running points at the same note and starts nothing.
+
+Claude Code can fire the compaction hook several times for an idle session whose transcript has not grown (seen 2026-11-30: three firings in nine minutes). Those firings point at the note the session already has and start nothing; `<session id>/last.json` records the transcript size each note was read at.
 
 ## Limits
 
 - Email addresses are replaced with `[address]`. Nothing else is redacted beyond the host's own patterns.
 - The read goes to whatever model the host's default route serves. That can be a different provider from the one the session itself runs on, so the operator's messages and the session's recent record go there too.
-- A read takes two to three minutes and an automatic compaction can finish in under a second. The summary line tells the session to look again over its next few steps; a note that arrives after that is not opened. `reads.log` shows when each read started and ended, to compare with when the session resumed.
+- A read takes one to three minutes and an automatic compaction can finish in under a second. The summary line tells the session to look again over its next few steps; a note that arrives after that is not opened. `reads.log` shows when each read started and ended, to compare with when the session resumed.
 - Helper transcripts and sessions nobody typed to get no read.
 - The note catches drift a session would agree with once asked. It does not out-argue a session that has already heard the question from its operator and said no.
 

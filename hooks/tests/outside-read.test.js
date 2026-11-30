@@ -191,6 +191,34 @@ test('plan: on, it names a note under the state folder and holds a lock', () => 
   }
 });
 
+test('plan: a session that has not grown since its last read shares that note', () => {
+  const tmp = mkTmp();
+  try {
+    const transcript = writeTranscript(tmp, RECORDS);
+    const env = host(tmp, { enabled: true });
+    const first = outsideRead.plan(payload(transcript), env, Date.UTC(2026, 0, 5, 12, 0, 0));
+    fs.writeFileSync(first.job.note, 'the read\n');
+    fs.unlinkSync(first.job.lock);
+
+    const idle = outsideRead.plan(payload(transcript), env, Date.UTC(2026, 0, 5, 12, 8, 0));
+    assert.strictEqual(idle.job, null, 'the hook firing again over the same transcript starts no reader');
+    assert.strictEqual(idle.line, first.line, 'and the summary names the note the session already has');
+    assert.strictEqual(fs.existsSync(first.job.lock), false, 'no lock is taken for it');
+
+    fs.appendFileSync(transcript, JSON.stringify(human('2026-01-05T12:10:00.000Z', 'One more thing.')) + '\n');
+    const grown = outsideRead.plan(payload(transcript), env, Date.UTC(2026, 0, 5, 12, 11, 0));
+    assert.notStrictEqual(grown.job, null, 'new work gets a new read');
+    assert.notStrictEqual(grown.job.note, first.job.note);
+
+    // The reader died before writing: with no note to share, the next firing reads again.
+    fs.unlinkSync(grown.job.lock);
+    const again = outsideRead.plan(payload(transcript), env, Date.UTC(2026, 0, 5, 12, 12, 0));
+    assert.notStrictEqual(again.job, null);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
 test('plan: skip rules, the reader itself, helpers and unusable input all get nothing', () => {
   const tmp = mkTmp();
   try {

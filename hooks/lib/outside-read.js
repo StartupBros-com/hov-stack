@@ -180,6 +180,15 @@ function readLock(lockPath) {
   }
 }
 
+function readLast(lastPath) {
+  try {
+    const last = JSON.parse(fs.readFileSync(lastPath, 'utf8'));
+    return typeof last.note === 'string' && Number.isFinite(last.size) ? last : null;
+  } catch {
+    return null;
+  }
+}
+
 function appendLog(env, entry) {
   try {
     const dir = stateDir(env);
@@ -221,8 +230,16 @@ function plan(input, env = process.env, now = Date.now()) {
   if (running && now - running.started < timeoutMs(env) + LOCK_GRACE_MS) {
     return { line: summaryLine(running.note), job: null };
   }
+  // Claude Code fires PreCompact again and again for an idle session whose transcript has not
+  // grown (seen 2026-11-30: three firings in nine minutes). Those firings share one note.
+  const lastPath = path.join(dir, 'last.json');
+  const last = readLast(lastPath);
+  if (last && last.size === stat.size && path.dirname(last.note) === dir && fs.existsSync(last.note)) {
+    return { line: summaryLine(last.note), job: null };
+  }
   const note = path.join(dir, `${stamp(now)}.md`);
   fs.writeFileSync(lock, JSON.stringify({ note, started: now }), { mode: 0o600 });
+  fs.writeFileSync(lastPath, JSON.stringify({ note, size: stat.size }), { mode: 0o600 });
   return { line: summaryLine(note), job: { transcript, session, cwd, note, lock, started: now } };
 }
 
