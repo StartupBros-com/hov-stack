@@ -67,8 +67,8 @@ test('plan scenes resolve to frames, start frames and optional fields', () => {
 
   const title = scenes[0];
   assert.ok(title && title.kind === 'card');
-  assert.equal(title.eyebrow, 'Synthetic smoke');
-  assert.deepEqual(title.lines, ['Generated locally with neutral media']);
+  assert.equal(title.eyebrow, 'Synthetic smoke run with generated media');
+  assert.deepEqual(title.lines, []);
   const close = scenes.at(-1);
   assert.ok(close && close.kind === 'card');
   assert.equal('eyebrow' in close, false);

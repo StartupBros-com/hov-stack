@@ -22,6 +22,14 @@ import {
   isGeneratedRecordedSnapshotName,
   prepareRecordedVerificationOutput,
 } from '../recorded-files';
+import {
+  type FrameChecks,
+  findEmptyCaptionSlots,
+  getFrameCheckFailures,
+  getFrameCheckRows,
+  isEmptyFrame,
+  readRenderFrameGray,
+} from '../recorded-frame-checks';
 import { loadValidatedRecordedManifest } from '../recorded-manifest';
 import {
   type FrameMatchResult,
@@ -30,6 +38,7 @@ import {
   assertRecordedDurationMatches,
   assertRecordedSamplePlanWithinBounds,
   buildRecordedSamplePlan,
+  frameSeekMs,
   measureFrameMatches,
   frameMatchBlurSigma,
   frameMatchNeighbourMargin,
@@ -54,7 +63,9 @@ contact sheet. The verifier checks provenance, the normalized sources, H264/yuv4
 every clip against the exact source frame the plan says it shows (SSIM of the blurred gray
 images at 20, 50 and 80 percent of each clip). A mismatch fails. Footage that is static at a
 probe point cannot prove timing and is reported as "timing not proven" (timingProven: false),
-never as a pass.
+never as a pass. It also fails a render whose first or last frame is a flat background (open
+on content, hold content on the last frame) and a manifest that leaves an empty caption slot
+(a gap over one frame and under one second between two captions of one scene).
 `;
 
 const recordedFilePrefix = 'recorded-tour';
@@ -100,6 +111,7 @@ function formatSsim(value: number) {
 function buildReport({
   contactSheet,
   failures,
+  frameChecks,
   frameMatches,
   manifest,
   manifestPath,
@@ -109,6 +121,7 @@ function buildReport({
 }: {
   contactSheet: string;
   failures: readonly string[];
+  frameChecks: FrameChecks;
   frameMatches: readonly FrameMatchResult[];
   manifest: RecordedResolvedManifest;
   manifestPath: string;
@@ -210,6 +223,9 @@ ${failures.map((failure) => `- **Failure:** ${escapeMarkdownCell(failure)}`).joi
 | Render duration | ${verified.video.durationSeconds.toFixed(3)}s (expected ${(manifest.durationMs / 1_000).toFixed(3)}s) |
 | Audio codec | ${verified.audio.codec} |
 | Audio sample rate | ${verified.audio.sampleRate} |
+${getFrameCheckRows(frameChecks)
+  .map(([check, observed]) => `| ${check} | ${escapeMarkdownCell(observed)} |`)
+  .join('\n')}
 
 ## Scenes
 
@@ -395,9 +411,25 @@ async function main() {
     }
   }
 
+  const { fps } = manifest.canvas;
+  const frameChecks: FrameChecks = {
+    firstFrameEmpty: isEmptyFrame(
+      readRenderFrameGray(inputPath, frameSeekMs(0, fps)),
+    ),
+    lastFrameEmpty: isEmptyFrame(
+      readRenderFrameGray(
+        inputPath,
+        frameSeekMs(manifest.durationFrames - 1, fps),
+      ),
+    ),
+    captionSlotFailures: findEmptyCaptionSlots(manifest),
+  };
+  failures.push(...getFrameCheckFailures(frameChecks));
+
   const report = buildReport({
     contactSheet: extracted.contactSheet,
     failures,
+    frameChecks,
     frameMatches,
     manifest,
     manifestPath,

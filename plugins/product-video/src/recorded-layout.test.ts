@@ -174,9 +174,9 @@ test('geometry follows the 1080-pixel design scale', () => {
   });
   assert.deepEqual(layout.captionBand, {
     x: 96,
-    y: 54 + 972 - 150,
+    y: 54 + 972 - 188,
     width: 1728,
-    height: 150,
+    height: 188,
   });
   assert.equal(layout.primaryFrame.x, 96);
   assert.equal(
@@ -192,7 +192,7 @@ test('geometry follows the 1080-pixel design scale', () => {
     scene: scene('device', undefined),
     sources: [{ id: 'one', width: 1920, height: 1080 }],
   });
-  assert.equal(half.captionBand.height, 100);
+  assert.equal(half.captionBand.height, 125);
   assert.equal(half.headingBand, undefined);
 });
 

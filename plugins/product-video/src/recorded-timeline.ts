@@ -144,6 +144,35 @@ export function resolveCaptionsToOutput(
   return resolved.map((entry) => entry.cue);
 }
 
+/** Gaps shorter than this between two captions of one scene become hard swaps. */
+export const maxClosedCaptionGapMs = 1_000;
+
+/**
+ * Hard swaps: when consecutive captions of one scene leave a gap under
+ * `maxClosedCaptionGapMs` (output clock, so after the playback rate), the
+ * earlier caption runs on to the later one's start. Longer gaps are deliberate
+ * silence and stay. Expects cues ordered as `resolveCaptionsToOutput` returns them.
+ */
+export function closeShortCaptionGaps(
+  cues: readonly RecordedCaptionCue[],
+  limitMs = maxClosedCaptionGapMs,
+) {
+  let closed = 0;
+  const result = cues.map((cue, index) => {
+    const next = cues[index + 1];
+    if (!next || next.scene !== cue.scene) {
+      return cue;
+    }
+    const gapMs = next.startMs - cue.endMs;
+    if (gapMs > 0 && gapMs < limitMs) {
+      closed += 1;
+      return { ...cue, endMs: next.startMs };
+    }
+    return cue;
+  });
+  return { cues: result, closed };
+}
+
 export function getActiveRecordedCaptions(
   cues: readonly RecordedCaptionCue[],
   sceneId: string,

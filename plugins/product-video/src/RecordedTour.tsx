@@ -19,10 +19,17 @@ import type {
 } from './recorded-contracts';
 import {
   type Rect,
+  fitRecordedCaption,
+  fitRecordedCardTitle,
+  fitTextSize,
+  getRecordedCardContentWidth,
   getRecordedClipLayout,
   getRecordedScale,
+  recordedCaptionPanel,
+  recordedCardPaddingX,
   recordedFontStack,
   recordedTextSizes,
+  splitEmphasis,
 } from './recorded-layout';
 import { getActiveRecordedCaptions } from './recorded-timeline';
 
@@ -33,7 +40,6 @@ export type RecordedTourProps = {
 type Theme = RecordedResolvedManifest['theme'];
 
 const cardEnterFrames = 12;
-const cardExitFrames = 8;
 
 function rectStyle(rect: Rect): CSSProperties {
   return {
@@ -45,60 +51,114 @@ function rectStyle(rect: Rect): CSSProperties {
   };
 }
 
+function Emphasized({
+  accent,
+  emphasis,
+  text,
+}: {
+  accent: string;
+  emphasis: string | undefined;
+  text: string;
+}) {
+  const parts = splitEmphasis(text, emphasis);
+  if (!parts) {
+    return <>{text}</>;
+  }
+  return (
+    <>
+      {parts.before}
+      <span style={{ color: accent }}>{parts.accent}</span>
+      {parts.after}
+    </>
+  );
+}
+
 function CardScene({
-  height,
+  canvas,
   scene,
   theme,
 }: {
-  height: number;
+  canvas: RecordedResolvedManifest['canvas'];
   scene: RecordedCardScene;
   theme: Theme;
 }) {
   const frame = useCurrentFrame();
-  const s = getRecordedScale(height);
+  const s = getRecordedScale(canvas.height);
+  const centered = scene.align === 'center';
+  // Opacity is 1 on every frame, so a cut that opens or ends on a card shows
+  // content; only a short rise settles it into place.
   const enter = interpolate(frame, [0, cardEnterFrames], [0, 1], {
     easing: Easing.out(Easing.cubic),
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
   });
-  const exit = interpolate(
-    frame,
-    [scene.durationFrames - cardExitFrames, scene.durationFrames],
-    [1, 0],
-    { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' },
+  const translate = interpolate(enter, [0, 1], [16 * s, 0]);
+  const closing = scene.statement.length > 0 || scene.note !== undefined;
+  const contentWidth = getRecordedCardContentWidth(canvas);
+  const title = fitRecordedCardTitle(
+    scene.title,
+    canvas,
+    closing
+      ? { maxLines: 1, maxSize: recordedTextSizes.closingTitle }
+      : { maxLines: 2, maxSize: recordedTextSizes.cardTitle },
   );
-  const translate = interpolate(enter, [0, 1], [24 * s, 0]);
+  const statement = fitTextSize({
+    texts: scene.statement,
+    width: contentWidth,
+    maxSize: recordedTextSizes.cardStatement,
+    minSize: recordedTextSizes.cardStatementMin,
+    maxLines: 4,
+  });
+  const bullets = fitTextSize({
+    texts: scene.lines,
+    width: contentWidth - 48,
+    maxSize: recordedTextSizes.cardBullet,
+    minSize: recordedTextSizes.cardBulletMin,
+    maxLines: 8,
+  });
+  const lineSize = closing ? bullets.fontSize : recordedTextSizes.cardLine;
+  const lineAlign = centered ? 'center' : 'flex-start';
+  const lineEmphasis = scene.statement.length > 0 ? undefined : scene.emphasis;
+  const paddingX = Math.round(recordedCardPaddingX * s);
 
   return (
     <AbsoluteFill
       style={{
-        alignItems: 'center',
         background: theme.background,
         color: theme.foreground,
         fontFamily: recordedFontStack,
-        justifyContent: 'center',
-        padding: `0 ${Math.round(160 * s)}px`,
+        padding: `0 ${paddingX}px`,
+        textAlign: centered ? 'center' : 'left',
       }}
     >
       <div
         style={{
-          alignItems: 'center',
+          alignItems: lineAlign,
           display: 'flex',
           flexDirection: 'column',
-          gap: Math.round(20 * s),
-          opacity: enter * exit,
-          textAlign: 'center',
+          gap: Math.round((closing ? 36 : 24) * s),
+          height: '100%',
+          justifyContent: closing ? 'flex-start' : 'center',
+          paddingTop: closing ? Math.round(112 * s) : 0,
           transform: `translateY(${translate}px)`,
         }}
       >
-        {scene.eyebrow ? (
+        {closing ? (
           <div
             style={{
-              color: theme.accent,
+              background: theme.accent,
+              borderRadius: 3 * s,
+              height: 6 * s,
+              width: 96 * s,
+            }}
+          />
+        ) : null}
+        {!closing && scene.eyebrow ? (
+          <div
+            style={{
+              color: theme.muted,
               fontSize: recordedTextSizes.eyebrow * s,
               fontWeight: 600,
-              letterSpacing: 2 * s,
-              textTransform: 'uppercase',
             }}
           >
             {scene.eyebrow}
@@ -106,34 +166,95 @@ function CardScene({
         ) : null}
         <div
           style={{
-            fontSize: recordedTextSizes.cardTitle * s,
+            fontSize: title.fontSize * s,
             fontWeight: 750,
-            lineHeight: 1.1,
+            letterSpacing: -0.02 * title.fontSize * s,
+            lineHeight: 1.05,
           }}
         >
           {scene.title}
         </div>
-        <div
-          style={{
-            background: theme.accent,
-            borderRadius: 3 * s,
-            height: 6 * s,
-            width: 160 * s,
-          }}
-        />
-        {scene.lines.map((line, index) => (
+        {scene.statement.length > 0 ? (
           <div
-            key={index}
             style={{
-              color: theme.muted,
-              fontSize: recordedTextSizes.cardLine * s,
-              lineHeight: 1.3,
+              fontSize: statement.fontSize * s,
+              fontWeight: 700,
+              lineHeight: 1.15,
+              marginTop: Math.round(24 * s),
             }}
           >
-            {line}
+            {scene.statement.map((line, index) => (
+              <div key={index}>
+                <Emphasized
+                  accent={theme.accent}
+                  emphasis={scene.emphasis}
+                  text={line}
+                />
+              </div>
+            ))}
           </div>
-        ))}
+        ) : null}
+        {scene.lines.length > 0 ? (
+          <div
+            style={{
+              alignItems: lineAlign,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: Math.round((closing ? 24 : 12) * s),
+              marginTop: Math.round((closing ? 24 : 12) * s),
+            }}
+          >
+            {scene.lines.map((line, index) => (
+              <div
+                key={index}
+                style={{
+                  alignItems: 'center',
+                  color: closing ? theme.foreground : theme.muted,
+                  display: 'flex',
+                  fontSize: lineSize * s,
+                  gap: Math.round(24 * s),
+                  lineHeight: 1.3,
+                }}
+              >
+                {closing ? (
+                  <span
+                    style={{
+                      background: theme.accent,
+                      borderRadius: '50%',
+                      flexShrink: 0,
+                      height: 14 * s,
+                      width: 14 * s,
+                    }}
+                  />
+                ) : null}
+                <span>
+                  <Emphasized
+                    accent={theme.accent}
+                    emphasis={lineEmphasis}
+                    text={line}
+                  />
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : null}
       </div>
+      {scene.note ? (
+        <div
+          style={{
+            bottom: Math.round(84 * s),
+            color: theme.muted,
+            fontSize: recordedTextSizes.cardNote * s,
+            left: paddingX,
+            lineHeight: 1.3,
+            position: 'absolute',
+            right: paddingX,
+            textAlign: centered ? 'center' : 'left',
+          }}
+        >
+          {scene.note}
+        </div>
+      ) : null}
     </AbsoluteFill>
   );
 }
@@ -283,38 +404,32 @@ function ClipScene({
           style={{
             ...rectStyle(layout.captionBand),
             alignItems: 'center',
+            background: `${theme.captionBackground}f5`,
+            borderRadius: 30 * s,
+            boxShadow: '0 10px 28px rgba(0, 0, 0, 0.35)',
+            boxSizing: 'border-box',
+            color: theme.captionForeground,
             display: 'flex',
-            flexDirection: 'column',
-            gap: Math.round(8 * s),
-            justifyContent: 'center',
+            fontFamily: recordedFontStack,
+            fontWeight: 650,
+            lineHeight: recordedCaptionPanel.lineHeight,
             overflow: 'hidden',
+            overflowWrap: 'anywhere',
+            padding: `${Math.round(recordedCaptionPanel.paddingY * s)}px ${Math.round(recordedCaptionPanel.paddingX * s)}px`,
+            textAlign: 'left',
+            whiteSpace: 'pre-line',
           }}
         >
-          {activeCaptions.map((cue) => (
-            <div
-              key={cue.id}
-              style={{
-                background: `${theme.captionBackground}f5`,
-                borderRadius: 14 * s,
-                boxShadow: '0 10px 28px rgba(0, 0, 0, 0.35)',
-                boxSizing: 'border-box',
-                color: theme.captionForeground,
-                fontFamily: recordedFontStack,
-                fontSize: recordedTextSizes.caption * s,
-                fontWeight: 650,
-                lineHeight: 1.25,
-                maxHeight: layout.captionBand.height,
-                maxWidth: layout.captionBand.width,
-                overflow: 'hidden',
-                overflowWrap: 'anywhere',
-                padding: `${Math.round(12 * s)}px ${Math.round(24 * s)}px`,
-                textAlign: 'center',
-                whiteSpace: 'pre-line',
-              }}
-            >
-              {cue.text}
-            </div>
-          ))}
+          {/* Captions never overlap, so exactly one line is active. */}
+          <div
+            style={{
+              fontSize:
+                fitRecordedCaption(activeCaptions[0]!.text, canvas).fontSize *
+                s,
+            }}
+          >
+            {activeCaptions[0]!.text}
+          </div>
         </div>
       ) : null}
     </AbsoluteFill>
@@ -333,7 +448,7 @@ export function RecordedTour({ manifest }: RecordedTourProps) {
         >
           {scene.kind === 'card' ? (
             <CardScene
-              height={manifest.canvas.height}
+              canvas={manifest.canvas}
               scene={scene}
               theme={manifest.theme}
             />
