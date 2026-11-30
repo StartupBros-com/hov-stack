@@ -119,8 +119,9 @@
  *               doctor check 24 flags a version change). 2.1.332 (2026-11-30):
  *               live in a scratch project with this hook registered through
  *               the launcher, a `claude -p` turn then `/compact`; the last
- *               line this hook printed (the outside-read line) reached the
- *               compact-summary record word for word, and the next turn
+ *               line this hook printed (the outside-read line as it stood
+ *               that day, before its closing sentence was reworded) reached
+ *               the compact-summary record word for word, and the next turn
  *               opened the file it names. The deny message is still in the
  *               binary. 2.1.328 (2026-11-19):
  *               marker test re-run live in a scratch project, `claude -p` turn
