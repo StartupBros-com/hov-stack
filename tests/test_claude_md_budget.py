@@ -97,6 +97,17 @@ def dated_citation_offenders(text: str) -> list[int]:
 # wrote no file at all, against 1 of 10 (a timeout) for this sentence. Runs and numbers:
 # `harness/deliverable-locations.md`, "Format".
 #
+# Raised 2026-11-30 by 225 bytes, to 16,401, for the Global Rules line on
+# `${VAR:?}` and remote-side timeouts, which the operator approved in
+# hov-stack issue 963. A subagent's `grep -rln <pattern> $M/../..` ran over
+# `/` on a Mac when `$M` came back empty; `/` there held a NAS mount, and
+# killing the agent's ssh client left the grep walking the NAS for ten hours.
+# The raise is the line's own 225 bytes and no margin: the 7 bytes free
+# before it are the 7 free after it (16,169 to 16,394). A 179-byte version
+# without the "recursive or destructive" scope was measured and rejected: it
+# asks for `${VAR:?}` on every path built from a variable. No behavior runs
+# were made for this line.
+#
 # CLAUDE.md only, deliberately. The memory index (MEMORY.md) is the other
 # always-loaded file, but its committed copy under memory/ is a mirror
 # that `sync.sh memory-push` overwrites from the live store, so summing it
@@ -105,7 +116,7 @@ def dated_citation_offenders(text: str) -> list[int]:
 # index was already 557 bytes past the mirrored size on the day this shipped).
 # The index has its own byte cap in scripts/memory-audit.py, which runs
 # against the live store; this test does not duplicate it.
-CEILING_BYTES = 16_176
+CEILING_BYTES = 16_401
 
 
 class ClaudeMdDatedCitationTests(unittest.TestCase):
