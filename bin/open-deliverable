@@ -22,9 +22,9 @@
 # the first 60, a picture once the page passes 350 words, tables of at most 5 columns and 12
 # rows. Text inside a fold is not counted. A page past the budget gets one "  over:" line per
 # limit and two lines on how to fix it. An open adds one line of its own for a page past the
-# budget, naming the limits and these two commands, and nothing for a page within it; the page
-# is open either way. DELIVERABLE_MEASURE=1 prints the whole count after every open instead,
-# DELIVERABLE_MEASURE=0 prints nothing after any.
+# budget or with a block that needs a fix, naming what is wrong and these two commands, and
+# nothing for any other page; the page is open either way. DELIVERABLE_MEASURE=1 prints the
+# whole count after every open instead, DELIVERABLE_MEASURE=0 prints nothing after any.
 #
 # Exit codes: 0 launched (or printed with --print, --measure or --kit), 2 usage / missing file,
 #             3 no viewer on this host (headless or SSH, or the only launcher failed): the path
@@ -94,14 +94,15 @@ measure_page() {
   return 0
 }
 
-# The one line an open adds for a page past the budget: which limits, and the two commands that
-# say how to fix it. Prints nothing for a page within the budget, or without node or the
-# renderer. A session that never read the help still runs this command to show its page, so
-# this is where it hears the budget.
+# The one line an open adds for a page past the budget or with a block that needs a fix: what is
+# wrong, and the two commands that say how to fix it. Prints nothing for any other page, or
+# without node or the renderer. A session that never read the help still runs this command to
+# show its page, so this is where it hears the budget.
 #
-# A file over 20 MB is not measured: a caller may give this command only a few seconds
-# (design-rails' decide.mjs gives five and opens the page a second time when they run out), and
-# measuring a file of that size already takes a third of a second.
+# The page is already open when this runs, and a caller may wait only seconds for the command to
+# return (design-rails' decide.mjs waits five, then opens the page a second time). So a file
+# over 20 MB is not read at all, and the renderer stops measuring any page after a second and a
+# half and says nothing about it.
 over_line() {
   local past bytes
   command -v node >/dev/null 2>&1 && [ -f "$root/lib/deliverable-render.js" ] || return 0
@@ -109,14 +110,15 @@ over_line() {
   [ "${bytes:-0}" -le 20000000 ] || return 0
   past=$(cd / && node "$root/lib/deliverable-render.js" --over "$1" 2>/dev/null) || return 0
   [ -n "$past" ] || return 0
-  printf 'over the page budget: %s. It is open as it is. `open-deliverable --measure %q` says how to fix it; `open-deliverable --kit` lists ready-made parts.\n' "$past" "$1"
+  printf '%s. It is open as it is. `open-deliverable --measure %q` says how to fix it; `open-deliverable --kit` lists ready-made parts.\n' "$past" "$1"
 }
 
 # Every successful launch ends here: the line callers already read, then that one line for a
-# page past the budget, or the whole count for every page under DELIVERABLE_MEASURE=1.
+# page that needs it, or the whole count for every page under DELIVERABLE_MEASURE=1. Only a
+# regular file is measured: reading a named pipe would keep this command waiting for ever.
 launched() {
   echo "$1"
-  if [ "$kind" = file ] && is_page "$src"; then
+  if [ "$kind" = file ] && [ -f "$src" ] && is_page "$src"; then
     case $measure in
       all) measure_page "$src" opened ;;
       over) over_line "$src" ;;

@@ -363,11 +363,12 @@ SH
   out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/f.md" 2>&1)
   lacks "$out" 'over the page budget' && ok || bad "the asked-for count and the one line both printed: $out"
 
-  # 16b. With nothing set, the one line is for a local page past a limit and for nothing else:
-  #      not a page within the limits, a URL, a file that is not a page, or --print. It names
-  #      what a hand-written page is past as well, quotes a path a shell would split, and says a
-  #      block reported a problem. A bare copy of the script has nothing to measure with and
-  #      stays silent rather than guess.
+  # 16b. With nothing set, the one line is for a local page past a limit or with a broken block
+  #      and for nothing else: not a page within the limits, a URL, a file that is not a page,
+  #      or --print. It names what a hand-written page is past as well and quotes a path a
+  #      shell would split. A file past 20 MB, a page that takes too long to measure and a
+  #      named pipe are opened and left unmeasured. A bare copy of the script has nothing to
+  #      measure with and stays silent rather than guess.
   out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/a.md" 2>&1); rc=$?
   [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open of a page within the limits printed more than its launch line: rc=$rc out=$out"
   out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/i.html" 2>&1); rc=$?
@@ -386,21 +387,52 @@ SH
   [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 2 ] && has "$(sed -n 2p <<<"$out")" '/long\ page.md` says how to fix it' && ok || bad "a path with a space in the one line: rc=$rc out=$out"
   printf '# T\n\nShort answer.\n\n```stats\n1234567890123456 | a number too long for its card\n```\n\n```trend\nonly | 1\n```\n' > "$tmp/m.md"
   out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/m.md" 2>&1); rc=$?
-  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 2 ] && has "$(sed -n 2p <<<"$out")" 'over the page budget: a stats block needs a fix; a trend block needs a fix. It is open as it is.' && ok || bad "an open of a page whose blocks reported problems: rc=$rc out=$out"
-  # A file past 20 MB is opened and not measured, so the open never runs long for a caller that
-  # gives it a few seconds.
-  { printf '<!doctype html><title>T</title><p>'; head -c 20000001 /dev/zero | tr '\0' 'a'; } > "$tmp/huge.html"
+  # A broken block is not a matter of budget, so a page within every limit is not called over it.
+  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 2 ] && [[ "$(sed -n 2p <<<"$out")" == 'a stats block needs a fix; a trend block needs a fix. It is open as it is. `open-deliverable --measure '* ]] && lacks "$out" 'over the page budget' && ok || bad "an open of a page whose blocks reported problems: rc=$rc out=$out"
+  # A page past a limit with a broken block says both, the block after the limits.
+  { cat "$tmp/f.md"; printf '\n```stats\n1234567890123456 | a number too long for its card\n```\n'; } > "$tmp/n.md"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/n.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 2 ] && [[ "$(sed -n 2p <<<"$out")" == 'over the page budget: '*' words on the page (budget 700)'*'. Also, a stats block needs a fix. It is open as it is. '* ]] && ok || bad "an open of a page past a limit with a broken block: rc=$rc out=$out"
+  # A file past 20 MB is opened and not read. This one is past the word limit and quick to
+  # measure, so the line would be there if it had been read.
+  node -e 'process.stdout.write("<!doctype html><title>T</title><p>" + "word ".repeat(4000001))' > "$tmp/huge.html"
   out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/huge.html" 2>&1); rc=$?
   [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open of a file past 20 MB was measured: rc=$rc out=$(cut -c1-300 <<<"$out")"
   rm -f "$tmp/huge.html"
+  # Measuring stops after a second and a half. Unclosed tables take many times that to measure,
+  # and this page is past the word limit, so without the stop the open would run long and then
+  # print the line. With it the open returns with its launch line alone.
+  node -e 'process.stdout.write("<!doctype html><title>T</title>" + "<table><tr><td>one</td>".repeat(120000))' > "$tmp/slow.html"
+  SECONDS=0
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/slow.html" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && [ "$SECONDS" -lt 10 ] && ok || bad "an open of a page that is slow to measure: rc=$rc seconds=$SECONDS out=$(cut -c1-300 <<<"$out")"
+  rm -f "$tmp/slow.html"
+  # A named pipe with a page's name is not read: the open returns instead of waiting on it.
+  if mkfifo "$tmp/pipe.html" 2>/dev/null; then
+    DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/pipe.html" > "$tmp/pipe.out" 2>&1 &
+    pid=$!; n=0
+    while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 80 ]; do sleep 0.1; n=$((n + 1)); done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null
+      exec 9<>"$tmp/pipe.html"; exec 9>&- # lets whatever is still reading the pipe see its end
+      bad "an open of a named pipe did not return: $(cat "$tmp/pipe.out")"
+    else
+      ok
+    fi
+    rm -f "$tmp/pipe.html"
+  fi
   out=$(DELIVERABLE_BROWSER="$tmp/browser" "$tmp/alone/bin/open-deliverable" "$tmp/f.md" 2>&1); rc=$?
   [ "$rc" -eq 0 ] && has "$out" 'launched: ' && lacks "$out" 'over the page budget' && lacks "$out" 'page: ' && ok || bad "a bare copy of the script claimed to have measured the page: rc=$rc out=$out"
   # The renderer's side of that line: nothing for a page within the limits, the reasons without
-  # the advice for one past them, and a usage error for a file that is not a page.
+  # the advice for one past them, a broken block named with its article, and a usage error for a
+  # file that is not a page.
   out=$(node "$RENDER" --over "$tmp/a.md" 2>&1); rc=$?
   [ "$rc" -eq 0 ] && [ -z "$out" ] && ok || bad "--over of a page within the limits: rc=$rc out=$out"
   out=$(node "$RENDER" --over "$tmp/f.md" 2>&1); rc=$?
-  [ "$rc" -eq 0 ] && [ "$out" = '774 words on the page (budget 700); 70 words before the first picture or section (budget 60)' ] && ok || bad "--over of a page past the limits: rc=$rc out=$out"
+  [ "$rc" -eq 0 ] && [ "$out" = 'over the page budget: 774 words on the page (budget 700); 70 words before the first picture or section (budget 60)' ] && ok || bad "--over of a page past the limits: rc=$rc out=$out"
+  printf '# T\n\nShort answer.\n\n```svg\nnothing to draw\n```\n' > "$tmp/o.md"
+  out=$(node "$RENDER" --over "$tmp/o.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$out" = 'an svg block needs a fix' ] && ok || bad "--over of a page with a broken svg block: rc=$rc out=$out"
   out=$(node "$RENDER" --over "$tmp/notes.txt" 2>&1); rc=$?
   [ "$rc" -eq 2 ] && has "$out" 'usage: deliverable-render.js --over' && ok || bad "--over of a file that is not a page: rc=$rc out=$out"
   # --measure still says everything --over leaves out.

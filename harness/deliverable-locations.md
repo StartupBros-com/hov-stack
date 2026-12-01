@@ -247,8 +247,18 @@ launch line, and an open of a page within the limits prints nothing more:
 over the page budget: 2305 words on the page (budget 700); no picture. It is open as it is. `open-deliverable --measure <path>` says how to fix it; `open-deliverable --kit` lists ready-made parts.
 ```
 
-It names each limit the page is past and each kind of block that reported a problem, without
-the advice. `DELIVERABLE_MEASURE=0` turns it off. `DELIVERABLE_MEASURE=1` prints the whole count
+It names each limit the page is past, without the advice. A block that reported a problem is
+named too, apart from the limits, since a broken block is not a matter of budget: a page within
+every limit gets `a stats block needs a fix. It is open as it is. ...`, and a page past one gets
+`over the page budget: ... . Also, a stats block needs a fix. ...`.
+
+The page is already open when the line is worked out, and a caller may wait only seconds for
+the command to return, so three kinds of file are opened and left unmeasured, with no line: a
+file over 20 MB, a page that takes more than a second and a half to measure (the time does not
+follow the size: a few megabytes of unclosed `<table>` tags take half a minute), and anything
+that is not a regular file, such as a named pipe. `--measure` has no such limits.
+
+`DELIVERABLE_MEASURE=0` turns the line off. `DELIVERABLE_MEASURE=1` prints the whole count
 after every open instead; that stays opt-in, for the reason the test below gives. Why the one
 line is on, what has not been shown about it, and the rule that decides whether it stays:
 "The one line: why it is on, and when it goes" below.
