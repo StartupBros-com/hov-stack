@@ -102,4 +102,4 @@ Not supported in V1: picture-in-picture, a studio command, custom font files, tr
 
 ### Music
 
-Music fits after voice and before prepare: plan -> `narration.json` -> `recorded:voice` -> get music -> add an audio track with `role: 'music'` and its `licence` to `<out-dir>/plan.json` -> `recorded:prepare` -> render -> verify. Get music at least as long as the voiced cut: prepare trims a longer track and fades its last 1.5 s, but cannot stretch a shorter one. Sources, licence rules and levels are in the Music section of SKILL.md. After verify, paste the `Music credits` lines of `VERIFY.md` into the video description.
+Music fits after voice and before prepare: plan -> `narration.json` -> `recorded:voice` -> get music -> add an audio track with `role: 'music'` and its `licence` to `<out-dir>/plan.json` -> `recorded:prepare` -> render -> verify. Get music at least as long as the voiced cut: prepare trims a longer track and fades its end, but cannot stretch a shorter one. Sources, licence rules and levels are in the Music section of SKILL.md. After verify, paste the `Music credits` lines of `VERIFY.md` into the video description.

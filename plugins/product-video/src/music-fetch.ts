@@ -23,6 +23,7 @@ import {
 const keptExtensions = ['mp3', 'wav', 'm4a'] as const;
 const idPattern = /^[A-Za-z0-9._-]{1,100}$/;
 const maxAttributionLength = 1_000;
+const minimumCreditTitleLength = 20;
 
 const contentTypeExtensions: Record<string, string> = {
   'audio/mpeg': 'mp3',
@@ -151,10 +152,25 @@ export async function fetchOpenverseMusic(
       : mapped.licence === 'cc0'
         ? 'CC0'
         : 'Public Domain Mark';
-  const baseAttribution =
-    detail.attribution?.trim() ||
-    `"${title}"${creator ? ` by ${creator}` : ''} is licensed under ${licenceLabel}. Source: ${detail.foreign_landing_url}`;
-  const attribution = `${baseAttribution.slice(0, maxAttributionLength - musicLicenceEditNote.length - 1)} ${musicLicenceEditNote}`;
+  const composeAttribution = (shownTitle: string) =>
+    `"${shownTitle}"${creator ? ` by ${creator}` : ''} is licensed under ${licenceLabel}. Source: ${detail.foreign_landing_url}`;
+  const attributionRoom =
+    maxAttributionLength - musicLicenceEditNote.length - 1;
+  let baseAttribution = detail.attribution?.trim() || composeAttribution(title);
+  if (baseAttribution.length > attributionRoom) {
+    // Too long to keep whole: rebuild it with a shortened title, so the
+    // creator, licence and source always survive in the credit line.
+    const titleRoom = attributionRoom - composeAttribution('').length;
+    if (titleRoom < minimumCreditTitleLength) {
+      throw new Error(
+        `Openverse track ${id}: its creator and source page alone are too long for a credit line of ${maxAttributionLength} characters; pick another track`,
+      );
+    }
+    baseAttribution = composeAttribution(
+      title.length <= titleRoom ? title : `${title.slice(0, titleRoom - 1)}…`,
+    );
+  }
+  const attribution = `${baseAttribution} ${musicLicenceEditNote}`;
 
   const resolvedDirectory = path.resolve(outDirectory);
   await mkdir(resolvedDirectory, { recursive: true });

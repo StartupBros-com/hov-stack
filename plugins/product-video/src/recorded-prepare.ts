@@ -7,6 +7,7 @@ import { type MusicLicence } from './music-licence';
 import { readMusicLicenceFile, sha256OfFile } from './music-licence-files';
 import {
   defaultMusicDuckDb,
+  musicFadeVolumeFilter,
   musicLoudnessTargetLufs,
   musicTruePeakCeilingDb,
 } from './music-mix';
@@ -443,7 +444,9 @@ export async function prepareRecordedPlan(
             `audio.${index}.atMs: music track "${track.id}" starts with only ${remainingMs}ms of video left`,
           );
         }
-        const { loudness } = await normalizeReadLoudness(
+        // Levelled as the render plays it, fades included: on a short cut the
+        // fades are most of the bed, so levelling the flat file leaves it quiet.
+        const { measuredLufs } = await normalizeReadLoudness(
           audioInputs[index]!,
           outputPath,
           2,
@@ -451,9 +454,11 @@ export async function prepareRecordedPlan(
             integrated: musicLoudnessTargetLufs,
             truePeak: musicTruePeakCeilingDb,
             maxDurationMs: remainingMs,
+            measureThrough: (durationMs) =>
+              musicFadeVolumeFilter(durationMs, fps),
           },
         );
-        loudnessLufs = Number(loudness.outputI.toFixed(2));
+        loudnessLufs = Number(measuredLufs.toFixed(2));
       } else {
         await normalizeNarrationAudio(audioInputs[index]!, outputPath);
       }

@@ -22,6 +22,35 @@ export const musicTruePeakCeilingDb = -2;
 
 const msToFrames = (ms: number, fps: number): number => (ms * fps) / 1000;
 
+/** The fades take at most this share of the bed, so a short bed keeps its level. */
+export const musicFadeMaxShare = 0.25;
+
+/**
+ * Fade lengths in frames for a bed of `durationFrames`: the full 500 ms in and
+ * 1500 ms out, shrunk together on a bed shorter than 8 s.
+ */
+export function musicFadeFrames(durationFrames: number, fps: number) {
+  const fadeIn = msToFrames(musicFadeInMs, fps);
+  const fadeOut = msToFrames(musicFadeOutMs, fps);
+  const scale = Math.min(
+    1,
+    (durationFrames * musicFadeMaxShare) / (fadeIn + fadeOut),
+  );
+  return { fadeIn: fadeIn * scale, fadeOut: fadeOut * scale };
+}
+
+/**
+ * The bed's fades as an ffmpeg `volume` filter, so prepare can level the bed
+ * as the render will play it. It is `buildMusicGain` with nothing to duck
+ * under and a volume of 1, for a track of `durationMs` at `fps`.
+ */
+export function musicFadeVolumeFilter(durationMs: number, fps: number) {
+  const durationFrames = Math.max(1, Math.round((durationMs * fps) / 1_000));
+  const { fadeIn, fadeOut } = musicFadeFrames(durationFrames, fps);
+  const lastSeconds = (durationFrames - 1) / fps;
+  return `volume='min(1,max(0,t/${fadeIn / fps}))*min(1,max(0,(${lastSeconds}-t)/${fadeOut / fps}))':eval=frame`;
+}
+
 /**
  * Merge speech ranges (absolute frames, `[fromInclusive, toExclusive]`) whose
  * gap is shorter than `musicDuckMergeGapMs`, so the bed stays down through a
@@ -71,8 +100,7 @@ export function buildMusicGain(
 ): (frame: number) => number {
   const { fps, atFrame, durationFrames, volume, duckDb, speechFrames } =
     options;
-  const fadeIn = msToFrames(musicFadeInMs, fps);
-  const fadeOut = msToFrames(musicFadeOutMs, fps);
+  const { fadeIn, fadeOut } = musicFadeFrames(durationFrames, fps);
   const attack = msToFrames(musicDuckAttackMs, fps);
   const release = msToFrames(musicDuckReleaseMs, fps);
   const floor = 10 ** (-Math.max(0, duckDb) / 20);

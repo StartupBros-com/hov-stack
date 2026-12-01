@@ -9,7 +9,10 @@ import {
   musicDuckMergeGapMs,
   musicDuckReleaseMs,
   musicFadeInMs,
+  musicFadeFrames,
+  musicFadeMaxShare,
   musicFadeOutMs,
+  musicFadeVolumeFilter,
   musicLoudnessTargetLufs,
   musicTruePeakCeilingDb,
 } from './music-mix';
@@ -65,7 +68,8 @@ test('fade-out falls linearly to silence on the last frame over 1500 ms', () => 
   near(gain(599), 0, 'last frame');
 });
 
-test('a track shorter than both fades takes the lower of the two', () => {
+test('a track shorter than both full fades still reaches its volume', () => {
+  // 20 frames: the fades shrink to 1.25 in and 3.75 out, a quarter of the track.
   const gain = gainFor({ durationFrames: 20 });
   for (let frame = 0; frame < 20; frame += 1) {
     assert.ok(gain(frame) <= 0.8);
@@ -73,7 +77,8 @@ test('a track shorter than both fades takes the lower of the two', () => {
   }
   near(gain(0), 0);
   near(gain(19), 0);
-  near(gain(10), 0.8 * (10 / 15) * (9 / 45));
+  near(gain(10), 0.8);
+  near(gain(17), 0.8 * (2 / 3.75));
 });
 
 test('duck holds at the configured depth through speech, with ramps either side', () => {
@@ -208,6 +213,50 @@ test('the gain never exceeds the volume or drops below zero', () => {
       assert.ok(value <= volume, `frame ${frame}: ${value} > ${volume}`);
       assert.ok(value >= 0, `frame ${frame}: ${value} < 0`);
       assert.ok(Number.isFinite(value));
+    }
+  }
+});
+
+test('fades keep their full length from 8 s up and shrink together below it', () => {
+  assert.equal(musicFadeMaxShare, 0.25);
+  assert.deepEqual(musicFadeFrames(600, fps), { fadeIn: 15, fadeOut: 45 });
+  assert.deepEqual(musicFadeFrames(240, fps), { fadeIn: 15, fadeOut: 45 });
+  assert.deepEqual(musicFadeFrames(120, fps), { fadeIn: 7.5, fadeOut: 22.5 });
+  assert.deepEqual(musicFadeFrames(30, fps), {
+    fadeIn: 1.875,
+    fadeOut: 5.625,
+  });
+  // A 2 s bed reaches full volume a quarter of the way into its fade budget.
+  const gain = gainFor({ durationFrames: 60, volume: 1 });
+  near(gain(0), 0, 'first frame');
+  near(gain(3.75), 1, 'end of the shortened fade-in');
+  near(gain(59 - 11.25), 1, 'start of the shortened fade-out');
+  near(gain(59), 0, 'last frame');
+});
+
+test('the ffmpeg fade filter prepare measures with follows the render gain frame by frame', () => {
+  for (const durationMs of [1_000, 2_000, 3_000, 4_000, 8_000, 60_000]) {
+    const filter = musicFadeVolumeFilter(durationMs, fps);
+    const expression = /^volume='([^']+)':eval=frame$/.exec(filter)?.[1];
+    assert.ok(expression, filter);
+    const fade = new Function(
+      't',
+      `return ${expression.replace(/\b(min|max)\(/g, 'Math.$1(')};`,
+    ) as (t: number) => number;
+    const durationFrames = Math.round((durationMs * fps) / 1_000);
+    const gain = buildMusicGain({
+      fps,
+      atFrame: 0,
+      durationFrames,
+      volume: 1,
+      duckDb: defaultMusicDuckDb,
+      speechFrames: [],
+    });
+    for (let frame = 0; frame < durationFrames; frame += 1) {
+      assert.ok(
+        Math.abs(fade(frame / fps) - gain(frame)) < 1e-6,
+        `${durationMs} ms, frame ${frame}: ${fade(frame / fps)} vs ${gain(frame)}`,
+      );
     }
   }
 });

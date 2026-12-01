@@ -219,9 +219,10 @@ test('labels and credit lines per kind', () => {
     line: null,
     required: false,
   });
+  // An attribution is recorded for a supplied track only when its licence asks for one.
   assert.deepEqual(musicCreditLine(supplied({ attribution: 'Track by X' })), {
     line: 'Track by X',
-    required: false,
+    required: true,
   });
 });
 

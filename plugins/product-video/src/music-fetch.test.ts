@@ -13,7 +13,11 @@ import { test } from 'node:test';
 
 import { runCommand } from './command';
 import { fetchOpenverseMusic } from './music-fetch';
-import { musicLicenceEditNote } from './music-licence';
+import {
+  getMusicLicenceProblems,
+  musicCreditLine,
+  musicLicenceEditNote,
+} from './music-licence';
 import { readMusicLicenceFile, sha256OfFile } from './music-licence-files';
 import { probeLocalMedia } from './narrated-media';
 import {
@@ -129,6 +133,67 @@ test(
     });
   },
 );
+
+test(
+  'an over-long attribution is rebuilt so the credit keeps the creator, licence and source',
+  { skip: mediaToolsMissing },
+  async () => {
+    await withDirectory(async (directory) => {
+      const source = synthesise(directory, 'src.mp3', ['-c:a', 'libmp3lame']);
+      const longTitle = 'Calm Piano '.repeat(110).trim();
+      const result = await fetchOpenverseMusic(
+        { id: 'track-1', outDirectory: path.join(directory, 'out') },
+        {
+          client: clientFor(
+            detail({
+              title: longTitle,
+              attribution: `"${longTitle}" by A. Composer is licensed under CC BY 3.0. To view a copy of this license, visit https://creativecommons.org/licenses/by/3.0/.`,
+            }),
+            await readFile(source),
+          ),
+          now,
+        },
+      );
+      const record = await readMusicLicenceFile(result.licencePath);
+      assert.deepEqual(getMusicLicenceProblems(record), []);
+      const credit = musicCreditLine(record);
+      assert.equal(credit.required, true);
+      assert.ok((credit.line ?? '').length <= 1_000);
+      assert.ok(
+        credit.line?.includes(
+          '" by A. Composer is licensed under CC BY 3.0. Source: https://example.org/track-1',
+        ),
+      );
+      assert.ok(credit.line?.endsWith(musicLicenceEditNote));
+    });
+  },
+);
+
+test('fetch refuses a track whose creator alone overflows the credit line, before any download', async () => {
+  await withDirectory(async (directory) => {
+    const downloads: string[] = [];
+    const outDirectory = path.join(directory, 'out');
+    await assert.rejects(
+      fetchOpenverseMusic(
+        { id: 'track-1', outDirectory },
+        {
+          client: clientFor(
+            detail({
+              creator: 'A'.repeat(990),
+              attribution: 'x'.repeat(1_200),
+            }),
+            Buffer.from('not audio'),
+            'audio/mpeg',
+            downloads,
+          ),
+          now,
+        },
+      ),
+      /too long for a credit line/,
+    );
+    assert.deepEqual(downloads, []);
+  });
+});
 
 // Jamendo, as served on 2026-12-01: filetype "mp32", content type audio/mpeg,
 // and a url with no file extension.

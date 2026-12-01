@@ -1,4 +1,5 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import {
@@ -169,6 +170,40 @@ async function readSavedLicence(audioPath: string, licencePath: string) {
   }
 }
 
+const lockFileName = '.music-generate.lock';
+
+/**
+ * One generation per output folder at a time: two runs into the same folder
+ * could otherwise leave one song's audio under the other's request and licence.
+ */
+async function lockOutDirectory(outDirectory: string) {
+  const lockPath = path.join(outDirectory, lockFileName);
+  try {
+    const handle = await open(lockPath, 'wx', 0o600);
+    await handle.close();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error(
+        `Another music:generate run is writing to ${outDirectory}. Wait for it to finish; if none is running, delete ${lockPath} and try again.`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+  return () => rm(lockPath, { force: true });
+}
+
+/** The saved record was made for this request, whatever request.json says. */
+function licenceCoversRequest(record: MusicLicence, request: MusicRequest) {
+  const generation = record.elevenlabs;
+  return (
+    generation !== undefined &&
+    generation.prompt === request.prompt &&
+    generation.musicLengthMs === request.musicLengthMs &&
+    generation.modelId === request.modelId
+  );
+}
+
 function describeTitle(prompt: string) {
   const oneLine = prompt.replace(/\s+/gu, ' ').trim();
   const clipped =
@@ -177,9 +212,10 @@ function describeTitle(prompt: string) {
 }
 
 /**
- * Reuse a saved generation, or pay for a new one. Order of a new one: refuse a
- * free plan, compose, write the audio, the licence record, and request.json
- * last, so a half-written generation is never reused.
+ * Reuse a saved generation, or pay for a new one. The output folder is locked
+ * for the whole run. Order of a new one: refuse a free plan, compose, write the
+ * audio, the licence record, and request.json last, so a half-written
+ * generation is never reused.
  */
 export async function generateMusic(
   options: MusicGenerateOptions,
@@ -190,6 +226,32 @@ export async function generateMusic(
 ): Promise<MusicGenerateResult> {
   const request = buildMusicRequest(options);
   const outDirectory = path.resolve(options.outDirectory);
+  await mkdir(outDirectory, { recursive: true, mode: 0o700 });
+  const release = await lockOutDirectory(outDirectory);
+  try {
+    return await generateMusicLocked(request, outDirectory, {
+      fresh: options.fresh ?? false,
+      createClient,
+      now,
+    });
+  } finally {
+    await release();
+  }
+}
+
+async function generateMusicLocked(
+  request: MusicRequest,
+  outDirectory: string,
+  {
+    fresh,
+    createClient,
+    now,
+  }: {
+    fresh: boolean;
+    createClient: () => ElevenLabsClient;
+    now: () => Date;
+  },
+): Promise<MusicGenerateResult> {
   const audioPath = path.join(outDirectory, 'music.mp3');
   const licencePath = musicLicencePathFor(audioPath);
   const requestPath = path.join(outDirectory, 'request.json');
@@ -201,10 +263,11 @@ export async function generateMusic(
       ? await readSavedLicence(audioPath, licencePath)
       : undefined;
   const decision = decideMusic({
-    fresh: options.fresh ?? false,
+    fresh,
     saved: isMusicRequest(saved) ? saved : undefined,
     hasAudio,
-    hasLicence: savedLicence !== undefined,
+    hasLicence:
+      savedLicence !== undefined && licenceCoversRequest(savedLicence, request),
     request,
   });
   if (decision === 'reuse' && savedLicence?.elevenlabs) {
@@ -233,7 +296,6 @@ export async function generateMusic(
     );
   }
 
-  await mkdir(outDirectory, { recursive: true, mode: 0o700 });
   const startedAt = Date.now();
   const composed = await client.composeMusic({
     prompt: request.prompt,
@@ -252,7 +314,7 @@ export async function generateMusic(
   const record: MusicLicence = {
     schemaVersion: 1,
     kind: 'music-licence',
-    sha256: await sha256OfFile(audioPath),
+    sha256: createHash('sha256').update(composed.audio).digest('hex'),
     source: 'elevenlabs',
     licence: 'elevenlabs-paid-plan',
     licenceUrl: elevenLabsMusicTermsUrl,

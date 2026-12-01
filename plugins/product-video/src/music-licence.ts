@@ -178,6 +178,7 @@ export function musicCreditLine(record: MusicLicence): {
     case 'elevenlabs-paid-plan':
       return { line: null, required: false };
     case 'supplied':
-      return { line: attribution, required: false };
+      // music:supplied records an attribution only when the licence asks for one.
+      return { line: attribution, required: attribution !== null };
   }
 }

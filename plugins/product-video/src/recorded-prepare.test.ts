@@ -207,11 +207,24 @@ function ffmpeg(args: string[]) {
   assert.equal(result.status, 0, result.stderr);
 }
 
+/**
+ * The render's bed fades at 30 fps, written out here rather than taken from
+ * the code under test: 500 ms in and 1500 ms out, shrunk together so they
+ * take at most a quarter of a bed shorter than 8 s.
+ */
+function renderFades(durationMs: number) {
+  const frames = Math.round((durationMs * 30) / 1_000);
+  const scale = Math.min(1, frames / 4 / 60);
+  const lastSeconds = (frames - 1) / 30;
+  return `volume='min(1,t/${0.5 * scale})*max(0,min(1,(${lastSeconds}-t)/${1.5 * scale}))':eval=frame`;
+}
+
 /** Measure what a normalised WAV actually plays at, independent of the code under test. */
-function measure(filePath: string) {
+function measure(filePath: string, filter?: string) {
+  const chain = filter ? `${filter},ebur128=peak=true` : 'ebur128=peak=true';
   const result = spawnSync(
     'ffmpeg',
-    ['-nostats', '-i', filePath, '-af', 'ebur128=peak=true', '-f', 'null', '-'],
+    ['-nostats', '-i', filePath, '-af', chain, '-f', 'null', '-'],
     { encoding: 'utf8' },
   );
   assert.equal(result.status, 0, result.stderr);
@@ -237,10 +250,12 @@ type MusicFixture = {
 async function createMusicFixture({
   music,
   narrationSeconds = 3,
+  sceneMs = 3_000,
   licenceFor,
 }: {
   music: boolean;
   narrationSeconds?: number;
+  sceneMs?: number;
   /** Audio file the licence record claims to cover (default: the music file). */
   licenceFor?: 'other';
 }): Promise<MusicFixture> {
@@ -330,7 +345,7 @@ async function createMusicFixture({
         kind: 'clip',
         id: 'only',
         layout: 'full',
-        durationMs: 3_000,
+        durationMs: sceneMs,
         primary: { source: 'alpha', startMs: 0, playbackRate: 1 },
       },
     ],
@@ -374,17 +389,19 @@ test(
       assert.equal(bed.licence?.title, 'Synthetic bed');
       assert.equal(bed.licence?.source, 'supplied');
 
-      // Measured by an independent pass on the WAV the render will play.
+      // Measured by an independent pass on the WAV the render will play,
+      // through the render's fades.
       const run = getRecordedRunPaths(fixture.runId).runDirectory;
-      const played = measure(path.join(run, 'audio-bed.wav'));
+      const played = measure(
+        path.join(run, 'audio-bed.wav'),
+        renderFades(bed.durationMs),
+      );
       assert.ok(
         Math.abs(played.lufs - -16) <= 0.5,
-        `music measures ${played.lufs} LUFS`,
+        `music plays at ${played.lufs} LUFS`,
       );
-      assert.ok(
-        played.truePeakDb <= -2 + 0.1,
-        `peak ${played.truePeakDb} dBFS`,
-      );
+      const flat = measure(path.join(run, 'audio-bed.wav'));
+      assert.ok(flat.truePeakDb <= -2 + 0.1, `peak ${flat.truePeakDb} dBFS`);
       assert.ok(
         bed.loudnessLufs !== undefined &&
           Math.abs(bed.loudnessLufs - played.lufs) <= 0.5,
@@ -412,6 +429,45 @@ test(
     }
   },
 );
+
+for (const seconds of [1, 2]) {
+  test(
+    `a ${seconds} s cut still plays its bed at the target level`,
+    { skip: mediaToolsMissing },
+    async () => {
+      // With fixed 500 ms and 1500 ms fades the bed is nearly all fade here
+      // (2 s: 4 LU short; 1 s: 7.7 LU short even after levelling).
+      const fixture = await createMusicFixture({
+        music: true,
+        narrationSeconds: seconds,
+        sceneMs: seconds * 1_000,
+      });
+      try {
+        const prepared = await prepareRecordedPlan(fixture.planPath);
+        const bed = prepared.manifest.audio.find((track) => track.id === 'bed');
+        assert.ok(bed);
+        const wav = path.join(
+          getRecordedRunPaths(fixture.runId).runDirectory,
+          'audio-bed.wav',
+        );
+        const played = measure(wav, renderFades(bed.durationMs));
+        assert.ok(
+          Math.abs(played.lufs - -16) <= 0.5,
+          `music plays at ${played.lufs} LUFS`,
+        );
+        const flat = measure(wav);
+        assert.ok(flat.truePeakDb <= -2 + 0.1, `peak ${flat.truePeakDb} dBFS`);
+        assert.ok(
+          bed.loudnessLufs !== undefined &&
+            Math.abs(bed.loudnessLufs - played.lufs) <= 0.5,
+          `recorded ${bed.loudnessLufs}, played ${played.lufs}`,
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+  );
+}
 
 test(
   'without a music track no speech frames are computed',

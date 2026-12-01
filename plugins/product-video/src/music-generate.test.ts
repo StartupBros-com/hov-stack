@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   stat,
@@ -263,5 +264,93 @@ test('a failed compose, such as a refused prompt, writes nothing and surfaces th
     );
     await assert.rejects(stat(path.join(out, 'music.mp3')));
     await assert.rejects(stat(path.join(out, 'request.json')));
+  });
+});
+
+test('a held output-folder lock refuses before any paid call and is left for its owner', async () => {
+  await withDirectory(async (directory) => {
+    const out = path.join(directory, 'music');
+    await mkdir(out, { recursive: true });
+    const lockPath = path.join(out, '.music-generate.lock');
+    await writeFile(lockPath, '');
+    const { client, calls } = fakeClient();
+    await assert.rejects(
+      generateMusic(baseOptions(out), { createClient: () => client }),
+      /Another music:generate run is writing to/,
+    );
+    assert.deepEqual(calls, []);
+    assert.ok((await stat(lockPath)).isFile());
+  });
+});
+
+test('two runs into one folder: one is refused, and the record matches the audio left', async () => {
+  await withDirectory(async (directory) => {
+    const out = path.join(directory, 'music');
+    const slowClient = (prompt: string) =>
+      ({
+        async getSubscription() {
+          return { tier: 'pro', character_count: 0, character_limit: 1 };
+        },
+        async composeMusic() {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          return { audio: Buffer.from(`${prompt}-bytes`), songId: prompt };
+        },
+      }) as unknown as ElevenLabsClient;
+    const settled = await Promise.allSettled(
+      ['first', 'second'].map((prompt) =>
+        generateMusic(
+          { ...baseOptions(out), prompt },
+          { createClient: () => slowClient(prompt), now: fixedNow },
+        ),
+      ),
+    );
+    const rejected = settled.filter((entry) => entry.status === 'rejected');
+    assert.equal(rejected.length, 1);
+    assert.match(
+      String((rejected[0] as PromiseRejectedResult).reason),
+      /Another music:generate run/,
+    );
+    const record = parseMusicLicence(
+      JSON.parse(await readFile(path.join(out, 'music.licence.json'), 'utf8')),
+    );
+    assert.equal(
+      record.sha256,
+      await sha256OfFile(path.join(out, 'music.mp3')),
+    );
+    const request = JSON.parse(
+      await readFile(path.join(out, 'request.json'), 'utf8'),
+    );
+    assert.equal(request.prompt, record.elevenlabs?.prompt);
+    assert.deepEqual((await readdir(out)).sort(), [
+      'music.licence.json',
+      'music.mp3',
+      'request.json',
+    ]);
+  });
+});
+
+test('a request.json naming another prompt does not reuse the saved song', async () => {
+  await withDirectory(async (directory) => {
+    const out = path.join(directory, 'music');
+    const first = fakeClient();
+    await generateMusic(baseOptions(out), {
+      createClient: () => first.client,
+      now: fixedNow,
+    });
+    const other = { ...baseOptions(out), prompt: 'bright synth arpeggio' };
+    const savedRequest = JSON.parse(
+      await readFile(path.join(out, 'request.json'), 'utf8'),
+    );
+    await writeFile(
+      path.join(out, 'request.json'),
+      `${JSON.stringify({ ...savedRequest, prompt: other.prompt }, null, 2)}\n`,
+    );
+    const again = fakeClient({ songId: 'song-2' });
+    const result = await generateMusic(other, {
+      createClient: () => again.client,
+      now: fixedNow,
+    });
+    assert.equal(result.generation, 'new');
+    assert.deepEqual(again.calls, ['subscription', 'compose']);
   });
 });
