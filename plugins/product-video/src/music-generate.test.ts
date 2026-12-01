@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import {
+  link,
   mkdir,
   mkdtemp,
   readdir,
   readFile,
   rm,
   stat,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -400,4 +402,33 @@ test('a rejected replacement leaves the saved generation intact and reusable', a
       'request.json',
     ]);
   });
+});
+
+test('unsuitable targets fail before any provider call', async () => {
+  for (const target of ['music.mp3', 'music.licence.json', 'request.json']) {
+    for (const shape of ['hard link', 'symlink', 'directory']) {
+      await withDirectory(async (directory) => {
+        const other = path.join(directory, 'keep');
+        const output = path.join(directory, target);
+        await writeFile(other, 'leave me alone');
+        if (shape === 'hard link') await link(other, output);
+        else if (shape === 'symlink') await symlink(other, output);
+        else await mkdir(output);
+        const calls: string[] = [];
+        const fake = fakeClient();
+        await assert.rejects(
+          generateMusic(baseOptions(directory), {
+            createClient: () => {
+              calls.push('createClient');
+              return fake.client;
+            },
+          }),
+          /Refusing to replace a non-single-link regular file/,
+        );
+        assert.deepEqual(calls, [], `${target}: ${shape}`);
+        assert.deepEqual(fake.calls, [], `${target}: ${shape}`);
+        assert.equal(await readFile(other, 'utf8'), 'leave me alone');
+      });
+    }
+  }
 });

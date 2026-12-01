@@ -14,7 +14,11 @@ import {
   sha256OfFile,
   writeMusicLicenceFile,
 } from './music-licence-files';
-import { publishMusicFiles, withMusicDirectoryLock } from './music-publication';
+import {
+  hasReplaceableMusicTarget,
+  publishMusicFiles,
+  withMusicDirectoryLock,
+} from './music-publication';
 import { assertSingleLinkRegularFile } from './narrated-files';
 
 export const minMusicLengthMs = 3_000;
@@ -230,6 +234,11 @@ async function generateMusicLocked(
   const licencePath = musicLicencePathFor(audioPath);
   const requestPath = path.join(outDirectory, 'request.json');
 
+  // Local shape failures must not trigger a paid replacement or block reading
+  // on an unsuitable cache marker. Publication checks the same shape again.
+  const destinations = [audioPath, licencePath, requestPath];
+  for (const target of destinations) await hasReplaceableMusicTarget(target);
+
   const saved = await readJsonIfPresent(requestPath);
   const hasAudio = await exists(audioPath);
   const savedLicence =
@@ -300,9 +309,7 @@ async function generateMusicLocked(
       planTier,
     },
   };
-  const files = [audioPath, licencePath, requestPath].map((file) =>
-    path.basename(file),
-  );
+  const files = destinations.map((file) => path.basename(file));
   return publishMusicFiles(outDirectory, true, async (stage) => {
     await writeFile(
       path.join(stage, path.basename(audioPath)),

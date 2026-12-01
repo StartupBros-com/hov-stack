@@ -44,6 +44,23 @@ export async function withMusicDirectoryLock<T>(
   }
 }
 
+/** A missing target or an existing single-link regular file can be replaced. */
+export async function hasReplaceableMusicTarget(
+  target: string,
+): Promise<boolean> {
+  const stat = await lstat(target).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  if (!stat) return false;
+  if (!stat.isFile() || stat.nlink !== 1) {
+    throw new Error(
+      `Refusing to replace a non-single-link regular file: ${target}`,
+    );
+  }
+  return true;
+}
+
 /**
  * Stage a complete set in the destination filesystem, then publish in order.
  * Callers hold the output-directory lock. Undo handled publication errors
@@ -67,18 +84,7 @@ export async function publishMusicFiles<T>(
     }));
     if (force) {
       for (const entry of entries) {
-        const stat = await lstat(entry.target).catch(
-          (error: NodeJS.ErrnoException) => {
-            if (error.code !== 'ENOENT') throw error;
-            return undefined;
-          },
-        );
-        if (!stat) continue;
-        if (!stat.isFile() || stat.nlink !== 1) {
-          throw new Error(
-            `Refusing to replace a non-single-link regular file: ${entry.target}`,
-          );
-        }
+        if (!(await hasReplaceableMusicTarget(entry.target))) continue;
         await copyFile(entry.target, entry.backup, constants.COPYFILE_EXCL);
         entry.existed = true;
       }
@@ -102,6 +108,7 @@ export async function publishMusicFiles<T>(
           }
         }
         installed.push(entry);
+        if (!force) await unlink(entry.staged);
       }
     } catch (error) {
       const rollbackErrors: unknown[] = [];
@@ -118,6 +125,7 @@ export async function publishMusicFiles<T>(
         throw new AggregateError(
           [error, ...rollbackErrors],
           `Music publication could not be rolled back completely; staging and remaining backups kept in ${stage}`,
+          { cause: error },
         );
       }
       throw error;

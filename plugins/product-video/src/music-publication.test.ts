@@ -70,3 +70,33 @@ test('a no-force collision never replaces the other file or leaves new audio', a
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test(
+  'a failed unlink of a staged no-force name rolls back its public link',
+  { skip: process.platform === 'win32' || process.getuid?.() === 0 },
+  async () => {
+    const directory = await mkdtemp(
+      path.join(tmpdir(), 'music-publication-test-'),
+    );
+    let stagePath: string | undefined;
+    try {
+      await assert.rejects(
+        publishMusicFiles(directory, false, async (stage) => {
+          stagePath = stage;
+          await writeFile(path.join(stage, 'music.mp3'), 'staged audio');
+          // Linking into the writable output directory succeeds, but unlinking
+          // the staged name requires write permission on its own directory.
+          await chmod(stage, 0o500);
+          return { files: ['music.mp3'], result: null };
+        }),
+        { code: 'EACCES' },
+      );
+      await assert.rejects(stat(path.join(directory, 'music.mp3')), {
+        code: 'ENOENT',
+      });
+    } finally {
+      if (stagePath) await chmod(stagePath, 0o700);
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
