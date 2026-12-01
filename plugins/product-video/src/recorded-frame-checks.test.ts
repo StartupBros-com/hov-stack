@@ -5,10 +5,15 @@ import {
   emptyFrameCheckSize,
   findEmptyCaptionSlots,
   firstFrameEmptyMessage,
+  firstFrameJumpMessage,
   getFrameCheckFailures,
   getFrameCheckRows,
   isEmptyFrame,
+  isOpeningJump,
   lastFrameEmptyMessage,
+  measureOpeningSteps,
+  openingJumpFloor,
+  openingJumpRatio,
 } from './recorded-frame-checks';
 
 const pixelCount = emptyFrameCheckSize.width * emptyFrameCheckSize.height;
@@ -123,21 +128,77 @@ test('caption slots: a gap just over one frame fails', () => {
   );
 });
 
+/** A frame whose first `changed` pixels are raised by `delta` gray levels over a mid-gray base. */
+function stepped(changed: number, delta: number) {
+  const pixels = flat(100);
+  for (let index = 0; index < changed; index += 1) {
+    pixels[index] = 100 + delta;
+  }
+  return pixels;
+}
+
+test('opening steps are the mean gray differences between the first three frames', () => {
+  const steps = measureOpeningSteps([
+    flat(100),
+    stepped(pixelCount / 2, 6),
+    stepped(pixelCount / 2, 8),
+  ]);
+  assert.deepEqual(steps, { firstStep: 3, secondStep: 1 });
+});
+
+test('opening steps are not measured when a frame is missing or the wrong size', () => {
+  assert.equal(measureOpeningSteps([flat(1), flat(2)]), null);
+  assert.equal(
+    measureOpeningSteps([flat(1), flat(2), new Uint8Array(10)]),
+    null,
+  );
+  assert.equal(isOpeningJump(null), false);
+});
+
+test('a frame 0 that jumps far more than the next step is a glitch; the measured renders sit on either side', () => {
+  // The corrupted macOS render of #987 and the clean renders it was calibrated on.
+  assert.equal(isOpeningJump({ firstStep: 3.36, secondStep: 0.62 }), true);
+  assert.equal(isOpeningJump({ firstStep: 3.38, secondStep: 2.07 }), false);
+  assert.equal(isOpeningJump({ firstStep: 0.76, secondStep: 0.62 }), false);
+  assert.equal(isOpeningJump({ firstStep: 2.67, secondStep: 2.02 }), false);
+});
+
+test('the opening jump needs both the floor and the ratio', () => {
+  assert.equal(openingJumpFloor, 1.5);
+  assert.equal(openingJumpRatio, 3);
+  // Tiny changes never fail, however static the next step is.
+  assert.equal(isOpeningJump({ firstStep: 1.49, secondStep: 0 }), false);
+  assert.equal(isOpeningJump({ firstStep: 1.5, secondStep: 0 }), true);
+  // At exactly the ratio the step is still explained by a fast entrance.
+  assert.equal(isOpeningJump({ firstStep: 3, secondStep: 1 }), false);
+  assert.equal(isOpeningJump({ firstStep: 3.01, secondStep: 1 }), true);
+});
+
 test('check failures and report rows carry the exact messages', () => {
   const passing = {
     firstFrameEmpty: false,
+    openingSteps: { firstStep: 0.76, secondStep: 0.62 },
     lastFrameEmpty: false,
     captionSlotFailures: [],
   };
   assert.deepEqual(getFrameCheckFailures(passing), []);
   assert.deepEqual(getFrameCheckRows(passing), [
     ['First frame', 'content'],
+    [
+      'Opening step',
+      'frame 0 to 1 differs by 0.76 gray levels on average, frame 1 to 2 by 0.62',
+    ],
     ['Last frame', 'content'],
     ['Caption swaps', 'hard (no empty slot)'],
   ]);
+  assert.equal(
+    getFrameCheckRows({ ...passing, openingSteps: null })[1][1],
+    'not checked: the first three frames did not decode',
+  );
 
   const failing = {
     firstFrameEmpty: true,
+    openingSteps: { firstStep: 3.36, secondStep: 0.62 },
     lastFrameEmpty: true,
     captionSlotFailures: [
       'caption a leaves an empty caption slot of 400 ms before b',
@@ -145,9 +206,14 @@ test('check failures and report rows carry the exact messages', () => {
   };
   assert.deepEqual(getFrameCheckFailures(failing), [
     'frame 0 is a flat background: open on content',
+    'frame 0 is a one-frame glitch: frame 0 to 1 differs by 3.36 gray levels on average, frame 1 to 2 by 0.62 (limit 3x): render again',
     'the last frame is a flat background: hold content on the last frame',
     'caption a leaves an empty caption slot of 400 ms before b',
   ]);
+  assert.equal(
+    firstFrameJumpMessage(failing.openingSteps),
+    'frame 0 is a one-frame glitch: frame 0 to 1 differs by 3.36 gray levels on average, frame 1 to 2 by 0.62 (limit 3x): render again',
+  );
   assert.equal(
     firstFrameEmptyMessage,
     'frame 0 is a flat background: open on content',
@@ -158,5 +224,6 @@ test('check failures and report rows carry the exact messages', () => {
   );
   const rows = getFrameCheckRows(failing);
   assert.match(rows[0][1], /EMPTY/);
-  assert.match(rows[2][1], /empty caption slot of 400 ms/);
+  assert.match(rows[1][1], /^JUMP \(one-frame glitch\): frame 0 to 1/);
+  assert.match(rows[3][1], /empty caption slot of 400 ms/);
 });
