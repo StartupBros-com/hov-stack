@@ -62,10 +62,19 @@ again, newest capture first, within the same budgets as any run. Until that has
 finished, a search finds only what has been indexed again. A backend with no
 `check` command is never taken for stale.
 
+When the host is busy. `index --busy-check CMD` (or SESSION_SEARCH_BUSY_CHECK)
+names a command that says whether a run may read now: exit 0 lets it go on. Any
+other exit, a command that cannot start, or one still running after 20 seconds
+counts as busy, and the run takes no new stream; what waits is taken by a later
+run (`deferred` and `busy=1` in its summary, exit 0). The command runs before the
+first stream that waits and again every 30 seconds of the run, never when
+nothing waits. With no command a run never waits on one.
+
 Index: $SESSION_SEARCH_DIR, else ${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3.
 Store: --store, else session-archive.py's own default.
 Environment: SESSION_SEARCH_MAX_SECONDS, SESSION_SEARCH_MAX_BYTES,
-SESSION_SEARCH_BATCH_BYTES, SESSION_SEARCH_MIN_FREE_BYTES, SESSION_SEARCH_BACKEND.
+SESSION_SEARCH_BATCH_BYTES, SESSION_SEARCH_MIN_FREE_BYTES, SESSION_SEARCH_BUSY_CHECK,
+SESSION_SEARCH_BACKEND.
 Exit: 0 ok, also when another index run holds the lock · 1 a stream could not
 be read, the backend failed, the disk is below the free-space floor with
 streams waiting, or there is no index to search · 2 usage · 3 zstd is missing.
@@ -82,7 +91,9 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -101,6 +112,8 @@ DEFAULT_MAX_SECONDS = 15 * 60   # a run takes no new stream after this long
 DEFAULT_MAX_BYTES = 8 << 30     # decoded bytes per run before the rest waits
 DEFAULT_BATCH_BYTES = 256 << 20  # doc text handed to the backend in one call (a stream is never split)
 DEFAULT_MIN_FREE = 10 << 30     # free bytes on the index's disk below which a run indexes nothing more
+BUSY_EVERY = 30                 # seconds of a run between two asks of the busy check
+BUSY_TIMEOUT = 20               # seconds the busy check may take before it counts as busy
 OVERFETCH = 10                  # sessions asked of the backend per session wanted, when a filter is set
 STALE_INDEX = 4                 # the backend's `check` exit status for an index in a format it does not read
 
@@ -116,8 +129,8 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 """
 
 COUNTERS = ("streams", "waiting", "indexed", "new", "grown", "restarted", "docs", "bad_lines", "removed",
-            "recovered", "rebuilt", "deferred", "left_for_next_run", "store_errors", "low_disk", "bytes_decoded",
-            "text_bytes", "backend_calls")
+            "recovered", "rebuilt", "deferred", "left_for_next_run", "store_errors", "low_disk", "busy",
+            "bytes_decoded", "text_bytes", "backend_calls")
 
 
 class BackendError(Exception):
@@ -537,7 +550,7 @@ class Index:
 class Indexer:
     def __init__(self, archive, store: str, index: Index, max_seconds: int = DEFAULT_MAX_SECONDS,
                  max_bytes: int = DEFAULT_MAX_BYTES, batch_bytes: int = DEFAULT_BATCH_BYTES,
-                 min_free: int = 0):
+                 min_free: int = 0, busy_check: Optional[list] = None):
         self.A = archive
         self.store = archive.Archive(store, [], readonly=True)
         self.index = index
@@ -545,6 +558,8 @@ class Indexer:
         self.max_bytes = max_bytes          # 0: no limit
         self.batch_bytes = batch_bytes
         self.min_free = min_free            # 0: no floor
+        self.busy_check = busy_check or []  # argv of the host's busy check; empty: never asked
+        self.busy_asked: Optional[float] = None
         self.n: collections.Counter = collections.Counter()
         self.batch: Optional[BinaryIO] = None
         self.batch_text = 0
@@ -618,6 +633,37 @@ class Indexer:
 
     def low_disk(self) -> bool:
         return bool(self.min_free) and shutil.disk_usage(self.index.folder).free < self.min_free
+
+    def busy(self) -> bool:
+        """The host's busy check, asked at most once per BUSY_EVERY seconds. It fails closed: only exit 0 lets the
+        run go on, so a check that is missing, cannot start or hangs holds the run back instead of letting it read."""
+        if not self.busy_check:
+            return False
+        if self.busy_asked is not None and time.monotonic() - self.busy_asked < BUSY_EVERY:
+            return False
+        self.busy_asked = time.monotonic()
+        try:
+            # Its own process group, so a timeout kills whatever the check started too; a child left
+            # holding the pipes would otherwise keep the run waiting past the timeout.
+            proc = subprocess.Popen(self.busy_check, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, start_new_session=True)
+        except OSError as error:
+            log(f"busy check {self.busy_check[0]}: {error}; counted as busy, the rest waits for a later run")
+            return True
+        try:
+            out, err = proc.communicate(timeout=BUSY_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            log(f"busy check {self.busy_check[0]} ran past {BUSY_TIMEOUT} s; counted as busy, "
+                "the rest waits for a later run")
+            return True
+        if proc.returncode == 0:
+            return False
+        said = (out.strip() or err.strip()).decode("utf-8", "replace").splitlines()
+        log(f"busy check exited {proc.returncode} ({said[0] if said else 'no reason given'}); "
+            "the rest waits for a later run")
+        return True
 
     def discard(self, mark: tuple, reason: str, path: str) -> None:
         position, text, docs, bad = mark
@@ -791,6 +837,10 @@ class Indexer:
             if over_time or over_bytes or self.low_disk():
                 self.n["deferred"] = len(todo) - position
                 self.n["low_disk"] = int(self.low_disk())
+                break
+            if self.busy():
+                self.n["deferred"] = len(todo) - position
+                self.n["busy"] = 1
                 break
             self.one_stream(stream_id)
             if self.batch_text >= self.batch_bytes:
@@ -1243,6 +1293,9 @@ def build_parser() -> argparse.ArgumentParser:
                        default=int(os.environ.get("SESSION_SEARCH_MIN_FREE_BYTES") or DEFAULT_MIN_FREE),
                        help="index nothing more, and exit 1, once the index's disk has less free space "
                        "than this (0 turns the floor off)")
+    index.add_argument("--busy-check", default=os.environ.get("SESSION_SEARCH_BUSY_CHECK") or "",
+                       help="a command, split like a shell line, asked before the first stream and every "
+                       f"{BUSY_EVERY} s: any exit but 0 leaves the rest for a later run")
     index.add_argument("--json", action="store_true")
     find = sub.add_parser("search", help="the best-matching sessions for a query")
     find.add_argument("query")
@@ -1349,7 +1402,7 @@ def main(argv: Optional[list] = None) -> int:
             return 0
         index = Index(folder, backend)
         indexer = Indexer(archive, store, index, args.max_seconds, args.max_bytes, args.batch_bytes,
-                          args.min_free_bytes)
+                          args.min_free_bytes, shlex.split(args.busy_check))
         try:
             summary = indexer.run()
         except BackendError as error:

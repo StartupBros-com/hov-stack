@@ -23,6 +23,9 @@ TimeoutStartSec=45m
 # zstd reads the archive; the script exits 3 when it is not on this PATH.
 Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/bin/python3 %h/.claude/scripts/session-search.py index
+# A host whose other services suffer under heavy reads sets SESSION_SEARCH_BUSY_CHECK
+# in a drop-in. A run asks that command before its first transcript and every
+# 30 s, and any answer but exit 0 leaves the rest for a later run (exit 0, no page).
 # The first build reads the whole archive and writes the whole index. Page cache
 # is charged to the cgroup that first reads a page, so this bound makes the
 # kernel drop this unit's own cache as it goes instead of pushing other
