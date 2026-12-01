@@ -605,7 +605,8 @@ class RunTests(Case):
         self.assertEqual(after[1], len(first + more))
         self.assertNotEqual(after[0], before[0], "one frame must differ in size from the two it replaces")
         summary = self.run_index()
-        self.assertEqual((summary["restarted"], summary["removed"], summary["grown"], summary["new"]), (1, 1, 0, 0))
+        self.assertEqual((summary["restarted"], summary["removed"], summary["grown"], summary["new"], summary["shrank"]),
+                         (1, 1, 0, 0, 0))
         self.assertEqual(self.calls()[-2:], [("remove", 320), ("update", 320)])
         self.assertEqual(self.ledger(), {**simple_docs(claude_file(key), first + more),
                                          **simple_docs(claude_file(other), lines("other", 10))})
@@ -632,7 +633,7 @@ class RunTests(Case):
         self.assertGreater(after[0], before[0], "this case needs the new store file to be longer than the old cursor")
         self.assertGreater(after[1], before[1])
         summary = self.run_index()
-        self.assertEqual((summary["restarted"], summary["removed"]), (1, 1))
+        self.assertEqual((summary["restarted"], summary["removed"], summary["shrank"]), (1, 1, 0))
         self.assertEqual(self.ledger(), simple_docs(claude_file(key), first + more + later))
 
     def test_a_kill_after_the_backend_call_never_leaves_a_doc_twice(self):
@@ -654,7 +655,7 @@ class RunTests(Case):
         self.assertEqual(len(self.ledger()), 60 + 5 + 15 + 7, "the killed run's docs are in the backend")
         self.assertEqual(self.cursor(claude_file(key))[3], 60, "and its cursors are not committed")
         summary = self.run_index()
-        self.assertEqual(summary["recovered"], 2)
+        self.assertEqual((summary["recovered"], summary["shrank"]), (2, 0))
         self.assertFalse(os.path.exists(os.path.join(self.index_dir, "pending.json")))
         want = {**simple_docs(claude_file(key), first + more), **simple_docs(claude_file(other), lines("other", 5)),
                 **simple_docs(claude_file(U3 + ".jsonl"), lines("third", 7))}
@@ -677,7 +678,7 @@ class RunTests(Case):
         # What a kill mid-build can leave: a file the backend cannot open.
         Path(self.index_dir, "backend", "ledger.jsonl").write_bytes(b"\x00 not an index")
         summary = self.run_index()
-        self.assertEqual((summary["recovered"], summary["new"]), (1, 1))
+        self.assertEqual((summary["recovered"], summary["new"], summary["shrank"]), (1, 1, 0))
         self.assertEqual(self.ledger(), simple_docs(claude_file(key), data))
         self.assertEqual(self.calls(), [("build", 40), ("build", 40)])
 
@@ -889,8 +890,8 @@ class RunTests(Case):
         seen = []
         for _ in range(4):
             summary = self.run_index(max_bytes=1)
-            seen.append((summary["waiting"], summary["indexed"], summary["deferred"]))
-        self.assertEqual(seen, [(3, 1, 2), (2, 1, 1), (1, 1, 0), (0, 0, 0)])
+            seen.append((summary["waiting"], summary["indexed"], summary["deferred"], summary["shrank"]))
+        self.assertEqual(seen, [(3, 1, 2, 0), (2, 1, 1, 0), (1, 1, 0, 0), (0, 0, 0, 0)])
         self.assertEqual(self.ledger(), want)
         self.assertEqual(self.calls(), [("build", 20), ("update", 20), ("update", 20)])
 
@@ -925,6 +926,51 @@ class RunTests(Case):
         self.assertEqual(self.cli("index", "--min-free-bytes", str(1 << 62))[0], 1)
         self.assertEqual(self.ledger(), {})
 
+    def test_a_run_that_leaves_the_index_holding_less_than_it_found_fails(self):
+        key, other = U1 + ".jsonl", U2 + ".jsonl"
+        self.put("proj/" + key, lines("first", 5))
+        self.put("proj/" + other, lines("second", 5))
+        self.capture()
+        self.assertEqual(self.run_index()["shrank"], 0)
+        self.add("proj/" + key, lines("more", 3))
+        self.capture()
+
+        def lose_a_cursor():   # a fault that drops another stream from the index while this batch goes in
+            con = sqlite3.connect(os.path.join(self.index_dir, "driver.sqlite3"))
+            try:
+                con.execute("DELETE FROM streams WHERE file=?", (claude_file(other),))
+                con.commit()
+            finally:
+                con.close()
+        summary = self.run_index(seams={"after_backend": lose_a_cursor})
+        self.assertEqual((summary["grown"], summary["store_errors"], summary["shrank"]), (1, 0, 1))
+
+    def test_cursors_over_an_emptied_backend_fail_every_run_until_the_index_is_deleted(self):
+        self.put("proj/" + U1 + ".jsonl", lines("first", 5))
+        self.capture()
+        code, out, _err = self.cli("index")
+        self.assertEqual(code, 0)
+        self.assertIn("shrank=0", out)
+        os.unlink(os.path.join(self.index_dir, "backend", "ledger.jsonl"))
+        code, out, err = self.cli("index")
+        self.assertEqual(code, 1)                      # nothing failed to decode, yet searches would find nothing
+        self.assertIn("shrank=1", out)
+        self.assertIn("is empty, so searches find nothing", err)
+        shutil.rmtree(self.index_dir)
+        code, out, _err = self.cli("index")
+        self.assertEqual(code, 0)
+        self.assertIn("new=1", out)
+        self.assertIn("shrank=0", out)
+
+    def test_emptying_a_stale_index_and_undoing_a_half_applied_batch_are_not_counted_as_shrinking(self):
+        self.put("proj/" + U1 + ".jsonl", lines("first", 30))
+        self.put("proj/" + U2 + ".jsonl", lines("second", 8))
+        self.capture()
+        self.run_index()
+        Path(self.index_dir, "backend", "old-format").write_text("")
+        summary = self.run_index(max_bytes=1)          # empties the index, then stops after one stream
+        self.assertEqual((summary["rebuilt"], summary["new"], summary["deferred"], summary["shrank"]), (1, 1, 1, 0))
+
     def check_script(self, body):
         path = os.path.join(self.tmp, "check-%d.sh" % len(os.listdir(self.tmp)))
         Path(path).write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
@@ -937,7 +983,7 @@ class RunTests(Case):
         self.capture()
         busy = self.check_script("echo player is behind; exit 1")
         summary = self.run_index(busy_check=[busy])
-        self.assertEqual((summary["busy"], summary["indexed"], summary["deferred"]), (1, 0, 2))
+        self.assertEqual((summary["busy"], summary["indexed"], summary["deferred"], summary["shrank"]), (1, 0, 2, 0))
         self.assertEqual(self.ledger(), {})
         code, out, err = self.cli("index", "--busy-check", busy)
         self.assertEqual(code, 0)                      # waiting on a busy host is not a failure that pages
@@ -966,7 +1012,7 @@ class RunTests(Case):
         check = self.check_script(f'echo x >> "{asks}"; [ "$(wc -l < "{asks}")" -le 2 ]')
         with mock.patch.object(S, "BUSY_EVERY", 0):
             summary = self.run_index(busy_check=[check])
-        self.assertEqual((summary["indexed"], summary["deferred"], summary["busy"]), (2, 1, 1))
+        self.assertEqual((summary["indexed"], summary["deferred"], summary["busy"], summary["shrank"]), (2, 1, 1, 0))
         self.assertEqual(Path(asks).read_text().count("x"), 3)
         Path(asks).unlink()
         summary = self.run_index(busy_check=[check], max_bytes=0)   # spaced 30 s: asked once, before the first stream
@@ -1489,6 +1535,23 @@ class SearchTests(Case):
             self.assertEqual(con.execute("SELECT docs FROM streams").fetchall(), [(201,)])
         finally:
             con.close()
+
+    def test_a_store_file_cut_from_outside_fails_the_run_that_reindexes_it(self):
+        key = U1 + ".jsonl"
+        self.put("proj/" + key, lines("gannet", 200))
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        self.put("proj/" + key, lines("gannet", 50))
+        os.unlink(self.store_path("claude", key))
+        archive = A.Archive(self.store, self.roots)
+        try:
+            self.assertEqual(archive.capture()["store_errors"], 1)   # the archive pass pages for the cut file
+        finally:
+            archive.close()
+        code, out, err = self.cli("index", "--json")
+        summary = json.loads(out)
+        self.assertEqual((code, summary["restarted"], summary["shrank"]), (1, 1, 1), err)
+        self.assertIn("docs after the run", err)
 
     def test_a_root_followed_by_hand_is_read_as_its_agents_transcripts(self):
         folder = os.path.join(self.tmp, "pi-runtime")

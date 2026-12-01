@@ -138,7 +138,7 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 
 COUNTERS = ("streams", "waiting", "indexed", "new", "grown", "restarted", "docs", "bad_lines", "removed",
             "recovered", "rebuilt", "deferred", "left_for_next_run", "store_errors", "low_disk", "busy",
-            "bytes_decoded", "text_bytes", "backend_calls")
+            "bytes_decoded", "text_bytes", "backend_calls", "shrank")
 
 
 class BackendError(Exception):
@@ -561,6 +561,11 @@ class Index:
         return {row[0]: (row[1], row[2]) for row in self.db.execute(
             "SELECT file, store_off, content_off FROM streams")}
 
+    def counts(self) -> tuple:
+        """(streams, docs) the cursors say are in the index."""
+        streams, docs = self.db.execute("SELECT COUNT(*), COALESCE(SUM(docs), 0) FROM streams").fetchone()
+        return streams, docs
+
     def backend_empty(self) -> bool:
         return not os.listdir(self.backend_dir)
 
@@ -882,8 +887,29 @@ class Indexer:
 
     # ---- a run ---------------------------------------------------------------------
 
+    def check_health(self, before: tuple) -> None:
+        """Count it a failure when the run leaves the index holding less than it found, or cursors over an empty
+        backend folder: searches then miss sessions though no transcript failed to decode. Only emptying a stale
+        index and undoing a half-applied batch may lower a count. A stream indexed again from its start holds every
+        doc it held unless its store file was cut or replaced from outside, and then searches have lost text too."""
+        streams, docs = self.index.counts()
+        problems = []
+        if not (self.n["rebuilt"] or self.n["recovered"]):
+            if streams < before[0] + self.n["new"]:
+                problems.append(f"the index holds {streams} streams after the run; it held {before[0]} and the run "
+                                f"added {self.n['new']}")
+            if docs < before[1]:
+                problems.append(f"the index holds {docs} docs after the run and {before[1]} before it")
+        if streams and self.index.backend_empty():
+            problems.append(f"the cursors list {streams} indexed streams but {self.index.backend_dir} is empty, so "
+                            f"searches find nothing; delete {self.index.folder} and the next runs build it again")
+        for problem in problems:
+            log(problem)
+        self.n["shrank"] = int(bool(problems))
+
     def run(self) -> dict:
         started = time.monotonic()
+        before = self.index.counts()
         self.rebuild_stale()
         self.recover()
         known = self.index.offsets()
@@ -915,6 +941,7 @@ class Indexer:
             if self.batch_text >= self.batch_bytes:
                 self.flush()
         self.flush()
+        self.check_health(before)
         summary: dict[str, int | float] = {name: self.n[name] for name in COUNTERS}
         summary["seconds"] = round(time.monotonic() - started, 2)
         summary["at"] = int(time.time())
@@ -1492,7 +1519,7 @@ def main(argv: Optional[list] = None) -> int:
         print(json.dumps(summary, sort_keys=True))
     else:
         print("session-search: " + " ".join(f"{name}={value}" for name, value in summary.items()))
-    return 1 if summary["store_errors"] or summary["low_disk"] else 0
+    return 1 if summary["store_errors"] or summary["low_disk"] or summary["shrank"] else 0
 
 
 if __name__ == "__main__":
