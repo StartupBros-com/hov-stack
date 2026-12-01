@@ -134,12 +134,21 @@ Decision 2026-11-25 (#911; evidence in `docs/vets/2026-11-24-no-comments-harness
 |---|---|---|
 | Lifecycle scripts (`wt-new`, `pr-land`, `wt-done`, `wt-sweep`) | The branch's path from worktree to merge. Push and `gh pr create` stay plain commands. | Claude Code links a PR whatever route opened it. |
 | Claude Code hooks: the mechanism in `scripts/` or `hooks/`, the registration in the template or the overlay | Feedback the session should act on while it holds the context and acting is cheap | The one channel that always reaches the model; a push piped through `tail` cuts a git hook's message. |
-| CI (each repo's workflows) | Anything that must block, or must reach every author: the operator's terminal, Codex, off-host pushes | A local hook can be skipped. |
+| CI (each repo's workflows) | Deterministic checks that must block, or must reach every author: the operator's terminal, Codex, off-host pushes, outside pull requests | A local hook can be skipped. A model-judged check on a pull request is not a CI check (below). |
 | Git hooks (each repo's own, such as hov-stack's public-safety pre-push) | One repo's own checks | A global `core.hooksPath` silently turns off every repo's own hooks. |
 
 - **Deterministic checks run at turn end,** through `hooks/Stop/verify-on-stop.js`, which runs the repo's own verify command (its `.claude/verify.sh`, `typecheck` script or `ruff check`); per-edit feedback was measured and closed as not planned (dotfiles#1516).
 - **Model-judged checks run once per branch, before its first push.** After the push every fix costs a CI run, and on the 5 live PRs the comment check flagged after `gh pr create`, no session acted on a flag.
 - **A check holds work only when its live harm rate is within a bar set before it ran,** and only with a kill rule written first. The comment check's push hold is that trial (#911); `python3 ~/.claude/scripts/comment-check.py --stops` prints its numbers.
+
+Amended 2026-11-30, after asking whether the comment check should move to CI to reach every author (numbers and method in the same vet, 7.8):
+
+- **A model-judged check on a pull request stays out of CI.** It cannot be a required check: three labelling runs of the comment check over the same 171 merged diffs gave 101, 89 and 97 flags, and 13 pull requests flipped between flagged and clean with nothing changed. As an advisory check it arrives after the push, where no session acted on it (above). A pull request from a fork gets no secret to call a model with. A job that calls a model on a schedule or on a push to the default branch is not a check on a pull request, and this rule does not cover it.
+- **An outside pull request reaches a model-judged check through the session that lands it.** That session rebuilds the change on a branch of ours with the contributor's commits kept, or pushes to the contributor's branch when maintainer edits are on. Either push should run the first-push check. Not exercised: no outside pull request has arrived since the hook went live.
+- **A hold is judged by what lands and by what it deletes.**
+  - What lands: 103 flags in 172 merged pull requests, 44 of them shown at the hold and pushed unchanged. Two blind graders found 1 of 45 removable under a keep-by-default rule, so there is no check at landing and no recurring cleanup.
+  - What it deletes: sessions deleted 121 of the 256 comments the hold flagged. #911's rule 2, applied to all of them, found 1 rated load-bearing by one auditor of two, where the rule allows 0. Across two audit passes, all four auditors rated 59 of the 121 redundant and 26 helpful. Whether the hold stays on that reading is an open decision; its registration was not changed.
+- **Reopen this section when** 10 outside pull requests have been opened across the public repositories, when one merges with no push from our sessions, or when someone proposes another model-judged check. Before adding a check at landing, run the checker on the merged diffs again and grade 45 flags; add it only if more than 5 are removable.
 
 ## Standing decisions
 

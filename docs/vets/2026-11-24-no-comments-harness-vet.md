@@ -90,6 +90,8 @@ dotfiles `docs/vets/`; here they are R1 to R12.
   - Corrected 2026-11-24 (7.6): dropped in favour of a check in the pull-request path.
   - 2026-11-25 (7.6): that check is built, audited and registered on the operator's hosts only.
     Two of the rules written before its runs said not to wire it; 7.6 says why it was wired.
+  - 2026-11-30 (7.8): it stays in that hook, with no copy in CI. A re-measure of what the hold
+    led sessions to delete found 1 of 121 deleted comments rated load-bearing, where #911 allows 0.
 
 ## 1. Identity, targets and run choices
 
@@ -1138,3 +1140,78 @@ such as the diff a session produced. Only the lane table was read, not the whole
 
 Spend for this section: $12.51 on the 177 placement runs. The session's own model use (the
 audit, the literature read, the judges) is not itemised.
+
+### 7.8 Re-measure, 2026-11-30: the layer, and what the hold deletes
+
+The operator asked whether the comment check belongs in CI (a reusable workflow, the owned
+runners) so that it reaches every author, outside contributors included. Decided: no. It stays
+one pass before a branch's first push, in a Claude Code hook on the operator's hosts.
+`HARNESS.md`, "Where a check lives", carries the rule. This section holds the numbers.
+
+Window: 2026-11-25T23:14Z (the first check row) to 2026-11-30T19:21Z, every unarchived
+repository in the organization. The checker is `scripts/comment-check.py`, unchanged.
+
+- **Coverage.** 249 pull requests opened: 11 by bots, 0 from forks, 238 our own. 175 of the 238
+  (74%) had a check record on the host that keeps the log. A second host registers the hook and
+  had logged no check.
+- **Repeatability.** The checker labelled the final diffs of the same 171 merged pull requests
+  three times.
+  - Flags per run: 101, 89 and 97.
+  - 863 of 931 comments got the same label every time.
+  - 13 pull requests flipped between flagged and clean with nothing changed.
+- **What landed.** 172 merged pull requests held 955 comments, 103 of them flagged.
+
+  | When the flagged comment appeared | Flags |
+  |---|---|
+  | Shown at the hold, pushed unchanged | 44 |
+  | In the first push, not flagged then | 31 |
+  | Added after the first push | 25 |
+  | In a pull request the hook never saw | 3 |
+
+- **Are the landed flags clutter?** Two graders worked alone on a seeded random 45 of the 103,
+  under a keep-by-default rule (remove only a comment that restates adjacent code and adds no
+  fact). They agreed on all 45: 41 keep, 3 not a comment, 1 remove.
+- **What the hold deleted.** 49 holds flagged 256 comments. At the pushed branch:
+
+  | Outcome | Comments |
+  |---|---|
+  | Unchanged | 121 |
+  | Deleted, code kept | 121 |
+  | Reworded | 8 |
+  | Removed together with the code it described | 2 |
+  | Not in the commit the hold recorded | 3 |
+  | No pushed copy to read | 1 |
+
+- **Audit of the deletions.** This is #911's rule 2, applied to every hold instead of the first
+  10. Each unit was pinned to a commit that still holds the comment, so an auditor could not see
+  which ones were later deleted. 9 planted load-bearing units and run C's 10 controls were mixed
+  in. The bars were written before any auditor ran: planted units re-found by either auditor, at
+  least 7 of 9; deleted comments rated load-bearing by either auditor, 0.
+
+  | Pass (two blind auditors each) | Planted re-found | Controls rated load-bearing | Deleted rated load-bearing |
+  |---|---|---|---|
+  | 1: excerpt given, further reads optional | 6 of 9, under the bar, so not counted | 1 of 10 | 0 of 121 |
+  | 2: a read of the surrounding file required | 8 of 9 | 2 of 10 | 1 of 121, by one auditor of two |
+
+  - **1 where the rule allows 0.** The comment is one line naming a privacy rule, above the line
+    that applies it. That line is unchanged, a comment on a neighbouring function in the same
+    file still states the rule, and no test in that module names the fields it blanks. The other
+    three auditors rated it helpful.
+  - **A cost #911 set no bar for.** Of the 121 deleted comments, all four auditors rated 59
+    redundant and 26 helpful, and at least one rated 61 helpful.
+  - The 8 reworded comments and the 2 removed with their code: none rated load-bearing.
+  - Whether the hold stays on these readings is the operator's decision. Nothing was
+    unregistered.
+- **Not built.** No check in CI, no reusable workflow, no check at landing, no recurring cleanup
+  of the default branches.
+- **Limits.**
+  - The auditors' instructions changed between the two passes, after pass 1 missed the planted
+    bar. The bars did not change.
+  - The audit prompt was rebuilt from 7.1's rubric. Run C's own prompt text was not found.
+  - Four auditors that agree are not independent proof.
+  - 5 merged pull requests over 300 files were not measured, because the diff endpoint refuses
+    them.
+  - The 45 graded flags are a small sample: 1 of 45 fits a true rate from under 1% to about 12%.
+  - The audited units are private comments and are kept outside this repository.
+- **Spend.** $0.39 for the three labelling runs. The two audit passes ran as 16 subagents, 1.15
+  million tokens, not priced here.
