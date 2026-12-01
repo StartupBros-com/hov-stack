@@ -207,7 +207,6 @@ body.k-page { font-size: 19px; line-height: 1.45; }
 .k-page .k-tag { width: fit-content; margin: 0 0 1rem; padding: 0.3rem 0.65rem; border-radius: 99px; background: var(--tone-tint); color: var(--tone-text); }
 .k-page .k-tag.t-plain { background: var(--rule); }
 
-/* A short ordered list. */
 .k-page ol.k-chips { display: flex; flex-wrap: wrap; gap: 0.5rem; padding: 0; list-style: none; counter-reset: k-chip; }
 .k-chips li { counter-increment: k-chip; margin: 0; border: 1px solid var(--rule); border-radius: 99px; padding: 0.35rem 0.8rem 0.35rem 0.5rem; font-size: 0.9rem; font-weight: 600; line-height: 1.4; }
 .k-chips li::before { content: counter(k-chip); display: inline-block; width: 1.4rem; height: 1.4rem; margin-right: 0.45rem; border-radius: 50%; background: var(--ink); color: var(--bg); font-size: 0.75rem; font-weight: 700; line-height: 1.4rem; text-align: center; font-variant-numeric: tabular-nums; }
@@ -319,7 +318,6 @@ body.k-page { font-size: 19px; line-height: 1.45; }
 .k-caps { display: grid; grid-template-columns: repeat(var(--cols, 1), minmax(0, 1fr)); margin-top: 0.5rem; text-align: center; font-size: clamp(0.8rem, 2.2vw, 1.15rem); font-weight: 700; line-height: 1.25; }
 .k-cap { padding: 0 0.25rem; overflow-wrap: break-word; hyphens: auto; }
 .k-cap span { display: block; font-size: 0.8em; letter-spacing: 0.08em; text-transform: uppercase; color: var(--tone-text, var(--muted)); }
-/* `svg icon`: a small drawing with the text that follows beside it. */
 .k-svg.k-icon { float: left; width: 5.75rem; margin: 0.15rem 1.1rem 0.3rem 0; }
 .k-panel > .k-icon ~ * { margin-left: 6.85rem; } /* the icon's width and gap: text keeps one left edge, never wraps under it */
 .f-ink { fill: var(--ink); }
@@ -342,7 +340,6 @@ body.k-page { font-size: 19px; line-height: 1.45; }
 .k-fold > :last-child { margin-bottom: 0; }
 @media (max-width: 640px) {
   .k-page .source-bar { padding-inline: 1rem; }
-  /* A phone: give the caption columns the card's side padding, and the text beside an icon its width. */
   .k-page main > .k-svg:not(.k-icon), .k-page main > .k-trend, .k-page main > .k-bars { padding: 1.2rem 0.5rem; }
   .k-cap { padding: 0 0.1rem; }
   .k-svg.k-icon { width: 4rem; margin-right: 0.8rem; }
