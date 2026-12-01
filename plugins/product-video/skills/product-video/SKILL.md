@@ -114,7 +114,7 @@ Out of scope for V1, so do not promise them: picture-in-picture, a studio comman
 Narrate only with ElevenLabs, through `ELEVENLABS_API_KEY`. When the key is missing or ElevenLabs is unreachable, stop and say so; never substitute an operating-system voice or another provider.
 
 - Pick a voice with `pnpm voice:list --model eleven_v4`: your clones come first, newest first, with credits left and each model's cost multiplier. It is read-only.
-- **RecordedTour order:** plan -> `narration.json` -> `pnpm recorded:voice` -> `pnpm recorded:prepare` on the voiced `plan.json` it writes -> render -> verify. One continuous read is cut into one clip per scene, loudness-normalized once to -16 LUFS, and each narrated scene grows to fit its speech plus a pause.
+- **RecordedTour order:** plan -> `narration.json` -> `pnpm recorded:voice` -> `pnpm recorded:prepare` on the voiced `plan.json` it writes -> render -> verify. One continuous read is cut into one clip per scene, loudness-normalized as a whole to -16 LUFS, and each narrated scene grows to fit its speech plus a pause.
 - Captions are verbatim lines of the read (`captions` in `narration.json`), so the words on screen match the voice. They go on clip scenes only.
 - Pauses come from `padMs` per part (default `--pad-ms 900`); give a longer one before a reveal.
 - Sound effects are audio tracks (`role: 'effect'`) and keep their moment inside their scene when scenes stretch.
