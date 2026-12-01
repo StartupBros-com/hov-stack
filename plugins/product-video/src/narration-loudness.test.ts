@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import {
   checkNarrationLoudness,
   narrationLoudnessRow,
+  wholeMixLoudnessLabel,
 } from './narration-loudness';
 
 const withNarration = { audio: [{ role: 'narration' as const }] };
@@ -90,4 +91,33 @@ test('with a narration track the measurement runs once, when asked for lazily', 
     return { integratedLufs: -16, truePeakDb: -2 };
   });
   assert.equal(calls, 1);
+});
+
+test('a music-only mix is checked against the same bound and labelled Music', () => {
+  const musicOnly = { audio: [{ role: 'music' as const }] };
+  const result = checkNarrationLoudness(musicOnly, {
+    integratedLufs: -16.4,
+    truePeakDb: -2,
+  });
+  assert.equal(result.checked, true);
+  assert.equal(wholeMixLoudnessLabel(musicOnly), 'Music');
+  assert.match(
+    narrationLoudnessRow(result, 'Music'),
+    /^\| Music loudness \| -16\.4 LUFS integrated/,
+  );
+  assert.throws(
+    () =>
+      checkNarrationLoudness(musicOnly, {
+        integratedLufs: -22,
+        truePeakDb: -5,
+      }),
+    /Music loudness is too quiet: -22\.0 LUFS integrated.*the music may be missing/,
+  );
+  // Narration keeps its label when both exist.
+  assert.equal(
+    wholeMixLoudnessLabel({
+      audio: [{ role: 'music' as const }, { role: 'narration' as const }],
+    }),
+    'Narration',
+  );
 });

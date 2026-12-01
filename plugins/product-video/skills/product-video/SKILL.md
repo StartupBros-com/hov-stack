@@ -16,7 +16,7 @@ Produce product videos from source-traceable product material. A polished render
 4. **Existing-video timing or composition edit:** preserve the accepted story and edit only the requested layer; then use [qa.md](references/qa.md).
 5. **Recorded footage you already have (screen recordings, phone clips) cut into one video with title cards, captions and optional audio:** read the RecordedTour section of [workflow.md](references/workflow.md) and [qa.md](references/qa.md). Use `RecordedTour` V1; it never captures anything and never touches a browser.
 6. **Render or verification only:** use [qa.md](references/qa.md).
-7. **Music, external publishing, or third-party generation:** stop at the boundary in [effects.md](references/effects.md). Do not improvise credentials or publish. Narration is in scope: see the Narration section below, ElevenLabs only, with the operator's own key, never by cloning a real person's voice without consent.
+7. **External publishing, stock footage or images, or third-party generation other than narration and music:** stop at the boundary in [effects.md](references/effects.md). Do not improvise credentials or publish. Narration and music are in scope: see the Narration and Music sections below. Narration is ElevenLabs only, with the operator's own key, never by cloning a real person's voice without consent.
 
 ## Non-negotiable boundaries
 
@@ -49,6 +49,10 @@ pnpm recorded:smoke --help
 pnpm recorded:voice --help
 pnpm recorded:voice-smoke --help
 pnpm voice:list --help
+pnpm music:generate --help
+pnpm music:search --help
+pnpm music:fetch --help
+pnpm music:supplied --help
 ```
 
 Scripts are black boxes: use `--help` before reading their source. The legacy fixture smoke path is `test:render`. The narrated local-only synthetic smoke path is:
@@ -108,7 +112,7 @@ A `card` scene has `title` (80 characters), optional `eyebrow` (60), `lines` (up
 
 A frame is a flat background when fewer than 0.5% of its pixels differ from the frame's median by more than 12 gray levels. The opening step compares frames 0, 1 and 2 at 192x108 in gray. A cut that opens on fast motion steps evenly; a corrupted frame 0 steps once and then holds. On a glitch, render again with `--force`.
 
-Out of scope for V1, so do not promise them: picture-in-picture, a studio command, custom font files, music, and transitions beyond a hard cut. Sound effects go in as audio tracks (for example a short synthesized tick per input), with `role: 'effect'`. `public/generated/recorded/<run-id>/` and `out/recorded/<run-id>/` are local, ignored, run-owned roots.
+Out of scope for V1, so do not promise them: picture-in-picture, a studio command, custom font files, and transitions beyond a hard cut. Sound effects go in as audio tracks (for example a short synthesized tick per input), with `role: 'effect'`. `public/generated/recorded/<run-id>/` and `out/recorded/<run-id>/` are local, ignored, run-owned roots.
 
 ## Narration
 
@@ -129,3 +133,23 @@ Narrate only with ElevenLabs, through `ELEVENLABS_API_KEY`. When the key is miss
 - Caption a result only once the footage shows it.
 - Label sped-up spans in the script, so a fast section reads as fast on purpose.
 - Open on the problem and close on what the product does.
+
+## Music
+
+A RecordedTour can carry a music bed. It comes from one of three sources, and every track carries a licence record that `recorded:verify` checks.
+
+| Source                           | Command                                                                                                                                             | Licence recorded        |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- |
+| Generated with ElevenLabs Music  | `pnpm music:generate --prompt <text> --length-ms <3000..300000> --out-dir <dir> [--model music_v2_5] [--fresh]`                                     | `elevenlabs-paid-plan`  |
+| Royalty-free library (Openverse) | `pnpm music:search --query <text> [--min-seconds N] [--max-seconds N] [--limit 1..20]`, then `pnpm music:fetch --id <id> --out-dir <dir> [--force]` | `cc0`, `pdm` or `cc-by` |
+| Supplied by the operator         | `pnpm music:supplied --file <audio> --statement <text> [--title] [--creator] [--attribution] [--licence-url]`                                       | `supplied`              |
+
+- **Order:** voice first (`recorded:voice`), then get music at least as long as the voiced cut, then `recorded:prepare`. Prepare trims a track that runs past the end and fades its last 1.5 s, so a track shorter than the cut simply ends early.
+- **Plan:** an audio track with `role: 'music'` needs `licence`, the path to its `<stem>.licence.json`; `duckDb` (0 to 30, default 15) is optional. `licence` and `duckDb` on any other role are errors. A plan with a music track and no `licence` is refused, which 0.3.5 and 0.3.6 accepted.
+- **Allowed licences:** CC0, public domain (`pdm`), CC BY with credit, ElevenLabs Music on a paid plan, and a supplied track with a statement of where it came from and why it may be used. Refused: CC BY-SA (the video would have to be BY-SA), any ND licence (putting music to pictures always adapts it) and any NC licence (rules out commercial demos). `music:search` and `music:fetch` drop and refuse these; do not work around them.
+- **ElevenLabs:** instrumental only. A prompt must not name an artist, band, song, album, label or lyrics: such a prompt is refused with a suggested prompt, and the command never retries by itself, because a retry spends allowance. The API needs a paid plan, and each generation uses the plan's music allowance. Read the [ElevenLabs music terms](https://elevenlabs.io/music-terms) and check that your plan covers the use (some plans are for individual use only and some media are excluded). The record states only that the track came from a paid plan; it is not legal advice.
+- **Openverse:** anonymous, one search per `music:search` call and one track per `music:fetch`; never loop over results to download in bulk.
+- **Mix:** prepare normalises music alone to -16 LUFS. Under speech it is ducked 15 dB by default (`duckDb`); a pause shorter than 1.5 s counts as speech, so the bed stays down through a paragraph. It fades in over 500 ms and out over the last 1.5 s. The whole-mix loudness bound is unchanged.
+- **Credit line:** `recorded:verify` writes `Music credits` in `VERIFY.md`. Paste those lines into the video description. A CC BY credit ends `Edited for this video: trimmed, faded and level-adjusted.` because the pipeline always trims, fades and re-levels the track.
+- **Content ID:** YouTube's Content ID does not check licences, so a correctly licensed track can still be claimed. Put the credit line in the description and keep the `.licence.json` file for a dispute.
+- **What verify proves:** the `Music licence` row says `recorded` when a licence record of an allowed kind exists for the exact audio file. It does not prove the licence is true. For a supplied track, the operator vouches for the statement.

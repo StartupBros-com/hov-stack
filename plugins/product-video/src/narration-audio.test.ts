@@ -144,6 +144,45 @@ test('a clip is trimmed, retimed from zero, faded 15 ms each way, stereo at 48 k
   );
 });
 
+test('decode can cut the read short, and leaves the argument list alone otherwise', () => {
+  const plain = decodeToWavArgs({
+    input: 'a.mp3',
+    output: 'b.wav',
+    channels: 2,
+  });
+  assert.equal(plain.includes('-t'), false);
+  const cut = decodeToWavArgs({
+    input: 'a.mp3',
+    output: 'b.wav',
+    channels: 2,
+    maxDurationMs: 4_250,
+  });
+  assert.equal(cut[cut.indexOf('-t') + 1], '4.250');
+  // `-t` is an output option: it follows the input and precedes the output.
+  assert.ok(cut.indexOf('-t') > cut.indexOf('a.mp3'));
+  assert.ok(cut.indexOf('-t') < cut.indexOf('b.wav'));
+});
+
+test('loudnorm takes a target and a true-peak ceiling, defaults unchanged', () => {
+  const music = loudnormArgs({
+    input: 'a.wav',
+    output: 'b.wav',
+    channels: 2,
+    integrated: -16,
+    truePeak: -2,
+  });
+  assert.match(music[music.indexOf('-af') + 1]!, /^loudnorm=I=-16:TP=-2:/);
+  const narration = loudnormArgs({
+    input: 'a.wav',
+    output: 'b.wav',
+    channels: 2,
+  });
+  assert.match(narration[narration.indexOf('-af') + 1]!, /I=-16:TP=-1\.5:/);
+  // The next aim is measured against the target it was given.
+  assert.equal(nextLoudnormAim(-20, -20.4, -20.2), undefined);
+  assert.equal(nextLoudnormAim(-16, -17.5, -16), -14.5);
+});
+
 test('the track mix delays each clip to its scene and is exactly as long as the frames', () => {
   const args = buildTrackMixArgs({
     clips: [

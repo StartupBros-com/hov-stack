@@ -209,6 +209,38 @@ test('plan paths are rebased so they resolve from the output directory', () => {
   assert.equal(voiced.plan.audio[0]?.path, '../tick.wav');
 });
 
+test('the voiced plan rebases a music licence like its audio and keeps duckDb', () => {
+  const { plan, voicings } = smokeVoicing();
+  const withMusic = {
+    ...plan,
+    audio: [
+      ...plan.audio,
+      {
+        id: 'bed',
+        path: 'music/bed.mp3',
+        atMs: 0,
+        volume: 0.5,
+        role: 'music' as const,
+        licence: 'music/bed.licence.json',
+        duckDb: 12,
+      },
+    ],
+  };
+  const voiced = buildVoicedPlan({
+    plan: parseRecordedPlan(withMusic),
+    voicings,
+    planDirectory: '/work/in',
+    outDirectory: '/work/in/voiced',
+    narrationPath: '/work/in/voiced/narration.wav',
+  });
+  const bed = voiced.plan.audio.find((track) => track.id === 'bed');
+  assert.equal(bed?.path, '../music/bed.mp3');
+  assert.equal(bed?.licence, '../music/bed.licence.json');
+  assert.equal(bed?.duckDb, 12);
+  const tick = voiced.plan.audio.find((track) => track.id === 'tick');
+  assert.equal('licence' in tick!, false);
+});
+
 test('the assembled narration track is never longer than the voiced timeline allows', () => {
   const { plan, voicings } = smokeVoicing();
   const voiced = buildVoicedPlan({

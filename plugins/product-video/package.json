@@ -1,6 +1,6 @@
 {
   "name": "@startupbros/product-video",
-  "version": "0.3.6",
+  "version": "0.4.0",
   "description": "Agent-native product walkthrough videos: safe authenticated browser capture, telemetry-driven cursor and click overlays, Remotion composition, and verified H.264 render.",
   "license": "MIT",
   "type": "module",
@@ -12,6 +12,10 @@
     "format": "prettier --check .",
     "format:fix": "prettier --write .",
     "lint": "eslint .",
+    "music:fetch": "tsx src/cli/music-fetch.ts",
+    "music:generate": "tsx src/cli/music-generate.ts",
+    "music:search": "tsx src/cli/music-search.ts",
+    "music:supplied": "tsx src/cli/music-supplied.ts",
     "narrated:capture": "tsx src/cli/narrated-capture.ts",
     "narrated:fixture": "tsx src/cli/narrated-fixture.ts",
     "narrated:prepare": "tsx src/cli/narrated-prepare.ts",

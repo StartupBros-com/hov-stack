@@ -96,16 +96,22 @@ export function decodeToWavArgs({
   input,
   output,
   channels,
+  maxDurationMs,
 }: {
   input: string;
   output: string;
   channels: number;
+  /** Cut the decode after this many milliseconds (music is trimmed to the video). */
+  maxDurationMs?: number;
 }) {
   return [
     '-v',
     'error',
     '-i',
     input,
+    ...(maxDurationMs === undefined
+      ? []
+      : ['-t', (maxDurationMs / 1_000).toFixed(3)]),
     '-ar',
     String(narrationSampleRate),
     '-ac',
@@ -262,7 +268,13 @@ export async function normalizeReadLoudness(
   input: string,
   output: string,
   channels: number,
+  options: {
+    integrated?: number;
+    truePeak?: number;
+    maxDurationMs?: number;
+  } = {},
 ) {
+  const integrated = options.integrated ?? targetIntegratedLufs;
   const decoded = path.join(
     path.dirname(output),
     `.${path.basename(output)}.decoded.wav`,
@@ -270,17 +282,28 @@ export async function normalizeReadLoudness(
   try {
     await runCommand(
       'ffmpeg',
-      decodeToWavArgs({ input, output: decoded, channels }),
+      decodeToWavArgs({
+        input,
+        output: decoded,
+        channels,
+        maxDurationMs: options.maxDurationMs,
+      }),
     );
-    let aim = targetIntegratedLufs;
+    let aim = integrated;
     let loudness: Loudness;
     for (let pass = 1; ; pass += 1) {
       loudness = parseLoudnormJson(
         runFfmpegCaptureStderr(
-          loudnormArgs({ input: decoded, output, channels, integrated: aim }),
+          loudnormArgs({
+            input: decoded,
+            output,
+            channels,
+            integrated: aim,
+            truePeak: options.truePeak,
+          }),
         ),
       );
-      const next = nextLoudnormAim(aim, loudness.outputI);
+      const next = nextLoudnormAim(aim, loudness.outputI, integrated);
       if (next === undefined || pass === maxLoudnormPasses) {
         break;
       }

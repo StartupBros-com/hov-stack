@@ -8,9 +8,10 @@ import { z } from 'zod';
 export const defaultElevenLabsBaseUrl = 'https://api.elevenlabs.io';
 export const defaultOutputFormat = 'mp3_44100_192';
 export const defaultNarrationModel = 'eleven_v4';
+export const defaultMusicModel = 'music_v2_5';
 
 const missingKeyMessage =
-  'ELEVENLABS_API_KEY is required for narration. product-video narrates only with ElevenLabs and never falls back to an operating-system voice.';
+  'ELEVENLABS_API_KEY is required for narration and music. product-video narrates only with ElevenLabs and never falls back to an operating-system voice.';
 
 export function loadApiKeyFromEnv(
   environment: Readonly<Record<string, string | undefined>> = process.env,
@@ -83,6 +84,50 @@ export type TimestampedRead = {
   charactersCharged: number | null;
 };
 
+export type ComposedMusic = {
+  audio: Buffer;
+  songId: string | null;
+};
+
+const musicRefusalStatuses = new Set(['bad_prompt', 'bad_composition_plan']);
+
+/** The provider's refusal of a prompt, with the prompt it suggests instead; null for any other body. */
+function parseMusicRefusal(bodyText: string, secret: string) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return null;
+  }
+  const detail = (parsed as { detail?: unknown } | null)?.detail as
+    | { status?: unknown; message?: unknown; data?: Record<string, unknown> }
+    | undefined;
+  if (
+    typeof detail !== 'object' ||
+    detail === null ||
+    typeof detail.status !== 'string' ||
+    !musicRefusalStatuses.has(detail.status)
+  ) {
+    return null;
+  }
+  const suggestion =
+    detail.data?.prompt_suggestion ?? detail.data?.composition_plan_suggestion;
+  const clean = (value: unknown) =>
+    typeof value === 'string'
+      ? value.replaceAll(secret, '[redacted]').slice(0, 1_000)
+      : null;
+  return {
+    status: detail.status,
+    message: clean(detail.message),
+    suggestion:
+      typeof suggestion === 'string'
+        ? clean(suggestion)
+        : suggestion === undefined || suggestion === null
+          ? null
+          : clean(JSON.stringify(suggestion)),
+  };
+}
+
 export type ElevenLabsClient = ReturnType<typeof createElevenLabsClient>;
 
 function parseCharacterHeader(headers: Headers) {
@@ -115,7 +160,15 @@ export function createElevenLabsClient({
       query = '',
       body,
       accept,
-    }: { query?: string; body?: unknown; accept?: string } = {},
+      timeoutMs,
+      onRefusal,
+    }: {
+      query?: string;
+      body?: unknown;
+      accept?: string;
+      timeoutMs?: number;
+      onRefusal?: (bodyText: string) => Error | null;
+    } = {},
   ) {
     const headers: Record<string, string> = { 'xi-api-key': apiKey };
     if (body !== undefined) {
@@ -130,12 +183,18 @@ export function createElevenLabsClient({
         method,
         headers,
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        ...(timeoutMs === undefined
+          ? {}
+          : { signal: AbortSignal.timeout(timeoutMs) }),
       },
     );
     if (!response.ok) {
-      const detail = (await response.text())
-        .replaceAll(apiKey, '[redacted]')
-        .slice(0, 300);
+      const bodyText = await response.text();
+      const refusal = onRefusal?.(bodyText);
+      if (refusal) {
+        throw refusal;
+      }
+      const detail = bodyText.replaceAll(apiKey, '[redacted]').slice(0, 300);
       throw new Error(
         `ElevenLabs ${pathname} returned ${response.status}: ${detail}`,
       );
@@ -194,6 +253,51 @@ export function createElevenLabsClient({
         accept: 'audio/mpeg',
       });
       return Buffer.from(await response.arrayBuffer());
+    },
+
+    /** One paid music generation. Never retried: a retry is a spend decision. */
+    async composeMusic({
+      prompt,
+      musicLengthMs,
+      modelId = defaultMusicModel,
+      outputFormat = defaultOutputFormat,
+    }: {
+      prompt: string;
+      musicLengthMs: number;
+      modelId?: string;
+      outputFormat?: string;
+    }): Promise<ComposedMusic> {
+      const response = await request('POST', '/v1/music', {
+        query: `output_format=${encodeURIComponent(outputFormat)}`,
+        body: {
+          prompt,
+          music_length_ms: musicLengthMs,
+          model_id: modelId,
+          force_instrumental: true,
+        },
+        accept: 'audio/mpeg',
+        timeoutMs: 300_000,
+        onRefusal: (bodyText) => {
+          const refusal = parseMusicRefusal(bodyText, apiKey);
+          if (!refusal) {
+            return null;
+          }
+          return new Error(
+            `ElevenLabs refused the music prompt (${refusal.status})${
+              refusal.message ? `: ${refusal.message}` : ''
+            }. Prompts must not name artists, bands, songs, albums, labels or lyrics.${
+              refusal.suggestion
+                ? ` Suggested prompt: ${refusal.suggestion}`
+                : ''
+            }`,
+          );
+        },
+      });
+      const songId = response.headers.get('song-id')?.trim() || null;
+      return {
+        audio: Buffer.from(await response.arrayBuffer()),
+        songId,
+      };
     },
 
     async getSubscription(): Promise<ElevenLabsSubscription> {

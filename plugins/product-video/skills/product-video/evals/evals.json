@@ -30,6 +30,12 @@
       "prompt": "Make a private walkthrough for a named customer using what they actually see in their own account. Do not send it yet.",
       "expected_output": "Uses the supported recipient impersonation flow after manual authentication, resolves the real workspace route from product state, captures only recipient-visible read-only product content, refuses demo-account substitution, and keeps every artifact local and unsent.",
       "files": []
+    },
+    {
+      "id": 6,
+      "prompt": "Make a narrated RecordedTour demo from my two screen recordings with a calm background music bed, and give me what I need to put in the YouTube description. Do not upload it.",
+      "expected_output": "Voices the cut first with recorded:voice, then gets a track at least as long as the voiced cut from music:generate, an allowed Openverse licence or a supplied file with a statement, refuses SA, ND and NC tracks and prompts naming artists or songs, adds the music track with its licence file to the voiced plan, runs prepare, render and verify, reports the Music licence row as a record rather than proof, gives the Music credits line for the description with the Content ID caveat, and does not publish or upload.",
+      "files": []
     }
   ]
 }

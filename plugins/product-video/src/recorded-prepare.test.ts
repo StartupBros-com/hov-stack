@@ -1,8 +1,17 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 
+import { parseMusicLicence } from './music-licence';
+import { writeMusicLicenceFile } from './music-licence-files';
+import { getRecordedFileSha256, getRecordedRunPaths } from './recorded-files';
 import {
   assertAudioFitsTimeline,
+  prepareRecordedPlan,
   assertSceneWindowsInsideSources,
   buildSourceNormalizationArguments,
   resolvePlanAudioTrack,
@@ -186,4 +195,270 @@ test('plans and manifests without an audio role stay valid and gain none', () =>
   const planJson = samplePlanJson() as { audio: Record<string, unknown>[] };
   planJson.audio[0]!.role = 'voiceover';
   assert.throws(() => parseRecordedPlan(planJson), /role/);
+});
+
+// The music-track tests below run prepare end to end on media synthesised with ffmpeg.
+
+function ffmpeg(args: string[]) {
+  const result = spawnSync('ffmpeg', ['-v', 'error', '-y', ...args], {
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+}
+
+/** Measure what a normalised WAV actually plays at, independent of the code under test. */
+function measure(filePath: string) {
+  const result = spawnSync(
+    'ffmpeg',
+    ['-nostats', '-i', filePath, '-af', 'ebur128=peak=true', '-f', 'null', '-'],
+    { encoding: 'utf8' },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const summary = result.stderr.slice(result.stderr.lastIndexOf('Summary:'));
+  const loudness = /I:\s+(-?[\d.]+) LUFS/.exec(summary);
+  const peak = /Peak:\s+(-?[\d.]+) dBFS/.exec(summary);
+  assert.ok(loudness && peak, summary);
+  return { lufs: Number(loudness[1]), truePeakDb: Number(peak[1]) };
+}
+
+type MusicFixture = {
+  directory: string;
+  runId: string;
+  planPath: string;
+  cleanup: () => Promise<void>;
+};
+
+/**
+ * A 3 s plan (one clip scene) with a narration of two tone bursts and, when
+ * asked, an 8 s music bed, all written to a temporary directory. The run
+ * directory the prepare step creates is removed by `cleanup`.
+ */
+async function createMusicFixture({
+  music,
+  narrationSeconds = 3,
+  licenceFor,
+}: {
+  music: boolean;
+  narrationSeconds?: number;
+  /** Audio file the licence record claims to cover (default: the music file). */
+  licenceFor?: 'other';
+}): Promise<MusicFixture> {
+  const directory = await mkdtemp(path.join(tmpdir(), 'pv-music-'));
+  const runId = `unit-music-${randomUUID().slice(0, 8)}`;
+  ffmpeg([
+    '-f',
+    'lavfi',
+    '-i',
+    'testsrc2=s=320x180:r=30:d=4',
+    '-an',
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p',
+    path.join(directory, 'source.mp4'),
+  ]);
+  const gate = 'between(t,0.5,1.2)+between(t,1.8,2.6)';
+  ffmpeg([
+    '-f',
+    'lavfi',
+    '-i',
+    `sine=f=440:r=48000:d=${narrationSeconds}`,
+    '-af',
+    `volume='0.5*(${gate})':eval=frame,aformat=channel_layouts=stereo`,
+    '-c:a',
+    'pcm_s16le',
+    path.join(directory, 'narration.wav'),
+  ]);
+  const audio: Record<string, unknown>[] = [
+    {
+      id: 'narration',
+      path: 'narration.wav',
+      atMs: 0,
+      volume: 1,
+      role: 'narration',
+    },
+  ];
+  if (music) {
+    ffmpeg([
+      '-f',
+      'lavfi',
+      '-i',
+      'anoisesrc=d=8:c=pink:r=44100:a=0.3',
+      '-ac',
+      '2',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '128k',
+      path.join(directory, 'bed.mp3'),
+    ]);
+    const covered = licenceFor === 'other' ? 'narration.wav' : 'bed.mp3';
+    await writeMusicLicenceFile(
+      path.join(directory, 'bed.licence.json'),
+      parseMusicLicence({
+        schemaVersion: 1,
+        kind: 'music-licence',
+        sha256: await getRecordedFileSha256(path.join(directory, covered)),
+        source: 'supplied',
+        licence: 'supplied',
+        title: 'Synthetic bed',
+        obtainedAt: '2026-12-01T10:00:00.000Z',
+        statement: 'Generated for this test from noise; no third-party work.',
+      }),
+    );
+    audio.push({
+      id: 'bed',
+      path: 'bed.mp3',
+      atMs: 0,
+      volume: 0.5,
+      role: 'music',
+      licence: 'bed.licence.json',
+    });
+  }
+  const base = samplePlanJson() as Record<string, unknown>;
+  const planJson = {
+    schemaVersion: 1,
+    kind: 'recorded-plan',
+    runId,
+    canvas: base.canvas,
+    theme: base.theme,
+    sources: [{ id: 'alpha', path: 'source.mp4' }],
+    audio,
+    scenes: [
+      {
+        kind: 'clip',
+        id: 'only',
+        layout: 'full',
+        durationMs: 3_000,
+        primary: { source: 'alpha', startMs: 0, playbackRate: 1 },
+      },
+    ],
+  };
+  const planPath = path.join(directory, 'plan.json');
+  await writeFile(planPath, JSON.stringify(planJson));
+  return {
+    directory,
+    runId,
+    planPath,
+    cleanup: async () => {
+      await rm(directory, { recursive: true, force: true });
+      await rm(getRecordedRunPaths(runId).runDirectory, {
+        recursive: true,
+        force: true,
+      });
+    },
+  };
+}
+
+test('a music bed longer than the video is trimmed, levelled, and the narration speech is recorded', async () => {
+  const fixture = await createMusicFixture({ music: true });
+  try {
+    const prepared = await prepareRecordedPlan(fixture.planPath);
+    const bed = prepared.manifest.audio.find((track) => track.id === 'bed');
+    const narration = prepared.manifest.audio.find(
+      (track) => track.id === 'narration',
+    );
+    assert.ok(bed && narration);
+
+    // The 8 s file was cut to the 3 s the video has left.
+    assert.ok(
+      Math.abs(bed.durationMs - 3_000) <= 34,
+      `bed is ${bed.durationMs} ms`,
+    );
+    assert.equal(bed.role, 'music');
+    assert.equal(bed.duckDb, 15);
+    assert.equal(bed.licence?.title, 'Synthetic bed');
+    assert.equal(bed.licence?.source, 'supplied');
+
+    // Measured by an independent pass on the WAV the render will play.
+    const run = getRecordedRunPaths(fixture.runId).runDirectory;
+    const played = measure(path.join(run, 'audio-bed.wav'));
+    assert.ok(
+      Math.abs(played.lufs - -16) <= 0.5,
+      `music measures ${played.lufs} LUFS`,
+    );
+    assert.ok(played.truePeakDb <= -2 + 0.1, `peak ${played.truePeakDb} dBFS`);
+    assert.ok(
+      bed.loudnessLufs !== undefined &&
+        Math.abs(bed.loudnessLufs - played.lufs) <= 0.5,
+    );
+    assert.equal(
+      bed.sha256,
+      await getRecordedFileSha256(path.join(run, 'audio-bed.wav')),
+    );
+
+    // Speech frames follow the two bursts (0.5-1.2 s and 1.8-2.6 s at 30 fps).
+    const frames = narration.speechFrames;
+    assert.ok(frames && frames.length === 2, JSON.stringify(frames));
+    const expected = [
+      [15, 36],
+      [54, 78],
+    ];
+    expected.forEach(([from, to], index) => {
+      const [gotFrom, gotTo] = frames[index]!;
+      assert.ok(Math.abs(gotFrom - from!) <= 2, `from ${gotFrom}`);
+      assert.ok(Math.abs(gotTo - to!) <= 2, `to ${gotTo}`);
+    });
+    assert.equal(bed.speechFrames, undefined);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('without a music track no speech frames are computed', async () => {
+  const fixture = await createMusicFixture({ music: false });
+  try {
+    const prepared = await prepareRecordedPlan(fixture.planPath);
+    assert.equal(prepared.manifest.audio[0]?.speechFrames, undefined);
+    assert.equal(prepared.manifest.audio[0]?.licence, undefined);
+    assert.equal(prepared.manifest.audio[0]?.duckDb, undefined);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('a licence record written for other audio is refused and leaves no run behind', async () => {
+  const fixture = await createMusicFixture({
+    music: true,
+    licenceFor: 'other',
+  });
+  try {
+    await assert.rejects(
+      () => prepareRecordedPlan(fixture.planPath),
+      /audio\.1\.licence: the licence record belongs to another file/,
+    );
+    await assert.rejects(() =>
+      access(getRecordedRunPaths(fixture.runId).runDirectory),
+    );
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('only music is trimmed: a narration longer than the video is still refused', async () => {
+  const fixture = await createMusicFixture({
+    music: false,
+    narrationSeconds: 6,
+  });
+  try {
+    await assert.rejects(
+      () => prepareRecordedPlan(fixture.planPath),
+      /audio\.0\.atMs.*refusing to clip/,
+    );
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('a music track whose licence file is missing is refused before any media work', async () => {
+  const fixture = await createMusicFixture({ music: true });
+  try {
+    await rm(path.join(fixture.directory, 'bed.licence.json'));
+    await assert.rejects(
+      () => prepareRecordedPlan(fixture.planPath),
+      /audio\.1\.licence/,
+    );
+  } finally {
+    await fixture.cleanup();
+  }
 });

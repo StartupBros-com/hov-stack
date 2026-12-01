@@ -31,6 +31,7 @@ import {
   recordedTextSizes,
   splitEmphasis,
 } from './recorded-layout';
+import { buildMusicGain, defaultMusicDuckDb } from './music-mix';
 import { getActiveRecordedCaptions } from './recorded-timeline';
 
 export type RecordedTourProps = {
@@ -437,6 +438,9 @@ function ClipScene({
 }
 
 export function RecordedTour({ manifest }: RecordedTourProps) {
+  const speechFrames = manifest.audio
+    .filter((track) => track.role === 'narration')
+    .flatMap((track) => track.speechFrames ?? []);
   return (
     <AbsoluteFill style={{ background: manifest.theme.background }}>
       {manifest.scenes.map((scene) => (
@@ -457,15 +461,43 @@ export function RecordedTour({ manifest }: RecordedTourProps) {
           )}
         </Sequence>
       ))}
-      {manifest.audio.map((track) => (
-        <Sequence
-          key={track.id}
-          from={track.atFrame}
-          name={`audio-${track.id}`}
-        >
-          <Audio src={staticFile(track.asset)} volume={track.volume} />
-        </Sequence>
-      ))}
+      {manifest.audio.map((track) => {
+        if (track.role !== 'music') {
+          return (
+            <Sequence
+              key={track.id}
+              from={track.atFrame}
+              name={`audio-${track.id}`}
+            >
+              <Audio src={staticFile(track.asset)} volume={track.volume} />
+            </Sequence>
+          );
+        }
+        const durationFrames = Math.max(
+          1,
+          Math.round((track.durationMs * manifest.canvas.fps) / 1_000),
+        );
+        return (
+          <Sequence
+            key={track.id}
+            durationInFrames={durationFrames}
+            from={track.atFrame}
+            name={`audio-${track.id}`}
+          >
+            <Audio
+              src={staticFile(track.asset)}
+              volume={buildMusicGain({
+                atFrame: track.atFrame,
+                duckDb: track.duckDb ?? defaultMusicDuckDb,
+                durationFrames,
+                fps: manifest.canvas.fps,
+                speechFrames,
+                volume: track.volume,
+              })}
+            />
+          </Sequence>
+        );
+      })}
     </AbsoluteFill>
   );
 }
