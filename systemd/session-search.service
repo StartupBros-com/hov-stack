@@ -3,7 +3,8 @@ Description=session-search: index what the session archive gained since the last
 Documentation=https://github.com/StartupBros-com/hov-stack
 
 # A run exits 1 when a stored transcript no longer decodes, the index backend
-# failed, or the disk is below the free-space floor with transcripts waiting.
+# failed, the disk is below the free-space floor with transcripts waiting, or
+# the run left the index holding less than it found (shrank=1).
 # Each of those means searches are going stale, so each pages (once per hour at
 # most, the alert's per-unit cooldown).
 OnFailure=harness-unit-failure-alert@%n.service
