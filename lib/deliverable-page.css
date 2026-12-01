@@ -264,6 +264,7 @@ body.k-page { font-size: 19px; line-height: 1.45; }
 .k-fanin { display: grid; grid-template-columns: 1fr; gap: 0.4rem; margin-bottom: 1.1rem; }
 .k-fan-ins { display: grid; grid-auto-rows: 1fr; }
 .k-fan-in { display: flex; flex-direction: column; justify-content: center; margin-block: 0.3rem; border: 2px solid var(--tone, var(--muted)); border-radius: 22px; padding: 0.5rem 0.7rem; text-align: center; min-width: 0; }
+.k-fan-in.t-plain { border-style: dashed; } /* the odd one out among the things that lead in */
 .k-fan-in b, .k-fan-out b { display: block; font-size: 0.95rem; line-height: 1.25; overflow-wrap: break-word; }
 .k-fan-in span { display: block; color: var(--muted); font-size: 0.9rem; }
 .k-fan-lines { position: relative; text-align: center; font-size: 1.6rem; line-height: 1; color: var(--muted); }
