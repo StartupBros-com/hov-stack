@@ -707,6 +707,95 @@ test('peer-loop-guard gate: path-exact, skips without node, hands node every byt
   } finally { rmTmp(base); }
 });
 
+// pgrep-self-match-guard stdin gate (#995): the launcher literals must be MENTION's.
+
+const PSG_JS = path.resolve(__dirname, '..', 'PreToolUse', 'pgrep-self-match-guard.js');
+const PSG_ARM_RE = / {2}\*\/PreToolUse\/pgrep-self-match-guard\.js\)\n {4}if _hn_read; then\n {6}case \$_hn_buf in\n {8}(.*)\) _hn_stdin=1 ;;\n {8}\*\) exit 0 ;;\n {6}esac\n {4}fi\n {4};;\n/;
+
+function psgArm() {
+  const arm = fs.readFileSync(LAUNCHER, 'utf8').match(PSG_ARM_RE);
+  assert.ok(arm, 'launcher pgrep-self-match-guard arm not found in its expected shape');
+  return arm[1].split(' | ').map((p) => p.replace(/^\*'/, '').replace(/'\*$/, ''));
+}
+
+test('pgrep-self-match-guard gate drift: the launcher literals are MENTION\'s, and nothing reaches an effect before it', () => {
+  const js = fs.readFileSync(PSG_JS, 'utf8');
+  const { MENTION } = require(PSG_JS);
+  // MENTION is flagless (case-sensitive) and each top-level alternative is a plain literal.
+  assert.strictEqual(MENTION.flags, '');
+  const literals = topLevelAlternatives(MENTION.source);
+  assert.deepStrictEqual(literals, ['pgrep', 'pkill', 'pidwait']);
+  assert.deepStrictEqual(psgArm(), [...literals, ...escapePrefixes(literals)]);
+  // run(): parse -> Bash -> command -> setDenyContext (a setter) -> the MENTION test; every effect sits after it.
+  const run = js.slice(js.indexOf('function run(rawInput) {'));
+  const gate = '    if (!MENTION.test(command)) return rawInput;\n';
+  assert.ok(run.includes(gate), 'run() no longer tests MENTION first: the launcher gate is invalid, remove or re-derive it');
+  const head = run.slice(0, run.indexOf(gate));
+  assert.ok(head.startsWith("function run(rawInput) {\n  try {\n    const input = JSON.parse(rawInput);\n    if (input.tool_name !== 'Bash') return rawInput;\n    const command = input.tool_input?.command;\n    if (typeof command !== 'string') return rawInput;\n"),
+    'pgrep-self-match-guard.js run() no longer opens parse -> Bash -> command');
+  assert.ok(!/\b(deny|process\.env|writeHookOutput|fs\.|spawnSync|selfMatches|refusal)\b/.test(head.replace(/setDenyContext\(\{[\s\S]*?\}\);/, '')), 'only setDenyContext sits before the MENTION test');
+  // Entry: stdin to the 1 MiB cap, run() output through the quiet writer, exit 0.
+  assert.ok(js.includes('if (data.length < 1024 * 1024) data += chunk;'));
+  assert.ok(js.includes('writeHookOutput(run(data), data);\n    process.exit(0);'));
+});
+
+test('pgrep-self-match-guard gate: the predicate never skips a payload whose DECODED command MENTION accepts (randomised spellings)', () => {
+  const pats = psgArm();
+  const { MENTION } = require(PSG_JS);
+  let seed = 995;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+  const cmds = ['pgrep -f x', 'until ! pgrep -f "a b"; do sleep 5; done', 'pkill -9 -f x', '/usr/bin/pidwait -f x', 'kill $(pgrep -f x)',
+    'ps aux | grep -v pgrep', 'PGREP -f x', 'Pkill -f x', 'pgre p', 'pkil l', 'pidwai t', 'ls', 'echo hello', 'kill -0 42'];
+  const spell = (s) => {
+    let out = '';
+    for (const ch of s) {
+      const enc = JSON.stringify(ch).slice(1, -1);
+      if (rnd() < 0.05 && ch.charCodeAt(0) < 0x10000) { const h = ch.charCodeAt(0).toString(16).padStart(4, '0'); out += `\\u${rnd() < 0.5 ? h : h.toUpperCase()}`; } else out += enc;
+    }
+    assert.strictEqual(JSON.parse(`"${out}"`), s);
+    return out;
+  };
+  let acts = 0; let skipped = 0;
+  for (let i = 0; i < 6000; i += 1) {
+    const command = cmds[Math.floor(rnd() * cmds.length)];
+    const raw = `{"session_id":"s","transcript_path":"/h/.claude/projects/x/abc.jsonl","tool_name":"Bash","tool_input":{"command":"${spell(command)}","description":"${spell(rnd() < 0.3 ? 'unrelated' : '')}"}}`;
+    const hit = MENTION.test(JSON.parse(raw).tool_input.command);
+    const runs = pats.some((p) => raw.includes(p));
+    if (hit) acts += 1;
+    if (!runs) skipped += 1;
+    if (hit) assert.ok(runs, `skipped a payload MENTION accepts: ${raw}`);
+  }
+  assert.ok(acts > 1000 && skipped > 300, `degenerate sample: ${acts} act, ${skipped} skip`);
+});
+
+test('pgrep-self-match-guard gate: path-exact, skips without node, hands node every byte otherwise', () => {
+  const base = mkTmp('node-hook-psggate-');
+  try {
+    const dir = path.join(base, 'real');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'node'), '#!/bin/sh\nprintf "[%s]" "$(cat; echo x)"\n', { mode: 0o755 });
+    const env = { ...buildEnv(), PATH: `${dir}:/usr/bin:/bin` };
+    const run = (script, input) => spawnSync('/bin/sh', [LAUNCHER, script], { env, input, encoding: 'utf8' });
+    const hook = '/x/PreToolUse/pgrep-self-match-guard.js';
+    assert.strictEqual(run(hook, '{"tool_input":{"command":"ls"}}\n').stdout, '');
+    assert.strictEqual(run(hook, '{"tool_input":{"command":"ls"}}\n').status, 0);
+    for (const raw of ['{"c":"pgrep -f x"}\n\n\n', '{"c":"pkill -f x"}', '{"c":"/usr/bin/pidwait -f x"}', '{"d":"pgrep"}']) {
+      assert.strictEqual(run(hook, raw).stdout, `[${raw}x]`, raw);
+    }
+    for (const esc of ['\\u0070grep -f x', 'pg\\u0072ep', 'pkil\\u006c', 'pid\\u0077ait', 'p\\u0069dwait', 'pgre\\u0070']) {
+      const raw = `{"c":"${esc}"}`;
+      assert.strictEqual(run(hook, raw).stdout, `[${raw}x]`, esc);
+    }
+    // Case matters: MENTION is case-sensitive, so these cannot act and are skipped.
+    assert.strictEqual(run(hook, '{"c":"PGREP -f x PKILL Pidwait"}').stdout, '');
+    assert.strictEqual(run(hook, '{"p":"\\u001b[0m \\u000a \\u0009 \\u0020 \\u003a"}').stdout, '');
+    assert.strictEqual(run(hook, '{"c":"pgre p","d":"pkil l","e":"pidwai t"}').stdout, '');
+    for (const other of ['/x/PreToolUse/pgrep-self-match-guard.json', '/x/PostToolUse/pgrep-self-match-guard.js', 'pgrep-self-match-guard.js', '/x/PreToolUse/not-pgrep-self-match-guard.js']) {
+      assert.strictEqual(run(other, '{"c":"ls"}').stdout, '[{"c":"ls"}x]', other);
+    }
+  } finally { rmTmp(base); }
+});
+
 // ---------------------------------------------------------------------------
 // Fail open (#414 items 1 and 3): a gate runs only when it can read stdin and finds its tool;
 // otherwise node starts on the untouched stdin, the command the hook ran before the launcher.
@@ -733,6 +822,7 @@ function gatedArms(base) {
     ['settings-guard', [`${hooks}/PreToolUse/settings-guard.js`], '{"tool_input":{"file_path":"/a/b.js"}}\n'],
     ['runner-guard', [`${hooks}/PreToolUse/runner-guard.js`], ls],
     ['peer-loop-guard', [`${hooks}/PreToolUse/peer-loop-guard.js`], ls],
+    ['pgrep-self-match-guard', [`${hooks}/PreToolUse/pgrep-self-match-guard.js`], ls],
     ['auto-format', [`${hooks}/run-with-flags.js`, 'post:edit:format', 'PostToolUse/auto-format.js', 'standard,strict'], '{"tool_input":{"file_path":"/a/b.md"}}\n'],
   ];
 }
