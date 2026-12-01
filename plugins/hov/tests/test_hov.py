@@ -1182,9 +1182,8 @@ class HovCase(HovFixture):
         self.assertIsNone(self.tool_hook(cmd))
         self.assertEqual(runs(), 1, "the tool call ran no listing")
         self.assertEqual(self.session_row(), known, "and wrote nothing")
-        elapsed, errors = self.locked_hook("PostToolUse", tool_name="Bash", tool_input={"command": "true"})
-        self.assertLess(elapsed, 1.5, "it waited for a lock it does not need")
-        self.assertEqual(errors, 0)
+        _, errors = self.locked_hook("PostToolUse", tool_name="Bash", tool_input={"command": "true"})
+        self.assertEqual(errors, 0, "it waited for a lock it does not need, and gave up")
         self.assertIsNone(self.tool_hook(cmd, cwd="/tmp/moved"))
         self.assertEqual((runs(), self.session_row()[1]), (1, "/tmp/moved"), "a changed directory is recorded, with no listing")
         # Planted negative: a prompt at the same moment does look the name up, as it always did.
@@ -1228,6 +1227,28 @@ class HovCase(HovFixture):
         self.assertIsNone(self.tool_hook(cmd))
         self.assertEqual(runs(), before, "delivered mail asks nothing more")
 
+    def test_mail_from_the_session_that_took_this_sessions_old_title_is_delivered_by_the_next_tool_call(self):
+        """Two titles change hands mid-turn: this session is retitled, another takes its old title and writes to the
+        new one. By the stale cache the sender's name is one of this session's own, so a check that left out mail
+        "sent by one of my names" left out exactly this mail (found in review of 0.1.17, before its release). The
+        check reads no cached name: direct mail nobody has been handed or read asks, whoever sent it."""
+        cmd, listing, runs = self.counted_listing([ALPHA, BETA])
+        self.known_session(cmd)
+        self.known_session(cmd, SID_B, "beta")
+        listing.write_text(json.dumps([{**ALPHA, "name": "alpha renamed"}, {**BETA, "name": "alpha"}]))
+        self.lapse_lookup(SID_B)
+        self.hov("send", "--to", "alpha renamed", "from the old title's new holder",
+                 env_extra={"CLAUDE_CODE_SESSION_ID": SID_B, "HOV_AGENTS_CMD": cmd})
+        self.assertEqual(self.mailbox("SELECT from_name, to_name FROM messages"), [("alpha", "alpha renamed")])
+        self.assertEqual(self.session_row()[0], "alpha", "this session's cache still holds the sender's name")
+        self.lapse_lookup(SID_A)
+        before = runs()
+        out = self.tool_hook(cmd)
+        self.assertEqual(runs() - before, 1)
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("from the old title's new holder", ctx)
+        self.assertIn('<hov-mail host="testhost" to="alpha renamed" count="1">', ctx)
+
     def test_mail_for_a_name_nobody_holds_costs_each_session_one_lookup(self):
         """Mail can stand undelivered for good (a typo, a session that ended). Each message asks each session once:
         an answered lookup records the newest message it is good for, and only mail stored after that asks again."""
@@ -1252,7 +1273,7 @@ class HovCase(HovFixture):
         before = runs()
         self.assertIsNone(self.tool_hook(cmd))
         self.assertIsNone(self.tool_hook(cmd))
-        self.assertEqual(runs() - before, 1, "new mail asks once more, and the interval still holds")
+        self.assertEqual(runs() - before, 1, "new mail asks once more, and the record then covers it")
 
     def test_a_listing_that_did_not_answer_leaves_the_mail_asking(self):
         """A lookup whose listing failed has not checked the name, so it records nothing: the same mail asks again
@@ -1297,9 +1318,10 @@ class HovCase(HovFixture):
         self.assertIn("for the title's new holder", json.dumps(out))
         self.assertEqual(self.mailbox("SELECT session_id FROM deliveries"), [(SID_B,)])
 
-    def test_mail_the_session_sent_or_another_session_has_does_not_ask_for_a_lookup(self):
-        """Only mail that could be this session's under a title the cache has not seen asks: not what the session
-        sent itself, not what another session was handed, not what somebody read."""
+    def test_mail_another_session_has_or_somebody_read_does_not_ask_for_a_lookup(self):
+        """Only mail that could still be this session's under a title the cache has not seen asks: not what another
+        session was handed, not what somebody read, not mail for another host. Mail still waiting on this host does,
+        whoever sent it and whichever host form it names."""
         cmd, _, runs = self.counted_listing([ALPHA, BETA])
         self.known_session(cmd)
 
@@ -1309,10 +1331,6 @@ class HovCase(HovFixture):
             before = runs()
             return before, self.tool_hook(cmd), runs()
 
-        self.hov("send", "--to", "gamma", "from alpha itself", env_extra={"CLAUDE_CODE_SESSION_ID": SID_A, "HOV_AGENTS_CMD": cmd})
-        self.assertEqual(self.mailbox("SELECT from_name, to_name FROM messages"), [("alpha", "gamma")])
-        before, out, after = asked()
-        self.assertEqual((out, after - before), (None, 0), "its own outbound mail")
         self.hov("send", "--as", "ceo", "--to", "beta", "handed over", env_extra={"HOV_AGENTS_CMD": cmd})
         self.assertIn("(1 new, from testhost:ceo)", json.dumps(self.tool_hook(cmd, SID_B, mode="bypassPermissions")))
         self.assertEqual(self.mailbox("SELECT count(*) FROM deliveries")[0][0], 1)
@@ -1329,10 +1347,20 @@ class HovCase(HovFixture):
         self.assertEqual(self.mailbox("SELECT to_host FROM messages WHERE body='for another host'"), [("elsewhere",)])
         before, out, after = asked()
         self.assertEqual((out, after - before), (None, 0), "mail for another host")
-        # Planted negative: the same kind of mail, from another sender and still waiting, does ask.
+        # Planted negatives: mail still waiting on this host does ask, once each.
         self.hov("send", "--as", "ceo", "--to", "gamma", "still waiting", env_extra={"HOV_AGENTS_CMD": cmd})
         before, out, after = asked()
         self.assertEqual((out, after - before), (None, 1))
+        self.hov("send", "--as", "ceo", "--to", "*:gamma", "for the name on any host", env_extra={"HOV_AGENTS_CMD": cmd})
+        self.assertEqual(self.mailbox("SELECT to_host FROM messages WHERE body='for the name on any host'"), [("*",)])
+        before, out, after = asked()
+        self.assertEqual((out, after - before), (None, 1), "mail to a name on any host")
+        self.hov("send", "--to", "gamma", "from alpha itself", env_extra={"CLAUDE_CODE_SESSION_ID": SID_A, "HOV_AGENTS_CMD": cmd})
+        self.assertEqual(self.mailbox("SELECT from_name FROM messages WHERE body='from alpha itself'"), [("alpha",)])
+        before, out, after = asked()
+        self.assertEqual((out, after - before), (None, 1), "its own outbound mail, which no cached name leaves out")
+        before, out, after = asked()
+        self.assertEqual((out, after - before), (None, 0), "and none of them twice")
 
     def test_the_tool_hooks_mail_check_reads_only_the_messages_stored_since_its_record(self):
         """The check runs on every tool call, so its cost must not grow with the mailbox: it walks the messages
@@ -1403,31 +1431,103 @@ class HovCase(HovFixture):
                     self.assertEqual(mod.agents_listing(timeout=0.5), want)
                     self.assertEqual(mod.agents_rows(timeout=0.5), want[0])
 
-    def test_a_lookup_with_nothing_new_to_record_takes_the_write_lock_once(self):
-        """A lookup claims under the write lock, as it always did. Recording the newest message its name is good for
-        is a second write, made only when a message has been stored since the last record, so a lookup that finds
-        the same name with no new mail in the mailbox does not wait for the lock again after its listing."""
+    def test_a_message_stored_while_the_listing_runs_is_not_covered_by_the_record(self):
+        """The record is the newest message at the lookup's claim, read before the listing starts. A message stored
+        while the listing runs may be for a title that listing did not show, so the record must stop short of it
+        and the next tool call must ask again."""
         with self.hov_module() as mod:
-            con, peer = mod.db(busy_ms=50), mod.db()
+            con, peer = mod.db(), mod.db()
             try:
-                mod.agents_listing = lambda: ([ALPHA], True)
-                self.assertEqual(mod.resolve_session(con, SID_A, None, True), "alpha")
+                stored = {"before": self.store_message(peer, "before")}
 
-                def listing_while_a_peer_writes():
-                    peer.execute("BEGIN IMMEDIATE")  # held until the lookup has returned
+                def listing_while_mail_arrives():
+                    stored["during"] = self.store_message(peer, "during")
                     return [ALPHA], True
 
-                mod.agents_listing = listing_while_a_peer_writes
+                mod.agents_listing = listing_while_mail_arrives
                 self.assertEqual(mod.resolve_session(con, SID_A, None, True), "alpha")
-                peer.rollback()
-                # Planted negative: once a message has been stored, the lookup has a newer record to write.
-                self.store_message(peer, "stored-since")
-                with self.assertRaises(sqlite3.OperationalError):
-                    mod.resolve_session(con, SID_A, None, True)
-                peer.rollback()
+                self.assertGreater(stored["during"], stored["before"])
+                record = "SELECT as_of FROM name_checks WHERE session_id=?"
+                self.assertEqual(con.execute(record, (SID_A,)).fetchone()[0], stored["before"])
+                me = mod.whoami(con, None, session_id=SID_A, lazy=True)
+                self.assertEqual(mod.name_matters(con, me, False), "mail")
+                mod.agents_listing = lambda: ([ALPHA], True)
+                self.assertEqual(mod.resolve_session(con, SID_A, None, True), "alpha")
+                self.assertEqual(con.execute(record, (SID_A,)).fetchone()[0], stored["during"])
+                self.assertIsNone(mod.name_matters(con, me, False), "a lookup that ran after it covers it")
             finally:
                 con.close()
                 peer.close()
+
+    def test_the_record_of_a_lookup_never_waits_for_the_write_lock(self):
+        """A lookup claims under the write lock, as it always did. Recording the newest message its name is good for
+        is a second write. It is made only when a message has been stored since the last record, and it only saves a
+        later lookup, so on its own it does not wait for a lock another process holds and does not fail its caller:
+        as first written it did both (found in review of 0.1.17, before its release), so a locked mailbox failed
+        the whole hook after a lookup that changed nothing, where 0.1.16 wrote nothing. A changed name is still
+        written under the lock, waiting for it as before."""
+        with self.hov_module() as mod:
+            con, peer = mod.db(), mod.db()
+            record = "SELECT as_of FROM name_checks WHERE session_id=?"
+            log = self.state / "hov.log"
+
+            def unrecorded():
+                return [ln.split(" ", 1)[1] for ln in log.read_text().splitlines() if " lookup-unrecorded " in ln]
+
+            def listing_while_a_peer_writes():
+                peer.execute("BEGIN IMMEDIATE")  # held until the lookup has returned
+                return [ALPHA], True
+
+            try:
+                mod.agents_listing = lambda: ([ALPHA], True)
+                self.assertEqual(mod.resolve_session(con, SID_A, None, True), "alpha")
+                self.assertEqual(con.execute(record, (SID_A,)).fetchone()[0], 0)
+                mod.agents_listing = listing_while_a_peer_writes
+                self.assertEqual(mod.resolve_session(con, SID_A, None, True), "alpha")
+                peer.rollback()
+                self.assertEqual(unrecorded(), [], "with nothing new to record, the lookup did not try to write")
+                stored = self.store_message(peer, "stored-since")
+                began = time.monotonic()
+                self.assertEqual(mod.resolve_session(con, SID_A, None, True), "alpha")
+                waited = time.monotonic() - began
+                peer.rollback()
+                self.assertEqual(unrecorded(), [f"lookup-unrecorded session={SID_A} err=database is locked"])
+                self.assertLess(waited, 2.5, "this connection waits 5 s for the lock, and the record must not")
+                self.assertEqual(con.execute("PRAGMA busy_timeout").fetchone()[0], 5000, "its wait is put back")
+                self.assertEqual(con.execute(record, (SID_A,)).fetchone()[0], 0, "the record stands where it was")
+                mod.agents_listing = lambda: ([ALPHA], True)
+                self.assertEqual(mod.resolve_session(con, SID_A, None, True), "alpha")
+                self.assertEqual(con.execute(record, (SID_A,)).fetchone()[0], stored, "written once the lock is free")
+                self.assertEqual(len(unrecorded()), 1)
+                # Planted negative: a changed name is not left unwritten. It waits for the lock and fails as before.
+                impatient = mod.db(busy_ms=50)
+                try:
+                    mod.agents_listing = lambda: (peer.execute("BEGIN IMMEDIATE"), ([{**ALPHA, "name": "alpha renamed"}], True))[1]
+                    with self.assertRaises(sqlite3.OperationalError):
+                        mod.resolve_session(impatient, SID_A, None, True)
+                    peer.rollback()
+                finally:
+                    impatient.close()
+            finally:
+                con.close()
+                peer.close()
+
+    def test_the_lookup_line_names_a_command_as_cli_and_times_its_listing(self):
+        """The count on issue 975 reads these lines: `by` tells a tool call's lookup from a command's, and `ms` is how
+        long the caller waited for the listing."""
+        cmd, _, _ = self.counted_listing([ALPHA])
+        self.hov("whoami", env_extra={"CLAUDE_CODE_SESSION_ID": SID_A, "HOV_AGENTS_CMD": cmd})
+        self.assertRegex(self.lookup_lines()[-1], rf"^lookup by=cli session={SID_A} ms=\d+ answered=1 changed=1$")
+        with self.hov_module() as mod:
+            con = mod.db()
+            try:
+                mod.agents_listing = lambda: (time.sleep(0.3), ([ALPHA], True))[1]
+                self.assertEqual(mod.resolve_session(con, SID_A, None, True), "alpha")
+            finally:
+                con.close()
+        took = int(self.lookup_lines()[-1].split(" ms=")[1].split(" ")[0])
+        self.assertGreaterEqual(took, 300)
+        self.assertLess(took, 30_000, "milliseconds, not a finer unit")
 
     SLOW_SYNC_C = """
 #define _GNU_SOURCE
