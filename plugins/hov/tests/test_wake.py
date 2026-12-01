@@ -211,6 +211,14 @@ class WakeCase(HovFixture):
         self.assertEqual(self.count("wake-expired"), 1)
         self.assertEqual(self.count("wake-fire"), 0)
 
+    def test_the_watchers_name_lookup_is_logged_as_its_own(self):
+        """The watcher starts after the turn, in the background, so nothing waits for the listing it runs: its
+        lookups are logged apart from the ones a tool call or a prompt waited for (0.1.17)."""
+        p = self.arm()
+        self.assertRegex(self.log(), rf" lookup by=wake session={SID_A} ms=\d+ answered=1 changed=1\n")
+        self.send("alpha")
+        self.assertEqual(self.finish(p)[0], 2)
+
     def test_the_watcher_arms_when_its_runner_leaves_stdin_open(self):
         t = time.monotonic()
         p = self.arm(hold_stdin=True)
