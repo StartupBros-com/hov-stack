@@ -162,11 +162,15 @@ pages written for the operator on the reference host between 2026-11-26 and 2026
 shown with `open-deliverable` and 2 were written with a page-writing skill loaded.
 
 **Blocks.** A Markdown page can be built from ready-made parts, written as fenced code blocks
-whose first word names the part: `stats`, `bars`, `trend`, `flow`, `verdict`, `compare`, `ask`,
-`svg` and `fold`. `open-deliverable --kit` prints the list with one example
+whose first word names the part: `stats`, `bars`, `trend`, `flow`, `fanin`, `verdict`,
+`compare`, `ask`, `svg` and `fold`. `open-deliverable --kit` prints the list with one example
 (`lib/deliverable-blocks.txt`). A page that uses one is drawn as a designed page: each
-second-level heading becomes a card, the title is set large, and the outline is dropped. A page
-that uses none renders exactly as before. The page policy does not change: no script, nothing
+second-level heading becomes a card, the title is set large, and the outline is dropped. On
+such a page a heading written `## bad: The catch | It noticed.` gets a small tag above its
+headline, three or more short numbered items are drawn as chips, rows written after an `svg`
+block's closing tag become captions in equal columns under the drawing, and the path of the
+source moves from the top of the page to its foot. A page that uses none gets none of this:
+its markup is the same as before, and only the stylesheet embedded in it has grown. The page policy does not change: no script, nothing
 loaded from the network. An `svg` block is rebuilt from an allowlist of shapes and attributes,
 so a drawing cannot carry a script, a link or a remote reference; to show SVG source as text,
 put it in an `xml` fence.
