@@ -159,7 +159,9 @@ class FrontEndTests(unittest.TestCase):
         if stdin is not None:
             sys.stdin = io.StringIO(stdin)
         try:
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            # The same environment locally as in CI: a Claude Code shell names its own session, which search leaves out.
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                    mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}):
                 try:
                     code = S.main(["--store", cls.store, "--index", cls.index_dir, "--backend", str(BACKEND), *args])
                 except SystemExit as e:
