@@ -33,6 +33,7 @@ import {
   getFrameCheckFailures,
   getFrameCheckRows,
   isEmptyFrame,
+  measureOpeningSteps,
   readRenderFrameGray,
 } from '../recorded-frame-checks';
 import { loadValidatedRecordedManifest } from '../recorded-manifest';
@@ -67,11 +68,13 @@ contact sheet. The verifier checks provenance, the normalized sources, H264/yuv4
 48kHz audio stream, the decoded frame count and duration, the loudness of the whole mix when a
 track has role "narration" (-16 +/- 1.5 LUFS integrated, true peak at most -1.0 dBTP), and then compares the pixels of
 every clip against the exact source frame the plan says it shows (SSIM of the blurred gray
-images at 20, 50 and 80 percent of each clip). A mismatch fails. Footage that is static at a
-probe point cannot prove timing and is reported as "timing not proven" (timingProven: false),
-never as a pass. It also fails a render whose first or last frame is a flat background (open
-on content, hold content on the last frame) and a manifest that leaves an empty caption slot
-(a gap over one frame and under one second between two captions of one scene).
+images at 20, 50 and 80 percent of each clip). A mismatch fails. A probe proves timing only
+when it beats distinct source frames immediately before and after the expected frame.
+Otherwise timing is reported as "timing not proven" (timingProven: false). It also fails a
+render whose first or last frame is a flat background (open on content, hold content on the
+last frame), a render whose frame 0 is a one-frame glitch (frame 0 to 1 changes far more than
+frame 1 to 2; render again), and a manifest that leaves an empty caption slot (a gap over one
+frame and under one second between two captions of one scene).
 `;
 
 const recordedFilePrefix = 'recorded-tour';
@@ -249,7 +252,8 @@ says is shown there, as SSIM of the two gray images after a ${frameMatchBlurSigm
 source frame is the same picture as n when no gray pixel differs from it by more than ${sourceChangeLevel} levels; such a
 frame may tie or edge past n on codec noise. A neighbour that differs in the source and scores more than ${frameMatchNeighbourMargin}
 higher is a mismatch; one scoring within ${frameMatchNeighbourMargin} of n means the render cannot separate the two, so that point is
-"not discriminating". When every neighbour is the same picture the point cannot prove timing either.
+"not discriminating". To prove exact timing, both immediate source frames (n-1 and n+1) must differ from n
+and score more than ${frameMatchNeighbourMargin} lower. More distant frames cannot supply missing timing proof.
 Regions drawn over the video (captions, a heading chip in full layout) are blacked out in both images.
 
 | Scene | Point | Output frame F | Source frame n | S(n) | Best neighbour | Outcome |
@@ -258,7 +262,7 @@ ${matchRows || '| - | - | - | - | - | - | - |'}
 
 ${
   notProven.length > 0
-    ? `Timing not proven (the footage is static at these points, so no frame can be told from its neighbours): ${[
+    ? `Timing not proven (the available source neighbours do not establish the exact frame): ${[
         ...new Set(
           notProven.map(
             (result) => `${result.sceneId} at frame ${result.outputFrame}`,
@@ -421,10 +425,12 @@ async function main() {
   }
 
   const { fps } = manifest.canvas;
+  const openingFrames = [0, 1, 2]
+    .filter((frame) => frame < manifest.durationFrames)
+    .map((frame) => readRenderFrameGray(inputPath, frameSeekMs(frame, fps)));
   const frameChecks: FrameChecks = {
-    firstFrameEmpty: isEmptyFrame(
-      readRenderFrameGray(inputPath, frameSeekMs(0, fps)),
-    ),
+    firstFrameEmpty: isEmptyFrame(openingFrames[0] ?? new Uint8Array(0)),
+    openingSteps: measureOpeningSteps(openingFrames),
     lastFrameEmpty: isEmptyFrame(
       readRenderFrameGray(
         inputPath,

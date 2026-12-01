@@ -1,0 +1,1 @@
+- Search past agent sessions with `{script} search "<words>"` before redoing work: `{script} show <ref>` prints the transcript around a hit, and `{script} status` says what is indexed and what is still waiting.

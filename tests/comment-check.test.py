@@ -308,6 +308,10 @@ class Extract(Base):
             self.assertEqual([(u["line"], u["text"]) for u in units], [(4, "# why the retry is safe")], repr(above))
         units = cc.units_from_diff(head + " a = 1\r\n c = 3\r\n b = 2\r\n+# why the retry is safe\r\n")
         self.assertEqual([(u["line"], u["text"]) for u in units], [(4, "# why the retry is safe")])
+        # git's "\ No newline at end of file" marker is not a line of the file.
+        nonl = ("diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -1,2 +1,4 @@\n a = 1\n-b = 2\n"
+                "\\ No newline at end of file\n+b = 2\n+c = 3\n+# why the retry is safe\n")
+        self.assertEqual([(u["line"], u["text"]) for u in cc.units_from_diff(nonl)], [(4, "# why the retry is safe")])
 
     def test_directive_filter_spares_prose(self):
         cc = load_module()
@@ -323,6 +327,68 @@ class Extract(Base):
         trailing = {"kind": "trailing", "text": "import os  # noqa: F401", "file": "x.py"}
         self.assertTrue(cc.tool_directive(trailing))
         self.assertEqual(cc.comment_part(trailing), "# noqa: F401")
+
+    def test_a_shell_heredoc_body_is_not_a_comment(self):
+        # Issue #1000: a Markdown heading or a rule line a script writes through a heredoc read as a comment.
+        cc = load_module()
+        diff = textwrap.dedent("""\
+            diff --git a/t.sh b/t.sh
+            new file mode 100644
+            --- /dev/null
+            +++ b/t.sh
+            @@ -0,0 +1,20 @@
+            +cat > out.md <<'MD'
+            +# Title
+            +
+            +# ----------
+            +MD
+            +# why the fixture has two headings
+            +x=1 # one-based
+            +	cat <<-EOF
+            +	# indented body
+            +	EOF
+            +grep -c '#' <<< "# a here-string is one line"
+            +# after the here-string
+            +n=$((1 << 3)) # a shift opens no heredoc
+            +# after the shift
+            +cat <<A <<"B"
+            +# body of A
+            +A
+            +# body of B
+            +B
+            +# after both
+            +echo "a << b" > out.txt
+            +# after a quoted <<
+            +cat > bin/gh <<'STUB'
+            +#!/usr/bin/env bash
+            +# a stub script's own comment is read
+            +STUB
+            """)
+        units = cc.units_from_diff(diff)
+        self.assertEqual([(u["line"], u["text"]) for u in units], [
+            (6, "# why the fixture has two headings"), (7, "x=1 # one-based"), (12, "# after the here-string"),
+            (13, "n=$((1 << 3)) # a shift opens no heredoc"), (14, "# after the shift"), (20, "# after both"),
+            (22, "# after a quoted <<"), (25, "# a stub script's own comment is read")])
+
+    def test_a_heredoc_is_followed_through_unchanged_lines_and_only_in_shell(self):
+        cc = load_module()
+        shell = textwrap.dedent("""\
+            diff --git a/gen.sh b/gen.sh
+            --- a/gen.sh
+            +++ b/gen.sh
+            @@ -1,4 +1,6 @@
+             cat > page.md <<'MD'
+             # Weekly check
+            +## good: only a tone word here
+            +# =====
+             MD
+            +# the page has one heading per tone
+             echo done
+            """)
+        self.assertEqual([(u["line"], u["text"]) for u in cc.units_from_diff(shell)],
+                         [(6, "# the page has one heading per tone")])
+        python = shell.replace("gen.sh", "gen.py")
+        self.assertEqual([u["line"] for u in cc.units_from_diff(python)], [3, 6])
 
     def test_comment_marker_inside_a_string_is_code(self):
         cc = load_module()

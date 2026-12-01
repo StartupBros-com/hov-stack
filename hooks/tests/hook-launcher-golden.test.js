@@ -206,6 +206,12 @@ add(RG, 'runner-guard: ssh-wrapped stop denied', 'deny', { payload: () => bash(`
 add(RG, 'runner-guard: systemctl status allowed', 'quiet', { payload: () => bash(`systemctl status ${UNIT}`) });
 add(RG, 'runner-guard: other unit restart allowed', 'quiet', { payload: () => bash('sudo systemctl restart nginx') });
 
+const PSG = 'PreToolUse/pgrep-self-match-guard.js';
+add(PSG, 'pgrep-self-match: a wait loop on its own pattern denied', 'deny', { payload: () => bash('until ! pgrep -f zzqq-golden >/dev/null; do sleep 5; done') });
+add(PSG, 'pgrep-self-match: pkill -f denied', 'deny', { payload: () => bash('pkill -f zzqq-golden') });
+add(PSG, 'pgrep-self-match: -A allowed', 'quiet', { payload: () => bash('pgrep -A -f zzqq-golden') });
+add(PSG, 'pgrep-self-match: pgrep -x allowed', 'quiet', { payload: () => bash('pgrep -x zzqq-golden') });
+
 // peer-loop-guard fixture: one transcript whose last user record is a peer message carrying a 19-hop chain
 // in which one session token appears 10 times, so the hop rule refuses a native send from that turn.
 const PLG = 'PreToolUse/peer-loop-guard.js';
@@ -1813,6 +1819,135 @@ test('PLANTED NEGATIVE PLG-11: a gate that tests `hov send` (one space) instead 
     (spec) => spec.expect !== 'quiet' && spec.raw.includes('send') && !spec.raw.includes('hov send') && !PLG_PATS.slice(1).some((p) => plgPatHit(p, spec.raw)), 3);
 });
 
+// pgrep-self-match-guard (#995): same model as the runner-guard section. Its gate passes stdin holding
+// `pgrep`, `pkill`, `pidwait`, or a JSON escape prefix of one of their letters (\u006 d e g i k l,
+// \u007 p r t w). Every deny pattern holds a token no process has (zzqq), so it can only match the
+// shell that would run it.
+
+const PSGG = 'PreToolUse/pgrep-self-match-guard.js';
+const PSG_CASES = [];
+const addPsg = (name, expect, skips, payload, extra = {}) => PSG_CASES.push({ name, expect, skips, payload, ...extra });
+const PSG_P = 'pgrep -f zzqq-golden';
+
+// Self-matching invocations deny.
+const PSG_DENY = [
+  PSG_P, 'until ! pgrep -f "zzqq-a run-4" >/dev/null; do sleep 5; done', 'while pgrep -f zzqq; do sleep 1; done',
+  'pkill -f zzqq', 'pkill -9 -f zzqq', 'pkill -TERM -f zzqq', 'pidwait -f zzqq', '/usr/bin/pgrep -f zzqq', '/usr/bin/pkill -f zzqq',
+  'kill $(pgrep -f zzqq)', 'echo "$(pgrep -f zzqq)"', "bash -c 'pgrep -f zzqq'", "sh -c 'until ! pgrep -f zzqq; do sleep 1; done'",
+  'sudo pkill -f zzqq', 'timeout 60 pidwait -f zzqq', 'nohup pkill -f zzqq', 'env A=1 pgrep -f zzqq', 'pgrep -f "zzqq-c|zzqq-d"',
+  'pgrep -fx ".*zzqq.*"', 'pgrep -i -f ZZQQ', 'pgrep -af zzqq', 'pgrep -a -f zzqq', 'pgrep -c -f zzqq', 'ls; pgrep -f zzqq',
+  'cd /tmp && pgrep -f zzqq', 'pgrep -f zzqq | head', 'if pgrep -f zzqq; then echo up; fi', "eval 'pgrep -f zzqq'",
+  'watch -n 5 pgrep -f zzqq', "bash <<'EOF'\npgrep -f zzqq\nEOF", 'pgrep -g 0 -f zzqq', 'pgrep -f "[z]zqq-c|zzqq-d"',
+];
+for (const c of PSG_DENY) addPsg(`deny: ${JSON.stringify(c)}`, 'deny', false, bashRaw(c));
+addPsg('deny: JSON.stringify spelling', 'deny', false, JSON.stringify({ session_id: 'golden-bg-0001', tool_name: 'Bash', tool_input: { command: PSG_P } }));
+addPsg('deny: pretty-printed JSON', 'deny', false, JSON.stringify({ session_id: 'golden-bg-0001', tool_name: 'Bash', tool_input: { command: PSG_P } }, null, 2));
+addPsg('deny: trailing newlines (3)', 'deny', false, `${bashRaw(PSG_P)}\n\n\n`);
+addPsg('deny: leading and trailing whitespace', 'deny', false, `\n  ${bashRaw(PSG_P)} \t\n`);
+addPsg('deny: with a description', 'deny', false, bashRaw(PSG_P, { desc: 'Wait for the job' }));
+addPsg('deny: non-ASCII description', 'deny', false, bashRaw(PSG_P, { desc: 'héllo ☃' }));
+addPsg('deny: escaped key name (comm\\u0061nd) with a plain value', 'deny', false, `${BASH_HEAD},"tool_name":"Bash","tool_input":{"comm\\u0061nd":"${PSG_P}"}}`);
+addPsg('deny: escaped tool_name (B\\u0061sh) with a plain command', 'deny', false, `${BASH_HEAD},"tool_name":"B\\u0061sh","tool_input":{"command":"${PSG_P}"}}`);
+addPsg('deny: duplicate tool_name key, Bash last', 'deny', false, `${BASH_HEAD},"tool_name":"Read","tool_name":"Bash","tool_input":{"command":"${PSG_P}"}}`);
+addPsg('deny: escaped slashes in the command', 'deny', false, bashRawBody('\\/usr\\/bin\\/pgrep -f zzqq'));
+for (const [word, cmd] of [['pgrep', PSG_P], ['pkill', 'pkill -f zzqq-golden'], ['pidwait', 'pidwait -f zzqq-golden']]) {
+  for (let i = 0; i < word.length; i += 1) addPsg(`escaped char ${i} (${cmd[i]}) of "${word}" denies`, 'deny', false, bashRawBody(bgEscapeAt(cmd, i)));
+  addPsg(`every character of "${cmd}" escaped denies`, 'deny', false, bashRawBody(bgEscapeAll(cmd)));
+  addPsg(`every character of "${cmd}" escaped, uppercase hex denies`, 'deny', false, bashRawBody(bgEscapeAll(cmd, true)));
+}
+addPsg('only-escape: g (\\u0067) of pgrep denies', 'deny', false, bashRawBody('p\\u0067rep -f zzqq'));
+addPsg('only-escape: p (\\u0070) of pgrep denies', 'deny', false, bashRawBody('\\u0070grep -f zzqq'));
+
+// A literal is present but nothing matches its own shell, or the override is set: quiet.
+for (const c of ['pgrep -A -f zzqq', 'pgrep -fA zzqq', 'pkill -A -f zzqq', 'pgrep -v -f zzqq', 'pgrep -P 1 -f zzqq', 'pgrep -x zzqq', 'pgrep zzqq',
+  'pgrep -f "[z]zqq"', 'pgrep -f "^/usr/bin/zzqq"', 'pgrep -f "$PAT"', "ssh host-01 'pgrep -f zzqq'", 'echo pgrep', 'man pkill', 'command -v pidwait',
+  "cat > w.sh <<'EOF'\npgrep -f zzqq\nEOF", 'pgrep -f "["', 'ALLOW_PGREP_SELF_MATCH=1 pgrep -f zzqq']) {
+  addPsg(`literal present, no act: ${JSON.stringify(c)}`, 'quiet', false, bashRaw(c));
+}
+addPsg('override in the environment: quiet', 'quiet', false, bashRaw(PSG_P), { env: { ALLOW_PGREP_SELF_MATCH: '1' } });
+addPsg('description-only literal (command ls)', 'quiet', false, bashRaw('ls', { desc: 'then pgrep -f zzqq' }));
+addPsg('literal only in cwd', 'quiet', false, bashRaw('ls', { head: BASH_HEAD.replace('"cwd":"/tmp/golden"', '"cwd":"/home/u/SITES/pgrep-lab"') }));
+addPsg('literal only in the transcript path', 'quiet', false, bashRaw('ls', { head: BASH_HEAD.replace('golden-bg-0001.jsonl', 'pkill-session.jsonl') }));
+addPsg('non-Bash tool carrying a pgrep: quiet', 'quiet', false, bashRaw(PSG_P, { tool: 'Edit' }));
+addPsg('Read of a file named pgrep: quiet', 'quiet', false, '{"tool_name":"Read","tool_input":{"file_path":"/usr/bin/pgrep"}}');
+addPsg('no tool_name, pgrep command: quiet', 'quiet', false, `{"tool_input":{"command":"${PSG_P}"}}`);
+addPsg('command is an array holding a pgrep: quiet', 'quiet', false, `${BASH_HEAD},"tool_name":"Bash","tool_input":{"command":["${PSG_P}"]}}`);
+addPsg('JSON string holding a pgrep: quiet', 'quiet', false, `"${PSG_P}"`);
+addPsg('malformed JSON, with a pgrep: quiet', 'quiet', false, `{"tool_name":"Bash","tool_input":{"command":"${PSG_P}"`);
+addPsg('raw NUL byte inside a pgrep (invalid JSON): quiet', 'quiet', false, `{"tool_name":"Bash","tool_input":{"command":"${PSG_P}\u0000"}}`);
+
+// With no literal anywhere the gate must skip node (quiet, exit 0, empty stderr).
+for (const c of ['ls -la', 'echo hello', 'git status', 'pnpm test', 'gh pr view 5', 'ps aux', 'kill -0 4242', 'kill 4242', 'cat package.json',
+  'PGREP -f zzqq', 'Pkill -f zzqq', 'pgre p -f zzqq', 'pkil l zzqq', 'pidwai t', 'journalctl -n 5', 'while kill -0 4242; do sleep 5; done']) {
+  addPsg(`no literal: ${c}`, 'quiet', true, bashRaw(c));
+}
+addPsg('no literal, real-shape head with description', 'quiet', true, bashRaw('pnpm build', { desc: 'Build the workspace' }));
+addPsg('no literal, JSON.stringify spelling', 'quiet', true, JSON.stringify({ session_id: 'golden-bg-0003', cwd: '/tmp/golden', tool_name: 'Bash', tool_input: { command: 'ls' } }));
+addPsg('no literal, pretty-printed', 'quiet', true, JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'ls' } }, null, 2));
+addPsg('ANSI escape (\\u001b) in the command: quiet', 'quiet', true, bashRawBody('printf \\u001b[31mred\\u001b[0m'));
+addPsg('short escapes (\\n \\t \\" \\\\) only: quiet', 'quiet', true, bashRawBody('echo l1\\nl2\\t\\"q\\" \\\\ end'));
+addPsg('escape that is not a literal letter (\\u0000-\\u003f): quiet', 'quiet', true, bashRawBody('echo \\u0007\\u0008\\u000b\\u001f\\u0020\\u003a'));
+addPsg('non-ASCII, no literal: quiet', 'quiet', true, JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'echo héllo ☃ \u{1F600}' } }));
+addPsg('trailing newlines (3), no literal: quiet', 'quiet', true, `${bashRaw('ls')}\n\n\n`);
+addPsg('200 KB command, no literal: quiet', 'quiet', true, bashRaw(`echo ${'y'.repeat(200 * 1024)}`));
+addPsg('Read of a file, no literal: quiet', 'quiet', true, '{"tool_name":"Read","tool_input":{"file_path":"/a/b.js"}}');
+addPsg('malformed JSON, no literal: quiet', 'quiet', true, '{not json');
+addPsg('empty stdin: quiet', 'quiet', true, '');
+addPsg('only a newline: quiet', 'quiet', true, '\n');
+addPsg('JSON null: quiet', 'quiet', true, 'null');
+addPsg('JSON array: quiet', 'quiet', true, '[]');
+addPsg('raw NUL byte, no literal (invalid JSON): quiet', 'quiet', true, '{"tool_name":"Bash","tool_input":{"command":"ls\u0000"}}');
+addPsg('raw \\001 byte, no literal (invalid JSON): quiet', 'quiet', true, '{"tool_name":"Bash","tool_input":{"command":"ls\u0001"}}');
+
+// Payloads over the 1 MiB accumulate cap.
+const psgBig = 'y'.repeat(2 * bgMiB);
+addPsg('2 MiB command, no trigger: quiet', 'quiet', true, bashRaw(`echo ${psgBig}`));
+addPsg('2 MiB command, pgrep BEFORE the cap (truncated, invalid JSON): quiet', 'quiet', false, `{"tool_name":"Bash","tool_input":{"command":"${PSG_P}; echo ${psgBig}"},"cwd":"/tmp/golden"}`);
+addPsg('2 MiB command, pgrep AFTER the cap (node never sees it): quiet', 'quiet', false, `{"tool_name":"Bash","tool_input":{"command":"echo ${psgBig}; ${PSG_P}"}}`);
+
+const psgSec = bashGateSection({ hook: PSGG, label: 'pgrep-self-match-guard', cases: PSG_CASES });
+bashGateTests(psgSec, { minCases: 120, minDecisive: 60, minSkips: 30, decisive: BG_DECISIVE });
+
+const PSG_ARM_LINE_RE = /( {2}\*\/PreToolUse\/pgrep-self-match-guard\.js\)\n[\s\S]*? {6}case \$_hn_buf in\n {8})(.*)(\) _hn_stdin=1 ;;)/;
+const PSG_PATS = ["*'pgrep'*", "*'pkill'*", "*'pidwait'*", "*'\\u006'*", "*'\\u007'*"];
+const psgPatHit = (p, raw) => raw.includes(p.replace(/^\*'/, '').replace(/'\*$/, ''));
+const psgMutate = (pats) => (s) => s.replace(PSG_ARM_LINE_RE, (m, a, b, c) => `${a}${pats.join(' | ')}${c}`);
+
+test('pgrep-self-match-guard gate: the launcher carries exactly the five expected patterns', () => {
+  assert.deepStrictEqual(LAUNCHER_SRC.match(PSG_ARM_LINE_RE)[2].split(' | '), PSG_PATS);
+});
+
+PSG_PATS.forEach((pat, idx) => {
+  test(`PLANTED NEGATIVE PSG-${idx + 1}: dropping the pattern ${pat} is red on every case that only that pattern lets through`, (t) => {
+    const rest = PSG_PATS.filter((p) => p !== pat);
+    psgSec.planted(t, `without ${pat}`, psgMutate(rest),
+      (spec) => spec.expect !== 'quiet' && psgPatHit(pat, spec.raw) && !rest.some((p) => psgPatHit(p, spec.raw)), 1);
+  });
+});
+
+test('PLANTED NEGATIVE PSG-6: a gate with the plain literals only (no \\u escape prefixes) is red on every escaped-spelling case', (t) => {
+  psgSec.planted(t, 'no escape prefixes', psgMutate(PSG_PATS.slice(0, 3)),
+    (spec) => spec.expect !== 'quiet' && !PSG_PATS.slice(0, 3).some((p) => psgPatHit(p, spec.raw)), 15);
+});
+
+test('PLANTED NEGATIVE PSG-7: a gate that drops stdin before node is red on every decisive case', (t) => {
+  psgSec.planted(t, 'dropping gate', (s) => s.split('printf \'%s\' "$_hn_buf" |').join('printf \'\' |'),
+    (spec) => BG_DECISIVE.has(spec.expect) && !spec.skips, 60);
+});
+
+test('PLANTED NEGATIVE PSG-8: a gate that never skips cannot hide behind the seam exclusion (skip cases must see 0 beats)', (t) => {
+  psgSec.planted(t, 'never-skipping gate', psgMutate(['*']), (spec) => spec.skips, 30);
+});
+
+test('PLANTED NEGATIVE PSG-9: a gate that skips everything is red on every decisive case', (t) => {
+  psgSec.planted(t, 'always-skipping gate', psgMutate(["*'__never__'*"]), (spec) => BG_DECISIVE.has(spec.expect), 60);
+});
+
+test('PLANTED NEGATIVE PSG-10: a gate that tests `pgrep -f` instead of `pgrep` is red on the -i/-a/-c/-x spellings', (t) => {
+  psgSec.planted(t, 'pgrep-dash-f gate', psgMutate(["*'pgrep -f'*", ...PSG_PATS.slice(1)]),
+    (spec) => spec.expect !== 'quiet' && spec.raw.includes('pgrep') && !spec.raw.includes('pgrep -f') && !PSG_PATS.slice(1).some((p) => psgPatHit(p, spec.raw)), 4);
+});
+
 // ---------------------------------------------------------------------------
 // Fail open (#414 items 1 and 3), real hooks and real node. With fd 0 closed, and with a PATH that
 // holds node but no tr or cat, no gate can run, so each gated registration must answer exactly as
@@ -1831,6 +1966,8 @@ const FO_CASES = [
   { key: RG, name: 'runner-guard on ls', payload: () => bash('ls'), nodeOnly: 'quiet' },
   { key: PLG, name: 'peer-loop-guard on a SendMessage from a 19-hop turn', payload: () => sendMsg(PLG_SOCK), nodeOnly: 'deny' },
   { key: PLG, name: 'peer-loop-guard on ls', payload: () => bash('ls'), nodeOnly: 'quiet' },
+  { key: PSG, name: 'pgrep-self-match-guard on a self-matching wait', payload: () => bash('until ! pgrep -f zzqq-golden; do sleep 5; done'), nodeOnly: 'deny' },
+  { key: PSG, name: 'pgrep-self-match-guard on ls', payload: () => bash('ls'), nodeOnly: 'quiet' },
   { key: AF, name: 'auto-format on a .ts write', payload: (fx) => ({ session_id: 'golden-fo-01', tool_name: 'Write', tool_input: { file_path: path.join(fx.cwd, 'zz.ts'), content: 'x' } }) },
   { key: AF, name: 'auto-format on a .md write', payload: () => ({ session_id: 'golden-fo-01', tool_name: 'Write', tool_input: { file_path: '/a/b.md', content: 'x' } }), nodeOnly: 'quiet' },
 ];
@@ -1864,7 +2001,7 @@ function foCompare(mode) {
 }
 
 test('fail open: every gated registration has a case here, and nothing else does', () => {
-  const gated = [LG, SGG, RG, AF, PLG];
+  const gated = [LG, SGG, RG, AF, PLG, PSG];
   assert.deepStrictEqual([...new Set(FO_CASES.map((c) => c.key))].sort(), [...gated].sort());
   for (const k of gated) commandFor(seedHooks(), k);
 });
