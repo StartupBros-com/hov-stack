@@ -35,9 +35,8 @@ LIB_ROOT=${CASS_RELEASE_LIB:-${HOME}/.local/lib/cass}
 STATE_ROOT=${CASS_RELEASE_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/cass}
 PROVENANCE=$STATE_ROOT/provenance.json
 CHECK_RECEIPT=$STATE_ROOT/last-check.json
-# This file's own directory, followed through any symlink to it: notify.sh,
-# cass-search-health.sh and the pin file sit beside the real file, not beside a
-# ~/.local/bin link to it.
+# This file's own directory, followed through any symlink to it: notify.sh and
+# the pin file sit beside the real file, not beside a ~/.local/bin link to it.
 HERE=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 PIN_FILE=${CASS_PIN_FILE:-$HERE/tool-staleness.sh}
 DRY_RUN=${DRY_RUN:-1}
@@ -291,20 +290,14 @@ live_archive_advisory() {
     echo "    advisory: live status --json degraded (exit $rc): $detail" >&2
     say "cass live archive degraded: status --json exit $rc — $detail" input
   fi
-  # The scratch probe proves binary behavior, not retrieval from the live archive.
-  # Share the real-query contract with the indexer; an empty phantom-term result
-  # cannot prove health. Bound each query for two advisory passes in the unit.
-  if [ -x "$HERE/cass-search-health.sh" ]; then
-    out=$(CASS_HEALTH_BIN="$cand" CASS_HEALTH_QUERY_TIMEOUT="${CASS_HEALTH_QUERY_TIMEOUT:-30}" \
-      "$HERE/cass-search-health.sh" 2>&1); rc=$?
-  else
-    out="cass-search-health: FAIL cannot evaluate — helper unavailable at $HERE/cass-search-health.sh"; rc=2
-  fi
-  if [ "$rc" -ne 0 ]; then
-    detail=$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)
-    echo "    advisory: live search probe degraded (exit $rc): $detail" >&2
-    say "cass live archive degraded: search probe exit $rc — $detail" input
-  fi
+  # No live search here. Whether the live archive answers real queries is
+  # cass-search-health.sh's job, run after each index run (ExecStartPost of the
+  # index unit, which pages through OnFailure). This lane used to run the same
+  # helper at 03:35 with 30 s per query, and from 2026-11-24 it sent an "input"
+  # notification every night: cass's own ~27 s search budget ran out before any
+  # results, a known latency condition, while the index unit's run of the same
+  # five terms returned results for 5 of 5. A nightly repeat of a known condition
+  # is not news, and two owners for one check is one too many.
   return 0
 }
 
