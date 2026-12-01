@@ -345,6 +345,8 @@ body.k-page { font-size: 19px; line-height: 1.45; }
   .k-svg.k-icon { width: 4rem; margin-right: 0.8rem; }
   .k-panel > .k-icon ~ * { margin-left: 4.8rem; }
   .k-stat { --big-max: 3.6rem; }
+  .k-bar { grid-template-columns: 1fr auto; row-gap: 0.2rem; }
+  .k-bar-label { grid-column: 1 / -1; }
   .k-ask { gap: 0.7rem; padding: 0.9rem; }
   .k-num { width: 2rem; height: 2rem; font-size: 1rem; }
 }

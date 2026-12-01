@@ -69,14 +69,15 @@ if ! command -v node >/dev/null 2>&1; then
 else
   # 5. The help text states the limits the code uses, and the parts list names every block the
   #    renderer draws. Either can drift silently otherwise: agents read both before writing.
-  limits=$(node -e 'const r = require(process.argv[1]); const L = r.LIMITS; console.log([L.words, L.lead, L.wordsBeforePicture, L.cols, L.rows, L.bigChars].join(" ")); console.log(r.BLOCK_NAMES.join(" "))' "$RENDER")
-  read -r L_WORDS L_LEAD L_PIC L_COLS L_ROWS L_BIG <<<"$(sed -n 1p <<<"$limits")"
+  limits=$(node -e 'const r = require(process.argv[1]); const L = r.LIMITS; console.log([L.words, L.lead, L.wordsBeforePicture, L.cols, L.rows, L.bigChars, r.STAT_WHO_CHARS].join(" ")); console.log(r.BLOCK_NAMES.join(" "))' "$RENDER")
+  read -r L_WORDS L_LEAD L_PIC L_COLS L_ROWS L_BIG L_WHO <<<"$(sed -n 1p <<<"$limits")"
   flat=$(tr -d '#' <<<"$help" | tr '\n' ' ' | tr -s ' ')
   has "$flat" "at most $L_WORDS words showing" && has "$flat" "within the first $L_LEAD," && has "$flat" "passes $L_PIC words" \
     && has "$flat" "at most $L_COLS columns and $L_ROWS rows" && ok || bad "--help does not state the limits in LIMITS ($limits)"
   kflat=$(tr '\n' ' ' <<<"$kit" | tr -s ' ')
   has "$kflat" "$L_WORDS words showing, the answer within the first $L_LEAD, a picture once past $L_PIC words, tables of at most $L_COLS columns and $L_ROWS rows" \
     && has "$kflat" "at most $L_BIG characters" && ok || bad "--kit does not state the limits in LIMITS ($limits)"
+  has "$kflat" "a name runs to $L_WHO characters" && ok || bad "--kit does not state how long a name above a big number may be ($L_WHO)"
   for b in $(sed -n 2p <<<"$limits"); do
     has "$kit" "  \`\`\`$b " && ok || bad "the renderer draws a $b block that --kit does not list"
   done
@@ -445,6 +446,7 @@ MD
 ```stats
 good: 12 | a label with no name
 bad: 7 | A name that runs on far too long to sit above: the rest
+3 | Index: seconds a night
 ```
 
 ## Retry | backoff, in one heading
@@ -478,6 +480,7 @@ MD
   [ -n "$quiet" ] && lacks "$quiet" 'k-tag' && lacks "$quiet" 'k-eyebrow' && ok || bad "a heading without both a tone word and a | was split"
   has "$quiet" '<h2 id="retry-backoff-in-one-heading">Retry | backoff, in one heading</h2>' && has "$quiet" '<h2 id="good-only-a-tone-word-here">good: only a tone word here</h2>' && ok || bad "a heading was not left as written"
   lacks "$quiet" 'k-who' && has "$quiet" '<div class="k-what">A name that runs on far too long to sit above: the rest</div>' && ok || bad "a label with no short name got one"
+  lacks "$quiet" 'k-who' && has "$quiet" '<div class="k-what">Index: seconds a night</div>' && ok || bad "one name too long for its stats block did not leave the block's other labels as written"
   lacks "$quiet" 'k-chips' && has "$quiet" '<ol start="3">' && ok || bad "a list that is not short, one-line and numbered from 1 was drawn as chips"
   lacks "$quiet" 'data-block="fanin"' && ok || bad "a fanin with one line leading in was drawn"
   out=$("$BIN" --measure "$tmp/quiet.md" 2>&1)

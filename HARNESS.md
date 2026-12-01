@@ -32,6 +32,8 @@ expand eagerly into every session's context).
   Plugin skills are not demotable through `skillOverrides` (only the whole plugin,
   which a repo's `.claude/settings.json` `enabledPlugins` can switch off per project),
   so they stay auto-firing. Demoted skills worth reaching for on purpose:
+  - Pages for the operator: `/big-picture` (one page built from the page parts that
+    `open-deliverable --kit` lists; harness-only, in `skills-stack/`).
   - SaaS work: `/saas-customer-analytics`, `/seo-for-saas-businesses`.
   - Security ladder: `/security-review` (built-in, quick diff pass), then
     `/pro-gate` (terminal cross-model gate).
@@ -72,6 +74,13 @@ Hook registrations are cached when a Claude session starts, and a later `setting
 Retired 2026-10-17 (merge-and-end; fleet removed by dotfiles#1872). Only `lib/pr-owner-state.sh` remains, sourced by `wt-sweep.sh` and `pro-gate-loop.sh`.
 
 The author's plugin marketplace has one carve-out: a bot repin PR there skips review and merges on its required checks (operator ruling 2026-10-15), and since the marketplace's reconciler requests auto-merge itself on a bot PR whose diff is exactly the card it computed, nothing on this host runs for the normal case. For a repin PR left open, the author dispatches the marketplace's `repin-reconcile.yml` or runs `~/.claude/scripts/marketplace-repin-merge.sh <pr>`. That script is specific to the author's marketplace and bot (both are hardcoded at its top): it merges only a PR by that bot that changes nothing but `source.sha` and `metadata.{version,releaseId,releaseTag}` of existing plugin entries with every required check green at the exact head, then confirms main's card, and refuses if main's ruleset stops requiring the 'Pinned sources' check. Main has a merge queue, so the merge command only queues the PR; the script waits up to 30 minutes (`--queue-wait`) for the queue to land it, and refuses if the PR leaves the queue unmerged. Exit 3 means merge requested but unconfirmed, a PR still queued when that wait ran out included: check the PR and main's card before re-running. Copy changes and person-opened repins take the ordinary merge-and-end path.
+
+This repository's own pin PRs have a second carve-out (owner's ruling 2026-12-01). `release-pins-refresh.yml` opens them as the marketplace bot to move the gh, uv, cass or jsm rows of hov-setup's `install-release.sh`. Auto-merge stays off on them, because that script runs on every customer machine. An agent may merge one after two checks of its own at the PR head:
+
+1. Every changed sha256 equals the one in that release's checksum list from the publisher. For gh that is `gh_<V>_checksums.txt`, for uv `sha256.sum`, and for cass and jsm `SHA256SUMS`. jsm's list is served from the same host as its downloads, so it proves less.
+2. Each moved tool installs from the PR's script into a scratch home, with `HOV_SETUP_BIN_DIR=<tmp>/bin HOV_SETUP_STATE_DIR=<tmp>/state bash plugins/hov-stack/skills/hov-setup/scripts/install-release.sh <tool> --force`, and the installed program prints the new version. This runs on the agent's own platform only; the other platforms rest on check 1.
+
+Note both results in a PR comment, then run `gh pr merge <pr> --squash`, which only queues the PR. Leave the `HOV_PINS_AUTO_MERGE` variable unset: it lands the PR with neither check.
 
 Ordinary `claude-loop.sh` and `pro-gate-loop.sh` roots targeting the local HoV Router endpoint on port 8788 select `fable` rather than inheriting the operator's picker model. Before #597 they selected the gateway's Auto lane (`claude-bccf-quality-auto`), which StartupBros-com/hov-router#816 retires. `lib/headless-gateway-model.sh` leaves explicit process and scoped settings model/role pins (including `ANTHROPIC_DEFAULT_FABLE_MODEL`), account-selection headers, alternate provider selectors and other destinations unchanged, and opts out on ambiguous scoped settings. It keeps the operator's `[1m]` context opt-in, giving `fable[1m]`. Claude Code stays the client and resolves `fable` to its current Fable, so a new Fable release needs no edit here, and Claude Code's advisor, which the Auto lane switched off, is expected to stay on; the gateway owns quota admission and rotates across the accounts that serve that model unchanged. No eligible capacity is a non-success: a router whose accounts cannot serve Fable fails these runs, so set `ANTHROPIC_DEFAULT_FABLE_MODEL` or `ANTHROPIC_MODEL` in the environment to opt out.
 
