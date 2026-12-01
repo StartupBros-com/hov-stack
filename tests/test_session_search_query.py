@@ -763,6 +763,12 @@ class FormatTests(unittest.TestCase):
             os.environ["SESSION_SEARCH_DIR"] = "/tmp/elsewhere-for-test"
             self.assertEqual(S.default_index(), "/tmp/elsewhere-for-test")
 
+    def test_help_names_the_default_index_folder(self):
+        folder = "${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3"
+        self.assertIn("Index: $SESSION_SEARCH_DIR, else " + folder + ".", S.__doc__)
+        index_help = next(a.help for a in S.build_parser()._actions if a.dest == "index")
+        self.assertIn(folder + ")", index_help)
+
 
 if __name__ == "__main__":
     unittest.main()

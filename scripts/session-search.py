@@ -56,7 +56,7 @@ again, newest capture first, within the same budgets as any run. Until that has
 finished, a search finds only what has been indexed again. A backend with no
 `check` command is never taken for stale.
 
-Index: $SESSION_SEARCH_DIR, else ${XDG_DATA_HOME:-~/.local/share}/session-search.
+Index: $SESSION_SEARCH_DIR, else ${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3.
 Store: --store, else session-archive.py's own default.
 Environment: SESSION_SEARCH_MAX_SECONDS, SESSION_SEARCH_MAX_BYTES,
 SESSION_SEARCH_BATCH_BYTES, SESSION_SEARCH_MIN_FREE_BYTES, SESSION_SEARCH_BACKEND.
@@ -1168,7 +1168,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="session-search.py", description=__doc__.split("\n\n")[0])
     parser.add_argument("--store", default=None, help="archive folder (default: session-archive.py's own)")
     parser.add_argument("--index", default=None, help="index folder (default: $SESSION_SEARCH_DIR, else "
-                        "${XDG_DATA_HOME:-~/.local/share}/session-search)")
+                        "${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3)")
     parser.add_argument("--backend", default=None, help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
     index = sub.add_parser("index", help="one run: index what the archive gained")
