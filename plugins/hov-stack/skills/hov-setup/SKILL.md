@@ -260,7 +260,8 @@ Ready means both succeed. `gh auth status` fails when nobody is signed in.
 
    Where gh cannot open a browser (WSL, a server over ssh), it prints `Failed opening a web browser`, sometimes with `xdg-open: no method available`, and keeps waiting. Tell the user that is expected: they open github.com/login/device themselves, enter the code, and leave the line running until it says they are logged in.
 3. Run the check.
-4. Updates: as in Step 4's "Updates" paragraph.
+4. Usage reports: once the check passes, offer this once. Each time gh runs, it sends GitHub a short report. The report holds the command and the names of its options, never what was typed after them or what came back. It also holds gh's version, the operating system, a random ID for this computer, and which AI agent ran it. Ask: "gh tells GitHub which of its commands you use, not what's in them. Want that off? It changes nothing else." On a yes, run `gh config set telemetry disabled`; `gh config get telemetry` then prints `disabled`. On a no, leave it. Their GitHub sign-in stays as GitHub set it either way.
+5. Updates: as in Step 4's "Updates" paragraph.
 
 ### vercel
 
