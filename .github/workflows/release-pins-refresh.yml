@@ -40,14 +40,16 @@ name: Release pins refresh
 # Auto-merge is OFF by default, because install-release.sh runs on every customer
 # machine. The code-owner-review ruleset exempts the marketplace bot whatever its PR
 # changes, and an auto-merge the bot requests merges as the bot, so a requested
-# auto-merge would skip the owner's review. With auto-merge off, the PR waits until
-# the owner merges it. Setting the repository variable HOV_PINS_AUTO_MERGE=true makes
-# repin-land.sh request auto-merge after its proof, and the PR then lands without the
-# owner. Turning the variable off again makes the next run cancel a request the bot
-# made on the open PR; a request a person made stays. The require-ci ruleset has no bypass, so GitHub still waits for every
-# required check. That includes Pinned sources' re-verify of the new table only while
-# the repository variable HOV_SOURCES_PUBLIC is true: the job is skipped otherwise,
-# and a skipped job counts as a passed check.
+# auto-merge would skip the owner's review. With auto-merge off, the PR waits for the
+# owner, or for an agent on the owner's host that has run the two checks in HARNESS.md
+# "PR ownership" (owner's ruling 2026-12-01). Setting the repository variable
+# HOV_PINS_AUTO_MERGE=true makes repin-land.sh request auto-merge after its proof, and
+# the PR then lands without the owner. Turning the variable off again makes the next
+# run cancel a request the bot made on the open PR; a request a person made stays. The
+# require-ci ruleset has no bypass, so GitHub still waits for every required check.
+# That includes Pinned sources' re-verify of the new table only while the repository
+# variable HOV_SOURCES_PUBLIC is true: the job is skipped otherwise, and a skipped job
+# counts as a passed check.
 #
 # This workflow never bumps plugins/hov-stack/VERSION. A VERSION bump is a release,
 # and a release announces to customers; people on a checkout get the new table
