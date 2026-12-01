@@ -115,6 +115,46 @@ A report that does come out as Markdown is still readable: the viewer below rend
 Markdown page built from the page blocks is rendered to a designed page, which is what the
 sentence asks for ("Page blocks and the measured line" below).
 
+### When a page is written at all
+
+The sentence above says what a page must be. Until 2026-12-01 nothing said when to write one.
+On the reference host, 13 designed pages were written for the operator between 2026-11-26 and
+2026-11-30: the operator started 2 with a slash command, a skill told the agent to write 2, and
+nobody asked for the other 9. So the line now opens with two more sentences:
+
+> Answer in the reply. Write a page only when asked for one (a report or explainer counts), or
+> when a picture carries the answer.
+
+Their wording is measured as well, on the rig above (bare `claude -p` sessions, every run served
+claude-opus-5-5, two runs per task). Twelve invented tasks in three groups: four ask for a report
+or an explainer by name, three ask for a file for another agent, five ask a question and name no
+page. The pass rules were written before the runs.
+
+| Line 15 opened with | Report asked for: made a page | File for an agent: written | No page asked: made a page |
+|---|---|---|---|
+| nothing (the line as it stood) | 8 of 8 | 6 of 6 | 0 of 10 |
+| `Answer in the reply. Write a page only when asked for one, or when a picture carries the answer.` | 4 of 8 | 5 of 5 (1 run excluded) | not run |
+| the same with `(a report or explainer counts)`, which shipped | 8 of 8 | not run | not run |
+
+What the runs show:
+
+- Without the parenthesis the verb decided. "Write me a report" and "write me an explainer" made
+  a page in 4 of 4 runs; "give me a report" and "put together this week's status report" were
+  answered in the reply in 4 of 4, with headings and a table there. The rule written before the
+  runs was that a report asked for still gets a page, so that wording failed and was not shipped.
+  The parenthesis makes the noun the trigger.
+- The benefit is not shown here. On the old line the bare sessions made 0 pages in 10 runs that
+  asked for none, which left nothing for the new sentences to reduce. The pages nobody asked for
+  came from real sessions, with skills, memory and long context, and this rig has none of those.
+- "audit" is left out of the parenthesis on purpose: one of the no-page tasks begins with the
+  verb "Audit", and that group was not rerun with the shipped wording.
+- The two sentences cost 128 bytes. Three pointers that `CLAUDE.md` states a second time
+  elsewhere were cut to pay for them (144 bytes), so the ceiling in
+  `tests/test_claude_md_budget.py` did not move.
+
+Limits: one model, bare sessions, one set of fixtures, two runs per task, so a drop of one run in
+eight would not show. The excluded run had listed the other runs' folder.
+
 ## Viewer
 
 `open-deliverable <path-or-url>` (dotfiles `bin/`, linked into `~/.local/bin` by
