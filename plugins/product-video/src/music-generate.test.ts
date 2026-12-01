@@ -276,7 +276,7 @@ test('a held output-folder lock refuses before any paid call and is left for its
     const { client, calls } = fakeClient();
     await assert.rejects(
       generateMusic(baseOptions(out), { createClient: () => client }),
-      /Another music:generate run is writing to/,
+      /Another music operation is writing to/,
     );
     assert.deepEqual(calls, []);
     assert.ok((await stat(lockPath)).isFile());
@@ -308,7 +308,7 @@ test('two runs into one folder: one is refused, and the record matches the audio
     assert.equal(rejected.length, 1);
     assert.match(
       String((rejected[0] as PromiseRejectedResult).reason),
-      /Another music:generate run/,
+      /Another music operation/,
     );
     const record = parseMusicLicence(
       JSON.parse(await readFile(path.join(out, 'music.licence.json'), 'utf8')),
@@ -352,5 +352,52 @@ test('a request.json naming another prompt does not reuse the saved song', async
     });
     assert.equal(result.generation, 'new');
     assert.deepEqual(again.calls, ['subscription', 'compose']);
+  });
+});
+
+test('a rejected replacement leaves the saved generation intact and reusable', async () => {
+  await withDirectory(async (directory) => {
+    const options = baseOptions(directory);
+    const { audioPath, licencePath } = await generateMusic(options, {
+      createClient: () => fakeClient().client,
+      now: fixedNow,
+    });
+    const files = [
+      audioPath,
+      licencePath,
+      path.join(directory, 'request.json'),
+    ];
+    const original = await Promise.all(files.map((file) => readFile(file)));
+
+    const badClient = fakeClient({ songId: 's'.repeat(201) }).client;
+    const compose = badClient.composeMusic.bind(badClient);
+    badClient.composeMusic = async (input) => ({
+      ...(await compose(input)),
+      audio: Buffer.from('different-fake-mp3'),
+    });
+    await assert.rejects(
+      generateMusic(
+        { ...options, prompt: 'different prompt' },
+        { createClient: () => badClient, now: fixedNow },
+      ),
+      /elevenlabs.songId/,
+    );
+    assert.deepEqual(
+      await Promise.all(files.map((file) => readFile(file))),
+      original,
+    );
+    assert.equal(
+      (
+        await generateMusic(options, {
+          createClient: () => assert.fail('previous generation must be reused'),
+        })
+      ).generation,
+      'reused',
+    );
+    assert.deepEqual((await readdir(directory)).sort(), [
+      'music.licence.json',
+      'music.mp3',
+      'request.json',
+    ]);
   });
 });

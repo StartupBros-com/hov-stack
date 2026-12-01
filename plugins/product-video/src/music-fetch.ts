@@ -1,18 +1,10 @@
-import { randomUUID } from 'node:crypto';
-import {
-  chmod,
-  link,
-  lstat,
-  mkdir,
-  rename,
-  unlink,
-  writeFile,
-} from 'node:fs/promises';
+import { chmod, lstat, mkdir, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { runCommand } from './command';
 import { musicLicenceEditNote, type MusicLicence } from './music-licence';
 import { sha256OfFile, writeMusicLicenceFile } from './music-licence-files';
+import { publishMusicFiles, withMusicDirectoryLock } from './music-publication';
 import { probeLocalMedia } from './narrated-media';
 import {
   mapOpenverseLicence,
@@ -176,10 +168,7 @@ export async function fetchOpenverseMusic(
   await mkdir(resolvedDirectory, { recursive: true });
   const licencePath = path.join(resolvedDirectory, 'music.licence.json');
 
-  const token = randomUUID();
-  const downloadPath = path.join(resolvedDirectory, `.music.${token}.download`);
-  const temporaryPaths = [downloadPath];
-  try {
+  return withMusicDirectoryLock(resolvedDirectory, async () => {
     // Refuse early, before spending a download.
     if (!force) {
       for (const candidate of [
@@ -195,122 +184,98 @@ export async function fetchOpenverseMusic(
         }
       }
     }
-    const download = await client.download(
-      detail.url,
-      maxBytes ?? openverseMaxDownloadBytes,
-    );
-    await writeFile(downloadPath, download.bytes, { mode: 0o600 });
-    const extension = detectExtension(
-      detail.filetype,
-      download.contentType,
-      detail.url,
-    );
-    const typedPath = path.join(
-      resolvedDirectory,
-      `.music.${token}.probe.${extension}`,
-    );
-    await rename(downloadPath, typedPath);
-    temporaryPaths[0] = typedPath;
-    const probed = probeLocalMedia(typedPath);
-    if (!probed.audio) {
-      throw new Error('The downloaded file has no audio stream');
-    }
-
-    let finalExtension = extension;
-    let stagedPath = typedPath;
-    let transcodedFrom: string | undefined;
-    if (!(keptExtensions as readonly string[]).includes(extension)) {
-      finalExtension = 'wav';
-      transcodedFrom = extension;
-      stagedPath = path.join(
-        resolvedDirectory,
-        `.music.${token}.transcoded.wav`,
+    return publishMusicFiles(resolvedDirectory, force, async (stage) => {
+      const downloadPath = path.join(stage, 'download');
+      const download = await client.download(
+        detail.url,
+        maxBytes ?? openverseMaxDownloadBytes,
       );
-      temporaryPaths.push(stagedPath);
-      runCommand(
-        'ffmpeg',
-        [
-          '-v',
-          'error',
-          '-y',
-          '-i',
-          typedPath,
-          '-vn',
-          '-ar',
-          '48000',
-          '-ac',
-          '2',
-          '-c:a',
-          'pcm_s16le',
-          stagedPath,
-        ],
-        300_000,
+      await writeFile(downloadPath, download.bytes, { mode: 0o600 });
+      const extension = detectExtension(
+        detail.filetype,
+        download.contentType,
+        detail.url,
       );
-      if (!probeLocalMedia(stagedPath).audio) {
-        throw new Error('The transcoded file has no audio stream');
+      const typedPath = path.join(stage, `probe.${extension}`);
+      await rename(downloadPath, typedPath);
+      const probed = probeLocalMedia(typedPath);
+      if (!probed.audio) {
+        throw new Error('The downloaded file has no audio stream');
       }
-    }
 
-    const audioPath = path.join(resolvedDirectory, `music.${finalExtension}`);
-    await chmod(stagedPath, 0o600);
-    if (force) {
-      await rename(stagedPath, audioPath);
-    } else {
-      try {
-        await link(stagedPath, audioPath);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-          throw new Error(
-            `Refusing to overwrite ${audioPath}; pass --force to replace it`,
-            { cause: error },
-          );
+      let finalExtension = extension;
+      let stagedPath = typedPath;
+      let durationMs = probed.durationMs;
+      let transcodedFrom: string | undefined;
+      if (!(keptExtensions as readonly string[]).includes(extension)) {
+        finalExtension = 'wav';
+        transcodedFrom = extension;
+        stagedPath = path.join(stage, 'transcoded.wav');
+        runCommand(
+          'ffmpeg',
+          [
+            '-v',
+            'error',
+            '-y',
+            '-i',
+            typedPath,
+            '-vn',
+            '-ar',
+            '48000',
+            '-ac',
+            '2',
+            '-c:a',
+            'pcm_s16le',
+            stagedPath,
+          ],
+          300_000,
+        );
+        const transcoded = probeLocalMedia(stagedPath);
+        if (!transcoded.audio) {
+          throw new Error('The transcoded file has no audio stream');
         }
-        throw error;
+        durationMs = transcoded.durationMs;
       }
-    }
-    // After link() the staged name is a second hard link; drop it so the
-    // recorded file has a single link, as prepare requires.
-    await unlink(stagedPath).catch(() => undefined);
-    const sha256 = await sha256OfFile(audioPath);
-    const record: MusicLicence = {
-      schemaVersion: 1,
-      kind: 'music-licence',
-      sha256,
-      source: 'openverse',
-      licence: mapped.licence,
-      ...(mapped.licenceVersion
-        ? { licenceVersion: mapped.licenceVersion }
-        : {}),
-      licenceUrl,
-      title,
-      ...(creator ? { creator: creator.slice(0, 200) } : {}),
-      sourceUrl: detail.foreign_landing_url,
-      attribution,
-      obtainedAt: now().toISOString(),
-      openverse: {
-        id: detail.id,
-        provider: detail.provider ?? detail.source ?? 'unknown',
-        source: detail.source ?? detail.provider ?? 'unknown',
-        ...(transcodedFrom ? { transcodedFrom } : {}),
-      },
-    };
-    try {
-      await writeMusicLicenceFile(licencePath, record, { force });
-    } catch (error) {
-      await unlink(audioPath).catch(() => undefined);
-      throw error;
-    }
-    return {
-      audioPath,
-      licencePath,
-      licence: mapped.licence,
-      title,
-      durationMs: probeLocalMedia(audioPath).durationMs,
-      transcodedFrom: transcodedFrom ?? null,
-    };
-  } finally {
-    for (const temporary of temporaryPaths) {
-      await unlink(temporary).catch(() => undefined);
-    }
-  }
+
+      const audioName = `music.${finalExtension}`;
+      await chmod(stagedPath, 0o600);
+      const sha256 = await sha256OfFile(stagedPath);
+      const record: MusicLicence = {
+        schemaVersion: 1,
+        kind: 'music-licence',
+        sha256,
+        source: 'openverse',
+        licence: mapped.licence,
+        ...(mapped.licenceVersion
+          ? { licenceVersion: mapped.licenceVersion }
+          : {}),
+        licenceUrl,
+        title,
+        ...(creator ? { creator: creator.slice(0, 200) } : {}),
+        sourceUrl: detail.foreign_landing_url,
+        attribution,
+        obtainedAt: now().toISOString(),
+        openverse: {
+          id: detail.id,
+          provider: detail.provider ?? detail.source ?? 'unknown',
+          source: detail.source ?? detail.provider ?? 'unknown',
+          ...(transcodedFrom ? { transcodedFrom } : {}),
+        },
+      };
+      const licenceName = path.basename(licencePath);
+      await writeMusicLicenceFile(path.join(stage, licenceName), record);
+      await rename(stagedPath, path.join(stage, audioName));
+      return {
+        files: [audioName, licenceName],
+        result: {
+          audioPath: path.join(resolvedDirectory, audioName),
+          licencePath,
+          licence: mapped.licence,
+          title,
+          durationMs,
+          transcodedFrom: transcodedFrom ?? null,
+        },
+      };
+    });
+  });
 }

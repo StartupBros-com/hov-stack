@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import {
@@ -14,6 +14,7 @@ import {
   sha256OfFile,
   writeMusicLicenceFile,
 } from './music-licence-files';
+import { publishMusicFiles, withMusicDirectoryLock } from './music-publication';
 import { assertSingleLinkRegularFile } from './narrated-files';
 
 export const minMusicLengthMs = 3_000;
@@ -170,29 +171,6 @@ async function readSavedLicence(audioPath: string, licencePath: string) {
   }
 }
 
-const lockFileName = '.music-generate.lock';
-
-/**
- * One generation per output folder at a time: two runs into the same folder
- * could otherwise leave one song's audio under the other's request and licence.
- */
-async function lockOutDirectory(outDirectory: string) {
-  const lockPath = path.join(outDirectory, lockFileName);
-  try {
-    const handle = await open(lockPath, 'wx', 0o600);
-    await handle.close();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error(
-        `Another music:generate run is writing to ${outDirectory}. Wait for it to finish; if none is running, delete ${lockPath} and try again.`,
-        { cause: error },
-      );
-    }
-    throw error;
-  }
-  return () => rm(lockPath, { force: true });
-}
-
 /** The saved record was made for this request, whatever request.json says. */
 function licenceCoversRequest(record: MusicLicence, request: MusicRequest) {
   const generation = record.elevenlabs;
@@ -214,8 +192,7 @@ function describeTitle(prompt: string) {
 /**
  * Reuse a saved generation, or pay for a new one. The output folder is locked
  * for the whole run. Order of a new one: refuse a free plan, compose, write the
- * audio, the licence record, and request.json last, so a half-written
- * generation is never reused.
+ * audio, licence and request into staging, then publish request.json last.
  */
 export async function generateMusic(
   options: MusicGenerateOptions,
@@ -227,16 +204,13 @@ export async function generateMusic(
   const request = buildMusicRequest(options);
   const outDirectory = path.resolve(options.outDirectory);
   await mkdir(outDirectory, { recursive: true, mode: 0o700 });
-  const release = await lockOutDirectory(outDirectory);
-  try {
-    return await generateMusicLocked(request, outDirectory, {
+  return withMusicDirectoryLock(outDirectory, () =>
+    generateMusicLocked(request, outDirectory, {
       fresh: options.fresh ?? false,
       createClient,
       now,
-    });
-  } finally {
-    await release();
-  }
+    }),
+  );
 }
 
 async function generateMusicLocked(
@@ -308,9 +282,6 @@ async function generateMusicLocked(
     throw new Error('ElevenLabs returned an empty music file');
   }
 
-  // Drop the old marker first: from here until the last write, nothing is reusable.
-  await rm(requestPath, { force: true });
-  await writeFile(audioPath, composed.audio, { mode: 0o600 });
   const record: MusicLicence = {
     schemaVersion: 1,
     kind: 'music-licence',
@@ -329,18 +300,38 @@ async function generateMusicLocked(
       planTier,
     },
   };
-  await writeMusicLicenceFile(licencePath, record, { force: true });
-  await writeFile(requestPath, `${JSON.stringify(request, null, 2)}\n`, {
-    mode: 0o600,
+  const files = [audioPath, licencePath, requestPath].map((file) =>
+    path.basename(file),
+  );
+  return publishMusicFiles(outDirectory, true, async (stage) => {
+    await writeFile(
+      path.join(stage, path.basename(audioPath)),
+      composed.audio,
+      { mode: 0o600 },
+    );
+    await writeMusicLicenceFile(
+      path.join(stage, path.basename(licencePath)),
+      record,
+    );
+    // Publish the cache marker after both of the files it describes.
+    await writeFile(
+      path.join(stage, path.basename(requestPath)),
+      `${JSON.stringify(request, null, 2)}\n`,
+      {
+        mode: 0o600,
+      },
+    );
+    return {
+      files,
+      result: {
+        audioPath,
+        licencePath,
+        songId: composed.songId,
+        musicLengthMs: request.musicLengthMs,
+        receivedMs,
+        generation: 'new',
+        planTier,
+      },
+    };
   });
-
-  return {
-    audioPath,
-    licencePath,
-    songId: composed.songId,
-    musicLengthMs: request.musicLengthMs,
-    receivedMs,
-    generation: 'new',
-    planTier,
-  };
 }
