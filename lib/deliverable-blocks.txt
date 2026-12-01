@@ -22,7 +22,9 @@ Rows are `cell | cell | cell`, one per line. Start a row with `good:`, `bad:`, `
 
   ```stats        big numbers          bad: 3.6 h | index stage on the 24th | was 1.4 h on the 18th
                                        the number is at most 12 characters; the rest is its label;
-                                       a label `Poker: tests passing` puts POKER above the number
+                                       a label `Poker: tests passing` puts POKER above the number;
+                                       a name runs to 28 characters, and one too long in a
+                                       block leaves every label in it as written
   ```bars         bar chart            index | 12900
   ```trend        line over time       18 Nov | 5150          (one point per line, two or more)
   ```flow         steps in order       Fetch | 3 min          (five or more steps wrap into rows)
