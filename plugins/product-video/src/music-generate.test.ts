@@ -32,7 +32,7 @@ async function withDirectory(run: (directory: string) => Promise<void>) {
 }
 
 function fakeClient({
-  tier = 'creator' as string | null,
+  tier = 'pro' as string | null,
   songId = 'song-1' as string | null,
 }: { tier?: string | null; songId?: string | null } = {}) {
   const calls: string[] = [];
@@ -119,7 +119,7 @@ test('a new generation writes audio, a licence record and request.json, and repo
     });
     assert.equal(result.generation, 'new');
     assert.equal(result.songId, 'song-1');
-    assert.equal(result.planTier, 'creator');
+    assert.equal(result.planTier, 'pro');
     assert.equal(result.musicLengthMs, 20_000);
     assert.equal(result.audioPath, path.join(out, 'music.mp3'));
     assert.equal(result.licencePath, path.join(out, 'music.licence.json'));
@@ -142,7 +142,7 @@ test('a new generation writes audio, a licence record and request.json, and repo
       prompt: 'calm ambient pads',
       musicLengthMs: 20_000,
       forceInstrumental: true,
-      planTier: 'creator',
+      planTier: 'pro',
     });
     assert.equal(
       JSON.stringify(result).includes(secret) ||
@@ -168,7 +168,7 @@ test('a saved generation is reused with no client, and a changed request or --fr
     });
     assert.equal(reused.generation, 'reused');
     assert.equal(reused.songId, 'song-1');
-    assert.equal(reused.planTier, 'creator');
+    assert.equal(reused.planTier, 'pro');
     assert.equal(reused.receivedMs, 0);
 
     const changed = fakeClient({ songId: 'song-2' });
@@ -251,7 +251,7 @@ test('a failed compose, such as a refused prompt, writes nothing and surfaces th
     const out = path.join(directory, 'music');
     const client = {
       async getSubscription() {
-        return { tier: 'creator', character_count: 0, character_limit: 1 };
+        return { tier: 'pro', character_count: 0, character_limit: 1 };
       },
       async composeMusic() {
         throw new Error('ElevenLabs refused the music prompt (bad_prompt)');

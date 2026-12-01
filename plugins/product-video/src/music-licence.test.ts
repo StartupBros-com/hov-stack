@@ -51,7 +51,7 @@ function elevenlabs(overrides: Record<string, unknown> = {}): MusicLicence {
       prompt: 'calm ambient pads',
       musicLengthMs: 30_000,
       forceInstrumental: true,
-      planTier: 'creator',
+      planTier: 'pro',
     },
     ...overrides,
   });

@@ -13,6 +13,7 @@ import {
   speechSilenceMinS,
   speechSilenceNoiseDb,
 } from './music-speech';
+import { mediaToolsMissing } from './recorded-test-support';
 
 /** Tone bursts `[startS, endS]` separated by silences, as a 48 kHz stereo WAV. */
 function writeBurstWav(
@@ -76,45 +77,49 @@ test('silencedetect output becomes speech ranges, with open and leading silences
   assert.deepEqual(speechRangesFromSilences([[0, 2]], 2), []);
 });
 
-test('speech frames follow synthetic tone bursts within two frames, offset by atFrame', async () => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'pv-speech-'));
-  try {
-    const wav = path.join(directory, 'read.wav');
-    const bursts = [
-      [0.5, 1.5],
-      [2.2, 3.4],
-      [4.5, 5.1],
-    ] as const;
-    writeBurstWav(wav, bursts, 6);
-    const fps = 30;
-    const atFrame = 15;
-    const frames = detectSpeechFrames(wav, {
-      fps,
-      atFrame,
-      totalFrames: 600,
-    });
-    assert.equal(frames.length, bursts.length);
-    bursts.forEach(([start, end], index) => {
-      const [from, to] = frames[index]!;
-      assert.ok(
-        Math.abs(from - (atFrame + start * fps)) <= 2,
-        `burst ${index} starts at ${from}`,
-      );
-      assert.ok(
-        Math.abs(to - (atFrame + end * fps)) <= 2,
-        `burst ${index} ends at ${to}`,
-      );
-    });
+test(
+  'speech frames follow synthetic tone bursts within two frames, offset by atFrame',
+  { skip: mediaToolsMissing },
+  async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'pv-speech-'));
+    try {
+      const wav = path.join(directory, 'read.wav');
+      const bursts = [
+        [0.5, 1.5],
+        [2.2, 3.4],
+        [4.5, 5.1],
+      ] as const;
+      writeBurstWav(wav, bursts, 6);
+      const fps = 30;
+      const atFrame = 15;
+      const frames = detectSpeechFrames(wav, {
+        fps,
+        atFrame,
+        totalFrames: 600,
+      });
+      assert.equal(frames.length, bursts.length);
+      bursts.forEach(([start, end], index) => {
+        const [from, to] = frames[index]!;
+        assert.ok(
+          Math.abs(from - (atFrame + start * fps)) <= 2,
+          `burst ${index} starts at ${from}`,
+        );
+        assert.ok(
+          Math.abs(to - (atFrame + end * fps)) <= 2,
+          `burst ${index} ends at ${to}`,
+        );
+      });
 
-    // The ranges are clamped to the composition length.
-    const clamped = detectSpeechFrames(wav, {
-      fps,
-      atFrame,
-      totalFrames: 60,
-    });
-    assert.ok(clamped.every(([, to]) => to <= 60));
-    assert.equal(clamped.at(-1)?.[1], 60);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
+      // The ranges are clamped to the composition length.
+      const clamped = detectSpeechFrames(wav, {
+        fps,
+        atFrame,
+        totalFrames: 60,
+      });
+      assert.ok(clamped.every(([, to]) => to <= 60));
+      assert.equal(clamped.at(-1)?.[1], 60);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);

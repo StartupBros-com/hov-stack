@@ -21,6 +21,7 @@ import {
   type OpenverseAudio,
   type OpenverseClient,
 } from './openverse';
+import { mediaToolsMissing } from './recorded-test-support';
 
 async function withDirectory(run: (directory: string) => Promise<void>) {
   const directory = await mkdtemp(path.join(tmpdir(), 'music-fetch-'));
@@ -95,129 +96,145 @@ function clientFor(
 
 const now = () => new Date('2026-12-01T10:00:00.000Z');
 
-test('fetch keeps an mp3 and writes a CC BY licence with the edit note', async () => {
-  await withDirectory(async (directory) => {
-    const source = synthesise(directory, 'src.mp3', ['-c:a', 'libmp3lame']);
-    const outDirectory = path.join(directory, 'out');
-    const result = await fetchOpenverseMusic(
-      { id: 'track-1', outDirectory },
-      { client: clientFor(detail(), await readFile(source)), now },
-    );
-    assert.equal(result.audioPath, path.join(outDirectory, 'music.mp3'));
-    assert.equal(result.transcodedFrom, null);
-    assert.equal(result.licence, 'cc-by');
-    assert.ok(probeLocalMedia(result.audioPath).audio);
-    assert.equal((await stat(result.audioPath)).mode & 0o777, 0o600);
-    const record = await readMusicLicenceFile(result.licencePath);
-    assert.equal(record.sha256, await sha256OfFile(result.audioPath));
-    assert.equal(record.licence, 'cc-by');
-    assert.equal(record.licenceVersion, '3.0');
-    assert.equal(record.creator, 'A. Composer');
-    assert.equal(record.sourceUrl, 'https://example.org/track-1');
-    assert.ok(record.attribution?.startsWith('"Calm Piano" by A. Composer'));
-    assert.ok(record.attribution?.endsWith(musicLicenceEditNote));
-    assert.equal(record.openverse?.id, 'track-1');
-    assert.equal(record.openverse?.transcodedFrom, undefined);
-    assert.deepEqual((await readdir(outDirectory)).sort(), [
-      'music.licence.json',
-      'music.mp3',
-    ]);
-  });
-});
+test(
+  'fetch keeps an mp3 and writes a CC BY licence with the edit note',
+  { skip: mediaToolsMissing },
+  async () => {
+    await withDirectory(async (directory) => {
+      const source = synthesise(directory, 'src.mp3', ['-c:a', 'libmp3lame']);
+      const outDirectory = path.join(directory, 'out');
+      const result = await fetchOpenverseMusic(
+        { id: 'track-1', outDirectory },
+        { client: clientFor(detail(), await readFile(source)), now },
+      );
+      assert.equal(result.audioPath, path.join(outDirectory, 'music.mp3'));
+      assert.equal(result.transcodedFrom, null);
+      assert.equal(result.licence, 'cc-by');
+      assert.ok(probeLocalMedia(result.audioPath).audio);
+      assert.equal((await stat(result.audioPath)).mode & 0o777, 0o600);
+      const record = await readMusicLicenceFile(result.licencePath);
+      assert.equal(record.sha256, await sha256OfFile(result.audioPath));
+      assert.equal(record.licence, 'cc-by');
+      assert.equal(record.licenceVersion, '3.0');
+      assert.equal(record.creator, 'A. Composer');
+      assert.equal(record.sourceUrl, 'https://example.org/track-1');
+      assert.ok(record.attribution?.startsWith('"Calm Piano" by A. Composer'));
+      assert.ok(record.attribution?.endsWith(musicLicenceEditNote));
+      assert.equal(record.openverse?.id, 'track-1');
+      assert.equal(record.openverse?.transcodedFrom, undefined);
+      assert.deepEqual((await readdir(outDirectory)).sort(), [
+        'music.licence.json',
+        'music.mp3',
+      ]);
+    });
+  },
+);
 
 // Jamendo, as served on 2026-12-01: filetype "mp32", content type audio/mpeg,
 // and a url with no file extension.
-test('fetch keeps a Jamendo mp3 whose catalogue filetype is mp32', async () => {
-  await withDirectory(async (directory) => {
-    const source = synthesise(directory, 'src.mp3', ['-c:a', 'libmp3lame']);
-    const outDirectory = path.join(directory, 'out');
-    const result = await fetchOpenverseMusic(
-      { id: 'track-1', outDirectory },
-      {
-        client: clientFor(
-          detail({
-            filetype: 'mp32',
-            url: 'https://storage.example.org/?trackid=1&format=mp32',
-          }),
-          await readFile(source),
-          'audio/mpeg',
-        ),
-        now,
-      },
-    );
-    assert.equal(result.audioPath, path.join(outDirectory, 'music.mp3'));
-    assert.equal(result.transcodedFrom, null);
-  });
-});
+test(
+  'fetch keeps a Jamendo mp3 whose catalogue filetype is mp32',
+  { skip: mediaToolsMissing },
+  async () => {
+    await withDirectory(async (directory) => {
+      const source = synthesise(directory, 'src.mp3', ['-c:a', 'libmp3lame']);
+      const outDirectory = path.join(directory, 'out');
+      const result = await fetchOpenverseMusic(
+        { id: 'track-1', outDirectory },
+        {
+          client: clientFor(
+            detail({
+              filetype: 'mp32',
+              url: 'https://storage.example.org/?trackid=1&format=mp32',
+            }),
+            await readFile(source),
+            'audio/mpeg',
+          ),
+          now,
+        },
+      );
+      assert.equal(result.audioPath, path.join(outDirectory, 'music.mp3'));
+      assert.equal(result.transcodedFrom, null);
+    });
+  },
+);
 
 // Wikimedia, as served on 2026-12-01: filetype "ogx", content type application/ogg.
-test('fetch transcodes a Wikimedia Ogg served as application/ogg', async () => {
-  await withDirectory(async (directory) => {
-    const source = synthesise(directory, 'src.ogg', ['-c:a', 'libvorbis']);
-    const outDirectory = path.join(directory, 'out');
-    const result = await fetchOpenverseMusic(
-      { id: 'track-1', outDirectory },
-      {
-        client: clientFor(
-          detail({
-            filetype: 'ogx',
-            url: 'https://upload.example.org/commons/a/ab/Piece.ogg',
-            source: 'wikimedia_audio',
-            provider: 'wikimedia_audio',
-          }),
-          await readFile(source),
-          'application/ogg',
-        ),
-        now,
-      },
-    );
-    assert.equal(result.audioPath, path.join(outDirectory, 'music.wav'));
-    assert.equal(result.transcodedFrom, 'ogg');
-    assert.equal(probeLocalMedia(result.audioPath).audio?.sampleRate, 48_000);
-  });
-});
+test(
+  'fetch transcodes a Wikimedia Ogg served as application/ogg',
+  { skip: mediaToolsMissing },
+  async () => {
+    await withDirectory(async (directory) => {
+      const source = synthesise(directory, 'src.ogg', ['-c:a', 'libvorbis']);
+      const outDirectory = path.join(directory, 'out');
+      const result = await fetchOpenverseMusic(
+        { id: 'track-1', outDirectory },
+        {
+          client: clientFor(
+            detail({
+              filetype: 'ogx',
+              url: 'https://upload.example.org/commons/a/ab/Piece.ogg',
+              source: 'wikimedia_audio',
+              provider: 'wikimedia_audio',
+            }),
+            await readFile(source),
+            'application/ogg',
+          ),
+          now,
+        },
+      );
+      assert.equal(result.audioPath, path.join(outDirectory, 'music.wav'));
+      assert.equal(result.transcodedFrom, 'ogg');
+      assert.equal(probeLocalMedia(result.audioPath).audio?.sampleRate, 48_000);
+    });
+  },
+);
 
-test('fetch transcodes ogg to 48 kHz stereo WAV and notes the source format', async () => {
-  await withDirectory(async (directory) => {
-    const source = synthesise(directory, 'src.ogg', ['-c:a', 'libvorbis']);
-    const outDirectory = path.join(directory, 'out');
-    const result = await fetchOpenverseMusic(
-      { id: 'track-1', outDirectory },
-      {
-        client: clientFor(
-          detail({
-            filetype: 'ogg',
-            url: 'https://cdn.example.org/track-1.ogg',
-            license: 'cc0',
-            license_version: '1.0',
-            license_url: null,
-            attribution: null,
-          }),
-          await readFile(source),
-          'audio/ogg',
-        ),
-        now,
-      },
-    );
-    assert.equal(result.audioPath, path.join(outDirectory, 'music.wav'));
-    assert.equal(result.transcodedFrom, 'ogg');
-    const probed = probeLocalMedia(result.audioPath);
-    assert.equal(probed.audio?.codec, 'pcm_s16le');
-    assert.equal(probed.audio?.sampleRate, 48_000);
-    const record = await readMusicLicenceFile(result.licencePath);
-    assert.equal(record.licence, 'cc0');
-    assert.equal(record.openverse?.transcodedFrom, 'ogg');
-    assert.equal(
-      record.licenceUrl,
-      'https://creativecommons.org/publicdomain/zero/1.0/',
-    );
-    assert.equal(record.sha256, await sha256OfFile(result.audioPath));
-    assert.deepEqual((await readdir(outDirectory)).sort(), [
-      'music.licence.json',
-      'music.wav',
-    ]);
-  });
-});
+test(
+  'fetch transcodes ogg to 48 kHz stereo WAV and notes the source format',
+  { skip: mediaToolsMissing },
+  async () => {
+    await withDirectory(async (directory) => {
+      const source = synthesise(directory, 'src.ogg', ['-c:a', 'libvorbis']);
+      const outDirectory = path.join(directory, 'out');
+      const result = await fetchOpenverseMusic(
+        { id: 'track-1', outDirectory },
+        {
+          client: clientFor(
+            detail({
+              filetype: 'ogg',
+              url: 'https://cdn.example.org/track-1.ogg',
+              license: 'cc0',
+              license_version: '1.0',
+              license_url: null,
+              attribution: null,
+            }),
+            await readFile(source),
+            'audio/ogg',
+          ),
+          now,
+        },
+      );
+      assert.equal(result.audioPath, path.join(outDirectory, 'music.wav'));
+      assert.equal(result.transcodedFrom, 'ogg');
+      const probed = probeLocalMedia(result.audioPath);
+      assert.equal(probed.audio?.codec, 'pcm_s16le');
+      assert.equal(probed.audio?.sampleRate, 48_000);
+      const record = await readMusicLicenceFile(result.licencePath);
+      assert.equal(record.licence, 'cc0');
+      assert.equal(record.openverse?.transcodedFrom, 'ogg');
+      assert.equal(
+        record.licenceUrl,
+        'https://creativecommons.org/publicdomain/zero/1.0/',
+      );
+      assert.equal(record.sha256, await sha256OfFile(result.audioPath));
+      assert.deepEqual((await readdir(outDirectory)).sort(), [
+        'music.licence.json',
+        'music.wav',
+      ]);
+    });
+  },
+);
 
 test('fetch refuses a disallowed licence on the detail before any download', async () => {
   await withDirectory(async (directory) => {
@@ -296,32 +313,36 @@ test('fetch refuses a download that is not audio', async () => {
   });
 });
 
-test('fetch refuses to overwrite unless forced', async () => {
-  await withDirectory(async (directory) => {
-    const source = synthesise(directory, 'src.mp3', ['-c:a', 'libmp3lame']);
-    const bytes = await readFile(source);
-    const outDirectory = path.join(directory, 'out');
-    await fetchOpenverseMusic(
-      { id: 'track-1', outDirectory },
-      { client: clientFor(detail(), bytes), now },
-    );
-    const downloads: string[] = [];
-    await assert.rejects(
-      fetchOpenverseMusic(
+test(
+  'fetch refuses to overwrite unless forced',
+  { skip: mediaToolsMissing },
+  async () => {
+    await withDirectory(async (directory) => {
+      const source = synthesise(directory, 'src.mp3', ['-c:a', 'libmp3lame']);
+      const bytes = await readFile(source);
+      const outDirectory = path.join(directory, 'out');
+      await fetchOpenverseMusic(
         { id: 'track-1', outDirectory },
-        { client: clientFor(detail(), bytes, 'audio/mpeg', downloads) },
-      ),
-      /Refusing to overwrite/,
-    );
-    assert.deepEqual(downloads, []);
-    await writeFile(path.join(outDirectory, 'music.licence.json'), '{}');
-    const forced = await fetchOpenverseMusic(
-      { id: 'track-1', outDirectory, force: true },
-      { client: clientFor(detail(), bytes), now },
-    );
-    assert.equal(
-      (await readMusicLicenceFile(forced.licencePath)).title,
-      'Calm Piano',
-    );
-  });
-});
+        { client: clientFor(detail(), bytes), now },
+      );
+      const downloads: string[] = [];
+      await assert.rejects(
+        fetchOpenverseMusic(
+          { id: 'track-1', outDirectory },
+          { client: clientFor(detail(), bytes, 'audio/mpeg', downloads) },
+        ),
+        /Refusing to overwrite/,
+      );
+      assert.deepEqual(downloads, []);
+      await writeFile(path.join(outDirectory, 'music.licence.json'), '{}');
+      const forced = await fetchOpenverseMusic(
+        { id: 'track-1', outDirectory, force: true },
+        { client: clientFor(detail(), bytes), now },
+      );
+      assert.equal(
+        (await readMusicLicenceFile(forced.licencePath)).title,
+        'Calm Piano',
+      );
+    });
+  },
+);

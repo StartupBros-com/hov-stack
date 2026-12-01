@@ -25,6 +25,7 @@ import {
   sampleManifestJson,
   samplePlan,
   samplePlanJson,
+  mediaToolsMissing,
 } from './recorded-test-support';
 
 test('source normalization produces constant-frame-rate H264 yuv420p without audio', () => {
@@ -350,115 +351,138 @@ async function createMusicFixture({
   };
 }
 
-test('a music bed longer than the video is trimmed, levelled, and the narration speech is recorded', async () => {
-  const fixture = await createMusicFixture({ music: true });
-  try {
-    const prepared = await prepareRecordedPlan(fixture.planPath);
-    const bed = prepared.manifest.audio.find((track) => track.id === 'bed');
-    const narration = prepared.manifest.audio.find(
-      (track) => track.id === 'narration',
-    );
-    assert.ok(bed && narration);
+test(
+  'a music bed longer than the video is trimmed, levelled, and the narration speech is recorded',
+  { skip: mediaToolsMissing },
+  async () => {
+    const fixture = await createMusicFixture({ music: true });
+    try {
+      const prepared = await prepareRecordedPlan(fixture.planPath);
+      const bed = prepared.manifest.audio.find((track) => track.id === 'bed');
+      const narration = prepared.manifest.audio.find(
+        (track) => track.id === 'narration',
+      );
+      assert.ok(bed && narration);
 
-    // The 8 s file was cut to the 3 s the video has left.
-    assert.ok(
-      Math.abs(bed.durationMs - 3_000) <= 34,
-      `bed is ${bed.durationMs} ms`,
-    );
-    assert.equal(bed.role, 'music');
-    assert.equal(bed.duckDb, 15);
-    assert.equal(bed.licence?.title, 'Synthetic bed');
-    assert.equal(bed.licence?.source, 'supplied');
+      // The 8 s file was cut to the 3 s the video has left.
+      assert.ok(
+        Math.abs(bed.durationMs - 3_000) <= 34,
+        `bed is ${bed.durationMs} ms`,
+      );
+      assert.equal(bed.role, 'music');
+      assert.equal(bed.duckDb, 15);
+      assert.equal(bed.licence?.title, 'Synthetic bed');
+      assert.equal(bed.licence?.source, 'supplied');
 
-    // Measured by an independent pass on the WAV the render will play.
-    const run = getRecordedRunPaths(fixture.runId).runDirectory;
-    const played = measure(path.join(run, 'audio-bed.wav'));
-    assert.ok(
-      Math.abs(played.lufs - -16) <= 0.5,
-      `music measures ${played.lufs} LUFS`,
-    );
-    assert.ok(played.truePeakDb <= -2 + 0.1, `peak ${played.truePeakDb} dBFS`);
-    assert.ok(
-      bed.loudnessLufs !== undefined &&
-        Math.abs(bed.loudnessLufs - played.lufs) <= 0.5,
-    );
-    assert.equal(
-      bed.sha256,
-      await getRecordedFileSha256(path.join(run, 'audio-bed.wav')),
-    );
+      // Measured by an independent pass on the WAV the render will play.
+      const run = getRecordedRunPaths(fixture.runId).runDirectory;
+      const played = measure(path.join(run, 'audio-bed.wav'));
+      assert.ok(
+        Math.abs(played.lufs - -16) <= 0.5,
+        `music measures ${played.lufs} LUFS`,
+      );
+      assert.ok(
+        played.truePeakDb <= -2 + 0.1,
+        `peak ${played.truePeakDb} dBFS`,
+      );
+      assert.ok(
+        bed.loudnessLufs !== undefined &&
+          Math.abs(bed.loudnessLufs - played.lufs) <= 0.5,
+      );
+      assert.equal(
+        bed.sha256,
+        await getRecordedFileSha256(path.join(run, 'audio-bed.wav')),
+      );
 
-    // Speech frames follow the two bursts (0.5-1.2 s and 1.8-2.6 s at 30 fps).
-    const frames = narration.speechFrames;
-    assert.ok(frames && frames.length === 2, JSON.stringify(frames));
-    const expected = [
-      [15, 36],
-      [54, 78],
-    ];
-    expected.forEach(([from, to], index) => {
-      const [gotFrom, gotTo] = frames[index]!;
-      assert.ok(Math.abs(gotFrom - from!) <= 2, `from ${gotFrom}`);
-      assert.ok(Math.abs(gotTo - to!) <= 2, `to ${gotTo}`);
+      // Speech frames follow the two bursts (0.5-1.2 s and 1.8-2.6 s at 30 fps).
+      const frames = narration.speechFrames;
+      assert.ok(frames && frames.length === 2, JSON.stringify(frames));
+      const expected = [
+        [15, 36],
+        [54, 78],
+      ];
+      expected.forEach(([from, to], index) => {
+        const [gotFrom, gotTo] = frames[index]!;
+        assert.ok(Math.abs(gotFrom - from!) <= 2, `from ${gotFrom}`);
+        assert.ok(Math.abs(gotTo - to!) <= 2, `to ${gotTo}`);
+      });
+      assert.equal(bed.speechFrames, undefined);
+    } finally {
+      await fixture.cleanup();
+    }
+  },
+);
+
+test(
+  'without a music track no speech frames are computed',
+  { skip: mediaToolsMissing },
+  async () => {
+    const fixture = await createMusicFixture({ music: false });
+    try {
+      const prepared = await prepareRecordedPlan(fixture.planPath);
+      assert.equal(prepared.manifest.audio[0]?.speechFrames, undefined);
+      assert.equal(prepared.manifest.audio[0]?.licence, undefined);
+      assert.equal(prepared.manifest.audio[0]?.duckDb, undefined);
+    } finally {
+      await fixture.cleanup();
+    }
+  },
+);
+
+test(
+  'a licence record written for other audio is refused and leaves no run behind',
+  { skip: mediaToolsMissing },
+  async () => {
+    const fixture = await createMusicFixture({
+      music: true,
+      licenceFor: 'other',
     });
-    assert.equal(bed.speechFrames, undefined);
-  } finally {
-    await fixture.cleanup();
-  }
-});
+    try {
+      await assert.rejects(
+        () => prepareRecordedPlan(fixture.planPath),
+        /audio\.1\.licence: the licence record belongs to another file/,
+      );
+      await assert.rejects(() =>
+        access(getRecordedRunPaths(fixture.runId).runDirectory),
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  },
+);
 
-test('without a music track no speech frames are computed', async () => {
-  const fixture = await createMusicFixture({ music: false });
-  try {
-    const prepared = await prepareRecordedPlan(fixture.planPath);
-    assert.equal(prepared.manifest.audio[0]?.speechFrames, undefined);
-    assert.equal(prepared.manifest.audio[0]?.licence, undefined);
-    assert.equal(prepared.manifest.audio[0]?.duckDb, undefined);
-  } finally {
-    await fixture.cleanup();
-  }
-});
+test(
+  'only music is trimmed: a narration longer than the video is still refused',
+  { skip: mediaToolsMissing },
+  async () => {
+    const fixture = await createMusicFixture({
+      music: false,
+      narrationSeconds: 6,
+    });
+    try {
+      await assert.rejects(
+        () => prepareRecordedPlan(fixture.planPath),
+        /audio\.0\.atMs.*refusing to clip/,
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  },
+);
 
-test('a licence record written for other audio is refused and leaves no run behind', async () => {
-  const fixture = await createMusicFixture({
-    music: true,
-    licenceFor: 'other',
-  });
-  try {
-    await assert.rejects(
-      () => prepareRecordedPlan(fixture.planPath),
-      /audio\.1\.licence: the licence record belongs to another file/,
-    );
-    await assert.rejects(() =>
-      access(getRecordedRunPaths(fixture.runId).runDirectory),
-    );
-  } finally {
-    await fixture.cleanup();
-  }
-});
-
-test('only music is trimmed: a narration longer than the video is still refused', async () => {
-  const fixture = await createMusicFixture({
-    music: false,
-    narrationSeconds: 6,
-  });
-  try {
-    await assert.rejects(
-      () => prepareRecordedPlan(fixture.planPath),
-      /audio\.0\.atMs.*refusing to clip/,
-    );
-  } finally {
-    await fixture.cleanup();
-  }
-});
-
-test('a music track whose licence file is missing is refused before any media work', async () => {
-  const fixture = await createMusicFixture({ music: true });
-  try {
-    await rm(path.join(fixture.directory, 'bed.licence.json'));
-    await assert.rejects(
-      () => prepareRecordedPlan(fixture.planPath),
-      /audio\.1\.licence/,
-    );
-  } finally {
-    await fixture.cleanup();
-  }
-});
+test(
+  'a music track whose licence file is missing is refused before any media work',
+  { skip: mediaToolsMissing },
+  async () => {
+    const fixture = await createMusicFixture({ music: true });
+    try {
+      await rm(path.join(fixture.directory, 'bed.licence.json'));
+      await assert.rejects(
+        () => prepareRecordedPlan(fixture.planPath),
+        /audio\.1\.licence/,
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  },
+);

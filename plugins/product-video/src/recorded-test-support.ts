@@ -1,3 +1,5 @@
+import { spawnSync } from 'node:child_process';
+
 import {
   type RecordedPlan,
   type RecordedResolvedManifest,
@@ -15,6 +17,18 @@ import {
 } from './recorded-timeline';
 
 /** A deep, mutable JSON copy of the smoke plan for tests to damage on purpose. */
+/**
+ * Tests that synthesise or probe real audio need ffmpeg and ffprobe on PATH. The plugin CI
+ * runner has neither, so those tests report as skipped there; run tests/ci.sh on a machine
+ * with ffmpeg to exercise them.
+ */
+export const mediaToolsMissing: string | false = ['ffmpeg', 'ffprobe'].some(
+  (tool) =>
+    spawnSync(tool, ['-version'], { stdio: 'ignore' }).error !== undefined,
+)
+  ? 'needs ffmpeg and ffprobe on PATH'
+  : false;
+
 export function samplePlanJson(): Record<string, unknown> {
   return JSON.parse(
     JSON.stringify(

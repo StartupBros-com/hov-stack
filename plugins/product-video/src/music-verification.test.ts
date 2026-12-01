@@ -45,7 +45,7 @@ const generated: MusicLicence = {
     prompt: 'warm ambient pads',
     musicLengthMs: 30_000,
     forceInstrumental: true,
-    planTier: 'creator',
+    planTier: 'pro',
   },
 };
 
