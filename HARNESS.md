@@ -32,6 +32,8 @@ expand eagerly into every session's context).
   Plugin skills are not demotable through `skillOverrides` (only the whole plugin,
   which a repo's `.claude/settings.json` `enabledPlugins` can switch off per project),
   so they stay auto-firing. Demoted skills worth reaching for on purpose:
+  - Pages for the operator: `/big-picture` (one page built from the page parts that
+    `open-deliverable --kit` lists; harness-only, in `skills-stack/`).
   - SaaS work: `/saas-customer-analytics`, `/seo-for-saas-businesses`.
   - Security ladder: `/security-review` (built-in, quick diff pass), then
     `/pro-gate` (terminal cross-model gate).
