@@ -159,7 +159,8 @@ def parse_diff(diff):
     path = None
     newno = 0
     run = []
-    for raw in diff.splitlines():
+    for raw in diff.split("\n"):  # git counts lines by newline; splitlines would also break at a form feed
+        raw = raw.rstrip("\r")
         if raw.startswith("diff --git"):
             if path and run:
                 files[path].append(run)
@@ -351,11 +352,13 @@ def flag_of(label, ticket):
 
 # --- git ---
 
-def run_git(argv):
+def run_git(argv, errors=None):
     """git with a time limit. A hung git (a held lock, a stalled filesystem) raises, and hook mode turns any
-    exception into letting the tool call through, so one stall ends the check instead of holding the push."""
+    exception into letting the tool call through, so one stall ends the check instead of holding the push.
+    `errors` is how output that is not valid text is decoded; left unset, such output raises."""
     try:
-        return subprocess.run(["git", *argv], check=False, capture_output=True, text=True, timeout=GIT_TIMEOUT)
+        return subprocess.run(["git", *argv], check=False, capture_output=True, text=True, errors=errors,
+                              timeout=GIT_TIMEOUT)
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(f"git {' '.join(argv[2:3])} timed out after {GIT_TIMEOUT}s") from e
 
@@ -644,17 +647,21 @@ def _copies(rows, text, cut=False):
 
 
 def _show(common, rev, path):
-    p = run_git(["--git-dir", common, "show", f"{rev}:{path}"]) if rev else None
+    """A file's text at a revision, or None. A byte that is not valid text is replaced, so one such file does
+    not end the report for every hold."""
+    p = run_git(["--git-dir", common, "show", f"{rev}:{path}"], errors="replace") if rev else None
     return p.stdout if p is not None and p.returncode == 0 else None
 
 
 def _others(common, head, base, path, rows, cut, at):
     """Copies of a flagged comment its file held besides the flagged ones when the push was held. The commit
     that was held says so when each flagged copy is on its recorded line there. A command that commits and
-    pushes in one go is held before that commit exists, and then the merge base is read instead."""
+    pushes in one go is held before that commit exists: its flags are not in the held commit, and the merge
+    base is read instead, unless the held commit happens to hold a like line on every recorded line."""
     text = _show(common, head, path)
     if text is not None:
-        lines, one = text.splitlines(), len(rows) == 1
+        # Recorded lines are git's, counted by newline. splitlines would also break at a form feed.
+        lines, one = text.split("\n"), len(rows) == 1
         if all(0 < n <= len(lines) and _row_on(rows[0], lines[n - 1].strip(), cut and one) for n in at):
             return max(0, _copies(rows, text, cut) - len(at))
     text = _show(common, base, path)
@@ -700,7 +707,9 @@ def outcome(rec):
     rewriting the longer one can count the shorter as changed too; the hold reads as acted on either way. A
     push held before its commit exists is counted over the merge base: a like comment the branch had already
     removed then makes an untouched flag read as changed, and a removed rule line reads as kept beside a box
-    built of it."""
+    built of it. Two more cases belong to such a push. A removed flag reads as kept when the commit before
+    it holds a like line on the flag's recorded line. And a file that was new in the push and is renamed after
+    the hold reads as every flag changed, because no commit the record names holds it under its old name."""
     common, branch = str(rec.get("common") or ""), str(rec.get("branch") or "")
     if not (common and branch):
         return None

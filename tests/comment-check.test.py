@@ -298,6 +298,17 @@ class Extract(Base):
         self.assertEqual([(u["file"], u["line"], u["text"]) for u in units],
                          [("gen.c", 1, "/* lookup table */"), ("api.ts", 2, " * Retries once on a 429.\n *")])
 
+    def test_a_line_is_numbered_as_git_numbers_it(self):
+        # git counts lines by newline. A form feed or a lone carriage return above a comment is not a line break,
+        # and a file with CRLF endings has one line per CRLF.
+        cc = load_module()
+        head = "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -1,3 +1,4 @@\n"
+        for above in (" a = 1\n \f\n b = 2\n", " a = 1\n s = 'x\ry'\n b = 2\n", " a = 1\r\n c = 3\r\n b = 2\r\n"):
+            units = cc.units_from_diff(head + above + "+# why the retry is safe\n")
+            self.assertEqual([(u["line"], u["text"]) for u in units], [(4, "# why the retry is safe")], repr(above))
+        units = cc.units_from_diff(head + " a = 1\r\n c = 3\r\n b = 2\r\n+# why the retry is safe\r\n")
+        self.assertEqual([(u["line"], u["text"]) for u in units], [(4, "# why the retry is safe")])
+
     def test_directive_filter_spares_prose(self):
         cc = load_module()
         directive = ["# noqa: E501", "# type: ignore[attr-defined]", "// @ts-expect-error untyped lib",
@@ -633,6 +644,39 @@ class PrePush(Base):
         self.assertIn("late: re-pushed; 0 of 1 flagged comments changed", self.push_and_score("late"))
         self.assertIn("late: re-pushed; 1 of 1 flagged comments changed",
                       self.push_and_score("late", "k.py", "a = 1\n# ==========\nb = 2\n"))
+
+    def moved_below(self, branch, name, odd):
+        """main has a rule line near the top of a file; the branch moves it to the end before its first push.
+        `odd` is a line in the middle of the file, outside the lines the diff shows. Returns the file with the
+        rule line gone."""
+        ten = b"".join(b"v%d = %d\n" % (i, i) for i in range(10))
+        body = ten + odd + ten.replace(b"v", b"w")
+        git(self.repo, "checkout", "-q", "main")
+        (self.repo / name).write_bytes(b"a = 1\n# ==========\n" + body + b"z = 0\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "a rule line on main")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "checkout", "-q", "-b", branch)
+        (self.repo / name).write_bytes(b"a = 1\n" + body + b"# ==========\nz = 0\n")
+        git(self.repo, "commit", "-q", "-am", "move the rule line")
+        reason = self.held(self.pre(f"git push -u origin {branch}"))
+        self.assertIn(f"- {name}:23 banner or separator: # ==========", reason)
+        self.assertEqual(self.pre(f"git push -u origin {branch}"), "")
+        return b"a = 1\n" + body + b"z = 0\n"
+
+    def test_a_banner_below_a_form_feed_is_found_on_its_recorded_line(self):
+        # git numbers lines by newline. str.splitlines also breaks at a form feed, which put every later line one
+        # off, so the moved banner was not found on its recorded line and was counted over the merge base.
+        gone = self.moved_below("feeds", "p.py", b"\f\n")
+        self.assertIn("feeds: re-pushed; 0 of 1 flagged comments changed", self.push_and_score("feeds"))
+        (self.repo / "p.py").write_bytes(gone)
+        self.assertIn("feeds: re-pushed; 1 of 1 flagged comments changed", self.push_and_score("feeds"))
+
+    def test_a_file_with_a_byte_that_is_not_text_does_not_end_the_report(self):
+        gone = self.moved_below("latin", "q.py", b"s = '\xe9'\n")
+        self.assertIn("latin: re-pushed; 0 of 1 flagged comments changed", self.push_and_score("latin"))
+        (self.repo / "q.py").write_bytes(gone)
+        self.assertIn("latin: re-pushed; 1 of 1 flagged comments changed", self.push_and_score("latin"))
 
     def test_a_removed_banner_is_scored_beside_a_line_like_it(self):
         # A banner is often a bare rule line, and the file can hold the same line already. The score counts the
