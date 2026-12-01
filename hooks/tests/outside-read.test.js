@@ -300,6 +300,41 @@ test('run: writes a labelled note, logs the read, and frees the lock', async () 
   }
 });
 
+test('run: the reader is shown its own earlier notes on the session, newest six, and no failed read', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, 'a new question');
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+    const transcript = writeTranscript(tmp, RECORDS);
+    const { job } = outsideRead.plan(payload(transcript), env);
+    const dir = path.dirname(job.note);
+    const asked = (n) => `"Ship the export button."\n\nyou polished icons.\n\nquestion ${n}?`;
+    for (let n = 1; n <= 8; n += 1) {
+      // Written through the module, so the test reads the same note shape the reader writes.
+      const earlier = { ...job, note: path.join(dir, `2026010${n}T080000Z.md`) };
+      fs.writeFileSync(path.join(stub.dir, 'envelope.json'), JSON.stringify({ is_error: false, result: asked(n), usage: {} }));
+      await outsideRead.run(earlier, outsideRead.readerEnv({ ...process.env, ...env }));
+    }
+    fs.writeFileSync(path.join(dir, '20260109T080000Z.md'), 'Outside read of this session: none this time (the reader did not finish). Carry on.\n');
+    fs.writeFileSync(path.join(dir, 'unrelated.md'), 'Outside read of this session, written by hand\n\nnot a note of the reader\n');
+    fs.writeFileSync(path.join(stub.dir, 'envelope.json'), JSON.stringify({ is_error: false, result: 'a new question', usage: {} }));
+    await outsideRead.run(job, outsideRead.readerEnv({ ...process.env, ...env }));
+
+    const stdin = fs.readFileSync(path.join(stub.dir, 'stdin.txt'), 'utf8');
+    const partThree = stdin.slice(stdin.indexOf('# Part 3.'));
+    assert.match(partThree, /^# Part 3\. The notes you wrote on this session before, oldest first\n\n\[2 older notes left out\]\n\n## NOTE \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\n\n"Ship the export button\."\n\nyou polished icons\.\n\nquestion 3\?\n\n## NOTE /);
+    assert.ok(partThree.endsWith('question 8?\n\n'), 'the newest earlier note is last, with no footer after it');
+    assert.doesNotMatch(partThree, /question [12]\?/);
+    assert.doesNotMatch(partThree, /What to do with it|not a message from the operator|none this time|by hand/);
+    assert.ok(stdin.startsWith(outsideRead.ASK + '# Part 1.'), 'Parts 1 and 2 still come first');
+    const log = logLines(env);
+    assert.strictEqual(log[log.length - 1].earlier_notes, 6);
+    assert.strictEqual(log.find((l) => l.outcome === 'written').earlier_notes, 0);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
 test('one read per compaction: firings before the summary lands share the note', async () => {
   const tmp = mkTmp();
   try {
