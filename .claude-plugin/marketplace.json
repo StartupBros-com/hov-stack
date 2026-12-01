@@ -223,13 +223,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/product-video",
-        "sha": "29643c94143589a12e0deeeaa71bc12f10732e5c"
+        "sha": "732264b67e9d53aada19496dbfa18ef4861091fc"
       },
       "description": "Agent-native product walkthrough videos. Capture a real authenticated browser tour over CDP at a forced 16:9 geometry so a tall operator window cannot letterbox the recording, overlay a real cursor driven by telemetry that carries no URLs, DOM text, or account data, compose in Remotion, and render a digest-bound H.264 you can verify frame by frame.",
       "metadata": {
-        "version": "0.3.4",
-        "releaseId": 463838796,
-        "releaseTag": "product-video--v0.3.4"
+        "version": "0.3.5",
+        "releaseId": 464432207,
+        "releaseTag": "product-video--v0.3.5"
       },
       "card": {
         "rows": [
