@@ -118,7 +118,7 @@ Narrate only with ElevenLabs, through `ELEVENLABS_API_KEY`. When the key is miss
 - Captions are verbatim lines of the read (`captions` in `narration.json`), so the words on screen match the voice. They go on clip scenes only.
 - Pauses come from `padMs` per part (default `--pad-ms 900`); give a longer one before a reveal.
 - Sound effects are audio tracks (`role: 'effect'`) and keep their moment inside their scene when scenes stretch.
-- The read is saved in `<out-dir>/read/`; a re-run reuses it with no network call and no key, and `--fresh` pays for a new one. A read costs about one credit per character times the model's multiplier, so reuse it while iterating on edits that do not change the words.
+- The read is saved in `<out-dir>/read/`; a re-run with the same `--out-dir` reuses it with no network call and no key, while a different `--out-dir` or `--fresh` pays for a new one. A read costs about one credit per character times the model's multiplier, so reuse it while iterating on edits that do not change the words.
 - `recorded:verify` measures the render's loudness when a track has `role: 'narration'` (see [qa.md](references/qa.md)). `pnpm recorded:voice-smoke` checks the whole narration path offline.
 - `NarratedBrowserTour` keeps `narrated:voice`: one request per caption cue, because its cue times are fixed by the capture.
 
