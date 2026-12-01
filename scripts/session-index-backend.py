@@ -1662,6 +1662,311 @@ def drop_negated(cand, segs, negs, words_unused, gen):
     return [c for c in cand if (c[1], c[2]) not in gone]
 
 
+def or_children(tree):
+    """Top-level OR of terms, phrases and ANDs of those -> the child nodes, else None (the generic Gen path)."""
+    if tree[0] != "or":
+        return None
+    for c in tree[1]:
+        if c[0] in ("t", "p"):
+            continue
+        if c[0] == "and" and all(x[0] in ("t", "p") for x in c[1]):
+            continue
+        return None
+    return tree[1]
+
+
+def _merge_add(ia, sa, ib, sb):
+    """ib is a subset of ia (both ascending): the ids of ib with sa + sb, in ib order."""
+    oi, os_ = array.array("I"), array.array("d")
+    j = 0
+    for d, s in zip(ib, sb):
+        j = bisect.bisect_left(ia, d, j)
+        oi.append(d)
+        os_.append(sa[j] + s)
+        j += 1
+    return oi, os_
+
+
+class FastOr:
+    """Gen's answer for a top-level OR, in Gen's exact order, without holding whole posting lists as dicts.
+
+    The order Gen sorts to is (-score, segment, position in the OR's insertion dict); the position is (first child that
+    holds the doc, doc id). Scores are summed in the order Gen sums them. Compact arrays replace the dicts; a top-K
+    MaxScore pass (per-term upper bound idf * QMAX; docs first seen at a child need score + the later children's bounds
+    to reach the K-th best partial score) decides which docs can matter; the survivors are scored exactly and
+    streamed in order, phrase checks done lazily in that order, a batch at a time. While the Emitter is not done
+    and a round cut candidates, K at least doubles for the next round."""
+
+    EPS = 1e-9
+
+    def __init__(self, gen, segs, kids, fpw, mask):
+        self.g, self.segs, self.kids, self.fpw, self.mask = gen, segs, kids, fpw, mask
+        self.m = len(kids)
+        self.pbs = []
+        for c in kids:
+            if c[0] == "p":
+                self.pbs.append([gen.phrase_bytes(c[1])])
+            elif c[0] == "and":
+                self.pbs.append([gen.phrase_bytes(x[1]) for x in c[1] if x[0] == "p"])
+            else:
+                self.pbs.append([])
+        self.unc = [bool(p) for p in self.pbs]
+        self.ubs = [self.ub(c) for c in kids]
+        self.vres = {}
+        self.stats = {"rounds": 0, "survivors": 0, "verified": 0, "blocks": 0, "enumerated": 0}
+
+    def ub(self, c):
+        g = self.g
+        if c[0] == "t":
+            return g.idf(c[1]) * QMAX
+        if c[0] == "p":
+            return sum(g.idf(w) for w in set(c[1])) * QMAX
+        return sum(self.ub(x) for x in c[1])
+
+    def t_full(self, si, w):
+        e = self.g.ent(si, w)
+        if e is None:
+            return array.array("I"), array.array("d")
+        ids, imps = self.segs[si].full_arrays(e)
+        i = self.g.idf(w)
+        return ids, array.array("d", [i * q for q in imps])
+
+    def t_probe(self, si, w, ids):
+        e = self.g.ent(si, w)
+        if e is None or not len(ids):
+            return array.array("I"), array.array("d")
+        return self.segs[si].probe_arrays(e, ids, bytearray(len(ids)), None, 0.0, self.g.idf(w))
+
+    def p_struct(self, si, words, cands):
+        cur = None
+        for w in sorted(set(words), key=self.g.df):
+            if cur is None:
+                cur = self.t_full(si, w) if cands is None else self.t_probe(si, w, cands)
+            else:
+                r = self.t_probe(si, w, cur[0])
+                cur = _merge_add(cur[0], cur[1], r[0], r[1])
+            if not len(cur[0]):
+                return cur
+        return cur
+
+    def child_struct(self, si, c, cands):
+        """(ids ascending, scores) of the docs holding every word of the child (phrases not checked)."""
+        if c[0] == "t":
+            return self.t_full(si, c[1]) if cands is None else self.t_probe(si, c[1], cands)
+        if c[0] == "p":
+            return self.p_struct(si, c[1], cands)
+        cur = None
+        for x in sorted(c[1], key=lambda x: self.g.df(x[1]) if x[0] == "t" else 1 << 60):
+            if cur is None:
+                cur = self.child_struct(si, x, cands)
+            else:
+                r = self.child_struct(si, x, cur[0])
+                cur = _merge_add(cur[0], cur[1], r[0], r[1])
+            if not len(cur[0]):
+                return cur
+        return cur
+
+    def survivors(self, K):
+        eps, g = self.EPS, self.g
+        order = sorted(range(self.m), key=lambda i: -self.ubs[i])
+        acc, unc = {}, {}
+        theta = -math.inf
+        excl = False
+        pos = 0
+        any_unc = False
+        while pos < len(order):
+            ci = order[pos]
+            rem = sum(self.ubs[x] for x in order[pos + 1:])
+            thr = theta - eps * max(1.0, abs(theta))
+            if self.ubs[ci] + rem < thr:
+                excl = True
+                break
+            u = self.unc[ci]
+            any_unc |= u
+            for si in range(len(self.segs)):
+                ids, sc = self.child_struct(si, self.kids[ci], None)
+                self.stats["enumerated"] += len(ids)
+                if not len(ids):
+                    continue
+                if not u and len(sc) >= K:
+                    ts = heapq.nlargest(K, sc)[-1]
+                    thr = max(thr, ts - eps * max(1.0, abs(ts)))
+                adm = thr - rem
+                base = si << 32
+                for d, s in zip(ids, sc):
+                    k = base | d
+                    v = acc.get(k)
+                    if v is not None:
+                        acc[k] = v + s
+                        if u:
+                            unc[k] = unc.get(k, 0.0) + s
+                    elif s >= adm:
+                        acc[k] = s
+                        if u:
+                            unc[k] = s
+                    else:
+                        excl = True
+            theta = max(theta, self.kth(acc, unc, K))
+            if theta != -math.inf and len(acc) > 2 * K:       # docs that cannot reach theta even with every later child
+                t2 = theta - eps * max(1.0, abs(theta))
+                n0 = len(acc)
+                acc = {k: v for k, v in acc.items() if v + rem >= t2}
+                if len(acc) < n0:
+                    excl = True
+                    unc = {k: v for k, v in unc.items() if k in acc}
+            pos += 1
+        rest = order[pos:]
+        if rest and acc:
+            thr = theta - eps * max(1.0, abs(theta))
+            rub = sum(self.ubs[x] for x in rest)
+            n0 = len(acc)
+            acc = {k: v for k, v in acc.items() if v + rub >= thr}
+            unc = {k: v for k, v in unc.items() if k in acc}
+            excl |= len(acc) < n0
+            by = collections.defaultdict(list)
+            for k in acc:
+                by[k >> 32].append(k & 0xFFFFFFFF)
+            for ci in rest:
+                u = self.unc[ci]
+                any_unc |= u
+                for si, ids in by.items():
+                    ids.sort()
+                    rid, rsc = self.child_struct(si, self.kids[ci], array.array("I", ids))
+                    base = si << 32
+                    for d, s in zip(rid, rsc):
+                        k = base | d
+                        acc[k] += s
+                        if u:
+                            unc[k] = unc.get(k, 0.0) + s
+            theta = max(theta, self.kth(acc, unc, K))
+        thr = theta - eps * max(1.0, abs(theta))
+        keep = [k for k, v in acc.items() if v >= thr]
+        excl |= len(keep) < len(acc)
+        return keep, thr, theta, excl
+
+    @staticmethod
+    def kth(acc, unc, K):
+        if len(acc) < K:
+            return -math.inf
+        vals = acc.values() if not unc else [v - unc.get(k, 0.0) for k, v in acc.items()]
+        return heapq.nlargest(K, vals)[-1]
+
+    def stream(self, K):
+        """-> (generator of (si, d) in Gen's order, state); state['exhausted'] is True when nothing was cut."""
+        keep, thr, theta, excl = self.survivors(K)
+        self.stats["rounds"] += 1
+        self.stats["survivors"] = len(keep)
+        state = {"exhausted": not excl}
+        by = collections.defaultdict(list)
+        for k in keep:
+            by[k >> 32].append(k & 0xFFFFFFFF)
+        del keep
+        res = [dict() for _ in range(self.m)]
+        exact, firstc, pend = {}, {}, set()
+        for si, ids in by.items():
+            ids.sort()
+            S = array.array("I", ids)
+            for ci in range(self.m):
+                rid, rsc = self.child_struct(si, self.kids[ci], S)
+                res[ci][si] = (rid, rsc)
+                base = si << 32
+                u = self.unc[ci]
+                for d, s in zip(rid, rsc):
+                    k = base | d
+                    v = exact.get(k)
+                    if v is None:
+                        exact[k] = 0.0 + s
+                        firstc[k] = ci
+                    else:
+                        exact[k] = v + s
+                    if u:
+                        pend.add(k)
+        heap = []
+        for k, v in exact.items():
+            if k in pend:
+                r = self.vres.get(k, False)
+                if r is None:
+                    continue
+                if r:
+                    heap.append((-r[0], k >> 32, r[1], k & 0xFFFFFFFF, False))
+                    continue
+            heap.append((-v, k >> 32, firstc[k], k & 0xFFFFFFFF, k in pend))
+        del exact, firstc
+        heapq.heapify(heap)
+        return self.run(heap, res, pend, thr, theta), state
+
+    def run(self, heap, res, pend, thr, theta):
+        segs, fpw = self.segs, self.fpw
+        for seg in segs:
+            seg.load_toffs()
+        pool = concurrent.futures.ThreadPoolExecutor(PREFETCH_THREADS) if PREFETCH_THREADS > 1 else None
+        step = BATCH0
+        try:
+            while heap:
+                top = heap[0]
+                if theta != -math.inf and -top[0] < thr:
+                    return
+                if not top[4]:
+                    heapq.heappop(heap)
+                    yield top[1], top[3]
+                    continue
+                batch = [heapq.heappop(heap)]
+                while heap and len(batch) < step and heap[0][4] and not (theta != -math.inf and -heap[0][0] < thr):
+                    batch.append(heapq.heappop(heap))
+                step = min(2 * step, BATCH_MAX)
+                need = sorted({(it[1], it[3] // PREV_N) for it in batch})
+                self.stats["blocks"] += len(need)
+                got = pool.map(lambda sb: segs[sb[0]].fblock_once(sb[1]), need) if pool and len(need) > 1 else \
+                    (segs[sb[0]].fblock_once(sb[1]) for sb in need)
+                blocks = dict(zip(need, got, strict=True))
+                for _, si, _fc, d, _p in batch:
+                    fw = blocks[(si, d // PREV_N)][d % PREV_N]
+                    score, first = 0.0, None
+                    for ci in range(self.m):
+                        rid, rsc = res[ci].get(si, (None, None))
+                        if rid is None:
+                            continue
+                        j = bisect.bisect_left(rid, d)
+                        if j >= len(rid) or rid[j] != d:
+                            continue
+                        if self.unc[ci] and not all(has_run(fw, pb, fpw) for pb in self.pbs[ci]):
+                            continue
+                        score += rsc[j]
+                        if first is None:
+                            first = ci
+                    self.stats["verified"] += 1
+                    self.vres[(si << 32) | d] = None if first is None else (score, first)
+                    if first is not None:
+                        heapq.heappush(heap, (-score, si, first, d, False))
+        finally:
+            if pool:
+                pool.shutdown()
+
+
+def fast_generic(gen, segs, kids, limit, out, fpw, mask):
+    fo = FastOr(gen, segs, kids, fpw, mask)
+    K = int(os.environ.get("SESSION_GEN_K") or 0) or 8 * limit + 1024      # SESSION_GEN_K: test knob (first round's K)
+    n_fed = 0
+    while True:
+        it, state = fo.stream(K)
+        i = 0
+        for si, d in it:
+            i += 1
+            if i <= n_fed:
+                continue
+            n_fed += 1
+            out.feed(si, d)
+            if out.done:
+                break
+        it.close()
+        if out.done or state["exhausted"]:
+            break
+        K = max(2 * K, int(1.3 * n_fed * limit / max(1, len(out.rows))))
+    if os.environ.get("SESSION_PROX_STATS") == "1":
+        print(json.dumps(dict(fo.stats, K=K, fed=n_fed)), file=sys.stderr)
+    out.flush()
+
+
 def query(index_dir, limit, q, group_by="session"):
     """SESSION_RANK=bm25 ranks as format 2 does. SESSION_RANK=prox (default) re-ranks the best
     SESSION_PROX_TOPN (default 20000) AND candidates by word order, read from the forward store. Knobs, all read
@@ -1670,7 +1975,11 @@ def query(index_dir, limit, q, group_by="session"):
     parts (1, 1); SESSION_PROX_MODE add (score + BONUS * unit * E) or first (default: sort by E rounded to 3 places, then score);
     SESSION_PROX_BONUS (1.0); unit = sum of idf * (QMAX + 1) / 2. A quoted run of two or more words keeps only
     docs holding it adjacent and in order, in both modes. Query syntax with OR, AND, NOT, -x or * (see lex_query)
-    is evaluated by Gen and ranked by summed BM25 impacts; plus -x terms the AND path is kept, with the negated
+    is evaluated by Gen and ranked by summed BM25 impacts. A query that is a top-level OR of words, quoted phrases
+    and ANDs of those takes FastOr instead: the same output in the same order, from compact arrays and a top-K
+    MaxScore pass rather than whole posting lists, with phrases checked lazily. SESSION_GEN_SHIPPED=1 sends it
+    through Gen as before; SESSION_GEN_K sets FastOr's first-round K (default 8 * limit + 1024), a test knob;
+    SESSION_PROX_STATS=1 prints FastOr's counters to stderr. Plus -x terms the AND path is kept, with the negated
     docs dropped before the re-rank. group_by "doc" prints every matching doc; "count" prints one line,
     {"counts": {file: matching docs}}, for the front end's --aggregate."""
     load_dict(index_dir)
@@ -1715,6 +2024,10 @@ def query(index_dir, limit, q, group_by="session"):
     ok = {}                                  # (si, d) -> phrase test, for top docs whose forward string was read
     out = Emitter(segs, limit, group_by, phr, fpw, ok)
     if generic:
+        kids = or_children(tree) if group_by != "count" and os.environ.get("SESSION_GEN_SHIPPED") != "1" else None
+        if kids is not None:
+            fast_generic(gen, segs, kids, limit, out, fpw, mask)
+            return
         cand = []
         for si in range(len(segs)):
             cand.extend((s, si, d) for d, s in gen.ev(tree, si, None).items())
