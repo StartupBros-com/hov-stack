@@ -557,10 +557,87 @@ class PrePush(Base):
         self.assertEqual(len(self.calls()), 3, "held once: the push after the hold is not labelled")
         self.assertEqual([r["held"] for r in self.checks()], [0, 0, 1])
 
+    def push_and_score(self, branch, name=None, text=None):
+        """Commit an edit (or nothing), move the branch's remote-tracking ref to it and read the score."""
+        if name:
+            (self.repo / name).write_text(text)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "push")
+        git(self.repo, "update-ref", f"refs/remotes/origin/{branch}", "HEAD")
+        return self.cli("--stops").stdout
+
+    def test_a_banner_the_branch_moved_before_the_hold_is_not_scored_as_removed(self):
+        # The branch moves a rule line that main already had. The diff adds it, so the hold flags it, and the
+        # file at the merge base holds one copy too. Counted over the merge base, the untouched line read as
+        # removed.
+        git(self.repo, "checkout", "-q", "main")
+        (self.repo / "m.py").write_text("a = 1\n# ==========\nb = 2\nc = 3\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "a rule line on main")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "checkout", "-q", "-b", "moves")
+        (self.repo / "m.py").write_text("a = 1\nb = 2\n# ==========\nc = 3\n")
+        git(self.repo, "commit", "-q", "-am", "move the rule line")
+        reason = self.held(self.pre("git push -u origin moves"))
+        self.assertIn("- m.py:3 banner or separator: # ==========", reason)
+        self.assertEqual(self.pre("git push -u origin moves"), "")
+        self.assertIn("moves: re-pushed; 0 of 1 flagged comments changed", self.push_and_score("moves"))
+        self.assertIn("moves: re-pushed; 1 of 1 flagged comments changed",
+                      self.push_and_score("moves", "m.py", "a = 1\nb = 2\nc = 3\n"))
+
+    def test_a_rule_line_is_told_from_a_box_built_of_it(self):
+        git(self.repo, "checkout", "-q", "-b", "boxes", "main")
+        (self.repo / "n.py").write_text("# =====\ne = 5\n# =====\n# helpers\n# =====\nf = 6\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "a rule line and a box")
+        reason = self.held(self.pre("git push -u origin boxes"))
+        self.assertIn("2 of the 2 comments", reason)
+        self.assertIn("- n.py:1 banner or separator: # =====\n", reason)
+        self.assertIn("- n.py:3 banner or separator: # =====", reason)
+        self.assertEqual(self.pre("git push -u origin boxes"), "")
+        self.assertIn("boxes: re-pushed; 0 of 2 flagged comments changed", self.push_and_score("boxes"))
+        # The bare line goes and the box stays. Its two rule rows are not the bare line still being there.
+        self.assertIn("boxes: re-pushed; 1 of 2 flagged comments changed",
+                      self.push_and_score("boxes", "n.py", "e = 5\n# =====\n# helpers\n# =====\nf = 6\n"))
+        # The bare line stays and the box's title is reworded.
+        self.assertIn("boxes: re-pushed; 1 of 2 flagged comments changed", self.push_and_score(
+            "boxes", "n.py", "# =====\ne = 5\n# =====\n# Helpers for the parser.\n# =====\nf = 6\n"))
+        self.assertIn("boxes: re-pushed; 2 of 2 flagged comments changed",
+                      self.push_and_score("boxes", "n.py", "e = 5\n# Helpers for the parser.\nf = 6\n"))
+
+    def test_a_banner_in_a_file_renamed_after_the_hold_is_followed(self):
+        git(self.repo, "checkout", "-q", "-b", "renames", "main")
+        (self.repo / "t.py").write_text("# ===== tools =====\n" + "".join(f"v{i} = {i}\n" for i in range(12)))
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "tools")
+        self.held(self.pre("git push -u origin renames"))
+        self.assertEqual(self.pre("git push -u origin renames"), "")
+        git(self.repo, "mv", "t.py", "u.py")
+        self.assertIn("renames: re-pushed; 0 of 1 flagged comments changed", self.push_and_score("renames"))
+        self.assertIn("renames: re-pushed; 1 of 1 flagged comments changed", self.push_and_score(
+            "renames", "u.py", "".join(f"v{i} = {i}\n" for i in range(12))))
+
+    def test_a_push_held_before_its_commit_exists_is_scored_over_the_merge_base(self):
+        # `git commit -am x && git push` is held before the commit is made, so the commit that was held does not
+        # carry the flagged banner and cannot say what else the file held.
+        git(self.repo, "checkout", "-q", "main")
+        (self.repo / "k.py").write_text("a = 1\n# ==========\nb = 2\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "a rule line on main")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "checkout", "-q", "-b", "late")
+        (self.repo / "k.py").write_text("a = 1\n# ==========\nb = 2\n# ==========\n")
+        reason = self.held(self.pre("git commit -qam z && git push -u origin late"))
+        self.assertIn("- k.py:4 banner or separator: # ==========", reason)
+        self.assertEqual(self.pre("git commit -qam z && git push -u origin late"), "")
+        self.assertIn("late: re-pushed; 0 of 1 flagged comments changed", self.push_and_score("late"))
+        self.assertIn("late: re-pushed; 1 of 1 flagged comments changed",
+                      self.push_and_score("late", "k.py", "a = 1\n# ==========\nb = 2\n"))
+
     def test_a_removed_banner_is_scored_beside_a_line_like_it(self):
         # A banner is often a bare rule line, and the file can hold the same line already. The score counts the
-        # copies the pushed branch still adds over the hold's merge base, so the line that was there before the
-        # branch neither hides a removal nor counts as one.
+        # copies the pushed file holds beyond the ones that were there, besides the flagged ones, when the push
+        # was held. So the line that was there before the branch neither hides a removal nor counts as one.
         git(self.repo, "checkout", "-q", "main")
         (self.repo / "r.py").write_text("a = 1\n# ==========\nb = 2\n")
         git(self.repo, "add", "-A")
@@ -602,6 +679,8 @@ class PrePush(Base):
         self.assertEqual(cc._copies(box, "x = 1\n# =====\n# Helpers for the parser.\n# =====\ny = 2\n"), 0)
         self.assertEqual(cc._copies(box, "x = 1\n# helpers\ny = 2\n"), 0)
         self.assertEqual(cc._copies(box, "# =====\n"), 0, "a file shorter than the comment holds no copy")
+        # A block comment can hold a blank line, which the saved rows drop.
+        self.assertEqual(cc._copies(cc._rows("/* =====\n\n   helpers */"), "x;\n/* =====\n\n   helpers */\ny;\n"), 1)
         self.assertEqual(cc._copies(cc._rows("# increment y"), "y = 2  # increment y\ny += 1  # increment y\n"), 2)
         self.assertEqual(cc._copies(cc._rows("# note"), "## note\nx = '# note'  # other\n"), 0)
         # A comment saved at the length limit can end part-way through a line.

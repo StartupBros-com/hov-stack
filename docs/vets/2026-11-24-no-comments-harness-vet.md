@@ -1262,12 +1262,22 @@ sees them. The labeller, its prompt and the hook's registration did not change.
   when its first line was no longer anywhere in the pushed file. A banner can be a bare rule
   line, and that text also sits inside other banners, so a removed banner could be scored as
   kept. It now counts the copies of the whole comment, each row on its own line, that the pushed
-  file holds over the hold's merge base.
-  - Both scorers were run on the 58 hold records on this workstation. 2 had no pushed copy to
-    read. The two scorers gave the same count on the other 56.
+  file holds beyond the copies the file held, besides the flagged ones, in the commit that was
+  held. A file renamed after the hold is followed.
+  - Both scorers were run on the 61 hold records on this workstation. 2 had no pushed copy to
+    read. The two scorers gave the same count on the other 59.
   - On the 256 audited flags, no comment the audit called unchanged is called removed by the
     new count. 5 of the 68 banner flags begin with a bare rule row, and sessions deleted all 5.
   - So the baseline of 7 in 11 is the same under either scorer.
+  - What the count cannot tell. One copy is not told from another, so removing a like comment
+    that was not flagged counts as removing the flagged one. A command that commits and pushes
+    in one go is held before its commit exists, and its flags are counted over the merge base
+    instead: 21 of the 307 flags in those 59 holds whose file the pushed branch still has.
+    There, a like comment the branch had already removed makes an untouched flag read as
+    changed, and a removed rule line reads as kept beside a box built of the same line.
+  - Three reads of the scorer found five ways it misread a hold. Tests pin a fix for each where
+    the push was held after its commit. The two cases just named are what remains where it was
+    held before.
 - **Files that already use such comments.** 9 of the 68 banner flags sat in a file that already
   had a rule line or a framed title at the hold's merge base, 42 in a new file and 17 in an
   existing file with none.

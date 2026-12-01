@@ -637,20 +637,53 @@ def _row_on(row, line, cut):
 
 
 def _copies(rows, text, cut=False):
-    """How many times a comment's rows sit on consecutive lines of `text`."""
-    lines, last = [s.strip() for s in text.splitlines()], len(rows) - 1
+    """How many times a comment's rows sit on consecutive lines of `text`, blank lines aside."""
+    lines, last = [s for s in (t.strip() for t in text.splitlines()) if s], len(rows) - 1
     return sum(all(_row_on(r, lines[i + k], cut and k == last) for k, r in enumerate(rows))
                for i in range(len(lines) - last))
 
 
-def _carried(common, rev, base, path, rows, cut, n):
-    """Of `n` flags on one comment in one file, how many the pushed file still adds over the merge base."""
-    p = run_git(["--git-dir", common, "show", f"{rev}:{path}"])
-    if p.returncode != 0 or not rows:
+def _show(common, rev, path):
+    p = run_git(["--git-dir", common, "show", f"{rev}:{path}"]) if rev else None
+    return p.stdout if p is not None and p.returncode == 0 else None
+
+
+def _others(common, head, base, path, rows, cut, at):
+    """Copies of a flagged comment its file held besides the flagged ones when the push was held. The commit
+    that was held says so when each flagged copy is on its recorded line there. A command that commits and
+    pushes in one go is held before that commit exists, and then the merge base is read instead."""
+    text = _show(common, head, path)
+    if text is not None:
+        lines, one = text.splitlines(), len(rows) == 1
+        if all(0 < n <= len(lines) and _row_on(rows[0], lines[n - 1].strip(), cut and one) for n in at):
+            return max(0, _copies(rows, text, cut) - len(at))
+    text = _show(common, base, path)
+    return _copies(rows, text, cut) if text is not None else 0
+
+
+def _moved_to(common, head, base, rev, path):
+    """The path a flagged file has in the pushed branch when a commit after the hold renamed it, else None."""
+    for since in filter(None, (head, base)):
+        p = run_git(["--git-dir", common, "diff", "--name-status", "-M", "--diff-filter=R", since, rev])
+        if p.returncode != 0:
+            continue
+        for row in p.stdout.splitlines():
+            parts = row.split("\t")
+            if len(parts) == 3 and parts[1] == path:
+                return parts[2]
+        return None
+    return None
+
+
+def _carried(common, head, base, rev, path, rows, cut, at):
+    """How many of the flags on one comment in one file the pushed branch still carries. `at` holds the line
+    each flag was recorded on."""
+    text = _show(common, rev, path)
+    if text is None:
+        text = _show(common, rev, _moved_to(common, head, base, rev, path) or "")
+    if text is None or not rows:
         return 0
-    q = run_git(["--git-dir", common, "show", f"{base}:{path}"]) if base else None
-    before = _copies(rows, q.stdout, cut) if q is not None and q.returncode == 0 else 0
-    return min(n, max(0, _copies(rows, p.stdout, cut) - before))
+    return min(len(at), max(0, _copies(rows, text, cut) - _others(common, head, base, path, rows, cut, at)))
 
 
 def outcome(rec):
@@ -659,10 +692,15 @@ def outcome(rec):
     the head of the pull request merged from it.
 
     A flagged comment is still carried when the pushed file holds more copies of it, every row on its own
-    line, than the file held at the hold's merge base. It once searched the file for the comment's first line,
-    but a banner can be a bare rule line, and that text also sits inside other banners. One copy is not told
-    from another, so removing a like comment that was there before the branch counts the same as removing the
-    flagged one."""
+    line, than the file held besides the flagged ones when the push was held. It once searched the file for the
+    comment's first line, but a banner can be a bare rule line, and that text also sits inside other banners.
+
+    Limits. One copy is not told from another, so removing a like comment that was not flagged counts the same
+    as removing the flagged one. Where a flagged comment's rows also sit inside a longer flagged comment,
+    rewriting the longer one can count the shorter as changed too; the hold reads as acted on either way. A
+    push held before its commit exists is counted over the merge base: a like comment the branch had already
+    removed then makes an untouched flag read as changed, and a removed rule line reads as kept beside a box
+    built of it."""
     common, branch = str(rec.get("common") or ""), str(rec.get("branch") or "")
     if not (common and branch):
         return None
@@ -678,11 +716,13 @@ def outcome(rec):
             if got is None:
                 return None
             rev, where = got[0], f"merged pull request #{got[1]} head"
-        flagged, base, same = rec.get("flagged", []), str(rec.get("base") or ""), defaultdict(int)
+        flagged, same = rec.get("flagged", []), defaultdict(list)
+        head, base = str(rec.get("head") or ""), str(rec.get("base") or "")
         for fl in flagged:
             text = str(fl.get("comment") or "")
-            same[(fl["file"], _rows(text), len(text) >= UNIT_CHARS)] += 1
-        changed = sum(n - _carried(common, rev, base, path, rows, cut, n) for (path, rows, cut), n in same.items())
+            same[(fl["file"], _rows(text), len(text) >= UNIT_CHARS)].append(int(fl.get("line") or 0))
+        changed = sum(len(at) - _carried(common, head, base, rev, path, rows, cut, at)
+                      for (path, rows, cut), at in same.items())
         return changed, len(flagged), where
     except RuntimeError:
         return None
