@@ -140,7 +140,9 @@ check_tool() {
 # check_gh — like check_tool, but a gap younger than GH_STALE_DAYS is not a WARN.
 # gh can update unattended (an apt host with cli.github.com in unattended-upgrades'
 # origins, a mise host pinned to latest), so a fresh release needs a day or two to
-# arrive; only a release that has sat out past the grace means the path stalled.
+# arrive; only a release that has sat out past the grace means the path stalled. A gh
+# from install-release.sh moves only when hov-stack's pin does, so its WARN can also
+# mean that pin is waiting to merge.
 GH_STALE_DAYS=${GH_STALE_DAYS:-7}
 check_gh() {
   local cur latest published today_s pub_s age
@@ -166,7 +168,7 @@ check_gh() {
     echo "gh: $cur (newest $latest, released $published, $age days ago) — within the $GH_STALE_DAYS-day grace"
     return
   fi
-  echo "WARN gh behind: $cur -> $latest, released $published ($age days ago). apt: run sudo apt-get update and read its errors (NO_PUBKEY = the repo's signing key rotated); mise: mise upgrade gh; brew: brew upgrade gh"
+  echo "WARN gh behind: $cur -> $latest, released $published ($age days ago). hov-stack install: ./setup --update (a gh still behind after it is waiting on hov-stack's pinned release); apt: run sudo apt-get update and read its errors (NO_PUBKEY = the repo's signing key rotated); mise: mise upgrade gh; brew: brew upgrade gh"
   FLAGGED=$((FLAGGED + 1))
 }
 

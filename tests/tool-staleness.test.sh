@@ -153,14 +153,15 @@ stub_gh 2.106.0 2026-11-20 2.103.3
 out=$(run_on 2026-11-30)
 case "$out" in *"WARN gh behind: 2.103.3 -> 2.106.0, released 2026-11-20 (10 days ago)"*) ok ;; *) bad "stale gh did not WARN: $(grep -i '^.*gh' <<<"$out" | tail -2)" ;; esac
 case "$out" in *"NO_PUBKEY"*) ok ;; *) bad "gh WARN does not name the rotated-key cause" ;; esac
+case "$out" in *"hov-stack install: ./setup --update"*"pinned release"*) ok ;; *) bad "gh WARN does not name the hov-stack update route and its pin" ;; esac
 grep -qE 'toolstale-flagged:[1-9]' <<<"$out" && ok || bad "stale gh did not increment the counter"
 
 # ── 10. gh inside the grace: a daily updater has not run yet, so no WARN ────────────────
 out=$(run_on 2026-11-22)
 case "$out" in *"gh: 2.103.3 (newest 2.106.0, released 2026-11-20, 2 days ago) — within the 7-day grace"*) ok ;; *) bad "fresh gh release was not given the grace: $(grep -i 'gh' <<<"$out" | tail -2)" ;; esac
 grep -q '^WARN gh' <<<"$out" && bad "a gh release inside the grace produced a WARN" || ok
-GH_STALE_DAYS=1 TOOL_STALENESS_TODAY=2026-11-22 CASS_RELEASE_PROVENANCE="$TMP/provenance.json" PATH="$TMP/bin:/usr/bin:/bin" bash "$SCRIPT" 2>&1 |
-  grep -q '^WARN gh behind' && ok || bad "GH_STALE_DAYS does not set the grace"
+out=$(GH_STALE_DAYS=1 TOOL_STALENESS_TODAY=2026-11-22 CASS_RELEASE_PROVENANCE="$TMP/provenance.json" PATH="$TMP/bin:/usr/bin:/bin" bash "$SCRIPT" 2>&1)
+grep -q '^WARN gh behind' <<<"$out" && ok || bad "GH_STALE_DAYS does not set the grace"
 
 # ── 11. gh current: one plain line ──────────────────────────────────────────────────────
 stub_gh 2.106.0 2026-11-20 2.106.0
