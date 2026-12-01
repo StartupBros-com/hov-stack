@@ -160,8 +160,8 @@ grep -qE 'toolstale-flagged:[1-9]' <<<"$out" && ok || bad "stale gh did not incr
 out=$(run_on 2026-11-22)
 case "$out" in *"gh: 2.103.3 (newest 2.106.0, released 2026-11-20, 2 days ago) — within the 7-day grace"*) ok ;; *) bad "fresh gh release was not given the grace: $(grep -i 'gh' <<<"$out" | tail -2)" ;; esac
 grep -q '^WARN gh' <<<"$out" && bad "a gh release inside the grace produced a WARN" || ok
-GH_STALE_DAYS=1 TOOL_STALENESS_TODAY=2026-11-22 CASS_RELEASE_PROVENANCE="$TMP/provenance.json" PATH="$TMP/bin:/usr/bin:/bin" bash "$SCRIPT" 2>&1 |
-  grep -q '^WARN gh behind' && ok || bad "GH_STALE_DAYS does not set the grace"
+out=$(GH_STALE_DAYS=1 TOOL_STALENESS_TODAY=2026-11-22 CASS_RELEASE_PROVENANCE="$TMP/provenance.json" PATH="$TMP/bin:/usr/bin:/bin" bash "$SCRIPT" 2>&1)
+grep -q '^WARN gh behind' <<<"$out" && ok || bad "GH_STALE_DAYS does not set the grace"
 
 # ── 11. gh current: one plain line ──────────────────────────────────────────────────────
 stub_gh 2.106.0 2026-11-20 2.106.0
