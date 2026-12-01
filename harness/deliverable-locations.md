@@ -317,9 +317,12 @@ not been run past an agent:
 - The advice for a hand-written HTML page past a limit told its author to rewrite it as
   Markdown. It now names the fold and the two picture marks.
 - A long big number ran into the next card, a six-step flow wrapped one word to a line, and both
-  measured as within the limits. A big number is now sized to its length and reported past 12
-  characters, a flow of five or more steps is laid out in rows, and long verdict text is set in
-  body type.
+  measured as within the limits. The numbers of a `stats` block are now sized to the longest of
+  them and one past 12 characters is reported, a flow of five or more steps is laid out in rows,
+  and long verdict text is set in body type.
+- In a row of `stats` cards a name that wrapped to a second line pushed its number below its
+  neighbours', and a longer number was drawn smaller than the rest of its row. The cards of a
+  row now share their lines, and every number in a block is drawn at one size.
 
 Why the count is kept although it is advisory: its consumer is the agent about to open a page.
 It gates nothing. The defect it names is a page for the operator that runs long and puts the

@@ -237,7 +237,12 @@ good: Publish | fine
 MD
   node "$RENDER" "$tmp/long.md" "$tmp/long.html" || bad "long-text page did not render"
   long=$(sed '/<style>/,/<\/style>/d' "$tmp/long.html" 2>/dev/null)
-  has "$long" 'class="k-big" style="--n:13"' && has "$long" 'class="k-big" style="--n:16"' && ok || bad "a big number is not sized to its length"
+  # Both numbers are drawn at the size the longer one (16 characters) needs, not 13 and 16.
+  [ "$(grep -o 'class="k-big" style="--n:16"' <<<"$long" | wc -l)" -eq 2 ] && lacks "$long" 'style="--n:13"' && ok || bad "the numbers of one stats block are not sized to the longest of them"
+  # The cards of a row share their lines only while a card is not itself a measured box: a
+  # container-type on the card turns the shared lines off with no error.
+  card=$(grep -F '.k-stat {' "$tmp/long.html")
+  has "$card" 'grid-template-rows: subgrid' && lacks "$card" 'container-type' && has "$(cat "$tmp/long.html")" '.k-stat > .k-fit { grid-row: 2; container-type: inline-size; }' && ok || bad "a stats card no longer shares its row's lines, or the number lost the box it is measured against"
   has "$long" 'class="k-flow k-many" style="--cols:3"' && ok || bad "a six-step flow is not laid out in rows"
   has "$long" 'k-v t-bad k-long' && lacks "$long" 'k-v t-good k-long' && ok || bad "long verdict text is not set apart from short"
   short=$(sed '/<style>/,/<\/style>/d' "$tmp/page.html" 2>/dev/null)
@@ -397,7 +402,7 @@ MD
 <p class="k-tag t-bad">What has not changed</p>
 <h2 id="the-index-stage-still-grows">The index stage * still &amp; grows.</h2>' && ok || bad "a tagged heading did not get its tag inside the card, or its headline was mangled"
   has "$shapes" '</svg><figcaption class="k-caps" style="--cols:2"><div class="k-cap t-bad"><span>Detour 1</span>stop counts</div><div class="k-cap t-good"><span>The goal</span>a faster job</div></figcaption></figure>' && ok || bad "lines after the drawing did not become captions"
-  has "$shapes" '<div class="k-who">Index</div><div class="k-big" style="--n:3">348</div><div class="k-what">seconds a night</div><p>was 120</p>' && ok || bad "a 'Name: what' label did not put the name above the number"
+  has "$shapes" '<div class="k-who">Index</div><div class="k-fit"><div class="k-big" style="--n:3">348</div></div><div class="k-what">seconds a night</div><p>was 120</p>' && ok || bad "a 'Name: what' label did not put the name above the number"
   [ "$(grep -o 'class="k-who"' <<<"$shapes" | wc -l)" -eq 1 ] && has "$shapes" '<div class="k-what">tests passing</div>' && ok || bad "a label with no name got one"
   has "$shapes" '<figure class="k-svg k-icon" data-block="svg"><svg viewBox="0 0 10 10">' && ok || bad "svg icon did not mark the drawing small"
   has "$shapes" '<ol class="k-chips">' && ok || bad "a short numbered list was not drawn as chips"
