@@ -92,6 +92,8 @@ dotfiles `docs/vets/`; here they are R1 to R12.
     Two of the rules written before its runs said not to wire it; 7.6 says why it was wired.
   - 2026-11-30 (7.8): it stays in that hook, with no copy in CI. A re-measure of what the hold
     led sessions to delete found 1 of 121 deleted comments rated load-bearing, where #911 allows 0.
+  - 2026-12-01 (7.9): the hold narrows to banner flags (#977) and is judged on its next 10 holds.
+    A fixed pattern for banners was measured as a candidate CI check and missed the bars set for one.
 
 ## 1. Identity, targets and run choices
 
@@ -1201,7 +1203,7 @@ repository in the organization. The checker is `scripts/comment-check.py`, uncha
     redundant and 26 helpful, and at least one rated 61 helpful.
   - The 8 reworded comments and the 2 removed with their code: none rated load-bearing.
   - Whether the hold stays on these readings is the operator's decision. Nothing was
-    unregistered.
+    unregistered. Decided 2026-12-01: the hold narrows to banner flags (7.9).
 - **Not built.** No check in CI, no reusable workflow, no check at landing, no recurring cleanup
   of the default branches.
 - **Limits.**
@@ -1215,3 +1217,81 @@ repository in the organization. The checker is `scripts/comment-check.py`, uncha
   - The audited units are private comments and are kept outside this repository.
 - **Spend.** $0.39 for the three labelling runs. The two audit passes ran as 16 subagents, 1.15
   million tokens, not priced here.
+
+### 7.9 The hold narrows to banners, 2026-12-01, and a fixed pattern is measured
+
+The operator read 7.8 and chose to narrow the hold (#977). The first-push hold now fires only
+when the labeller flags a banner or separator, and it shows only those flags. "Restates code"
+and commented-out-code flags are still labelled and counted in the check log, and no session
+sees them. The labeller, its prompt and the hook's registration did not change.
+
+- **Why banners.** 7.8's audit, split by the kind of flag, on the pass that counted:
+
+  | Kind of flag | Shown at the 49 holds | Deleted | Both auditors: redundant | Both: helpful | Split | Rated load-bearing |
+  |---|---|---|---|---|---|---|
+  | Banner or separator | 68 | 48 | 47 | 0 | 1 | 0 |
+  | Restates the code | 185 | 73 | 25 | 29 | 18 | 1, by one auditor |
+  | Commented-out code | 3 | 0 | | | | |
+
+  The one banner the auditors split on was a sentence stating a rule, written behind a short
+  run of dashes.
+- **Counted as holds, not comments.** 11 of the 49 holds carried a banner flag, from 8 sessions,
+  and in 7 of the 11 the pushed branch dropped or reworded at least one. The 48 banner deletions
+  came from 6 holds, 5 sessions and 8 files, and one hold supplied 16 of them: about 6
+  observations, not 48. The other 38 holds carried no banner flag and would not have fired under
+  the new rule. Sessions deleted 47 comments after those 38.
+- **No offline sample was run for the narrowed hold.** 7.6 audited each change to the flag rule
+  on a fresh sample. This change leaves the labeller and its flags as they were and shows a
+  subset of them, so its sample is its next 10 holds, under a keep-or-kill rule posted in #977
+  before the change was written:
+  - 10 holds under the banner rule, from at least 5 sessions, no session counted more than twice.
+  - Keep it if, in at least 5 of the 10, the pushed branch drops or rewrites a flagged banner,
+    and a blind re-score of every banner deleted outright finds 0 rated load-bearing by either of
+    two auditors. The set-up is the counting pass above, with 9 planted banner-shaped lines whose
+    words state a rule, of which at least 7 must be re-found.
+  - Countermetrics, as in #911: no branch held twice, a median check time at or under 45 s, and
+    every held branch ends pushed.
+  - Any failure takes the hook off every host that registers it.
+  - `comment-check.py --stops` prints the holds and the check times of the two rules apart.
+- **What the hold asks now.** Take out the rule characters. Delete the line when its words only
+  name a section. Keep the words as a plain comment when they state a rule, a constraint or
+  where something lives. Leave every other comment as it is.
+- **A fixed pattern for banners: measured, not built.** A pattern would make the banner part a
+  deterministic check, which `HARNESS.md` puts in the verify command and CI, where an outside
+  pull request meets it. The pattern was frozen before these runs: a comment that is only rule
+  characters (four or more), alone or around one title line, or one line whose title has a run
+  of three or more rule characters on both sides. The bars for a required check were written
+  before the runs too:
+  - two blind graders both rate at least 95% of the hits a bare section line, and neither rates
+    any hit a line that something depends on;
+  - fewer than half the hits in merged diffs sit in files that already had such a comment;
+  - fewer than 20 hits is too few to judge.
+
+  | Where | Comments | Pattern hits |
+  |---|---|---|
+  | Flags shown at the 49 holds, the data the pattern was written on | 256 | 51 of the 68 banner flags, 0 of the 185 "restates code" flags |
+  | Final diffs of the 172 merged pull requests in 7.8 | 955 | 10, all among the labeller's 11 banner flags, none among the other 944 |
+  | This repository's tracked source files | 16,985 in 1,212 files | 750 in 159 files |
+
+  - **Grading.** A seeded random 100 of the 750, with 6 planted lines mixed in: 4 whose words
+    state a rule, and 2 that a script or a test reads. Each grader had to read the surrounding
+    file. Both graders rated all 6 planted lines as something other than a bare section line. On
+    the 100, both rated 93 a bare section line. At least one rated each of the other 7 a line
+    whose words state a rule and would have to stay, and both did on 1 of the 7. Neither rated
+    any of the 100 a line that something depends on.
+  - **Against the bars.** 93 is under 95. Of the 10 hits in merged diffs, 7 were in files that
+    already had such a comment at the pull request's base and 3 were in new files, and 10 is
+    under the 20 needed. No lint was built, here or in a shared workflow.
+  - **Not tested.** A rule that only removes the rule characters and keeps every word. The 7
+    lines above would keep their words under it. It is not the rule that was declared, so
+    nothing here passes it.
+- **Limits.**
+  - The merged diffs are what survived the hold. Sessions deleted 48 banners before those
+    merged, so the 10 under-counts what a lint would meet. The other 944 comments are unaffected.
+  - The two graders are the same model, and their agreement is not independent proof.
+  - 0 of 100 rated as depended on fits a true rate of up to about 3%.
+  - The tree count covers this repository only.
+  - A branch that is not held leaves no hold record, so a first push that fails is labelled again
+    when it is retried. A test pins that.
+- **Spend.** The pattern runs made no model call. The grading ran as 8 subagents, 0.38 million
+  tokens, not priced here.

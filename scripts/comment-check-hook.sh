@@ -4,7 +4,7 @@
 # Registered host-only, in the overlay's settings.json, not in this repo's settings.json
 # template: the check costs one Haiku call per branch, and it was chosen for the operator's
 # own hosts only (issue #895). Since issue #911 it runs before the command, where it holds a
-# branch's first push once when the comments it adds look like clutter. An install that wants
+# branch's first push once; since issue #977 only for a banner or separator line. An install that wants
 # it adds the same registration, which runs this file only when it exists, since an overlay can
 # reach a host before the checkout that ships this file does:
 #   "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "timeout": 180,

@@ -154,7 +154,7 @@ Run `./setup` and start a new Claude Code session. If setup doesn't manage your 
 
 Before the first push of a feature branch (no local `origin/<branch>` ref yet), the checker uses Git, Python 3 and an authenticated `claude` CLI. It sends added comments, file paths and nearby code to Haiku by default (`COMMENT_CHECK_MODEL` overrides it). It skips tool directives and checks at most 200 comment units, in batches of 40: zero to five model calls, each with a $0.50 budget, not a flat charge per push. The calls have no tools, MCP servers or saved session.
 
-A restatement, banner or commented-out code can hold the push **once**. Review the flags and push again; the checker never edits files or requires you to delete a comment. Missing tools and failed model calls produce no flags; a successful batch can still flag comments if another batch fails. `gh` isn't needed for the first-push check, only for the older post-PR mode and PR-based outcome lookup.
+A banner or separator comment can hold the push **once**. Restatements and commented-out code are still labelled and counted in the log, but since #977 they neither hold a push nor reach the session. Review the flags and push again; the checker never edits files or requires you to delete a comment. Missing tools and failed model calls produce no flags; a successful batch can still flag comments if another batch fails. `gh` isn't needed for the first-push check, only for the older post-PR mode and PR-based outcome lookup.
 
 Check metadata and flagged excerpts stay in `COMMENT_CHECK_STATE`, defaulting to `$XDG_STATE_HOME/comment-check` or `~/.local/state/comment-check`. A silent hook is not proof of a successful review: it may have skipped the call or failed open.
 
