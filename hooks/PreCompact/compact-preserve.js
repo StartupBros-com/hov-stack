@@ -168,6 +168,27 @@
  * summarizer's attention. Add a line only when its loss has actually hurt a
  * session (same evidence bar as a CLAUDE.md rule).
  *
+ * ITEM 6 (2026-12-01), UNTESTED IN THE FIELD. Defect: a summary files the
+ * session's own earlier rulings in one list with the user's instructions, and
+ * each later window obeys them as orders. Evidence the loss hurt: three long
+ * sessions on one host, each chasing a public scoreboard, held finished work
+ * behind rules they had written for themselves; asked to sort every rule by
+ * who set it, one dropped three of its own within the hour and sent a report
+ * it had held about eight hours. Those sessions were told by hand, so that is
+ * the case for sorting, not a measurement of this line.
+ *   A caution about a destructive, irreversible or outward-facing step, or
+ * about a secret, keeps its force whoever wrote it: without that sentence the
+ * line would loosen those cautions on every host.
+ *   Measure, declared before any summary was read: of main-session
+ * compactions on a host after the line went live there (the list is not in
+ * transcripts, so attribute by time), how many summaries carry
+ * OWN_DECISIONS_HEADING. Counter-numbers: a quoted user instruction, or an
+ * in-force caution, filed under it as open; and summary length. It can show
+ * that summaries carry the list, not that sessions then act differently (item
+ * 2 moved nothing measurable, above). Remove the line if, over the first 50
+ * such summaries, fewer than half carry the heading or any files a user
+ * instruction under it.
+ *
  * OUTSIDE READ, OFF UNLESS A HOST TURNS IT ON: whenever the list is emitted,
  * lib/outside-read.js may also start one detached reader and add one line
  * telling the summary to open with a pointer to that reader's note. It does
@@ -176,12 +197,18 @@
  * header carries its own consumer, defect and delete-when.
  */
 
+// Item 6's heading. The hook's words reach the summarizer only, so what the
+// next window must be told rides in the heading the summary is asked to write.
+const OWN_DECISIONS_HEADING =
+  "Set by this session, not by the user. Open to change: re-check each against the user's goal before relying on it.";
+
 const PRESERVE_LIST = `Preserve these in the summary, verbatim where present in the conversation:
 1. Work tracking: repo, branch, worktree path, PR/issue numbers with their current review/CI state, and any uncommitted or unpushed work.
 2. The user's explicit instructions, approvals, and constraints still in force — quoted, not paraphrased.
 3. The verification ledger: claims verified (command run + observed outcome) vs claims still unverified. Never restate an unverified claim as fact.
 4. Exact file paths and file:line references central to the task, and resolved locations (credentials, configs, endpoints) that were looked up.
-5. The immediate next action that was planned or in progress when compaction hit.`;
+5. The immediate next action that was planned or in progress when compaction hit.
+6. Your own earlier decisions, limits and rulings, listed apart under the heading "${OWN_DECISIONS_HEADING}" Only the user's own words go under item 2; a project rule or a tool's refusal is named as that; any other limit on the work (yours, a helper's, a reviewer's, an outside note's) goes here. A caution about a destructive, irreversible or outward-facing step, or about a secret, keeps its force whoever wrote it: mark it "caution, in force".`;
 
 // How mods/idle-compact/hooks/register.ts opens the instructions it compacts
 // with. A user who types this as a /compact focus gets the list too.
