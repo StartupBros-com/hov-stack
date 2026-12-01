@@ -747,17 +747,50 @@ class PrePush(Base):
         report = self.cli("--stops").stdout.splitlines()
         self.assertEqual(report[0], "holds, banner rule (#977): 1 from 1 sessions; 1 with no push recorded since "
                          "the hold; 0 with at least one flagged comment changed in the pushed branch")
-        self.assertIn("session sess-one", report[1])
-        self.assertEqual(report[2], "holds, earlier rule (#911, every flag): 1 from 1 sessions; 0 with no push "
+        self.assertEqual(report[1], "trial (#977): 1 of the 10 holds it is judged on (at most 2 counted from one "
+                         "session), from 1 sessions", "a hold under the earlier rule is not counted")
+        self.assertIn("session sess-one", report[2])
+        self.assertEqual(report[3], "holds, earlier rule (#911, every flag): 1 from 1 sessions; 0 with no push "
                          "recorded since the hold; 0 with at least one flagged comment changed in the pushed branch")
-        self.assertIn("session sess-old", report[3])
-        self.assertIn("gone: re-pushed; no pushed copy of the branch here", report[3])
+        self.assertIn("session sess-old", report[4])
+        self.assertIn("gone: re-pushed; no pushed copy of the branch here", report[4])
         # The #977 rule reads the median of the checks made under it, not of every check on record.
         took = new["seconds"]
-        self.assertEqual(report[4], f"checks: 2, median {(took + 90.0) / 2:.1f} s, max 90.0 s")
-        self.assertEqual(report[5], f"checks under the banner rule: 1, median {took:.1f} s, max {took:.1f} s; "
+        self.assertEqual(report[5], f"checks: 2, median {(took + 90.0) / 2:.1f} s, max 90.0 s")
+        self.assertEqual(report[6], f"checks under the banner rule: 1, median {took:.1f} s, max {took:.1f} s; "
                          "flagged: restates the code 2, banner or separator 1, commented-out code 0")
-        self.assertEqual(len(report), 6)
+        self.assertEqual(len(report), 7)
+
+    def test_trial_says_when_it_is_due(self):
+        # #977 is judged on the first 10 holds under the banner rule, at most 2 from one session. Nothing watches
+        # that count, so --stops says when it is reached and a hold made after that asks for one report line.
+        d = self.state / "stops"
+        d.mkdir(parents=True, exist_ok=True)
+        sessions = ["s1", "s1", "s1", "s2", "s2", "s3", "s3", "s4", "s4", "s5"]
+        for n, session in enumerate(sessions):
+            (d / f"t{n:02d}.json").write_text(json.dumps({"ts": f"2026-12-01T00:{n:02d}:00Z", "session": session,
+                                                          "repo": str(self.repo), "branch": f"b{n}",
+                                                          "rule": "banner", "flagged": []}))
+        report = self.cli("--stops").stdout.splitlines()
+        self.assertEqual(report[1], "trial (#977): 9 of the 10 holds it is judged on (at most 2 counted from one "
+                         "session), from 5 sessions", "the third hold from s1 is not counted")
+        reason = self.held(self.pre())
+        self.assertIn("carry on, with nothing to report or ask.", reason, "the 10th counted hold is asked nothing")
+        self.assertNotIn("due to be judged", reason)
+        report = self.cli("--stops").stdout.splitlines()
+        self.assertEqual(report[1], "trial (#977): 10 of the 10 holds it is judged on (at most 2 counted from one "
+                         "session), from 6 sessions; due: judge it on issue #977")
+        git(self.repo, "checkout", "-q", "-b", "later", "main")
+        (self.repo / "later.py").write_text("x = 1\n# ===== tail =====\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "later")
+        p = self.cli("--hook", stdin=self.pre_payload("git push -u origin later", session="sess-two"))
+        reason = self.held(p.stdout)
+        self.assertIn("carry on, with nothing to ask, and put this line in your final report: \"comment-check: the "
+                      "trial in issue #977 has its 10 holds and is due to be judged (python3 "
+                      "~/.claude/scripts/comment-check.py --stops).\"", reason)
+        self.assertNotIn("nothing to report", reason)
+        self.assertIn("10 of the 10 holds", self.cli("--stops").stdout, "a hold after the 10th is not counted")
 
     def test_branch_tidied_after_the_last_read_is_scored_on_the_merged_head(self):
         self.held(self.pre())

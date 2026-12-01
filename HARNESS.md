@@ -139,7 +139,7 @@ Decision 2026-11-25 (#911; evidence in `docs/vets/2026-11-24-no-comments-harness
 
 - **Deterministic checks run at turn end,** through `hooks/Stop/verify-on-stop.js`, which runs the repo's own verify command (its `.claude/verify.sh`, `typecheck` script or `ruff check`); per-edit feedback was measured and closed as not planned (dotfiles#1516).
 - **Model-judged checks run once per branch, before its first push.** After the push every fix costs a CI run, and on the 5 live PRs the comment check flagged after `gh pr create`, no session acted on a flag.
-- **A check holds work only when its live harm rate is within a bar set before it ran,** and only with a kill rule written first. The comment check's push hold is that trial: #911 while it held on every flag, #977 since it holds on banners only. `python3 ~/.claude/scripts/comment-check.py --stops` prints each rule's numbers.
+- **A check holds work only when its live harm rate is within a bar set before it ran,** and only with a kill rule written first. The comment check's push hold is that trial: #911 while it held on every flag, #977 since it holds on banners only. `python3 ~/.claude/scripts/comment-check.py --stops` prints each rule's numbers and says when #977's trial has its 10 holds; nothing else watches that count, so a hold made after that asks the session to say so in its final report.
 
 Amended 2026-11-30, after asking whether the comment check should move to CI to reach every author (numbers and method in the same vet, 7.8):
 
