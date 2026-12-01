@@ -21,8 +21,10 @@
 # The budget is a page read in about two minutes: at most 700 words showing, the answer within
 # the first 60, a picture once the page passes 350 words, tables of at most 5 columns and 12
 # rows. Text inside a fold is not counted. A page past the budget gets one "  over:" line per
-# limit and two lines on how to fix it. DELIVERABLE_MEASURE=1 prints the same lines after every
-# open as well; the page is open either way.
+# limit and two lines on how to fix it. An open adds one line of its own for a page past the
+# budget or with a block that needs a fix, naming what is wrong and these two commands, and
+# nothing for any other page; the page is open either way. DELIVERABLE_MEASURE=1 prints the
+# whole count after every open instead, DELIVERABLE_MEASURE=0 prints nothing after any.
 #
 # Exit codes: 0 launched (or printed with --print, --measure or --kit), 2 usage / missing file,
 #             3 no viewer on this host (headless or SSH, or the only launcher failed): the path
@@ -48,10 +50,10 @@ root=$(cd -P "$(dirname "$self")/.." 2>/dev/null && pwd)
 
 print_only=0
 raw=0
-measure=0
+measure=over # after an open: "over" speaks only for a page past the budget, "all" for every page
 measure_only=0
 [ "${DELIVERABLE_RAW:-0}" = 1 ] && raw=1
-[ "${DELIVERABLE_MEASURE:-0}" = 1 ] && measure=1
+case ${DELIVERABLE_MEASURE:-} in 1) measure=all ;; 0) measure=off ;; esac
 while [ $# -gt 0 ]; do
   case $1 in
     --print) print_only=1; shift ;;
@@ -60,7 +62,7 @@ while [ $# -gt 0 ]; do
     --kit)
       [ -f "$root/lib/deliverable-blocks.txt" ] || { echo "open-deliverable: the block list is not installed beside this script" >&2; exit 2; }
       cat "$root/lib/deliverable-blocks.txt"; exit 0 ;;
-    -h|--help) sed -n '2,39p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,41p' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -71,9 +73,9 @@ is_page() { case $1 in *.[mM][dD]|*.[mM][aA][rR][kK][dD][oO][wW][nN]|*.[hH][tT][
 
 # Print what a reader of the page faces and, when it is past a limit, how to fix it. Prints
 # nothing without node or the renderer: measuring never fails an open. $2 is "opened" when
-# the page was just launched. What the limits rest on, how this line was tested and why it
-# does not print after every open: harness/deliverable-locations.md, "Page blocks and the
-# measured line".
+# the page was just launched. What the limits rest on, how this line was tested and why an
+# open speaks only for a page past them: harness/deliverable-locations.md, "Page blocks and
+# the measured line".
 measure_page() {
   local out
   command -v node >/dev/null 2>&1 && [ -f "$root/lib/deliverable-render.js" ] || return 0
@@ -92,11 +94,36 @@ measure_page() {
   return 0
 }
 
-# Every successful launch ends here: the line callers already read, then the measured line
-# when DELIVERABLE_MEASURE=1 asked for it.
+# The one line an open adds for a page past the budget or with a block that needs a fix: what is
+# wrong, and the two commands that say how to fix it. Prints nothing for any other page, or
+# without node or the renderer. A session that never read the help still runs this command to
+# show its page, so this is where it hears the budget.
+#
+# The page is already open when this runs, and a caller may wait only seconds for the command to
+# return (design-rails' decide.mjs waits five, then opens the page a second time). So a file
+# over 20 MB is not read at all, and the renderer stops measuring any page after a second and a
+# half and says nothing about it.
+over_line() {
+  local past bytes
+  command -v node >/dev/null 2>&1 && [ -f "$root/lib/deliverable-render.js" ] || return 0
+  bytes=$(wc -c < "$1" 2>/dev/null) || return 0
+  [ "${bytes:-0}" -le 20000000 ] || return 0
+  past=$(cd / && node "$root/lib/deliverable-render.js" --over "$1" 2>/dev/null) || return 0
+  [ -n "$past" ] || return 0
+  printf '%s. It is open as it is. `open-deliverable --measure %q` says how to fix it; `open-deliverable --kit` lists ready-made parts.\n' "$past" "$1"
+}
+
+# Every successful launch ends here: the line callers already read, then that one line for a
+# page that needs it, or the whole count for every page under DELIVERABLE_MEASURE=1. Only a
+# regular file is measured: reading a named pipe would keep this command waiting for ever.
 launched() {
   echo "$1"
-  if [ "$measure" = 1 ] && [ "$kind" = file ] && is_page "$src"; then measure_page "$src" opened; fi
+  if [ "$kind" = file ] && [ -f "$src" ] && is_page "$src"; then
+    case $measure in
+      all) measure_page "$src" opened ;;
+      over) over_line "$src" ;;
+    esac
+  fi
   exit 0
 }
 
