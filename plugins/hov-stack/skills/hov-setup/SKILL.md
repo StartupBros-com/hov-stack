@@ -257,6 +257,8 @@ Ready means both succeed. `gh auth status` fails when nobody is signed in.
    ```
 
    If gh is not on PATH, give them the line with its full path instead: `! ~/.local/bin/gh auth login --web --hostname github.com --git-protocol https`. A bare `gh auth login` fails through `!`, because it needs a terminal to answer its questions. The code is one-time and stops working once used. Never ask them to paste it into the chat.
+
+   Where gh cannot open a browser (WSL, a server over ssh), it prints `Failed opening a web browser`, sometimes with `xdg-open: no method available`, and keeps waiting. Tell the user that is expected: they open github.com/login/device themselves, enter the code, and leave the line running until it says they are logged in.
 3. Run the check.
 4. Updates: as in Step 4's "Updates" paragraph.
 
