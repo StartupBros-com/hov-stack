@@ -139,7 +139,7 @@ Decision 2026-11-25 (#911; evidence in `docs/vets/2026-11-24-no-comments-harness
 
 - **Deterministic checks run at turn end,** through `hooks/Stop/verify-on-stop.js`, which runs the repo's own verify command (its `.claude/verify.sh`, `typecheck` script or `ruff check`); per-edit feedback was measured and closed as not planned (dotfiles#1516).
 - **Model-judged checks run once per branch, before its first push.** After the push every fix costs a CI run, and on the 5 live PRs the comment check flagged after `gh pr create`, no session acted on a flag.
-- **A check holds work only when its live harm rate is within a bar set before it ran,** and only with a kill rule written first. The comment check's push hold is that trial (#911); `python3 ~/.claude/scripts/comment-check.py --stops` prints its numbers.
+- **A check holds work only when its live harm rate is within a bar set before it ran,** and only with a kill rule written first. The comment check's push hold is that trial: #911 while it held on every flag, #977 since it holds on banners only. `python3 ~/.claude/scripts/comment-check.py --stops` prints each rule's numbers.
 
 Amended 2026-11-30, after asking whether the comment check should move to CI to reach every author (numbers and method in the same vet, 7.8):
 
@@ -147,8 +147,13 @@ Amended 2026-11-30, after asking whether the comment check should move to CI to 
 - **An outside pull request reaches a model-judged check through the session that lands it.** That session rebuilds the change on a branch of ours with the contributor's commits kept, or pushes to the contributor's branch when maintainer edits are on. Either push should run the first-push check. Not exercised: no outside pull request has arrived since the hook went live.
 - **A hold is judged by what lands and by what it deletes.**
   - What lands: 103 flags in 172 merged pull requests, 44 of them shown at the hold and pushed unchanged. Two blind graders found 1 of 45 removable under a keep-by-default rule, so there is no check at landing and no recurring cleanup.
-  - What it deletes: sessions deleted 121 of the 256 comments the hold flagged. #911's rule 2, applied to all of them, found 1 rated load-bearing by one auditor of two, where the rule allows 0. Across two audit passes, all four auditors rated 59 of the 121 redundant and 26 helpful. Whether the hold stays on that reading is an open decision; its registration was not changed.
+  - What it deletes: sessions deleted 121 of the 256 comments the hold flagged. #911's rule 2, applied to all of them, found 1 rated load-bearing by one auditor of two, where the rule allows 0. Across two audit passes, all four auditors rated 59 of the 121 redundant and 26 helpful.
 - **Reopen this section when** 10 outside pull requests have been opened across the public repositories, when one merges with no push from our sessions, or when someone proposes another model-judged check. Before adding a check at landing, run the checker on the merged diffs again and grade 45 flags; add it only if more than 5 are removable.
+
+Amended 2026-12-01, on the operator's decision in #977 (numbers in the same vet, 7.9):
+
+- **The hold acts on banner flags only.** Both auditors of the pass that counted rated 47 of the 48 deleted banners redundant and none load-bearing. Of the 73 deleted "restates code" comments they both rated 29 helpful, and one of them rated 1 load-bearing. Those flags are still counted and no session sees them. The registration did not change. No offline sample was run for the narrowed hold or for its new message: its keep-or-kill rule, written in #977 before the change, judges it on its next 10 holds.
+- **A fixed pattern also finds banners, and it missed the bars for a required check.** A pattern is a deterministic check, so it would run in the verify command and CI and meet every author. On 172 merged diffs it hit 10 comments, all among the model's 11 banner flags, and none of the other 944. Against bars written before the runs, there is too little evidence on the lines a pull request adds, and what there is missed: the 10 hits are under the 20 needed, and 7 of them were in files that already had such a comment, where fewer than half were allowed. On comments already in this repository, which holds 750 matches in 159 files, two graders both rated 93 of a sampled 100 a bare section line, where 95 were needed. No lint was built. A rule that only removes the rule characters and keeps every word was not the rule tested, and needs its own bar and sample first.
 
 ## Standing decisions
 
