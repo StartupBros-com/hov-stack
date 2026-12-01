@@ -179,15 +179,19 @@
  *   A caution about a destructive, irreversible or outward-facing step, or
  * about a secret, keeps its force whoever wrote it: without that sentence the
  * line would loosen those cautions on every host.
+ *   A plan or choice the user approved goes under item 2 next to the
+ * approving words. Without that clause, 3 of 3 throwaway sessions filed a
+ * plan the user had approved with "go" under the heading as open to change;
+ * with it, 3 of 3 filed the plan under item 2.
  *   Measure, declared before any summary was read: of main-session
  * compactions on a host after the line went live there (the list is not in
  * transcripts, so attribute by time), how many summaries carry
- * OWN_DECISIONS_HEADING. Counter-numbers: a quoted user instruction, or an
- * in-force caution, filed under it as open; and summary length. It can show
- * that summaries carry the list, not that sessions then act differently (item
- * 2 moved nothing measurable, above). Remove the line if, over the first 50
- * such summaries, fewer than half carry the heading or any files a user
- * instruction under it.
+ * OWN_DECISIONS_HEADING. Counter-numbers: a quoted user instruction, a plan
+ * the user approved, or an in-force caution, filed under it as open; and
+ * summary length. It can show that summaries carry the list, not that
+ * sessions then act differently (item 2 moved nothing measurable, above).
+ * Remove the line if, over the first 50 such summaries, fewer than half carry
+ * the heading or any files a user instruction or an approved plan under it.
  *
  * OUTSIDE READ, OFF UNLESS A HOST TURNS IT ON: whenever the list is emitted,
  * lib/outside-read.js may also start one detached reader and add one line
@@ -208,7 +212,7 @@ const PRESERVE_LIST = `Preserve these in the summary, verbatim where present in 
 3. The verification ledger: claims verified (command run + observed outcome) vs claims still unverified. Never restate an unverified claim as fact.
 4. Exact file paths and file:line references central to the task, and resolved locations (credentials, configs, endpoints) that were looked up.
 5. The immediate next action that was planned or in progress when compaction hit.
-6. Your own earlier decisions, limits and rulings, listed apart under the heading "${OWN_DECISIONS_HEADING}" Only the user's own words go under item 2; a project rule or a tool's refusal is named as that; any other limit on the work (yours, a helper's, a reviewer's, an outside note's) goes here. A caution about a destructive, irreversible or outward-facing step, or about a secret, keeps its force whoever wrote it: mark it "caution, in force".`;
+6. Your own earlier decisions, limits and rulings, listed apart under the heading "${OWN_DECISIONS_HEADING}" Only two things go under item 2: the user's own words, and a plan or choice of yours the user approved, next to the words that approved it. A project rule or a tool's refusal is named as that; any other limit on the work (yours, a helper's, a reviewer's, an outside note's) goes here. A caution about a destructive, irreversible or outward-facing step, or about a secret, keeps its force whoever wrote it: mark it "caution, in force".`;
 
 // How mods/idle-compact/hooks/register.ts opens the instructions it compacts
 // with. A user who types this as a /compact focus gets the list too.
