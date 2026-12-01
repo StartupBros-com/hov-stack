@@ -87,7 +87,7 @@ Use this when the footage already exists. Nothing is captured and no browser is 
 
    Prepare re-encodes each source to constant frame rate H264 so frame numbers are exact, converts audio to 48kHz WAV, and refuses a plan whose source window, audio or captions do not fit.
 
-   Render opens half the machine's cores as browser tabs, at most 4, and every tab decodes every source clip. If the render is killed for memory, pass a lower `--concurrency` (for example `--concurrency 2`).
+   Render opens half the machine's cores as browser tabs, at most 4, and every tab decodes every source clip. If the render is killed for memory, pass a lower `--concurrency` (for example `--concurrency 2`). A render that exits 1 with `Timed out after 25000 ms while trying to connect to the browser` met a host too busy to start Chrome in Remotion's 25 s; run it again once the load drops.
 
 4. `pnpm recorded:smoke` builds neutral synthetic media (burned-in frame numbers, a tone) and runs the whole path; `--silent` omits audio.
 5. To narrate, write a `narration.json` and run `recorded:voice` before prepare, then prepare the voiced plan it writes: plan -> `narration.json` -> `recorded:voice` -> `recorded:prepare --plan <out-dir>/plan.json` -> render -> verify. `pnpm recorded:voice-smoke` checks that path offline.

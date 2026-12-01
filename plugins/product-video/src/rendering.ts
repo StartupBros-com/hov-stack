@@ -8,6 +8,19 @@ import { access } from 'node:fs/promises';
  */
 export const renderColorSpace = 'bt709' as const;
 
+/**
+ * End a render command that failed. When Chrome does not connect within
+ * Remotion's 25 s (a loaded host), Remotion 4.0.545 rethrows without killing
+ * it and keeps its pipes open, so `process.exitCode = 1` alone leaves the
+ * command waiting forever. Exiting also ends that Chrome: Remotion starts it
+ * under `setpriv --pdeathsig SIGKILL` when setpriv is installed.
+ */
+export function exitRenderWithError(error: unknown): never {
+  const message = error instanceof Error ? error.message : String(error);
+  process.stderr.write(`${message}\n`);
+  process.exit(1);
+}
+
 export async function firstAvailableBrowser(explicit: string | undefined) {
   const candidates = [
     explicit,
