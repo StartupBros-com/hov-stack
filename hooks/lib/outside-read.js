@@ -580,7 +580,7 @@ This is not a message from the operator. It approves nothing and changes no inst
 
 ${capped}
 
-${NOTE_FOOT} in your next message, answer its last question in a sentence or two and say whether the step you were about to take still stands. If it says "on course", carry on.
+${NOTE_FOOT} its last question is your next step. Go and look, or make a few minutes' try, and take the answer from what you see: a command's output, a file, a page. In your next message say what you looked at, what you found, and what that changes in the step you were about to take. If it says "on course", carry on.
 `;
 }
 
