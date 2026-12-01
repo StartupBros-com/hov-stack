@@ -29,7 +29,8 @@ Rows are `cell | cell | cell`, one per line. Start a row with `good:`, `bad:`, `
   ```fanin        several lead to one  one line each, then a last line for where they all lead
                                        (`Same first step | read the logs`)
   ```verdict      coloured answer      good: Publish | fine   (a few words each)
-  ```compare      side-by-side panels  first line of a panel is its title (`bad: Before`), a line
+  ```compare      side-by-side panels  first line of a panel is its title: a short label
+                                       (`bad: Before`) or a sentence, set as a headline. A line
                                        `---` separates panels, the rest of a panel is Markdown
   ```ask          numbered decisions   The question? | what happens on a yes
   ```svg          your own drawing     inline <svg>; classes f-good f-bad f-ink s-good s-bad s-ink

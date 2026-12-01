@@ -482,6 +482,42 @@ MD
 </div>
 </body>
 </html>' ] && ok || bad "a plain page's markup changed: $(sed -n '/^<main>/,$p' <<<"$noblock")"
+
+  # 17. A panel's first line: a short label stays a small label; a sentence, or a line too long
+  #     for a label, is the panel's headline, and then every panel of that block gets one.
+  cat > "$tmp/panels.md" <<'EOF'
+# Panels
+
+```compare
+bad: Before
+Slow.
+---
+After
+Fast.
+```
+
+```compare
+Cache the index, not the query.
+It is read forty times a run.
+---
+warn: Second
+Costs one more file.
+```
+
+```compare
+A first line that runs well past what a small label can hold
+Text.
+```
+EOF
+  node "$RENDER" "$tmp/panels.md" "$tmp/panels.html" || bad "panels page did not render"
+  panels=$(cat "$tmp/panels.html" 2>/dev/null)
+  has "$panels" '<div class="k-panel t-bad"><div class="k-panel-title">Before</div>' && has "$panels" '<div class="k-panel"><div class="k-panel-title">After</div>' \
+    && ok || bad "a short first line is no longer a small label"
+  has "$panels" '<div class="k-panel"><div class="k-panel-head">Cache the index, not the query.</div>' && ok || bad "a sentence on a panel's first line is not its headline"
+  has "$panels" '<div class="k-panel t-warn"><div class="k-panel-head">Second</div>' && ok || bad "the panels of one block do not match: one headline, one label"
+  has "$panels" '<div class="k-panel"><div class="k-panel-head">A first line that runs well past what a small label can hold</div>' && ok || bad "a first line too long for a label is not a headline"
+  [ "$(grep -o 'class="k-panel-title"' <<<"$panels" | wc -l)" -eq 2 ] && [ "$(grep -o 'class="k-panel-head"' <<<"$panels" | wc -l)" -eq 3 ] \
+    && ok || bad "expected two small labels and three headlines across the three blocks"
 fi
 
 if [ "$fail" -eq 0 ]; then
