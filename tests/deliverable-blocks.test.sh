@@ -33,7 +33,7 @@ words() { yes word | head -n "$1" | tr '\n' ' '; }
 # 1. --kit prints the parts list and names every block.
 kit=$("$BIN" --kit 2>&1); rc=$?
 [ "$rc" -eq 0 ] && ok || bad "--kit: rc=$rc out=$kit"
-for b in stats bars trend flow verdict compare ask svg fold; do
+for b in stats bars trend flow fanin verdict compare ask svg fold; do
   has "$kit" "  \`\`\`$b " && ok || bad "--kit does not list the $b block" # the name, then its description
 done
 
@@ -346,6 +346,178 @@ SH
   [ "$rc" -eq 0 ] && lacks "$out" 'page:' && ok || bad "asked-for count on a file that is not a page: rc=$rc out=$out"
   out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" --print "$tmp/f.md" 2>&1); rc=$?
   [ "$rc" -eq 0 ] && lacks "$out" 'page:' && ok || bad "--print measured the page: rc=$rc out=$out"
+  # 14. The shapes a designed page is written with besides blocks, each from plain rows: a tag on
+  #     a heading, captions under a drawing, a small drawing beside text, a name above a big
+  #     number, numbered chips, several things leading to one. The page title, the heading's
+  #     anchor and the word count take the headline and the tag's words, never the tone word.
+  cat > "$tmp/shapes.md" <<'MD'
+# plain: Weekly check · the short version | Is the job faster yet? *No.*
+
+It got slower again.
+
+```svg
+<svg viewBox="0 0 40 10"><circle cx="5" cy="5" r="2" class="f-bad"/><circle cx="25" cy="5" r="2" class="f-good"/></svg>
+bad: Detour 1 | stop counts
+good: The goal | a faster job
+```
+
+## bad: What has not changed | The index stage \* still & grows.
+
+```stats
+bad: 348 | Index: seconds a night | was 120
+good: 29 | tests passing
+```
+
+```compare
+First idea
+~~~svg icon
+<svg viewBox="0 0 10 10"><rect x="1" y="1" width="8" height="8" class="s-ink"/></svg>
+~~~
+Merge the pieces.
+```
+
+1. your outcome
+2. where it stands
+3. tasks last
+
+```fanin
+good: note with the order
+note with no order | the control
+Same first step | read the logs
+```
+MD
+  node "$RENDER" "$tmp/shapes.md" "$tmp/shapes.html" || bad "shapes page did not render"
+  shapes=$(sed '/<style>/,/<\/style>/d' "$tmp/shapes.html" 2>/dev/null)
+  has "$shapes" '<title>Is the job faster yet? No.</title>' && ok || bad "the page title took the tag or the tone word: $(grep -F '<title>' <<<"$shapes")"
+  has "$shapes" '<p class="k-eyebrow t-plain">Weekly check · the short version</p>
+<h1 id="is-the-job-faster-yet-no">Is the job faster yet? <em>No.</em></h1>' && ok || bad "a tagged title did not get its line above it"
+  # An escaped character and an ampersand in a tagged headline come out as text.
+  has "$shapes" '<section class="k-card">
+<p class="k-tag t-bad">What has not changed</p>
+<h2 id="the-index-stage-still-grows">The index stage * still &amp; grows.</h2>' && ok || bad "a tagged heading did not get its tag inside the card, or its headline was mangled"
+  has "$shapes" '</svg><figcaption class="k-caps" style="--cols:2"><div class="k-cap t-bad"><span>Detour 1</span>stop counts</div><div class="k-cap t-good"><span>The goal</span>a faster job</div></figcaption></figure>' && ok || bad "lines after the drawing did not become captions"
+  has "$shapes" '<div class="k-who">Index</div><div class="k-big" style="--n:3">348</div><div class="k-what">seconds a night</div><p>was 120</p>' && ok || bad "a 'Name: what' label did not put the name above the number"
+  [ "$(grep -o 'class="k-who"' <<<"$shapes" | wc -l)" -eq 1 ] && has "$shapes" '<div class="k-what">tests passing</div>' && ok || bad "a label with no name got one"
+  has "$shapes" '<figure class="k-svg k-icon" data-block="svg"><svg viewBox="0 0 10 10">' && ok || bad "svg icon did not mark the drawing small"
+  has "$shapes" '<ol class="k-chips">' && ok || bad "a short numbered list was not drawn as chips"
+  has "$shapes" '<div class="k-fanin" data-block="fanin"><div class="k-fan-ins"><div class="k-fan-in t-good"><b>note with the order</b></div><div class="k-fan-in"><b>note with no order</b><span>the control</span></div></div>' && ok || bad "fanin did not draw a box for each line that leads somewhere"
+  # Two lines: they start a quarter and three quarters of the way down and meet at the middle.
+  has "$shapes" '<path d="M0,25.0 L100,50 M0,75.0 L100,50"/>' && has "$shapes" '<div class="k-fan-out"><span>Same first step</span><b>read the logs</b></div>' && ok || bad "fanin did not join its lines at the last row"
+  # The path of the source is a footnote on a designed page and stays on top of a plain one.
+  has "$shapes" '<footer class="source-bar">' && lacks "$shapes" '<header class="source-bar">' && ok || bad "a designed page kept the path bar on top"
+  has "$plain" '<header class="source-bar">' && lacks "$plain" '<footer class="source-bar">' && ok || bad "a plain page lost the path bar on top"
+  # Counted by hand: 5 tag words and 4 lead words before the drawing; then 9 in the captions,
+  # 4 + 5 in the heading, 10 in the stats, 5 in the panel (its drawing's markup is not read),
+  # 7 in the list, 16 in the fanin. The tone words are not counted.
+  out=$("$BIN" --measure "$tmp/shapes.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$out" = 'page: 65 words, 5 pictures, 9 words before the first one (within budget)' ] && ok || bad "shapes page count: rc=$rc out=$out"
+
+  # 15. The other side of each of those rules. On a designed page: a heading with a "|" and no
+  #     tone word, a heading with a tone word and no "|", a label with no name or with one too
+  #     long to sit above a number, a list of two items, a list with a long item and a list that
+  #     does not start at 1 all stay as written, and a fanin with nothing leading in says so.
+  cat > "$tmp/quiet.md" <<'MD'
+# Title
+
+```stats
+good: 12 | a label with no name
+bad: 7 | A name that runs on far too long to sit above: the rest
+```
+
+## Retry | backoff, in one heading
+
+## good: only a tone word here
+
+Two items:
+
+1. one
+2. two
+
+A long one:
+
+1. first
+2. second with words that run well past the thirty-two character limit
+3. third
+
+Starts at three:
+
+3. three
+4. four
+5. five
+
+```fanin
+only one line
+and where it leads
+```
+MD
+  node "$RENDER" "$tmp/quiet.md" "$tmp/quiet.html" || bad "quiet page did not render"
+  quiet=$(sed '/<style>/,/<\/style>/d' "$tmp/quiet.html" 2>/dev/null)
+  [ -n "$quiet" ] && lacks "$quiet" 'k-tag' && lacks "$quiet" 'k-eyebrow' && ok || bad "a heading without both a tone word and a | was split"
+  has "$quiet" '<h2 id="retry-backoff-in-one-heading">Retry | backoff, in one heading</h2>' && has "$quiet" '<h2 id="good-only-a-tone-word-here">good: only a tone word here</h2>' && ok || bad "a heading was not left as written"
+  lacks "$quiet" 'k-who' && has "$quiet" '<div class="k-what">A name that runs on far too long to sit above: the rest</div>' && ok || bad "a label with no short name got one"
+  lacks "$quiet" 'k-chips' && has "$quiet" '<ol start="3">' && ok || bad "a list that is not short, one-line and numbered from 1 was drawn as chips"
+  lacks "$quiet" 'data-block="fanin"' && ok || bad "a fanin with one line leading in was drawn"
+  out=$("$BIN" --measure "$tmp/quiet.md" 2>&1)
+  has "$out" 'fanin: needs at least two lines that lead somewhere and a last line for where they lead' && ok || bad "a fanin that could not be drawn was not reported: $out"
+
+  # 16. A page with no block is not a designed page, whatever its headings and lists look like:
+  #     the same heading and list that become a tag and chips above stay a heading and a list.
+  #     Its markup is written out here in full, so a change to what a plain page gets is a
+  #     change to this test.
+  printf '# plain: Notes | The title\n\n## bad: Tag | Headline\n\n1. a\n2. b\n3. c\n' > "$tmp/noblock.md"
+  node "$RENDER" "$tmp/noblock.md" "$tmp/noblock.html" || bad "no-block page did not render"
+  noblock=$(sed '/<style>/,/<\/style>/d' "$tmp/noblock.html" 2>/dev/null)
+  has "$noblock" '<title>plain: Notes | The title</title>' && ok || bad "a plain page's title was split"
+  [ "$(sed -n '/^<body/,/^<header/p' <<<"$noblock")" = '<body>
+<header class="source-bar">' ] && ok || bad "a plain page's body no longer opens with the path bar"
+  [ "$(sed -n '/^<main>/,$p' <<<"$noblock")" = '<main>
+<h1 id="plain-notes-the-title">plain: Notes | The title</h1>
+<h2 id="bad-tag-headline">bad: Tag | Headline</h2>
+<ol>
+<li>a</li>
+<li>b</li>
+<li>c</li>
+</ol>
+</main>
+</div>
+</body>
+</html>' ] && ok || bad "a plain page's markup changed: $(sed -n '/^<main>/,$p' <<<"$noblock")"
+
+  # 17. A panel's first line: a short label stays a small label; a sentence, or a line too long
+  #     for a label, is the panel's headline, and then every panel of that block gets one.
+  cat > "$tmp/panels.md" <<'EOF'
+# Panels
+
+```compare
+bad: Before
+Slow.
+---
+After
+Fast.
+```
+
+```compare
+Cache the index, not the query.
+It is read forty times a run.
+---
+warn: Second
+Costs one more file.
+```
+
+```compare
+A first line that runs well past what a small label can hold
+Text.
+```
+EOF
+  node "$RENDER" "$tmp/panels.md" "$tmp/panels.html" || bad "panels page did not render"
+  panels=$(cat "$tmp/panels.html" 2>/dev/null)
+  has "$panels" '<div class="k-panel t-bad"><div class="k-panel-title">Before</div>' && has "$panels" '<div class="k-panel"><div class="k-panel-title">After</div>' \
+    && ok || bad "a short first line is no longer a small label"
+  has "$panels" '<div class="k-panel"><div class="k-panel-head">Cache the index, not the query.</div>' && ok || bad "a sentence on a panel's first line is not its headline"
+  has "$panels" '<div class="k-panel t-warn"><div class="k-panel-head">Second</div>' && ok || bad "the panels of one block do not match: one headline, one label"
+  has "$panels" '<div class="k-panel"><div class="k-panel-head">A first line that runs well past what a small label can hold</div>' && ok || bad "a first line too long for a label is not a headline"
+  [ "$(grep -o 'class="k-panel-title"' <<<"$panels" | wc -l)" -eq 2 ] && [ "$(grep -o 'class="k-panel-head"' <<<"$panels" | wc -l)" -eq 3 ] \
+    && ok || bad "expected two small labels and three headlines across the three blocks"
 fi
 
 if [ "$fail" -eq 0 ]; then

@@ -13,21 +13,31 @@ Page shape
   One short sentence under it.
   (then a picture: one of the parts below)
   ## Each second-level heading starts a card
+  ## bad: The catch | It noticed.   a tone word and a `|`: a small tag above the headline
+                                    (on the `#` line: a small line above the title)
+  1. short numbered items           three or more, one line each: drawn as numbered chips
 
 Rows are `cell | cell | cell`, one per line. Start a row with `good:`, `bad:`, `warn:` or
 `plain:` to colour it.
 
   ```stats        big numbers          bad: 3.6 h | index stage on the 24th | was 1.4 h on the 18th
-                                       the number is at most 12 characters; the rest is its label
+                                       the number is at most 12 characters; the rest is its label;
+                                       a label `Poker: tests passing` puts POKER above the number
   ```bars         bar chart            index | 12900
   ```trend        line over time       18 Nov | 5150          (one point per line, two or more)
   ```flow         steps in order       Fetch | 3 min          (five or more steps wrap into rows)
+  ```fanin        several lead to one  one line each, then a last line for where they all lead
+                                       (`Same first step | read the logs`); `plain:` on a line
+                                       draws it dashed: the odd one out
   ```verdict      coloured answer      good: Publish | fine   (a few words each)
-  ```compare      side-by-side panels  first line of a panel is its title (`bad: Before`), a line
+  ```compare      side-by-side panels  first line of a panel is its title: a short label
+                                       (`bad: Before`) or a sentence, set as a headline. A line
                                        `---` separates panels, the rest of a panel is Markdown
   ```ask          numbered decisions   The question? | what happens on a yes
   ```svg          your own drawing     inline <svg>; classes f-good f-bad f-ink s-good s-bad s-ink
-                                       s-dash follow light and dark
+                                       s-dash follow light and dark. Lines after </svg> are
+                                       captions in equal columns under it (`bad: Detour 1 | stop
+                                       counts`). `svg icon` keeps it small, beside the next text
   ```fold Title   evidence, closed     stays on the page behind a click; body is Markdown; not
                                        counted in the word budget
 
@@ -42,7 +52,7 @@ Example
   24 Nov | 12900
   ```
 
-  ## What I would do
+  ## warn: What I would do | Stop checking everything six times a night.
 
   ```flow
   Stop the full check on every open | the log shows it running six times a night
