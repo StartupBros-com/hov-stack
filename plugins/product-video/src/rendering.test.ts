@@ -6,6 +6,11 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { packageRoot } from './files';
+import {
+  browserCandidates,
+  defaultBrowserPaths,
+  firstAvailableBrowser,
+} from './rendering';
 
 const renderingModule = path.join(packageRoot, 'src', 'rendering.ts');
 
@@ -60,4 +65,44 @@ test('a render command that fails while a browser child is still attached exits 
     ended.elapsedMs < 5_000,
     `exited after ${ended.elapsedMs} ms, before its 6 s child ended`,
   );
+});
+
+test('browser lookup tries the named path, then the environment, then Linux and macOS installs', () => {
+  assert.deepEqual(browserCandidates('/opt/named', '/opt/from-env'), [
+    '/opt/named',
+    '/opt/from-env',
+    ...defaultBrowserPaths,
+  ]);
+  assert.deepEqual(browserCandidates(undefined, ''), [...defaultBrowserPaths]);
+  assert.ok(
+    defaultBrowserPaths.includes(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    ),
+    'a macOS host with Chrome installed renders without naming it',
+  );
+});
+
+test('browser lookup returns the first path that exists and names every path it tried', async () => {
+  assert.equal(await firstAvailableBrowser(process.execPath), process.execPath);
+  const missing = path.join(os.tmpdir(), 'no-such-browser-987');
+  const saved = process.env.REMOTION_BROWSER_EXECUTABLE;
+  process.env.REMOTION_BROWSER_EXECUTABLE = missing;
+  try {
+    const found = await firstAvailableBrowser(undefined).catch(
+      (error: unknown) => error,
+    );
+    if (found instanceof Error) {
+      assert.match(found.message, new RegExp(missing));
+      assert.match(found.message, /Google Chrome\.app/);
+    } else {
+      // A host with one of the default browsers installed finds it after the missing path.
+      assert.ok(defaultBrowserPaths.some((candidate) => candidate === found));
+    }
+  } finally {
+    if (saved === undefined) {
+      delete process.env.REMOTION_BROWSER_EXECUTABLE;
+    } else {
+      process.env.REMOTION_BROWSER_EXECUTABLE = saved;
+    }
+  }
 });

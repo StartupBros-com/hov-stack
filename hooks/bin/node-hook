@@ -138,6 +138,17 @@
 # wrote (peer-loop-guard requires lib/pretooluse-decision). Bash stays covered by the guards that
 # always start.
 #
+# Stdin gate (#995): hooks/PreToolUse/pgrep-self-match-guard.js (matcher Bash, registered
+# directly). run() parses stdin and returns it untouched (writeHookOutput prints nothing, exit 0,
+# empty stderr) unless tool_input.command matches MENTION (/pgrep|pkill|pidwait/), a case-sensitive,
+# flagless regex of three literals over the raw decoded command. The only code before that test is
+# setDenyContext (sets a variable; writes only on a deny). The launcher skips node unless stdin
+# holds `pgrep`, `pkill` or `pidwait`, or one of `\u006`, `\u007`: the JSON escape prefixes of every
+# character of those literals (d e g i k l = U+0064..U+006C; p r t w = U+0070..U+0077). Tied to
+# MENTION by hooks/tests/node-hook.test.js (drift test). What the skip drops: the seam heartbeat
+# module load wrote (the guard requires lib/pretooluse-decision). Bash stays covered by the guards
+# that always start.
+#
 # What the skip drops: the seam heartbeat settings-guard.js wrote on every Edit/Write/MultiEdit.
 # After pass 2 it was the only beat source for those tools, so scripts/hook-seam-check.py
 # BEAT_COVERED_TOOLS is now {Bash, EnterWorktree}. Evidence in that file's header.
@@ -180,6 +191,14 @@ case $_hn_arm in
     if _hn_read; then
       case $_hn_buf in
         *'send'* | *'SendMessage'* | *'\u004'* | *'\u005'* | *'\u006'* | *'\u007'*) _hn_stdin=1 ;;
+        *) exit 0 ;;
+      esac
+    fi
+    ;;
+  */PreToolUse/pgrep-self-match-guard.js)
+    if _hn_read; then
+      case $_hn_buf in
+        *'pgrep'* | *'pkill'* | *'pidwait'* | *'\u006'* | *'\u007'*) _hn_stdin=1 ;;
         *) exit 0 ;;
       esac
     fi

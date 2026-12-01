@@ -33,6 +33,7 @@ import {
   getFrameCheckFailures,
   getFrameCheckRows,
   isEmptyFrame,
+  measureOpeningSteps,
   readRenderFrameGray,
 } from '../recorded-frame-checks';
 import { loadValidatedRecordedManifest } from '../recorded-manifest';
@@ -69,9 +70,11 @@ track has role "narration" (-16 +/- 1.5 LUFS integrated, true peak at most -1.0 
 every clip against the exact source frame the plan says it shows (SSIM of the blurred gray
 images at 20, 50 and 80 percent of each clip). A mismatch fails. A probe proves timing only
 when it beats distinct source frames immediately before and after the expected frame.
-Otherwise timing is reported as "timing not proven" (timingProven: false). It also fails a render whose first or last frame is a flat background (open
-on content, hold content on the last frame) and a manifest that leaves an empty caption slot
-(a gap over one frame and under one second between two captions of one scene).
+Otherwise timing is reported as "timing not proven" (timingProven: false). It also fails a
+render whose first or last frame is a flat background (open on content, hold content on the
+last frame), a render whose frame 0 is a one-frame glitch (frame 0 to 1 changes far more than
+frame 1 to 2; render again), and a manifest that leaves an empty caption slot (a gap over one
+frame and under one second between two captions of one scene).
 `;
 
 const recordedFilePrefix = 'recorded-tour';
@@ -422,10 +425,12 @@ async function main() {
   }
 
   const { fps } = manifest.canvas;
+  const openingFrames = [0, 1, 2]
+    .filter((frame) => frame < manifest.durationFrames)
+    .map((frame) => readRenderFrameGray(inputPath, frameSeekMs(frame, fps)));
   const frameChecks: FrameChecks = {
-    firstFrameEmpty: isEmptyFrame(
-      readRenderFrameGray(inputPath, frameSeekMs(0, fps)),
-    ),
+    firstFrameEmpty: isEmptyFrame(openingFrames[0] ?? new Uint8Array(0)),
+    openingSteps: measureOpeningSteps(openingFrames),
     lastFrameEmpty: isEmptyFrame(
       readRenderFrameGray(
         inputPath,

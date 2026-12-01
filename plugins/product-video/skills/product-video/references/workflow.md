@@ -89,6 +89,12 @@ Use this when the footage already exists. Nothing is captured and no browser is 
 
    Render opens half the machine's cores as browser tabs, at most 4, and every tab decodes every source clip. If the render is killed for memory, pass a lower `--concurrency` (for example `--concurrency 2`). A render that exits 1 with `Timed out after 25000 ms while trying to connect to the browser` met a host too busy to start Chrome in Remotion's 25 s; run it again once the load drops.
 
+   Render looks for Chrome at `--browser-executable`, then `REMOTION_BROWSER_EXECUTABLE`, then the usual Linux paths (`/usr/bin/google-chrome`, `/usr/bin/chromium`, `/snap/bin/chromium`) and the macOS app bundles (`/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`, `/Applications/Chromium.app/Contents/MacOS/Chromium`); the error lists every path it tried.
+
+   A render that exits with `Page crashed!` lost a browser tab. It was seen twice at `--concurrency 1`, the lowest setting, on a host whose swap was full. Render on another machine with free memory instead. Check out the same branch there, run `pnpm install --frozen-lockfile` in this plugin's folder, copy `public/generated/recorded/<run-id>/` across (its asset paths are relative), render, and copy the whole `out/recorded/<run-id>/` folder back: it holds the render's marker as well as the MP4. Then verify where the plan and voiced files are. Render needs Chrome but no system FFmpeg or FFprobe; verify needs system FFmpeg, FFprobe and Tesseract but no browser.
+
+   Verify fails a render whose frame 0 is a one-frame glitch: one macOS render showed a tiled copy of the title card's eyebrow on frame 0 only. Render it again with `--force`.
+
 4. `pnpm recorded:smoke` builds neutral synthetic media (burned-in frame numbers, a tone) and runs the whole path; `--silent` omits audio.
 5. To narrate, write a `narration.json` and run `recorded:voice` before prepare, then prepare the voiced plan it writes: plan -> `narration.json` -> `recorded:voice` -> `recorded:prepare --plan <out-dir>/plan.json` -> render -> verify. `pnpm recorded:voice-smoke` checks that path offline. Narration lengthens a clip to fit its speech, so leave unused footage after each clip, about as long as its speech, before the next clip starts. A lengthened clip that would run past its source or into another clip's footage is refused after the read is paid for. The read is saved in `<out-dir>/read/`, so move the scenes and run again with the same `--out-dir`; a different `--out-dir` pays for a new read.
 

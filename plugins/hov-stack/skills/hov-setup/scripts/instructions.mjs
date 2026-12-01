@@ -3,6 +3,8 @@
   Writes Claude's tool instructions: <config-dir>/rules/hov-stack-tools.md, holding
   ../instructions/<offer>.md for each installed offer that has one, in offers.json order,
   then ../instructions/data-commands.md naming the bundled data commands on PATH.
+  Where session-search's timer is enabled, ../instructions/session-search.md comes first in
+  cass's place and ../instructions/cass-with-session-search.md replaces cass's line.
   Every line names a command Claude will run, so a tool counts only when its program is on
   PATH, codex only when the codex program is on PATH as well, and a data command only when
   PATH runs the config dir's own bin/<name> (the link ./setup makes), never a copy of the
@@ -58,6 +60,13 @@ export const DATA_COMMANDS = [
   ["vast-ssh"],
 ];
 const DATA = "data-commands";
+// session-search (scripts/session-search.py) is not an offer: every checkout ships it, and its
+// index is worth searching only on a host whose owner turned its timer on (systemd/README.md).
+// Its line, and cass's demoted one in place of cass's own, appear only while `systemctl --user
+// enable` has linked the timer and the config dir holds the script. HOME and XDG_CONFIG_HOME are
+// read from the environment, never the password file, so a run without them reads the timer as off.
+const SESSION_SEARCH = "session-search";
+const CASS_DEMOTED = "cass-with-session-search";
 
 function stat(path) {
   try {
@@ -137,6 +146,24 @@ function dataBlock(cfg, search, leftOut) {
   return { name: DATA, text: template.replace("{commands}", listed.join(", ")) };
 }
 
+// session-search's block, or null while its timer is not enabled. A timer that is on with no
+// script in the config dir is left out, with why.
+function sessionSearchBlock(cfg, leftOut) {
+  const home = process.env.HOME;
+  const xdg = process.env.XDG_CONFIG_HOME || (home ? join(home, ".config") : null);
+  if (!xdg || !stat(join(xdg, "systemd/user/timers.target.wants/session-search.timer")))
+    return null;
+  const script = join(cfg, "scripts", "session-search.py");
+  if (!realOrNull(script)) {
+    leftOut.push({ name: SESSION_SEARCH, why: `its timer is on, but ${script} is missing` });
+    return null;
+  }
+  const shown =
+    home && script.startsWith(home + "/") ? "~" + script.slice(home.length) : script;
+  const template = readFileSync(join(SOURCES, `${SESSION_SEARCH}.md`), "utf8").trim();
+  return { name: SESSION_SEARCH, text: template.replaceAll("{script}", shown) };
+}
+
 // The blocks this config dir should get, and the installed offers left out, with why.
 function wanted(report, cfg) {
   const blocks = [],
@@ -162,6 +189,17 @@ function wanted(report, cfg) {
       continue;
     }
     blocks.push({ name: offer.name, text });
+  }
+  // session-search goes where cass's line would be, and cass's line becomes the fallback.
+  const ss = sessionSearchBlock(cfg, leftOut);
+  if (ss) {
+    const at = blocks.findIndex((b) => b.name === "cass");
+    if (at < 0) blocks.push(ss);
+    else
+      blocks.splice(at, 1, ss, {
+        name: "cass",
+        text: readFileSync(join(SOURCES, `${CASS_DEMOTED}.md`), "utf8").trim(),
+      });
   }
   const data = dataBlock(cfg, search, leftOut);
   if (data) blocks.push(data);

@@ -21,14 +21,27 @@ export function exitRenderWithError(error: unknown): never {
   process.exit(1);
 }
 
+/** Browsers tried when none is named: the Linux packages, then the macOS app bundles. */
+export const defaultBrowserPaths = [
+  '/usr/bin/google-chrome',
+  '/usr/bin/chromium',
+  '/snap/bin/chromium',
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+] as const;
+
+/** The browser paths a render tries, in order: `--browser-executable`, `REMOTION_BROWSER_EXECUTABLE`, then the defaults. */
+export function browserCandidates(
+  explicit: string | undefined,
+  fromEnvironment: string | undefined = process.env.REMOTION_BROWSER_EXECUTABLE,
+) {
+  return [explicit, fromEnvironment, ...defaultBrowserPaths].filter(
+    (candidate): candidate is string => Boolean(candidate),
+  );
+}
+
 export async function firstAvailableBrowser(explicit: string | undefined) {
-  const candidates = [
-    explicit,
-    process.env.REMOTION_BROWSER_EXECUTABLE,
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/snap/bin/chromium',
-  ].filter((candidate): candidate is string => Boolean(candidate));
+  const candidates = browserCandidates(explicit);
 
   for (const candidate of candidates) {
     try {
@@ -40,6 +53,6 @@ export async function firstAvailableBrowser(explicit: string | undefined) {
   }
 
   throw new Error(
-    'No Chrome-compatible browser found; pass --browser-executable explicitly',
+    `No Chrome-compatible browser found (tried ${candidates.join(', ')}); pass --browser-executable or set REMOTION_BROWSER_EXECUTABLE`,
   );
 }
