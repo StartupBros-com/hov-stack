@@ -1648,6 +1648,73 @@ int fdatasync(int fd) { int (*real)(int) = dlsym(RTLD_NEXT, "fdatasync"); nap();
         self.assertEqual((self.state / "hov.log").read_text().count("deliver "), 1)
         self.assertEqual(sqlite3.connect(self.state / "mail.db").execute("SELECT count(*) FROM deliveries").fetchone()[0], 1)
 
+    SUB_DIR = "/tmp/x/.claude/worktrees/agent-a-sub-1"  # not the session's folder, as a subagent's own worktree would be
+
+    def subagent_hook(self, cmd, mode="default", sid=SID_A, cwd=SUB_DIR):
+        """A tool call made inside a subagent. Claude Code runs the session's PostToolUse hook for it under the
+        session's own id, with the subagent's `agent_id` and `agent_type` added (its hooks reference, read 2026-12-01:
+        an in-process teammate's tool call carries `agent_id` the same way). What the hook prints goes into the
+        subagent's context, not the main thread's."""
+        payload = {"session_id": sid, "cwd": cwd, "permission_mode": mode, "hook_event_name": "PostToolUse",
+                   "tool_name": "Read", "tool_input": {"file_path": "/tmp/x/f"}, "agent_id": "a-sub-1", "agent_type": "Explore"}
+        return self.hook_raw("PostToolUse", payload, env_extra={"HOV_AGENTS_CMD": cmd})
+
+    def passed_over_by_a_subagent(self, mode):
+        """Mail waits for a known session whose name lookup is due; a subagent's tool call runs the hook. Returns what
+        the main thread's next tool call is handed, and the listing's run counter."""
+        cmd, _, runs = self.counted_listing([ALPHA])
+        self.known_session(cmd)
+        self.hov("send", "--as", "ceo", "--to", "alpha", "--subject", "for the main thread", "BODY-FOR-MAIN",
+                 env_extra={"HOV_AGENTS_CMD": cmd})
+        self.lapse_lookup(SID_A)  # with mail to hand over, a main-thread tool call would now look the name up first
+        known, before = self.session_row(), runs()
+        self.assertIsNone(self.subagent_hook(cmd, mode), "the block went into a subagent's context")
+        self.assertEqual(self.mailbox("SELECT count(*) FROM deliveries"), [(0,)], "the mail was claimed for the session")
+        self.assertEqual(self.mailbox("SELECT count(*) FROM reads"), [(0,)], "the mail was marked read")
+        self.assertEqual(runs(), before, "a subagent's tool call ran the session's name lookup")
+        self.assertEqual(self.session_row(), known, "a subagent's directory was written as the session's")
+        self.assertNotIn(" deliver ", (self.state / "hov.log").read_text())
+        ctx = self.tool_hook(cmd, mode=mode)["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(self.mailbox("SELECT mode, event FROM deliveries"), [("full" if mode == "default" else "count", "PostToolUse")])
+        self.assertEqual([ln.split(" session=")[0] for ln in self.lookup_lines()],
+                         ["lookup by=SessionStart", "lookup by=PostToolUse/claim"], "the one lookup for the claim was the main thread's")
+        return ctx
+
+    def test_a_subagents_tool_call_is_handed_no_count_and_the_main_threads_next_tool_call_is(self):
+        """Until 0.1.18 the tool hook handed a session's mail to whichever tool call came next, a subagent's included.
+        The count then went into the subagent's context and was never shown again: on one host 12 of 75 tool-call
+        deliveries in three weeks landed in a subagent, and one of them left mail a peer was holding a step for
+        unread for 4 h 43 min."""
+        ctx = self.passed_over_by_a_subagent("bypassPermissions")
+        self.assertIn('count="1" mode="count"', ctx)
+        self.assertIn("(1 new, from testhost:ceo)", ctx)
+        self.assertEqual(self.mailbox("SELECT count(*) FROM reads"), [(0,)], "a count marks nothing read")
+
+    def test_a_subagents_tool_call_is_handed_no_bodies_and_marks_nothing_read(self):
+        """In a session that does not bypass permissions the block carries the bodies and the hook marks them read, so
+        mail handed to a subagent left the inbox's unread view without the main thread having seen it."""
+        ctx = self.passed_over_by_a_subagent("default")
+        self.assertIn("BODY-FOR-MAIN", ctx)
+        self.assertIn("You are testhost:alpha.", ctx)
+        self.assertEqual(self.mailbox("SELECT count(DISTINCT msg_id) FROM reads"), [(1,)])
+
+    def test_a_subagents_tool_call_does_no_mailbox_work(self):
+        """It is not the session's first contact, and it neither waits for the mailbox's write lock nor fails on it,
+        mail or no mail: the hook returns before it opens the mailbox."""
+        cmd, _, runs = self.counted_listing([ALPHA])
+        self.hov("send", "--as", "ceo", "--to", "alpha", "waiting", env_extra={"HOV_AGENTS_CMD": cmd})
+        before = runs()
+        self.assertIsNone(self.subagent_hook(cmd, "bypassPermissions"))
+        self.assertEqual(self.mailbox("SELECT count(*) FROM sessions"), [(0,)])
+        self.assertEqual(runs(), before)
+        elapsed, errors = self.locked_hook("PostToolUse", tool_name="Read", agent_id="a-sub-1", agent_type="Explore")
+        self.assertEqual(errors, 0, "it waited for a lock it does not need, and gave up")
+        self.assertLess(elapsed, 1.5)
+        # Planted negative: the same call without `agent_id` is the main thread's, and its claim does need the lock.
+        _, errors = self.locked_hook("PostToolUse", tool_name="Read")
+        self.assertEqual(errors, 1)
+        self.assertIn("waiting", json.dumps(self.tool_hook(cmd)), "the main thread's first tool call is the first contact")
+
 
 if __name__ == "__main__":
     unittest.main()
