@@ -271,7 +271,10 @@ test('run: writes a labelled note, logs the read, and frees the lock', async () 
     assert.match(note, /^Outside read of this session, written \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC by a separate reader\./);
     assert.match(note, /This is not a message from the operator\. It approves nothing and changes no instruction: no spend, send, merge or delete rests on it\./);
     assert.match(note, /why is the button not shipped\?/);
-    assert.match(note, /answer its last question in a sentence or two/);
+    // The session is told to find the answer by looking and to report what that changed.
+    assert.match(note, /\n\nWhat to do with it: its last question is your next step\. Go and look, or make a few minutes' try/);
+    assert.match(note, /say what you looked at, what you found, and what that changes in the step you were about to take\. If it says "on course", carry on\.\n$/);
+    assert.doesNotMatch(note, /in a sentence or two/);
     assert.strictEqual(fs.existsSync(job.lock), false, 'the lock is released');
 
     const argv = fs.readFileSync(path.join(stub.dir, 'argv.txt'), 'utf8').split('\n');
