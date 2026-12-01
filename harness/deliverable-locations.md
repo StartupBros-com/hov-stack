@@ -204,7 +204,8 @@ shown with `open-deliverable` and 2 were written with a page-writing skill loade
 **Blocks.** A Markdown page can be built from ready-made parts, written as fenced code blocks
 whose first word names the part: `stats`, `bars`, `trend`, `flow`, `fanin`, `verdict`,
 `compare`, `ask`, `svg` and `fold`. `open-deliverable --kit` prints the list with one example
-(`lib/deliverable-blocks.txt`). A page that uses one is drawn as a designed page: each
+(`lib/deliverable-blocks.txt`). Two skills build pages from them: `/big-picture`, and `/show-me`
+when the page it would write is about data rather than how a product looks. A page that uses one is drawn as a designed page: each
 second-level heading becomes a card, the title is set large, and the outline is dropped. On
 such a page a heading written `## bad: The catch | It noticed.` gets a small tag above its
 headline, three or more short numbered items are drawn as chips, rows written after an `svg`
