@@ -326,11 +326,19 @@ SH
   out=$(node "$RENDER" --measure "$tmp/l.html" 2>&1)
   has "$out" ', 0 pictures,' && has "$out" 'over: no picture' && ok || bad "an unmarked box chart: $out"
 
-  # 15. An open prints the launch line and nothing else. A count after every open is not the
-  #     default because the one test of it showed no effect of its own
-  #     (harness/deliverable-locations.md, "Page blocks and the measured line").
+  # 15. An open of a page past the limits prints the launch line and one more line, never more:
+  #     the limits the page is past and the two commands that say how to fix it. It is the one
+  #     place a session that never read the help hears the limits; the whole count after every
+  #     open stays opt-in (harness/deliverable-locations.md, "Page blocks and the measured
+  #     line"). The page is open either way, and DELIVERABLE_MEASURE=0 keeps the open silent.
   out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/f.md" 2>&1); rc=$?
-  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open printed more than its launch line: rc=$rc out=$out"
+  [ "$rc" -eq 0 ] && has "$(sed -n 1p <<<"$out")" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 2 ] && ok || bad "an open of a page past the limits did not print two lines: rc=$rc out=$out"
+  line=$(sed -n 2p <<<"$out")
+  case $line in
+    'over the page budget: 774 words on the page (budget 700); 70 words before the first picture or section (budget 60). It is open as it is. `open-deliverable --measure '*'/f.md` says how to fix it; `open-deliverable --kit` lists ready-made parts.') ok ;;
+    *) bad "the line for a page past the limits: $line" ;;
+  esac
+  lacks "$out" 'page: ' && lacks "$out" '  over:' && lacks "$out" 'two minutes' && ok || bad "an open printed the whole count without being asked: $out"
   opened 1 && ok || bad "the stand-in browser was not started"
   out=$(DELIVERABLE_MEASURE=0 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/f.md" 2>&1); rc=$?
   [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "DELIVERABLE_MEASURE=0: rc=$rc out=$out"
@@ -352,6 +360,52 @@ SH
   [ "$rc" -eq 0 ] && lacks "$out" 'page:' && ok || bad "asked-for count on a file that is not a page: rc=$rc out=$out"
   out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" --print "$tmp/f.md" 2>&1); rc=$?
   [ "$rc" -eq 0 ] && lacks "$out" 'page:' && ok || bad "--print measured the page: rc=$rc out=$out"
+  out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/f.md" 2>&1)
+  lacks "$out" 'over the page budget' && ok || bad "the asked-for count and the one line both printed: $out"
+
+  # 16b. With nothing set, the one line is for a local page past a limit and for nothing else:
+  #      not a page within the limits, a URL, a file that is not a page, or --print. It names
+  #      what a hand-written page is past as well, quotes a path a shell would split, and says a
+  #      block reported a problem. A bare copy of the script has nothing to measure with and
+  #      stays silent rather than guess.
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/a.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open of a page within the limits printed more than its launch line: rc=$rc out=$out"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/i.html" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open of a hand-written page within the limits: rc=$rc out=$out"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" 'https://example.com/' 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open of a url: rc=$rc out=$out"
+  { words 900; printf '\n'; } > "$tmp/long.txt"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/long.txt" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open of a long file that is not a page: rc=$rc out=$out"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" --print "$tmp/f.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && lacks "$out" 'over the page budget' && ok || bad "--print of a page past the limits: rc=$rc out=$out"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/l.html" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 2 ] && has "$(sed -n 2p <<<"$out")" 'over the page budget: no picture. It is open as it is.' && ok || bad "an open of a hand-written page past a limit: rc=$rc out=$out"
+  cp "$tmp/f.md" "$tmp/long page.md"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/long page.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 2 ] && has "$(sed -n 2p <<<"$out")" '/long\ page.md` says how to fix it' && ok || bad "a path with a space in the one line: rc=$rc out=$out"
+  printf '# T\n\nShort answer.\n\n```stats\n1234567890123456 | a number too long for its card\n```\n\n```trend\nonly | 1\n```\n' > "$tmp/m.md"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/m.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 2 ] && has "$(sed -n 2p <<<"$out")" 'over the page budget: a stats block needs a fix; a trend block needs a fix. It is open as it is.' && ok || bad "an open of a page whose blocks reported problems: rc=$rc out=$out"
+  # A file past 20 MB is opened and not measured, so the open never runs long for a caller that
+  # gives it a few seconds.
+  { printf '<!doctype html><title>T</title><p>'; head -c 20000001 /dev/zero | tr '\0' 'a'; } > "$tmp/huge.html"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/huge.html" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open of a file past 20 MB was measured: rc=$rc out=$(cut -c1-300 <<<"$out")"
+  rm -f "$tmp/huge.html"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$tmp/alone/bin/open-deliverable" "$tmp/f.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && lacks "$out" 'over the page budget' && lacks "$out" 'page: ' && ok || bad "a bare copy of the script claimed to have measured the page: rc=$rc out=$out"
+  # The renderer's side of that line: nothing for a page within the limits, the reasons without
+  # the advice for one past them, and a usage error for a file that is not a page.
+  out=$(node "$RENDER" --over "$tmp/a.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ -z "$out" ] && ok || bad "--over of a page within the limits: rc=$rc out=$out"
+  out=$(node "$RENDER" --over "$tmp/f.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$out" = '774 words on the page (budget 700); 70 words before the first picture or section (budget 60)' ] && ok || bad "--over of a page past the limits: rc=$rc out=$out"
+  out=$(node "$RENDER" --over "$tmp/notes.txt" 2>&1); rc=$?
+  [ "$rc" -eq 2 ] && has "$out" 'usage: deliverable-render.js --over' && ok || bad "--over of a file that is not a page: rc=$rc out=$out"
+  # --measure still says everything --over leaves out.
+  out=$(node "$RENDER" --measure "$tmp/m.md" 2>&1)
+  has "$out" '  over: stats: "1234567890123456" is 16 characters (limit 12)' && has "$out" "  over: trend: needs at least two" && ok || bad "--measure lost a block's problem: $out"
   # 14. The shapes a designed page is written with besides blocks, each from plain rows: a tag on
   #     a heading, captions under a drawing, a small drawing beside text, a name above a big
   #     number, numbered chips, several things leading to one. The page title, the heading's
