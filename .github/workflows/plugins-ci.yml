@@ -66,6 +66,15 @@ jobs:
           persist-credentials: false
       - name: Provision pinned CI tools
         run: release/scripts/provision-ci-tools.sh
+      - name: Require Product Video media tools
+        if: matrix.plugin == 'product-video'
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version
+          ffprobe -version
       - name: Check plugin contract and suites
         env:
           BASE_SHA: ${{ needs.changes.outputs.base }}
