@@ -198,7 +198,6 @@ test('a time keeps its offset inside the scene that holds it', () => {
   // A boundary belongs to the later scene.
   assert.equal(remapTimelineMs(oldDurations, newDurations, 1_000), 1_500);
   assert.equal(remapTimelineMs(oldDurations, newDurations, 3_000), 3_500);
-  // The old total maps to the new total.
   assert.equal(remapTimelineMs(oldDurations, newDurations, 4_000), 6_500);
   assert.throws(
     () => remapTimelineMs(oldDurations, newDurations, 4_001),

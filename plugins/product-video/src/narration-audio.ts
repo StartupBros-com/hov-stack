@@ -55,7 +55,6 @@ export type Loudness = {
   inputLra: number;
   outputI: number;
   outputTp: number;
-  /** What loudnorm applied, `outputI - inputI`. */
   gainDb: number;
 };
 
@@ -240,7 +239,6 @@ export function buildTrackMixArgs({
   });
 }
 
-/** Run ffmpeg and return its stderr; a failure carries the tail of it. */
 export function runFfmpegCaptureStderr(args: readonly string[]) {
   const result = spawnSync('ffmpeg', [...args], {
     encoding: 'utf8',

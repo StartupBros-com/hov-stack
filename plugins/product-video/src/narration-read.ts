@@ -231,7 +231,6 @@ export type SourceShortfall = {
   source: string;
   startMs: number;
   playbackRate: number;
-  /** Where the window ends on the source clock. */
   endMs: number;
   sourceMs: number;
   shortMs: number;
@@ -295,10 +294,8 @@ export type OverlapScene = {
 export type NewOverlap = {
   scene: string;
   source: string;
-  /** Where the lengthened scene's window now ends on the source clock. */
   endMs: number;
   other: string;
-  /** Where the other scene's window starts on the same source. */
   otherStartMs: number;
 };
 

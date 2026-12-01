@@ -105,7 +105,6 @@ function parseLoudnessRow(report: string) {
   return { integratedLufs: Number(match[1]), truePeakDb: Number(match[2]) };
 }
 
-/** Fake saved read for a plan directory: tone bursts, their alignment, and the matching request. */
 async function writeFakeRead(readDirectory: string) {
   await mkdir(readDirectory, { recursive: true });
   const narration = buildSmokeNarration();
@@ -174,7 +173,6 @@ async function main() {
   const directory = path.join(root, runId);
   await mkdir(directory, { mode: 0o700 });
 
-  // Inputs: a neutral moving test pattern and a short, quiet synthesized tick.
   run('ffmpeg', [
     '-hide_banner',
     '-loglevel',

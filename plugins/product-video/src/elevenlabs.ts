@@ -148,7 +148,6 @@ export function createElevenLabsClient({
   }
 
   return {
-    /** One request, audio plus a start and end time for every character. */
     async readWithTimestamps({
       voiceId,
       modelId,
@@ -181,7 +180,6 @@ export function createElevenLabsClient({
       };
     },
 
-    /** One request, audio bytes only. */
     async synthesize({
       voiceId,
       modelId,

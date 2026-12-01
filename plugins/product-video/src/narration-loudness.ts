@@ -69,7 +69,6 @@ export function checkNarrationLoudness(
   return { checked: true, integratedLufs, truePeakDb };
 }
 
-/** The VERIFY.md row for the loudness check. */
 export function narrationLoudnessRow(result: NarrationLoudnessResult) {
   if (!result.checked) {
     return '| Narration loudness | not checked: no narration track |';

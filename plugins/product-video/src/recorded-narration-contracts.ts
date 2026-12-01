@@ -63,7 +63,6 @@ export function parseRecordedNarration(value: unknown): RecordedNarration {
   return result.data;
 }
 
-/** Cross-checks between a narration script and the plan it voices. */
 export function assertNarrationMatchesPlan(
   narration: RecordedNarration,
   plan: RecordedPlan,

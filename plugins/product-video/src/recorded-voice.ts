@@ -127,7 +127,6 @@ export type SceneVoicing = {
   afterFrames: number;
   beforeMs: number;
   afterMs: number;
-  /** The slice of the normalized read this scene plays, when narrated. */
   clip?: { startS: number; endS: number };
   speechStartMs?: number;
   speechEndMs?: number;
@@ -319,7 +318,6 @@ export function sourcesToProbe(
 
 export type AudioShift = { id: string; beforeMs: number; afterMs: number };
 
-/** The voiced plan: longer scenes, voice captions, shifted sound effects, the narration track. */
 export function buildVoicedPlan({
   plan,
   voicings,
