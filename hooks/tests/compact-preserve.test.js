@@ -31,6 +31,37 @@ test('auto trigger: emits preserve-list', async () => {
   );
 });
 
+// Items 1 to 5 are pinned word for word. Item 6 was added beside them, and a
+// reworded item 2 would change what a summary files as the user's.
+test('the list: items 1 to 5 as they were, item 6 keeps the session\'s own decisions apart', async () => {
+  const res = await runHook(HOOK, { hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' });
+  const lines = res.stdout.trimEnd().split('\n');
+  assert.deepStrictEqual(lines.slice(0, 6), [
+    'Preserve these in the summary, verbatim where present in the conversation:',
+    '1. Work tracking: repo, branch, worktree path, PR/issue numbers with their current review/CI state, and any uncommitted or unpushed work.',
+    "2. The user's explicit instructions, approvals, and constraints still in force — quoted, not paraphrased.",
+    '3. The verification ledger: claims verified (command run + observed outcome) vs claims still unverified. Never restate an unverified claim as fact.',
+    '4. Exact file paths and file:line references central to the task, and resolved locations (credentials, configs, endpoints) that were looked up.',
+    '5. The immediate next action that was planned or in progress when compaction hit.',
+  ]);
+  assert.strictEqual(lines.length, 7, 'one line per item, so the outside-read line stays the last line');
+  const six = lines[6];
+  assert.match(six, /^6\. Your own earlier decisions, limits and rulings, listed apart under the heading "/);
+  // The summarizer is the only reader of this text: what the next window must
+  // be told is in the heading the summary is asked to write.
+  assert.ok(
+    six.includes('"Set by this session, not by the user. Open to change: re-check each against the user\'s goal before relying on it."'),
+    `the heading is spelled out in full: ${six}`
+  );
+  // What goes where: the user's words and what the user approved, a named rule
+  // or refusal, everything else. Without the approval clause a plan the user
+  // had approved was filed as open to change.
+  assert.match(six, /Only two things go under item 2: the user's own words, and a plan or choice of yours the user approved, next to the words that approved it\. A project rule or a tool's refusal is named as that;/);
+  assert.match(six, /any other limit on the work \(yours, a helper's, a reviewer's, an outside note's\) goes here\./);
+  // Without this sentence the line would mark safety cautions as open to change.
+  assert.match(six, /A caution about a destructive, irreversible or outward-facing step, or about a secret, keeps its force whoever wrote it: mark it "caution, in force"\.$/);
+});
+
 test('manual trigger with user instructions: silent (user focus wins)', async () => {
   assertSilent(
     await runHook(HOOK, {
