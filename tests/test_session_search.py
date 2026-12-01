@@ -174,6 +174,10 @@ class Case(unittest.TestCase):
         self.store = os.path.join(self.tmp, "store")
         self.index_dir = os.path.join(self.tmp, "index")
         self.clock = 1_700_000_000_000_000_000
+        # The same environment locally as in CI: a Claude Code shell names its own session, which search leaves out.
+        env = mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""})
+        env.start()
+        self.addCleanup(env.stop)
         if self.backend is None:
             self.backend = os.path.join(self.tmp, "ledger.py")
             Path(self.backend).write_text(LEDGER, encoding="utf-8")
@@ -1284,6 +1288,101 @@ class SearchTests(Case):
                          {U3})
         with self.assertRaises(SystemExit):
             self.cli("search", "heron", "--since", "last tuesday")
+
+    def asks(self, *args):
+        """A --json search's whole result, and (hits asked of the backend, timeout) for each query call, in order."""
+        seen = []
+        real = S.Index.run_backend
+
+        def spy(index, *call, timeout=None):
+            if call[0] == "query":
+                seen.append((int(call[2]), timeout))
+            return real(index, *call, timeout=timeout)
+
+        with mock.patch.object(S.Index, "run_backend", spy):
+            code, out, err = self.cli("search", "--json", *args)
+        self.assertEqual(code, 0, err)
+        return json.loads(out), seen
+
+    def test_the_asking_session_is_left_out_unless_kept(self):
+        self.fill()
+        self.put("proj-a/" + U1 + "/subagents/agent-a.jsonl", say("heron notes from a subagent"))
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        everyone = {U1, U2, U3, "ab12cd", U4}
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": U1}):
+            self.assertEqual({h["session"] for h in self.find("heron")}, everyone - {U1})
+            self.assertEqual({h["session"] for h in self.find("heron", "--group-by", "file")}, everyone - {U1})
+            self.assertEqual({h["session"] for h in self.find("heron", "--keep-own-session")}, everyone)
+            self.assertEqual({h["session"] for h in self.find("heron", "--exclude-session", U2)}, everyone - {U1, U2})
+            code, out, err = self.cli("search", "heron", "--aggregate", "agent")
+            self.assertEqual((code, json.loads(out)["aggregations"]["agent"]["claude"]), (0, 1), err)
+        self.assertEqual({h["session"] for h in self.find("heron")}, everyone)
+        self.assertEqual(json.loads(self.cli("search", "heron", "--aggregate", "agent")[1])["aggregations"]["agent"]
+                         ["claude"], 3)
+        self.assertEqual({h["session"] for h in self.find("heron", "--exclude-session", U4)}, everyone - {U4})
+
+    def test_a_left_out_session_costs_only_the_places_it_can_take(self):
+        # The asking session holds the best matches: a main transcript and 25 subagent files.
+        self.put("proj/" + U1 + ".jsonl", say("kestrel kestrel kestrel"))
+        for n in range(25):
+            self.put("proj/%s/subagents/agent-%d.jsonl" % (U1, n), say("kestrel kestrel kestrel %d" % n))
+        self.put("proj/" + U2 + ".jsonl", say("one kestrel seen in a long list of other birds and other words"))
+        self.put("proj/" + U3 + ".jsonl", say("a kestrel again in a long list of other birds and other words"))
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": U1}):
+            for extra, first_ask in (((), 2 + 1),                                  # one place per left-out session
+                                     (("--group-by", "file"), 2 + 18),             # its 26 files, capped at need * 9
+                                     (("--agent", "claude"), 2 * 10 + 1),          # a narrowing filter still overfetches
+                                     (("--agent", "claude", "--group-by", "file"), 2 * 10 + 18)):
+                result, asks = self.asks("kestrel", "--limit", "1", *extra)
+                self.assertEqual(asks[0][0], first_ask, extra)
+                self.assertEqual(len(result["hits"]), 1, extra)
+                self.assertIn(result["hits"][0]["session"], {U2, U3}, extra)
+        result, asks = self.asks("kestrel", "--limit", "1")
+        self.assertEqual(([a for a, _t in asks], result["hits"][0]["session"]), ([2], U1))
+
+    def test_a_search_stops_after_two_minutes_unless_told_otherwise(self):
+        self.fill()
+        _result, asks = self.asks("heron")
+        self.assertTrue(110 < asks[0][1] <= 120, asks)
+        _result, asks = self.asks("heron", "--timeout", "0")
+        self.assertIsNone(asks[0][1])
+        _result, asks = self.asks("heron", "--timeout", "5000")
+        self.assertTrue(0 < asks[0][1] <= 5, asks)
+
+    def test_a_query_no_session_fully_holds_is_searched_again_with_or(self):
+        self.fill()
+        result, _asks = self.asks("vault nosuchword")
+        self.assertEqual((result["query"], result["or_retry_of"]), ("vault OR nosuchword", "vault nosuchword"))
+        self.assertEqual([h["session"] for h in result["hits"]], [U1])
+        result, _asks = self.asks('nosuchword "vault helper"')
+        self.assertEqual((result["query"], [h["session"] for h in result["hits"]]), ('nosuchword OR "vault helper"', [U1]))
+        result, asks = self.asks("vault nosuchword", "--no-or-retry")
+        self.assertEqual((result["hits"], "or_retry_of" in result, len(asks)), ([], False, 1))
+        code, out, _err = self.cli("search", "vault nosuchword")
+        self.assertEqual(code, 0)
+        self.assertIn('no session holds every word of "vault nosuchword"', out)
+        self.assertIn("vault helper", out)
+        # Never rewritten: a query with NOT (a retry would bring back the excluded phrase), with OR, or of one word.
+        for query in ('nosuchword -"vault helper"', "nosuchword NOT vault", "nosuchword OR otherword", "nosuchword"):
+            result, asks = self.asks(query)
+            self.assertEqual((result["hits"], "or_retry_of" in result, len(asks)), ([], False, 1), query)
+        # A query with hits is never retried.
+        result, asks = self.asks("heron signing")
+        self.assertEqual(("or_retry_of" in result, len(asks)), (False, 1))
+
+    def test_the_pages_of_a_retried_search_stay_on_the_retried_query(self):
+        self.fill()
+        whole, _asks = self.asks("heron nosuchword", "--limit", "10")
+        self.assertEqual(len(whole["hits"]), 5)
+        first, _asks = self.asks("heron nosuchword", "--limit", "2")
+        self.assertEqual(first["hits"], whole["hits"][:2])
+        second, asks = self.asks("heron nosuchword", "--cursor", first["next_cursor"])
+        self.assertEqual((second["hits"], second["or_retry_of"], len(asks)), (whole["hits"][2:4], "heron nosuchword", 1))
+        third, _asks = self.asks("heron nosuchword", "--cursor", second["next_cursor"])
+        self.assertEqual((third["hits"], "next_cursor" in third), (whole["hits"][4:], False))
 
     def test_show_prints_the_transcript_around_a_hit(self):
         self.fill()
