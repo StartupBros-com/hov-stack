@@ -3,6 +3,16 @@ import { readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 
 import { probeMediaStreams } from './media-evidence';
+import { type MusicLicence } from './music-licence';
+import { readMusicLicenceFile, sha256OfFile } from './music-licence-files';
+import {
+  defaultMusicDuckDb,
+  musicFadeVolumeFilter,
+  musicLoudnessTargetLufs,
+  musicTruePeakCeilingDb,
+} from './music-mix';
+import { detectSpeechFrames } from './music-speech';
+import { normalizeReadLoudness } from './narration-audio';
 import { runNarratedCommand as run } from './narrated-command';
 import {
   assertSingleLinkRegularFile,
@@ -149,6 +159,40 @@ function probeNormalizedSource(filePath: string, field: string): ProbedSource {
   };
 }
 
+/** A music bed shorter than this after trimming is a plan mistake, not a bed. */
+const minimumMusicMs = 1_000;
+
+/**
+ * Read the licence record of a music track and prove it covers this very file:
+ * the record is refused when it is unusable or was written for other audio.
+ */
+async function readMusicTrackLicence({
+  index,
+  licencePath,
+  audioPath,
+}: {
+  index: number;
+  licencePath: string;
+  audioPath: string;
+}): Promise<MusicLicence> {
+  let record: MusicLicence;
+  try {
+    record = await readMusicLicenceFile(licencePath);
+  } catch (error) {
+    throw new Error(
+      `audio.${index}.licence: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+  const actual = await sha256OfFile(audioPath);
+  if (record.sha256 !== actual) {
+    throw new Error(
+      `audio.${index}.licence: the licence record belongs to another file (record sha256 ${record.sha256}, ${path.basename(audioPath)} is ${actual})`,
+    );
+  }
+  return record;
+}
+
 export type PreparedRecorded = {
   manifest: RecordedResolvedManifest;
   manifestPath: string;
@@ -237,13 +281,23 @@ export function resolvePlanAudioTrack({
   track,
   sha256,
   durationMs,
+  licence,
+  loudnessLufs,
+  speechFrames,
 }: {
   runId: string;
   fps: number;
   track: RecordedPlan['audio'][number];
   sha256: string;
   durationMs: number;
+  /** The parsed licence record of a music track, embedded in the manifest. */
+  licence?: MusicLicence;
+  /** Integrated loudness measured after normalisation (music). */
+  loudnessLufs?: number;
+  /** Absolute speech frames of a narration track, computed only when the plan has music. */
+  speechFrames?: Array<[number, number]>;
 }): RecordedResolvedManifest['audio'][number] {
+  const isMusic = track.role === 'music';
   return {
     id: track.id,
     asset: recordedPublicAssetPath(runId, recordedAudioFileName(track.id)),
@@ -252,6 +306,10 @@ export function resolvePlanAudioTrack({
     durationMs,
     volume: track.volume,
     ...(track.role ? { role: track.role } : {}),
+    ...(isMusic ? { duckDb: track.duckDb ?? defaultMusicDuckDb } : {}),
+    ...(licence ? { licence } : {}),
+    ...(loudnessLufs === undefined ? {} : { loudnessLufs }),
+    ...(speechFrames ? { speechFrames } : {}),
   };
 }
 
@@ -308,6 +366,7 @@ export async function prepareRecordedPlan(
     sourceInputs.push(inputPath);
   }
   const audioInputs: string[] = [];
+  const musicLicences = new Map<number, MusicLicence>();
   for (const [index, track] of plan.audio.entries()) {
     const inputPath = path.resolve(planDirectory, track.path);
     try {
@@ -322,6 +381,16 @@ export async function prepareRecordedPlan(
       throw new Error(`audio.${index}.path: ${inputPath} has no audio stream`);
     }
     audioInputs.push(inputPath);
+    if (track.role === 'music') {
+      musicLicences.set(
+        index,
+        await readMusicTrackLicence({
+          index,
+          licencePath: path.resolve(planDirectory, track.licence!),
+          audioPath: inputPath,
+        }),
+      );
+    }
   }
 
   const paths = await createRecordedRun(plan.runId);
@@ -363,7 +432,36 @@ export async function prepareRecordedPlan(
         paths.runDirectory,
         recordedAudioFileName(track.id),
       );
-      await normalizeNarrationAudio(audioInputs[index]!, outputPath);
+      let loudnessLufs: number | undefined;
+      if (track.role === 'music') {
+        // Music is trimmed to the video and brought to a fixed level; every
+        // other role keeps its own level and is refused when it overruns.
+        const remainingMs =
+          framesToMs(durationFrames, fps) -
+          framesToMs(msToFrames(track.atMs, fps), fps);
+        if (remainingMs < minimumMusicMs) {
+          throw new Error(
+            `audio.${index}.atMs: music track "${track.id}" starts with only ${remainingMs}ms of video left`,
+          );
+        }
+        // Levelled as the render plays it, fades included: on a short cut the
+        // fades are most of the bed, so levelling the flat file leaves it quiet.
+        const { measuredLufs } = await normalizeReadLoudness(
+          audioInputs[index]!,
+          outputPath,
+          2,
+          {
+            integrated: musicLoudnessTargetLufs,
+            truePeak: musicTruePeakCeilingDb,
+            maxDurationMs: remainingMs,
+            measureThrough: (durationMs) =>
+              musicFadeVolumeFilter(durationMs, fps),
+          },
+        );
+        loudnessLufs = Number(measuredLufs.toFixed(2));
+      } else {
+        await normalizeNarrationAudio(audioInputs[index]!, outputPath);
+      }
       const probed = probeLocalMedia(outputPath);
       if (!probed.audio || probed.audio.sampleRate !== 48_000) {
         throw new Error(`audio.${index}: normalized audio must be 48kHz`);
@@ -375,10 +473,25 @@ export async function prepareRecordedPlan(
           track,
           sha256: await getRecordedFileSha256(outputPath),
           durationMs: probed.durationMs,
+          licence: musicLicences.get(index),
+          loudnessLufs,
         }),
       );
     }
     assertAudioFitsTimeline(audio, durationFrames, fps);
+    if (musicLicences.size > 0) {
+      // The mix ducks the bed under speech, so it needs to know where the
+      // narration speaks; measured on the normalised WAV the render plays.
+      for (const track of audio) {
+        if (track.role !== 'narration') {
+          continue;
+        }
+        track.speechFrames = detectSpeechFrames(
+          path.join(paths.runDirectory, recordedAudioFileName(track.id)),
+          { fps, atFrame: track.atFrame, totalFrames: durationFrames },
+        );
+      }
+    }
 
     const captions = closeShortCaptionGaps(
       resolveCaptionsToOutput(plan, sceneFrames, fps),

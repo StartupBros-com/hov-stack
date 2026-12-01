@@ -19,7 +19,13 @@ import {
   checkNarrationLoudness,
   measureRenderLoudness,
   narrationLoudnessRow,
+  wholeMixLoudnessLabel,
 } from '../narration-loudness';
+import {
+  collectMusicCredits,
+  musicCreditsSection,
+  musicLicenceRows,
+} from '../music-verification';
 import type { RecordedResolvedManifest } from '../recorded-contracts';
 import {
   assertRecordedPublicAsset,
@@ -66,7 +72,7 @@ Usage:
 Outputs are fixed to the same run's out/recorded directory: VERIFY.md, snapshots/, and a
 contact sheet. The verifier checks provenance, the normalized sources, H264/yuv420p, the
 48kHz audio stream, the decoded frame count and duration, the loudness of the whole mix when a
-track has role "narration" (-16 +/- 1.5 LUFS integrated, true peak at most -1.0 dBTP), and then compares the pixels of
+track has role "narration" or "music" (-16 +/- 1.5 LUFS integrated, true peak at most -1.0 dBTP), and then compares the pixels of
 every clip against the exact source frame the plan says it shows (SSIM of the blurred gray
 images at 20, 50 and 80 percent of each clip). A mismatch fails. A probe proves timing only
 when it beats distinct source frames immediately before and after the expected frame.
@@ -74,7 +80,9 @@ Otherwise timing is reported as "timing not proven" (timingProven: false). It al
 render whose first or last frame is a flat background (open on content, hold content on the
 last frame), a render whose frame 0 is a one-frame glitch (frame 0 to 1 changes far more than
 frame 1 to 2; render again), and a manifest that leaves an empty caption slot (a gap over one
-frame and under one second between two captions of one scene).
+frame and under one second between two captions of one scene). Each music track needs an embedded licence record of an allowed
+kind; its report row says "recorded" (a record exists, which is not proof the licence is true) and
+VERIFY.md lists the credit lines for the video description.
 `;
 
 const recordedFilePrefix = 'recorded-tour';
@@ -125,6 +133,7 @@ function buildReport({
   loudnessRow,
   manifest,
   manifestPath,
+  musicRows,
   ocr,
   samples,
   verified,
@@ -136,6 +145,7 @@ function buildReport({
   loudnessRow: string;
   manifest: RecordedResolvedManifest;
   manifestPath: string;
+  musicRows: readonly string[];
   ocr: OcrResult;
   samples: ReturnType<typeof buildRecordedSamplePlan>;
   verified: ReturnType<typeof validateRecordedRenderProbe>;
@@ -238,6 +248,7 @@ ${getFrameCheckRows(frameChecks)
   .map(([check, observed]) => `| ${check} | ${escapeMarkdownCell(observed)} |`)
   .join('\n')}
 ${loudnessRow}
+${musicRows.join('\n')}
 
 ## Scenes
 
@@ -291,7 +302,8 @@ Status: **${ocr.status}** - ${ocr.reason}
 | Sample | Expected text | OCR result |
 |---|---|---|
 ${ocrRows}
-`;
+
+${musicCreditsSection(manifest)}`;
 }
 
 async function main() {
@@ -441,15 +453,19 @@ async function main() {
   };
   failures.push(...getFrameCheckFailures(frameChecks));
   let loudnessRow: string;
+  const loudnessLabel = wholeMixLoudnessLabel(manifest);
   try {
     loudnessRow = narrationLoudnessRow(
       checkNarrationLoudness(manifest, () => measureRenderLoudness(inputPath)),
+      loudnessLabel,
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     failures.push(message);
-    loudnessRow = `| Narration loudness | FAILED: ${escapeMarkdownCell(message)} |`;
+    loudnessRow = `| ${loudnessLabel} loudness | FAILED: ${escapeMarkdownCell(message)} |`;
   }
+  const music = musicLicenceRows(manifest);
+  failures.push(...music.failures);
 
   const report = buildReport({
     contactSheet: extracted.contactSheet,
@@ -459,6 +475,7 @@ async function main() {
     loudnessRow,
     manifest,
     manifestPath,
+    musicRows: music.rows,
     ocr,
     samples,
     verified,
@@ -469,6 +486,7 @@ async function main() {
     `${JSON.stringify({
       contactSheet: extracted.contactSheet,
       frameMatchPoints: frameMatches.length,
+      musicCredits: collectMusicCredits(manifest),
       ocr: ocr.status,
       reportPath: renderPaths.reportPath,
       scenes: timing,

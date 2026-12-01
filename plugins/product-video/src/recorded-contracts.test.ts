@@ -563,3 +563,98 @@ test('resolved manifest: audio must fit inside the video', () => {
     parseRecordedResolvedManifest(manifest((v) => (v.audio[0].atFrame = 314))),
   );
 });
+
+const musicLicencePath = 'music.licence.json';
+
+function withMusic(extra: Json = {}) {
+  return plan((value) => {
+    value.audio.push({
+      id: 'bed',
+      path: 'bed.mp3',
+      atMs: 0,
+      volume: 0.5,
+      role: 'music',
+      licence: musicLicencePath,
+      ...extra,
+    });
+  });
+}
+
+test('a music track needs a licence record and may set a duck depth', () => {
+  const parsed = parseRecordedPlan(withMusic({ duckDb: 12 }));
+  const bed = parsed.audio.find((track) => track.id === 'bed');
+  assert.equal(bed?.licence, musicLicencePath);
+  assert.equal(bed?.duckDb, 12);
+
+  rejects(
+    plan((value) => {
+      value.audio.push({
+        id: 'bed',
+        path: 'bed.mp3',
+        atMs: 0,
+        role: 'music',
+      });
+    }),
+    /requires a licence record/,
+  );
+});
+
+test('licence and duckDb are refused on tracks that are not music', () => {
+  for (const role of ['narration', 'effect', undefined]) {
+    rejects(
+      plan((value) => {
+        value.audio[0].role = role;
+        value.audio[0].licence = musicLicencePath;
+      }),
+      /"licence" is only allowed on a track with role "music"/,
+    );
+    rejects(
+      plan((value) => {
+        value.audio[0].role = role;
+        value.audio[0].duckDb = 10;
+      }),
+      /"duckDb" is only allowed/,
+    );
+  }
+});
+
+test('music licence and duck fields are validated for shape', () => {
+  rejects(withMusic({ licence: 'music.txt' }), /licence record/);
+  rejects(withMusic({ duckDb: 31 }), /duckDb|31/);
+  rejects(withMusic({ duckDb: -1 }), /duckDb|0/);
+  rejects(withMusic({ duckDb: 7.5 }), /duckDb|integer/);
+});
+
+test('resolved audio tracks accept music fields and old manifests still load', () => {
+  const old = parseRecordedResolvedManifest(sampleManifestJson());
+  assert.equal(old.audio[0]?.licence, undefined);
+  assert.equal(old.audio[0]?.speechFrames, undefined);
+
+  const withFields = manifest((v) => {
+    v.audio[0].duckDb = 15;
+    v.audio[0].loudnessLufs = -16.1;
+    v.audio[0].speechFrames = [
+      [0, 30],
+      [45, 90],
+    ];
+  });
+  const parsed = parseRecordedResolvedManifest(withFields);
+  assert.deepEqual(parsed.audio[0]?.speechFrames, [
+    [0, 30],
+    [45, 90],
+  ]);
+  assert.equal(parsed.audio[0]?.loudnessLufs, -16.1);
+
+  manifestRejects(
+    manifest((v) => (v.audio[0].duckDb = 40)),
+    /duckDb|30/,
+  );
+  manifestRejects(
+    manifest((v) => (v.audio[0].speechFrames = [[1, 2, 3]])),
+    /speechFrames/,
+  );
+  manifestRejects(
+    manifest((v) => (v.audio[0].licence = { schemaVersion: 1 })),
+    /licence/,
+  );
+});

@@ -377,6 +377,7 @@ export function buildVoicedPlan({
       ...plan.audio.map((track, index) => ({
         ...track,
         path: rebase(track.path),
+        ...(track.licence ? { licence: rebase(track.licence) } : {}),
         atMs: audioShifts[index]!.afterMs,
       })),
       {

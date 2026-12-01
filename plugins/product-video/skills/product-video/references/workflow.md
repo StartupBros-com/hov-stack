@@ -98,4 +98,8 @@ Use this when the footage already exists. Nothing is captured and no browser is 
 4. `pnpm recorded:smoke` builds neutral synthetic media (burned-in frame numbers, a tone) and runs the whole path; `--silent` omits audio.
 5. To narrate, write a `narration.json` and run `recorded:voice` before prepare, then prepare the voiced plan it writes: plan -> `narration.json` -> `recorded:voice` -> `recorded:prepare --plan <out-dir>/plan.json` -> render -> verify. `pnpm recorded:voice-smoke` checks that path offline. Narration lengthens a clip to fit its speech, so leave unused footage after each clip, about as long as its speech, before the next clip starts. A lengthened clip that would run past its source or into another clip's footage is refused after the read is paid for. The read is saved in `<out-dir>/read/`, so move the scenes and run again with the same `--out-dir`; a different `--out-dir` pays for a new read.
 
-Not supported in V1: picture-in-picture, a studio command, custom font files, music, transitions beyond a hard cut. Sound effects go in as audio tracks with `role: 'effect'`.
+Not supported in V1: picture-in-picture, a studio command, custom font files, transitions beyond a hard cut. Sound effects go in as audio tracks with `role: 'effect'`.
+
+### Music
+
+Music fits after voice and before prepare: plan -> `narration.json` -> `recorded:voice` -> get music -> add an audio track with `role: 'music'` and its `licence` to `<out-dir>/plan.json` -> `recorded:prepare` -> render -> verify. Get music at least as long as the voiced cut: prepare trims a longer track and fades its end, but cannot stretch a shorter one. Sources, licence rules and levels are in the Music section of SKILL.md. After verify, paste the `Music credits` lines of `VERIFY.md` into the video description.

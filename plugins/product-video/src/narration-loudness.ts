@@ -34,18 +34,32 @@ function format(value: number) {
 
 const boundsText = `bounds ${narrationLoudnessTargetLufs} ±${narrationLoudnessToleranceLu} LUFS, ≤ ${narrationTruePeakCeilingDb.toFixed(1)} dBTP`;
 
+type LoudnessTracks = { audio: readonly { role?: string | undefined }[] };
+
+/** "Narration" when a narration track exists, "Music" for a music-only mix. */
+export function wholeMixLoudnessLabel(manifest: LoudnessTracks) {
+  const has = (role: string) => manifest.audio.some((t) => t.role === role);
+  return !has('narration') && has('music') ? 'Music' : 'Narration';
+}
+
 /**
- * Applies only when a track has `role: 'narration'`. Proves the narration is
+ * Applies when a track has `role: 'narration'` or `role: 'music'` (a music-only
+ * mix is labelled "Music loudness"). Proves the narration is
  * in the render and at a normal level; says nothing about the words.
  * `measured` may be a function so that no ffmpeg runs when it is not needed.
  */
 export function checkNarrationLoudness(
-  manifest: { audio: readonly { role?: string | undefined }[] },
+  manifest: LoudnessTracks,
   measured: RenderLoudness | (() => RenderLoudness),
 ): NarrationLoudnessResult {
-  if (!manifest.audio.some((track) => track.role === 'narration')) {
+  if (
+    !manifest.audio.some(
+      (track) => track.role === 'narration' || track.role === 'music',
+    )
+  ) {
     return { checked: false };
   }
+  const label = wholeMixLoudnessLabel(manifest);
   const { integratedLufs, truePeakDb } =
     typeof measured === 'function' ? measured() : measured;
   const low = narrationLoudnessTargetLufs - narrationLoudnessToleranceLu;
@@ -53,25 +67,28 @@ export function checkNarrationLoudness(
   const observed = `${format(integratedLufs)} LUFS integrated, ${format(truePeakDb)} dBTP true peak`;
   if (!(integratedLufs >= low)) {
     throw new Error(
-      `Narration loudness is too quiet: ${observed} (${boundsText}); the narration may be missing or muted in the render`,
+      `${label} loudness is too quiet: ${observed} (${boundsText}); the ${label.toLowerCase()} may be missing or muted in the render`,
     );
   }
   if (!(integratedLufs <= high)) {
     throw new Error(
-      `Narration loudness is too loud: ${observed} (${boundsText})`,
+      `${label} loudness is too loud: ${observed} (${boundsText})`,
     );
   }
   if (!(truePeakDb <= narrationTruePeakCeilingDb)) {
     throw new Error(
-      `Narration true peak is too high: ${observed} (${boundsText})`,
+      `${label} true peak is too high: ${observed} (${boundsText})`,
     );
   }
   return { checked: true, integratedLufs, truePeakDb };
 }
 
-export function narrationLoudnessRow(result: NarrationLoudnessResult) {
+export function narrationLoudnessRow(
+  result: NarrationLoudnessResult,
+  label: 'Narration' | 'Music' = 'Narration',
+) {
   if (!result.checked) {
     return '| Narration loudness | not checked: no narration track |';
   }
-  return `| Narration loudness | ${format(result.integratedLufs)} LUFS integrated, ${format(result.truePeakDb)} dBTP true peak (${boundsText}) |`;
+  return `| ${label} loudness | ${format(result.integratedLufs)} LUFS integrated, ${format(result.truePeakDb)} dBTP true peak (${boundsText}) |`;
 }

@@ -6,6 +6,7 @@ import {
   publicAssetPathSchema,
   sha256Schema,
 } from './narrated-contracts';
+import { musicLicenceSchema } from './music-licence';
 import { hexColorSchema } from './narrated-primitives';
 import { hasForbiddenCaptionControl } from './narrated-resolved-contracts';
 
@@ -115,6 +116,10 @@ const planAudioSchema = z
     atMs: z.number().int().min(0),
     volume: z.number().finite().min(0).max(2).default(1),
     role: audioRoleSchema.optional(),
+    /** Relative path to the music licence record; required for, and only allowed on, role "music". */
+    licence: pathWithExtension(['.json'], 'licence record').optional(),
+    /** How far the bed drops under speech, in dB. Music only. */
+    duckDb: z.number().int().min(0).max(30).optional(),
   })
   .strict();
 
@@ -255,6 +260,26 @@ export const recordedPlanSchema = z
       ['audio'],
       'Audio',
     );
+    plan.audio.forEach((track, index) => {
+      if (track.role === 'music' && !track.licence) {
+        context.addIssue({
+          code: 'custom',
+          message: `Music track "${track.id}" requires a licence record (run music:generate, music:fetch or music:supplied and set "licence" to the .licence.json file)`,
+          path: ['audio', index, 'licence'],
+        });
+      }
+      if (track.role !== 'music') {
+        for (const key of ['licence', 'duckDb'] as const) {
+          if (track[key] !== undefined) {
+            context.addIssue({
+              code: 'custom',
+              message: `"${key}" is only allowed on a track with role "music"`,
+              path: ['audio', index, key],
+            });
+          }
+        }
+      }
+    });
     addDuplicateIssues(
       context,
       plan.scenes.map((scene) => scene.id),
@@ -412,6 +437,19 @@ const resolvedAudioSchema = z
     durationMs: z.number().int().min(1),
     volume: z.number().finite().min(0).max(2),
     role: audioRoleSchema.optional(),
+    /** The parsed licence record, embedded so verify can read it without the plan. */
+    // Lazy: music-licence reaches this module through recorded-files, so a
+    // direct reference breaks whichever of the two loads first.
+    licence: musicLicenceSchema.optional(),
+    /** Resolved duck depth in dB (music). */
+    duckDb: z.number().finite().min(0).max(30).optional(),
+    /** Integrated loudness measured after normalisation (music). */
+    loudnessLufs: z.number().finite().optional(),
+    /** Speech ranges as absolute composition frames `[from, to)` (narration, only when the plan has music). */
+    speechFrames: z
+      .array(z.tuple([z.number().int().min(0), z.number().int().min(0)]))
+      .max(5_000)
+      .optional(),
   })
   .strict();
 

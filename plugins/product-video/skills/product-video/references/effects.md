@@ -5,7 +5,7 @@ Phase 1 is intentionally credential-free and local-only.
 Stop and request a separately approved expansion before adding:
 
 - text-to-speech providers other than ElevenLabs, and voice cloning (narration with ElevenLabs through `ELEVENLABS_API_KEY` is in scope; see SKILL.md);
-- music or stock-media providers;
+- stock video or image providers, and music providers other than the commands below (background music through `music:generate`, `music:search`, `music:fetch` and `music:supplied` is in scope, each track with a licence record; see SKILL.md);
 - browser extensions or global CLI installation;
 - production login automation;
 - uploads to WhatsApp, YouTube, social platforms, storage providers, or public preview hosts;

@@ -96,16 +96,22 @@ export function decodeToWavArgs({
   input,
   output,
   channels,
+  maxDurationMs,
 }: {
   input: string;
   output: string;
   channels: number;
+  /** Cut the decode after this many milliseconds (music is trimmed to the video). */
+  maxDurationMs?: number;
 }) {
   return [
     '-v',
     'error',
     '-i',
     input,
+    ...(maxDurationMs === undefined
+      ? []
+      : ['-t', (maxDurationMs / 1_000).toFixed(3)]),
     '-ar',
     String(narrationSampleRate),
     '-ac',
@@ -253,6 +259,23 @@ export function runFfmpegCaptureStderr(args: readonly string[]) {
   return result.stderr;
 }
 
+/** Integrated loudness of a file as played through an audio `filter`. */
+export function measureIntegratedLufs(input: string, filter: string) {
+  return parseLoudnormJson(
+    runFfmpegCaptureStderr([
+      '-hide_banner',
+      '-nostats',
+      '-i',
+      input,
+      '-af',
+      `${filter},loudnorm=print_format=json`,
+      '-f',
+      'null',
+      '-',
+    ]),
+  ).inputI;
+}
+
 /**
  * Normalize a whole read once. The input is decoded to plain WAV first and the
  * two WAVs are compared, never the mp3: an mp3 reports 40-50 ms of encoder
@@ -262,7 +285,19 @@ export async function normalizeReadLoudness(
   input: string,
   output: string,
   channels: number,
+  options: {
+    integrated?: number;
+    truePeak?: number;
+    maxDurationMs?: number;
+    /**
+     * Level the read as it will be played through this filter (the music
+     * bed's fades), built from the decoded duration. Each pass is then judged
+     * on that measurement instead of loudnorm's own output figure.
+     */
+    measureThrough?: (durationMs: number) => string;
+  } = {},
 ) {
+  const integrated = options.integrated ?? targetIntegratedLufs;
   const decoded = path.join(
     path.dirname(output),
     `.${path.basename(output)}.decoded.wav`,
@@ -270,30 +305,45 @@ export async function normalizeReadLoudness(
   try {
     await runCommand(
       'ffmpeg',
-      decodeToWavArgs({ input, output: decoded, channels }),
+      decodeToWavArgs({
+        input,
+        output: decoded,
+        channels,
+        maxDurationMs: options.maxDurationMs,
+      }),
     );
-    let aim = targetIntegratedLufs;
+    const decodedMs = probeLocalMedia(decoded).durationMs;
+    let aim = integrated;
     let loudness: Loudness;
+    let measuredLufs: number;
     for (let pass = 1; ; pass += 1) {
       loudness = parseLoudnormJson(
         runFfmpegCaptureStderr(
-          loudnormArgs({ input: decoded, output, channels, integrated: aim }),
+          loudnormArgs({
+            input: decoded,
+            output,
+            channels,
+            integrated: aim,
+            truePeak: options.truePeak,
+          }),
         ),
       );
-      const next = nextLoudnormAim(aim, loudness.outputI);
+      measuredLufs = options.measureThrough
+        ? measureIntegratedLufs(output, options.measureThrough(decodedMs))
+        : loudness.outputI;
+      const next = nextLoudnormAim(aim, measuredLufs, integrated);
       if (next === undefined || pass === maxLoudnormPasses) {
         break;
       }
       aim = next;
     }
-    const decodedMs = probeLocalMedia(decoded).durationMs;
     const normalizedMs = probeLocalMedia(output).durationMs;
     if (Math.abs(decodedMs - normalizedMs) > maxNormalizeDriftMs) {
       throw new Error(
         `Loudness normalization changed the read from ${decodedMs} ms to ${normalizedMs} ms (more than ${maxNormalizeDriftMs} ms); refusing to cut a drifted read`,
       );
     }
-    return { loudness, durationMs: normalizedMs };
+    return { loudness, measuredLufs, durationMs: normalizedMs };
   } finally {
     await rm(decoded, { force: true });
   }

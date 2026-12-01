@@ -6,6 +6,7 @@ import {
   assertAlignmentMatches,
   assertModelCanRead,
   createElevenLabsClient,
+  defaultMusicModel,
   loadApiKeyFromEnv,
 } from './elevenlabs';
 
@@ -211,7 +212,7 @@ test('the key comes from the environment, and its absence names the rule', () =>
   assert.throws(
     () => loadApiKeyFromEnv({}),
     new Error(
-      'ELEVENLABS_API_KEY is required for narration. product-video narrates only with ElevenLabs and never falls back to an operating-system voice.',
+      'ELEVENLABS_API_KEY is required for narration and music. product-video narrates only with ElevenLabs and never falls back to an operating-system voice.',
     ),
   );
   assert.throws(() => loadApiKeyFromEnv({ ELEVENLABS_API_KEY: '  ' }));
@@ -295,5 +296,102 @@ test('a model that is unknown, cannot read, or is too short is refused', () => {
   assert.throws(
     () => assertModelCanRead(models, 'tts-b', 51),
     /at most 50 characters/,
+  );
+});
+
+function audioResponse(bytes: string, headers: Record<string, string> = {}) {
+  return new Response(Buffer.from(bytes), {
+    status: 200,
+    headers: { 'content-type': 'audio/mpeg', ...headers },
+  });
+}
+
+test('composeMusic posts the instrumental request and captures the song id', async () => {
+  const { fetch, calls } = fakeFetch(() =>
+    audioResponse('mp3-music', { 'song-id': 'song-123' }),
+  );
+  const client = createElevenLabsClient({ apiKey: secret, fetch });
+  const music = await client.composeMusic({
+    prompt: 'calm ambient pads',
+    musicLengthMs: 12_000,
+  });
+  assert.equal(calls.length, 1);
+  const call = calls[0]!;
+  assert.equal(
+    call.url,
+    'https://api.elevenlabs.io/v1/music?output_format=mp3_44100_192',
+  );
+  assert.equal(call.init.method, 'POST');
+  assert.deepEqual(JSON.parse(String(call.init.body)), {
+    prompt: 'calm ambient pads',
+    music_length_ms: 12_000,
+    model_id: defaultMusicModel,
+    force_instrumental: true,
+  });
+  assert.equal(String(call.init.body).includes('seed'), false);
+  assert.equal(headerOf(call, 'xi-api-key'), secret);
+  assert.equal(headerOf(call, 'accept'), 'audio/mpeg');
+  assert.ok(call.init.signal instanceof AbortSignal);
+  assert.equal(music.audio.toString(), 'mp3-music');
+  assert.equal(music.songId, 'song-123');
+  assert.equal(JSON.stringify(music).includes(secret), false);
+});
+
+test('composeMusic sends a chosen model and format, and tolerates a missing song id', async () => {
+  const { fetch, calls } = fakeFetch(() => audioResponse('x'));
+  const client = createElevenLabsClient({ apiKey: secret, fetch });
+  const music = await client.composeMusic({
+    prompt: 'p',
+    musicLengthMs: 3_000,
+    modelId: 'music_next',
+    outputFormat: 'mp3_44100_128',
+  });
+  assert.equal(music.songId, null);
+  assert.ok(calls[0]!.url.endsWith('/v1/music?output_format=mp3_44100_128'));
+  assert.equal(JSON.parse(String(calls[0]!.init.body)).model_id, 'music_next');
+});
+
+test('a refused music prompt names the refusal and carries the suggestion, never the key', async () => {
+  const { fetch } = fakeFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          detail: {
+            status: 'bad_prompt',
+            message: `Prompt names an artist ${secret}`,
+            data: { prompt_suggestion: 'warm acoustic guitar, mellow' },
+          },
+        }),
+        { status: 400 },
+      ),
+  );
+  const client = createElevenLabsClient({ apiKey: secret, fetch });
+  await assert.rejects(
+    client.composeMusic({ prompt: 'like Some Band', musicLengthMs: 5_000 }),
+    (error: Error) => {
+      assert.match(error.message, /bad_prompt/);
+      assert.match(error.message, /Suggested prompt: warm acoustic guitar/);
+      assert.equal(error.message.includes(secret), false);
+      return true;
+    },
+  );
+});
+
+test('other music failures keep the redacted, truncated provider body', async () => {
+  const { fetch } = fakeFetch(
+    () => new Response(`denied ${secret} ${'x'.repeat(500)}`, { status: 401 }),
+  );
+  const client = createElevenLabsClient({ apiKey: secret, fetch });
+  await assert.rejects(
+    client.composeMusic({ prompt: 'p', musicLengthMs: 5_000 }),
+    (error: Error) => {
+      assert.match(
+        error.message,
+        /\/v1\/music returned 401: denied \[redacted\]/,
+      );
+      assert.equal(error.message.includes(secret), false);
+      assert.ok(error.message.split(': ')[1]!.length <= 300);
+      return true;
+    },
   );
 });
