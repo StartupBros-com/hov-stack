@@ -153,6 +153,7 @@ stub_gh 2.106.0 2026-11-20 2.103.3
 out=$(run_on 2026-11-30)
 case "$out" in *"WARN gh behind: 2.103.3 -> 2.106.0, released 2026-11-20 (10 days ago)"*) ok ;; *) bad "stale gh did not WARN: $(grep -i '^.*gh' <<<"$out" | tail -2)" ;; esac
 case "$out" in *"NO_PUBKEY"*) ok ;; *) bad "gh WARN does not name the rotated-key cause" ;; esac
+case "$out" in *"hov-stack install: ./setup --update"*"pinned release"*) ok ;; *) bad "gh WARN does not name the hov-stack update route and its pin" ;; esac
 grep -qE 'toolstale-flagged:[1-9]' <<<"$out" && ok || bad "stale gh did not increment the counter"
 
 # ── 10. gh inside the grace: a daily updater has not run yet, so no WARN ────────────────
