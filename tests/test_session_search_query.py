@@ -9,7 +9,10 @@ reference that called the code under test would agree with it by construction. T
                    output flag of `session-search.py search` against sets derived by scanning the fixture rows.
   OperatorTests    a synthetic archive of 3,120 docs in 26 batches, so that segments merge, with one file
                    removed; hand-written and random boolean queries (OR, AND, NOT, -x, wildcards, phrases)
-                   against a predicate written next to each query.
+                   against a predicate written next to each query. Top-level OR queries take the backend's
+                   FastOr path; its output is also compared byte for byte with the full Gen evaluation it
+                   replaces (SESSION_GEN_SHIPPED=1), the one place a reference is the code's own older path,
+                   because that order (summed BM25 with its ties) is what FastOr must keep.
   FormatTests      index format 3 itself: manifest fmt and fpw, o_vocab, the format 2 rebuild path,
                    proximity as the default rank, and the default index folder.
 
@@ -625,6 +628,50 @@ class OperatorTests(unittest.TestCase):
         cases = [self.gen() for _ in range(self.NRAND)]
         nonempty = self.check_cases(cases)
         self.assertGreater(nonempty, self.NRAND // 2)
+
+    def test_top_level_or_keeps_the_full_evaluation_order(self):
+        # Its own generator, so the shared one's sequence (and test_random_queries' set) is unchanged. Each backend
+        # process gets its own random hash seed (-I ignores PYTHONHASHSEED): an order that hung on hashing would
+        # show here as a mismatch.
+        rng = random.Random(7)
+
+        def pair():
+            return '"%s %s"' % (rng.choice(BASE[:14]), rng.choice(BASE[:14]))
+
+        def child():
+            r = rng.random()
+            if r < 0.5:
+                return rng.choice(BASE[:30])
+            if r < 0.75:
+                return pair()
+            return "%s %s" % (rng.choice(BASE[:30]), rng.choice(BASE[:30]) if rng.random() < 0.7 else pair())
+
+        queries = [" OR ".join(child() for _ in range(rng.randint(2, 4))) for _ in range(16)]
+        everything = "100000000"
+        # (limit, group_by, first-round K, rank): every limit and grouping at the default K, and K of 1 and 5,
+        # which make FastOr cut candidates and come back for more rounds, on a run that stops early and on a full one.
+        shapes = [(lim, g, "", "bm25") for lim in ("1", "10", everything) for g in ("session", "file", "doc")]
+        shapes += [(lim, g, k, "bm25") for k in ("1", "5") for lim, g in (("10", "session"), (everything, "doc"))]
+        shapes += [("10", "session", "", "prox")]
+        small_k = rounds = cut = 0
+        for q in queries:
+            for lim, g, k, rank in shapes:
+                with self.subTest(query=q, limit=lim, group_by=g, k=k, rank=rank):
+                    env = dict(self.env, SESSION_RANK=rank)
+                    want = run_backend("query", self.idx, lim, q, "--group-by", g, env=dict(env, SESSION_GEN_SHIPPED="1"))
+                    got = run_backend("query", self.idx, lim, q, "--group-by", g,
+                                      env=dict(env, SESSION_GEN_K=k, SESSION_PROX_STATS="1"))
+                    self.assertEqual(want[0], 0, want[2][-200:])
+                    self.assertEqual(got[:2], want[:2])
+                    stats = [json.loads(line) for line in got[2].splitlines() if line.startswith("{")]
+                    self.assertEqual(len(stats), 1, "the query did not take the FastOr path")
+                    if k:
+                        small_k += 1
+                        rounds += stats[0]["rounds"] >= 2
+                        cut += stats[0]["survivors"] < stats[0]["enumerated"]
+        # Without pruning this test would prove nothing about the bounds; most small-K runs must cut and go again.
+        self.assertGreater(rounds, small_k // 2)
+        self.assertGreater(cut, small_k // 2)
 
 
 class FormatTests(unittest.TestCase):
