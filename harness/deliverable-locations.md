@@ -204,7 +204,8 @@ shown with `open-deliverable` and 2 were written with a page-writing skill loade
 **Blocks.** A Markdown page can be built from ready-made parts, written as fenced code blocks
 whose first word names the part: `stats`, `bars`, `trend`, `flow`, `fanin`, `verdict`,
 `compare`, `ask`, `svg` and `fold`. `open-deliverable --kit` prints the list with one example
-(`lib/deliverable-blocks.txt`). A page that uses one is drawn as a designed page: each
+(`lib/deliverable-blocks.txt`). Two skills build pages from them: `/big-picture`, and `/show-me`
+when the page it would write is about data rather than how a product looks. A page that uses one is drawn as a designed page: each
 second-level heading becomes a card, the title is set large, and the outline is dropped. On
 such a page a heading written `## bad: The catch | It noticed.` gets a small tag above its
 headline, three or more short numbered items are drawn as chips, rows written after an `svg`
@@ -240,8 +241,31 @@ HTML page is counted from its text, with `<details>` as the fold. Its pictures a
 and `canvas` elements, a `<figure>`, and any element marked `role="img"`. A chart drawn from
 styled boxes with neither mark is not seen, and the count then says the page has no picture.
 
-`DELIVERABLE_MEASURE=1` prints the same lines after every open. That is off by default, for the
-reason the test below gives.
+**The one line after an open.** An open of a local page that is past a limit, or that has a
+block needing a fix, prints one line after the launch line. An open of any other page prints
+nothing more. For a page past two limits:
+
+```
+over the page budget: 2305 words on the page (budget 700); no picture. It is open as it is. `open-deliverable --measure <path>` says how to fix it; `open-deliverable --kit` lists ready-made parts.
+```
+
+It names each limit the page is past, without the advice. A block that reported a problem is
+named too, apart from the limits, since a broken block is not a matter of budget: a page within
+every limit gets `a stats block needs a fix. It is open as it is. ...`, and a page past one gets
+`over the page budget: ... . Also, a stats block needs a fix. ...`.
+
+The page is already open when the line is worked out, and a caller may wait only seconds for
+the command to return, so three kinds of file are opened and left unmeasured, with no line: a
+file over 20 MB, a page that takes more than a second and a half to measure (the time does not
+follow the size: 2.8 MB of unclosed `<table>` tags took 39 seconds), and anything that is not
+a regular file, such as a named pipe. The size and time limits belong to the one line only.
+`--measure` has neither, and nor does `DELIVERABLE_MEASURE=1`: with it set, an open of that
+2.8 MB page waits the 39 seconds and then prints the count.
+
+`DELIVERABLE_MEASURE=0` turns the line off. `DELIVERABLE_MEASURE=1` prints the whole count
+after every open instead; that stays opt-in, for the reason the test below gives. Why the one
+line is on, what has not been shown about it, and the rule that decides whether it stays:
+"The one line: why it is on, and when it goes" below.
 
 ### The test, and what it does not show
 
@@ -267,7 +291,7 @@ The rule declared before the run was that the count prints after every open only
 group beat the second by two good pages without losing facts or adding pages to the one-fact
 questions. On the table above it did.
 
-It still ships off, because the gap is not the printed count's doing. In all four runs of the
+The count after every open still ships off, because the gap is not the printed count's doing. In all four runs of the
 third group the first page opened was already within the limits (644, 668, 635 and 694 words),
 so the count never printed an `over:` line and never gave advice. What separates the pages is
 whether the session read the new help text before writing:
@@ -317,9 +341,12 @@ not been run past an agent:
 - The advice for a hand-written HTML page past a limit told its author to rewrite it as
   Markdown. It now names the fold and the two picture marks.
 - A long big number ran into the next card, a six-step flow wrapped one word to a line, and both
-  measured as within the limits. A big number is now sized to its length and reported past 12
-  characters, a flow of five or more steps is laid out in rows, and long verdict text is set in
-  body type.
+  measured as within the limits. The numbers of a `stats` block are now sized to the longest of
+  them and one past 12 characters is reported, a flow of five or more steps is laid out in rows,
+  and long verdict text is set in body type.
+- In a row of `stats` cards a name that wrapped to a second line pushed its number below its
+  neighbours', and a longer number was drawn smaller than the rest of its row. The cards of a
+  row now share their lines, and every number in a block is drawn at one size.
 
 Why the count is kept although it is advisory: its consumer is the agent about to open a page.
 It gates nothing. The defect it names is a page for the operator that runs long and puts the
@@ -328,13 +355,60 @@ when the operator changes the reading target (edit `LIMITS`) or a later run show
 which measure write pages no closer to it. `tests/deliverable-blocks.test.sh` holds the blocks,
 the counting, the limits stated in the help text and the SVG filter in place.
 
+### The one line: why it is on, and when it goes
+
+The test above left one case unseen: a session that opens a long page without having read the
+help. The reference host then showed that case in real use. In the eight hours after the blocks
+merged on 2026-12-01, sessions other than the one that built them wrote 14 page files, from six
+sessions:
+
+| Sessions | Started | Wrote | Within the limits | Ran `--kit` or `--measure` |
+|---|---|---|---|---|
+| Five | five hours to seven days before the blocks merged | 7 hand-written HTML pages, 6 Markdown files with no block | 0 of the 7 HTML pages: 1,114 to 13,390 words showing, three with no picture | 0 of 5 |
+| One | after | 1 Markdown page built from blocks | 1 of 1: 619 words showing | `--kit` twice, `--measure` three times |
+
+All seven HTML pages were shown through the opener. So a session that started before a change
+does not pick up a new parts list or new help text, and it does still run the opener: the
+opener's output is the one channel seen to reach it. The whole count after every open would
+reach it too, but it adds a line to every open of a page within the limits and five or more to
+one past them; the one line adds nothing to the first and one line to the second.
+
+What this does not show:
+
+- Whether the line changes what a session does. That is untested, and a synthetic test cannot
+  stand in for it: nine of the twelve bare sessions above read the opener's source, so they
+  meet the limits whether or not the line prints.
+- That new sessions find the blocks unprompted. One session is consistent with it.
+- Which session wrote a file is taken as the first session whose tool call names it. The
+  figures were read by the session that made this change and have not been checked by another.
+
+What the line costs and cannot do:
+
+- It prints after the page is open, so a fix is a second tab for the operator.
+- The opener cannot tell a page for the operator from any other `.html` or `.md` file. A test
+  report or an app's own page opened through it gets the line as well.
+- It is about length and where the answer sits. Whether a page should exist at all is the rule
+  sentence's job ("When a page is written at all"); the line says nothing to a session that
+  wrote a short page nobody asked for.
+
+The rule that decides whether it stays, declared on 2026-12-01 before the line was on:
+
+- Counted over the next 10 pages past a limit that are opened through the opener by sessions
+  that started before this change merged, read from those sessions' transcripts. It is judged
+  when the tenth has been opened, not on a date.
+- The line stays if at least 5 of the 10 end within the limits (the last version of the file,
+  by `--measure`) and at least 8 of the 10 were opened no more than twice. The second number is
+  the countermetric: tabs the operator has to look at.
+- Otherwise the default goes back to silent, and `DELIVERABLE_MEASURE=1` remains for a session
+  that wants the count.
+
 ## Deliberately not built
 
 Nothing counts what agents open. The tests above run in CI and catch the renderer or the count
 breaking; they cannot catch agents drifting, as they did from HTML to Markdown in October 2026.
 A line logged per open and a weekly count of the mix would, and is not built because nothing
 reads such a log yet. The opener does not hold a page back when it is past a limit either: it
-opens every page and the count only reports.
+opens every page, and the one line and the count only report.
 
 No PreToolUse hook rewriting Write destinations. Hooks do already match the Write tool
 (`settings-guard.js` guards settings files, `auto-format.js` formats after edits), so the

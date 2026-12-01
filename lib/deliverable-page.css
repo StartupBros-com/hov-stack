@@ -212,9 +212,17 @@ body.k-page { font-size: 19px; line-height: 1.45; }
 .k-chips li::before { content: counter(k-chip); display: inline-block; width: 1.4rem; height: 1.4rem; margin-right: 0.45rem; border-radius: 50%; background: var(--ink); color: var(--bg); font-size: 0.75rem; font-weight: 700; line-height: 1.4rem; text-align: center; font-variant-numeric: tabular-nums; }
 .k-chips li > p { display: inline; margin: 0; }
 
-.k-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 1rem; margin-bottom: 1.1rem; }
-.k-stat { border: 1px solid var(--rule); border-radius: 16px; padding: 1.2rem; min-width: 0; container-type: inline-size; }
-/* --n is the number's length in characters: the type shrinks until it fits the card on one line. */
+.k-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 0 1rem; margin-bottom: 0.1rem; }
+/* The cards of one row share its four lines (name, number, label, detail). A name or label that
+   wraps in one card moves the next line down in all of them, so the numbers stay level. The gap
+   between rows of cards is each card's own margin: a gap on the grid would open inside a card. */
+.k-stat { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: subgrid; grid-row: span 4; align-content: start; border: 1px solid var(--rule); border-radius: 16px; padding: 1.2rem; margin-bottom: 1rem; min-width: 0; }
+.k-stat > .k-who { grid-row: 1; }
+.k-stat > .k-fit { grid-row: 2; container-type: inline-size; }
+.k-stat > .k-what { grid-row: 3; }
+.k-stat > p { grid-row: 4; }
+/* --n is the length in characters of the longest number in the block: the type shrinks until
+   that one fits its card on one line, and the others are drawn at the same size. */
 .k-big { font-size: clamp(1.6rem, calc(30vw / var(--n, 4)), var(--big-max, 5.6rem)); line-height: 1; font-weight: 800; letter-spacing: -0.04em; color: var(--tone, var(--ink)); overflow-wrap: anywhere; }
 @supports (font-size: 1cqi) {
   .k-big { font-size: clamp(1.6rem, calc(135cqi / var(--n, 4)), var(--big-max, 5.6rem)); }

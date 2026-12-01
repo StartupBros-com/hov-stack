@@ -1125,5 +1125,331 @@ class SearchTests(Case):
                          (U1, "claude", U1 + ".jsonl", 1, "/work/alpha"))
 
 
+class Recovery:
+    """A recovery folder: transcripts restored below staged copies of a home folder, and the list of files to take."""
+
+    def __init__(self, root):
+        self.root = root
+        self.rows = []
+        os.makedirs(root)
+
+    def add(self, relative, data, size=None, digest=None):
+        """Write one restored file and list it, with its own size and hash unless others are given."""
+        path = os.path.join(self.root, relative)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        self.rows.append((relative, len(data) if size is None else size, digest or hashlib.sha256(data).hexdigest()))
+        return relative
+
+    def write_list(self, path, lines=None):
+        with open(path, "wb") as fh:
+            fh.write(b"path\tsize\tsha256\n" if lines is None else b"")
+            for line in lines if lines is not None else ["%s\t%d\t%s\n" % row for row in self.rows]:
+                fh.write(line if isinstance(line, bytes) else line.encode())
+        return path
+
+
+class RecoveryCase(Case):
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.join(self.tmp, "home")
+        self.recovery = Recovery(os.path.join(self.tmp, "recovery"))
+        self.list = os.path.join(self.tmp, "recovery-list.tsv")
+
+    def staged(self, rel, data, folder="full-build/stagehome", **listed):
+        """A copy of what lived at ~/.claude/projects/<rel>, restored below `folder` in the recovery folder."""
+        return self.recovery.add(folder + "/.claude/projects/" + rel, data, **listed)
+
+    def recover(self, plan=False, **options):
+        err = io.StringIO()
+        importer = I.RecoveryImporter(A, self.store, options.pop("roots", self.roots), self.recovery.root,
+                                      list(self.recovery.rows), home=self.home, **options)
+        with contextlib.redirect_stderr(err):
+            report = importer.plan() if plan else importer.run()
+        self.stderr = err.getvalue()
+        return report
+
+    def recovery_cli(self, *args, lines=None):
+        self.recovery.write_list(self.list, lines)
+        out, err = io.StringIO(), io.StringIO()
+        roots = ["--root", "claude=%s:1" % self.claude, "--root", "codex=%s:0" % self.codex]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = I.main(["--store", self.store, *roots, "recovery", "--recovery", self.recovery.root,
+                           "--list", self.list, "--home", self.home, "--capture-every", "0",
+                           "--min-free-bytes", "0", *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def recovery_ledger(self, outcome=None):
+        path = os.path.join(self.store, "imports", "cass-recovery.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        return [row for row in rows if (row["outcome"] == outcome if outcome else row["outcome"] != "begun")]
+
+
+class RecoveryStoreTests(RecoveryCase):
+    def test_a_listed_file_is_stored_byte_for_byte_under_the_key_its_original_path_would_have(self):
+        data = said("the quillfeather notes") + text(100, 40_000)
+        rel = self.staged("proj-a/" + U1 + ".jsonl", data)
+        self.staged("proj-a/" + U1 + "/subagents/agent-a1.jsonl", text(101, 9_000), folder="supplement-e")
+        rollout = "2026/06/10/rollout-2026-06-10T09-00-00-" + U2 + ".jsonl"
+        self.recovery.add("restic/home/user/.codex/sessions/" + rollout, text(102, 5_000))
+        code, out, err = self.recovery_cli("--json")
+        report = json.loads(out)
+        self.assertEqual((code, report["files"], report["stored"], report["refused"]), (0, 3, 3, 0), err)
+        self.assertEqual(self.stored(U1 + ".jsonl"), data)
+        self.assertEqual(self.stored(U1 + "/subagents/agent-a1.jsonl"), text(101, 9_000))
+        self.assertEqual(self.stored(rollout, agent="codex"), text(102, 5_000))
+        self.assertEqual(self.rows("sources"), [])
+        row = next(row for row in self.recovery_ledger() if row["file"] == rel)
+        self.assertEqual({k: row[k] for k in ("outcome", "agent", "key", "version", "bytes", "path", "sha256")},
+                         {"outcome": "stored", "agent": "claude", "key": U1 + ".jsonl", "version": 1,
+                          "bytes": len(data), "path": self.source("proj-a/" + U1 + ".jsonl"),
+                          "sha256": hashlib.sha256(data).hexdigest()})
+        self.assertEqual(sorted((row["agent"], row["key"]) for row in self.recovery_ledger("begun")),
+                         [("claude", U1 + ".jsonl"), ("claude", U1 + "/subagents/agent-a1.jsonl"), ("codex", rollout)])
+        self.assertEqual(self.ledger(), [])                 # the mirror lane's ledger is not touched
+        self.assertNotIn(rel, repr(self.rows()))            # the recovery path is kept in the ledger only
+
+    def test_copies_of_one_key_run_shortest_first_so_a_longer_one_extends_and_a_different_one_is_a_version(self):
+        data, other = text(103, 90_000), text(104, 90_000)
+        # Listed longest first, so only the size order puts the prefix first.
+        self.staged("proj-a/" + U1 + ".jsonl", data, folder="a-build")
+        self.staged("proj-a/" + U1 + ".jsonl", data, folder="c-build")
+        self.staged("proj-a/" + U1 + ".jsonl", other, folder="d-build")
+        self.staged("proj-b/" + U1 + ".jsonl", data[:30_000], folder="b-stage")
+        report = self.recover()
+        self.assertEqual({k: report.get(k, 0) for k in ("stored", "extended", "held", "new_version")},
+                         {"stored": 1, "extended": 1, "held": 1, "new_version": 1})
+        self.assertEqual(self.stored(U1 + ".jsonl"), data)
+        self.assertEqual(self.stored(U1 + ".jsonl", 2), other)
+        self.assertEqual([(row["file"].split("/")[0], row["outcome"]) for row in self.recovery_ledger()],
+                         [("b-stage", "stored"), ("a-build", "extended"), ("c-build", "held"),
+                          ("d-build", "new_version")])
+
+    def test_an_empty_file_is_settled_and_stores_nothing(self):
+        self.staged("proj-a/" + U1 + ".jsonl", b"")
+        report = self.recover()
+        self.assertEqual((report["empty"], self.store_files()), (1, {}))
+        self.assertEqual([row["outcome"] for row in self.recovery_ledger()], ["empty"])
+
+
+class RecoveryHeldTests(RecoveryCase):
+    def test_a_key_the_archive_had_is_left_as_it_is_even_by_a_longer_copy(self):
+        data = text(105, 60_000)
+        self.put("proj-a/" + U1 + ".jsonl", data[:20_000])
+        self.capture()
+        files, rows = self.store_files(), self.rows()
+        self.staged("proj-a/" + U1 + ".jsonl", data)
+        self.staged("proj-a/" + U1 + ".jsonl", text(106, 20_000), folder="other")
+        code, out, _err = self.recovery_cli("--json")
+        report = json.loads(out)
+        self.assertEqual((code, report["key_in_archive_left_for_later"], report.get("stored", 0)), (0, 2, 0))
+        self.assertEqual((self.store_files(), self.rows()), (files, rows))
+        self.assertEqual(self.recovery_ledger(), [])
+
+    def test_a_key_an_earlier_recovery_run_began_takes_a_longer_copy_listed_later(self):
+        data = text(107, 70_000)
+        self.staged("proj-a/" + U1 + ".jsonl", data[:25_000])
+        self.assertEqual(self.recover()["stored"], 1)
+        self.staged("proj-a/" + U1 + ".jsonl", data, folder="later")
+        report = self.recover()
+        self.assertEqual((report["settled_before"], report["extended"]), (1, 1))
+        self.assertEqual(self.stored(U1 + ".jsonl"), data)
+
+    def test_a_key_the_mirror_lane_imported_counts_as_one_the_archive_had(self):
+        self.mirror.add(self.source("proj-a/" + U1 + ".jsonl"), text(108, 10_000))
+        self.assertEqual(self.run_import()["stored"], 1)
+        files = self.store_files()
+        self.staged("proj-a/" + U1 + ".jsonl", text(108, 30_000))
+        report = self.recover()
+        self.assertEqual((report["key_in_archive_left_for_later"], report.get("extended", 0)), (1, 0))
+        self.assertEqual(self.store_files(), files)
+
+
+class RecoveryRefusalTests(RecoveryCase):
+    def test_a_file_without_the_listed_hash_or_size_or_that_is_missing_is_refused_and_the_rest_imported(self):
+        good = self.staged("proj-a/" + U1 + ".jsonl", text(110, 8_000))
+        self.staged("proj-b/" + U2 + ".jsonl", text(111, 8_000), digest="0" * 64)
+        self.staged("proj-c/" + U2 + ".jsonl", text(112, 8_000), folder="sized", size=8_001)
+        self.recovery.rows.append(("gone/.claude/projects/proj-d/" + U2 + ".jsonl", 10, "a" * 64))
+        code, out, err = self.recovery_cli("--json")
+        report = json.loads(out)
+        self.assertEqual((code, report["stored"], report["refused"]), (1, 1, 3), err)
+        self.assertIn("does not have the SHA-256 the list gives", err)
+        self.assertIn("is not a file of the 8001 bytes the list gives", err)
+        self.assertEqual([row["file"] for row in self.recovery_ledger()], [good])
+        self.assertEqual(sorted(self.store_files()), [os.path.join("claude", U1[:2], U1 + ".jsonl.zst")])
+        # Refused files are tried again; the good one is settled.
+        report = self.recover()
+        self.assertEqual((report["settled_before"], report["refused"]), (1, 3))
+
+    def test_a_link_at_the_file_or_any_folder_above_it_is_refused(self):
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(os.path.join(outside, "proj"))
+        data = text(113, 5_000)
+        with open(os.path.join(outside, "proj", U1 + ".jsonl"), "wb") as fh:
+            fh.write(data)
+        projects = os.path.join(self.recovery.root, "fb", ".claude", "projects")
+        os.makedirs(projects)
+        os.symlink(os.path.join(outside, "proj"), os.path.join(projects, "proj"))
+        os.makedirs(os.path.join(projects, "proj-b"))
+        os.symlink(os.path.join(outside, "proj", U1 + ".jsonl"), os.path.join(projects, "proj-b", U2 + ".jsonl"))
+        digest = hashlib.sha256(data).hexdigest()
+        self.recovery.rows += [("fb/.claude/projects/proj/" + U1 + ".jsonl", len(data), digest),
+                               ("fb/.claude/projects/proj-b/" + U2 + ".jsonl", len(data), digest)]
+        report = self.recover()
+        self.assertEqual((report["refused"], report.get("stored", 0), self.store_files()), (2, 0, {}))
+
+    def test_paths_under_no_root_or_more_than_one_and_files_capture_does_not_follow(self):
+        self.recovery.add("misc/notes/" + U1 + ".jsonl", text(114, 100))                       # no root folder
+        self.recovery.add("fb/.claude/projects/" + U1 + ".jsonl", text(115, 100))               # no project folder
+        self.recovery.add("x/.claude/projects/y/.claude/projects/p/" + U1 + ".jsonl", text(116, 100))  # twice
+        self.recovery.add("fb/.codex/sessions/w/.claude/projects/p/" + U2 + ".jsonl", text(117, 100))  # two roots
+        self.staged("p/" + U1 + "/notes.json", text(118, 100))                                  # not followed
+        self.staged("p/" + U1 + ".jsonl.fragment-0-99.txt", text(119, 100))                    # not followed
+        code, out, err = self.recovery_cli("--json")
+        report = json.loads(out)
+        self.assertEqual((code, report["outside_roots"], report["refused"], report["not_followed"]), (1, 2, 2, 2), err)
+        self.assertIn("root folders are found in its path more than once", err)
+        self.assertEqual((self.store_files(), self.recovery_ledger()), ({}, []))
+
+    def test_a_list_not_of_the_one_shape_is_a_usage_error_and_nothing_is_written(self):
+        sha = hashlib.sha256(b"x").hexdigest()
+        bad = {
+            "header": [b"path\tbytes\tsha256\n", ("a/.claude/projects/p/%s.jsonl\t1\t%s\n" % (U1, sha)).encode()],
+            "no newline": [b"path\tsize\tsha256\n", ("a/.claude/projects/p/%s.jsonl\t1\t%s" % (U1, sha)).encode()],
+            "fields": [b"path\tsize\tsha256\n", ("a/.claude/projects/p/%s.jsonl\t1\n" % U1).encode()],
+            "size": [b"path\tsize\tsha256\n", ("a/.claude/projects/p/%s.jsonl\t-1\t%s\n" % (U1, sha)).encode()],
+            "hash": [b"path\tsize\tsha256\n", ("a/.claude/projects/p/%s.jsonl\t1\t%s\n" % (U1, sha.upper())).encode()],
+            "absolute": [b"path\tsize\tsha256\n", ("/a/.claude/projects/p/%s.jsonl\t1\t%s\n" % (U1, sha)).encode()],
+            "dots": [b"path\tsize\tsha256\n", ("a/../.claude/projects/p/%s.jsonl\t1\t%s\n" % (U1, sha)).encode()],
+            "twice": [b"path\tsize\tsha256\n"] + [("a/.claude/projects/p/%s.jsonl\t1\t%s\n" % (U1, sha)).encode()] * 2,
+            "utf-8": [b"path\tsize\tsha256\n", b"a/.claude/projects/p/\xff.jsonl\t1\t" + sha.encode() + b"\n"],
+        }
+        for name, lines in bad.items():
+            with self.subTest(name):
+                code, out, err = self.recovery_cli(lines=lines)
+                self.assertEqual((code, out), (2, ""), err)
+                self.assertFalse(os.path.exists(self.store))
+
+    def test_a_file_changed_after_its_hash_was_checked_is_refused(self):
+        rel = self.staged("proj-a/" + U1 + ".jsonl", text(131, 5_000))
+        path = os.path.join(self.recovery.root, rel)
+
+        class Touched(I.RecoveryImporter):
+            def open_checked(self, name):
+                content = super().open_checked(name)
+                os.utime(path, ns=(1, 1))           # a write after the hash would move the mtime the same way
+                return content
+
+        importer = Touched(A, self.store, self.roots, self.recovery.root, list(self.recovery.rows), home=self.home)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            report = importer.run()
+        self.assertEqual((report["refused"], report.get("stored", 0)), (1, 0))
+        self.assertIn("changed after its SHA-256 was checked", err.getvalue())
+        self.assertEqual((self.store_files(), self.recovery_ledger("begun")), ({}, []))
+
+    def test_a_home_folder_no_root_is_below_is_a_usage_error(self):
+        self.staged("proj-a/" + U1 + ".jsonl", text(132, 100))
+        self.home = os.path.join(self.tmp, "elsewhere")
+        code, _out, err = self.recovery_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("no root folder is below the home folder", err)
+        self.assertFalse(os.path.exists(self.store))
+
+    def test_a_recovery_folder_that_is_not_there_is_a_usage_error(self):
+        self.recovery.root = os.path.join(self.tmp, "nowhere")
+        code, _out, err = self.recovery_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("no folder", err)
+
+
+class RecoveryRunTests(RecoveryCase):
+    def test_a_plan_counts_from_sizes_alone_and_writes_nothing(self):
+        held = text(120, 10_000)
+        self.put("proj-a/" + U1 + ".jsonl", held)
+        self.capture()
+        before = (self.store_files(), self.rows(), sorted(os.listdir(self.store)))
+        self.staged("proj-a/" + U1 + ".jsonl", held)
+        self.staged("proj-b/" + U2 + ".jsonl", text(121, 7_000))
+        self.staged("proj-b/" + U2 + ".jsonl", text(121, 3_000), folder="older")
+        self.staged("proj-c/" + "3" * 8 + U2[8:] + ".jsonl", text(122, 500), digest="0" * 64)  # no content is read
+        self.recovery.add("misc/" + U1 + ".jsonl", text(123, 100))
+        code, out, _err = self.recovery_cli("--plan", "--json")
+        report = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertEqual({k: report.get(k) for k in ("files", "key_new", "key_new_bytes", "key_new_keys",
+                                                     "key_in_archive", "key_in_archive_bytes", "outside_roots")},
+                         {"files": 5, "key_new": 3, "key_new_bytes": 10_500, "key_new_keys": 2, "key_in_archive": 1,
+                          "key_in_archive_bytes": 10_000, "outside_roots": 1})
+        self.assertEqual((self.store_files(), self.rows(), sorted(os.listdir(self.store))), before)
+
+    def test_a_recheck_plan_counts_a_key_an_earlier_run_began_as_new_and_an_empty_file_as_empty(self):
+        data = text(133, 40_000)
+        self.staged("proj-a/" + U1 + ".jsonl", data[:10_000])
+        self.assertEqual(self.recover()["stored"], 1)
+        self.staged("proj-a/" + U1 + ".jsonl", data, folder="later")
+        self.staged("proj-b/" + U2 + ".jsonl", b"")
+        for recheck in (False, True):
+            with self.subTest(recheck=recheck):
+                importer = I.RecoveryImporter(A, self.store, self.roots, self.recovery.root,
+                                              list(self.recovery.rows), home=self.home, recheck=recheck)
+                report = importer.plan()
+                self.assertEqual({k: report.get(k, 0) for k in ("key_new", "key_in_archive", "empty",
+                                                                "settled_before")},
+                                 {"key_new": 2 if recheck else 1, "key_in_archive": 0, "empty": 1,
+                                  "settled_before": 0 if recheck else 1})
+
+    def test_a_plan_of_a_store_that_does_not_exist_creates_nothing(self):
+        self.staged("proj-b/" + U2 + ".jsonl", text(124, 7_000))
+        code, out, _err = self.recovery_cli("--plan", "--json")
+        self.assertEqual((code, json.loads(out)["key_new"]), (0, 1))
+        self.assertFalse(os.path.exists(self.store))
+
+    def test_a_second_run_settles_nothing_again_budgets_end_a_run_and_the_next_goes_on(self):
+        data = [text(125 + n, 6_000 + n) for n in range(4)]
+        keys = ["%04d%s.jsonl" % (n, U1[4:]) for n in range(4)]
+        for key, payload in zip(keys, data):
+            self.staged("p/" + key, payload)
+        code, out, _err = self.recovery_cli("--json", "--limit", "1")
+        self.assertEqual((code, json.loads(out)["stored"], json.loads(out)["deferred"]), (0, 1, 3))
+        code, out, _err = self.recovery_cli("--json")
+        self.assertEqual((code, json.loads(out)["stored"], json.loads(out)["settled_before"]), (0, 3, 1))
+        files = self.store_files()
+        report = self.recover()
+        self.assertEqual((report["settled_before"], report.get("stored", 0)), (4, 0))
+        report = self.recover(recheck=True)
+        self.assertEqual((report.get("settled_before", 0), report["held"]), (0, 4))
+        self.assertEqual(self.store_files(), files)
+        for key, payload in zip(keys, data):
+            self.assertEqual(self.stored(key), payload)
+
+    def test_below_the_free_space_floor_nothing_is_stored_and_the_run_says_so(self):
+        self.staged("p/" + U1 + ".jsonl", text(130, 5_000))
+        report = self.recover(min_free=1 << 20, free=lambda _folder: 1 << 19)
+        self.assertEqual((report["low_disk"], report.get("stored", 0), report["deferred"]), (1, 0, 1))
+        self.assertEqual((self.store_files(), self.recovery_ledger("begun")), ({}, []))
+
+    def test_a_recovered_transcript_is_found_by_a_search_of_the_archive(self):
+        self.staged("proj-a/" + U1 + ".jsonl", said("where did the quillfeather migration notes go"))
+        self.assertEqual(self.recover()["stored"], 1)
+        index = os.path.join(self.tmp, "index")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = S.main(["--store", self.store, "--index", index, "--backend", str(BACKEND), "index", "--json"])
+        self.assertEqual(code, 0, err.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = S.main(["--store", self.store, "--index", index, "--backend", str(BACKEND),
+                           "search", "--json", "quillfeather"])
+        self.assertEqual(code, 0, err.getvalue())
+        hit, = json.loads(out.getvalue())["hits"]
+        self.assertEqual((hit["session"], hit["agent"], hit["stream"]), (U1, "claude", U1 + ".jsonl"))
+
+
 if __name__ == "__main__":
     unittest.main()

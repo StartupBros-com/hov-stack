@@ -15,7 +15,7 @@ In the 60 days to 2026-10-19: 4,302 pull requests merged across 17 repos. Everyt
 
 <!-- ![GitHub contributions, 2026](docs/images/github-2026.png) -->
 
-**What nobody else publishes:** the permission lists. 281 allow, 72 ask and 70 deny entries, grown from refusals through `/denial-triage`, plus 10 hooks that run before a tool call lands. The other public stacks hand you skills; this one hands you the part that decides what an agent may run.
+**What nobody else publishes:** the permission lists. 281 allow, 72 ask and 70 deny entries, grown from refusals through `/denial-triage`, plus 11 hooks that run before a tool call lands. The other public stacks hand you skills; this one hands you the part that decides what an agent may run.
 
 ## Who this is for
 
@@ -71,7 +71,7 @@ On an install whose `settings.json` setup has a record of creating, hov-stack ke
 ## What's here
 
 - `CLAUDE.md`, the global rules file every session and subagent loads (16 KB), and `HARNESS.md` with 36 detail docs in `harness/` explaining the decisions behind it
-- `hooks/`: 16 hook scripts that `settings.json` registers across 6 hook events; 10 of them run before a tool call (`git-guard`, `settings-guard`, `loop-guard`, `runner-guard`, `peer-loop-guard` and the rest), and `dcg` runs beside them when it is installed. The papercut plugin registers its own on top: failure capture, the Read ceiling guard and the StructuredOutput unwrap. The hook suite is the 46 test files in `hooks/tests/`.
+- `hooks/`: 17 hook scripts that `settings.json` registers across 6 hook events; 11 of them run before a tool call (`git-guard`, `settings-guard`, `loop-guard`, `runner-guard`, `peer-loop-guard`, `pgrep-self-match-guard` and the rest), and `dcg` runs beside them when it is installed. The papercut plugin registers its own on top: failure capture, the Read ceiling guard and the StructuredOutput unwrap. The hook suite is the 47 test files in `hooks/tests/`.
 - `settings.json`: the allow / ask / deny lists I run under bypass-permissions mode (281 / 72 / 70 entries)
 - `plugins/hov-stack/skills/` (also reachable as `skills/`): 48 skills, 32 of them slash-command only so they never cost tokens until called, plus patches to 3 third-party skills in `skills-patches/` (papers, de-slopify's fact-check scripts, and security-audit-for-saas's lockfile-history, worm-sweep and EOL-check scripts), each with a note of its upstream
 - `skills-stack/`: 3 more slash-command skills (big-picture, memory-mine, review-adversarial-first) that run this repo's scripts, so `./setup` links them and the plugin does not include them
@@ -152,7 +152,7 @@ To enable it for Claude Code's Bash tool, add this entry to your overlay's `sett
 
 Run `./setup` and start a new Claude Code session. If setup doesn't manage your settings, it writes `settings.hov-stack.json` beside them instead; copy the rendered entry into your settings to activate it.
 
-Before the first push of a feature branch (no local `origin/<branch>` ref yet), the checker uses Git, Python 3 and an authenticated `claude` CLI. It sends added comments, file paths and nearby code to Haiku by default (`COMMENT_CHECK_MODEL` overrides it). It skips tool directives and checks at most 200 comment units, in batches of 40: zero to five model calls, each with a $0.50 budget, not a flat charge per push. The calls have no tools, MCP servers or saved session.
+Before the first push of a feature branch (no local `origin/<branch>` ref yet), the checker uses Git, Python 3 and an authenticated `claude` CLI. It sends added comments, file paths and nearby code to Haiku by default (`COMMENT_CHECK_MODEL` overrides it). It skips tool directives and the text a shell script writes through a heredoc, and checks at most 200 comment units, in batches of 40: zero to five model calls, each with a $0.50 budget, not a flat charge per push. The calls have no tools, MCP servers or saved session.
 
 A banner or separator comment can hold the push **once**. Restatements and commented-out code are still labelled and counted in the log, but since #977 they neither hold a push nor reach the session. Review the flags and push again; the checker never edits files or requires you to delete a comment. Missing tools and failed model calls produce no flags; a successful batch can still flag comments if another batch fails. `gh` isn't needed for the first-push check, only for the older post-PR mode and PR-based outcome lookup.
 

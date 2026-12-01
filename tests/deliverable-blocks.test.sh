@@ -237,7 +237,12 @@ good: Publish | fine
 MD
   node "$RENDER" "$tmp/long.md" "$tmp/long.html" || bad "long-text page did not render"
   long=$(sed '/<style>/,/<\/style>/d' "$tmp/long.html" 2>/dev/null)
-  has "$long" 'class="k-big" style="--n:13"' && has "$long" 'class="k-big" style="--n:16"' && ok || bad "a big number is not sized to its length"
+  # Both numbers are drawn at the size the longer one (16 characters) needs, not 13 and 16.
+  [ "$(grep -o 'class="k-big" style="--n:16"' <<<"$long" | wc -l)" -eq 2 ] && lacks "$long" 'style="--n:13"' && ok || bad "the numbers of one stats block are not sized to the longest of them"
+  # The cards of a row share their lines only while a card is not itself a measured box: a
+  # container-type on the card turns the shared lines off with no error.
+  card=$(grep -F '.k-stat {' "$tmp/long.html")
+  has "$card" 'grid-template-rows: subgrid' && lacks "$card" 'container-type' && has "$(cat "$tmp/long.html")" '.k-stat > .k-fit { grid-row: 2; container-type: inline-size; }' && ok || bad "a stats card no longer shares its row's lines, or the number lost the box it is measured against"
   has "$long" 'class="k-flow k-many" style="--cols:3"' && ok || bad "a six-step flow is not laid out in rows"
   has "$long" 'k-v t-bad k-long' && lacks "$long" 'k-v t-good k-long' && ok || bad "long verdict text is not set apart from short"
   short=$(sed '/<style>/,/<\/style>/d' "$tmp/page.html" 2>/dev/null)
@@ -321,11 +326,19 @@ SH
   out=$(node "$RENDER" --measure "$tmp/l.html" 2>&1)
   has "$out" ', 0 pictures,' && has "$out" 'over: no picture' && ok || bad "an unmarked box chart: $out"
 
-  # 15. An open prints the launch line and nothing else. A count after every open is not the
-  #     default because the one test of it showed no effect of its own
-  #     (harness/deliverable-locations.md, "Page blocks and the measured line").
+  # 15. An open of a page past the limits prints the launch line and one more line, never more:
+  #     the limits the page is past and the two commands that say how to fix it. It is the one
+  #     place a session that never read the help hears the limits; the whole count after every
+  #     open stays opt-in (harness/deliverable-locations.md, "Page blocks and the measured
+  #     line"). The page is open either way, and DELIVERABLE_MEASURE=0 keeps the open silent.
   out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/f.md" 2>&1); rc=$?
-  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open printed more than its launch line: rc=$rc out=$out"
+  [ "$rc" -eq 0 ] && has "$(sed -n 1p <<<"$out")" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 2 ] && ok || bad "an open of a page past the limits did not print two lines: rc=$rc out=$out"
+  line=$(sed -n 2p <<<"$out")
+  case $line in
+    'over the page budget: 774 words on the page (budget 700); 70 words before the first picture or section (budget 60). It is open as it is. `open-deliverable --measure '*'/f.md` says how to fix it; `open-deliverable --kit` lists ready-made parts.') ok ;;
+    *) bad "the line for a page past the limits: $line" ;;
+  esac
+  lacks "$out" 'page: ' && lacks "$out" '  over:' && lacks "$out" 'two minutes' && ok || bad "an open printed the whole count without being asked: $out"
   opened 1 && ok || bad "the stand-in browser was not started"
   out=$(DELIVERABLE_MEASURE=0 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/f.md" 2>&1); rc=$?
   [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "DELIVERABLE_MEASURE=0: rc=$rc out=$out"
@@ -347,6 +360,84 @@ SH
   [ "$rc" -eq 0 ] && lacks "$out" 'page:' && ok || bad "asked-for count on a file that is not a page: rc=$rc out=$out"
   out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" --print "$tmp/f.md" 2>&1); rc=$?
   [ "$rc" -eq 0 ] && lacks "$out" 'page:' && ok || bad "--print measured the page: rc=$rc out=$out"
+  out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/f.md" 2>&1)
+  lacks "$out" 'over the page budget' && ok || bad "the asked-for count and the one line both printed: $out"
+
+  # 16b. With nothing set, the one line is for a local page past a limit or with a broken block
+  #      and for nothing else: not a page within the limits, a URL, a file that is not a page,
+  #      or --print. It names what a hand-written page is past as well and quotes a path a
+  #      shell would split. A file past 20 MB, a page that takes too long to measure and a
+  #      named pipe are opened and left unmeasured. A bare copy of the script has nothing to
+  #      measure with and stays silent rather than guess.
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/a.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open of a page within the limits printed more than its launch line: rc=$rc out=$out"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/i.html" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open of a hand-written page within the limits: rc=$rc out=$out"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" 'https://example.com/' 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open of a url: rc=$rc out=$out"
+  { words 900; printf '\n'; } > "$tmp/long.txt"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/long.txt" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open of a long file that is not a page: rc=$rc out=$out"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" --print "$tmp/f.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && lacks "$out" 'over the page budget' && ok || bad "--print of a page past the limits: rc=$rc out=$out"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/l.html" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 2 ] && has "$(sed -n 2p <<<"$out")" 'over the page budget: no picture. It is open as it is.' && ok || bad "an open of a hand-written page past a limit: rc=$rc out=$out"
+  cp "$tmp/f.md" "$tmp/long page.md"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/long page.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 2 ] && has "$(sed -n 2p <<<"$out")" '/long\ page.md` says how to fix it' && ok || bad "a path with a space in the one line: rc=$rc out=$out"
+  printf '# T\n\nShort answer.\n\n```stats\n1234567890123456 | a number too long for its card\n```\n\n```trend\nonly | 1\n```\n' > "$tmp/m.md"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/m.md" 2>&1); rc=$?
+  # A broken block is not a matter of budget, so a page within every limit is not called over it.
+  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 2 ] && [[ "$(sed -n 2p <<<"$out")" == 'a stats block needs a fix; a trend block needs a fix. It is open as it is. `open-deliverable --measure '* ]] && lacks "$out" 'over the page budget' && ok || bad "an open of a page whose blocks reported problems: rc=$rc out=$out"
+  # A page past a limit with a broken block says both, the block after the limits.
+  { cat "$tmp/f.md"; printf '\n```stats\n1234567890123456 | a number too long for its card\n```\n'; } > "$tmp/n.md"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/n.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$(wc -l <<<"$out")" -eq 2 ] && [[ "$(sed -n 2p <<<"$out")" == 'over the page budget: '*' words on the page (budget 700)'*'. Also, a stats block needs a fix. It is open as it is. '* ]] && ok || bad "an open of a page past a limit with a broken block: rc=$rc out=$out"
+  # A file past 20 MB is opened and not read. This one is past the word limit and quick to
+  # measure, so the line would be there if it had been read.
+  node -e 'process.stdout.write("<!doctype html><title>T</title><p>" + "word ".repeat(4000001))' > "$tmp/huge.html"
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/huge.html" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open of a file past 20 MB was measured: rc=$rc out=$(cut -c1-300 <<<"$out")"
+  rm -f "$tmp/huge.html"
+  # Measuring stops after a second and a half. Unclosed tables take many times that to measure,
+  # and this page is past the word limit, so without the stop the open would run long and then
+  # print the line. With it the open returns with its launch line alone.
+  node -e 'process.stdout.write("<!doctype html><title>T</title>" + "<table><tr><td>one</td>".repeat(120000))' > "$tmp/slow.html"
+  SECONDS=0
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/slow.html" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && [ "$SECONDS" -lt 10 ] && ok || bad "an open of a page that is slow to measure: rc=$rc seconds=$SECONDS out=$(cut -c1-300 <<<"$out")"
+  rm -f "$tmp/slow.html"
+  # A named pipe with a page's name is not read: the open returns instead of waiting on it.
+  if mkfifo "$tmp/pipe.html" 2>/dev/null; then
+    DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/pipe.html" > "$tmp/pipe.out" 2>&1 &
+    pid=$!; n=0
+    while kill -0 "$pid" 2>/dev/null && [ "$n" -lt 80 ]; do sleep 0.1; n=$((n + 1)); done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null
+      exec 9<>"$tmp/pipe.html"; exec 9>&- # lets whatever is still reading the pipe see its end
+      bad "an open of a named pipe did not return: $(cat "$tmp/pipe.out")"
+    else
+      ok
+    fi
+    rm -f "$tmp/pipe.html"
+  fi
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$tmp/alone/bin/open-deliverable" "$tmp/f.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && lacks "$out" 'over the page budget' && lacks "$out" 'page: ' && ok || bad "a bare copy of the script claimed to have measured the page: rc=$rc out=$out"
+  # The renderer's side of that line: nothing for a page within the limits, the reasons without
+  # the advice for one past them, a broken block named with its article, and a usage error for a
+  # file that is not a page.
+  out=$(node "$RENDER" --over "$tmp/a.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ -z "$out" ] && ok || bad "--over of a page within the limits: rc=$rc out=$out"
+  out=$(node "$RENDER" --over "$tmp/f.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$out" = 'over the page budget: 774 words on the page (budget 700); 70 words before the first picture or section (budget 60)' ] && ok || bad "--over of a page past the limits: rc=$rc out=$out"
+  printf '# T\n\nShort answer.\n\n```svg\nnothing to draw\n```\n' > "$tmp/o.md"
+  out=$(node "$RENDER" --over "$tmp/o.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$out" = 'an svg block needs a fix' ] && ok || bad "--over of a page with a broken svg block: rc=$rc out=$out"
+  out=$(node "$RENDER" --over "$tmp/notes.txt" 2>&1); rc=$?
+  [ "$rc" -eq 2 ] && has "$out" 'usage: deliverable-render.js --over' && ok || bad "--over of a file that is not a page: rc=$rc out=$out"
+  # --measure still says everything --over leaves out.
+  out=$(node "$RENDER" --measure "$tmp/m.md" 2>&1)
+  has "$out" '  over: stats: "1234567890123456" is 16 characters (limit 12)' && has "$out" "  over: trend: needs at least two" && ok || bad "--measure lost a block's problem: $out"
   # 14. The shapes a designed page is written with besides blocks, each from plain rows: a tag on
   #     a heading, captions under a drawing, a small drawing beside text, a name above a big
   #     number, numbered chips, several things leading to one. The page title, the heading's
@@ -397,7 +488,7 @@ MD
 <p class="k-tag t-bad">What has not changed</p>
 <h2 id="the-index-stage-still-grows">The index stage * still &amp; grows.</h2>' && ok || bad "a tagged heading did not get its tag inside the card, or its headline was mangled"
   has "$shapes" '</svg><figcaption class="k-caps" style="--cols:2"><div class="k-cap t-bad"><span>Detour 1</span>stop counts</div><div class="k-cap t-good"><span>The goal</span>a faster job</div></figcaption></figure>' && ok || bad "lines after the drawing did not become captions"
-  has "$shapes" '<div class="k-who">Index</div><div class="k-big" style="--n:3">348</div><div class="k-what">seconds a night</div><p>was 120</p>' && ok || bad "a 'Name: what' label did not put the name above the number"
+  has "$shapes" '<div class="k-who">Index</div><div class="k-fit"><div class="k-big" style="--n:3">348</div></div><div class="k-what">seconds a night</div><p>was 120</p>' && ok || bad "a 'Name: what' label did not put the name above the number"
   [ "$(grep -o 'class="k-who"' <<<"$shapes" | wc -l)" -eq 1 ] && has "$shapes" '<div class="k-what">tests passing</div>' && ok || bad "a label with no name got one"
   has "$shapes" '<figure class="k-svg k-icon" data-block="svg"><svg viewBox="0 0 10 10">' && ok || bad "svg icon did not mark the drawing small"
   has "$shapes" '<ol class="k-chips">' && ok || bad "a short numbered list was not drawn as chips"

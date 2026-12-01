@@ -174,6 +174,10 @@ class Case(unittest.TestCase):
         self.store = os.path.join(self.tmp, "store")
         self.index_dir = os.path.join(self.tmp, "index")
         self.clock = 1_700_000_000_000_000_000
+        # The same environment locally as in CI: a Claude Code shell names its own session, which search leaves out.
+        env = mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""})
+        env.start()
+        self.addCleanup(env.stop)
         if self.backend is None:
             self.backend = os.path.join(self.tmp, "ledger.py")
             Path(self.backend).write_text(LEDGER, encoding="utf-8")
@@ -1285,6 +1289,101 @@ class SearchTests(Case):
         with self.assertRaises(SystemExit):
             self.cli("search", "heron", "--since", "last tuesday")
 
+    def asks(self, *args):
+        """A --json search's whole result, and (hits asked of the backend, timeout) for each query call, in order."""
+        seen = []
+        real = S.Index.run_backend
+
+        def spy(index, *call, timeout=None):
+            if call[0] == "query":
+                seen.append((int(call[2]), timeout))
+            return real(index, *call, timeout=timeout)
+
+        with mock.patch.object(S.Index, "run_backend", spy):
+            code, out, err = self.cli("search", "--json", *args)
+        self.assertEqual(code, 0, err)
+        return json.loads(out), seen
+
+    def test_the_asking_session_is_left_out_unless_kept(self):
+        self.fill()
+        self.put("proj-a/" + U1 + "/subagents/agent-a.jsonl", say("heron notes from a subagent"))
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        everyone = {U1, U2, U3, "ab12cd", U4}
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": U1}):
+            self.assertEqual({h["session"] for h in self.find("heron")}, everyone - {U1})
+            self.assertEqual({h["session"] for h in self.find("heron", "--group-by", "file")}, everyone - {U1})
+            self.assertEqual({h["session"] for h in self.find("heron", "--keep-own-session")}, everyone)
+            self.assertEqual({h["session"] for h in self.find("heron", "--exclude-session", U2)}, everyone - {U1, U2})
+            code, out, err = self.cli("search", "heron", "--aggregate", "agent")
+            self.assertEqual((code, json.loads(out)["aggregations"]["agent"]["claude"]), (0, 1), err)
+        self.assertEqual({h["session"] for h in self.find("heron")}, everyone)
+        self.assertEqual(json.loads(self.cli("search", "heron", "--aggregate", "agent")[1])["aggregations"]["agent"]
+                         ["claude"], 3)
+        self.assertEqual({h["session"] for h in self.find("heron", "--exclude-session", U4)}, everyone - {U4})
+
+    def test_a_left_out_session_costs_only_the_places_it_can_take(self):
+        # The asking session holds the best matches: a main transcript and 25 subagent files.
+        self.put("proj/" + U1 + ".jsonl", say("kestrel kestrel kestrel"))
+        for n in range(25):
+            self.put("proj/%s/subagents/agent-%d.jsonl" % (U1, n), say("kestrel kestrel kestrel %d" % n))
+        self.put("proj/" + U2 + ".jsonl", say("one kestrel seen in a long list of other birds and other words"))
+        self.put("proj/" + U3 + ".jsonl", say("a kestrel again in a long list of other birds and other words"))
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": U1}):
+            for extra, first_ask in (((), 2 + 1),                                  # one place per left-out session
+                                     (("--group-by", "file"), 2 + 18),             # its 26 files, capped at need * 9
+                                     (("--agent", "claude"), 2 * 10 + 1),          # a narrowing filter still overfetches
+                                     (("--agent", "claude", "--group-by", "file"), 2 * 10 + 18)):
+                result, asks = self.asks("kestrel", "--limit", "1", *extra)
+                self.assertEqual(asks[0][0], first_ask, extra)
+                self.assertEqual(len(result["hits"]), 1, extra)
+                self.assertIn(result["hits"][0]["session"], {U2, U3}, extra)
+        result, asks = self.asks("kestrel", "--limit", "1")
+        self.assertEqual(([a for a, _t in asks], result["hits"][0]["session"]), ([2], U1))
+
+    def test_a_search_stops_after_two_minutes_unless_told_otherwise(self):
+        self.fill()
+        _result, asks = self.asks("heron")
+        self.assertTrue(110 < asks[0][1] <= 120, asks)
+        _result, asks = self.asks("heron", "--timeout", "0")
+        self.assertIsNone(asks[0][1])
+        _result, asks = self.asks("heron", "--timeout", "5000")
+        self.assertTrue(0 < asks[0][1] <= 5, asks)
+
+    def test_a_query_no_session_fully_holds_is_searched_again_with_or(self):
+        self.fill()
+        result, _asks = self.asks("vault nosuchword")
+        self.assertEqual((result["query"], result["or_retry_of"]), ("vault OR nosuchword", "vault nosuchword"))
+        self.assertEqual([h["session"] for h in result["hits"]], [U1])
+        result, _asks = self.asks('nosuchword "vault helper"')
+        self.assertEqual((result["query"], [h["session"] for h in result["hits"]]), ('nosuchword OR "vault helper"', [U1]))
+        result, asks = self.asks("vault nosuchword", "--no-or-retry")
+        self.assertEqual((result["hits"], "or_retry_of" in result, len(asks)), ([], False, 1))
+        code, out, _err = self.cli("search", "vault nosuchword")
+        self.assertEqual(code, 0)
+        self.assertIn('no session holds every word of "vault nosuchword"', out)
+        self.assertIn("vault helper", out)
+        # Never rewritten: a query with NOT (a retry would bring back the excluded phrase), with OR, or of one word.
+        for query in ('nosuchword -"vault helper"', "nosuchword NOT vault", "nosuchword OR otherword", "nosuchword"):
+            result, asks = self.asks(query)
+            self.assertEqual((result["hits"], "or_retry_of" in result, len(asks)), ([], False, 1), query)
+        # A query with hits is never retried.
+        result, asks = self.asks("heron signing")
+        self.assertEqual(("or_retry_of" in result, len(asks)), (False, 1))
+
+    def test_the_pages_of_a_retried_search_stay_on_the_retried_query(self):
+        self.fill()
+        whole, _asks = self.asks("heron nosuchword", "--limit", "10")
+        self.assertEqual(len(whole["hits"]), 5)
+        first, _asks = self.asks("heron nosuchword", "--limit", "2")
+        self.assertEqual(first["hits"], whole["hits"][:2])
+        second, asks = self.asks("heron nosuchword", "--cursor", first["next_cursor"])
+        self.assertEqual((second["hits"], second["or_retry_of"], len(asks)), (whole["hits"][2:4], "heron nosuchword", 1))
+        third, _asks = self.asks("heron nosuchword", "--cursor", second["next_cursor"])
+        self.assertEqual((third["hits"], "next_cursor" in third), (whole["hits"][4:], False))
+
     def test_show_prints_the_transcript_around_a_hit(self):
         self.fill()
         ref = [hit for hit in self.find("vault helper") if hit["session"] == U1][0]["ref"]
@@ -1404,6 +1503,148 @@ class SearchTests(Case):
         report = json.loads(self.cli("status", "--json")[1])
         self.assertEqual((report["streams_waiting"], report["streams_ending_in_an_unfinished_line"]), (0, 1))
         self.assertIn("streams_indexed: 6", self.cli("status")[1])
+
+
+KEY_HEADER = "-----BEGIN OPENSSH " + "PRIV" + "ATE KEY-----"
+KEY_FOOTER = "-----END OPENSSH " + "PRIV" + "ATE KEY-----"
+
+
+def fake_secrets():
+    """One credential of each family, assembled here so no literal one sits in the repo."""
+    return {
+        "github": "gh" + "p_" + "Q7f" * 12,
+        "github_pat": "github" + "_pat_" + "11ABCDEFG0" + "x" * 30,
+        "openai": "s" + "k-proj-" + "Zr4" * 10,
+        "anthropic": "s" + "k-ant-api03-" + "Yw9" * 10,
+        "aws_id": "AK" + "IA" + "QWERTYUIOPASDFGH",
+        "aws_sts": "AS" + "IA" + "ZXCVBNMLKJHGFDSA",
+        "slack": "xo" + "xb-" + "1234567890-abcdefghij",
+        "stripe": "s" + "k_live_" + "Pq8" * 8,
+        "google": "AI" + "za" + "Sy" + "Mn3" * 11,
+        "gitlab": "gl" + "pat-" + "Hk2" * 7,
+        "jwt": "ey" + "JhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0In0." + "c2lnbmF0dXJlX3ZhbHVl",
+    }
+
+
+BEARER = "Tk5" * 8
+DB_PASSWORD = "Pw7" * 4
+WEBHOOK_TOKEN = "Wh6" * 22
+PEM_BODY = ("b3BlbnNz" + "aC1rZXktdjE") * 20   # a fake key block body, assembled at test time
+
+
+def credential_texts():
+    """(text, the credential it holds) in the shapes transcripts carry them."""
+    out = []
+    for value in fake_secrets().values():
+        out += [(f"use {value} here", value), (f'API_KEY="{value}"', value),
+                (json.dumps({"command": f'curl -H "X-Key: {value}" https://api.example.test'}), value)]
+    block = f"{KEY_HEADER}\n{PEM_BODY}\n{KEY_FOOTER}"
+    github = fake_secrets()["github"]
+    out += [
+        ("Authorization: Bearer " + BEARER, BEARER),
+        (json.dumps({"command": f'curl -H "Authorization: Bearer {BEARER}" https://api.example.test'}), BEARER),
+        (f'export DB_PASSWORD="{DB_PASSWORD}"', DB_PASSWORD),
+        (json.dumps({"command": f'export DB_PASSWORD="{DB_PASSWORD}" && make'}), DB_PASSWORD),
+        (json.dumps({"env": {"password": DB_PASSWORD}}), DB_PASSWORD),
+        (f"postgres://app:{DB_PASSWORD}@db.example.test:5432/app", DB_PASSWORD),
+        ("https://discord.com/api/webhooks/123456789012345678/" + WEBHOOK_TOKEN, WEBHOOK_TOKEN),
+        (block, PEM_BODY[:19]),
+        (json.dumps(block), PEM_BODY[:19]),
+        (f"the key: {KEY_HEADER}\n{PEM_BODY[:120]}", PEM_BODY[:19]),   # no END line: a cut preview
+        ("the old token was " + github[:9], github[4:9]),                 # a token cut at the end
+    ]
+    return out
+
+
+class RedactionTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(setattr, S, "_rules", None)
+
+    def test_every_family_is_redacted_in_every_shape(self):
+        for text, value in credential_texts():
+            with self.subTest(text=text[:60]):
+                printed = S.redact(text)
+                self.assertNotIn(value, printed)
+                self.assertIn("<redacted>", printed)
+
+    def test_the_trigger_never_skips_a_text_the_rules_would_change(self):
+        benign = ["how do we rotate the heron signing key", "max_tokens: 1000 and tokens = []", "the asian market",
+                  "skip the sk-learn step", "pwd", "see https://example.test/a:b@c", ""]
+        for text in [t for t, _v in credential_texts()] + benign:
+            with self.subTest(text=text[:60]):
+                self.assertEqual(S.redact(text), S.apply_redactions(text))
+        self.assertEqual(S.redact("how do we rotate the heron signing key"), "how do we rotate the heron signing key")
+
+    def test_papercuts_table_alone_leaks_a_key_block_cut_before_its_end(self):
+        spec = importlib.util.spec_from_file_location("papercut_for_test", REPO / "bin" / "papercut.py")
+        papercut = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(papercut)
+        cut = f"the key: {KEY_HEADER}\n{PEM_BODY[:120]}"
+        self.assertIn(PEM_BODY[:19], papercut.redact(cut))
+        self.assertNotIn(PEM_BODY[:19], S.redact(cut))
+
+    def test_rules_that_do_not_load_withhold_the_text(self):
+        S._rules = None
+        with mock.patch.object(S, "PAPERCUT_SCRIPT", os.path.join(tempfile.gettempdir(), "no-such-papercut.py")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(S.redact("Authorization: Bearer " + BEARER), S.WITHHELD)
+            self.assertIn("did not load", err.getvalue())
+            self.assertEqual(S.redact("the heron deploy failed"), "the heron deploy failed")
+
+
+class RedactedOutputTests(Case):
+    backend = str(BACKEND)
+
+    def fill(self):
+        github = fake_secrets()["github"]
+        self.put("proj/" + U1 + ".jsonl", say("pelican rotation: the old token was " + github))
+        tool = {"type": "assistant", "timestamp": "2026-11-20T10:00:00.000Z", "cwd": "/work/alpha",
+                "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {
+                    "command": f'curl -H "Authorization: Bearer {BEARER}" https://api.example.test'
+                               f' && export DB_PASSWORD="{DB_PASSWORD}"', "description": "pelican check"}}]}}
+        self.put("proj/" + U2 + ".jsonl", json.dumps(tool).encode() + b"\n")
+        self.put("proj/" + U3 + ".jsonl", say(f"pelican key follows {KEY_HEADER}\n{PEM_BODY}\n{KEY_FOOTER}"))
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        return [github, BEARER, DB_PASSWORD, PEM_BODY[:19]]
+
+    def assertClean(self, text, secrets):
+        for value in secrets:
+            self.assertNotIn(value, text)
+
+    def test_search_in_every_format_and_show_print_no_credential(self):
+        secrets = self.fill()
+        hits = json.loads(self.cli("search", "pelican", "--json")[1])["hits"]
+        self.assertEqual({hit["session"] for hit in hits}, {U1, U2, U3})
+        self.assertTrue(all("<redacted>" in hit["preview"] for hit in hits), hits)
+        for args in ([], ["--json"], ["--robot-format", "json"], ["--robot-format", "jsonl"],
+                     ["--robot-format", "compact"], ["--json", "--fields", "summary"], ["--highlight"],
+                     ["--json", "--max-content-length", "70"], ["--aggregate", "agent", "--limit", "5"]):
+            with self.subTest(args=args):
+                code, out, err = self.cli("search", "pelican", *args)
+                self.assertEqual(code, 0, err)
+                self.assertClean(out, secrets)
+        highlighted = self.cli("search", "pelican", "--json", "--highlight")[1]
+        self.assertIn("**pelican**", highlighted)
+        for hit in hits:
+            code, out, err = self.cli("show", hit["ref"], "--context", "0")
+            self.assertEqual(code, 0, err)
+            self.assertClean(out, secrets)
+            self.assertIn("<redacted>", out)
+        first = next(h for h in hits if h["session"] == U1)
+        cut = self.cli("show", first["ref"], "--context", "0", "--max-chars", "45")
+        self.assertIn("ghp_<reda [...]", cut[1])   # the cut comes after redaction
+
+    def test_a_leaked_token_is_still_found_and_no_redact_prints_it(self):
+        github, _bearer, password, _key = self.fill()
+        hits = json.loads(self.cli("search", github, "--json")[1])["hits"]
+        self.assertEqual([hit["session"] for hit in hits], [U1])
+        self.assertNotIn(github, hits[0]["preview"])
+        raw = json.loads(self.cli("search", github, "--json", "--no-redact")[1])["hits"]
+        self.assertIn(github, raw[0]["preview"])
+        tool = next(h for h in json.loads(self.cli("search", "pelican", "--json")[1])["hits"] if h["session"] == U2)
+        self.assertIn(password, self.cli("show", tool["ref"], "--context", "0", "--no-redact")[1])
 
 
 if __name__ == "__main__":
