@@ -240,8 +240,9 @@ HTML page is counted from its text, with `<details>` as the fold. Its pictures a
 and `canvas` elements, a `<figure>`, and any element marked `role="img"`. A chart drawn from
 styled boxes with neither mark is not seen, and the count then says the page has no picture.
 
-**The one line after an open.** An open of a local page past a limit prints one line after the
-launch line, and an open of a page within the limits prints nothing more:
+**The one line after an open.** An open of a local page that is past a limit, or that has a
+block needing a fix, prints one line after the launch line. An open of any other page prints
+nothing more. For a page past two limits:
 
 ```
 over the page budget: 2305 words on the page (budget 700); no picture. It is open as it is. `open-deliverable --measure <path>` says how to fix it; `open-deliverable --kit` lists ready-made parts.
@@ -255,8 +256,10 @@ every limit gets `a stats block needs a fix. It is open as it is. ...`, and a pa
 The page is already open when the line is worked out, and a caller may wait only seconds for
 the command to return, so three kinds of file are opened and left unmeasured, with no line: a
 file over 20 MB, a page that takes more than a second and a half to measure (the time does not
-follow the size: a few megabytes of unclosed `<table>` tags take half a minute), and anything
-that is not a regular file, such as a named pipe. `--measure` has no such limits.
+follow the size: 2.8 MB of unclosed `<table>` tags took 39 seconds), and anything that is not
+a regular file, such as a named pipe. The size and time limits belong to the one line only.
+`--measure` has neither, and nor does `DELIVERABLE_MEASURE=1`: with it set, an open of that
+2.8 MB page waits the 39 seconds and then prints the count.
 
 `DELIVERABLE_MEASURE=0` turns the line off. `DELIVERABLE_MEASURE=1` prints the whole count
 after every open instead; that stays opt-in, for the reason the test below gives. Why the one
