@@ -124,10 +124,11 @@ export async function fetchOpenverseMusic(
       `Openverse track ${id} has licence ${detail.license ?? 'unknown'}${detail.license_version ? ` ${detail.license_version}` : ''}; only CC0, public domain and CC BY are allowed for a video soundtrack`,
     );
   }
-  if (!isHttps(detail.url)) {
+  const { url, foreign_landing_url: sourceUrl } = detail;
+  if (!isHttps(url)) {
     throw new Error(`Openverse track ${id} has no https audio url`);
   }
-  if (!isHttps(detail.foreign_landing_url)) {
+  if (!isHttps(sourceUrl)) {
     throw new Error(`Openverse track ${id} has no https source page`);
   }
   const creator = detail.creator?.trim() || undefined;
@@ -145,7 +146,7 @@ export async function fetchOpenverseMusic(
         ? 'CC0'
         : 'Public Domain Mark';
   const composeAttribution = (shownTitle: string) =>
-    `"${shownTitle}"${creator ? ` by ${creator}` : ''} is licensed under ${licenceLabel}. Source: ${detail.foreign_landing_url}`;
+    `"${shownTitle}"${creator ? ` by ${creator}` : ''} is licensed under ${licenceLabel}. Source: ${sourceUrl}`;
   const attributionRoom =
     maxAttributionLength - musicLicenceEditNote.length - 1;
   let baseAttribution = detail.attribution?.trim() || composeAttribution(title);
@@ -187,14 +188,14 @@ export async function fetchOpenverseMusic(
     return publishMusicFiles(resolvedDirectory, force, async (stage) => {
       const downloadPath = path.join(stage, 'download');
       const download = await client.download(
-        detail.url,
+        url,
         maxBytes ?? openverseMaxDownloadBytes,
       );
       await writeFile(downloadPath, download.bytes, { mode: 0o600 });
       const extension = detectExtension(
         detail.filetype,
         download.contentType,
-        detail.url,
+        url,
       );
       const typedPath = path.join(stage, `probe.${extension}`);
       await rename(downloadPath, typedPath);
@@ -252,7 +253,7 @@ export async function fetchOpenverseMusic(
         licenceUrl,
         title,
         ...(creator ? { creator: creator.slice(0, 200) } : {}),
-        sourceUrl: detail.foreign_landing_url,
+        sourceUrl,
         attribution,
         obtainedAt: now().toISOString(),
         openverse: {
