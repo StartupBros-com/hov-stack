@@ -13,8 +13,21 @@ It is off unless a host turns it on. Code: `hooks/lib/outside-read.js`, started 
    - its own newest six notes on the session, so each note adds something. Every read starts blank, and without them one session was asked about the same gap in six notes in ninety minutes.
 3. In one request on the host's default model, it writes at most 150 words in the operator's first person: the outcome the operator wants (quoted), what the session spent the stretch on, the gap between the two or "on course", and one question. The question looks past the task list to the problem (something the work takes as settled, or never mentions, that could matter more than everything it is adjusting) and is worded so the session answers it by going to look or by a few minutes' try.
 4. The hook also adds one line to the compaction instructions, so the summary opens by naming the note. The next window opens the note and answers its question before it resumes.
+5. The reader ends its answer with one line for the script, not for the session: `State: on course`, `State: new gap` or `State: same gap, N earlier notes`. The script takes the line off before it writes the note and keeps it as the session's state, which the status line draws.
 
 A manual `/compact` with the user's own focus starts no reader, like the preserve list.
+
+## What the operator sees
+
+A note reaches the session, not the operator. A session that hears about the same gap note after note and carries on is one the operator may want to close and replace, and until that state was kept nothing showed which sessions those were.
+
+The script keeps one small file per session, `state.json`: `on course`, or how many notes running have raised the gap the newest note raises. The reader does the counting, from its own earlier notes: `new gap` is 1, and `same gap, N earlier notes` is N + 1. It is shown six earlier notes, so once all six raised the gap its own count stops growing; from there the script adds one to the count it kept from the note before, as it does when the reader says "same gap" and gives no figure. Whenever the reader counts fewer than six earlier notes, its count is kept as it is, so a session that answers its gap drops back on the next note.
+
+The status line (`statusline-stack/local-statusline.mjs`, guide `harness/statusline-ad-stack.md`) draws that state on its first row, beside the compaction count: `on course` in green, `same gap 4×` in orange from three notes running, and `same gap 7× · start fresh` in red from six. One or two draws nothing. Nothing stops, closes or restarts a session: the mark is for the operator, and starting a fresh session is their move.
+
+Why those levels: of the first 299 notes (2026-11-30 and 2026-12-01, 30 sessions), 9 ended at "on course", so a mark for "some gap" would be lit on nearly every session. The repeat count did separate them. Of 23 sessions with a note written after the reader was first shown six earlier notes, the newest note stood at one repeat or none on 10, at three to five on 4, and at six or more on 9. Three sessions that answered their gap dropped back on the next note. Those counts were read by hand from the notes' own wording, so they are approximate, and the levels are a judgment from them.
+
+Asking the reader for the extra line could have cost the note its edge, so eighteen real reads were replayed with it before it shipped (2026-12-01): the stalled contest record from the Limits below, four times; eight running sessions with their real earlier notes; and three sessions cut at a moment their note had said "on course", twice each. The script read the line in eighteen of eighteen and took it off every note. The kept state matched the note's own words in eighteen of eighteen ("Six earlier notes raised this gap" kept as 7; no such sentence kept as 1; four notes ending "On course." kept as `on course`). Three of three tries on the contest record still challenged its "no lever left". The replays show the line can be read and agrees with the note; they do not show what an operator does with the mark.
 
 ## The note is a guess
 
@@ -40,7 +53,8 @@ The reader runs `claude -p --bare`, which takes API-key or proxy auth and never 
 Under `~/.claude/run/outside-read/` (`CLAUDE_OUTSIDE_READ_DIR` overrides it):
 
 - `<session id>/<UTC time>.md` is one note per read. A read that could not be made leaves a one-line note saying so.
-- `reads.log` has one JSON line when a read starts and one when it ends: `written`, `failed` or `skipped`, the reason, seconds, the model that served it, its tokens and how many earlier notes the reader was shown.
+- `<session id>/state.json` is the state kept from the newest read whose last line the script could read: when, which note, the session's working folder, `on course` or `gap`, and the count.
+- `reads.log` has one JSON line when a read starts and one when it ends: `written`, `failed` or `skipped`, the reason, seconds, the model that served it, its tokens, how many earlier notes the reader was shown, and the state and count kept from it (`"state": null` when the answer had no last line the script could read).
 
 A summary line that names a note with no `started` line in the log means the hook never ran; a `started` line with no ending means the reader died.
 
@@ -61,7 +75,12 @@ The hook fires more often than the session compacts. A session's helpers compact
 - That wording can shrink the question. On a stalled contest session's record, cut a minute before its operator pushed it to aim higher, two drafts of the instruction asked for a rules lookup in five of five tries, the second of them already saying "ask the largest such thing you can see". One more sentence was then added: look first at a claim that nothing more can be done while someone else is ahead. With it, three of three tries challenged the session's "no lever left", against one of three with the first day's wording. The sentence was written on that same record, so the count is fitted, not a test, and it shows what a note would say, not what the session would do with it: the operator's own pushes had not changed that session's course.
 - A session can act on a note without saying so in what it writes to the operator. The reader cannot see that and raises the gap again. Its earlier notes show it that it is repeating itself, not that the session acted.
 - The reader sees only the latest stretch, so "never" and "still" in a note are guesses. It is told to say "in this stretch".
+- The kept count is the reader repeating itself, not proof that the session ignored it. In the notes behind the levels, one session stood at nine while its newest note said the stretch "finally starts on" the work the notes had asked for. A session can also move between several gaps, each raised a few times; the reader counts the one its newest note raises.
+- The kept state changes only at a compaction, so the status line shows what was true at the last one. A read that fails, or whose answer has no last line the script can read, leaves the state as it was.
+- Nothing has yet measured whether a session at six or more does better when it is replaced. The nearest evidence is a replay on 2026-11-24, where nine of nine fresh sessions given a stalled session's goal and board carried on where the long session had stopped.
 
 ## By hand
 
 `node hooks/lib/outside-read.js build <transcript.jsonl>` prints what the reader would be given for one session.
+
+`node hooks/lib/outside-read.js states` prints one line per session that has a kept state, the most-raised gap first, with the time of the read, the session id and its working folder. It is the state the status line draws from, for every session at once, and it also lists the counts of one and two that the status line leaves undrawn.

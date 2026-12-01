@@ -76,6 +76,10 @@ function runStatusline(f, mode, opts = {}) {
   // whatever the developer's shell happens to export.
   delete env.ANTHROPIC_BASE_URL;
   delete env.STATUSLINE_PRIVATE;
+  // The renderer finds a session's outside read under these; a shell that
+  // exports either must not point a test at the developer's real state.
+  delete env.CLAUDE_OUTSIDE_READ_DIR;
+  delete env.CLAUDE_CONFIG_DIR;
   if (opts.baseUrl) env.ANTHROPIC_BASE_URL = opts.baseUrl;
   if ('provenanceTimeout' in opts) {
     if (opts.provenanceTimeout === undefined) delete env.LOCAL_STATUSLINE_PROVENANCE_TIMEOUT_MS;
@@ -592,8 +596,9 @@ const LATE = Date.UTC(2026, 9, 7, 23, 30);
 
 // Something to shed on every row: a remapped reply, a cold cache, a long path,
 // a six-window account, two quota windows and a PR.
-function crowdedRun(f, env = {}, transcript = writeTranscript(f, [assistant('claude-opus-5-5')])) {
+function crowdedRun(f, env = {}, transcript = writeTranscript(f, [assistant('claude-opus-5-5')]), extra = {}) {
   return runStatusline(f, 'manywindows', { transcript, modelId: 'claude-sonnet-5-5', env, payload: {
+    ...extra,
     model: { display_name: 'Sonnet 5.5', id: 'claude-sonnet-5-5' },
     effort: { level: 'xhigh' },
     cwd: path.join(f.dir, 'a'.repeat(80)),
@@ -1645,4 +1650,191 @@ test('the count gives up its words before the row gives up older detail, and nev
     const quiet = row(cols, 3);
     if (quiet !== row(cols, 0)) assert.strictEqual(quiet, full.replace(' │ cache', ' │ compacted 3× │ cache'), `${cols} columns`);
   }
+}));
+
+// The outside read: hooks/lib/outside-read.js keeps state.json for a session,
+// and local-statusline.mjs draws it on row 1.
+
+// What the outside reader keeps for a session, where the renderer looks for it
+// when only HOME is set.
+function keepRead(f, state, session = 'session-123') {
+  const dir = path.join(f.dir, '.claude', 'run', 'outside-read', session);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'state.json');
+  fs.rmSync(file, { recursive: true, force: true });
+  fs.writeFileSync(file, typeof state === 'string' ? state : JSON.stringify(state));
+  return file;
+}
+const sameGap = (raised) => ({ at: '2026-01-05T12:00:00.000Z', note: '/x/20260105T120000Z.md', cwd: '/work/repo', state: 'gap', raised });
+const onCourse = { at: '2026-01-05T12:00:00.000Z', note: '/x/20260105T120000Z.md', cwd: '/work/repo', state: 'on course', raised: 0 };
+const READ_BASE = 'ctx █░░░░░░░ 12% 5.0k │ Opus 5';
+const readRow = (mark) => `ctx █░░░░░░░ 12% 5.0k │ ${mark} │ Opus 5`;
+
+test('a session with no outside read, or one whose gap is below the warning level, draws no mark', () => withFixture((f) => {
+  const row = () => lineOf(runStatusline(f, 'unavailable'), 0);
+  assert.strictEqual(row(), READ_BASE);
+  for (const raised of [1, 2]) {
+    keepRead(f, sameGap(raised));
+    assert.strictEqual(row(), READ_BASE, `raised ${raised}`);
+  }
+  // another session's read is not this one's
+  keepRead(f, sameGap(9), 'session-456');
+  assert.strictEqual(row(), READ_BASE);
+}));
+
+test('"on course" is green, and a repeated gap is orange from the warning level and red beside "start fresh" from the fresh level', () => withFixture((f) => {
+  const run = () => runStatusline(f, 'unavailable', { raw: true });
+  keepRead(f, onCourse);
+  assert.strictEqual(lineOf(plain(run()), 0), readRow('on course'));
+  assert.ok(lineOf(run(), 0).includes('\x1b[38;5;42mon course\x1b[0m'));
+  for (const [n, colour] of [[3, 214], [5, 214], [6, 203], [40, 203], [999, 203]]) {
+    keepRead(f, sameGap(n));
+    const raw = lineOf(run(), 0);
+    assert.ok(raw.includes(`\x1b[38;5;244msame gap\x1b[0m \x1b[38;5;${colour}m${n}×\x1b[0m`), `${n}: ${JSON.stringify(raw)}`);
+    assert.strictEqual(plain(raw), readRow(`same gap ${n}×${n >= 6 ? ' · start fresh' : ''}`));
+    assert.strictEqual(raw.includes('\x1b[1;38;5;203mstart fresh\x1b[0m'), n >= 6, `${n}: ${JSON.stringify(raw)}`);
+  }
+  // privacy mode hides who is working, not how the work stands
+  keepRead(f, sameGap(7));
+  assert.strictEqual(lineOf(runStatusline(f, 'unavailable', { env: { STATUSLINE_PRIVATE: '1' } }), 0), readRow('same gap 7× · start fresh'));
+}));
+
+test('STATUSLINE_GAP_WARN and STATUSLINE_GAP_FRESH move the levels, and a value that is not a positive count is ignored', () => withFixture((f) => {
+  const row = (raised, env) => {
+    keepRead(f, sameGap(raised));
+    return lineOf(runStatusline(f, 'unavailable', { raw: true, env }), 0);
+  };
+  const moved = { STATUSLINE_GAP_WARN: '2', STATUSLINE_GAP_FRESH: '4' };
+  assert.strictEqual(plain(row(1, moved)), READ_BASE);
+  assert.ok(row(2, moved).includes('\x1b[38;5;214m2×'));
+  assert.strictEqual(plain(row(3, moved)), readRow('same gap 3×'));
+  assert.strictEqual(plain(row(4, moved)), readRow('same gap 4× · start fresh'));
+  // a fresh level set below the warning level is raised to it
+  const crossed = { STATUSLINE_GAP_WARN: '5', STATUSLINE_GAP_FRESH: '2' };
+  assert.strictEqual(plain(row(4, crossed)), READ_BASE);
+  assert.strictEqual(plain(row(5, crossed)), readRow('same gap 5× · start fresh'));
+  const unset = row(4, {});
+  assert.strictEqual(plain(unset), readRow('same gap 4×'));
+  for (const bad of ['', '0', '-3', 'abc', '2.5', ' 2', '1e2', '9999999'])
+    assert.strictEqual(row(4, { STATUSLINE_GAP_WARN: bad, STATUSLINE_GAP_FRESH: bad }), unset, JSON.stringify(bad));
+}));
+
+test('a long conversation that is also stuck on a gap is told to start fresh once', () => withFixture((f) => {
+  const row = (compactions, state) => {
+    keepRead(f, state);
+    return compactedRun(f, boundaries(compactions));
+  };
+  assert.strictEqual(row(25, sameGap(7)), 'ctx █░░░░░░░ 12% 5.0k │ compacted 25× │ same gap 7× · start fresh │ Opus 5');
+  assert.strictEqual(row(25, sameGap(4)), 'ctx █░░░░░░░ 12% 5.0k │ compacted 25× · start fresh │ same gap 4× │ Opus 5');
+  assert.strictEqual(row(25, onCourse), 'ctx █░░░░░░░ 12% 5.0k │ compacted 25× · start fresh │ on course │ Opus 5');
+  assert.strictEqual(row(12, sameGap(7)), 'ctx █░░░░░░░ 12% 5.0k │ compacted 12× │ same gap 7× · start fresh │ Opus 5');
+  assert.strictEqual(row(3, onCourse), 'ctx █░░░░░░░ 12% 5.0k │ compacted 3× │ on course │ Opus 5');
+}));
+
+test('a kept read that is not what the reader writes, or a session id that is not a plain one, draws the HUD without a mark', () => withFixture((f) => {
+  const row = (opts) => lineOf(runStatusline(f, 'unavailable', opts), 0);
+  const bad = [
+    '', '{bad', 'null', '[]', '"gap"', '7',
+    { state: 'gap' }, { state: 'gap', raised: 0 }, { state: 'gap', raised: -4 }, { state: 'gap', raised: 2.5 },
+    { state: 'gap', raised: '7' }, { state: 'gap', raised: 1000 }, { state: 'gap', raised: null },
+    { state: 'stuck', raised: 7 }, { state: 'On Course', raised: 0 }, { state: ['gap'], raised: 7 }, { raised: 7 },
+    // larger than anything the reader writes
+    { ...sameGap(7), note: 'n'.repeat(5000) },
+  ];
+  for (const state of bad) {
+    keepRead(f, state);
+    assert.strictEqual(row(), READ_BASE, JSON.stringify(state).slice(0, 60));
+  }
+  // a folder where the file should be
+  const file = keepRead(f, sameGap(7));
+  fs.rmSync(file);
+  fs.mkdirSync(file);
+  assert.strictEqual(row(), READ_BASE);
+  // only the count and the fixed words are ever drawn, never text from the file
+  keepRead(f, { ...sameGap(7), note: '\u001b[2J\nX', cwd: '\u001b]0;owned\u0007', extra: 'same gap 99× · start fresh' });
+  assert.strictEqual(row(), readRow('same gap 7× · start fresh'));
+  // an id that is not a plain name never becomes a path: each of these would
+  // otherwise reach the red state kept for the session named "other"
+  keepRead(f, sameGap(7), 'other');
+  fs.mkdirSync(path.join(f.dir, '.claude', 'run', 'outside-read', 'sub'), { recursive: true });
+  for (const sessionId of ['../outside-read/other', 'sub/../other', './other', 'other/', '', ' other', 'o'.repeat(81)])
+    assert.ok(!row({ sessionId }).includes('gap'), JSON.stringify(sessionId));
+  assert.strictEqual(row({ sessionId: 'other' }), readRow('same gap 7× · start fresh'));
+}));
+
+test('the mark gives up its words before the row gives up older detail, and never widens the narrowest row', (t) => withFixture((f) => {
+  pinClock(t, f, NOON);
+  const transcripts = new Map([0, 25].map((n) => {
+    const file = path.join(f.dir, `marked-${n}.jsonl`);
+    fs.writeFileSync(file, jsonl([...boundaries(n), assistant('claude-opus-5-5')]));
+    return [n, file];
+  }));
+  const row = (cols, state, compactions = 0) => {
+    if (state) keepRead(f, state);
+    else fs.rmSync(path.join(f.dir, '.claude', 'run', 'outside-read'), { recursive: true, force: true });
+    return lineOf(crowdedRun(f, { COLUMNS: String(cols) }, transcripts.get(compactions)), 0);
+  };
+  const full = row(200, null);
+  const floor = row(40, null);
+  assert.strictEqual(full, 'ctx █▎░░░░░░ 15% 152k/1M │ cache cold · idle 1h10m · re-cache ~155k │ Sonnet 5.5 xhigh │ last reply claude-opus-5-5 (age unknown) │ $18.42');
+  assert.strictEqual(floor, 'ctx 15% │ cache cold ~155k │ Sonnet 5.5 │ last reply claude-opus-5-5');
+  assert.strictEqual(row(200, sameGap(7)), full.replace(' │ cache', ' │ same gap 7× · start fresh │ cache'));
+  assert.strictEqual(row(200, onCourse), full.replace(' │ cache', ' │ on course │ cache'));
+  assert.strictEqual(row(200, sameGap(7), 25), full.replace(' │ cache', ' │ compacted 25× │ same gap 7× · start fresh │ cache'));
+  // 132 columns: the reply's age, the token count, the idle time and the
+  // "re-cache" word go, and the words "start fresh" stay
+  assert.strictEqual(row(132, sameGap(7)), 'ctx █▎░░░░░░ 15% │ same gap 7× · start fresh │ cache cold · ~155k │ Sonnet 5.5 xhigh │ last reply claude-opus-5-5 │ $18.42');
+  // 108 columns: the words "start fresh" go, then the word "same"
+  assert.strictEqual(row(108, sameGap(7)), 'ctx █▎░░░░░░ 15% │ gap 7× │ cache cold · ~155k │ Sonnet 5.5 xhigh │ last reply claude-opus-5-5 │ $18.42');
+  // 84 columns: the count outlasts the effort, the meter and the cost
+  assert.strictEqual(row(84, sameGap(7)), 'ctx 15% │ gap 7× │ cache cold ~155k │ Sonnet 5.5 │ last reply claude-opus-5-5');
+  assert.strictEqual(row(72, sameGap(7)), floor);
+  for (let cols = 40; cols <= 172; cols += 4) {
+    const bare = row(cols, null);
+    // a gap at or past the warning level stays until everything else has gone,
+    // then leaves the row exactly as narrow as it was without one
+    for (const raised of [4, 7]) {
+      const marked = row(cols, sameGap(raised));
+      if (widthOf(marked) > cols - 4 || !marked.includes(`${raised}×`)) assert.strictEqual(marked, floor, `${cols} columns, raised ${raised}`);
+      if (!marked.includes(`${raised}×`)) assert.strictEqual(marked, bare, `${cols} columns, raised ${raised}, no room for the count`);
+    }
+    // a gap below the warning level costs the row nothing at any width
+    assert.strictEqual(row(cols, sameGap(2)), bare, `${cols} columns`);
+    // "on course" is the first thing to go: the row is the full one with the
+    // mark, or the row that width draws without one
+    const fine = row(cols, onCourse);
+    if (fine !== bare) assert.strictEqual(fine, full.replace(' │ cache', ' │ on course │ cache'), `${cols} columns`);
+    // with a compaction count past its fresh level as well, "start fresh" is
+    // drawn once or not at all, and the narrowest row is still the same one
+    const both = row(cols, sameGap(7), 25);
+    assert.ok(both.split('start fresh').length <= 2, `${cols} columns: ${both}`);
+    // with no room for the gap count the row is the one a long conversation
+    // draws without a read, its own count included where that still fits
+    if (!both.includes('7×')) assert.strictEqual(both, row(cols, null, 25), `${cols} columns, both`);
+    if (widthOf(both) > cols - 4) assert.strictEqual(both, floor, `${cols} columns, both`);
+  }
+}));
+
+test('a gap count with no room leaves the row that width draws without a read, the word "fast" included', (t) => withFixture((f) => {
+  pinClock(t, f, NOON);
+  const transcript = path.join(f.dir, 'fast.jsonl');
+  fs.writeFileSync(transcript, jsonl([assistant('claude-opus-5-5')]));
+  const row = (cols, state) => {
+    if (state) keepRead(f, state);
+    else fs.rmSync(path.join(f.dir, '.claude', 'run', 'outside-read'), { recursive: true, force: true });
+    return lineOf(crowdedRun(f, { COLUMNS: String(cols) }, transcript, { fast_mode: true }), 0);
+  };
+  assert.ok(row(200, null).includes('Sonnet 5.5 xhigh fast'), row(200, null));
+  assert.ok(row(200, sameGap(7)).includes('same gap 7× · start fresh'), row(200, sameGap(7)));
+  // "fast" is shed before the count, so some widths have room for "fast" and
+  // none for the count: there the count must not have cost the row "fast"
+  let band = 0;
+  for (let cols = 64; cols <= 96; cols += 1) {
+    const bare = row(cols, null);
+    const marked = row(cols, sameGap(7));
+    if (marked.includes('7×')) continue;
+    assert.strictEqual(marked, bare, `${cols} columns`);
+    if (bare.includes('fast')) band += 1;
+  }
+  assert.ok(band > 0, 'no width had room for "fast" and none for the count');
 }));

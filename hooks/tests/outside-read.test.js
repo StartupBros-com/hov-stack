@@ -10,6 +10,7 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { runHook, mkTmp, rmTmp } = require('./lib/harness');
 const outsideRead = require('../lib/outside-read');
 
@@ -330,6 +331,197 @@ test('run: the reader is shown its own earlier notes on the session, newest six,
     const log = logLines(env);
     assert.strictEqual(log[log.length - 1].earlier_notes, 6);
     assert.strictEqual(log.find((l) => l.outcome === 'written').earlier_notes, 0);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+// One read after another on the same session, each answered with the next canned result.
+async function readsOf(tmp, results) {
+  const stub = stubReader(tmp, 'unused');
+  const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+  const transcript = writeTranscript(tmp, RECORDS);
+  const { job } = outsideRead.plan(payload(transcript), env);
+  const dir = path.dirname(job.note);
+  const kept = () => {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+    } catch {
+      return null;
+    }
+  };
+  const out = [];
+  for (const [i, result] of results.entries()) {
+    const note = path.join(dir, `202601${String(i + 1).padStart(2, '0')}T080000Z.md`);
+    fs.writeFileSync(path.join(stub.dir, 'envelope.json'), JSON.stringify({ is_error: false, result, usage: {} }));
+    await outsideRead.run({ ...job, note }, outsideRead.readerEnv({ ...process.env, ...env }));
+    out.push({ note, text: fs.readFileSync(note, 'utf8'), kept: kept(), log: logLines(env).pop() });
+  }
+  return { out, stub, env, dir, job };
+}
+
+const MESSAGE = '"Ship the export button."\n\nyou polished icons.\n\nwhy is the button not shipped?';
+
+test('run: the reader\'s last line is kept as the session\'s state and never reaches the note or a later read', async () => {
+  const tmp = mkTmp();
+  try {
+    const { out, stub } = await readsOf(tmp, [
+      `${MESSAGE}\n\nState: new gap`,
+      `${MESSAGE}\n\nState: same gap, 2 earlier notes\n`,
+      `${MESSAGE}\n\n**State: same gap, 4 earlier notes.**`,
+      `${MESSAGE}\n\nstate: SAME GAP`,
+      '"Ship the export button."\n\nyou shipped it.\n\non course\n\nState: on course',
+    ]);
+    // "same gap" with no figure is one more than the count kept from the note before
+    assert.deepStrictEqual(out.map((r) => [r.kept.state, r.kept.raised]), [['gap', 1], ['gap', 3], ['gap', 5], ['gap', 6], ['on course', 0]]);
+    assert.deepStrictEqual(out.map((r) => [r.log.state, r.log.raised]), [['gap', 1], ['gap', 3], ['gap', 5], ['gap', 6], ['on course', 0]]);
+    for (const r of out) {
+      assert.doesNotMatch(r.text, /state:/i, 'the line is taken off the note');
+      assert.strictEqual(r.kept.note, r.note);
+      assert.strictEqual(r.kept.cwd, '/work/some-repo');
+      assert.match(r.kept.at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+      assert.strictEqual(r.log.outcome, 'written');
+    }
+    assert.match(out[0].text, /why is the button not shipped\?\n\nWhat to do with it:/);
+    assert.match(out[4].text, /you shipped it\.\n\non course\n\nWhat to do with it:/);
+    const stdin = fs.readFileSync(path.join(stub.dir, 'stdin.txt'), 'utf8');
+    assert.doesNotMatch(stdin.slice(stdin.indexOf('# Part 3.')), /state:/i, 'and so never shown back to the reader');
+    assert.match(outsideRead.ASK, /"State: on course".*"State: new gap".*"State: same gap, N earlier notes"/);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('run: a read without that line, or one that fails, leaves the kept state as it was', async () => {
+  const tmp = mkTmp();
+  try {
+    const { out, stub, env, dir, job } = await readsOf(tmp, [
+      `${MESSAGE}\n\nState: same gap, 3 earlier notes`,
+      MESSAGE,
+      `State: on course is what you would say.\n\n${MESSAGE}`,
+      `${MESSAGE}\n\nState: unsure`,
+      'z'.repeat(5000) + '\n\nState: new gap',
+      'State: on course',
+    ]);
+    const first = JSON.stringify(out[0].kept);
+    assert.deepStrictEqual([out[0].kept.state, out[0].kept.raised], ['gap', 4]);
+    for (const i of [1, 2, 3]) {
+      assert.strictEqual(JSON.stringify(out[i].kept), first, `read ${i} changes nothing`);
+      assert.strictEqual(out[i].log.outcome, 'written');
+      assert.strictEqual(out[i].log.state, null);
+      assert.strictEqual('raised' in out[i].log, false);
+    }
+    assert.match(out[2].text, /State: on course is what you would say\./, 'only a last line is taken off');
+    assert.match(out[3].text, /State: unsure/, 'a last line in no known form stays in the note');
+    // The line is read before the note is cut to size.
+    assert.deepStrictEqual([out[4].kept.state, out[4].kept.raised], ['gap', 1]);
+    assert.match(out[4].text, /z{1500} \[cut at 1500 characters\]/);
+    // A reply that is the line alone is no message, so no read.
+    assert.match(out[5].text, /none this time/);
+    assert.strictEqual(out[5].log.outcome, 'failed');
+    assert.strictEqual(out[5].log.reason, 'the reader returned no message');
+    assert.deepStrictEqual([out[5].kept.state, out[5].kept.raised], ['gap', 1]);
+
+    fs.writeFileSync(path.join(stub.dir, 'exit'), '3');
+    await outsideRead.run({ ...job, note: path.join(dir, '20260201T080000Z.md') }, outsideRead.readerEnv({ ...process.env, ...env }));
+    assert.strictEqual(logLines(env).pop().outcome, 'failed');
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')).raised, 1);
+    assert.deepStrictEqual(fs.readdirSync(dir).filter((n) => n.endsWith('.tmp')), []);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('run: once every earlier note the reader is shown raised the gap, the kept count carries on from there', async () => {
+  const tmp = mkTmp();
+  try {
+    const same = (n) => `${MESSAGE}\n\nState: same gap, ${n} earlier notes`;
+    const { out } = await readsOf(tmp, [
+      same(6), same(6), same(6),
+      // The reader's own count wins while it can still see a note that did not raise the gap.
+      same(3),
+      same(7), same(6),
+      `${MESSAGE}\n\nState: new gap`,
+      same(6),
+      '"Ship it."\n\nyou did.\n\non course\n\nState: on course',
+      // No figure, and no gap kept from the note before: this note and at least one earlier.
+      `${MESSAGE}\n\nState: same gap, six earlier notes`,
+      same(6),
+      same(998), same(999), same(6),
+    ]);
+    assert.deepStrictEqual(out.map((r) => r.kept.raised), [7, 8, 9, 4, 8, 9, 1, 7, 0, 2, 7, 999, 999, 999]);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('states: one line per session with a kept state, the most-raised gap first', () => {
+  const tmp = mkTmp();
+  try {
+    const env = host(tmp, { enabled: true });
+    assert.strictEqual(outsideRead.states(env), 'no session has a kept state yet\n');
+    const keep = (session, state) => {
+      fs.mkdirSync(path.join(env.CLAUDE_OUTSIDE_READ_DIR, session), { recursive: true });
+      fs.writeFileSync(path.join(env.CLAUDE_OUTSIDE_READ_DIR, session, 'state.json'), typeof state === 'string' ? state : JSON.stringify(state));
+    };
+    keep('s-four', { at: '2026-01-05T12:00:00.000Z', cwd: '/work/four', state: 'gap', raised: 4 });
+    keep('s-nine', { at: '2026-01-05T11:00:00.000Z', cwd: '/work/\u001b[2Jnine', state: 'gap', raised: 9 });
+    keep('s-fine', { at: '2026-01-05T13:00:00.000Z', cwd: '/work/fine', state: 'on course', raised: 0 });
+    keep('s-bad', '{not json');
+    keep('s-odd', { state: 'gap', raised: 'many' });
+    // counts the reader never writes: the status line draws nothing for them either
+    keep('s-under', { at: '2026-01-05T15:00:00.000Z', cwd: '/work/u', state: 'gap', raised: -5 });
+    keep('s-over', { at: '2026-01-05T15:00:00.000Z', cwd: '/work/o', state: 'gap', raised: 1000 });
+    keep('not a session id', { at: '2026-01-05T14:00:00.000Z', cwd: '/work/x', state: 'gap', raised: 50 });
+    fs.mkdirSync(path.join(env.CLAUDE_OUTSIDE_READ_DIR, 's-none'));
+    fs.writeFileSync(path.join(env.CLAUDE_OUTSIDE_READ_DIR, 'reads.log'), '');
+    assert.strictEqual(outsideRead.states(env), [
+      'same gap 9x    2026-01-05 11:00 UTC  s-nine  /work/[2Jnine\n',
+      'same gap 4x    2026-01-05 12:00 UTC  s-four  /work/four\n',
+      'on course      2026-01-05 13:00 UTC  s-fine  /work/fine\n',
+    ].join(''));
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('the status line reads the state from where the reader keeps it, under each rule that places the folder', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, 'unused');
+    const bin = path.join(tmp, 'bin');
+    fs.mkdirSync(bin);
+    // The renderer asks a local router for the serving account; here it gets no answer.
+    fs.writeFileSync(path.join(bin, 'curl'), '#!/bin/sh\nexit 7\n', { mode: 0o755 });
+    const { HOME, HOV_STACK_OVERLAY } = host(tmp, { enabled: true });
+    const base = { PATH: `${bin}:${process.env.PATH}`, HOME, HOV_STACK_OVERLAY, CLAUDE_BIN: stub.bin, TMPDIR: tmp };
+    const transcript = writeTranscript(tmp, RECORDS);
+    const session = path.basename(transcript, '.jsonl');
+    const rules = [
+      [{ CLAUDE_OUTSIDE_READ_DIR: path.join(tmp, 'named'), CLAUDE_CONFIG_DIR: path.join(tmp, 'unused-config') }, path.join(tmp, 'named')],
+      [{ CLAUDE_CONFIG_DIR: path.join(tmp, 'config') }, path.join(tmp, 'config', 'run', 'outside-read')],
+      [{}, path.join(HOME, '.claude', 'run', 'outside-read')],
+    ];
+    for (const [i, [rule, folder]] of rules.entries()) {
+      const env = { ...base, ...rule };
+      const raised = 7 + i;
+      fs.writeFileSync(path.join(stub.dir, 'envelope.json'), JSON.stringify({ is_error: false, result: `${MESSAGE}\n\nState: same gap, ${raised - 1} earlier notes`, usage: {} }));
+      const { job } = outsideRead.plan(payload(transcript), env);
+      await outsideRead.run(job, outsideRead.readerEnv(env));
+      assert.strictEqual(JSON.parse(fs.readFileSync(path.join(folder, session, 'state.json'), 'utf8')).raised, raised, folder);
+      const drawn = spawnSync(process.execPath, [path.join(__dirname, '..', '..', 'statusline-stack', 'local-statusline.mjs')], {
+        env: { ...env, STATUSLINE_PR_REFRESH: '0', STATUSLINE_PR_CACHE_DIR: path.join(tmp, 'pr-cache') },
+        encoding: 'utf8',
+        timeout: 5000,
+        input: JSON.stringify({
+          session_id: session, cwd: tmp, model: { display_name: 'Opus 5', id: 'claude-opus-5' },
+          context_window: { used_percentage: 12, total_input_tokens: 5000 }, rate_limits: {},
+        }),
+      });
+      assert.strictEqual(drawn.status, 0, drawn.stderr);
+      const row = drawn.stdout.split('\n')[0].replace(/\x1b\[[0-9;]*m/g, '');
+      assert.strictEqual(row, `ctx █░░░░░░░ 12% 5.0k │ same gap ${raised}× · start fresh │ Opus 5`, folder);
+    }
   } finally {
     rmTmp(tmp);
   }
