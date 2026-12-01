@@ -289,6 +289,11 @@ CREATE TABLE IF NOT EXISTS wake_budget (
   day_start INTEGER NOT NULL,
   day_n INTEGER NOT NULL
 );
+-- as_of: the rowid of the newest message stored when the name of the session was last checked (see resolve_session)
+CREATE TABLE IF NOT EXISTS name_checks (
+  session_id TEXT PRIMARY KEY,
+  as_of INTEGER NOT NULL
+);
 """
 
 
@@ -300,7 +305,8 @@ CREATE TABLE IF NOT EXISTS wake_budget (
 HOOK_BUSY_MS = 2000
 HOOK_LISTINGS_S = 3.5  # what the agents listings inside one PostToolUse hook may take between them (its timeout is 5 s)
 LISTING_MIN_S = 0.25
-_listings_until: float | None = None  # monotonic; set by the PostToolUse hook (cmd_hook), read by agents_rows
+_listings_until: float | None = None  # monotonic; set by the PostToolUse hook (cmd_hook), read by agents_listing
+_lookup_by = "cli"  # who is asking for a session's name, for the `lookup` log line: a hook event, "wake", "mcp" or a command
 
 
 def db(busy_ms: int = 5000) -> sqlite3.Connection:
@@ -502,8 +508,14 @@ def mail_where(con: sqlite3.Connection, me: Me, include_read: bool = False) -> t
     return q, params
 
 
-def agents_rows(finished: bool = False, timeout: float = 5) -> list[dict]:
-    """`claude agents --json`, or with `finished` its `--all` form, which also lists sessions that have finished."""
+def agents_listing(finished: bool = False, timeout: float = 5) -> tuple[list[dict], bool]:
+    """The rows of `claude agents --json`, or with `finished` of its `--all` form, which also lists sessions that have
+    finished; and whether the listing answered.
+
+    It answered when the command exited 0 and printed a JSON list, or when no command is set (there is then nothing
+    to ask). A command that could not run, timed out, failed or printed nothing did not answer: its rows, if any
+    parsed, are still returned, as they always were, but a caller that records "the name was checked" must not.
+    """
     if finished:
         # A listing overridden without an `--all` counterpart (the tests, a wrapper) has no finished sessions, so
         # the real host's are never read in its place.
@@ -511,20 +523,42 @@ def agents_rows(finished: bool = False, timeout: float = 5) -> list[dict]:
     else:
         cmd = os.environ.get("HOV_AGENTS_CMD", AGENTS_CMD_DEFAULT)
     if not cmd:
-        return []
+        return [], True
     if _listings_until is not None:
         timeout = max(LISTING_MIN_S, min(timeout, _listings_until - time.monotonic()))
     try:
         res = subprocess.run(shlex.split(cmd), capture_output=True, text=True, timeout=timeout, check=False)
         rows = json.loads(res.stdout or "[]")
-        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
     except (OSError, ValueError, subprocess.SubprocessError):
-        return []
+        return [], False
+    if not isinstance(rows, list):
+        return [], False
+    return [r for r in rows if isinstance(r, dict)], res.returncode == 0 and bool(res.stdout.strip())
 
 
-def resolve_session(con: sqlite3.Connection, session_id: str, cwd: str | None, force: bool) -> str | None:
+def agents_rows(finished: bool = False, timeout: float = 5) -> list[dict]:
+    """The rows of agents_listing, for the callers that only read them."""
+    return agents_listing(finished, timeout)[0]
+
+
+def resolve_session(con: sqlite3.Connection, session_id: str, cwd: str | None, force: bool, lazy: bool = False) -> str | None:
     """Return the session's name, caching the agents-list lookup in `sessions` and re-reading it on `force` or once
     LOOKUP_INTERVAL_MS has passed since the last lookup.
+
+    `lazy` (0.1.17) leaves a lookup that is merely due undone: the session is answered from the cache once it has
+    been looked up at all. The tool hook passes it, and runs the lookup itself only when mail makes the name matter
+    (see name_matters). Until then every tool call that landed 30 s or more after the last lookup waited for the
+    whole listing, a separate `claude` process: a median 944 ms against 212 ms on one host, on about one tool call
+    in five.
+
+    SAFETY: a lookup whose listing answered (see agents_listing) records in `name_checks` the rowid of the newest
+    message in the mailbox, read under the write lock when the lookup was claimed. No message is ever deleted, so
+    a message stored later has a higher rowid, and the listing starts after the claim: the cached name is what a
+    listing said after every message up to that rowid was stored. name_matters asks again only for mail above it.
+    A listing that did not answer records nothing, so that mail keeps asking. The record is written by the newest
+    claim only, like the name, so it never vouches for a name an older listing read. When the name has not changed
+    it is written only if the write lock is free (see the write below); unwritten, that mail keeps asking too.
+    (Deleting messages would break this, as it would break the full-text index, which is keyed by the same rowid.)
 
     Commits its own writes: the connection runs implicit transactions, and until 0.1.1 the cached name and the
     lookup throttle only reached the database when the caller happened to commit something else afterwards
@@ -538,8 +572,9 @@ def resolve_session(con: sqlite3.Connection, session_id: str, cwd: str | None, f
     read and takes no write lock (0.1.16). Until then every call wrote `last_seen`, which nothing reads, so every
     tool call of every session took the lock and synced the WAL to disk while holding it; with the disk slow,
     other hooks waited behind those commits past their 2 s limit (9,457 "database is locked" hook errors in 569,952 tool
-    calls on one host). `last_seen` and `cwd` are now as of the session's last write: its last lookup, at most
-    LOOKUP_INTERVAL_MS before its last event, or the event that changed its directory. The read is fetched whole
+    calls on one host). `last_seen` is now as of the session's last write: its last lookup or the event that
+    changed its directory. Since 0.1.17 a tool call leaves a due lookup undone, so in a session busy with tool
+    calls that can be long before its last event. The read is fetched whole
     before BEGIN IMMEDIATE, and the write path reads again inside it: a write started on an open read snapshot
     fails at once, with no wait, when another process has committed in between.
     """
@@ -547,9 +582,14 @@ def resolve_session(con: sqlite3.Connection, session_id: str, cwd: str | None, f
     ts = now_ms()
     if con.in_transaction:
         con.commit()
+
+    def settled(last_lookup: int) -> bool:
+        """No lookup now: one ran inside the interval, or the caller is lazy and one has run at all."""
+        return ts - last_lookup < LOOKUP_INTERVAL_MS or (lazy and last_lookup > 0)
+
     if not force:
         known = con.execute("SELECT name, cwd, last_lookup FROM sessions WHERE session_id=?", (session_id,)).fetchall()
-        if known and ts - known[0]["last_lookup"] < LOOKUP_INTERVAL_MS and cwd in (None, known[0]["cwd"]):
+        if known and settled(known[0]["last_lookup"]) and cwd in (None, known[0]["cwd"]):
             return known[0]["name"]
     con.execute("BEGIN IMMEDIATE")
     try:
@@ -565,7 +605,7 @@ def resolve_session(con: sqlite3.Connection, session_id: str, cwd: str | None, f
         else:
             name, last_lookup = row["name"], row["last_lookup"]
             con.execute("UPDATE sessions SET last_seen=?, cwd=COALESCE(?, cwd) WHERE session_id=?", (ts, cwd, session_id))
-        if not force and ts - last_lookup < LOOKUP_INTERVAL_MS:
+        if not force and settled(last_lookup):
             con.commit()
             return name
         # A cached name is refreshed, not frozen: Claude Code can retitle a session after its first exchange (an
@@ -576,37 +616,72 @@ def resolve_session(con: sqlite3.Connection, session_id: str, cwd: str | None, f
         # or after a backwards clock step, so an older listing cannot overwrite a newer forced refresh.
         lookup_claim = max(ts, last_lookup + 1)
         con.execute("UPDATE sessions SET last_lookup=? WHERE session_id=?", (lookup_claim, session_id))
+        as_of = con.execute("SELECT COALESCE(max(rowid), 0) FROM messages").fetchone()[0]  # see the docstring
+        checked = con.execute("SELECT as_of FROM name_checks WHERE session_id=?", (session_id,)).fetchone()
         con.commit()
     except BaseException:
         con.rollback()
         raise
     fresh = None
     fresh_cwd = None
-    for r in agents_rows():
+    began = time.monotonic()
+    rows, answered = agents_listing()
+    took_ms = int((time.monotonic() - began) * 1000)
+    for r in rows:
         if r.get("sessionId") == session_id and r.get("name"):
             fresh = str(r["name"])
             fresh_cwd = r.get("cwd")
             break
-    if fresh is not None and fresh != name:
+    changed = fresh is not None and fresh != name
+    # With no message stored since the last record there is nothing to add, so a lookup that finds the same name
+    # still takes the write lock once (its claim), as it did before 0.1.17.
+    record = answered and (checked is None or checked[0] != as_of)
+    record_sql = (
+        "INSERT OR REPLACE INTO name_checks(session_id, as_of)"
+        " SELECT session_id, ? FROM sessions WHERE session_id=? AND last_lookup=?"
+    )
+    record_args = (as_of, session_id, lookup_claim)
+    if changed:
         with con:
             con.execute(
                 "UPDATE sessions SET name=?, cwd=COALESCE(?, cwd) WHERE session_id=? AND last_lookup=?",
                 (fresh, fresh_cwd, session_id, lookup_claim),
             )
+            if record:
+                con.execute(record_sql, record_args)
+    elif record:
+        # SAFETY: the record only saves a later lookup, so on its own it never waits for the write lock and never
+        # fails its caller. A wait here sits between a hook's lookup and its claim of the mail, inside the hook's
+        # 5 s, and a lock held past the wait failed the whole hook after a lookup that changed nothing, where 0.1.16
+        # wrote nothing. Left unwritten, the same mail asks again once the interval has passed.
+        wait = con.execute("PRAGMA busy_timeout").fetchone()[0]
+        con.execute("PRAGMA busy_timeout=0")
+        try:
+            with con:
+                con.execute(record_sql, record_args)
+        except sqlite3.OperationalError as e:
+            log(f"lookup-unrecorded session={session_id} err={e}")
+        finally:
+            con.execute(f"PRAGMA busy_timeout={int(wait)}")
+    # One line per listing run for a name, so the share of tool calls that wait for one can be counted (issue 975).
+    log(f"lookup by={_lookup_by} session={session_id} ms={took_ms} answered={int(answered)} changed={int(changed)}")
     # A newer lookup may have completed while this one was listing, even if this listing failed or its name was
     # unchanged. Return the current cache, not the superseded result or the snapshot from before the subprocess.
     row = con.execute("SELECT name FROM sessions WHERE session_id=?", (session_id,)).fetchone()
     return row["name"] if row else name
 
 
-def whoami(con: sqlite3.Connection, as_name: str | None = None, session_id: str | None = None, cwd: str | None = None, force: bool = False) -> Me:
-    """Who this caller is, recording its name's first contact (see first_contact) the first time it appears."""
-    me = identify(con, as_name, session_id, cwd, force)
+def whoami(con: sqlite3.Connection, as_name: str | None = None, session_id: str | None = None, cwd: str | None = None,
+           force: bool = False, lazy: bool = False) -> Me:
+    """Who this caller is, recording its name's first contact (see first_contact) the first time it appears.
+    `lazy` is resolve_session's: a session's name lookup that is merely due is left undone."""
+    me = identify(con, as_name, session_id, cwd, force, lazy)
     note_name(con, me)
     return me
 
 
-def identify(con: sqlite3.Connection, as_name: str | None, session_id: str | None, cwd: str | None, force: bool) -> Me:
+def identify(con: sqlite3.Connection, as_name: str | None, session_id: str | None, cwd: str | None, force: bool,
+             lazy: bool = False) -> Me:
     host = local_host()
     if as_name:
         return Me(host, as_name, session_id, "--as")
@@ -615,7 +690,7 @@ def identify(con: sqlite3.Connection, as_name: str | None, session_id: str | Non
         return Me(host, env_as, session_id, "HOV_AS")
     sid = session_id or os.environ.get("CLAUDE_CODE_SESSION_ID")
     if sid:
-        name = resolve_session(con, sid, cwd, force)
+        name = resolve_session(con, sid, cwd, force, lazy)
         if name and ident_error(name, "name") is None:
             return Me(host, name, sid, "session")
         # A title the identity rules refuse (a control character, '<' or '>', over 200 characters) cannot be a mail
@@ -1476,6 +1551,55 @@ def deliver(con: sqlite3.Connection, me: Me, sid: str, event: str, rows: list[sq
     log(f"deliver event={event} session={sid} me={me.addr} mode={mode} n={len(rows)} ids={','.join(r['id'] for r in rows)}")
     return text, rows
 
+
+def name_matters(con: sqlite3.Connection, me: Me, claiming: bool) -> str | None:
+    """Why the tool hook should ask for its session's name again before going on ("claim" or "mail"), or None (0.1.17).
+
+    The hook uses the name for one thing, to decide which mail is the session's, so a tool call asks only when
+    mail on this host depends on the answer. Asking is a call to resolve_session without `lazy`, which still runs
+    the listing at most once per LOOKUP_INTERVAL_MS.
+
+    "claim": the hook has mail to hand over under the cached name (`claiming`: whether pending_for, asked as `me`,
+    returned any). A claim is not undone and, in full mode, marks the mail read, so the name it is made under is as
+    fresh as it was when every due hook looked: a session whose title has passed to another session does not take
+    that session's mail.
+
+    "mail": direct mail on this host was stored after the session's last answered lookup (resolve_session's
+    `name_checks` row), and no session has been handed it or read it. It may be for this session under a title the
+    cache has not seen yet. Mail a session was handed is that session's, and mail up to the recorded message was
+    there when a listing last answered, so neither asks again: each message costs each session one lookup at most.
+    A listing that did not answer leaves the record where it was, so the same mail asks again once the interval
+    has passed.
+
+    SAFETY: the check reads no cached name, since that name is the thing in doubt. It needs none to leave out mail
+    addressed to a name the cache holds: with nothing to claim, any such direct mail has been handed to this
+    session or read by it. And it must not leave out mail "sent by one of my names": when a session's old title
+    passes to another session, which then writes to the first under its new title, the sender's name is one the
+    stale cache still holds, and exactly that mail was skipped. So a session's own outbound mail asks once as well,
+    if nobody has taken it by the time a lookup is next due.
+
+    The query reads the messages stored since the record and no others (`NOT INDEXED` keeps it on the rowid), so
+    its cost grows with the mail stored since the session's last answered lookup, not with the mailbox. That mail
+    is read on every tool call until a lookup answers: a session with no record yet reads all of it.
+
+    Not covered: mail already waiting under a name before this session took that name, and mail the name's last
+    holder was handed and has not read. It reaches the session at its next prompt or when its turn ends, where the
+    lookup still runs whenever it is due.
+    """
+    if not me.session_reader:
+        return None
+    if claiming:
+        return "claim"
+    # Both reads are fetched whole: none is left open ahead of the lookup's BEGIN IMMEDIATE (see resolve_session).
+    seen = con.execute("SELECT as_of FROM name_checks WHERE session_id=?", (me.session_id,)).fetchall()
+    q = (
+        "SELECT 1 FROM messages m NOT INDEXED WHERE m.rowid > ? AND m.to_host IN (?, '*') AND m.to_name <> '*'"
+        " AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.msg_id = m.id)"
+        " AND NOT EXISTS (SELECT 1 FROM reads r WHERE r.msg_id = m.id) LIMIT 1"
+    )
+    return "mail" if con.execute(q, [seen[0]["as_of"] if seen else 0, me.host]).fetchall() else None
+
+
 def cmd_hook(a: argparse.Namespace) -> int:
     try:
         payload = json.loads(sys.stdin.read() or "{}")
@@ -1493,28 +1617,39 @@ def cmd_hook(a: argparse.Namespace) -> int:
     elif event == "SessionStart":
         retire_stale_watchers(sid)
     note = ""
+    global _listings_until, _lookup_by
+    _lookup_by = event
     if event == "PostToolUse":
         # hooks.json gives this hook 5 s, and it can list sessions twice: for the line (reach_note, NOTE_LIST_S) and,
-        # once LOOKUP_INTERVAL_MS has lapsed, for the session's own name (resolve_session, 5 s when run alone). Both
-        # end by one deadline, so two hung listings cost the line and the lookup, and the mail is still handed over.
-        global _listings_until
+        # when mail makes the session's own name matter, for that name (name_matters and resolve_session, 5 s when
+        # run alone). Both end by one deadline, so two hung listings cost the line and the lookup, and the mail is
+        # still handed over.
         _listings_until = time.monotonic() + HOOK_LISTINGS_S
         # SAFETY: the line's listing can take seconds, so it runs before any delivery is claimed. A hook killed at
         # its timeout after a claim would have recorded mail as handed over that the session never saw.
         note = reach_note(payload)
-    # A known session with no mail only reads (0.1.16, see resolve_session). A first contact, a lookup that is due
-    # (SessionStart, or LOOKUP_INTERVAL_MS since the last), a changed directory and a delivery's claim write under
-    # the write lock; a locked database is given up on quietly inside the hook's budget (HOOK_BUSY_MS).
+    # A known session with no mail only reads (0.1.16, see resolve_session). A first contact, a lookup (SessionStart;
+    # a prompt once LOOKUP_INTERVAL_MS has passed since the last; a tool call only for a session never looked up or
+    # when name_matters says so), a changed directory and a delivery's claim write under the write lock; a locked
+    # database is given up on quietly inside the hook's budget (HOOK_BUSY_MS).
     text = ""
     try:
         con = db_hook()
-        me = whoami(con, None, session_id=sid, cwd=payload.get("cwd"), force=(event == "SessionStart"))
+        cwd = payload.get("cwd")
+        lazy = event == "PostToolUse"  # a tool call does not wait for a lookup that is merely due (0.1.17)
+        me = whoami(con, None, session_id=sid, cwd=cwd, force=(event == "SessionStart"), lazy=lazy)
         if "permission_mode" in payload:
             # Claude Code's SessionStart payload carries no permission_mode (2.1.322, seen 2026-11-11), so the mode
             # is unknown there. Deliver nothing and record nothing; the first event that states the mode delivers in
             # it. Treating "unknown" as full injected bodies into sessions that bypass permissions.
             bypass = payload.get("permission_mode") == "bypassPermissions"
             rows = pending_for(con, me, sid)
+            why = name_matters(con, me, bool(rows)) if lazy else None
+            if why:
+                # SAFETY: the lookup runs before the claim, and the mail is read again under the name it returns.
+                _lookup_by = f"{event}/{why}"
+                me = whoami(con, None, session_id=sid, cwd=cwd)
+                rows = pending_for(con, me, sid)
             if rows:
                 # "" when another hook process of this session claimed every row first
                 text, _ = deliver(con, me, sid, event, rows, "count" if bypass else "full")
@@ -1889,6 +2024,8 @@ def cmd_wake(a: argparse.Namespace) -> int:
         log(f"wake-skip session={sid} claude={'.'.join(map(str, version)) if version else 'unknown'}")
         return 0
     ppid = os.getppid()
+    global _lookup_by
+    _lookup_by = "wake"  # in the background, after the turn: nothing waits for this lookup
     con = db_hook()
     try:
         me = whoami(con, None, session_id=sid, cwd=payload.get("cwd"))
@@ -2638,6 +2775,8 @@ def cmd_mcp(a: argparse.Namespace) -> int:
             # the name reaches every peer this agent writes to, the hook frames they read and every log line here
             sys.stderr.write(f"hov mcp: --as {name!r} refused: {err}\n")
             return 2
+    global _lookup_by
+    _lookup_by = "mcp"
     srv = McpServer(a.as_name)
     out = sys.stdout.buffer
 

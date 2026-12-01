@@ -7,6 +7,7 @@ import {
 import { buildSyntheticRecordedPlan } from './recorded-fixture';
 import { resolvePlanScenes } from './recorded-prepare';
 import {
+  closeShortCaptionGaps,
   getTotalFrames,
   framesToMs,
   resolveCaptionsToOutput,
@@ -79,7 +80,9 @@ export function sampleManifestJson(): Record<string, unknown> {
         },
       ],
       scenes: resolvePlanScenes(plan),
-      captions: resolveCaptionsToOutput(plan, sceneFrames, fps),
+      captions: closeShortCaptionGaps(
+        resolveCaptionsToOutput(plan, sceneFrames, fps),
+      ).cues,
     }),
   ) as Record<string, unknown>;
 }

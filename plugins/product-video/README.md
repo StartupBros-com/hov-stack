@@ -91,13 +91,15 @@ Both commands write only ignored local artifacts. They do not attach to CDP, cap
    pnpm narrated:voice \
      --captions /safe/local/captions.srt \
      --duration-ms 33308 \
-     --voice SAz9YHcvj6GT2YYXdXww \
+     --voice <voice-id> \
      --out /safe/local/narration.wav
    ```
 
    `--duration-ms` is the capture's `durationMs`. It needs `ELEVENLABS_API_KEY`
    and writes one local WAV; a cue whose speech overruns its caption window
-   fails closed rather than talking over the next line.
+   fails closed rather than talking over the next line. `--model` picks the
+   ElevenLabs model (default `eleven_v4`); the voice's own saved settings
+   apply, and the finished track is loudness-normalized to -16 LUFS.
 
    A bounded `--start-ms`/`--end-ms` source window may be supplied together when the selected source is shorter than the complete capture. `prepare` consumes narration; it does not synthesize it. The command never opens a microphone, redacts automatically, uploads, or publishes.
 
@@ -111,7 +113,7 @@ Both commands write only ignored local artifacts. They do not attach to CDP, cap
      --manifest tooling/product-video/public/generated/narrated/product-tour-v1/resolved.v1.json
    ```
 
-   Studio is a preview process, not a renderer. The render uses H264 and `yuv420p`; captions are output-space overlays so camera movement cannot crop them.
+   Studio is a preview process, not a renderer. The render uses H264, `yuv420p` and BT.709 limited-range colour, tagged in the file; captions are output-space overlays so camera movement cannot crop them.
 
 7. Verify the final owned MP4 and inspect the generated contact sheet:
 
@@ -122,7 +124,7 @@ Both commands write only ignored local artifacts. They do not attach to CDP, cap
      --ocr required
    ```
 
-   Verification proves capture/manifest binding, source and render duration, H264/`yuv420p`, decoded frames, 48kHz rendered audio, marker/semantic/caption samples, and required caption OCR. A successful renderer exit is not delivery evidence.
+   Verification proves capture/manifest binding, source and render duration, H264/`yuv420p`, BT.709 colour tags, decoded frames, 48kHz rendered audio, marker/semantic/caption samples, and required caption OCR. A successful renderer exit is not delivery evidence.
 
 ## ProductTour manifest
 
@@ -130,7 +132,7 @@ Both commands write only ignored local artifacts. They do not attach to CDP, cap
 
 The fixture preparation command copies existing committed PRBot assets into the ignored `public/generated/` directory, so the repository does not carry duplicate image blobs.
 
-Narration can be operator-recorded or synthesized with `narrated:voice`, which needs `ELEVENLABS_API_KEY` and writes one local WAV. There is no publishing or upload path, and nothing clones a real person's voice.
+Narration can be operator-recorded or synthesized with ElevenLabs: `narrated:voice` for `NarratedBrowserTour` and `recorded:voice` for `RecordedTour`. Both need `ELEVENLABS_API_KEY` and write local files only; ElevenLabs is the only voice source, and nothing falls back to an operating-system voice. There is no publishing or upload path, and nothing clones a real person's voice.
 
 ## RecordedTour
 
@@ -142,6 +144,27 @@ pnpm recorded:render --manifest public/generated/recorded/<run-id>/resolved.v1.j
 pnpm recorded:verify --manifest public/generated/recorded/<run-id>/resolved.v1.json \
   --input out/recorded/<run-id>/recorded-tour.mp4 --ocr required
 pnpm recorded:smoke   # neutral synthetic media end to end; --silent for no audio
+pnpm voice:list --model eleven_v4   # your ElevenLabs credits, models and voices (read-only)
+pnpm recorded:voice --plan plan.json --script narration.json --voice <voice-id> --out-dir voiced
+pnpm recorded:voice-smoke   # offline check of the narration path: no network, no key
 ```
 
-Verification checks three points per clip with SSIM of blurred gray images. A point proves exact timing only if it beats visibly distinct, immediately adjacent source frames on both sides. Static, one-sided, repeated or unscored adjacent frames leave timing not proven. Render runs at most 4 browser tabs and keeps a bounded frame cache; lower `--concurrency` if it is still killed for memory. Nothing is captured, uploaded or published. Not in V1: picture-in-picture, a studio command, custom font files, music, sound effects, transitions beyond a hard cut. See `skills/product-video/references/workflow.md`.
+Cards and captions are built to be read at a glance: a title card opens on a large left-aligned title under a muted eyebrow, an optional closing card adds a statement with one accent-coloured phrase (`statement`, `emphasis`), bullet `lines` and a small `note`, and captions sit in a full-width bottom panel that swaps instantly between lines (gaps under a second are closed at prepare time and counted in `captionGapsClosed`). Cards show content on every frame, so a cut can open or end on one. Verification fails a render whose first or last frame is a flat background, and a manifest with an empty caption slot between two captions. Card fields and the checks are described in `skills/product-video/SKILL.md`.
+
+Verification checks three points per clip with SSIM of blurred gray images. A point proves exact timing only if it beats visibly distinct, immediately adjacent source frames on both sides. Static, one-sided, repeated or unscored adjacent frames leave timing not proven. Render runs at most 4 browser tabs and keeps a bounded frame cache; lower `--concurrency` if it is still killed for memory. Nothing is captured, uploaded or published. Not in V1: picture-in-picture, a studio command, custom font files, music, transitions beyond a hard cut. Sound effects are audio tracks with `role: 'effect'`. See `skills/product-video/references/workflow.md`.
+
+### RecordedTour narration
+
+`recorded:voice` voices a plan with one continuous ElevenLabs read: the whole script is read once with character timestamps, loudness-normalized as a whole to -16 LUFS (up to three loudnorm passes from the decoded read, until it is within 0.3 LU), and cut into one clip per scene at the midpoints between scenes' speech. Each narrated scene grows to fit its speech plus a pause (`padMs`, default 900); scenes never shrink. Captions are verbatim lines of the script, timed from the character timestamps, so the words on screen are the words spoken.
+
+```bash
+pnpm voice:list --model eleven_v4          # pick a voice id
+pnpm recorded:voice \
+  --plan plan.json --script narration.json --voice <voice-id> --out-dir voiced
+pnpm recorded:prepare --plan voiced/plan.json
+pnpm recorded:render --manifest public/generated/recorded/<run-id>/resolved.v1.json
+pnpm recorded:verify --manifest public/generated/recorded/<run-id>/resolved.v1.json \
+  --input out/recorded/<run-id>/recorded-tour.mp4 --ocr required
+```
+
+`narration.json` is `{ "schemaVersion": 1, "kind": "recorded-narration", "parts": [{ "scene": "<scene id>", "text": "...", "captions": ["..."], "padMs": 900 }] }`: one part per narrated scene, in the plan's scene order; `captions` go on clip scenes only, and a card scene can have a part without them. `fixtures/recorded-plan.example.json` and `fixtures/recorded-narration.example.json` are a complete pair. The read is saved in `voiced/read/` (`request.json`, `alignment.json`, `narration.mp3`), so a re-run with the same `--out-dir`, or a retry after a later step fails, reuses it with no network call and no key; a different `--out-dir` or `--fresh` pays for a new one. A read costs about one credit per character times the model's cost multiplier. Sound effects stay on their moment inside their scene when scenes stretch. A lengthened clip that would run past its source, or into footage another clip already shows, is refused (`--allow-overlap` records the second case in `timing.json`). `recorded:verify` also measures the render's loudness when a track has `role: 'narration'`: -16 +/- 1.5 LUFS integrated and at most -1.0 dBTP true peak. `pnpm recorded:voice-smoke` runs all of this offline on generated media, with a muted negative control.

@@ -70,9 +70,9 @@ For narrated runs, invoke `narrated:verify` with the same resolved manifest and 
 
 ## RecordedTour (existing recordings)
 
-Use this when the footage already exists. Nothing is captured, no browser is attached and no narration is synthesized. All commands run from the plugin root (`plugins/product-video`).
+Use this when the footage already exists. Nothing is captured and no browser is attached. Narration, when wanted, comes from `recorded:voice` (ElevenLabs only; see the Narration section of SKILL.md). All commands run from the plugin root (`plugins/product-video`).
 
-1. Author a plan JSON (`kind: recorded-plan`, `schemaVersion: 1`): a unique kebab-case `runId`, a `canvas` (even `width`/`height`, `fps` 24 to 60), `sources` (local `.mp4`, `.mov`, `.webm` or `.mkv`; a relative path resolves from the plan file's folder, an absolute one is used as is), optional `audio` tracks placed at `atMs`, `scenes`, and `captions`. A scene is either a `card` (title, optional eyebrow and lines) or a `clip` with a `layout` of `device`, `full` or `split`, a `primary` reference (`source`, `startMs`, integer `playbackRate` 1 to 8), a `secondary` reference only for `split`, and an optional heading. Total length is at most 10 minutes.
+1. Author a plan JSON (`kind: recorded-plan`, `schemaVersion: 1`): a unique kebab-case `runId`, a `canvas` (even `width`/`height`, `fps` 24 to 60), a `theme` of seven hex colours (`background`, `surface`, `foreground`, `muted`, `accent`, `captionBackground`, `captionForeground`), `sources` (local `.mp4`, `.mov`, `.webm` or `.mkv`; a relative path resolves from the plan file's folder, an absolute one is used as is), optional `audio` tracks placed at `atMs`, `scenes`, and `captions`. A scene is either a `card` (title, optional eyebrow, lines, and for a closing card `statement`, `emphasis`, `note` and `align`; see SKILL.md) or a `clip` with a `layout` of `device`, `full` or `split`, a `primary` reference (`source`, `startMs`, integer `playbackRate` 1 to 8), a `secondary` reference only for `split`, and an optional heading. Every scene has a `durationMs`: at least 1000 for a card, 500 for a clip. A closing card's `statement` is a list of up to three lines. Total length is at most 10 minutes. `fixtures/recorded-plan.example.json` is a complete plan and `fixtures/recorded-narration.example.json` its script; start from them.
 2. Captions belong to clip scenes and use the primary source's clock, so a caption keeps its place when `startMs` or `playbackRate` changes. They must lie inside the scene's source window and must not overlap within a scene.
 3. Prepare, render and verify:
 
@@ -87,8 +87,9 @@ Use this when the footage already exists. Nothing is captured, no browser is att
 
    Prepare re-encodes each source to constant frame rate H264 so frame numbers are exact, converts audio to 48kHz WAV, and refuses a plan whose source window, audio or captions do not fit.
 
-   Render opens half the machine's cores as browser tabs, at most 4, and every tab decodes every source clip. If the render is killed for memory, pass a lower `--concurrency` (for example `--concurrency 2`).
+   Render opens half the machine's cores as browser tabs, at most 4, and every tab decodes every source clip. If the render is killed for memory, pass a lower `--concurrency` (for example `--concurrency 2`). A render that exits 1 with `Timed out after 25000 ms while trying to connect to the browser` met a host too busy to start Chrome in Remotion's 25 s; run it again once the load drops.
 
 4. `pnpm recorded:smoke` builds neutral synthetic media (burned-in frame numbers, a tone) and runs the whole path; `--silent` omits audio.
+5. To narrate, write a `narration.json` and run `recorded:voice` before prepare, then prepare the voiced plan it writes: plan -> `narration.json` -> `recorded:voice` -> `recorded:prepare --plan <out-dir>/plan.json` -> render -> verify. `pnpm recorded:voice-smoke` checks that path offline. Narration lengthens a clip to fit its speech, so leave unused footage after each clip, about as long as its speech, before the next clip starts. A lengthened clip that would run past its source or into another clip's footage is refused after the read is paid for. The read is saved in `<out-dir>/read/`, so move the scenes and run again with the same `--out-dir`; a different `--out-dir` pays for a new read.
 
-Not supported in V1: picture-in-picture, a studio command, custom font files, music, sound effects, transitions beyond a hard cut.
+Not supported in V1: picture-in-picture, a studio command, custom font files, music, transitions beyond a hard cut. Sound effects go in as audio tracks with `role: 'effect'`.

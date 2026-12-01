@@ -57,15 +57,18 @@ billing retry ba… │ hov-stack › wt statusline-refresh ±2
 5h  ███▎░░░░ 41% │ 7d █████░░░ 63% │ PR ✓#625
 ```
 
-- **Rows.** Row 1 is context, prompt cache, model and cost. Row 2 is the
+- **Rows.** Row 1 is context, the compaction count, prompt cache, model and
+  cost. Row 2 is the
   session's name, where it is working and the last route. Row 3 is the two quota
   windows, the PR links and the session id. A row with nothing to show is not
   drawn. A session id with nothing beside it on row 3 moves to the end of the
   row above when it fits there, so a fresh session draws two rows.
-- **What a row sheds, in order, until it fits.** Row 1: the reply's age, the
-  miss cause, the token count, a cold cache's idle time, the `re-cache` word,
-  the effort, a warm cache's expiry clock (on a cold cache, the separator
-  before the estimate), the meter, the cost, `fast`. Row 2: the session
+- **What a row sheds, in order, until it fits.** Row 1: a compaction count
+  below the warning level, the reply's age, the miss cause, the token count,
+  a cold cache's idle time, the `re-cache` word, the words `start fresh`, the
+  word `compacted`, the effort, a warm cache's expiry clock (on a cold cache,
+  the separator before the estimate), the meter, the cost, `fast`, a compaction
+  count at or past the warning level. Row 2: the session
   name narrows first, to 24 cells; then `last session route` becomes
   `last route`; then the worktree name, the route's age, account windows past
   two, the path and a long account name (trimmed), the remaining windows, the
@@ -77,11 +80,29 @@ billing retry ba… │ hov-stack › wt statusline-refresh ±2
   Claude Code cuts it. Row 1 keeps context percent, cache state, model and a
   differing last reply at any width. In the suite's crowded fixture, which has a
   remapped reply with a long model name, that is 68 cells, so it is cut in a
-  terminal under 72 columns. Row 2 keeps the trimmed path, a linked worktree's
+  terminal under 72 columns. The compaction count is not part of the floor: a
+  row that still does not fit with the bare count drops it, so the narrowest
+  row 1 is the same with or without one. Row 2 keeps the trimmed path, a linked worktree's
   `wt` marker, the branch and the change count: the path trims to 24 cells but
   the branch is never shortened below its 40-cell cap, so a long path with a
   40-cell branch and a one-digit change count is 70 cells and is cut under 74
   columns (73 cells and 77 columns in a linked worktree). Rows 2 and 3 of the crowded fixture fit at 60.
+- **Compaction count.** `compacted 12×` after the context meter is how many
+  times this conversation has been compacted: the `compact_boundary` records in
+  the session's current transcript file, a subagent's own compactions left out.
+  The payload carries no such number (checked in Claude Code 2.1.332), so
+  `pr-links.mjs` counts it in the same pass that reads PR links. A conversation
+  that was never compacted draws nothing. The count is gray below
+  `STATUSLINE_COMPACT_WARN` (default 10), orange from there, and red with the
+  words `start fresh` from `STATUSLINE_COMPACT_FRESH` (default 20, never below
+  the warning level); each takes a whole number from 1 to 999999. The two
+  defaults are a judgment about how many times a conversation should be
+  rewritten from its own summary, not a measured boundary. The colour shows
+  only how long the conversation has run: a low count says nothing about
+  whether the work is still on its goal. `12+×` is a lower bound, drawn while
+  part of the transcript is unread; an exact number is drawn only once the whole
+  file has been read, and any read or cache error draws no count. Privacy mode
+  leaves the count in place.
 - **Meters** are 8 cells filled in eighths (`▏▎▍▌▋▊▉█` over a `░` track), and any
   use above zero shows at least one eighth. The context meter is coloured by
   pressure, running green to orange to red, each cell by the level its position
@@ -132,10 +153,30 @@ billing retry ba… │ hov-stack › wt statusline-refresh ±2
   this session. `CLAUDE_JOB_DIR` is preferred; resumed-job discovery checks at
   most 256 directory entries/25ms in `~/.claude/jobs`, with bounded metadata
   reads. Typed, same-session transcript `pr-link` events also contribute;
-  arbitrary URLs in messages never do. Transcript reads advance at most 1 MiB
-  per render and retain earlier associations across transcript replacement or
-  compaction in a separate cache. A large cold interactive transcript can take
-  several refreshes to catch up. Native job children avoid the transcript
+  arbitrary URLs in messages never do. The transcript reader keeps two places
+  in the file. One follows the end, so an event or a compaction written now is
+  seen on the next render. The other reads what was already in the file when
+  following began: a transcript met for the first time (a new session file, or
+  one moved by a change of working directory), or one whose cache was written
+  before the reader counted compactions. A render reads what is new at the end
+  first, in 1 MiB pieces. It reads the older part in 256 KiB pieces: one, when
+  it found anything new and has time left; when it found nothing new, pieces
+  until its time budget is spent, and always one. The budget is 40 ms
+  (`STATUSLINE_TRANSCRIPT_SCAN_MS`, 0 to 1000) and is checked between reads,
+  so a render can pass it by the time one read takes. The older part is kept to
+  small pieces and to quiet renders because Claude Code draws a status line
+  only when its script exits, and cancels a run still going at the next update.
+  Only lines that hold a `pr-link` or `compact_boundary` field are decoded, and
+  a line longer than the piece being read is stepped over; on 2026-11-29 a
+  `pr-link` line measured 233 bytes and the largest `compact_boundary` line
+  22,754. Earlier associations are retained across transcript replacement
+  or compaction in a separate cache. A large transcript met for the first time
+  takes several refreshes to read. Measured on 2026-11-29: a 110 MB file was
+  read in 5 renders of 59 to 96 ms, against 36 to 42 ms once read; a 3 GB file
+  took 78 to 128 ms a render (41 to 54 ms with the reader before this one) and
+  was a third read after 30 renders. With 1 MiB pieces for the older part, the
+  same 3 GB file had taken up to 596 ms a render.
+  Native job children avoid the transcript
   replay's last-wins loss; links already lost before this cache existed cannot
   be recovered from a compacted interactive transcript alone.
   Targets must be canonical `https://github.com/owner/repo/pull/number` URLs,
@@ -185,7 +226,8 @@ billing retry ba… │ hov-stack › wt statusline-refresh ±2
   (`▎▍▌▋▊▉`; `▏` was already drawn) and the PR glyphs (`◆ ◇ ✓ ×`; `○` was
   already drawn) were looked at there by the operator on 2026-11-15, who
   reported that they "seem to work". That is one look at the live status line,
-  not a check of each glyph. Widths are counted one cell per character, which holds
+  not a check of each glyph. The compaction count adds no character: `×`, `·`
+  and `+` were already drawn. Widths are counted one cell per character, which holds
   where the terminal draws East Asian ambiguous-width characters narrow (the
   default outside CJK locales); a terminal set to draw them wide gives several
   of these glyphs two cells, and rows run wider than counted.

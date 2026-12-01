@@ -23,7 +23,7 @@ import time
 import unittest
 from pathlib import Path
 
-from test_hov import HOV, HovFixture
+from test_hov import HOV, SID_A, HovFixture
 
 NODE = shutil.which("node")
 EXT = HOV.parents[1] / "omp" / "hov-mail.ts"
@@ -209,6 +209,10 @@ class McpCase(HovFixture):
         r, _ = self.results(call(2, "whoami"), as_name=None, env_extra={"HOV_AS": "codex"})
         self.assertEqual(json.loads(self.text(r[2])[1])["addr"], "testhost:codex")
         self.assertIn("mcp start client=t proto=2025-06-18 as=codex", self.log_text())
+        self.assertNotIn(" lookup by=", self.log_text(), "a server started under a name lists no sessions for it")
+        r, _ = self.results(call(2, "whoami"), as_name=None, env_extra={"CLAUDE_CODE_SESSION_ID": SID_A})
+        self.assertEqual(json.loads(self.text(r[2])[1])["addr"], "testhost:alpha", "with no name, the server is the session it runs in")
+        self.assertRegex(self.log_text(), rf" lookup by=mcp session={SID_A} ms=\d+ answered=1 changed=1\n")
 
     def test_inbox_tool_frames_mail_and_marks_it_read_unless_kept(self):
         self.hov("send", "--as", "alpha", "--to", "omp", "--subject", "hi there", BODY)

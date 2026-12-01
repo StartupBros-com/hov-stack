@@ -151,7 +151,6 @@ def main():
                 print(f"      {x} vs {y}: {100*(gy/ny-gx/nx):+6.1f}pp  p={p:.4f}"
                       f"  [{lab}]{'  <-- SIG' if p < 0.05 else ''}")
 
-    # pooled attribution across all four rules
     print("\n" + "=" * 88)
     print("POOLED across all 4 rules")
     print("=" * 88)

@@ -16,7 +16,7 @@ Produce product videos from source-traceable product material. A polished render
 4. **Existing-video timing or composition edit:** preserve the accepted story and edit only the requested layer; then use [qa.md](references/qa.md).
 5. **Recorded footage you already have (screen recordings, phone clips) cut into one video with title cards, captions and optional audio:** read the RecordedTour section of [workflow.md](references/workflow.md) and [qa.md](references/qa.md). Use `RecordedTour` V1; it never captures anything and never touches a browser.
 6. **Render or verification only:** use [qa.md](references/qa.md).
-7. **Music, external publishing, or third-party generation:** stop at the boundary in [effects.md](references/effects.md). Do not improvise credentials or publish. Narration is in scope — synthesize it with `narrated:voice` using the operator's own provider key, never by cloning a real person's voice without consent.
+7. **Music, external publishing, or third-party generation:** stop at the boundary in [effects.md](references/effects.md). Do not improvise credentials or publish. Narration is in scope: see the Narration section below, ElevenLabs only, with the operator's own key, never by cloning a real person's voice without consent.
 
 ## Non-negotiable boundaries
 
@@ -46,6 +46,9 @@ pnpm recorded:prepare --help
 pnpm recorded:render --help
 pnpm recorded:verify --help
 pnpm recorded:smoke --help
+pnpm recorded:voice --help
+pnpm recorded:voice-smoke --help
+pnpm voice:list --help
 ```
 
 Scripts are black boxes: use `--help` before reading their source. The legacy fixture smoke path is `test:render`. The narrated local-only synthetic smoke path is:
@@ -62,7 +65,7 @@ A delivered narrated render includes:
 
 - the run ID, MP4 path, actual duration, and resolved V1 manifest path;
 - a finalized capture bundle whose source video and telemetry exactly bind the resolved manifest;
-- FFprobe evidence for H264, dimensions, `yuv420p`, duration, size, decoded frame count, audio stream, and 48kHz sample rate;
+- FFprobe evidence for H264, dimensions, `yuv420p`, BT.709 limited-range colour tags, duration, size, decoded frame count, audio stream, and 48kHz sample rate;
 - marker, semantic telemetry, and caption midpoint samples plus the contact sheet;
 - required caption OCR status when captions are expected;
 - any skipped or non-pass check and its concrete reason;
@@ -78,10 +81,50 @@ A delivered narrated render includes:
 A delivered recorded render includes:
 
 - the run ID, MP4 path, actual duration, and resolved manifest path;
-- FFprobe evidence for H264, dimensions, `yuv420p`, decoded frame count, duration and a 48kHz audio stream (silent when the plan has no audio);
+- FFprobe evidence for H264, dimensions, `yuv420p`, BT.709 limited-range colour tags, decoded frame count, duration and a 48kHz audio stream (silent when the plan has no audio);
 - the frame-match table: for every clip, SSIM against the exact source frame the plan says is shown at 20, 50 and 80 percent, and whether timing is proven for that scene. Static footage is reported as "timing not proven", never as a pass;
 - required OCR status for every caption and card title, plus the contact sheet;
 - any skipped or non-pass check and its concrete reason;
 - confirmation that no upload or publishing occurred.
 
-Out of scope for V1, so do not promise them: picture-in-picture, a studio command, custom font files, music, sound effects, and transitions beyond a hard cut. `public/generated/recorded/<run-id>/` and `out/recorded/<run-id>/` are local, ignored, run-owned roots.
+### Cards, captions and the checks that guard them
+
+A `card` scene has `title` (80 characters), optional `eyebrow` (60), `lines` (up to 6, 140 each) and three optional fields: `statement` (up to 3 lines of 120 characters), `emphasis` (80) and `note` (160), plus `align` (`left`, the default, or `center`). All are plain text; existing plans keep working.
+
+- **Title card** (no `statement` and no `note`): a muted sentence-case eyebrow, then the title at 168 px on a 1080p canvas, then any `lines` as muted text. The title shrinks to fit two lines, never below 84 px; a title that still needs more wraps to a third line at 84.
+- **Closing card** (a `statement` or a `note`): a short accent rule, the title, the statement at 64 px bold, `lines` as a bullet list with accent dots, and the `note` small and muted near the bottom. Use `statement` for the one to three sentences the viewer should keep, `lines` for the supporting points, and `note` for a caveat or provenance line.
+- **`emphasis`** draws one phrase of the statement in the theme accent colour. It must occur verbatim exactly once in the `statement` lines, or, when there is no statement, exactly once in `lines`; `recorded:prepare` refuses it otherwise and names the phrase. Use one short phrase, not a whole line.
+- Cards show content on every frame: nothing fades in from or out to the background, so a cut that opens or ends on a card has a full first and last frame.
+- **Captions** are a full-width panel in the bottom band, left-aligned, 56 px on a 1080p canvas, shrinking toward 34 px for a long caption (the band holds two 56 px lines or three 34 px lines, so nothing is clipped). Captions swap instantly: when two captions of one scene leave a gap under 1,000 ms on the output clock, `recorded:prepare` extends the earlier one to the later one's start and reports `captionGapsClosed`. A gap of 1,000 ms or more is kept as deliberate silence.
+
+`recorded:verify` adds three checks and a row for each in `VERIFY.md`:
+
+| Row           | Passes when                                                                        | Failure message                                                       |
+| ------------- | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| First frame   | frame 0 is content                                                                 | `frame 0 is a flat background: open on content`                       |
+| Last frame    | the last frame is content                                                          | `the last frame is a flat background: hold content on the last frame` |
+| Caption swaps | no gap of more than one frame and under 1,000 ms between two captions of one scene | `caption <id> leaves an empty caption slot of <n> ms before <id>`     |
+
+A frame is a flat background when fewer than 0.5% of its pixels differ from the frame's median by more than 12 gray levels.
+
+Out of scope for V1, so do not promise them: picture-in-picture, a studio command, custom font files, music, and transitions beyond a hard cut. Sound effects go in as audio tracks (for example a short synthesized tick per input), with `role: 'effect'`. `public/generated/recorded/<run-id>/` and `out/recorded/<run-id>/` are local, ignored, run-owned roots.
+
+## Narration
+
+Narrate only with ElevenLabs, through `ELEVENLABS_API_KEY`. When the key is missing or ElevenLabs is unreachable, stop and say so; never substitute an operating-system voice or another provider.
+
+- Pick a voice with `pnpm voice:list --model eleven_v4`: your clones come first, newest first, with credits left and each model's cost multiplier. It is read-only.
+- **RecordedTour order:** plan -> `narration.json` -> `pnpm recorded:voice` -> `pnpm recorded:prepare` on the voiced `plan.json` it writes -> render -> verify. One continuous read is cut into one clip per scene, loudness-normalized as a whole to -16 LUFS, and each narrated scene grows to fit its speech plus a pause.
+- Captions are verbatim lines of the read (`captions` in `narration.json`), so the words on screen match the voice. They go on clip scenes only.
+- Pauses come from `padMs` per part (default `--pad-ms 900`); give a longer one before a reveal.
+- Sound effects are audio tracks (`role: 'effect'`) and keep their moment inside their scene when scenes stretch.
+- The read is saved in `<out-dir>/read/`; a re-run with the same `--out-dir` reuses it with no network call and no key, while a different `--out-dir` or `--fresh` pays for a new one. A read costs about one credit per character times the model's multiplier, so reuse it while iterating on edits that do not change the words.
+- `recorded:verify` measures the render's loudness when a track has `role: 'narration'` (see [qa.md](references/qa.md)). `pnpm recorded:voice-smoke` checks the whole narration path offline.
+- `NarratedBrowserTour` keeps `narrated:voice`: one request per caption cue, because its cue times are fixed by the capture.
+
+### Script guidance
+
+- Write the script around one concrete situation taken from the real footage, not slogans.
+- Caption a result only once the footage shows it.
+- Label sped-up spans in the script, so a fast section reads as fast on purpose.
+- Open on the problem and close on what the product does.

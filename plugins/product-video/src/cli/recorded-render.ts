@@ -15,7 +15,11 @@ import {
 } from '../recorded-files';
 import { loadValidatedRecordedManifest } from '../recorded-manifest';
 import { resolveRecordedRenderLimits } from '../recorded-render-limits';
-import { firstAvailableBrowser } from '../rendering';
+import {
+  exitRenderWithError,
+  firstAvailableBrowser,
+  renderColorSpace,
+} from '../rendering';
 
 const HELP = `Render a resolved RecordedTour v1 manifest to its owned local H264 output.
 
@@ -82,6 +86,7 @@ async function main() {
       browserExecutable,
       chromiumOptions: { enableMultiProcessOnLinux: true },
       codec: 'h264',
+      colorSpace: renderColorSpace,
       composition,
       concurrency: limits.concurrency,
       crf: 18,
@@ -116,8 +121,4 @@ async function main() {
   );
 }
 
-main().catch((error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`${message}\n`);
-  process.exitCode = 1;
-});
+main().catch(exitRenderWithError);

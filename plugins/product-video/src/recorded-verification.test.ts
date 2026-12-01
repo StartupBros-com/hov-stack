@@ -642,12 +642,12 @@ test('OCR check fails a missing or wrong caption and card title', () => {
   const card = manifest.scenes.find((scene) => scene.kind === 'card')!;
   assert.ok(card.kind === 'card');
   const texts = samples.map((sample) =>
-    sample.label === `scene-${card.id}-mid` ? 'RECORDED TOUR CHECK' : '',
+    sample.label === `scene-${card.id}-mid` ? card.title.toUpperCase() : '',
   );
   assert.doesNotThrow(() => assertCardTitleOcr(samples, texts, [card]));
   assert.throws(
     () => assertCardTitleOcr(samples, blank, [card]),
-    /did not recognize: Recorded tour check/,
+    /did not recognize: A neutral walkthrough/,
   );
 });
 
@@ -677,6 +677,10 @@ function probe(
         codec_type: 'video',
         codec_name: options.codec,
         pix_fmt: options.pix,
+        color_space: 'bt709',
+        color_primaries: 'bt709',
+        color_transfer: 'bt709',
+        color_range: 'tv',
         width: options.width,
         height: options.height,
         nb_read_frames: '360',

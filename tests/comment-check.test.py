@@ -49,6 +49,8 @@ for u in units:
         lab = "H"
     elif "=====" in t:
         lab = "S"
+    elif "old_call(" in t:
+        lab = "X"
     elif "TODO" in t:
         lab = "E"
     labels.append({{"id": u["id"], "label": lab, "ticket": "#" in t}})
@@ -179,9 +181,64 @@ class Base(unittest.TestCase):
         return [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
 
 
+class Registration(unittest.TestCase):
+    def test_documented_opt_in_through_seed_and_merge(self):
+        section = (ROOT / "README.md").read_text().split("## Optional first-push comment check\n", 1)[1]
+        example = json.loads(section.split("```json\n", 1)[1].split("```", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg = home / "custom config"
+            cfg.mkdir()
+            (cfg / "scripts").symlink_to(ROOT / "scripts")
+            (cfg / "hooks").symlink_to(ROOT / "hooks")
+            live, base, desired = (cfg / name for name in ("settings.json", "base.json", "desired.json"))
+            overlay = home / "opt-in.json"
+            overlay.write_text(json.dumps(example))
+            target = cfg / "scripts/comment-check-hook.sh"
+            expected = {"type": "command", "timeout": 180, "command": f'[ ! -x "{target}" ] || exec "{target}"'}
+
+            def seed(output, *extra):
+                subprocess.run(["node", ROOT / "lib/settings-seed.js", ROOT / "settings.json", output,
+                                cfg, home, "", *extra], check=True, stdout=subprocess.PIPE)
+
+            def registrations(file):
+                return [hook for group in json.loads(file.read_text())["hooks"]["PreToolUse"]
+                        if group.get("matcher") == "Bash" for hook in group["hooks"]
+                        if "comment-check-hook.sh" in hook.get("command", "")]
+
+            seed(live)
+            self.assertEqual(registrations(live), [])
+            shutil.copyfile(live, base)
+            def apply_overlay():
+                seed(desired, overlay)
+                self.assertEqual(registrations(desired), [expected])
+                subprocess.run(["node", ROOT / "lib/settings-apply.js", "--desired", desired, "--live", live,
+                                "--base", base, "--config-dir", cfg, "--home", home], check=True,
+                               stdout=subprocess.PIPE)
+                self.assertEqual(registrations(live), [expected])
+
+            apply_overlay()
+            apply_overlay()
+
+            # A host that already registered the same command need not replace its live entry.
+            seed(base)
+            before = json.loads(live.read_text())
+            apply_overlay()
+            self.assertEqual(json.loads(live.read_text()), before)
+
+            # Removing the managed opt-in must leave every unrelated setting intact.
+            seed(base, overlay)
+            seed(desired)
+            subprocess.run(["node", ROOT / "lib/settings-apply.js", "--desired", desired, "--live", live,
+                            "--base", base, "--config-dir", cfg, "--home", home], check=True,
+                           stdout=subprocess.PIPE)
+            self.assertEqual(registrations(live), [])
+            self.assertEqual(json.loads(live.read_text()), json.loads(desired.read_text()))
+
+
 class Extract(Base):
     def test_units_skip_paths_and_filter(self):
-        p = self.cli("--extract-only")
+        p = self.cli("--extract-only", "-C", ".", "--base", "origin/main")
         self.assertEqual(p.returncode, 0, p.stderr)
         r = json.loads(p.stdout)
         got = {(u["file"], u["line"], u["kind"]) for u in r["units_list"]}
@@ -240,6 +297,17 @@ class Extract(Base):
         units = cc.units_from_diff(diff)
         self.assertEqual([(u["file"], u["line"], u["text"]) for u in units],
                          [("gen.c", 1, "/* lookup table */"), ("api.ts", 2, " * Retries once on a 429.\n *")])
+
+    def test_a_line_is_numbered_as_git_numbers_it(self):
+        # git counts lines by newline. A form feed or a lone carriage return above a comment is not a line break,
+        # and a file with CRLF endings has one line per CRLF.
+        cc = load_module()
+        head = "diff --git a/f.py b/f.py\n--- a/f.py\n+++ b/f.py\n@@ -1,3 +1,4 @@\n"
+        for above in (" a = 1\n \f\n b = 2\n", " a = 1\n s = 'x\ry'\n b = 2\n", " a = 1\r\n c = 3\r\n b = 2\r\n"):
+            units = cc.units_from_diff(head + above + "+# why the retry is safe\n")
+            self.assertEqual([(u["line"], u["text"]) for u in units], [(4, "# why the retry is safe")], repr(above))
+        units = cc.units_from_diff(head + " a = 1\r\n c = 3\r\n b = 2\r\n+# why the retry is safe\r\n")
+        self.assertEqual([(u["line"], u["text"]) for u in units], [(4, "# why the retry is safe")])
 
     def test_directive_filter_spares_prose(self):
         cc = load_module()
@@ -415,60 +483,336 @@ class PrePush(Base):
                                           "again goes through. End this turn with the branch pushed."))
         self.assertIn("commit, then run the same push", reason)
         self.assertIn("not yours to tidy, run the same push unchanged", reason)
-        self.assertIn("3 of the 7 comments", reason)
+        self.assertIn("1 of the 7 comments this branch adds read as a banner or separator line", reason)
         self.assertIn("- web.ts:1 banner or separator: // ===== helpers =====", reason)
+        self.assertIn("keep its words as a plain comment when they state a rule", reason)
+        self.assertIn("Leave every other comment as it is", reason)
         self.assertIn("separate from the push gate", reason)
+        for unshown in ("increment the counter", "increment the version", "restates the code"):
+            self.assertNotIn(unshown, reason, "a flag the hold does not act on is not shown")
         [stop] = self.stops()
-        self.assertEqual((stop["session"], stop["branch"], stop["flags"]), ("sess-one", "feature", 3))
+        self.assertEqual((stop["session"], stop["branch"], stop["rule"]), ("sess-one", "feature", "banner"))
+        self.assertEqual((stop["flags"], stop["held"], stop["kinds"]), (3, 1, {"T": 2, "S": 1, "X": 0}))
+        self.assertEqual([(f["file"], f["kind"]) for f in stop["flagged"]], [("web.ts", "S")])
         self.assertNotIn("repush", stop)
-        self.assertIn("holds: 1 from 1 sessions; 1 with no push recorded since the hold;", self.cli("--stops").stdout)
+        self.assertIn("holds, banner rule (#977): 1 from 1 sessions; 1 with no push recorded since the hold;",
+                      self.cli("--stops").stdout)
         # The session pushes again with an edit in the same command: the push goes through, unchecked, and the
         # outcome is read from the pushed branch, not from the working tree the hook saw before the edit ran.
-        self.assertEqual(self.pre("sed -i '/increment the counter/d' app.py && git commit -qam tidy && git push"), "")
+        self.assertEqual(self.pre("sed -i '/===== helpers/d' web.ts && git commit -qam tidy && git push"), "")
         self.assertEqual(len(self.calls()), 1, "the re-push is not checked again")
         [stop] = self.stops()
         self.assertIn("ts", stop["repush"])
         self.assertIn("feature: re-pushed; no pushed copy of the branch here", self.cli("--stops").stdout)
+        # A comment the hold did not ask about is not scored, whatever the session does with it.
         app = self.repo / "app.py"
         app.write_text(app.read_text().replace("# increment the counter\n", ""))
+        git(self.repo, "commit", "-q", "-am", "drop a restatement")
+        git(self.repo, "update-ref", "refs/remotes/origin/feature", "HEAD")
+        self.assertIn("feature: re-pushed; 0 of 1 flagged comments changed (remote-tracking ref, read ",
+                      self.cli("--stops").stdout)
+        web = self.repo / "web.ts"
+        web.write_text(web.read_text().replace("// ===== helpers =====\n", ""))
         git(self.repo, "commit", "-q", "-am", "tidy")
         git(self.repo, "update-ref", "refs/remotes/origin/feature", "HEAD")
         [rec] = self.checks()
         self.assertEqual((rec["session"], rec["flags"], rec["checked"]), ("sess-one", 3, 7))
+        self.assertEqual((rec["rule"], rec["held"], rec["kinds"]), ("banner", 1, {"T": 2, "S": 1, "X": 0}))
         self.assertIsInstance(rec["seconds"], float)
         report = self.cli("--stops").stdout
-        self.assertIn("holds: 1 from 1 sessions; 0 with no push recorded since the hold; "
+        self.assertIn("holds, banner rule (#977): 1 from 1 sessions; 0 with no push recorded since the hold; "
                       "1 with at least one flagged comment changed in the pushed branch", report)
-        self.assertIn("feature: re-pushed; 1 of 3 flagged comments changed (remote-tracking ref, read ", report)
+        self.assertNotIn("earlier rule", report, "with no hold from before the banner rule, that section is left out")
+        self.assertIn("feature: re-pushed; 1 of 1 flagged comments changed (remote-tracking ref, read ", report)
         self.assertIn("checks: 1, median", report)
-        git(self.repo, "update-ref", "refs/remotes/pr-merged/feature", "HEAD~1")
-        self.assertIn("0 of 3 flagged comments changed (merged tip, read ", self.cli("--stops").stdout)
+        self.assertIn(f"checks under the banner rule: 1, median {rec['seconds']:.1f} s, max {rec['seconds']:.1f} s; "
+                      "flagged: restates the code 2, banner or separator 1, commented-out code 0", report)
+        git(self.repo, "update-ref", "refs/remotes/pr-merged/feature", "HEAD~2")
+        self.assertIn("0 of 1 flagged comments changed (merged tip, read ", self.cli("--stops").stdout)
         # wt-sweep prunes the anchor and the branch: the outcome read last is kept in the hold's record.
         git(self.repo, "update-ref", "-d", "refs/remotes/pr-merged/feature")
         git(self.repo, "update-ref", "-d", "refs/remotes/origin/feature")
-        self.assertIn("0 of 3 flagged comments changed (merged tip, read ", self.cli("--stops").stdout)
+        self.assertIn("0 of 1 flagged comments changed (merged tip, read ", self.cli("--stops").stdout)
+
+    def test_a_branch_with_no_banner_is_not_held(self):
+        # Issue #977: a "restates the code" or commented-out-code flag no longer holds a push or reaches the session.
+        quiet = "x = 1\n# increment x\ny = 2  # increment y\n# z = old_call(x)\nw = 3\n"
+        git(self.repo, "checkout", "-q", "-b", "quiet", "main")
+        (self.repo / "q.py").write_text(quiet)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "quiet")
+        self.assertEqual(self.pre("git push -u origin quiet"), "")
+        self.assertEqual(len(self.calls()), 1, "the branch was labelled")
+        self.assertEqual(self.stops(), [], "no hold is recorded, so --stops counts none")
+        [rec] = self.checks()
+        self.assertEqual((rec["branch"], rec["flags"], rec["held"]), ("quiet", 3, 0))
+        self.assertEqual((rec["rule"], rec["kinds"]), ("banner", {"T": 2, "S": 0, "X": 1}))
+        report = self.cli("--stops").stdout
+        self.assertIn("holds, banner rule (#977): 0 from 0 sessions;", report)
+        self.assertIn("flagged: restates the code 2, banner or separator 0, commented-out code 1", report)
+        # Not held leaves no hold record: a first push that failed is labelled again when it is retried, and a
+        # banner added in between is held then, once, with the other flags still unshown.
+        self.assertEqual(self.pre("git push -u origin quiet"), "")
+        self.assertEqual(len(self.calls()), 2, "the retried first push is labelled again")
+        self.assertEqual(self.stops(), [])
+        (self.repo / "q.py").write_text(quiet + "# ===== tail =====\n")
+        git(self.repo, "commit", "-q", "-am", "banner")
+        reason = self.held(self.pre("git push -u origin quiet"))
+        self.assertIn("1 of the 4 comments", reason)
+        self.assertIn("- q.py:6 banner or separator: # ===== tail =====", reason)
+        self.assertNotIn("increment", reason)
+        self.assertNotIn("old_call", reason)
+        [stop] = self.stops()
+        self.assertEqual((stop["flags"], stop["held"], stop["kinds"]), (4, 1, {"T": 2, "S": 1, "X": 1}))
+        self.assertEqual(self.pre("git push -u origin quiet"), "")
+        self.assertEqual(len(self.calls()), 3, "held once: the push after the hold is not labelled")
+        self.assertEqual([r["held"] for r in self.checks()], [0, 0, 1])
+
+    def push_and_score(self, branch, name=None, text=None):
+        """Commit an edit (or nothing), move the branch's remote-tracking ref to it and read the score."""
+        if name:
+            (self.repo / name).write_text(text)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "push")
+        git(self.repo, "update-ref", f"refs/remotes/origin/{branch}", "HEAD")
+        return self.cli("--stops").stdout
+
+    def test_a_banner_the_branch_moved_before_the_hold_is_not_scored_as_removed(self):
+        # The branch moves a rule line that main already had. The diff adds it, so the hold flags it, and the
+        # file at the merge base holds one copy too. Counted over the merge base, the untouched line read as
+        # removed.
+        git(self.repo, "checkout", "-q", "main")
+        (self.repo / "m.py").write_text("a = 1\n# ==========\nb = 2\nc = 3\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "a rule line on main")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "checkout", "-q", "-b", "moves")
+        (self.repo / "m.py").write_text("a = 1\nb = 2\n# ==========\nc = 3\n")
+        git(self.repo, "commit", "-q", "-am", "move the rule line")
+        reason = self.held(self.pre("git push -u origin moves"))
+        self.assertIn("- m.py:3 banner or separator: # ==========", reason)
+        self.assertEqual(self.pre("git push -u origin moves"), "")
+        self.assertIn("moves: re-pushed; 0 of 1 flagged comments changed", self.push_and_score("moves"))
+        self.assertIn("moves: re-pushed; 1 of 1 flagged comments changed",
+                      self.push_and_score("moves", "m.py", "a = 1\nb = 2\nc = 3\n"))
+
+    def test_a_rule_line_is_told_from_a_box_built_of_it(self):
+        git(self.repo, "checkout", "-q", "-b", "boxes", "main")
+        (self.repo / "n.py").write_text("# =====\ne = 5\n# =====\n# helpers\n# =====\nf = 6\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "a rule line and a box")
+        reason = self.held(self.pre("git push -u origin boxes"))
+        self.assertIn("2 of the 2 comments", reason)
+        self.assertIn("- n.py:1 banner or separator: # =====\n", reason)
+        self.assertIn("- n.py:3 banner or separator: # =====", reason)
+        self.assertEqual(self.pre("git push -u origin boxes"), "")
+        self.assertIn("boxes: re-pushed; 0 of 2 flagged comments changed", self.push_and_score("boxes"))
+        # The bare line goes and the box stays. Its two rule rows are not the bare line still being there.
+        self.assertIn("boxes: re-pushed; 1 of 2 flagged comments changed",
+                      self.push_and_score("boxes", "n.py", "e = 5\n# =====\n# helpers\n# =====\nf = 6\n"))
+        # The bare line stays and the box's title is reworded.
+        self.assertIn("boxes: re-pushed; 1 of 2 flagged comments changed", self.push_and_score(
+            "boxes", "n.py", "# =====\ne = 5\n# =====\n# Helpers for the parser.\n# =====\nf = 6\n"))
+        self.assertIn("boxes: re-pushed; 2 of 2 flagged comments changed",
+                      self.push_and_score("boxes", "n.py", "e = 5\n# Helpers for the parser.\nf = 6\n"))
+
+    def test_a_banner_in_a_file_renamed_after_the_hold_is_followed(self):
+        git(self.repo, "checkout", "-q", "-b", "renames", "main")
+        (self.repo / "t.py").write_text("# ===== tools =====\n" + "".join(f"v{i} = {i}\n" for i in range(12)))
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "tools")
+        self.held(self.pre("git push -u origin renames"))
+        self.assertEqual(self.pre("git push -u origin renames"), "")
+        git(self.repo, "mv", "t.py", "u.py")
+        self.assertIn("renames: re-pushed; 0 of 1 flagged comments changed", self.push_and_score("renames"))
+        self.assertIn("renames: re-pushed; 1 of 1 flagged comments changed", self.push_and_score(
+            "renames", "u.py", "".join(f"v{i} = {i}\n" for i in range(12))))
+
+    def test_a_push_held_before_its_commit_exists_is_scored_over_the_merge_base(self):
+        # `git commit -am x && git push` is held before the commit is made, so the commit that was held does not
+        # carry the flagged banner and cannot say what else the file held.
+        git(self.repo, "checkout", "-q", "main")
+        (self.repo / "k.py").write_text("a = 1\n# ==========\nb = 2\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "a rule line on main")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "checkout", "-q", "-b", "late")
+        (self.repo / "k.py").write_text("a = 1\n# ==========\nb = 2\n# ==========\n")
+        reason = self.held(self.pre("git commit -qam z && git push -u origin late"))
+        self.assertIn("- k.py:4 banner or separator: # ==========", reason)
+        self.assertEqual(self.pre("git commit -qam z && git push -u origin late"), "")
+        self.assertIn("late: re-pushed; 0 of 1 flagged comments changed", self.push_and_score("late"))
+        self.assertIn("late: re-pushed; 1 of 1 flagged comments changed",
+                      self.push_and_score("late", "k.py", "a = 1\n# ==========\nb = 2\n"))
+
+    def moved_below(self, branch, name, odd):
+        """main has a rule line near the top of a file; the branch moves it to the end before its first push.
+        `odd` is a line in the middle of the file, outside the lines the diff shows. Returns the file with the
+        rule line gone."""
+        ten = b"".join(b"v%d = %d\n" % (i, i) for i in range(10))
+        body = ten + odd + ten.replace(b"v", b"w")
+        git(self.repo, "checkout", "-q", "main")
+        (self.repo / name).write_bytes(b"a = 1\n# ==========\n" + body + b"z = 0\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "a rule line on main")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "checkout", "-q", "-b", branch)
+        (self.repo / name).write_bytes(b"a = 1\n" + body + b"# ==========\nz = 0\n")
+        git(self.repo, "commit", "-q", "-am", "move the rule line")
+        reason = self.held(self.pre(f"git push -u origin {branch}"))
+        self.assertIn(f"- {name}:23 banner or separator: # ==========", reason)
+        self.assertEqual(self.pre(f"git push -u origin {branch}"), "")
+        return b"a = 1\n" + body + b"z = 0\n"
+
+    def test_a_banner_below_a_form_feed_is_found_on_its_recorded_line(self):
+        # git numbers lines by newline. str.splitlines also breaks at a form feed, which put every later line one
+        # off, so the moved banner was not found on its recorded line and was counted over the merge base.
+        gone = self.moved_below("feeds", "p.py", b"\f\n")
+        self.assertIn("feeds: re-pushed; 0 of 1 flagged comments changed", self.push_and_score("feeds"))
+        (self.repo / "p.py").write_bytes(gone)
+        self.assertIn("feeds: re-pushed; 1 of 1 flagged comments changed", self.push_and_score("feeds"))
+
+    def test_a_file_with_a_byte_that_is_not_text_does_not_end_the_report(self):
+        gone = self.moved_below("latin", "q.py", b"s = '\xe9'\n")
+        self.assertIn("latin: re-pushed; 0 of 1 flagged comments changed", self.push_and_score("latin"))
+        (self.repo / "q.py").write_bytes(gone)
+        self.assertIn("latin: re-pushed; 1 of 1 flagged comments changed", self.push_and_score("latin"))
+
+    def test_a_removed_banner_is_scored_beside_a_line_like_it(self):
+        # A banner is often a bare rule line, and the file can hold the same line already. The score counts the
+        # copies the pushed file holds beyond the ones that were there, besides the flagged ones, when the push
+        # was held. So the line that was there before the branch neither hides a removal nor counts as one.
+        git(self.repo, "checkout", "-q", "main")
+        (self.repo / "r.py").write_text("a = 1\n# ==========\nb = 2\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "a rule line on main")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "checkout", "-q", "-b", "rules")
+        (self.repo / "r.py").write_text("a = 1\n# ==========\nb = 2\n# ==========\nc = 3\n# ==========\nd = 4\n")
+        (self.repo / "s.py").write_text("# =====\ne = 5\n# ===== tail =====\nf = 6\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "four banners")
+        reason = self.held(self.pre("git push -u origin rules"))
+        self.assertIn("4 of the 4 comments", reason)
+        for line in ("- r.py:4 banner or separator: # ==========", "- r.py:6 banner or separator: # ==========",
+                     "- s.py:1 banner or separator: # =====", "- s.py:3 banner or separator: # ===== tail ====="):
+            self.assertIn(line + "\n", reason + "\n")
+        self.assertEqual(self.pre("git push -u origin rules"), "")
+
+        def pushed(name, text):
+            (self.repo / name).write_text(text)
+            git(self.repo, "commit", "-q", "--allow-empty", "-am", "push")
+            git(self.repo, "update-ref", "refs/remotes/origin/rules", "HEAD")
+            return self.cli("--stops").stdout
+
+        self.assertIn("rules: re-pushed; 0 of 4 flagged comments changed",
+                      pushed("r.py", (self.repo / "r.py").read_text()))
+        self.assertIn("rules: re-pushed; 1 of 4 flagged comments changed",
+                      pushed("r.py", "a = 1\n# ==========\nb = 2\nc = 3\n# ==========\nd = 4\n"))
+        self.assertIn("rules: re-pushed; 2 of 4 flagged comments changed",
+                      pushed("r.py", "a = 1\n# ==========\nb = 2\nc = 3\nd = 4\n"))
+        # The bare rule line goes and the framed one stays: the text of the first is inside the second.
+        self.assertIn("rules: re-pushed; 3 of 4 flagged comments changed",
+                      pushed("s.py", "e = 5\n# ===== tail =====\nf = 6\n"))
+        # A banner of three rows is matched whole, so with its title reworded the rule rows left behind do not
+        # count as the banner still being there. A trailing comment matches at the end of its code line.
+        cc = load_module()
+        box = cc._rows("# =====\n# helpers\n# =====\n")
+        self.assertEqual(box, ("# =====", "# helpers", "# ====="))
+        self.assertEqual(cc._copies(box, "x = 1\n  # =====\n  # helpers\n  # =====\ny = 2\n"), 1)
+        self.assertEqual(cc._copies(box, "x = 1\n# =====\n# Helpers for the parser.\n# =====\ny = 2\n"), 0)
+        self.assertEqual(cc._copies(box, "x = 1\n# helpers\ny = 2\n"), 0)
+        self.assertEqual(cc._copies(box, "# =====\n"), 0, "a file shorter than the comment holds no copy")
+        # A block comment can hold a blank line, which the saved rows drop.
+        self.assertEqual(cc._copies(cc._rows("/* =====\n\n   helpers */"), "x;\n/* =====\n\n   helpers */\ny;\n"), 1)
+        self.assertEqual(cc._copies(cc._rows("# increment y"), "y = 2  # increment y\ny += 1  # increment y\n"), 2)
+        self.assertEqual(cc._copies(cc._rows("# note"), "## note\nx = '# note'  # other\n"), 0)
+        # A comment saved at the length limit can end part-way through a line.
+        long = ("# first row", "# a last row that was cu")
+        self.assertEqual(cc._copies(long, "# first row\n# a last row that was cut here\n", cut=True), 1)
+        self.assertEqual(cc._copies(long, "# first row\n# a last row that was cut here\n"), 0)
+        self.assertEqual(cc.UNIT_CHARS, 1500)
+
+    def test_stops_reads_the_two_rules_apart(self):
+        self.held(self.pre())
+        [new] = self.checks()
+        old = self.state / "stops" / "0000-earlier.json"
+        old.write_text(json.dumps({"ts": "2026-11-26T00:00:00Z", "session": "sess-old", "repo": str(self.repo),
+                                   "branch": "gone", "flags": 2, "repush": {"ts": "2026-11-26T00:01:00Z"},
+                                   "flagged": [{"file": "app.py", "line": 2, "kind": "T",
+                                                "comment": "# increment the counter"}]}))
+        with (self.state / "checks.jsonl").open("a") as f:
+            f.write(json.dumps({"ts": "2026-11-26T00:00:00Z", "session": "sess-old", "branch": "gone", "flags": 2,
+                                "seconds": 90.0}) + "\n")
+        report = self.cli("--stops").stdout.splitlines()
+        self.assertEqual(report[0], "holds, banner rule (#977): 1 from 1 sessions; 1 with no push recorded since "
+                         "the hold; 0 with at least one flagged comment changed in the pushed branch")
+        self.assertEqual(report[1], "trial (#977): 1 of the 10 holds it is judged on (at most 2 counted from one "
+                         "session), from 1 sessions", "a hold under the earlier rule is not counted")
+        self.assertIn("session sess-one", report[2])
+        self.assertEqual(report[3], "holds, earlier rule (#911, every flag): 1 from 1 sessions; 0 with no push "
+                         "recorded since the hold; 0 with at least one flagged comment changed in the pushed branch")
+        self.assertIn("session sess-old", report[4])
+        self.assertIn("gone: re-pushed; no pushed copy of the branch here", report[4])
+        # The #977 rule reads the median of the checks made under it, not of every check on record.
+        took = new["seconds"]
+        self.assertEqual(report[5], f"checks: 2, median {(took + 90.0) / 2:.1f} s, max 90.0 s")
+        self.assertEqual(report[6], f"checks under the banner rule: 1, median {took:.1f} s, max {took:.1f} s; "
+                         "flagged: restates the code 2, banner or separator 1, commented-out code 0")
+        self.assertEqual(len(report), 7)
+
+    def test_trial_says_when_it_is_due(self):
+        # #977 is judged on the first 10 holds under the banner rule, at most 2 from one session. Nothing watches
+        # that count, so --stops says when it is reached and a hold made after that asks for one report line.
+        d = self.state / "stops"
+        d.mkdir(parents=True, exist_ok=True)
+        sessions = ["s1", "s1", "s1", "s2", "s2", "s3", "s3", "s4", "s4", "s5"]
+        for n, session in enumerate(sessions):
+            (d / f"t{n:02d}.json").write_text(json.dumps({"ts": f"2026-12-01T00:{n:02d}:00Z", "session": session,
+                                                          "repo": str(self.repo), "branch": f"b{n}",
+                                                          "rule": "banner", "flagged": []}))
+        report = self.cli("--stops").stdout.splitlines()
+        self.assertEqual(report[1], "trial (#977): 9 of the 10 holds it is judged on (at most 2 counted from one "
+                         "session), from 5 sessions", "the third hold from s1 is not counted")
+        reason = self.held(self.pre())
+        self.assertIn("carry on, with nothing to report or ask.", reason, "the 10th counted hold is asked nothing")
+        self.assertNotIn("due to be judged", reason)
+        report = self.cli("--stops").stdout.splitlines()
+        self.assertEqual(report[1], "trial (#977): 10 of the 10 holds it is judged on (at most 2 counted from one "
+                         "session), from 6 sessions; due: judge it on issue #977")
+        git(self.repo, "checkout", "-q", "-b", "later", "main")
+        (self.repo / "later.py").write_text("x = 1\n# ===== tail =====\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "later")
+        p = self.cli("--hook", stdin=self.pre_payload("git push -u origin later", session="sess-two"))
+        reason = self.held(p.stdout)
+        self.assertIn("carry on, with nothing to ask, and put this line in your final report: \"comment-check: the "
+                      "trial in issue #977 has its 10 holds and is due to be judged (python3 "
+                      "~/.claude/scripts/comment-check.py --stops).\"", reason)
+        self.assertNotIn("nothing to report", reason)
+        self.assertIn("10 of the 10 holds", self.cli("--stops").stdout, "a hold after the 10th is not counted")
 
     def test_branch_tidied_after_the_last_read_is_scored_on_the_merged_head(self):
         self.held(self.pre())
         self.assertEqual(self.pre(), "")
         git(self.repo, "update-ref", "refs/remotes/origin/feature", "HEAD")
-        self.assertIn("0 of 3 flagged comments changed (remote-tracking ref, read ", self.cli("--stops").stdout)
+        self.assertIn("0 of 1 flagged comments changed (remote-tracking ref, read ", self.cli("--stops").stdout)
         # The session tidies and pushes after that read, then the pull request merges and the remote branch is
         # deleted before the next read: no pushed copy of the branch is left here.
-        app = self.repo / "app.py"
-        app.write_text(app.read_text().replace("# increment the counter\n", ""))
+        web = self.repo / "web.ts"
+        web.write_text(web.read_text().replace("// ===== helpers =====\n", ""))
         git(self.repo, "commit", "-q", "-am", "tidy")
         tidy = git(self.repo, "rev-parse", "HEAD").stdout.strip()
         git(self.repo, "update-ref", "-d", "refs/remotes/origin/feature")
-        self.assertIn("0 of 3 flagged comments changed (remote-tracking ref, read ", self.cli("--stops").stdout,
+        self.assertIn("0 of 1 flagged comments changed (remote-tracking ref, read ", self.cli("--stops").stdout,
                       "with no merged pull request the saved outcome stands")
         early = dict(self.env, FAKE_GH_MERGED_HEAD=tidy, FAKE_GH_MERGED_AT="2000-01-01T00:00:00Z")
-        self.assertIn("0 of 3 flagged comments changed (remote-tracking ref, read ", self.cli("--stops", env=early).stdout,
+        self.assertIn("0 of 1 flagged comments changed (remote-tracking ref, read ", self.cli("--stops", env=early).stdout,
                       "a pull request merged before the hold is not this hold's outcome")
         report = self.cli("--stops", env=dict(self.env, FAKE_GH_MERGED_HEAD=tidy)).stdout
-        self.assertIn("feature: re-pushed; 1 of 3 flagged comments changed (merged pull request #7 head, read ", report)
+        self.assertIn("feature: re-pushed; 1 of 1 flagged comments changed (merged pull request #7 head, read ", report)
         self.assertIn("1 with at least one flagged comment changed in the pushed branch", report)
-        self.assertIn("1 of 3 flagged comments changed (merged pull request #7 head, read ", self.cli("--stops").stdout,
+        self.assertIn("1 of 1 flagged comments changed (merged pull request #7 head, read ", self.cli("--stops").stdout,
                       "the merged read is saved into the hold's record")
 
     def test_a_stalled_git_lets_the_push_through(self):
@@ -489,10 +833,10 @@ class PrePush(Base):
         # The trial report reads through a stalled git too, keeping the outcome it read last.
         self.held(self.pre())
         git(self.repo, "update-ref", "refs/remotes/origin/feature", "HEAD")
-        self.assertIn("0 of 3 flagged comments changed (remote-tracking ref, read ", self.cli("--stops").stdout)
+        self.assertIn("0 of 1 flagged comments changed (remote-tracking ref, read ", self.cli("--stops").stdout)
         p = self.cli("--stops", env=dict(env, SLOW_GIT="show"))
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("0 of 3 flagged comments changed (remote-tracking ref, read ", p.stdout)
+        self.assertIn("0 of 1 flagged comments changed (remote-tracking ref, read ", p.stdout)
 
     def test_pushed_branch_and_main_go_through_unchecked(self):
         git(self.repo, "update-ref", "refs/remotes/origin/feature", "HEAD")
@@ -506,22 +850,22 @@ class PrePush(Base):
         (self.repo / "c.py").write_text("x = 1\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "c")
-        (self.repo / "c.py").write_text("x = 1\n# increment x\n")
-        (self.repo / "new.py").write_text("# increment y\ny = 1\n")
+        (self.repo / "c.py").write_text("x = 1\n# ===== x =====\n")
+        (self.repo / "new.py").write_text("# ===== y =====\ny = 1\n")
         # A plain push sends only the branch's commits: the edit and the new file stay unchecked.
         self.assertEqual(self.pre("git push -u origin wip"), "")
         self.assertEqual(self.pre("git commit -qm z && git push -u origin wip"), "", "an unstaged edit is not sent")
         self.assertEqual([r["checked"] for r in self.checks()], [0, 0])
         reason = self.held(self.pre("git commit -qam z && git push -u origin wip"))
-        self.assertIn("- c.py:2 restates the code: # increment x", reason)
+        self.assertIn("- c.py:2 banner or separator: # ===== x =====", reason)
         self.assertNotIn("new.py", reason)
         shutil.rmtree(self.state)
         git(self.repo, "add", "c.py")
         reason = self.held(self.pre("git commit -qm z && git push -u origin wip"))
-        self.assertIn("- c.py:2 restates the code: # increment x", reason, "a staged edit is sent")
+        self.assertIn("- c.py:2 banner or separator: # ===== x =====", reason, "a staged edit is sent")
         shutil.rmtree(self.state)
         reason = self.held(self.pre("git add -A && git commit -qm z && git push -u origin wip"))
-        self.assertIn("- new.py:1 restates the code: # increment y", reason)
+        self.assertIn("- new.py:1 banner or separator: # ===== y =====", reason)
 
     def test_push_folder_comes_from_the_command_or_its_script(self):
         elsewhere = self.tmp / "elsewhere"

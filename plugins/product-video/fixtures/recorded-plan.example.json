@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "kind": "recorded-plan",
+  "runId": "example-tour",
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 30
+  },
+  "theme": {
+    "background": "#0b1020",
+    "surface": "#151c2e",
+    "foreground": "#f5f7fb",
+    "muted": "#9aa4b8",
+    "accent": "#7c9cff",
+    "captionBackground": "#0b1020",
+    "captionForeground": "#ffffff"
+  },
+  "sources": [
+    {
+      "id": "app",
+      "path": "footage/app-demo.mp4",
+      "label": "App demo"
+    }
+  ],
+  "scenes": [
+    {
+      "kind": "card",
+      "id": "title",
+      "durationMs": 3000,
+      "eyebrow": "Product tour",
+      "title": "Tasks",
+      "lines": ["A to-do list that stays out of your way"]
+    },
+    {
+      "kind": "clip",
+      "id": "add",
+      "layout": "full",
+      "durationMs": 3000,
+      "primary": {
+        "source": "app",
+        "startMs": 0,
+        "playbackRate": 1
+      }
+    },
+    {
+      "kind": "clip",
+      "id": "complete",
+      "layout": "full",
+      "durationMs": 3000,
+      "primary": {
+        "source": "app",
+        "startMs": 8000,
+        "playbackRate": 1
+      }
+    },
+    {
+      "kind": "card",
+      "id": "close",
+      "durationMs": 3000,
+      "title": "Tasks",
+      "statement": ["Add it, tick it, done."],
+      "emphasis": "tick it",
+      "note": "Free on every device"
+    }
+  ]
+}

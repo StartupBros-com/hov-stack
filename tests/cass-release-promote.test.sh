@@ -14,9 +14,11 @@ bad() { fail=$((fail + 1)); echo "FAIL: $*" >&2; }
 mkdir -p "$TMP/bin" "$TMP/lib" "$TMP/state" "$TMP/release/root" "$TMP/scripts/lib" \
   "$TMP/home" "$TMP/config" "$TMP/units" "$TMP/scratch"
 cp "$REPO/scripts/cass-release-promote.sh" "$REPO/scripts/cass-search-health.sh" "$TMP/scripts/"
-# cass-search-health.sh sources lib/group-timeout.sh from beside it, as in ~/.claude/scripts,
-# and bounds each query with that shell function, which a PATH stub cannot see. The copy in
-# lib/ records its argv into the same log as the timeout stub below, then runs the real helper.
+# cass-search-health.sh is copied beside the script although the promoter no longer runs it,
+# so a re-added call would run for real and trip the no-live-search assertions. It sources
+# lib/group-timeout.sh from beside it and bounds each query with that shell function, which a
+# PATH stub cannot see. The copy in lib/ records its argv into the same log as the timeout stub
+# below, then runs the real helper.
 cp "$REPO/scripts/lib/group-timeout.sh" "$TMP/scripts/lib/group-timeout.real.sh"
 cat >"$TMP/scripts/lib/group-timeout.sh" <<EOF
 group_timeout() {
@@ -31,19 +33,12 @@ cat >"$TMP/scripts/notify.sh" <<EOF
 printf '%s\n' "\$*" >> "$TMP/said"
 EOF
 chmod +x "$TMP/scripts/notify.sh"
-# Record timeout argv but keep its real TERM/kill-after behavior. Only the
-# no-argument mktemp used by the health helper can be made unevaluable.
 cat >"$TMP/bin/timeout" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$TMP/timeouts"
 exec /usr/bin/timeout "\$@"
 EOF
-cat >"$TMP/bin/mktemp" <<'EOF'
-#!/usr/bin/env bash
-if [ "${TEST_HEALTH_SETUP_FAIL:-0}" = 1 ] && [ "$#" = 0 ]; then exit 1; fi
-exec /usr/bin/mktemp "$@"
-EOF
-chmod +x "$TMP/bin/timeout" "$TMP/bin/mktemp"
+chmod +x "$TMP/bin/timeout"
 for tool in pgrep systemctl; do
   printf '#!/usr/bin/env bash\nexit 1\n' >"$TMP/bin/$tool"
   chmod +x "$TMP/bin/$tool"
@@ -97,20 +92,17 @@ case "\$verb" in
       if [ -n "\$db" ]; then
         printf '{"status":"healthy","index":{"fresh":true},"data_dir":"%s"}\n' "\$(dirname "\$db")"
       else
+        case "\${TEST_LIVE_STATUS:-healthy}" in
+          nonzero) printf 'status failed: %0300d\n' 0 >&2; exit 5 ;;
+          malformed) echo 'not status JSON'; exit 0 ;;
+        esac
         echo '{"status":"healthy","index":{"fresh":true}}'
       fi ;;
   search)
       if [ -n "\$db" ]; then
         echo '{"hits":[],"total_matches":0}'
       else
-        case "\${TEST_LIVE_MODE:-healthy}" in
-          empty) echo '{"hits":[],"total_matches":0}'; exit 0 ;;
-          malformed) echo 'not search JSON'; exit 0 ;;
-          nonzero) printf 'search failed: %0300d\n' 0 >&2; exit 9 ;;
-          custom) [ "\$term" = beta ] && { echo '{"hits":[]}'; exit 0; } ;;
-          slow) sleep 2 ;;
-        esac
-        echo '{"hits":[{}],"total_matches":1}'
+        echo 'live search reached the stub' >&2; exit 9
       fi ;;
   *) echo 'fixture search' ;;
 esac
@@ -304,41 +296,44 @@ seed_live() {
   stub_gh v0.6.24
 }
 
-# Wrong inherited override must never substitute a different binary's health.
+# The live-archive advisory is `status --json` only. Whether the live archive
+# answers real queries is cass-search-health.sh's job after each index run, so
+# the promoter must never search it. To make that a real control and not a
+# vacuous one: the helper is still copied beside the script, every CASS_HEALTH_*
+# knob is set, an inherited CASS_HEALTH_BIN records any use, and the stub fails
+# any live search with exit 9. A re-added probe trips the assertions below.
 cat >"$TMP/wrong-health-bin" <<EOF
 #!/usr/bin/env bash
-printf 'wrong binary queried\n' >> "$TMP/wrong-health-used"
+printf 'health binary ran\n' >> "$TMP/wrong-health-used"
 exit 9
 EOF
 chmod +x "$TMP/wrong-health-bin"
-export CASS_HEALTH_BIN=$TMP/wrong-health-bin CASS_AUTO_REFRESH=1
+export CASS_HEALTH_BIN=$TMP/wrong-health-bin CASS_HEALTH_TERMS='alpha beta' CASS_HEALTH_MIN_OK=1 \
+  CASS_HEALTH_QUERY_TIMEOUT=5 CASS_AUTO_REFRESH=1
+live_searches() { awk -F'|' '$2 == "" && $3 == "search" {n++} END {print n+0}' "$TMP/calls"; }
+live_status() { awk -F'|' '$2 == "" && $3 == "status" {n++; if ($5 != "0") on=1} END {print (on ? "auto-refresh-on" : n+0)}' "$TMP/calls"; }
+no_live_search() {
+  [ "$(live_searches)" = 0 ] && ok || bad "$1: promoter searched the live archive $(live_searches) time(s)"
+  [ ! -e "$TMP/wrong-health-used" ] && ok || bad "$1: a health-helper binary ran"
+  if grep -qF -- '-k 5 ' "$TMP/timeouts"; then bad "$1: a bounded health query ran: $(grep -F -- '-k 5 ' "$TMP/timeouts" | head -1)"; else ok; fi
+}
 
-# Healthy archive: all five ACTUAL terms, once for the downloaded candidate and
-# again for the promoted live path; scratch searches deliberately stay empty.
+# Healthy archive: promoted; live status read twice (the candidate before the
+# swap, the promoted binary after it) with auto-refresh off; no notification.
 seed_live
 out=$(run); rc=$?
 [ "$rc" = 0 ] && ok || bad "healthy promotion failed: $out"
 case "$out" in *'PROMOTED cass '*) ok ;; *) bad "healthy candidate not promoted: $out" ;; esac
 if grep -qF 'live archive degraded' "$TMP/said"; then bad "healthy archive notified degradation"; else ok; fi
-expected=$(printf '%s\n' error test file commit function error test file commit function)
-actual=$(awk -F'|' '$2 == "" && $3 == "search" {print $4}' "$TMP/calls")
-[ "$actual" = "$expected" ] && ok || bad "not all five real terms ran in both advisories: $actual"
-awk -F'|' -v scratch="$TMP/scratch/" -v live="$TMP/bin/cass" '
-  $2 == "" && $3 == "search" {
-    n++; if (n <= 5 ? index($1,scratch) != 1 : $1 != live) wrong=1
-    if ($5 != "0" || $6 != "1" || $7 != "lexical") wrong=1
-  }
-  END {exit !(n == 10 && !wrong)}' "$TMP/calls" && ok || bad "wrong binary or unsafe live search argv/env"
-awk -F'|' '$2 == "" && $3 == "status" {n++; if ($5 != "0") wrong=1} END {exit !(n == 2 && !wrong)}' \
-  "$TMP/calls" && ok || bad "live status did not suppress auto-refresh locally"
-[ ! -e "$TMP/wrong-health-used" ] && ok || bad "inherited CASS_HEALTH_BIN overrode candidate"
-[ "$(grep -cF -- '-k 5 30 ' "$TMP/timeouts")" = 10 ] && ok || bad "advisory default query timeout is not 30s"
+[ "$(live_status)" = 2 ] && ok || bad "live status not read twice with auto-refresh off: $(live_status)"
+no_live_search healthy
 
 # Receipt semantics on a current binary: binary smoke ran, not a new install.
 out=$(run); rc=$?
 [ "$rc" = 0 ] && ok || bad "current live check failed: $out"
 case "$out" in *'— current'*) ok ;; *) bad "current anchor disappeared: $out" ;; esac
-[ "$(awk -F'|' '$2 == "" && $3 == "search" {n++} END {print n+0}' "$TMP/calls")" = 5 ] && ok || bad "current path did not query archive"
+[ "$(live_status)" = 1 ] && ok || bad "current path did not read live status once: $(live_status)"
+no_live_search current
 if grep -qF 'live archive degraded' "$TMP/said"; then bad "healthy current archive notified degradation"; else ok; fi
 jq -e '.outcome == "current" and .schema_version == 1 and (keys | length) == 6' "$TMP/state/last-check.json" >/dev/null \
   && ok || bad "current binary receipt changed meaning/schema"
@@ -359,31 +354,26 @@ done
 rm -f "$TMP/home/.local/share/coding-agent-search/index-run.lock"
 
 # Ahead can attest binary smoke while reporting a degraded live archive.
-out=$(TEST_LIVE_MODE=empty run); rc=$?
+out=$(TEST_LIVE_STATUS=nonzero run); rc=$?
 [ "$rc" = 0 ] && ok || bad "degraded ahead archive failed lane: $out"
 grep -qF 'live archive degraded' "$TMP/said" && ok || bad "ahead degraded archive was silent"
 jq -e '.outcome == "ahead"' "$TMP/state/last-check.json" >/dev/null && ok || bad "ahead binary receipt missing"
-[ "$(awk -F'|' '$2 == "" && $3 == "search" {n++} END {print n+0}' "$TMP/calls")" = 5 ] && ok || bad "ahead archive not queried"
+[ "$(live_status)" = 1 ] && ok || bad "ahead archive status not read: $(live_status)"
+no_live_search ahead
 
 # The same run through a symlink in another directory, the way ~/.local/bin/cass-release-promote
-# reaches it: notify.sh and cass-search-health.sh are found beside the real file, so the
-# advisory still runs and still reaches notify.sh.
+# reaches it: notify.sh is found beside the real file, so the advisory still reaches it.
 mkdir -p "$TMP/linkbin"
 ln -s "$SCRIPT" "$TMP/linkbin/cass-release-promote"
-out=$(SCRIPT=$TMP/linkbin/cass-release-promote TEST_LIVE_MODE=empty run); rc=$?
+out=$(SCRIPT=$TMP/linkbin/cass-release-promote TEST_LIVE_STATUS=nonzero run); rc=$?
 [ "$rc" = 0 ] && ok || bad "through a symlink the ahead check failed: $out"
-case "$out" in *'helper unavailable'*) bad "through a symlink cass-search-health.sh was not found: $out" ;; *) ok ;; esac
 grep -qF 'live archive degraded' "$TMP/said" && ok || bad "through a symlink the degraded archive never reached notify.sh"
 
-# Each unhealthy/unevaluable condition is visible but cannot reject or roll back
-# a candidate that passed hermetic gates, before OR after the live-link swap.
-for mode in empty malformed nonzero unevaluable unavailable; do
+# Each unhealthy live status is visible but cannot reject or roll back a
+# candidate that passed hermetic gates, before OR after the live-link swap.
+for mode in nonzero malformed; do
   seed_live
-  setup_fail=0
-  [ "$mode" = unevaluable ] && setup_fail=1
-  [ "$mode" = unavailable ] && mv "$TMP/scripts/cass-search-health.sh" "$TMP/helper-saved"
-  out=$(TEST_LIVE_MODE="$mode" TEST_HEALTH_SETUP_FAIL="$setup_fail" run); rc=$?
-  [ "$mode" = unavailable ] && mv "$TMP/helper-saved" "$TMP/scripts/cass-search-health.sh"
+  out=$(TEST_LIVE_STATUS="$mode" run); rc=$?
   [ "$rc" = 0 ] && ok || bad "$mode advisory rejected candidate: $out"
   case "$out" in *'PROMOTED cass '*) ok ;; *) bad "$mode archive blocked promotion: $out" ;; esac
   [ "$(readlink -f "$TMP/bin/cass")" = "$TMP/lib/v0.6.24/cass" ] && ok || bad "$mode archive rolled back binary"
@@ -393,38 +383,12 @@ for mode in empty malformed nonzero unevaluable unavailable; do
     && ok || bad "$mode lost binary smoke receipt or changed schema"
   jq -e '.source_ref == "v0.6.24"' "$TMP/state/provenance.json" >/dev/null && ok || bad "$mode lost candidate provenance"
   case "$mode" in
-    empty) detail='ZERO results' ;;
-    malformed) detail='not cass search JSON' ;;
-    nonzero) detail='exit=9' ;;
-    unevaluable) detail='cannot evaluate — mktemp failed' ;;
-    unavailable) detail='cannot evaluate — helper unavailable' ;;
+    nonzero) detail='live status --json degraded (exit 5): status failed' ;;
+    malformed) detail='live status --json degraded (exit 0): not status JSON' ;;
   esac
-  case "$out" in *"$detail"*) ok ;; *) bad "$mode did not surface query evidence: $out" ;; esac
-  if [ "$mode" = unevaluable ] || [ "$mode" = unavailable ]; then
-    case "$out" in *'live search probe degraded (exit 2)'*) ok ;; *) bad "$mode evaluation was not exit 2: $out" ;; esac
-  fi
+  case "$out" in *"$detail"*) ok ;; *) bad "$mode did not surface status evidence: $out" ;; esac
+  no_live_search "$mode"
 done
-
-# Existing controls remain controls: two of three custom terms may pass, and
-# raising MIN_OK to three degrades only the advisory on the current binary.
-seed_live
-out=$(TEST_LIVE_MODE=custom CASS_HEALTH_TERMS='alpha beta gamma' CASS_HEALTH_MIN_OK=2 CASS_HEALTH_QUERY_TIMEOUT=7 run); rc=$?
-[ "$rc" = 0 ] && ok || bad "custom control promotion failed: $out"
-if grep -qF 'live archive degraded' "$TMP/said"; then bad "custom 2/3 threshold was ignored"; else ok; fi
-expected=$(printf '%s\n' alpha beta gamma alpha beta gamma)
-actual=$(awk -F'|' '$2 == "" && $3 == "search" {print $4}' "$TMP/calls")
-[ "$actual" = "$expected" ] && ok || bad "custom terms ignored: $actual"
-[ "$(grep -cF -- '-k 5 7 ' "$TMP/timeouts")" = 6 ] && ok || bad "custom query timeout ignored"
-out=$(TEST_LIVE_MODE=custom CASS_HEALTH_TERMS='alpha beta gamma' CASS_HEALTH_MIN_OK=3 run); rc=$?
-[ "$rc" = 0 ] && ok || bad "custom threshold gated current receipt: $out"
-grep -qF 'live archive degraded' "$TMP/said" && ok || bad "custom 3/3 threshold ignored"
-jq -e '.outcome == "current"' "$TMP/state/last-check.json" >/dev/null && ok || bad "degraded current binary receipt missing"
-# Exercise the real timeout, not just its recorded argument spelling.
-out=$(TEST_LIVE_MODE=slow CASS_HEALTH_TERMS=alpha CASS_HEALTH_MIN_OK=1 CASS_HEALTH_QUERY_TIMEOUT=0.1 run); rc=$?
-[ "$rc" = 0 ] && ok || bad "query timeout gated current check: $out"
-case "$out" in *'exit=124'*) ok ;; *) bad "custom query timeout did not fire: $out" ;; esac
-grep -qF 'live archive degraded' "$TMP/said" && ok || bad "timed-out query did not notify"
-[ ! -e "$TMP/wrong-health-used" ] && ok || bad "advisory used inherited wrong binary"
 
 # Offline and active promotion cannot issue a new receipt or probe an archive.
 seed_live
@@ -453,8 +417,8 @@ case "$out" in *'post-promotion smoke failed'*'rolled back'*) ok ;; *) bad "bina
 [ "$("$TMP/bin/cass" --version)" = 'cass 0.6.23' ] && ok || bad "rollback did not restore old binary"
 [ ! -e "$TMP/state/provenance.json" ] && [ ! -e "$TMP/state/last-check.json" ] && ok || bad "rollback left candidate provenance/receipt"
 
-# 10. The unit keeps the live-archive advisory search from starting a rebuild.
-# On cass 0.9.0 a search against an unusable, over-budget lexical index spawns a
+# 10. The unit keeps any live read the script makes from starting a rebuild.
+# On cass 0.9.0 a search against an unusable, over-budget lexical index spawned a
 # detached `cass index --full --background` unless CASS_AUTO_REFRESH is off, and
 # the knob only reaches the script if it sits in [Service].
 awk '/^\[/ {section=$0} section == "[Service]" && $0 == "Environment=CASS_AUTO_REFRESH=0" {found=1} END {exit !found}' \

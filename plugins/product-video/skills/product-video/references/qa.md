@@ -12,9 +12,12 @@ The verifier must refuse:
 - empty files;
 - codecs other than H264 for the Phase 1 delivery profile;
 - dimensions that differ from the manifest;
-- pixel formats other than `yuv420p` for the delivery profile.
+- pixel formats other than `yuv420p` for the delivery profile;
+- colour tags other than BT.709 matrix, primaries and transfer at limited (`tv`) range. Remotion's default encode uses the
+  BT.601 matrix and writes no tags, so players that assume BT.709 for HD shift saturated colours by up to about 19 levels;
+  every render now encodes and tags BT.709, and an untagged file fails.
 
-Record codec, dimensions, pixel format, decoded frames, duration, and bytes in `VERIFY.md`.
+Record codec, dimensions, pixel format, colour, decoded frames, duration, and bytes in `VERIFY.md`.
 
 ## NarratedBrowserTour provenance and media checks
 
@@ -58,6 +61,9 @@ A green report names every observed command and result. A skipped check is expli
 - provenance: source and audio digests match the manifest;
 - H264, `yuv420p`, manifest dimensions, decoded frames equal to the manifest frame count, duration within tolerance, and a 48kHz audio stream;
 - frame match: at 20, 50 and 80 percent of every clip, the render's video rectangle is compared with the source frame the plan says is shown there, as SSIM of the two gray images after a 1.5 px blur (gray, because H264 cannot carry thin coloured text; blurred, because codec noise otherwise moves the score). It must reach the floor, and no neighbouring source frame (n-2 to n+2) that differs from n may score more than 0.002 higher. A neighbour is the same picture as n when no gray pixel differs by more than 8 levels; it carries no timing signal and may tie or edge past n. Captions and a full-layout heading chip are blacked out in both images before comparing. A point proves exact timing only when both immediate neighbours (n-1 and n+1) are observed to differ from n and each scores more than 0.002 lower. More distant frames can fail or leave a point unresolved, but cannot supply missing timing proof. Static or repeated adjacent pictures, a missing side or score, or a differing neighbour within 0.002 of n leave the scene's timing not proven;
-- required OCR (`--ocr required`) for every caption (read from the caption band crop) and every card title, with characters OCR cannot read, such as emoji, dropped from the expectation.
+- first and last frame: each is decoded at 192x108 in gray and must not be a flat background (fewer than 0.5% of pixels more than 12 levels from the median). A failure reads `frame 0 is a flat background: open on content` or `the last frame is a flat background: hold content on the last frame`; the report rows are `First frame` and `Last frame`;
+- caption swaps: two consecutive captions of one scene with a gap of more than one frame and under 1,000 ms fail with `caption <id> leaves an empty caption slot of <n> ms before <id>`; the report row is `Caption swaps`. `recorded:prepare` closes such gaps itself, so this catches a hand-edited manifest;
+- required OCR (`--ocr required`) for every caption (read from the caption band crop) and every card title, with characters OCR cannot read, such as emoji, dropped from the expectation;
+- narration loudness, when an audio track has `role: 'narration'`: the whole rendered mix, sound effects included, is measured with ffmpeg `loudnorm` and must read -16 +/- 1.5 LUFS integrated with a true peak of at most -1.0 dBTP. The `Narration loudness` row of `VERIFY.md` shows the values, or "not checked: no narration track". This proves that narration is present in the render and at a normal level (a muted or dropped track measures far below the window). It does not prove the words are right, the voice sounds good, or captions match the audio beyond what the script guarantees: listen to it.
 
-A frame mismatch fails the run, and `VERIFY.md` is still written first so the numbers are readable. Existing evidence needs `--force`. Read the contact sheet as well: SSIM and OCR do not judge layout taste.
+A frame mismatch fails the run, and `VERIFY.md` is still written first so the numbers are readable. Existing evidence needs `--force`. Read the contact sheet as well: SSIM and OCR do not judge layout taste. Look at the first card, a caption swap and the last card: text should be large, left-aligned and fully inside the frame, with no empty panel between two captions.

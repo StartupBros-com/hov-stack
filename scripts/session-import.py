@@ -6,7 +6,9 @@ For transcripts the agents have since deleted, that copy is the only one left,
 and the session archive (session-archive.py), which started later, never saw
 them. `mirror` reads the mirror's manifests and stores each transcript the
 archive lacks, under the key the file would have had if a capture pass had
-found it, so session-search.py indexes it like any other.
+found it, so session-search.py indexes it like any other. `recovery` does the
+same for whole transcript files restored into a recovery folder, from a list
+of the files to take with their sizes and SHA-256 hashes.
 
 Rules the code keeps:
 
@@ -54,11 +56,32 @@ line names that key, synced to disk: it is how a later run knows the key is
 the import's own when a kill came between the store write and the row that
 settles it.
 
+The recovery lane (`recovery`) keeps the same rules, with these differences:
+
+  * The list names the files, one per line below a `path<TAB>size<TAB>sha256`
+    header, each path relative to the recovery folder. A file is opened below
+    that folder with no symbolic link followed, must be a regular file of the
+    listed size, and is stored only when its SHA-256 matches the list.
+  * A file's original path is the part of its path from a root's folder below
+    the home folder on (`.claude/projects/...` under `--home`, default `~`),
+    placed under that root. A path in which root folders are found more than
+    once, or none at all, is counted and left alone.
+  * Only keys the archive did not have are written; there is no switch for
+    keys it had. Copies of one key run shortest first, so a longer copy that
+    continues a shorter one extends it.
+  * The ledger is `<store>/imports/cass-recovery.jsonl`, keyed by the listed
+    path, with the original path and the SHA-256.
+  * Which files a recovery folder holds whole is for the list to settle:
+    partial or reassembled files are left off it.
+
 Usage:
   session-import.py [--store DIR] [--root AGENT=DIR[:DEPTH]]... mirror [--mirror DIR]
                     [--plan] [--names FILE] [--new-keys-only] [--recheck] [--limit N]
                     [--max-seconds N] [--max-bytes N] [--min-free-bytes N]
                     [--capture-every N] [--scratch DIR] [--json]
+  session-import.py [--store DIR] [--root AGENT=DIR[:DEPTH]]... recovery --recovery DIR --list FILE
+                    [--home DIR] [--plan] [--recheck] [--limit N] [--max-seconds N]
+                    [--max-bytes N] [--min-free-bytes N] [--capture-every N] [--json]
 
   --plan           read manifests and metadata only and print what a run would do
   --names FILE     only the manifest file names listed in FILE, one per line
@@ -70,17 +93,20 @@ Usage:
 
 Exit: 0 ok, also when a budget ended the run early · 1 an entry was refused, a
 store error was counted, a named manifest is missing, a file did not fit above
-the free-space floor, or another import is running · 2 usage · 3 zstd is missing.
+the free-space floor, or another import is running · 2 usage, or a list that
+cannot be read · 3 zstd is missing.
 """
 from __future__ import annotations
 
 import argparse
 import collections
 import fcntl
+import hashlib
 import importlib.util
 import json
 import math
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -95,6 +121,9 @@ MANIFEST_KIND = "cass_raw_session_mirror_v1"
 CHUNKED = "fixed_chunks_v1"
 IMPORTS = "imports"
 LEDGER = os.path.join(IMPORTS, "cass-mirror.jsonl")
+RECOVERY_LEDGER = os.path.join(IMPORTS, "cass-recovery.jsonl")
+LIST_HEADER = "path\tsize\tsha256"
+SHA256 = re.compile(r"[0-9a-f]{64}")
 SETTLED = ("stored", "extended", "new_version", "held", "empty")   # outcomes the ledger keeps
 COPY = 1 << 20
 DEFAULT_CAPTURE_EVERY = 600    # session-archive.timer fires every ten minutes
@@ -117,6 +146,10 @@ class Refused(Exception):
 
 class LowDisk(Exception):
     """The free-space floor was reached: the run stores nothing more."""
+
+
+class BadList(Exception):
+    """A recovery list that is not the one shape this reads: nothing is imported from it."""
 
 
 def log(message: str) -> None:
@@ -208,7 +241,7 @@ def check_blobs(mirror: int, refs: list) -> None:
         open_blob(mirror, relative, length).close()
 
 
-def open_blob(mirror: int, relative: str, length: int):
+def open_blob(mirror: int, relative: str, length: int, what: str = "blob", source: str = "its manifest"):
     """One blob, opened below the mirror's folder (an open descriptor) with no symbolic link followed
     at any step: a link inside the mirror cannot make a file from elsewhere part of a transcript."""
     parts = relative.split("/")
@@ -220,14 +253,14 @@ def open_blob(mirror: int, relative: str, length: int):
             folder = below
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
     except OSError as error:
-        raise Refused(f"blob {relative}: {error.strerror or error}") from error
+        raise Refused(f"{what} {relative}: {error.strerror or error}") from error
     finally:
         os.close(folder)
     fh = os.fdopen(fd, "rb")
     found = os.fstat(fd)
     if not stat.S_ISREG(found.st_mode) or found.st_size != length:
         fh.close()
-        raise Refused(f"blob {relative} is not a file of the {length} bytes its manifest gives")
+        raise Refused(f"{what} {relative} is not a file of the {length} bytes {source} gives")
     return fh
 
 
@@ -305,6 +338,9 @@ def identity(A, roots: list, path: str) -> tuple:
 
 
 class Importer:
+    LEDGER = LEDGER       # below the store
+    NAME = "manifest"     # the ledger field naming what was settled
+
     def __init__(self, A, store: str, roots: list, mirror: str, scratch: str | None = None,
                  min_free: int = 0, max_bytes: int = 0, max_seconds: int = 0, capture_every: int = 0,
                  recheck: bool = False, new_keys_only: bool = False, limit: int = 0,
@@ -336,7 +372,7 @@ class Importer:
         self.unsynced = 0
 
     def ledger_path(self) -> str:
-        return os.path.join(self.store, LEDGER)
+        return os.path.join(self.store, self.LEDGER)
 
     def read_ledger(self) -> set:
         """Names of the manifests an earlier run settled; fills `ours`. A line a kill cut short is not a row."""
@@ -353,7 +389,7 @@ class Importer:
                     if row.get("outcome") in ("begun", "stored"):
                         self.ours.add((row.get("agent"), row.get("key")))
                     if row.get("outcome") in SETTLED:
-                        names.add(row.get("manifest"))
+                        names.add(row.get(self.NAME))
         except FileNotFoundError:
             pass
         return names
@@ -383,7 +419,7 @@ class Importer:
     def begin(self, row: dict) -> None:
         """Record, durably, that the import is about to create this key. Comes before the first store write,
         so no kill can leave a key the import made looking like one the archive had."""
-        self.ledger.write((json.dumps({"manifest": row["manifest"], "agent": row["agent"], "key": row["key"],
+        self.ledger.write((json.dumps({self.NAME: row[self.NAME], "agent": row["agent"], "key": row["key"],
                                        "outcome": "begun"}, sort_keys=True) + "\n").encode())
         self.ledger.flush()
         os.fsync(self.ledger.fileno())
@@ -687,14 +723,211 @@ class Importer:
             self.archive.close()
         return self.summary(started)
 
+    COUNTED = ("manifests", "names_not_found", "settled_before", "stored", "extended", "new_version", "held",
+               "empty", "outside_roots", "not_followed", "key_in_archive_left_for_later", "refused",
+               "store_errors", "low_disk", "busy", "deferred", "bytes_read", "bytes_added", "waited_for_capture",
+               "capture_waits_timed_out", "key_new", "key_new_bytes", "key_in_archive", "key_in_archive_bytes")
+    ALWAYS = ("manifests", "refused")
+
     def summary(self, started: float) -> dict:
-        names = ("manifests", "names_not_found", "settled_before", "stored", "extended", "new_version", "held",
-                 "empty", "outside_roots", "not_followed", "key_in_archive_left_for_later", "refused",
-                 "store_errors", "low_disk", "busy", "deferred", "bytes_read", "bytes_added", "waited_for_capture",
-                 "capture_waits_timed_out", "key_new", "key_new_bytes", "key_in_archive", "key_in_archive_bytes")
-        report = {name: self.n[name] for name in names if self.n[name] or name in ("manifests", "refused")}
+        report = {name: self.n[name] for name in self.COUNTED if self.n[name] or name in self.ALWAYS}
         report["seconds"] = round(time.monotonic() - started, 2)
         return report
+
+
+def read_list(path: str) -> list:
+    """[(path below the recovery folder, size, sha256)] in the list's order; BadList for any line not of that
+    shape."""
+    rows, seen = [], set()
+    try:
+        with open(path, "rb") as fh:
+            if fh.readline() != (LIST_HEADER + "\n").encode():
+                raise BadList(f"{path}: the first line is not the header {LIST_HEADER!r}")
+            for number, raw in enumerate(fh, 2):
+                if not raw.endswith(b"\n"):
+                    raise BadList(f"{path}:{number}: the last line has no newline; the list may have been cut short")
+                try:
+                    cells = raw[:-1].decode("utf-8").split("\t")
+                except UnicodeDecodeError:
+                    raise BadList(f"{path}:{number}: not UTF-8") from None
+                if len(cells) != 3:
+                    raise BadList(f"{path}:{number}: {len(cells)} fields, not 3")
+                relative, size, digest = cells
+                if (not relative or "\0" in relative or relative.startswith("/")
+                        or any(part in ("", ".", "..") for part in relative.split("/"))):
+                    raise BadList(f"{path}:{number}: a path that is not below the recovery folder")
+                if not re.fullmatch(r"[0-9]+", size):
+                    raise BadList(f"{path}:{number}: the size is not a whole number")
+                if not SHA256.fullmatch(digest):
+                    raise BadList(f"{path}:{number}: the hash is not a lowercase SHA-256")
+                if relative in seen:
+                    raise BadList(f"{path}:{number}: a path listed twice")
+                seen.add(relative)
+                rows.append((relative, int(size), digest))
+    except OSError as error:
+        raise BadList(f"cannot read {path}: {error.strerror or error}") from error
+    return rows
+
+
+class RecoveryImporter(Importer):
+    """Whole transcript files restored into a recovery folder, taken from a list that gives each one's size and
+    SHA-256. Only keys the archive did not have are written."""
+
+    LEDGER = RECOVERY_LEDGER
+    NAME = "file"
+    COUNTED = ("files",) + Importer.COUNTED[1:] + ("key_new_keys",)
+    ALWAYS = ("files", "refused")
+
+    def __init__(self, A, store: str, roots: list, recovery: str, rows: list, home: str | None = None, **options):
+        options["new_keys_only"] = True
+        super().__init__(A, store, roots, recovery, **options)
+        self.rows = {relative: (size, digest) for relative, size, digest in rows}
+        self.order = [relative for relative, _size, _digest in rows]
+        home = os.path.abspath(os.path.expanduser(home or "~"))
+        # Each root's folder as it sits below the home folder: `/.claude/projects/` for ~/.claude/projects.
+        self.markers = [(root, "/" + root.path[len(home) + 1:] + "/") for root in roots
+                        if root.path.startswith(home + os.sep)]
+        self.placed: dict = {}
+        self.hashed: tuple | None = None     # the stamp of the file last hashed, when it was hashed
+
+    def original(self, relative: str) -> tuple:
+        """('ok', the path the file had) or ('outside_roots' | 'ambiguous', None).
+
+        The path is the part of `relative` from a root's folder on, placed under
+        that root. When root folders are found in it more than once, which one
+        the file came from is not known.
+        """
+        padded = "/" + relative
+        found = []
+        for root, marker in self.markers:
+            at = padded.find(marker)
+            if at < 0:
+                continue
+            if padded.find(marker, at + 1) >= 0:
+                return "ambiguous", None
+            found.append(root.path + "/" + padded[at + len(marker):])
+        if not found:
+            return "outside_roots", None
+        return ("ok", found[0]) if len(found) == 1 else ("ambiguous", None)
+
+    def listing(self, names: set | None) -> list:
+        """[((agent, key), (size, path), path)]: a key's copies together, shortest first, so a longer copy that
+        continues a shorter one extends it."""
+        found = []
+        for relative in self.order:
+            verdict, path = self.original(relative)
+            if verdict == "ambiguous":
+                self.refuse(relative, "root folders are found in its path more than once")
+                continue
+            if verdict == "ok":
+                verdict, agent, key = identity(self.A, self.roots, path)
+            if verdict != "ok":
+                self.n[verdict] += 1
+                continue
+            self.placed[relative] = (path, agent, key)
+            found.append(((agent, key), (self.rows[relative][0], relative), relative))
+        found.sort()
+        self.n["files"] = len(self.order)
+        return found
+
+    def open_checked(self, name: str):
+        """The listed file, opened with no link followed, of the listed size and with the listed SHA-256."""
+        size, digest = self.rows[name]
+        content = open_blob(self.mirror_fd, name, size, what="file", source="the list")
+        try:
+            fd, done, hasher = content.fileno(), 0, hashlib.sha256()
+            while done < size:
+                data = os.pread(fd, min(COPY, size - done), done)
+                if not data:
+                    break
+                hasher.update(data)
+                done += len(data)
+            if done != size or os.fstat(fd).st_size != size:
+                raise Refused(f"file {name} gave {done} of the {size} bytes the list gives")
+            if hasher.hexdigest() != digest:
+                raise Refused(f"file {name} does not have the SHA-256 the list gives")
+        except BaseException:
+            content.close()
+            raise
+        self.hashed = self.stamp(os.fstat(fd))
+        return content
+
+    @staticmethod
+    def stamp(found: os.stat_result) -> tuple:
+        return found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns
+
+    def settle(self, row: dict, content) -> dict | None:
+        # The archive checks the file is unchanged from here to the end of its read; this covers the time
+        # between the hash and here.
+        if self.stamp(os.fstat(content.fileno())) != self.hashed:
+            raise Refused(f"file {row[self.NAME]} changed after its SHA-256 was checked")
+        return super().settle(row, content)
+
+    def prepare(self, name: str) -> tuple:
+        size, digest = self.rows[name]
+        path, agent, key = self.placed[name]
+        row = {self.NAME: name, "agent": agent, "key": key, "path": path, "bytes": size, "sha256": digest}
+        if size == 0:
+            self.n["empty"] += 1
+            return dict(row, outcome="empty"), None
+        if (agent, key) not in self.ours and self.archive.listed(agent, key):
+            self.n["key_in_archive_left_for_later"] += 1
+            return None, None
+        return row, self.open_checked(name)
+
+    def plan(self, names: set | None = None) -> dict:
+        """What a run would do, from the list, file sizes and the archive's state. Reads no content; writes nothing."""
+        started = time.monotonic()
+        files = self.listing(names)
+        done = self.read_ledger()            # also fills `ours`, which --recheck needs as much as a plain plan
+        if self.recheck:
+            done = set()
+        self.archive = self.A.Archive(self.store, self.roots, readonly=True)
+        self.mirror_fd = os.open(self.mirror, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        new_keys = set()
+        try:
+            for (agent, key), (size, _relative), name in files:
+                if name in done:
+                    self.n["settled_before"] += 1
+                    continue
+                if size == 0:
+                    self.n["empty"] += 1
+                    continue
+                try:
+                    open_blob(self.mirror_fd, name, size, what="file", source="the list").close()
+                except Refused as error:
+                    self.refuse(name, str(error))
+                    continue
+                held = (agent, key) not in self.ours and self.archive.listed(agent, key)
+                label = "key_in_archive" if held else "key_new"
+                self.n[label] += 1
+                self.n[label + "_bytes"] += size
+                if not held:
+                    new_keys.add((agent, key))
+        finally:
+            os.close(self.mirror_fd)
+            self.mirror_fd = -1
+            self.archive.close()
+        self.n["key_new_keys"] = len(new_keys)
+        return self.summary(started)
+
+
+def run_options(parser, A) -> None:
+    """The options both lanes take: what a run may do, how far it goes, and how it gives way."""
+    parser.add_argument("--plan", action="store_true", help="print what a run would do and write nothing")
+    parser.add_argument("--recheck", action="store_true", help="compare entries an earlier run settled again")
+    parser.add_argument("--limit", type=int, default=0, help="stop after this many entries (0: no limit)")
+    parser.add_argument("--max-seconds", type=int, default=0, help="take no new entry after this long (0: no limit)")
+    parser.add_argument("--max-bytes", type=int, default=0,
+                        help="take no new entry once this many source bytes were read (0: no limit)")
+    parser.add_argument("--min-free-bytes", type=int,
+                        default=int(os.environ.get("SESSION_ARCHIVE_MIN_FREE_BYTES") or A.DEFAULT_MIN_FREE),
+                        help="store nothing more, and exit 1, once the disk has less free space than this "
+                        "(0 turns the floor off)")
+    parser.add_argument("--capture-every", type=int, default=DEFAULT_CAPTURE_EVERY,
+                        help="seconds between the archive's capture passes; the import waits while one is due "
+                        "(0: never wait)")
+    parser.add_argument("--json", action="store_true")
 
 
 def build_parser(A) -> argparse.ArgumentParser:
@@ -706,27 +939,24 @@ def build_parser(A) -> argparse.ArgumentParser:
     mirror = sub.add_parser("mirror", help="import what cass's raw mirror holds and the archive lacks")
     mirror.add_argument("--mirror", default=None, help="the mirror's folder, the one holding `manifests` "
                         "(default: ${XDG_DATA_HOME:-~/.local/share}/coding-agent-search/raw-mirror/v1)")
-    mirror.add_argument("--plan", action="store_true", help="print what a run would do and write nothing")
     mirror.add_argument("--names", default=None, metavar="FILE",
                         help="only the manifest file names listed in FILE, one per line")
     mirror.add_argument("--new-keys-only", action="store_true",
                         help="only keys the archive did not have before the import")
-    mirror.add_argument("--recheck", action="store_true", help="compare manifests an earlier run settled again")
-    mirror.add_argument("--limit", type=int, default=0, help="stop after this many manifests (0: no limit)")
-    mirror.add_argument("--max-seconds", type=int, default=0, help="take no new manifest after this long (0: no limit)")
-    mirror.add_argument("--max-bytes", type=int, default=0,
-                        help="take no new manifest once this many mirror bytes were read (0: no limit)")
-    mirror.add_argument("--min-free-bytes", type=int,
-                        default=int(os.environ.get("SESSION_ARCHIVE_MIN_FREE_BYTES") or A.DEFAULT_MIN_FREE),
-                        help="store nothing more, and exit 1, once the disk has less free space than this "
-                        "(0 turns the floor off)")
-    mirror.add_argument("--capture-every", type=int, default=DEFAULT_CAPTURE_EVERY,
-                        help="seconds between the archive's capture passes; the import waits while one is due "
-                        "(0: never wait)")
     mirror.add_argument("--scratch", default=None,
                         help="folder for the temporary copy of a transcript kept in chunks "
                         "(default: the store's imports folder)")
-    mirror.add_argument("--json", action="store_true")
+    run_options(mirror, A)
+    recovery = sub.add_parser("recovery", help="import listed whole transcript files from a recovery folder, "
+                              "new keys only")
+    recovery.add_argument("--recovery", required=True, metavar="DIR",
+                          help="the folder the listed paths are below")
+    recovery.add_argument("--list", required=True, metavar="FILE",
+                          help="the files to take: a 'path<TAB>size<TAB>sha256' header, then one file per line")
+    recovery.add_argument("--home", default=None, metavar="DIR",
+                          help="the home folder the roots are found below, to find them inside listed paths "
+                          "(default: ~)")
+    run_options(recovery, A)
     return parser
 
 
@@ -738,22 +968,38 @@ def main(argv: list | None = None) -> int:
         return 3
     os.umask(0o077)            # transcripts hold secrets; the archive is private to its owner
     store = args.store or A.default_store()
-    mirror = os.path.abspath(os.path.expanduser(args.mirror or default_mirror()))
-    if not os.path.isdir(os.path.join(mirror, "manifests")):
-        log(f"no manifests folder under {mirror}")
-        return 2
+    roots = A.parse_roots(args.root)
+    options = dict(min_free=args.min_free_bytes, max_bytes=args.max_bytes, max_seconds=args.max_seconds,
+                   capture_every=args.capture_every, recheck=args.recheck, limit=args.limit)
     names = None
-    if args.names:
-        try:
-            with open(args.names, encoding="utf-8") as fh:
-                names = {line.strip() for line in fh if line.strip()}
-        except OSError as error:
-            log(f"cannot read {args.names}: {error.strerror or error}")
+    if args.command == "recovery":
+        recovery = os.path.abspath(os.path.expanduser(args.recovery))
+        if not os.path.isdir(recovery):
+            log(f"no folder {recovery}")
             return 2
-    importer = Importer(A, store, A.parse_roots(args.root), mirror, scratch=args.scratch,
-                        min_free=args.min_free_bytes, max_bytes=args.max_bytes, max_seconds=args.max_seconds,
-                        capture_every=args.capture_every, recheck=args.recheck,
-                        new_keys_only=args.new_keys_only, limit=args.limit)
+        try:
+            rows = read_list(args.list)
+        except BadList as error:
+            log(str(error))
+            return 2
+        importer = RecoveryImporter(A, store, roots, recovery, rows, home=args.home, **options)
+        if not importer.markers:
+            log("no root folder is below the home folder, so no listed path can be placed; give --home")
+            return 2
+    else:
+        mirror = os.path.abspath(os.path.expanduser(args.mirror or default_mirror()))
+        if not os.path.isdir(os.path.join(mirror, "manifests")):
+            log(f"no manifests folder under {mirror}")
+            return 2
+        if args.names:
+            try:
+                with open(args.names, encoding="utf-8") as fh:
+                    names = {line.strip() for line in fh if line.strip()}
+            except OSError as error:
+                log(f"cannot read {args.names}: {error.strerror or error}")
+                return 2
+        importer = Importer(A, store, roots, mirror, scratch=args.scratch, new_keys_only=args.new_keys_only,
+                            **options)
     try:
         report = importer.plan(names) if args.plan else importer.run(names)
     except A.StoreError as error:

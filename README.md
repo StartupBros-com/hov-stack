@@ -70,11 +70,11 @@ On an install whose `settings.json` setup has a record of creating, hov-stack ke
 
 ## What's here
 
-- `CLAUDE.md`, the global rules file every session and subagent loads (16 KB), and `HARNESS.md` with 35 detail docs in `harness/` explaining the decisions behind it
-- `hooks/`: 16 hook scripts that `settings.json` registers across 6 hook events; 10 of them run before a tool call (`git-guard`, `settings-guard`, `loop-guard`, `runner-guard`, `peer-loop-guard` and the rest), and `dcg` runs beside them when it is installed. The papercut plugin registers its own on top: failure capture, the Read ceiling guard and the StructuredOutput unwrap. The hook suite is the 45 test files in `hooks/tests/`.
+- `CLAUDE.md`, the global rules file every session and subagent loads (16 KB), and `HARNESS.md` with 36 detail docs in `harness/` explaining the decisions behind it
+- `hooks/`: 16 hook scripts that `settings.json` registers across 6 hook events; 10 of them run before a tool call (`git-guard`, `settings-guard`, `loop-guard`, `runner-guard`, `peer-loop-guard` and the rest), and `dcg` runs beside them when it is installed. The papercut plugin registers its own on top: failure capture, the Read ceiling guard and the StructuredOutput unwrap. The hook suite is the 46 test files in `hooks/tests/`.
 - `settings.json`: the allow / ask / deny lists I run under bypass-permissions mode (281 / 72 / 70 entries)
 - `plugins/hov-stack/skills/` (also reachable as `skills/`): 48 skills, 32 of them slash-command only so they never cost tokens until called, plus patches to 3 third-party skills in `skills-patches/` (papers, de-slopify's fact-check scripts, and security-audit-for-saas's lockfile-history, worm-sweep and EOL-check scripts), each with a note of its upstream
-- `skills-stack/`: 2 more slash-command skills (memory-mine, review-adversarial-first) that run this repo's scripts, so `./setup` links them and the plugin does not include them
+- `skills-stack/`: 3 more slash-command skills (big-picture, memory-mine, review-adversarial-first) that run this repo's scripts, so `./setup` links them and the plugin does not include them
 - `harnesses/codex/skills/`: Codex-only skills, installed by `scripts/skills-localize.sh`.
 - `windows/`: the Windows side of a WSL2 machine (the WezTerm config, the Windows Terminal config in `windows-terminal.json`, and the vast.ai hops for native Windows shells)
 - `sync.sh` deploys role-specific systemd units and the managed deny floor; `./setup` runs it during its role phase. Standalone systemd units are documented, with copy-and-enable commands, in `systemd/README.md`.
@@ -128,6 +128,37 @@ Most of these are not part of this repository: `gsc`, `ga4` and `vastai` are its
 - `skill-creator` (Anthropic): Anthropic's skill for writing, testing and tuning your own skills.
 - `cass` (Jeffrey Emanuel): searches past agent sessions on this machine; the `cass-rerank-local` skill builds on it. Its MIT licence carries a rider barring OpenAI, Anthropic and anyone acting for them.
 - `jeffreys-skills` (Jeffrey Emanuel): a paid skill library ($20 a month or $216 a year, no trial) and its manager, `jsm`. This repository never redistributes those skills: `/hov-setup` installs `jsm`, the login runs in the browser through `jsm login --remote`, and you choose which skills to install.
+
+## Optional first-push comment check
+
+`./setup` installs the checker but leaves it off by default. To preview what it would send, run `python3 scripts/comment-check.py --extract-only -C . --base origin/main` from this checkout (replace `.` with the repository to check and choose its base ref). This reads the committed branch diff and makes no model call.
+
+To enable it for Claude Code's Bash tool, add this entry to your overlay's `settings.json` (normally `~/.config/hov-stack/settings.json`). Append the group to any existing `PreToolUse` list; do not replace other hooks or add a second copy if the checker is already registered. Leave `$HOME/.claude` as written: setup renders both paths for your config directory.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Bash",
+      "hooks": [{
+        "type": "command",
+        "timeout": 180,
+        "command": "[ ! -x \"$HOME/.claude/scripts/comment-check-hook.sh\" ] || exec \"$HOME/.claude/scripts/comment-check-hook.sh\""
+      }]
+    }]
+  }
+}
+```
+
+Run `./setup` and start a new Claude Code session. If setup doesn't manage your settings, it writes `settings.hov-stack.json` beside them instead; copy the rendered entry into your settings to activate it.
+
+Before the first push of a feature branch (no local `origin/<branch>` ref yet), the checker uses Git, Python 3 and an authenticated `claude` CLI. It sends added comments, file paths and nearby code to Haiku by default (`COMMENT_CHECK_MODEL` overrides it). It skips tool directives and checks at most 200 comment units, in batches of 40: zero to five model calls, each with a $0.50 budget, not a flat charge per push. The calls have no tools, MCP servers or saved session.
+
+A banner or separator comment can hold the push **once**. Restatements and commented-out code are still labelled and counted in the log, but since #977 they neither hold a push nor reach the session. Review the flags and push again; the checker never edits files or requires you to delete a comment. Missing tools and failed model calls produce no flags; a successful batch can still flag comments if another batch fails. `gh` isn't needed for the first-push check, only for the older post-PR mode and PR-based outcome lookup.
+
+Check metadata and flagged excerpts stay in `COMMENT_CHECK_STATE`, defaulting to `$XDG_STATE_HOME/comment-check` or `~/.local/state/comment-check`. A silent hook is not proof of a successful review: it may have skipped the call or failed open.
+
+To disable it, remove only this entry from the overlay, rerun `./setup` and start a new session. If you installed the entry by hand, remove it from your settings too. To skip it without removing the registration, include `pre:bash:comment-check` in the comma-separated `HOOK_DISABLED` environment variable.
 
 ## Where your own skills go
 

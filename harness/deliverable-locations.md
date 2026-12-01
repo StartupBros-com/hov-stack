@@ -65,8 +65,95 @@ the worktree if a copy fails (`scripts/lib/wt-preserve.sh`, hov-stack#384). Back
 write there normally (verified 2026-09-03 from a background session: a Write to
 `<worktree>/.claude/deliverables/...` was allowed). Subagents and workflow agents inherit the
 same rule through this doc. Codex has filesystem access to the same path (no restriction
-found in `~/.codex/config.toml` or `~/.codex/AGENTS.md`), but AGENTS.md does not carry this
-rule, so a Codex session follows it only when told.
+found in `~/.codex/config.toml` or `~/.codex/AGENTS.md`). Codex does not read `CLAUDE.md`, so
+it follows the rule only on a host whose global `AGENTS.md` states it. hov-stack ships no
+`AGENTS.md`; the reference host's carries the format sentence and the folder since 2026-11-26.
+Four Codex runs there that day: three report tasks chose HTML (two wrote the page under
+`.claude/deliverables/` and opened it, one was stopped by the command guard before it saved),
+and a handoff task wrote Markdown.
+
+## Format
+
+A page the operator reads (a report, an explainer, an audit) is designed HTML. A file an agent
+reads next (a plan, a handoff, notes) is Markdown. `CLAUDE.md` says so in one sentence, and the
+wording of that sentence is measured: change it only with a new run.
+
+Before 2026-11-26 the sentence named the folder and the opener but no format, and reports for
+the operator came out as Markdown (383 Markdown opens against 221 HTML between 2026-10-19 and
+2026-11-25 on the reference host). Two runs compared wordings of that one line. Each run used
+bare `claude -p` sessions on claude-opus-5-5, eight invented tasks (five reports for the
+operator, three files for another agent), two runs per task and a 420-second limit.
+
+| Run | Line 14 began | Operator reports written as HTML | Operator runs with no file | Agent files written as HTML |
+|---|---|---|---|---|
+| 2026-11-25 | `A file the operator reads (report, explainer) goes in` (then current) | 0 of 9 | 1 of 10 (timed out) | 0 of 5 |
+| 2026-11-25 | `A file the operator reads (HTML explainer, report, deck) goes in` (the wording before 2026-10-18) | 1 of 8 | 2 of 10 (answered in chat) | 0 of 4 |
+| 2026-11-25 | `... is Markdown, which the opener renders; hand-build HTML when layout carries the point. It goes in` | 0 of 10 | 0 of 10 | 0 of 4 |
+| 2026-11-25 | `A page the operator reads (report, explainer, audit) is designed HTML; a file an agent reads next (plan, handoff, notes) is Markdown. Both go in` | 9 of 9 | 1 of 10 (timed out) | 0 of 4 |
+| 2026-11-26 | the same sentence again, as the control | 9 of 9 | 1 of 10 (timed out) | 0 of 4 |
+| 2026-11-26 | `Operator pages are designed HTML; agent files are Markdown. Both go in` | 5 of 6 | 4 of 10 (answered in chat) | 0 of 4 |
+| 2026-11-26 | `A file for the operator is designed HTML, for an agent Markdown, in` | 6 of 6 | 4 of 10 (answered in chat) | 0 of 3 |
+
+What the runs show:
+
+- A plain statement of what each reader gets changes the format. A hint inside a parenthesis
+  (row 2) and a choice left to the agent (row 3) do not.
+- The example lists carry weight. With them cut, the audit and the explainer tasks were answered
+  in chat with no file in 8 of 8 runs. So the two short lines were not shipped, although both fit
+  the `CLAUDE.md` size ceiling and the full sentence needed it raised by its own 91 bytes
+  (`tests/test_claude_md_budget.py`).
+- Files for another agent stayed Markdown under every wording.
+- A designed page costs time: 360 seconds against 227 at the median, 1.3 times the output tokens,
+  and 3 of 10 ran past the limit on 2026-11-25.
+
+Limits: one model, sessions with no skills or memory loaded, invented tasks, two runs per cell.
+The implementation-plan task timed out in 13 of 14 runs under every wording, so it says nothing
+about format. Whether a designed page is understood faster than a rendered Markdown one has not
+been measured.
+
+A report that does come out as Markdown is still readable: the viewer below renders it. A
+Markdown page built from the page blocks is rendered to a designed page, which is what the
+sentence asks for ("Page blocks and the measured line" below).
+
+### When a page is written at all
+
+The sentence above says what a page must be. Until 2026-12-01 nothing said when to write one.
+On the reference host, 13 designed pages were written for the operator between 2026-11-26 and
+2026-11-30: the operator started 2 with a slash command, a skill told the agent to write 2, and
+nobody asked for the other 9. So the line now opens with two more sentences:
+
+> Answer in the reply. Write a page only when asked for one (a report or explainer counts), or
+> when a picture carries the answer.
+
+Their wording is measured as well, on the rig above (bare `claude -p` sessions, every run served
+claude-opus-5-5, two runs per task). Twelve invented tasks in three groups: four ask for a report
+or an explainer by name, three ask for a file for another agent, five ask a question and name no
+page. The pass rules were written before the runs.
+
+| Line 15 opened with | Report asked for: made a page | File for an agent: written | No page asked: made a page |
+|---|---|---|---|
+| nothing (the line as it stood) | 8 of 8 | 6 of 6 | 0 of 10 |
+| `Answer in the reply. Write a page only when asked for one, or when a picture carries the answer.` | 4 of 8 | 5 of 5 (1 run excluded) | not run |
+| the same with `(a report or explainer counts)`, which shipped | 8 of 8 | not run | not run |
+
+What the runs show:
+
+- Without the parenthesis the verb decided. "Write me a report" and "write me an explainer" made
+  a page in 4 of 4 runs; "give me a report" and "put together this week's status report" were
+  answered in the reply in 4 of 4, with headings and a table there. The rule written before the
+  runs was that a report asked for still gets a page, so that wording failed and was not shipped.
+  The parenthesis makes the noun the trigger.
+- The benefit is not shown here. On the old line the bare sessions made 0 pages in 10 runs that
+  asked for none, which left nothing for the new sentences to reduce. The pages nobody asked for
+  came from real sessions, with skills, memory and long context, and this rig has none of those.
+- "audit" is left out of the parenthesis on purpose: one of the no-page tasks begins with the
+  verb "Audit", and that group was not rerun with the shipped wording.
+- The two sentences cost 128 bytes. Three pointers that `CLAUDE.md` states a second time
+  elsewhere were cut to pay for them (144 bytes), so the ceiling in
+  `tests/test_claude_md_budget.py` did not move.
+
+Limits: one model, bare sessions, one set of fixtures, two runs per task, so a drop of one run in
+eight would not show. The excluded run had listed the other runs' folder.
 
 ## Viewer
 
@@ -88,7 +175,8 @@ text and the page carries no script and a policy that allows none, since reports
 content. A Mermaid fence is shown as labelled source, not drawn. `--raw` or `DELIVERABLE_RAW=1`
 opens the file unrendered; without node or the renderer the text opens as an escaped plain page.
 This is the floor under a report, not the ceiling: a page whose layout carries the point is
-still written as HTML and opens unchanged.
+still written as HTML and opens unchanged, or is written as Markdown from the page blocks
+described below.
 
 | Host | Route | Verified |
 |---|---|---|
@@ -107,7 +195,146 @@ was disabled here on 2026-07-09 (`CLAUDE_CODE_DISABLE_ARTIFACT=1`) and re-enable
 2026-09-25 for Claude Design and Slides decks; `CLAUDE.md` limits it to artifacts the
 operator asks for and decks, designs or docs meant for other people.
 
+## Page blocks and the measured line
+
+Two things live in the opener because the opener is the one place every page passes. Of 13
+pages written for the operator on the reference host between 2026-11-26 and 2026-11-30, 12 were
+shown with `open-deliverable` and 2 were written with a page-writing skill loaded.
+
+**Blocks.** A Markdown page can be built from ready-made parts, written as fenced code blocks
+whose first word names the part: `stats`, `bars`, `trend`, `flow`, `fanin`, `verdict`,
+`compare`, `ask`, `svg` and `fold`. `open-deliverable --kit` prints the list with one example
+(`lib/deliverable-blocks.txt`). A page that uses one is drawn as a designed page: each
+second-level heading becomes a card, the title is set large, and the outline is dropped. On
+such a page a heading written `## bad: The catch | It noticed.` gets a small tag above its
+headline, three or more short numbered items are drawn as chips, rows written after an `svg`
+block's closing tag become captions in equal columns under the drawing, and the path of the
+source moves from the top of the page to its foot. A page that uses none gets none of this:
+its markup is the same as before, and only the stylesheet embedded in it has grown. The page policy does not change: no script, nothing
+loaded from the network. An `svg` block is rebuilt from an allowlist of shapes and attributes,
+so a drawing cannot carry a script, a link or a remote reference; to show SVG source as text,
+put it in an `xml` fence.
+
+**The count.** `open-deliverable --measure <page.md|page.html>` opens nothing and prints one
+line, `page: 412 words, 3 pictures, 22 words before the first one (within budget)`, then one
+`over:` line for each limit the page is past and two lines on how to fix it. The limits are
+`LIMITS` in `lib/deliverable-render.js`:
+
+| Limit | Value |
+|---|---|
+| Words showing (text in a fold is counted apart) | 700 |
+| Words before the first picture or section | 60 |
+| Words a page may reach with no picture | 350 |
+| Table size | 5 columns, 12 rows |
+| Characters in a `stats` big number | 12 |
+
+The first four are the operator's reading target, a page read in about two minutes with the
+answer first and pictures over paragraphs, made countable. They are not thresholds learned from
+which pages a reader liked. The fifth is where a big number stops fitting its card.
+
+The count measures length and where the answer sits. It does not measure whether a page is
+clear, and no reader has compared a page within the limits with one past them.
+
+On a Markdown page the title is not counted and headings and block text are. A hand-written
+HTML page is counted from its text, with `<details>` as the fold. Its pictures are `svg`, `img`
+and `canvas` elements, a `<figure>`, and any element marked `role="img"`. A chart drawn from
+styled boxes with neither mark is not seen, and the count then says the page has no picture.
+
+`DELIVERABLE_MEASURE=1` prints the same lines after every open. That is off by default, for the
+reason the test below gives.
+
+### The test, and what it does not show
+
+A first run on 2026-11-30 was not valid. One stand-in script played every version of the
+opener, all six report sessions read its source, and so every group saw the same advice. It was
+stopped at 20 of 36 sessions. The one thing it did show: 14 of 14 sessions asked a question in
+chat answered there and wrote no page.
+
+The rerun the same day used the real opener in every group and the rule text unchanged: 18 bare
+`claude -p` sessions, all served claude-fable-5-2, a 1,500-second limit, one invented exercise
+(seven nights of logs from a slowing job). Twelve sessions were asked for a report and six were
+asked a one-fact question.
+
+| Group | Report pages within the limits | Words showing on the page last shown | Ran `--measure` before the first open |
+|---|---|---|---|
+| The opener before this change | 0 of 4 | 866, 1,742, 1,316, 2,329 | 0 of 4 |
+| The new opener, nothing printed after opening | 2 of 4 | 1,621, 697, 697, 1,939 | 2 of 4 |
+| The new opener, count printed after opening | 4 of 4 | 671, 695, 681, 697 | 4 of 4 |
+
+Eleven of the twelve reports kept all three facts they were checked for; the one that dropped a
+fact came from the first group. All six one-fact questions were answered in chat with no page.
+The rule declared before the run was that the count prints after every open only if the third
+group beat the second by two good pages without losing facts or adding pages to the one-fact
+questions. On the table above it did.
+
+It still ships off, because the gap is not the printed count's doing. In all four runs of the
+third group the first page opened was already within the limits (644, 668, 635 and 694 words),
+so the count never printed an `over:` line and never gave advice. What separates the pages is
+whether the session read the new help text before writing:
+
+- Six of the eight sessions given the new opener read its help. All six ran `--measure` before
+  the first open (two to seven times, a median of three), and all six pages fit.
+- The other two never saw it: one read nothing about the opener, and one read the old copy
+  through another path on the host. They wrote 1,621 and 1,939 words. Both were in the group
+  where nothing prints after opening, so the one case the printed count exists for, a session
+  that opens a long page without having read the help, was never seen with the count on.
+- Three of the six built the page from blocks and three wrote HTML by hand and trimmed it to the
+  count. What the six share is the count, not the blocks.
+
+Sessions chose whether to read the help; they were not assigned to. So this is an observation
+about twelve runs, not a measured effect of the help text.
+
+What the six pages within the limits are: shorter on the surface, not smaller. Each shows 671
+to 697 words and keeps another 425 to 753 behind a fold. The answer comes within 60 words on all
+six; on five of the six pages past the limits it took 106 to 255. All four pages from the first
+group had a bar chart drawn from styled boxes, which the count as the sessions ran it reported
+as no picture, so the groups differ in length and in where the answer sits, not in whether there
+is a picture.
+
+Limits, each one a reason not to lean on the table:
+
+- Bare sessions read a command's source far more often than working ones do. Nine of these
+  twelve read the opener's source. Of 119 sessions on the reference host that opened a `.md` or
+  `.html` page between 2026-11-14 and 2026-11-30, 15 read its help or source before the first
+  open. In real use the help text reaches about one session in eight before the first draft, so
+  with the count off most sessions that open a page never see it.
+- The sessions were not fenced from the home folder. Two read working notes for this change and
+  three read pages left by an earlier test of a similar exercise, four runs in all. With those
+  four dropped the groups read 0 of 3, 1 of 2 and 3 of 3.
+- One model, one exercise, four runs per group, no skills, hooks or memory loaded.
+- The renderer has changed since the sessions ran it: a hand-written page's title is no longer
+  counted, and a `<figure>` or `role="img"` now counts as a picture. Every saved page was
+  counted again with the renderer as shipped and none changed sides.
+- A page that fit cost more: about 1.35 times the cost at the mean and 1.2 times the time at
+  the median, six runs each.
+
+Faults the sessions reported in what they were given, fixed in the same change. The fixes have
+not been run past an agent:
+
+- The parts list said to write Markdown with no HTML while the rule sentence says a page is
+  designed HTML. Four sessions reported the two as contradictory. The parts list now opens by
+  saying a `.md` page built from the parts is rendered to designed HTML.
+- The advice for a hand-written HTML page past a limit told its author to rewrite it as
+  Markdown. It now names the fold and the two picture marks.
+- A long big number ran into the next card, a six-step flow wrapped one word to a line, and both
+  measured as within the limits. A big number is now sized to its length and reported past 12
+  characters, a flow of five or more steps is laid out in rows, and long verdict text is set in
+  body type.
+
+Why the count is kept although it is advisory: its consumer is the agent about to open a page.
+It gates nothing. The defect it names is a page for the operator that runs long and puts the
+answer late, which is what the opener before this change produced in 4 of 4 runs here. It goes
+when the operator changes the reading target (edit `LIMITS`) or a later run shows that agents
+which measure write pages no closer to it. `tests/deliverable-blocks.test.sh` holds the blocks,
+the counting, the limits stated in the help text and the SVG filter in place.
+
 ## Deliberately not built
+
+Nothing counts what agents open. The tests above run in CI and catch the renderer or the count
+breaking; they cannot catch agents drifting, as they did from HTML to Markdown in October 2026.
+A line logged per open and a weekly count of the mix would, and is not built because nothing
+reads such a log yet. The opener does not hold a page back when it is past a limit either: it
+opens every page and the count only reports.
 
 No PreToolUse hook rewriting Write destinations. Hooks do already match the Write tool
 (`settings-guard.js` guards settings files, `auto-format.js` formats after edits), so the

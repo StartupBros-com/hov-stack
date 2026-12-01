@@ -137,6 +137,41 @@ check_tool() {
   FLAGGED=$((FLAGGED + 1))
 }
 
+# check_gh — like check_tool, but a gap younger than GH_STALE_DAYS is not a WARN.
+# gh can update unattended (an apt host with cli.github.com in unattended-upgrades'
+# origins, a mise host pinned to latest), so a fresh release needs a day or two to
+# arrive; only a release that has sat out past the grace means the path stalled. A gh
+# from install-release.sh moves only when hov-stack's pin does, so its WARN can also
+# mean that pin is waiting to merge.
+GH_STALE_DAYS=${GH_STALE_DAYS:-7}
+check_gh() {
+  local cur latest published today_s pub_s age
+  cur=$(installed_ver gh)
+  if [ -z "${cur:-}" ]; then
+    echo "gh: not installed or version unreadable — skipped"
+    return
+  fi
+  latest=$(latest_tag cli/cli)
+  published=$(latest_tag_date cli/cli)
+  today_s=$(date -u -d "${TOOL_STALENESS_TODAY:-today}" +%s 2>/dev/null)
+  pub_s=$(date -u -d "${published:-invalid}" +%s 2>/dev/null)
+  if [ -z "${latest:-}" ] || [ -z "${today_s:-}" ] || [ -z "${pub_s:-}" ]; then
+    echo "gh: $cur (latest unknown — offline or no releases)"
+    return
+  fi
+  if [ "$(printf '%s\n%s\n' "$cur" "$latest" | sort -V | tail -1)" = "$cur" ]; then
+    echo "gh: $cur — current"
+    return
+  fi
+  age=$(( (today_s - pub_s) / 86400 ))
+  if [ "$age" -lt "$GH_STALE_DAYS" ]; then
+    echo "gh: $cur (newest $latest, released $published, $age days ago) — within the $GH_STALE_DAYS-day grace"
+    return
+  fi
+  echo "WARN gh behind: $cur -> $latest, released $published ($age days ago). hov-stack install: ./setup --update (a gh still behind after it is waiting on hov-stack's pinned release); apt: run sudo apt-get update and read its errors (NO_PUBKEY = the repo's signing key rotated); mise: mise upgrade gh; brew: brew upgrade gh"
+  FLAGGED=$((FLAGGED + 1))
+}
+
 # --- checks ------------------------------------------------------------------
 
 echo "## upstream tool staleness (report-only — these 5 have no safe unattended promote path)"
@@ -187,6 +222,15 @@ if command -v cass >/dev/null 2>&1; then
 else
   echo "cass: not installed — skipped"
 fi
+
+# gh: the detector for its unattended update path stalling.
+#   defect      — OBSERVED (2026-11-30): a workstation's gh trailed releases for months
+#                 with no updater, and its apt repo's signing key had rotated, so
+#                 `apt update` refused the repo (NO_PUBKEY) in a log nobody reads.
+#                 2.106.0, which fixed seven advisories, never arrived.
+#   delete-when — gh's update path reports its own failures on every host.
+echo "## gh (updates unattended; WARN means a release older than $GH_STALE_DAYS days has not arrived)"
+check_gh
 
 # The counter harness-weekly's toast gate reads. Always emitted, even at zero.
 echo "toolstale-flagged:$FLAGGED"

@@ -1,0 +1,774 @@
+#!/usr/bin/env python3
+"""Tests for the format 3 index and the query front end of session-search.py.
+
+Everything is checked against brute-force expectations computed here from the fixture's own data: a
+reference that called the code under test would agree with it by construction. Three groups:
+
+  FrontEndTests    a tiny archive (12 Claude and 4 Codex sessions, made with session-archive.py's Archive
+                   and the real zstd), indexed by the shipped backend; every filter, aggregate, paging and
+                   output flag of `session-search.py search` against sets derived by scanning the fixture rows.
+  OperatorTests    a synthetic archive of 3,120 docs in 26 batches, so that segments merge, with one file
+                   removed; hand-written and random boolean queries (OR, AND, NOT, -x, wildcards, phrases)
+                   against a predicate written next to each query.
+  FormatTests      index format 3 itself: manifest fmt and fpw, o_vocab, the format 2 rebuild path,
+                   proximity as the default rank, and the default index folder.
+
+Time is pinned with SESSION_SEARCH_NOW; every SESSION_* variable is cleared first, so the caller's
+environment cannot change a result.
+"""
+
+import calendar
+import collections
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[1]
+SCRIPT = REPO / "scripts" / "session-search.py"
+BACKEND = REPO / "scripts" / "session-index-backend.py"
+
+_spec = importlib.util.spec_from_file_location("session_search_query_module", SCRIPT)
+S = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = S
+_spec.loader.exec_module(S)
+A = S.load_archive()
+
+NOW = calendar.timegm((2026, 11, 30, 12, 0, 0))
+TOKEN = re.compile(r"[^\W_]+")
+
+
+def setUpModule():
+    # A missing compressor must fail this suite, never skip it: the store cannot be read without zstd.
+    if A.ZSTD is None:
+        raise RuntimeError("zstd is not installed; session-search cannot be tested or run without it")
+
+
+def clean_environ(**extra):
+    """A patch of os.environ with every SESSION_* variable gone, plus `extra`. Returns the started patcher."""
+    patcher = mock.patch.dict(os.environ, clear=False)
+    patcher.start()
+    for name in [n for n in os.environ if n.startswith("SESSION_")]:
+        del os.environ[name]
+    os.environ.update(extra)
+    return patcher
+
+
+def run_backend(*args, env=None):
+    """The shipped backend as a subprocess: (exit code, stdout lines as text, stderr)."""
+    done = subprocess.run([sys.executable, "-I", "-B", str(BACKEND), *args], check=False, capture_output=True,
+                          env=os.environ if env is None else env)
+    return done.returncode, done.stdout.decode().splitlines(), done.stderr.decode()
+
+
+def query_ids(index, query, env=None, limit="100000000"):
+    code, out, err = run_backend("query", index, limit, query, "--group-by", "doc", env=env)
+    if code:
+        return None, err
+    return [json.loads(line)["id"] for line in out if line.strip()], err
+
+
+def write_docs(path, docs):
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.writelines(json.dumps(doc) + "\n" for doc in docs)
+
+
+def doc_row(i, text, file="f.jsonl", session=None):
+    return {"id": f"claude:{file}:{i}:0", "session": session or f"s{i}", "file": file, "text": text}
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t))
+
+
+class FrontEndTests(unittest.TestCase):
+    WORDS = ("heron", "weir", "kingfisher", "otter", "wagtail", "dusk", "reed", "marsh", "configure", "config",
+             "station", "nation")
+
+    @classmethod
+    def setUpClass(cls):
+        patcher = clean_environ(SESSION_SEARCH_NOW=str(NOW))
+        cls.addClassCleanup(patcher.stop)
+        cls.tmp = tempfile.mkdtemp(prefix="session-search-query-fe-", dir="/tmp")
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, True)
+        src = {a: os.path.join(cls.tmp, a) for a in ("claude", "codex", "pi", "factory")}
+        for d in src.values():
+            os.makedirs(d)
+        cls.store = os.path.join(cls.tmp, "store")
+        cls.index_dir = os.path.join(cls.tmp, "index")
+        cls.rows = []
+        cls.sessions = {}
+        rng = random.Random(5)
+        for i in range(16):
+            agent = "claude" if i < 12 else "codex"
+            cwd = ["/work/alpha", "/work/beta", "/work/gamma"][i % 3]
+            uid = f"{i:08d}-0000-4000-8000-{i:012d}"
+            start = NOW - rng.choice([3600, 7200, 86400 + 3600, 86400 * 3, 86400 * 8, 86400 * 20]) - i * 61
+            stamps = [start + 60 * n for n in range(rng.randint(2, 5))]
+            if agent == "claude":
+                key = f"proj/{uid}.jsonl"
+            else:
+                key = f"2026/11/20/rollout-2026-11-20T10-00-00-{uid}.jsonl"
+            f = f"{agent}/{key.replace('proj/', '', 1)}"
+            data = b""
+            for n, ts in enumerate(stamps):
+                text = " ".join(rng.choice(cls.WORDS) for _ in range(rng.randint(2, 6)))
+                if agent == "claude":
+                    rec = {"type": "user", "timestamp": iso(ts), "cwd": cwd,
+                           "message": {"role": "user", "content": text}}
+                else:
+                    rec = {"type": "response_item", "timestamp": iso(ts),
+                           "payload": {"type": "message", "role": "user", "content": text}}
+                    if n == 0:
+                        data += (json.dumps({"type": "session_meta", "timestamp": iso(ts),
+                                             "payload": {"cwd": cwd}}) + "\n").encode()
+                data += (json.dumps(rec) + "\n").encode()
+                cls.rows.append({"file": f, "agent": agent, "cwd": cwd, "text": text,
+                                 "tokens": set(TOKEN.findall(text))})
+            path = os.path.join(src[agent], key)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(data)
+            os.utime(path, (start, start))
+            cls.sessions[f] = {"agent": agent, "cwd": cwd, "first": stamps[0], "last": stamps[-1], "session": uid}
+        roots = [A.Root("claude", src["claude"], 1), A.Root("codex", src["codex"], 0),
+                 A.Root("pi", src["pi"], 1), A.Root("factory", src["factory"], 1)]
+        arch = A.Archive(cls.store, roots)
+        try:
+            arch.capture()
+        finally:
+            arch.close()
+        code, out, err = cls.cli("index", "--max-seconds", "0", "--max-bytes", "0")
+        assert code == 0, (code, out, err)
+
+    @classmethod
+    def cli(cls, *args, stdin=None):
+        out, err = io.StringIO(), io.StringIO()
+        old = sys.stdin
+        if stdin is not None:
+            sys.stdin = io.StringIO(stdin)
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    code = S.main(["--store", cls.store, "--index", cls.index_dir, "--backend", str(BACKEND), *args])
+                except SystemExit as e:
+                    code = e.code
+        finally:
+            sys.stdin = old
+        return code, out.getvalue(), err.getvalue()
+
+    def hits(self, *args):
+        code, out, err = self.cli("search", *args, "--limit", "0", "--group-by", "file", "--json")
+        self.assertEqual(code, 0, out + err)
+        return json.loads(out)
+
+    @staticmethod
+    def files_of(res):
+        return {h["ref"].rsplit(":", 1)[0] for h in res["hits"]}
+
+    def expect_files(self, pred, q_pred):
+        return {f for f, s in self.sessions.items()
+                if pred(s) and any(q_pred(r["tokens"]) for r in self.rows if r["file"] == f)}
+
+    def heron(self):
+        return self.expect_files(lambda s: True, lambda t: "heron" in t)
+
+    def test_baseline_and_repeatable_filters(self):
+        qp = lambda t: "heron" in t
+        base = self.heron()
+        self.assertTrue(base)
+        self.assertEqual(self.files_of(self.hits("heron")), base, "baseline: every file with a match")
+        self.assertEqual(self.files_of(self.hits("heron", "--agent", "claude", "--agent", "codex")), base,
+                         "repeatable --agent (two values = either)")
+        self.assertEqual(self.files_of(self.hits("heron", "--agent", "codex")),
+                         self.expect_files(lambda s: s["agent"] == "codex", qp), "--agent single")
+        self.assertEqual(self.files_of(self.hits("heron", "--workspace", "alpha", "--workspace", "beta")),
+                         self.expect_files(lambda s: "alpha" in s["cwd"] or "beta" in s["cwd"], qp),
+                         "repeatable --workspace")
+        got = self.hits("heron", "--agent", "claude", "--agent", "codex", "--workspace", "gamma",
+                        "--workspace", "alpha")
+        self.assertEqual(self.files_of(got), self.expect_files(lambda s: s["cwd"] in ("/work/gamma", "/work/alpha"), qp),
+                         "repeatable agent and workspace together")
+
+    def test_relative_time_flags(self):
+        qp = lambda t: "heron" in t
+        day0 = NOW - NOW % 86400
+        cases = [("--today", lambda s: s["last"] >= day0),
+                 ("--yesterday", lambda s: s["last"] >= day0 - 86400 and s["first"] <= day0 - 1),
+                 ("--week", lambda s: s["last"] >= NOW - 7 * 86400),
+                 ("--days 2", lambda s: s["last"] >= NOW - 2 * 86400)]
+        for flag, pred in cases:
+            with self.subTest(flag):
+                self.assertEqual(self.files_of(self.hits("heron", *flag.split())), self.expect_files(pred, qp))
+
+    def test_since_and_until(self):
+        qp = lambda t: "heron" in t
+        day0 = NOW - NOW % 86400
+        cases = [
+            ("--since", "-7d", lambda s: s["last"] >= NOW - 7 * 86400),
+            ("--since", "-24h", lambda s: s["last"] >= NOW - 86400),
+            ("--since", "-90m", lambda s: s["last"] >= NOW - 5400),
+            ("--since", "-1w", lambda s: s["last"] >= NOW - 604800),
+            ("--since", "yesterday", lambda s: s["last"] >= day0 - 86400),
+            ("--since", "today", lambda s: s["last"] >= day0),
+            ("--since", "now", lambda s: s["last"] >= NOW),
+            ("--since", "2026-11-25", lambda s: s["last"] >= calendar.timegm((2026, 11, 25, 0, 0, 0))),
+            ("--since", "2026-11-29T20:00:00", lambda s: s["last"] >= calendar.timegm((2026, 11, 29, 20, 0, 0))),
+            ("--until", "-7d", lambda s: s["first"] <= NOW - 7 * 86400),
+            ("--until", "yesterday", lambda s: s["first"] <= day0 - 1),
+            ("--until", "2026-11-25", lambda s: s["first"] <= calendar.timegm((2026, 11, 25, 23, 59, 59)))]
+        for flag, val, pred in cases:
+            with self.subTest(flag=flag, value=val):
+                self.assertEqual(self.files_of(self.hits("heron", flag, val)), self.expect_files(pred, qp))
+
+    def test_aggregate_counts(self):
+        want_a, want_w, want_d = collections.Counter(), collections.Counter(), collections.Counter()
+        total = 0
+        for r in self.rows:
+            if "heron" in r["tokens"] or "otter" in r["tokens"]:
+                total += 1
+                s = self.sessions[r["file"]]
+                want_a[s["agent"]] += 1
+                want_w[s["cwd"]] += 1
+                want_d[time.strftime("%Y-%m-%d", time.gmtime(s["last"]))] += 1
+        code, out, err = self.cli("search", "heron OR otter", "--aggregate", "agent,workspace,date,match_type")
+        self.assertEqual(code, 0, err)
+        got = json.loads(out)
+        ag = got["aggregations"]
+        self.assertEqual(ag["agent"], dict(want_a))
+        self.assertEqual(ag["workspace"], dict(want_w))
+        self.assertEqual(ag["date"], dict(want_d))
+        self.assertEqual(ag["match_type"], {"exact": total})
+        self.assertEqual(got["total_matches"], total)
+
+    def test_aggregate_with_filter_and_wildcard(self):
+        want = sum(1 for r in self.rows if self.sessions[r["file"]]["agent"] == "codex"
+                   and any(t.startswith("conf") for t in r["tokens"]))
+        code, out, err = self.cli("search", "conf*", "--aggregate", "agent,match_type", "--agent", "codex")
+        self.assertEqual(code, 0, err)
+        ag = json.loads(out)["aggregations"]
+        self.assertEqual(ag.get("agent"), {"codex": want} if want else {})
+        self.assertEqual(ag.get("match_type"), {"prefix": want} if want else {})
+
+    def test_aggregate_with_limit_returns_buckets_and_hits(self):
+        scan = {f for f in self.sessions
+                if any(("heron" in r["tokens"] or "otter" in r["tokens"]) for r in self.rows if r["file"] == f)}
+        code, out, err = self.cli("search", "heron OR otter", "--aggregate", "agent", "--limit", "2")
+        self.assertEqual(code, 0, err)
+        got = json.loads(out)
+        self.assertEqual(len(got["hits"]), 2)
+        self.assertIn("aggregations", got)
+        self.assertTrue(all(h["ref"].rsplit(":", 1)[0] in scan for h in got["hits"]))
+
+    def full_ranking(self):
+        code, out, err = self.cli("search", "otter OR heron", "--limit", "0", "--group-by", "file", "--json")
+        self.assertEqual(code, 0, err)
+        return [h["ref"] for h in json.loads(out)["hits"]]
+
+    def test_offset_pages_concatenate_to_the_full_ranking(self):
+        allhits = self.full_ranking()
+        pages, off = [], 0
+        while off < len(allhits):
+            code, out, err = self.cli("search", "otter OR heron", "--limit", "3", "--offset", str(off),
+                                      "--group-by", "file", "--json")
+            self.assertEqual(code, 0, err)
+            pages += [h["ref"] for h in json.loads(out)["hits"]]
+            off += 3
+        scan = {f for f in self.sessions
+                if any(("otter" in r["tokens"] or "heron" in r["tokens"]) for r in self.rows if r["file"] == f)}
+        self.assertEqual(pages, allhits)
+        self.assertGreater(len(allhits), 6)
+        self.assertEqual({h.rsplit(":", 1)[0] for h in allhits}, scan)
+
+    def test_cursor_chain_walks_the_full_ranking(self):
+        allhits = self.full_ranking()
+        pages, cur = [], None
+        for _ in range(20):
+            args = ["search", "otter OR heron", "--limit", "3", "--group-by", "file", "--json"]
+            if cur:
+                args += ["--cursor", cur]
+            code, out, err = self.cli(*args)
+            self.assertEqual(code, 0, err)
+            j = json.loads(out)
+            pages += [h["ref"] for h in j["hits"]]
+            cur = j.get("next_cursor")
+            if not cur:
+                break
+        self.assertEqual(pages, allhits)
+
+    def test_sessions_robot_format_and_sessions_from(self):
+        base = self.heron()
+        code, out, err = self.cli("search", "heron", "--limit", "0", "--group-by", "file",
+                                  "--robot-format", "sessions")
+        self.assertEqual(code, 0, err)
+        chain = [x for x in out.splitlines() if x]
+        self.assertEqual(set(chain), base, "--robot-format sessions lists one file per hit")
+        self.assertEqual(len(chain), len(base))
+
+        code, out, err = self.cli("search", "otter OR wagtail", "--limit", "0", "--group-by", "file",
+                                  "--sessions-from", "-", "--json", stdin="\n".join(chain) + "\n")
+        self.assertEqual(code, 0, err)
+        want = {f for f in base if any(("otter" in r["tokens"] or "wagtail" in r["tokens"])
+                                       for r in self.rows if r["file"] == f)}
+        self.assertEqual(self.files_of(json.loads(out)), want, "--sessions-from - restricts a second search")
+
+        lst = os.path.join(self.tmp, "list.txt")
+        listed = set(sorted(chain)[:2])
+        Path(lst).write_text("\n".join(sorted(chain)[:2]) + "\n")
+        code, out, err = self.cli("search", "otter OR wagtail OR heron", "--limit", "0", "--group-by", "file",
+                                  "--sessions-from", lst, "--json")
+        want = {f for f in listed if any(("otter" in r["tokens"] or "wagtail" in r["tokens"] or "heron" in r["tokens"])
+                                         for r in self.rows if r["file"] == f)}
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.files_of(json.loads(out)), want)
+        self.assertGreaterEqual(len(want), 1)
+
+    def test_dry_run_and_explain(self):
+        code, out, err = self.cli("search", "heron OR otter -wagtail", "--dry-run")
+        self.assertEqual(code, 0, err)
+        j = json.loads(out)
+        self.assertTrue(j["dry_run"])
+        self.assertEqual(j["explanation"]["parsed"]["structure"], "heron OR (otter AND NOT wagtail)")
+        code, out, err = self.cli("search", "heron", "--explain", "--json")
+        self.assertEqual(code, 0, err)
+        j = json.loads(out)
+        self.assertEqual(j["explanation"]["parsed"]["structure"], "heron")
+        self.assertGreater(j["count"], 0)
+
+    def line_ok(self, h):
+        f = h["source_path"]
+        # lines are numbered from 1 in the transcript (codex adds a meta line first)
+        off = 1 if self.sessions[f]["agent"] == "codex" else 0
+        own = [r for r in self.rows if r["file"] == f]
+        k = h["line_number"] - 1 - off
+        return 0 <= k < len(own) and "heron" in own[k]["tokens"]
+
+    def test_fields_select_keys_and_values(self):
+        code, out, err = self.cli("search", "heron", "--json", "--limit", "0", "--group-by", "file",
+                                  "--fields", "source_path,line_number,agent")
+        self.assertEqual(code, 0, err)
+        hs = json.loads(out)["hits"]
+        for h in hs:
+            self.assertEqual(set(h), {"source_path", "line_number", "agent"})
+            self.assertEqual(h["agent"], self.sessions[h["source_path"]]["agent"])
+            self.assertTrue(self.line_ok(h), h)
+        self.assertEqual({h["source_path"] for h in hs}, self.heron())
+
+    def test_fields_minimal(self):
+        code, out, err = self.cli("search", "heron", "--json", "--limit", "0", "--group-by", "file",
+                                  "--fields", "minimal")
+        self.assertEqual(code, 0, err)
+        for h in json.loads(out)["hits"]:
+            self.assertEqual(set(h), {"source_path", "line_number", "agent", "source_id", "conversation_id"})
+            self.assertEqual(h["conversation_id"], self.sessions[h["source_path"]]["session"])
+            self.assertTrue(self.line_ok(h), h)
+
+    def test_max_content_length_highlight_timeout_meta_jsonl(self):
+        code, out, err = self.cli("search", "heron", "--json", "--max-content-length", "6")
+        self.assertEqual(code, 0, err)
+        hs = json.loads(out)["hits"]
+        code, out, err = self.cli("search", "heron", "--json")
+        full = {x["ref"]: x["preview"] for x in json.loads(out)["hits"]}
+        for x in hs:
+            long = len(full[x["ref"]]) > 6
+            self.assertEqual(x["preview"], full[x["ref"]][:3] + "..." if long else full[x["ref"]])
+            self.assertEqual(bool(x.get("preview_truncated")), long)
+        self.assertTrue(any(x.get("preview_truncated") for x in hs))
+
+        code, out, err = self.cli("search", "heron", "--json", "--highlight")
+        self.assertEqual(code, 0, err)
+        hs = json.loads(out)["hits"]
+        self.assertTrue(hs)
+        self.assertTrue(all("**heron**" in x["preview"] for x in hs), hs[:2])
+
+        code, out, err = self.cli("search", "heron", "--json", "--timeout", "1")
+        self.assertEqual(code, 0, err)
+        self.assertIs(json.loads(out).get("timed_out"), True, "--timeout 1 ms is a timed_out result, not a failure")
+
+        code, out, err = self.cli("search", "heron", "--json", "--timeout", "600000")
+        j = json.loads(out)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(j.get("timed_out"))
+        self.assertGreater(j["count"], 0)
+
+        code, out, err = self.cli("search", "heron", "--json", "--robot-meta", "--request-id", "abc")
+        j = json.loads(out)
+        self.assertEqual(j["_meta"]["request_id"], "abc")
+        self.assertIn("elapsed_ms", j["_meta"])
+
+        code, out, err = self.cli("search", "heron", "--robot-format", "jsonl", "--limit", "2")
+        self.assertEqual(code, 0, err)
+        lines = out.strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(all("session" in json.loads(x) for x in lines))
+
+    def test_plain_json_keys_unchanged(self):
+        code, out, err = self.cli("search", "heron", "--json")
+        self.assertEqual(code, 0, err)
+        j = json.loads(out)
+        self.assertEqual(set(j), {"query", "count", "hits"})
+        self.assertEqual(set(j["hits"][0]), {"session", "agent", "workspace", "ref", "stream", "version", "line",
+                                             "block", "last_active", "preview"})
+
+
+BASE = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "theta", "iota", "kappa", "lambda", "sigma", "omega",
+        "config", "configure", "configured", "reconfig", "cfgfile", "tion", "nation", "station", "relation", "ration",
+        "deploy", "deployment", "deployed", "redeploy", "x1", "x2", "x12", "foo", "foobar", "barfoo", "bar", "baz",
+        "unicodeé", "日本語", "naïve", "q", "qq", "zz9"]
+
+
+def has_phrase(toks, ph):
+    n = len(ph)
+    return any(toks[i:i + n] == ph for i in range(len(toks) - n + 1))
+
+
+def wild(pattern):
+    rx = re.compile("^" + ".*".join(re.escape(x) for x in pattern.split("*")) + "$")
+    return lambda tokens: any(rx.match(t) for t in tokens)
+
+
+# Query builders return (query text, predicate over a doc's token list), so a query and its meaning are
+# written together and the reference never touches the backend.
+def term(w):
+    return (w, lambda t, w=w: w in t)
+
+
+def phrase(ws):
+    return ('"' + " ".join(ws) + '"', lambda t, ws=ws: has_phrase(t, ws))
+
+
+def wc(p):
+    f = wild(p)
+    return (p, lambda t, f=f: f(set(t)))
+
+
+def OR(*xs):
+    return (" OR ".join(x[0] for x in xs), lambda t, xs=xs: any(x[1](t) for x in xs))
+
+
+def AND(*xs):
+    return (" ".join(x[0] for x in xs), lambda t, xs=xs: all(x[1](t) for x in xs))
+
+
+def paren(x):
+    return ("(" + x[0] + ")", x[1])
+
+
+def NOT(x):
+    return ("-" + x[0], lambda t, x=x: not x[1](t))
+
+
+FIXED = [
+    OR(term("alpha"), term("beta")),
+    ("alpha beta OR gamma delta", lambda t: ("alpha" in t and "beta" in t) or ("gamma" in t and "delta" in t)),
+    ("alpha NOT beta", lambda t: "alpha" in t and "beta" not in t),
+    ("alpha -beta", lambda t: "alpha" in t and "beta" not in t),
+    ("-beta alpha", lambda t: "alpha" in t and "beta" not in t),
+    ("alpha AND beta", lambda t: "alpha" in t and "beta" in t),
+    ("alpha OR beta -gamma", lambda t: "alpha" in t or ("beta" in t and "gamma" not in t)),
+    ("(alpha OR beta) gamma", lambda t: ("alpha" in t or "beta" in t) and "gamma" in t),
+    ("(alpha OR beta) -gamma", lambda t: ("alpha" in t or "beta" in t) and "gamma" not in t),
+    ("alpha -(beta OR gamma)", lambda t: "alpha" in t and not ("beta" in t or "gamma" in t)),
+    ('alpha -"beta gamma"', lambda t: "alpha" in t and not has_phrase(t, ["beta", "gamma"])),
+    ('"alpha beta" OR "gamma delta"', lambda t: has_phrase(t, ["alpha", "beta"]) or has_phrase(t, ["gamma", "delta"])),
+    ('"alpha beta" -gamma', lambda t: has_phrase(t, ["alpha", "beta"]) and "gamma" not in t),
+    ("conf*", lambda t: any(x.startswith("conf") for x in t)),
+    ("config*", lambda t: any(x.startswith("config") for x in t)),
+    ("*tion", lambda t: any(x.endswith("tion") for x in t)),
+    ("*ratio*", lambda t: any("ratio" in x for x in t)),
+    ("re*ig", lambda t: any(x.startswith("re") and x.endswith("ig") for x in t)),
+    ("dep* alpha", lambda t: any(x.startswith("dep") for x in t) and "alpha" in t),
+    ("dep* OR conf*", lambda t: any(x.startswith(("dep", "conf")) for x in t)),
+    ("dep* -redeploy", lambda t: any(x.startswith("dep") for x in t) and "redeploy" not in t),
+    ("foo* -bar*", lambda t: any(x.startswith("foo") for x in t) and not any(x.startswith("bar") for x in t)),
+    ("x1*", lambda t: any(x.startswith("x1") for x in t)),
+    ("unicode*", lambda t: any(x.startswith("unicode") for x in t)),
+    ("日*", lambda t: any(x.startswith("日") for x in t)),
+    ("alpha OR", lambda t: "alpha" in t),
+    ("zzzznotthere OR alpha", lambda t: "alpha" in t),
+    ("zzzznot*", lambda t: False),
+    ("alpha zzzznotthere", lambda t: False),
+    ("alpha OR NOT beta", lambda t: "alpha" in t or "beta" not in t),
+    ("alpha NOT OR beta", lambda t: "alpha" in t or "beta" in t),
+    ("alpha -", lambda t: "alpha" in t),
+    ("(alpha beta", lambda t: "alpha" in t and "beta" in t),
+    ("alpha) beta", lambda t: "alpha" in t and "beta" in t),
+    ("alpha OR OR beta", lambda t: "alpha" in t or "beta" in t),
+    ("AND alpha", lambda t: "alpha" in t),
+]
+
+# Lowercase and/or/not are ordinary words unless SESSION_OPS_UPPERCASE_ONLY=0 (the cass-compatible mode).
+LOWERCASE = [
+    ("alpha not beta", lambda t: "alpha" in t and "beta" not in t),
+    ("alpha or beta", lambda t: "alpha" in t or "beta" in t),
+    ("alpha not", lambda t: "alpha" in t),
+]
+
+
+class OperatorTests(unittest.TestCase):
+    SEED = 1
+    NRAND = 300
+
+    @classmethod
+    def setUpClass(cls):
+        patcher = clean_environ()
+        cls.addClassCleanup(patcher.stop)
+        cls.tmp = tempfile.mkdtemp(prefix="session-search-query-ops-", dir="/tmp")
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, True)
+        cls.rng = random.Random(cls.SEED)
+        cls.env = dict(os.environ, SESSION_RANK="bm25")
+        cls.idx = os.path.join(cls.tmp, "idx")
+        docs = []
+        files = [f"f{k:02d}.jsonl" for k in range(30)]
+        for b in range(26):
+            batch = []
+            for _ in range(120):
+                i = len(docs)
+                n = cls.rng.randint(1, 14)
+                toks = [BASE[min(int(cls.rng.expovariate(0.09)), len(BASE) - 1)] for _ in range(n)]
+                f = files[cls.rng.randrange(len(files))]
+                sep = cls.rng.choice([" ", ", ", "-", ". "])
+                d = {"id": f"claude:{f}:{i}:0", "session": f"s{cls.rng.randrange(40)}", "file": f,
+                     "text": sep.join(toks)}
+                docs.append((d, toks))
+                batch.append(d)
+            p = os.path.join(cls.tmp, f"b{b}.jsonl")
+            write_docs(p, batch)
+            code, _out, err = run_backend("build" if b == 0 else "update", p, cls.idx, env=cls.env)
+            assert code == 0, err
+        removed = {files[3]}
+        rm = os.path.join(cls.tmp, "rm.txt")
+        Path(rm).write_text("\n".join(removed) + "\n")
+        code, _out, err = run_backend("remove", cls.idx, rm, env=cls.env)
+        assert code == 0, err
+        cls.live = [(d, t) for d, t in docs if d["file"] not in removed]
+
+    @classmethod
+    def gen_leaf(cls):
+        rng = cls.rng
+        r = rng.random()
+        if r < 0.45:
+            return term(rng.choice(BASE[:30]))
+        if r < 0.65:
+            return phrase([rng.choice(BASE[:14]) for _ in range(2)])
+        pre = rng.choice(BASE[:30])
+        k = rng.randint(1, min(4, len(pre)))
+        kind = rng.random()
+        if kind < 0.6:
+            return wc(pre[:k] + "*")
+        if kind < 0.8:
+            return wc("*" + pre[-k:])
+        return wc("*" + pre[:k] + "*")
+
+    @classmethod
+    def gen(cls, depth=0):
+        rng = cls.rng
+        if depth >= 2 or rng.random() < 0.3:
+            return cls.gen_leaf()
+        r = rng.random()
+        xs = [cls.gen(depth + 1) for _ in range(rng.randint(2, 3))]
+        if r < 0.4:
+            return paren(OR(*xs))
+        if r < 0.7:
+            return AND(*[paren(x) if " OR " in x[0] else x for x in xs])
+        pos = cls.gen(depth + 1)
+        neg = cls.gen_leaf() if rng.random() < 0.7 else paren(OR(cls.gen_leaf(), cls.gen_leaf()))
+        return AND(paren(pos) if " OR " in pos[0] else pos, NOT(neg))
+
+    def check_cases(self, cases, env=None):
+        nonempty = 0
+        for q, pred in cases:
+            with self.subTest(query=q):
+                got, err = query_ids(self.idx, q, env=env or self.env)
+                self.assertIsNotNone(got, err[-200:])
+                want = {d["id"] for d, t in self.live if pred(t)}
+                nonempty += bool(want)
+                self.assertEqual(len(got), len(set(got)), "a doc was listed twice")
+                self.assertEqual(set(got), want)
+        return nonempty
+
+    def test_every_segment_has_a_vocabulary_and_merges_ran(self):
+        man = json.loads(Path(self.idx, "manifest.json").read_text())
+        self.assertTrue(man["segments"])
+        self.assertLess(len(man["segments"]), 26, "26 batches were built, so segments must have merged")
+        self.assertTrue(all(s.get("o_vocab") for s in man["segments"]))
+
+    def test_fixed_queries(self):
+        self.assertEqual(len(FIXED) + len(LOWERCASE), 39)
+        nonempty = self.check_cases(FIXED)
+        self.assertGreater(nonempty, len(FIXED) // 2, "most reference sets must be non-empty or the test proves little")
+
+    def test_lowercase_operators_in_the_cass_compatible_mode(self):
+        env = dict(self.env, SESSION_OPS_UPPERCASE_ONLY="0")
+        self.check_cases(LOWERCASE, env=env)
+        self.check_cases(FIXED, env=env)
+
+    def test_fixed_queries_under_default_proximity_rank(self):
+        env = {k: v for k, v in self.env.items() if k != "SESSION_RANK"}
+        self.check_cases(FIXED, env=env)
+
+    def test_random_queries(self):
+        # generated after the corpus, from the same seeded generator, so the set is the same on every run
+        cases = [self.gen() for _ in range(self.NRAND)]
+        nonempty = self.check_cases(cases)
+        self.assertGreater(nonempty, self.NRAND // 2)
+
+
+class FormatTests(unittest.TestCase):
+    def setUp(self):
+        patcher = clean_environ()
+        self.addCleanup(patcher.stop)
+        self.tmp = tempfile.mkdtemp(prefix="session-search-query-fmt-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.index = os.path.join(self.tmp, "index")
+        os.makedirs(self.index)
+
+    def build(self, docs, env=None):
+        path = os.path.join(self.tmp, "docs.jsonl")
+        write_docs(path, docs)
+        code, _out, err = run_backend("build", path, self.index, env=env)
+        self.assertEqual(code, 0, err)
+
+    def manifest(self):
+        return json.loads(Path(self.index, "manifest.json").read_text())
+
+    def test_fresh_index_is_format_3_with_two_byte_fingerprints_and_vocabularies(self):
+        self.build([doc_row(1, "the heron waits by the weir"), doc_row(2, "a kingfisher dives at dusk")])
+        man = self.manifest()
+        self.assertEqual(man["fmt"], 3)
+        self.assertEqual(man["fpw"], 2)
+        self.assertTrue(man["segments"])
+        for seg in man["segments"]:
+            self.assertTrue(seg.get("o_vocab"), seg)
+        self.assertEqual(run_backend("check", self.index)[0], 0)
+
+    def test_one_byte_fingerprints_at_first_build_still_answer_phrases(self):
+        env = dict(os.environ, SESSION_FWD_BYTES="1")
+        self.build([doc_row(1, "alpha beta gamma"), doc_row(2, "beta alpha gamma"), doc_row(3, "gamma alpha")], env=env)
+        self.assertEqual(self.manifest()["fpw"], 1)
+        # the build's byte width is recorded, so a later query without the variable still reads it
+        for e in (env, dict(os.environ)):
+            got, err = query_ids(self.index, '"alpha beta"', env=e)
+            self.assertEqual(got, ["claude:f.jsonl:1:0"], err)
+            got, err = query_ids(self.index, '"beta alpha"', env=e)
+            self.assertEqual(got, ["claude:f.jsonl:2:0"], err)
+
+    def test_format_2_folder_is_stale_and_index_rebuilds_it(self):
+        self.build([doc_row(1, "the heron waits")])
+        man = self.manifest()
+        man["fmt"] = 2
+        Path(self.index, "manifest.json").write_text(json.dumps(man))
+        code, _out, err = run_backend("check", self.index)
+        self.assertEqual(code, 4, err)
+
+        store = os.path.join(self.tmp, "store")
+        src = {a: os.path.join(self.tmp, "src-" + a) for a in ("claude", "codex", "pi", "factory")}
+        for d in src.values():
+            os.makedirs(d)
+        line = {"type": "user", "timestamp": "2026-11-20T10:00:00.000Z", "cwd": "/work/alpha",
+                "message": {"role": "user", "content": "how do we rotate the heron key"}}
+        Path(src["claude"], "proj").mkdir()
+        Path(src["claude"], "proj", "11111111-1111-4111-8111-111111111111.jsonl").write_text(json.dumps(line) + "\n")
+        roots = [A.Root("claude", src["claude"], 1), A.Root("codex", src["codex"], 0),
+                 A.Root("pi", src["pi"], 1), A.Root("factory", src["factory"], 1)]
+        arch = A.Archive(store, roots)
+        try:
+            arch.capture()
+        finally:
+            arch.close()
+        front = os.path.join(self.tmp, "front")
+
+        def cli(*args):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = S.main(["--store", store, "--index", front, "--backend", str(BACKEND), *args])
+            return code, out.getvalue(), err.getvalue()
+
+        code, out, err = cli("index", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["rebuilt"], 0)
+        manifest_path = Path(front, "backend", "manifest.json")
+        man = json.loads(manifest_path.read_text())
+        self.assertEqual(man["fmt"], 3)
+        man["fmt"] = 2
+        manifest_path.write_text(json.dumps(man))
+        self.assertEqual(run_backend("check", os.path.join(front, "backend"))[0], 4)
+        code, out, err = cli("index", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["rebuilt"], 1)
+        self.assertEqual(json.loads(manifest_path.read_text())["fmt"], 3)
+        code, out, err = cli("search", "heron", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["count"], 1)
+
+    def test_default_rank_is_proximity_and_bm25_is_selectable(self):
+        # NEAR has the two words adjacent but sits in a long doc; FAR has them 45 tokens apart in a short one.
+        # BM25 prefers the shorter doc; proximity must put the adjacent pair first.
+        filler = " ".join(f"pad{n}" for n in range(120))
+        near = "lantern ember " + filler
+        far = "lantern " + " ".join(f"fill{n}" for n in range(45)) + " ember"
+        docs = [doc_row(1, near, session="near"), doc_row(2, far, session="far")]
+        docs += [doc_row(10 + n, f"lantern lamp{n}", session=f"x{n}") for n in range(6)]
+        docs += [doc_row(30 + n, f"ember coal{n}", session=f"y{n}") for n in range(6)]
+        self.build(docs)
+        prox, err = query_ids(self.index, "lantern ember")
+        self.assertIsNotNone(prox, err)
+        bm25, err = query_ids(self.index, "lantern ember", env=dict(os.environ, SESSION_RANK="bm25"))
+        self.assertIsNotNone(bm25, err)
+        near_id, far_id = "claude:f.jsonl:1:0", "claude:f.jsonl:2:0"
+        self.assertEqual(set(prox), {near_id, far_id})
+        self.assertEqual(prox[0], near_id, "default ranking puts the adjacent pair first")
+        self.assertEqual(bm25[0], far_id, "BM25 ranks the shorter doc first")
+        self.assertNotEqual(prox, bm25)
+        explicit, _ = query_ids(self.index, "lantern ember", env=dict(os.environ, SESSION_RANK="prox"))
+        self.assertEqual(explicit, prox)
+
+    def test_lowercase_and_or_not_are_words_by_default(self):
+        self.build([doc_row(1, "salt or pepper"), doc_row(2, "salt pepper"), doc_row(3, "pepper and salt"),
+                    doc_row(4, "salt"), doc_row(5, "pepper"), doc_row(6, "not salt or pepper")])
+
+        def ids(q, **env):
+            got, err = query_ids(self.index, q, env=dict(os.environ, **env))
+            self.assertIsNotNone(got, err)
+            return {int(i.split(":")[2]) for i in got}
+
+        self.assertEqual(ids("salt or pepper"), {1, 6}, "or is a word that must be in the doc, with salt and pepper")
+        self.assertEqual(ids("salt OR pepper"), {1, 2, 3, 4, 5, 6})
+        self.assertEqual(ids("pepper and salt"), {3})
+        self.assertEqual(ids("salt AND pepper"), {1, 2, 3, 6})
+        self.assertEqual(ids("not salt"), {6})
+        self.assertEqual(ids("salt NOT pepper"), {4})
+        self.assertEqual(ids("salt or pepper", SESSION_OPS_UPPERCASE_ONLY="0"), {1, 2, 3, 4, 5, 6})
+        self.assertEqual(ids("salt not pepper", SESSION_OPS_UPPERCASE_ONLY="0"), {4})
+
+    def test_default_index_folder(self):
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": "/tmp/xdg-data-for-test"}):
+            os.environ.pop("SESSION_SEARCH_DIR", None)
+            got = S.default_index()
+            self.assertEqual(got, "/tmp/xdg-data-for-test/session-search-fmt3")
+            self.assertTrue(got.endswith("session-search-fmt3"))
+            os.environ.pop("XDG_DATA_HOME")
+            self.assertTrue(S.default_index().endswith("/.local/share/session-search-fmt3"))
+            os.environ["SESSION_SEARCH_DIR"] = "/tmp/elsewhere-for-test"
+            self.assertEqual(S.default_index(), "/tmp/elsewhere-for-test")
+
+    def test_help_names_the_default_index_folder(self):
+        folder = "${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3"
+        self.assertIn("Index: $SESSION_SEARCH_DIR, else " + folder + ".", S.__doc__)
+        index_help = next(a.help for a in S.build_parser()._actions if a.dest == "index")
+        self.assertIn(folder + ")", index_help)
+
+
+if __name__ == "__main__":
+    unittest.main()

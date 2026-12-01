@@ -15,6 +15,11 @@ import {
   assertSingleLinkRegularFile,
   writeNarratedTextAtomically,
 } from '../narrated-files';
+import {
+  checkNarrationLoudness,
+  measureRenderLoudness,
+  narrationLoudnessRow,
+} from '../narration-loudness';
 import type { RecordedResolvedManifest } from '../recorded-contracts';
 import {
   assertRecordedPublicAsset,
@@ -22,6 +27,14 @@ import {
   isGeneratedRecordedSnapshotName,
   prepareRecordedVerificationOutput,
 } from '../recorded-files';
+import {
+  type FrameChecks,
+  findEmptyCaptionSlots,
+  getFrameCheckFailures,
+  getFrameCheckRows,
+  isEmptyFrame,
+  readRenderFrameGray,
+} from '../recorded-frame-checks';
 import { loadValidatedRecordedManifest } from '../recorded-manifest';
 import {
   type FrameMatchResult,
@@ -30,6 +43,7 @@ import {
   assertRecordedDurationMatches,
   assertRecordedSamplePlanWithinBounds,
   buildRecordedSamplePlan,
+  frameSeekMs,
   measureFrameMatches,
   frameMatchBlurSigma,
   frameMatchNeighbourMargin,
@@ -50,11 +64,14 @@ Usage:
 
 Outputs are fixed to the same run's out/recorded directory: VERIFY.md, snapshots/, and a
 contact sheet. The verifier checks provenance, the normalized sources, H264/yuv420p, the
-48kHz audio stream, the decoded frame count and duration, and then compares the pixels of
+48kHz audio stream, the decoded frame count and duration, the loudness of the whole mix when a
+track has role "narration" (-16 +/- 1.5 LUFS integrated, true peak at most -1.0 dBTP), and then compares the pixels of
 every clip against the exact source frame the plan says it shows (SSIM of the blurred gray
 images at 20, 50 and 80 percent of each clip). A mismatch fails. A probe proves timing only
 when it beats distinct source frames immediately before and after the expected frame.
-Otherwise timing is reported as "timing not proven" (timingProven: false).
+Otherwise timing is reported as "timing not proven" (timingProven: false). It also fails a render whose first or last frame is a flat background (open
+on content, hold content on the last frame) and a manifest that leaves an empty caption slot
+(a gap over one frame and under one second between two captions of one scene).
 `;
 
 const recordedFilePrefix = 'recorded-tour';
@@ -100,7 +117,9 @@ function formatSsim(value: number) {
 function buildReport({
   contactSheet,
   failures,
+  frameChecks,
   frameMatches,
+  loudnessRow,
   manifest,
   manifestPath,
   ocr,
@@ -109,7 +128,9 @@ function buildReport({
 }: {
   contactSheet: string;
   failures: readonly string[];
+  frameChecks: FrameChecks;
   frameMatches: readonly FrameMatchResult[];
+  loudnessRow: string;
   manifest: RecordedResolvedManifest;
   manifestPath: string;
   ocr: OcrResult;
@@ -204,11 +225,16 @@ ${failures.map((failure) => `- **Failure:** ${escapeMarkdownCell(failure)}`).joi
 | Video codec | ${verified.video.codec} |
 | Dimensions | ${verified.video.width}x${verified.video.height} |
 | Pixel format | ${verified.video.pixelFormat} |
+| Colour | BT.709, limited range, tagged |
 | Frame rate (manifest) | ${fps} |
 | Decoded frames | ${verified.video.frameCount} (expected ${manifest.durationFrames}) |
 | Render duration | ${verified.video.durationSeconds.toFixed(3)}s (expected ${(manifest.durationMs / 1_000).toFixed(3)}s) |
 | Audio codec | ${verified.audio.codec} |
 | Audio sample rate | ${verified.audio.sampleRate} |
+${getFrameCheckRows(frameChecks)
+  .map(([check, observed]) => `| ${check} | ${escapeMarkdownCell(observed)} |`)
+  .join('\n')}
+${loudnessRow}
 
 ## Scenes
 
@@ -395,10 +421,37 @@ async function main() {
     }
   }
 
+  const { fps } = manifest.canvas;
+  const frameChecks: FrameChecks = {
+    firstFrameEmpty: isEmptyFrame(
+      readRenderFrameGray(inputPath, frameSeekMs(0, fps)),
+    ),
+    lastFrameEmpty: isEmptyFrame(
+      readRenderFrameGray(
+        inputPath,
+        frameSeekMs(manifest.durationFrames - 1, fps),
+      ),
+    ),
+    captionSlotFailures: findEmptyCaptionSlots(manifest),
+  };
+  failures.push(...getFrameCheckFailures(frameChecks));
+  let loudnessRow: string;
+  try {
+    loudnessRow = narrationLoudnessRow(
+      checkNarrationLoudness(manifest, () => measureRenderLoudness(inputPath)),
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    failures.push(message);
+    loudnessRow = `| Narration loudness | FAILED: ${escapeMarkdownCell(message)} |`;
+  }
+
   const report = buildReport({
     contactSheet: extracted.contactSheet,
     failures,
+    frameChecks,
     frameMatches,
+    loudnessRow,
     manifest,
     manifestPath,
     ocr,

@@ -322,7 +322,7 @@ test('rejects a future-dated cache instead of pinning stale provenance', () => {
   try {
     const sessionId = 'session-123';
     fs.writeFileSync(
-      path.join(f.dir, `better-ccflare-route-${cacheKey(sessionId)}.json`),
+      path.join(f.dir, `hov-router-route-${cacheKey(sessionId)}.json`),
       JSON.stringify({
         at: Date.now() + 86_400_000,
         data: { status: 'known', account: { name: 'stale-account' } },
@@ -356,7 +356,7 @@ test('an oversized cache file is ignored, not parsed', () => {
   const f = fixture();
   try {
     fs.writeFileSync(
-      path.join(f.dir, `better-ccflare-route-${cacheKey('session-123')}.json`),
+      path.join(f.dir, `hov-router-route-${cacheKey('session-123')}.json`),
       'x'.repeat(70000),
     );
     assert.match(runStatusline(f, 'gpt'), /● acct-a/);
@@ -522,7 +522,7 @@ test('an old reply remains explicitly historical after a newer user turn', () =>
 test('last session route age comes from recordedAt, never the five-second fetch cache', () => {
   const f = fixture();
   try {
-    const cache = path.join(f.dir, `better-ccflare-route-${cacheKey('session-123')}.json`);
+    const cache = path.join(f.dir, `hov-router-route-${cacheKey('session-123')}.json`);
     fs.writeFileSync(cache, JSON.stringify({
       at: Date.now(),
       data: {
@@ -544,7 +544,7 @@ test('missing, invalid and future observation timestamps never imply freshness',
   for (const timestamp of [undefined, null, 'invalid', '2026-01-01T00:00:00Z', 0, -1, Date.now() + 86_400_000]) {
     const f = fixture();
     try {
-      fs.writeFileSync(path.join(f.dir, `better-ccflare-route-${cacheKey('session-123')}.json`), JSON.stringify({
+      fs.writeFileSync(path.join(f.dir, `hov-router-route-${cacheKey('session-123')}.json`), JSON.stringify({
         at: Date.now(), data: { status: 'known', account: { name: 'fixture', recordedAt: timestamp } },
       }));
       const transcript = writeTranscript(f, [assistant('gpt-6.1-sol', { timestamp })]);
@@ -592,8 +592,7 @@ const LATE = Date.UTC(2026, 9, 7, 23, 30);
 
 // Something to shed on every row: a remapped reply, a cold cache, a long path,
 // a six-window account, two quota windows and a PR.
-function crowdedRun(f, env = {}) {
-  const transcript = writeTranscript(f, [assistant('claude-opus-5-5')]);
+function crowdedRun(f, env = {}, transcript = writeTranscript(f, [assistant('claude-opus-5-5')])) {
   return runStatusline(f, 'manywindows', { transcript, modelId: 'claude-sonnet-5-5', env, payload: {
     model: { display_name: 'Sonnet 5.5', id: 'claude-sonnet-5-5' },
     effort: { level: 'xhigh' },
@@ -1440,5 +1439,210 @@ test('a cached PR state this renderer does not know draws as unknown, never as a
     fs.writeFileSync(stateFile(f), JSON.stringify({ at: Date.now(), states }));
     const current = runStatusline(f, 'unavailable', { raw: true, payload: { pr: { number: 2, url: prUrl(2), review_state: 'pending' } } });
     assert.strictEqual(lineOf(plain(current), 2), 'PR #2 waiting · #3 │ session-', JSON.stringify(states));
+  }
+}));
+
+// ---- compaction count (pr-links.mjs scanTranscript, local-statusline.mjs row 1) ----
+
+// The record Claude Code writes to the transcript each time it compacts.
+const boundary = (extra = {}) => ({ type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'auto' }, ...extra });
+const boundaries = (n) => Array.from({ length: n }, () => boundary());
+const jsonl = (records) => records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+const linksFile = (f) => path.join(f.env.STATUSLINE_PR_CACHE_DIR, `links-${createHash('sha256').update('session-123').digest('hex').slice(0, 24)}.json`);
+// Each run reads its own file: the reader resumes a path from its saved offset,
+// so rewriting one file in place would be read from the middle.
+let compactedFiles = 0;
+function compactedRun(f, records, opts = {}) {
+  const transcript = path.join(f.dir, `compacted-${compactedFiles++}.jsonl`);
+  fs.writeFileSync(transcript, jsonl(records));
+  return lineOf(runStatusline(f, 'unavailable', { ...opts, transcript }), 0);
+}
+
+test('a conversation that was never compacted draws no count, whatever else its transcript holds', () => withFixture((f) => {
+  const turns = [{ type: 'user', message: { content: 'fixture' } }];
+  const base = compactedRun(f, turns);
+  assert.strictEqual(base, 'ctx █░░░░░░░ 12% 5.0k │ Opus 5');
+  // a subagent's compaction, a message that quotes the record, and records
+  // that only share its words are not this conversation being compacted
+  assert.strictEqual(compactedRun(f, [
+    ...turns,
+    boundary({ isSidechain: true }),
+    { type: 'user', message: { content: JSON.stringify(boundary()) } },
+    { type: 'progress', subtype: 'compact_boundary' },
+    { type: 'system', subtype: 'compact_boundary_started' },
+    { type: 'system', subtype: 'note', text: 'compact_boundary' },
+  ]), base);
+  assert.strictEqual(compactedRun(f, [...turns, boundary()]), 'ctx █░░░░░░░ 12% 5.0k │ compacted 1× │ Opus 5');
+}));
+
+test('the count is gray below the warning level, orange from it, and red beside "start fresh" from the fresh level', () => withFixture((f) => {
+  for (const [n, colour] of [[1, 244], [9, 244], [10, 214], [19, 214], [20, 203], [45, 203]]) {
+    const raw = compactedRun(f, boundaries(n), { raw: true });
+    assert.ok(raw.includes(`\x1b[38;5;244mcompacted\x1b[0m \x1b[38;5;${colour}m${n}×\x1b[0m`), `${n}: ${JSON.stringify(raw)}`);
+    assert.strictEqual(plain(raw), `ctx █░░░░░░░ 12% 5.0k │ compacted ${n}×${n >= 20 ? ' · start fresh' : ''} │ Opus 5`);
+    assert.strictEqual(raw.includes('\x1b[1;38;5;203mstart fresh\x1b[0m'), n >= 20, `${n}: ${JSON.stringify(raw)}`);
+  }
+}));
+
+test('STATUSLINE_COMPACT_WARN and STATUSLINE_COMPACT_FRESH move the levels, and a value that is not a positive count is ignored', () => withFixture((f) => {
+  const row = (n, env) => compactedRun(f, boundaries(n), { raw: true, env });
+  const moved = { STATUSLINE_COMPACT_WARN: '2', STATUSLINE_COMPACT_FRESH: '3' };
+  assert.ok(row(1, moved).includes('\x1b[38;5;244m1×'));
+  assert.ok(row(2, moved).includes('\x1b[38;5;214m2×'));
+  assert.ok(!plain(row(2, moved)).includes('start fresh'));
+  assert.ok(plain(row(3, moved)).includes('compacted 3× · start fresh'));
+  // a fresh level set below the warning level is raised to it
+  const crossed = { STATUSLINE_COMPACT_WARN: '5', STATUSLINE_COMPACT_FRESH: '2' };
+  assert.ok(row(4, crossed).includes('\x1b[38;5;244m4×'));
+  assert.ok(plain(row(5, crossed)).includes('compacted 5× · start fresh'));
+  const unset = row(10, {});
+  assert.ok(unset.includes('\x1b[38;5;214m10×'));
+  for (const bad of ['', '0', '-3', 'abc', '2.5', ' 2', '1e2', '9999999'])
+    assert.strictEqual(row(10, { STATUSLINE_COMPACT_WARN: bad, STATUSLINE_COMPACT_FRESH: bad }), unset, JSON.stringify(bad));
+}));
+
+// A line longer than a 256 KiB piece of the older part, and shorter than the
+// 1 MiB piece read at the end.
+const longLine = () => ({ type: 'user', message: { content: 'x'.repeat(700000) } });
+const countRow = (count) => `ctx █░░░░░░░ 12% 5.0k │ ${count ? `compacted ${count} │ ` : ''}Opus 5`;
+// Render until the count is exact. Every row on the way is a lower bound that
+// never falls and never passes the exact count.
+function settle(render, exact) {
+  for (let i = 1, low = 0; i <= 24; i++) {
+    const line = render();
+    if (line === countRow(`${exact}×`)) return i;
+    const n = line === countRow('') ? 0 : Number(line.split('compacted ')[1]?.split('+× ')[0]);
+    assert.ok(Number.isInteger(n) && n >= low && n <= exact && line === countRow(n ? `${n}+×` : ''), `render ${i}: ${line}`);
+    low = n;
+  }
+  assert.fail(`no exact count of ${exact} after 24 renders`);
+}
+
+test('a transcript too large for one render shows a lower bound marked with a plus, then the exact count', () => withFixture((f) => {
+  const row = (transcript, env, sessionId) => lineOf(runStatusline(f, 'unavailable', { transcript, env, sessionId }), 0);
+  // STATUSLINE_TRANSCRIPT_SCAN_MS=0 reads one piece per render
+  const piecewise = { STATUSLINE_TRANSCRIPT_SCAN_MS: '0' };
+  const long = path.join(f.dir, 'long.jsonl');
+  fs.writeFileSync(long, jsonl([boundary(), boundary(), longLine(), longLine(), boundary()]));
+  // the first piece ends inside a line: the two records before it are a lower
+  // bound, not the count
+  assert.strictEqual(row(long, piecewise), countRow('2+×'));
+  assert.ok(settle(() => row(long, piecewise), 3) > 1);
+  assert.strictEqual(row(long, piecewise), countRow('3×'));
+  fs.appendFileSync(long, jsonl([boundary()]));
+  assert.strictEqual(row(long, piecewise), countRow('4×'));
+  // with time to spend, a render reads the whole file
+  assert.strictEqual(row(long, { STATUSLINE_TRANSCRIPT_SCAN_MS: '1000' }, 'session-456'), countRow('4×'));
+  // nothing found yet is not a count of zero: the row waits
+  const late = path.join(f.dir, 'late.jsonl');
+  fs.writeFileSync(late, jsonl([longLine(), longLine(), boundary()]));
+  assert.strictEqual(row(late, piecewise, 'session-789'), countRow(''));
+  assert.ok(settle(() => row(late, piecewise, 'session-789'), 1) > 1);
+}));
+
+test('a record written now is seen at once, while the part of a large transcript before it is still being read', () => withFixture((f) => {
+  const transcript = path.join(f.dir, 'followed.jsonl');
+  fs.writeFileSync(transcript, jsonl([boundary(), longLine(), longLine(), boundary()]));
+  // the cache of a reader that followed this file to its end and did not count
+  const st = fs.statSync(transcript);
+  fs.mkdirSync(f.env.STATUSLINE_PR_CACHE_DIR, { recursive: true });
+  fs.writeFileSync(linksFile(f), JSON.stringify({ path: transcript, ino: st.ino, dev: st.dev, offset: st.size, urls: [prUrl(70)], skipping: false }));
+  fs.appendFileSync(transcript, jsonl([{ type: 'pr-link', sessionId: 'session-123', prNumber: 71, prUrl: prUrl(71) }, boundary()]));
+  const run = (ms = '0') => runStatusline(f, 'unavailable', { raw: true, transcript, env: { STATUSLINE_TRANSCRIPT_SCAN_MS: ms } });
+  const row = (raw) => lineOf(plain(raw), 0);
+  // out of time, a render that found new records reads nothing older
+  const first = run();
+  assert.deepStrictEqual(new Set(urlsIn(first)), new Set([prUrl(70), prUrl(71)]));
+  assert.strictEqual(row(first), countRow('1+×'));
+  // with time left it reads one older piece and no more: the new record, and
+  // the one at the start of the file
+  fs.appendFileSync(transcript, jsonl([boundary()]));
+  assert.strictEqual(row(run('1000')), countRow('3+×'));
+  // a render that finds nothing new spends its time on the older part
+  assert.strictEqual(row(run('1000')), countRow('4×'));
+  // a transcript met for the first time is followed from its end in the same way
+  fs.rmSync(linksFile(f));
+  fs.appendFileSync(transcript, '{"type":"pr-link","sessionId":"session-123","prNumber":72,');
+  assert.strictEqual(row(run()), countRow('1+×'));
+  fs.appendFileSync(transcript, `"prUrl":"${prUrl(72)}"}\n`);
+  const caught = run();
+  assert.deepStrictEqual(urlsIn(caught), [prUrl(72)]);
+  assert.strictEqual(row(caught), countRow('1+×'));
+  const whole = run('1000');
+  assert.deepStrictEqual(new Set(urlsIn(whole)), new Set([prUrl(71), prUrl(72)]));
+  assert.strictEqual(row(whole), countRow('4×'));
+}));
+
+test('a cache whose count does not reach its offset is read again from the start, keeping its PR links', () => withFixture((f) => {
+  const transcript = writeTranscript(f, [{ type: 'pr-link', sessionId: 'session-123', prNumber: 61, prUrl: prUrl(61) }, boundary(), boundary()]);
+  const run = () => runStatusline(f, 'unavailable', { raw: true, transcript });
+  const check = (raw, n, why) => {
+    assert.ok(plain(raw).includes(`│ compacted ${n}× │`), `${why}: ${plain(raw)}`);
+    assert.deepStrictEqual(urlsIn(raw), [prUrl(61)], why);
+  };
+  check(run(), 2, 'first read');
+  const saved = JSON.parse(fs.readFileSync(linksFile(f), 'utf8'));
+  assert.strictEqual(saved.compactions, 2);
+  assert.strictEqual(saved.countedTo, saved.offset);
+  assert.strictEqual(saved.offset, fs.statSync(transcript).size);
+  // the cache the reader wrote before it counted: at the end of the file, no count
+  const { compactions: _compactions, countedTo: _countedTo, from: _from, back: _back, ...uncounted } = saved;
+  assert.deepStrictEqual(Object.keys(uncounted).sort(), ['dev', 'ino', 'offset', 'path', 'skipping', 'urls']);
+  fs.writeFileSync(linksFile(f), JSON.stringify(uncounted));
+  check(run(), 2, 'cache without a count');
+  // that reader ran in between and moved the offset past a compaction
+  fs.appendFileSync(transcript, jsonl([boundary()]));
+  fs.writeFileSync(linksFile(f), JSON.stringify({ ...saved, offset: fs.statSync(transcript).size }));
+  check(run(), 3, 'offset moved without counting');
+  for (const compactions of [-1, 2.5, '3', null]) {
+    fs.writeFileSync(linksFile(f), JSON.stringify({ ...JSON.parse(fs.readFileSync(linksFile(f), 'utf8')), compactions }));
+    check(run(), 3, `count ${JSON.stringify(compactions)}`);
+  }
+  fs.writeFileSync(linksFile(f), '{bad');
+  assert.ok(plain(run()).includes('│ compacted 3× │'));
+}));
+
+test('a transcript that cannot be read, or a cache that cannot be written, draws the HUD without a count', () => withFixture((f) => {
+  const base = 'ctx █░░░░░░░ 12% 5.0k │ Opus 5';
+  const row = (transcript) => lineOf(runStatusline(f, 'unavailable', { transcript }), 0);
+  assert.strictEqual(row(undefined), base);
+  assert.strictEqual(row(f.dir), base);
+  assert.strictEqual(row(path.join(f.dir, 'absent.jsonl')), base);
+  const transcript = writeTranscript(f, boundaries(25));
+  fs.writeFileSync(f.env.STATUSLINE_PR_CACHE_DIR, 'not a directory');
+  assert.strictEqual(row(transcript), base);
+  assert.strictEqual(row(transcript), base);
+}));
+
+test('the count gives up its words before the row gives up older detail, and never widens the narrowest row', (t) => withFixture((f) => {
+  pinClock(t, f, NOON);
+  const transcripts = new Map([0, 3, 25].map((n) => {
+    const file = path.join(f.dir, `crowded-${n}.jsonl`);
+    fs.writeFileSync(file, jsonl([...boundaries(n), assistant('claude-opus-5-5')]));
+    return [n, file];
+  }));
+  const row = (cols, n) => lineOf(crowdedRun(f, { COLUMNS: String(cols) }, transcripts.get(n)), 0);
+  const full = row(200, 0);
+  const floor = row(40, 0);
+  assert.strictEqual(full, 'ctx █▎░░░░░░ 15% 152k/1M │ cache cold · idle 1h10m · re-cache ~155k │ Sonnet 5.5 xhigh │ last reply claude-opus-5-5 (age unknown) │ $18.42');
+  assert.strictEqual(floor, 'ctx 15% │ cache cold ~155k │ Sonnet 5.5 │ last reply claude-opus-5-5');
+  assert.strictEqual(row(200, 25), full.replace(' │ cache', ' │ compacted 25× · start fresh │ cache'));
+  // 132 columns: the reply's age, the token count, the idle time and the
+  // "re-cache" word go, and the words "start fresh" stay
+  assert.strictEqual(row(132, 25), 'ctx █▎░░░░░░ 15% │ compacted 25× · start fresh │ cache cold · ~155k │ Sonnet 5.5 xhigh │ last reply claude-opus-5-5 │ $18.42');
+  // 108 columns: the words "start fresh", then the word "compacted"
+  assert.strictEqual(row(108, 25), 'ctx █▎░░░░░░ 15% │ 25× │ cache cold · ~155k │ Sonnet 5.5 xhigh │ last reply claude-opus-5-5 │ $18.42');
+  // 84 columns: the bare count outlasts the effort, the meter and the cost
+  assert.strictEqual(row(84, 25), 'ctx 15% │ 25× │ cache cold ~155k │ Sonnet 5.5 │ last reply claude-opus-5-5');
+  assert.strictEqual(row(72, 25), floor);
+  for (let cols = 40; cols <= 172; cols += 4) {
+    const hot = row(cols, 25);
+    // a count past the warning level stays until everything else has gone,
+    // then leaves the row exactly as narrow as it was without one
+    if (widthOf(hot) > cols - 4 || !hot.includes('25×')) assert.strictEqual(hot, floor, `${cols} columns`);
+    // a count below it is the first thing to go: the row is the full one with
+    // the count, or the row that width draws without a count
+    const quiet = row(cols, 3);
+    if (quiet !== row(cols, 0)) assert.strictEqual(quiet, full.replace(' │ cache', ' │ compacted 3× │ cache'), `${cols} columns`);
   }
 }));

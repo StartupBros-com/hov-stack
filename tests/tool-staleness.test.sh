@@ -30,16 +30,19 @@ stub_tool() {
   chmod +x "$TMP/bin/$1"
 }
 
-# Stub gh. $1 = tag it reports for every repo, $2 = published date. Empty $1 = offline
-# (exit 1), which is how a rate-limited or unauthenticated gh actually behaves.
+# Stub gh. $1 = tag it reports for every repo, $2 = published date, $3 = the version
+# gh itself reports from --version (unset: unreadable, so the gh row skips). Empty $1 =
+# offline (exit 1), which is how a rate-limited or unauthenticated gh actually behaves.
 stub_gh() {
   if [ -z "$1" ]; then
-    printf '#!/usr/bin/env bash\nexit 1\n' >"$TMP/bin/gh"
+    printf '#!/usr/bin/env bash\n[ "$1" = --version ] && [ -n "%s" ] && { echo "gh version %s (2026-01-01)"; exit 0; }\nexit 1\n' \
+      "${3:-}" "${3:-}" >"$TMP/bin/gh"
   else
     cat >"$TMP/bin/gh" <<EOF
 #!/usr/bin/env bash
 for a in "\$@"; do
   case "\$a" in
+    --version)     [ -n "${3:-}" ] || exit 1; echo "gh version ${3:-} (2026-01-01)"; exit 0 ;;
     .tag_name)     echo "$1"; exit 0 ;;
     .published_at) echo "${2:-2026-01-01}T00:00:00Z"; exit 0 ;;
   esac
@@ -141,6 +144,36 @@ stub_gh 0.4.0
 out=$(PATH="$TMP/bin:/usr/bin:/bin" bash "$SCRIPT" 2>&1)
 case "$out" in *"xf: not installed"*) ok ;; *) bad "missing binary not reported as skipped" ;; esac
 grep -q '^WARN xf' <<<"$out" && bad "a missing binary produced a WARN" || ok
+
+# ── 9. gh past the grace: its update path stalled, so WARN and count ────────────────────
+# gh updates unattended, so the row exists to catch that path breaking (a rotated apt
+# signing key left one host's gh months behind). Today is pinned for determinism.
+run_on() { TOOL_STALENESS_TODAY=$1 run; }
+stub_gh 2.106.0 2026-11-20 2.103.3
+out=$(run_on 2026-11-30)
+case "$out" in *"WARN gh behind: 2.103.3 -> 2.106.0, released 2026-11-20 (10 days ago)"*) ok ;; *) bad "stale gh did not WARN: $(grep -i '^.*gh' <<<"$out" | tail -2)" ;; esac
+case "$out" in *"NO_PUBKEY"*) ok ;; *) bad "gh WARN does not name the rotated-key cause" ;; esac
+case "$out" in *"hov-stack install: ./setup --update"*"pinned release"*) ok ;; *) bad "gh WARN does not name the hov-stack update route and its pin" ;; esac
+grep -qE 'toolstale-flagged:[1-9]' <<<"$out" && ok || bad "stale gh did not increment the counter"
+
+# ── 10. gh inside the grace: a daily updater has not run yet, so no WARN ────────────────
+out=$(run_on 2026-11-22)
+case "$out" in *"gh: 2.103.3 (newest 2.106.0, released 2026-11-20, 2 days ago) — within the 7-day grace"*) ok ;; *) bad "fresh gh release was not given the grace: $(grep -i 'gh' <<<"$out" | tail -2)" ;; esac
+grep -q '^WARN gh' <<<"$out" && bad "a gh release inside the grace produced a WARN" || ok
+out=$(GH_STALE_DAYS=1 TOOL_STALENESS_TODAY=2026-11-22 CASS_RELEASE_PROVENANCE="$TMP/provenance.json" PATH="$TMP/bin:/usr/bin:/bin" bash "$SCRIPT" 2>&1)
+grep -q '^WARN gh behind' <<<"$out" && ok || bad "GH_STALE_DAYS does not set the grace"
+
+# ── 11. gh current: one plain line ──────────────────────────────────────────────────────
+stub_gh 2.106.0 2026-11-20 2.106.0
+out=$(run_on 2026-11-30)
+case "$out" in *"gh: 2.106.0 — current"*) ok ;; *) bad "current gh misreported: $(grep -i 'gh' <<<"$out" | tail -2)" ;; esac
+grep -q '^WARN gh' <<<"$out" && bad "a current gh produced a WARN" || ok
+
+# ── 12. gh offline: plain line, never a WARN ────────────────────────────────────────────
+stub_gh "" "" 2.103.3
+out=$(run_on 2026-11-30)
+case "$out" in *"gh: 2.103.3 (latest unknown"*) ok ;; *) bad "offline gh did not degrade cleanly: $(grep -i 'gh' <<<"$out" | tail -2)" ;; esac
+grep -q '^WARN gh' <<<"$out" && bad "offline gh produced a false WARN" || ok
 
 if [ "$fail" -eq 0 ]; then
   echo "ok — tool-staleness: $pass/$((pass + fail)) assertions passed"

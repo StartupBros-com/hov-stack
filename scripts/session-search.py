@@ -17,6 +17,9 @@ except `journal.jsonl`. Tool-result files, `*.meta.json` and workflow state are
 archived but not indexed. Each version of a rewritten file is its own stream.
 A root the archive follows by hand under a label like `pi-runtime` is read as
 that agent's (`--agent pi` finds it).
+Search returns one hit per session by default, so a main transcript and its
+subagents share a result. `search --group-by file` returns each matching archived
+file version separately, with the same ranking and `show` refs. No rebuild is needed.
 A doc is one text, thinking, tool-call or tool-result block; its id is
 `<agent>/<key>:<line>:<block>`, where line is the 1-based line of the
 transcript. Only whole lines are indexed: a last line with no newline yet waits
@@ -53,7 +56,7 @@ again, newest capture first, within the same budgets as any run. Until that has
 finished, a search finds only what has been indexed again. A backend with no
 `check` command is never taken for stale.
 
-Index: $SESSION_SEARCH_DIR, else ${XDG_DATA_HOME:-~/.local/share}/session-search.
+Index: $SESSION_SEARCH_DIR, else ${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3.
 Store: --store, else session-archive.py's own default.
 Environment: SESSION_SEARCH_MAX_SECONDS, SESSION_SEARCH_MAX_BYTES,
 SESSION_SEARCH_BATCH_BYTES, SESSION_SEARCH_MIN_FREE_BYTES, SESSION_SEARCH_BACKEND.
@@ -64,6 +67,7 @@ streams waiting, or there is no index to search · 2 usage · 3 zstd is missing.
 from __future__ import annotations
 
 import argparse
+import base64
 import calendar
 import collections
 import fcntl
@@ -80,7 +84,7 @@ import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Callable, Iterator, Optional
+from typing import BinaryIO, Callable, Iterator, Optional
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ARCHIVE_SCRIPT = os.path.join(HERE, "session-archive.py")
@@ -339,7 +343,10 @@ def decode_from(archive, path: str, start: int, end: int) -> Iterator[bytes]:
         fh.close()
         raise archive.StoreError(f"cannot start zstd for {path}: {error}") from error
 
+    assert proc.stdout is not None and proc.stderr is not None
+
     def feed() -> None:
+        assert proc.stdin is not None
         left = end - start
         try:
             while left > 0:
@@ -412,7 +419,7 @@ def default_index() -> str:
     if explicit:
         return explicit
     base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
-    return os.path.join(base, "session-search")
+    return os.path.join(base, "session-search-fmt3")
 
 
 def write_durably(path: str, data: bytes) -> None:
@@ -478,9 +485,18 @@ class Index:
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         return done.returncode == STALE_INDEX
 
-    def run_backend(self, *args: str) -> str:
-        done = subprocess.run([sys.executable, "-I", self.backend_path, *args], stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE)
+    def run_backend(self, *args: str, timeout: Optional[float] = None) -> str:
+        """Backend stdout. With `timeout` (seconds) a backend still running then is killed and what it had printed
+        is returned, with `self.timed_out` set; its stderr is kept in `self.last_stderr`."""
+        self.timed_out = False
+        try:
+            done = subprocess.run([sys.executable, "-I", self.backend_path, *args], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, timeout=timeout)
+        except subprocess.TimeoutExpired as expired:
+            self.timed_out = True
+            self.last_stderr = ""
+            return (expired.stdout or b"").decode("utf-8", "replace")
+        self.last_stderr = done.stderr.decode("utf-8", "replace")
         if done.returncode != 0:
             detail = done.stderr.decode("utf-8", "replace").strip()[-400:]
             raise BackendError(f"backend {args[0]} exited {done.returncode}: {detail}")
@@ -524,7 +540,7 @@ class Indexer:
         self.batch_bytes = batch_bytes
         self.min_free = min_free            # 0: no floor
         self.n: collections.Counter = collections.Counter()
-        self.batch = None
+        self.batch: Optional[BinaryIO] = None
         self.batch_text = 0
         self.ready: list = []               # cursors whose docs are in the open batch
         self.removals: list = []            # files to take out of the index before the batch goes in
@@ -599,6 +615,7 @@ class Indexer:
 
     def discard(self, mark: tuple, reason: str, path: str) -> None:
         position, text, docs, bad = mark
+        assert self.batch is not None
         self.batch.seek(position)
         self.batch.truncate()
         self.batch_text = text
@@ -700,6 +717,7 @@ class Indexer:
         for block, (role, kind, text) in enumerate(PARSERS[base_agent(cursor.agent)](record)):
             doc = {"id": "%s:%d:%d" % (cursor.file, cursor.lines, block), "session": cursor.session,
                    "file": cursor.file, "agent": cursor.agent, "role": role, "kind": kind, "ts": ts, "text": text}
+            assert self.batch is not None
             self.batch.write(json.dumps(doc, ensure_ascii=False).encode("utf-8", "replace") + b"\n")
             self.batch_text += len(text)
             cursor.docs += 1
@@ -772,7 +790,7 @@ class Indexer:
             if self.batch_text >= self.batch_bytes:
                 self.flush()
         self.flush()
-        summary = {name: self.n[name] for name in COUNTERS}
+        summary: dict[str, int | float] = {name: self.n[name] for name in COUNTERS}
         summary["seconds"] = round(time.monotonic() - started, 2)
         summary["at"] = int(time.time())
         self.index.db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('last_run', ?)", (json.dumps(summary),))
@@ -781,56 +799,282 @@ class Indexer:
 
 # ---- search, show, status -------------------------------------------------------
 
-def when(value: str) -> int:
-    """YYYY-MM-DD or an ISO time, as epoch seconds (UTC)."""
-    text = value if "T" in value else value + "T00:00:00"
-    stamp = parse_ts(text)
-    if not stamp:
-        raise SystemExit(f"session-search: cannot read {value!r} as a date (want YYYY-MM-DD)")
-    return stamp
+def now() -> int:
+    """Epoch seconds; SESSION_SEARCH_NOW pins it for tests."""
+    pinned = os.environ.get("SESSION_SEARCH_NOW")
+    return int(pinned) if pinned else int(time.time())
 
 
 def iso(stamp: int) -> Optional[str]:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp)) if stamp else None
 
 
-def search(index: Index, args) -> int:
-    since = when(args.since) if args.since else (int(time.time()) - args.days * 86400 if args.days else 0)
-    until = when(args.until) + 86399 if args.until else 0
-    filtered = bool(args.agent or args.workspace or since or until)
-    ask = args.limit * OVERFETCH if filtered else args.limit
-    hits = []
-    for line in index.run_backend("query", index.backend_dir, str(ask), args.query).splitlines():
-        if not line.strip():
+REL_RE = re.compile(r"^-(\d+)([smhdw])$")
+REL_UNIT = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+
+
+def when(value: str, end: bool = False) -> int:
+    """A date (YYYY-MM-DD, UTC; as an upper bound it covers the whole day), a datetime (YYYY-MM-DDTHH:MM:SS), a
+    keyword (now, today, yesterday: as an upper bound the end of that day) or an offset back from now (-7d, -24h,
+    -30m, -1w, -90s), as epoch seconds."""
+    text = value.strip().lower()
+    t = now()
+    day0 = t - t % 86400
+    if text == "now":
+        return t
+    if text == "today":
+        return day0 + 86399 if end else day0
+    if text == "yesterday":
+        return day0 - 1 if end else day0 - 86400
+    rel = REL_RE.match(text)
+    if rel:
+        return t - int(rel.group(1)) * REL_UNIT[rel.group(2)]
+    stamp = parse_ts(value if "T" in value else value + "T00:00:00")
+    if not stamp:
+        raise SystemExit(f"session-search: cannot read {value!r} as a date (want YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS, "
+                         "now, today, yesterday or an offset such as -7d, -24h, -30m, -1w)")
+    return stamp + 86399 if end and "T" not in value else stamp
+
+
+def time_bounds(args) -> tuple:
+    """(since, until) epoch seconds, 0 for none; every flag given narrows the window."""
+    t = now()
+    day0 = t - t % 86400
+    lows, highs = [], []
+    if getattr(args, "today", False):
+        lows.append(day0)
+    if getattr(args, "yesterday", False):
+        lows.append(day0 - 86400)
+        highs.append(day0 - 1)
+    if getattr(args, "week", False):
+        lows.append(t - 7 * 86400)
+    if args.days:
+        lows.append(t - args.days * 86400)
+    if args.since:
+        lows.append(when(args.since))
+    if args.until:
+        highs.append(when(args.until, end=True))
+    return (max(lows) if lows else 0), (min(highs) if highs else 0)
+
+
+def read_sessions(source: Optional[str]) -> Optional[set]:
+    """The chained-search filter: one hit file, or session id, per line of a file or of stdin ('-')."""
+    if not source:
+        return None
+    fh = sys.stdin if source == "-" else open(source, encoding="utf-8")
+    try:
+        return {line.strip() for line in fh if line.strip()}
+    finally:
+        if fh is not sys.stdin:
+            fh.close()
+
+
+class Filter:
+    """--agent and --workspace (each repeatable, a hit matching any value of a flag passes), the time window and
+    --sessions-from, applied to one hit's stream cursor."""
+
+    def __init__(self, args):
+        self.agents = set(args.agent or ())
+        self.workspaces = list(args.workspace or ())
+        self.since, self.until = time_bounds(args)
+        self.sessions = read_sessions(getattr(args, "sessions_from", None))
+        self.active = bool(self.agents or self.workspaces or self.since or self.until or self.sessions is not None)
+
+    def passes(self, cursor, file: str, session: str) -> bool:
+        if self.agents and base_agent(cursor.agent) not in self.agents:
+            return False
+        if self.workspaces and not any(w in (cursor.cwd or "") for w in self.workspaces):
+            return False
+        if self.since and cursor.last_ts and cursor.last_ts < self.since:
+            return False
+        if self.until and cursor.first_ts and cursor.first_ts > self.until:
+            return False
+        if self.sessions is not None and file not in self.sessions and session not in self.sessions:
+            return False
+        return True
+
+
+BIG_ASK = 1 << 30
+FIELD_ALIASES = {"source_path": "file", "line_number": "line", "source_id": "stream", "conversation_id": "session"}
+FIELD_SETS = {"minimal": "source_path,line_number,agent,source_id,conversation_id",
+              "summary": "source_path,line_number,agent,title,score,source_id,conversation_id"}
+
+
+def explanation(index: Index, query: str) -> dict:
+    return json.loads(index.run_backend("explain", query))
+
+
+def highlighter(expl: dict):
+    """text -> text with each token that matches a positive query term or wildcard wrapped in **."""
+    pats = []
+    for term in expl["parsed"]["terms"]:
+        if term["negated"]:
             continue
-        found = json.loads(line)
-        file, line_no, block = found["id"].rsplit(":", 2)
+        pat = term["text"].lower()
+        pats.append(re.compile("^" + ".*".join(re.escape(x) for x in pat.split("*")) + "$"))
+    for phrase in expl["parsed"]["phrases"]:
+        for word in phrase.split():
+            pats.append(re.compile("^" + re.escape(word.lower()) + "$"))
+
+    def mark(text: str) -> str:
+        return re.sub(r"[^\W_]+", lambda m: f"**{m.group(0)}**" if any(p.match(m.group(0).lower()) for p in pats) else m.group(0), text)
+
+    return mark
+
+
+def collect(index: Index, args, flt: Filter, need: int, deadline: Optional[float]) -> list:
+    """Up to `need` hits (all of them when need is 0) that pass the filter, best first. A filter drops hits after
+    the backend ranked them, so the backend is asked for more until `need` survive or it has no more to give."""
+    grouping = ["--group-by", "file"] if args.group_by == "file" else []
+    ask = (need * OVERFETCH if flt.active else need) if need else BIG_ASK
+    while True:
+        remaining = None if deadline is None else max(0.001, deadline - time.monotonic())
+        raw = index.run_backend("query", index.backend_dir, str(ask), args.query, *grouping, timeout=remaining)
+        lines = [line for line in raw.splitlines() if line.strip()]
+        hits = []
+        for line in lines:
+            try:
+                found = json.loads(line)
+            except ValueError:
+                continue                      # the line a killed backend was printing
+            file, line_no, block = found["id"].rsplit(":", 2)
+            cursor = index.cursor(file)
+            if cursor is None or not flt.passes(cursor, file, found["session"]):
+                continue
+            hits.append({"session": found["session"], "agent": cursor.agent, "workspace": cursor.cwd,
+                         "ref": f"{file}:{line_no}", "file": file, "stream": cursor.key, "version": cursor.version,
+                         "line": int(line_no), "block": int(block), "last_active": iso(cursor.last_ts),
+                         "preview": found.get("preview", "")})
+            if need and len(hits) >= need:
+                break
+        if index.timed_out or not need or len(hits) >= need or len(lines) < ask or ask >= BIG_ASK:
+            return hits
+        ask = min(BIG_ASK, ask * 4)
+
+
+def aggregate(index: Index, args, flt: Filter, fields: list, expl: dict) -> dict:
+    """Bucket counts over every matching doc (a doc is one message block): the backend counts docs per archived
+    file, and each file's agent, workspace and last-active date (UTC) decide its bucket. match_type is `exact`
+    unless the query holds wildcard terms, then those terms' kinds, such as `prefix`."""
+    raw = index.run_backend("query", index.backend_dir, "0", args.query, "--group-by", "count")
+    counts = json.loads(raw.strip().splitlines()[-1])["counts"] if raw.strip() else {}
+    kinds = sorted({t["subterms"][0]["pattern"].split(" ")[0] for t in expl["parsed"]["terms"]
+                    if t["subterms"][0]["pattern"] != "exact"})
+    match_type = "+".join(kinds) if kinds else "exact"
+    buckets = {f: collections.Counter() for f in fields}
+    total = 0
+    for file, n in counts.items():
         cursor = index.cursor(file)
         if cursor is None:
             continue
-        if args.agent and base_agent(cursor.agent) != args.agent:
+        session = session_of(cursor.agent, cursor.key)
+        if not flt.passes(cursor, file, session):
             continue
-        if args.workspace and args.workspace not in (cursor.cwd or ""):
-            continue
-        if since and cursor.last_ts and cursor.last_ts < since:
-            continue
-        if until and cursor.first_ts and cursor.first_ts > until:
-            continue
-        hits.append({"session": found["session"], "agent": cursor.agent, "workspace": cursor.cwd,
-                     "ref": f"{file}:{line_no}", "stream": cursor.key, "version": cursor.version,
-                     "line": int(line_no), "block": int(block), "last_active": iso(cursor.last_ts),
-                     "preview": found.get("preview", "")})
-        if len(hits) >= args.limit:
-            break
-    if args.json:
-        print(json.dumps({"query": args.query, "count": len(hits), "hits": hits}))
+        total += n
+        values = {"agent": cursor.agent, "workspace": cursor.cwd or "-", "date": (iso(cursor.last_ts) or "-")[:10],
+                  "match_type": match_type}
+        for f in fields:
+            buckets[f][values[f]] += n
+    return {"total_matches": total, "aggregations": {f: dict(sorted(b.items())) for f, b in buckets.items()}}
+
+
+def search(index: Index, args) -> int:
+    started = time.monotonic()
+    flt = Filter(args)
+    payload = {}
+    if args.cursor:
+        try:
+            payload = json.loads(base64.urlsafe_b64decode(args.cursor + "=" * (-len(args.cursor) % 4)))
+        except ValueError:
+            raise SystemExit("session-search: --cursor is not a cursor a search printed")
+    offset = args.offset if args.offset else int(payload.get("offset", 0))
+    limit = args.limit if args.limit is not None else int(payload.get("limit", 10))
+    deadline = started + args.timeout / 1000.0 if args.timeout else None
+    expl = explanation(index, args.query) if (args.explain or args.highlight or args.aggregate) else None
+    meta = {}
+    if args.aggregate:
+        fields = [f.strip() for f in args.aggregate.split(",") if f.strip()]
+        unknown = [f for f in fields if f not in ("agent", "workspace", "date", "match_type")]
+        if unknown or not fields:
+            raise SystemExit("session-search: --aggregate takes agent, workspace, date, match_type (comma-separated)")
+        result = {"query": args.query, **aggregate(index, args, flt, fields, expl)}
+        if args.limit is not None:
+            hits = collect(index, args, flt, offset + limit, deadline)[offset:] if limit else []
+            result["hits"] = [shape_hit(h, args, expl) for h in hits]
+        if args.explain:
+            result["explanation"] = expl
+        print(json.dumps(result, indent=2))
         return 0
-    if not hits:
-        print("no match")
-    for number, hit in enumerate(hits, 1):
-        print(f"{number}. {hit['agent']} {hit['session']}  {hit['last_active'] or '-'}  {hit['workspace'] or '-'}")
-        print(f"   {hit['ref']}")
-        print("   " + " ".join(hit["preview"].split())[:200])
+    need = offset + limit + 1 if limit else 0
+    everything = collect(index, args, flt, need, deadline)
+    hits = everything[offset:offset + limit] if limit else everything[offset:]
+    more = bool(limit) and len(everything) > offset + limit
+    mark = highlighter(expl) if args.highlight else None
+    shaped = [shape_hit(h, args, expl, mark) for h in hits]
+    result = {"query": args.query, "count": len(hits), "hits": shaped}
+    if more:
+        result["next_cursor"] = base64.urlsafe_b64encode(
+            json.dumps({"offset": offset + limit, "limit": limit}).encode()).decode().rstrip("=")
+    if index.timed_out:
+        result["timed_out"] = True
+        result["error"] = f"timeout after {args.timeout} ms; the hits are the ones found before it"
+    if args.explain:
+        result["explanation"] = expl
+    if args.robot_meta or args.request_id:
+        meta = {"elapsed_ms": int((time.monotonic() - started) * 1000),
+                "wildcard_truncated": "wildcard_truncated" in (getattr(index, "last_stderr", "") or "")}
+        if args.request_id:
+            meta["request_id"] = args.request_id
+        result["_meta"] = meta
+    fmt = args.robot_format or ("json" if args.json else None)
+    if fmt == "sessions":
+        for name in dict.fromkeys(h["file"] for h in hits):
+            print(name)
+    elif fmt == "jsonl":
+        for h in shaped:
+            print(json.dumps(h))
+    elif fmt == "json":
+        print(json.dumps(result, indent=2) if args.robot_format == "json" else json.dumps(result))
+    elif fmt == "compact":
+        print(json.dumps(result, separators=(",", ":")))
+    else:
+        if args.explain:
+            print("explanation: " + json.dumps(expl["parsed"]["structure"]))
+        if not hits:
+            print("no match")
+        for number, hit in enumerate(shaped, 1):
+            print(f"{number + offset}. {hit['agent']} {hit['session']}  {hit['last_active'] or '-'}  {hit['workspace'] or '-'}")
+            print(f"   {hit['ref']}")
+            print("   " + " ".join(hit["preview"].split())[:200])
+        if more:
+            print(f"more: --offset {offset + limit}")
+        if index.timed_out:
+            print(result["error"])
+    return 0
+
+
+def shape_hit(hit: dict, args, expl, mark=None) -> dict:
+    out = {k: v for k, v in hit.items() if k != "file"} if not args.fields else dict(hit)
+    text = out.get("preview", "")
+    if mark is not None:
+        text = mark(text)
+    if args.max_content_length and len(text) > args.max_content_length:
+        text = text[:max(0, args.max_content_length - 3)] + "..."
+        out["preview_truncated"] = True
+    out["preview"] = text
+    if args.fields:
+        wanted = FIELD_SETS.get(args.fields, args.fields).split(",")
+        out["title"] = " ".join(text.split())[:80]
+        return {w: out.get(FIELD_ALIASES.get(w, w)) for w in wanted if FIELD_ALIASES.get(w, w) in out}
+    return out
+
+
+def dry_run(backend: str, args) -> int:
+    done = subprocess.run([sys.executable, "-I", backend, "explain", args.query], stdout=subprocess.PIPE, check=True)
+    expl = json.loads(done.stdout)
+    print(json.dumps({"dry_run": True, "valid": bool(expl["parsed"]["structure"]), "query": args.query,
+                      "explanation": expl, "estimated_cost": expl["estimated_cost"], "warnings": expl["warnings"],
+                      "request_id": args.request_id}, indent=2))
     return 0
 
 
@@ -924,7 +1168,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="session-search.py", description=__doc__.split("\n\n")[0])
     parser.add_argument("--store", default=None, help="archive folder (default: session-archive.py's own)")
     parser.add_argument("--index", default=None, help="index folder (default: $SESSION_SEARCH_DIR, else "
-                        "${XDG_DATA_HOME:-~/.local/share}/session-search)")
+                        "${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3)")
     parser.add_argument("--backend", default=None, help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
     index = sub.add_parser("index", help="one run: index what the archive gained")
@@ -944,13 +1188,33 @@ def build_parser() -> argparse.ArgumentParser:
     index.add_argument("--json", action="store_true")
     find = sub.add_parser("search", help="the best-matching sessions for a query")
     find.add_argument("query")
-    find.add_argument("--limit", type=int, default=10)
+    find.add_argument("--limit", type=int, default=None, help="hits to print (default 10; 0: all)")
+    find.add_argument("--offset", type=int, default=0, help="skip this many hits (paging)")
+    find.add_argument("--cursor", help="the next_cursor of a previous --json search")
+    find.add_argument("--group-by", choices=("session", "file"), default="session",
+                      help="one hit per session (default) or per archived file version")
     find.add_argument("--json", action="store_true")
-    find.add_argument("--agent", choices=sorted(PARSERS))
-    find.add_argument("--workspace", help="only sessions whose working directory contains this text")
+    find.add_argument("--agent", action="append", choices=sorted(PARSERS), help="repeatable")
+    find.add_argument("--workspace", action="append",
+                      help="only sessions whose working directory contains this text; repeatable")
     find.add_argument("--days", type=int, help="only sessions active in the last N days")
-    find.add_argument("--since", help="only sessions active on or after this date (YYYY-MM-DD, UTC)")
-    find.add_argument("--until", help="only sessions that began on or before this date (YYYY-MM-DD, UTC)")
+    find.add_argument("--today", action="store_true", help="only sessions active today (UTC)")
+    find.add_argument("--yesterday", action="store_true", help="only sessions active yesterday (UTC)")
+    find.add_argument("--week", action="store_true", help="only sessions active in the last 7 days")
+    find.add_argument("--since", help="only sessions active on or after this: YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS (UTC), "
+                      "now, today, yesterday, or an offset -7d -24h -30m -1w")
+    find.add_argument("--until", help="only sessions that began on or before this (same forms)")
+    find.add_argument("--aggregate", help="bucket counts over every match: agent,workspace,date,match_type")
+    find.add_argument("--explain", action="store_true", help="add the parsed query to the output")
+    find.add_argument("--dry-run", action="store_true", help="parse and describe the query; search nothing")
+    find.add_argument("--fields", help="JSON hit fields, comma-separated, or minimal / summary")
+    find.add_argument("--max-content-length", type=int, help="cut each preview to N characters, '...' at the end")
+    find.add_argument("--highlight", action="store_true", help="mark query terms in each preview with **")
+    find.add_argument("--timeout", type=int, help="milliseconds; at the limit the hits found so far are printed")
+    find.add_argument("--sessions-from", help="only hits in the files or sessions listed in this file ('-': stdin)")
+    find.add_argument("--robot-format", choices=("json", "jsonl", "compact", "sessions"))
+    find.add_argument("--robot-meta", action="store_true", help="add _meta with elapsed_ms")
+    find.add_argument("--request-id", help="echoed in _meta")
     view = sub.add_parser("show", help="print the transcript around a hit")
     view.add_argument("ref", help="a hit's ref: <agent>/<key>:<line>")
     view.add_argument("--context", type=int, default=2, help="transcript lines before and after")
@@ -960,8 +1224,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def hyphen_values(argv: list) -> list:
+    """`--since -7d` as `--since=-7d`: argparse takes a dash-led word for an option, and the relative offsets lead with one."""
+    out = []
+    for i, word in enumerate(argv):
+        if i and argv[i - 1] in ("--since", "--until") and word.startswith("-"):
+            out[-1] = f"{argv[i - 1]}={word}"
+        else:
+            out.append(word)
+    return out
+
+
 def main(argv: Optional[list] = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = build_parser().parse_args(hyphen_values(list(sys.argv[1:] if argv is None else argv)))
     archive = load_archive()
     if archive.ZSTD is None:
         log("zstd is not on PATH; install it (apt install zstd, brew install zstd)")
@@ -972,6 +1247,8 @@ def main(argv: Optional[list] = None) -> int:
     backend = args.backend or os.environ.get("SESSION_SEARCH_BACKEND") or BACKEND_SCRIPT
     if args.command == "show":
         return show(archive, store, args)
+    if args.command == "search" and args.dry_run:
+        return dry_run(backend, args)
     if args.command != "index":
         try:
             index = Index(folder, backend, readonly=True)

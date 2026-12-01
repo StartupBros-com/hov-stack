@@ -105,14 +105,54 @@ const planSourceSchema = z
   })
   .strict();
 
+export const audioRoles = ['narration', 'effect', 'music'] as const;
+const audioRoleSchema = z.enum(audioRoles);
+
 const planAudioSchema = z
   .object({
     id: kebabIdSchema,
     path: pathWithExtension(recordedAudioExtensions, 'audio'),
     atMs: z.number().int().min(0),
     volume: z.number().finite().min(0).max(2).default(1),
+    role: audioRoleSchema.optional(),
   })
   .strict();
+
+export const recordedCardAligns = ['left', 'center'] as const;
+
+/** Card text fields shared by the plan and the resolved manifest. */
+const cardTextShape = {
+  statement: z.array(plainText(120)).max(3).default([]),
+  emphasis: plainText(80).optional(),
+  note: plainText(160).optional(),
+  align: z.enum(recordedCardAligns).default('left'),
+};
+
+/**
+ * The refusal for an `emphasis` that cannot be drawn: it must occur verbatim
+ * exactly once, in the statement lines or, with no statement, in `lines`.
+ */
+export function getCardEmphasisProblem(card: {
+  statement: readonly string[];
+  lines: readonly string[];
+  emphasis?: string | undefined;
+}) {
+  if (!card.emphasis) {
+    return undefined;
+  }
+  const where = card.statement.length > 0 ? 'statement' : 'lines';
+  const haystack = card.statement.length > 0 ? card.statement : card.lines;
+  const occurrences = haystack.reduce(
+    (total, line) => total + line.split(card.emphasis!).length - 1,
+    0,
+  );
+  if (occurrences === 1) {
+    return undefined;
+  }
+  return occurrences === 0
+    ? `emphasis "${card.emphasis}" does not occur in any ${where} line; it must occur verbatim in exactly one`
+    : `emphasis "${card.emphasis}" occurs ${occurrences} times in the ${where} lines; it must occur verbatim exactly once`;
+}
 
 const planCardSchema = z
   .object({
@@ -122,6 +162,7 @@ const planCardSchema = z
     eyebrow: plainText(60).optional(),
     title: plainText(80),
     lines: z.array(plainText(140)).max(6).default([]),
+    ...cardTextShape,
   })
   .strict();
 
@@ -231,6 +272,16 @@ export const recordedPlanSchema = z
     let totalMs = 0;
     plan.scenes.forEach((scene, index) => {
       totalMs += scene.durationMs;
+      if (scene.kind === 'card') {
+        const problem = getCardEmphasisProblem(scene);
+        if (problem) {
+          context.addIssue({
+            code: 'custom',
+            message: problem,
+            path: ['scenes', index, 'emphasis'],
+          });
+        }
+      }
       if (scene.kind !== 'clip') {
         return;
       }
@@ -360,6 +411,7 @@ const resolvedAudioSchema = z
     atFrame: z.number().int().min(0),
     durationMs: z.number().int().min(1),
     volume: z.number().finite().min(0).max(2),
+    role: audioRoleSchema.optional(),
   })
   .strict();
 
@@ -380,6 +432,7 @@ const resolvedCardSchema = z
     eyebrow: plainText(60).optional(),
     title: plainText(80),
     lines: z.array(plainText(140)).max(6),
+    ...cardTextShape,
   })
   .strict();
 
@@ -504,6 +557,16 @@ export const recordedResolvedManifestSchema = z
         });
       }
       cursor = scene.fromFrame + scene.durationFrames;
+      if (scene.kind === 'card') {
+        const problem = getCardEmphasisProblem(scene);
+        if (problem) {
+          context.addIssue({
+            code: 'custom',
+            message: problem,
+            path: ['scenes', index, 'emphasis'],
+          });
+        }
+      }
       if (scene.kind !== 'clip') {
         return;
       }

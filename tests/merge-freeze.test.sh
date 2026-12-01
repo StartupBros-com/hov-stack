@@ -134,5 +134,40 @@ for args in 'hold --repo a/b --reason r' 'hold --repo a/b --minutes 0 --reason r
   check "usage error: '$args' exits 64 (got $RC)" test "$RC" -eq 64
 done
 
+# --- the repository when --repo is not given
+# PLANTED NEGATIVE (2026-11-30): in a fork checkout with an `upstream` remote and no gh default,
+# gh's own guess is the upstream. A freeze filed under it would never hold pr-land's
+# `check --repo <origin>`, so hold and release take origin.
+mkdir -p "$TMP/bin"
+cat >"$TMP/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$TMP/gh.log"
+# Like gh: with no repository named, it needs a git checkout to look at.
+inside() { git rev-parse --git-dir >/dev/null 2>&1 || { echo 'not a git repository' >&2; exit 1; }; }
+case "$*" in
+  "repo set-default --view") inside ;;
+  "repo view --json nameWithOwner --jq .nameWithOwner") inside; echo Upstream-Org/widgets ;;
+  "repo view git@github.com:Acme-Org/Widgets.git --json nameWithOwner --jq .nameWithOwner") echo Acme-Org/Widgets ;;
+  *) echo "unexpected gh call: $*" >&2; exit 91 ;;
+esac
+STUB
+chmod +x "$TMP/bin/gh"
+export TMP
+reset; rm -rf "$TMP/fork"; : >"$TMP/gh.log"
+git init -q -b work "$TMP/fork"
+git -C "$TMP/fork" remote add origin git@github.com:Acme-Org/Widgets.git
+git -C "$TMP/fork" remote add upstream https://github.com/Upstream-Org/widgets.git
+OUT=$(cd "$TMP/fork" && PATH="$TMP/bin:$PATH" CLAUDE_CODE_SESSION_ID=sess-a bash "$MF" hold --minutes 5 --reason r 2>&1); RC=$?
+check "hold with no --repo in a fork checkout: exit 0 (got $RC; $OUT)" test "$RC" -eq 0
+check 'hold with no --repo in a fork checkout: filed under origin' test -f "$F"
+check 'hold with no --repo in a fork checkout: nothing filed under the upstream' test ! -e "$MERGE_FREEZE_DIR/upstream-org_widgets.json"
+OUT=$(cd "$TMP/fork" && PATH="$TMP/bin:$PATH" CLAUDE_CODE_SESSION_ID=sess-a bash "$MF" release 2>&1); RC=$?
+check "release with no --repo in a fork checkout: exit 0 (got $RC; $OUT)" test "$RC" -eq 0
+check 'release with no --repo in a fork checkout: removes the origin freeze' test ! -e "$F"
+check 'no --repo in a fork checkout: gh never guessed' bash -c '! grep -q -x -F "repo view --json nameWithOwner --jq .nameWithOwner" "$1"' _ "$TMP/gh.log"
+OUT=$(cd "$TMP" && PATH="$TMP/bin:$PATH" bash "$MF" hold --minutes 5 --reason r 2>&1); RC=$?
+check "hold with no --repo outside a checkout: exit 64 (got $RC)" test "$RC" -eq 64
+check 'hold with no --repo outside a checkout: says why' has "$OUT" 'not a GitHub checkout'
+
 printf 'merge-freeze: %s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

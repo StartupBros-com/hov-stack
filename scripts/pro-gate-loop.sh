@@ -389,6 +389,9 @@ source "$PROSE_CHECKER_DIR/lib/ci-current-check-runs.sh" || exit 1
 source "$PROSE_CHECKER_DIR/lib/ci-stall-classify.sh" || exit 1
 # shellcheck source=lib/headless-gateway-model.sh
 source "$PROSE_CHECKER_DIR/lib/headless-gateway-model.sh" || exit 1
+# The PR's repository is origin's, never gh's own guess among the remotes (gh_repo_slug).
+# shellcheck source=lib/gh-repo-helpers.sh
+source "$PROSE_CHECKER_DIR/lib/gh-repo-helpers.sh" || exit 1
 PRO_GATE_HOME="${PRO_GATE_HOME:-$HOME/.pro-review-daemon}"
 PG="${PRO_GATE_BIN:-$PRO_GATE_HOME/oracle-review.sh}"
 DOCTOR="${PRO_GATE_DOCTOR_BIN:-$PRO_GATE_HOME/pro-gate-doctor.sh}"
@@ -554,7 +557,7 @@ CONFIRM_CAPABLE=0
 if version_at_least "$PLUGIN_VERSION" 0.60.1; then CONFIRM_CAPABLE=1; fi
 
 # --- GitHub facts --------------------------------------------------------------
-SLUG=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) || SLUG=""
+SLUG=$(gh_repo_slug) || SLUG=""
 [ -n "$SLUG" ] || { say "cannot resolve owner/repo for $TREE"; exit 1; }
 say "repo=$SLUG pr=#$PR tree=$TREE work=$WORK"
 
@@ -973,7 +976,7 @@ record_verdict() {
     ledger "record" "${HEAD:0:7}" "Pro-Gate Verdict not recorded: reviewed, decision and PR heads disagree"
     return 0
   fi
-  slug_now=$(cd "$TREE" && gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) || slug_now=""
+  slug_now=$(gh_repo_slug "$TREE") || slug_now=""
   if [ "${slug_now,,}" != "${SLUG,,}" ]; then
     warn "Pro-Gate Verdict not recorded: the tree's origin now resolves to ${slug_now:-nothing}, not $SLUG"
     ledger "record" "${HEAD:0:7}" "Pro-Gate Verdict not recorded: the tree's origin no longer resolves to $SLUG"

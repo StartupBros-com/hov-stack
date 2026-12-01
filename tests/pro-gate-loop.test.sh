@@ -1173,7 +1173,7 @@ for route in model account role fable foreign; do
   gateway=http://127.0.0.1:8788 model= headers= sonnet= fable=
   case "$route" in
     model) model=claude-opus-5-5 ;;
-    account) headers=$'x-client-note: fixture\nX-Better-Ccflare-Account-Id: pinned-fixture' ;;
+    account) headers=$'x-client-note: fixture\nX-Hov-Router-Account-Id: pinned-fixture' ;;
     role) sonnet=claude-sonnet-5-5 ;;
     fable) fable=claude-fable-5-1 ;;
     foreign) gateway=https://api.anthropic.com ;;
@@ -1189,7 +1189,7 @@ mkdir -p "$TREE/.claude"
 for scoped in model account backend fable harmless malformed; do
   case "$scoped" in
     model) printf '{"model":"claude-opus-5-5"}\n' ;;
-    account) printf '{"env":{"ANTHROPIC_CUSTOM_HEADERS":"x-better-ccflare-account-id: pinned-fixture"}}\n' ;;
+    account) printf '{"env":{"ANTHROPIC_CUSTOM_HEADERS":"x-hov-router-account-id: pinned-fixture"}}\n' ;;
     backend) printf '{"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com"}}\n' ;;
     fable) printf '{"env":{"ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-fable-5-1"}}\n' ;;
     harmless) printf '{"permissions":{"deny":["Bash(git push --force:*)"]}}\n' ;;
@@ -3574,6 +3574,7 @@ ORIGINAL_LOOPSH=$LOOPSH
 mkdir -p "$TMP/prose-driver/lib"
 cp "$LOOPSH" "$TMP/prose-driver/pro-gate-loop.sh"
 cp "$HERE/scripts/lib/ci-current-check-runs.sh" "$HERE/scripts/lib/ci-current-check-runs.jq" "$HERE/scripts/lib/ci-stall-classify.sh" "$HERE/scripts/lib/ci-stall-classify.jq" "$HERE/scripts/lib/headless-gateway-model.sh" "$TMP/prose-driver/lib/"
+cp "$HERE/scripts/lib/gh-repo-helpers.sh" "$TMP/prose-driver/lib/"
 cat > "$TMP/prose-driver/review-prose-exemption.py" <<'PY'
 import json
 import os
@@ -4338,6 +4339,7 @@ echo '== O13 (PLANTED NEGATIVE): a merge that replaces a file the owner runs sto
 mkdir -p "$TMP/code-driver/lib"
 cp "$ORIGINAL_LOOPSH" "$TMP/code-driver/"
 cp "$HERE/scripts/lib/pr-owner-state.sh" "$HERE/scripts/lib/ci-current-check-runs.sh" "$HERE/scripts/lib/ci-current-check-runs.jq" "$HERE/scripts/lib/ci-stall-classify.sh" "$HERE/scripts/lib/ci-stall-classify.jq" "$HERE/scripts/lib/headless-gateway-model.sh" "$TMP/code-driver/lib/"
+cp "$HERE/scripts/lib/gh-repo-helpers.sh" "$TMP/code-driver/lib/"
 ln -s "$HERE/scripts/review-prose-exemption.py" "$HERE/scripts/review-rounds.py" "$HERE/scripts/run-affected-suites.py" "$TMP/code-driver/"
 LOOPSH="$TMP/code-driver/pro-gate-loop.sh"
 export OWNER_TEST_CLOCK="$TMP/owner-clock"
@@ -4406,6 +4408,7 @@ mkdir -p "$TMP/ci-error-driver/lib"
 cp "$HERE/scripts/lib/ci-current-check-runs.sh" "$HERE/scripts/lib/ci-current-check-runs.jq" "$TMP/ci-error-driver/lib/"
 cp "$HERE/scripts/lib/ci-stall-classify.sh" "$HERE/scripts/lib/ci-stall-classify.jq" "$TMP/ci-error-driver/lib/"
 cp "$HERE/scripts/lib/headless-gateway-model.sh" "$TMP/ci-error-driver/lib/"
+cp "$HERE/scripts/lib/gh-repo-helpers.sh" "$TMP/ci-error-driver/lib/"
 ln -s "$HERE/scripts/review-prose-exemption.py" "$HERE/scripts/review-rounds.py" "$HERE/scripts/run-affected-suites.py" "$TMP/ci-error-driver/"
 cp "$LOOPSH" "$TMP/ci-error-driver/pro-gate-loop.sh"
 original_loop=$LOOPSH

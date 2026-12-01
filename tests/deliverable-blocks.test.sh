@@ -1,0 +1,531 @@
+#!/usr/bin/env bash
+# deliverable-blocks.test.sh — page blocks, the measured line and the SVG filter.
+#
+# WHY THIS EXISTS
+#   Every page shown to the operator passes bin/open-deliverable, and most are written with no
+#   page-writing skill loaded. So the opener is where a page gets counted (words showing, words
+#   before the first picture, table size) and where ready-made parts are offered: fenced blocks
+#   the Markdown renderer draws. harness/deliverable-locations.md ("Page blocks and the measured
+#   line") has the reasoning. If a block stops rendering, the count drifts from what the reader
+#   faces, the help text states a limit the code no longer uses, or the SVG filter lets a script
+#   through, every page written this way regresses at once.
+#   Nothing here opens a real browser: launches go to a stand-in named by DELIVERABLE_BROWSER.
+set -uo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+REPO=$(cd -P "$(dirname "$SELF")/.." && pwd)
+BIN=$REPO/bin/open-deliverable
+RENDER=$REPO/lib/deliverable-render.js
+[ -x "$BIN" ] || { echo "FAIL: $BIN missing or not executable"; exit 1; }
+
+pass=0; fail=0
+ok()   { pass=$((pass+1)); }
+bad()  { fail=$((fail+1)); echo "FAIL: $*"; }
+has()  { grep -Fq -- "$2" <<<"$1"; }
+lacks() { ! grep -Fq -- "$2" <<<"$1"; }
+
+tmp=$(mktemp -d /tmp/deliverable-blocks-test.XXXXXX) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+export XDG_CACHE_HOME="$tmp/cache"
+unset DELIVERABLE_MEASURE DELIVERABLE_RAW DELIVERABLE_BROWSER
+words() { yes word | head -n "$1" | tr '\n' ' '; }
+
+# 1. --kit prints the parts list and names every block.
+kit=$("$BIN" --kit 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok || bad "--kit: rc=$rc out=$kit"
+for b in stats bars trend flow fanin verdict compare ask svg fold; do
+  has "$kit" "  \`\`\`$b " && ok || bad "--kit does not list the $b block" # the name, then its description
+done
+
+# 2. --help names the two flags and the switch that prints the count after every open, and ends
+#    with the last line of the header it prints.
+help=$("$BIN" --help 2>&1); rc=$?
+[ "$rc" -eq 0 ] && has "$help" '--kit' && has "$help" '--measure' && has "$help" 'DELIVERABLE_MEASURE=1' && ok || bad "--help: rc=$rc"
+has "$(tail -n 1 <<<"$help")" '--raw from the environment.' && ok || bad "--help is cut short or runs into the next comment: $(tail -n 1 <<<"$help")"
+# The parts list answers what four test sessions reported as a contradiction: the rule
+# says a page is designed HTML, and a .md page built from the parts is that page.
+has "$kit" 'designed HTML' && has "$kit" 'open-deliverable --measure' && ok || bad "--kit does not say a .md page opens as designed HTML, or does not name --measure"
+
+# 3. --measure refuses what it cannot measure: a URL, a file that is not a page, a missing file.
+printf 'plain\n' > "$tmp/notes.txt"
+out=$("$BIN" --measure 'https://example.com/a.html' 2>&1); rc=$?
+[ "$rc" -eq 2 ] && has "$out" '--measure takes a local .md or .html file' && ok || bad "measure url: rc=$rc out=$out"
+out=$("$BIN" --measure "$tmp/notes.txt" 2>&1); rc=$?
+[ "$rc" -eq 2 ] && has "$out" '--measure takes a local .md or .html file' && ok || bad "measure non-page: rc=$rc out=$out"
+out=$("$BIN" --measure "$tmp/absent.md" 2>&1); rc=$?
+[ "$rc" -eq 2 ] && has "$out" 'no such file' && ok || bad "measure missing: rc=$rc out=$out"
+
+# 4. A bare copy of the script (no lib/ beside it) still opens pages; it has no parts list and
+#    nothing to measure with, and says so instead of printing a wrong count.
+mkdir -p "$tmp/alone/bin" && cp "$BIN" "$tmp/alone/bin/open-deliverable"
+printf '# T\n\nbody\n' > "$tmp/small.md"
+out=$("$tmp/alone/bin/open-deliverable" --kit 2>&1); rc=$?
+[ "$rc" -eq 2 ] && ok || bad "bare --kit: rc=$rc out=$out"
+out=$("$tmp/alone/bin/open-deliverable" --measure "$tmp/small.md" 2>&1); rc=$?
+[ "$rc" -eq 3 ] && has "$out" 'cannot measure' && ok || bad "bare --measure: rc=$rc out=$out"
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "skip: node not on PATH, rendering and measuring cases 5-16 not run" >&2
+else
+  # 5. The help text states the limits the code uses, and the parts list names every block the
+  #    renderer draws. Either can drift silently otherwise: agents read both before writing.
+  limits=$(node -e 'const r = require(process.argv[1]); const L = r.LIMITS; console.log([L.words, L.lead, L.wordsBeforePicture, L.cols, L.rows, L.bigChars, r.STAT_WHO_CHARS].join(" ")); console.log(r.BLOCK_NAMES.join(" "))' "$RENDER")
+  read -r L_WORDS L_LEAD L_PIC L_COLS L_ROWS L_BIG L_WHO <<<"$(sed -n 1p <<<"$limits")"
+  flat=$(tr -d '#' <<<"$help" | tr '\n' ' ' | tr -s ' ')
+  has "$flat" "at most $L_WORDS words showing" && has "$flat" "within the first $L_LEAD," && has "$flat" "passes $L_PIC words" \
+    && has "$flat" "at most $L_COLS columns and $L_ROWS rows" && ok || bad "--help does not state the limits in LIMITS ($limits)"
+  kflat=$(tr '\n' ' ' <<<"$kit" | tr -s ' ')
+  has "$kflat" "$L_WORDS words showing, the answer within the first $L_LEAD, a picture once past $L_PIC words, tables of at most $L_COLS columns and $L_ROWS rows" \
+    && has "$kflat" "at most $L_BIG characters" && ok || bad "--kit does not state the limits in LIMITS ($limits)"
+  has "$kflat" "a name runs to $L_WHO characters" && ok || bad "--kit does not state how long a name above a big number may be ($L_WHO)"
+  for b in $(sed -n 2p <<<"$limits"); do
+    has "$kit" "  \`\`\`$b " && ok || bad "the renderer draws a $b block that --kit does not list"
+  done
+
+  # 6. A page with no block renders as before: no designed-page class, no cards, alt text kept.
+  mkdir -p "$tmp/img" && printf 'x' > "$tmp/img/a.png"
+  cat > "$tmp/plain.md" <<'MD'
+# Plain report
+
+Lead line.
+
+## Findings
+
+![chart](img/a.png)
+
+```python
+print(1)
+```
+MD
+  node "$RENDER" "$tmp/plain.md" "$tmp/plain.html" || bad "plain page did not render"
+  plain=$(sed '/<style>/,/<\/style>/d' "$tmp/plain.html" 2>/dev/null) # the stylesheet names the block classes on every page
+  [ -n "$plain" ] && lacks "$plain" 'k-page' && lacks "$plain" 'k-card' && lacks "$plain" 'data-block=' && ok || bad "plain page was drawn as a designed page"
+  has "$plain" 'alt="chart"' && ok || bad "image alt text lost"
+  has "$plain" '<pre data-lang="python">' && ok || bad "an ordinary code fence is no longer a code block"
+
+  # 7. Every block renders, tagged with its name; second-level headings become cards.
+  cat > "$tmp/page.md" <<'MD'
+# The nightly job is slow because of *one* stage.
+
+Three stages are flat and one has doubled.
+
+```stats
+bad: 3.6 h | index stage | was 1.4 h
+good: 4 of 4 | other stages | `code` and <b>raw</b>
+```
+
+## Where the time goes
+
+```bars
+index | 12900
+fetch | 300
+```
+
+```trend
+18 Nov | 5150
+21 Nov | 7810
+24 Nov | 12900
+```
+
+```flow
+Fetch | 3 min
+warn: Index | 3.6 h
+```
+
+## What to do
+
+```verdict
+good: Publish | fine
+bad: Index | slow
+```
+
+```compare
+bad: Before
+One **bold** line.
+---
+good: After
+Another line.
+```
+
+```ask
+Stop the full check? | It gets removed.
+```
+
+```svg
+<svg viewBox="0 0 10 10"><circle class="f-good" r="2"/></svg>
+```
+
+```fold Every night
+| Night | Seconds |
+|---|---|
+| 18 Nov | 5150 |
+```
+MD
+  node "$RENDER" "$tmp/page.md" "$tmp/page.html" || bad "block page did not render"
+  page=$(cat "$tmp/page.html" 2>/dev/null)
+  has "$page" 'class="k-page"' && ok || bad "block page has no designed-page class"
+  for b in stats bars trend flow verdict compare ask svg; do
+    has "$page" "data-block=\"$b\"" && ok || bad "block $b did not render"
+  done
+  has "$page" '<details class="k-fold"><summary>Every night</summary>' && ok || bad "fold did not render as a closed details element"
+  [ "$(grep -o '<section class="k-card"' <<<"$page" | wc -l)" -eq 2 ] && ok || bad "expected one card per second-level heading"
+  has "$page" 'k-stat t-bad' && has "$page" 'k-step t-warn' && has "$page" 'k-v t-good' && has "$page" 'k-panel t-bad' && ok || bad "row tones not applied"
+  has "$page" 'k-compare k-n2' && has "$page" '<strong>bold</strong>' && ok || bad "compare panels: count class or Markdown body missing"
+  has "$page" '<code>code</code>' && has "$page" '&lt;b&gt;raw&lt;/b&gt;' && ok || bad "a cell's inline code was lost or its HTML was not escaped"
+  # The page policy holds on a designed page: no script, nothing loaded from the network.
+  grep -Fqi '<script' <<<"$page" && bad "designed page carries a script element" || ok
+  has "$page" "default-src 'none'" && ok || bad "designed page lost its content-security policy"
+
+  # 8. What is counted on a Markdown page: the title is not, headings and block text are, a
+  #    fold's body is counted apart.
+  { printf '# Title here\n\n'; words 10; printf '\n\n## Head two\n\n'; words 290; printf '\n'; } > "$tmp/a.md"
+  out=$(node "$RENDER" --measure "$tmp/a.md" 2>&1)
+  [ "$out" = 'page: 302 words, 0 pictures, 10 words before the first one (within budget)' ] && ok || bad "short page: $out"
+  { printf '# Title here\n\n'; words 10; printf '\n\n```stats\ngood: 3 of 4 | label words here | note\n```\n\n## Head two\n\n'; words 390; printf '\n'; } > "$tmp/c.md"
+  out=$(node "$RENDER" --measure "$tmp/c.md" 2>&1)
+  [ "$out" = 'page: 409 words, 1 picture, 10 words before the first one (within budget)' ] && ok || bad "page with a block: $out"
+  { printf '# Title here\n\n'; words 10; printf '\n\n## Head two\n\n'; words 50; printf '\n\n```fold Raw numbers\n'; words 800; printf '\n```\n'; } > "$tmp/d.md"
+  out=$(node "$RENDER" --measure "$tmp/d.md" 2>&1)
+  [ "$out" = 'page: 62 words, 0 pictures, 10 words before the first one, 800 more words folded (within budget)' ] && ok || bad "folded text: $out"
+
+  # 9. Each limit trips on its own page, so a regression in one cannot hide behind another.
+  { printf '# Title here\n\n'; words 10; printf '\n\n## Head two\n\n'; words 390; printf '\n'; } > "$tmp/b.md"
+  out=$(node "$RENDER" --measure "$tmp/b.md" 2>&1)
+  has "$out" 'over: no picture' && lacks "$out" '(within budget)' && ok || bad "long page with no picture: $out"
+  { printf '# Title here\n\n'; words 70; printf '\n\n```stats\n1 | one\n```\n\n## Head two\n\n'; words 700; printf '\n'; } > "$tmp/f.md"
+  out=$(node "$RENDER" --measure "$tmp/f.md" 2>&1)
+  has "$out" "over: 774 words on the page (budget $L_WORDS)" && has "$out" "over: 70 words before the first picture or section (budget $L_LEAD)" && ok || bad "word and lead limits: $out"
+  { printf '# T\n\n'; words 5; printf '\n\n| a | b | c | d | e | f |\n|---|---|---|---|---|---|\n'; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13; do printf '| 1 | 2 | 3 | 4 | 5 | 6 |\n'; done; } > "$tmp/e.md"
+  out=$(node "$RENDER" --measure "$tmp/e.md" 2>&1)
+  has "$out" "over: a table has 6 columns (limit $L_COLS)" && has "$out" "over: a table has 13 rows (limit $L_ROWS)" && ok || bad "table limits: $out"
+
+  # 10. A block that cannot be drawn says so on the measured line instead of failing silently.
+  { printf '# T\n\n'; words 5; printf '\n\n```trend\n1 Jan | 5\n```\n'; } > "$tmp/g.md"
+  out=$(node "$RENDER" --measure "$tmp/g.md" 2>&1)
+  has "$out" 'over: trend: needs at least two' && ok || bad "one-point trend: $out"
+  { printf '# T\n\n'; words 5; printf '\n\n```svg\nno drawing here\n```\n'; } > "$tmp/n.md"
+  out=$(node "$RENDER" --measure "$tmp/n.md" 2>&1)
+  has "$out" 'over: svg: no <svg> element in the block, nothing drawn' && ok || bad "svg block with no svg: $out"
+
+  # A part given more text than it was drawn for must not spill out of its box: a big number
+  # is sized to its length and, past the limit, reported; a flow of five or more steps is laid
+  # out in rows; long verdict text is set in body type. A test session's screenshot found all
+  # three while the count still said "within budget".
+  cat > "$tmp/long.md" <<'MD'
+# T
+
+Lead.
+
+```stats
+bad: 86 to 215 min | index stage time
+good: about 11 minutes | the other stages
+```
+
+```flow
+One | a
+Two | b
+Three | c
+Four | d
+Five | e
+Six | f
+```
+
+```verdict
+bad: Index | this verdict runs well past the length a display line can hold in its box
+good: Publish | fine
+```
+MD
+  node "$RENDER" "$tmp/long.md" "$tmp/long.html" || bad "long-text page did not render"
+  long=$(sed '/<style>/,/<\/style>/d' "$tmp/long.html" 2>/dev/null)
+  has "$long" 'class="k-big" style="--n:13"' && has "$long" 'class="k-big" style="--n:16"' && ok || bad "a big number is not sized to its length"
+  has "$long" 'class="k-flow k-many" style="--cols:3"' && ok || bad "a six-step flow is not laid out in rows"
+  has "$long" 'k-v t-bad k-long' && lacks "$long" 'k-v t-good k-long' && ok || bad "long verdict text is not set apart from short"
+  short=$(sed '/<style>/,/<\/style>/d' "$tmp/page.html" 2>/dev/null)
+  [ -n "$short" ] && lacks "$short" 'k-many' && lacks "$short" 'k-long' && ok || bad "a short flow or verdict got the long layout"
+  out=$(node "$RENDER" --measure "$tmp/long.md" 2>&1)
+  has "$out" "over: stats: \"86 to 215 min\" is 13 characters (limit $L_BIG)" && has "$out" "over: stats: \"about 11 minutes\" is 16 characters (limit $L_BIG)" && ok || bad "a big number past the limit is not reported: $out"
+  [ "$(grep -c 'over: stats:' <<<"$(node "$RENDER" --measure "$tmp/page.md" 2>&1)")" -eq 0 ] && ok || bad "a short big number was reported"
+
+  # 11. The SVG filter: a drawing keeps its shapes and loses everything that could run or load.
+  #     Elements left open are closed, so a broken drawing cannot swallow the rest of the page.
+  cat > "$tmp/h.md" <<'MD'
+# T
+
+```svg
+<svg viewBox="0 0 10 10" onload="x()"><script>alert(1)</script><g><circle r="1" style="fill:url(http://example.com/a)"/><a href="javascript:alert(2)"><text>hi</text></a><foreignObject><div>fo</div></foreignObject><rect class="f-good" width="2" height="2">
+```
+MD
+  node "$RENDER" "$tmp/h.md" "$tmp/h.html" || bad "svg page did not render"
+  fig=$(sed -n '/<figure class="k-svg"/,/<\/figure>/p' "$tmp/h.html" | tr -d '\n')
+  has "$fig" '<circle r="1"' && has "$fig" 'class="f-good"' && ok || bad "svg filter dropped an allowed shape: $fig"
+  lacks "$fig" 'alert' && lacks "$fig" 'onload' && lacks "$fig" 'javascript' && lacks "$fig" 'example.com' && ! grep -Fqi 'foreignobject' <<<"$fig" && ok || bad "svg filter let something through: $fig"
+  has "$fig" '</rect></g></svg></figure>' && ok || bad "svg filter left an element open: $fig"
+  out=$(node "$RENDER" --measure "$tmp/h.md" 2>&1)
+  has "$out" 'over: svg: <script> is not allowed and was dropped' && ok || bad "dropped svg element not reported: $out"
+
+  # 12. A hand-written HTML page is measured from its text: title, script, style and folded text
+  #     are not words showing; an svg is a picture.
+  printf '<!doctype html><title>tab name</title><style>p{color:red}</style><h1>Hand page</h1><p>%s</p><svg><text>label inside</text></svg><details><summary>More</summary><p>%s</p></details><script>var hidden = "a b c";</script>' "$(words 40)" "$(words 30)" > "$tmp/i.html"
+  out=$(node "$RENDER" --measure "$tmp/i.html" 2>&1)
+  has "$out" 'page: 40 words, 1 picture, 40 words before the first one, ' && has "$out" 'more words folded (within budget)' && ok || bad "html page: $out"
+  printf '<!doctype html><title>t</title><h1>Hand page</h1><p>%s</p><h2>Next</h2><p>%s</p>' "$(words 20)" "$(words 400)" > "$tmp/j.html"
+  out=$(node "$RENDER" --measure "$tmp/j.html" 2>&1)
+  has "$out" 'page: 421 words, 0 pictures, 20 words before the first one' && has "$out" 'over: no picture' && ok || bad "long html page: $out"
+
+  # 13. The example in the parts list is itself a page within the limits, drawn from blocks.
+  sed -n '/^Example$/,$p' "$REPO/lib/deliverable-blocks.txt" | sed -e 1d -e 's/^  //' > "$tmp/example.md"
+  node "$RENDER" "$tmp/example.md" "$tmp/example.html" || bad "the parts list's example did not render"
+  ex=$(cat "$tmp/example.html" 2>/dev/null)
+  has "$ex" 'data-block="trend"' && has "$ex" 'data-block="flow"' && has "$ex" 'class="k-fold"' && ok || bad "the parts list's example no longer draws its blocks"
+  out=$(node "$RENDER" --measure "$tmp/example.md" 2>&1)
+  has "$out" '(within budget)' && ok || bad "the parts list's example is past the limits: $out"
+
+  # 14. open-deliverable --measure prints the renderer's line and opens nothing.
+  cat > "$tmp/browser" <<'SH'
+#!/bin/sh
+printf '%s\n' "$1" >> "$(dirname "$0")/opened.log"
+SH
+  chmod +x "$tmp/browser"
+  # The launch is detached, so the stand-in's log is polled, for five seconds at most.
+  opens() { [ -f "$tmp/opened.log" ] && wc -l < "$tmp/opened.log" || echo 0; }
+  opened() { local n=0; while [ "$n" -lt 50 ] && [ "$(opens)" -lt "$1" ]; do sleep 0.1; n=$((n+1)); done; [ "$(opens)" -eq "$1" ]; }
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" --measure "$tmp/a.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$out" = 'page: 302 words, 0 pictures, 10 words before the first one (within budget)' ] && ok || bad "opener --measure: rc=$rc out=$out"
+  [ ! -e "$tmp/opened.log" ] && ok || bad "--measure opened the page"
+
+  #     A page past a limit gets the reasons and a way to fix them that fits how it was
+  #     written: blocks for a Markdown page, a fold for a hand-written one.
+  out=$("$BIN" --measure "$tmp/f.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" '  over: 774 words on the page' && has "$out" 'short Markdown blocks' && lacks "$out" '<details>' && ok || bad "--measure of a long .md page: rc=$rc out=$out"
+  lacks "$out" 'It is open as it is.' && ok || bad "--measure claimed the page is open: $out"
+  out=$("$BIN" --measure "$tmp/j.html" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'over: no picture' && has "$out" 'inside a <details> element is folded' && has "$out" 'role="img"' && lacks "$out" 'short Markdown blocks' && ok || bad "--measure of a long .html page: rc=$rc out=$out"
+
+  # A hand-written page marks a picture in more ways than an svg: a <figure>, or role="img" on
+  # a chart drawn from styled boxes. Four of twelve test pages had such a chart and were told
+  # "no picture". Each is counted once, and a chart with neither mark is not counted.
+  {
+    printf '<!doctype html><title>T</title><h1>T</h1><p>%s</p>\n' "$(words 20)"
+    printf '<div class="chart" role="img" aria-label="bars"><div class="bar"></div></div>\n'
+    printf '<figure><svg viewBox="0 0 1 1"></svg><figcaption>one two</figcaption></figure>\n'
+    printf '<svg role="img" viewBox="0 0 1 1"></svg>\n'
+    printf '<h2>More</h2><p>%s</p>\n' "$(words 400)"
+  } > "$tmp/k.html"
+  out=$(node "$RENDER" --measure "$tmp/k.html" 2>&1)
+  has "$out" 'page: 423 words, 3 pictures, 20 words before the first one (within budget)' && ok || bad "figure and role=img pictures: $out"
+  {
+    printf '<!doctype html><title>T</title><h1>T</h1><p>%s</p>\n' "$(words 20)"
+    printf '<div class="chart"><div class="bar"></div></div>\n'
+    printf '<h2>More</h2><p>%s</p>\n' "$(words 400)"
+  } > "$tmp/l.html"
+  out=$(node "$RENDER" --measure "$tmp/l.html" 2>&1)
+  has "$out" ', 0 pictures,' && has "$out" 'over: no picture' && ok || bad "an unmarked box chart: $out"
+
+  # 15. An open prints the launch line and nothing else. A count after every open is not the
+  #     default because the one test of it showed no effect of its own
+  #     (harness/deliverable-locations.md, "Page blocks and the measured line").
+  out=$(DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/f.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "an open printed more than its launch line: rc=$rc out=$out"
+  opened 1 && ok || bad "the stand-in browser was not started"
+  out=$(DELIVERABLE_MEASURE=0 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/f.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && [ "$(wc -l <<<"$out")" -eq 1 ] && ok || bad "DELIVERABLE_MEASURE=0: rc=$rc out=$out"
+
+  # 16. DELIVERABLE_MEASURE=1 adds the count after the launch line, for a local page only. A
+  #     page past a limit is open either way, and the advice says so.
+  out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/a.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$(sed -n 1p <<<"$out")" 'launched: ' && [ "$(sed -n 2p <<<"$out")" = 'page: 302 words, 0 pictures, 10 words before the first one (within budget)' ] && ok || bad "asked-for count, page within the limits: rc=$rc out=$out"
+  lacks "$out" 'over:' && lacks "$out" 'open-deliverable --kit' && ok || bad "a page within the limits got advice: $out"
+  out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/f.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && has "$out" '  over: 774 words on the page' && ok || bad "asked-for count, page past the limits: rc=$rc out=$out"
+  has "$out" 'open-deliverable --kit' && has "$out" 'It is open as it is.' && ok || bad "a page past the limits got no way to fix it: $out"
+  opened 4 && ok || bad "a page past the limits was not opened"
+  out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/i.html" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'page: 40 words, 1 picture' && ok || bad "asked-for count on an html page: rc=$rc out=$out"
+  out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" 'https://example.com/' 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && has "$out" 'launched: ' && lacks "$out" 'page:' && ok || bad "asked-for count on a url: rc=$rc out=$out"
+  out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/notes.txt" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && lacks "$out" 'page:' && ok || bad "asked-for count on a file that is not a page: rc=$rc out=$out"
+  out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" --print "$tmp/f.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && lacks "$out" 'page:' && ok || bad "--print measured the page: rc=$rc out=$out"
+  # 14. The shapes a designed page is written with besides blocks, each from plain rows: a tag on
+  #     a heading, captions under a drawing, a small drawing beside text, a name above a big
+  #     number, numbered chips, several things leading to one. The page title, the heading's
+  #     anchor and the word count take the headline and the tag's words, never the tone word.
+  cat > "$tmp/shapes.md" <<'MD'
+# plain: Weekly check · the short version | Is the job faster yet? *No.*
+
+It got slower again.
+
+```svg
+<svg viewBox="0 0 40 10"><circle cx="5" cy="5" r="2" class="f-bad"/><circle cx="25" cy="5" r="2" class="f-good"/></svg>
+bad: Detour 1 | stop counts
+good: The goal | a faster job
+```
+
+## bad: What has not changed | The index stage \* still & grows.
+
+```stats
+bad: 348 | Index: seconds a night | was 120
+good: 29 | tests passing
+```
+
+```compare
+First idea
+~~~svg icon
+<svg viewBox="0 0 10 10"><rect x="1" y="1" width="8" height="8" class="s-ink"/></svg>
+~~~
+Merge the pieces.
+```
+
+1. your outcome
+2. where it stands
+3. tasks last
+
+```fanin
+good: note with the order
+note with no order | the control
+Same first step | read the logs
+```
+MD
+  node "$RENDER" "$tmp/shapes.md" "$tmp/shapes.html" || bad "shapes page did not render"
+  shapes=$(sed '/<style>/,/<\/style>/d' "$tmp/shapes.html" 2>/dev/null)
+  has "$shapes" '<title>Is the job faster yet? No.</title>' && ok || bad "the page title took the tag or the tone word: $(grep -F '<title>' <<<"$shapes")"
+  has "$shapes" '<p class="k-eyebrow t-plain">Weekly check · the short version</p>
+<h1 id="is-the-job-faster-yet-no">Is the job faster yet? <em>No.</em></h1>' && ok || bad "a tagged title did not get its line above it"
+  # An escaped character and an ampersand in a tagged headline come out as text.
+  has "$shapes" '<section class="k-card">
+<p class="k-tag t-bad">What has not changed</p>
+<h2 id="the-index-stage-still-grows">The index stage * still &amp; grows.</h2>' && ok || bad "a tagged heading did not get its tag inside the card, or its headline was mangled"
+  has "$shapes" '</svg><figcaption class="k-caps" style="--cols:2"><div class="k-cap t-bad"><span>Detour 1</span>stop counts</div><div class="k-cap t-good"><span>The goal</span>a faster job</div></figcaption></figure>' && ok || bad "lines after the drawing did not become captions"
+  has "$shapes" '<div class="k-who">Index</div><div class="k-big" style="--n:3">348</div><div class="k-what">seconds a night</div><p>was 120</p>' && ok || bad "a 'Name: what' label did not put the name above the number"
+  [ "$(grep -o 'class="k-who"' <<<"$shapes" | wc -l)" -eq 1 ] && has "$shapes" '<div class="k-what">tests passing</div>' && ok || bad "a label with no name got one"
+  has "$shapes" '<figure class="k-svg k-icon" data-block="svg"><svg viewBox="0 0 10 10">' && ok || bad "svg icon did not mark the drawing small"
+  has "$shapes" '<ol class="k-chips">' && ok || bad "a short numbered list was not drawn as chips"
+  has "$shapes" '<div class="k-fanin" data-block="fanin"><div class="k-fan-ins"><div class="k-fan-in t-good"><b>note with the order</b></div><div class="k-fan-in"><b>note with no order</b><span>the control</span></div></div>' && ok || bad "fanin did not draw a box for each line that leads somewhere"
+  # Two lines: they start a quarter and three quarters of the way down and meet at the middle.
+  has "$shapes" '<path d="M0,25.0 L100,50 M0,75.0 L100,50"/>' && has "$shapes" '<div class="k-fan-out"><span>Same first step</span><b>read the logs</b></div>' && ok || bad "fanin did not join its lines at the last row"
+  # The path of the source is a footnote on a designed page and stays on top of a plain one.
+  has "$shapes" '<footer class="source-bar">' && lacks "$shapes" '<header class="source-bar">' && ok || bad "a designed page kept the path bar on top"
+  has "$plain" '<header class="source-bar">' && lacks "$plain" '<footer class="source-bar">' && ok || bad "a plain page lost the path bar on top"
+  # Counted by hand: 5 tag words and 4 lead words before the drawing; then 9 in the captions,
+  # 4 + 5 in the heading, 10 in the stats, 5 in the panel (its drawing's markup is not read),
+  # 7 in the list, 16 in the fanin. The tone words are not counted.
+  out=$("$BIN" --measure "$tmp/shapes.md" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$out" = 'page: 65 words, 5 pictures, 9 words before the first one (within budget)' ] && ok || bad "shapes page count: rc=$rc out=$out"
+
+  # 15. The other side of each of those rules. On a designed page: a heading with a "|" and no
+  #     tone word, a heading with a tone word and no "|", a label with no name or with one too
+  #     long to sit above a number, a list of two items, a list with a long item and a list that
+  #     does not start at 1 all stay as written, and a fanin with nothing leading in says so.
+  cat > "$tmp/quiet.md" <<'MD'
+# Title
+
+```stats
+good: 12 | a label with no name
+bad: 7 | A name that runs on far too long to sit above: the rest
+3 | Index: seconds a night
+```
+
+## Retry | backoff, in one heading
+
+## good: only a tone word here
+
+Two items:
+
+1. one
+2. two
+
+A long one:
+
+1. first
+2. second with words that run well past the thirty-two character limit
+3. third
+
+Starts at three:
+
+3. three
+4. four
+5. five
+
+```fanin
+only one line
+and where it leads
+```
+MD
+  node "$RENDER" "$tmp/quiet.md" "$tmp/quiet.html" || bad "quiet page did not render"
+  quiet=$(sed '/<style>/,/<\/style>/d' "$tmp/quiet.html" 2>/dev/null)
+  [ -n "$quiet" ] && lacks "$quiet" 'k-tag' && lacks "$quiet" 'k-eyebrow' && ok || bad "a heading without both a tone word and a | was split"
+  has "$quiet" '<h2 id="retry-backoff-in-one-heading">Retry | backoff, in one heading</h2>' && has "$quiet" '<h2 id="good-only-a-tone-word-here">good: only a tone word here</h2>' && ok || bad "a heading was not left as written"
+  lacks "$quiet" 'k-who' && has "$quiet" '<div class="k-what">A name that runs on far too long to sit above: the rest</div>' && ok || bad "a label with no short name got one"
+  lacks "$quiet" 'k-who' && has "$quiet" '<div class="k-what">Index: seconds a night</div>' && ok || bad "one name too long for its stats block did not leave the block's other labels as written"
+  lacks "$quiet" 'k-chips' && has "$quiet" '<ol start="3">' && ok || bad "a list that is not short, one-line and numbered from 1 was drawn as chips"
+  lacks "$quiet" 'data-block="fanin"' && ok || bad "a fanin with one line leading in was drawn"
+  out=$("$BIN" --measure "$tmp/quiet.md" 2>&1)
+  has "$out" 'fanin: needs at least two lines that lead somewhere and a last line for where they lead' && ok || bad "a fanin that could not be drawn was not reported: $out"
+
+  # 16. A page with no block is not a designed page, whatever its headings and lists look like:
+  #     the same heading and list that become a tag and chips above stay a heading and a list.
+  #     Its markup is written out here in full, so a change to what a plain page gets is a
+  #     change to this test.
+  printf '# plain: Notes | The title\n\n## bad: Tag | Headline\n\n1. a\n2. b\n3. c\n' > "$tmp/noblock.md"
+  node "$RENDER" "$tmp/noblock.md" "$tmp/noblock.html" || bad "no-block page did not render"
+  noblock=$(sed '/<style>/,/<\/style>/d' "$tmp/noblock.html" 2>/dev/null)
+  has "$noblock" '<title>plain: Notes | The title</title>' && ok || bad "a plain page's title was split"
+  [ "$(sed -n '/^<body/,/^<header/p' <<<"$noblock")" = '<body>
+<header class="source-bar">' ] && ok || bad "a plain page's body no longer opens with the path bar"
+  [ "$(sed -n '/^<main>/,$p' <<<"$noblock")" = '<main>
+<h1 id="plain-notes-the-title">plain: Notes | The title</h1>
+<h2 id="bad-tag-headline">bad: Tag | Headline</h2>
+<ol>
+<li>a</li>
+<li>b</li>
+<li>c</li>
+</ol>
+</main>
+</div>
+</body>
+</html>' ] && ok || bad "a plain page's markup changed: $(sed -n '/^<main>/,$p' <<<"$noblock")"
+
+  # 17. A panel's first line: a short label stays a small label; a sentence, or a line too long
+  #     for a label, is the panel's headline, and then every panel of that block gets one.
+  cat > "$tmp/panels.md" <<'EOF'
+# Panels
+
+```compare
+bad: Before
+Slow.
+---
+After
+Fast.
+```
+
+```compare
+Cache the index, not the query.
+It is read forty times a run.
+---
+warn: Second
+Costs one more file.
+```
+
+```compare
+A first line that runs well past what a small label can hold
+Text.
+```
+EOF
+  node "$RENDER" "$tmp/panels.md" "$tmp/panels.html" || bad "panels page did not render"
+  panels=$(cat "$tmp/panels.html" 2>/dev/null)
+  has "$panels" '<div class="k-panel t-bad"><div class="k-panel-title">Before</div>' && has "$panels" '<div class="k-panel"><div class="k-panel-title">After</div>' \
+    && ok || bad "a short first line is no longer a small label"
+  has "$panels" '<div class="k-panel"><div class="k-panel-head">Cache the index, not the query.</div>' && ok || bad "a sentence on a panel's first line is not its headline"
+  has "$panels" '<div class="k-panel t-warn"><div class="k-panel-head">Second</div>' && ok || bad "the panels of one block do not match: one headline, one label"
+  has "$panels" '<div class="k-panel"><div class="k-panel-head">A first line that runs well past what a small label can hold</div>' && ok || bad "a first line too long for a label is not a headline"
+  [ "$(grep -o 'class="k-panel-title"' <<<"$panels" | wc -l)" -eq 2 ] && [ "$(grep -o 'class="k-panel-head"' <<<"$panels" | wc -l)" -eq 3 ] \
+    && ok || bad "expected two small labels and three headlines across the three blocks"
+fi
+
+if [ "$fail" -eq 0 ]; then
+  echo "ok — deliverable-blocks: $pass passed, $fail failed"
+else
+  echo "FAIL — deliverable-blocks: $pass passed, $fail failed" >&2
+  exit 1
+fi

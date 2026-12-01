@@ -31,6 +31,7 @@ import {
   framesToMs,
   getTotalFrames,
   msToFrames,
+  closeShortCaptionGaps,
   resolveCaptionsToOutput,
   resolveSceneFrames,
 } from './recorded-timeline';
@@ -152,6 +153,8 @@ export type PreparedRecorded = {
   manifest: RecordedResolvedManifest;
   manifestPath: string;
   runId: string;
+  /** Caption gaps shorter than a second that were closed into hard swaps. */
+  captionGapsClosed: number;
 };
 
 /** Resolve plan scenes into frames; source windows are checked by the caller. */
@@ -169,6 +172,10 @@ export function resolvePlanScenes(plan: RecordedPlan): RecordedScene[] {
         ...(scene.eyebrow ? { eyebrow: scene.eyebrow } : {}),
         title: scene.title,
         lines: scene.lines,
+        statement: scene.statement,
+        ...(scene.emphasis ? { emphasis: scene.emphasis } : {}),
+        ...(scene.note ? { note: scene.note } : {}),
+        align: scene.align,
       };
     }
     const reference = (value: NonNullable<typeof scene.secondary>) => ({
@@ -221,6 +228,31 @@ export function assertSceneWindowsInsideSources(
       }
     }
   });
+}
+
+/** One plan audio track as the resolved manifest records it; `role` is carried through. */
+export function resolvePlanAudioTrack({
+  runId,
+  fps,
+  track,
+  sha256,
+  durationMs,
+}: {
+  runId: string;
+  fps: number;
+  track: RecordedPlan['audio'][number];
+  sha256: string;
+  durationMs: number;
+}): RecordedResolvedManifest['audio'][number] {
+  return {
+    id: track.id,
+    asset: recordedPublicAssetPath(runId, recordedAudioFileName(track.id)),
+    sha256,
+    atFrame: msToFrames(track.atMs, fps),
+    durationMs,
+    volume: track.volume,
+    ...(track.role ? { role: track.role } : {}),
+  };
 }
 
 export function assertAudioFitsTimeline(
@@ -336,20 +368,21 @@ export async function prepareRecordedPlan(
       if (!probed.audio || probed.audio.sampleRate !== 48_000) {
         throw new Error(`audio.${index}: normalized audio must be 48kHz`);
       }
-      audio.push({
-        id: track.id,
-        asset: recordedPublicAssetPath(
-          plan.runId,
-          recordedAudioFileName(track.id),
-        ),
-        sha256: await getRecordedFileSha256(outputPath),
-        atFrame: msToFrames(track.atMs, fps),
-        durationMs: probed.durationMs,
-        volume: track.volume,
-      });
+      audio.push(
+        resolvePlanAudioTrack({
+          runId: plan.runId,
+          fps,
+          track,
+          sha256: await getRecordedFileSha256(outputPath),
+          durationMs: probed.durationMs,
+        }),
+      );
     }
     assertAudioFitsTimeline(audio, durationFrames, fps);
 
+    const captions = closeShortCaptionGaps(
+      resolveCaptionsToOutput(plan, sceneFrames, fps),
+    );
     const manifest = parseRecordedResolvedManifest({
       schemaVersion: recordedSchemaVersion,
       compositionId: recordedCompositionId,
@@ -362,13 +395,14 @@ export async function prepareRecordedPlan(
       sources,
       audio,
       scenes,
-      captions: resolveCaptionsToOutput(plan, sceneFrames, fps),
+      captions: captions.cues,
     });
     await writeNarratedJsonAtomically(paths.resolvedManifestPath, manifest);
     return {
       manifest,
       manifestPath: getRecordedRunPaths(plan.runId).resolvedManifestPath,
       runId: plan.runId,
+      captionGapsClosed: captions.closed,
     };
   } catch (error) {
     // The run directory was created by this call, so a failed prepare leaves

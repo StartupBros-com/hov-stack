@@ -16,6 +16,10 @@ const validProbe: ProbeResult = {
   streams: [
     {
       codec_name: 'h264',
+      color_primaries: 'bt709',
+      color_range: 'tv',
+      color_space: 'bt709',
+      color_transfer: 'bt709',
       height: 720,
       nb_read_frames: '360',
       pix_fmt: 'yuv420p',
@@ -27,6 +31,7 @@ const validProbe: ProbeResult = {
 test('validateProbe accepts an H264 video with decoded frames', () => {
   assert.deepEqual(validateProbe(validProbe, { width: 1280, height: 720 }), {
     codec: 'h264',
+    colorSpace: 'bt709',
     durationSeconds: 12,
     frameCount: 360,
     height: 720,
@@ -68,6 +73,44 @@ test('validateProbe refuses the wrong codec and dimensions', () => {
       ),
     /expected h264/i,
   );
+});
+
+test('validateProbe refuses an untagged render and names every wrong tag', () => {
+  const stream = validProbe.streams![0]!;
+  const untagged = {
+    codec_name: stream.codec_name,
+    height: stream.height,
+    nb_read_frames: stream.nb_read_frames,
+    pix_fmt: stream.pix_fmt,
+    width: stream.width,
+  };
+  assert.throws(
+    () =>
+      validateProbe(
+        { ...validProbe, streams: [untagged] },
+        { width: 1280, height: 720 },
+      ),
+    /color_space is unset, not bt709; color_primaries is unset, not bt709; color_transfer is unset, not bt709; color_range is unset, not tv/,
+  );
+});
+
+test('validateProbe refuses BT.601 or full-range tags', () => {
+  for (const [key, value] of [
+    ['color_space', 'smpte170m'],
+    ['color_range', 'pc'],
+  ] as const) {
+    assert.throws(
+      () =>
+        validateProbe(
+          {
+            ...validProbe,
+            streams: [{ ...validProbe.streams![0], [key]: value }],
+          },
+          { width: 1280, height: 720 },
+        ),
+      new RegExp(`${key} is ${value}`),
+    );
+  }
 });
 
 test('assertTimelineMatches accepts up to two frames of container overhead', () => {

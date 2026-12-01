@@ -5,9 +5,18 @@ import {
   assertAudioFitsTimeline,
   assertSceneWindowsInsideSources,
   buildSourceNormalizationArguments,
+  resolvePlanAudioTrack,
   resolvePlanScenes,
 } from './recorded-prepare';
-import { samplePlan } from './recorded-test-support';
+import {
+  parseRecordedPlan,
+  parseRecordedResolvedManifest,
+} from './recorded-contracts';
+import {
+  sampleManifestJson,
+  samplePlan,
+  samplePlanJson,
+} from './recorded-test-support';
 
 test('source normalization produces constant-frame-rate H264 yuv420p without audio', () => {
   const arguments_ = buildSourceNormalizationArguments({
@@ -67,8 +76,8 @@ test('plan scenes resolve to frames, start frames and optional fields', () => {
 
   const title = scenes[0];
   assert.ok(title && title.kind === 'card');
-  assert.equal(title.eyebrow, 'Synthetic smoke');
-  assert.deepEqual(title.lines, ['Generated locally with neutral media']);
+  assert.equal(title.eyebrow, 'Synthetic smoke run with generated media');
+  assert.deepEqual(title.lines, []);
   const close = scenes.at(-1);
   assert.ok(close && close.kind === 'card');
   assert.equal('eyebrow' in close, false);
@@ -132,4 +141,49 @@ test('audio that would be clipped is refused, one frame of slack is allowed', ()
     () => assertAudioFitsTimeline(track(0, 13_000), 360, 30),
     /refusing to clip/,
   );
+});
+
+test('an audio role passes from the plan into the resolved manifest', () => {
+  const planJson = samplePlanJson() as { audio: Record<string, unknown>[] };
+  planJson.audio[0]!.role = 'effect';
+  const plan = parseRecordedPlan(planJson);
+  const track = plan.audio[0]!;
+  assert.equal(track.role, 'effect');
+  const resolved = resolvePlanAudioTrack({
+    runId: plan.runId,
+    fps: 30,
+    track,
+    sha256: 'f'.repeat(64),
+    durationMs: 1_500,
+  });
+  assert.equal(resolved.role, 'effect');
+  assert.equal(resolved.atFrame, 30);
+
+  const manifest = sampleManifestJson() as { audio: Record<string, unknown>[] };
+  manifest.audio[0] = { ...resolved };
+  assert.equal(
+    parseRecordedResolvedManifest(manifest).audio[0]?.role,
+    'effect',
+  );
+});
+
+test('plans and manifests without an audio role stay valid and gain none', () => {
+  const plan = samplePlan();
+  assert.equal(plan.audio[0]?.role, undefined);
+  const resolved = resolvePlanAudioTrack({
+    runId: plan.runId,
+    fps: 30,
+    track: plan.audio[0]!,
+    sha256: 'f'.repeat(64),
+    durationMs: 1_500,
+  });
+  assert.equal('role' in resolved, false);
+  assert.equal(
+    parseRecordedResolvedManifest(sampleManifestJson()).audio[0]?.role,
+    undefined,
+  );
+
+  const planJson = samplePlanJson() as { audio: Record<string, unknown>[] };
+  planJson.audio[0]!.role = 'voiceover';
+  assert.throws(() => parseRecordedPlan(planJson), /role/);
 });
