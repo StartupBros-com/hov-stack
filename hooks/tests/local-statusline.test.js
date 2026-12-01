@@ -1652,7 +1652,8 @@ test('the count gives up its words before the row gives up older detail, and nev
   }
 }));
 
-// ---- outside read (hooks/lib/outside-read.js state.json, local-statusline.mjs row 1) ----
+// The outside read: hooks/lib/outside-read.js keeps state.json for a session,
+// and local-statusline.mjs draws it on row 1.
 
 // What the outside reader keeps for a session, where the renderer looks for it
 // when only HOME is set.
