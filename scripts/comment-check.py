@@ -83,15 +83,22 @@ MAX_UNTRACKED = 200
 CLIKE = {"ts", "tsx", "js", "jsx", "mjs", "cjs", "rs", "go", "java", "c", "cc", "cpp", "h", "hpp", "cu", "cuh",
          "swift", "kt", "php", "scss", "css"}
 HASH = {"py", "sh", "bash", "zsh", "rb", "pyi"}
+SHELL = {"sh", "bash", "zsh"}
 SQL = {"sql"}
+# A heredoc opener: <<WORD, << 'WORD', <<"WORD", <<\WORD, <<-WORD. Not <<< (a here-string).
+HEREDOC = re.compile(r"""(?<!<)<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))""")
 SKIP_PATH = re.compile(r"(^|/)(vendor|node_modules|dist|build|third_party|\.venv|venv|__generated__|generated)(/|$)"
                        r"|\.min\.|\.lock$|_pb2\.py$|\.d\.ts$")
 TRAIL_C = re.compile(r"""^[^'"`]*?[^'"`\s][^'"`]*?\s(//\s?\S.*)$""")
 TRAIL_H = re.compile(r"""^[^'"]*?[^'"\s][^'"]*?\s(#\s?\S.*)$""")
 
 
+def ext_of(path):
+    return path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
+
+
 def lang_of(path):
-    ext = path.rsplit(".", 1)[-1].lower() if "." in path.rsplit("/", 1)[-1] else ""
+    ext = ext_of(path)
     if ext in CLIKE:
         return "c"
     if ext in HASH:
@@ -155,12 +162,27 @@ def units_from_lines(lines, lang):
     return units
 
 
+def heredoc_ends(line):
+    """The closing words of the heredocs a shell line opens, in order, as (word, dash). A comment line opens none."""
+    if line.lstrip().startswith("#") or "((" in line:
+        return []
+    return [(m.group(2) or m.group(3) or m.group(4), m.group(1) == "-") for m in HEREDOC.finditer(line)
+            if line[:m.start()].count('"') % 2 == 0 and line[:m.start()].count("'") % 2 == 0]
+
+
 def parse_diff(diff):
-    """{path: [run, ...]} where a run is consecutive added lines [(new lineno, text)]."""
+    """{path: [run, ...]} where a run is consecutive added lines [(new lineno, text)].
+
+    In a shell file, the body of a heredoc is text the script writes, not comments, so its lines start no run;
+    a body whose first line is a shebang is a script, and its comments are read as usual. Bodies are followed
+    through unchanged lines too, from the top of each hunk; a heredoc opened above the hunk is not seen."""
     files = defaultdict(list)
     path = None
     newno = 0
     run = []
+    shell = False
+    ends = []
+    script = None
     for raw in diff.split("\n"):  # git counts lines by newline; splitlines would also break at a form feed
         raw = raw.rstrip("\r")
         if raw.startswith("diff --git"):
@@ -172,26 +194,38 @@ def parse_diff(diff):
         if raw.startswith("+++ "):
             p = raw[4:]
             path = p[2:] if p.startswith("b/") else None
+            shell = bool(path) and ext_of(path) in SHELL
             continue
         if raw.startswith("@@"):
             if path and run:
                 files[path].append(run)
             run = []
+            ends = []
+            script = None
             m = re.search(r"\+(\d+)", raw)
             newno = int(m.group(1)) if m else 0
             continue
-        if path is None:
+        if path is None or raw.startswith("-") or raw.startswith("\\"):
             continue
-        if raw.startswith("+"):
-            run.append((newno, raw[1:]))
-            newno += 1
-        elif raw.startswith("-"):
-            continue
-        else:
-            if run:
-                files[path].append(run)
+        text = raw[1:]
+        in_body = False
+        if shell and ends:
+            word, dash = ends[0]
+            if (text.lstrip("\t") if dash else text) == word:
+                ends.pop(0)
+                script = None
+            else:
+                if script is None:
+                    script = text.startswith("#!")
+                in_body = not script
+        elif shell:
+            ends = heredoc_ends(text)
+        if raw.startswith("+") and not in_body:
+            run.append((newno, text))
+        elif run:
+            files[path].append(run)
             run = []
-            newno += 1
+        newno += 1
     if path and run:
         files[path].append(run)
     return files
