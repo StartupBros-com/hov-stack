@@ -183,6 +183,12 @@ const ALLOWLIST = [
     reason: 'CLI output (build, by hand), not a hook entry; the PreCompact path calls begin() and prints through compact-preserve.js',
   },
   {
+    file: 'lib/outside-read.js',
+    text: 'process.stdout.write(states(process.env))',
+    reason: 'CLI output (states, by hand), not a hook entry; each line is fixed words, a count, a folder name that '
+      + 'passes the session id check, and a kept time and working folder cut to printable ASCII',
+  },
+  {
     file: 'lib/live-sessions.js',
     text: "process.stdout.write(JSON.stringify(liveSessions(), null, 1) + '\\n')",
     reason: 'CLI output, not a hook entry',

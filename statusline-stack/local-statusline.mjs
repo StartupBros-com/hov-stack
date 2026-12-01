@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // local-statusline: dependency-free replacement for `npx -y ccstatusline@latest`.
 // Reads Claude Code's session JSON on stdin and renders a HUD of up to three rows:
-//   1. ctx bar · compaction count · prompt-cache TTL · model + effort · last reply · cost
+//   1. ctx bar · compaction count · outside read · prompt-cache TTL · model + effort · last reply · cost
 //   2. session name · repo › branch ±changes · last session route
 //   3. 5h and 7d quota bars (aligned under the ctx bar) · PR · session id
 // A session with no quota and no PR has no third row: its id joins row 2. PR
@@ -58,6 +58,14 @@ const level = (name, fallback) => {
 };
 const COMPACT_WARN = level('STATUSLINE_COMPACT_WARN', 10);
 const COMPACT_FRESH = Math.max(COMPACT_WARN, level('STATUSLINE_COMPACT_FRESH', 20));
+// Outside-read levels. The outside reader (hooks/lib/outside-read.js) keeps how
+// many notes running have raised the same gap on this session. The count draws
+// in orange from WARN, then in red beside "start fresh" from FRESH. Nothing is
+// drawn below WARN: nearly every note names some gap. On the first two days of
+// notes, sessions sat at one repeat or none, or at six and more, with few
+// between. STATUSLINE_GAP_WARN and STATUSLINE_GAP_FRESH override them.
+const GAP_WARN = level('STATUSLINE_GAP_WARN', 3);
+const GAP_FRESH = Math.max(GAP_WARN, level('STATUSLINE_GAP_FRESH', 6));
 const PROVENANCE_TTL_MS = 5000;
 const PROVENANCE_FALLBACK_BASE = 'http://127.0.0.1:8788';
 // Every glyph used is one column wide where the terminal draws East Asian
@@ -220,6 +228,30 @@ const trimTo = (s, max) => (s.length <= max ? s : `${s.slice(0, Math.max(1, max 
 function isPrivate() {
   if (process.env.STATUSLINE_PRIVATE === '1') return true;
   try { return fs.existsSync(path.join(os.homedir(), '.claude', 'statusline-private')); } catch { return false; }
+}
+
+// What the outside reader last said about this session: on course, or how many
+// notes running have raised the same gap. hooks/lib/outside-read.js writes the
+// file at a compaction, under the folder its stateDir() names, and the path is
+// worked out here by the same three rules so the renderer imports nothing.
+// Null where the host runs no outside read, the session has had none, or the
+// file is not what that script writes.
+function outsideRead(sessionId) {
+  if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(sessionId)) return null;
+  const env = process.env;
+  const root = env.CLAUDE_OUTSIDE_READ_DIR
+    || path.join(env.CLAUDE_CONFIG_DIR || path.join(env.HOME || os.homedir(), '.claude'), 'run', 'outside-read');
+  let kept;
+  try {
+    const file = path.join(root, sessionId, 'state.json');
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > 4096) return null;
+    kept = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch { return null; }
+  if (!kept || typeof kept !== 'object') return null;
+  if (kept.state === 'on course') return { raised: 0 };
+  if (kept.state === 'gap' && Number.isSafeInteger(kept.raised) && kept.raised >= 1 && kept.raised <= 999) return { raised: kept.raised };
+  return null;
 }
 
 // "max-acct-e" -> "max-•••": the plan family stays, the identity goes.
@@ -637,38 +669,71 @@ function main(raw) {
     const times = compacted && Number.isSafeInteger(compacted.count) && compacted.count > 0 ? compacted.count : 0;
     const warm = times >= COMPACT_WARN;
     const hot = times >= COMPACT_FRESH;
+    // What the outside reader last said: "on course" in green, or the same gap
+    // raised this many notes running, from the warning level up. A read is a
+    // guess from a narrow view and is as old as the last compaction. It must
+    // never blank the HUD.
+    let read = null;
+    try { read = outsideRead(d.session_id); } catch { /* no read */ }
+    const raised = read ? read.raised : 0;
+    const stuck = raised >= GAP_FRESH;
+    let marked = true;
+    const gap = (s) => {
+      if (!read || !marked || !s.gap) return null;
+      if (!raised) return s.gap === 2 ? e(GREEN, 'on course') : null;
+      if (raised < GAP_WARN) return null;
+      const n = e(stuck ? RED : ORANGE, `${raised}×`);
+      return `${dim(s.gap === 2 ? 'same gap' : 'gap')} ${n}${stuck && s.fresh ? `${dim(' · ')}${eb(RED, 'start fresh')}` : ''}`;
+    };
     const compact = (s) => {
       if (!times || !s.compact) return null;
       const n = e(hot ? RED : warm ? ORANGE : 244, `${times}${compacted.complete ? '' : '+'}×`);
       if (s.compact === 1) return n;
-      return `${dim('compacted')} ${n}${hot && s.fresh ? `${dim(' · ')}${eb(RED, 'start fresh')}` : ''}`;
+      // When the outside read says it too, the words are drawn once, beside it.
+      return `${dim('compacted')} ${n}${hot && s.fresh && !(stuck && marked && s.gap) ? `${dim(' · ')}${eb(RED, 'start fresh')}` : ''}`;
     };
-    // Shrink order at narrow widths: a compaction count below the warning
-    // level, reply age, miss text, tokens, idle time, "re-cache" word, the
-    // words "start fresh", the word "compacted", effort, cache clock, ctx
-    // meter, cost, fast, and last a count at or past the warning level. The
-    // bare count goes last, so the narrowest row is the one drawn before the
-    // count existed.
-    const line = shrink(
-      (s) => row([ctx(s), compact(s), cacheSegment(d.prompt_cache, s.cache, unavailable), model(s), reply(s), s.cost ? cost : null]),
-      { age: true, cache: 0, tokens: true, effort: true, meter: true, cost: true, fast: true, compact: 2, fresh: true },
-      [
-        (s) => { if (!warm) s.compact = 0; },
-        (s) => { s.age = false; },
-        (s) => { s.cache = 1; },
-        (s) => { s.tokens = false; },
-        (s) => { s.cache = 3; },
-        (s) => { s.cache = 4; },
-        (s) => { s.fresh = false; },
-        (s) => { if (s.compact) s.compact = 1; },
-        (s) => { s.effort = false; },
-        (s) => { s.cache = 5; },
-        (s) => { s.meter = false; },
-        (s) => { s.cost = false; },
-        (s) => { s.fast = false; },
-        (s) => { s.compact = 0; },
-      ],
-    );
+    // Shrink order at narrow widths: "on course", a compaction count below the
+    // warning level, reply age, miss text, tokens, idle time, "re-cache"
+    // word, the words "start fresh", the word "compacted", the word "same",
+    // effort, cache clock, ctx meter, cost, fast, and last a compaction count
+    // at or past the warning level, then the gap count. Both bare counts go
+    // last, so the narrowest row is the one drawn before either existed.
+    const fit = () => {
+      const state = { age: true, cache: 0, tokens: true, effort: true, meter: true, cost: true, fast: true, compact: 2, gap: 2, fresh: true };
+      const out = shrink(
+        (s) => row([ctx(s), compact(s), gap(s), cacheSegment(d.prompt_cache, s.cache, unavailable), model(s), reply(s), s.cost ? cost : null]),
+        state,
+        [
+          (s) => { if (!raised) s.gap = 0; },
+          (s) => { if (!warm) s.compact = 0; },
+          (s) => { s.age = false; },
+          (s) => { s.cache = 1; },
+          (s) => { s.tokens = false; },
+          (s) => { s.cache = 3; },
+          (s) => { s.cache = 4; },
+          (s) => { s.fresh = false; },
+          (s) => { if (s.compact) s.compact = 1; },
+          (s) => { if (s.gap) s.gap = 1; },
+          (s) => { s.effort = false; },
+          (s) => { s.cache = 5; },
+          (s) => { s.meter = false; },
+          (s) => { s.cost = false; },
+          (s) => { s.fast = false; },
+          (s) => { s.compact = 0; },
+          (s) => { s.gap = 0; },
+        ],
+      );
+      return { out, kept: state.gap };
+    };
+    const first = fit();
+    let line = first.out;
+    // A gap count too wide for the row is the last thing shed, after detail
+    // the row could have kept without it. Fit the row again with no mark, so
+    // it is the row this width draws for a session that has had no read.
+    if (raised >= GAP_WARN && !first.kept) {
+      marked = false;
+      line = fit().out;
+    }
     if (line) lines.push(line);
   }
 

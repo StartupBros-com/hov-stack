@@ -57,18 +57,19 @@ billing retry ba… │ hov-stack › wt statusline-refresh ±2
 5h  ███▎░░░░ 41% │ 7d █████░░░ 63% │ PR ✓#625
 ```
 
-- **Rows.** Row 1 is context, the compaction count, prompt cache, model and
-  cost. Row 2 is the
+- **Rows.** Row 1 is context, the compaction count, the outside read, prompt
+  cache, model and cost. Row 2 is the
   session's name, where it is working and the last route. Row 3 is the two quota
   windows, the PR links and the session id. A row with nothing to show is not
   drawn. A session id with nothing beside it on row 3 moves to the end of the
   row above when it fits there, so a fresh session draws two rows.
-- **What a row sheds, in order, until it fits.** Row 1: a compaction count
-  below the warning level, the reply's age, the miss cause, the token count,
-  a cold cache's idle time, the `re-cache` word, the words `start fresh`, the
-  word `compacted`, the effort, a warm cache's expiry clock (on a cold cache,
-  the separator before the estimate), the meter, the cost, `fast`, a compaction
-  count at or past the warning level. Row 2: the session
+- **What a row sheds, in order, until it fits.** Row 1: the words `on course`,
+  a compaction count below the warning level, the reply's age, the miss cause,
+  the token count, a cold cache's idle time, the `re-cache` word, the words
+  `start fresh`, the word `compacted`, the word `same`, the effort, a warm
+  cache's expiry clock (on a cold cache, the separator before the estimate),
+  the meter, the cost, `fast`, a compaction count at or past the warning level,
+  the gap count. Row 2: the session
   name narrows first, to 24 cells; then `last session route` becomes
   `last route`; then the worktree name, the route's age, account windows past
   two, the path and a long account name (trimmed), the remaining windows, the
@@ -80,9 +81,11 @@ billing retry ba… │ hov-stack › wt statusline-refresh ±2
   Claude Code cuts it. Row 1 keeps context percent, cache state, model and a
   differing last reply at any width. In the suite's crowded fixture, which has a
   remapped reply with a long model name, that is 68 cells, so it is cut in a
-  terminal under 72 columns. The compaction count is not part of the floor: a
-  row that still does not fit with the bare count drops it, so the narrowest
-  row 1 is the same with or without one. Row 2 keeps the trimmed path, a linked worktree's
+  terminal under 72 columns. The compaction count and the outside-read mark are
+  not part of the floor: a row that still does not fit with the bare counts
+  drops them, so the narrowest row 1 is the same with or without either. A
+  gap count with no room is fitted again as a row with no mark, so it never
+  costs the row detail and then goes missing. Row 2 keeps the trimmed path, a linked worktree's
   `wt` marker, the branch and the change count: the path trims to 24 cells but
   the branch is never shortened below its 40-cell cap, so a long path with a
   40-cell branch and a one-digit change count is 70 cells and is cut under 74
@@ -103,6 +106,30 @@ billing retry ba… │ hov-stack › wt statusline-refresh ±2
   part of the transcript is unread; an exact number is drawn only once the whole
   file has been read, and any read or cache error draws no count. Privacy mode
   leaves the count in place.
+- **Outside read.** On a host that runs the outside read
+  (`harness/outside-read.md`), a reader that has never seen the work compares
+  what the operator asked for with what the session has been doing, at each
+  compaction. The mark after the compaction count is what that reader last
+  said. `on course` in green: it saw no gap. `same gap 4×`: its last four notes
+  running raised the same gap. The count is orange from `STATUSLINE_GAP_WARN`
+  (default 3) and red with the words `start fresh` from `STATUSLINE_GAP_FRESH`
+  (default 6, never below the warning level); each takes a whole number from 1
+  to 999999. A gap raised once or twice draws nothing, because nearly every
+  note names some gap: of the first 299 notes, 9 ended at "on course". When the
+  compaction count has passed its own fresh level too, the words `start fresh`
+  are drawn once, beside the gap. What the mark does not say: the count is the
+  reader repeating itself, not proof that the session ignored it, since a
+  session can be working on the gap the notes keep naming; the reader is a
+  guess from the latest stretch of the session; and the mark changes only at
+  a compaction, so it is as old as the last one. It closes nothing: starting a
+  fresh session is the operator's move. The renderer reads
+  `<session id>/state.json` under the outside read's folder
+  (`CLAUDE_OUTSIDE_READ_DIR`, else `run/outside-read` under `CLAUDE_CONFIG_DIR`
+  or `~/.claude`), draws only its own fixed words and a count from 1 to 999,
+  and draws nothing when the file is missing, larger than 4 KiB or not in that
+  shape, or when the session id is not a plain name. A host that does not run
+  the outside read has no such file. Privacy mode leaves the mark in place: it
+  names no person, repo or task.
 - **Meters** are 8 cells filled in eighths (`▏▎▍▌▋▊▉█` over a `░` track), and any
   use above zero shows at least one eighth. The context meter is coloured by
   pressure, running green to orange to red, each cell by the level its position
@@ -227,7 +254,8 @@ billing retry ba… │ hov-stack › wt statusline-refresh ±2
   already drawn) were looked at there by the operator on 2026-11-15, who
   reported that they "seem to work". That is one look at the live status line,
   not a check of each glyph. The compaction count adds no character: `×`, `·`
-  and `+` were already drawn. Widths are counted one cell per character, which holds
+  and `+` were already drawn. The outside-read mark adds none either: its words
+  are ASCII, beside `×` and `·`. Widths are counted one cell per character, which holds
   where the terminal draws East Asian ambiguous-width characters narrow (the
   default outside CJK locales); a terminal set to draw them wide gives several
   of these glyphs two cells, and rows run wider than counted.
