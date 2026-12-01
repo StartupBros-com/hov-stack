@@ -117,6 +117,8 @@ function expandSkill(command: string): string {
 
 - For a visual UI, layout, state comparison, or concept too dense for Mermaid, write one focused HTML file — a diagram, an infographic, or a short slide deck, whichever fits the point. Match the product's colors, type, spacing, and components; use real labels and data. Write it with the Write tool to the path the user names, else `.claude/deliverables/show-me/<YYYY-MM-DD-HHMM>-<description>.html` in the repo you are working in (`~/.claude/deliverables/show-me/` when there is no repo), then run `open-deliverable <path>` and report the path. Never bare `open` or `xdg-open`: they show nothing under Claude Code.
 
+- When that file would be about data rather than how the product looks (numbers, steps in order, options side by side, a decision to make) and `open-deliverable --kit` prints a parts list, build the page from those parts instead of writing HTML: a Markdown file at the same path ending `.md`, with each part written the way the list shows it. Check every number against its source, run `open-deliverable --measure <path>` (it opens nothing) and fix what it reports, then open the page once. Where `--kit` prints no list, write the HTML file.
+
 ### guidance
 
 Place each visual next to the short text it supports. Keep only the calls, files, props, states, and boundaries needed to answer the user's current question or the options to resolve the current discussion point.

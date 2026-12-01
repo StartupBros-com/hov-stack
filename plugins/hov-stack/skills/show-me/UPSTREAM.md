@@ -16,8 +16,8 @@ not used: plugin-bundled skills cannot be demoted per skill.
 Local posture: `disable-model-invocation: true` — invoke by name (`/show-me`), zero
 always-on cost. Not in codex-skills.txt; add deliberately if Codex needs it.
 
-Local addition: `adapt-from-upstream.py` applies the three replacements below and
-checks that each upstream anchor occurs exactly once. It
+Local addition: `adapt-from-upstream.py` applies the four replacements below and
+checks that each anchor occurs exactly once. It
 regenerates SKILL.md from a fresh upstream copy and exits 1 if an anchor drifted:
 
 1. Frontmatter: `disable-model-invocation: true` added.
@@ -34,6 +34,15 @@ regenerates SKILL.md from a fresh upstream copy and exits 1 if an anchor drifted
    `Bash(open path/to/show-me-{description}.html)` step was removed: `open` here is
    `xdg-open`, Claude Code sets `BROWSER=true` in its sessions, so the command exits 0 and
    shows nothing (verified against the 2.1.258 binary).
+4. Data page: one bullet added after the HTML bullet. When the file that bullet would write
+   is about data rather than how the product looks, and `open-deliverable --kit` prints a
+   parts list, the page is built from those parts as Markdown, checked with
+   `open-deliverable --measure` and opened once (`harness/deliverable-locations.md`, "Page
+   blocks and the measured line"). It chooses the format of a page the HTML bullet already called for; it is not a
+   new reason to write one. Where `--kit` prints no list (a plugin install has no
+   `open-deliverable`, and an older checkout has one without the list), the HTML bullet
+   stands. Its anchor is the end of the HTML bullet as replacement 3 wrote it plus the
+   upstream `### guidance` heading, so an upstream change between the two fails the run.
 
 Everything else — pseudocode, call tree, component tree, file tree, diff-shaped sketches,
 whole-block, and the closing guidance — is byte-identical to upstream.

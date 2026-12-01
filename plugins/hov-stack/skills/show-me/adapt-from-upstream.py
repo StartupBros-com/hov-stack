@@ -26,6 +26,13 @@ REPLACEMENTS = [
         "Match the product's colors, type, spacing, and components; use real labels and data; support desktop and mobile. Then open it for the user:\n\n```\nBash(open path/to/show-me-{description}.html)\n```",
         "Match the product's colors, type, spacing, and components; use real labels and data. Write it with the Write tool to the path the user names, else `.claude/deliverables/show-me/<YYYY-MM-DD-HHMM>-<description>.html` in the repo you are working in (`~/.claude/deliverables/show-me/` when there is no repo), then run `open-deliverable <path>` and report the path. Never bare `open` or `xdg-open`: they show nothing under Claude Code.",
     ),
+    # 4. Data page: built from the opener's parts where it lists them. The anchor is the end of the
+    #    HTML bullet as replacement 3 wrote it plus the upstream heading that follows, so an upstream
+    #    change between the two fails the run.
+    (
+        "they show nothing under Claude Code.\n\n### guidance",
+        "they show nothing under Claude Code.\n\n- When that file would be about data rather than how the product looks (numbers, steps in order, options side by side, a decision to make) and `open-deliverable --kit` prints a parts list, build the page from those parts instead of writing HTML: a Markdown file at the same path ending `.md`, with each part written the way the list shows it. Check every number against its source, run `open-deliverable --measure <path>` (it opens nothing) and fix what it reports, then open the page once. Where `--kit` prints no list, write the HTML file.\n\n### guidance",
+    ),
 ]
 
 for old, new in REPLACEMENTS:
