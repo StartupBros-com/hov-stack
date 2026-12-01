@@ -925,6 +925,56 @@ class RunTests(Case):
         self.assertEqual(self.cli("index", "--min-free-bytes", str(1 << 62))[0], 1)
         self.assertEqual(self.ledger(), {})
 
+    def check_script(self, body):
+        path = os.path.join(self.tmp, "check-%d.sh" % len(os.listdir(self.tmp)))
+        Path(path).write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+        os.chmod(path, 0o700)
+        return path
+
+    def test_a_busy_host_holds_the_run_back_and_a_later_run_takes_the_rest(self):
+        for number, uuid in enumerate((U1, U2)):
+            self.put("proj/%s.jsonl" % uuid, lines("s%d" % number, 5))
+        self.capture()
+        busy = self.check_script("echo player is behind; exit 1")
+        summary = self.run_index(busy_check=[busy])
+        self.assertEqual((summary["busy"], summary["indexed"], summary["deferred"]), (1, 0, 2))
+        self.assertEqual(self.ledger(), {})
+        code, out, err = self.cli("index", "--busy-check", busy)
+        self.assertEqual(code, 0)                      # waiting on a busy host is not a failure that pages
+        self.assertIn("busy=1", out)
+        self.assertIn("player is behind", err)
+        summary = self.run_index(busy_check=[self.check_script("exit 0")])
+        self.assertEqual((summary["busy"], summary["indexed"], summary["deferred"]), (0, 2, 0))
+
+    def test_a_busy_check_that_cannot_answer_counts_as_busy(self):
+        self.put("proj/" + U1 + ".jsonl", lines("first", 5))
+        self.capture()
+        missing = os.path.join(self.tmp, "no-such-check")
+        self.assertEqual(self.run_index(busy_check=[missing])["busy"], 1)
+        started = time.monotonic()
+        with mock.patch.object(S, "BUSY_TIMEOUT", 0.2):    # its child holds the pipes open for 30 s
+            self.assertEqual(self.run_index(busy_check=[self.check_script("sleep 30; exit 0")])["busy"], 1)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(self.ledger(), {})
+
+    def test_the_busy_check_is_asked_again_as_the_run_goes_on_and_never_when_nothing_waits(self):
+        for number, uuid in enumerate((U1, U2, U3)):
+            self.put("proj/%s.jsonl" % uuid, lines("s%d" % number, 5))
+        self.capture()
+        asks = os.path.join(self.tmp, "asks")
+        # Quiet for the first two asks, busy from the third: with no spacing, one ask per stream.
+        check = self.check_script(f'echo x >> "{asks}"; [ "$(wc -l < "{asks}")" -le 2 ]')
+        with mock.patch.object(S, "BUSY_EVERY", 0):
+            summary = self.run_index(busy_check=[check])
+        self.assertEqual((summary["indexed"], summary["deferred"], summary["busy"]), (2, 1, 1))
+        self.assertEqual(Path(asks).read_text().count("x"), 3)
+        Path(asks).unlink()
+        summary = self.run_index(busy_check=[check], max_bytes=0)   # spaced 30 s: asked once, before the first stream
+        self.assertEqual((summary["indexed"], summary["busy"]), (1, 0))
+        self.assertEqual(Path(asks).read_text().count("x"), 1)
+        self.assertEqual(self.run_index(busy_check=[check])["waiting"], 0)
+        self.assertEqual(Path(asks).read_text().count("x"), 1)     # nothing waited, so nothing was asked
+
     def test_a_second_run_at_the_same_time_does_nothing(self):
         self.put("proj/" + U1 + ".jsonl", lines("first", 5))
         self.capture()
