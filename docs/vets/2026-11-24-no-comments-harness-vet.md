@@ -1233,8 +1233,8 @@ sees them. The labeller, its prompt and the hook's registration did not change.
   | Restates the code | 185 | 73 | 25 | 29 | 18 | 1, by one auditor |
   | Commented-out code | 3 | 0 | | | | |
 
-  The one banner the auditors split on was a sentence stating a rule, written behind a short
-  run of dashes.
+  The last four columns of a row add up to its deleted count. The one banner the auditors split
+  on was a sentence stating a rule, written behind a short run of dashes.
 - **Counted as holds, not comments.** 11 of the 49 holds carried a banner flag, from 8 sessions,
   and in 7 of the 11 the pushed branch dropped or reworded at least one. The 48 banner deletions
   came from 6 holds, 5 sessions and 8 files, and one hold supplied 16 of them: about 6
@@ -1255,7 +1255,29 @@ sees them. The labeller, its prompt and the hook's registration did not change.
   - `comment-check.py --stops` prints the holds and the check times of the two rules apart.
 - **What the hold asks now.** Take out the rule characters. Delete the line when its words only
   name a section. Keep the words as a plain comment when they state a rule, a constraint or
-  where something lives. Leave every other comment as it is.
+  where something lives. Leave every other comment as it is. This wording is new and was not
+  tested before it shipped: the subset argument above covers which flags are shown, not what the
+  message tells a session to do with them. The 10 holds are its test.
+- **The score that rule reads was tightened.** `--stops` counted a flagged comment as changed
+  when its first line was no longer anywhere in the pushed file. A banner can be a bare rule
+  line, and that text also sits inside other banners, so a removed banner could be scored as
+  kept. It now counts the copies of the whole comment, each row on its own line, that the pushed
+  file holds over the hold's merge base.
+  - Both scorers were run on the 58 hold records on this workstation. 2 had no pushed copy to
+    read. The two scorers gave the same count on the other 56.
+  - On the 256 audited flags, no comment the audit called unchanged is called removed by the
+    new count. 5 of the 68 banner flags begin with a bare rule row, and sessions deleted all 5.
+  - So the baseline of 7 in 11 is the same under either scorer.
+- **Files that already use such comments.** 9 of the 68 banner flags sat in a file that already
+  had a rule line or a framed title at the hold's merge base, 42 in a new file and 17 in an
+  existing file with none.
+  - Sessions left all 9 unchanged. They came from 3 holds and 3 sessions, and one hold supplied
+    6: 3 observations. All 48 deletions and all 4 rewordings were among the other 59.
+  - Of the 4 holds in 11 where no banner was dropped or reworded, 3 were these.
+  - No exemption was built. Such a hold counts toward the 10 and against the 5, as posted. A
+    trigger fitted to those 3 holds after the rule was posted would weaken the gate, and telling
+    such a file apart takes the fixed pattern below, which may not affect a hold before it has
+    its own sample.
 - **A fixed pattern for banners: measured, not built.** A pattern would make the banner part a
   deterministic check, which `HARNESS.md` puts in the verify command and CI, where an outside
   pull request meets it. The pattern was frozen before these runs: a comment that is only rule
@@ -1279,9 +1301,11 @@ sees them. The labeller, its prompt and the hook's registration did not change.
     the 100, both rated 93 a bare section line. At least one rated each of the other 7 a line
     whose words state a rule and would have to stay, and both did on 1 of the 7. Neither rated
     any of the 100 a line that something depends on.
-  - **Against the bars.** 93 is under 95. Of the 10 hits in merged diffs, 7 were in files that
-    already had such a comment at the pull request's base and 3 were in new files, and 10 is
-    under the 20 needed. No lint was built, here or in a shared workflow.
+  - **Against the bars.** 93 is under 95, and those 100 were comments already in the tree, not
+    lines a pull request adds. The only sample of added lines is the 10 hits in merged diffs: 7
+    were in files that already had such a comment at the pull request's base and 3 were in new
+    files, and 10 is under the 20 needed. So there is too little evidence on added lines, and
+    what there is missed the bar. No lint was built, here or in a shared workflow.
   - **Not tested.** A rule that only removes the rule characters and keeps every word. The 7
     lines above would keep their words under it. It is not the rule that was declared, so
     nothing here passes it.

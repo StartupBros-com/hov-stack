@@ -67,6 +67,7 @@ GIT_TIMEOUT = int(os.environ.get("COMMENT_CHECK_GIT_TIMEOUT", "20"))
 CHUNK = 40
 PARALLEL = 4
 MAX_UNITS = 200
+UNIT_CHARS = 1500  # a unit's saved text stops here
 CALL_TIMEOUT = int(os.environ.get("COMMENT_CHECK_CALL_TIMEOUT", "120"))
 HOOK_DEADLINE = 150  # the overlay registers the hook with a 180 s timeout
 HOOK_ID = "post:bash:comment-check"
@@ -204,7 +205,7 @@ def units_from_diff(diff):
                 out.append({
                     "file": path, "line": run[a][0], "kind": kind, "nlines": b - a,
                     "lang": lang,
-                    "text": "\n".join(t for _, t in run[a:b])[:1500],
+                    "text": "\n".join(t for _, t in run[a:b])[:UNIT_CHARS],
                     "before": "\n".join(t for _, t in run[max(0, a - 3):a])[:600],
                     "after": "\n".join(t for _, t in run[b:b + 6])[:900],
                 })
@@ -623,10 +624,45 @@ def merged_pr_head(rec, common, branch):
     return sha, after[0].get("number")
 
 
+def _rows(comment):
+    return tuple(s.strip() for s in str(comment or "").splitlines() if s.strip())
+
+
+def _row_on(row, line, cut):
+    """Whether a file line holds this comment row: the whole line, or a trailing comment after code. `cut` is
+    the last row of a comment saved at UNIT_CHARS, which can stop short of the line's end."""
+    if line == row or (cut and line.startswith(row)):
+        return True
+    return line.endswith(row) and line[-len(row) - 1].isspace()
+
+
+def _copies(rows, text, cut=False):
+    """How many times a comment's rows sit on consecutive lines of `text`."""
+    lines, last = [s.strip() for s in text.splitlines()], len(rows) - 1
+    return sum(all(_row_on(r, lines[i + k], cut and k == last) for k, r in enumerate(rows))
+               for i in range(len(lines) - last))
+
+
+def _carried(common, rev, base, path, rows, cut, n):
+    """Of `n` flags on one comment in one file, how many the pushed file still adds over the merge base."""
+    p = run_git(["--git-dir", common, "show", f"{rev}:{path}"])
+    if p.returncode != 0 or not rows:
+        return 0
+    q = run_git(["--git-dir", common, "show", f"{base}:{path}"]) if base else None
+    before = _copies(rows, q.stdout, cut) if q is not None and q.returncode == 0 else 0
+    return min(n, max(0, _copies(rows, p.stdout, cut) - before))
+
+
 def outcome(rec):
     """(flagged comments the pushed branch no longer carries, flagged, where that was read), or None when no
     pushed copy of the branch is here: the tip wt-done anchors after a merge, else the remote-tracking ref, else
-    the head of the pull request merged from it."""
+    the head of the pull request merged from it.
+
+    A flagged comment is still carried when the pushed file holds more copies of it, every row on its own
+    line, than the file held at the hold's merge base. It once searched the file for the comment's first line,
+    but a banner can be a bare rule line, and that text also sits inside other banners. One copy is not told
+    from another, so removing a like comment that was there before the branch counts the same as removing the
+    flagged one."""
     common, branch = str(rec.get("common") or ""), str(rec.get("branch") or "")
     if not (common and branch):
         return None
@@ -642,12 +678,12 @@ def outcome(rec):
             if got is None:
                 return None
             rev, where = got[0], f"merged pull request #{got[1]} head"
-        changed = 0
-        for fl in rec.get("flagged", []):
-            p = run_git(["--git-dir", common, "show", f"{rev}:{fl['file']}"])
-            first = next((s.strip() for s in str(fl.get("comment", "")).splitlines() if s.strip()), "")
-            changed += not (p.returncode == 0 and first and first in p.stdout)
-        return changed, len(rec.get("flagged", [])), where
+        flagged, base, same = rec.get("flagged", []), str(rec.get("base") or ""), defaultdict(int)
+        for fl in flagged:
+            text = str(fl.get("comment") or "")
+            same[(fl["file"], _rows(text), len(text) >= UNIT_CHARS)] += 1
+        changed = sum(n - _carried(common, rev, base, path, rows, cut, n) for (path, rows, cut), n in same.items())
+        return changed, len(flagged), where
     except RuntimeError:
         return None
 
