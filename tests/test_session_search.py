@@ -1021,6 +1021,49 @@ class RunTests(Case):
         self.assertEqual(self.run_index(busy_check=[check])["waiting"], 0)
         self.assertEqual(Path(asks).read_text().count("x"), 1)     # nothing waited, so nothing was asked
 
+    def test_a_missing_session_index_waits_for_disk_and_busy_guards_without_new_streams(self):
+        self.put("proj/" + U1 + ".jsonl", lines("first", 5))
+        self.capture()
+        self.assertEqual(self.run_index()["indexed"], 1)
+        driver = os.path.join(self.index_dir, "driver.sqlite3")
+        with contextlib.closing(sqlite3.connect(driver, isolation_level=None)) as con:
+            con.execute("DROP INDEX streams_session")
+
+            def has_session_index():
+                return bool(con.execute("SELECT 1 FROM sqlite_schema WHERE name='streams_session'").fetchone())
+
+            blocked = self.check_script("echo host busy; exit 1")
+            summary = self.run_index(min_free=1 << 62)
+            self.assertEqual((summary["waiting"], summary["low_disk"]), (0, 1))
+            self.assertFalse(has_session_index())
+            summary = self.run_index(busy_check=[blocked])
+            self.assertEqual((summary["waiting"], summary["busy"]), (0, 1))
+            self.assertFalse(has_session_index())
+
+            self.assertEqual(self.run_index(busy_check=[self.check_script("exit 0")])["waiting"], 0)
+            self.assertTrue(has_session_index())
+            self.assertEqual(self.run_index(busy_check=[blocked])["busy"], 0)
+
+    def test_a_session_index_build_rechecks_disk_before_the_next_stream(self):
+        self.put("proj/" + U1 + ".jsonl", lines("first", 5))
+        self.capture()
+        self.run_index()
+        self.put("proj/" + U2 + ".jsonl", lines("second", 5))
+        self.capture()
+        driver = os.path.join(self.index_dir, "driver.sqlite3")
+        with contextlib.closing(sqlite3.connect(driver, isolation_level=None)) as con:
+            con.execute("DROP INDEX streams_session")
+            checks = []
+
+            def low_disk():
+                checks.append(bool(con.execute("SELECT 1 FROM sqlite_schema WHERE name='streams_session'").fetchone()))
+                return checks[-1]
+
+            summary = self.run_index(seams={"low_disk": low_disk})
+            self.assertIs(checks[0], False)
+            self.assertIn(True, checks[1:])
+            self.assertEqual((summary["low_disk"], summary["indexed"], summary["deferred"]), (1, 0, 1))
+
     def test_a_second_run_at_the_same_time_does_nothing(self):
         self.put("proj/" + U1 + ".jsonl", lines("first", 5))
         self.capture()
