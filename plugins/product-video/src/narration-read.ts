@@ -381,8 +381,8 @@ export function findNewSourceOverlaps({
   });
 }
 
-export function overlapMessage(entry: NewOverlap) {
-  return `scene "${entry.scene}" now reads source "${entry.source}" up to ${entry.endMs} ms, into scene "${entry.other}" which starts at ${entry.otherStartMs} ms: the same footage would play twice. Move "${entry.other}" later, start "${entry.scene}" earlier, or pass --allow-overlap.`;
+export function overlapMessage(entry: NewOverlap, readDirectory: string) {
+  return `scene "${entry.scene}" now reads source "${entry.source}" up to ${entry.endMs} ms, into scene "${entry.other}" which starts at ${entry.otherStartMs} ms: the same footage would play twice. Move "${entry.other}" later, start "${entry.scene}" earlier, or pass --allow-overlap. The read is saved in ${readDirectory} and a re-run reuses it.`;
 }
 
 export function shortfallMessage(

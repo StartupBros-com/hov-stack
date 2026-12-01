@@ -291,7 +291,7 @@ export function checkVoicedSourceWindows({
   });
   const [first] = overlaps;
   if (first && !allowOverlap) {
-    throw new Error(overlapMessage(first));
+    throw new Error(overlapMessage(first, readDirectory));
   }
   return overlaps;
 }

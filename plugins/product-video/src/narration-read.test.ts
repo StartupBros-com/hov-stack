@@ -274,8 +274,8 @@ test('a clip that now reads into another clip is reported with both windows', ()
     },
   ]);
   assert.equal(
-    overlapMessage(overlaps[0]!),
-    'scene "one" now reads source "a" up to 3000 ms, into scene "two" which starts at 2000 ms: the same footage would play twice. Move "two" later, start "one" earlier, or pass --allow-overlap.',
+    overlapMessage(overlaps[0]!, '/work/read'),
+    'scene "one" now reads source "a" up to 3000 ms, into scene "two" which starts at 2000 ms: the same footage would play twice. Move "two" later, start "one" earlier, or pass --allow-overlap. The read is saved in /work/read and a re-run reuses it.',
   );
 });
 
