@@ -19,6 +19,8 @@ HOV = Path(__file__).resolve().parents[1] / "scripts" / "hov"
 SID_A = "aaaaaaaa-1111-2222-3333-444444444444"
 SID_B = "bbbbbbbb-1111-2222-3333-444444444444"
 SID_C = "cccccccc-1111-2222-3333-444444444444"
+ALPHA = {"sessionId": SID_A, "name": "alpha", "cwd": "/tmp/x"}
+BETA = {"sessionId": SID_B, "name": "beta", "cwd": "/tmp/x"}
 
 
 class HovFixture(unittest.TestCase):
@@ -737,6 +739,9 @@ class HovCase(HovFixture):
         # Deterministic interleaving on two real SQLite connections: A has committed its claim but is still
         # listing; B claims, lists and commits; only then does A's listing return. Equal or backwards wall
         # clocks must not let A's result impersonate B's claim. No threads or timing sleeps are needed.
+        # Since 0.1.17 the listing is read through agents_listing (rows, and whether it answered), and an answered
+        # lookup records the newest message its name is good for. That record is fenced the same way: a message is
+        # stored between the two claims, and A's older record must not replace B's.
         for offset in (0, -700, 700):
             for older_name in ("obsolete", "cached", None):
                 with self.subTest(clock_step=offset, older_name=older_name), self.hov_module() as mod:
@@ -744,27 +749,43 @@ class HovCase(HovFixture):
                     con, peer = mod.db(), mod.db()
                     try:
                         mod.now_ms = lambda: 100_000
-                        mod.agents_rows = lambda: [{"sessionId": sid, "name": "cached", "cwd": "/fixture/cached"}]
+                        mod.agents_listing = lambda: ([{"sessionId": sid, "name": "cached", "cwd": "/fixture/cached"}], True)
                         self.assertEqual(mod.resolve_session(con, sid, None, True), "cached")
                         first_seen = con.execute("SELECT first_seen FROM sessions WHERE session_id=?", (sid,)).fetchone()[0]
                         mod.now_ms = lambda: 200_000
+                        stored = {"before": self.store_message(con, f"before-{sid}")}  # so A's lookup has a record of its own to write
 
                         def older_listing():
                             self.assertFalse(con.in_transaction)
                             mod.now_ms = lambda: 200_000 + offset
-                            mod.agents_rows = lambda: [{"sessionId": sid, "name": "newer", "cwd": "/fixture/newer"}]
+                            stored["between"] = self.store_message(peer, f"between-{sid}")
+                            mod.agents_listing = lambda: ([{"sessionId": sid, "name": "newer", "cwd": "/fixture/newer"}], True)
                             self.assertEqual(mod.resolve_session(peer, sid, None, True), "newer")
-                            return [{"sessionId": sid, "name": older_name, "cwd": "/fixture/older"}] if older_name else []
+                            return ([{"sessionId": sid, "name": older_name, "cwd": "/fixture/older"}] if older_name else []), True
 
-                        mod.agents_rows = older_listing
+                        mod.agents_listing = older_listing
                         self.assertEqual(mod.resolve_session(con, sid, None, True), "newer")
                         row = con.execute("SELECT name, cwd, first_seen FROM sessions WHERE session_id=?", (sid,)).fetchone()
                         self.assertEqual(tuple(row), ("newer", "/fixture/newer", first_seen))
+                        checked = con.execute("SELECT as_of FROM name_checks WHERE session_id=?", (sid,)).fetchone()[0]
+                        self.assertGreater(stored["between"], stored["before"])
+                        self.assertEqual(checked, stored["between"], "the newer lookup's record stands")
                         self.assertFalse(con.in_transaction)
                         self.assertFalse(peer.in_transaction)
                     finally:
                         con.close()
                         peer.close()
+
+    @staticmethod
+    def store_message(con, msg_id):
+        """Store one message through `con`, for a name nobody holds, and return its rowid."""
+        with con:
+            con.execute(
+                "INSERT INTO messages(id, ts, origin_host, from_host, from_name, to_host, to_name, thread_id, kind, importance, subject, body)"
+                " VALUES (?, 1, 'testhost', 'testhost', 'ceo', 'testhost', 'nobody-here', ?, 'note', 'normal', '', '')",
+                (msg_id, msg_id),
+            )
+            return con.execute("SELECT max(rowid) FROM messages").fetchone()[0]
 
     def age_lookup(self, session_id):
         con = sqlite3.connect(self.state / "mail.db")
@@ -1109,6 +1130,304 @@ class HovCase(HovFixture):
         self.hov("send", "--as", "ceo", "--to", "alpha", "y")
         elapsed, errors = self.locked_hook("UserPromptSubmit", cwd="/tmp/x")
         self.assertEqual(errors, 1)
+
+    # ------------------------------------------------------------ the tool hook's name lookup (0.1.17)
+
+    def counted_listing(self, rows, exit_code=0):
+        """A session listing that counts its own runs: (the command, the file it prints, runs so far)."""
+        tmp = Path(self.tmp.name)
+        n = len(list(tmp.glob("listing-*.json")))
+        out, runs = tmp / f"listing-{n}.json", tmp / f"listing-{n}.runs"
+        out.write_text(json.dumps(rows))
+        cmd = f"{shutil.which('sh')} -c 'echo run >> {runs}; cat {out}; exit {exit_code}'"
+        return cmd, out, lambda: len(runs.read_text().splitlines()) if runs.exists() else 0
+
+    def known_session(self, cmd, sid=SID_A, title="alpha"):
+        """The session's first contact and its first name lookup, as Claude Code's SessionStart makes them."""
+        self.hook_raw("SessionStart", self.session_start_payload(sid, title), env_extra={"HOV_AGENTS_CMD": cmd})
+
+    def lapse_lookup(self, session_id):
+        """Make the session's last name lookup 31 s old: due, but not "never looked up", which age_lookup's 0 means."""
+        con = sqlite3.connect(self.state / "mail.db")
+        with con:
+            con.execute("UPDATE sessions SET last_lookup = last_lookup - 31000 WHERE session_id=?", (session_id,))
+        con.close()
+
+    def tool_hook(self, cmd, sid=SID_A, mode="default", cwd="/tmp/x"):
+        payload = {"session_id": sid, "cwd": cwd, "permission_mode": mode, "hook_event_name": "PostToolUse",
+                   "tool_name": "Bash", "tool_input": {"command": "true"}}
+        return self.hook_raw("PostToolUse", payload, env_extra={"HOV_AGENTS_CMD": cmd})
+
+    def lookup_lines(self):
+        log = self.state / "hov.log"
+        return [ln.split(" ", 1)[1] for ln in log.read_text().splitlines() if " lookup by=" in ln] if log.exists() else []
+
+    def mailbox(self, q, *params):
+        con = sqlite3.connect(self.state / "mail.db")
+        try:
+            return con.execute(q, params).fetchall()
+        finally:
+            con.close()
+
+    def test_a_tool_call_does_not_look_its_name_up_just_because_the_interval_has_passed(self):
+        """Until 0.1.17 every hook that ran 30 s or more after the session's last lookup ran the session listing, a
+        separate `claude` process, before it returned: about one tool call in five waited a median 944 ms where the
+        others took 212 ms. The hook uses the name only to pick the session's mail, so with no mail that depends on
+        it a tool call reads the cached name: no listing, no write lock. A prompt still looks up when it is due."""
+        cmd, _, runs = self.counted_listing([ALPHA])
+        self.known_session(cmd)
+        self.assertEqual(runs(), 1, "SessionStart looks the name up")
+        self.lapse_lookup(SID_A)
+        known = self.session_row()
+        self.assertIsNone(self.tool_hook(cmd))
+        self.assertEqual(runs(), 1, "the tool call ran no listing")
+        self.assertEqual(self.session_row(), known, "and wrote nothing")
+        elapsed, errors = self.locked_hook("PostToolUse", tool_name="Bash", tool_input={"command": "true"})
+        self.assertLess(elapsed, 1.5, "it waited for a lock it does not need")
+        self.assertEqual(errors, 0)
+        self.assertIsNone(self.tool_hook(cmd, cwd="/tmp/moved"))
+        self.assertEqual((runs(), self.session_row()[1]), (1, "/tmp/moved"), "a changed directory is recorded, with no listing")
+        # Planted negative: a prompt at the same moment does look the name up, as it always did.
+        prompt = {"session_id": SID_A, "cwd": "/tmp/moved", "permission_mode": "default", "hook_event_name": "UserPromptSubmit"}
+        self.assertIsNone(self.hook_raw("UserPromptSubmit", prompt, env_extra={"HOV_AGENTS_CMD": cmd}))
+        self.assertEqual(runs(), 2)
+        self.assertEqual([ln.split(" session=")[0] for ln in self.lookup_lines()], ["lookup by=SessionStart", "lookup by=UserPromptSubmit"])
+
+    def test_a_session_never_looked_up_is_looked_up_by_its_first_tool_call(self):
+        cmd, _, runs = self.counted_listing([ALPHA])
+        self.hov("send", "--as", "ceo", "--to", "alpha", "waiting for the session")
+        out = self.tool_hook(cmd)
+        self.assertEqual(runs(), 1)
+        self.assertIn("waiting for the session", json.dumps(out))
+        self.assertRegex(self.lookup_lines()[-1], rf"^lookup by=PostToolUse session={SID_A} ms=\d+ answered=1 changed=1$")
+        self.age_lookup(SID_A)  # a row whose lookup was never claimed, as a first contact that died early leaves it
+        self.assertIsNone(self.tool_hook(cmd))
+        self.assertEqual(runs(), 2)
+
+    def test_mail_to_a_title_the_cache_has_not_seen_is_delivered_by_the_next_tool_call(self):
+        """Claude Code retitles a session mid-turn and a peer writes to the new title. The cached name is the old one,
+        so the mail is not the session's by the cache; because it arrived for a name the session does not hold, the
+        tool hook looks the name up, and hands the mail over under the new title in the same call."""
+        cmd, listing, runs = self.counted_listing([ALPHA])
+        self.known_session(cmd)
+        listing.write_text(json.dumps([{**ALPHA, "name": "alpha renamed"}]))
+        self.lapse_lookup(SID_A)
+        self.assertIsNone(self.tool_hook(cmd))
+        self.assertEqual(runs(), 1, "a retitle alone asks nothing: no mail depends on the name")
+        self.hov("send", "--as", "ceo", "--to", "alpha renamed", "to the new title", env_extra={"HOV_AGENTS_CMD": cmd})
+        before = runs()
+        out = self.tool_hook(cmd)
+        self.assertEqual(runs() - before, 1, "one listing, for the name")
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("to the new title", ctx)
+        self.assertIn('<hov-mail host="testhost" to="alpha renamed" count="1">', ctx)
+        self.assertIn("You are testhost:alpha renamed.", ctx)
+        self.assertRegex(self.lookup_lines()[-1], rf"^lookup by=PostToolUse/mail session={SID_A} ms=\d+ answered=1 changed=1$")
+        self.lapse_lookup(SID_A)
+        before = runs()
+        self.assertIsNone(self.tool_hook(cmd))
+        self.assertEqual(runs(), before, "delivered mail asks nothing more")
+
+    def test_mail_for_a_name_nobody_holds_costs_each_session_one_lookup(self):
+        """Mail can stand undelivered for good (a typo, a session that ended). Each message asks each session once:
+        an answered lookup records the newest message it is good for, and only mail stored after that asks again."""
+        cmd, _, runs = self.counted_listing([ALPHA, BETA])
+        self.known_session(cmd)
+        self.known_session(cmd, SID_B, "beta")
+        self.hov("send", "--as", "ceo", "--to", "nobody-here", "standing", env_extra={"HOV_AGENTS_CMD": cmd})
+        for sid in (SID_A, SID_B):
+            with self.subTest(session=sid[:8]):
+                self.lapse_lookup(sid)
+                before = runs()
+                self.assertIsNone(self.tool_hook(cmd, sid))
+                self.assertEqual(runs() - before, 1, "asked once")
+                self.assertRegex(self.lookup_lines()[-1], rf"^lookup by=PostToolUse/mail session={sid} ms=\d+ answered=1 changed=0$")
+                self.lapse_lookup(sid)
+                before = runs()
+                self.assertIsNone(self.tool_hook(cmd, sid))
+                self.assertEqual(runs(), before, "and not again")
+        self.assertEqual(self.mailbox("SELECT count(*) FROM deliveries")[0][0], 0, "nobody took it")
+        self.hov("send", "--as", "ceo", "--to", "nobody-here", "a second one", env_extra={"HOV_AGENTS_CMD": cmd})
+        self.lapse_lookup(SID_A)
+        before = runs()
+        self.assertIsNone(self.tool_hook(cmd))
+        self.assertIsNone(self.tool_hook(cmd))
+        self.assertEqual(runs() - before, 1, "new mail asks once more, and the interval still holds")
+
+    def test_a_listing_that_did_not_answer_leaves_the_mail_asking(self):
+        """A lookup whose listing failed has not checked the name, so it records nothing: the same mail asks again
+        once the interval has passed, and is delivered by the first lookup that answers."""
+        good, listing, _ = self.counted_listing([ALPHA])
+        self.known_session(good)
+        listing.write_text(json.dumps([{**ALPHA, "name": "alpha renamed"}]))
+        self.hov("send", "--as", "ceo", "--to", "alpha renamed", "to the new title", env_extra={"HOV_AGENTS_CMD": good})
+        checked = self.mailbox("SELECT as_of FROM name_checks WHERE session_id=?", SID_A)
+        for failing in ([], [ALPHA]):
+            with self.subTest(printed=failing):
+                bad, _, bad_runs = self.counted_listing(failing, exit_code=1)
+                self.lapse_lookup(SID_A)
+                self.assertIsNone(self.tool_hook(bad))
+                self.assertEqual(bad_runs(), 1)
+                self.assertRegex(self.lookup_lines()[-1], rf"^lookup by=PostToolUse/mail session={SID_A} ms=\d+ answered=0 changed=0$")
+                self.assertIsNone(self.tool_hook(bad))
+                self.assertEqual(bad_runs(), 1, "not again inside the interval")
+                self.assertEqual(self.mailbox("SELECT as_of FROM name_checks WHERE session_id=?", SID_A), checked)
+                self.lapse_lookup(SID_A)
+                self.assertIsNone(self.tool_hook(bad))
+                self.assertEqual(bad_runs(), 2, "the mail asks again once the interval has passed")
+        self.lapse_lookup(SID_A)
+        self.assertIn("to the new title", json.dumps(self.tool_hook(good)))
+
+    def test_a_tool_call_with_mail_to_hand_over_checks_its_name_first(self):
+        """A claim is not undone, and in full mode it marks the mail read. A session whose title has passed to another
+        session must not take that session's mail on a stale cache, so a tool call that has mail to hand over looks
+        the name up first when the lookup is due, as every due hook did before 0.1.17."""
+        cmd, listing, runs = self.counted_listing([ALPHA, BETA])
+        self.known_session(cmd)
+        listing.write_text(json.dumps([{**ALPHA, "name": "alpha renamed"}, {**BETA, "name": "alpha"}]))
+        self.hov("send", "--as", "ceo", "--to", "alpha", "for the title's new holder", env_extra={"HOV_AGENTS_CMD": cmd})
+        self.lapse_lookup(SID_A)
+        before = runs()
+        self.assertIsNone(self.tool_hook(cmd), "the old holder of the title does not take it")
+        self.assertEqual(runs() - before, 1)
+        self.assertRegex(self.lookup_lines()[-1], rf"^lookup by=PostToolUse/claim session={SID_A} ms=\d+ answered=1 changed=1$")
+        self.assertEqual(self.mailbox("SELECT count(*) FROM deliveries")[0][0], 0)
+        self.assertEqual(self.mailbox("SELECT count(*) FROM reads")[0][0], 0)
+        out = self.tool_hook(cmd, SID_B)
+        self.assertIn("for the title's new holder", json.dumps(out))
+        self.assertEqual(self.mailbox("SELECT session_id FROM deliveries"), [(SID_B,)])
+
+    def test_mail_the_session_sent_or_another_session_has_does_not_ask_for_a_lookup(self):
+        """Only mail that could be this session's under a title the cache has not seen asks: not what the session
+        sent itself, not what another session was handed, not what somebody read."""
+        cmd, _, runs = self.counted_listing([ALPHA, BETA])
+        self.known_session(cmd)
+
+        def asked():
+            """One due tool call of SID_A: (listings run before it, what it printed, listings run after it)."""
+            self.lapse_lookup(SID_A)
+            before = runs()
+            return before, self.tool_hook(cmd), runs()
+
+        self.hov("send", "--to", "gamma", "from alpha itself", env_extra={"CLAUDE_CODE_SESSION_ID": SID_A, "HOV_AGENTS_CMD": cmd})
+        self.assertEqual(self.mailbox("SELECT from_name, to_name FROM messages"), [("alpha", "gamma")])
+        before, out, after = asked()
+        self.assertEqual((out, after - before), (None, 0), "its own outbound mail")
+        self.hov("send", "--as", "ceo", "--to", "beta", "handed over", env_extra={"HOV_AGENTS_CMD": cmd})
+        self.assertIn("(1 new, from testhost:ceo)", json.dumps(self.tool_hook(cmd, SID_B, mode="bypassPermissions")))
+        self.assertEqual(self.mailbox("SELECT count(*) FROM deliveries")[0][0], 1)
+        self.assertEqual(self.mailbox("SELECT count(*) FROM reads")[0][0], 0)
+        before, out, after = asked()
+        self.assertEqual((out, after - before), (None, 0), "mail another session was handed")
+        self.hov("send", "--as", "ceo", "--to", "delta", "read by its reader", env_extra={"HOV_AGENTS_CMD": cmd})
+        self.hov("inbox", "--as", "delta")
+        self.assertEqual(self.mailbox("SELECT count(*) FROM deliveries")[0][0], 1)
+        self.assertEqual(self.mailbox("SELECT reader_name FROM reads"), [("delta",)])
+        before, out, after = asked()
+        self.assertEqual((out, after - before), (None, 0), "mail somebody read")
+        self.hov("send", "--as", "ceo", "--to", "elsewhere:gamma", "for another host", env_extra={"HOV_AGENTS_CMD": cmd})
+        self.assertEqual(self.mailbox("SELECT to_host FROM messages WHERE body='for another host'"), [("elsewhere",)])
+        before, out, after = asked()
+        self.assertEqual((out, after - before), (None, 0), "mail for another host")
+        # Planted negative: the same kind of mail, from another sender and still waiting, does ask.
+        self.hov("send", "--as", "ceo", "--to", "gamma", "still waiting", env_extra={"HOV_AGENTS_CMD": cmd})
+        before, out, after = asked()
+        self.assertEqual((out, after - before), (None, 1))
+
+    def test_the_tool_hooks_mail_check_reads_only_the_messages_stored_since_its_record(self):
+        """The check runs on every tool call, so its cost must not grow with the mailbox: it walks the messages
+        stored since the session's record, by rowid. Left to the planner, SQLite walked every message addressed
+        to the host through an index: 6 ms a tool call against 4 µs, measured at 50,000 messages."""
+        cmd, _, _ = self.counted_listing([ALPHA])
+        self.known_session(cmd)
+        self.hov("send", "--as", "ceo", "--to", "nobody-here", "standing", env_extra={"HOV_AGENTS_CMD": cmd})
+        with self.hov_module() as mod:
+            con = mod.db()
+            try:
+                me = mod.whoami(con, None, session_id=SID_A, lazy=True)
+                ran = []
+                con.set_trace_callback(ran.append)
+                self.assertEqual(mod.name_matters(con, me, False), "mail")
+                con.set_trace_callback(None)
+                check = [s for s in ran if "FROM messages m" in s]
+                self.assertEqual(len(check), 1, ran)
+                plan = con.execute("EXPLAIN QUERY PLAN " + check[0], [None] * check[0].count("?")).fetchall()
+                self.assertIn("USING INTEGER PRIMARY KEY (rowid>?)", plan[0][3], [r[3] for r in plan])
+            finally:
+                con.close()
+
+    def test_a_mailbox_from_before_0_1_17_gains_the_record_of_name_checks(self):
+        cmd, _, runs = self.counted_listing([ALPHA])
+        self.hov("send", "--as", "ceo", "--to", "*", "a broadcast from before the session")
+        self.known_session(cmd)
+        con = sqlite3.connect(self.state / "mail.db")
+        with con:
+            con.execute("DROP TABLE name_checks")  # the mailbox as 0.1.16 left it: sessions looked up, no record of it
+        con.close()
+        self.lapse_lookup(SID_A)
+        self.assertIsNone(self.tool_hook(cmd))
+        self.assertEqual(runs(), 1, "a broadcast is nobody's by name, so it asks nothing")
+        self.hov("send", "--as", "ceo", "--to", "nobody-here", "standing", env_extra={"HOV_AGENTS_CMD": cmd})
+        stored = self.mailbox("SELECT rowid FROM messages WHERE to_name='nobody-here'")[0][0]
+        before = runs()
+        self.assertIsNone(self.tool_hook(cmd))
+        self.assertEqual(runs() - before, 1, "mail standing since before the upgrade asks once")
+        self.assertEqual(self.mailbox("SELECT as_of FROM name_checks WHERE session_id=?", SID_A), [(stored,)])
+        self.lapse_lookup(SID_A)
+        self.assertIsNone(self.tool_hook(cmd))
+        self.assertEqual(runs() - before, 1)
+
+    def test_a_listing_answered_only_when_it_exited_0_and_printed_a_list(self):
+        tmp = Path(self.tmp.name)
+        sh, row = shutil.which("sh"), {"sessionId": SID_A, "name": "alpha"}
+        (tmp / "rows.json").write_text(json.dumps([row, "not a row"]))
+        (tmp / "empty.json").write_text("[]")
+        (tmp / "object.json").write_text(json.dumps({"sessions": [row]}))
+        (tmp / "garbage.json").write_text("Error: not logged in")
+        cat = shutil.which("cat")
+        cases = [
+            (f"{cat} {tmp / 'rows.json'}", ([row], True)),
+            (f"{cat} {tmp / 'empty.json'}", ([], True)),
+            ("", ([], True)),  # no listing command: there is nothing to ask
+            (f"{sh} -c 'cat {tmp / 'rows.json'}; exit 1'", ([row], False)),  # the rows are still read, as they always were
+            (f"{sh} -c 'exit 0'", ([], False)),
+            (f"{cat} {tmp / 'object.json'}", ([], False)),
+            (f"{cat} {tmp / 'garbage.json'}", ([], False)),
+            (f"{tmp / 'no-such-command'}", ([], False)),
+            (f"{sh} -c 'exec sleep 5'", ([], False)),  # past its timeout
+        ]
+        with self.hov_module() as mod:
+            for cmd, want in cases:
+                with self.subTest(cmd=cmd.replace(str(tmp), "TMP")):
+                    os.environ["HOV_AGENTS_CMD"] = cmd
+                    self.assertEqual(mod.agents_listing(timeout=0.5), want)
+                    self.assertEqual(mod.agents_rows(timeout=0.5), want[0])
+
+    def test_a_lookup_with_nothing_new_to_record_takes_the_write_lock_once(self):
+        """A lookup claims under the write lock, as it always did. Recording the newest message its name is good for
+        is a second write, made only when a message has been stored since the last record, so a lookup that finds
+        the same name with no new mail in the mailbox does not wait for the lock again after its listing."""
+        with self.hov_module() as mod:
+            con, peer = mod.db(busy_ms=50), mod.db()
+            try:
+                mod.agents_listing = lambda: ([ALPHA], True)
+                self.assertEqual(mod.resolve_session(con, SID_A, None, True), "alpha")
+
+                def listing_while_a_peer_writes():
+                    peer.execute("BEGIN IMMEDIATE")  # held until the lookup has returned
+                    return [ALPHA], True
+
+                mod.agents_listing = listing_while_a_peer_writes
+                self.assertEqual(mod.resolve_session(con, SID_A, None, True), "alpha")
+                peer.rollback()
+                # Planted negative: once a message has been stored, the lookup has a newer record to write.
+                self.store_message(peer, "stored-since")
+                with self.assertRaises(sqlite3.OperationalError):
+                    mod.resolve_session(con, SID_A, None, True)
+                peer.rollback()
+            finally:
+                con.close()
+                peer.close()
 
     SLOW_SYNC_C = """
 #define _GNU_SOURCE
