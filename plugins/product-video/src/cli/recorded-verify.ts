@@ -15,6 +15,11 @@ import {
   assertSingleLinkRegularFile,
   writeNarratedTextAtomically,
 } from '../narrated-files';
+import {
+  checkNarrationLoudness,
+  measureRenderLoudness,
+  narrationLoudnessRow,
+} from '../narration-loudness';
 import type { RecordedResolvedManifest } from '../recorded-contracts';
 import {
   assertRecordedPublicAsset,
@@ -59,7 +64,8 @@ Usage:
 
 Outputs are fixed to the same run's out/recorded directory: VERIFY.md, snapshots/, and a
 contact sheet. The verifier checks provenance, the normalized sources, H264/yuv420p, the
-48kHz audio stream, the decoded frame count and duration, and then compares the pixels of
+48kHz audio stream, the decoded frame count and duration, the loudness of the whole mix when a
+track has role "narration" (-16 +/- 1.5 LUFS integrated, true peak at most -1.0 dBTP), and then compares the pixels of
 every clip against the exact source frame the plan says it shows (SSIM of the blurred gray
 images at 20, 50 and 80 percent of each clip). A mismatch fails. Footage that is static at a
 probe point cannot prove timing and is reported as "timing not proven" (timingProven: false),
@@ -113,6 +119,7 @@ function buildReport({
   failures,
   frameChecks,
   frameMatches,
+  loudnessRow,
   manifest,
   manifestPath,
   ocr,
@@ -123,6 +130,7 @@ function buildReport({
   failures: readonly string[];
   frameChecks: FrameChecks;
   frameMatches: readonly FrameMatchResult[];
+  loudnessRow: string;
   manifest: RecordedResolvedManifest;
   manifestPath: string;
   ocr: OcrResult;
@@ -226,6 +234,7 @@ ${failures.map((failure) => `- **Failure:** ${escapeMarkdownCell(failure)}`).joi
 ${getFrameCheckRows(frameChecks)
   .map(([check, observed]) => `| ${check} | ${escapeMarkdownCell(observed)} |`)
   .join('\n')}
+${loudnessRow}
 
 ## Scenes
 
@@ -425,12 +434,23 @@ async function main() {
     captionSlotFailures: findEmptyCaptionSlots(manifest),
   };
   failures.push(...getFrameCheckFailures(frameChecks));
+  let loudnessRow: string;
+  try {
+    loudnessRow = narrationLoudnessRow(
+      checkNarrationLoudness(manifest, () => measureRenderLoudness(inputPath)),
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    failures.push(message);
+    loudnessRow = `| Narration loudness | FAILED: ${escapeMarkdownCell(message)} |`;
+  }
 
   const report = buildReport({
     contactSheet: extracted.contactSheet,
     failures,
     frameChecks,
     frameMatches,
+    loudnessRow,
     manifest,
     manifestPath,
     ocr,

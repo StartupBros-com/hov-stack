@@ -105,12 +105,16 @@ const planSourceSchema = z
   })
   .strict();
 
+export const audioRoles = ['narration', 'effect', 'music'] as const;
+const audioRoleSchema = z.enum(audioRoles);
+
 const planAudioSchema = z
   .object({
     id: kebabIdSchema,
     path: pathWithExtension(recordedAudioExtensions, 'audio'),
     atMs: z.number().int().min(0),
     volume: z.number().finite().min(0).max(2).default(1),
+    role: audioRoleSchema.optional(),
   })
   .strict();
 
@@ -407,6 +411,7 @@ const resolvedAudioSchema = z
     atFrame: z.number().int().min(0),
     durationMs: z.number().int().min(1),
     volume: z.number().finite().min(0).max(2),
+    role: audioRoleSchema.optional(),
   })
   .strict();
 

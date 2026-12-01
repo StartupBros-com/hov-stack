@@ -18,7 +18,11 @@ import {
   assertOutputPathsAvailable,
   assertOutputsDoNotAliasInputs,
 } from '../output-safety';
-import { firstAvailableBrowser, renderColorSpace } from '../rendering';
+import {
+  exitRenderWithError,
+  firstAvailableBrowser,
+  renderColorSpace,
+} from '../rendering';
 
 const HELP = `Render a validated product-tour manifest to a local H264 MP4.
 
@@ -111,8 +115,4 @@ async function main() {
   );
 }
 
-main().catch((error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error);
-  process.stderr.write(`${message}\n`);
-  process.exitCode = 1;
-});
+main().catch(exitRenderWithError);

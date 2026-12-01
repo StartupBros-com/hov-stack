@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "kind": "recorded-narration",
+  "parts": [
+    {
+      "scene": "title",
+      "text": "Meet Tasks, a to-do list that stays out of your way."
+    },
+    {
+      "scene": "add",
+      "text": "Type a task and press Add. It lands at the top.",
+      "captions": ["Type a task and press Add.", "It lands at the top."]
+    },
+    {
+      "scene": "complete",
+      "text": "Tick it when it is done.",
+      "captions": ["Tick it when it is done."]
+    },
+    {
+      "scene": "close",
+      "text": "Add it, tick it, done.",
+      "padMs": 1200
+    }
+  ]
+}
