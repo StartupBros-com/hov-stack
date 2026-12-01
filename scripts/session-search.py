@@ -25,6 +25,14 @@ A doc is one text, thinking, tool-call or tool-result block; its id is
 transcript. Only whole lines are indexed: a last line with no newline yet waits
 for the run after its newline arrives.
 
+What gets printed. `search` previews and `show` text pass through a credential
+redactor before anything else touches them, then `--highlight`, then the
+length cut. The rules are papercut's own table (bin/papercut.py REDACTIONS, the
+one its capture paths share), loaded only when the text carries one of their
+trigger substrings, plus the few cases a 200-character preview or a tool
+call's JSON-escaped input adds. The index and the archive keep the raw text, so
+a search for a leaked token still finds where it leaked; `--no-redact` prints it.
+
 How a run stays cheap. A stream's store file only grows by whole zstd frames,
 one per capture pass, so the cursor kept for a stream is the store offset its
 last run ended at, the content offset that goes with it, and the bytes of the
@@ -120,6 +128,67 @@ class BackendError(Exception):
 
 def log(message: str) -> None:
     print(f"session-search: {message}", file=sys.stderr)
+
+
+PAPERCUT_SCRIPT = os.path.join(HERE, os.pardir, "bin", "papercut.py")
+WITHHELD = "[text withheld: the credential redaction rules did not load]"
+_KB = "PRIV" + "ATE KEY-----"     # split so secret scanners do not flag this file
+_PREFIXES = r"sk-|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|ASIA|glpat-|[spr]k_(?:live|test)_|AIza"
+_NAME = r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)"
+_NAMES = r"[\w-]{0,64}" + _NAME
+# One cheap search decides whether a text needs the rules at all. It must match
+# wherever a rule below or in papercut's table would change the text (the tests
+# check that on every fixture): the key-block header, URL userinfo, a webhook
+# path, a token prefix, a JWT, or a secret-bearing name next to : or =.
+TRIGGER = re.compile(
+    _KB + r"|://[^\s:@/]+:[^\s@/]+@|webhooks/\d|\b(?:" + _PREFIXES + r"|eyJ)"
+    r"|(?i:bearer\s|authorization\s*[:=]|" + _NAME + r"\\?[\"']?\s*[:=])")
+# Cases papercut's capture text never needed, run after its table:
+EXTRA_REDACTIONS = [
+    # a key block with no END line: a preview stops at 200 characters
+    (re.compile(r"(-----BEGIN [A-Z ]*" + _KB + r")(?!<redacted>)[\s\S]+\Z"), r"\1<redacted>"),
+    # a token cut off at the end of a preview, too short for papercut's {8,}
+    (re.compile(r"\b(" + _PREFIXES + r")[\w-]{1,7}\Z"), r"\1<redacted>"),
+    (re.compile(r"\b(ASIA)[0-9A-Z]{16}\b"), r"\1<redacted>"),              # AWS STS key id
+    (re.compile(r"(discord(?:app)?\.com/api/webhooks/\d+/)[\w-]{20,}"), r"\1<redacted>"),
+    # a secret-bearing name in JSON-escaped text (a tool call's input), where
+    # papercut's rule stops at the backslash of \"
+    (re.compile(r"(" + _NAMES + r"(?:\\[\"']\s*[:=]\s*(?:\\[\"'])?|\s*[:=]\s*\\[\"']))[^\s\"'\\,;&)]{4,}", re.IGNORECASE),
+     r"\1<redacted>"),
+]
+_rules = None
+
+
+def redaction_rules():
+    """papercut's REDACTIONS then EXTRA_REDACTIONS, loaded once; None when papercut will not load."""
+    global _rules
+    if _rules is None:
+        try:
+            spec = importlib.util.spec_from_file_location("papercut_for_search", PAPERCUT_SCRIPT)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _rules = list(module.REDACTIONS) + EXTRA_REDACTIONS
+        except Exception as error:  # noqa: BLE001 -- any failure withholds the text rather than print it raw
+            log(f"the credential redaction rules did not load ({type(error).__name__}: {error}); text is withheld")
+            _rules = False
+    return _rules or None
+
+
+def apply_redactions(text: str) -> str:
+    """Every rule, with no trigger check: redact() must equal this on any text."""
+    rules = redaction_rules()
+    if rules is None:
+        return WITHHELD
+    for pattern, replacement in rules:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def redact(text: str) -> str:
+    """Text with credentials replaced by <redacted>; returned as it is, at no cost, with no trigger in it."""
+    if not text or not TRIGGER.search(text):
+        return text
+    return apply_redactions(text)
 
 
 def load_archive():
@@ -1056,6 +1125,8 @@ def search(index: Index, args) -> int:
 def shape_hit(hit: dict, args, expl, mark=None) -> dict:
     out = {k: v for k, v in hit.items() if k != "file"} if not args.fields else dict(hit)
     text = out.get("preview", "")
+    if not getattr(args, "no_redact", False):
+        text = redact(text)
     if mark is not None:
         text = mark(text)
     if args.max_content_length and len(text) > args.max_content_length:
@@ -1117,6 +1188,8 @@ def show(archive, store: str, args) -> int:
                 if number < low:
                     continue
                 for block, (role, kind, text) in enumerate(PARSERS[base_agent(agent)](record)):
+                    if not args.no_redact:
+                        text = redact(text)
                     mark = ">" if number == target else " "
                     print(f"{mark} {number}:{block} {kind} {role} {iso(last_ts) or '-'}")
                     print(text if len(text) <= args.max_chars else text[:args.max_chars] + " [...]")
@@ -1215,10 +1288,12 @@ def build_parser() -> argparse.ArgumentParser:
     find.add_argument("--robot-format", choices=("json", "jsonl", "compact", "sessions"))
     find.add_argument("--robot-meta", action="store_true", help="add _meta with elapsed_ms")
     find.add_argument("--request-id", help="echoed in _meta")
+    find.add_argument("--no-redact", action="store_true", help="print credentials in previews as they were written")
     view = sub.add_parser("show", help="print the transcript around a hit")
     view.add_argument("ref", help="a hit's ref: <agent>/<key>:<line>")
     view.add_argument("--context", type=int, default=2, help="transcript lines before and after")
     view.add_argument("--max-chars", type=int, default=4000, help="characters printed per block")
+    view.add_argument("--no-redact", action="store_true", help="print credentials as they were written")
     report = sub.add_parser("status", help="what is indexed, what is waiting, the last run")
     report.add_argument("--json", action="store_true")
     return parser

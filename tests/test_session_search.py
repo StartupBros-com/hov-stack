@@ -1406,5 +1406,147 @@ class SearchTests(Case):
         self.assertIn("streams_indexed: 6", self.cli("status")[1])
 
 
+KEY_HEADER = "-----BEGIN OPENSSH " + "PRIV" + "ATE KEY-----"
+KEY_FOOTER = "-----END OPENSSH " + "PRIV" + "ATE KEY-----"
+
+
+def fake_secrets():
+    """One credential of each family, assembled here so no literal one sits in the repo."""
+    return {
+        "github": "gh" + "p_" + "Q7f" * 12,
+        "github_pat": "github" + "_pat_" + "11ABCDEFG0" + "x" * 30,
+        "openai": "s" + "k-proj-" + "Zr4" * 10,
+        "anthropic": "s" + "k-ant-api03-" + "Yw9" * 10,
+        "aws_id": "AK" + "IA" + "QWERTYUIOPASDFGH",
+        "aws_sts": "AS" + "IA" + "ZXCVBNMLKJHGFDSA",
+        "slack": "xo" + "xb-" + "1234567890-abcdefghij",
+        "stripe": "s" + "k_live_" + "Pq8" * 8,
+        "google": "AI" + "za" + "Sy" + "Mn3" * 11,
+        "gitlab": "gl" + "pat-" + "Hk2" * 7,
+        "jwt": "ey" + "JhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0In0." + "c2lnbmF0dXJlX3ZhbHVl",
+    }
+
+
+BEARER = "Tk5" * 8
+DB_PASSWORD = "Pw7" * 4
+WEBHOOK_TOKEN = "Wh6" * 22
+KEY_BODY = "b3BlbnNzaC1rZXktdjE" * 20
+
+
+def credential_texts():
+    """(text, the credential it holds) in the shapes transcripts carry them."""
+    out = []
+    for value in fake_secrets().values():
+        out += [(f"use {value} here", value), (f'API_KEY="{value}"', value),
+                (json.dumps({"command": f'curl -H "X-Key: {value}" https://api.example.test'}), value)]
+    block = f"{KEY_HEADER}\n{KEY_BODY}\n{KEY_FOOTER}"
+    github = fake_secrets()["github"]
+    out += [
+        ("Authorization: Bearer " + BEARER, BEARER),
+        (json.dumps({"command": f'curl -H "Authorization: Bearer {BEARER}" https://api.example.test'}), BEARER),
+        (f'export DB_PASSWORD="{DB_PASSWORD}"', DB_PASSWORD),
+        (json.dumps({"command": f'export DB_PASSWORD="{DB_PASSWORD}" && make'}), DB_PASSWORD),
+        (json.dumps({"env": {"password": DB_PASSWORD}}), DB_PASSWORD),
+        (f"postgres://app:{DB_PASSWORD}@db.example.test:5432/app", DB_PASSWORD),
+        ("https://discord.com/api/webhooks/123456789012345678/" + WEBHOOK_TOKEN, WEBHOOK_TOKEN),
+        (block, KEY_BODY[:19]),
+        (json.dumps(block), KEY_BODY[:19]),
+        (f"the key: {KEY_HEADER}\n{KEY_BODY[:120]}", KEY_BODY[:19]),   # no END line: a cut preview
+        ("the old token was " + github[:9], github[4:9]),                 # a token cut at the end
+    ]
+    return out
+
+
+class RedactionTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(setattr, S, "_rules", None)
+
+    def test_every_family_is_redacted_in_every_shape(self):
+        for text, value in credential_texts():
+            with self.subTest(text=text[:60]):
+                printed = S.redact(text)
+                self.assertNotIn(value, printed)
+                self.assertIn("<redacted>", printed)
+
+    def test_the_trigger_never_skips_a_text_the_rules_would_change(self):
+        benign = ["how do we rotate the heron signing key", "max_tokens: 1000 and tokens = []", "the asian market",
+                  "skip the sk-learn step", "pwd", "see https://example.test/a:b@c", ""]
+        for text in [t for t, _v in credential_texts()] + benign:
+            with self.subTest(text=text[:60]):
+                self.assertEqual(S.redact(text), S.apply_redactions(text))
+        self.assertEqual(S.redact("how do we rotate the heron signing key"), "how do we rotate the heron signing key")
+
+    def test_papercuts_table_alone_leaks_a_key_block_cut_before_its_end(self):
+        spec = importlib.util.spec_from_file_location("papercut_for_test", REPO / "bin" / "papercut.py")
+        papercut = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(papercut)
+        cut = f"the key: {KEY_HEADER}\n{KEY_BODY[:120]}"
+        self.assertIn(KEY_BODY[:19], papercut.redact(cut))
+        self.assertNotIn(KEY_BODY[:19], S.redact(cut))
+
+    def test_rules_that_do_not_load_withhold_the_text(self):
+        S._rules = None
+        with mock.patch.object(S, "PAPERCUT_SCRIPT", os.path.join(tempfile.gettempdir(), "no-such-papercut.py")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(S.redact("Authorization: Bearer " + BEARER), S.WITHHELD)
+            self.assertIn("did not load", err.getvalue())
+            self.assertEqual(S.redact("the heron deploy failed"), "the heron deploy failed")
+
+
+class RedactedOutputTests(Case):
+    backend = str(BACKEND)
+
+    def fill(self):
+        github = fake_secrets()["github"]
+        self.put("proj/" + U1 + ".jsonl", say("pelican rotation: the old token was " + github))
+        tool = {"type": "assistant", "timestamp": "2026-11-20T10:00:00.000Z", "cwd": "/work/alpha",
+                "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {
+                    "command": f'curl -H "Authorization: Bearer {BEARER}" https://api.example.test'
+                               f' && export DB_PASSWORD="{DB_PASSWORD}"', "description": "pelican check"}}]}}
+        self.put("proj/" + U2 + ".jsonl", json.dumps(tool).encode() + b"\n")
+        self.put("proj/" + U3 + ".jsonl", say(f"pelican key follows {KEY_HEADER}\n{KEY_BODY}\n{KEY_FOOTER}"))
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        return [github, BEARER, DB_PASSWORD, KEY_BODY[:19]]
+
+    def assertClean(self, text, secrets):
+        for value in secrets:
+            self.assertNotIn(value, text)
+
+    def test_search_in_every_format_and_show_print_no_credential(self):
+        secrets = self.fill()
+        hits = json.loads(self.cli("search", "pelican", "--json")[1])["hits"]
+        self.assertEqual({hit["session"] for hit in hits}, {U1, U2, U3})
+        self.assertTrue(all("<redacted>" in hit["preview"] for hit in hits), hits)
+        for args in ([], ["--json"], ["--robot-format", "json"], ["--robot-format", "jsonl"],
+                     ["--robot-format", "compact"], ["--json", "--fields", "summary"], ["--highlight"],
+                     ["--json", "--max-content-length", "70"], ["--aggregate", "agent", "--limit", "5"]):
+            with self.subTest(args=args):
+                code, out, err = self.cli("search", "pelican", *args)
+                self.assertEqual(code, 0, err)
+                self.assertClean(out, secrets)
+        highlighted = self.cli("search", "pelican", "--json", "--highlight")[1]
+        self.assertIn("**pelican**", highlighted)
+        for hit in hits:
+            code, out, err = self.cli("show", hit["ref"], "--context", "0")
+            self.assertEqual(code, 0, err)
+            self.assertClean(out, secrets)
+            self.assertIn("<redacted>", out)
+        first = next(h for h in hits if h["session"] == U1)
+        cut = self.cli("show", first["ref"], "--context", "0", "--max-chars", "45")
+        self.assertIn("ghp_<reda [...]", cut[1])   # the cut comes after redaction
+
+    def test_a_leaked_token_is_still_found_and_no_redact_prints_it(self):
+        github, _bearer, password, _key = self.fill()
+        hits = json.loads(self.cli("search", github, "--json")[1])["hits"]
+        self.assertEqual([hit["session"] for hit in hits], [U1])
+        self.assertNotIn(github, hits[0]["preview"])
+        raw = json.loads(self.cli("search", github, "--json", "--no-redact")[1])["hits"]
+        self.assertIn(github, raw[0]["preview"])
+        tool = next(h for h in json.loads(self.cli("search", "pelican", "--json")[1])["hits"] if h["session"] == U2)
+        self.assertIn(password, self.cli("show", tool["ref"], "--context", "0", "--no-redact")[1])
+
+
 if __name__ == "__main__":
     unittest.main()
