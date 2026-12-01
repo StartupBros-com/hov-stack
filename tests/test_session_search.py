@@ -1439,6 +1439,29 @@ class SearchTests(Case):
         result, asks = self.asks("kestrel", "--limit", "1")
         self.assertEqual(([a for a, _t in asks], result["hits"][0]["session"]), ([2], U1))
 
+    def test_counting_the_asking_sessions_files_reads_an_index_not_every_row(self):
+        # Every search from an agent session counts that session's files; a scan read the whole cursor table each time.
+        def plan():
+            con = sqlite3.connect(os.path.join(self.index_dir, "driver.sqlite3"))
+            try:
+                return " ".join(row[-1] for row in con.execute(
+                    "EXPLAIN QUERY PLAN SELECT count(*) FROM streams WHERE session IN (?, ?)", (U1, U2)))
+            finally:
+                con.close()
+
+        self.fill()
+        self.assertEqual(self.cli("index")[0], 0)
+        self.assertIn("streams_session", plan())
+        # An index built before the session index existed gains it on its next run.
+        con = sqlite3.connect(os.path.join(self.index_dir, "driver.sqlite3"))
+        con.execute("DROP INDEX streams_session")
+        con.close()
+        self.assertNotIn("streams_session", plan())
+        self.assertEqual(self.cli("index")[0], 0)
+        self.assertIn("streams_session", plan())
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": U1}):
+            self.assertNotIn(U1, {h["session"] for h in self.find("heron", "--group-by", "file")})
+
     def test_a_search_stops_after_two_minutes_unless_told_otherwise(self):
         self.fill()
         _result, asks = self.asks("heron")
