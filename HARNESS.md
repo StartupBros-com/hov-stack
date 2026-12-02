@@ -69,6 +69,10 @@ Hook registrations are cached when a Claude session starts, and a later `setting
 - Ruling 2026-11-17 (operator, #686): the one gated `/pro-gate` review also runs on code that moves real money or paid credits, or that deletes or overwrites user or operator data (rule text: `plugins/hov-stack/skills/hov-setup/instructions/pro-gate.md`). It followed a month-after audit that found the dropped tiers' catches in that class. Evidence and sizing: `docs/solutions/best-practices/measure-the-outcome-curve-before-and-after-cutting-a-process-layer.md`, Examples.
 - Ruling 2026-10-17 (operator): the review ladder and pr-handoff path were replaced by merge-and-end (rule text: `CLAUDE.md`, Worktree & Branch Lifecycle). The fleet (`pr-handoff.sh`, `pr-owner.sh`, dispatcher) is gone (dotfiles#1872); `pro-gate-loop.sh` stays as the session-mode review driver and `lib/pr-owner-state.sh` stays because `wt-sweep.sh` and `pro-gate-loop.sh` source it. `/review-adversarial-first`, `/ce-code-review` and `/codex:adversarial-review` are operator-invoked only. The members app no longer requires a Pro verdict for session PRs: `record-pro-gate-verdict.mjs --verify-for-merge` is advisory. The Stop hook's shadow-only handback gate was retired 2026-11-03.
 - Ruling 2026-09-27 (dotfiles#1423): the background-session prompt's 'Never push to main/master, force-push, or merge.' is overridden for merging (rule text: `CLAUDE.md`, 'The harness outranks the shape' item 1). The sentence survives `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` and `includeGitInstructions: false` (probed on v2.1.282); only `--append-system-prompt` reaches the prompt, and only for launches that pass it. The `CLAUDE_LOOP_GUARD=1` loop-authority fence is unchanged.
+The [local procps stand-ins](harness/pgrep-standins.md) correct wrapper self-matches in
+activated Bash and Monitor tool shells. The guard above still checks calls in sessions
+without activation evidence and calls whose lookup or options bypass correction.
+
 ## PR ownership
 
 Retired 2026-10-17 (merge-and-end; fleet removed by dotfiles#1872). Only `lib/pr-owner-state.sh` remains, sourced by `wt-sweep.sh` and `pro-gate-loop.sh`.

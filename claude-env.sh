@@ -228,3 +228,16 @@ _hov_tool_scope() {
 }
 _hov_tool_scope || :
 unset -f _hov_tool_scope _hov_tool_size
+
+# Activate procps correction in the tool shell itself, after the overlay.
+if [ -n "${BASH_VERSION-}" ] && [ -n "${CLAUDE_PID-}" ] &&
+    [ -n "${CLAUDE_CODE_SESSION_ID-}" ]; then
+  case ${CLAUDE_CONFIG_DIR:-$HOME/.claude} in
+    /*)
+      if [ -r "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/bin/procps/bootstrap.sh" ]; then
+        # shellcheck source=bin/procps/bootstrap.sh
+        . "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/bin/procps/bootstrap.sh"
+      fi
+      ;;
+  esac
+fi

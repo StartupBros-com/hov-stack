@@ -1,0 +1,7 @@
+{
+  "common": {"full": "f", "ignore-case": "i", "exact": "x", "oldest": "o", "newest": "n", "count": "c"},
+  "selectors": {"pgroup": "g", "group": "G", "older": "O", "parent": "P", "session": "s", "terminal": "t", "euid": "u", "uid": "U", "runstates": "r", "cgroup": "", "ns": "", "nslist": ""},
+  "pgrep": {"list-name": "l", "list-full": "a", "delimiter": "d"},
+  "pkill": {"echo": "e"},
+  "pidwait": {"echo": "e"}
+}

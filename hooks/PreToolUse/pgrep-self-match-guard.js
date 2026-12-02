@@ -2,7 +2,8 @@
 'use strict';
 
 // pgrep-self-match-guard (#995): refuse a local `pgrep -f`, `pkill -f` or `pidwait -f`
-// whose pattern matches the command that runs it.
+// whose pattern matches the command that runs it, unless the tool shell has
+// activated the stand-ins and this occurrence is known to reach one.
 //
 // Claude Code runs every Bash call as `/bin/bash -c '... eval '<the whole command>' ...'`,
 // and that shell stays alive as the parent of each program the command starts. On Linux,
@@ -71,7 +72,97 @@ const WRAPPERS = {
   command: { short: '', long: [] },
   builtin: { short: '', long: [] },
   exec: { short: 'a', long: [] },
+  xargs: { short: 'aEdnILPs', long: ['--arg-file', '--eof', '--delimiter', '--max-args', '--replace', '--max-lines', '--max-procs', '--max-chars'] },
 };
+
+const LOOKUP_ENV = /^(?:PATH|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|POSIXLY_CORRECT|BASH_CMDS|CLAUDE_PID|CLAUDE_CODE_SESSION_ID|CLAUDE_CONFIG_DIR|HOME|XDG_RUNTIME_DIR|HOV_PROCPS_\w+|LD_\w+)$/;
+const MUTATORS = new Set(['hash', 'alias', 'unalias', 'function', 'enable', 'source', '.', 'eval', 'trap', 'readonly', 'unset', 'declare', 'typeset', 'local', 'set', 'shopt', 'let', 'getopts', 'mapfile', 'readarray']);
+
+function inheritsLookup(word, args) {
+  if (word.includes('/') || args.some(isDynamic)) return false;
+  const values = args.map((arg) => arg.value);
+  switch (word) {
+    case 'env':
+      return values.every((v) => v === '--' || (/^[A-Za-z_]\w*=/.test(v) && !LOOKUP_ENV.test(v.split('=')[0])));
+    case 'timeout':
+      if (!/^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhd]?$/.test(values.at(-1))) return false;
+      for (let i = 0; i < values.length - 1; i += 1) {
+        const option = values[i];
+        if (['--', '--foreground', '--preserve-status', '--verbose', '-v'].includes(option)) continue;
+        if (/^(?:-[ks].+|--(?:kill-after|signal)=.+)$/.test(option)) continue;
+        if (['-k', '-s', '--kill-after', '--signal'].includes(option) && i + 1 < values.length - 1) {
+          i += 1;
+          continue;
+        }
+        return false;
+      }
+      return true;
+    case 'nice':
+      return /^(?:|-\d+|-n -?\d+|--adjustment=-?\d+)$/.test(values.join(' '));
+    case 'command':
+    case 'nohup':
+    case 'setsid':
+    case 'time':
+      return values.every((v) => v === '--');
+    case 'xargs':
+      // The fixed argv reaches execvp, but input can append options or words.
+      // Leave literal patterns under the legacy guard. An operand supplied
+      // entirely at runtime is already outside the static match check.
+      return false;
+    default:
+      return false;
+  }
+}
+
+// Only the shared runtime allowlist is eligible for an activated waiver. The
+// original parser below still recognizes the guard's existing escape surfaces.
+function supportedArgv(tool, argv, table) {
+  const names = { ...table.common, ...table.selectors, ...table[tool] };
+  const shorts = new Map(Object.entries(names).filter(([, s]) => s).map(([n, s]) => [s, n]));
+  const takesValue = new Set([...Object.keys(table.selectors), 'delimiter', 'signal']);
+  const flags = new Set();
+  const signal = (v) => /^(?:[0-9]|[1-5][0-9]|6[0-4])$/.test(v) ||
+    (SIGNALS.has(v.replace(/^SIG/i, '').toUpperCase()) && !/^(?:SIG)?RT/i.test(v));
+  const operands = [];
+  const literal = (word) => !isDynamic(word) && (word.meta?.quoted || !/[?*\[\]{}]/.test(word.value));
+  for (let i = 1; i < argv.length; i += 1) {
+    const word = argv[i];
+    const v = word.value;
+    if (v === '--') {
+      operands.push(...argv.slice(i + 1));
+      break;
+    }
+    if (!literal(word)) return false;
+    if (tool === 'pkill' && i === 1 && /^-(?:[0-9]+|[A-Za-z][A-Za-z0-9]+)$/.test(v) && signal(v.slice(1))) continue;
+    if (!v.startsWith('-') || v === '-') {
+      operands.push(word);
+      continue;
+    }
+    const items = [];
+    if (v.startsWith('--')) {
+      const eq = v.indexOf('=');
+      const name = v.slice(2, eq < 0 ? undefined : eq);
+      if (!Object.hasOwn(names, name) && !(tool === 'pkill' && name === 'signal')) return false;
+      if (eq >= 0 && !takesValue.has(name)) return false;
+      items.push([name, eq < 0 ? null : v.slice(eq + 1)]);
+    } else {
+      for (let j = 1; j < v.length; j += 1) {
+        const name = shorts.get(v[j]);
+        if (!name) return false;
+        items.push([name, takesValue.has(name) && j + 1 < v.length ? v.slice(j + 1) : null]);
+        if (takesValue.has(name)) break;
+      }
+    }
+    for (const [name, attached] of items) {
+      flags.add(name);
+      if (!takesValue.has(name)) continue;
+      if (attached === null && (!argv[++i] || !literal(argv[i]))) return false;
+      if (name === 'signal' && !signal(attached ?? argv[i].value)) return false;
+    }
+  }
+  return flags.has('full') && !(flags.has('oldest') && flags.has('newest')) &&
+    operands.length === 1 && operands.every(literal);
+}
 
 // procps-ng 4 options shared by pgrep, pkill and pidwait. `value`: takes an argument.
 // `safe`: can exclude the calling shell, so the call passes. `pass0`: safe unless its value is 0
@@ -231,6 +322,10 @@ function skipWrapper(words, start, spec) {
       i += 1;
       continue;
     }
+    if (v === '-' && spec.assignments) {
+      i += 1; // env's legacy spelling of --ignore-environment
+      continue;
+    }
     if (!v.startsWith('-') || v === '-') break;
     i += 1;
     if (spec.numeric && /^-[0-9]+$/.test(v)) continue;
@@ -260,67 +355,88 @@ function skipWatchOptions(words, start) {
   return i;
 }
 
-function scanSegment(words, depth, out) {
+function scanSegment(words, depth, scan, inherits) {
   let i = 0;
+  let eligible = inherits;
   while (i < words.length) {
     const word = words[i];
     if (!word.meta?.quoted && PREFIX_WORDS.has(word.value)) {
       i += 1;
       continue;
     }
-    if (word.meta?.assignment) {
+    const lookupAssignment = /^([A-Za-z_]\w*)(?:\[[^\]]*\])?\+?=/.exec(word.value);
+    const changesLookup = lookupAssignment && LOOKUP_ENV.test(lookupAssignment[1]);
+    if (word.meta?.assignment || changesLookup) {
+      if (changesLookup) scan.ambiguous = true;
       i += 1;
       continue;
     }
     const spec = WRAPPERS[basename(word.value)];
     if (spec && !isDynamic(word)) {
-      i = skipWrapper(words, i + 1, spec);
+      const end = skipWrapper(words, i + 1, spec);
+      eligible &&= inheritsLookup(word.value, words.slice(i + 1, end));
+      i = end;
       continue;
     }
     break;
   }
-  if (i >= words.length || isDynamic(words[i])) return;
+  if (i >= words.length) return;
+  if (isDynamic(words[i])) {
+    scan.ambiguous = true;
+    return;
+  }
   const argv = words.slice(i);
   const name = basename(argv[0].value);
+  const values = argv.map((w) => w.value);
+  // read can assign to a lookup variable named by an expansion.
+  if (MUTATORS.has(name) ||
+      (['for', 'select'].includes(name) && LOOKUP_ENV.test(values[1])) ||
+      (name === 'read' && argv.slice(1).some(isDynamic)) ||
+      (['export', 'read', 'printf'].includes(name) &&
+        values.slice(1).some((v) => LOOKUP_ENV.test(v.split(/[=+]/)[0]) || v === '-f'))) scan.ambiguous = true;
   if (TOOLS.has(name)) {
     const hit = parseInvocation(name, argv);
-    if (hit) out.push(hit);
+    if (hit) scan.hits.push({ ...hit, argv, eligible: eligible && argv[0].value === name });
     return;
   }
   if (depth >= MAX_DEPTH) return;
-  const values = argv.map((w) => w.value);
   if (SHELLS.has(name)) {
     const k = shellCommandIndex(values, 1);
-    if (k > 0) scanCommand(values[k], depth + 1, out);
+    if (k > 0) {
+      const ordinary = /^(?:(?:\/usr)?\/bin\/)?(?:ba|da)?sh$/.test(values[0]) &&
+        values.slice(1, k).every((v) => ['-c', '--', '--noprofile', '--norc'].includes(v));
+      scanCommand(values[k], depth + 1, scan, eligible && ordinary && !isDynamic(argv[k]));
+    }
     return;
   }
   if (name === 'eval') {
-    if (!argv.slice(1).some(isDynamic)) scanCommand(values.slice(1).join(' '), depth + 1, out);
+    if (!argv.slice(1).some(isDynamic)) scanCommand(values.slice(1).join(' '), depth + 1, scan, false);
     return;
   }
   if (name === 'watch') {
     const k = skipWatchOptions(argv, 1);
-    if (k < argv.length) scanCommand(values.slice(k).join(' '), depth + 1, out);
+    if (k < argv.length) scanCommand(values.slice(k).join(' '), depth + 1, scan, false);
   }
   // ssh, docker exec and every other program: their argv is not run by this host's shell.
 }
 
 // One lexed text: split into simple commands, following each $(...) and `...` payload.
-function scanText(text, depth, out) {
+function scanText(text, depth, scan, eligible) {
   const tokens = shellTokens(text, { preserveWords: true });
   let words = [];
   const flush = () => {
-    if (words.length) scanSegment(words, depth, out);
+    if (words.length) scanSegment(words, depth, scan, eligible);
     words = [];
   };
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (isSubstitution(token)) {
       // Already scanned for bodies with the text around it: lex it, do not rescan it.
-      if (depth < MAX_DEPTH) scanText(token.payload, depth + 1, out);
+      if (depth < MAX_DEPTH) scanText(token.payload, depth + 1, scan, eligible);
       continue;
     }
     if (tokens.ops[i]) {
+      if (token === '(' && words.length === 1 && tokens[i + 1] === ')') scan.ambiguous = true;
       if (/^[<>]|^&>/.test(token)) {
         // A redirection: drop its fd number (2>...) and its target word.
         const last = words[words.length - 1];
@@ -338,26 +454,28 @@ function scanText(text, depth, out) {
 
 // A fresh shell text (the whole command, a `bash -c` string, an eval): take here-document
 // bodies and comments out first, as every other Bash guard does.
-function scanCommand(text, depth, out) {
+function scanCommand(text, depth, scan, eligible) {
   let pieces;
   try {
     pieces = executedPieces(text);
   } catch {
     pieces = [{ text }];
   }
-  for (const piece of pieces) scanText(piece.text, depth, out);
+  for (const piece of pieces) scanText(piece.text, depth, scan, eligible && !piece.depth);
 }
 
-function findInvocations(command) {
-  const out = [];
-  scanCommand(command, 0, out);
+function findInvocations(command, table = null) {
+  const scan = { hits: [], ambiguous: false };
+  scanCommand(command, 0, scan, true);
   const seen = new Set();
-  return out.filter((hit) => {
+  return scan.hits.filter((hit) => {
+    // Remove each proven occurrence before deduplicating refusal text.
+    if (table && !scan.ambiguous && hit.eligible && supportedArgv(hit.tool, hit.argv, table)) return false;
     const key = `${hit.tool}\0${hit.pattern}\0${hit.icase}\0${hit.exact}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
-  });
+  }).map(({ tool, pattern, icase, exact }) => ({ tool, pattern, icase, exact }));
 }
 
 /** The command line pgrep -f sees for the shell Claude Code starts for `command`. */
@@ -405,12 +523,12 @@ function patternMatches(pattern, text, { icase = false, exact = false, until = I
 }
 
 /** The invocations in `command` whose pattern matches the shell that runs them. */
-function selfMatches(command, { platform = process.platform, until = Date.now() + TOTAL_BUDGET_MS } = {}) {
+function selfMatches(command, { platform = process.platform, until = Date.now() + TOTAL_BUDGET_MS, table = null } = {}) {
   if (platform === 'darwin') return [];
   const text = selfText(command);
   // Back-references and intervals are what make grep slow: test the other patterns first.
   const slow = (hit) => (/\\[1-9]|\{/.test(hit.pattern) ? 1 : 0);
-  const hits = findInvocations(command).sort((a, b) => slow(a) - slow(b));
+  const hits = findInvocations(command, table).sort((a, b) => slow(a) - slow(b));
   return hits.filter((hit) => patternMatches(hit.pattern, text, { ...hit, until }) === true);
 }
 
@@ -461,12 +579,67 @@ function verifiedBracket(command, hit, until) {
   return patternMatches(fixed, selfText(rewritten), { ...hit, until }) === false ? fixed : null;
 }
 
-function supportsIgnoreAncestors(tool) {
+function procStat(pid) {
+  const raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+  const fields = raw.slice(raw.lastIndexOf(') ') + 2).trim().split(/\s+/);
+  return { parent: Number(fields[1]), start: fields[19], state: fields[0] };
+}
+
+function activation(session) {
+  if (process.platform !== 'linux' || typeof session !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(session)) return null;
   try {
-    const res = spawnSync(tool, ['--help'], { encoding: 'utf8', timeout: GREP_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
-    return `${res.stdout || ''}${res.stderr || ''}`.includes('--ignore-ancestors');
+    const config = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+    if (!path.isAbsolute(config)) return null;
+    const uid = process.getuid();
+    let runtime = process.env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
+    try {
+      const s = fs.statSync(runtime);
+      if (!path.isAbsolute(runtime) || !s.isDirectory() || s.uid !== uid) runtime = config;
+    } catch {
+      runtime = config;
+    }
+    const dir = path.join(runtime, 'hov-procps');
+    const receipt = path.join(dir, session);
+    const d = fs.lstatSync(dir);
+    const f = fs.lstatSync(receipt);
+    if (!d.isDirectory() || d.uid !== uid || (d.mode & 0o777) !== 0o700 ||
+        !f.isFile() || f.uid !== uid || (f.mode & 0o777) !== 0o600 || f.size > 256) return null;
+    const fields = /^v1 ([A-Za-z0-9_-]+) ([1-9][0-9]*) ([0-9]+) ([0-9a-f-]+)\n$/.exec(fs.readFileSync(receipt, 'utf8'));
+    if (!fields || fields[0].length !== f.size || fields[1] !== session ||
+        (process.env.CLAUDE_PID && process.env.CLAUDE_PID !== fields[2])) return null;
+    const boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'ascii').trim();
+    if (fields[4] !== boot) return null;
+    // The hook need not inherit CLAUDE_PID. The receipt's live CLI must be
+    // an ancestor of this hook, so a resumed session's old receipt cannot
+    // attest a different process that is still running.
+    const seen = new Set();
+    let matched = false;
+    for (let pid = process.ppid; pid > 0 && !seen.has(pid);) {
+      seen.add(pid);
+      const stat = procStat(pid);
+      if (String(pid) === fields[2]) {
+        matched = stat.state !== 'Z' && stat.start === fields[3];
+        break;
+      }
+      pid = stat.parent;
+    }
+    if (!matched) return null;
+    const bin = path.join(config, 'bin/procps');
+    fs.accessSync('/usr/bin/python3', fs.constants.X_OK);
+    fs.accessSync(path.join(bin, 'launcher'), fs.constants.X_OK);
+    const launcher = fs.realpathSync(path.join(bin, 'launcher'));
+    for (const tool of TOOLS) {
+      const file = path.join(bin, tool);
+      fs.accessSync(file, fs.constants.X_OK);
+      fs.accessSync(`/usr/bin/${tool}`, fs.constants.X_OK);
+      if (fs.realpathSync(file) !== launcher) return null;
+    }
+    for (const helper of ['bootstrap.sh', 'standin.py']) fs.accessSync(path.join(bin, helper), fs.constants.R_OK);
+    const table = JSON.parse(fs.readFileSync(path.join(bin, 'options.json'), 'utf8'));
+    if (!table.common || !table.selectors || [...TOOLS].some((tool) => !table[tool])) return null;
+    return table;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -484,7 +657,7 @@ function refusal(command, hits, until) {
       + '(an `until ! pgrep -f` loop never ends), pidwait waits on its own shell, and pkill kills its own shell (exit 144).',
     'Fixes, most reliable first:',
   ];
-  if (supportsIgnoreAncestors(lead.tool)) lines.push(`- add -A (--ignore-ancestors): \`${lead.tool} -A -f ${shellQuote(lead.pattern)}\` skips the shell running the check.`);
+  lines.push('- Run a harmless Bash command such as `:` to activate the installed stand-ins. If this session cached an older prelude, restart Claude Code when convenient. Absolute paths and other bypasses still need a narrower query.');
   lines.push('- wait on the PID you started: `while kill -0 <pid> 2>/dev/null; do sleep 5; done`, or on the background task\'s own completion notice.');
   lines.push('- match the program name exactly instead of the command line: `pgrep -x <name>` (at most 15 characters).');
   const fixed = verifiedBracket(command, lead, until);
@@ -513,7 +686,7 @@ function run(rawInput) {
     if (process.env.ALLOW_PGREP_SELF_MATCH === '1' || /\bALLOW_PGREP_SELF_MATCH=1\b/.test(command)) return rawInput;
 
     const until = Date.now() + TOTAL_BUDGET_MS;
-    const hits = selfMatches(command, { until });
+    const hits = selfMatches(command, { until, table: activation(input.session_id) });
     if (!hits.length) return rawInput;
     return deny(refusal(command, hits, until));
   } catch {
