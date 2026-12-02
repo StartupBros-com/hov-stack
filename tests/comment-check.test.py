@@ -237,6 +237,61 @@ class Registration(unittest.TestCase):
 
 
 class Extract(Base):
+    def test_real_git_line_bytes_keep_coordinates(self):
+        git(self.repo, "checkout", "-q", "-b", "bytes", "main")
+        cases = {"cr.py": b"s = 'a\rb'\n# ===== tail =====\n",
+                 "crlf.py": b"s = 1\r\n# ===== tail =====\r\n",
+                 "latin.py": b"s = '\xe9'\n# ===== tail =====\n"}
+        for name, data in cases.items():
+            (self.repo / name).write_bytes(data)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "byte fixtures")
+        p = self.cli("--extract-only")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([(u["file"], u["line"], u["text"]) for u in json.loads(p.stdout)["units_list"]],
+                         [(n, 2, "# ===== tail =====") for n in sorted(cases)])
+
+    def test_real_git_paths_through_branch_and_hooks(self):
+        git(self.repo, "checkout", "-q", "-b", "paths", "main")
+        names = ["space name.py", "café.py", "tab\tname.py", 'quote"name.py', "slash\\name.py",
+                 "trailing .py ", "tail.py\t", "single'quote.py"]
+        for name in names:
+            (self.repo / name).write_text("# ===== path =====\nx = 1\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "path fixtures")
+        supported = set(names) - {"trailing .py ", "tail.py\t"}
+        cc = load_module()
+        for quote in ("true", "false"):
+            git(self.repo, "config", "core.quotePath", quote)
+            with self.subTest(quote=quote, route="branch"):
+                p = self.cli("--extract-only")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual({u["file"] for u in json.loads(p.stdout)["units_list"]}, supported)
+            with self.subTest(quote=quote, route="pre"):
+                p = self.cli("--hook", stdin=self.pre_payload("git push -u origin paths"))
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertTrue(p.stdout, p.stderr)
+                records = list((self.state / "stops").glob("*.json"))
+                self.assertEqual({f["file"] for f in json.loads(records[0].read_text())["flagged"]}, supported)
+            if self.state.exists():
+                shutil.rmtree(self.state)
+            with self.subTest(quote=quote, route="post"):
+                p = self.cli("--hook", stdin=self.payload())
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn(f"{len(supported)} of the {len(supported)}", p.stdout)
+        # Git's unquoted header uses a tab terminator; it is not part of a space-containing path.
+        diff = git(self.repo, "diff", "main...HEAD").stdout
+        self.assertIn("+++ b/space name.py\t\n", diff)
+        with self.subTest(route="headers"):
+            self.assertEqual({u["file"] for u in cc.units_from_diff(diff)}, supported)
+        # Prospective commits include untracked paths through the no-index diff path too.
+        (self.repo / "untracked café name.py").write_text("# ===== untracked =====\n")
+        p = self.cli("--hook", stdin=self.pre_payload("git add -A && git commit -qm paths && git push"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        records = list((self.state / "stops").glob("*.json"))
+        self.assertEqual({f["file"] for f in json.loads(records[0].read_text())["flagged"]},
+                         supported | {"untracked café name.py"})
+
     def test_units_skip_paths_and_filter(self):
         p = self.cli("--extract-only", "-C", ".", "--base", "origin/main")
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -524,6 +579,186 @@ class Hook(Base):
 
 
 class PrePush(Base):
+    def saved_hold(self, files, flags):
+        """A historical synthetic hold, with committed source and real pushed refs; no model call."""
+        git(self.repo, "checkout", "-q", "-b", "scoring", "main")
+        for name, text in files.items():
+            (self.repo / name).write_text(text)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "held source")
+        return {"common": str(self.repo / ".git"), "branch": "scoring",
+                "head": git(self.repo, "rev-parse", "HEAD").stdout.strip(),
+                "base": git(self.repo, "rev-parse", "main").stdout.strip(), "flagged": flags}
+
+    def score_record(self, rec):
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "pushed source")
+        git(self.repo, "update-ref", "refs/remotes/origin/scoring", "HEAD")
+        return load_module().outcome(rec)
+
+    def test_module_split_follows_a_block_without_a_rename(self):
+        block = "def parse():\n    # ----------\n    x = 1\n    return x\n"
+        rest = "".join(f"v{i} = {i}\n" for i in range(40))
+        rec = self.saved_hold({"module.py": rest + block},
+                              [{"file": "module.py", "line": 42, "comment": "# ----------"}])
+        (self.repo / "module.py").write_text(rest)
+        (self.repo / "parser.py").write_text(block)
+        self.assertEqual(self.score_record(rec)[:2], (0, 1))
+        self.assertNotIn("R", git(self.repo, "diff", "--name-status", "-M", rec["head"], "HEAD").stdout)
+
+    def test_top_level_banner_follows_its_definition_to_a_new_file_start(self):
+        rest = "".join(f"v{i} = {i}\n" for i in range(40))
+        block = "# ===== Parsing =====\ndef parse():\n    return 1\n"
+        rec = self.saved_hold({"module.py": rest + block},
+                              [{"file": "module.py", "line": 41, "comment": "# ===== Parsing ====="}])
+        (self.repo / "module.py").write_text(rest)
+        (self.repo / "parser.py").write_text(block)
+        self.assertEqual(self.score_record(rec)[:2], (0, 1))
+        self.assertNotIn("R", git(self.repo, "diff", "--name-status", "-M", rec["head"], "HEAD").stdout)
+
+    def test_unchanged_banner_between_edited_code_lines_is_carried(self):
+        rec = self.saved_hold({"module.py": "a = 1\n# ----------\nb = 2\n"},
+                              [{"file": "module.py", "line": 2, "comment": "# ----------"}])
+        (self.repo / "module.py").write_text("a = 10\n# ----------\nb = 20\n")
+        self.assertEqual(self.score_record(rec)[:2], (0, 1))
+
+    def test_rewrite_is_not_hidden_by_an_unrelated_new_copy(self):
+        source = "def parse():\n    # ----------\n    return 1\n\ndef other():\n    return 2\n"
+        rec = self.saved_hold({"module.py": source},
+                              [{"file": "module.py", "line": 2, "comment": "# ----------"}])
+        (self.repo / "module.py").write_text(source.replace("# ----------", "# ==========")
+                                            + "\ndef added():\n    # ----------\n    return 3\n")
+        self.assertEqual(self.score_record(rec)[:2], (1, 1))
+
+    def test_multiline_truncated_and_trailing_blocks_follow_code_moves(self):
+        cc = load_module()
+        long = "# =====\n# " + "detail " * 250 + "\n# ====="
+        block = "def parse():\n    " + long.replace("\n", "\n    ") + "\n    return 1\n"
+        trailing = "def count():\n    x = 1  # increment x\n    return x\n"
+        rec = self.saved_hold({"module.py": block + "\n" + trailing}, [
+            {"file": "module.py", "line": 2, "comment": ("    " + long.replace("\n", "\n    "))[:cc.UNIT_CHARS]},
+            {"file": "module.py", "line": 8, "comment": "# increment x"}])
+        (self.repo / "module.py").write_text(trailing)
+        (self.repo / "parser.py").write_text(block)
+        self.assertEqual(self.score_record(rec)[:2], (0, 2))
+        # Rewriting the original's saved prefix still counts, even with a new exact copy elsewhere.
+        (self.repo / "parser.py").write_text(block.replace("# =====", "# -----", 1)
+                                            + "\ndef unrelated():\n    "
+                                            + long.replace("\n", "\n    ") + "\n    return 9\n")
+        self.assertEqual(self.score_record(rec)[:2], (1, 2))
+
+    def test_shifted_and_unflagged_copies_keep_their_correspondence(self):
+        source = ("def old():\n    # ----------\n    return 0\n\ndef flagged():\n    # ----------\n"
+                  "    return 1\n\ndef second():\n    # ----------\n    return 2\n")
+        flags = [{"file": "module.py", "line": n, "comment": "# ----------"} for n in (6, 10)]
+        rec = self.saved_hold({"module.py": source}, flags)
+        # Removing an unflagged duplicate and shifting both flags must not credit a cleanup of the flags.
+        shifted = "prefix = 0\n" + source.replace("    # ----------\n", "", 1)
+        (self.repo / "module.py").write_text(shifted)
+        self.assertEqual(self.score_record(rec)[:2], (0, 2))
+        (self.repo / "module.py").write_text(shifted.replace("# ----------", "# ==========", 1)
+                                            + "\ndef added():\n    # ----------\n    return 3\n")
+        self.assertEqual(self.score_record(rec)[:2], (1, 2))
+
+    def test_identical_flags_in_two_files_cannot_claim_one_survivor_twice(self):
+        source = "def parse():\n    # ----------\n    return 1\n"
+        rec = self.saved_hold({"one.py": source, "two.py": source},
+                              [{"file": name, "line": 2, "comment": "# ----------"}
+                               for name in ("one.py", "two.py")])
+        (self.repo / "two.py").unlink()
+        (self.repo / "one.py").write_text("prefix = 0\n" + source)
+        self.assertEqual(self.score_record(rec)[:2], (1, 2))
+
+    def test_trailing_comment_uses_the_code_on_its_own_line(self):
+        source = "start = 0\na = 1  # increment\nend = 0\n\nstart = 0\nb = 2  # increment\nend = 0\n"
+        rec = self.saved_hold({"one.py": source},
+                              [{"file": "one.py", "line": 2, "comment": "# increment"}])
+        (self.repo / "one.py").write_text(source.replace("a = 1  # increment", "a = 1  # rewritten"))
+        self.assertEqual(self.score_record(rec)[:2], (1, 1))
+
+    def test_inserting_code_beside_an_unchanged_flag_does_not_credit_a_rewrite(self):
+        source = "def parse():\n    # ----------\n    return 1\n"
+        rec = self.saved_hold({"module.py": source},
+                              [{"file": "module.py", "line": 2, "comment": "# ----------"}])
+        (self.repo / "module.py").write_text("prefix = 0\n" + source.replace("    return", "    x = 0\n    return"))
+        self.assertEqual(self.score_record(rec)[:2], (0, 1))
+
+    def test_renames_use_literal_machine_paths(self):
+        cc = load_module()
+        rec = self.saved_hold({"old.py": "# =====\n" + "x = 1\n" * 20},
+                              [{"file": "old.py", "line": 1, "comment": "# ====="}])
+        common = rec["common"]
+        for name in ["café.py", "space name.py", "tab\tname.py", 'quote"name.py', "slash\\name.py"]:
+            with self.subTest(name=name):
+                git(self.repo, "mv", "old.py", name)
+                git(self.repo, "commit", "-q", "-m", "rename")
+                try:
+                    self.assertEqual(cc._moved_to(common, rec["head"], rec["base"], "HEAD", "old.py"), name)
+                finally:
+                    git(self.repo, "mv", name, "old.py")
+                    git(self.repo, "commit", "-q", "-m", "restore name")
+
+    def test_scoring_uses_lf_inside_comment_text(self):
+        cc = load_module()
+        rec = self.saved_hold({"odd.py": "placeholder\n"}, [])
+        for odd in ("\f", "\r", "\u2028", "\u0085"):
+            with self.subTest(odd=repr(odd)):
+                original = f"# left{odd}# right\nx = 1\n"
+                (self.repo / "odd.py").write_bytes(original.encode())
+                git(self.repo, "add", "-A")
+                git(self.repo, "commit", "-q", "-m", "odd held line")
+                rec["head"] = git(self.repo, "rev-parse", "HEAD").stdout.strip()
+                units = cc.branch_units(str(self.repo), "main")
+                self.assertEqual([(u["line"], u["text"]) for u in units], [(1, original.split("\n")[0])])
+                rec["flagged"] = [{"file": "odd.py", "line": 1, "comment": units[0]["text"]}]
+                self.assertEqual(self.score_record(rec)[:2], (0, 1))
+                # Same fragments on separate Git lines are a rewrite, not the original one-line comment.
+                (self.repo / "odd.py").write_bytes(b"# left\n# right\nx = 1\n")
+                self.assertEqual(self.score_record(rec)[:2], (1, 1))
+
+    def test_malformed_holds_do_not_abort_or_sanitize_history(self):
+        self.held(self.pre())
+        git(self.repo, "update-ref", "refs/remotes/origin/feature", "HEAD")
+        original = self.stops()[0]
+        bad_flags = [[{"line": 1, "comment": "# ====="}],
+                     [{"file": "web.ts", "comment": "// ===== helpers ====="}],
+                     [{"file": "web.ts", "line": "no", "comment": "// ===== helpers ====="}],
+                     [None], "not a list", [{"file": [], "line": 1, "comment": "# ====="}],
+                     [{"file": "web.ts", "line": -1, "comment": "# ====="}],
+                     [{"file": "web.ts", "line": 1, "comment": []}]]
+        paths = []
+        for i, flags in enumerate(bad_flags):
+            path = self.state / "stops" / f"malformed-{i}.json"
+            path.write_text(json.dumps(dict(original, flagged=flags)))
+            paths.append((path, path.read_bytes()))
+        for i, record in enumerate(([], None, dict(original, outcome={"changed": "bad"}),
+                                    dict(original, session=[], rule=[]), dict(original, common="bad\0path"))):
+            path = self.state / "stops" / f"bad-record-{i}.json"
+            path.write_text(json.dumps(record))
+            paths.append((path, path.read_bytes()))
+        for path, before in paths:
+            # Exercise each malformed shape independently, so one early failure cannot hide another.
+            for other, _ in paths:
+                if other.exists():
+                    other.unlink()
+            path.write_bytes(before)
+            with self.subTest(record=path.name):
+                p = self.cli("--stops")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn("0 of 1 flagged comments changed", p.stdout)
+                self.assertEqual(path.read_bytes(), before, path.name)
+
+    def test_absent_path_never_reads_the_root_tree_as_a_file(self):
+        rec = self.saved_hold({"gone.py": "# ----------\nx = 1\n", "# ----------": "data\n"},
+                              [{"file": "gone.py", "line": 1, "comment": "# ----------"}])
+        (self.repo / "gone.py").unlink()
+        self.assertEqual(self.score_record(rec)[:2], (1, 1))
+        cc = load_module()
+        self.assertIsNone(cc._show(rec["common"], "HEAD", ""))
+        self.assertIsNone(cc._show(rec["common"], "HEAD", "missing.py"))
+        self.assertEqual(cc._carried(rec["common"], rec["head"], rec["base"], "HEAD",
+                                     "gone.py", cc._rows("# ----------"), False, [1]), 0)
+
     def pre(self, command="git push -u origin feature", cwd=None, env=None):
         p = self.cli("--hook", env=env, stdin=self.pre_payload(command, cwd))
         self.assertEqual(p.returncode, 0, p.stderr)
