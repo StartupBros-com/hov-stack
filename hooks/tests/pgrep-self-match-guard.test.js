@@ -1,9 +1,12 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert');
-const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const { execFile, spawnSync } = require('node:child_process');
 const os = require('node:os');
 const path = require('node:path');
+const { promisify } = require('node:util');
 const { runHook, decisionOf, reasonOf, assertQuietPassThrough } = require('./lib/harness');
 
 const HOOK = 'PreToolUse/pgrep-self-match-guard.js';
@@ -130,8 +133,94 @@ test('end to end: denies with the fixes, and the guard name on the record', { sk
   assert.match(reason, /pgrep -x <name>/);
   assert.match(reason, /'\[z\]zqq-worker run-4'/);
   assert.match(reason, /ALLOW_PGREP_SELF_MATCH=1/);
-  if (HAS_A) assert.match(reason, /add -A \(--ignore-ancestors\)/);
-  else assert.doesNotMatch(reason, /add -A/);
+  assert.doesNotMatch(reason, /add -A/);
+  assert.match(reason, /harmless Bash command.*restart/i);
+});
+
+test('lookup classification precedes deduplication', () => {
+  const table = require('../../bin/procps/options.json');
+  for (const command of [
+    'pgrep -f zzqq', 'timeout -s TERM 2 pgrep -f zzqq', 'env A=1 nohup nice -n 1 pgrep -fd, zzqq',
+    "timeout 2 /bin/sh -c 'pgrep -f zzqq'", 'printf "%s\\n" zzqq | xargs pgrep -f', 'pgrep -f "$PAT"',
+  ]) assert.deepStrictEqual(guard.findInvocations(command, table), [], command);
+  for (const command of [
+    '/usr/bin/pgrep -f zzqq; pgrep -f zzqq', 'pgrep -f zzqq; /usr/bin/pgrep -f zzqq',
+    'command -p pgrep -f zzqq', 'env -i pgrep -f zzqq', 'env -uPATH pgrep -f zzqq',
+    'env -- PATH=/usr/bin pgrep -f zzqq',
+    'PATH+=:/tmp; pgrep -f zzqq', 'BASH_CMDS[pgrep]=/usr/bin/pgrep; pgrep -f zzqq',
+    'PATH+=:/tmp pgrep -f zzqq', 'for PATH in /usr/bin; do pgrep -f zzqq; done',
+    'hash -p /usr/bin/pgrep pgrep; pgrep -f zzqq', "bash -lc 'pgrep -f zzqq'",
+    'xargs pgrep -f zzqq', 'pkill -q 1 -f zzqq',
+  ]) assert.strictEqual(guard.findInvocations(command, table).length, 1, command);
+});
+
+test('read with a dynamic destination can change pgrep lookup', { skip: !LINUX }, async () => {
+  const bin = path.resolve(__dirname, '../../bin/procps');
+  const readPath = 'dest=PATH; read -r "$dest" <<< /usr/bin';
+  const lookup = await promisify(execFile)('/bin/bash', [
+    '-c', `command -v pgrep; ${readPath}; command -v pgrep`,
+  ], { env: { PATH: `${bin}:/usr/bin:/bin` }, timeout: 5000 });
+  assert.strictEqual(lookup.stdout, `${path.join(bin, 'pgrep')}\n/usr/bin/pgrep\n`);
+  assert.strictEqual(lookup.stderr, '');
+
+  const table = require('../../bin/procps/options.json');
+  const query = 'pgrep -f zzqq';
+  assert.deepStrictEqual(guard.findInvocations(`${readPath}; ${query}`, table), guard.findInvocations(query));
+  assert.deepStrictEqual(guard.findInvocations(`read -r value <<< /usr/bin; ${query}`, table), []);
+  assert.deepStrictEqual(guard.findInvocations(`${readPath}; pgrep -f "$PAT"`, table), []);
+});
+
+test('activation comes from a tool shell and waives only eligible occurrences', { skip: !PROCPS }, async (t) => {
+  const root = path.resolve(__dirname, '../..');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'procps-hook-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const session_id = crypto.randomUUID();
+  const config = path.join(home, 'config');
+  fs.cpSync(path.join(root, 'bin/procps'), path.join(config, 'bin/procps'), {
+    recursive: true, verbatimSymlinks: true,
+  });
+  const env = {
+    HOME: home, CLAUDE_CONFIG_DIR: config, XDG_RUNTIME_DIR: home,
+    CLAUDE_PID: undefined, ALLOW_PGREP_SELF_MATCH: undefined,
+  };
+  const run = (command) => runHook(HOOK, { ...bash(command), session_id }, { env });
+  const before = await run('pgrep -f zzqq');
+  assert.strictEqual(decisionOf(before), 'block', JSON.stringify(before));
+  const activation = spawnSync('/bin/bash', ['-c', 'pkill() { command pkill "$@"; }; . "$1"; :', '_', path.join(root, 'claude-env.sh')], {
+    env: { ...env, CLAUDE_PID: String(process.pid), CLAUDE_CODE_SESSION_ID: session_id, PATH: '/usr/bin:/bin' },
+    stdio: 'ignore', timeout: 5000,
+  });
+  assert.strictEqual(activation.status, 0, String(activation.stderr));
+  for (const command of [
+    'pgrep -f zzqq', 'command pkill -f zzqq', "sh -c 'pgrep -f zzqq'",
+    "timeout 3 bash -c 'pgrep -f zzqq'", 'env A=1 nohup nice -n 1 pgrep -fd, zzqq',
+    'printf "%s\\n" zzqq | xargs pgrep -f', 'pgrep -f "$PAT"',
+  ]) assertQuietPassThrough(await run(command));
+  for (const command of [
+    'pgrep -f zzqq; /usr/bin/pgrep -f zzqq', '/usr/bin/pgrep -f zzqq; pgrep -f zzqq',
+    'sudo pgrep -f zzqq', 'doas pgrep -f zzqq', 'command -p pgrep -f zzqq',
+    'env -i pgrep -f zzqq', 'env - pgrep -f zzqq', 'env -u PATH pgrep -f zzqq', 'env PATH=/usr/bin pgrep -f zzqq',
+    'PATH=/usr/bin pgrep -f zzqq', 'PATH=/usr/bin; pgrep -f zzqq',
+    'dest=PATH; read -r "$dest" <<< /usr/bin; pgrep -f zzqq',
+    'hash -p /usr/bin/pgrep pgrep; pgrep -f zzqq', "alias pgrep=/usr/bin/pgrep; pgrep -f zzqq",
+    'pgrep() { /usr/bin/pgrep "$@"; }; pgrep -f zzqq',
+    "bash -lc 'pgrep -f zzqq'", 'pkill -q 2 -f zzqq', 'xargs pgrep -f zzqq',
+  ]) assert.strictEqual(decisionOf(await run(command)), 'block', command);
+
+  const receipt = path.join(home, 'hov-procps', session_id);
+  const original = fs.readFileSync(receipt, 'utf8');
+  const [version, id, pid, start, boot] = original.trimEnd().split(' ');
+  for (const invalid of [
+    'corrupt\n', [version, id, pid, Number(start) + 1, boot].join(' ') + '\n',
+    [version, id, pid, start, crypto.randomUUID()].join(' ') + '\n',
+    [version, id, 1, start, boot].join(' ') + '\n', original + 'extra\n',
+  ]) {
+    fs.writeFileSync(receipt, invalid);
+    assert.strictEqual(decisionOf(await run('pgrep -f zzqq')), 'block');
+  }
+  fs.writeFileSync(receipt, original);
+  fs.unlinkSync(path.join(config, 'bin/procps/standin.py'));
+  assert.strictEqual(decisionOf(await run('pgrep -f zzqq')), 'block');
 });
 
 test('end to end: no bracket advice when the target text appears twice in the command', { skip: !LINUX }, async () => {
@@ -155,7 +244,7 @@ test('end to end: quiet on everything else', async () => {
 
 // The guard's verdict against what procps really does, in a shell built the way the guard models
 // Claude Code's. Every pattern holds a token no other process has, so a match can only be the shell.
-test('agrees with real pgrep, pkill and pidwait', { skip: !PROCPS }, () => {
+test('agrees with real pgrep, pkill and pidwait', { skip: !PROCPS }, (t) => {
   const probe = (pre) => `${pre} >/dev/null && echo SELF || echo NONE`;
   const cases = [
     probe(`pgrep -f ${q('zzqq-r-lit')}`),
@@ -177,12 +266,17 @@ test('agrees with real pgrep, pkill and pidwait', { skip: !PROCPS }, () => {
     `timeout 1 pidwait -f ${q('zzqq-r-pw')}; [ $? -eq 124 ] && echo SELF || echo NONE`,
   ];
   if (HAS_A) cases.push(probe(`pgrep -A -f ${q('zzqq-r-A')}`), `pkill -A -f ${q('zzqq-r-pkA')}; echo NONE`);
-  const tmp = os.tmpdir();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'procps-native-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const token = crypto.randomUUID();
   const bad = [];
-  for (const command of cases) {
+  for (const testCase of cases) {
+    const command = testCase.replaceAll('zzqq', token);
     const want = refused(command) ? 'SELF' : 'NONE';
-    const shell = `source ${os.homedir()}/.claude/shell-snapshots/snapshot-bash-0-x.sh 2>/dev/null || true && eval ${q(command)} && pwd -P >| ${tmp}/pgrep-guard-test-cwd`;
-    const res = spawnSync('/bin/bash', ['-c', shell], { encoding: 'utf8', timeout: 10000 });
+    const shell = `source ${os.homedir()}/.claude/shell-snapshots/snapshot-bash-0-x.sh 2>/dev/null || true && eval ${q(command)} && pwd -P >| ${q(path.join(tmp, 'cwd'))}`;
+    const res = spawnSync('/bin/bash', ['-c', shell], {
+      encoding: 'utf8', timeout: 10000, env: { ...process.env, PATH: '/usr/bin:/bin' },
+    });
     // A pkill that kills its own shell leaves no output: the shell dies of SIGTERM (exit 144 when a
     // parent shell reports it).
     const got = res.signal === 'SIGTERM' || res.status === 144 ? 'SELF' : (res.stdout || '').trim().split('\n').pop();

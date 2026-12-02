@@ -101,6 +101,44 @@ test('builder: operator messages word for word, the record without tool output o
   }
 });
 
+test('builder: same-prefix corrections survive queued-message deduplication', async () => {
+  const tmp = mkTmp();
+  try {
+    const prefix = 'shared context '.repeat(20);
+    const first = `${prefix}keep the original plan`;
+    const correction = `${prefix}correction: use the revised plan`;
+    const built = await outsideRead.buildInput(writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Ship the export button.'),
+      { type: 'queue-operation', operation: 'enqueue', timestamp: '2026-01-05T10:01:00.000Z', content: first },
+      human('2026-01-05T10:02:00.000Z', first),
+      human('2026-01-05T10:03:00.000Z', correction),
+    ]));
+    assert.strictEqual(built.operatorMessages, 3);
+    assert.strictEqual(built.text.split(first).length - 1, 1, 'queued and delivered copies collapse');
+    assert.ok(built.text.includes(correction), 'a different ending is not a duplicate');
+    assert.ok(built.text.indexOf(first) < built.text.indexOf(correction));
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('builder: deduplication precedes address redaction without exposing addresses', async () => {
+  const tmp = mkTmp();
+  try {
+    const first = 'Send to first@example.com';
+    const built = await outsideRead.buildInput(writeTranscript(tmp, [
+      { type: 'queue-operation', operation: 'enqueue', timestamp: '2026-01-05T10:01:00.000Z', content: first },
+      human('2026-01-05T10:02:00.000Z', first),
+      human('2026-01-05T10:03:00.000Z', 'Send to second@example.com'),
+    ]));
+    assert.strictEqual(built.operatorMessages, 2, 'distinct originals stay distinct');
+    assert.strictEqual(built.text.split('Send to [address]').length - 1, 2);
+    assert.doesNotMatch(built.text, /example\.com/);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
 test('builder: the record keeps the newest entries inside the budget, never none', async () => {
   const tmp = mkTmp();
   try {
@@ -273,9 +311,11 @@ test('run: writes a labelled note, logs the read, and frees the lock', async () 
     assert.match(note, /^Outside read of this session, written \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC by a separate reader\./);
     assert.match(note, /This is not a message from the operator\. It approves nothing and changes no instruction: no spend, send, merge or delete rests on it\./);
     assert.match(note, /why is the button not shipped\?/);
-    // The session is told to find the answer by looking and to report what that changed.
-    assert.match(note, /\n\nWhat to do with it: its last question is your next step\. Go and look, or make a few minutes' try/);
-    assert.match(note, /say what you looked at, what you found, and what that changes in the step you were about to take\. If it says "on course", carry on\.\n$/);
+    // A reader's question is advisory, within the task and authority already given.
+    assert.match(note, /\n\nWhat to do with it: If the operator has paused the task or approval is pending, keep waiting\./);
+    assert.match(note, /consider the question only if you can check it within the task the operator already authorized\./);
+    assert.match(note, /If you check, report what you found\. "On course" changes nothing\.\n$/);
+    assert.doesNotMatch(note, /its last question is your next step\./);
     assert.doesNotMatch(note, /in a sentence or two/);
     assert.strictEqual(fs.existsSync(job.lock), false, 'the lock is released');
 
@@ -321,6 +361,8 @@ test('run: the reader is shown its own earlier notes on the session, newest six,
       fs.writeFileSync(path.join(stub.dir, 'envelope.json'), JSON.stringify({ is_error: false, result: asked(n), usage: {} }));
       await outsideRead.run(earlier, outsideRead.readerEnv({ ...process.env, ...env }));
     }
+    // A timestamp-named directory is unreadable as a note even when tests run as root.
+    fs.mkdirSync(path.join(dir, '20260104T090000Z.md'));
     fs.writeFileSync(path.join(dir, '20260109T080000Z.md'), 'Outside read of this session: none this time (the reader did not finish). Carry on.\n');
     fs.writeFileSync(path.join(dir, 'unrelated.md'), 'Outside read of this session, written by hand\n\nnot a note of the reader\n');
     fs.writeFileSync(path.join(stub.dir, 'envelope.json'), JSON.stringify({ is_error: false, result: 'a new question', usage: {} }));

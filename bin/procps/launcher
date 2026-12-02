@@ -1,0 +1,23 @@
+#!/bin/sh
+tool=${0##*/}
+case $tool in pgrep|pkill|pidwait) ;; *) exit 127 ;; esac
+real=/usr/bin/$tool
+[ -x "$real" ] || real=/bin/$tool
+if [ -n "${CLAUDE_PID-}" ] && [ -n "${CLAUDE_CODE_SESSION_ID-}" ]; then
+  # Only a cheap prefilter. A '--' token can itself be an option value,
+  # so the helper, not this loop, decides where option parsing stops.
+  for arg do
+    case $arg in
+      --f|--fu|--ful|--full|--full=*|-f*|-[!-]*f*)
+        dir=${0%/*}
+        if [ -r /proc/self/stat ] && [ -x /usr/bin/python3 ] &&
+            [ -r "$dir/standin.py" ] && [ -r "$dir/options.json" ]; then
+          exec /usr/bin/python3 -IB "$dir/standin.py" "$real" "$@"
+        fi
+        printf '%s: self-match correction unavailable (procfs, interpreter or helper missing); running native procps\n' "$tool" >&2
+        break
+        ;;
+    esac
+  done
+fi
+exec "$real" "$@"

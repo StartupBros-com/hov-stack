@@ -28,8 +28,41 @@ Rows are `cell | cell | cell`, one per line. Start a row with `good:`, `bad:`, `
                                        a name runs to 28 characters, and one too long in a
                                        block leaves every label in it as written
   ```bars         bar chart            index | 12900
+                                       two to four numbers a row: `bars grouped` (side by side)
+                                       or `bars stacked` (parts of a total; a single row is a
+                                       share of a whole), under a first line that names the
+                                       columns: `stage | last week | this week`; convert all
+                                       values to one unit first. Each series chart includes a
+                                       closed data table; missing stack values need an explicit 0
   ```trend        line over time       18 Nov | 5150          (one point per line, two or more)
+                                       two to four lines: `trend lines`, under a first line
+                                       that names them: `week | Europe | Asia`
+  ```range        a value and how far  Team plan | 4.6% (2.9 to 6.8)
+                  off it may be        numbers as notes write them: one is a dot, two a low and
+                                       a high, three the value first, then its low and high; `4 ± 1`
+                                       works. `range target 3%` draws a line at 3 on every row
+  ```meter        part of a whole      Buckets moved | 14 of 20 | waiting on one owner
+                                       `14/20` and `97%` work; small counts are drawn as dots.
+                                       `184th of 196`, or any row under `meter rank`, is a
+                                       place in an order
+  ```timeline     what happened when   09:12 | First ticket | codes not arriving
+                                       dated moments, oldest first, 12 at most; `plain:` on one
+                                       still planned. Steps with no dates are a `flow`
+  ```table        table with status    first line is the header; `Europe | good: Kept | 94%`
+                                       draws Kept as a green chip, and `bad:` at the start of
+                                       a line tints the row. It is a table (5 columns and 12
+                                       rows at most), not a picture
   ```flow         steps in order       Fetch | 3 min          (five or more steps wrap into rows)
+  ```graph        boxes and arrows     one edge per line: A[Fetch files] --> B[Check files], then B -> C.
+                                       Reuse IDs to branch or join. Optional first line: flowchart LR
+                                       (left to right, the default) or flowchart TD (top down).
+                                       No cycles; at most 12 nodes, 18 edges, 72 characters per label.
+                                       Wide graphs scroll (keyboard focusable). Other Mermaid syntax
+                                       stays source text: use a mermaid fence to quote it unchanged.
+  ```media        captioned files      images/first run.png | The warning before the fix
+                                       Paths are local, absolute or relative to the Markdown file.
+                                       PNG/JPEG/WebP/GIF/SVG show pictures; MP4/WebM/MOV and
+                                       MP3/WAV/OGG/M4A are file links. No remote URLs or uploads.
   ```fanin        several lead to one  one line each, then a last line for where they all lead
                                        (`Same first step | read the logs`); `plain:` on a line
                                        draws it dashed: the odd one out
