@@ -1645,6 +1645,11 @@ def cmd_hook(a: argparse.Namespace) -> int:
         if note:
             sys.stdout.write(json.dumps(hook_output(event, note)))
         return 0
+    if event == 'PostToolUse' and payload.get('tool_name') == 'Read' and os.environ.get('HOV_REACH_NOTES') != '0':
+        args = payload.get('tool_input')
+        path = args.get('file_path') if isinstance(args, dict) else None
+        if isinstance(path, str) and path:
+            note = overlap_text(bounded_overlap(payload.get('cwd'), sid, path))
     # A known session with no mail only reads (0.1.16, see resolve_session). A first contact, a lookup (SessionStart;
     # a prompt once LOOKUP_INTERVAL_MS has passed since the last; a tool call only for a session never looked up or
     # when name_matters says so), a changed directory and a delivery's claim write under the write lock; a locked
@@ -3365,10 +3370,172 @@ def cmd_link(a: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- main
 
+def overlap_result():
+    return {'path': None, 'observed_at': iso(now_ms()), 'complete': False, 'matches': []}
+
+
+def overlap_git(cwd, *args):
+    return subprocess.check_output(['git', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
+                                    '-c', 'diff.autoRefreshIndex=false', '-C', cwd, *args],
+                                   stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def overlap_filters(wt):
+    # An attribute edit between check-attr and diff must not turn inspection into execution.
+    try:
+        keys = overlap_git(wt, 'config', '--null', '--name-only', '--get-regexp', r'^filter\..*\.(clean|process)$')
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            raise
+        return []
+    return [os.fsdecode(k) for k in keys.split(b'\0') if k]
+
+
+def overlap_diff(wt, rel, evidence, source, revs=(), overrides=()):
+    data = overlap_git(wt, *overrides, 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all',
+                       '--no-renames', '--name-status', '-z', *revs, '--', str(rel)).split(b'\0')
+    for status, name in zip(data[::2], data[1::2]):
+        if name == os.fsencode(rel):
+            evidence.append({"source": source, "status": status.decode('ascii')})
+
+
+def overlap_probe(cwd, sid, file_path):
+    result = overlap_result()
+    # Isolated worker: Git must inspect these directories, not an index, worktree or repository inherited from a caller.
+    for key in list(os.environ):
+        if key.startswith('GIT_') and key not in ('GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'):
+            del os.environ[key]
+    os.environ.update(GIT_OPTIONAL_LOCKS='0', GIT_ALLOW_PROTOCOL='', GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0',
+                      LC_ALL='C', GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='core.fsmonitor', GIT_CONFIG_VALUE_0='false')
+
+    def git_path(directory, flag):
+        return Path(os.fsdecode(overlap_git(directory, 'rev-parse', '--path-format=absolute', flag).removesuffix(b'\n'))).resolve()
+
+    try:
+        if not cwd or not os.path.isabs(cwd):
+            return result
+        root = git_path(cwd, '--show-toplevel')
+        common = git_path(cwd, '--git-common-dir')
+        target = Path(cwd) / file_path
+        rel = target.relative_to(root)
+        if (not rel.parts or any(p in ('..', '.git') for p in rel.parts) or target.resolve() != target
+                or target.is_relative_to(common) or target.is_dir()):
+            return result
+        result['path'] = str(rel)
+        head = overlap_git(root, 'rev-parse', 'HEAD').strip()
+        if os.environ.get('HOV_AGENTS_CMD') == '':
+            return result
+        rows, complete = agents_listing()
+        seen = {sid}
+        for row in rows:
+            peer = row.get('sessionId') if isinstance(row, dict) else None
+            if not isinstance(peer, str) or not SESSION_ID_RE.fullmatch(peer) or peer in seen or not has_process(row):
+                continue
+            seen.add(peer)
+            loc = session_location(row.get('cwd'), peer)
+            wt = loc['worktree']
+            if not wt:
+                if loc['dir_from'] != 'gone' and loc['dir']:
+                    try:
+                        overlap_git(loc['dir'], 'rev-parse', '--git-dir')
+                    except subprocess.CalledProcessError as exc:
+                        if exc.stderr.startswith(b'fatal: not a git repository'):
+                            continue
+                complete = False
+                continue
+            if Path(wt).resolve() == root:  # shared worktree state cannot be attributed to either session
+                continue
+            if git_path(wt, '--git-common-dir') != common:
+                continue
+            peer_head = overlap_git(wt, 'rev-parse', 'HEAD').strip()
+            bases = overlap_git(wt, 'merge-base', '--all', head, peer_head).splitlines()
+            if len(bases) != 1:
+                complete = False
+                continue
+            evidence = []
+            overlap_diff(wt, rel, evidence, 'committed', (bases[0], peer_head))
+            overlap_diff(wt, rel, evidence, 'staged', ('--cached', peer_head))
+            other = Path(wt) / rel
+            if other.resolve() != other or other.is_dir():
+                complete = False
+            else:
+                attr = overlap_git(wt, 'check-attr', '-z', 'filter', '--', str(rel)).split(b'\0')
+                keys = overlap_filters(wt)
+                if attr != [os.fsencode(rel), b'filter', b'unspecified', b''] or any(k.startswith('filter.unspecified.') for k in keys):
+                    complete = False
+                else:
+                    overrides = [arg for k in keys for arg in ('-c', k + '=')]
+                    overlap_diff(wt, rel, evidence, 'unstaged', overrides=overrides)
+                entries = overlap_git(wt, 'ls-files', '--others', '--exclude-standard', '-z', '--', str(rel))
+                if os.fsencode(rel) in entries.split(b'\0'):
+                    evidence.append({"source": 'untracked', "status": 'A'})
+            if evidence:
+                result['matches'].append({"session_id": peer, "address": peer[:8], "branch": loc['branch'], "worktree": wt, "evidence": evidence})
+        result['complete'] = complete
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        pass
+    return result
+
+
+def bounded_overlap(cwd, sid, path):
+    try:
+        proc = subprocess.Popen([sys.executable, '-I', str(Path(__file__).resolve()), '_overlap_worker'],
+                                start_new_session=True, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            out, errors = proc.communicate(json.dumps([cwd, sid, path]).encode(), timeout=NOTE_LIST_S)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            # A worker stuck in filesystem I/O may not reap even after SIGKILL. Mail cannot wait for it.
+            try:
+                proc.communicate(timeout=LISTING_MIN_S)
+            except subprocess.TimeoutExpired:
+                pass
+            return overlap_result()
+        if errors:
+            sys.stderr.buffer.write(errors)
+        return json.loads(out) if proc.returncode == 0 else overlap_result()
+    except (ValueError, OSError):
+        return overlap_result()
+
+
+def overlap_text(result):
+    def fact(value):
+        return json.dumps(value)[:160].replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+
+    lines = []
+    matches = result['matches']
+    if matches:
+        lines.append(f"hov: observed changes to {fact(result['path'])} in other local worktrees at {result['observed_at']}:")
+        for m in matches[:4]:
+            facts = ', '.join(f"{e['source']} {e['status']}" for e in m['evidence'])
+            lines.append(f"{m['address']} branch={fact(m['branch'])} worktree={fact(m['worktree'])}: {facts}")
+        if len(matches) > 4:
+            lines.append(f"{len(matches)-4} more matching sessions not shown.")
+        lines.append('A Read does not imply a planned edit. This is not a proven conflict; compatible edits need no message.')
+    if not result['complete']:
+        lines.append('hov: file overlap check unavailable or incomplete.')
+    return '\n'.join(lines)
+
+
+def cmd_overlap(a):
+    result = bounded_overlap(os.getcwd(), os.environ.get('CLAUDE_CODE_SESSION_ID'), a.path)
+    print(json.dumps(result) if a.json else overlap_text(result) or 'No observed changes in other running sessions’ local worktrees.')
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hov", description="fleet mailbox for coding agents")
     p.add_argument("--version", action="version", version=f"hov {VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    o = sub.add_parser("overlap", help="inspect one file in other running sessions' linked local worktrees")
+    o.add_argument("path")
+    o.add_argument("--json", action="store_true")
+    o.set_defaults(fn=cmd_overlap)
 
     s = sub.add_parser("send", help="send a message",
                        epilog="A session on this host that has finished and has no running process is restarted to read the "
@@ -3523,4 +3690,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ['_overlap_worker']:
+        print(json.dumps(overlap_probe(*json.load(sys.stdin))))
+        sys.exit(0)
     sys.exit(main())
