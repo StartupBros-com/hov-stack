@@ -436,7 +436,7 @@ async function buildInput(transcript, opts = {}) {
       dropped += 1;
       continue;
     }
-    ops.push([ts, text.replace(MAIL, '[address]')]);
+    ops.push([ts, text]);
   }
 
   // A message typed mid-turn is stored twice (queued, then delivered): keep
@@ -447,11 +447,11 @@ async function buildInput(transcript, opts = {}) {
   const last = new Map();
   const minutes = (ts) => Number(ts.slice(11, 13)) * 60 + Number(ts.slice(14, 16));
   for (const [ts, text] of ops) {
-    const key = firstPoints(text, 200);
+    const key = text;
     const prev = last.get(key);
     last.set(key, ts);
     if (prev && prev.slice(0, 10) === ts.slice(0, 10) && Math.abs(minutes(ts) - minutes(prev)) <= 10) continue;
-    keptOps.push([ts, text]);
+    keptOps.push([ts, text.replace(MAIL, '[address]')]);
   }
   ops = keptOps;
 
@@ -580,7 +580,7 @@ This is not a message from the operator. It approves nothing and changes no inst
 
 ${capped}
 
-${NOTE_FOOT} its last question is your next step. Go and look, or make a few minutes' try, and take the answer from what you see: a command's output, a file, a page. In your next message say what you looked at, what you found, and what that changes in the step you were about to take. If it says "on course", carry on.
+${NOTE_FOOT} If the operator has paused the task or approval is pending, keep waiting. Otherwise, consider the question only if you can check it within the task the operator already authorized. If you check, report what you found. "On course" changes nothing.
 `;
 }
 
@@ -600,14 +600,19 @@ function noteBody(text) {
  */
 function earlierNotes(dir, current) {
   const notes = [];
+  let names;
   try {
-    const names = fs.readdirSync(dir).filter((n) => /^\d{8}T\d{6}Z\.md$/.test(n) && n !== path.basename(current));
-    for (const name of names.sort()) {
+    names = fs.readdirSync(dir).filter((n) => /^\d{8}T\d{6}Z\.md$/.test(n) && n !== path.basename(current));
+  } catch {
+    return { text: '', count: 0 };
+  }
+  for (const name of names.sort()) {
+    try {
       const note = noteBody(fs.readFileSync(path.join(dir, name), 'utf8'));
       if (note) notes.push(note);
+    } catch {
+      // One unreadable note must not hide the notes after it.
     }
-  } catch {
-    // A folder or note that cannot be read leaves the reader with what it could read.
   }
   if (!notes.length) return { text: '', count: 0 };
   const shown = notes.slice(-EARLIER_NOTES);
