@@ -19,6 +19,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "comment-check.py"
@@ -1339,6 +1340,18 @@ class PrePush(Base):
                          "R100\0old.py\0new.py\0")
         self.assertEqual(got[:2], (0, 1))
         self.assert_scoring_report(rec, 0)
+
+    def test_removed_banner_does_not_align_files_without_candidates(self):
+        banner = "# ===== Constants ====="
+        rec = self.saved_hold({"module.py": f"{banner}\nstart = 0\n", "other.py": "value = 1\n"},
+                              [{"file": "module.py", "line": 1, "comment": banner}])
+        (self.repo / "module.py").write_text("start = 0\n")
+        (self.repo / "other.py").write_text("value = 2\n")
+        self.score_record(rec)
+        cc = load_module()
+        with patch.object(cc, "_line_alignment", wraps=cc._line_alignment) as align:
+            self.assertEqual(cc.outcome(rec)[:2], (1, 1))
+        align.assert_not_called()
 
 
 class Gate(Base):

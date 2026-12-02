@@ -948,26 +948,25 @@ def _corresponding(common, head, rev, path, rows, cut, at, claimed, cache):
     candidates = []
     for name in paths:
         text = blob(rev, name)
-        if text is not None:
-            pair = (path, name)
-            existing = []
-            if name != path and name != renames[path]:
-                previous = blob(head, name)
-                if previous is not None:
-                    existing = _occurrences(rows, previous, cut)
-                    if (name, name) not in cache["alignments"]:
-                        cache["alignments"][(name, name)] = _line_alignment(previous, text, name, True)
-            for span in _occurrences(rows, text, cut):
-                # A surviving destination occurrence belongs to its own history, even when
-                # the destination changed elsewhere in the same push.
-                if any(_span_aligned(s, span, cache["alignments"][(name, name)], True) for s in existing):
-                    continue
-                key = (name, span, rows, cut)
-                if key not in claimed:
-                    if pair not in cache["alignments"]:
-                        cache["alignments"][pair] = _line_alignment(old, text, path,
-                                                                   name == path or name == renames[path])
-                    candidates.append((key, _context(text, span, name, rows), cache["alignments"][pair]))
+        if text is None:
+            continue
+        spans = [span for span in _occurrences(rows, text, cut) if (name, span, rows, cut) not in claimed]
+        if not spans:
+            continue
+        pair = (path, name)
+        local = name == path or name == renames[path]
+        if not local:
+            previous = blob(head, name)
+            existing = _occurrences(rows, previous, cut) if previous is not None else []
+            if existing:
+                if (name, name) not in cache["alignments"]:
+                    cache["alignments"][(name, name)] = _line_alignment(previous, text, name, True)
+                history = cache["alignments"][(name, name)]
+                spans = [span for span in spans if not any(_span_aligned(s, span, history, True) for s in existing)]
+        for span in spans:
+            if pair not in cache["alignments"]:
+                cache["alignments"][pair] = _line_alignment(old, text, path, local)
+            candidates.append(((name, span, rows, cut), _context(text, span, name, rows), cache["alignments"][pair]))
     carried = 0
     for held_span, (before, after) in zip(held, contexts):
         matches = []
