@@ -75,8 +75,8 @@ names a command that says whether a run may read now: exit 0 lets it go on. Any
 other exit, a command that cannot start, or one still running after 20 seconds
 counts as busy, and the run takes no new stream; what waits is taken by a later
 run (`deferred` and `busy=1` in its summary, exit 0). The command runs before the
-first stream that waits and again every 30 seconds of the run, never when
-nothing waits. With no command a run never waits on one.
+first work that waits (a stream or the one-time session index build), then
+every 30 seconds while work waits. With no command a run never waits on one.
 
 Index: $SESSION_SEARCH_DIR, else ${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3.
 Store: --store, else session-archive.py's own default.
@@ -85,7 +85,7 @@ SESSION_SEARCH_BATCH_BYTES, SESSION_SEARCH_MIN_FREE_BYTES, SESSION_SEARCH_BUSY_C
 SESSION_SEARCH_BACKEND.
 Exit: 0 ok, also when another index run holds the lock · 1 a stream could not
 be read, the backend failed, the disk is below the free-space floor with
-streams waiting, or there is no index to search · 2 usage · 3 zstd is missing.
+index work waiting, or there is no index to search · 2 usage · 3 zstd is missing.
 """
 from __future__ import annotations
 
@@ -133,7 +133,6 @@ CREATE TABLE IF NOT EXISTS streams(
   session TEXT NOT NULL, cwd TEXT,
   store_off INTEGER NOT NULL, content_off INTEGER NOT NULL, guard BLOB NOT NULL, carry BLOB NOT NULL,
   lines INTEGER NOT NULL, first_ts INTEGER NOT NULL, last_ts INTEGER NOT NULL, docs INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS streams_session ON streams(session);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 """
 
@@ -927,7 +926,12 @@ class Indexer:
             if seen != (store_bytes, content_bytes):
                 todo.append(stream_id)
         self.n["waiting"] = len(todo)
-        for position, stream_id in enumerate(todo):
+        # Building the secondary index on an existing table also reads and writes
+        # the driver database, even on a run with no changed transcripts.
+        build_session_index = bool(todo or before[0]) and not self.index.db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='streams_session'").fetchone()
+        position = 0
+        while build_session_index or position < len(todo):
             over_time = self.max_seconds and time.monotonic() - started >= self.max_seconds
             over_bytes = self.max_bytes and self.n["bytes_decoded"] >= self.max_bytes
             if over_time or over_bytes or self.low_disk():
@@ -938,9 +942,17 @@ class Indexer:
                 self.n["deferred"] = len(todo) - position
                 self.n["busy"] = 1
                 break
-            self.one_stream(stream_id)
+            if build_session_index:
+                self.index.db.execute("CREATE INDEX streams_session ON streams(session)")
+                build_session_index = False
+                # Re-admit the first stream after a populated-table build.
+                # Creating an empty index shares the first stream's admission.
+                if before[0]:
+                    continue
+            self.one_stream(todo[position])
             if self.batch_text >= self.batch_bytes:
                 self.flush()
+            position += 1
         self.flush()
         self.check_health(before)
         summary: dict[str, int | float] = {name: self.n[name] for name in COUNTERS}
@@ -1395,7 +1407,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="index nothing more, and exit 1, once the index's disk has less free space "
                        "than this (0 turns the floor off)")
     index.add_argument("--busy-check", default=os.environ.get("SESSION_SEARCH_BUSY_CHECK") or "",
-                       help="a command, split like a shell line, asked before the first stream and every "
+                       help="a command, split like a shell line, asked before the first index work and every "
                        f"{BUSY_EVERY} s: any exit but 0 leaves the rest for a later run")
     index.add_argument("--json", action="store_true")
     find = sub.add_parser("search", help="the best-matching sessions for a query")
