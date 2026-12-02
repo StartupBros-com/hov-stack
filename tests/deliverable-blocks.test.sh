@@ -635,6 +635,193 @@ EOF
   has "$panels" '<div class="k-panel"><div class="k-panel-head">A first line that runs well past what a small label can hold</div>' && ok || bad "a first line too long for a label is not a headline"
   [ "$(grep -o 'class="k-panel-title"' <<<"$panels" | wc -l)" -eq 2 ] && [ "$(grep -o 'class="k-panel-head"' <<<"$panels" | wc -l)" -eq 3 ] \
     && ok || bad "expected two small labels and three headlines across the three blocks"
+  # Data parts: check the marks and values together, not just the presence of a stylesheet.
+  cat > "$tmp/data.md" <<'MD'
+```table
+Place | Status | Share
+bad: West | good: Kept | 94%
+East | Pending | 5%
+```
+
+```bars grouped
+Stage | Last | Now
+Build | 2 | 8
+```
+
+```bars stacked
+Stage | Work | Wait
+Ship | 2 h | 5 h
+```
+
+```trend lines
+Day | North | South
+Mon | 8 | 1
+Tue | 2 | 5
+```
+
+```range target 0
+Loss | -4
+None | 0
+Interval | 2-4
+Estimate | 0 ± 2
+```
+
+```meter
+Moved | 2/3 | one left
+```
+
+```meter
+Ready | 97%
+```
+
+```meter rank
+Place | 3 of 5
+```
+
+```timeline
+09:12 | Opened | first ticket
+plain: 10:00 | Review
+```
+MD
+  node "$RENDER" "$tmp/data.md" "$tmp/data.html" || bad 'data page did not render'
+  data=$(cat "$tmp/data.html")
+  mark() { has "$data" "$1" && ok || bad "missing rendered data: $1"; }
+  mark '<th>Place</th><th>Status</th><th class="k-figs">Share</th>'
+  mark '<tr class="t-bad"><td>West</td><td><span class="k-chip t-good">Kept</span></td><td class="k-figs">94%</td>'
+  mark 'title="Build, Last: 2"><span class="k-bar-track"><span class="k-bar-fill" style="margin-left:0%;width:25%"'
+  mark 'style="flex-grow:71.42857142857143" title="Ship, Wait: 5 h"'
+  mark '<span class="k-bar-value">7 h</span>'
+  mark 'aria-label="Trend lines: North from 8 to 2; South from 1 to 5"'
+  [ "$(grep -oF 'class="k-l-line"' <<<"$data" | wc -l)" -eq 2 ] && ok || bad 'expected two plotted lines'
+  mark 'class="k-rg-ref" style="left:50.00%"'
+  mark 'class="k-rg-dot" style="left:0.00%"'
+  mark 'class="k-rg-dot" style="left:50.00%"'
+  mark 'class="k-rg-span k-rg-alone" style="left:75.00%;width:25.00%"'
+  mark 'class="k-rg-span" style="left:25.00%;width:50.00%"'
+  mark '<small>one left</small>'
+  mark '<i class="k-on"></i><i class="k-on"></i><i></i></span>'
+  mark 'class="k-bar-fill" style="width:97%"'
+  mark '<em>1</em><em>5</em><i style="--p:0.5000"'
+  mark '<b>Opened</b><span>first ticket</span></div></li><li class="k-tl t-plain"><span class="k-tl-when">10:00</span>'
+  for ext in md html; do
+    sizes=$(node -e 'const m=require(process.argv[1]).measureFile(process.argv[2]); console.log(m.figures,m.maxCols,m.maxRows)' "$RENDER" "$tmp/data.$ext")
+    [ "$sizes" = '8 3 2' ] && ok || bad "data.$ext pictures, columns, rows: $sizes"
+  done
+  out=$(node "$RENDER" --measure "$tmp/data.md")
+  has "$out" '(within budget)' && ok || bad "valid data: $out"
+
+  for dims in '5 12' '6 12' '5 13'; do
+    read -r cols rows <<<"$dims"
+    { printf '```table\n'; for ((i=0;i<=rows;i++)); do
+      printf 'v'; for ((j=1;j<cols;j++)); do printf ' | v'; done; printf '\n'; done; printf '```\n'; } > "$tmp/grid.md"
+    out=$(node "$RENDER" --measure "$tmp/grid.md")
+    case $dims in
+      '5 12') [ "$out" = 'page: 65 words, 0 pictures, 0 words before the first one (within budget)' ] && ok || bad "table at limit: $out" ;;
+      '6 12') has "$out" 'a table has 6 columns (limit 5)' && ok || bad "wide table: $out" ;;
+      '5 13') has "$out" 'a table has 13 rows (limit 12)' && ok || bad "long table: $out" ;;
+    esac
+  done
+
+  cat > "$tmp/nested-data.md" <<'MD'
+```fold Details
+~~~range
+Hidden | 2
+~~~
+```
+
+```compare
+Today
+~~~meter
+Done | 4/5
+~~~
+---
+Tomorrow
+~~~table
+Key | Value
+Next | 5
+~~~
+```
+MD
+  node "$RENDER" "$tmp/nested-data.md" "$tmp/nested-data.html" || bad 'nested data did not render'
+  data=$(cat "$tmp/nested-data.html")
+  mark 'data-block="range"'; mark 'data-block="meter"'; mark 'data-block="table"'
+  for ext in md html; do
+    sizes=$(node -e 'const m=require(process.argv[1]).measureFile(process.argv[2]); console.log(m.figures,m.maxCols,m.maxRows)' "$RENDER" "$tmp/nested-data.$ext")
+    # The compare and its meter are visible pictures; the folded range is not.
+    [ "$sizes" = '2 2 1' ] && ok || bad "nested-data.$ext visible pictures, columns, rows: $sizes"
+  done
+
+  data_problem() {
+    local fence=$1 out; shift
+    printf '```%s\n' "$fence" > "$tmp/invalid-data.md"
+    printf '%s\n' "$@" '```' >> "$tmp/invalid-data.md"
+    out=$(node "$RENDER" --measure "$tmp/invalid-data.md")
+    has "$out" "over: ${fence%% *}:" && ok || bad "$fence [$*]: expected diagnostic; $out"
+  }
+  data_problem table 'A | B'
+  data_problem 'bars grouped' 'Stage | A | B' 'Build | unknown | 4'
+  data_problem 'bars stacked' 'Stage | A | B' 'Build | 2 | unknown'
+  data_problem 'trend lines' 'Day | A | B' 'Mon | 1 | unknown' 'Tue | 2 | 3'
+  for fence in 'bars grouped' 'bars stacked' 'trend lines'; do
+    data_problem "$fence" 'Day | A | B' 'Mon | 1 | 2 | 99' 'Tue | 3 | 4'
+  done
+  data_problem range 'Estimate | unknown'
+  data_problem range 'Estimate | 1 | missing note'
+  data_problem meter 'Done | 3 of 0'
+  data_problem 'meter rank' 'Place | 6 of 5'
+  data_problem meter 'Done | 2/3 | note | missing detail'
+  data_problem timeline 'Mon | Start | note | missing detail' 'Tue | Stop'
+  data_problem timeline 'Mon | Start' 'Tue'
+  data_problem range 'Estimate | 9 (2 to 4)'
+  data_problem meter 'Done | 2 of 3 of 4'
+  data_problem 'meter rank' 'Place | 0 of 5'
+
+  printf '```bars\nOnly | 2\n```\n' > "$tmp/one-bar.md"
+  node "$RENDER" "$tmp/one-bar.md" "$tmp/one-bar.html"
+  for ext in md html; do
+    figures=$(node -e 'console.log(require(process.argv[1]).measureFile(process.argv[2]).figures)' "$RENDER" "$tmp/one-bar.$ext")
+    [ "$figures" = 1 ] && ok || bad "plain bar counted twice in $ext: $figures"
+  done
+  printf '```bars grouped\nWhat | Before | After\nChange | -4 | 8\nNone | 0 | 0\n```\n' > "$tmp/signed-bars.md"
+  node "$RENDER" "$tmp/signed-bars.md" "$tmp/signed-bars.html"
+  data=$(cat "$tmp/signed-bars.html")
+  mark 'class="k-bar-fill k-negative" style="margin-left:0%;width:33.33333333333333%"'
+  mark 'width:0%'
+  mark '<summary>Chart data</summary>'
+
+  node - "$RENDER" "$tmp" <<'JS'
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const r = require(process.argv[2]);
+const file = process.argv[3] + '/edge.md';
+function draw(text) { fs.writeFileSync(file, text); return r.renderPage(file, 'file://'); }
+function block(kind, rows) { return '```' + kind + '\n' + rows + '\n```\n'; }
+let page = draw(block('bars stacked', 'Stage | A | B\nWait | 1 h | 30 min'));
+assert.ok(page.page.problems.some(p => p.includes('different units')));
+assert.equal(page.page.figures, 0);
+page = draw(block('bars stacked', 'Stage | A | B\nWork | 1e3 | 2'));
+assert.ok(page.html.includes('>1,002</span>'));
+page = draw(block('bars stacked', 'Stage | A | B\nWork | 0.25 | 0.25'));
+assert.equal((page.html.match(/flex-grow:50"/g) || []).length, 2);
+page = draw(block('range', 'Size | 1k-2k'));
+assert.ok(!page.html.includes('>−') && !page.html.includes('>-'));
+assert.equal(page.page.problems.length, 0);
+page = draw(block('range', 'A | 1000000000000\nB | 1000000000001'));
+assert.ok(!/NaN%|Infinity%/.test(page.html));
+const positions = [...page.html.matchAll(/k-rg-dot" style="left:([^";]+)/g)].map(m => m[1]);
+assert.equal(new Set(positions).size, 2);
+page = draw(block('trend lines', 'Dose (mg) | A | B\n5 | 12 | 14\n10 | 18 | 17'));
+assert.ok(page.html.includes('<th>Dose (mg)</th>'));
+page = draw(block('timeline', '09:00 | Review\nplain: 10:00 | Review'));
+assert.ok(page.html.includes('>Planned: </span>Review'));
+page = draw(block('fold Evidence', '~~~bars grouped\nStage | A | B\nWork | 1 | 2\n~~~\n~~~range\nDelay | 4\n~~~'));
+assert.equal(page.page.figures, 0);
+assert.equal(r.measureHtml(page.html).figures, 0);
+assert.equal(r.measureHtml(page.html).words, 0);
+console.log('numeric, accessible labels and nested disclosures: 8 cases passed');
+JS
+  rc=$?
+  [ "$rc" -eq 0 ] && ok || bad 'numeric, accessible labels or nested disclosure regression'
 fi
 
 if [ "$fail" -eq 0 ]; then
