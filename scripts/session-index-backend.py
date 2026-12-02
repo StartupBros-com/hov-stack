@@ -1687,6 +1687,17 @@ def _merge_add(ia, sa, ib, sb):
     return oi, os_
 
 
+def _upper_bound_suffixes(bounds, order):
+    """Conservative suffix sums of nonnegative child score bounds in enumeration order."""
+    suffix = [0.0] * (len(order) + 1)
+    for pos in range(len(order) - 1, -1, -1):
+        bound, tail = bounds[order[pos]], suffix[pos + 1]
+        total = bound + tail
+        # A rounded-down upper bound could discard a winner. Adding zero is already exact.
+        suffix[pos] = math.nextafter(total, math.inf) if bound and tail else total
+    return suffix
+
+
 class FastOr:
     """Gen's answer for a top-level OR, in Gen's exact order, without holding whole posting lists as dicts.
 
@@ -1769,6 +1780,7 @@ class FastOr:
     def survivors(self, K):
         eps, g = self.EPS, self.g
         order = sorted(range(self.m), key=lambda i: -self.ubs[i])
+        suffix = _upper_bound_suffixes(self.ubs, order)
         acc, unc = {}, {}
         theta = -math.inf
         excl = False
@@ -1776,9 +1788,9 @@ class FastOr:
         any_unc = False
         while pos < len(order):
             ci = order[pos]
-            rem = sum(self.ubs[x] for x in order[pos + 1:])
+            rem = suffix[pos + 1]
             thr = theta - eps * max(1.0, abs(theta))
-            if self.ubs[ci] + rem < thr:
+            if suffix[pos] < thr:
                 excl = True
                 break
             u = self.unc[ci]
@@ -1818,7 +1830,7 @@ class FastOr:
         rest = order[pos:]
         if rest and acc:
             thr = theta - eps * max(1.0, abs(theta))
-            rub = sum(self.ubs[x] for x in rest)
+            rub = suffix[pos]
             n0 = len(acc)
             acc = {k: v for k, v in acc.items() if v + rub >= thr}
             unc = {k: v for k, v in unc.items() if k in acc}
