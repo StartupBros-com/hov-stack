@@ -53,6 +53,7 @@ note's section 7.6.
 Exit: 0 done (with or without flags) · 2 usage or git error · 3 the labeller failed.
 """
 import argparse
+import difflib
 import hashlib
 import json
 import os
@@ -61,6 +62,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from bisect import bisect_left
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -173,6 +175,34 @@ def heredoc_ends(line):
             if line[:m.start()].count('"') % 2 == 0 and line[:m.start()].count("'") % 2 == 0]
 
 
+def diff_path(header):
+    """Decode a +++ header: Git C-quotes bytes, and may append a literal tab terminator.
+
+    Spaces and single quotes are literal path characters, not shell quoting. Tabs inside a
+    quoted path are escaped, so only a tab outside the quotes ends the path field."""
+    if header.startswith('"'):
+        token = re.match(r'"((?:[^"\\]|\\.)*)"(?:\t.*)?$', header)
+        if token is None:
+            return None
+        escapes = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13,
+                   '"': 34, "\\": 92}
+        data = bytearray()
+        for part in re.finditer(r'\\([0-7]{3}|.)|([^\\]+)', token.group(1)):
+            escape, literal = part.groups()
+            if literal is not None:
+                data.extend(literal.encode("utf-8"))
+            elif escape in escapes:
+                data.append(escapes[escape])
+            elif re.fullmatch(r"[0-7]{3}", escape):
+                data.append(int(escape, 8))
+            else:
+                return None
+        path = data.decode("utf-8", errors="replace")
+    else:
+        path = header.split("\t", 1)[0]
+    return path[2:] if path.startswith("b/") else None
+
+
 def parse_diff(diff):
     """{path: [run, ...]} where a run is consecutive added lines [(new lineno, text)].
 
@@ -187,7 +217,7 @@ def parse_diff(diff):
     ends = []
     script = None
     for raw in diff.split("\n"):  # git counts lines by newline; splitlines would also break at a form feed
-        raw = raw.rstrip("\r")
+        raw = raw.removesuffix("\r")
         if raw.startswith("diff --git"):
             if path and run:
                 files[path].append(run)
@@ -195,8 +225,7 @@ def parse_diff(diff):
             path = None
             continue
         if raw.startswith("+++ "):
-            p = raw[4:]
-            path = p[2:] if p.startswith("b/") else None
+            path = diff_path(raw[4:])
             shell = bool(path) and ext_of(path) in SHELL
             continue
         if raw.startswith("@@"):
@@ -421,8 +450,12 @@ def run_git(argv, errors=None):
     exception into letting the tool call through, so one stall ends the check instead of holding the push.
     `errors` is how output that is not valid text is decoded; left unset, such output raises."""
     try:
-        return subprocess.run(["git", *argv], check=False, capture_output=True, text=True, errors=errors,
-                              timeout=GIT_TIMEOUT)
+        p = subprocess.run(["git", *argv], check=False, capture_output=True, timeout=GIT_TIMEOUT)
+        # Text mode performs universal-newline conversion, including bare CR inside a Git line.
+        # Decode bytes ourselves so every diff/blob consumer sees Git's LF line boundaries.
+        p.stdout = p.stdout.decode("utf-8", errors=errors or "strict")
+        p.stderr = p.stderr.decode("utf-8", errors=errors or "strict")
+        return p
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(f"git {' '.join(argv[2:3])} timed out after {GIT_TIMEOUT}s") from e
 
@@ -716,7 +749,7 @@ def merged_pr_head(rec, common, branch):
 
 
 def _rows(comment):
-    return tuple(s.strip() for s in str(comment or "").splitlines() if s.strip())
+    return tuple(s.strip() for s in str(comment or "").split("\n") if s.strip())
 
 
 def _row_on(row, line, cut):
@@ -729,7 +762,7 @@ def _row_on(row, line, cut):
 
 def _copies(rows, text, cut=False):
     """How many times a comment's rows sit on consecutive lines of `text`, blank lines aside."""
-    lines, last = [s for s in (t.strip() for t in text.splitlines()) if s], len(rows) - 1
+    lines, last = [s for s in (t.strip() for t in text.split("\n")) if s], len(rows) - 1
     return sum(all(_row_on(r, lines[i + k], cut and k == last) for k, r in enumerate(rows))
                for i in range(len(lines) - last))
 
@@ -737,7 +770,12 @@ def _copies(rows, text, cut=False):
 def _show(common, rev, path):
     """A file's text at a revision, or None. A byte that is not valid text is replaced, so one such file does
     not end the report for every hold."""
-    p = run_git(["--git-dir", common, "show", f"{rev}:{path}"], errors="replace") if rev else None
+    if not rev or not path:
+        return None
+    kind = run_git(["--git-dir", common, "cat-file", "-t", f"{rev}:{path}"])
+    if kind.returncode != 0 or kind.stdout.strip() != "blob":
+        return None
+    p = run_git(["--git-dir", common, "show", f"{rev}:{path}"], errors="replace")
     return p.stdout if p is not None and p.returncode == 0 else None
 
 
@@ -759,14 +797,14 @@ def _others(common, head, base, path, rows, cut, at):
 def _moved_to(common, head, base, rev, path):
     """The path a flagged file has in the pushed branch when a commit after the hold renamed it, else None."""
     for since in filter(None, (head, base)):
-        p = run_git(["--git-dir", common, "diff", "--name-status", "-M", "--diff-filter=R", since, rev],
+        p = run_git(["--git-dir", common, "diff", "--name-status", "-z", "-M", "--diff-filter=R", since, rev],
                     errors="replace")
         if p.returncode != 0:
             continue
-        for row in p.stdout.splitlines():
-            parts = row.split("\t")
-            if len(parts) == 3 and parts[1] == path:
-                return parts[2]
+        parts = p.stdout.split("\0")
+        for i in range(0, len(parts) - 2, 3):
+            if parts[i + 1] == path:
+                return parts[i + 2]
         return None
     return None
 
@@ -776,10 +814,206 @@ def _carried(common, head, base, rev, path, rows, cut, at):
     each flag was recorded on."""
     text = _show(common, rev, path)
     if text is None:
-        text = _show(common, rev, _moved_to(common, head, base, rev, path) or "")
+        moved = _moved_to(common, head, base, rev, path)
+        text = _show(common, rev, moved) if moved else None
     if text is None or not rows:
         return 0
     return min(len(at), max(0, _copies(rows, text, cut) - _others(common, head, base, path, rows, cut, at)))
+
+
+def _occurrences(rows, text, cut):
+    """Matching comment spans, with LF-based indices into the blob (blank rows aside)."""
+    lines = [(i, s.strip()) for i, s in enumerate(text.split("\n")) if s.strip()]
+    last = len(rows) - 1
+    return [(lines[i][0], lines[i + last][0] + 1) for i in range(len(lines) - last)
+            if all(_row_on(r, lines[i + k][1], cut and k == last) for k, r in enumerate(rows))]
+
+
+def _context(text, span, path, rows):
+    """Nearest code on either side of a comment. Comment copies alone cannot establish identity."""
+    lines = text.split("\n")
+    lang = lang_of(path)
+
+    def code(seq):
+        return next((s.strip() for s in seq if s.strip() and not is_full_comment(s, lang, False)), None)
+
+    first = lines[span[0]].strip()
+    own = first[:-len(rows[0])].rstrip() if first.endswith(rows[0]) else ""
+    return own or code(reversed(lines[:span[0]])), code(lines[span[1]:])
+
+
+def _line_alignment(old, new, path, local):
+    """Equal comment text, surrounding code, and identifiable blocks even when reordered."""
+    old_lines, new_lines = old.split("\n"), new.split("\n")
+    lang = lang_of(path)
+
+    def code(line):
+        return bool(line.strip()) and not is_full_comment(line, lang, False)
+
+    def identity(line):
+        if local:
+            return trailing_comment(line, lang) or line.strip()
+        return line
+
+    old_keys, new_keys = [identity(s) for s in old_lines], [identity(s) for s in new_lines]
+    aligned = {}
+    for a, b, size in difflib.SequenceMatcher(None, old_keys, new_keys, autojunk=False).get_matching_blocks():
+        # Across files, the matching block must carry code with the comment. A top-level banner
+        # can travel with its following definition without taking the preceding section too.
+        if local or any(code(s) for s in old_lines[a:a + size]):
+            aligned.update((a + i, b + i) for i in range(size))
+    # Unique code lines identify blocks outside the monotonic alignment. Extend through their
+    # unchanged neighbors so a banner can travel with a reordered definition.
+    positions = []
+    for keys in (old_keys, new_keys):
+        by_text = defaultdict(list)
+        for i, s in enumerate(keys):
+            by_text[s].append(i)
+        positions.append(by_text)
+    blocks = {}
+    for s, indices in positions[0].items():
+        targets = positions[1].get(s, [])
+        if len(indices) != 1 or len(targets) != 1:
+            continue
+        a, b = indices[0], targets[0]
+        if blocks.get(a) == b or not code(old_lines[a]) or trailing_comment(old_lines[a], lang):
+            continue
+        start, end = 0, 1
+        while a + start > 0 and b + start > 0 and old_keys[a + start - 1] == new_keys[b + start - 1]:
+            start -= 1
+        while a + end < len(old_keys) and b + end < len(new_keys) and old_keys[a + end] == new_keys[b + end]:
+            end += 1
+        blocks.update((a + i, b + i) for i in range(start, end))
+    code_pairs = []
+    if local:
+        old_code = [(i, s.strip()) for i, s in enumerate(old_lines) if code(s)]
+        new_code = [(i, s.strip()) for i, s in enumerate(new_lines) if code(s)]
+        for a, b, size in difflib.SequenceMatcher(None, [s for _, s in old_code],
+                                                 [s for _, s in new_code], autojunk=False).get_matching_blocks():
+            code_pairs.extend((old_code[a + i][0], new_code[b + i][0]) for i in range(size))
+    return aligned, code_pairs, [i for i, _ in code_pairs], blocks
+
+
+def _span_aligned(old, new, alignment, local):
+    """A whole comment stays between corresponding code, or travels with an identifiable block."""
+    aligned, code_pairs, code_indices, blocks = alignment
+    if new[1] - new[0] != old[1] - old[0]:
+        return False
+
+    def maps(lines):
+        return all(lines.get(n) == new[0] + n - old[0] for n in range(*old))
+
+    if maps(blocks):
+        return True
+    if not maps(aligned):
+        return False
+    if not local:
+        return True
+    prior = bisect_left(code_indices, old[0]) - 1
+    following = bisect_left(code_indices, old[1])
+    return ((prior < 0 or code_pairs[prior][1] < new[0])
+            and (following == len(code_pairs) or new[1] <= code_pairs[following][1]))
+
+
+def _corresponding(common, head, rev, path, rows, cut, at, claimed, cache):
+    """Carried copies identifiable from held coordinates and adjacent code, or None for older snapshots.
+
+    Search other changed files too: splitting a module need not register as a Git rename. A candidate
+    in the same file must stay between its corresponding code boundaries; moved matching blocks
+    must carry code. This keeps an unrelated new copy from hiding a local rewrite.
+    """
+    def blob(ref, name):
+        key = (ref, name)
+        if key not in cache["texts"]:
+            cache["texts"][key] = _show(common, ref, name)
+        return cache["texts"][key]
+
+    old = blob(head, path)
+    if old is None:
+        return None
+    spans = {span[0]: span for span in _occurrences(rows, old, cut)}
+    held = [spans.get(n - 1) for n in at]
+    if any(s is None for s in held):
+        return None
+    contexts = [_context(old, s, path, rows) for s in held]
+    if "paths" not in cache:
+        p = run_git(["--git-dir", common, "diff", "--name-only", "-z", head, rev], errors="replace")
+        if p.returncode != 0:
+            raise RuntimeError("could not read changed paths for scoring")
+        cache["paths"] = [n for n in p.stdout.split("\0") if n]
+    paths = dict.fromkeys([path, *cache["paths"]])
+    renames = cache.setdefault("renames", {})
+    if path not in renames:
+        renames[path] = _moved_to(common, head, None, rev, path)
+    candidates = []
+    for name in paths:
+        text = blob(rev, name)
+        if text is None:
+            continue
+        spans = [span for span in _occurrences(rows, text, cut) if (name, span, rows, cut) not in claimed]
+        if not spans:
+            continue
+        pair = (path, name)
+        local = name == path or name == renames[path]
+        if not local:
+            previous = blob(head, name)
+            existing = _occurrences(rows, previous, cut) if previous is not None else []
+            if existing:
+                if (name, name) not in cache["alignments"]:
+                    cache["alignments"][(name, name)] = _line_alignment(previous, text, name, True)
+                history = cache["alignments"][(name, name)]
+                spans = [span for span in spans if not any(_span_aligned(s, span, history, True) for s in existing)]
+        for span in spans:
+            if pair not in cache["alignments"]:
+                cache["alignments"][pair] = _line_alignment(old, text, path, local)
+            candidates.append(((name, span, rows, cut), _context(text, span, name, rows), cache["alignments"][pair]))
+    carried = 0
+    for held_span, (before, after) in zip(held, contexts):
+        matches = []
+        for i, (key, (left, right), alignment) in enumerate(candidates):
+            span = key[1]
+            mapped = _span_aligned(held_span, span, alignment, key[0] == path or key[0] == renames[path])
+            anchored = ((before, after) != (None, None)
+                        and (before is None or before == left) and (after is None or after == right))
+            if mapped or anchored:
+                matches.append((not mapped, key[0] != path, i))
+        if matches:
+            _, _, i = min(matches)
+            key = candidates[i][0]
+            carried += 1
+            claimed.add(key)
+            candidates.pop(i)
+    return carried
+
+
+def _valid_hold(rec):
+    if not isinstance(rec, dict):
+        return False
+    for key in ("common", "branch", "head", "base", "session", "rule"):
+        if key in rec and rec[key] is not None and (not isinstance(rec[key], str) or "\0" in rec[key]):
+            return False
+    flagged = rec.get("flagged", [])
+    if not isinstance(flagged, list):
+        return False
+    for fl in flagged:
+        if not isinstance(fl, dict):
+            return False
+        path, line, comment = fl.get("file"), fl.get("line"), fl.get("comment")
+        if not (isinstance(path, str) and path and "\0" not in path
+                and isinstance(comment, str) and _rows(comment)):
+            return False
+        if not (type(line) is int or isinstance(line, str) and line.isascii() and line.isdecimal()):
+            return False
+        try:
+            number = int(line)
+        except ValueError:  # Python also limits the number of digits in saved integer strings.
+            return False
+        if number <= 0:
+            return False
+    o = rec.get("outcome")
+    return o is None or (isinstance(o, dict) and type(o.get("changed")) is int
+                         and type(o.get("flagged")) is int and 0 <= o["changed"] <= o["flagged"]
+                         and isinstance(o.get("where"), str) and isinstance(o.get("ts"), str))
 
 
 def outcome(rec):
@@ -787,18 +1021,23 @@ def outcome(rec):
     pushed copy of the branch is here: the tip wt-done anchors after a merge, else the remote-tracking ref, else
     the head of the pull request merged from it.
 
-    A flagged comment is still carried when the pushed file holds more copies of it, every row on its own
-    line, than the file held besides the flagged ones when the push was held. It once searched the file for the
-    comment's first line, but a banner can be a bare rule line, and that text also sits inside other banners.
+    Recorded lines in the held commit identify spans; local line correspondence and code-bearing moved blocks distinguish copies,
+    including blocks moved into another changed file without a rename. All blob rows split on LF.
+    Without a held span, the historical file-copy count is used instead.
 
-    Limits. One copy is not told from another, so removing a like comment that was not flagged counts the same
-    as removing the flagged one. Where a flagged comment's rows also sit inside a longer flagged comment,
+    Limits. Adjacent code is evidence, not provenance: identical copies with identical anchors remain
+    ambiguous. Within a region with no corresponding code, identical comments are paired by line order;
+    deleting one and inserting another there can be indistinguishable from retaining it.
+    Unanchored copies cannot be told apart; the fallback can credit removal of an unflagged copy instead.
+    Where a flagged comment's rows also sit inside a longer flagged comment,
     rewriting the longer one can count the shorter as changed too; the hold reads as acted on either way. A
     push held before its commit exists is counted over the merge base: a like comment the branch had already
     removed then makes an untouched flag read as changed, and a removed rule line reads as kept beside a box
     built of it. Two more cases belong to such a push. A removed flag reads as kept when the commit before
     it holds a like line on the flag's recorded line. And a file that was new in the push and is renamed after
     the hold reads as every flag changed, because no commit the record names holds it under its old name."""
+    if not _valid_hold(rec):
+        return None
     common, branch = str(rec.get("common") or ""), str(rec.get("branch") or "")
     if not (common and branch):
         return None
@@ -819,8 +1058,13 @@ def outcome(rec):
         for fl in flagged:
             text = str(fl.get("comment") or "")
             same[(fl["file"], _rows(text), len(text) >= UNIT_CHARS)].append(int(fl.get("line") or 0))
-        changed = sum(len(at) - _carried(common, head, base, rev, path, rows, cut, at)
-                      for (path, rows, cut), at in same.items())
+        changed, claimed = 0, set()
+        cache = {"texts": {}, "alignments": {}}
+        for (path, rows, cut), at in same.items():
+            carried = _corresponding(common, head, rev, path, rows, cut, at, claimed, cache)
+            if carried is None:
+                carried = _carried(common, head, base, rev, path, rows, cut, at)
+            changed += len(at) - carried
         return changed, len(flagged), where
     except RuntimeError:
         return None
@@ -906,7 +1150,9 @@ def load_stops():
     for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
         try:
             with open(os.path.join(d, name), encoding="utf-8") as f:
-                stops.append((os.path.join(d, name), json.load(f)))
+                rec = json.load(f)
+                if _valid_hold(rec):
+                    stops.append((os.path.join(d, name), rec))
         except (OSError, ValueError):
             continue
     stops.sort(key=lambda s: str(s[1].get("ts", "")))
