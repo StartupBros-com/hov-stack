@@ -224,6 +224,58 @@ class Standins(unittest.TestCase):
         finally:
             self.doCleanups()
 
+    def test_late_effect_reducers_preserve_target_and_identity_checks(self):
+        fixture = (
+            "import runpy, sys; "
+            'case = runpy.run_path(sys.argv[1])["Standins"](); '
+            "case.check_late_effect_reducer(sys.argv[2], sys.argv[3])"
+        )
+        for tool in ("pkill", "pidwait"):
+            with self.subTest(tool=tool):
+                command = shlex.join(
+                    [
+                        str(REAL / "python3"),
+                        "-IB",
+                        "-c",
+                        fixture,
+                        __file__,
+                        tool,
+                        self.token,
+                    ]
+                )
+                self.check_result(self.run_command(command), b"", b"", 0)
+
+    def check_late_effect_reducer(self, tool, token):
+        self.setUp()
+        try:
+            main = runpy.run_path(str(ROOT / "bin/procps/standin.py"))["main"]
+            prepare = main.__globals__["prepare"]
+            select = main.__globals__["native_selection"]
+            old = self.child([token, "40"], REAL / "sleep")
+            time.sleep(0.05)
+            newborn = []
+
+            def select_with_newborn(options, pattern, display):
+                newborn.append(self.child([token, "40"], REAL / "sleep"))
+                return select(options, pattern, display)
+
+            args = ["-fn", "-P", str(os.getpid()), f"^{token} 40$"]
+            with patch.dict(main.__globals__, native_selection=select_with_newborn):
+                flags, _, sig, rows, identities, _ = prepare(tool, args)
+            new = newborn[0]
+            self.assertEqual([pid for pid, _ in rows], [new.pid])
+            self.assertNotIn(
+                new.pid, identities, "effect identity must not be invented"
+            )
+            with io.StringIO() as stderr, patch("sys.stderr", stderr):
+                status = main.__globals__["effects"](tool, flags, sig, rows, identities)
+                self.assertEqual(status, 1)
+                self.assertIn(str(new.pid), stderr.getvalue())
+            self.assertIsNone(old.poll(), "must not act on the older target")
+            self.assertIsNone(new.poll(), "unverified new target must remain untouched")
+        finally:
+            self.doCleanups()
+
     def test_native_fallback_and_terminal_argv(self):
         child = self.child([self.token, "40"], REAL / "sleep")
         pattern = f"^{self.token} 40$"

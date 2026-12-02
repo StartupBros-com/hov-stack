@@ -70,7 +70,7 @@ On an install whose `settings.json` setup has a record of creating, hov-stack ke
 
 ## What's here
 
-- `CLAUDE.md`, the global rules file every session and subagent loads (16 KB), and `HARNESS.md` with 36 detail docs in `harness/` explaining the decisions behind it
+- `CLAUDE.md`, the global rules file every session and subagent loads (16 KB), and `HARNESS.md` with 37 detail docs in `harness/` explaining the decisions behind it
 - `hooks/`: 17 hook scripts that `settings.json` registers across 6 hook events; 11 of them run before a tool call (`git-guard`, `settings-guard`, `loop-guard`, `runner-guard`, `peer-loop-guard`, `pgrep-self-match-guard` and the rest), and `dcg` runs beside them when it is installed. The papercut plugin registers its own on top: failure capture, the Read ceiling guard and the StructuredOutput unwrap. The hook suite is the 47 test files in `hooks/tests/`.
 - `settings.json`: the allow / ask / deny lists I run under bypass-permissions mode (281 / 72 / 70 entries)
 - `bin/procps/` corrects local `pgrep -f`, `pkill -f`, and `pidwait -f` self-matches in Claude Code tool shells. Run `:` once to activate in a new session. See [activation and supported forms](harness/pgrep-standins.md).

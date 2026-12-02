@@ -333,24 +333,20 @@ def prepare(tool, args):
     rows = [
         row for row in selected if not excluded(row[0], root, cli, ancestors, carriers)
     ]
-    if rows and flags & {"oldest", "newest"} and tool == "pgrep":
-        # Read-only reducers can include processes born after the snapshot.
-        # Keep the preselection identities intact for signaling and waiting.
+    if rows and flags & {"oldest", "newest"}:
+        # Rank the actual selected set, including processes born after the scan.
+        # Keep these timestamps separate: a newborn may win the reducer, but
+        # effects must still reject it without a preselection identity.
+        starts = identities.copy()
         for pid, _ in rows:
-            if pid not in identities:
+            if pid not in starts:
                 state = proc_stat(pid)
                 if state is not None:
-                    identities[pid] = state[1]
-        rows = [row for row in rows if row[0] in identities]
-    if rows and flags & {"oldest", "newest"}:
-        if "newest" in flags:
-            rows = [max(rows, key=lambda row: (identities.get(row[0], -1), row[0]))]
-        else:
-            rows = [
-                min(
-                    rows, key=lambda row: (identities.get(row[0], float("inf")), row[0])
-                )
-            ]
+                    starts[pid] = state[1]
+        rows = [row for row in rows if row[0] in starts]
+        if rows:
+            reduce = max if "newest" in flags else min
+            rows = [reduce(rows, key=lambda row: (starts[row[0]], row[0]))]
     return flags, delimiter, sig, rows, identities, cli
 
 

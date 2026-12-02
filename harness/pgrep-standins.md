@@ -26,6 +26,11 @@ argv it shares. Script-file ancestors, unrelated sessions, and orphaned loops
 are still visible. The marker works independently of Claude's cwd-reporting suffix.
 Outside Claude tool shells, normal terminal invocations use native behavior.
 
+This is self-match correction, not cross-session isolation. A broad `pkill -f`
+pattern can still signal another session's shell merely because that shell's
+command mentions the pattern. Use an exact owned PID, a unique target marker,
+or an appropriate parent selector for cleanup; unrelated shells are not hidden.
+
 ## Corrected and native forms
 
 Correction applies to one full-command pattern (`-f` or `--full`). It supports
