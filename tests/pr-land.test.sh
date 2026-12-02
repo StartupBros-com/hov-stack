@@ -33,6 +33,12 @@ done
 set -- "${args[@]}"
 serve() {
   [ -f "$1" ] || { echo "fixture missing: $1" >&2; exit 1; }
+  case "$1" in
+    "$FIX/pr.now.json"|"$FIX/mstate.json"|"$FIX/state.json")
+      if jq -e '(.state // .data.repository.pullRequest.state) == "MERGED"' "$1" >/dev/null; then
+        echo 'fixture returned MERGED' >>"$GH_LOG"
+      fi ;;
+  esac
   if [ -n "$jqexpr" ]; then jq -r "$jqexpr" "$1"; else cat "$1"; fi
 }
 count() { local n; n=$(($(cat "$FIX/$1.count" 2>/dev/null || echo 0) + 1)); echo "$n" >"$FIX/$1.count"; echo "$n"; }
@@ -47,6 +53,10 @@ case "$*" in
     jq --arg h "$(head_now)" '.headRefOid = $h' "$FIX/pr.json" >"$FIX/pr.now.json"; serve "$FIX/pr.now.json" ;;
   "api --paginate repos/$R/pulls/$P/files?per_page=100") serve "$FIX/files.json" ;;
   "api --paginate repos/$R/pulls/$P/commits?per_page=100") serve "$FIX/commits.json" ;;
+  "api repos/$R/commits/$(head_now)") serve "$FIX/cutoff.json" ;;
+  "api --paginate repos/$R/issues/$P/comments?per_page=100") serve "$FIX/issue.json" ;;
+  "api --paginate repos/$R/pulls/$P/reviews?per_page=100") serve "$FIX/review.json" ;;
+  "api --paginate repos/$R/pulls/$P/comments?per_page=100") serve "$FIX/inline.json" ;;
   "api repos/$R/rules/branches/main")
     case "${STUB_RULES:-file}" in
       gated) echo '{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature.","status":"403"}'
@@ -183,6 +193,8 @@ reset_case() {
   echo '[{"filename":"scripts/pr-land.sh"},{"filename":"tests/pr-land.test.sh"}]' >"$FIX/files.json"
   jq -n '[{type: "deletion"}, {type: "required_status_checks", parameters: {strict_required_status_checks_policy: false,
     required_status_checks: [{context: "Trusted syntax and policy"}, {context: "Pinned sources"}]}}]' >"$FIX/rules.json"
+  printf '%s\n' '{"commit":{"committer":{"date":"2026-11-19T10:00:00Z"}}}' >"$FIX/cutoff.json"
+  for page in issue review inline; do echo '[]' >"$FIX/$page.json"; done
   green >"$FIX/checks.json"
   runs_done >"$FIX/runs.json"
   closes 'Adds a guard.' >"$FIX/closes.json"
@@ -200,6 +212,11 @@ run() { OUT=$(PATH="$TMP/bin" bash "$SCRIPT" "$@" 2>"$TMP/err"); RC=$?; ERR=$(ca
 merges() { grep -c -F -- 'pr merge' "$GH_LOG" || true; }
 merges_at() { grep -c -F -- "--match-head-commit $1" "$GH_LOG" || true; }
 gh_calls() { wc -l <"$GH_LOG" | tr -d ' '; }
+comment_order() {
+  awk -v want="$1" '/^fixture returned MERGED$/ {confirmed=1}
+    /^api / && (/\/comments\?/ || /\/reviews\?/ || /\/commits\/[a-f0-9]/) {n++; if (!confirmed) early=1}
+    END {exit (early || n != want)}' "$GH_LOG"
+}
 reads() { cat "$FIX/$1.count" 2>/dev/null || echo 0; }
 one_line() { [ "$(printf '%s\n' "$OUT" | wc -l | tr -d ' ')" = 1 ]; }
 landed() {   # name: exit 0, one stdout line "merged <M>", exactly one merge of $2 (default H)
@@ -340,6 +357,40 @@ check 'not in the worktree: wt-done not run' test ! -s "$WT_LOG"
 check 'not in the worktree: says closeout skipped' has "$ERR" 'closeout skipped'
 check 'green needs two green reads' test "$(reads checks)" = 2
 
+# Stream two page arrays as gh does, including a repeated ID and a second-page-only ID.
+comment_pages() {
+  local before=2026-11-19T09:59:59Z at=2026-11-19T10:00:00Z after=2026-11-19T10:00:01Z
+  local bait='https://untrusted.invalid/$(touch "$FIX/executed")'
+  jq -nc --arg b "$before" --arg t "$at" --arg a "$after" --arg bait "$bait" '
+    def c($id;$date): {id:$id,created_at:$date,body:$bait,html_url:$bait};
+    [c(1;$b),c(2;$t),c(3;$a)], [c(3;$a),c(4;$a)]' >"$FIX/issue.json"
+  jq -nc --arg b "$before" --arg t "$at" --arg a "$after" --arg bait "$bait" '
+    def r($id;$date;$body;$state): {id:$id,submitted_at:$date,body:$body,state:$state,html_url:$bait};
+    [r(5;$b;$bait;"COMMENTED"),r(6;$t;$bait;"COMMENTED"),r(7;$a;"";"APPROVED"),
+     r(8;$a;" \n\t";"COMMENTED"),r(9;$a;$bait;"PENDING"),r(10;$a;$bait;"COMMENTED")]' >"$FIX/review.json"
+  jq -nc --arg b "$before" --arg t "$at" --arg a "$after" --arg bait "$bait" '
+    def c($id;$date): {id:$id,created_at:$date,body:$bait,html_url:$bait};
+    [c(11;$b),c(12;$t),c(13;$a)]' >"$FIX/inline.json"
+}
+advisory='comments after head commit date (push-time proxy): '
+reset_case; comment_pages; run 7 --repo "$R"
+landed 'comment pages'
+check 'ordinary merge: comment reads after confirmation' comment_order 4
+base="https://github.com/$R/pull/$P#"
+# Compare as an unordered list, preserving duplicates; neither missing nor extra links may pass.
+expected=$(printf '%s\n' "${base}issuecomment-3" "${base}issuecomment-4" "${base}pullrequestreview-10" "${base}discussion_r13" | LC_ALL=C sort)
+actual=$(printf '%s\n' "${OUT#*"$advisory"}" | tr ' ' '\n' | LC_ALL=C sort)
+check 'post-head comments: exactly the canonical links across all pages' test "$actual" = "$expected"
+check 'comment bodies and supplied URLs not printed' test "${OUT}${ERR}" = "${OUT//untrusted.invalid/}${ERR//untrusted.invalid/}"
+check 'comment bodies and supplied URLs not executed' test ! -e "$FIX/executed"
+for source in cutoff issue review inline; do
+  reset_case; comment_pages; export STUB_GIT_BRANCH=pr-land
+  rm "$FIX/$source.json"; run 7 --repo "$R"
+  landed "missing $source"
+  check "missing $source: unavailable, not a partial list" test "${OUT##*"$advisory"}" = unavailable
+  check "missing $source: wt-done still ran once" test "$(cat "$WT_LOG")" = 'DRY_RUN=0'
+done
+
 reset_case; export STUB_GIT_BRANCH=pr-land; run 7 --repo "$R"
 landed 'from its worktree'
 check 'worktree: wt-done ran once with DRY_RUN=0' test "$(cat "$WT_LOG")" = 'DRY_RUN=0'
@@ -358,12 +409,14 @@ check 'tip cannot fast-forward: wt-done not run' test ! -s "$WT_LOG"
 
 reset_case; export STUB_GIT_BRANCH=pr-land STUB_WTDONE_RC=3; run 7 --repo "$R"
 check 'wt-done fails: exit 4' test "$RC" -eq 4
+check 'wt-done fails: advisory retained' has "$OUT" "${advisory}none"
 check 'wt-done fails: verdict says so' has "$OUT" 'wt-done failed, exit 3'
 
 reset_case; export STUB_QUEUE_READS=2
 jq '. + [{type: "merge_queue"}]' "$FIX/rules.json" >"$FIX/r.json" && mv "$FIX/r.json" "$FIX/rules.json"
 run 7 --repo "$R"
 landed 'merge queue: queued, then landed'
+check 'queued merge: comment reads after confirmation' comment_order 4
 check 'merge queue: said it waited in the queue' has "$ERR" 'merge queue'
 
 reset_case; export STUB_QUEUE_READS=2 STUB_QUEUE_THEN=dropped
@@ -374,6 +427,7 @@ check 'merge queue dropped the PR: one merge request, not retried' test "$(merge
 reset_case; export STUB_QUEUE_READS=50
 run 7 --repo "$R" --queue-wait 0
 check 'still queued at the deadline: exit 3' test "$RC" -eq 3
+check 'still queued: no comment reads' comment_order 0
 
 # A strict base with no queue and a behind PR: update once, wait at the new head, merge it.
 reset_case
@@ -400,6 +454,8 @@ run 7 --repo "$R"
 check 'already merged: exit 0' test "$RC" -eq 0
 check 'already merged: names the merge' has "$OUT" "merged $M"
 check 'already merged: no merge call' test "$(merges)" = 0
+check 'already merged: comment reads after confirmation' comment_order 4
+check 'already merged: reports no comments' has "$OUT" "${advisory}none"
 
 reset_case; export STUB_MERGE_RC=1 STUB_MERGE_LANDED=1; run 7 --repo "$R"
 check 'merge command failed but GitHub merged: exit 0' test "$RC" -eq 0

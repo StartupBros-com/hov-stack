@@ -12,6 +12,10 @@
 #   pending: <reason>            still waiting, or a read failed; nothing merged, safe to re-run
 #   unconfirmed: <reason>        a merge was requested but did not show as merged yet
 #
+# After a confirmed merge the verdict also lists links to discussion comments, submitted
+# review bodies and inline comments posted after the head commit's committer date (a proxy,
+# not the push time). It reports `none` or `unavailable` rather than holding the merge or
+# changing its exit status. The links are advisory; comment bodies never reach the verdict.
 # Progress and wt-done's own output (its `activation:` lines) go to stderr. Run it in the
 # background: the default waits are longer than a foreground shell call may last.
 #
@@ -144,9 +148,36 @@ closeout() {
   fi
   DRY_RUN=0 "$WT_DONE" >&2
 }
+# Only after GitHub confirms the merge. The head committer date is a proxy, not push time.
+comment_links() {
+  local cutoff endpoint kind
+  cutoff=$(gh api "repos/$REPO/commits/$HEAD" --jq '.commit.committer.date') || return 1
+  # gh --paginate streams successive page arrays; jq consumes every page before deduplication.
+  for kind in issuecomment pullrequestreview discussion_r; do
+    case "$kind" in
+      issuecomment) endpoint="issues/$PR/comments" ;;
+      pullrequestreview) endpoint="pulls/$PR/reviews" ;;
+      discussion_r) endpoint="pulls/$PR/comments" ;;
+    esac
+    gh api --paginate "repos/$REPO/$endpoint?per_page=100" |
+      jq -r --arg kind "$kind" --arg cutoff "$cutoff" --arg url "https://github.com/$REPO/pull/$PR" '
+        ($cutoff | fromdateiso8601) as $since | .[]
+        | if $kind == "pullrequestreview" then select(.state != "PENDING" and .submitted_at and ((.body // "") | test("\\S"))) | .submitted_at as $t | {id, t:$t}
+          else {id, t:.created_at} end
+        | select((.t | fromdateiso8601) > $since) | select(.id | type == "number")
+        | "\($url)#\($kind)\(if $kind == "discussion_r" then "" else "-" end)\(.id)"' || return 1
+  done
+}
 land_done() {
   local rc=0 tail=""
   [ -z "$NOTE" ] || tail=" ($NOTE)"
+  local links
+  if links=$(comment_links | jq -Rs 'split("\n") | map(select(length > 0)) | unique | join(" ")' -r); then
+    links=${links:-none}
+  else
+    links=unavailable
+  fi
+  tail+="; comments after head commit date (push-time proxy): $links"
   closeout || rc=$?
   [ "$rc" = 0 ] || finish 4 "merged $MERGED$tail; wt-done failed, exit $rc"
   finish 0 "merged $MERGED$tail"
