@@ -19,7 +19,12 @@ A root the archive follows by hand under a label like `pi-runtime` is read as
 that agent's (`--agent pi` finds it).
 Search returns one hit per session by default, so a main transcript and its
 subagents share a result. `search --group-by file` returns each matching archived
-file version separately, with the same ranking and `show` refs. No rebuild is needed.
+file version separately. Once bounded transcript cards are ready, their lexical
+evidence automatically reorders the first 120 eligible files; `show` refs stay
+the same. Old indexes gain cards after normal indexing, within its remaining
+budgets. Status reports file_cards as unavailable, backfilling or usable;
+search uses baseline order while cards are unavailable or backfilling. No lexical
+rebuild is needed. Session grouping keeps its existing order.
 Three search defaults serve an agent asking from inside a session. Its own session
 (CLAUDE_CODE_SESSION_ID) is left out of the hits (`--keep-own-session` keeps it,
 `--exclude-session` leaves out others). A search stops after 120 seconds and prints
@@ -87,18 +92,23 @@ Exit: 0 ok, also when another index run holds the lock · 1 a stream could not
 be read, the backend failed, the disk is below the free-space floor with
 index work waiting, or there is no index to search · 2 usage · 3 zstd is missing.
 """
+
 from __future__ import annotations
 
 import argparse
 import base64
 import calendar
 import collections
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
+import io
 import json
+import logging
 import os
 import re
+import selectors
 import shlex
 import shutil
 import signal
@@ -108,22 +118,35 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from typing import BinaryIO, Callable, Iterator, Optional
+from typing import BinaryIO, Literal
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ARCHIVE_SCRIPT = os.path.join(HERE, "session-archive.py")
 BACKEND_SCRIPT = os.path.join(HERE, "session-index-backend.py")
+_cards_spec = importlib.util.spec_from_file_location(
+    "session_search_cards", os.path.join(HERE, "session-search-cards.py")
+)
+assert _cards_spec is not None and _cards_spec.loader is not None
+CARDS = importlib.util.module_from_spec(_cards_spec)
+_cards_spec.loader.exec_module(CARDS)
 
-GUARD = 64                      # store bytes before a cursor whose hash is kept with it
-DEFAULT_MAX_SECONDS = 15 * 60   # a run takes no new stream after this long
-DEFAULT_MAX_BYTES = 8 << 30     # decoded bytes per run before the rest waits
-DEFAULT_BATCH_BYTES = 256 << 20  # doc text handed to the backend in one call (a stream is never split)
-DEFAULT_MIN_FREE = 10 << 30     # free bytes on the index's disk below which a run indexes nothing more
-BUSY_EVERY = 30                 # seconds of a run between two asks of the busy check
-BUSY_TIMEOUT = 20               # seconds the busy check may take before it counts as busy
-OVERFETCH = 10                  # sessions asked of the backend per session wanted, when a filter is set
-STALE_INDEX = 4                 # the backend's `check` exit status for an index in a format it does not read
+GUARD = 64  # store bytes before a cursor whose hash is kept with it
+DEFAULT_MAX_SECONDS = 15 * 60  # a run takes no new stream after this long
+DEFAULT_MAX_BYTES = 8 << 30  # decoded bytes per run before the rest waits
+DEFAULT_BATCH_BYTES = (
+    256 << 20
+)  # doc text handed to the backend in one call (a stream is never split)
+DEFAULT_MIN_FREE = (
+    10 << 30
+)  # free bytes on the index's disk below which a run indexes nothing more
+BUSY_EVERY = 30  # seconds of a run between two asks of the busy check
+BUSY_TIMEOUT = 20  # seconds the busy check may take before it counts as busy
+OVERFETCH = 10  # sessions asked of the backend per session wanted, when a filter is set
+STALE_INDEX = (
+    4  # the backend's `check` exit status for an index in a format it does not read
+)
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -136,9 +159,33 @@ CREATE TABLE IF NOT EXISTS streams(
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 """
 
-COUNTERS = ("streams", "waiting", "indexed", "new", "grown", "restarted", "docs", "bad_lines", "removed",
-            "recovered", "rebuilt", "deferred", "left_for_next_run", "store_errors", "low_disk", "busy",
-            "bytes_decoded", "text_bytes", "backend_calls", "shrank")
+COUNTERS = (
+    "streams",
+    "waiting",
+    "indexed",
+    "new",
+    "grown",
+    "restarted",
+    "docs",
+    "bad_lines",
+    "removed",
+    "recovered",
+    "rebuilt",
+    "deferred",
+    "left_for_next_run",
+    "store_errors",
+    "low_disk",
+    "busy",
+    "bytes_decoded",
+    "text_bytes",
+    "backend_calls",
+    "shrank",
+    "card_bytes_decoded",
+    "card_backfilled",
+    "card_waiting",
+    "card_deferred",
+    "card_errors",
+)
 
 
 class BackendError(Exception):
@@ -151,9 +198,11 @@ def log(message: str) -> None:
 
 PAPERCUT_SCRIPT = os.path.join(HERE, os.pardir, "bin", "papercut.py")
 WITHHELD = "[text withheld: the credential redaction rules did not load]"
-_KB = "PRIV" + "ATE KEY-----"     # split so secret scanners do not flag this file
+_KB = "PRIV" + "ATE KEY-----"  # split so secret scanners do not flag this file
 _PREFIXES = r"sk-|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|ASIA|glpat-|[spr]k_(?:live|test)_|AIza"
-_NAME = r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)"
+_NAME = (
+    r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)"
+)
 _NAMES = r"[\w-]{0,64}" + _NAME
 # One cheap search decides whether a text needs the rules at all. It must match
 # wherever a rule below or in papercut's table would change the text (the tests
@@ -161,21 +210,35 @@ _NAMES = r"[\w-]{0,64}" + _NAME
 # path, a token prefix, a JWT, or a secret-bearing name next to : or =.
 TRIGGER = re.compile(
     _KB + r"|://[^\s:@/]+:[^\s@/]+@|webhooks/\d|\b(?:" + _PREFIXES + r"|eyJ)"
-    r"|(?i:bearer\s|authorization\s*[:=]|" + _NAME + r"\\?[\"']?\s*[:=])")
+    r"|(?i:bearer\s|authorization\s*[:=]|" + _NAME + r"\\?[\"']?\s*[:=])"
+)
 # Cases papercut's capture text never needed, run after its table:
 EXTRA_REDACTIONS = [
     # a key block with no END line: a preview stops at 200 characters
-    (re.compile(r"(-----BEGIN [A-Z ]*" + _KB + r")(?!<redacted>)[\s\S]+\Z"), r"\1<redacted>"),
+    (
+        re.compile(r"(-----BEGIN [A-Z ]*" + _KB + r")(?!<redacted>)[\s\S]+\Z"),
+        r"\1<redacted>",
+    ),
     # a token cut off at the end of a preview, too short for papercut's {8,}
     (re.compile(r"\b(" + _PREFIXES + r")[\w-]{1,7}\Z"), r"\1<redacted>"),
-    (re.compile(r"\b(ASIA)[0-9A-Z]{16}\b"), r"\1<redacted>"),              # AWS STS key id
-    (re.compile(r"(discord(?:app)?\.com/api/webhooks/\d+/)[\w-]{20,}"), r"\1<redacted>"),
+    (re.compile(r"\b(ASIA)[0-9A-Z]{16}\b"), r"\1<redacted>"),  # AWS STS key id
+    (
+        re.compile(r"(discord(?:app)?\.com/api/webhooks/\d+/)[\w-]{20,}"),
+        r"\1<redacted>",
+    ),
     # a secret-bearing name in JSON-escaped text (a tool call's input), where
     # papercut's rule stops at the backslash of \"
-    (re.compile(r"(" + _NAMES + r"(?:\\[\"']\s*[:=]\s*(?:\\[\"'])?|\s*[:=]\s*\\[\"']))[^\s\"'\\,;&)]{4,}", re.IGNORECASE),
-     r"\1<redacted>"),
+    (
+        re.compile(
+            r"("
+            + _NAMES
+            + r"(?:\\[\"']\s*[:=]\s*(?:\\[\"'])?|\s*[:=]\s*\\[\"']))[^\s\"'\\,;&)]{4,}",
+            re.IGNORECASE,
+        ),
+        r"\1<redacted>",
+    ),
 ]
-_rules = None
+_rules: list[tuple[re.Pattern[str], str]] | Literal[False] | None = None
 
 
 def redaction_rules():
@@ -183,12 +246,17 @@ def redaction_rules():
     global _rules
     if _rules is None:
         try:
-            spec = importlib.util.spec_from_file_location("papercut_for_search", PAPERCUT_SCRIPT)
+            spec = importlib.util.spec_from_file_location(
+                "papercut_for_search", PAPERCUT_SCRIPT
+            )
+            assert spec is not None and spec.loader is not None
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             _rules = list(module.REDACTIONS) + EXTRA_REDACTIONS
-        except Exception as error:  # noqa: BLE001 -- any failure withholds the text rather than print it raw
-            log(f"the credential redaction rules did not load ({type(error).__name__}: {error}); text is withheld")
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "session-search: the credential redaction rules did not load; text is withheld"
+            )
             _rules = False
     return _rules or None
 
@@ -216,6 +284,7 @@ def load_archive():
     if name in sys.modules:
         return sys.modules[name]
     spec = importlib.util.spec_from_file_location(name, ARCHIVE_SCRIPT)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)
@@ -229,6 +298,7 @@ def load_archive():
 # doc here is the doc the scorer measured. pi and factory have no such oracle;
 # their fixtures in the tests come from the record shapes on this host.
 
+
 def flat_text(value, depth: int = 0) -> str:
     """A tool result or other content value as text."""
     if value is None:
@@ -240,7 +310,9 @@ def flat_text(value, depth: int = 0) -> str:
     if depth > 6:
         return ""
     if isinstance(value, list):
-        return "\n".join(text for text in (flat_text(item, depth + 1) for item in value) if text)
+        return "\n".join(
+            text for text in (flat_text(item, depth + 1) for item in value) if text
+        )
     if isinstance(value, dict):
         if value.get("type") == "text" and isinstance(value.get("text"), str):
             return value["text"]
@@ -271,9 +343,15 @@ def message_blocks(who: str, role: str, content) -> Iterator[tuple]:
         elif kind_of == "thinking":
             text, kind = block.get("thinking") or "", "thinking"
         elif kind_of in ("tool_use", "server_tool_use"):
-            text = (block.get("name") or "") + " " + json.dumps(block.get("input"), ensure_ascii=False)
+            text = (
+                (block.get("name") or "")
+                + " "
+                + json.dumps(block.get("input"), ensure_ascii=False)
+            )
             kind = "tool_input"
-        elif kind_of in ("tool_result", "advisor_tool_result") or (kind_of or "").endswith("_tool_result"):
+        elif kind_of in ("tool_result", "advisor_tool_result") or (
+            kind_of or ""
+        ).endswith("_tool_result"):
             text, kind = flat_text(block.get("content")), "tool_output"
         else:
             continue
@@ -287,7 +365,9 @@ def claude_docs(record: dict) -> Iterator[tuple]:
         return
     message = record.get("message")
     if isinstance(message, dict):
-        yield from message_blocks(who, message.get("role") or who, message.get("content"))
+        yield from message_blocks(
+            who, message.get("role") or who, message.get("content")
+        )
 
 
 def factory_docs(record: dict) -> Iterator[tuple]:
@@ -295,7 +375,9 @@ def factory_docs(record: dict) -> Iterator[tuple]:
         return
     message = record.get("message")
     if isinstance(message, dict) and message.get("role") in ("user", "assistant"):
-        yield from message_blocks(message["role"], message["role"], message.get("content"))
+        yield from message_blocks(
+            message["role"], message["role"], message.get("content")
+        )
 
 
 def codex_docs(record: dict) -> Iterator[tuple]:
@@ -314,8 +396,15 @@ def codex_docs(record: dict) -> Iterator[tuple]:
         text = flat_text(payload.get("summary"))
     elif kind_of in ("function_call", "custom_tool_call", "local_shell_call"):
         role, kind = "assistant", "tool_input"
-        text = (payload.get("name") or kind_of) + " " + flat_text(
-            payload.get("arguments") or payload.get("input") or payload.get("action"))
+        text = (
+            (payload.get("name") or kind_of)
+            + " "
+            + flat_text(
+                payload.get("arguments")
+                or payload.get("input")
+                or payload.get("action")
+            )
+        )
     elif kind_of in ("function_call_output", "custom_tool_call_output"):
         role, kind = "tool", "tool_output"
         text = flat_text(payload.get("output"))
@@ -355,7 +444,11 @@ def pi_docs(record: dict) -> Iterator[tuple]:
         elif kind_of == "thinking":
             text, kind = block.get("thinking") or "", "thinking"
         elif kind_of == "toolCall":
-            text = (block.get("name") or "") + " " + json.dumps(block.get("arguments"), ensure_ascii=False)
+            text = (
+                (block.get("name") or "")
+                + " "
+                + json.dumps(block.get("arguments"), ensure_ascii=False)
+            )
             kind = "tool_input"
         else:
             continue
@@ -363,7 +456,33 @@ def pi_docs(record: dict) -> Iterator[tuple]:
             yield role, kind, text
 
 
-PARSERS = {"claude": claude_docs, "codex": codex_docs, "pi": pi_docs, "factory": factory_docs}
+PARSERS = {
+    "claude": claude_docs,
+    "codex": codex_docs,
+    "pi": pi_docs,
+    "factory": factory_docs,
+}
+
+
+def card_line(accumulator, agent: str, line: bytes) -> None:
+    """Use the lexical readers for both committed lines and the EOF projection."""
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return
+    if not isinstance(record, dict) or (
+        base_agent(agent) == "claude" and record.get("type") == "api-request"
+    ):
+        return
+    for role, kind, text in PARSERS[base_agent(agent)](record):
+        accumulator.add(role, kind, text, base_agent(agent))
+
+
+def projected_card(accumulator, cursor):
+    projected = CARDS.Accumulator.loads(accumulator.dumps())
+    if cursor.carry:
+        card_line(projected, cursor.agent, cursor.carry)
+    return projected
 
 
 def base_agent(agent: str) -> str:
@@ -383,7 +502,11 @@ def parse_ts(value) -> int:
 
 def indexed(agent: str, key: str) -> bool:
     """Is this stream a transcript the index reads?"""
-    return base_agent(agent) in PARSERS and key.endswith(".jsonl") and key.rsplit("/", 1)[-1] != "journal.jsonl"
+    return (
+        base_agent(agent) in PARSERS
+        and key.endswith(".jsonl")
+        and key.rsplit("/", 1)[-1] != "journal.jsonl"
+    )
 
 
 def session_of(agent: str, key: str) -> str:
@@ -393,7 +516,7 @@ def session_of(agent: str, key: str) -> str:
     found = UUID_RE.search(first) or UUID_RE.search(key)
     if found:
         return found.group(0)
-    return first[:-len(".jsonl")] if first.endswith(".jsonl") else first
+    return first.removesuffix(".jsonl")
 
 
 def file_name(agent: str, key: str, version: int) -> str:
@@ -401,14 +524,19 @@ def file_name(agent: str, key: str, version: int) -> str:
     return f"{agent}/{key}" + ("" if version == 1 else f"@v{version}")
 
 
-def workdir_of(record: dict) -> Optional[str]:
+def workdir_of(record: dict) -> str | None:
     for holder in (record, record.get("payload")):
-        if isinstance(holder, dict) and isinstance(holder.get("cwd"), str) and holder["cwd"]:
+        if (
+            isinstance(holder, dict)
+            and isinstance(holder.get("cwd"), str)
+            and holder["cwd"]
+        ):
             return holder["cwd"]
     return None
 
 
 # ---- the store, from an offset ------------------------------------------------
+
 
 def decode_from(archive, path: str, start: int, end: int) -> Iterator[bytes]:
     """Yield the content held in store bytes [start, end) of a store file.
@@ -419,59 +547,66 @@ def decode_from(archive, path: str, start: int, end: int) -> Iterator[bytes]:
     """
     if end <= start:
         return
-    try:
-        fh = open(path, "rb")
-    except OSError as error:
-        raise archive.StoreError(f"cannot open {path}: {error}") from error
-    try:
-        fh.seek(start)
-        proc = subprocess.Popen([archive.ZSTD, "-dcq"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
-    except OSError as error:
-        fh.close()
-        raise archive.StoreError(f"cannot start zstd for {path}: {error}") from error
-
-    assert proc.stdout is not None and proc.stderr is not None
-
-    def feed() -> None:
-        assert proc.stdin is not None
-        left = end - start
+    with contextlib.ExitStack() as resources:
         try:
-            while left > 0:
-                data = fh.read(min(archive.CHUNK, left))
-                if not data:
-                    break
-                proc.stdin.write(data)
-                left -= len(data)
-        except (OSError, ValueError):
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
+            fh = resources.enter_context(open(path, "rb"))
+        except OSError as error:
+            raise archive.StoreError(f"cannot open {path}: {error}") from error
+        try:
+            fh.seek(start)
+            proc = subprocess.Popen(
+                [archive.ZSTD, "-dcq"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as error:
+            raise archive.StoreError(
+                f"cannot start zstd for {path}: {error}"
+            ) from error
 
-    feeder = threading.Thread(target=feed, daemon=True)
-    feeder.start()
-    finished = False
-    try:
-        while True:
-            chunk = proc.stdout.read(archive.CHUNK)
-            if not chunk:
-                break
-            yield chunk
-        finished = True
-    finally:
-        proc.stdout.close()
-        if not finished:
-            proc.kill()
-        feeder.join()
-        detail = proc.stderr.read().decode("utf-8", "replace").strip()
-        proc.stderr.close()
-        code = proc.wait()
-        fh.close()
+        assert proc.stdout is not None and proc.stderr is not None
+
+        def feed() -> None:
+            assert proc.stdin is not None
+            left = end - start
+            try:
+                while left > 0:
+                    data = fh.read(min(archive.CHUNK, left))
+                    if not data:
+                        break
+                    proc.stdin.write(data)
+                    left -= len(data)
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        feeder = threading.Thread(target=feed, daemon=True)
+        feeder.start()
+        finished = False
+        try:
+            while True:
+                chunk = proc.stdout.read(archive.CHUNK)
+                if not chunk:
+                    break
+                yield chunk
+            finished = True
+        finally:
+            proc.stdout.close()
+            if not finished:
+                proc.kill()
+            feeder.join()
+            detail = proc.stderr.read().decode("utf-8", "replace").strip()
+            proc.stderr.close()
+            code = proc.wait()
     if code != 0:
-        raise archive.StoreError(f"zstd cannot decode {path} from byte {start}: {detail or 'exit %d' % code}")
+        raise archive.StoreError(
+            f"zstd cannot decode {path} from byte {start}: {detail or f'exit {code:d}'}"
+        )
 
 
 def guard_of(path: str, offset: int) -> bytes:
@@ -484,6 +619,7 @@ def guard_of(path: str, offset: int) -> bytes:
 
 # ---- index state --------------------------------------------------------------
 
+
 @dataclass
 class Cursor:
     file: str
@@ -491,7 +627,7 @@ class Cursor:
     key: str
     version: int
     session: str
-    cwd: Optional[str]
+    cwd: str | None
     store_off: int
     content_off: int
     guard: bytes
@@ -506,7 +642,9 @@ def default_index() -> str:
     explicit = os.environ.get("SESSION_SEARCH_DIR")
     if explicit:
         return explicit
-    base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "share"
+    )
     return os.path.join(base, "session-search-fmt3")
 
 
@@ -527,10 +665,18 @@ def write_durably(path: str, data: bytes) -> None:
 class Index:
     """The index folder: this tool's cursors (`driver.sqlite3`) and the backend's files (`backend/`)."""
 
-    _COLUMNS = ("file, agent, key, version, session, cwd, store_off, content_off, guard, carry, lines,"
-                " first_ts, last_ts, docs")
+    _COLUMNS = (
+        "file, agent, key, version, session, cwd, store_off, content_off, guard, carry, lines,"
+        " first_ts, last_ts, docs"
+    )
 
     def __init__(self, folder: str, backend: str, readonly: bool = False):
+        self.timed_out = False
+        self.card_fallback = False
+        self.backend_line: Callable[[str], None] | None = None
+        self.backend_output: str | None = None
+        self.backend_lines = 0
+        self.query_deadline: float | None = None
         self.folder = folder
         self.backend_dir = os.path.join(folder, "backend")
         self.backend_path = backend
@@ -541,29 +687,49 @@ class Index:
         if readonly:
             if not os.path.exists(state):
                 raise FileNotFoundError(state)
-            self.db = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(state)) + "?mode=ro",
-                                      uri=True, isolation_level=None)
+            self.db = sqlite3.connect(
+                "file:" + urllib.parse.quote(os.path.abspath(state)) + "?mode=ro",
+                uri=True,
+                isolation_level=None,
+            )
             return
         os.makedirs(self.backend_dir, mode=0o700, exist_ok=True)
         self.db = sqlite3.connect(state, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript(SCHEMA)
+        # Only additive tables here: per-key readiness waits for run admission.
+        CARDS.Store(self.db).create(bootstrap=False)
 
     def close(self) -> None:
         self.db.close()
 
-    def cursor(self, file: str) -> Optional[Cursor]:
-        row = self.db.execute(f"SELECT {self._COLUMNS} FROM streams WHERE file=?", (file,)).fetchone()
+    def query_wait(self) -> None:
+        """A later SQLite read gets only the query's remaining lock budget."""
+        if self.query_deadline is not None:
+            remaining = self.query_deadline - time.monotonic()
+            self.db.execute(f"PRAGMA busy_timeout={max(1, int(remaining * 1000) + 1)}")
+
+    def cursor(self, file: str) -> Cursor | None:
+        self.query_wait()
+        row = self.db.execute(
+            f"SELECT {self._COLUMNS} FROM streams WHERE file=?", (file,)
+        ).fetchone()
         return Cursor(*row) if row else None
 
     def offsets(self) -> dict:
-        return {row[0]: (row[1], row[2]) for row in self.db.execute(
-            "SELECT file, store_off, content_off FROM streams")}
+        return {
+            row[0]: (row[1], row[2])
+            for row in self.db.execute(
+                "SELECT file, store_off, content_off FROM streams"
+            )
+        }
 
     def counts(self) -> tuple:
         """(streams, docs) the cursors say are in the index."""
-        streams, docs = self.db.execute("SELECT COUNT(*), COALESCE(SUM(docs), 0) FROM streams").fetchone()
+        streams, docs = self.db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(docs), 0) FROM streams"
+        ).fetchone()
         return streams, docs
 
     def backend_empty(self) -> bool:
@@ -574,17 +740,27 @@ class Index:
         Only `check` exiting STALE_INDEX means that: a backend with no such command exits otherwise."""
         if not os.path.isdir(self.backend_dir) or self.backend_empty():
             return False
-        done = subprocess.run([sys.executable, "-I", self.backend_path, "check", self.backend_dir],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        done = subprocess.run(
+            [sys.executable, "-I", self.backend_path, "check", self.backend_dir],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
         return done.returncode == STALE_INDEX
 
-    def run_backend(self, *args: str, timeout: Optional[float] = None) -> str:
+    def run_backend(self, *args: str, timeout: float | None = None) -> str:
         """Backend stdout. With `timeout` (seconds) a backend still running then is killed and what it had printed
         is returned, with `self.timed_out` set; its stderr is kept in `self.last_stderr`."""
         self.timed_out = False
+        if self.backend_line is not None:
+            return self.stream_backend(args, timeout)
         try:
-            done = subprocess.run([sys.executable, "-I", self.backend_path, *args], stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, timeout=timeout)
+            done = subprocess.run(
+                [sys.executable, "-I", self.backend_path, *args],
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
         except subprocess.TimeoutExpired as expired:
             self.timed_out = True
             self.last_stderr = ""
@@ -594,6 +770,94 @@ class Index:
             detail = done.stderr.decode("utf-8", "replace").strip()[-400:]
             raise BackendError(f"backend {args[0]} exited {done.returncode}: {detail}")
         return done.stdout.decode("utf-8", "replace")
+
+    def stream_backend(self, args: tuple[str, ...], timeout: float | None) -> str:
+        """Consume complete query lines while draining both pipes within the budget."""
+        deadline = self.query_deadline
+        if timeout is not None:
+            call_deadline = time.monotonic() + timeout
+            deadline = (
+                min(deadline, call_deadline) if deadline is not None else call_deadline
+            )
+        output, errors, pending = bytearray(), bytearray(), bytearray()
+        scanned = 0
+        with (
+            subprocess.Popen(
+                [sys.executable, "-I", self.backend_path, *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            ) as proc,
+            selectors.DefaultSelector() as selector,
+        ):
+            assert proc.stdout is not None and proc.stderr is not None
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            selector.register(proc.stderr, selectors.EVENT_READ)
+            try:
+                while selector.get_map():
+                    remaining = (
+                        None if deadline is None else deadline - time.monotonic()
+                    )
+                    if remaining is not None and remaining <= 0:
+                        self.timed_out = True
+                        break
+                    for key, _ in selector.select(remaining):
+                        chunk = os.read(key.fd, 65536)
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                            continue
+                        if key.fileobj is proc.stderr:
+                            errors.extend(chunk)
+                            continue
+                        output.extend(chunk)
+                        pending.extend(chunk)
+                        start = 0
+                        while (end := pending.find(b"\n", scanned)) >= 0:
+                            if deadline is not None and time.monotonic() >= deadline:
+                                self.timed_out = True
+                                break
+                            assert self.backend_line is not None
+                            line = pending[start:end].decode("utf-8", "replace")
+                            self.backend_lines += bool(line.strip())
+                            self.backend_line(line)
+                            start = scanned = end + 1
+                            if self.timed_out:
+                                break
+                        del pending[:start]
+                        scanned = len(pending)
+                        if self.timed_out:
+                            break
+                    if self.timed_out:
+                        break
+                if not self.timed_out:
+                    try:
+                        proc.wait(
+                            timeout=None
+                            if deadline is None
+                            else max(0, deadline - time.monotonic())
+                        )
+                    except subprocess.TimeoutExpired:
+                        self.timed_out = True
+                if not self.timed_out and pending:
+                    # Successful EOF may terminate a JSON line without a newline.
+                    assert self.backend_line is not None
+                    line = pending.decode("utf-8", "replace")
+                    self.backend_lines += bool(line.strip())
+                    self.backend_line(line)
+            finally:
+                # Kill the group too: descendants may still hold either pipe open.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                tail, stderr = proc.communicate()
+                output.extend(tail)
+                errors.extend(stderr)
+            self.last_stderr = errors.decode("utf-8", "replace")
+            if not self.timed_out and proc.returncode != 0:
+                raise BackendError(
+                    f"backend {args[0]} exited {proc.returncode}: {self.last_stderr.strip()[-400:]}"
+                )
+        self.backend_output = output.decode("utf-8", "replace")
+        return self.backend_output
 
     def remove_files(self, files: list) -> None:
         if not files or self.backend_empty():
@@ -614,7 +878,7 @@ class Index:
                 try:
                     fd = os.open(os.path.join(folder, name), os.O_RDONLY)
                 except OSError:
-                    continue            # a journal the backend already deleted
+                    continue  # a journal the backend already deleted
                 try:
                     os.fsync(fd)
                 finally:
@@ -622,31 +886,47 @@ class Index:
 
 
 class Indexer:
-    def __init__(self, archive, store: str, index: Index, max_seconds: int = DEFAULT_MAX_SECONDS,
-                 max_bytes: int = DEFAULT_MAX_BYTES, batch_bytes: int = DEFAULT_BATCH_BYTES,
-                 min_free: int = 0, busy_check: Optional[list] = None):
+    def __init__(
+        self,
+        archive,
+        store: str,
+        index: Index,
+        max_seconds: int = DEFAULT_MAX_SECONDS,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        batch_bytes: int = DEFAULT_BATCH_BYTES,
+        min_free: int = 0,
+        busy_check: list | None = None,
+    ):
         self.A = archive
         self.store = archive.Archive(store, [], readonly=True)
         self.index = index
-        self.max_seconds = max_seconds      # 0: no limit
-        self.max_bytes = max_bytes          # 0: no limit
+        self.max_seconds = max_seconds  # 0: no limit
+        self.max_bytes = max_bytes  # 0: no limit
         self.batch_bytes = batch_bytes
-        self.min_free = min_free            # 0: no floor
-        self.busy_check = busy_check or []  # argv of the host's busy check; empty: never asked
-        self.busy_asked: Optional[float] = None
+        self.min_free = min_free  # 0: no floor
+        self.busy_check = (
+            busy_check or []
+        )  # argv of the host's busy check; empty: never asked
+        self.busy_asked: float | None = None
         self.n: collections.Counter = collections.Counter()
-        self.batch: Optional[BinaryIO] = None
+        self.batch: BinaryIO | None = None
+        self.batch_context = contextlib.ExitStack()
         self.batch_text = 0
-        self.ready: list = []               # cursors whose docs are in the open batch
-        self.removals: list = []            # files to take out of the index before the batch goes in
+        self.ready: list = []  # cursors whose docs are in the open batch
+        self.removals: list = []  # files to take out of the index before the batch goes in
+        self.cards = CARDS.Store(index.db)
+        self.ready_cards: dict = {}
+        self.active_card = None
         # Test seams: a capture pass or a kill can land at each of these points.
         self.before_decode: Callable[[], None] = lambda: None
         self.after_decode: Callable[[], None] = lambda: None
         self.after_backend: Callable[[], None] = lambda: None
+        self.before_driver_commit: Callable[[], None] = lambda: None
+        self.after_driver_commit: Callable[[], None] = lambda: None
 
     def close(self) -> None:
         if self.batch is not None:
-            self.batch.close()
+            self.batch_context.close()
         self.store.close()
 
     # ---- the archive's rows ------------------------------------------------------
@@ -661,10 +941,11 @@ class Indexer:
             "SELECT id, agent, key, version, content_bytes, store_bytes, broken FROM streams ORDER BY id DESC"
         ).fetchall()
 
-    def archive_row(self, stream_id: int) -> Optional[tuple]:
+    def archive_row(self, stream_id: int) -> tuple | None:
         rows = self.store.db.execute(
             "SELECT id, agent, key, version, content_bytes, store_bytes, broken FROM streams WHERE id=?",
-            (stream_id,)).fetchall()
+            (stream_id,),
+        ).fetchall()
         return rows[0] if rows else None
 
     # ---- recovery ----------------------------------------------------------------
@@ -676,12 +957,17 @@ class Indexer:
         those streams would never be indexed."""
         if not self.index.stale():
             return
+        self.index.db.execute("BEGIN IMMEDIATE")
         self.index.db.execute("DELETE FROM streams")
+        self.cards.clear()
+        self.index.db.execute("COMMIT")
         self.index.reset_backend()
         if os.path.exists(self.index.pending_path):
             os.unlink(self.index.pending_path)
         self.n["rebuilt"] = 1
-        log("the index is in a format this backend does not read; it is emptied and built again from the archive")
+        log(
+            "the index is in a format this backend does not read; it is emptied and built again from the archive"
+        )
 
     def recover(self) -> None:
         """Undo a batch a killed run left half applied: its files leave the index and are indexed again."""
@@ -697,46 +983,69 @@ class Indexer:
         else:
             self.index.remove_files(files)
         self.index.db.execute("BEGIN IMMEDIATE")
-        self.index.db.executemany("DELETE FROM streams WHERE file=?", [(name,) for name in files])
+        for name in files:
+            self.cards.remove(name)
+        self.index.db.executemany(
+            "DELETE FROM streams WHERE file=?", [(name,) for name in files]
+        )
         self.index.db.execute("COMMIT")
         os.unlink(self.index.pending_path)
         self.n["recovered"] = len(files)
-        log(f"a killed run left {len(files)} stream(s) half indexed; they are indexed again")
+        log(
+            f"a killed run left {len(files)} stream(s) half indexed; they are indexed again"
+        )
 
     # ---- one stream ----------------------------------------------------------------
 
     def low_disk(self) -> bool:
-        return bool(self.min_free) and shutil.disk_usage(self.index.folder).free < self.min_free
+        return (
+            bool(self.min_free)
+            and shutil.disk_usage(self.index.folder).free < self.min_free
+        )
 
     def busy(self) -> bool:
         """The host's busy check, asked at most once per BUSY_EVERY seconds. It fails closed: only exit 0 lets the
         run go on, so a check that is missing, cannot start or hangs holds the run back instead of letting it read."""
         if not self.busy_check:
             return False
-        if self.busy_asked is not None and time.monotonic() - self.busy_asked < BUSY_EVERY:
+        if (
+            self.busy_asked is not None
+            and time.monotonic() - self.busy_asked < BUSY_EVERY
+        ):
             return False
         self.busy_asked = time.monotonic()
         try:
             # Its own process group, so a timeout kills whatever the check started too; a child left
             # holding the pipes would otherwise keep the run waiting past the timeout.
-            proc = subprocess.Popen(self.busy_check, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, start_new_session=True)
+            proc = subprocess.Popen(
+                self.busy_check,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
         except OSError as error:
-            log(f"busy check {self.busy_check[0]}: {error}; counted as busy, the rest waits for a later run")
+            log(
+                f"busy check {self.busy_check[0]}: {error}; counted as busy, the rest waits for a later run"
+            )
             return True
         try:
             out, err = proc.communicate(timeout=BUSY_TIMEOUT)
         except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
-            log(f"busy check {self.busy_check[0]} ran past {BUSY_TIMEOUT} s; counted as busy, "
-                "the rest waits for a later run")
+            log(
+                f"busy check {self.busy_check[0]} ran past {BUSY_TIMEOUT} s; counted as busy, "
+                "the rest waits for a later run"
+            )
             return True
         if proc.returncode == 0:
             return False
         said = (out.strip() or err.strip()).decode("utf-8", "replace").splitlines()
-        log(f"busy check exited {proc.returncode} ({said[0] if said else 'no reason given'}); "
-            "the rest waits for a later run")
+        log(
+            f"busy check exited {proc.returncode} ({said[0] if said else 'no reason given'}); "
+            "the rest waits for a later run"
+        )
         return True
 
     def discard(self, mark: tuple, reason: str, path: str) -> None:
@@ -762,8 +1071,11 @@ class Indexer:
             if store_end == cursor.store_off and content_end == cursor.content_off:
                 return
             try:
-                moved = (store_end <= cursor.store_off or content_end < cursor.content_off
-                         or guard_of(path, cursor.store_off) != cursor.guard)
+                moved = (
+                    store_end <= cursor.store_off
+                    or content_end < cursor.content_off
+                    or guard_of(path, cursor.store_off) != cursor.guard
+                )
             except OSError as error:
                 self.n["store_errors"] += 1
                 log(f"cannot read {path}: {error}")
@@ -772,58 +1084,100 @@ class Indexer:
                 restart = True
         existed = cursor is not None
         if cursor is None or restart:
-            cursor = Cursor(file, agent, key, version, session_of(agent, key), None, 0, 0, b"", b"", 0, 0, 0, 0)
+            cursor = Cursor(
+                file,
+                agent,
+                key,
+                version,
+                session_of(agent, key),
+                None,
+                0,
+                0,
+                b"",
+                b"",
+                0,
+                0,
+                0,
+                0,
+            )
+            self.active_card = CARDS.Accumulator()
+        else:
+            self.active_card = self.cards.accumulator(cursor)
         if self.batch is None:
-            self.batch = open(self.index.batch_path, "wb")
+            with contextlib.ExitStack() as stack:
+                self.batch = stack.enter_context(open(self.index.batch_path, "wb"))
+                self.batch_context = stack.pop_all()
         mark = (self.batch.tell(), self.batch_text, self.n["docs"], self.n["bad_lines"])
         parts = [cursor.carry] if cursor.carry else []
         decoded = 0
         self.before_decode()
         try:
+            if cursor.store_off and guard_of(path, cursor.store_off) != cursor.guard:
+                self.n["left_for_next_run"] += 1
+                self.discard(mark, "the committed prefix changed before decoding", path)
+                return
+            prefix_guard = guard_of(path, store_end)
             for chunk in decode_from(self.A, path, cursor.store_off, store_end):
                 decoded += len(chunk)
+                self.n["bytes_decoded"] += len(chunk)
                 cut = chunk.rfind(b"\n")
                 if cut < 0:
                     parts.append(chunk)
                     continue
                 whole = b"".join(parts) + chunk[:cut]
-                parts = [chunk[cut + 1:]] if cut + 1 < len(chunk) else []
+                parts = [chunk[cut + 1 :]] if cut + 1 < len(chunk) else []
                 for line in whole.split(b"\n"):
                     cursor.lines += 1
                     self.one_line(cursor, line)
-        except self.A.StoreError as error:
+        except (self.A.StoreError, OSError) as error:
             self.n["store_errors"] += 1
             self.discard(mark, str(error), path)
             return
-        self.n["bytes_decoded"] += decoded
         if decoded != content_end - cursor.content_off:
             self.n["store_errors"] += 1
-            self.discard(mark, f"decoded {decoded} bytes where the archive records "
-                         f"{content_end - cursor.content_off}", path)
+            self.discard(
+                mark,
+                f"decoded {decoded} bytes where the archive records "
+                f"{content_end - cursor.content_off}",
+                path,
+            )
             return
         self.after_decode()
         now = self.archive_row(stream_id)
-        if now is None or now[5] < store_end or now[4] < content_end:
+        if now is None or now[6] or now[5] < store_end or now[4] < content_end:
             self.n["left_for_next_run"] += 1
-            self.discard(mark, "the archive changed this stream while it was read", path)
+            self.discard(
+                mark, "the archive changed this stream while it was read", path
+            )
             return
         try:
             cursor.guard = guard_of(path, store_end)
+            if cursor.guard != prefix_guard:
+                self.n["left_for_next_run"] += 1
+                self.discard(mark, "the stored prefix changed while it was read", path)
+                return
         except OSError as error:
             self.n["store_errors"] += 1
             self.discard(mark, f"cannot read it: {error}", path)
             return
-        cursor.store_off, cursor.content_off, cursor.carry = store_end, content_end, b"".join(parts)
+        cursor.store_off, cursor.content_off, cursor.carry = (
+            store_end,
+            content_end,
+            b"".join(parts),
+        )
         if restart:
             self.removals.append(file)
             self.n["restarted"] += 1
         else:
             self.n["grown" if existed else "new"] += 1
         self.ready.append(cursor)
+        self.ready_cards[file] = self.active_card
         self.n["indexed"] += 1
 
     def one_line(self, cursor: Cursor, line: bytes) -> None:
-        if base_agent(cursor.agent) == "claude" and line.startswith(b'{"type":"api-request'):
+        if base_agent(cursor.agent) == "claude" and line.startswith(
+            b'{"type":"api-request'
+        ):
             return
         if not line.strip():
             return
@@ -840,11 +1194,25 @@ class Indexer:
             cursor.first_ts = ts
         if cursor.cwd is None:
             cursor.cwd = workdir_of(record)
-        for block, (role, kind, text) in enumerate(PARSERS[base_agent(cursor.agent)](record)):
-            doc = {"id": "%s:%d:%d" % (cursor.file, cursor.lines, block), "session": cursor.session,
-                   "file": cursor.file, "agent": cursor.agent, "role": role, "kind": kind, "ts": ts, "text": text}
+        for block, (role, kind, text) in enumerate(
+            PARSERS[base_agent(cursor.agent)](record)
+        ):
+            if self.active_card is not None:
+                self.active_card.add(role, kind, text, base_agent(cursor.agent))
+            doc = {
+                "id": f"{cursor.file}:{cursor.lines:d}:{block:d}",
+                "session": cursor.session,
+                "file": cursor.file,
+                "agent": cursor.agent,
+                "role": role,
+                "kind": kind,
+                "ts": ts,
+                "text": text,
+            }
             assert self.batch is not None
-            self.batch.write(json.dumps(doc, ensure_ascii=False).encode("utf-8", "replace") + b"\n")
+            self.batch.write(
+                json.dumps(doc, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
+            )
             self.batch_text += len(text)
             cursor.docs += 1
             self.n["docs"] += 1
@@ -860,23 +1228,59 @@ class Indexer:
             self.batch.flush()
         docs = self.batch is not None and self.batch.tell() > 0
         created = docs and self.index.backend_empty()
-        write_durably(self.index.pending_path, json.dumps({"files": files, "created": created}).encode())
+        write_durably(
+            self.index.pending_path,
+            json.dumps({"files": files, "created": created}).encode(),
+        )
         self.index.remove_files(self.removals)
         self.n["removed"] += len(self.removals)
         if docs:
-            self.index.run_backend("build" if created else "update", self.index.batch_path,
-                                   self.index.backend_dir)
+            self.index.run_backend(
+                "build" if created else "update",
+                self.index.batch_path,
+                self.index.backend_dir,
+            )
             self.n["backend_calls"] += 1
         self.index.sync_backend()
         self.after_backend()
         db = self.index.db
         db.execute("BEGIN IMMEDIATE")
-        db.executemany("DELETE FROM streams WHERE file=?", [(name,) for name in self.removals])
+        db.executemany(
+            "DELETE FROM streams WHERE file=?", [(name,) for name in self.removals]
+        )
         db.executemany(
             f"INSERT OR REPLACE INTO streams({Index._COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            [(c.file, c.agent, c.key, c.version, c.session, c.cwd, c.store_off, c.content_off, c.guard, c.carry,
-              c.lines, c.first_ts, c.last_ts, c.docs) for c in self.ready])
+            [
+                (
+                    c.file,
+                    c.agent,
+                    c.key,
+                    c.version,
+                    c.session,
+                    c.cwd,
+                    c.store_off,
+                    c.content_off,
+                    c.guard,
+                    c.carry,
+                    c.lines,
+                    c.first_ts,
+                    c.last_ts,
+                    c.docs,
+                )
+                for c in self.ready
+            ],
+        )
+        for cursor in self.ready:
+            accumulator = self.ready_cards[cursor.file]
+            if accumulator is None:
+                self.cards.remove(cursor.file)
+            else:
+                self.cards.replace(
+                    cursor, accumulator, projected_card(accumulator, cursor)
+                )
+        self.before_driver_commit()
         db.execute("COMMIT")
+        self.after_driver_commit()
         os.unlink(self.index.pending_path)
         if self.batch is not None:
             self.batch.seek(0)
@@ -884,8 +1288,137 @@ class Indexer:
         self.n["text_bytes"] += self.batch_text
         self.batch_text = 0
         self.ready, self.removals = [], []
+        self.ready_cards = {}
 
     # ---- a run ---------------------------------------------------------------------
+
+    def backfill_cards(self, started: float) -> None:
+        """Fill old committed prefixes without touching lexical docs or cursors."""
+        if self.cards.status() in ("usable", "unavailable"):
+            # Unavailable includes a legacy index whose readiness scan was deferred.
+            return
+        # Completion counters are constant-time, so even blocked runs can report
+        # outstanding cards without scanning the corpus or loading carries.
+        self.n["card_waiting"] = self.index.db.execute(
+            "SELECT dirty FROM card_completion WHERE id=1"
+        ).fetchone()[0]
+
+        def admitted() -> bool:
+            over_time = (
+                self.max_seconds and time.monotonic() - started >= self.max_seconds
+            )
+            over_bytes = (
+                self.max_bytes
+                and self.n["bytes_decoded"] + self.n["card_bytes_decoded"]
+                >= self.max_bytes
+            )
+            if over_time or over_bytes or self.n["busy"] or self.n["low_disk"]:
+                return False
+            if self.low_disk():
+                self.n["low_disk"] = 1
+                return False
+            if self.busy():
+                self.n["busy"] = 1
+                return False
+            return True
+
+        def defer() -> None:
+            self.n["card_deferred"] = self.n["card_waiting"]
+
+        if not admitted():
+            defer()
+            return
+        missing = set()
+        for (file,) in self.index.db.execute(
+            "SELECT s.file FROM streams s LEFT JOIN file_cards c ON c.file=s.file "
+            "AND c.store_off=s.store_off AND c.content_off=s.content_off AND c.guard=s.guard "
+            "WHERE c.file IS NULL"
+        ):
+            if not admitted():
+                defer()
+                return
+            missing.add(file)
+        if not missing:
+            self.n["card_waiting"] = 0
+            return
+        todo = []
+        if not admitted():
+            defer()
+            return
+        for stream_id, agent, key, version, _, _, broken in self.archive_rows():
+            if not admitted():
+                defer()
+                return
+            file = file_name(agent, key, version)
+            if not broken and indexed(agent, key) and file in missing:
+                todo.append((stream_id, file))
+        self.n["card_waiting"] = len(todo)
+        for position, (stream_id, file) in enumerate(todo):
+            if not admitted():
+                self.n["card_deferred"] = len(todo) - position
+                break
+            cursor = self.index.cursor(file)
+            if cursor is not None:
+                if not admitted():
+                    self.n["card_deferred"] = len(todo) - position
+                    break
+                self.backfill_card(stream_id, cursor)
+            # Do not retain the previous carry while loading the next stream.
+            del cursor
+
+    def backfill_card(self, stream_id: int, cursor: Cursor) -> None:
+        path = self.store.path_for(cursor.agent, cursor.key, cursor.version)
+        accumulator = CARDS.Accumulator()
+        carry = b""
+        decoded = 0
+        try:
+            row = self.archive_row(stream_id)
+            if (
+                row is None
+                or row[6]
+                or row[5] < cursor.store_off
+                or row[4] < cursor.content_off
+            ):
+                raise ValueError("archive prefix unavailable")
+            self.before_decode()
+            if guard_of(path, cursor.store_off) != cursor.guard:
+                raise ValueError("stored prefix changed")
+            for chunk in decode_from(self.A, path, 0, cursor.store_off):
+                decoded += len(chunk)
+                self.n["card_bytes_decoded"] += len(chunk)
+                parts = (carry + chunk).split(b"\n")
+                carry = parts.pop()
+                for line in parts:
+                    card_line(accumulator, cursor.agent, line)
+            self.after_decode()
+            now_row = self.archive_row(stream_id)
+            if (
+                decoded != cursor.content_off
+                or carry != cursor.carry
+                or now_row is None
+                or now_row[6]
+                or now_row[5] < cursor.store_off
+                or now_row[4] < cursor.content_off
+                or guard_of(path, cursor.store_off) != cursor.guard
+            ):
+                raise ValueError(
+                    "committed prefix changed or decoded byte count differs"
+                )
+        except (self.A.StoreError, OSError, ValueError):
+            self.n["card_errors"] += 1
+            log("cannot backfill a committed file card; left for the next run")
+            return
+        db = self.index.db
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            self.cards.replace(cursor, accumulator, projected_card(accumulator, cursor))
+            self.before_driver_commit()
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        self.after_driver_commit()
+        self.n["card_backfilled"] += 1
 
     def check_health(self, before: tuple) -> None:
         """Count it a failure when the run leaves the index holding less than it found, or cursors over an empty
@@ -896,13 +1429,19 @@ class Indexer:
         problems = []
         if not (self.n["rebuilt"] or self.n["recovered"]):
             if streams < before[0] + self.n["new"]:
-                problems.append(f"the index holds {streams} streams after the run; it held {before[0]} and the run "
-                                f"added {self.n['new']}")
+                problems.append(
+                    f"the index holds {streams} streams after the run; it held {before[0]} and the run "
+                    f"added {self.n['new']}"
+                )
             if docs < before[1]:
-                problems.append(f"the index holds {docs} docs after the run and {before[1]} before it")
+                problems.append(
+                    f"the index holds {docs} docs after the run and {before[1]} before it"
+                )
         if streams and self.index.backend_empty():
-            problems.append(f"the cursors list {streams} indexed streams but {self.index.backend_dir} is empty, so "
-                            f"searches find nothing; delete {self.index.folder} and the next runs build it again")
+            problems.append(
+                f"the cursors list {streams} indexed streams but {self.index.backend_dir} is empty, so "
+                f"searches find nothing; delete {self.index.folder} and the next runs build it again"
+            )
         for problem in problems:
             log(problem)
         self.n["shrank"] = int(bool(problems))
@@ -914,7 +1453,15 @@ class Indexer:
         self.recover()
         known = self.index.offsets()
         todo = []
-        for stream_id, agent, key, version, content_bytes, store_bytes, broken in self.archive_rows():
+        for (
+            stream_id,
+            agent,
+            key,
+            version,
+            content_bytes,
+            store_bytes,
+            broken,
+        ) in self.archive_rows():
             if not indexed(agent, key):
                 continue
             self.n["streams"] += 1
@@ -926,13 +1473,22 @@ class Indexer:
             if seen != (store_bytes, content_bytes):
                 todo.append(stream_id)
         self.n["waiting"] = len(todo)
-        # Building the secondary index on an existing table also reads and writes
-        # the driver database, even on a run with no changed transcripts.
-        build_session_index = bool(todo or before[0]) and not self.index.db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='streams_session'").fetchone()
+        # Readiness bootstrap and the secondary index read and write the corpus,
+        # even on a run with no changed transcripts. Both need normal admission.
+        build_session_index = (
+            bool(todo or before[0])
+            and not self.index.db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='streams_session'"
+            ).fetchone()
+        )
+        bootstrap_cards = not self.index.db.execute(
+            "SELECT 1 FROM card_completion WHERE id=1"
+        ).fetchone()
         position = 0
-        while build_session_index or position < len(todo):
-            over_time = self.max_seconds and time.monotonic() - started >= self.max_seconds
+        while build_session_index or bootstrap_cards or position < len(todo):
+            over_time = (
+                self.max_seconds and time.monotonic() - started >= self.max_seconds
+            )
             over_bytes = self.max_bytes and self.n["bytes_decoded"] >= self.max_bytes
             if over_time or over_bytes or self.low_disk():
                 self.n["deferred"] = len(todo) - position
@@ -942,11 +1498,18 @@ class Indexer:
                 self.n["deferred"] = len(todo) - position
                 self.n["busy"] = 1
                 break
+            if bootstrap_cards:
+                self.cards.create()
+                bootstrap_cards = False
+                # Re-admit after populated-table initialization. Empty tables
+                # share the first stream's admission.
+                if before[0] or not todo:
+                    continue
             if build_session_index:
-                self.index.db.execute("CREATE INDEX streams_session ON streams(session)")
+                self.index.db.execute(
+                    "CREATE INDEX streams_session ON streams(session)"
+                )
                 build_session_index = False
-                # Re-admit the first stream after a populated-table build.
-                # Creating an empty index shares the first stream's admission.
                 if before[0]:
                     continue
             self.one_stream(todo[position])
@@ -954,15 +1517,23 @@ class Indexer:
                 self.flush()
             position += 1
         self.flush()
+        self.backfill_cards(started)
         self.check_health(before)
-        summary: dict[str, int | float] = {name: self.n[name] for name in COUNTERS}
+        summary: dict[str, int | float | str] = {
+            name: self.n[name] for name in COUNTERS
+        }
         summary["seconds"] = round(time.monotonic() - started, 2)
         summary["at"] = int(time.time())
-        self.index.db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('last_run', ?)", (json.dumps(summary),))
+        summary["file_cards"] = self.cards.status()
+        self.index.db.execute(
+            "INSERT OR REPLACE INTO meta(k, v) VALUES ('last_run', ?)",
+            (json.dumps(summary),),
+        )
         return summary
 
 
 # ---- search, show, status -------------------------------------------------------
+
 
 def now() -> int:
     """Epoch seconds; SESSION_SEARCH_NOW pins it for tests."""
@@ -970,7 +1541,7 @@ def now() -> int:
     return int(pinned) if pinned else int(time.time())
 
 
-def iso(stamp: int) -> Optional[str]:
+def iso(stamp: int) -> str | None:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp)) if stamp else None
 
 
@@ -996,8 +1567,10 @@ def when(value: str, end: bool = False) -> int:
         return t - int(rel.group(1)) * REL_UNIT[rel.group(2)]
     stamp = parse_ts(value if "T" in value else value + "T00:00:00")
     if not stamp:
-        raise SystemExit(f"session-search: cannot read {value!r} as a date (want YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS, "
-                         "now, today, yesterday or an offset such as -7d, -24h, -30m, -1w)")
+        raise SystemExit(
+            f"session-search: cannot read {value!r} as a date (want YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS, "
+            "now, today, yesterday or an offset such as -7d, -24h, -30m, -1w)"
+        )
     return stamp + 86399 if end and "T" not in value else stamp
 
 
@@ -1022,16 +1595,17 @@ def time_bounds(args) -> tuple:
     return (max(lows) if lows else 0), (min(highs) if highs else 0)
 
 
-def read_sessions(source: Optional[str]) -> Optional[set]:
+def read_sessions(source: str | None) -> set | None:
     """The chained-search filter: one hit file, or session id, per line of a file or of stdin ('-')."""
     if not source:
         return None
-    fh = sys.stdin if source == "-" else open(source, encoding="utf-8")
-    try:
+    with contextlib.ExitStack() as stack:
+        fh = (
+            sys.stdin
+            if source == "-"
+            else stack.enter_context(open(source, encoding="utf-8"))
+        )
         return {line.strip() for line in fh if line.strip()}
-    finally:
-        if fh is not sys.stdin:
-            fh.close()
 
 
 class Filter:
@@ -1047,8 +1621,16 @@ class Filter:
         self.exclude = set(getattr(args, "exclude_session", None) or ())
         own = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
         if own and not getattr(args, "keep_own_session", False):
-            self.exclude.add(own)             # its main transcript and its subagents' files share this id
-        self.narrows = bool(self.agents or self.workspaces or self.since or self.until or self.sessions is not None)
+            self.exclude.add(
+                own
+            )  # its main transcript and its subagents' files share this id
+        self.narrows = bool(
+            self.agents
+            or self.workspaces
+            or self.since
+            or self.until
+            or self.sessions is not None
+        )
 
     def excluded_slots(self, index: Index, by_file: bool, cap: int) -> int:
         """At most how many places of a ranked list the excluded sessions can take, never more than `cap`: one
@@ -1057,45 +1639,68 @@ class Filter:
             return 0
         if not by_file:
             return min(cap, len(self.exclude))
+        index.query_wait()
         marks = ",".join("?" * len(self.exclude))
-        found = index.db.execute(f"SELECT count(*) FROM streams WHERE session IN ({marks})",
-                                 sorted(self.exclude)).fetchone()[0]
+        found = index.db.execute(
+            f"SELECT count(*) FROM streams WHERE session IN ({marks})",
+            sorted(self.exclude),
+        ).fetchone()[0]
         return min(cap, found)
 
     def passes(self, cursor, file: str, session: str) -> bool:
         if self.agents and base_agent(cursor.agent) not in self.agents:
             return False
-        if self.workspaces and not any(w in (cursor.cwd or "") for w in self.workspaces):
+        if self.workspaces and not any(
+            w in (cursor.cwd or "") for w in self.workspaces
+        ):
             return False
         if self.since and cursor.last_ts and cursor.last_ts < self.since:
             return False
         if self.until and cursor.first_ts and cursor.first_ts > self.until:
             return False
-        if self.sessions is not None and file not in self.sessions and session not in self.sessions:
+        if (
+            self.sessions is not None
+            and file not in self.sessions
+            and session not in self.sessions
+        ):
             return False
-        if session in self.exclude:
-            return False
-        return True
+        return session not in self.exclude
 
 
 BIG_ASK = 1 << 30
-FIELD_ALIASES = {"source_path": "file", "line_number": "line", "source_id": "stream", "conversation_id": "session"}
-FIELD_SETS = {"minimal": "source_path,line_number,agent,source_id,conversation_id",
-              "summary": "source_path,line_number,agent,title,score,source_id,conversation_id"}
+FIELD_ALIASES = {
+    "source_path": "file",
+    "line_number": "line",
+    "source_id": "stream",
+    "conversation_id": "session",
+}
+FIELD_SETS = {
+    "minimal": "source_path,line_number,agent,source_id,conversation_id",
+    "summary": "source_path,line_number,agent,title,score,source_id,conversation_id",
+}
 
 
 def explanation(index: Index, query: str) -> dict:
-    return json.loads(index.run_backend("explain", query))
+    deadline = getattr(index, "query_deadline", None)
+    remaining = None if deadline is None else max(0.001, deadline - time.monotonic())
+    raw = index.run_backend("explain", query, timeout=remaining)
+    if index.timed_out:
+        return {
+            "parsed": {"operators": [], "terms": [], "phrases": [], "structure": ""}
+        }
+    return json.loads(raw)
 
 
-def or_query(expl: dict) -> Optional[str]:
+def or_query(expl: dict) -> str | None:
     """The query's words and quoted phrases joined by OR, for a second search when no session holds them all; None
     when it has fewer than two, or uses OR or NOT itself. A query with NOT is never rewritten: the parse lists a
     negated phrase without marking it, and a retry must not bring back what the query left out."""
     parsed = expl["parsed"]
     if set(parsed["operators"]) - {"AND"}:
         return None
-    parts = [term["text"] for term in parsed["terms"]] + [f'"{phrase}"' for phrase in parsed["phrases"]]
+    parts = [term["text"] for term in parsed["terms"]] + [
+        f'"{phrase}"' for phrase in parsed["phrases"]
+    ]
     return " OR ".join(parts) if len(parts) > 1 else None
 
 
@@ -1106,18 +1711,28 @@ def highlighter(expl: dict):
         if term["negated"]:
             continue
         pat = term["text"].lower()
-        pats.append(re.compile("^" + ".*".join(re.escape(x) for x in pat.split("*")) + "$"))
+        pats.append(
+            re.compile("^" + ".*".join(re.escape(x) for x in pat.split("*")) + "$")
+        )
     for phrase in expl["parsed"]["phrases"]:
         for word in phrase.split():
             pats.append(re.compile("^" + re.escape(word.lower()) + "$"))
 
     def mark(text: str) -> str:
-        return re.sub(r"[^\W_]+", lambda m: f"**{m.group(0)}**" if any(p.match(m.group(0).lower()) for p in pats) else m.group(0), text)
+        return re.sub(
+            r"[^\W_]+",
+            lambda m: (
+                f"**{m.group(0)}**"
+                if any(p.match(m.group(0).lower()) for p in pats)
+                else m.group(0)
+            ),
+            text,
+        )
 
     return mark
 
 
-def collect(index: Index, args, flt: Filter, need: int, deadline: Optional[float]) -> list:
+def collect(index: Index, args, flt: Filter, need: int, deadline: float | None) -> list:
     """Up to `need` hits (all of them when need is 0) that pass the filter, best first. A filter drops hits after
     the backend ranked them, so the backend is asked for more until `need` survive or it has no more to give.
     Excluded sessions alone add only the places they can take, up to the overfetch a narrowing filter costs."""
@@ -1128,43 +1743,203 @@ def collect(index: Index, args, flt: Filter, need: int, deadline: Optional[float
         ask += flt.excluded_slots(index, by_file, need * (OVERFETCH - 1))
     else:
         ask = BIG_ASK
-    while True:
-        remaining = None if deadline is None else max(0.001, deadline - time.monotonic())
-        raw = index.run_backend("query", index.backend_dir, str(ask), args.query, *grouping, timeout=remaining)
-        lines = [line for line in raw.splitlines() if line.strip()]
-        hits = []
-        for line in lines:
-            try:
-                found = json.loads(line)
-            except ValueError:
-                continue                      # the line a killed backend was printing
+    hits: list[dict] = []
+    previous: list[dict] = []
+
+    def consume(line: str) -> None:
+        if need and len(hits) >= need:
+            return
+        if deadline is not None and time.monotonic() >= deadline:
+            index.timed_out = True
+            return
+        try:
+            found = json.loads(line)
             file, line_no, block = found["id"].rsplit(":", 2)
-            cursor = index.cursor(file)
-            if cursor is None or not flt.passes(cursor, file, found["session"]):
-                continue
-            hits.append({"session": found["session"], "agent": cursor.agent, "workspace": cursor.cwd,
-                         "ref": f"{file}:{line_no}", "file": file, "stream": cursor.key, "version": cursor.version,
-                         "line": int(line_no), "block": int(block), "last_active": iso(cursor.last_ts),
-                         "preview": found.get("preview", "")})
-            if need and len(hits) >= need:
-                break
-        if index.timed_out or not need or len(hits) >= need or len(lines) < ask or ask >= BIG_ASK:
+            line_number, block_number = int(line_no), int(block)
+            session = found["session"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return  # malformed or truncated backend line
+        cursor = index.cursor(file)
+        if deadline is not None and time.monotonic() >= deadline:
+            index.timed_out = True
+            return
+        if cursor is None or not flt.passes(cursor, file, session):
+            return
+        hits.append(
+            {
+                "session": session,
+                "agent": cursor.agent,
+                "workspace": cursor.cwd,
+                "ref": f"{file}:{line_no}",
+                "file": file,
+                "stream": cursor.key,
+                "version": cursor.version,
+                "line": line_number,
+                "block": block_number,
+                "last_active": iso(cursor.last_ts),
+                "preview": found.get("preview", ""),
+            }
+        )
+
+    while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            index.timed_out = True
+            return previous
+        remaining = (
+            None if deadline is None else max(0.001, deadline - time.monotonic())
+        )
+        hits = []
+        index.backend_output = None
+        index.backend_lines = 0
+        index.backend_line = consume
+        try:
+            raw = index.run_backend(
+                "query",
+                index.backend_dir,
+                str(ask),
+                args.query,
+                *grouping,
+                timeout=remaining,
+            )
+        except sqlite3.OperationalError:
+            if deadline is None or time.monotonic() < deadline:
+                raise
+            index.timed_out = True
+        else:
+            # Wrappers may replace stdout; keep that established seam, without
+            # parsing or loading cursors twice on the ordinary streaming path.
+            if raw is not index.backend_output and (
+                deadline is None or time.monotonic() < deadline
+            ):
+                hits = []
+                index.backend_lines = 0
+                for line in io.StringIO(raw):
+                    index.backend_lines += bool(line.strip())
+                    consume(line)
+                    if (deadline is not None and time.monotonic() >= deadline) or (
+                        need and len(hits) >= need
+                    ):
+                        break
+        finally:
+            index.backend_line = None
+            index.backend_output = None
+        if deadline is not None and time.monotonic() >= deadline:
+            index.timed_out = True
+        if index.timed_out:
+            # Every attempt is a longer prefix of the same ranking. Keep the
+            # longest eligible prefix admitted before expiry, including prior attempts.
+            return hits if len(hits) >= len(previous) else previous
+        if not need or len(hits) >= need or index.backend_lines < ask or ask >= BIG_ASK:
             return hits
+        previous = hits
         ask = min(BIG_ASK, ask * 4)
+
+
+def ordered_collect(
+    index: Index, args, flt: Filter, need: int, deadline: float | None
+) -> list:
+    """One eligible prefix and one order, independent of page boundaries."""
+    cards = CARDS.Store(index.db)
+    wanted = getattr(args, "_order", "auto")
+
+    def expired():
+        return deadline is not None and time.monotonic() >= deadline
+
+    usable = False
+    revision = None
+    if (
+        args.group_by == "file"
+        and wanted != "baseline"
+        and not os.path.exists(index.pending_path)
+    ):
+        try:
+            index.query_wait()
+            usable = cards.status() == "usable"
+            if usable:
+                revision = index.db.execute(
+                    "SELECT revision FROM card_meta WHERE id=1"
+                ).fetchone()[0]
+        except sqlite3.DatabaseError:
+            pass
+    use_cards = args.group_by == "file" and wanted != "baseline" and usable
+    if use_cards:
+        if wanted == "card" and getattr(args, "_card_revision", revision) != revision:
+            index.card_fallback = True
+            return []  # Never apply an old offset to a changed card order.
+        args._card_revision = revision
+    try:
+        hits = collect(
+            index, args, flt, max(120, need) if use_cards and need else need, deadline
+        )
+    except sqlite3.OperationalError:
+        if not expired():
+            raise
+        index.timed_out = True
+        hits = []
+    args._order = "baseline"
+    if use_cards and os.path.exists(index.pending_path):
+        use_cards = False
+        index.card_fallback = True
+    if use_cards and index.timed_out:
+        index.card_fallback = True
+    if use_cards and not index.timed_out:
+        try:
+            scores = cards.scores(
+                [h["file"] for h in hits[:120]], args._card_query, expired
+            )
+            if expired():
+                raise TimeoutError
+            hits = CARDS.fuse(hits, scores)
+            args._order = "card"
+        except TimeoutError:
+            index.card_fallback = True
+            index.timed_out = True
+        except (CARDS.InvalidCard, sqlite3.DatabaseError):
+            index.card_fallback = True
+            if expired():
+                index.timed_out = True
+    elif wanted == "card":
+        index.card_fallback = True
+    return hits[:need] if need else hits
 
 
 def aggregate(index: Index, args, flt: Filter, fields: list, expl: dict) -> dict:
     """Bucket counts over every matching doc (a doc is one message block): the backend counts docs per archived
     file, and each file's agent, workspace and last-active date (UTC) decide its bucket. match_type is `exact`
     unless the query holds wildcard terms, then those terms' kinds, such as `prefix`."""
-    raw = index.run_backend("query", index.backend_dir, "0", args.query, "--group-by", "count")
-    counts = json.loads(raw.strip().splitlines()[-1])["counts"] if raw.strip() else {}
-    kinds = sorted({t["subterms"][0]["pattern"].split(" ")[0] for t in expl["parsed"]["terms"]
-                    if t["subterms"][0]["pattern"] != "exact"})
+    deadline = getattr(index, "query_deadline", None)
+    remaining = None if deadline is None else max(0.001, deadline - time.monotonic())
+    raw = index.run_backend(
+        "query",
+        index.backend_dir,
+        "0",
+        args.query,
+        "--group-by",
+        "count",
+        timeout=remaining,
+    )
+    try:
+        counts = (
+            json.loads(raw.strip().splitlines()[-1])["counts"] if raw.strip() else {}
+        )
+    except ValueError:
+        if not index.timed_out:
+            raise
+        counts = {}
+    kinds = sorted(
+        {
+            t["subterms"][0]["pattern"].split(" ")[0]
+            for t in expl["parsed"]["terms"]
+            if t["subterms"][0]["pattern"] != "exact"
+        }
+    )
     match_type = "+".join(kinds) if kinds else "exact"
-    buckets = {f: collections.Counter() for f in fields}
+    buckets: dict[str, collections.Counter] = {f: collections.Counter() for f in fields}
     total = 0
     for file, n in counts.items():
+        if deadline is not None and time.monotonic() >= deadline:
+            index.timed_out = True
+            break
         cursor = index.cursor(file)
         if cursor is None:
             continue
@@ -1172,72 +1947,176 @@ def aggregate(index: Index, args, flt: Filter, fields: list, expl: dict) -> dict
         if not flt.passes(cursor, file, session):
             continue
         total += n
-        values = {"agent": cursor.agent, "workspace": cursor.cwd or "-", "date": (iso(cursor.last_ts) or "-")[:10],
-                  "match_type": match_type}
+        values = {
+            "agent": cursor.agent,
+            "workspace": cursor.cwd or "-",
+            "date": (iso(cursor.last_ts) or "-")[:10],
+            "match_type": match_type,
+        }
         for f in fields:
             buckets[f][values[f]] += n
-    return {"total_matches": total, "aggregations": {f: dict(sorted(b.items())) for f, b in buckets.items()}}
+    return {
+        "total_matches": total,
+        "aggregations": {f: dict(sorted(b.items())) for f, b in buckets.items()},
+    }
 
 
 def search(index: Index, args) -> int:
+    deadline = time.monotonic() + args.timeout / 1000.0 if args.timeout else None
+    index.timed_out = False
+    index.card_fallback = False
+    index.query_deadline = deadline
+    index.query_wait()
+    index.db.execute("BEGIN")
+    index.db.set_progress_handler(
+        lambda: int(deadline is not None and time.monotonic() >= deadline), 1000
+    )
+    try:
+        return search_snapshot(index, args, deadline)
+    finally:
+        index.db.set_progress_handler(None, 0)
+        index.db.execute("ROLLBACK")
+
+
+def search_snapshot(index: Index, args, deadline: float | None) -> int:
     started = time.monotonic()
     flt = Filter(args)
     payload = {}
     if args.cursor:
         try:
-            payload = json.loads(base64.urlsafe_b64decode(args.cursor + "=" * (-len(args.cursor) % 4)))
+            payload = json.loads(
+                base64.urlsafe_b64decode(args.cursor + "=" * (-len(args.cursor) % 4))
+            )
         except ValueError:
-            raise SystemExit("session-search: --cursor is not a cursor a search printed")
+            raise SystemExit(
+                "session-search: --cursor is not a cursor a search printed"
+            )
     offset = args.offset if args.offset else int(payload.get("offset", 0))
     limit = args.limit if args.limit is not None else int(payload.get("limit", 10))
-    deadline = started + args.timeout / 1000.0 if args.timeout else None
+    args._card_query = args.query
+    if payload.get("or_retry_of") and args.query in (
+        payload.get("or_retry_of"),
+        payload.get("query"),
+    ):
+        args._card_query = payload["or_retry_of"]
+    args._order = payload.get("order", "baseline" if args.cursor else "auto")
+    if args._order not in ("auto", "baseline", "card"):
+        raise SystemExit("session-search: invalid cursor order")
+    chained_card = args._order == "card"
+    # Older public cursors lack a revision; retain their existing behavior.
+    if chained_card and "card_revision" in payload:
+        args._card_revision = payload["card_revision"]
     retry_of = None
-    if payload.get("or_retry_of") == args.query and payload.get("query") and not args.aggregate:
-        retry_of, args.query = args.query, payload["query"]      # a later page of a search that was retried
-    expl = explanation(index, args.query) if (args.explain or args.highlight or args.aggregate) else None
+    if (
+        payload.get("or_retry_of")
+        and args.query in (payload.get("or_retry_of"), payload.get("query"))
+        and payload.get("query")
+        and not args.aggregate
+    ):
+        retry_of, args.query = (
+            payload["or_retry_of"],
+            payload["query"],
+        )  # a later page of a search that was retried
+    expl = (
+        explanation(index, args.query)
+        if (args.explain or args.highlight or args.aggregate)
+        else {}
+    )
     meta = {}
     if args.aggregate:
         fields = [f.strip() for f in args.aggregate.split(",") if f.strip()]
-        unknown = [f for f in fields if f not in ("agent", "workspace", "date", "match_type")]
+        unknown = [
+            f for f in fields if f not in ("agent", "workspace", "date", "match_type")
+        ]
         if unknown or not fields:
-            raise SystemExit("session-search: --aggregate takes agent, workspace, date, match_type (comma-separated)")
-        result = {"query": args.query, **aggregate(index, args, flt, fields, expl)}
+            raise SystemExit(
+                "session-search: --aggregate takes agent, workspace, date, match_type (comma-separated)"
+            )
+        try:
+            result = {"query": args.query, **aggregate(index, args, flt, fields, expl)}
+        except sqlite3.OperationalError:
+            if deadline is None or time.monotonic() < deadline:
+                raise
+            index.timed_out = True
+            result = {
+                "query": args.query,
+                "total_matches": 0,
+                "aggregations": {f: {} for f in fields},
+            }
+        aggregate_timeout = index.timed_out
         if args.limit is not None:
-            hits = collect(index, args, flt, offset + limit, deadline)[offset:] if limit else []
+            hits = (
+                ordered_collect(index, args, flt, offset + limit, deadline)[offset:]
+                if limit
+                else []
+            )
             result["hits"] = [shape_hit(h, args, expl) for h in hits]
         if args.explain:
             result["explanation"] = expl
+        if aggregate_timeout or index.timed_out:
+            result["timed_out"] = True
+            result["error"] = (
+                f"timeout after {args.timeout} ms; counts and hits may be incomplete"
+            )
+        if chained_card and index.card_fallback:
+            result["ranking_unavailable"] = True
+            result["error"] = (
+                "file-card order unavailable; retry the search from its first page"
+            )
         print(json.dumps(result, indent=2))
         return 0
     need = offset + limit + 1 if limit else 0
-    everything = collect(index, args, flt, need, deadline)
-    if not everything and args.or_retry and retry_of is None and not offset and not index.timed_out:
-        relaxed = or_query(expl if expl is not None else explanation(index, args.query))
+    everything = ordered_collect(index, args, flt, need, deadline)
+    if (
+        not everything
+        and args.or_retry
+        and retry_of is None
+        and not offset
+        and not index.timed_out
+        and not (chained_card and index.card_fallback)
+    ):
+        relaxed = or_query(expl or explanation(index, args.query))
         if relaxed:
             retry_of, args.query = args.query, relaxed
-            if expl is not None:
+            if expl:
                 expl = explanation(index, relaxed)
-            everything = collect(index, args, flt, need, deadline)
-    hits = everything[offset:offset + limit] if limit else everything[offset:]
+            args._order = payload.get("order", "baseline" if args.cursor else "auto")
+            everything = ordered_collect(index, args, flt, need, deadline)
+    hits = everything[offset : offset + limit] if limit else everything[offset:]
     more = bool(limit) and len(everything) > offset + limit
     mark = highlighter(expl) if args.highlight else None
     shaped = [shape_hit(h, args, expl, mark) for h in hits]
     result = {"query": args.query, "count": len(hits), "hits": shaped}
     if retry_of is not None:
         result["or_retry_of"] = retry_of
+    if chained_card and index.card_fallback:
+        result["ranking_unavailable"] = True
+        result["error"] = (
+            "file-card order unavailable; retry the search from its first page"
+        )
+        more = False
     if more:
-        state = {"offset": offset + limit, "limit": limit}
+        state = {"offset": offset + limit, "limit": limit, "order": args._order}
+        if args._order == "card":
+            state["card_revision"] = args._card_revision
         if retry_of is not None:
             state.update(query=args.query, or_retry_of=retry_of)
-        result["next_cursor"] = base64.urlsafe_b64encode(json.dumps(state).encode()).decode().rstrip("=")
+        result["next_cursor"] = (
+            base64.urlsafe_b64encode(json.dumps(state).encode()).decode().rstrip("=")
+        )
     if index.timed_out:
         result["timed_out"] = True
-        result["error"] = f"timeout after {args.timeout} ms; the hits are the ones found before it"
+        result["error"] = (
+            f"timeout after {args.timeout} ms; the hits are the ones found before it"
+        )
     if args.explain:
         result["explanation"] = expl
     if args.robot_meta or args.request_id:
-        meta = {"elapsed_ms": int((time.monotonic() - started) * 1000),
-                "wildcard_truncated": "wildcard_truncated" in (getattr(index, "last_stderr", "") or "")}
+        meta = {
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "wildcard_truncated": "wildcard_truncated"
+            in (getattr(index, "last_stderr", "") or ""),
+        }
         if args.request_id:
             meta["request_id"] = args.request_id
         result["_meta"] = meta
@@ -1249,51 +2128,80 @@ def search(index: Index, args) -> int:
         for h in shaped:
             print(json.dumps(h))
     elif fmt == "json":
-        print(json.dumps(result, indent=2) if args.robot_format == "json" else json.dumps(result))
+        print(
+            json.dumps(result, indent=2)
+            if args.robot_format == "json"
+            else json.dumps(result)
+        )
     elif fmt == "compact":
         print(json.dumps(result, separators=(",", ":")))
     else:
         if args.explain:
             print("explanation: " + json.dumps(expl["parsed"]["structure"]))
         if retry_of is not None:
-            print(f"no session holds every word of {json.dumps(retry_of)}; showing sessions with any of them")
+            print(
+                f"no session holds every word of {json.dumps(retry_of)}; showing sessions with any of them"
+            )
         if not hits:
             print("no match")
         for number, hit in enumerate(shaped, 1):
-            print(f"{number + offset}. {hit['agent']} {hit['session']}  {hit['last_active'] or '-'}  {hit['workspace'] or '-'}")
+            print(
+                f"{number + offset}. {hit['agent']} {hit['session']}  {hit['last_active'] or '-'}  {hit['workspace'] or '-'}"
+            )
             print(f"   {hit['ref']}")
             print("   " + " ".join(hit["preview"].split())[:200])
         if more:
             print(f"more: --offset {offset + limit}")
-        if index.timed_out:
+        if index.timed_out or result.get("ranking_unavailable"):
             print(result["error"])
     return 0
 
 
 def shape_hit(hit: dict, args, expl, mark=None) -> dict:
-    out = {k: v for k, v in hit.items() if k != "file"} if not args.fields else dict(hit)
+    out = (
+        {k: v for k, v in hit.items() if k != "file"} if not args.fields else dict(hit)
+    )
     text = out.get("preview", "")
     if not getattr(args, "no_redact", False):
         text = redact(text)
     if mark is not None:
         text = mark(text)
     if args.max_content_length and len(text) > args.max_content_length:
-        text = text[:max(0, args.max_content_length - 3)] + "..."
+        text = text[: max(0, args.max_content_length - 3)] + "..."
         out["preview_truncated"] = True
     out["preview"] = text
     if args.fields:
         wanted = FIELD_SETS.get(args.fields, args.fields).split(",")
         out["title"] = " ".join(text.split())[:80]
-        return {w: out.get(FIELD_ALIASES.get(w, w)) for w in wanted if FIELD_ALIASES.get(w, w) in out}
+        return {
+            w: out.get(FIELD_ALIASES.get(w, w))
+            for w in wanted
+            if FIELD_ALIASES.get(w, w) in out
+        }
     return out
 
 
 def dry_run(backend: str, args) -> int:
-    done = subprocess.run([sys.executable, "-I", backend, "explain", args.query], stdout=subprocess.PIPE, check=True)
+    done = subprocess.run(
+        [sys.executable, "-I", backend, "explain", args.query],
+        stdout=subprocess.PIPE,
+        check=True,
+    )
     expl = json.loads(done.stdout)
-    print(json.dumps({"dry_run": True, "valid": bool(expl["parsed"]["structure"]), "query": args.query,
-                      "explanation": expl, "estimated_cost": expl["estimated_cost"], "warnings": expl["warnings"],
-                      "request_id": args.request_id}, indent=2))
+    print(
+        json.dumps(
+            {
+                "dry_run": True,
+                "valid": bool(expl["parsed"]["structure"]),
+                "query": args.query,
+                "explanation": expl,
+                "estimated_cost": expl["estimated_cost"],
+                "warnings": expl["warnings"],
+                "request_id": args.request_id,
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -1306,12 +2214,19 @@ def show(archive, store: str, args) -> int:
     key, version = rest, 1
     found = re.search(r"@v(\d+)$", rest)
     if found:
-        key, version = rest[:found.start()], int(found.group(1))
+        key, version = rest[: found.start()], int(found.group(1))
     if base_agent(agent) not in PARSERS:
         raise SystemExit(f"session-search: no transcript reader for {agent!r}")
     reader = archive.Archive(store, [], readonly=True)
     try:
-        stream = next((item for number, item, _path in reader.listed(agent, key) if number == version), None)
+        stream = next(
+            (
+                item
+                for number, item, _path in reader.listed(agent, key)
+                if number == version
+            ),
+            None,
+        )
         if stream is None or stream.broken:
             log(f"the archive holds no {file}")
             return 1
@@ -1324,7 +2239,9 @@ def show(archive, store: str, args) -> int:
                 number += 1
                 if number > high:
                     return 0
-                if base_agent(agent) == "claude" and line.startswith(b'{"type":"api-request'):
+                if base_agent(agent) == "claude" and line.startswith(
+                    b'{"type":"api-request'
+                ):
                     continue
                 try:
                     record = json.loads(line)
@@ -1335,12 +2252,20 @@ def show(archive, store: str, args) -> int:
                 last_ts = parse_ts(record.get("timestamp")) or last_ts
                 if number < low:
                     continue
-                for block, (role, kind, text) in enumerate(PARSERS[base_agent(agent)](record)):
+                for block, (role, kind, text) in enumerate(
+                    PARSERS[base_agent(agent)](record)
+                ):
                     if not args.no_redact:
                         text = redact(text)
                     mark = ">" if number == target else " "
-                    print(f"{mark} {number}:{block} {kind} {role} {iso(last_ts) or '-'}")
-                    print(text if len(text) <= args.max_chars else text[:args.max_chars] + " [...]")
+                    print(
+                        f"{mark} {number}:{block} {kind} {role} {iso(last_ts) or '-'}"
+                    )
+                    print(
+                        text
+                        if len(text) <= args.max_chars
+                        else text[: args.max_chars] + " [...]"
+                    )
                     print()
     finally:
         reader.close()
@@ -1350,10 +2275,15 @@ def show(archive, store: str, args) -> int:
 def status(archive, store: str, index: Index) -> dict:
     reader = archive.Archive(store, [], readonly=True)
     try:
-        rows = reader.db.execute("SELECT agent, key, version, content_bytes, broken FROM streams").fetchall()
+        rows = reader.db.execute(
+            "SELECT agent, key, version, content_bytes, broken FROM streams"
+        ).fetchall()
     finally:
         reader.close()
-    known = {row[0]: row[1] for row in index.db.execute("SELECT file, content_off FROM streams")}
+    known = {
+        row[0]: row[1]
+        for row in index.db.execute("SELECT file, content_off FROM streams")
+    }
     waiting = behind = eligible = 0
     for agent, key, version, content_bytes, broken in rows:
         if not indexed(agent, key) or broken or not content_bytes:
@@ -1365,7 +2295,8 @@ def status(archive, store: str, index: Index) -> dict:
             behind += max(0, content_bytes - done)
     streams, docs, content, unfinished = index.db.execute(
         "SELECT COUNT(*), COALESCE(SUM(docs), 0), COALESCE(SUM(content_off), 0),"
-        " COALESCE(SUM(length(carry) > 0), 0) FROM streams").fetchone()
+        " COALESCE(SUM(length(carry) > 0), 0) FROM streams"
+    ).fetchone()
     last = index.db.execute("SELECT v FROM meta WHERE k='last_run'").fetchone()
     size = 0
     for folder, _dirs, names in os.walk(index.folder):
@@ -1374,92 +2305,218 @@ def status(archive, store: str, index: Index) -> dict:
                 size += os.lstat(os.path.join(folder, name)).st_size
             except OSError:
                 pass
-    return {"index": index.folder, "store": store, "streams_indexed": streams, "docs": docs,
-            "content_bytes_indexed": content, "transcripts_in_archive": eligible, "streams_waiting": waiting,
-            "content_bytes_waiting": behind, "streams_ending_in_an_unfinished_line": unfinished,
-            "index_bytes_on_disk": size,
-            "half_applied_batch": os.path.exists(index.pending_path),
-            "index_needs_rebuild": index.stale(),
-            "last_run": json.loads(last[0]) if last else None}
+    return {
+        "index": index.folder,
+        "store": store,
+        "streams_indexed": streams,
+        "docs": docs,
+        "content_bytes_indexed": content,
+        "transcripts_in_archive": eligible,
+        "streams_waiting": waiting,
+        "content_bytes_waiting": behind,
+        "streams_ending_in_an_unfinished_line": unfinished,
+        "index_bytes_on_disk": size,
+        "file_cards": "unavailable"
+        if os.path.exists(index.pending_path)
+        else CARDS.Store(index.db).status(),
+        "half_applied_batch": os.path.exists(index.pending_path),
+        "index_needs_rebuild": index.stale(),
+        "last_run": json.loads(last[0]) if last else None,
+    }
 
 
 # ---- command line ---------------------------------------------------------------
 
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="session-search.py", description=__doc__.split("\n\n")[0])
-    parser.add_argument("--store", default=None, help="archive folder (default: session-archive.py's own)")
-    parser.add_argument("--index", default=None, help="index folder (default: $SESSION_SEARCH_DIR, else "
-                        "${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3)")
+    parser = argparse.ArgumentParser(
+        prog="session-search.py", description=__doc__.split("\n\n")[0]
+    )
+    parser.add_argument(
+        "--store",
+        default=None,
+        help="archive folder (default: session-archive.py's own)",
+    )
+    parser.add_argument(
+        "--index",
+        default=None,
+        help="index folder (default: $SESSION_SEARCH_DIR, else "
+        "${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3)",
+    )
     parser.add_argument("--backend", default=None, help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command", required=True)
     index = sub.add_parser("index", help="one run: index what the archive gained")
-    index.add_argument("--max-seconds", type=int,
-                       default=int(os.environ.get("SESSION_SEARCH_MAX_SECONDS") or DEFAULT_MAX_SECONDS),
-                       help="take no new stream after this long (0: no limit)")
-    index.add_argument("--max-bytes", type=int,
-                       default=int(os.environ.get("SESSION_SEARCH_MAX_BYTES") or DEFAULT_MAX_BYTES),
-                       help="take no new stream after decoding this much (0: no limit)")
-    index.add_argument("--batch-bytes", type=int,
-                       default=int(os.environ.get("SESSION_SEARCH_BATCH_BYTES") or DEFAULT_BATCH_BYTES),
-                       help="doc text handed to the backend in one call")
-    index.add_argument("--min-free-bytes", type=int,
-                       default=int(os.environ.get("SESSION_SEARCH_MIN_FREE_BYTES") or DEFAULT_MIN_FREE),
-                       help="index nothing more, and exit 1, once the index's disk has less free space "
-                       "than this (0 turns the floor off)")
-    index.add_argument("--busy-check", default=os.environ.get("SESSION_SEARCH_BUSY_CHECK") or "",
-                       help="a command, split like a shell line, asked before the first index work and every "
-                       f"{BUSY_EVERY} s: any exit but 0 leaves the rest for a later run")
+    index.add_argument(
+        "--max-seconds",
+        type=int,
+        default=int(
+            os.environ.get("SESSION_SEARCH_MAX_SECONDS") or DEFAULT_MAX_SECONDS
+        ),
+        help="take no new stream after this long (0: no limit)",
+    )
+    index.add_argument(
+        "--max-bytes",
+        type=int,
+        default=int(os.environ.get("SESSION_SEARCH_MAX_BYTES") or DEFAULT_MAX_BYTES),
+        help="take no new stream after decoding this much (0: no limit)",
+    )
+    index.add_argument(
+        "--batch-bytes",
+        type=int,
+        default=int(
+            os.environ.get("SESSION_SEARCH_BATCH_BYTES") or DEFAULT_BATCH_BYTES
+        ),
+        help="doc text handed to the backend in one call",
+    )
+    index.add_argument(
+        "--min-free-bytes",
+        type=int,
+        default=int(
+            os.environ.get("SESSION_SEARCH_MIN_FREE_BYTES") or DEFAULT_MIN_FREE
+        ),
+        help="index nothing more, and exit 1, once the index's disk has less free space "
+        "than this (0 turns the floor off)",
+    )
+    index.add_argument(
+        "--busy-check",
+        default=os.environ.get("SESSION_SEARCH_BUSY_CHECK") or "",
+        help="a command, split like a shell line, asked before the first index work and every "
+        f"{BUSY_EVERY} s: any exit but 0 leaves the rest for a later run",
+    )
     index.add_argument("--json", action="store_true")
     find = sub.add_parser("search", help="the best-matching sessions for a query")
     find.add_argument("query")
-    find.add_argument("--limit", type=int, default=None, help="hits to print (default 10; 0: all)")
-    find.add_argument("--offset", type=int, default=0, help="skip this many hits (paging)")
+    find.add_argument(
+        "--limit", type=int, default=None, help="hits to print (default 10; 0: all)"
+    )
+    find.add_argument(
+        "--offset", type=int, default=0, help="skip this many hits (paging)"
+    )
     find.add_argument("--cursor", help="the next_cursor of a previous --json search")
-    find.add_argument("--group-by", choices=("session", "file"), default="session",
-                      help="one hit per session (default) or per archived file version")
+    find.add_argument(
+        "--group-by",
+        choices=("session", "file"),
+        default="session",
+        help="one hit per session (default) or per archived file version; file grouping automatically "
+        "ranks its first 120 eligible matches with transcript cards when status reports usable, "
+        "and uses baseline order while cards backfill or are unavailable",
+    )
     find.add_argument("--json", action="store_true")
-    find.add_argument("--agent", action="append", choices=sorted(PARSERS), help="repeatable")
-    find.add_argument("--workspace", action="append",
-                      help="only sessions whose working directory contains this text; repeatable")
-    find.add_argument("--days", type=int, help="only sessions active in the last N days")
-    find.add_argument("--today", action="store_true", help="only sessions active today (UTC)")
-    find.add_argument("--yesterday", action="store_true", help="only sessions active yesterday (UTC)")
-    find.add_argument("--week", action="store_true", help="only sessions active in the last 7 days")
-    find.add_argument("--since", help="only sessions active on or after this: YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS (UTC), "
-                      "now, today, yesterday, or an offset -7d -24h -30m -1w")
-    find.add_argument("--until", help="only sessions that began on or before this (same forms)")
-    find.add_argument("--aggregate", help="bucket counts over every match: agent,workspace,date,match_type")
-    find.add_argument("--explain", action="store_true", help="add the parsed query to the output")
-    find.add_argument("--dry-run", action="store_true", help="parse and describe the query; search nothing")
-    find.add_argument("--fields", help="JSON hit fields, comma-separated, or minimal / summary")
-    find.add_argument("--max-content-length", type=int, help="cut each preview to N characters, '...' at the end")
-    find.add_argument("--highlight", action="store_true", help="mark query terms in each preview with **")
-    find.add_argument("--timeout", type=int, default=120000,
-                      help="milliseconds (default 120000, 0: none); at the limit the hits found so far are printed")
-    find.add_argument("--sessions-from", help="only hits in the files or sessions listed in this file ('-': stdin)")
-    find.add_argument("--exclude-session", action="append", help="leave out this session's hits; repeatable")
-    find.add_argument("--keep-own-session", action="store_true",
-                      help="keep the hits of the session named by CLAUDE_CODE_SESSION_ID, which are left out by default")
-    find.add_argument("--no-or-retry", dest="or_retry", action="store_false",
-                      help="when no session holds every word, print nothing rather than search again for any of them "
-                      "(a query with OR or NOT is never searched again)")
-    find.add_argument("--robot-format", choices=("json", "jsonl", "compact", "sessions"))
-    find.add_argument("--robot-meta", action="store_true", help="add _meta with elapsed_ms")
+    find.add_argument(
+        "--agent", action="append", choices=sorted(PARSERS), help="repeatable"
+    )
+    find.add_argument(
+        "--workspace",
+        action="append",
+        help="only sessions whose working directory contains this text; repeatable",
+    )
+    find.add_argument(
+        "--days", type=int, help="only sessions active in the last N days"
+    )
+    find.add_argument(
+        "--today", action="store_true", help="only sessions active today (UTC)"
+    )
+    find.add_argument(
+        "--yesterday", action="store_true", help="only sessions active yesterday (UTC)"
+    )
+    find.add_argument(
+        "--week", action="store_true", help="only sessions active in the last 7 days"
+    )
+    find.add_argument(
+        "--since",
+        help="only sessions active on or after this: YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS (UTC), "
+        "now, today, yesterday, or an offset -7d -24h -30m -1w",
+    )
+    find.add_argument(
+        "--until", help="only sessions that began on or before this (same forms)"
+    )
+    find.add_argument(
+        "--aggregate",
+        help="bucket counts over every match: agent,workspace,date,match_type",
+    )
+    find.add_argument(
+        "--explain", action="store_true", help="add the parsed query to the output"
+    )
+    find.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="parse and describe the query; search nothing",
+    )
+    find.add_argument(
+        "--fields", help="JSON hit fields, comma-separated, or minimal / summary"
+    )
+    find.add_argument(
+        "--max-content-length",
+        type=int,
+        help="cut each preview to N characters, '...' at the end",
+    )
+    find.add_argument(
+        "--highlight",
+        action="store_true",
+        help="mark query terms in each preview with **",
+    )
+    find.add_argument(
+        "--timeout",
+        type=int,
+        default=120000,
+        help="milliseconds (default 120000, 0: none); at the limit the hits found so far are printed",
+    )
+    find.add_argument(
+        "--sessions-from",
+        help="only hits in the files or sessions listed in this file ('-': stdin)",
+    )
+    find.add_argument(
+        "--exclude-session",
+        action="append",
+        help="leave out this session's hits; repeatable",
+    )
+    find.add_argument(
+        "--keep-own-session",
+        action="store_true",
+        help="keep the hits of the session named by CLAUDE_CODE_SESSION_ID, which are left out by default",
+    )
+    find.add_argument(
+        "--no-or-retry",
+        dest="or_retry",
+        action="store_false",
+        help="when no session holds every word, print nothing rather than search again for any of them "
+        "(a query with OR or NOT is never searched again)",
+    )
+    find.add_argument(
+        "--robot-format", choices=("json", "jsonl", "compact", "sessions")
+    )
+    find.add_argument(
+        "--robot-meta", action="store_true", help="add _meta with elapsed_ms"
+    )
     find.add_argument("--request-id", help="echoed in _meta")
-    find.add_argument("--no-redact", action="store_true", help="print credentials in previews as they were written")
+    find.add_argument(
+        "--no-redact",
+        action="store_true",
+        help="print credentials in previews as they were written",
+    )
     view = sub.add_parser("show", help="print the transcript around a hit")
     view.add_argument("ref", help="a hit's ref: <agent>/<key>:<line>")
-    view.add_argument("--context", type=int, default=2, help="transcript lines before and after")
-    view.add_argument("--max-chars", type=int, default=4000, help="characters printed per block")
-    view.add_argument("--no-redact", action="store_true", help="print credentials as they were written")
-    report = sub.add_parser("status", help="what is indexed, what is waiting, the last run")
+    view.add_argument(
+        "--context", type=int, default=2, help="transcript lines before and after"
+    )
+    view.add_argument(
+        "--max-chars", type=int, default=4000, help="characters printed per block"
+    )
+    view.add_argument(
+        "--no-redact",
+        action="store_true",
+        help="print credentials as they were written",
+    )
+    report = sub.add_parser(
+        "status", help="what is indexed, what is waiting, the last run"
+    )
     report.add_argument("--json", action="store_true")
     return parser
 
 
 def hyphen_values(argv: list) -> list:
     """`--since -7d` as `--since=-7d`: argparse takes a dash-led word for an option, and the relative offsets lead with one."""
-    out = []
+    out: list[str] = []
     for i, word in enumerate(argv):
         if i and argv[i - 1] in ("--since", "--until") and word.startswith("-"):
             out[-1] = f"{argv[i - 1]}={word}"
@@ -1468,13 +2525,15 @@ def hyphen_values(argv: list) -> list:
     return out
 
 
-def main(argv: Optional[list] = None) -> int:
-    args = build_parser().parse_args(hyphen_values(list(sys.argv[1:] if argv is None else argv)))
+def main(argv: list | None = None) -> int:
+    args = build_parser().parse_args(
+        hyphen_values(list(sys.argv[1:] if argv is None else argv))
+    )
     archive = load_archive()
     if archive.ZSTD is None:
         log("zstd is not on PATH; install it (apt install zstd, brew install zstd)")
         return 3
-    os.umask(0o077)            # the index holds transcript text; it is private to its owner
+    os.umask(0o077)  # the index holds transcript text; it is private to its owner
     store = args.store or archive.default_store()
     folder = args.index or default_index()
     backend = args.backend or os.environ.get("SESSION_SEARCH_BACKEND") or BACKEND_SCRIPT
@@ -1500,15 +2559,21 @@ def main(argv: Optional[list] = None) -> int:
             return 0
         except BackendError as error:
             if index.stale():
-                log(f"the index at {folder} is in a format this version does not read; "
-                    "`session-search.py index` builds it again from the archive")
+                log(
+                    f"the index at {folder} is in a format this version does not read; "
+                    "`session-search.py index` builds it again from the archive"
+                )
             else:
                 log(str(error))
             return 1
         finally:
             index.close()
     os.makedirs(folder, mode=0o700, exist_ok=True)
-    lock = os.open(os.path.join(folder, "lock"), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    lock = os.open(
+        os.path.join(folder, "lock"),
+        os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+    )
     try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1516,12 +2581,22 @@ def main(argv: Optional[list] = None) -> int:
             log("another index run holds the lock; nothing to do")
             return 0
         index = Index(folder, backend)
-        indexer = Indexer(archive, store, index, args.max_seconds, args.max_bytes, args.batch_bytes,
-                          args.min_free_bytes, shlex.split(args.busy_check))
+        indexer = Indexer(
+            archive,
+            store,
+            index,
+            args.max_seconds,
+            args.max_bytes,
+            args.batch_bytes,
+            args.min_free_bytes,
+            shlex.split(args.busy_check),
+        )
         try:
             summary = indexer.run()
         except BackendError as error:
-            log(f"{error}; the next run takes the half-applied batch out and indexes it again")
+            log(
+                f"{error}; the next run takes the half-applied batch out and indexes it again"
+            )
             return 1
         finally:
             indexer.close()
@@ -1531,8 +2606,18 @@ def main(argv: Optional[list] = None) -> int:
     if args.json:
         print(json.dumps(summary, sort_keys=True))
     else:
-        print("session-search: " + " ".join(f"{name}={value}" for name, value in summary.items()))
-    return 1 if summary["store_errors"] or summary["low_disk"] or summary["shrank"] else 0
+        print(
+            "session-search: "
+            + " ".join(f"{name}={value}" for name, value in summary.items())
+        )
+    return (
+        1
+        if summary["store_errors"]
+        or summary["card_errors"]
+        or summary["low_disk"]
+        or summary["shrank"]
+        else 0
+    )
 
 
 if __name__ == "__main__":
