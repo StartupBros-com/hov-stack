@@ -203,7 +203,7 @@ shown with `open-deliverable` and 2 were written with a page-writing skill loade
 
 **Blocks.** A Markdown page can be built from ready-made parts, written as fenced code blocks
 whose first word names the part: `stats`, `bars`, `trend`, `range`, `meter`, `timeline`,
-`table`, `flow`, `fanin`, `verdict`, `compare`, `ask`, `svg` and `fold`. `open-deliverable --kit` prints the list with one example
+`table`, `flow`, `fanin`, `graph`, `media`, `verdict`, `compare`, `ask`, `svg` and `fold`. `open-deliverable --kit` prints the list with one example
 (`lib/deliverable-blocks.txt`). Two skills build pages from them: `/big-picture`, and `/show-me`
 when the page it would write is about data rather than how a product looks. A page that uses one is drawn as a designed page: each
 second-level heading becomes a card, the title is set large, and the outline is dropped. On
@@ -224,6 +224,13 @@ rank; `timeline` shows dated events rather than undated steps. `table` adds stat
 tones without counting as a picture or escaping the table limits. Multi-series charts include
 an expandable data table. The kit gives their syntax; [the fictional data-page example](../docs/examples/deliverable-data.md)
 can be opened with `open-deliverable docs/examples/deliverable-data.md` from the checkout.
+
+`graph` draws small directed acyclic graphs from edges, with a bounded subset of Mermaid-style
+flowchart syntax. It is not the Mermaid library: unsupported syntax and cycles stay visible as
+source with a diagnostic, and existing `mermaid` fences still show source. `media` arranges
+captioned local images in a grid. Local video and audio are explicit file links, not embedded
+players. The page's policy is unchanged: no scripts, network resources or inline media playback.
+The [diagram example](../docs/examples/deliverable-diagrams.md) demonstrates the graph syntax.
 
 Series colours are separate from status colours, in a fixed violet, berry, blue, sky order.
 The light palette (`#986bf6,#941f6d,#1e55a4,#299abe`, surface `#ffffff`) and dark palette
