@@ -103,10 +103,12 @@ import contextlib
 import fcntl
 import hashlib
 import importlib.util
+import io
 import json
 import logging
 import os
 import re
+import selectors
 import shlex
 import shutil
 import signal
@@ -671,6 +673,9 @@ class Index:
     def __init__(self, folder: str, backend: str, readonly: bool = False):
         self.timed_out = False
         self.card_fallback = False
+        self.backend_line: Callable[[str], None] | None = None
+        self.backend_output: str | None = None
+        self.backend_lines = 0
         self.query_deadline: float | None = None
         self.folder = folder
         self.backend_dir = os.path.join(folder, "backend")
@@ -747,6 +752,8 @@ class Index:
         """Backend stdout. With `timeout` (seconds) a backend still running then is killed and what it had printed
         is returned, with `self.timed_out` set; its stderr is kept in `self.last_stderr`."""
         self.timed_out = False
+        if self.backend_line is not None:
+            return self.stream_backend(args, timeout)
         try:
             done = subprocess.run(
                 [sys.executable, "-I", self.backend_path, *args],
@@ -763,6 +770,94 @@ class Index:
             detail = done.stderr.decode("utf-8", "replace").strip()[-400:]
             raise BackendError(f"backend {args[0]} exited {done.returncode}: {detail}")
         return done.stdout.decode("utf-8", "replace")
+
+    def stream_backend(self, args: tuple[str, ...], timeout: float | None) -> str:
+        """Consume complete query lines while draining both pipes within the budget."""
+        deadline = self.query_deadline
+        if timeout is not None:
+            call_deadline = time.monotonic() + timeout
+            deadline = (
+                min(deadline, call_deadline) if deadline is not None else call_deadline
+            )
+        output, errors, pending = bytearray(), bytearray(), bytearray()
+        scanned = 0
+        with (
+            subprocess.Popen(
+                [sys.executable, "-I", self.backend_path, *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            ) as proc,
+            selectors.DefaultSelector() as selector,
+        ):
+            assert proc.stdout is not None and proc.stderr is not None
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            selector.register(proc.stderr, selectors.EVENT_READ)
+            try:
+                while selector.get_map():
+                    remaining = (
+                        None if deadline is None else deadline - time.monotonic()
+                    )
+                    if remaining is not None and remaining <= 0:
+                        self.timed_out = True
+                        break
+                    for key, _ in selector.select(remaining):
+                        chunk = os.read(key.fd, 65536)
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                            continue
+                        if key.fileobj is proc.stderr:
+                            errors.extend(chunk)
+                            continue
+                        output.extend(chunk)
+                        pending.extend(chunk)
+                        start = 0
+                        while (end := pending.find(b"\n", scanned)) >= 0:
+                            if deadline is not None and time.monotonic() >= deadline:
+                                self.timed_out = True
+                                break
+                            assert self.backend_line is not None
+                            line = pending[start:end].decode("utf-8", "replace")
+                            self.backend_lines += bool(line.strip())
+                            self.backend_line(line)
+                            start = scanned = end + 1
+                            if self.timed_out:
+                                break
+                        del pending[:start]
+                        scanned = len(pending)
+                        if self.timed_out:
+                            break
+                    if self.timed_out:
+                        break
+                if not self.timed_out:
+                    try:
+                        proc.wait(
+                            timeout=None
+                            if deadline is None
+                            else max(0, deadline - time.monotonic())
+                        )
+                    except subprocess.TimeoutExpired:
+                        self.timed_out = True
+                if not self.timed_out and pending:
+                    # Successful EOF may terminate a JSON line without a newline.
+                    assert self.backend_line is not None
+                    line = pending.decode("utf-8", "replace")
+                    self.backend_lines += bool(line.strip())
+                    self.backend_line(line)
+            finally:
+                # Kill the group too: descendants may still hold either pipe open.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                tail, stderr = proc.communicate()
+                output.extend(tail)
+                errors.extend(stderr)
+            self.last_stderr = errors.decode("utf-8", "replace")
+            if not self.timed_out and proc.returncode != 0:
+                raise BackendError(
+                    f"backend {args[0]} exited {proc.returncode}: {self.last_stderr.strip()[-400:]}"
+                )
+        self.backend_output = output.decode("utf-8", "replace")
+        return self.backend_output
 
     def remove_files(self, files: list) -> None:
         if not files or self.backend_empty():
@@ -1202,33 +1297,13 @@ class Indexer:
         if self.cards.status() in ("usable", "unavailable"):
             # Unavailable includes a legacy index whose readiness scan was deferred.
             return
-        todo = []
-        missing = {
-            row[0]
-            for row in self.index.db.execute(
-                "SELECT s.file FROM streams s LEFT JOIN file_cards c ON c.file=s.file "
-                "AND c.store_off=s.store_off AND c.content_off=s.content_off AND c.guard=s.guard "
-                "WHERE c.file IS NULL"
-            )
-        }
-        if not missing:
-            return
-        for (
-            stream_id,
-            agent,
-            key,
-            version,
-            _content,
-            _store,
-            broken,
-        ) in self.archive_rows():
-            if broken or not indexed(agent, key):
-                continue
-            cursor = self.index.cursor(file_name(agent, key, version))
-            if cursor is not None and cursor.file in missing:
-                todo.append((stream_id, cursor))
-        self.n["card_waiting"] = len(todo)
-        for position, (stream_id, cursor) in enumerate(todo):
+        # Completion counters are constant-time, so even blocked runs can report
+        # outstanding cards without scanning the corpus or loading carries.
+        self.n["card_waiting"] = self.index.db.execute(
+            "SELECT dirty FROM card_completion WHERE id=1"
+        ).fetchone()[0]
+
+        def admitted() -> bool:
             over_time = (
                 self.max_seconds and time.monotonic() - started >= self.max_seconds
             )
@@ -1237,21 +1312,59 @@ class Indexer:
                 and self.n["bytes_decoded"] + self.n["card_bytes_decoded"]
                 >= self.max_bytes
             )
-            if (
-                over_time
-                or over_bytes
-                or self.n["busy"]
-                or self.n["low_disk"]
-                or self.low_disk()
-            ):
-                self.n["card_deferred"] = len(todo) - position
-                self.n["low_disk"] = int(self.low_disk())
-                break
+            if over_time or over_bytes or self.n["busy"] or self.n["low_disk"]:
+                return False
+            if self.low_disk():
+                self.n["low_disk"] = 1
+                return False
             if self.busy():
                 self.n["busy"] = 1
+                return False
+            return True
+
+        def defer() -> None:
+            self.n["card_deferred"] = self.n["card_waiting"]
+
+        if not admitted():
+            defer()
+            return
+        missing = set()
+        for (file,) in self.index.db.execute(
+            "SELECT s.file FROM streams s LEFT JOIN file_cards c ON c.file=s.file "
+            "AND c.store_off=s.store_off AND c.content_off=s.content_off AND c.guard=s.guard "
+            "WHERE c.file IS NULL"
+        ):
+            if not admitted():
+                defer()
+                return
+            missing.add(file)
+        if not missing:
+            self.n["card_waiting"] = 0
+            return
+        todo = []
+        if not admitted():
+            defer()
+            return
+        for stream_id, agent, key, version, _, _, broken in self.archive_rows():
+            if not admitted():
+                defer()
+                return
+            file = file_name(agent, key, version)
+            if not broken and indexed(agent, key) and file in missing:
+                todo.append((stream_id, file))
+        self.n["card_waiting"] = len(todo)
+        for position, (stream_id, file) in enumerate(todo):
+            if not admitted():
                 self.n["card_deferred"] = len(todo) - position
                 break
-            self.backfill_card(stream_id, cursor)
+            cursor = self.index.cursor(file)
+            if cursor is not None:
+                if not admitted():
+                    self.n["card_deferred"] = len(todo) - position
+                    break
+                self.backfill_card(stream_id, cursor)
+            # Do not retain the previous carry while loading the next stream.
+            del cursor
 
     def backfill_card(self, stream_id: int, cursor: Cursor) -> None:
         path = self.store.path_for(cursor.agent, cursor.key, cursor.version)
@@ -1630,60 +1743,95 @@ def collect(index: Index, args, flt: Filter, need: int, deadline: float | None) 
         ask += flt.excluded_slots(index, by_file, need * (OVERFETCH - 1))
     else:
         ask = BIG_ASK
+    hits: list[dict] = []
+    previous: list[dict] = []
+
+    def consume(line: str) -> None:
+        if need and len(hits) >= need:
+            return
+        if deadline is not None and time.monotonic() >= deadline:
+            index.timed_out = True
+            return
+        try:
+            found = json.loads(line)
+            file, line_no, block = found["id"].rsplit(":", 2)
+            line_number, block_number = int(line_no), int(block)
+            session = found["session"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return  # malformed or truncated backend line
+        cursor = index.cursor(file)
+        if deadline is not None and time.monotonic() >= deadline:
+            index.timed_out = True
+            return
+        if cursor is None or not flt.passes(cursor, file, session):
+            return
+        hits.append(
+            {
+                "session": session,
+                "agent": cursor.agent,
+                "workspace": cursor.cwd,
+                "ref": f"{file}:{line_no}",
+                "file": file,
+                "stream": cursor.key,
+                "version": cursor.version,
+                "line": line_number,
+                "block": block_number,
+                "last_active": iso(cursor.last_ts),
+                "preview": found.get("preview", ""),
+            }
+        )
+
     while True:
         if deadline is not None and time.monotonic() >= deadline:
             index.timed_out = True
-            return []
+            return previous
         remaining = (
             None if deadline is None else max(0.001, deadline - time.monotonic())
         )
-        raw = index.run_backend(
-            "query",
-            index.backend_dir,
-            str(ask),
-            args.query,
-            *grouping,
-            timeout=remaining,
-        )
-        lines = [line for line in raw.splitlines() if line.strip()]
-        hits: list[dict] = []
-        for line in lines:
-            if deadline is not None and time.monotonic() >= deadline:
-                index.timed_out = True
-                return hits
-            try:
-                found = json.loads(line)
-            except ValueError:
-                continue  # the line a killed backend was printing
-            file, line_no, block = found["id"].rsplit(":", 2)
-            cursor = index.cursor(file)
-            if cursor is None or not flt.passes(cursor, file, found["session"]):
-                continue
-            hits.append(
-                {
-                    "session": found["session"],
-                    "agent": cursor.agent,
-                    "workspace": cursor.cwd,
-                    "ref": f"{file}:{line_no}",
-                    "file": file,
-                    "stream": cursor.key,
-                    "version": cursor.version,
-                    "line": int(line_no),
-                    "block": int(block),
-                    "last_active": iso(cursor.last_ts),
-                    "preview": found.get("preview", ""),
-                }
+        hits = []
+        index.backend_output = None
+        index.backend_lines = 0
+        index.backend_line = consume
+        try:
+            raw = index.run_backend(
+                "query",
+                index.backend_dir,
+                str(ask),
+                args.query,
+                *grouping,
+                timeout=remaining,
             )
-            if need and len(hits) >= need:
-                break
-        if (
-            index.timed_out
-            or not need
-            or len(hits) >= need
-            or len(lines) < ask
-            or ask >= BIG_ASK
-        ):
+        except sqlite3.OperationalError:
+            if deadline is None or time.monotonic() < deadline:
+                raise
+            index.timed_out = True
+        else:
+            # Wrappers may replace stdout; keep that established seam, without
+            # parsing or loading cursors twice on the ordinary streaming path.
+            if raw is not index.backend_output and (
+                deadline is None or time.monotonic() < deadline
+            ):
+                hits = []
+                index.backend_lines = 0
+                for line in io.StringIO(raw):
+                    index.backend_lines += bool(line.strip())
+                    consume(line)
+                    if (deadline is not None and time.monotonic() >= deadline) or (
+                        need and len(hits) >= need
+                    ):
+                        break
+        finally:
+            index.backend_line = None
+            index.backend_output = None
+        if deadline is not None and time.monotonic() >= deadline:
+            index.timed_out = True
+        if index.timed_out:
+            # Every attempt is a longer prefix of the same ranking. Keep the
+            # longest eligible prefix admitted before expiry, including prior attempts.
+            return hits if len(hits) >= len(previous) else previous
+        if not need or len(hits) >= need or index.backend_lines < ask or ask >= BIG_ASK:
             return hits
+        previous = hits
         ask = min(BIG_ASK, ask * 4)
 
 
@@ -1698,6 +1846,7 @@ def ordered_collect(
         return deadline is not None and time.monotonic() >= deadline
 
     usable = False
+    revision = None
     if (
         args.group_by == "file"
         and wanted != "baseline"
@@ -1706,9 +1855,18 @@ def ordered_collect(
         try:
             index.query_wait()
             usable = cards.status() == "usable"
+            if usable:
+                revision = index.db.execute(
+                    "SELECT revision FROM card_meta WHERE id=1"
+                ).fetchone()[0]
         except sqlite3.DatabaseError:
             pass
     use_cards = args.group_by == "file" and wanted != "baseline" and usable
+    if use_cards:
+        if wanted == "card" and getattr(args, "_card_revision", revision) != revision:
+            index.card_fallback = True
+            return []  # Never apply an old offset to a changed card order.
+        args._card_revision = revision
     try:
         hits = collect(
             index, args, flt, max(120, need) if use_cards and need else need, deadline
@@ -1845,6 +2003,9 @@ def search_snapshot(index: Index, args, deadline: float | None) -> int:
     if args._order not in ("auto", "baseline", "card"):
         raise SystemExit("session-search: invalid cursor order")
     chained_card = args._order == "card"
+    # Older public cursors lack a revision; retain their existing behavior.
+    if chained_card and "card_revision" in payload:
+        args._card_revision = payload["card_revision"]
     retry_of = None
     if (
         payload.get("or_retry_of")
@@ -1912,6 +2073,7 @@ def search_snapshot(index: Index, args, deadline: float | None) -> int:
         and retry_of is None
         and not offset
         and not index.timed_out
+        and not (chained_card and index.card_fallback)
     ):
         relaxed = or_query(expl or explanation(index, args.query))
         if relaxed:
@@ -1935,6 +2097,8 @@ def search_snapshot(index: Index, args, deadline: float | None) -> int:
         more = False
     if more:
         state = {"offset": offset + limit, "limit": limit, "order": args._order}
+        if args._order == "card":
+            state["card_revision"] = args._card_revision
         if retry_of is not None:
             state.update(query=args.query, or_retry_of=retry_of)
         result["next_cursor"] = (

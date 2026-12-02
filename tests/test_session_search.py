@@ -33,6 +33,7 @@ import tempfile
 import time
 import tracemalloc
 import unittest
+import weakref
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -680,6 +681,47 @@ class CardIntegrationTests(Case):
             {"cat": 1, "singleton": 1, "dog": 1},
         )
         self.assertEqual(index.db.execute("SELECT n FROM card_meta").fetchone()[0], 1)
+
+    def test_blocked_backfill_does_not_load_corpus_carries(self):
+        for i in range(30):
+            self.put(f"proj/legacy-{i}.jsonl", say("heron") + b"x" * 100000)
+        self.capture()
+        self.run_index()
+        self.erase_cards()
+        real = S.Index.cursor
+        loaded = []
+
+        def cursor(index, file):
+            loaded.append(file)
+            return real(index, file)
+
+        with mock.patch.object(S.Index, "cursor", cursor):
+            summary = self.run_index(min_free=1 << 62)
+        self.assertEqual(summary["card_backfilled"], 0)
+        self.assertEqual(loaded, [])
+        self.assertEqual(summary["card_waiting"], 30)
+        self.assertEqual(summary["card_deferred"], 30)
+
+        references: list[weakref.ReferenceType[Any]] = []
+
+        def one_cursor(index, file):
+            self.assertFalse(any(ref() is not None for ref in references))
+            value = real(index, file)
+            self.assertIsNotNone(value)
+            references.append(weakref.ref(value))
+            return value
+
+        calls, ledger = self.calls(), self.ledger()
+        with mock.patch.object(S.Index, "cursor", one_cursor):
+            summary = self.run_index(max_bytes=1)
+        self.assertEqual((summary["card_backfilled"], summary["card_deferred"]), (1, 29))
+        self.assertEqual(len(references), 1)
+        self.assertEqual(summary["card_bytes_decoded"], len(say("heron")) + 100000)
+        with mock.patch.object(S.Index, "cursor", one_cursor):
+            summary = self.run_index()
+        self.assertEqual(summary["card_backfilled"], 29)
+        self.assertEqual(len(references), 30)
+        self.assertEqual((self.calls(), self.ledger()), (calls, ledger))
 
     def test_backfill_busy_disk_and_time_admission(self):
         self.put("proj/" + U1 + ".jsonl", say("first"))

@@ -943,6 +943,222 @@ class FileCardOrderTests(unittest.TestCase):
     def refs(result):
         return [h["ref"] for h in result["hits"]]
 
+    def test_card_only_revision_requires_restart(self):
+        with tempfile.TemporaryDirectory(prefix="card-revision-") as tmp:
+            source = Path(tmp, "source")
+            store = str(Path(tmp, "store"))
+            target = str(Path(tmp, "index"))
+            shutil.copytree(self.source, source)
+            shutil.copytree(self.store, store)
+            shutil.copytree(self.index_dir, target)
+            with mock.patch.object(self.__class__, "index_dir", target):
+                first = self.query("--limit", "10")
+                with Path(source, "120.jsonl").open("a") as fh:
+                    fh.write(
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "heron " * 100,
+                                },
+                            }
+                        )
+                    )
+                archive = A.Archive(store, [A.Root("claude", str(source), 0)])
+                try:
+                    archive.capture()
+                finally:
+                    archive.close()
+                with mock.patch.object(self.__class__, "store", store):
+                    code, out, err = self.cli(
+                        "index", "--json", "--max-seconds", "0", "--max-bytes", "0"
+                    )
+                self.assertEqual(code, 0, err)
+                summary = json.loads(out)
+                self.assertEqual((summary["docs"], summary["backend_calls"]), (0, 0))
+                page = self.query("--cursor", first["next_cursor"])
+                self.assertTrue(page.get("ranking_unavailable"), page)
+                self.assertNotIn("next_cursor", page)
+                self.assertEqual(page["hits"], [])
+                self.assertIn("first page", page["error"])
+                state = json.loads(
+                    S.base64.urlsafe_b64decode(first["next_cursor"] + "==")
+                )
+                self.assertIn("card_revision", state)
+                del state["card_revision"]
+                legacy = S.base64.urlsafe_b64encode(json.dumps(state).encode()).decode()
+                old_page = self.query("--cursor", legacy)
+                self.assertNotIn("ranking_unavailable", old_page)
+                self.assertEqual(len(old_page["hits"]), 10)
+
+    def test_flushed_timeout_hits_survive_with_filters_and_no_scoring(self):
+        with tempfile.TemporaryDirectory(prefix="card-timeout-") as tmp:
+            backend = Path(tmp, "backend.py")
+            calls = Path(tmp, "calls")
+            backend.write_text(
+                "import json, sys, time\n"
+                f"with open({str(calls)!r}, 'a') as fh: fh.write(sys.argv[1] + '\\n')\n"
+                "for i in (136, 135):\n"
+                " print(json.dumps({'id': 'claude' + '/%03d.jsonl:1:0' % i, "
+                "'session': 'claude' + '/%03d' % i, 'preview': 'heron'}), flush=True)\n"
+                "print('{broken', flush=True)\n"
+                "print('{', end='', flush=True)\n"
+                "time.sleep(10)\n"
+            )
+            keep = Path(tmp, "keep")
+            keep.write_text("claude" + "/135.jsonl\n")
+            for grouping in ("session", "file"):
+                with (
+                    self.subTest(grouping=grouping),
+                    mock.patch.object(
+                        S.CARDS.Store,
+                        "scores",
+                        side_effect=AssertionError("late scoring"),
+                    ),
+                ):
+                    started = time.monotonic()
+                    code, out, err = self.cli(
+                        "--backend",
+                        str(backend),
+                        "search",
+                        "heron absent",
+                        "--group-by",
+                        grouping,
+                        "--json",
+                        "--timeout",
+                        "100",
+                        "--sessions-from",
+                        str(keep),
+                    )
+                    self.assertEqual(code, 0, err)
+                    result = json.loads(out)
+                    self.assertTrue(result["timed_out"])
+                    self.assertEqual(self.refs(result), ["claude" + "/135.jsonl:1"])
+                    self.assertNotIn("or_retry_of", result)
+                    self.assertLess(time.monotonic() - started, 1.5)
+            self.assertEqual(calls.read_text().splitlines(), ["query", "query"])
+
+    def test_overfetch_timeout_retains_previous_eligible_hits(self):
+        with tempfile.TemporaryDirectory(prefix="overfetch-timeout-") as tmp:
+            backend = Path(tmp, "backend.py")
+            calls = Path(tmp, "calls")
+            backend.write_text(
+                "import json, sys, time\n"
+                f"with open({str(calls)!r}, 'a') as fh: fh.write(sys.argv[1] + '\\n')\n"
+                "if int(sys.argv[3]) > 20: time.sleep(10)\n"
+                "for i in range(20):\n"
+                " print(json.dumps({'id': 'claude' + '/%03d.jsonl:1:0' % i, "
+                "'session': str(i), 'preview': 'heron'}), flush=True)\n"
+            )
+            keep = Path(tmp, "keep")
+            keep.write_text("claude" + "/000.jsonl\n")
+            started = time.monotonic()
+            code, out, err = self.cli(
+                "--backend",
+                str(backend),
+                "search",
+                "heron absent",
+                "--json",
+                "--limit",
+                "1",
+                "--timeout",
+                "200",
+                "--sessions-from",
+                str(keep),
+            )
+            self.assertEqual(code, 0, err)
+            result = json.loads(out)
+            self.assertTrue(result["timed_out"])
+            self.assertEqual(self.refs(result), ["claude" + "/000.jsonl:1"])
+            self.assertEqual(calls.read_text().splitlines(), ["query", "query"])
+            self.assertNotIn("or_retry_of", result)
+            self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_successful_backend_accepts_final_json_without_newline(self):
+        with tempfile.TemporaryDirectory(prefix="query-final-json-") as tmp:
+            backend = Path(tmp, "backend.py")
+            backend.write_text(
+                "import json, sys\n"
+                "sys.stdout.write(json.dumps({'id': 'claude' + '/135.jsonl:1:0', "
+                "'session': '135', 'preview': 'heron'}))\n"
+            )
+            for grouping in ("session", "file"):
+                with self.subTest(grouping=grouping):
+                    code, out, err = self.cli(
+                        "--backend",
+                        str(backend),
+                        "search",
+                        "heron",
+                        "--json",
+                        "--group-by",
+                        grouping,
+                        "--timeout",
+                        "2000",
+                        "--no-or-retry",
+                    )
+                    self.assertEqual(code, 0, err)
+                    result = json.loads(out)
+                    self.assertFalse(result.get("timed_out"))
+                    self.assertEqual(self.refs(result), ["claude" + "/135.jsonl:1"])
+
+    def test_streaming_drains_pipes_once_and_reaps_descendants(self):
+        with tempfile.TemporaryDirectory(prefix="query-drain-") as tmp:
+            backend = Path(tmp, "backend.py")
+            child_pid = Path(tmp, "child")
+            backend.write_text(
+                "import json, subprocess, sys\n"
+                "sys.stderr.write('x' * 200000); sys.stderr.flush()\n"
+                "for i in range(137):\n"
+                " print(json.dumps({'id': 'claude' + '/%03d.jsonl:1:0' % i, "
+                "'session': str(i), 'preview': 'heron'}), flush=True)\n"
+            )
+            loaded = []
+            real = S.Index.cursor
+
+            def cursor(index, file):
+                loaded.append(file)
+                return real(index, file)
+
+            with mock.patch.object(S.Index, "cursor", cursor):
+                code, out, err = self.cli(
+                    "--backend",
+                    str(backend),
+                    "search",
+                    "heron",
+                    "--json",
+                    "--limit",
+                    "0",
+                    "--timeout",
+                    "2000",
+                )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(json.loads(out)["hits"]), 137)
+            self.assertEqual(len(loaded), 137)
+            self.assertEqual(len(set(loaded)), 137)
+            backend.write_text(
+                "import subprocess, sys, time\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])\n"
+                f"with open({str(child_pid)!r}, 'w') as fh: fh.write(str(child.pid))\n"
+                "time.sleep(10)\n"
+            )
+            started = time.monotonic()
+            code, out, err = self.cli(
+                "--backend",
+                str(backend),
+                "search",
+                "heron",
+                "--json",
+                "--timeout",
+                "100",
+            )
+            self.assertEqual(code, 0, err)
+            self.assertTrue(json.loads(out)["timed_out"])
+            self.assertLess(time.monotonic() - started, 1.5)
+            # A killed grandchild may briefly remain a zombie awaiting init.
+            status = Path("/proc", child_pid.read_text(), "stat")
+            self.assertTrue(not status.exists() or status.read_text().split()[2] == "Z")
+
     def test_full_order_promotion_tail_pages_offsets_and_legacy_cursor(self):
         full = self.query("--limit", "0")
         refs = self.refs(full)
