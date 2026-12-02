@@ -498,6 +498,29 @@ MD
   # The path of the source is a footnote on a designed page and stays on top of a plain one.
   has "$shapes" '<footer class="source-bar">' && lacks "$shapes" '<header class="source-bar">' && ok || bad "a designed page kept the path bar on top"
   has "$plain" '<header class="source-bar">' && lacks "$plain" '<footer class="source-bar">' && ok || bad "a plain page lost the path bar on top"
+  cat > "$tmp/heading-pipes.md" <<'MD'
+# Pipe examples
+
+~~~stats
+12 | tests
+~~~
+
+## good: Use `a|b` as a label.
+
+## good: Use a \| b as text.
+
+## good: See [A | B](#link-target)
+
+## good: Use `a|b` | The actual heading.
+MD
+  node "$RENDER" "$tmp/heading-pipes.md" "$tmp/heading-pipes.html" || bad "heading pipes page did not render"
+  pipes=$(cat "$tmp/heading-pipes.html")
+  has "$pipes" '<h2 id="good-use-ab-as-a-label">good: Use <code>a|b</code> as a label.</h2>' && ok || bad "a code span split the heading"
+  has "$pipes" '<h2 id="good-use-a-b-as-text">good: Use a | b as text.</h2>' && ok || bad "an escaped pipe split the heading"
+  has "$pipes" '<h2 id="good-see-a-b">good: See <a href="#link-target">A | B</a></h2>' && ok || bad "a pipe in a link split the heading"
+  has "$pipes" '<p class="k-tag t-good">Use <code>a|b</code></p>
+<h2 id="the-actual-heading">The actual heading.</h2>' && ok || bad "a later plain separator was not used"
+
   # Counted by hand: 5 tag words and 4 lead words before the drawing; then 9 in the captions,
   # 4 + 5 in the heading, 10 in the stats, 5 in the panel (its drawing's markup is not read),
   # 7 in the list, 16 in the fanin. The tone words are not counted.
