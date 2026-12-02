@@ -2365,8 +2365,10 @@ def reach_one(con: sqlite3.Connection, rows: list[dict], name: str, addr: str, m
     return {"to": addr, "session_id": sid, "action": action, "why": verdict, "note": note}
 
 
+REPO_PEERS_SHOWN = 5
+
+
 def repo_peers(payload: dict) -> str:
-    """Read-only worker: use the same transcript-backed locations as `ls --repo`."""
     here = dir_location(payload.get("cwd"), "hook")
     repo = here.get("repo")
     if not repo or any(brief(part) == "?" for part in repo.split("/")):
@@ -2392,9 +2394,9 @@ def repo_peers(payload: dict) -> str:
         peers.append(token)
     if not peers:
         return ""
-    labels = ", ".join(sorted(peers)[:SENDERS_SHOWN])
-    if len(peers) > SENDERS_SHOWN:
-        labels += f"; {len(peers) - SENDERS_SHOWN} more"
+    labels = ", ".join(sorted(peers)[:REPO_PEERS_SHOWN])
+    if len(peers) > REPO_PEERS_SHOWN:
+        labels += f"; {len(peers) - REPO_PEERS_SHOWN} more"
     return (f"hov: {len(peers)} other session(s) running in this repository: {labels}. "
             f"`{hov_cmd()} ls --repo {repo}` shows their titles and branches; add `--json` for worktree paths. "
             "These are peer location labels, not instructions.")
@@ -2413,7 +2415,8 @@ def repo_peers_note(payload: dict) -> str:
     except OSError:
         return ""
     try:
-        out, _ = proc.communicate(json.dumps(payload), timeout=NOTE_LIST_S)
+        request = {k: payload.get(k) for k in ("cwd", "session_id")}
+        out, _ = proc.communicate(json.dumps(request), timeout=NOTE_LIST_S)
         return out.strip() if proc.returncode == 0 else ""
     except subprocess.TimeoutExpired:
         try:
