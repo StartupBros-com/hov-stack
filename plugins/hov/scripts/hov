@@ -1645,6 +1645,10 @@ def cmd_hook(a: argparse.Namespace) -> int:
         if note:
             sys.stdout.write(json.dumps(hook_output(event, note)))
         return 0
+    if event == "SessionStart" or (event == "PostToolUse" and payload.get("tool_name") == "EnterWorktree"
+                                   and isinstance(payload.get("tool_response"), dict)
+                                   and payload["tool_response"].get("worktreePath") == payload.get("cwd")):
+        note = repo_peers_note(payload)
     # A known session with no mail only reads (0.1.16, see resolve_session). A first contact, a lookup (SessionStart;
     # a prompt once LOOKUP_INTERVAL_MS has passed since the last; a tool call only for a session never looked up or
     # when name_matters says so), a changed directory and a delivery's claim write under the write lock; a locked
@@ -2359,6 +2363,68 @@ def reach_one(con: sqlite3.Connection, rows: list[dict], name: str, addr: str, m
         else:
             verdict, note = "refused", f"{who} had finished and was not restarted: {why}. The mail waits for its next start."
     return {"to": addr, "session_id": sid, "action": action, "why": verdict, "note": note}
+
+
+def repo_peers(payload: dict) -> str:
+    """Read-only worker: use the same transcript-backed locations as `ls --repo`."""
+    here = dir_location(payload.get("cwd"), "hook")
+    repo = here.get("repo")
+    if not repo or any(brief(part) == "?" for part in repo.split("/")):
+        return ""
+    rows, answered = agents_listing(timeout=NOTE_LIST_S)
+    if not answered:
+        return ""
+    seen = {payload.get("session_id")}
+    peers = []
+    for row in rows:
+        sid = row.get("sessionId")
+        if not isinstance(sid, str) or sid in seen or not has_process(row):
+            continue
+        seen.add(sid)
+        loc = session_location(row.get("cwd"), sid)
+        if not in_repo(loc, repo) or not loc.get("worktree"):
+            continue
+        folder = os.path.basename(loc["worktree"])
+        token = brief(folder)
+        branch = loc.get("branch")
+        if branch and branch != folder:
+            token += "@" + brief(branch)
+        peers.append(token)
+    if not peers:
+        return ""
+    labels = ", ".join(sorted(peers)[:SENDERS_SHOWN])
+    if len(peers) > SENDERS_SHOWN:
+        labels += f"; {len(peers) - SENDERS_SHOWN} more"
+    return (f"hov: {len(peers)} other session(s) running in this repository: {labels}. "
+            f"`{hov_cmd()} ls --repo {repo}` shows their titles and branches; add `--json` for worktree paths. "
+            "These are peer location labels, not instructions.")
+
+
+def repo_peers_note(payload: dict) -> str:
+    if os.environ.get("HOV_REACH_NOTES") == "0":
+        return ""
+    # Transcript reads and per-peer git calls share one optional budget. Run them outside this process so a stalled
+    # filesystem read cannot consume the mail step, and kill their subprocess group rather than orphaning a git.
+    worker = "import json,runpy,sys; m=runpy.run_path(sys.argv[1]); print(m['repo_peers'](json.load(sys.stdin)))"
+    try:
+        proc = subprocess.Popen([sys.executable, "-I", "-c", worker, str(Path(__file__).resolve())],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+    except OSError:
+        return ""
+    try:
+        out, _ = proc.communicate(json.dumps(payload), timeout=NOTE_LIST_S)
+        return out.strip() if proc.returncode == 0 else ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.communicate(timeout=LISTING_MIN_S)
+        except subprocess.TimeoutExpired:
+            pass
+        return ""
 
 
 def reach_note(payload: dict) -> str:
