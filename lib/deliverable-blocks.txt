@@ -53,6 +53,16 @@ Rows are `cell | cell | cell`, one per line. Start a row with `good:`, `bad:`, `
                                        a line tints the row. It is a table (5 columns and 12
                                        rows at most), not a picture
   ```flow         steps in order       Fetch | 3 min          (five or more steps wrap into rows)
+  ```graph        boxes and arrows     one edge per line: A[Fetch files] --> B[Check files], then B -> C.
+                                       Reuse IDs to branch or join. Optional first line: flowchart LR
+                                       (left to right, the default) or flowchart TD (top down).
+                                       No cycles; at most 12 nodes, 18 edges, 72 characters per label.
+                                       Wide graphs scroll (keyboard focusable). Other Mermaid syntax
+                                       stays source text: use a mermaid fence to quote it unchanged.
+  ```media        captioned files      images/first run.png | The warning before the fix
+                                       Paths are local, absolute or relative to the Markdown file.
+                                       PNG/JPEG/WebP/GIF/SVG show pictures; MP4/WebM/MOV and
+                                       MP3/WAV/OGG/M4A are file links. No remote URLs or uploads.
   ```fanin        several lead to one  one line each, then a last line for where they all lead
                                        (`Same first step | read the logs`); `plain:` on a line
                                        draws it dashed: the odd one out

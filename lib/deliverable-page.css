@@ -440,6 +440,16 @@ body.k-page { font-size: 19px; line-height: 1.45; }
 .k-ask b { display: block; font-size: 1.2rem; line-height: 1.15; margin-bottom: 0.25rem; }
 .k-ask span { color: var(--muted); font-size: 1rem; }
 
+.k-graph { max-width: 100%; overflow-x: auto; margin-bottom: 1.1rem; }
+.k-graph svg { display: block; max-width: none; }
+.k-graph rect { fill: var(--tint); stroke: var(--muted); }
+.k-graph path { fill: none; stroke: var(--ink); stroke-width: 2; }
+.k-graph polygon, .k-graph text { fill: var(--ink); }
+.k-graph text { text-anchor: middle; font: 14px monospace; }
+.k-media { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-bottom: 1.1rem; overflow-wrap: anywhere; }
+.k-media figure { margin: 0; }
+.k-media img { display: block; max-width: 100%; height: auto; }
+@media (max-width: 640px) { .k-media { grid-template-columns: minmax(0, 1fr); } }
 .k-svg { margin: 0 0 1.1rem; }
 .k-svg text { font-family: var(--sans); fill: var(--ink); }
 /* Captions: one equal column each, so a label sits under the point drawn at its column's middle. */

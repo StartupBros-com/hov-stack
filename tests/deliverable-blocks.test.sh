@@ -819,6 +819,64 @@ assert.equal(page.page.figures, 0);
 assert.equal(r.measureHtml(page.html).figures, 0);
 assert.equal(r.measureHtml(page.html).words, 0);
 console.log('numeric, accessible labels and nested disclosures: 8 cases passed');
+const graph = 'flowchart TD\nA[Review <draft>] --> B\nA -> C\nB -> C';
+page = draw(block('graph', graph));
+assert.deepEqual(page.page.problems, []);
+assert.equal((page.html.match(/<rect /g) || []).length, 3);
+assert.equal((page.html.match(/<polygon /g) || []).length, 3);
+assert.ok(page.html.includes('Review &lt;draft&gt;'));
+function pictures(result, n) {
+  assert.equal(result.page.figures, n);
+  assert.equal(r.measureHtml(result.html).figures, n);
+}
+pictures(page, 1);
+for (const source of ['A -> A', 'A -> B\nB -> A', 'A -> B\n<script>',
+  Array.from({length:12},(_,i)=>`N${i} -> N${i+1}`).join('\n'),
+  Array.from({length:19},(_,i)=>`A${i%5} -> B${Math.floor(i/5)}`).join('\n')]) {
+  page = draw(block('graph', source));
+  assert.ok(page.page.problems[0].startsWith('graph:'));
+  assert.ok(page.html.includes(source.replaceAll('<','&lt;').replaceAll('>','&gt;')));
+  pictures(page, 0);
+}
+const img = 'screen shot.svg', audio = process.argv[3] + '/demo.wav';
+fs.writeFileSync(process.argv[3]+'/'+img, '<svg xmlns="http://www.w3.org/2000/svg"/>');
+fs.writeFileSync(audio, '');
+const images = img+' | **Before** <script>', link = audio+' | Hear playback';
+fs.writeFileSync(file, block('media', images+'\n'+link));
+page = r.renderPage(file,'file://wsl.localhost/Linux');
+assert.deepEqual(page.page.problems, []);
+assert.ok(page.html.includes('src="file://wsl.localhost/Linux'+process.argv[3]+'/screen%20shot.svg"'));
+assert.ok(page.html.includes('alt="Before &lt;script&gt;" loading="lazy"'));
+assert.ok(page.html.includes('<strong>Before</strong> &lt;script&gt;'));
+assert.ok(page.html.includes('href="file://wsl.localhost/Linux'+audio+'">Hear playback</a>'));
+assert.ok(!/<(?:script|video|audio)\b/.test(page.html));
+assert.ok(page.html.includes(`content="default-src 'none'; img-src data: file:; style-src 'unsafe-inline'"`));
+assert.equal(page.page.words, 4);
+pictures(page, 1);
+pictures(draw(block('media', link)), 0);
+page = draw(block('media', link) + '\n' + 'word '.repeat(62));
+assert.equal(page.page.lead, 64);
+assert.equal(r.measureHtml(page.html).lead, 64);
+assert.ok(!r.verdict(page.page).ok);
+page = draw(block('compare', 'Panel\n~~~graph\nA -> B\nB -> C\n~~~\n~~~media\n' + link + '\n~~~'));
+assert.equal(page.page.words, 3);
+assert.equal(r.measureHtml(page.html).words, 3);
+const longId = 'A'.repeat(73);
+page = draw(block('graph', `${longId}[Start] -> B\n${longId} -> C`));
+assert.deepEqual(page.page.problems, []);
+pictures(page, 1);
+assert.ok(page.html.includes('tabindex="0" role="region"'));
+page = draw(block('graph', `A[${'x'.repeat(73)}] -> B`));
+assert.ok(page.page.problems.some(p => p.includes('72 characters')));
+console.log('graph/media: rendering, fallback, local paths, CSP, nesting and lead accounting passed');
+pictures(draw(block('fold Proof','~~~graph\n'+graph+'\n~~~\n~~~media\n'+images+'\n~~~')), 0);
+pictures(draw(block('compare','Panel\n~~~graph\n'+graph+'\n~~~\n~~~media\n'+images+'\n~~~')), 3);
+for (const row of ['https://site/image.png','//site/image.png','data:image/png','javascript:alert(1)','missing.png','wrong.pdf','no caption']) {
+  page = draw(block('media', images+'\n'+row+(row==='no caption'?'':' | Example')));
+  assert.ok(page.page.problems[0].startsWith('media:'));
+  assert.ok(page.html.includes('<pre data-lang="media"><code>'+row));
+  pictures(page, 1);
+}
 JS
   rc=$?
   [ "$rc" -eq 0 ] && ok || bad 'numeric, accessible labels or nested disclosure regression'
