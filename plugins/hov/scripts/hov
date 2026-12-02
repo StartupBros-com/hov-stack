@@ -1609,10 +1609,13 @@ def cmd_hook(a: argparse.Namespace) -> int:
     sid = payload.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID")
     if not sid or os.environ.get(COPY_ENV) == "0":
         return 0  # no session; or the read-only copy `hov ask` runs, which reads no mail and arms nothing
-    if event == "UserPromptSubmit" or (event == "PostToolUse" and not payload.get("agent_id")):
+    # Claude Code runs a session's hooks inside its subagents too, under the session's own id, and marks those runs
+    # with `agent_id` (an in-process teammate's likewise).
+    sub = bool(payload.get("agent_id"))
+    if event == "UserPromptSubmit" or (event == "PostToolUse" and not sub):
         # The session is busy: a turn is starting, or its main thread ran a tool (which also covers a turn that began
         # without a prompt, or before the last Stop's watcher had armed). Its idle watcher has nothing left to do; the
-        # next Stop arms another. A subagent's tool call (`agent_id` set) says nothing about the main thread.
+        # next Stop arms another. A subagent's tool call says nothing about the main thread.
         stand_down(sid)
     elif event == "SessionStart":
         retire_stale_watchers(sid)
@@ -1628,6 +1631,20 @@ def cmd_hook(a: argparse.Namespace) -> int:
         # SAFETY: the line's listing can take seconds, so it runs before any delivery is claimed. A hook killed at
         # its timeout after a claim would have recorded mail as handed over that the session never saw.
         note = reach_note(payload)
+    if sub:
+        # SAFETY: what this hook prints inside a subagent goes into the subagent's context, which the main thread
+        # never reads, so the session's mail is not handed over there (0.1.18). Until then a subagent's tool call
+        # claimed it for the session like any other: a count was shown to the subagent and never again, bodies were
+        # marked read unseen, and the idle watcher, which wakes only for mail the session was not handed, slept on
+        # (on one host 12 of 75 tool-call deliveries in three weeks; one left mail a peer was waiting on unread for
+        # 4 h 43 min). The mail waits for the main thread's next tool call or prompt, or for the watcher.
+        # The return comes before the mailbox is opened, not only before the claim: with mail waiting, the claim's
+        # name lookup would run on a subagent's call and be logged as a tool call's wait, and a call that carried a
+        # directory other than the session's would write it as the session's. The line above is about this tool
+        # call and reads no mailbox, so the subagent that made the call still gets it.
+        if note:
+            sys.stdout.write(json.dumps(hook_output(event, note)))
+        return 0
     # A known session with no mail only reads (0.1.16, see resolve_session). A first contact, a lookup (SessionStart;
     # a prompt once LOOKUP_INTERVAL_MS has passed since the last; a tool call only for a session never looked up or
     # when name_matters says so), a changed directory and a delivery's claim write under the write lock; a locked

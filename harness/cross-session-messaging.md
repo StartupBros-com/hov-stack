@@ -77,7 +77,7 @@ says so where the gap is met.
 
 | The session is | Reached by |
 | --- | --- |
-| running, mid-turn | `SendMessage` (read at its next tool round), or `hov send` (handed over by its hook at its next tool call) |
+| running, mid-turn | `SendMessage` (read at its next tool round), or `hov send` (handed over by its hook at its main thread's next tool call) |
 | running, idle | `SendMessage` (starts a turn), or `hov send` (the idle wake starts a turn) |
 | finished, no process | `hov send --to <addr>`: hov restarts it with `claude --bg --resume` on a fixed sentence and it reads the mail. `hov ask <name-or-id> "question"`: a read-only copy answers, nothing is restarted |
 | no process, not `done`, or its launch folder is gone | `hov ask` only; `hov send` leaves mail that waits, and says so |

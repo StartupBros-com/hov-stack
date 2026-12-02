@@ -372,6 +372,19 @@ class ReachCase(HovFixture):
         self.all_json.write_text(json.dumps(self.rows[:2]))
         self.assertIsNone(self.tool_hook("ListAgents", {}, {"listing": "..."}))
 
+    def test_a_subagents_listagents_call_gets_the_line_and_none_of_the_sessions_mail(self):
+        """The line is about the tool call it follows and needs no mailbox, so a subagent that lists sessions is told
+        what the list leaves out. The session's mail is not the subagent's to be handed (0.1.18): it waits for the
+        main thread's next tool call."""
+        self.send("alpha")
+        note = self.tool_hook("ListAgents", {}, {"listing": "Peer sessions (2): ..."}, agent_id="a-sub-1", agent_type="Explore")
+        self.assertIsNotNone(note, "the subagent's own ListAgents call lost its line")
+        self.assertTrue(note.startswith("hov: 4 finished session(s) on this host are not in this list"), note)
+        self.assertNotIn("<hov-mail", note)
+        main = self.tool_hook("ListAgents", {}, {"listing": "Peer sessions (2): ..."})
+        self.assertIn("<hov-mail", main)
+        self.assertIn("hov: 4 finished session(s)", main)
+
     def test_a_sendmessage_that_reached_nobody_is_told_what_the_session_is(self):
         note = self.tool_hook("SendMessage", {"to": "fin", "message": BODY}, self.NOT_REACHABLE)
         self.assertTrue(note.startswith("hov: 'fin' (session f1f1f1f1) finished and its process has exited"), note)
