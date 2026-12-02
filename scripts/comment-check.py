@@ -882,8 +882,8 @@ def _corresponding(common, head, rev, path, rows, cut, at, claimed, cache):
     old = blob(head, path)
     if old is None:
         return None
-    spans = _occurrences(rows, old, cut)
-    held = [next((s for s in spans if s[0] == n - 1), None) for n in at]
+    spans = {span[0]: span for span in _occurrences(rows, old, cut)}
+    held = [spans.get(n - 1) for n in at]
     if any(s is None for s in held):
         return None
     contexts = [_context(old, s, path, rows) for s in held]
@@ -898,15 +898,14 @@ def _corresponding(common, head, rev, path, rows, cut, at, claimed, cache):
         text = blob(rev, name)
         if text is not None:
             pair = (path, name)
-            if pair not in cache["alignments"]:
-                cache["alignments"][pair] = _line_alignment(old, text, path, name == path)
             for span in _occurrences(rows, text, cut):
                 key = (name, span, rows, cut)
                 if key not in claimed:
+                    if pair not in cache["alignments"]:
+                        cache["alignments"][pair] = _line_alignment(old, text, path, name == path)
                     candidates.append((key, _context(text, span, name, rows), cache["alignments"][pair]))
     carried = 0
     for held_span, (before, after) in zip(held, contexts):
-        # Prefer local line correspondence before matching a moved block or adjacent code.
         matches = []
         for i, (key, (left, right), (aligned, code_pairs, code_indices)) in enumerate(candidates):
             span = key[1]
@@ -934,7 +933,6 @@ def _corresponding(common, head, rev, path, rows, cut, at, claimed, cache):
 
 
 def _valid_hold(rec):
-    """Validate fields consumed by scoring/reporting; skip malformed history without rewriting it."""
     if not isinstance(rec, dict):
         return False
     for key in ("common", "branch", "head", "base", "session", "rule"):
