@@ -843,19 +843,47 @@ def _context(text, span, path, rows):
 
 
 def _line_alignment(old, new, path, local):
-    """Equal lines, plus surrounding code correspondence for comments that stay in their file."""
+    """Equal comment text, surrounding code, and identifiable blocks even when reordered."""
     old_lines, new_lines = old.split("\n"), new.split("\n")
     lang = lang_of(path)
 
     def code(line):
         return bool(line.strip()) and not is_full_comment(line, lang, False)
 
+    def identity(line):
+        if local:
+            return trailing_comment(line, lang) or line.strip()
+        return line
+
+    old_keys, new_keys = [identity(s) for s in old_lines], [identity(s) for s in new_lines]
     aligned = {}
-    for a, b, size in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_matching_blocks():
+    for a, b, size in difflib.SequenceMatcher(None, old_keys, new_keys, autojunk=False).get_matching_blocks():
         # Across files, the matching block must carry code with the comment. A top-level banner
         # can travel with its following definition without taking the preceding section too.
         if local or any(code(s) for s in old_lines[a:a + size]):
             aligned.update((a + i, b + i) for i in range(size))
+    # Unique code lines identify blocks outside the monotonic alignment. Extend through their
+    # unchanged neighbors so a banner can travel with a reordered definition.
+    positions = []
+    for keys in (old_keys, new_keys):
+        by_text = defaultdict(list)
+        for i, s in enumerate(keys):
+            by_text[s].append(i)
+        positions.append(by_text)
+    blocks = {}
+    for s, indices in positions[0].items():
+        targets = positions[1].get(s, [])
+        if len(indices) != 1 or len(targets) != 1:
+            continue
+        a, b = indices[0], targets[0]
+        if blocks.get(a) == b or not code(old_lines[a]) or trailing_comment(old_lines[a], lang):
+            continue
+        start, end = 0, 1
+        while a + start > 0 and b + start > 0 and old_keys[a + start - 1] == new_keys[b + start - 1]:
+            start -= 1
+        while a + end < len(old_keys) and b + end < len(new_keys) and old_keys[a + end] == new_keys[b + end]:
+            end += 1
+        blocks.update((a + i, b + i) for i in range(start, end))
     code_pairs = []
     if local:
         old_code = [(i, s.strip()) for i, s in enumerate(old_lines) if code(s)]
@@ -863,7 +891,28 @@ def _line_alignment(old, new, path, local):
         for a, b, size in difflib.SequenceMatcher(None, [s for _, s in old_code],
                                                  [s for _, s in new_code], autojunk=False).get_matching_blocks():
             code_pairs.extend((old_code[a + i][0], new_code[b + i][0]) for i in range(size))
-    return aligned, code_pairs, [i for i, _ in code_pairs]
+    return aligned, code_pairs, [i for i, _ in code_pairs], blocks
+
+
+def _span_aligned(old, new, alignment, local):
+    """A whole comment stays between corresponding code, or travels with an identifiable block."""
+    aligned, code_pairs, code_indices, blocks = alignment
+    if new[1] - new[0] != old[1] - old[0]:
+        return False
+
+    def maps(lines):
+        return all(lines.get(n) == new[0] + n - old[0] for n in range(*old))
+
+    if maps(blocks):
+        return True
+    if not maps(aligned):
+        return False
+    if not local:
+        return True
+    prior = bisect_left(code_indices, old[0]) - 1
+    following = bisect_left(code_indices, old[1])
+    return ((prior < 0 or code_pairs[prior][1] < new[0])
+            and (following == len(code_pairs) or new[1] <= code_pairs[following][1]))
 
 
 def _corresponding(common, head, rev, path, rows, cut, at, claimed, cache):
@@ -893,32 +942,38 @@ def _corresponding(common, head, rev, path, rows, cut, at, claimed, cache):
             raise RuntimeError("could not read changed paths for scoring")
         cache["paths"] = [n for n in p.stdout.split("\0") if n]
     paths = dict.fromkeys([path, *cache["paths"]])
+    renames = cache.setdefault("renames", {})
+    if path not in renames:
+        renames[path] = _moved_to(common, head, None, rev, path)
     candidates = []
     for name in paths:
         text = blob(rev, name)
         if text is not None:
             pair = (path, name)
+            existing = []
+            if name != path and name != renames[path]:
+                previous = blob(head, name)
+                if previous is not None:
+                    existing = _occurrences(rows, previous, cut)
+                    if (name, name) not in cache["alignments"]:
+                        cache["alignments"][(name, name)] = _line_alignment(previous, text, name, True)
             for span in _occurrences(rows, text, cut):
+                # A surviving destination occurrence belongs to its own history, even when
+                # the destination changed elsewhere in the same push.
+                if any(_span_aligned(s, span, cache["alignments"][(name, name)], True) for s in existing):
+                    continue
                 key = (name, span, rows, cut)
                 if key not in claimed:
                     if pair not in cache["alignments"]:
-                        cache["alignments"][pair] = _line_alignment(old, text, path, name == path)
+                        cache["alignments"][pair] = _line_alignment(old, text, path,
+                                                                   name == path or name == renames[path])
                     candidates.append((key, _context(text, span, name, rows), cache["alignments"][pair]))
     carried = 0
     for held_span, (before, after) in zip(held, contexts):
         matches = []
-        for i, (key, (left, right), (aligned, code_pairs, code_indices)) in enumerate(candidates):
+        for i, (key, (left, right), alignment) in enumerate(candidates):
             span = key[1]
-            mapped = (span[1] - span[0] == held_span[1] - held_span[0]
-                      and all(aligned.get(n) == span[0] + n - held_span[0]
-                              for n in range(*held_span)))
-            if mapped and key[0] == path:
-                prior = bisect_left(code_indices, held_span[0]) - 1
-                following = bisect_left(code_indices, held_span[1])
-                # An isolated equal comment is still local when its neighboring code changes.
-                # But an equal comment added beyond surviving code belongs to another location.
-                mapped = ((prior < 0 or code_pairs[prior][1] < span[0])
-                          and (following == len(code_pairs) or span[1] <= code_pairs[following][1]))
+            mapped = _span_aligned(held_span, span, alignment, key[0] == path or key[0] == renames[path])
             anchored = ((before, after) != (None, None)
                         and (before is None or before == left) and (after is None or after == right))
             if mapped or anchored:

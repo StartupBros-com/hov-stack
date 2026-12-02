@@ -1283,6 +1283,63 @@ class PrePush(Base):
         unwritable = dict(self.env, COMMENT_CHECK_STATE=str(self.repo / "README.md" / "state"))
         self.assertEqual(self.pre(env=unwritable), "")
 
+    def assert_scoring_report(self, rec, changed):
+        self.state.joinpath("stops").mkdir(parents=True)
+        self.state.joinpath("stops", "scoring.json").write_text(json.dumps(rec))
+        report = self.cli("--stops")
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn(f"{changed} of 1 flagged comments changed", report.stdout)
+        self.assertIn(f"{changed} with at least one flagged comment changed in the pushed branch", report.stdout)
+
+    def test_existing_destination_copy_cannot_replace_removed_flag(self):
+        banner = "    # ===== Constants =====\n"
+        source = "def parse():\n" + banner + "    return None\n"
+        other = "def unrelated():\n" + banner + "    return None\n"
+        rec = self.saved_hold({"module.py": source, "other.py": other},
+                              [{"file": "module.py", "line": 2, "comment": banner.strip()}])
+        (self.repo / "module.py").write_text(source.replace(banner, ""))
+        (self.repo / "other.py").write_text(other + "\nunrelated_value = 1\n")
+        self.assertEqual(self.score_record(rec)[:2], (1, 1))
+        self.assert_scoring_report(rec, 1)
+
+    def test_trailing_banner_survives_code_prefix_edit(self):
+        source = "start = 0\nx = 1  # ===== Constants =====\nend = 0\n"
+        rec = self.saved_hold({"module.py": source},
+                              [{"file": "module.py", "line": 2, "comment": "# ===== Constants ====="}])
+        (self.repo / "module.py").write_text(source.replace("x = 1", "x = 2"))
+        self.assertEqual(self.score_record(rec)[:2], (0, 1))
+        self.assert_scoring_report(rec, 0)
+
+    def test_reindented_banner_survives_adjacent_code_edits(self):
+        source = ("def parse():\n    start = 0\n    x = 1\n    # ===== Constants =====\n"
+                  "    y = 2\n    return start\n")
+        rec = self.saved_hold({"module.py": source},
+                              [{"file": "module.py", "line": 4, "comment": "# ===== Constants ====="}])
+        (self.repo / "module.py").write_text(source.replace("x = 1", "x = 10")
+                                            .replace("    # =====", "        # =====").replace("y = 2", "y = 20"))
+        self.assertEqual(self.score_record(rec)[:2], (0, 1))
+        self.assert_scoring_report(rec, 0)
+
+    def test_unique_banner_follows_reordered_definition(self):
+        first = "def first():\n" + "".join(f"    v{i} = {i}\n" for i in range(20)) + "    return v19\n\n"
+        second = "# ===== Second =====\ndef second():\n    return None\n"
+        rec = self.saved_hold({"module.py": first + second},
+                              [{"file": "module.py", "line": 24, "comment": "# ===== Second ====="}])
+        (self.repo / "module.py").write_text(second + "\n" + first)
+        self.assertEqual(self.score_record(rec)[:2], (0, 1))
+        self.assert_scoring_report(rec, 0)
+
+    def test_comment_only_block_survives_exact_git_rename(self):
+        block = "# ===== Constants =====\n# TODO: add constants here\n"
+        rec = self.saved_hold({"old.py": block},
+                              [{"file": "old.py", "line": 1, "comment": block.rstrip("\n")}])
+        git(self.repo, "mv", "old.py", "new.py")
+        got = self.score_record(rec)
+        self.assertEqual(git(self.repo, "diff", "--name-status", "-z", "-M", rec["head"], "HEAD").stdout,
+                         "R100\0old.py\0new.py\0")
+        self.assertEqual(got[:2], (0, 1))
+        self.assert_scoring_report(rec, 0)
+
 
 class Gate(Base):
     def gate(self, payload, path):
