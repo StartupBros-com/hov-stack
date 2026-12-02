@@ -1336,3 +1336,72 @@ sees them. The labeller, its prompt and the hook's registration did not change.
     when it is retried. A test pins that.
 - **Spend.** The pattern runs made no model call. The grading ran as 8 subagents, 0.38 million
   tokens, not priced here.
+
+### 7.10 The banner hold is judged and kept, 2026-12-01, and narrows to rule characters
+
+#977's keep-or-kill rule judged the banner hold on its next 10 holds. The operator chose to judge
+it at 8, and to count a substitute re-score for keep condition 2 (below). The 9th hold came in
+before the judging and is listed apart; it is not in the judged set.
+
+- **Keep condition 1:** in 7 of the 8 holds the pushed branch dropped or rewrote at least one
+  flagged banner, read by hand (bar: 5 of 10).
+- **Keep condition 2:** a blind re-score of every banner a session deleted outright, words and
+  all. The posted set-up showed the auditors each banner with its rule characters, and its
+  banner-shaped planted units were re-found 4 and 5 times of 9 in two passes, under the bar of 7,
+  so neither pass counted. A third pass showed the words alone, posted with its bar before it
+  ran: 7 of the 9 planted units were re-found, so it counted, and 0 of the 7 deleted banners
+  were rated load-bearing by either auditor (bar: 0). The operator counted it for the condition.
+- **Countermetrics:** no branch was held twice, the median check took 3.9 s (bar: 45 s), and
+  every held branch was pushed.
+- **Hold 9:** pushed, its one flagged banner deleted outright, words and all. Not re-scored.
+- **The second machine** registers the hook and has made no check, so all 9 holds come from one
+  machine.
+
+**The base.** A re-run of the base choice over the check log (a script that rebuilt each
+branch's history, not the shipped function) found 1 check of 333 read against a base farther
+back than the nearest remote default branch: hold 2, whose branch came from another remote's
+`main` while origin's lagged, and which took in 620 commits from outside authors. Hold 2 has no
+scored outcome, so neither keep condition rests on it. The hook now reads a branch against the
+remote HEAD, `main` or `master` whose merge base with it has the fewest commits up to it,
+origin's first on a tie. A test builds that case.
+
+**Rule characters.** The hold asks a session to take the rule characters out of a banner. It now
+holds a banner flag only when the comment has some: on a line, once its comment marker is off, a
+run of three or more of `-=*#~_+─━═—`, a run of two standing alone at the line's start or end
+(`# -- inputs`, not `--dry-run` text), or a line of nothing but slashes. The model still
+decides what is a banner, so this holds on a subset of what was judged. The test was written on
+the data below, so these are a replay, not a fresh sample:
+
+| Where | Flags or comments | With rule characters |
+|---|---|---|
+| Banner flags at the 9 holds under the banner rule | 19 | 15; all 9 holds still hold |
+| Banner flags under the earlier rule (#911) | 102 | 84 |
+| "Restates code" and commented-out flags under the earlier rule | 280 | 0 |
+| Comments the 172 merged pull requests in 7.8 added (86 of them added any), by today's extractor; 7.9's 955 predate its heredoc fix | 952 | 11 |
+
+- **The 4 banner flags it drops** are numbered section comments in one hold, each a sentence that
+  says what a test case covers. That hold still holds on its other two flags.
+- **The 11 in merged pull requests** are 9 of the labeller's 10 banner flags and 2 ruled banners
+  it did not flag, one of them in this repository's `tests/open-deliverable.test.sh`. The banner
+  flag it misses is a plain sentence. Read by hand, not blind, none of the 11 is a false hit.
+- **Not a lint.** 11 hits is under 7.9's floor of 20, and a hold still needs the model's label, so
+  nothing here moves the check into CI.
+
+**Outside pull requests.** In the 90 days to 2026-12-01, 1,644 pull requests merged into the 36
+public repositories on the two accounts, all from our account or our bots; none merged in that
+time from anyone else, whenever it was opened. One pull request from outside was opened, and
+closed unmerged; it added 11 comments and the rule-character test finds
+rule characters in none. 7.8's trigger for a check in CI, 10 outside pull requests, is not met.
+
+**The scorer.** A review of the three commits that score a hold's outcome ran three lenses, then
+verifiers over their findings. A guard refused the lenses' shell calls, so one reviewed nothing
+and two read the code without running it. The verifiers accepted 11 of the 12 findings, which
+are 9 distinct defects, using executable probes and code inspection, not 9 end-to-end
+reproductions. Probes reproduced the non-UTF-8 diff failure, line-number drift from a lone
+carriage return, and a banner moved into a new file reading as changed. The malformed-record
+failure was code-read only; the splitlines mismatch had no end-to-end miscount reproduced.
+This change fixes the non-UTF-8 diff failure, with a test. Checks for moves searched the available pushed trees and local main refs for the flagged
+banners' words. For holds read from the merged state, their final pull-request diffs added no
+copy of the exact flagged line. These checks found no moved-banner case in the judged set,
+so they do not change its hand-read scores.
+The other 8 are open in #1031.
