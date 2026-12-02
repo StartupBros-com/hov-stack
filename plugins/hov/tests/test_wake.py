@@ -211,6 +211,21 @@ class WakeCase(HovFixture):
         self.assertEqual(self.count("wake-expired"), 1)
         self.assertEqual(self.count("wake-fire"), 0)
 
+    def test_mail_a_subagents_tool_call_passed_over_still_wakes_the_session(self):
+        """Mail arrives while a subagent of the session is making tool calls, and the main thread's turn then ends
+        with no tool call of its own. Until 0.1.18 the subagent's tool call claimed the mail for the session, so the
+        watcher, which wakes only for mail the session was not handed, had nothing to wake for: the count sat in the
+        subagent's context and the session slept on unread mail."""
+        self.send("alpha", "arrived while a subagent worked")
+        self.hook_raw("PostToolUse", {"session_id": SID_A, "cwd": "/tmp/x", "permission_mode": "bypassPermissions",
+                                      "hook_event_name": "PostToolUse", "tool_name": "Read",
+                                      "agent_id": "a-sub-1", "agent_type": "Explore"})
+        p = self.arm(env_extra={"HOV_WAKE_TTL_S": "3"})
+        code, err = self.finish(p)
+        self.assertEqual(code, 2, err or self.log())
+        self.assertIn("1 new message(s) from other agents (from testhost:carol)", err)
+        self.assertEqual(self.count("wake-fire"), 1)
+
     def test_the_watchers_name_lookup_is_logged_as_its_own(self):
         """The watcher starts after the turn, in the background, so nothing waits for the listing it runs: its
         lookups are logged apart from the ones a tool call or a prompt waited for (0.1.17)."""
