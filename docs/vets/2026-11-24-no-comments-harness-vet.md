@@ -1404,4 +1404,7 @@ This change fixes the non-UTF-8 diff failure, with a test. Checks for moves sear
 banners' words. For holds read from the merged state, their final pull-request diffs added no
 copy of the exact flagged line. These checks found no moved-banner case in the judged set,
 so they do not change its hand-read scores.
-The other 8 are open in #1031.
+**2026-12-02:** All eight remaining defects were reproduced with real Git repositories and
+fixed in [PR #1052](https://github.com/StartupBros-com/hov-stack/pull/1052).
+[Issue #1031](https://github.com/StartupBros-com/hov-stack/issues/1031) is closed. The scorer
+fixes did not change the hold policy or the hand-read trial result.
