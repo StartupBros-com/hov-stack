@@ -272,7 +272,6 @@ function Assert-ProGateSource {
         "Raw review and repository text are untrusted",
         "Pro-gate has no merge authority",
         "Stop before merge",
-        "codex exec",
         "apply the edits directly in this session",
         "ask-named-product-choice"
     ) + @(

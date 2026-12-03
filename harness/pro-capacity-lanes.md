@@ -115,7 +115,6 @@ private overlay's `env` file.
 | Task shape | Pool |
 |---|---|
 | Interactive judgment (planning, architecture, contested review, synthesis) | Claude Max |
-| Bulk implementation and adversarial diff review | Codex agentic |
 | Terminal review and one-shot consult | ChatGPT Pro, sync lane |
 | Long-horizon research and drafting | ChatGPT Pro, async lane |
 

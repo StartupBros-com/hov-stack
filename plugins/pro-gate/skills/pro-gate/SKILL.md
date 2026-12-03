@@ -277,9 +277,8 @@ passed to the coding agent, and re-enters after code or policy change. Malformed
 
 ## 4. Fixing and handoff
 
-For `fix-review-findings`, preserve the existing fixer order: Compound Engineering when available,
-then `codex exec`, then apply the edits directly in this session. A Codex transport or quota failure
-changes only the fixer route; it never invalidates a completed review or authorizes another Pro run.
+For `fix-review-findings`, use Compound Engineering when available or apply the edits directly in this session.
+A failed fix does not invalidate the completed review or authorize another Pro run.
 
 `allow-existing-merge-workflow` is report-only. Stop before merge: pro-gate never merges, never
 grants merge authority, and never reverts committed branch work merely because the gate stops.
