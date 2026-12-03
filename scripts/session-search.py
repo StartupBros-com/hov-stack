@@ -2116,6 +2116,10 @@ def search_snapshot(index: Index, args, deadline: float | None) -> int:
             "elapsed_ms": int((time.monotonic() - started) * 1000),
             "wildcard_truncated": "wildcard_truncated"
             in (getattr(index, "last_stderr", "") or ""),
+            "group_by": args.group_by,
+            "ranking_order": None
+            if result.get("ranking_unavailable")
+            else args._order,
         }
         if args.request_id:
             meta["request_id"] = args.request_id

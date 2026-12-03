@@ -681,6 +681,8 @@ class FrontEndTests(unittest.TestCase):
         j = json.loads(out)
         self.assertEqual(j["_meta"]["request_id"], "abc")
         self.assertIn("elapsed_ms", j["_meta"])
+        self.assertEqual(j["_meta"]["group_by"], "session")
+        self.assertEqual(j["_meta"]["ranking_order"], "baseline")
 
         code, out, err = self.cli(
             "search", "heron", "--robot-format", "jsonl", "--limit", "2"
@@ -943,6 +945,35 @@ class FileCardOrderTests(unittest.TestCase):
     def refs(result):
         return [h["ref"] for h in result["hits"]]
 
+    def test_robot_metadata_reports_selected_order_without_cursor(self):
+        with tempfile.TemporaryDirectory(prefix="card-meta-") as tmp:
+            target = str(Path(tmp, "index"))
+            shutil.copytree(self.index_dir, target)
+            with mock.patch.object(self.__class__, "index_dir", target):
+                for usable in (True, False):
+                    if not usable:
+                        with sqlite3.connect(Path(target, "driver.sqlite3")) as db:
+                            db.execute("UPDATE card_meta SET version=0")
+                    for grouping in ("file", "session"):
+                        for query, count in (("heron", 137), ("absentword", 0)):
+                            with self.subTest(
+                                usable=usable, grouping=grouping, query=query
+                            ):
+                                args = ("--group-by", grouping, "--limit", "200")
+                                plain = self.query(*args, query=query)
+                                result = self.query(*args, "--robot-meta", query=query)
+                                meta = result.pop("_meta")
+                                self.assertEqual(result, plain)
+                                self.assertEqual(result["count"], count)
+                                self.assertNotIn("next_cursor", result)
+                                self.assertEqual(meta["group_by"], grouping)
+                                self.assertEqual(
+                                    meta["ranking_order"],
+                                    "card"
+                                    if usable and grouping == "file"
+                                    else "baseline",
+                                )
+
     def test_card_only_revision_requires_restart(self):
         with tempfile.TemporaryDirectory(prefix="card-revision-") as tmp:
             source = Path(tmp, "source")
@@ -977,8 +1008,10 @@ class FileCardOrderTests(unittest.TestCase):
                 self.assertEqual(code, 0, err)
                 summary = json.loads(out)
                 self.assertEqual((summary["docs"], summary["backend_calls"]), (0, 0))
-                page = self.query("--cursor", first["next_cursor"])
+                page = self.query("--cursor", first["next_cursor"], "--robot-meta")
                 self.assertTrue(page.get("ranking_unavailable"), page)
+                self.assertEqual(page["_meta"]["group_by"], "file")
+                self.assertIsNone(page["_meta"]["ranking_order"])
                 self.assertNotIn("next_cursor", page)
                 self.assertEqual(page["hits"], [])
                 self.assertIn("first page", page["error"])
@@ -1191,8 +1224,9 @@ class FileCardOrderTests(unittest.TestCase):
         self.assertEqual(self.refs(self.query("--cursor", legacy)), baseline[:125])
 
     def test_or_retry_scores_original_query_and_remembers_mode(self):
-        first = self.query("--limit", "3", query="heron absentword")
+        first = self.query("--limit", "3", "--robot-meta", query="heron absentword")
         self.assertEqual(first["or_retry_of"], "heron absentword")
+        self.assertEqual(first["_meta"]["ranking_order"], "card")
         payload = json.loads(S.base64.urlsafe_b64decode(first["next_cursor"] + "=="))
         self.assertEqual(payload["order"], "card")
         full = self.query("--limit", "0", query="heron absentword")
@@ -1266,7 +1300,8 @@ class FileCardOrderTests(unittest.TestCase):
             raise TimeoutError
 
         with mock.patch.object(S.CARDS.Store, "scores", expired_scores):
-            first = self.query("--limit", "3")
+            first = self.query("--limit", "3", "--robot-meta")
+        self.assertEqual(first["_meta"]["ranking_order"], "baseline")
         payload = json.loads(S.base64.urlsafe_b64decode(first["next_cursor"] + "=="))
         self.assertEqual(payload["order"], "baseline")
         self.assertTrue(first["timed_out"])
