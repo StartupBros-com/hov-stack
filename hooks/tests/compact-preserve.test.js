@@ -55,8 +55,10 @@ test('the list: items 1 to 5 as they were, item 6 keeps the session\'s own decis
   );
   // What goes where: the user's words and what the user approved, a named rule
   // or refusal, everything else. Without the approval clause a plan the user
-  // had approved was filed as open to change.
-  assert.match(six, /Only two things go under item 2: the user's own words, and a plan or choice of yours the user approved, next to the words that approved it\. A project rule or a tool's refusal is named as that;/);
+  // had approved was filed as open to change. With it, real summaries still
+  // filed choices approved by a blanket "proceed" under the heading, so the
+  // sentence after it closes that reading.
+  assert.match(six, /Only two things go under item 2: the user's own words, and a plan or choice of yours the user approved, next to the words that approved it\. Nothing the user instructed or approved goes under the heading, even when the approval was a blanket "proceed"\. A project rule or a tool's refusal is named as that;/);
   assert.match(six, /any other limit on the work \(yours, a helper's, a reviewer's, an outside note's\) goes here\./);
   // Without this sentence the line would mark safety cautions as open to change.
   assert.match(six, /A caution about a destructive, irreversible or outward-facing step, or about a secret, keeps its force whoever wrote it: mark it "caution, in force"\.$/);
