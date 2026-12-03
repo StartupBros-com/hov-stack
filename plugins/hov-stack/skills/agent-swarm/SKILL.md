@@ -28,8 +28,8 @@ description: >-
 
 ## Pick the lightest engine that fits
 
-- **Solo / inline** — < ~5–7 independent units. Orchestration overhead isn't worth it; a single Sonnet
-  subagent or inline work is cheaper. Don't build a swarm for a small job.
+- **Solo / inline** — keep tightly coupled edits together. If explaining the change and checking a
+  handoff is more work than making it, do it in the current session.
 - **Parallel subagents (Agent tool)** — independent **read/analysis/search** fan-out with no cross-item
   dependency: search sweeps, per-file analysis, collecting findings, multi-angle exploration. Launch
   **multiple Agent calls in one message** so they run concurrently. Pin `model` (sonnet/haiku for
@@ -40,10 +40,10 @@ description: >-
   or scaling depth to a token budget. This is the beads-task-pool replacement — a real orchestration
   engine. Reach for it for comprehensive reviews (find → adversarially verify → synthesize), migrations
   (discover → transform → verify), and any "fan out N, verify each, synthesize" shape.
-- **Codex delegation** — **implementation batches ≥ 5–7 units** (upstream-measured breakeven; below
-  that a Sonnet subagent is cheaper). `codex exec --cd <worktree>` (sets cwd = writable root), or the CE
-  plan→Codex-host handoff for planned work, or token-eater's grok launcher for bulk grunt. **Codex edits,
-  the session model reviews the diff; always give Codex an explicit testing directive.**
+- **Implementation** — delegate a change to a native general-purpose worker when it has a clear scope
+  and can be tested independently. Give the worker the current requirement and the checks to run;
+  the coordinator reviews the diff and runs the acceptance checks. If Codex is explicitly selected,
+  use `codex exec --cd <worktree>` for worktree edits; `/codex:rescue` writes in its launch directory.
 - **Retained background specialist (rare; Claude Code 2.1.224)** — only when a known later follow-up needs
   the same conversation context; normal Agent/Workflow fan-out remains the default. Launch a persistent
   background CLI session with a unique `--name` (never `--no-session-persistence`), then wait for its exact
@@ -127,11 +127,8 @@ Full mechanism: `harness/gh-tracking-and-claims.md`.
 - **Mechanical** (search sweeps, file collection, log trawls, summarization, bulk edits) → Sonnet, or
   Haiku for trivial sweeps — pin `model` explicitly (see "Pick the lightest engine that fits" above).
 - **Judgment** (planning, architecture, review, adversarial verification, synthesis) → the session model.
-- **Implementation batches / bulk grunt** → see "Pick the lightest engine that fits" above.
-- **Never silently absorb a delegatable batch into the session model.** If direct Codex is unavailable
-  (explicit quota preflight or auth outage), use a fresh subagent and report the statusline's actual
-  `via` model. That is an implementation fallback, not proof of cross-model independence; use
-  `/pro-gate` or record an adversarial gate as skipped when provenance is unknown.
+- A separate worker is not proof of cross-model independence. Verify the served model before claiming
+  an independent model review; follow the verification ladder below for required reviews.
 
 ### Workflow stage tiers (full text; `CLAUDE.md` carries the short form)
 

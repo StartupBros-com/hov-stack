@@ -108,13 +108,9 @@ esac
   }
 }
 test("installed tools and plugins contribute in offer order; a disabled plugin does not", () =>
-  withFake(({ target, cli, bin, tool, plugins }) => {
+  withFake(({ target, cli, tool, plugins }) => {
     tool();
-    bin("codex");
-    plugins([
-      { id: "pro-gate@hov", scope: "user" },
-      { id: "codex@openai-codex", scope: "user", enabled: false },
-    ]);
+    plugins([{ id: "pro-gate@hov", scope: "user" }]);
     const r = cli("--json");
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(JSON.parse(r.stdout).tools, ["gh", "pro-gate"]);
@@ -123,7 +119,12 @@ test("installed tools and plugins contribute in offer order; a disabled plugin d
     assert.ok(text.includes(source("gh")));
     assert.ok(text.includes(source("pro-gate")));
     assert.ok(text.indexOf("- Use `gh`") < text.indexOf("- One `/pro-gate`"));
-    assert.ok(!text.includes("Delegate implementation"));
+    plugins([{ id: "pro-gate@hov", scope: "user", enabled: false }]);
+    const disabled = cli("--json");
+    assert.equal(disabled.status, 0, disabled.stderr);
+    assert.deepEqual(JSON.parse(disabled.stdout).tools, ["gh"]);
+    assert.deepEqual(JSON.parse(disabled.stdout).leftOut, []);
+    assert.ok(!readFileSync(target, "utf8").includes(source("pro-gate")));
   }));
 test("a generated file starts with the header existing installs carry", () =>
   withFake(({ target, cli, tool }) => {
@@ -216,9 +217,8 @@ test("data commands off PATH or unlinked are left out under one reason, naming t
     assert.ok(readFileSync(target, "utf8").includes(": `gsc`. Their sends"));
   }));
 test("a plugin installed only at another scope contributes nothing", () =>
-  withFake(({ target, cli, bin, plugins }) => {
-    bin("codex");
-    plugins([{ id: "codex@openai-codex", scope: "project", projectPath: "/p" }]);
+  withFake(({ dir, target, cli, plugins }) => {
+    plugins([{ id: "pro-gate@hov", scope: "project", projectPath: dir }]);
     const r = cli("--json");
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(JSON.parse(r.stdout).tools, []);
@@ -243,19 +243,39 @@ test("a tool found only off PATH is left out, with where it is", () =>
     assert.deepEqual(JSON.parse(cli("--json").stdout).tools, ["gh"]);
     assert.ok(readFileSync(target, "utf8").includes(source("gh")));
   }));
-test("codex contributes only with the codex program on PATH", () =>
-  withFake(({ target, cli, bin, plugins }) => {
+for (const hasPlugin of [false, true]) {
+  for (const hasCli of [false, true]) {
+    test(`Codex adds no delegation rule or setup warning (plugin: ${hasPlugin}, CLI: ${hasCli})`, () =>
+      withFake(({ target, cli, bin, tool, plugins }) => {
+        tool();
+        if (hasPlugin) plugins([{ id: "codex@openai-codex", scope: "user" }]);
+        if (hasCli) bin("codex");
+        const r = cli("--json");
+        assert.equal(r.status, 0, r.stderr);
+        const out = JSON.parse(r.stdout);
+        assert.deepEqual(out.tools, ["gh"]);
+        assert.deepEqual(out.leftOut, []);
+        assert.equal(readFileSync(target, "utf8"), `${HEADER_SINCE_427}\n\n${source("gh")}\n`);
+      }));
+  }
+}
+test("regeneration drops the old delegation rule but keeps other installed tools' instructions", () =>
+  withFake(({ target, cli, bin, tool, plugins }) => {
+    tool();
     plugins([{ id: "codex@openai-codex", scope: "user" }]);
-    let out = JSON.parse(cli("--json").stdout);
-    assert.deepEqual(out.tools, []);
-    assert.deepEqual(out.leftOut, [
-      { name: "codex", why: "the codex program is not on PATH" },
-    ]);
-    assert.equal(existsSync(target), false);
     bin("codex");
-    out = JSON.parse(cli("--json").stdout);
-    assert.deepEqual(out.tools, ["codex"]);
-    assert.ok(readFileSync(target, "utf8").includes(source("codex")));
+    const ghRules = `${HEADER_SINCE_427}\n\n${source("gh")}\n`;
+    const legacyRule = "- Delegate implementation batches of 5+ units to Codex with an explicit testing directive; Codex edits, you review the diff. Ad-hoc tasks go to `/codex:rescue`. Worktree work uses `codex exec --cd <worktree>`, never `/codex:rescue`, which writes only to the ambient cwd.\n";
+    mkdirSync(dirname(target));
+    writeFileSync(target, ghRules + legacyRule);
+    const check = cli("--check", "--json");
+    assert.equal(check.status, 3, check.stdout);
+    assert.equal(JSON.parse(check.stdout).state, "stale");
+    assert.equal(readFileSync(target, "utf8"), ghRules + legacyRule);
+    const update = cli();
+    assert.equal(update.status, 0, update.stdout);
+    assert.equal(readFileSync(target, "utf8"), ghRules);
+    assert.equal(cli("--check").status, 0);
   }));
 test("session-search's line takes cass's place and cass's becomes the fallback, only while its timer is enabled", () =>
   withFake(({ dir, cfg, target, cli, env, bin }) => {
