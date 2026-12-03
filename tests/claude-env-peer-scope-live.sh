@@ -13,7 +13,7 @@ peer=/run/user/$UID/systemd/private
 [[ -S $peer ]] || skip "no user manager socket at $peer"
 /usr/bin/python3 -I -c 'from gi.repository import Gio' || skip 'no system Python GIO binding'
 repo=$(cd "$(dirname "$0")/.." && pwd)
-tmp=$(mktemp -d /tmp/hov-peer.XXXXXXXX)
+tmp=$(mktemp -d /tmp/hov-peer.XXXXXXXX) || exit 1
 trap 'rm -rf -- "${tmp:?}"' EXIT
 mkdir -p "$tmp/home/.claude" "$tmp/overlay" "$tmp/rt/systemd"
 ln -s "$repo/scripts" "$tmp/home/.claude/scripts"
