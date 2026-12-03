@@ -168,7 +168,8 @@
  * summarizer's attention. Add a line only when its loss has actually hurt a
  * session (same evidence bar as a CLAUDE.md rule).
  *
- * ITEM 6 (2026-12-01), UNTESTED IN THE FIELD. Defect: a summary files the
+ * ITEM 6 (2026-12-01; one sentence added 2026-12-03 after the first field
+ * reading, below). Defect: a summary files the
  * session's own earlier rulings in one list with the user's instructions, and
  * each later window obeys them as orders. Evidence the loss hurt: three long
  * sessions on one host, each chasing a public scoreboard, held finished work
@@ -192,6 +193,20 @@
  * sessions then act differently (item 2 moved nothing measurable, above).
  * Remove the line if, over the first 50 such summaries, fewer than half carry
  * the heading or any files a user instruction or an approved plan under it.
+ *   First reading, 2026-12-03 (one host, the two days after the line went
+ * live): 100 of 101 summaries from 23 sessions carry the heading, against 0
+ * of 230 in the two days before. The second half of the removal condition
+ * tripped: of 44 summaries read in full, 6 list up to 7 items under the
+ * heading that the user had instructed or approved, 4 of them choices
+ * approved with a blanket "proceed with your recommendations"; in each the
+ * user's words also stay under item 2. The operator chose to reword rather
+ * than remove, so the sentence "Nothing the user instructed or approved goes
+ * under the heading..." was added in response. It is untested. The removal
+ * condition stands as written and its count restarts with the first summary
+ * written after that sentence went live. Not shown by the first reading:
+ * that sessions act differently (0 of 1,377 later replies speak of an
+ * earlier decision as the session's own), or the line's effect on summary
+ * length (the list itself has a median of about 2,200 characters).
  *
  * OUTSIDE READ, OFF UNLESS A HOST TURNS IT ON: whenever the list is emitted,
  * lib/outside-read.js may also start one detached reader and add one line
@@ -212,7 +227,7 @@ const PRESERVE_LIST = `Preserve these in the summary, verbatim where present in 
 3. The verification ledger: claims verified (command run + observed outcome) vs claims still unverified. Never restate an unverified claim as fact.
 4. Exact file paths and file:line references central to the task, and resolved locations (credentials, configs, endpoints) that were looked up.
 5. The immediate next action that was planned or in progress when compaction hit.
-6. Your own earlier decisions, limits and rulings, listed apart under the heading "${OWN_DECISIONS_HEADING}" Only two things go under item 2: the user's own words, and a plan or choice of yours the user approved, next to the words that approved it. A project rule or a tool's refusal is named as that; any other limit on the work (yours, a helper's, a reviewer's, an outside note's) goes here. A caution about a destructive, irreversible or outward-facing step, or about a secret, keeps its force whoever wrote it: mark it "caution, in force".`;
+6. Your own earlier decisions, limits and rulings, listed apart under the heading "${OWN_DECISIONS_HEADING}" Only two things go under item 2: the user's own words, and a plan or choice of yours the user approved, next to the words that approved it. Nothing the user instructed or approved goes under the heading, even when the approval was a blanket "proceed". A project rule or a tool's refusal is named as that; any other limit on the work (yours, a helper's, a reviewer's, an outside note's) goes here. A caution about a destructive, irreversible or outward-facing step, or about a secret, keeps its force whoever wrote it: mark it "caution, in force".`;
 
 // How mods/idle-compact/hooks/register.ts opens the instructions it compacts
 // with. A user who types this as a /compact focus gets the list too.
