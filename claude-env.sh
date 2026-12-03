@@ -94,6 +94,29 @@ _hov_tool_size() {
   [ "$_ht_bytes" -ge 1 ] || return 2
   return 0
 }
+# cgroup v2 rounds non-page-aligned byte limits down. Most configured limits match verbatim.
+_hov_tool_limit_matches() {
+  local actual page
+  { IFS= read -r actual <"$1"; } 2>/dev/null || return 1
+  [ "$actual" != "$2" ] || return 0
+  case $actual in '' | *[!0-9]*) return 1 ;; esac
+  page=$(getconf PAGESIZE) || return 1
+  [ "$actual" = "$(( $2 / page * page ))" ]
+}
+# Read this shell's cgroup, not a child of a command substitution. 1 means still at origin;
+# 2 means we must not move the shell again (unknown placement, or unexpected limits).
+_hov_tool_placement() {
+  local line dir
+  { IFS= read -r line <"$_ht_proc" || [ -n "$line" ]; } 2>/dev/null || return 2
+  case $line in
+    "0::$_ht_cg") return 1 ;;
+    0::/*/"$_ht_unit") dir=$_ht_root${line#0::} ;;
+    *) return 2 ;;
+  esac
+  _hov_tool_limit_matches "$dir/memory.max" "$_ht_mem" || return 2
+  [ -z "$_ht_swap" ] || _hov_tool_limit_matches "$dir/memory.swap.max" "$_ht_swap" || return 2
+  return 0
+}
 _hov_tool_scope() {
   [ -n "${BASH_VERSION-}" ] || return 0
   local _ht_root=/sys/fs/cgroup _ht_proc=/proc/self/cgroup _ht_busctl=busctl
@@ -186,8 +209,7 @@ _hov_tool_scope() {
 
   _ht_rt=${XDG_RUNTIME_DIR-}
   case $_ht_rt in /*) ;; *) _ht_rt=/run/user/$UID ;; esac
-  [ -S "$_ht_rt/bus" ] || return 0
-  command -v "$_ht_busctl" >/dev/null 2>&1 || return 0
+  local _ht_peer=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/scripts/tool-scope-peer.py _ht_try_peer=1 _ht_wait=0 _ht_peer_err=''
   _ht_pid=${BASHPID:-$$}
   _ht_unit=hov-tool-$_ht_pid-$RANDOM$RANDOM.scope
   set -- MemoryMax t "$_ht_mem" TasksMax t 18446744073709551615 \
@@ -198,36 +220,58 @@ _hov_tool_scope() {
     set -- "$@" MemorySwapMax t "$_ht_swap"
     _ht_n=7
   fi
-  _ht_err=$(DBUS_SESSION_BUS_ADDRESS="unix:path=$_ht_rt/bus" XDG_RUNTIME_DIR="$_ht_rt" \
-    "$_ht_busctl" --user --timeout=2 call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
-    org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' "$_ht_unit" fail \
-    "$_ht_n" PIDs au 1 "$_ht_pid" "$@" 0 2>&1 >/dev/null)
-  _ht_rc=$?
-  if [ "$_ht_rc" -ne 0 ]; then
+  # Split the startup budget: up to 1 s per transport (including connect), then one 250 ms
+  # placement check. A late first request and its retry always use the same name and fail mode.
+  _ht_err='no session bus socket or busctl'
+  if [ -S "$_ht_rt/bus" ] && command -v "$_ht_busctl" >/dev/null 2>&1; then
+    _ht_err=$(LC_ALL=C DBUS_SESSION_BUS_ADDRESS="unix:path=$_ht_rt/bus" XDG_RUNTIME_DIR="$_ht_rt" \
+      timeout -k 0.1 1 "$_ht_busctl" --user --timeout=1 call org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+      org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' "$_ht_unit" fail \
+      "$_ht_n" PIDs au 1 "$_ht_pid" "$@" 0 2>&1 >/dev/null)
+    _ht_rc=$?
+    _ht_wait=1
     _ht_err=${_ht_err%%$'\n'*}
-    echo "hov-stack: no memory scope for this command (busctl: ${_ht_err:-exit $_ht_rc}); it runs without the CLAUDE_CODE_TOOL_MEMORY_LIMIT cap. HOV_STACK_TOOL_RESCOPE=off stops the attempt." >&2
-    return 0
+    if [ "$_ht_rc" = 0 ]; then _ht_err='move not confirmed'; else _ht_err="busctl: ${_ht_err:-exit $_ht_rc}"; fi
+    # Retry transport loss only, never a refusal from the manager or the bus policy.
+    case $_ht_rc:$_ht_err in
+      124:* | *': Connection refused' | *': Connection reset by peer' | *': Transport endpoint is not connected' | \
+      *': Connection timed out' | *': The name org.freedesktop.systemd1 was not provided by any .service files' | \
+      *'Failed to connect to bus: No such file or directory') ;;
+      *) _ht_try_peer=0 ;;
+    esac
   fi
-  # The reply means the job is queued; the move lands a few milliseconds later. Wait up to 250 ms.
+  if [ "$_ht_try_peer" = 1 ] && [ -S "$_ht_rt/systemd/private" ]; then
+    _hov_tool_placement && return 0
+    if [ "$?" = 1 ]; then
+      case $_ht_peer in /*)
+        if [ -r "$_ht_peer" ]; then
+          _ht_wait=1
+          _ht_err='peer move not confirmed'
+          _ht_peer_err=$(timeout -k 0.1 1 /usr/bin/python3 -I "$_ht_peer" "$_ht_rt/systemd/private" \
+            "$_ht_unit" "$_ht_pid" "$@" 2>&1 >/dev/null) || _ht_err="peer: ${_ht_peer_err%%$'\n'*} (exit $?)"
+        fi ;;
+      esac
+    fi
+  fi
+  # Even an error can mean the reply was lost after the move was queued.
   _ht_t0=${EPOCHREALTIME-}
   _ht_t0=${_ht_t0//[.,]/}
   while :; do
-    _ht_line=
-    IFS= read -r _ht_line <"$_ht_proc" 2>/dev/null || :
-    [ "$_ht_line" = "0::$_ht_cg" ] || return 0
+    _hov_tool_placement && return 0
+    [ "$?" = 1 ] && [ "$_ht_wait" = 1 ] || break
     _ht_i=$((_ht_i + 1))
+    [ "$_ht_i" -le 25 ] || break
     if [ -n "$_ht_t0" ]; then
       _ht_now=${EPOCHREALTIME//[.,]/}
       [ $((_ht_now - _ht_t0)) -lt 250000 ] || break
-    else
-      [ "$_ht_i" -lt 50000 ] || break
     fi
+    sleep 0.01
   done
-  echo "hov-stack: the memory scope $_ht_unit did not take this shell within 250 ms; this command may run without the CLAUDE_CODE_TOOL_MEMORY_LIMIT cap" >&2
+  echo "hov-stack: memory cap unverified for $_ht_unit (${_ht_err:-placement not confirmed}); continuing without a confirmed cap" >&2
   return 0
 }
 _hov_tool_scope || :
-unset -f _hov_tool_scope _hov_tool_size
+unset -f _hov_tool_scope _hov_tool_size _hov_tool_limit_matches _hov_tool_placement
 
 # Activate procps correction in the tool shell itself, after the overlay.
 if [ -n "${BASH_VERSION-}" ] && [ -n "${CLAUDE_PID-}" ] &&
