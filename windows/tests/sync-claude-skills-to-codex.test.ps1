@@ -199,7 +199,11 @@ try {
     Assert-That (($actions | ForEach-Object { $skillText.Contains($_.action) } | Where-Object { -not $_ }).Count -eq 0) "mounted skill preserves every canonical action"
     Assert-That ($skillText.Contains("prepare-matching-review-evidence") -and $skillText.Contains("re-enters after code or policy change")) "agent task re-entry remains typed"
     Assert-That ($skillText.Contains("allow-existing-merge-workflow") -and $skillText.Contains("Pro-gate has no merge authority") -and $skillText.Contains("Stop before merge")) "report-only merge handoff grants no merge authority"
-    Assert-That ($skillText -match 'Compound Engineering when available,\r?\nthen `codex exec`, then apply the edits directly in this session') "post-review Codex fixer fallback text is preserved"
+    $skillPath = Join-Path $sourceSkill "SKILL.md"
+    Set-Content -LiteralPath $skillPath -Value $skillText.Replace('codex exec', 'another CLI') -NoNewline
+    $inlineFix = Invoke-Bridge ($baseArguments + "-Check")
+    Assert-That ($inlineFix.ExitCode -eq 0 -and $inlineFix.Output -match 'validated' -and $inlineFix.Output -match 'unchanged') "in-session fixes need no Codex CLI instruction" $inlineFix.Output
+    Set-Content -LiteralPath $skillPath -Value $skillText -NoNewline
 
     Remove-Item -LiteralPath $destination -Force
     New-Item -ItemType SymbolicLink -Path $destination -Target (Join-Path $ProGateRepositoryRoot "skills/pro-gate") | Out-Null
