@@ -6,11 +6,13 @@ Run: python3 -m unittest discover -s plugins/hov/tests -v
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import importlib.util
 import io
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -24,6 +26,7 @@ from unittest import mock
 from test_hov import HOV, SID_A, HovFixture
 
 FTS5_MISSING = "hov needs an SQLite with FTS5"
+OLD_PYTHON = shutil.which("python3.8")
 
 
 def mode(p: Path) -> int:
@@ -194,6 +197,66 @@ class RequirementErrors(HovFixture):
             rc, out, err = self.run_main(["hook", "SessionStart"], json.dumps(self.session_start_payload(SID_A, "alpha")))
             self.assertEqual((rc, out, err), (1, "", why + "\n"))
             self.assertEqual(self.run_main(["hook", "PostToolUse"], prompt_payload("PostToolUse")), (0, "", ""))
+
+    def test_importing_the_script_evaluates_nothing_a_python_older_than_3_9_refuses(self):
+        """`python_problem` can name an old Python only if the file imports on it. An annotation is never evaluated
+        (`from __future__ import annotations`), but a module-level statement, a class body, a decorator and a default
+        value are: `TypeVar(..., dict[str, str])` there raised TypeError on 3.8 before main() ran (0.1.19), so every
+        command and every hook showed a traceback in place of the one line."""
+        def evaluated_at_import(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                for part in [*getattr(node, "decorator_list", []), *node.args.defaults, *filter(None, node.args.kw_defaults)]:
+                    yield from evaluated_at_import(part)
+            elif isinstance(node, ast.AnnAssign):
+                if node.value is not None:
+                    yield from evaluated_at_import(node.value)
+            else:
+                yield node
+                for child in ast.iter_child_nodes(node):
+                    yield from evaluated_at_import(child)
+
+        builtin_generics = {"dict", "list", "tuple", "set", "frozenset", "type"}
+        lines = [n.lineno for n in evaluated_at_import(ast.parse(HOV.read_text()))
+                 if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id in builtin_generics]
+        self.assertEqual(lines, [], "these lines subscript a builtin type when the script is imported")
+
+    @unittest.skipUnless(OLD_PYTHON, "no python3.8 on PATH")
+    def test_a_real_python_3_8_gets_the_one_line_and_quiet_hooks(self):
+        """The same paths as the simulated case above, on a real 3.8 where the host has one."""
+        def run(*args: str, stdin: str = "") -> tuple[int, str, str]:
+            res = subprocess.run([OLD_PYTHON, "-I", str(HOV), *args], input=stdin, capture_output=True, text=True,
+                                 env=self.env, timeout=30, check=False)
+            return res.returncode, res.stdout, res.stderr
+
+        for args, stdin in ((("whoami",), ""),
+                            (("hook", "SessionStart"), json.dumps(self.session_start_payload(SID_A, "alpha")))):
+            with self.subTest(args=args):
+                rc, out, err = run(*args, stdin=stdin)
+                self.assertEqual((rc, out), (1, ""), err)
+                self.assertEqual(len(err.splitlines()), 1, err)
+                self.assertTrue(err.startswith("hov needs Python 3.9 or newer"), err)
+                self.assertIn("is 3.8", err)
+        self.assertEqual(run("hook", "PostToolUse", stdin=prompt_payload("PostToolUse")), (0, "", ""))
+        self.assertEqual(run("wake"), (0, "", ""))
+
+    def test_a_server_bug_in_an_mcp_call_logs_what_was_raised_and_tells_the_client_nothing(self):
+        """The log line names the exception, its message (0.1.19 dropped the message) and where it was raised; the
+        client gets `internal error` and no detail."""
+        class Stdio:
+            def __init__(self, data: bytes = b""):
+                self.buffer = io.BytesIO(data)
+
+        request = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"}) + "\n"
+        stdout = Stdio()
+        with mock.patch.object(self.mod.McpServer, "handle", side_effect=KeyError("boom-detail")), \
+                mock.patch.object(sys, "stdin", Stdio(request.encode())), mock.patch.object(sys, "stdout", stdout):
+            rc = self.mod.main(["mcp", "--as", "omp"])
+        self.assertEqual(rc, 0)
+        reply = json.loads(stdout.buffer.getvalue())
+        self.assertEqual(reply["error"], {"code": -32603, "message": "internal error"})
+        logged = [line for line in (self.state / "hov.log").read_text().splitlines() if "mcp error" in line]
+        self.assertEqual(len(logged), 1, logged)
+        self.assertIn("mcp error method=ping err=KeyError: 'boom-detail' at=", logged[0])
 
     def test_the_stop_hooks_watcher_exits_0_with_nothing_on_stderr_whatever_cannot_run(self):
         """`hov wake` is the `Stop` hook's watcher (0.1.7). An old Python, an SQLite without FTS5 and an ordinary

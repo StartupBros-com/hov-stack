@@ -190,12 +190,14 @@ def log(line: str) -> None:
 
 class MailboxErrors(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
-        # Keep the failing location, not traceback locals, source text or a second copy of the exception message.
-        trace = record.exc_info[2] if record.exc_info else None
+        # Each caller's line ends with the exception's type. Add its message and where it was raised, and nothing
+        # else of the traceback (no locals, no source text).
+        raised, trace = record.exc_info[1:] if record.exc_info else (None, None)
         while trace and trace.tb_next:
             trace = trace.tb_next
+        text = f": {raised}" if raised is not None and str(raised) else ""
         where = f" at={trace.tb_frame.f_code.co_name}:{trace.tb_lineno}" if trace else ""
-        log(record.getMessage() + where)
+        log(record.getMessage() + text + where)
 
 
 error_logger = logging.getLogger("hov.mailbox")
@@ -2011,7 +2013,9 @@ def wake_budget(con: sqlite3.Connection, sid: str, now: int) -> tuple[str, int]:
     return "ok", 0
 
 
-WakeRow = TypeVar("WakeRow", sqlite3.Row, dict[str, str])
+# The second constraint is a string because this line runs at import: `dict[str, str]` raises on a Python older
+# than 3.9 before main() can say so (python_problem).
+WakeRow = TypeVar("WakeRow", sqlite3.Row, "dict[str, str]")
 
 
 def claim_wake(sid: str, rows: list[WakeRow]) -> list[WakeRow]:
