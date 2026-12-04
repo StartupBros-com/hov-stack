@@ -1046,6 +1046,85 @@ class RelayCase(unittest.TestCase):
         self.assertEqual(self.leaf.relay_log(), {(mid, "hubhost", "out")})
         self.assertEqual(self.leaf.con().execute("SELECT COUNT(*) FROM refusals").fetchone()[0], 0)
 
+    def frames_until(self, q, want, timeout=10):
+        """Every frame the relay sends, in order, until `want(frames)` holds."""
+        frames, deadline = [], time.monotonic() + timeout
+        while not want(frames):
+            left = deadline - time.monotonic()
+            self.assertGreater(left, 0, f"frames so far: {frames}")
+            o = q.get(timeout=left)
+            self.assertIsNotNone(o, f"relay closed; frames so far: {frames}")
+            frames.append(o)
+        return frames
+
+    def test_a_row_under_the_id_of_a_different_held_message_is_refused_and_the_held_one_still_crosses(self):
+        # Issue 1085's reproduction. Before 0.1.23 the relay acked this row and marked the ID as received from the
+        # hub, so the leaf's own message under that ID was never offered to the hub, on this connection or any other.
+        mid = self.leaf.send("hubhost:reader", "a local message", as_name="writer")
+        held = dict(self.leaf.con().execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone())
+        other = {"id": mid, "ts": 1700000000000, "origin_host": "hubhost", "from_host": "hubhost", "from_name": "writer",
+                 "to_host": "leafhost", "to_name": "bob", "thread_id": mid, "kind": "note", "importance": "normal",
+                 "subject": "", "body": "a different body", "meta": {}}
+        p, q = self.relay_proc()
+        try:
+            self.read_until(q, "hello")
+            # one write, as in the issue: the row arrives before the relay can offer its own message
+            p.stdin.write((json.dumps({"t": "hello", "proto": 1, "host": "hubhost", "role": "hub", "ver": "test"}) + "\n"
+                           + json.dumps({"t": "msg", "m": other}) + "\n").encode())
+            p.stdin.flush()
+            frames = self.frames_until(q, lambda fs: any(f.get("t") == "nack" for f in fs) and any(f.get("t") == "msg" for f in fs))
+            nack = next(f for f in frames if f.get("t") == "nack")
+            self.assertEqual((nack["id"], nack["reason"]), (mid, "id-taken"))
+            self.assertNotIn("ack", [f.get("t") for f in frames])
+            offered = next(f for f in frames if f.get("t") == "msg")["m"]
+            self.assertEqual((offered["id"], offered["body"]), (mid, "a local message"))
+            self.wire_send(p, {"t": "ack", "id": mid})
+            self.wire_send(p, {"t": "ping"})
+            self.read_until(q, "pong")
+            self.wire_send(p, {"t": "bye"})
+            self.assertEqual(p.wait(timeout=5), 0)
+        finally:
+            self.end(p)
+        self.assertEqual(dict(self.leaf.con().execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()), held)
+        self.assertEqual(self.leaf.relay_log(), {(mid, "hubhost", "out")})  # no inbound mark, and the hub took the real one
+        self.assertIn(f"nack id={mid} reason=id-taken from=hubhost origin=hubhost", self.leaf.log())
+
+    def test_the_sender_of_a_row_refused_as_id_taken_records_it_and_its_receipt_says_why(self):
+        mid = self.leaf.send("hubhost:reader", "the leaf's own message", as_name="writer")
+        hid = self.hub.send("alice", "the hub's own message", as_name="carol")
+        with self.hub.con() as c:  # the hub already holds a different message under the ID the leaf will offer
+            c.execute("UPDATE messages SET id=? WHERE id=?", (mid, hid))
+        before = dict(self.hub.con().execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone())
+        self.link(self.leaf)
+        self.assertEqual(dict(self.hub.con().execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()), before)
+        self.assertNotIn((mid, "leafhost", "in"), self.hub.relay_log())
+        self.assertIn((mid, "hubhost", "nack"), self.leaf.relay_log())
+        hops = json.loads(self.leaf.hov("receipt", mid, "--json").stdout)["hops"]
+        self.assertEqual(hops, [{"peer": "hubhost", "state": "refused", "reason": "id-taken"}])
+        text = self.leaf.hov("receipt", mid).stdout
+        self.assertIn("  hubhost: refused, reason given: id-taken\n", text)
+        self.assertIn("the receiving host already holds a different message under this message's ID", text)
+        self.link(self.leaf)  # refused for good: not offered again
+        self.assertEqual(self.leaf.log().count(f"relay out-rejected id={mid} "), 1)
+
+    def test_the_same_broadcast_by_two_links_is_acked_on_both_and_stored_once(self):
+        row = {"id": "01TESTBROADCAST00000000001", "ts": 1700000000000, "origin_host": "farhost", "from_host": "farhost", "from_name": "dana",
+               "to_host": "*", "to_name": "*", "thread_id": "01TESTBROADCAST00000000001", "kind": "note", "importance": "normal",
+               "subject": "s", "body": "to everyone", "meta": {}}
+        for hub in ("hubhost", "otherhub"):
+            p, q = self.relay_proc()
+            try:
+                self.read_until(q, "hello")
+                self.wire_send(p, {"t": "hello", "proto": 1, "host": hub, "role": "hub", "ver": "test"})
+                self.wire_send(p, {"t": "msg", "m": row})
+                self.assertEqual(self.read_until(q, "ack")["id"], row["id"])
+                self.wire_send(p, {"t": "bye"})
+                self.assertEqual(p.wait(timeout=5), 0)
+            finally:
+                self.end(p)
+        self.assertEqual(self.leaf.con().execute("SELECT COUNT(*) FROM messages WHERE id=?", (row["id"],)).fetchone()[0], 1)
+        self.assertEqual({r for r in self.leaf.relay_log() if r[0] == row["id"]}, {(row["id"], "hubhost", "in"), (row["id"], "otherhub", "in")})
+
     def test_relay_outlives_json_nested_deeper_than_any_frame(self):
         # Python's JSON parser raises RecursionError, which is not a ValueError, past a depth that differs by version
         # (about 1,000 levels on 3.11, 10,000 on 3.12 and 3.13, 65,000 on 3.14), and under that depth it returns
