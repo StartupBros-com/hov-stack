@@ -78,7 +78,7 @@ class Host:
         }
 
     def hov(self, *args, stdin=None, check=True):
-        res = subprocess.run([PY, "-I", str(HOV), *args], input=stdin, capture_output=True, text=True, env=self.env, timeout=60)
+        res = subprocess.run([PY, "-I", str(HOV), *args], check=False, input=stdin, capture_output=True, text=True, env=self.env, timeout=60)
         if check:
             assert res.returncode == 0, f"{args}: rc={res.returncode}\n{res.stderr}"
         return res
@@ -138,6 +138,43 @@ class RelayCase(unittest.TestCase):
         return self.hub.hov("link", "fakehost", "--once", "--via", via, check=check)
 
     # -- round trips between two real processes
+
+    def test_receipt_tracks_reconnect_but_not_the_destinations_read(self):
+        sent = json.loads(self.hub.hov("send", "--as", "alice", "--to", "leafhost:bob", "--subject", "private-subject",
+                                       "--json", "private-body").stdout)
+        mid = sent["ids"][0]
+        expected = {"id": mid, "thread": sent["thread"], "to": "leafhost:bob", "transport": "queued", "read": "unknown", "hops": []}
+
+        def check_sender():
+            receipt = self.hub.hov("receipt", mid, "--json")
+            self.assertEqual(json.loads(receipt.stdout), expected)
+            self.assertEqual(receipt.stderr, "")
+
+        check_sender()
+        self.link(self.leaf)
+        expected.update(transport="peer_accepted", hops=[{"peer": "leafhost", "state": "accepted"}])
+        check_sender()
+        inbox = json.loads(self.leaf.hov("inbox", "--as", "bob", "--json").stdout)
+        self.assertEqual([m["id"] for m in inbox["messages"]], [mid])
+        self.link(self.leaf)
+        check_sender()
+        self.assertEqual(self.leaf.hov("receipt", mid, "--json", check=False).returncode, 1)
+
+    def test_receipt_distinguishes_forwarding_from_destination_refusal(self):
+        mid = self.hub.send("fakehost:bob", "private-body")
+        # Mixed evidence from prior links. The native reconnect test covers how a real ACK is recorded.
+        with self.hub.con() as db:
+            db.executemany("INSERT INTO relay_log(msg_id,peer,direction,ts) VALUES (?,?,?,1)",
+                           [(mid, "middle", "out"), (mid, "back", "in"), (mid, "alternate", "nack")])
+        def check(transport, hops):
+            receipt = json.loads(self.hub.hov("receipt", mid, "--json").stdout)
+            self.assertEqual((receipt["transport"], receipt["read"], receipt["hops"]), (transport, "unknown", hops))
+
+        alternate = {"peer": "alternate", "state": "refused"}
+        middle = {"peer": "middle", "state": "accepted"}
+        check("forwarded", [alternate, middle])
+        self.fake_link("nack", check=True)
+        check("refused", [alternate, {"peer": "fakehost", "state": "refused"}, middle])
 
     def test_hub_to_leaf_round_trip(self):
         mid = self.hub.send("leafhost:bob", "hello bob", as_name="alice")

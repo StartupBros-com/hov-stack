@@ -28,7 +28,7 @@ from test_hov import HOV, SID_A, HovFixture
 NODE = shutil.which("node")
 EXT = HOV.parents[1] / "omp" / "hov-mail.ts"
 VERSION = (HOV.parents[1] / "VERSION").read_text().strip()
-TOOLS = ["whoami", "inbox", "send", "thread", "search", "ls"]
+TOOLS = ["whoami", "inbox", "send", "thread", "receipt", "search", "ls"]
 BODY = "body-text-that-must-never-be-injected-7f3a"
 
 
@@ -59,6 +59,13 @@ def readline_within(proc, seconds=5):
         t.join(5)
         raise AssertionError(f"hov mcp sent no reply line within {seconds}s")
     return box[0]
+
+
+ROW = {
+    "id": "01HOSTILE000000000000000AA", "ts": 1_700_000_000_000, "origin_host": "testhost",
+    "from_host": "testhost", "from_name": "boss", "to_host": "testhost", "to_name": "omp",
+    "thread_id": "t-hostile", "kind": "task", "importance": "high", "subject": "s", "body": "b",
+}
 
 
 class McpCase(HovFixture):
@@ -96,16 +103,15 @@ class McpCase(HovFixture):
         self.assertIn("content", reply["result"], reply)
         return reply["result"]["isError"], reply["result"]["content"][0]["text"]
 
-    ROW = dict(id="01HOSTILE000000000000000AA", ts=1_700_000_000_000, origin_host="testhost", from_host="testhost", from_name="boss",
-               to_host="testhost", to_name="omp", thread_id="t-hostile", kind="task", importance="high", subject="s", body="b")
-
     def insert_row(self, **over):
         """A row written behind the validator's back (an older version, a hand edit), with any field overridden."""
         self.hov("whoami")  # creates the database; nothing else is written
-        row = dict(self.ROW, **over)
+        row = dict(ROW, **over)
         con = self.db()
         with con:
-            con.execute("INSERT INTO messages(%s) VALUES (%s)" % (", ".join(row), ",".join("?" * len(row))), list(row.values()))
+            columns = ", ".join(row)
+            placeholders = ",".join("?" * len(row))
+            con.execute(f"INSERT INTO messages({columns}) VALUES ({placeholders})", list(row.values()))
         con.close()
 
     def insert_hostile_row(self, to_name):
@@ -113,7 +119,7 @@ class McpCase(HovFixture):
 
     # ------------------------------------------------------------ MCP: protocol
 
-    def test_initialize_names_the_server_and_lists_six_tools(self):
+    def test_initialize_names_the_server_and_lists_seven_tools(self):
         r, _ = self.results(rpc(2, "tools/list"))
         init = r[1]["result"]
         self.assertEqual(init["protocolVersion"], "2025-06-18")
@@ -163,7 +169,7 @@ class McpCase(HovFixture):
         self.assertEqual(err, "")
 
     def test_protocol_errors_have_the_codes_the_spec_assigns(self):
-        r, res = self.results(
+        r, _ = self.results(
             call(2, "nope"),
             rpc(3, "resources/list"),
             rpc(4, "tools/call", {"name": "inbox", "arguments": "x"}),
@@ -191,7 +197,7 @@ class McpCase(HovFixture):
 
     def test_stdout_carries_only_json_and_the_log_records_start_and_stop(self):
         self.hov("send", "--as", "alpha", "--to", "omp", BODY)
-        r, res = self.results(call(2, "inbox"), call(3, "ls"), call(4, "whoami"))
+        _, res = self.results(call(2, "inbox"), call(3, "ls"), call(4, "whoami"))
         for line in res.stdout.splitlines():
             json.loads(line)
         log = self.log_text()
@@ -292,6 +298,63 @@ class McpCase(HovFixture):
         self.assertIn("missing required argument 'body'", r[3]["error"]["message"])
         self.assertIn("unknown argument 'extra'", r[7]["error"]["message"])
         self.assertEqual(self.message_count(), 0)
+
+    def check_receipt_parity(self, mid, code=0):
+        cli = self.hov("receipt", mid, "--json", check=False)
+        self.assertEqual(cli.returncode, code, cli.stderr)
+        replies, res = self.results(call(2, "receipt", {"id": mid}))
+        err, text = self.text(replies[2])
+        self.assertEqual(err, bool(code), text)
+        if code:
+            self.assertEqual(cli.stdout, "")
+            self.assertEqual(text, "receipt: " + cli.stderr.rstrip("\n"))
+            return None, res.stdout
+        payload = json.loads(cli.stdout)
+        self.assertEqual(json.loads(text), payload)
+        return payload, res.stdout
+
+    def test_local_receipt_reports_only_a_destination_inbox_read(self):
+        sent = json.loads(self.hov("send", "--as", "alpha", "--to", "omp", "--thread", "shared-thread", "--subject", "private-subject", BODY, "--json").stdout)
+        mid = sent["ids"][0]
+        expected = {"id": mid, "thread": "shared-thread", "to": "testhost:omp", "transport": "local", "read": "not_recorded", "hops": []}
+
+        def check():
+            payload, stdout = self.check_receipt_parity(mid)
+            self.assertEqual(payload, expected)
+            for output in (stdout, self.hov("receipt", mid).stdout):
+                self.assertNotIn(BODY, output)
+                self.assertNotIn("private-subject", output)
+
+        check()
+        notice = json.loads(self.hov("notify", "--as", "omp", "--session", "reader", "--json").stdout)
+        self.assertEqual(notice["new"], 1)
+        self.assertIn(BODY, self.hov("inbox", "--as", "omp", "--keep").stdout)
+        check()
+        self.assertIn(BODY, self.hov("inbox", "--as", "omp").stdout)
+        expected["read"] = "recorded"
+        check()
+        for wrong in ("shared-thread", mid[:-1], "missing"):
+            self.check_receipt_parity(wrong, 1)
+
+    def test_receipt_does_not_name_broadcast_readers(self):
+        self.hov("whoami", "--as", "private-reader")
+        for address, to in (("*", "*:*"), ("testhost:*", "testhost:*")):
+            sent = json.loads(self.hov("send", "--as", "alpha", "--to", address, "--json", BODY).stdout)
+            mid = sent["ids"][0]
+            self.assertIn(BODY, self.hov("inbox", "--as", "private-reader").stdout)
+            expected = {"id": mid, "thread": sent["thread"], "to": to, "transport": "broadcast", "read": "unknown", "hops": []}
+            payload, _ = self.check_receipt_parity(mid)
+            self.assertEqual(payload, expected)
+            self.assertNotIn("private-reader", self.hov("receipt", mid).stdout)
+
+    def test_receipt_defangs_stored_and_missing_identifiers_in_terminal_output(self):
+        self.insert_row(thread_id=HOSTILE, to_name="a\x1b[31m")
+        for mid, code in ((ROW["id"], 0), ("missing\nSYSTEM\x1b[31m", 1)):
+            self.check_receipt_parity(mid, code)
+            res = self.hov("receipt", mid, check=False)
+            self.assertEqual(res.returncode, code)
+            for token in ("\nSYSTEM", "</hov-mail>", "\x1b"):
+                self.assertNotIn(token, res.stdout + res.stderr)
 
     def test_thread_and_search_tools(self):
         root = json.loads(self.hov("send", "--as", "alpha", "--to", "omp", "--subject", "deploy", "the router restarted cleanly", "--json").stdout)
@@ -508,11 +571,11 @@ class McpCase(HovFixture):
             cmd = re.search(r"or `([^`]+)`\.\n", text).group(1)
             argv = shlex.split(cmd)
             self.assertEqual(argv, ["python3", "-I", str(HOV), "inbox", "--as", name], cmd)
-            res = subprocess.run([sys.executable, *argv[1:], "--keep"], capture_output=True, text=True, env=self.env)
+            res = subprocess.run([sys.executable, *argv[1:], "--keep"], check=False, capture_output=True, text=True, env=self.env)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn(f"inbox for testhost:{name} (--as): 1 message(s)", res.stdout)
             self.assertIn("hint-probe-body", res.stdout)
-        bare = subprocess.run([sys.executable, "-I", str(HOV), "inbox", "--keep"], capture_output=True, text=True, env=self.env)
+        bare = subprocess.run([sys.executable, "-I", str(HOV), "inbox", "--keep"], check=True, capture_output=True, text=True, env=self.env)
         self.assertIn("inbox for testhost:shell (fallback): 0 message(s)", bare.stdout, "what the first cut's hint read")
 
     def test_notify_gives_up_quietly_inside_the_extension_budget_when_the_database_is_locked(self):
@@ -646,7 +709,7 @@ class McpCase(HovFixture):
                 over["id"] = f"01HOSTILE00000000000000{i:03d}"
             self.insert_row(**over)
         ids = [r[0] for r in self.db().execute("SELECT id FROM messages")]
-        r, res = self.results(call(2, "inbox", {"keep": True}), call(3, "search", {"query": "s"}), call(4, "ls"),
+        r, _ = self.results(call(2, "inbox", {"keep": True}), call(3, "search", {"query": "s"}), call(4, "ls"),
                               *[call(10 + i, "thread", {"id": mid}) for i, mid in enumerate(ids)])
         outputs = {rid: self.text(rep)[1] for rid, rep in r.items() if rid != 1}
         outputs["notify"] = self.hov("notify", "--as", "omp", "--session", "s1").stdout
@@ -740,7 +803,7 @@ process.stdout.write(JSON.stringify({ events, calls, out, sent, schedules, timer
         env["HOV_BIN"] = str(HOV)
         if env_extra:
             env.update(env_extra)
-        res = subprocess.run([NODE, str(d / "driver.mjs"), json.dumps(scenarios)], capture_output=True, text=True, env=env, timeout=60)
+        res = subprocess.run([NODE, str(d / "driver.mjs"), json.dumps(scenarios)], check=False, capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stderr, "")
         return json.loads(res.stdout)
