@@ -1673,6 +1673,8 @@ FIELD_ALIASES = {
     "line_number": "line",
     "source_id": "stream",
     "conversation_id": "session",
+    "snippet": "preview",
+    "content": "preview",
 }
 FIELD_SETS = {
     "minimal": "source_path,line_number,agent,source_id,conversation_id",
@@ -1970,6 +1972,7 @@ class SearchPage:
 
 
 def search(index: Index, args, archive, store: str) -> int:
+    no_effect = args._no_effect
     deadline = time.monotonic() + args.timeout / 1000.0 if args.timeout else None
     index.timed_out = False
     index.card_fallback = False
@@ -2005,6 +2008,13 @@ def search(index: Index, args, archive, store: str) -> int:
                 page.result["first_passage_error"] = "first matched block unavailable"
                 code = 1
         page.result["first_passage"] = passage
+    if no_effect:
+        # In the result as well as on stderr: a caller that discards stderr still reads the result.
+        page.result["no_effect"] = no_effect
+        log(
+            "no effect here (one lexical search; the index is kept current by its own timer): "
+            + ", ".join(no_effect)
+        )
     print_search_page(page, args)
     return code
 
@@ -2161,7 +2171,8 @@ def print_search_page(page: SearchPage, args) -> None:
         print(json.dumps(result, indent=2))
         return
     shaped = result["hits"]
-    fmt = args.robot_format or ("json" if args.json else None)
+    # --fields names JSON keys, so it prints JSON; the text layout needs keys a field list leaves out.
+    fmt = args.robot_format or ("json" if args.json or args.fields else None)
     if fmt == "sessions":
         for name in dict.fromkeys(h["file"] for h in page.hits):
             print(name)
@@ -2219,13 +2230,15 @@ def shape_hit(hit: dict, args, expl, mark=None) -> dict:
         out["preview_truncated"] = True
     out["preview"] = text
     if args.fields:
-        wanted = FIELD_SETS.get(args.fields, args.fields).split(",")
+        wanted = [
+            name.strip()
+            for name in FIELD_SETS.get(args.fields, args.fields).split(",")
+            if name.strip()
+        ]
         out["title"] = " ".join(text.split())[:80]
-        return {
-            w: out.get(FIELD_ALIASES.get(w, w))
-            for w in wanted
-            if FIELD_ALIASES.get(w, w) in out
-        }
+        # A name this tool cannot answer comes back null: a caller reading the key learns that,
+        # where a dropped key reads the same as a hit with nothing to show.
+        return {w: out.get(FIELD_ALIASES.get(w, w)) for w in wanted}
     return out
 
 
@@ -2507,7 +2520,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     find.add_argument("--json", action="store_true")
     find.add_argument(
-        "--agent", action="append", choices=sorted(PARSERS), help="repeatable"
+        "--agent",
+        action="append",
+        type=agent_name,
+        choices=sorted(PARSERS),
+        help="repeatable",
     )
     find.add_argument(
         "--workspace",
@@ -2587,7 +2604,9 @@ def build_parser() -> argparse.ArgumentParser:
         "(a query with OR or NOT is never searched again)",
     )
     find.add_argument(
-        "--robot-format", choices=("json", "jsonl", "compact", "sessions")
+        "--robot-format",
+        choices=("json", "jsonl", "compact", "sessions", "toon"),
+        metavar="{json,jsonl,compact,sessions}",
     )
     find.add_argument(
         "--robot-meta", action="store_true", help="add _meta with elapsed_ms"
@@ -2598,6 +2617,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print credentials in previews as they were written",
     )
+    carried_flags(find)
     view = sub.add_parser("show", help="print the transcript around a hit")
     view.add_argument("ref", help="a hit's ref: <agent>/<key>:<line>")
     view.add_argument(
@@ -2619,6 +2639,84 @@ def build_parser() -> argparse.ArgumentParser:
     )
     report.add_argument("--json", action="store_true")
     return parser
+
+
+# What agents type from habit with the older `cass search`, kept out of --help. The names are that
+# tool's; nothing here reads its code or its data.
+AGENT_ALIASES = {
+    "claude_code": "claude",
+    "claude-code": "claude",
+    "pi_agent": "pi",
+    "pi-agent": "pi",
+    "droid": "factory",
+}
+# Flags asking for what this tool does not have: the search runs and names them as having no effect.
+NO_EFFECT_FLAGS = (
+    "--approximate",
+    "--daemon",
+    "--display",
+    "--fast-only",
+    "--max-tokens",
+    "--model",
+    "--quality-only",
+    "--refresh",
+    "--rerank",
+    "--reranker",
+    "--two-tier",
+)
+NO_EFFECT_VALUES = ("--display", "--max-tokens", "--model", "--reranker")
+
+
+def agent_name(value: str) -> str:
+    return AGENT_ALIASES.get(value, value)
+
+
+def flag_dest(flag: str) -> str:
+    return "carried_" + flag.lstrip("-").replace("-", "_")
+
+
+def carried_flags(find: argparse.ArgumentParser) -> None:
+    quiet = argparse.SUPPRESS
+    find.add_argument("--robot", dest="json", action="store_true", help=quiet)
+    # These two describe what a search here already is: one read-only process.
+    find.add_argument("--no-maintenance", action="store_true", help=quiet)
+    find.add_argument("--no-daemon", action="store_true", help=quiet)
+    find.add_argument("--mode", choices=("lexical", "semantic", "hybrid"), help=quiet)
+    find.add_argument("--source", help=quiet)
+    find.add_argument("--data-dir", help=quiet)
+    for flag in NO_EFFECT_FLAGS:
+        names = [flag, "--catch-up"] if flag == "--refresh" else [flag]
+        if flag in NO_EFFECT_VALUES:
+            find.add_argument(*names, dest=flag_dest(flag), help=quiet)
+        else:
+            find.add_argument(
+                *names, dest=flag_dest(flag), action="store_true", help=quiet
+            )
+
+
+def carried_no_effect(args) -> list:
+    """The carried flags that changed nothing in this search. A flag naming another corpus is refused instead:
+    answering from this archive would pass for an answer from that one."""
+    if args.data_dir is not None:
+        raise SystemExit(
+            "session-search: --data-dir is another tool's folder; name this one's with --store and --index "
+            "before `search`"
+        )
+    if args.source not in (None, "local", "all"):
+        raise SystemExit(
+            f"session-search: --source {args.source}: this archive holds the sessions of this machine only "
+            "(local)"
+        )
+    named = [f"--mode {args.mode}"] if args.mode not in (None, "lexical") else []
+    if args.robot_format == "toon":
+        # The older tool's own encoding: this one answers in compact JSON and says so.
+        args.robot_format = "compact"
+        named.append("--robot-format toon")
+    return named + [
+        flag
+        for flag in NO_EFFECT_FLAGS
+        if getattr(args, flag_dest(flag)) not in (None, False)
+    ]
 
 
 def hyphen_values(argv: list) -> list:
@@ -2667,6 +2765,8 @@ def main(argv: list | None = None) -> int:
         raise SystemExit(
             "session-search: --first-context requires an ordinary redacted text or JSON-object search"
         )
+    if args.command == "search":
+        args._no_effect = carried_no_effect(args)
     if args.command == "search" and args.dry_run:
         return dry_run(backend, args)
     if args.command != "index":
