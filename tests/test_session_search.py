@@ -3104,23 +3104,79 @@ class SearchTests(Case):
         self.capture()
         self.assertEqual(self.cli("index")[0], 0)
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": U1}):
+            baseline = ("--session-order", "baseline")
             for extra, first_ask in (
-                ((), 2 + 1),  # one place per left-out session
-                (("--group-by", "file"), 120 + 26),  # fixed eligible card prefix
-                (
-                    ("--agent", "claude"),
-                    2 * 10 + 1,
-                ),  # a narrowing filter still overfetches
+                # Sessions by their best file (the default) and files both rank the
+                # fixed eligible card prefix of files: one place per left-out file.
+                ((), 120 + 26),
+                (("--group-by", "file"), 120 + 26),
+                (baseline, 2 + 1),  # one place per left-out session
+                (("--agent", "claude"), 120 * 10 + 26),
                 (("--agent", "claude", "--group-by", "file"), 120 * 10 + 26),
+                # a narrowing filter still overfetches
+                (("--agent", "claude", *baseline), 2 * 10 + 1),
             ):
                 result, asks = self.asks("kestrel", "--limit", "1", *extra)
                 self.assertEqual(asks[0][0], first_ask, extra)
                 self.assertEqual(len(result["hits"]), 1, extra)
                 self.assertIn(result["hits"][0]["session"], {U2, U3}, extra)
-        result, asks = self.asks("kestrel", "--limit", "1")
+        for extra, asked in (((), [120]), (baseline, [2])):
+            result, asks = self.asks("kestrel", "--limit", "1", *extra)
+            self.assertEqual(
+                ([a for a, _t in asks], result["hits"][0]["session"]),
+                (asked, U1),
+                extra,
+            )
+        # While the cards are unavailable a first page is in baseline order, at baseline's cost.
+        with mock.patch.object(S.CARDS.Store, "status", return_value="backfilling"):
+            result, asks = self.asks("kestrel", "--limit", "1")
         self.assertEqual(
             ([a for a, _t in asks], result["hits"][0]["session"]), ([2], U1)
         )
+
+    def test_a_filter_keeps_a_session_through_the_file_that_passes_it(self):
+        # U1's best block is in its main transcript, which starts after the bound; one
+        # of its subagent files starts before it. U2 is wholly before the bound.
+        self.put(
+            "proj/" + U1 + ".jsonl",
+            say("kestrel kestrel kestrel", ts="2026-03-01T00:00:00.000Z"),
+        )
+        early = f"proj/{U1}/subagents/agent-1.jsonl"
+        self.put(
+            early,
+            say(
+                "a kestrel seen once among a long list of other birds and words",
+                ts="2026-01-05T00:00:00.000Z",
+            ),
+        )
+        self.put(
+            "proj/" + U2 + ".jsonl",
+            say(
+                "one kestrel in another long list of other birds and other words",
+                ts="2026-01-06T00:00:00.000Z",
+            ),
+        )
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        bound = ("kestrel", "--until", "2026-02-01")
+        files = self.find(*bound, "--group-by", "file")
+        self.assertEqual(sorted(hit["session"] for hit in files), [U1, U2])
+        passed = next(hit for hit in files if hit["session"] == U1)
+        self.assertTrue(passed["stream"].endswith("subagents/agent-1.jsonl"), passed)
+        # Best-file order filters files, then keeps one per session: the hit is the file that passed.
+        self.assertEqual(self.find(*bound), files)
+        # Baseline order is handed one block per session, U1's from the file the bound drops.
+        base = self.find(*bound, "--session-order", "baseline")
+        self.assertEqual([hit["session"] for hit in base], [U2])
+        # With no filter both orders hold the same sessions, and U1 shows its best block.
+        for extra in ((), ("--session-order", "baseline")):
+            hits = self.find("kestrel", *extra)
+            self.assertEqual({hit["session"] for hit in hits}, {U1, U2}, extra)
+            self.assertEqual(
+                (hits[0]["session"], hits[0]["preview"]),
+                (U1, "kestrel kestrel kestrel"),
+                extra,
+            )
 
     def test_counting_the_asking_sessions_files_reads_an_index_not_every_row(self):
         # Every search from an agent session counts that session's files; a scan read the whole cursor table each time.
@@ -3214,6 +3270,40 @@ class SearchTests(Case):
         self.assertEqual(
             (third["hits"], "next_cursor" in third), (whole["hits"][4:], False)
         )
+
+    def test_an_offset_pages_a_retried_search_as_its_cursor_does(self):
+        # The text output names the next page as `more: --offset N`. With no cursor to say the
+        # first page was retried, the page at an offset finds that out the way the first did.
+        self.fill()
+        whole, _asks = self.asks("heron nosuchword", "--limit", "10")
+        code, out, _err = self.cli("search", "heron nosuchword", "--limit", "2")
+        self.assertEqual(code, 0)
+        self.assertIn("more: --offset 2", out)
+        for order in ("best-file", "baseline"):
+            paged, asks = self.asks(
+                "heron nosuchword", "--offset", "2", "--limit", "2", "--session-order", order
+            )  # fmt: skip
+            self.assertEqual(
+                (paged.get("or_retry_of"), len(asks)), ("heron nosuchword", 2), order
+            )
+            self.assertEqual(len(paged["hits"]), 2, order)
+        paged, _asks = self.asks("heron nosuchword", "--offset", "2", "--limit", "2")
+        self.assertEqual(paged["hits"], whole["hits"][2:4])
+        code, out, _err = self.cli(
+            "search", "heron nosuchword", "--limit", "2", "--offset", "2"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn('no session holds every word of "heron nosuchword"', out)
+        self.assertIn(whole["hits"][2]["ref"], out)
+        # Not retried: an offset past the end of a query that has hits, and --no-or-retry.
+        for args in (
+            ("heron", "--offset", "50"),
+            ("heron nosuchword", "--offset", "2", "--no-or-retry"),
+        ):
+            past, asks = self.asks(*args)
+            self.assertEqual(
+                (past["hits"], "or_retry_of" in past, len(asks)), ([], False, 1), args
+            )
 
     def test_first_context_adds_show_to_the_selected_page_only(self):
         self.fill()

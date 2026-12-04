@@ -682,7 +682,21 @@ class FrontEndTests(unittest.TestCase):
         self.assertEqual(j["_meta"]["request_id"], "abc")
         self.assertIn("elapsed_ms", j["_meta"])
         self.assertEqual(j["_meta"]["group_by"], "session")
-        self.assertEqual(j["_meta"]["ranking_order"], "baseline")
+        self.assertEqual(
+            (j["_meta"]["session_order"], j["_meta"]["ranking_order"]),
+            ("best-file", "card"),
+        )
+        code, out, err = self.cli(
+            "search", "heron", "--json", "--robot-meta", "--session-order", "baseline"
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            (
+                json.loads(out)["_meta"]["session_order"],
+                json.loads(out)["_meta"]["ranking_order"],
+            ),
+            ("baseline", "baseline"),
+        )
 
         code, out, err = self.cli(
             "search", "heron", "--robot-format", "jsonl", "--limit", "2"
@@ -952,6 +966,169 @@ class FileCardOrderTests(unittest.TestCase):
     def refs(result):
         return [h["ref"] for h in result["hits"]]
 
+    def sessions(self, *extra, query="heron"):
+        """A search under the default grouping, one hit per session. Each session here is one file."""
+        code, out, err = self.cli("search", query, "--json", *extra)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    @staticmethod
+    def cursor_state(cursor):
+        return json.loads(S.base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+
+    def test_sessions_stand_where_their_best_file_stands_and_pages_keep_that_order(
+        self,
+    ):
+        files = self.refs(self.query("--limit", "0"))
+        baseline = ["claude" + f"/{i:03d}.jsonl:1" for i in reversed(range(137))]
+        self.assertNotEqual(files[:10], baseline[:10])  # the cards move a file up
+        first = self.sessions("--robot-meta", "--limit", "9")
+        self.assertEqual(
+            (
+                first["_meta"]["group_by"],
+                first["_meta"]["session_order"],
+                first["_meta"]["ranking_order"],
+            ),
+            ("session", "best-file", "card"),
+        )
+        state = self.cursor_state(first["next_cursor"])
+        self.assertEqual((state["session_order"], state["order"]), ("best-file", "card"))
+        page = self.sessions("--cursor", first["next_cursor"])
+        self.assertEqual(self.refs(first) + self.refs(page), files[:18])
+        named = self.sessions("--session-order", "best-file", "--limit", "9")
+        self.assertEqual(
+            (self.refs(named), named["next_cursor"]),
+            (self.refs(first), first["next_cursor"]),
+        )
+
+        base = self.sessions(
+            "--session-order", "baseline", "--robot-meta", "--limit", "9"
+        )
+        self.assertEqual(
+            (base["_meta"]["session_order"], base["_meta"]["ranking_order"]),
+            ("baseline", "baseline"),
+        )
+        self.assertEqual(self.refs(base), baseline[:9])
+        self.assertEqual(
+            self.cursor_state(base["next_cursor"]),
+            {"offset": 9, "limit": 9, "order": "baseline", "session_order": "baseline"},
+        )
+        self.assertEqual(
+            self.refs(self.sessions("--cursor", base["next_cursor"])), baseline[9:18]
+        )
+        # A cursor printed before sessions had a choice of order names none: baseline order.
+        legacy = (
+            S.base64.urlsafe_b64encode(
+                json.dumps({"offset": 9, "limit": 9, "order": "baseline"}).encode()
+            )
+            .decode()
+            .rstrip("=")
+        )
+        old = self.sessions("--cursor", legacy, "--robot-meta")
+        self.assertEqual(
+            (self.refs(old), old["_meta"]["session_order"]),
+            (baseline[9:18], "baseline"),
+        )
+        self.assertEqual(
+            self.cursor_state(old["next_cursor"])["session_order"], "baseline"
+        )
+        for args, said in (
+            (("--cursor", legacy, "--session-order", "best-file"), "baseline session"),
+            (
+                ("--cursor", first["next_cursor"], "--session-order", "baseline"),
+                "best-file session",
+            ),
+            (("--cursor", first["next_cursor"], "--group-by", "file"), "--group-by"),
+            (("--session-order", "best-file", "--group-by", "file"), "--group-by"),
+            (("--session-order", "baseline", "--group-by", "file"), "--group-by"),
+        ):
+            with self.subTest(args=args):
+                with self.assertRaises(SystemExit) as stop:
+                    self.sessions(*args)
+                self.assertIn(said, str(stop.exception))
+
+    def test_best_file_pages_reach_the_sessions_past_one_with_many_files(self):
+        # 135 files of one session stand before two other sessions: more files than the cards
+        # rank. The eligibility cursors, the cards and the paging are the real ones.
+        with tempfile.TemporaryDirectory(prefix="best-file-window-") as tmp:
+            backend = Path(tmp, "backend.py")
+            calls = Path(tmp, "calls")
+            backend.write_text(
+                "import json, sys\n"
+                f"with open({str(calls)!r}, 'a') as fh: fh.write(' '.join(sys.argv[3:]) + '\\n')\n"
+                "for i in range(min(int(sys.argv[3]), 137)):\n"
+                " print(json.dumps({'id': 'claude' + '/%03d.jsonl:1:0' % i, "
+                "'session': ['family', 'second', 'third'][max(0, i - 134)], 'preview': str(i)}))\n"
+            )
+
+            def run(*args):
+                calls.write_text("")
+                code, out, err = self.cli(
+                    "--backend", str(backend), "search", "heron", "--json", *args
+                )
+                self.assertEqual(code, 0, err)
+                return json.loads(out)
+
+            full = run("--limit", "0")
+            self.assertEqual(
+                [h["session"] for h in full["hits"]], ["family", "second", "third"]
+            )
+            self.assertEqual([h["preview"] for h in full["hits"]][1:], ["135", "136"])
+            first = run("--limit", "2")
+            # 120 files hold one session, so the backend is asked again for more files.
+            self.assertEqual(
+                calls.read_text().splitlines(),
+                ["120 heron --group-by file", "480 heron --group-by file"],
+            )
+            self.assertEqual(
+                self.refs(first) + self.refs(run("--cursor", first["next_cursor"])),
+                self.refs(full),
+            )
+            self.assertEqual(self.refs(run("--offset", "2")), self.refs(full)[2:])
+            self.assertEqual(
+                self.refs(run("--exclude-session", "family")), self.refs(full)[1:]
+            )
+
+    def test_sessions_by_best_file_under_aggregate_and_an_any_word_retry(self):
+        counts = self.sessions("--aggregate", "agent", "--limit", "9")
+        by_file = self.query("--aggregate", "agent", "--limit", "9")
+        self.assertEqual(counts["total_matches"], by_file["total_matches"])
+        self.assertEqual(counts["aggregations"], by_file["aggregations"])
+        self.assertEqual(self.refs(counts), self.refs(by_file))
+        asked = "heron absentword"
+        full = self.refs(self.query("--limit", "18", query=asked))
+        first = self.sessions("--limit", "9", query=asked)
+        self.assertEqual(first["or_retry_of"], asked)
+        page = self.sessions("--cursor", first["next_cursor"], query=asked)
+        self.assertEqual(self.refs(first) + self.refs(page), full)
+        skipped = self.sessions("--offset", "9", "--limit", "9", query=asked)
+        self.assertEqual((skipped["or_retry_of"], self.refs(skipped)), (asked, full[9:]))
+
+    def test_a_best_file_cursor_is_refused_once_the_cards_are_unavailable(self):
+        baseline = ["claude" + f"/{i:03d}.jsonl:1" for i in reversed(range(137))]
+        page = self.sessions("--robot-meta", "--limit", "1")
+        with mock.patch.object(S.CARDS.Store, "status", return_value="backfilling"):
+            # A first page falls back to baseline order, and its cursor says so.
+            first = self.sessions("--robot-meta", "--limit", "1")
+            self.assertEqual(
+                (first["_meta"]["session_order"], first["_meta"]["ranking_order"]),
+                ("baseline", "baseline"),
+            )
+            self.assertEqual(self.refs(first), baseline[:1])
+            self.assertEqual(
+                self.cursor_state(first["next_cursor"])["session_order"], "baseline"
+            )
+            rejected = self.sessions("--robot-meta", "--cursor", page["next_cursor"])
+            self.assertTrue(rejected["ranking_unavailable"])
+            self.assertEqual(rejected["hits"], [])
+            self.assertIsNone(rejected["_meta"]["ranking_order"])
+            self.assertIsNone(rejected["_meta"]["session_order"])
+            self.assertNotIn("next_cursor", rejected)
+        # The fallback's pages keep its order after the cards are back.
+        self.assertEqual(
+            self.refs(self.sessions("--cursor", first["next_cursor"])), baseline[1:2]
+        )
+
     def test_robot_metadata_reports_selected_order_without_cursor(self):
         with tempfile.TemporaryDirectory(prefix="card-meta-") as tmp:
             target = str(Path(tmp, "index"))
@@ -976,8 +1153,15 @@ class FileCardOrderTests(unittest.TestCase):
                                 self.assertEqual(meta["group_by"], grouping)
                                 self.assertEqual(
                                     meta["ranking_order"],
-                                    "card"
-                                    if usable and grouping == "file"
+                                    "card" if usable else "baseline",
+                                )
+                                # Sessions fall back to baseline order with the cards; files have no session order.
+                                self.assertEqual(
+                                    meta.get("session_order"),
+                                    None
+                                    if grouping == "file"
+                                    else "best-file"
+                                    if usable
                                     else "baseline",
                                 )
 
@@ -1083,37 +1267,47 @@ class FileCardOrderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="overfetch-timeout-") as tmp:
             backend = Path(tmp, "backend.py")
             calls = Path(tmp, "calls")
+            # The first ask is answered in full; the larger one that follows it never returns in time.
             backend.write_text(
                 "import json, sys, time\n"
-                f"with open({str(calls)!r}, 'a') as fh: fh.write(sys.argv[1] + '\\n')\n"
-                "if int(sys.argv[3]) > 20: time.sleep(10)\n"
-                "for i in range(20):\n"
-                " print(json.dumps({'id': 'claude' + '/%03d.jsonl:1:0' % i, "
-                "'session': str(i), 'preview': 'heron'}), flush=True)\n"
+                f"with open({str(calls)!r}, 'a') as fh: fh.write(sys.argv[3] + '\\n')\n"
+                f"if open({str(calls)!r}).read().count('\\n') > 1: time.sleep(10)\n"
+                "sys.stdout.write(''.join(json.dumps({'id': 'claude' + '/%03d.jsonl:1:0' % i, "
+                "'session': str(i), 'preview': 'heron'}) + '\\n' for i in range(int(sys.argv[3]))))\n"
             )
             keep = Path(tmp, "keep")
             keep.write_text("claude" + "/000.jsonl\n")
-            started = time.monotonic()
-            code, out, err = self.cli(
-                "--backend",
-                str(backend),
-                "search",
-                "heron absent",
-                "--json",
-                "--limit",
-                "1",
-                "--timeout",
-                "200",
-                "--sessions-from",
-                str(keep),
-            )
-            self.assertEqual(code, 0, err)
-            result = json.loads(out)
-            self.assertTrue(result["timed_out"])
-            self.assertEqual(self.refs(result), ["claude" + "/000.jsonl:1"])
-            self.assertEqual(calls.read_text().splitlines(), ["query", "query"])
-            self.assertNotIn("or_retry_of", result)
-            self.assertLess(time.monotonic() - started, 1.5)
+            for order, asks in (
+                (("--session-order", "baseline"), ["20", "80"]),
+                # Sessions by their best file ask for the files the cards rank.
+                ((), ["1200", "4800"]),
+            ):
+                with self.subTest(order=order):
+                    calls.write_text("")
+                    started = time.monotonic()
+                    code, out, err = self.cli(
+                        "--backend",
+                        str(backend),
+                        "search",
+                        "heron absent",
+                        "--json",
+                        "--robot-meta",
+                        "--limit",
+                        "1",
+                        "--timeout",
+                        "400",
+                        "--sessions-from",
+                        str(keep),
+                        *order,
+                    )
+                    self.assertEqual(code, 0, err)
+                    result = json.loads(out)
+                    self.assertTrue(result["timed_out"])
+                    self.assertEqual(self.refs(result), ["claude" + "/000.jsonl:1"])
+                    self.assertEqual(calls.read_text().splitlines(), asks)
+                    self.assertNotIn("or_retry_of", result)
+                    self.assertEqual(result["_meta"]["ranking_order"], "baseline")
+                    self.assertLess(time.monotonic() - started, 1.5)
 
     def test_successful_backend_accepts_final_json_without_newline(self):
         with tempfile.TemporaryDirectory(prefix="query-final-json-") as tmp:
@@ -1400,10 +1594,10 @@ class FileCardOrderTests(unittest.TestCase):
                     out.splitlines(),
                     [h["ref"].rsplit(":", 1)[0] for h in full["hits"][:3]],
                 )
-        code, out, err = self.cli("search", "heron", "--json", "--limit", "0")
-        self.assertEqual(code, 0, err)
+        # Every session here is one file, so sessions by their best file is the file order.
+        self.assertEqual(self.refs(self.sessions("--limit", "0")), self.refs(full))
         self.assertEqual(
-            self.refs(json.loads(out)),
+            self.refs(self.sessions("--limit", "0", "--session-order", "baseline")),
             ["claude" + f"/{i:03d}.jsonl:1" for i in reversed(range(137))],
         )
 
