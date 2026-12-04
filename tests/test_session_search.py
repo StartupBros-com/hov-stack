@@ -4376,15 +4376,25 @@ class HitEvidenceTests(Case):
             + say("the plover count is ready", ts="2026-05-01T09:01:00.000Z")
             + say(closing, "assistant", ts="2026-05-01T09:02:00.000Z"),
         )
+        # A later prompt is kept shorter still, and can title the conversation when the first says nothing.
+        self.put(
+            "proj/" + U2 + ".jsonl",
+            say("ok", ts="2026-05-02T09:00:00.000Z")
+            + say(cut_inside_the_password(S.CARD_USER), ts="2026-05-02T09:01:00.000Z")
+            + say("the dunlin count is ready", ts="2026-05-02T09:02:00.000Z"),
+        )
         self.index()
-        for flags in ([], ["--no-redact"]):
-            with self.subTest(flags=flags):
-                code, out, err = self.cli("search", "plover", "--json", *flags)
-                self.assertEqual(code, 0, err)
-                self.assertNotIn(DB_PASSWORD[:6], out)
-                (hit,) = json.loads(out)["hits"]
-                # The opening says nothing once its cut word is gone: the next prompt titles it.
-                self.assertEqual((hit["title"], hit["ending"]), ("the plover count is ready", None))
+        for word in ("plover", "dunlin"):
+            for flags in ([], ["--no-redact"]):
+                with self.subTest(word=word, flags=flags):
+                    code, out, err = self.cli("search", word, "--json", *flags)
+                    self.assertEqual(code, 0, err)
+                    self.assertNotIn(DB_PASSWORD[:6], out)
+                    (hit,) = json.loads(out)["hits"]
+                    # A prompt says nothing once its cut word is gone: the next one titles the conversation.
+                    self.assertEqual(
+                        (hit["title"], hit["ending"]), (f"the {word} count is ready", None)
+                    )
         # The block itself is whole in the archive: its excerpt is redacted, not dropped.
         (whole,) = self.hits("postgres", "--group-by", "file")["hits"]
         self.assertIn("postgres://app:<redacted>@db.example.test", whole["snippet"])
