@@ -697,9 +697,10 @@ class FrontEndTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         j = json.loads(out)
         self.assertEqual(set(j), {"query", "count", "hits"})
+        # The keys a hit always had, in their order, then what it shows of its conversation.
         self.assertEqual(
-            set(j["hits"][0]),
-            {
+            list(j["hits"][0]),
+            [
                 "session",
                 "agent",
                 "workspace",
@@ -710,7 +711,13 @@ class FrontEndTests(unittest.TestCase):
                 "block",
                 "last_active",
                 "preview",
-            },
+                "title",
+                "snippet",
+                "snippet_source",
+                "kind",
+                "words",
+                "ending",
+            ],
         )
 
 

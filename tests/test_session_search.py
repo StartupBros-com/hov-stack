@@ -2907,8 +2907,16 @@ class SearchTests(Case):
                 "block": 0,
                 "last_active": "2026-01-10T08:01:00Z",
                 "preview": "how do we rotate the heron signing key",
+                "title": "how do we rotate the heron signing key",
+                "snippet": "how do we rotate the heron signing key",
+                "snippet_source": "block",
+                "kind": "user_prompt",
+                "words": [1, 1],
+                "ending": "rotate it with the vault helper, then restart",
             },
         )
+        # What a hit shows of its conversation comes after the keys it always had.
+        self.assertEqual(list(by_session[U1])[-6:], list(S.EVIDENCE_KEYS))
         self.assertEqual(
             (
                 by_session[U3]["agent"],
@@ -3306,7 +3314,15 @@ class SearchTests(Case):
         )
         self.assertEqual(code, 1)
         result = json.loads(out)
-        self.assertEqual(result["hits"], json.loads(original[1])["hits"])
+        expected = json.loads(original[1])["hits"]
+        self.assertEqual(
+            (expected[0]["snippet_source"], expected[0]["kind"]),
+            ("block", "assistant_text"),
+        )
+        # The store no longer holds the indexed bytes, so no excerpt is cut from it either:
+        # the hit keeps what the index itself recorded.
+        expected[0].update(snippet_source="preview", kind=None, words=None)
+        self.assertEqual(result["hits"], expected)
         self.assertIsNone(result["first_passage"])
         self.assertNotIn("not the indexed passage", out)
 
@@ -3658,13 +3674,26 @@ class SearchTests(Case):
         self.assertEqual(len(hits), len(whole))
         for hit, full in zip(hits, whole):
             self.assertEqual(list(hit), asked.split(","))
-            self.assertEqual(hit["snippet"], full["preview"])
+            self.assertEqual(hit["snippet"], full["snippet"])
             self.assertEqual(hit["content"], full["preview"])
             self.assertEqual(hit["line_number"], full["line"])
-            self.assertTrue(hit["source_path"] and hit["title"])
+            self.assertTrue(hit["source_path"])
+            # The conversation's own title, and null for one whose opening names no subject:
+            # never the matched text's first words standing in for it.
+            self.assertEqual(hit["title"], full["title"])
             self.assertEqual(
                 (hit["score"], hit["created_at"], hit["nonsense"]), (None, None, None)
             )
+        self.assertEqual(
+            sorted(str(hit["title"]) for hit in hits),
+            [
+                "None",
+                "codex looks at the heron parser",
+                "how do we rotate the heron signing key",
+                "pi asks about the heron cache",
+                "the heron deploy failed on the bravo host",
+            ],
+        )
         summary = json.loads(self.cli("search", "heron", "--json", "--fields", "summary")[1])["hits"]
         self.assertEqual(
             list(summary[0]),
@@ -3936,6 +3965,440 @@ class RedactedOutputTests(Case):
         )
         self.assertIn(
             password, self.cli("show", tool["ref"], "--context", "0", "--no-redact")[1]
+        )
+
+
+class HitEvidenceTests(Case):
+    """What a hit shows beside its stored preview: the conversation's title, an excerpt of the
+    matched block around the query's words, and how the file ended. Through the command line."""
+
+    backend = str(BACKEND)
+    FILL = "the quarterly ledger review covered routine items and nothing else of note. "
+
+    def index(self):
+        self.capture()
+        code, _out, err = self.cli("index")
+        self.assertEqual(code, 0, err)
+
+    def conversation(self):
+        """A conversation whose match sits past the stored preview, a helper under it, a helper
+        filed beside its main file, and a helper with no conversation to belong to."""
+        deep = (
+            self.FILL * 4
+            + "then the osprey quorum failed on the bravo host. "
+            + self.FILL * 3
+        )
+        self.put(
+            "proj/" + U1 + ".jsonl",
+            say("plan the osprey migration", ts="2026-03-01T09:00:00.000Z")
+            + say(deep, ts="2026-03-01T09:01:00.000Z")
+            + say(
+                "moved the roost and closed the ticket",
+                "assistant",
+                ts="2026-03-01T09:02:00.000Z",
+            ),
+        )
+        self.put(
+            "proj/" + U1 + "/subagents/agent-x.jsonl",
+            say("list every caller of the loader", ts="2026-03-01T09:01:10.000Z")
+            + say(
+                "the gannet loader has three callers",
+                "assistant",
+                ts="2026-03-01T09:01:20.000Z",
+            ),
+        )
+        self.put(
+            "proj/" + U2 + ".jsonl",
+            say("survey the tern colony", ts="2026-03-02T09:00:00.000Z"),
+        )
+        self.put(
+            "proj/" + U2 + "/agent-q.jsonl",
+            say("measure the clutch of eggs", ts="2026-03-02T09:00:10.000Z"),
+        )
+        self.put(
+            "proj/agent-zz.jsonl",
+            say("count the petrel nests on the north shore", ts="2026-03-03T09:00:00.000Z"),
+        )
+        self.index()
+        return deep
+
+    def hits(self, *args):
+        code, out, err = self.cli("search", *args, "--json", "--robot-meta")
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def stand_in(self, body_lines):
+        """An executable that takes zstd's place, notes its pid, then runs `body_lines`."""
+        path = os.path.join(self.tmp, "stand-in")
+        pids = os.path.join(self.tmp, "pids")
+        Path(path).write_text(
+            f"#!{sys.executable}\nimport os, sys, time\n"
+            f"with open({pids!r}, 'a') as fh:\n    fh.write(str(os.getpid()) + '\\n')\n"
+            + body_lines,
+            encoding="utf-8",
+        )
+        os.chmod(path, 0o700)
+        return path, pids
+
+    def assert_gone(self, pids):
+        started = [int(line) for line in Path(pids).read_text().split()]
+        self.assertTrue(started)
+        for pid in started:
+            with self.assertRaises(ProcessLookupError, msg=f"reader {pid} is still running"):
+                os.kill(pid, 0)
+
+    def assert_preview_stands(self, result, why, deep):
+        """The one hit shows what the index stored, says so, and the result says why."""
+        (hit,) = result["hits"]
+        self.assertEqual(hit["preview"], deep[:200])
+        self.assertEqual(
+            (hit["snippet"], hit["snippet_source"], hit["kind"], hit["words"]),
+            (deep[:200].strip(), "preview", None, None),
+        )
+        # What the index holds about the conversation needs no archive read.
+        self.assertEqual(
+            (hit["title"], hit["ending"]),
+            ("plan the osprey migration", "moved the roost and closed the ticket"),
+        )
+        cost = result["_meta"]["evidence"]
+        self.assertEqual((cost["from_block"], cost["from_preview"]), (0, {why: 1}))
+
+    def test_words_past_the_stored_preview_are_shown_from_the_block(self):
+        deep = self.conversation()
+        result = self.hits("osprey quorum")
+        (hit,) = result["hits"]
+        self.assertEqual(hit["preview"], deep[:200])
+        self.assertNotIn("osprey", hit["preview"])
+        self.assertIn("then the osprey quorum failed on the bravo host.", hit["snippet"])
+        self.assertTrue(hit["snippet"].startswith("... ") and hit["snippet"].endswith(" ..."))
+        self.assertLessEqual(len(hit["snippet"]), S.EVIDENCE.WIDTH + 8)
+        self.assertEqual(
+            (hit["snippet_source"], hit["kind"], hit["words"]),
+            ("block", "user_prompt", [2, 2]),
+        )
+        self.assertEqual(
+            (hit["title"], hit["ending"]),
+            ("plan the osprey migration", "moved the roost and closed the ticket"),
+        )
+        cost = result["_meta"]["evidence"]
+        self.assertEqual((cost["from_block"], cost["from_preview"]), (1, {}))
+        self.assertIsInstance(cost["elapsed_ms"], int)
+        # One of two asked words in the block: the count says so.
+        code, out, err = self.cli("search", "quorum OR absentword", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["hits"][0]["words"], [1, 2])
+
+    def test_the_text_layout_names_the_conversation_the_block_and_the_ending(self):
+        self.conversation()
+        code, out, err = self.cli("search", "osprey quorum")
+        self.assertEqual(code, 0, err)
+        listed = out.split("\n")
+        self.assertEqual(listed[1], "   plan the osprey migration")
+        self.assertEqual(
+            listed[2], f"   {claude_file(U1 + '.jsonl')}:2  user_prompt, 2 of 2 words"
+        )
+        self.assertIn("then the osprey quorum failed on the bravo host.", listed[3])
+        self.assertEqual(listed[4], "   ended: moved the roost and closed the ticket")
+        # A hit on the opening prompt or on the closing message does not print that line twice.
+        code, out, err = self.cli("search", "plan migration")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.count("plan the osprey migration"), 1)
+        code, out, err = self.cli("search", "roost ticket")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.count("moved the roost and closed the ticket"), 1)
+        self.assertNotIn("ended:", out)
+
+    def test_highlight_and_the_length_cut_apply_to_what_a_hit_shows(self):
+        self.conversation()
+        (hit,) = self.hits("osprey quorum", "--highlight")["hits"]
+        self.assertIn("the **osprey** **quorum** failed", hit["snippet"])
+        (short,) = self.hits("osprey quorum", "--max-content-length", "40")["hits"]
+        self.assertIn("osprey quorum", short["snippet"])
+        for key in ("snippet", "title", "ending"):
+            self.assertLessEqual(len(short[key]), 40, key)
+        (tiny,) = self.hits("osprey quorum", "--max-content-length", "12")["hits"]
+        self.assertEqual(
+            (tiny["title"], tiny["ending"]), ("plan the ...", "moved the...")
+        )
+        self.assertLessEqual(len(tiny["snippet"]), 12)
+        code, out, err = self.cli(
+            "search", "osprey quorum", "--aggregate", "agent", "--limit", "5", "--highlight"
+        )
+        self.assertEqual(code, 0, err)
+        (grouped,) = json.loads(out)["hits"]
+        self.assertEqual(grouped["snippet_source"], "block")
+        self.assertIn("the osprey quorum failed", grouped["snippet"])
+
+    def test_a_helper_file_carries_its_main_conversations_title(self):
+        self.conversation()
+        for flags in ([], ["--group-by", "file"]):
+            with self.subTest(flags=flags):
+                (under,) = self.hits("gannet", *flags)["hits"]
+                self.assertEqual(under["stream"], U1 + "/subagents/agent-x.jsonl")
+                # The title is the conversation's; the ending is the helper's own report.
+                self.assertEqual(
+                    (under["title"], under["ending"]),
+                    ("plan the osprey migration", "the gannet loader has three callers"),
+                )
+                # No subagents folder in its name: its session's main file is looked up.
+                (beside,) = self.hits("clutch eggs", *flags)["hits"]
+                self.assertEqual(beside["stream"], U2 + "/agent-q.jsonl")
+                self.assertEqual(beside["title"], "survey the tern colony")
+                # No conversation to belong to: the task it was handed.
+                (alone,) = self.hits("petrel", *flags)["hits"]
+                self.assertEqual(
+                    (alone["title"], alone["ending"]),
+                    ("count the petrel nests on the north shore", None),
+                )
+        (main,) = self.hits("tern colony")["hits"]
+        self.assertEqual(main["title"], "survey the tern colony")
+
+    def test_a_search_that_prints_no_excerpt_starts_no_reader(self):
+        self.conversation()
+        stand_in, pids = self.stand_in(
+            f"os.execv({A.ZSTD!r}, ['zstd'] + sys.argv[1:])\n"
+        )
+        with mock.patch.object(A, "ZSTD", stand_in):
+            for flags in (
+                ["--fields", "minimal"],
+                ["--fields", "source_path,content,score"],
+                ["--robot-format", "sessions"],
+                ["--dry-run"],
+            ):
+                with self.subTest(flags=flags):
+                    code, out, err = self.cli("search", "osprey quorum", *flags)
+                    self.assertEqual(code, 0, err)
+                    self.assertTrue(out.strip())
+                    self.assertFalse(os.path.exists(pids), "a reader was started")
+            # A title comes from the index: asking for it reads no store file either.
+            code, out, err = self.cli("search", "osprey quorum", "--fields", "summary")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["hits"][0]["title"], "plan the osprey migration")
+            self.assertFalse(os.path.exists(pids), "a reader was started")
+            # The same stand-in is used when an excerpt is printed, so the checks above could fail.
+            for flags in (["--json"], ["--fields", "snippet"]):
+                with self.subTest(flags=flags):
+                    code, out, err = self.cli("search", "osprey quorum", *flags)
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("osprey quorum failed", json.loads(out)["hits"][0]["snippet"])
+                    self.assertTrue(os.path.exists(pids))
+                    os.unlink(pids)
+
+    def test_a_slow_archive_read_keeps_the_stored_preview_and_leaves_no_reader(self):
+        deep = self.conversation()
+        stand_in, pids = self.stand_in("time.sleep(120)\n")
+        with (
+            mock.patch.object(A, "ZSTD", stand_in),
+            mock.patch.object(S.EVIDENCE, "BUDGET_MS", 1500),
+        ):
+            started = time.monotonic()
+            result = self.hits("osprey quorum")
+            took = time.monotonic() - started
+        self.assertLess(took, 30)
+        self.assert_preview_stands(result, "slow", deep)
+        self.assert_gone(pids)
+
+    def test_a_search_timeout_shorter_than_the_allowance_bounds_the_read(self):
+        deep = self.conversation()
+        stand_in, pids = self.stand_in("time.sleep(120)\n")
+        with (
+            mock.patch.object(A, "ZSTD", stand_in),
+            mock.patch.object(S.EVIDENCE, "BUDGET_MS", 600_000),
+        ):
+            started = time.monotonic()
+            result = self.hits("osprey quorum", "--timeout", "2500")
+            took = time.monotonic() - started
+        self.assertLess(took, 30)
+        self.assertNotIn("timed_out", result)
+        self.assert_preview_stands(result, "slow", deep)
+        self.assert_gone(pids)
+
+    def test_a_reader_that_fails_keeps_the_stored_preview(self):
+        deep = self.conversation()
+        stand_in, pids = self.stand_in("sys.exit(1)\n")
+        with mock.patch.object(A, "ZSTD", stand_in):
+            result = self.hits("osprey quorum")
+        self.assert_preview_stands(result, "unreadable", deep)
+        self.assert_gone(pids)
+
+    def test_a_line_or_a_block_over_its_cap_keeps_the_stored_preview(self):
+        deep = self.conversation()
+        with mock.patch.object(S.EVIDENCE, "LINE_CAP", 64):
+            self.assert_preview_stands(self.hits("osprey quorum"), "large", deep)
+        with mock.patch.object(S.EVIDENCE, "BLOCK_CAP", len(deep) - 1):
+            self.assert_preview_stands(self.hits("osprey quorum"), "large", deep)
+        with mock.patch.object(S.EVIDENCE, "BLOCK_CAP", len(deep)):
+            self.assertEqual(self.hits("osprey quorum")["hits"][0]["snippet_source"], "block")
+
+    def test_a_block_that_no_longer_starts_with_its_preview_is_not_shown(self):
+        deep = self.conversation()
+        parse = S.PARSERS["claude"]
+
+        def rewritten(record):
+            return [(role, kind, "rewritten " + text) for role, kind, text in parse(record)]
+
+        with mock.patch.dict(S.PARSERS, {"claude": rewritten}):
+            code, out, err = self.cli("search", "osprey quorum", "--json", "--robot-meta")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("rewritten", out)
+        self.assert_preview_stands(json.loads(out), "changed", deep)
+        # The parser gives fewer blocks than the hit's number: the same answer.
+        with mock.patch.dict(S.PARSERS, {"claude": lambda record: []}):
+            self.assert_preview_stands(self.hits("osprey quorum"), "changed", deep)
+
+    def test_a_store_that_no_longer_holds_the_indexed_bytes_is_not_read(self):
+        deep = self.conversation()
+        # The same stream in another store, with other bytes: what the index read is not there.
+        self.store = os.path.join(self.tmp, "other-store")
+        self.put("proj/" + U1 + ".jsonl", lines("not the indexed passage", 40))
+        self.capture()
+        stand_in, pids = self.stand_in(
+            f"os.execv({A.ZSTD!r}, ['zstd'] + sys.argv[1:])\n"
+        )
+        with mock.patch.object(A, "ZSTD", stand_in):
+            code, out, err = self.cli("search", "osprey quorum", "--json", "--robot-meta")
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("not the indexed passage", out)
+            self.assert_preview_stands(json.loads(out), "changed", deep)
+            # No store at all.
+            self.store = os.path.join(self.tmp, "no-such-store")
+            self.assert_preview_stands(self.hits("osprey quorum"), "unreadable", deep)
+        # The check on the store's bytes comes before any decoding, not after it.
+        self.assertFalse(os.path.exists(pids), "a changed store file was decoded")
+
+    def secrets(self):
+        """Credentials where a rule applied after the cut would miss them: a token the excerpt's
+        edge splits, a key block whose header is outside the excerpt, a token the title's cut
+        splits, and credentials in the closing message."""
+        github = fake_secrets()["github"]
+        split = (
+            self.FILL * 4
+            + "the ibis roost moved "
+            + "pad " * 18
+            + github
+            + " "
+            + self.FILL * 3
+        )
+        at = split.index("ibis") + 2 + S.EVIDENCE.WIDTH // 2  # where the excerpt's right edge falls
+        self.assertTrue(split.index(github) + 24 < at < split.index(github) + len(github))
+        keyed = (
+            f"saved key: {KEY_HEADER}\n{PEM_BODY}\n{KEY_FOOTER} and then the avocet roost moved north. "
+            + self.FILL * 3
+        )
+        opening = "rotate the pelican deploy token before the next release window opens: " + github
+        self.assertTrue(opening.index(github) + 12 < S.EVIDENCE.TITLE_CHARS < len(opening))
+        closing = (
+            "done. the hook is https://discord.com/api/webhooks/123456789012345678/"
+            + WEBHOOK_TOKEN
+            + f" and the call used Authorization: Bearer {BEARER}"
+        )
+        self.put(
+            "proj/" + U1 + ".jsonl",
+            say(opening, ts="2026-04-01T09:00:00.000Z")
+            + say(split, ts="2026-04-01T09:01:00.000Z")
+            + say(keyed, ts="2026-04-01T09:02:00.000Z")
+            + say(closing, "assistant", ts="2026-04-01T09:03:00.000Z"),
+        )
+        self.index()
+        return [github, github[:16], PEM_BODY[:19], WEBHOOK_TOKEN, BEARER]
+
+    FORMATS = (
+        [],
+        ["--json"],
+        ["--robot-format", "json"],
+        ["--robot-format", "jsonl"],
+        ["--robot-format", "compact"],
+        ["--json", "--fields", "snippet,title,ending"],
+        ["--json", "--fields", "summary"],
+        ["--highlight"],
+        ["--json", "--highlight"],
+        ["--json", "--max-content-length", "70"],
+        ["--json", "--group-by", "file"],
+        ["--aggregate", "agent", "--limit", "5"],
+    )
+
+    def test_no_credential_reaches_the_excerpt_the_title_or_the_ending(self):
+        secrets = self.secrets()
+        for query in ("ibis", "avocet", "pelican"):
+            for flags in self.FORMATS:
+                with self.subTest(query=query, flags=flags):
+                    code, out, err = self.cli("search", query, *flags)
+                    self.assertEqual(code, 0, err)
+                    for value in secrets:
+                        self.assertNotIn(value, out)
+                    if "--max-content-length" not in flags:  # that cut can take the mark with it
+                        self.assertIn("<redacted>", out)
+        (split,) = self.hits("ibis")["hits"]
+        self.assertEqual((split["snippet_source"], split["line"]), ("block", 2))
+        self.assertIn("ibis roost moved", split["snippet"])
+        self.assertIn("ghp_<redacted>", split["title"])
+        self.assertIn("webhooks/123456789012345678/<redacted>", split["ending"])
+        (keyed,) = self.hits("avocet")["hits"]
+        self.assertEqual((keyed["snippet_source"], keyed["line"]), ("block", 3))
+        self.assertIn("the avocet roost moved north", keyed["snippet"])
+        # The fixture does put each credential where that key is cut from: --no-redact prints them.
+        github = secrets[0]
+        (raw,) = self.hits("ibis", "--no-redact")["hits"]
+        self.assertIn(github[:16], raw["snippet"])
+        self.assertIn(github[:16], raw["title"])
+        self.assertIn(WEBHOOK_TOKEN[:24], raw["ending"])
+        (raw,) = self.hits("avocet", "--no-redact")["hits"]
+        self.assertIn(PEM_BODY[:19], raw["snippet"])
+
+    def test_a_credential_split_by_a_cards_own_cut_is_dropped_not_shown(self):
+        # A card keeps the head of the opening prompt and of the closing message. A password
+        # the cut splits has lost the "@" its rule looks for, so the cut word is dropped whole.
+        url = f"see postgres://app:{DB_PASSWORD}@db.example.test:5432/app"
+        cut = url.index(DB_PASSWORD) + 8
+
+        def cut_inside_the_password(cap):
+            """Lines that say nothing, then the URL placed so the card's cut falls in its password."""
+            short = cap - cut
+            text = "ok\n" * (short // 3) + "\n" * (short % 3) + url
+            self.assertEqual(text[:cap], text[:short] + url[:cut])
+            return text
+
+        opening = cut_inside_the_password(S.CARD_FIRST)
+        closing = cut_inside_the_password(S.CARD_LAST)
+        self.put(
+            "proj/" + U1 + ".jsonl",
+            say(opening, ts="2026-05-01T09:00:00.000Z")
+            + say("the plover count is ready", ts="2026-05-01T09:01:00.000Z")
+            + say(closing, "assistant", ts="2026-05-01T09:02:00.000Z"),
+        )
+        # A later prompt is kept shorter still, and can title the conversation when the first says nothing.
+        self.put(
+            "proj/" + U2 + ".jsonl",
+            say("ok", ts="2026-05-02T09:00:00.000Z")
+            + say(cut_inside_the_password(S.CARD_USER), ts="2026-05-02T09:01:00.000Z")
+            + say("the dunlin count is ready", ts="2026-05-02T09:02:00.000Z"),
+        )
+        self.index()
+        for word in ("plover", "dunlin"):
+            for flags in ([], ["--no-redact"]):
+                with self.subTest(word=word, flags=flags):
+                    code, out, err = self.cli("search", word, "--json", *flags)
+                    self.assertEqual(code, 0, err)
+                    self.assertNotIn(DB_PASSWORD[:6], out)
+                    (hit,) = json.loads(out)["hits"]
+                    # A prompt says nothing once its cut word is gone: the next one titles the conversation.
+                    self.assertEqual(
+                        (hit["title"], hit["ending"]), (f"the {word} count is ready", None)
+                    )
+        # The blocks themselves are whole in the archive: their excerpts are redacted, not dropped.
+        whole = self.hits("postgres", "--group-by", "file")["hits"]
+        self.assertEqual(len(whole), 2)
+        for hit in whole:
+            self.assertIn("postgres://app:<redacted>@db.example.test", hit["snippet"])
+
+    def test_the_card_cuts_the_evidence_allows_for_are_the_cards_own(self):
+        card = S.CARDS.Accumulator()
+        card.add("user", "user_prompt", "a" * 9000, "claude")
+        card.add("user", "user_prompt", "b" * 9000, "claude")
+        card.add("assistant", "assistant_text", "c" * 9000, "claude")
+        self.assertEqual(
+            (len(card.first), len(card.users[0]), len(card.last)),
+            (S.CARD_FIRST, S.CARD_USER, S.CARD_LAST),
         )
 
 
