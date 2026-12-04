@@ -41,10 +41,12 @@ block, as the index stored them) each hit carries `title`, the first line of
 the conversation's opening prompt that says what it is about (a subagent's file
 takes its main conversation's title, else the task it was handed); `snippet`,
 up to 240 characters of the matched block around its densest run of the
-query's words; `kind`, the block's kind; `words`, [found, asked], how many of
-the query's words the block holds; and `ending`, the opening of the last
-assistant message in the hit's file. Title and ending come from the file cards
-in the index and are null when the opening or the ending says nothing. The
+query's words; `kind`, the block's kind; and `words`, [found, asked], how many
+of the query's words the block holds. `ending`, the opening of the last
+assistant message in the hit's file, is answered only when `--fields` names
+it: a long conversation's last message is mostly about something other than
+the search (#1084). Title and ending come from the file cards in the index and
+are null when the opening or the ending says nothing. The
 excerpt is cut from the archive at query time (`snippet_source: block`).
 Reading gets 750 ms of a search, and never more than `--timeout` leaves. A hit
 keeps its preview as its snippet (`snippet_source: preview`, `kind` and `words`
@@ -2004,10 +2006,23 @@ class SearchPage:
 
 
 EVIDENCE_KEYS = ("title", "snippet", "snippet_source", "kind", "words", "ending")
+# What a hit carries when --fields is not given. `ending` is cut and printed only when --fields
+# names it (#1084).
+DEFAULT_EVIDENCE_KEYS = tuple(key for key in EVIDENCE_KEYS if key != "ending")
 CARD_KEYS = frozenset(("title", "ending"))  # cut from a file's card: no archive read
 BLOCK_KEYS = frozenset(EVIDENCE_KEYS) - CARD_KEYS  # cut from the matched block in the archive
 # How much of each text session-search-cards.py keeps (Accumulator.add); the tests hold these to it.
 CARD_FIRST, CARD_USER, CARD_LAST = 6000, 1000, 4000
+
+
+def asked_fields(args) -> set | None:
+    """The hit keys --fields names, aliases resolved; None when the flag is not given."""
+    if not args.fields:
+        return None
+    return {
+        FIELD_ALIASES.get(name.strip(), name.strip())
+        for name in FIELD_SETS.get(args.fields, args.fields).split(",")
+    }
 
 
 def evidence_wanted(args) -> tuple[bool, bool]:
@@ -2015,12 +2030,9 @@ def evidence_wanted(args) -> tuple[bool, bool]:
     What a search will not print, it does not read."""
     if args.robot_format == "sessions":
         return False, False
-    if not args.fields:
+    names = asked_fields(args)
+    if names is None:
         return True, True
-    names = {
-        FIELD_ALIASES.get(name.strip(), name.strip())
-        for name in FIELD_SETS.get(args.fields, args.fields).split(",")
-    }
     return bool(names & CARD_KEYS), bool(names & BLOCK_KEYS)
 
 
@@ -2165,7 +2177,10 @@ def hit_evidence(
     width = EVIDENCE.WIDTH
     if args.max_content_length:  # leave room for the "..." an excerpt carries at each cut end
         width = min(width, max(8, args.max_content_length - 8))
-    found = [dict.fromkeys(EVIDENCE_KEYS) for _ in hits]
+    ending = "ending" in (asked_fields(args) or ())
+    found = [
+        dict.fromkeys(EVIDENCE_KEYS if ending else DEFAULT_EVIDENCE_KEYS) for _ in hits
+    ]
     if cards:
         lines: dict = {}
 
@@ -2179,12 +2194,17 @@ def hit_evidence(
                             safe(EVIDENCE.uncut(card.first or "", CARD_FIRST)),
                             [safe(EVIDENCE.uncut(text, CARD_USER)) for text in card.users],
                         ),
-                        EVIDENCE.ending_line(safe(EVIDENCE.uncut(card.last, CARD_LAST))),
+                        # Not asked for, not cut: the ending is redacted as a whole text first.
+                        EVIDENCE.ending_line(safe(EVIDENCE.uncut(card.last, CARD_LAST)))
+                        if ending
+                        else None,
                     )
             return lines[file]
 
         for hit, out in zip(hits, found):
-            out["title"], out["ending"] = card_lines(hit["file"])
+            out["title"], last = card_lines(hit["file"])
+            if ending:
+                out["ending"] = last
             for main in rows["mains"].get(hit["file"], ()):
                 title = card_lines(main)[0]
                 if title:
@@ -2508,8 +2528,8 @@ def print_search_page(page: SearchPage, args) -> None:
                 f"{number + page.offset}. {hit['agent']} {hit['session']}  {hit['last_active'] or '-'}  {hit['workspace'] or '-'}"
             )
             snippet = hit.get("snippet") or " ".join(hit["preview"].split())[:200]
-            # A title or an ending the excerpt already shows (the hit is the opening prompt, or
-            # the closing message) is not printed a second time.
+            # A title the excerpt already shows (the hit is the opening prompt) is not printed a
+            # second time.
             if hit.get("title") and hit["title"] not in snippet:
                 print(f"   {hit['title']}")
             where = f"   {hit['ref']}"
@@ -2520,8 +2540,6 @@ def print_search_page(page: SearchPage, args) -> None:
                     where += f", {found} of {asked} words"
             print(where)
             print("   " + snippet)
-            if hit.get("ending") and hit["ending"] not in snippet:
-                print(f"   ended: {hit['ending']}")
         if "next_cursor" in result:
             print(f"more: --offset {page.offset + page.limit}")
         if "error" in result:
@@ -2561,7 +2579,7 @@ def shape_hit(
         if out["snippet"] is not None:
             out["snippet"] = fit(mark(out["snippet"]) if mark else out["snippet"])
         for key in ("title", "ending"):
-            if out[key] is not None:
+            if out.get(key) is not None:
                 out[key] = fit(out[key])
     if args.fields:
         wanted = [
@@ -2898,7 +2916,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="parse and describe the query; search nothing",
     )
     find.add_argument(
-        "--fields", help="JSON hit fields, comma-separated, or minimal / summary"
+        "--fields",
+        help="JSON hit fields, comma-separated, or minimal / summary; `ending` (the opening of the "
+        "file's last assistant message) is answered only when named here",
     )
     find.add_argument(
         "--max-content-length",

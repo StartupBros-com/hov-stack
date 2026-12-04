@@ -2912,11 +2912,17 @@ class SearchTests(Case):
                 "snippet_source": "block",
                 "kind": "user_prompt",
                 "words": [1, 1],
-                "ending": "rotate it with the vault helper, then restart",
             },
         )
         # What a hit shows of its conversation comes after the keys it always had.
-        self.assertEqual(list(by_session[U1])[-6:], list(S.EVIDENCE_KEYS))
+        self.assertEqual(list(by_session[U1])[-5:], list(S.DEFAULT_EVIDENCE_KEYS))
+        # How the file ended is answered when --fields names it, and only then (#1084).
+        self.assertEqual(S.EVIDENCE_KEYS, (*S.DEFAULT_EVIDENCE_KEYS, "ending"))
+        named = {
+            hit["session"]: hit["ending"]
+            for hit in self.find("heron", "--fields", "session,ending")
+        }
+        self.assertEqual(named[U1], "rotate it with the vault helper, then restart")
         self.assertEqual(
             (
                 by_session[U3]["agent"],
@@ -4056,10 +4062,8 @@ class HitEvidenceTests(Case):
             (deep[:200].strip(), "preview", None, None),
         )
         # What the index holds about the conversation needs no archive read.
-        self.assertEqual(
-            (hit["title"], hit["ending"]),
-            ("plan the osprey migration", "moved the roost and closed the ticket"),
-        )
+        self.assertEqual(hit["title"], "plan the osprey migration")
+        self.assertNotIn("ending", hit)
         cost = result["_meta"]["evidence"]
         self.assertEqual((cost["from_block"], cost["from_preview"]), (0, {why: 1}))
 
@@ -4076,9 +4080,17 @@ class HitEvidenceTests(Case):
             (hit["snippet_source"], hit["kind"], hit["words"]),
             ("block", "user_prompt", [2, 2]),
         )
+        self.assertEqual(hit["title"], "plan the osprey migration")
+        # The file's last message is not part of a hit unless --fields names it.
+        self.assertNotIn("ending", hit)
+        (named,) = self.hits("osprey quorum", "--fields", "title,ending,snippet_source")["hits"]
         self.assertEqual(
-            (hit["title"], hit["ending"]),
-            ("plan the osprey migration", "moved the roost and closed the ticket"),
+            named,
+            {
+                "title": "plan the osprey migration",
+                "ending": "moved the roost and closed the ticket",
+                "snippet_source": "block",
+            },
         )
         cost = result["_meta"]["evidence"]
         self.assertEqual((cost["from_block"], cost["from_preview"]), (1, {}))
@@ -4088,7 +4100,7 @@ class HitEvidenceTests(Case):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["hits"][0]["words"], [1, 2])
 
-    def test_the_text_layout_names_the_conversation_the_block_and_the_ending(self):
+    def test_the_text_layout_names_the_conversation_and_the_block(self):
         self.conversation()
         code, out, err = self.cli("search", "osprey quorum")
         self.assertEqual(code, 0, err)
@@ -4098,11 +4110,15 @@ class HitEvidenceTests(Case):
             listed[2], f"   {claude_file(U1 + '.jsonl')}:2  user_prompt, 2 of 2 words"
         )
         self.assertIn("then the osprey quorum failed on the bravo host.", listed[3])
-        self.assertEqual(listed[4], "   ended: moved the roost and closed the ticket")
-        # A hit on the opening prompt or on the closing message does not print that line twice.
+        # Three lines a hit: the file's last message is not printed (#1084).
+        self.assertEqual(listed[4:], [""])
+        self.assertNotIn("moved the roost and closed the ticket", out)
+        self.assertNotIn("ended:", out)
+        # A hit on the opening prompt does not print that line twice.
         code, out, err = self.cli("search", "plan migration")
         self.assertEqual(code, 0, err)
         self.assertEqual(out.count("plan the osprey migration"), 1)
+        # A hit on the closing message shows it once, as the excerpt.
         code, out, err = self.cli("search", "roost ticket")
         self.assertEqual(code, 0, err)
         self.assertEqual(out.count("moved the roost and closed the ticket"), 1)
@@ -4112,11 +4128,12 @@ class HitEvidenceTests(Case):
         self.conversation()
         (hit,) = self.hits("osprey quorum", "--highlight")["hits"]
         self.assertIn("the **osprey** **quorum** failed", hit["snippet"])
-        (short,) = self.hits("osprey quorum", "--max-content-length", "40")["hits"]
+        asked = ("--fields", "snippet,title,ending")
+        (short,) = self.hits("osprey quorum", "--max-content-length", "40", *asked)["hits"]
         self.assertIn("osprey quorum", short["snippet"])
         for key in ("snippet", "title", "ending"):
             self.assertLessEqual(len(short[key]), 40, key)
-        (tiny,) = self.hits("osprey quorum", "--max-content-length", "12")["hits"]
+        (tiny,) = self.hits("osprey quorum", "--max-content-length", "12", *asked)["hits"]
         self.assertEqual(
             (tiny["title"], tiny["ending"]), ("plan the ...", "moved the...")
         )
@@ -4135,9 +4152,11 @@ class HitEvidenceTests(Case):
             with self.subTest(flags=flags):
                 (under,) = self.hits("gannet", *flags)["hits"]
                 self.assertEqual(under["stream"], U1 + "/subagents/agent-x.jsonl")
-                # The title is the conversation's; the ending is the helper's own report.
+                self.assertEqual(under["title"], "plan the osprey migration")
+                # The title is the conversation's; the ending, when asked for, is the helper's own report.
+                (named,) = self.hits("gannet", *flags, "--fields", "title,ending")["hits"]
                 self.assertEqual(
-                    (under["title"], under["ending"]),
+                    (named["title"], named["ending"]),
                     ("plan the osprey migration", "the gannet loader has three callers"),
                 )
                 # No subagents folder in its name: its session's main file is looked up.
@@ -4145,7 +4164,7 @@ class HitEvidenceTests(Case):
                 self.assertEqual(beside["stream"], U2 + "/agent-q.jsonl")
                 self.assertEqual(beside["title"], "survey the tern colony")
                 # No conversation to belong to: the task it was handed.
-                (alone,) = self.hits("petrel", *flags)["hits"]
+                (alone,) = self.hits("petrel", *flags, "--fields", "title,ending")["hits"]
                 self.assertEqual(
                     (alone["title"], alone["ending"]),
                     ("count the petrel nests on the north shore", None),
@@ -4332,7 +4351,8 @@ class HitEvidenceTests(Case):
         self.assertEqual((split["snippet_source"], split["line"]), ("block", 2))
         self.assertIn("ibis roost moved", split["snippet"])
         self.assertIn("ghp_<redacted>", split["title"])
-        self.assertIn("webhooks/123456789012345678/<redacted>", split["ending"])
+        (asked,) = self.hits("ibis", "--fields", "ending")["hits"]
+        self.assertIn("webhooks/123456789012345678/<redacted>", asked["ending"])
         (keyed,) = self.hits("avocet")["hits"]
         self.assertEqual((keyed["snippet_source"], keyed["line"]), ("block", 3))
         self.assertIn("the avocet roost moved north", keyed["snippet"])
@@ -4341,6 +4361,7 @@ class HitEvidenceTests(Case):
         (raw,) = self.hits("ibis", "--no-redact")["hits"]
         self.assertIn(github[:16], raw["snippet"])
         self.assertIn(github[:16], raw["title"])
+        (raw,) = self.hits("ibis", "--no-redact", "--fields", "ending")["hits"]
         self.assertIn(WEBHOOK_TOKEN[:24], raw["ending"])
         (raw,) = self.hits("avocet", "--no-redact")["hits"]
         self.assertIn(PEM_BODY[:19], raw["snippet"])
@@ -4378,6 +4399,12 @@ class HitEvidenceTests(Case):
             for flags in ([], ["--no-redact"]):
                 with self.subTest(word=word, flags=flags):
                     code, out, err = self.cli("search", word, "--json", *flags)
+                    self.assertEqual(code, 0, err)
+                    self.assertNotIn(DB_PASSWORD[:6], out)
+                    # The closing message is cut the same way, and only when it is asked for.
+                    code, out, err = self.cli(
+                        "search", word, "--json", "--fields", "title,ending", *flags
+                    )
                     self.assertEqual(code, 0, err)
                     self.assertNotIn(DB_PASSWORD[:6], out)
                     (hit,) = json.loads(out)["hits"]
