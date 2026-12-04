@@ -4,9 +4,9 @@ HTML the rules ask for. The .md file is the deliverable; the rendered copy is re
 open. Each part is a fenced code block whose first word names it: no HTML or CSS to write.
 A hand-written .html page opens unchanged and is measured the same way.
 
-Before opening, run `open-deliverable --measure page.md`. It opens nothing and prints what the
-reader faces, and what is past the budget: 700 words showing, the answer within the first 60,
-a picture once past 350 words, tables of at most 5 columns and 12 rows.
+Before opening, run `open-deliverable --measure page.md`. It opens nothing, prints what the
+reader faces (words showing, pictures, words before the first one) and names any part that
+could not be drawn as written.
 
 Page shape
   # The answer in one line          wrap one word in *asterisks* to colour it red, **two** for green
@@ -46,12 +46,11 @@ Rows are `cell | cell | cell`, one per line. Start a row with `good:`, `bad:`, `
                                        `184th of 196`, or any row under `meter rank`, is a
                                        place in an order
   ```timeline     what happened when   09:12 | First ticket | codes not arriving
-                                       dated moments, oldest first, 12 at most; `plain:` on one
+                                       dated moments, oldest first; `plain:` on one
                                        still planned. Steps with no dates are a `flow`
   ```table        table with status    first line is the header; `Europe | good: Kept | 94%`
                                        draws Kept as a green chip, and `bad:` at the start of
-                                       a line tints the row. It is a table (5 columns and 12
-                                       rows at most), not a picture
+                                       a line tints the row. It is a table, not a picture
   ```flow         steps in order       Fetch | 3 min          (five or more steps wrap into rows)
   ```graph        boxes and arrows     one edge per line: A[Fetch files] --> B[Check files], then B -> C.
                                        Reuse IDs to branch or join. Optional first line: flowchart LR
@@ -75,8 +74,8 @@ Rows are `cell | cell | cell`, one per line. Start a row with `good:`, `bad:`, `
                                        s-dash follow light and dark. Lines after </svg> are
                                        captions in equal columns under it (`bad: Detour 1 | stop
                                        counts`). `svg icon` keeps it small, beside the next text
-  ```fold Title   evidence, closed     stays on the page behind a click; body is Markdown; not
-                                       counted in the word budget
+  ```fold Title   evidence, closed     stays on the page behind a click; body is Markdown; its
+                                       words are counted apart
 
 Example
   # The nightly job is slow because of *one* stage.
