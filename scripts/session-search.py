@@ -239,7 +239,7 @@ _NAMES = r"[\w-]{0,64}" + _NAME
 # check that on every fixture): the key-block header, URL userinfo, a webhook
 # path, a token prefix, a JWT, or a secret-bearing name next to : or =.
 TRIGGER = re.compile(
-    _KB + r"|://[^\s:@/]+:[^\s@/]+@|webhooks/\d|\b(?:" + _PREFIXES + r"|eyJ)"
+    _KB + r"|://[^\s:@/]+:[^\s@/]+(?:@|\Z)|webhooks/\d|\b(?:" + _PREFIXES + r"|eyJ)"
     r"|(?i:bearer\s|authorization\s*[:=]|" + _NAME + r"\\?[\"']?\s*[:=])"
 )
 # Cases papercut's capture text never needed, run after its table:
@@ -251,6 +251,10 @@ EXTRA_REDACTIONS = [
     ),
     # a token cut off at the end of a preview, too short for papercut's {8,}
     (re.compile(r"\b(" + _PREFIXES + r")[\w-]{1,7}\Z"), r"\1<redacted>"),
+    # a URL's password cut off at the end of a preview, before the @ papercut's rule
+    # needs. A host and port ending the text look the same, so up to five digits are
+    # left alone: a password's first five digits, cut there, stay visible.
+    (re.compile(r"(://[^\s:@/]+:)(?!\d{1,5}\Z)[^\s@/]+\Z"), r"\1<redacted>"),
     (re.compile(r"\b(ASIA)[0-9A-Z]{16}\b"), r"\1<redacted>"),  # AWS STS key id
     (
         re.compile(r"(discord(?:app)?\.com/api/webhooks/\d+/)[\w-]{20,}"),
