@@ -3537,8 +3537,149 @@ class SearchTests(Case):
         )
         self.assertIn("streams_indexed: 6", self.cli("status")[1])
 
+    # Every flag the older tool's `search --help` documents, with a value where it takes one.
+    CARRIED_SAME = (
+        ["--robot"],
+        ["--json"],
+        ["--robot-meta"],
+        ["--robot-format", "json"],
+        ["--no-maintenance"],
+        ["--no-daemon"],
+        ["--mode", "lexical"],
+        ["--source", "local"],
+        ["--source", "all"],
+        ["--agent", "claude_code"],
+        ["--workspace", "/work"],
+        ["--limit", "3"],
+        ["--offset", "0"],
+        ["--fields", "minimal"],
+        ["--max-content-length", "80"],
+        ["--request-id", "r1"],
+        ["--days", "4000"],
+        ["--week"],
+        ["--today"],
+        ["--yesterday"],
+        ["--since", "2026-01-01"],
+        ["--until", "2099-01-01"],
+        ["--aggregate", "agent"],
+        ["--explain"],
+        ["--dry-run"],
+        ["--timeout", "20000"],
+        ["--highlight"],
+    )
+    CARRIED_NO_EFFECT = (
+        (["--mode", "semantic"], "--mode semantic"),
+        (["--mode", "hybrid"], "--mode hybrid"),
+        (["--approximate"], "--approximate"),
+        (["--model", "minilm"], "--model"),
+        (["--rerank"], "--rerank"),
+        (["--reranker", "ms-marco"], "--reranker"),
+        (["--daemon"], "--daemon"),
+        (["--two-tier"], "--two-tier"),
+        (["--fast-only"], "--fast-only"),
+        (["--quality-only"], "--quality-only"),
+        (["--refresh"], "--refresh"),
+        (["--catch-up"], "--refresh"),
+        (["--max-tokens", "2000"], "--max-tokens"),
+        (["--display", "lines"], "--display"),
+        (["--robot-format", "toon"], "--robot-format toon"),
+    )
+    CARRIED_REFUSED = (
+        (["--data-dir", "/somewhere"], "--store and --index"),
+        (["--source", "remote"], "this machine only"),
+        (["--source", "otherhost"], "this machine only"),
+    )
 
-KEY_HEADER = "-----BEGIN OPENSSH " + "PRIV" + "ATE KEY-----"
+    def test_flags_carried_over_from_the_older_tool_run_or_are_refused_by_name(self):
+        self.fill()
+        covered = {flags[0] for flags in self.CARRIED_SAME}
+        covered |= {flags[0] for flags, _ in self.CARRIED_NO_EFFECT}
+        covered |= {flags[0] for flags, _ in self.CARRIED_REFUSED}
+        # --cursor and --sessions-from need a real cursor and file; their own tests cover them.
+        documented = {
+            "--agent", "--workspace", "--limit", "--offset", "--json", "--robot-meta", "--fields",
+            "--max-content-length", "--max-tokens", "--request-id", "--robot-format", "--display",
+            "--data-dir", "--days", "--today", "--yesterday", "--week", "--since", "--until", "--aggregate",
+            "--explain", "--dry-run", "--timeout", "--highlight", "--source", "--mode", "--approximate",
+            "--model", "--rerank", "--reranker", "--daemon", "--no-daemon", "--two-tier", "--fast-only",
+            "--quality-only", "--refresh", "--no-maintenance",
+        }  # fmt: skip
+        self.assertEqual(documented - covered, set())
+        for flags in self.CARRIED_SAME:
+            with self.subTest(flags=flags):
+                code, out, err = self.cli("search", "heron", *flags)
+                self.assertEqual((code, err), (0, ""))
+                self.assertNotIn("no_effect", out)
+        for flags, named in self.CARRIED_NO_EFFECT:
+            with self.subTest(flags=flags):
+                code, out, err = self.cli("search", "heron", "--json", *flags)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)["no_effect"], [named])
+                self.assertIn("no effect here", err)
+                self.assertIn(named, err)
+                self.assertEqual(
+                    json.loads(out)["hits"],
+                    json.loads(self.cli("search", "heron", "--json")[1])["hits"],
+                )
+        for flags, reason in self.CARRIED_REFUSED:
+            for extra in ([], ["--dry-run"]):
+                with self.subTest(flags=flags, extra=extra):
+                    with self.assertRaises(SystemExit) as refused:
+                        self.cli("search", "heron", *flags, *extra)
+                    self.assertIn(reason, str(refused.exception.code))
+
+    def test_robot_is_json_and_the_older_agent_names_reach_the_same_sessions(self):
+        self.fill()
+        plain = self.cli("search", "heron", "--json")
+        self.assertEqual(self.cli("search", "heron", "--robot"), plain)
+        self.assertEqual(
+            self.cli("search", "heron", "--robot", "--mode", "lexical", "--no-maintenance", "--limit", "10"),
+            self.cli("search", "heron", "--json", "--limit", "10"),
+        )  # fmt: skip
+        for theirs, ours in (
+            ("claude_code", "claude"),
+            ("claude-code", "claude"),
+            ("pi_agent", "pi"),
+            ("droid", "factory"),
+        ):
+            with self.subTest(agent=theirs):
+                got = self.cli("search", "heron", "--json", "--agent", theirs)
+                self.assertEqual(got, self.cli("search", "heron", "--json", "--agent", ours))
+                self.assertTrue(json.loads(got[1])["hits"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
+            S.main(["search", "heron", "--agent", "antigravity"])
+        self.assertIn("invalid choice", err.getvalue())
+
+    def test_fields_answer_every_requested_name_and_null_what_they_cannot(self):
+        self.fill()
+        whole = json.loads(self.cli("search", "heron", "--json")[1])["hits"]
+        asked = "source_path,line_number,snippet,content,title,score,created_at,nonsense"
+        hits = json.loads(self.cli("search", "heron", "--json", "--fields", asked)[1])["hits"]
+        self.assertEqual(len(hits), len(whole))
+        for hit, full in zip(hits, whole):
+            self.assertEqual(list(hit), asked.split(","))
+            self.assertEqual(hit["snippet"], full["preview"])
+            self.assertEqual(hit["content"], full["preview"])
+            self.assertEqual(hit["line_number"], full["line"])
+            self.assertTrue(hit["source_path"] and hit["title"])
+            self.assertEqual(
+                (hit["score"], hit["created_at"], hit["nonsense"]), (None, None, None)
+            )
+        summary = json.loads(self.cli("search", "heron", "--json", "--fields", "summary")[1])["hits"]
+        self.assertEqual(
+            list(summary[0]),
+            ["source_path", "line_number", "agent", "title", "score", "source_id", "conversation_id"],
+        )  # fmt: skip
+        spaced = json.loads(self.cli("search", "heron", "--json", "--fields", "agent, ,snippet,")[1])["hits"]
+        self.assertEqual(list(spaced[0]), ["agent", "snippet"])
+        # Without --json a field list used to reach the text layout, which raised on the keys it left out.
+        self.assertEqual(
+            self.cli("search", "heron", "--fields", "minimal"),
+            self.cli("search", "heron", "--json", "--fields", "minimal"),
+        )
+
+
+KEY_HEADER ="-----BEGIN OPENSSH " + "PRIV" + "ATE KEY-----"
 KEY_FOOTER = "-----END OPENSSH " + "PRIV" + "ATE KEY-----"
 
 
