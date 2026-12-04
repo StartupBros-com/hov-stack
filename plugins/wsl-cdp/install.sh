@@ -129,7 +129,13 @@ put wsl-cdp-setup.ps1 0755
 put wsl-cdp-drive.mjs 0755
 put VERSION 0644
 put wsl-cdp 0755
-ln -sf "$DEST/wsl-cdp" "$BIN/wsl-cdp"
+# The entry link is left alone when it already points here, and swapped by
+# rename when it does not: `ln -sf` takes the old link away before it makes the
+# new one, and a session that ran wsl-cdp in between would find no command.
+if [ "$(readlink "$BIN/wsl-cdp" 2>/dev/null)" != "$DEST/wsl-cdp" ]; then
+  ln -s "$DEST/wsl-cdp" "$BIN/.wsl-cdp.new.$$"
+  mv -fT "$BIN/.wsl-cdp.new.$$" "$BIN/wsl-cdp"
+fi
 ok "installed to $DEST (entry: $BIN/wsl-cdp)"
 
 case ":$PATH:" in

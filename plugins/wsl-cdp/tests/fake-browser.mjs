@@ -6,9 +6,14 @@
 // It behaves like the real thing where the tests lean on it: a tab opened over
 // HTTP takes the front and one made in the background does not, the tab
 // showing is marked active in the browser-level target list, a reload fires
-// Page.loadEventFired, and closing a tab drops any socket attached to it.
-// Every command it receives is kept in `calls`, so a test can assert what was
-// and was not sent to a tab.
+// Page.frameNavigated when it takes and Page.loadEventFired when the page is
+// done, and closing a tab drops any socket attached to it. Every command it
+// receives is kept in `calls`, so a test can assert what was and was not sent
+// to a tab.
+//
+// A test can also make it slow, the way the shared browser gets: `hold` keeps
+// one answer back until the test lets it go, `hang` never answers, and
+// `reloads` says how far a reload gets.
 import http from "node:http";
 import crypto from "node:crypto";
 
@@ -68,6 +73,8 @@ export async function startBrowser({ text = (tab) => `text of ${tab.url}`, windo
   const sockets = new Map(); // tab id -> Set(socket)
   let seq = 0;
   let failNew = false;
+  let reload = { takes: true, finishes: true };
+  const gates = []; // { prefix, used, arrive, released, hang }
   let showing = null; // id of the tab a person sees in the window
   const newId = () => {
     seq += 1;
@@ -93,6 +100,24 @@ export async function startBrowser({ text = (tab) => `text of ${tab.url}`, windo
   };
 
   const server = http.createServer((req, res) => {
+    const gate = gates.find((g) => !g.used && req.url.startsWith(g.prefix));
+    if (!gate) return handle(req, res);
+    gate.used = true;
+    if (gate.hang) {
+      http_.push({ method: req.method, path: req.url });
+      return gate.arrive();
+    }
+    // The answer is worked out now and sent when the test lets it go: what the
+    // caller gets is the browser as it was when it asked.
+    const end = res.end.bind(res);
+    res.end = (...a) => {
+      gate.released.then(() => end(...a));
+      return res;
+    };
+    handle(req, res);
+    return gate.arrive();
+  });
+  function handle(req, res) {
     const { port } = server.address();
     http_.push({ method: req.method, path: req.url });
     const json = (body) => {
@@ -134,7 +159,7 @@ export async function startBrowser({ text = (tab) => `text of ${tab.url}`, windo
     }
     res.statusCode = 404;
     return res.end();
-  });
+  }
 
   server.on("upgrade", (req, socket) => {
     socket.write(
@@ -179,9 +204,14 @@ export async function startBrowser({ text = (tab) => `text of ${tab.url}`, windo
         } else if (msg.method === "Target.createTarget") {
           reply({ targetId: add(msg.params.url, { front: !msg.params.background }).id });
         } else if (msg.method === "Page.reload") {
-          if (tab) tab.reloads += 1;
           reply({});
-          send({ method: "Page.loadEventFired", params: { timestamp: 1 } });
+          if (reload.takes) {
+            if (tab) tab.reloads += 1;
+            // A frame inside the page navigating is not the page reloading.
+            send({ method: "Page.frameNavigated", params: { frame: { id: "SUB", parentId: "F", url: "about:blank" } } });
+            send({ method: "Page.frameNavigated", params: { frame: { id: "F", url: tab ? tab.url : "" } } });
+            if (reload.finishes) send({ method: "Page.loadEventFired", params: { timestamp: 1 } });
+          }
         } else if (msg.method === "Page.navigate") {
           if (/unreachable/.test(msg.params.url)) {
             reply({ frameId: "F", errorText: "net::ERR_NAME_NOT_RESOLVED" });
@@ -224,6 +254,27 @@ export async function startBrowser({ text = (tab) => `text of ${tab.url}`, windo
     },
     failNew: (v) => {
       failNew = v;
+    },
+    // How far a reload gets: `takes: false` is a page that never starts over,
+    // `finishes: false` one that starts over and never finishes loading.
+    reloads: (v) => {
+      reload = { ...reload, ...v };
+    },
+    // Keep the answer to the next request for `prefix` back. `arrived`
+    // resolves when the request is in; `release()` sends the answer.
+    hold: (prefix) => {
+      const g = { prefix, used: false, hang: false };
+      g.arrived = new Promise((res) => (g.arrive = res));
+      g.released = new Promise((res) => (g.release = res));
+      gates.push(g);
+      return { arrived: g.arrived, release: g.release };
+    },
+    // Never answer the next request for `prefix`.
+    hang: (prefix) => {
+      const g = { prefix, used: false, hang: true };
+      g.arrived = new Promise((res) => (g.arrive = res));
+      gates.push(g);
+      return { arrived: g.arrived };
     },
     sent: (id, method) => calls.filter((c) => c.tab === id && c.method === method).length,
     close: () =>

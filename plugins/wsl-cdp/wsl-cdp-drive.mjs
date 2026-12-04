@@ -32,7 +32,15 @@ import * as tabs from "./wsl-cdp-tabs.mjs";
 const PORT = process.env.WSL_CDP_PORT || "9223";
 const BASE = `http://127.0.0.1:${PORT}`;
 const TIMEOUT_MS = 20000;
-const RELOAD_WAIT_MS = 15000;
+// Every HTTP call to the bridge is bounded. The browser is shared by dozens of
+// sessions and can stall, and a call with no limit would sit for minutes where
+// the one call `open` used to make gave up after ten seconds.
+const HTTP_MS = 10000;
+// How long `open` may spend getting one of the session's own tabs back before
+// it opens a new one instead, all steps together.
+const REUSE_MS = 4000;
+// How long a page verb waits for a reload or close that is under way on its tab.
+const CLAIM_WAIT_MS = 10000;
 
 // Bookkeeping. None of it may fail a verb, so every use goes through book().
 // Nothing is written here at load: only the verbs that make a record prepare
@@ -66,9 +74,12 @@ function envMs(name, fallbackMs) {
   return Number(raw) * 1000;
 }
 
-async function getJson(path) {
+function http(path, init = {}, ms = HTTP_MS) {
+  return fetch(`${BASE}${path}`, { ...init, signal: AbortSignal.timeout(ms) });
+}
+async function getJson(path, ms = HTTP_MS) {
   try {
-    return await (await fetch(`${BASE}${path}`)).json();
+    return await (await http(path, {}, ms)).json();
   } catch (e) {
     throw new Error(`cannot reach the bridge at ${BASE}${path} (${e.message}) — run: wsl-cdp doctor`);
   }
@@ -119,7 +130,7 @@ async function target(tabId) {
   return t;
 }
 
-function connect(wsUrl) {
+function connect(wsUrl, openMs = TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl);
     const pending = new Map();
@@ -127,6 +138,10 @@ function connect(wsUrl) {
     let nextId = 1;
     let opened = false;
     let closedErr = null;
+    const opening = setTimeout(() => {
+      reject(new Error(`websocket did not open within ${openMs}ms: ${wsUrl}`));
+      ws.close();
+    }, openMs);
     const on = (method, fn) => {
       if (!listeners.has(method)) listeners.set(method, new Set());
       listeners.get(method).add(fn);
@@ -134,6 +149,7 @@ function connect(wsUrl) {
     };
     ws.onopen = () => {
       opened = true;
+      clearTimeout(opening);
       resolve({
         send(method, params = {}, timeoutMs = TIMEOUT_MS) {
           // A socket that has already closed drops what is sent into it without
@@ -166,7 +182,11 @@ function connect(wsUrl) {
         close: () => ws.close(),
       });
     };
-    ws.onerror = () => { if (!opened) reject(new Error(`websocket connect failed: ${wsUrl}`)); };
+    ws.onerror = () => {
+      if (opened) return;
+      clearTimeout(opening);
+      reject(new Error(`websocket connect failed: ${wsUrl}`));
+    };
     ws.onclose = () => {
       // The tab was closed or the browser exited mid-request. Fail every
       // in-flight call now instead of hanging until each per-call timer fires
@@ -247,9 +267,27 @@ async function keepDrawing(cdp) {
   }
 }
 
+// An `open` may be reloading this tab, or a sweep closing it, at this very
+// moment: both claim the tab first and then look at its record again. The verb
+// has already written its own note by the time it gets here, so either the
+// other call saw that note and left the tab alone, or its claim is visible now
+// and the verb waits for it to finish. True when it waited.
+async function waitOutClaim(id) {
+  if (!book(() => STORE.claimed(id, NOW))) return false;
+  const until = Date.now() + CLAIM_WAIT_MS;
+  while (Date.now() < until && book(() => STORE.claimed(id, NOW))) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return true;
+}
+
 async function withCdp(tabId, kind, action, { draw = false } = {}) {
-  const t = await target(tabId);
-  if (kind) touch(t, kind);
+  let t = await target(tabId);
+  if (kind) {
+    touch(t, kind);
+    // After a wait the tab may have been closed, or reloaded on a new socket.
+    if (await waitOutClaim(t.id)) t = await target(t.id);
+  }
   const cdp = await connect(t.webSocketDebuggerUrl);
   try {
     if (draw) await keepDrawing(cdp);
@@ -343,7 +381,7 @@ function uriEncode(s) {
 async function newTab(url) {
   let res;
   try {
-    res = await fetch(`${BASE}/json/new?${uriEncode(url)}`, { method: "PUT" });
+    res = await http(`/json/new?${uriEncode(url)}`, { method: "PUT" });
   } catch (e) {
     throw new Error(`cannot reach the bridge at ${BASE}/json/new (${e.message}) — run: wsl-cdp doctor`);
   }
@@ -364,8 +402,8 @@ async function newTab(url) {
 async function activePages(list) {
   const guess = new Set(list.length ? [list[0].id] : []);
   try {
-    const ver = await getJson("/json/version");
-    const browser = await connect(ver.webSocketDebuggerUrl);
+    const ver = await getJson("/json/version", 5000);
+    const browser = await connect(ver.webSocketDebuggerUrl, 5000);
     try {
       const { targetInfos } = await browser.send("Target.getTargets", { filter: [{ type: "tab" }, { type: "page" }] }, 5000);
       const all = targetInfos || [];
@@ -386,7 +424,37 @@ async function closeTab(id) {
   const pages = pageMap(await getJson("/json/list"));
   if (!pages.has(id)) return true;
   if (pages.size <= 1) return false;
-  return (await fetch(`${BASE}/json/close/${id}`)).ok;
+  return (await http(`/json/close/${id}`, {}, 5000)).ok;
+}
+
+// Reload one of the session's own tabs for `open`, and return once the reload
+// has taken: the old document is gone and the new one is on its way. That is
+// where a new tab stands when `open` returns, and `open` never waited for a
+// page to finish. A reload that has not taken within REUSE_MS throws, and the
+// caller opens a new tab: handing back a tab that still shows the old document
+// would let the next `text` read stale words.
+async function reloadForReuse(page) {
+  const until = Date.now() + REUSE_MS;
+  const left = () => Math.max(1, until - Date.now());
+  const cdp = await connect(page.webSocketDebuggerUrl, left());
+  try {
+    await cdp.send("Page.enable", {}, left());
+    const took = new Promise((res) => {
+      const off = cdp.on("Page.frameNavigated", (p) => {
+        if (p?.frame?.parentId) return; // a frame inside the page, not the page
+        off();
+        res(true);
+      });
+      setTimeout(() => {
+        off();
+        res(false);
+      }, left());
+    });
+    await cdp.send("Page.reload", {}, left());
+    if (!(await took)) throw new Error("the reload did not start in time");
+  } finally {
+    cdp.close();
+  }
 }
 
 const argv = process.argv.slice(2);
@@ -442,8 +510,12 @@ try {
     if (tracked) {
       // A failure here is a failure to look, not to open: go on to a new tab.
       try {
-        pages = pageMap(await getJson("/json/list"));
-        recs = STORE.load();
+        // Records first, as in the sweep: the tab list is then the newest thing
+        // this decides on, and a record that changes meanwhile is caught by
+        // the second look below, once the tab is claimed.
+        const loaded = STORE.load();
+        pages = pageMap(await getJson("/json/list", 5000));
+        recs = loaded;
         book(() => STORE.beat(ME, NOW));
       } catch {
         recs = null;
@@ -458,14 +530,9 @@ try {
         const cur = STORE.get(mine.id);
         if (cur && !cur.driven && !cur.held && cur.used === mine.used) {
           STORE.used(mine.id, NOW);
-          await withCdp(mine.id, null, async (cdp) => {
-            await cdp.send("Page.enable");
-            const loaded = cdp.once("Page.loadEventFired", RELOAD_WAIT_MS);
-            await cdp.send("Page.reload");
-            await loaded;
-          });
+          await reloadForReuse(pages.get(mine.id));
           // A new tab comes to the front, so a reused one does too.
-          await fetch(`${BASE}/json/activate/${mine.id}`).catch(() => {});
+          await http(`/json/activate/${mine.id}`, {}, 3000).catch(() => {});
           console.log(`${mine.id}\t${url}`);
           done = true;
           book(() => STORE.log(tabs.logLine("reused", { id: mine.id, owner: ME.owner, reason: "same address, only read", url })));
@@ -477,7 +544,16 @@ try {
       }
     }
     if (!done) {
-      const t = await newTab(url);
+      let t;
+      try {
+        t = await newTab(url);
+      } catch (e) {
+        // The browser was asked for a tab and gave none, or did not answer in
+        // time. A slow browser may still be making it, so nothing may ask
+        // again: exit 3 tells the CLI not to fall back to its own request.
+        console.error(`wsl-cdp: ${e.message}`);
+        process.exit(3);
+      }
       console.log(`${t.id}\t${t.url}`);
       if (tracked) {
         book(() => STORE.create({ id: t.id, owner: ME.owner, url, held: tabs.matchesHold(url, GLOBS) }, NOW));
@@ -494,13 +570,20 @@ try {
     const settleMs = envMs("WSL_CDP_READ_SETTLE", 8000);
     const writable = prepareStore();
     let id = null;
-    const cleanup = async () => {
-      if (!id) return;
-      const tab = id;
-      id = null;
-      const closed = await closeTab(tab).catch(() => false);
-      if (closed) book(() => STORE.drop(tab));
-      else console.error(`wsl-cdp: left tab ${tab} open (it is the browser's last tab, or the close failed)`);
+    let closing = null;
+    // One close, however many times this is asked for: a stop signal that
+    // arrives while the close is under way waits for that close instead of
+    // exiting over it.
+    const cleanup = () => {
+      if (!closing && id) {
+        const tab = id;
+        closing = (async () => {
+          const closed = await closeTab(tab).catch(() => false);
+          if (closed) book(() => STORE.drop(tab));
+          else console.error(`wsl-cdp: left tab ${tab} open (it is the browser's last tab, or the close failed)`);
+        })();
+      }
+      return closing || Promise.resolve();
     };
     // A read that is stopped part-way still closes its tab; if it is killed
     // outright, the record below lets the next sweep close it.
@@ -603,9 +686,12 @@ try {
       if (print) console.error(`wsl-cdp: cannot write the tab records under ${STORE.dir}; nothing swept`);
       process.exit(0);
     }
+    // Records first, then the browser's list. The other way round, a tab that
+    // `open` made in between would have a record and no place in the list, and
+    // its record would be thrown away as a closed tab's.
+    const recs = STORE.load();
     const list = (await getJson("/json/list")).filter((x) => x.type === "page");
     const pages = pageMap(list);
-    const recs = STORE.load();
     // Only ask the browser which tabs are showing when there is a record to
     // act on: most sweeps find nothing to do.
     const active = recs.size ? await activePages(list) : new Set();
@@ -625,7 +711,7 @@ try {
         if (!cur || cur.used !== c.rec.used || cur.driven !== c.rec.driven || cur.held !== c.rec.held) continue;
         let ok = false;
         try {
-          ok = (await fetch(`${BASE}/json/close/${c.id}`)).ok;
+          ok = (await http(`/json/close/${c.id}`, {}, 5000)).ok;
         } catch {
           ok = false;
         }

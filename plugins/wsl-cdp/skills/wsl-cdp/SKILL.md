@@ -54,7 +54,7 @@ The browser is shared by every session on the machine, and a tab nobody closes s
 - **To read a page, use `read`.** It leaves nothing open.
 - **To work in a page over several steps**, `open` it once, keep the id it prints, and pass that id to every `text`, `eval` and `screenshot`. Always pass an id: without one, a command acts on whichever tab is newest, which may be another session's.
 - **Close what you opened when you are done with it**: `wsl-cdp close ID`. Close only ids your own `open` printed. Other tabs belong to other sessions or to the user.
-- `open` on an address you already have open, and only ever read, gives you that tab back, reloaded. A tab you ran `eval` in is never handed out again; `open --new` always opens one.
+- `open` on an address you already have open, and only ever read, gives you that tab back, reloaded. Like a new tab, it may still be loading when `open` returns. A tab you ran `eval` in is never handed out again; `open --new` always opens one.
 - wsl-cdp closes tabs it opened once that is safe: only read and unused for 30 minutes; replaced by a newer tab of yours on the same address; or unused for a day. If an id you held is gone, the error says so and names the address to open again.
 - A page that is lost when its tab closes (an unsaved form, a chat with no history) needs `wsl-cdp hold ID`. ChatGPT temporary chats are held without asking, so close each one yourself once what you need from it is saved.
 

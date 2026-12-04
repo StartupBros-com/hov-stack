@@ -985,24 +985,34 @@ case "$cmd" in
                  else
                    printf '%s' "$body" | jq -r '.[] | select(.type=="page") | [.id, .url] | @tsv'
                  fi ;;
-  open)          fresh=0 url=""
-                 for arg in "$@"; do case "$arg" in
-                   --new) fresh=1 ;;
-                   -*) echo "wsl-cdp: unknown option '$arg' for 'open' (supported: --new)" >&2; exit 2 ;;
-                   *) [ -n "$url" ] || url="$arg" ;;
-                 esac; done
-                 [ -n "$url" ] || { echo "usage: wsl-cdp open [--new] URL" >&2; exit 2; }
+  open)          # The first word that is not --new is the address. Words
+                 # after it are ignored, as they always were, and an empty
+                 # address opens a blank tab, as it always did.
+                 fresh=0 url="" have_url=0
+                 for arg in "$@"; do
+                   if [ "$arg" = "--new" ]; then fresh=1
+                   elif [ "$have_url" = 0 ]; then
+                     case "$arg" in -*) echo "wsl-cdp: unknown option '$arg' for 'open' (supported: --new)" >&2; exit 2 ;; esac
+                     url="$arg" have_url=1
+                   fi
+                 done
+                 [ "$have_url" = 1 ] || { echo "usage: wsl-cdp open [--new] URL" >&2; exit 2; }
                  need_chain
-                 out=""
-                 if have_node; then
+                 out="" rc=0
+                 if [ -n "$url" ] && have_node; then
                    oargs=("$url"); [ "$fresh" = 1 ] && oargs+=(--new)
                    # stdout stays one "<id>\t<url>" line, for a reused tab as for
                    # a new one; whatever else the node side has to say goes to
                    # stderr. A line it printed is the answer even if it then
                    # failed: opening again would make a second tab.
-                   out="$(WSL_CDP_PORT="$PORT" node "$DRIVE" open "${oargs[@]}")" || true
+                   out="$(WSL_CDP_PORT="$PORT" node "$DRIVE" open "${oargs[@]}")" || rc=$?
                  fi
-                 if [ -n "$out" ]; then printf '%s\n' "$out"; else open_plain "$url"; fi ;;
+                 # Exit 3 is the node side saying it asked the browser for a tab
+                 # and got none (it has printed why). A browser that is only
+                 # slow may still make that tab, so it is not asked a second time.
+                 if [ -n "$out" ]; then printf '%s\n' "$out"
+                 elif [ "$rc" = 3 ]; then exit 1
+                 else open_plain "$url"; fi ;;
   read)          shot="" url=""
                  while [ $# -gt 0 ]; do case "$1" in
                    --shot) [ $# -ge 2 ] || { echo "usage: wsl-cdp read URL [--shot FILE]" >&2; exit 2; }
@@ -1016,19 +1026,32 @@ case "$cmd" in
                  rargs=("$url"); [ -n "$shot" ] && rargs+=("$shot")
                  WSL_CDP_PORT="$PORT" node "$DRIVE" read "${rargs[@]}" ;;
   close)         [ $# -ge 1 ] || { echo "usage: wsl-cdp close TAB_ID..." >&2; exit 2; }
-                 for id in "$@"; do valid_tab_id "$id"; done
+                 # The first id must be a real one, as it always had to be. A
+                 # later word that is not an id never stops the ids around it
+                 # from closing: an empty one (an unset variable) is skipped,
+                 # and any other is reported once the rest are closed.
+                 valid_tab_id "$1"
+                 ids=() bad=""
+                 for id in "$@"; do
+                   case "$id" in
+                     '') ;;
+                     *[!0-9A-Fa-f-]*) bad="$bad '$id'" ;;
+                     *) ids+=("$id") ;;
+                   esac
+                 done
                  need_chain
                  # A closed tab's record is left for the next sweep, which drops
                  # the record of any tab that is no longer there.
                  failed=""
-                 for id in "$@"; do
+                 for id in "${ids[@]}"; do
                    if curl -sf -m 5 "http://127.0.0.1:$PORT/json/close/$id"; then
-                     [ $# -gt 1 ] && echo
+                     [ "${#ids[@]}" -gt 1 ] && echo
                    else
                      failed="$failed $id"
                    fi
                  done
-                 [ -z "$failed" ] || cdp_fail "/json/close for$failed" 22 ;;
+                 [ -z "$failed" ] || cdp_fail "/json/close for$failed" 22
+                 [ -z "$bad" ] || { echo "wsl-cdp: not tab ids, skipped:$bad (expected CDP hex ids from wsl-cdp tabs)" >&2; exit 2; } ;;
   hold)          [ $# -ge 1 ] || { echo "usage: wsl-cdp hold TAB_ID..." >&2; exit 2; }
                  for id in "$@"; do valid_tab_id "$id"; done
                  need_node

@@ -44,6 +44,7 @@
 import {
   appendFileSync,
   closeSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -193,6 +194,50 @@ function touchFile(path, now) {
   utimesSync(path, now, now);
 }
 
+// A claim is the pid and start time of the call that took the tab. It holds
+// for a minute at most (a reload or a close takes seconds), and stops holding
+// the moment its process is gone, so a call that was killed part-way does not
+// make every later call on that tab wait out the minute.
+function readClaim(path) {
+  try {
+    return { text: readFileSync(path, "utf8"), at: Math.floor(statSync(path).mtimeMs / 1000) };
+  } catch {
+    return null;
+  }
+}
+function claimHolds(seen, now) {
+  if (Math.abs(now - seen.at) >= 60) return false;
+  const m = /^([1-9][0-9]{0,8}) ([0-9]+)$/.exec(seen.text.trim());
+  return m ? procStart(Number(m[1])) === m[2] : true;
+}
+// Remove a claim nobody holds any more. Two calls can get here at the same
+// moment, and the slower must not remove the claim the faster has just made in
+// its place. So the file is moved aside first, and only thrown away if it is
+// still the dead one; a live one is put straight back.
+function clearDeadClaim(path, deadText) {
+  const aside = `${path}.${process.pid}.aside`;
+  try {
+    renameSync(path, aside);
+  } catch {
+    return true; // already gone
+  }
+  let text = null;
+  try {
+    text = readFileSync(aside, "utf8");
+  } catch {
+    // Unreadable: treated as not the dead one.
+  }
+  if (text !== deadText) {
+    try {
+      linkSync(aside, path);
+    } catch {
+      // Claimed again in between: that claim stands.
+    }
+  }
+  remove(aside);
+  return text === deadText;
+}
+
 const FLAGS = ["read", "driven", "held"];
 
 // One store per bridge port: two bridges are two browsers, and their tab ids
@@ -286,28 +331,34 @@ export function openStore(root, port) {
       for (const ext of ["json", ...FLAGS, "landed", "claim"]) remove(file(id, ext));
     },
     // Take a tab for the length of one reload or close, so two calls made at
-    // the same moment cannot both act on it. The exclusive create is the lock;
-    // one left behind by a killed process is taken over after a minute.
-    claim(id, now) {
+    // the same moment cannot both act on it. The claim appears whole, with its
+    // holder's name in it, or not at all. `afterLook` runs between finding a
+    // dead claim and removing it, so a test can stand in for a second caller.
+    claim(id, now, afterLook = () => {}) {
       if (!okId(id)) return false;
       const path = file(id, "claim");
+      const tmp = `${path}.${process.pid}.tmp`;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
-          closeSync(openSync(path, "wx"));
-          utimesSync(path, now, now);
+          writeFileSync(tmp, `${process.pid} ${procStart(process.pid) || "-"}\n`);
+          utimesSync(tmp, now, now);
+          linkSync(tmp, path); // fails when a claim is already there
           return true;
         } catch {
-          const at = mtime(path);
-          if (at === null) continue; // released between the two calls: try once more
-          if (Math.abs(now - at) < 60) return false;
-          remove(path);
+          const seen = readClaim(path);
+          if (!seen) continue; // released between the two calls: try once more
+          if (claimHolds(seen, now)) return false;
+          afterLook();
+          if (!clearDeadClaim(path, seen.text)) return false;
+        } finally {
+          remove(tmp);
         }
       }
       return false;
     },
     claimed(id, now) {
-      const at = okId(id) ? mtime(file(id, "claim")) : null;
-      return at !== null && Math.abs(now - at) < 60;
+      const seen = okId(id) ? readClaim(file(id, "claim")) : null;
+      return Boolean(seen) && claimHolds(seen, now);
     },
     release(id) {
       if (okId(id)) remove(file(id, "claim"));

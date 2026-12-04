@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,7 @@ import * as tabs from "../wsl-cdp-tabs.mjs";
 import { startBrowser } from "./fake-browser.mjs";
 
 const DRIVE = fileURLToPath(new URL("../wsl-cdp-drive.mjs", import.meta.url));
+const CLI = fileURLToPath(new URL("../wsl-cdp", import.meta.url));
 const FIXTURE = fileURLToPath(new URL("./fixtures/replay-session.json", import.meta.url));
 const T0 = 1_800_000_000;
 const U = "https://site.example/board";
@@ -28,8 +29,9 @@ function scratch(t) {
   return dir;
 }
 
-// Run the driver. `owner: null` is a caller with no session identity.
-function drive(args, { port, state, owner = "sess-a", pid = process.pid, now = T0, env = {} }) {
+// Run the driver, or with `bin` the bash CLI in front of it. `owner: null` is
+// a caller with no session identity.
+function drive(args, { port, state, owner = "sess-a", pid = process.pid, now = T0, env = {}, bin = null }) {
   const e = { ...process.env, WSL_CDP_PORT: String(port), WSL_CDP_STATE: state, WSL_CDP_TAB_NOW: String(now), WSL_CDP_TAB_SWEEP: "0", ...env };
   for (const k of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "WSL_CDP_OWNER", "WSL_CDP_OWNER_PID"]) delete e[k];
   if (owner) {
@@ -40,14 +42,28 @@ function drive(args, { port, state, owner = "sess-a", pid = process.pid, now = T
     if (v === undefined) delete e[k];
     else e[k] = v;
   }
-  return new Promise((resolve) => {
-    const p = spawn("node", [DRIVE, ...args], { env: e });
+  const p = bin ? spawn(bin, args, { env: e }) : spawn("node", [DRIVE, ...args], { env: e });
+  const started = Date.now();
+  const done = new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
     p.stdout.on("data", (d) => (stdout += d));
     p.stderr.on("data", (d) => (stderr += d));
-    p.on("close", (code) => resolve({ code, stdout, stderr }));
+    p.on("close", (code) => resolve({ code, stdout, stderr, ms: Date.now() - started }));
   });
+  // The process rides along, for the tests that stop one part-way.
+  done.child = p;
+  return done;
+}
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+// Has the promise settled yet? For "this call is still waiting".
+const settled = (p) => Promise.race([p.then(() => true), sleep(0).then(() => false)]);
+async function until(what, cond, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    assert.ok(Date.now() < end, `timed out waiting for ${what}`);
+    await sleep(20);
+  }
 }
 // What a scripted caller does with `open`: stderr thrown away, the last
 // stdout line's first field is the tab id.
@@ -192,12 +208,39 @@ test("store: a flag can only appear, and a claim is exclusive", (t) => {
   assert.equal(s.load().get("AB12").driven, true);
   assert.equal(s.claim("AB12", T0), true);
   assert.equal(s.claim("AB12", T0 + 5), false, "taken");
-  assert.equal(s.claim("AB12", T0 + 61), true, "a claim left by a killed process is taken over after a minute");
+  assert.equal(s.claim("AB12", T0 + 61), true, "no claim holds for more than a minute");
   s.release("AB12");
   s.drop("AB12");
   assert.equal(s.get("AB12"), null);
   assert.deepEqual(readdirSync(s.dir).filter((n) => n.startsWith("AB12")), []);
   assert.throws(() => s.create({ id: "../x", owner: "a", url: U }, T0));
+});
+
+test("store: a claim names its holder, and stops holding when that process is gone", (t) => {
+  const s = tabs.openStore(scratch(t), 9);
+  s.ensure();
+  s.create({ id: "AB12", owner: "sess-a", url: U }, T0);
+  const path = join(s.dir, "AB12.claim");
+  const me = `${process.pid} ${tabs.procStart(process.pid)}\n`;
+  const dead = "999999999 12345\n"; // no process can have this id
+  const leave = (text) => {
+    writeFileSync(path, text);
+    utimesSync(path, T0, T0);
+  };
+  assert.equal(s.claim("AB12", T0), true);
+  assert.equal(readFileSync(path, "utf8"), me, "the claim says who holds it");
+  assert.equal(s.claimed("AB12", T0 + 5), true);
+  leave(dead);
+  assert.equal(s.claimed("AB12", T0 + 5), false, "its process is gone: it holds nothing, seconds later");
+  assert.equal(s.claim("AB12", T0 + 5), true, "and the next call takes the tab at once");
+  assert.equal(readFileSync(path, "utf8"), me);
+  // Two calls find the same dead claim. The faster one replaces it; the slower
+  // one, which looked before that, must not then remove the live claim.
+  leave(dead);
+  const slower = s.claim("AB12", T0 + 5, () => leave(me));
+  assert.equal(slower, false, "the slower caller does not get the tab");
+  assert.equal(readFileSync(path, "utf8"), me, "and the faster caller's claim is still there");
+  assert.deepEqual(readdirSync(s.dir).filter((n) => n.includes(".aside") || n.includes(".tmp")), [], "nothing is left lying about");
 });
 
 test("open: reading a page and opening it again later reuses the tab", async (t) => {
@@ -212,6 +255,77 @@ test("open: reading a page and opening it again later reuses the tab", async (t)
   assert.equal(b.tabs.length, 1);
   assert.equal(b.find(id).reloads, 1, "reloaded, so the caller sees the page as it is now");
   assert.ok(b.http.some((h) => h.path === `/json/activate/${id}`), "and brought to the front, like a new tab");
+});
+
+test("open: a reused tab is handed back once its reload has taken, not when the page is done", async (t) => {
+  const { b, at } = await rig(t);
+  const id = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", id], at(T0 + 5));
+  b.reloads({ finishes: false }); // a page that starts over and never finishes loading
+  const again = await drive(["open", U], at(T0 + 900));
+  assert.equal(again.stdout, `${id}\t${U}\n`);
+  assert.equal(b.find(id).reloads, 1);
+  assert.ok(again.ms < 3000, `open never waited for a page to finish, and still does not (${again.ms}ms)`);
+});
+
+test("open: a tab whose reload does not take is left, and a new tab is opened instead", async (t) => {
+  const { b, at } = await rig(t);
+  const id = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", id], at(T0 + 5));
+  b.reloads({ takes: false }); // still showing the old page: a `text` would read stale words
+  const again = await drive(["open", U], at(T0 + 900));
+  assert.equal(again.code, 0, again.stderr);
+  assert.notEqual(idOf(again), id);
+  assert.equal(b.tabs.length, 2);
+  assert.ok(again.ms < 8000, `and that costs a few seconds at most (${again.ms}ms)`);
+  assert.equal((await drive(["text", id], at(T0 + 901))).code, 0, "the old tab is released, not left claimed");
+});
+
+test("open: a browser that stops answering the tab list does not hold open up", async (t) => {
+  const { b, at } = await rig(t);
+  const id = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", id], at(T0 + 5));
+  b.hang("/json/list");
+  const r = await drive(["open", U], at(T0 + 900));
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, `${idOf(r)}\t${U}\n`, "the caller still gets a tab");
+  assert.notEqual(idOf(r), id, "a new one: there was no looking for one to reuse");
+  assert.ok(r.ms < 9000, `within seconds, not minutes (${r.ms}ms)`);
+});
+
+test("open: a tab driven while open was looking is not reloaded", async (t) => {
+  const { b, state, at } = await rig(t);
+  const id = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", id], at(T0 + 5));
+  // open reads the records, then asks for the tab list. The eval lands while
+  // it waits for that answer: what open read still says "only read".
+  const gate = b.hold("/json/list");
+  const opening = drive(["open", U], at(T0 + 900));
+  await gate.arrived;
+  tabs.openStore(state, b.port).mark(id, "driven", T0 + 900);
+  gate.release();
+  const r = await opening;
+  assert.equal(r.code, 0, r.stderr);
+  assert.notEqual(idOf(r), id, "a new tab");
+  assert.equal(b.find(id).reloads, 0, "the driven one was not reloaded");
+});
+
+test("a page verb waits for a reload or close that is under way on its tab", async (t) => {
+  const { b, state, at } = await rig(t);
+  const id = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", id], at(T0 + 5));
+  const s = tabs.openStore(state, b.port);
+  assert.equal(s.claim(id, T0 + 900), true, "another call has the tab");
+  const before = b.sent(id, "Runtime.evaluate"); // the `text` above
+  const evaluating = drive(["eval", "1+1", id], at(T0 + 900));
+  await until("the eval's own note", () => s.get(id).driven);
+  await sleep(300);
+  assert.equal(await settled(evaluating), false, "it waits");
+  assert.equal(b.sent(id, "Runtime.evaluate"), before, "and has sent the page nothing yet");
+  s.release(id);
+  const r = await evaluating;
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(b.sent(id, "Runtime.evaluate"), before + 1, "then goes ahead");
 });
 
 test("open: a tab that was driven is never reloaded", async (t) => {
@@ -298,8 +412,20 @@ test("open: the browser refusing a tab is an error, not a silent success", async
   const { b, at } = await rig(t);
   b.failNew(true);
   const r = await drive(["open", U], at(T0));
+  assert.equal(r.code, 3, "its own code: the browser was asked and gave no tab");
+  assert.equal(r.stdout, "");
+  assert.match(r.stderr, /refused to open a tab/);
+});
+
+test("open: a tab the browser was asked for and did not give is not asked for a second time", async (t) => {
+  const { b, at } = await rig(t);
+  b.failNew(true);
+  const r = await drive(["open", U], at(T0, { bin: CLI }));
   assert.equal(r.code, 1);
   assert.equal(r.stdout, "");
+  // A browser that is only slow may still make the tab it was asked for, so a
+  // second request could leave two.
+  assert.equal(b.http.filter((h) => h.path.startsWith("/json/new")).length, 1);
 });
 
 test("open: a session stacking tabs on one address is told so, on stderr only", async (t) => {
@@ -393,21 +519,62 @@ test("sweep: a tab that is being reloaded or closed right now is left alone", as
   assert.equal(b.find(a), undefined);
 });
 
+test("sweep: a tab driven between the sweep's look and its close is not closed", async (t) => {
+  const { b, state, at } = await rig(t);
+  b.add("https://person.example/");
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", a], at(T0 + 5));
+  b.add("https://person.example/2");
+  // The sweep reads the records, then asks for the tab list. The eval lands
+  // while it waits for that answer: the sweep's plan still says "only read".
+  const gate = b.hold("/json/list");
+  const sweeping = drive(["sweep", "--print"], at(T0 + 3600));
+  await gate.arrived;
+  tabs.openStore(state, b.port).mark(a, "driven", T0 + 3600);
+  gate.release();
+  const r = await sweeping;
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(b.find(a), "it looked again once it had taken the tab");
+});
+
+test("sweep: a tab opened while the sweep is looking keeps its record", async (t) => {
+  const { b, state, at } = await rig(t);
+  b.add("https://person.example/");
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", a], at(T0 + 5));
+  // The answer the sweep gets is the tab list from before the new tab existed.
+  const gate = b.hold("/json/list");
+  const sweeping = drive(["sweep", "--print"], at(T0 + 60));
+  await gate.arrived;
+  const n = idOf(await drive(["open", HELD], at(T0 + 60)));
+  gate.release();
+  await sweeping;
+  const kept = tabs.openStore(state, b.port).get(n);
+  assert.ok(kept, "a record with no place in an older list is not a closed tab's record");
+  assert.equal(kept.held, true, "so the tab is still known to be one that must not be closed");
+});
+
 test("sweep: runs by itself after an open, detached, at most once a minute", async (t) => {
   const { b, state, at } = await rig(t);
   b.add("https://person.example/");
   const a = idOf(await drive(["open", U], at(T0)));
   await drive(["text", a], at(T0 + 5));
+  // A second tab that only becomes closable twenty seconds after the first.
+  const d = idOf(await drive(["open", "https://site.example/later"], at(T0 + 15)));
+  await drive(["text", d], at(T0 + 20));
   const on = { env: { WSL_CDP_TAB_SWEEP: undefined } };
-  const r = await drive(["open", "https://site.example/other"], at(T0 + 3600, on));
+  const first = T0 + 5 + cfg.idleRead;
+  const r = await drive(["open", "https://site.example/other"], at(first, on));
   assert.equal(r.stdout, `${idOf(r)}\thttps://site.example/other\n`, "the caller gets its line and nothing else");
-  for (let i = 0; i < 100 && b.find(a); i += 1) await new Promise((res) => setTimeout(res, 50));
-  assert.equal(b.find(a), undefined, "the idle read tab was closed behind it");
-  // A second open inside the minute starts no second sweep.
-  const c = idOf(await drive(["open", "https://site.example/third"], at(T0 + 3600 + 20, on)));
-  await drive(["text", c], at(T0 + 3600 + 21, on));
-  const stamp = join(state, "tabs", String(b.port), "sweep.stamp");
-  assert.ok(existsSync(stamp));
+  await until("the sweep behind that open", () => !b.find(a));
+  assert.ok(b.find(d), "not idle long enough yet");
+  assert.ok(existsSync(join(state, "tabs", String(b.port), "sweep.stamp")));
+  // Twenty seconds on it is closable, but the last sweep was under a minute ago.
+  await drive(["open", "https://site.example/third"], at(first + 20, on));
+  await sleep(700);
+  assert.ok(b.find(d), "a second open inside the minute starts no second sweep");
+  await drive(["open", "https://site.example/fourth"], at(first + cfg.sweepEvery, on));
+  await until("the next minute's sweep", () => !b.find(d));
 });
 
 test("hold: a held tab is never swept", async (t) => {
@@ -437,6 +604,23 @@ test("read: prints the page from a background tab of its own and leaves nothing 
   assert.ok(!b.http.some((h) => h.path.startsWith("/json/new")));
   assert.equal(b.calls.filter((c) => c.method === "Emulation.setFocusEmulationEnabled").length, 1, "a background tab draws nothing without it");
   assert.deepEqual(readdirSync(join(state, "tabs", String(b.port))).filter((n) => n.endsWith(".json")), [], "and no record is left");
+});
+
+test("read: stopped while it is closing its tab, it finishes the close first", async (t) => {
+  const { b, state, at } = await rig(t);
+  b.add("https://person.example/");
+  const gate = b.hold("/json/close/");
+  const reading = drive(["read", U], at(T0, { env: { WSL_CDP_READ_SETTLE: "1" } }));
+  await gate.arrived;
+  reading.child.kill("SIGTERM");
+  await sleep(300);
+  assert.equal(await settled(reading), false, "it does not exit over its own close");
+  gate.release();
+  const r = await reading;
+  assert.equal(r.stdout, `text of ${U}\n`, "the page had been read in full");
+  assert.equal(r.code, 0, "so the read says it succeeded");
+  assert.equal(b.tabs.length, 1, "the tab is closed");
+  assert.deepEqual(readdirSync(join(state, "tabs", String(b.port))).filter((n) => n.endsWith(".json")), [], "and its record is gone with it");
 });
 
 test("read: a page that cannot be loaded is an error, and its tab is still closed", async (t) => {
@@ -485,9 +669,9 @@ test("tabs --mine --long: a session sees its own tabs and what state each is in"
 
 // A real session's calls, replayed. The fixture is one contest session's
 // wsl-cdp calls on 2026-12-04 in order (addresses, tab ids and times replaced
-// by stand-ins): 52 opens, 122 reads, 22 drives and no closes, which left 38
-// of its tabs open in the shared browser. The sweep that `open` starts is run
-// here by hand after each open, since the detached one would race the count.
+// by stand-ins): 52 opens, 122 reads, 22 drives and no closes. The sweep that
+// `open` starts is run here by hand after each open, since the detached one
+// would race the count.
 test("replay: a real session's calls leave a fraction of the tabs they used to", async (t) => {
   const events = JSON.parse(readFileSync(FIXTURE, "utf8"));
   const opens = events.filter((e) => e.op === "open").length;

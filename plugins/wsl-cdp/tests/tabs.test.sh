@@ -18,7 +18,8 @@ assert_exit "read (no URL) -> 2" 2 "$CLI" read
 assert_exit "read two URLs -> 2" 2 "$CLI" read https://a.example/ https://b.example/
 assert_exit "read --shot (no FILE) -> 2" 2 "$CLI" read https://a.example/ --shot
 assert_exit "read --bogus -> 2" 2 "$CLI" read --bogus https://a.example/
-assert_exit "close: one bad id among good ones -> 2" 2 "$CLI" close ABCD 'zz;rm'
+assert_exit "close: a first word that is not an id -> 2" 2 "$CLI" close 'zz;rm' ABCD
+assert_exit "close '' -> 2" 2 "$CLI" close ''
 assert_exit "hold (no ID) -> 2" 2 "$CLI" hold
 assert_exit "hold ../x -> 2" 2 "$CLI" hold ../x
 assert_exit "gc --bogus -> 2" 2 "$CLI" gc --bogus
@@ -104,6 +105,26 @@ n="$(count)"
 cli 2100 close "$P" "$B" >/dev/null
 assert_eq "close ID ID closes both" "$((n - 2))" "$(count)"
 assert_exit "close of a tab that is gone -> 1" 1 cli 2101 close "$P"
+
+# the argument shapes the CLI accepted before it took flags and several ids:
+# words after the address were ignored, an empty address opened a blank tab,
+# and words after the first id were ignored
+n="$(count)"
+out="$(cli 2200 open https://site.example/extra --background stray 2>/dev/null)"; rc=$?
+X1="$(printf '%s' "$out" | cut -f1)"
+assert_eq "open URL with stray words after it still exits 0" 0 "$rc"
+assert_eq "and opens that address" "$X1	https://site.example/extra" "$out"
+out="$(cli 2201 open '' 2>/dev/null)"; rc=$?
+X2="$(printf '%s' "$out" | cut -f1)"
+assert_eq "open '' still exits 0" 0 "$rc"
+assert_eq "and opens one blank tab" "$((n + 2))" "$(count)"
+unset_var=""
+assert_exit "close ID '' (an unset variable beside the id) -> 0" 0 cli 2202 close "$X2" "$unset_var"
+assert_eq "and the tab named is closed" "$((n + 1))" "$(count)"
+err="$(cli 2203 close "$X1" 'zz;rm' 2>&1 >/dev/null)"; rc=$?
+assert_eq "close ID not-an-id -> 2" 2 "$rc"
+assert_contains "it says which word it skipped" "$err" "'zz;rm'"
+assert_eq "and the tab named is still closed" "$n" "$(count)"
 
 # read: prints the text, leaves the tab count where it was
 n="$(count)"

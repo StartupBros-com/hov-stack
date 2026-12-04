@@ -47,31 +47,39 @@ for f in wsl-cdp wsl-cdp-forward.py wsl-cdp-drive.mjs wsl-cdp-setup.ps1; do
 done
 case "$log" in *StartupBros-com/wsl-cdp*) _no "no URL points at the old repo" ;; *) _ok "no URL points at the old repo" ;; esac
 
-run_install WSL_CDP_REF=wsl-cdp--v0.3.7
+# Each of the next installs gets a home of its own, so what it is checked
+# for cannot have been left there by an earlier one.
+run_install HOME="$t/home-old" WSL_CDP_REF=wsl-cdp--v0.3.7
 assert_contains "WSL_CDP_REF accepts a release tag" "$(cat "$t/curl.log")" "/repos/StartupBros-com/hov-stack/commits/wsl-cdp--v0.3.7"
 # A driver from before 0.4.0 imports no tab module, and that tag has none to fetch.
 case "$(cat "$t/curl.log")" in *wsl-cdp-tabs.mjs*) _no "an older driver: the tab module is not asked for" ;; *) _ok "an older driver: the tab module is not asked for" ;; esac
-if [ -e "$t/home/.local/share/wsl-cdp/wsl-cdp" ]; then _ok "an older tag still installs"; else _no "an older tag still installs"; fi
+if [ -s "$t/home-old/.local/share/wsl-cdp/wsl-cdp" ] && [ -L "$t/home-old/.local/bin/wsl-cdp" ]; then _ok "an older tag still installs"; else _no "an older tag still installs"; fi
+if [ -e "$t/home-old/.local/share/wsl-cdp/wsl-cdp-tabs.mjs" ]; then _no "an older tag installs no tab module"; else _ok "an older tag installs no tab module"; fi
 
 echo "install.sh: the set a 0.4.0 driver needs, and the order it lands in"
-run_install DRIVE_STUB='import * as tabs from "./wsl-cdp-tabs.mjs";'
+# The files land in this order, then the entry link.
+landed="wsl-cdp-tabs.mjs wsl-cdp-forward.py wsl-cdp-setup.ps1 wsl-cdp-drive.mjs VERSION wsl-cdp "
+run_install HOME="$t/home-new" DRIVE_STUB='import * as tabs from "./wsl-cdp-tabs.mjs";'
 log="$(cat "$t/curl.log")"
 assert_contains "a driver that imports the tab module gets it" "$log" "/plugins/wsl-cdp/wsl-cdp-tabs.mjs"
 assert_contains "VERSION is fetched for the version verb" "$log" "/plugins/wsl-cdp/VERSION"
-dest="$t/home/.local/share/wsl-cdp"
+dest="$t/home-new/.local/share/wsl-cdp"
 for f in wsl-cdp wsl-cdp-forward.py wsl-cdp-drive.mjs wsl-cdp-setup.ps1 wsl-cdp-tabs.mjs VERSION; do
   if [ -s "$dest/$f" ]; then _ok "installed: $f"; else _no "installed: $f"; fi
 done
 order="$(tr '\n' ' ' <"$t/mv.log")"
-assert_eq "the module lands before the driver, and the CLI last" \
-  "wsl-cdp-tabs.mjs wsl-cdp-forward.py wsl-cdp-setup.ps1 wsl-cdp-drive.mjs VERSION wsl-cdp " "$order"
-assert_eq "no half-written file is left behind" "" "$(find "$dest" -name '.*.new.*' | head -n 1)"
+assert_eq "the module lands before the driver, the CLI last, then the entry link" "${landed}wsl-cdp " "$order"
+assert_eq "the entry link points at the installed CLI" "$dest/wsl-cdp" "$(readlink "$t/home-new/.local/bin/wsl-cdp")"
+assert_eq "no half-written file is left behind" "" "$(find "$dest" "$t/home-new/.local/bin" -name '.*.new.*' | head -n 1)"
+run_install HOME="$t/home-new" DRIVE_STUB='import * as tabs from "./wsl-cdp-tabs.mjs";'
+assert_eq "an upgrade lands the files in the same order and leaves a right link alone" "$landed" "$(tr '\n' ' ' <"$t/mv.log")"
 
 echo "install.sh: local mode, from the files beside it"
 : >"$t/mv.log"
 env MV_LOG="$t/mv.log" HOME="$t/home2" PATH="$t/bin:$PATH" WSL_CDP_PROC_VERSION="$t/proc-version" \
   bash "$HERE/install.sh" --quiet >/dev/null 2>&1
 assert_eq "local install exits 0" 0 "$?"
+assert_eq "local mode lands the files in the same order" "${landed}wsl-cdp " "$(tr '\n' ' ' <"$t/mv.log")"
 dest="$t/home2/.local/share/wsl-cdp"
 for f in wsl-cdp wsl-cdp-forward.py wsl-cdp-drive.mjs wsl-cdp-setup.ps1 wsl-cdp-tabs.mjs VERSION; do
   if cmp -s "$HERE/$f" "$dest/$f"; then _ok "local: $f is the repo's"; else _no "local: $f is the repo's"; fi
