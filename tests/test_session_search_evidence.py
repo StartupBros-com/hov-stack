@@ -223,6 +223,13 @@ class TitleTests(unittest.TestCase):
         self.assertIsNone(E.ending_line(None))
         self.assertIsNone(E.ending_line("<system-reminder>only a wrapper here</system-reminder>"))
 
+    def test_a_text_stored_cut_at_its_cap_loses_the_word_the_cut_split(self):
+        self.assertEqual(E.uncut("see the plan", 40), "see the plan")
+        self.assertEqual(E.uncut("see the pla", 11), "see the ")
+        self.assertEqual(E.uncut("see the \n", 9), "see the \n")  # the cut fell after a space
+        self.assertEqual(E.uncut("unbroken", 8), "")
+        self.assertEqual(E.uncut("", 8), "")
+
     def test_helper_files(self):
         self.assertTrue(E.helper_file("claude/proj/11111111/subagents/agent-a1.jsonl"))
         self.assertTrue(E.helper_file("claude/proj/agent-a1.jsonl"))

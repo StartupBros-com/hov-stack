@@ -36,9 +36,33 @@ A doc is one text, thinking, tool-call or tool-result block; its id is
 transcript. Only whole lines are indexed: a last line with no newline yet waits
 for the run after its newline arrives.
 
+What a hit shows. Beside `preview` (the first 200 characters of the matched
+block, as the index stored them) each hit carries `title`, the first line of
+the conversation's opening prompt that says what it is about (a subagent's file
+takes its main conversation's title, else the task it was handed); `snippet`,
+up to 240 characters of the matched block around its densest run of the
+query's words; `kind`, the block's kind; `words`, [found, asked], how many of
+the query's words the block holds; and `ending`, the opening of the last
+assistant message in the hit's file. Title and ending come from the file cards
+in the index and are null when the opening or the ending says nothing. The
+excerpt is cut from the archive at query time (`snippet_source: block`).
+Reading gets 750 ms of a search, and never more than `--timeout` leaves. A hit
+keeps its preview as its snippet (`snippet_source: preview`, `kind` and `words`
+null) when its block was not read in time (`slow`), the store file no longer
+holds the indexed bytes or the block no longer starts with its preview
+(`changed`), its line or block is over the size cap (`large`), or the store
+file cannot be read (`unreadable`); `--robot-meta` counts each under
+`_meta.evidence`. A failed read never fails a search. A search that prints no
+excerpt reads no store file: a `--fields` list without `snippet`, `kind` or
+`words` (`minimal` and `summary` are such lists), `--robot-format sessions`
+and `--dry-run`. The cutting rules and the reader are session-search-evidence.py.
+
 What gets printed. `search` previews and `show` text pass through a credential
 redactor before anything else touches them, then `--highlight`, then the
-length cut. The rules are papercut's own table (bin/papercut.py REDACTIONS, the
+length cut. A hit's excerpt, title and ending are redacted as whole texts and
+cut afterwards, so a credential at the edge of a cut is replaced whole; where
+a card stored a text cut short, the word that cut split is dropped first.
+The rules are papercut's own table (bin/papercut.py REDACTIONS, the
 one its capture paths share), loaded only when the text carries one of their
 trigger substrings, plus the few cases a 200-character preview or a tool
 call's JSON-escaped input adds. The index and the archive keep the raw text, so
@@ -119,7 +143,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import BinaryIO, Literal
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -131,6 +155,12 @@ _cards_spec = importlib.util.spec_from_file_location(
 assert _cards_spec is not None and _cards_spec.loader is not None
 CARDS = importlib.util.module_from_spec(_cards_spec)
 _cards_spec.loader.exec_module(CARDS)
+_evidence_spec = importlib.util.spec_from_file_location(
+    "session_search_evidence", os.path.join(HERE, "session-search-evidence.py")
+)
+assert _evidence_spec is not None and _evidence_spec.loader is not None
+EVIDENCE = importlib.util.module_from_spec(_evidence_spec)
+_evidence_spec.loader.exec_module(EVIDENCE)
 
 GUARD = 64  # store bytes before a cursor whose hash is kept with it
 DEFAULT_MAX_SECONDS = 15 * 60  # a run takes no new stream after this long
@@ -1673,7 +1703,6 @@ FIELD_ALIASES = {
     "line_number": "line",
     "source_id": "stream",
     "conversation_id": "session",
-    "snippet": "preview",
     "content": "preview",
 }
 FIELD_SETS = {
@@ -1969,6 +1998,258 @@ class SearchPage:
     hits: list[dict]  # before --fields projection, for file names and source refs
     offset: int
     limit: int
+    expl: dict = field(default_factory=dict)
+    # The hits result["hits"] is owed, as the index gave them; None when the result lists none.
+    pending: list[dict] | None = None
+
+
+EVIDENCE_KEYS = ("title", "snippet", "snippet_source", "kind", "words", "ending")
+CARD_KEYS = frozenset(("title", "ending"))  # cut from a file's card: no archive read
+BLOCK_KEYS = frozenset(EVIDENCE_KEYS) - CARD_KEYS  # cut from the matched block in the archive
+# How much of each text session-search-cards.py keeps (Accumulator.add); the tests hold these to it.
+CARD_FIRST, CARD_USER, CARD_LAST = 6000, 1000, 4000
+
+
+def evidence_wanted(args) -> tuple[bool, bool]:
+    """(cards, blocks): will this search print a hit's title or ending, and its excerpt?
+    What a search will not print, it does not read."""
+    if args.robot_format == "sessions":
+        return False, False
+    if not args.fields:
+        return True, True
+    names = {
+        FIELD_ALIASES.get(name.strip(), name.strip())
+        for name in FIELD_SETS.get(args.fields, args.fields).split(",")
+    }
+    return bool(names & CARD_KEYS), bool(names & BLOCK_KEYS)
+
+
+def evidence_rows(index: Index, hits: list, cards: bool, blocks: bool) -> dict:
+    """What the index holds about these hits' files, read inside the search's snapshot: where each
+    file's indexed bytes end, and the cards a title and an ending are cut from. The archive is read
+    afterwards, outside the snapshot."""
+    rows: dict = {"streams": {}, "cards": {}, "mains": {}}
+    sessions = {hit["file"]: hit["session"] for hit in hits}
+    if blocks:
+        for file in sessions:
+            rows["streams"][file] = index.db.execute(
+                "SELECT store_off, content_off, guard FROM streams WHERE file=?",
+                (file,),
+            ).fetchone()
+    if not cards:
+        return rows
+    store = CARDS.Store(index.db)
+
+    def card_of(file: str):
+        if file not in rows["cards"]:
+            try:
+                row = store.row(file)
+                rows["cards"][file] = CARDS.Accumulator.loads(row[0]) if row else None
+            except (
+                CARDS.InvalidCard,
+                sqlite3.DatabaseError,
+                ValueError,
+                KeyError,
+                TypeError,
+            ):
+                rows["cards"][file] = None  # an index with no cards yet, or a card that does not load
+        return rows["cards"][file]
+
+    for file, session in sessions.items():
+        card_of(file)
+        if not EVIDENCE.helper_file(file):
+            continue
+        # A helper's transcript opens with the task it was handed. The conversation's title is in the
+        # main transcript: the file beside its subagents folder, else the session's earliest main files.
+        head, found, _ = file.partition("/subagents/")
+        mains = [head + ".jsonl"] if found else []
+        try:
+            mains += [
+                name
+                for (name,) in index.db.execute(
+                    "SELECT file FROM streams WHERE session=? ORDER BY first_ts, file LIMIT 64",
+                    (session,),
+                )
+                if not EVIDENCE.helper_file(name)
+            ][:3]
+        except sqlite3.DatabaseError:
+            pass
+        rows["mains"][file] = [
+            name
+            for name in dict.fromkeys(mains)
+            if name != file and card_of(name) is not None
+        ]
+    return rows
+
+
+def indexed_store_file(archive, reader, hit: dict, row) -> tuple[str | None, str]:
+    """(the store file of this hit's stream, "") while the archive still holds the bytes the index
+    read; else (None, why not)."""
+    if row is None:
+        return None, "changed"
+    store_off, _content_off, guard = row
+    try:
+        stream = next(
+            (
+                item
+                for number, item, _path in reader.listed(hit["agent"], hit["stream"])
+                if number == hit["version"]
+            ),
+            None,
+        )
+        if stream is None or stream.broken:
+            return None, "unreadable"
+        path = reader.stream_path(stream)
+        if stream.store_bytes < store_off or guard_of(path, store_off) != guard:
+            return None, "changed"
+    except (archive.StoreError, OSError, sqlite3.Error):
+        return None, "unreadable"
+    return path, ""
+
+
+def block_excerpt(
+    hit: dict, data: bytes | None, words: list, safe, width: int
+) -> tuple[dict | None, str]:
+    """(the excerpt keys of a hit whose transcript line is `data`, ""), or (None, why its preview stands)."""
+    if data is None:
+        return None, "large"
+    try:
+        record = json.loads(data)
+        blocks = (
+            list(PARSERS[base_agent(hit["agent"])](record))
+            if isinstance(record, dict)
+            else []
+        )
+    except (ValueError, RecursionError):
+        return None, "unreadable"
+    preview = hit.get("preview") or ""
+    # The index stored the block's first characters. A block that no longer starts with them is
+    # not the block that matched, and nothing of it is shown.
+    if (
+        hit["block"] >= len(blocks)
+        or not preview
+        or not blocks[hit["block"]][2].startswith(preview)
+    ):
+        return None, "changed"
+    _role, kind, text = blocks[hit["block"]]
+    if len(text) > EVIDENCE.BLOCK_CAP:
+        return None, "large"
+    cut, count = EVIDENCE.excerpt(safe(text), words, width)
+    return {
+        "snippet": cut,
+        "snippet_source": "block",
+        "kind": kind,
+        "words": [count, len(words)],
+    }, ""
+
+
+def hit_evidence(
+    archive,
+    store: str,
+    args,
+    hits: list,
+    rows: dict,
+    cards: bool,
+    blocks: bool,
+    deadline: float | None,
+) -> tuple[list, dict | None]:
+    """Per hit, the EVIDENCE_KEYS it can show; and, when blocks were read, what the reading cost.
+
+    Everything shown from here is redacted before it is cut, unless --no-redact: a matched block as a
+    whole, and a card's opening and ending texts before a line is picked from them. Reading the archive
+    gets EVIDENCE.BUDGET_MS of the search, and never more than --timeout leaves: a hit whose block is
+    not read by then, or cannot be read, keeps its stored preview as its snippet and says so.
+    """
+    safe = (lambda text: text) if args.no_redact else redact
+    words = EVIDENCE.query_words(args.query)
+    width = EVIDENCE.WIDTH
+    if args.max_content_length:  # leave room for the "..." an excerpt carries at each cut end
+        width = min(width, max(8, args.max_content_length - 8))
+    found = [dict.fromkeys(EVIDENCE_KEYS) for _ in hits]
+    if cards:
+        lines: dict = {}
+
+        def card_lines(file: str) -> tuple:
+            if file not in lines:
+                card = rows["cards"].get(file)
+                lines[file] = (None, None)
+                if card is not None:
+                    lines[file] = (
+                        EVIDENCE.title_line(
+                            safe(EVIDENCE.uncut(card.first or "", CARD_FIRST)),
+                            [safe(EVIDENCE.uncut(text, CARD_USER)) for text in card.users],
+                        ),
+                        EVIDENCE.ending_line(safe(EVIDENCE.uncut(card.last, CARD_LAST))),
+                    )
+            return lines[file]
+
+        for hit, out in zip(hits, found):
+            out["title"], out["ending"] = card_lines(hit["file"])
+            for main in rows["mains"].get(hit["file"], ()):
+                title = card_lines(main)[0]
+                if title:
+                    out["title"] = title
+                    break
+    if not blocks or not hits:
+        return found, None
+    started = time.monotonic()
+    stop = started + EVIDENCE.BUDGET_MS / 1000.0
+    if deadline is not None:
+        stop = min(stop, deadline)
+    why: dict = {}  # hit number -> why its preview stands
+    jobs: list = []
+    waiting: dict = {}  # (job number, line) -> hit numbers
+    by_file: dict = {}
+    for number, hit in enumerate(hits):
+        by_file.setdefault(hit["file"], []).append(number)
+    try:
+        reader = archive.Archive(store, [], readonly=True)
+    except (archive.StoreError, OSError, sqlite3.Error):
+        reader = None
+    try:
+        for file, numbers in by_file.items():
+            path, trouble = (
+                indexed_store_file(
+                    archive, reader, hits[numbers[0]], rows["streams"].get(file)
+                )
+                if reader is not None and archive.ZSTD
+                else (None, "unreadable")
+            )
+            if path is None:
+                why.update(dict.fromkeys(numbers, trouble))
+                continue
+            for number in numbers:
+                waiting.setdefault((len(jobs), hits[number]["line"]), []).append(number)
+            jobs.append(
+                (path, rows["streams"][file][1], [hits[n]["line"] for n in numbers])
+            )
+    finally:
+        if reader is not None:
+            reader.close()
+    if jobs:
+        with contextlib.closing(EVIDENCE.read_lines(jobs, archive.ZSTD, stop)) as lines_read:
+            for job, line, data in lines_read:
+                for number in waiting.pop((job, line), ()):
+                    cut, trouble = block_excerpt(hits[number], data, words, safe, width)
+                    if cut is None:
+                        why[number] = trouble
+                    else:
+                        found[number].update(cut)
+    late = time.monotonic() >= stop
+    kept: collections.Counter = collections.Counter()
+    for number, hit in enumerate(hits):
+        out = found[number]
+        if out["snippet_source"] is None:
+            out["snippet"] = EVIDENCE.excerpt(
+                safe(hit.get("preview") or ""), words, width
+            )[0]
+            out["snippet_source"] = "preview"
+            kept[why.get(number) or ("slow" if late else "unreadable")] += 1
+    return found, {
+        "elapsed_ms": int((time.monotonic() - started) * 1000),
+        "from_block": len(hits) - sum(kept.values()),
+        "from_preview": dict(sorted(kept.items())),
+    }
 
 
 def search(index: Index, args, archive, store: str) -> int:
@@ -1983,20 +2264,43 @@ def search(index: Index, args, archive, store: str) -> int:
         lambda: int(deadline is not None and time.monotonic() >= deadline), 1000
     )
     prefix = None
+    rows = None
+    cards = blocks = False
     try:
         page = search_snapshot(index, args, deadline)
+        # A partial page can survive a query timeout; the keyed lookups below belong
+        # to opening its results, not to ranking candidates.
+        index.db.set_progress_handler(None, 0)
         if args.first_context is not None and page.hits:
-            # A partial page can survive a query timeout; this one primary-key
-            # lookup belongs to opening its result, not to ranking candidates.
-            index.db.set_progress_handler(None, 0)
             prefix = index.db.execute(
                 "SELECT store_off,guard FROM streams WHERE file=?",
                 (page.hits[0]["file"],),
             ).fetchone()
+        if page.pending:
+            cards, blocks = evidence_wanted(args)
+            if cards or blocks:
+                rows = evidence_rows(index, page.pending, cards, blocks)
     finally:
         index.db.set_progress_handler(None, 0)
         index.db.execute("ROLLBACK")
     # Don't hold the index snapshot while decompressing the archive or writing stdout.
+    if page.pending is not None:
+        found, cost = (
+            hit_evidence(
+                archive, store, args, page.pending, rows, cards, blocks, deadline
+            )
+            if rows is not None
+            else (None, None)
+        )
+        mark = (
+            highlighter(page.expl) if args.highlight and not args.aggregate else None
+        )
+        page.result["hits"] = [
+            shape_hit(hit, args, page.expl, mark, found[number] if found else None)
+            for number, hit in enumerate(page.pending)
+        ]
+        if cost is not None and "_meta" in page.result:
+            page.result["_meta"]["evidence"] = cost
     code = 0
     if args.first_context is not None:
         passage = None
@@ -2085,13 +2389,14 @@ def search_snapshot(index: Index, args, deadline: float | None) -> SearchPage:
                 "aggregations": {f: {} for f in fields},
             }
         aggregate_timeout = index.timed_out
+        owed = None
         if args.limit is not None:
-            hits = (
+            owed = (
                 ordered_collect(index, args, flt, offset + limit, deadline)[offset:]
                 if limit
                 else []
             )
-            result["hits"] = [shape_hit(h, args, expl) for h in hits]
+            result["hits"] = []  # search() shapes them, once the snapshot is released
         if args.explain:
             result["explanation"] = expl
         if aggregate_timeout or index.timed_out:
@@ -2104,7 +2409,7 @@ def search_snapshot(index: Index, args, deadline: float | None) -> SearchPage:
             result["error"] = (
                 "file-card order unavailable; retry the search from its first page"
             )
-        return SearchPage(result, [], offset, limit)
+        return SearchPage(result, [], offset, limit, expl, owed)
     need = offset + limit + 1 if limit else 0
     everything = ordered_collect(index, args, flt, need, deadline)
     if (
@@ -2124,9 +2429,8 @@ def search_snapshot(index: Index, args, deadline: float | None) -> SearchPage:
             everything = ordered_collect(index, args, flt, need, deadline)
     hits = everything[offset : offset + limit] if limit else everything[offset:]
     more = bool(limit) and len(everything) > offset + limit
-    mark = highlighter(expl) if args.highlight else None
-    shaped = [shape_hit(h, args, expl, mark) for h in hits]
-    result = {"query": args.query, "count": len(hits), "hits": shaped}
+    # search() shapes the hits, once the snapshot is released: an excerpt is read from the archive.
+    result = {"query": args.query, "count": len(hits), "hits": []}
     if retry_of is not None:
         result["or_retry_of"] = retry_of
     if chained_card and index.card_fallback:
@@ -2162,7 +2466,7 @@ def search_snapshot(index: Index, args, deadline: float | None) -> SearchPage:
         if args.request_id:
             meta["request_id"] = args.request_id
         result["_meta"] = meta
-    return SearchPage(result, hits, offset, limit)
+    return SearchPage(result, hits, offset, limit, expl, hits)
 
 
 def print_search_page(page: SearchPage, args) -> None:
@@ -2203,8 +2507,21 @@ def print_search_page(page: SearchPage, args) -> None:
             print(
                 f"{number + page.offset}. {hit['agent']} {hit['session']}  {hit['last_active'] or '-'}  {hit['workspace'] or '-'}"
             )
-            print(f"   {hit['ref']}")
-            print("   " + " ".join(hit["preview"].split())[:200])
+            snippet = hit.get("snippet") or " ".join(hit["preview"].split())[:200]
+            # A title or an ending the excerpt already shows (the hit is the opening prompt, or
+            # the closing message) is not printed a second time.
+            if hit.get("title") and hit["title"] not in snippet:
+                print(f"   {hit['title']}")
+            where = f"   {hit['ref']}"
+            if hit.get("kind"):
+                where += f"  {hit['kind']}"
+                found, asked = hit["words"]
+                if asked:
+                    where += f", {found} of {asked} words"
+            print(where)
+            print("   " + snippet)
+            if hit.get("ending") and hit["ending"] not in snippet:
+                print(f"   ended: {hit['ending']}")
         if "next_cursor" in result:
             print(f"more: --offset {page.offset + page.limit}")
         if "error" in result:
@@ -2216,28 +2533,45 @@ def print_search_page(page: SearchPage, args) -> None:
             print(result["first_passage"]["text"], end="")
 
 
-def shape_hit(hit: dict, args, expl, mark=None) -> dict:
+def shape_hit(
+    hit: dict, args, expl, mark=None, found: dict | None = None
+) -> dict:
+    """One hit as it is printed. `found` is what hit_evidence gathered for it (EVIDENCE_KEYS, already
+    redacted); None when the search prints none of those keys."""
     out = (
         {k: v for k, v in hit.items() if k != "file"} if not args.fields else dict(hit)
     )
+    longest = args.max_content_length
+
+    def fit(text: str) -> str:
+        if longest and len(text) > longest:
+            return text[: max(0, longest - 3)] + "..."
+        return text
+
     text = out.get("preview", "")
     if not getattr(args, "no_redact", False):
         text = redact(text)
     if mark is not None:
         text = mark(text)
-    if args.max_content_length and len(text) > args.max_content_length:
-        text = text[: max(0, args.max_content_length - 3)] + "..."
+    if longest and len(text) > longest:
         out["preview_truncated"] = True
-    out["preview"] = text
+    out["preview"] = fit(text)
+    if found is not None:
+        out.update(found)
+        if out["snippet"] is not None:
+            out["snippet"] = fit(mark(out["snippet"]) if mark else out["snippet"])
+        for key in ("title", "ending"):
+            if out[key] is not None:
+                out[key] = fit(out[key])
     if args.fields:
         wanted = [
             name.strip()
             for name in FIELD_SETS.get(args.fields, args.fields).split(",")
             if name.strip()
         ]
-        out["title"] = " ".join(text.split())[:80]
         # A name this tool cannot answer comes back null: a caller reading the key learns that,
-        # where a dropped key reads the same as a hit with nothing to show.
+        # where a dropped key reads the same as a hit with nothing to show. So does the title of
+        # a conversation whose opening names no subject.
         return {w: out.get(FIELD_ALIASES.get(w, w)) for w in wanted}
     return out
 
@@ -2569,12 +2903,12 @@ def build_parser() -> argparse.ArgumentParser:
     find.add_argument(
         "--max-content-length",
         type=int,
-        help="cut each preview to N characters, '...' at the end",
+        help="cut each preview, snippet, title and ending to N characters, '...' at the end",
     )
     find.add_argument(
         "--highlight",
         action="store_true",
-        help="mark query terms in each preview with **",
+        help="mark query terms in each preview and snippet with **",
     )
     find.add_argument(
         "--timeout",
@@ -2615,7 +2949,7 @@ def build_parser() -> argparse.ArgumentParser:
     find.add_argument(
         "--no-redact",
         action="store_true",
-        help="print credentials in previews as they were written",
+        help="print credentials in previews, snippets, titles and endings as they were written",
     )
     carried_flags(find)
     view = sub.add_parser("show", help="print the transcript around a hit")

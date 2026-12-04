@@ -246,6 +246,13 @@ def ending_line(last: str | None) -> str | None:
     return " ".join(meaningful_lines(last))[:ENDING_CHARS] or None
 
 
+def uncut(text: str, cap: int) -> str:
+    """`text` without its last word when it was stored cut at `cap` characters. A credential the cut
+    split is too short for a redaction rule to know, so it is dropped before the rules run, not shown
+    as far as it goes."""
+    return text if len(text) < cap else re.sub(r"\S+\Z", "", text)
+
+
 def helper_file(file: str) -> bool:
     """Is this the transcript of a helper (a subagent), not of the conversation that started it?"""
     return "/subagents/" in file or file.rsplit("/", 1)[-1].startswith("agent-")
