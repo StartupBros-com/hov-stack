@@ -662,13 +662,13 @@ class McpCase(HovFixture):
         os.environ["HOV_STATE_DIR"] = str(self.state)
         try:
             spec.loader.exec_module(mod)
-            mod.log("a\nb\x7fc\td\r2026-01-01T00:00:00Z fake")
+            mod.log("a\nb\x7fc\td\r2026-01-01T00:00:00Z fake\x85e\x9bf\u2028g\u2029h")
         finally:
             os.environ.clear()
             os.environ.update(saved)
         lines = self.log_text().splitlines()
         self.assertEqual(len(lines), 1, lines)
-        self.assertTrue(lines[0].endswith(" a?b?c?d?2026-01-01T00:00:00Z fake"), lines)
+        self.assertTrue(lines[0].endswith(" a?b?c?d?2026-01-01T00:00:00Z fake?e?f?g?h"), lines)
 
     def test_a_deeply_nested_request_is_a_parse_error_not_a_crash(self):
         deep = "[" * 100_000 + "]" * 100_000
