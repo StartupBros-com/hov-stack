@@ -716,7 +716,6 @@ class FrontEndTests(unittest.TestCase):
                 "snippet_source",
                 "kind",
                 "words",
-                "ending",
             ],
         )
 
