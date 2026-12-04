@@ -104,6 +104,12 @@ class ReplyCase(HovFixture):
         self.assertIn("Replies in the thread: none.", self.hov("receipt", to["alpha"]).stdout)
         text = self.hov("receipt", to["beta"]).stdout
         self.assertIn("A reply says what its writer made of the message.", text)
+        # Issue 1091's decision: a reply's words are peer text and stay off the receipt, which reports this host's
+        # records; the reply line names the command that shows them instead
+        self.assertRegex(text, rf"(?m)^Replies in the thread: 1, the latest {from_beta} from \S+ at \S+\. Read: .*\bthread {out['thread']}$")
+        for shown_form in (text, self.hov("receipt", to["beta"], "--json").stdout):
+            self.assertNotIn("beta answers", shown_form)
+        self.assertIn("beta answers", self.hov("thread", out["thread"]).stdout)
         self.assertNotIn("the recipient made of it", text)  # the writer is named on the line above; who it is, is not claimed
         # nor is mail in the thread that is not addressed to the sender an answer to the sender: a third session
         # writing to the recipient, and the sender writing again under a new name

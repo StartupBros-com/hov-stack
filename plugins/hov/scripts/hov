@@ -9,7 +9,8 @@ hosts' mailboxes over one outbound ssh session, and the two paths by which an
 agent without a Claude Code hook (Codex, OMP) reaches the same mailbox:
 `hov mcp`, an MCP server on stdio that exposes the commands as tools, and
 `hov notify`, the count-only delivery an OMP extension prints into the run
-before turns, after tool results and on a timer. Delivery into a session is text and nothing else: the hook
+before turns, after tool results and on a timer, and a Codex hook puts into a
+Codex session at each prompt. Delivery into a session is text and nothing else: the hook
 returns `hookSpecificOutput.additionalContext` and no other key, `notify`
 prints a count and never a body, and the MCP server answers only what it was
 asked. The link inserts rows and never runs anything a row says.
@@ -19,7 +20,9 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import hashlib
+import io
 import json
 import logging
 import os
@@ -79,7 +82,7 @@ NO_REPLY_KIND, NO_REPLY_IMPORTANCE = "status", "low"
 # reason, so one is capped when stored and always shown as the reason given; for the ones hov itself gives,
 # REFUSAL_TEXT adds, on a line of its own, what hov means by that word, worded as hov's use of it and not as a
 # finding about the message.
-FOREIGN_SOURCE, TOO_LARGE = "foreign-source", "too-large"
+FOREIGN_SOURCE, TOO_LARGE, ID_TAKEN = "foreign-source", "too-large", "id-taken"
 NO_REASON = "unspecified"  # stored for a refusal that came with no reason; `receipt` says "no reason given"
 REASON_CAP = 80
 REFUSAL_TEXT = {
@@ -87,6 +90,7 @@ REFUSAL_TEXT = {
     "spoof": "a message names the receiving host as its own sender",
     TOO_LARGE: "a message is too large for one wire line",
     "store-refused": "the receiving mailbox could not store a message",
+    ID_TAKEN: "the receiving host already holds a different message under this message's ID",
 }
 BODY_CAP = 4000
 AGENTS_CMD_DEFAULT = "claude agents --json"
@@ -388,7 +392,14 @@ _lookup_by = "cli"  # who is asking for a session's name, for the `lookup` log l
 
 
 def db(busy_ms: int = 5000) -> sqlite3.Connection:
-    """Open the mailbox; `busy_ms` is how long a statement waits for the write lock (see HOOK_BUSY_MS)."""
+    """Open the mailbox; `busy_ms` is how long a statement waits for the write lock (see HOOK_BUSY_MS).
+
+    The sync level is set here, never left to the SQLite build (0.1.23). Apple's build commits a WAL database at
+    NORMAL by default (DEFAULT_WAL_SYNCHRONOUS=1), so before this `send` on stock macOS did not sync at commit while
+    Linux builds did. FULL syncs the WAL at every commit; `fullfsync` makes that sync reach the drive itself on
+    macOS, where a plain fsync stops at the drive's cache, and is ignored where F_FULLFSYNC does not exist. Measured
+    on an M4 Mac with Apple's SQLite 3.43.2: 0.09 ms a commit at NORMAL, 0.28 ms at FULL, 1.24 ms at FULL with
+    fullfsync. db_hook lowers its own connections to NORMAL."""
     path = db_path()
     if not path.exists():
         try:
@@ -398,6 +409,8 @@ def db(busy_ms: int = 5000) -> sqlite3.Connection:
     con = sqlite3.connect(path, timeout=busy_ms / 1000)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=FULL")
+    con.execute("PRAGMA fullfsync=1")
     con.execute(f"PRAGMA busy_timeout={int(busy_ms)}")
     con.executescript(SCHEMA)
     upgrade_0_1_5(con)
@@ -409,7 +422,7 @@ def db_hook() -> sqlite3.Connection:
     """The mailbox as the hook, `notify`, the idle watcher and the restart budget open it: a HOOK_BUSY_MS wait, and
     commits that do not sync the WAL to disk (0.1.16).
 
-    SAFETY: a connection left at SQLite's default (`synchronous=FULL`) syncs the WAL, and the first time the
+    SAFETY: a connection at `synchronous=FULL`, as db() sets it, syncs the WAL, and the first time the
     mailbox folder too, on every commit, while it holds the write lock: 13 to 17 ms on a healthy disk and as long
     as the disk takes on a busy one, with every other writer waiting behind it. These connections write
     bookkeeping only (a session's row and first contact, a delivery's claim, read marks, a wake's claim and its
@@ -2979,7 +2992,8 @@ def cmd_ask(a: argparse.Namespace) -> int:
 # Codex and OMP have no Claude Code hook, so they reach the mailbox two ways. `hov mcp` is an MCP server on
 # stdio (newline-delimited JSON-RPC 2.0, MCP 2025-06-18) that exposes whoami/inbox/send/thread/search/ls as
 # tools: the agent pulls its own mail. `hov notify` is the push half: an OMP extension runs it at its delivery checkpoints
-# and prints what it returns into the run as a custom message. It is count-only, always; a body crosses into an
+# and prints what it returns into the run as a custom message, and a Codex UserPromptSubmit hook runs it with
+# --codex-hook at each prompt (0.1.23; notify_codex_hook). It is count-only, always; a body crosses into an
 # agent's context only when that agent asks for it with the inbox tool. Both share `pending_for` and `deliver`
 # with the hook, so the frame, the once-per-session record and the log line are the same three ways in.
 
@@ -2995,6 +3009,8 @@ def cmd_notify(a: argparse.Namespace) -> int:
     sent before it are not its mail), a poll that finds nothing writes nothing, so a caller may skip polls while that
     file and its -wal are unchanged.
     """
+    if getattr(a, "codex_hook", False):
+        return notify_codex_hook(a)
     sid = a.session
     if not sid:
         print("hov notify: --session ID is required (the agent's own session or process id; or set HOV_SESSION_ID)", file=sys.stderr)
@@ -3024,6 +3040,46 @@ def cmd_notify(a: argparse.Namespace) -> int:
                           "db": str(db_path())}))
     elif text:
         print(text)
+    return 0
+
+
+CODEX_HOOK_EVENT = "codex-prompt"
+CODEX_HOOK_STDIN_CAP = 1_000_000
+
+
+def notify_codex_hook(a: argparse.Namespace) -> int:
+    """`hov notify --codex-hook`: what a Codex `UserPromptSubmit` hook runs (0.1.23, issue 1092).
+
+    Codex hands a hook a JSON object on stdin, its `session_id` among the fields, and gives the model the plain
+    stdout of a run that exits 0 as added context; stdout that looks like JSON is read as hook control fields, and
+    exit 2 with text on stderr blocks the user's prompt. So this takes the session id from stdin (unless --session
+    or HOV_SESSION_ID names one), runs notify's own count path, prints the count block, which starts with '<', or
+    nothing, and exits 0 whatever happens. A missing name, a locked mailbox or input that does not parse leaves one
+    line in hov.log and nothing in the session: a mail notice is never worth holding up a prompt.
+    """
+    try:
+        raw = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read(CODEX_HOOK_STDIN_CAP)
+        payload = json.loads(raw) if raw.strip() else {}
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        payload = {}
+    if not a.session and isinstance(payload, dict) and isinstance(payload.get("session_id"), str):
+        a.session = payload["session_id"]
+    if a.event == "notify":
+        a.event = CODEX_HOOK_EVENT
+    a.codex_hook, a.json = False, False
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cmd_notify(a)
+    except Exception as e:  # a hook that fails says so in the log and never to the prompt
+        rc = 1
+        err.write(f"{type(e).__name__}: {e}")
+    text = out.getvalue()
+    if rc == 0 and text.startswith("<"):
+        sys.stdout.write(text)
+    elif rc != 0:
+        said = (err.getvalue().strip().splitlines() or [""])[-1]
+        log(f"notify codex-hook printed nothing: exit {rc}: {said[:200]}")
     return 0
 
 
@@ -3446,6 +3502,10 @@ def too_deep(obj: object) -> bool:
         if not level:
             return False
     return True
+
+
+class IdTaken(Exception):
+    """An arriving row carries the ID of a different message this mailbox holds; raised to roll back and refuse it."""
 
 
 def coerce_msg(m: object) -> tuple[tuple | None, str | None]:
@@ -3871,6 +3931,14 @@ class Wire:
             with self.con:
                 # the row keeps the sender's ts; its arrival stamp is this mailbox's, and never crosses a link (MSG_FIELDS)
                 arrived = stamp(self.con)
+                # An ID this host already holds is the same message again (a resend after a lost ack, a broadcast that
+                # came by two links) only if origin, sender and body match. A row that differs is refused and leaves
+                # no inbound mark (0.1.23, issue 1085): the mark would keep this host's own unsent message under that
+                # ID off this link for good. stamp() has taken the write lock, so the held row cannot change before
+                # the insert below. Subject and meta are left out: a hop may cut a subject (coerce_msg).
+                held = self.con.execute("SELECT origin_host, from_host, from_name, body FROM messages WHERE id=?", (row[0],)).fetchone()
+                if held is not None and tuple(held) != (row[2], row[3], row[4], row[11]):
+                    raise IdTaken
                 cur = self.con.execute(
                     "INSERT OR IGNORE INTO messages(id, ts, origin_host, from_host, from_name, to_host, to_name, thread_id, kind, importance, subject, body, meta, arrived)"
                     " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -3878,6 +3946,10 @@ class Wire:
                 )
                 self.con.execute("INSERT OR IGNORE INTO relay_log(msg_id, peer, direction, ts) VALUES (?,?,'in',?)", (row[0], self.peer, ts))
                 self.con.execute("UPDATE peers SET last_in=?, last_seen=? WHERE host=?", (ts, ts, self.peer))
+        except IdTaken:
+            log(f"{self.tag} peer={self.peer} nack id={row[0]} reason={ID_TAKEN} from={row[3]} origin={row[2]}")
+            self.send({"t": "nack", "id": row[0], "reason": ID_TAKEN})
+            return
         except (OverflowError, ValueError, UnicodeError, sqlite3.IntegrityError, sqlite3.DataError) as e:
             # the row itself is the problem: refuse it so the sender stops offering it
             log(f"{self.tag} peer={self.peer} nack id={row[0]} reason=store-refused err={type(e).__name__}")
@@ -4150,11 +4222,13 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--role", choices=("leaf", "hub"), default="leaf")
     r.set_defaults(fn=cmd_relay)
 
-    n = sub.add_parser("notify", help="count-only delivery for an agent without a Claude Code hook (what the OMP extension runs at delivery checkpoints)")
+    n = sub.add_parser("notify", help="count-only delivery for an agent without a Claude Code hook (what the OMP extension runs at delivery checkpoints, and a Codex hook runs with --codex-hook)")
     n.add_argument("--as", dest="as_name", default=None, help="this agent's mail name (or HOV_AS); required")
     n.add_argument("--session", default=os.environ.get("HOV_SESSION_ID") or None, help="the agent's own session id; each message is handed to a session once (default: $HOV_SESSION_ID)")
     n.add_argument("--event", default="notify", help="recorded with the delivery (default: notify)")
     n.add_argument("--json", action="store_true")
+    n.add_argument("--codex-hook", action="store_true",
+                   help="run as a Codex UserPromptSubmit hook: the session id comes from the hook's JSON on stdin, the count block or nothing is printed, and the exit is 0 on every failure (see the README)")
     n.set_defaults(fn=cmd_notify)
 
     m = sub.add_parser("mcp", help="MCP server on stdio exposing the mailbox as tools (for Codex, OMP and any MCP client)")

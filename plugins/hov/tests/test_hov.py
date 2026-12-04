@@ -1638,7 +1638,9 @@ int fdatasync(int fd) { int (*real)(int) = dlsym(RTLD_NEXT, "fdatasync"); nap();
         """A connection at SQLite's default syncs the WAL on every commit while it holds the write lock, so on a slow
         disk every writer waits for every other writer's sync: with each sync at 300 ms, 3 hooks a second failed 46%
         of the time and 6 a second 72%, no single one holding the lock for 2 s. The hook path commits at
-        synchronous=NORMAL (db_hook); `send` stores mail and still syncs."""
+        synchronous=NORMAL (db_hook); `send` stores mail and still syncs, at a level hov sets itself (0.1.23):
+        Apple's SQLite commits a WAL database at NORMAL unless told otherwise, so the library's default is not
+        what this asserts."""
         import importlib.util
         from importlib.machinery import SourceFileLoader
         spec = importlib.util.spec_from_loader("hov_under_test_sync", SourceFileLoader("hov_under_test_sync", str(HOV)))
@@ -1647,12 +1649,12 @@ int fdatasync(int fd) { int (*real)(int) = dlsym(RTLD_NEXT, "fdatasync"); nap();
         os.environ.update({"HOV_STATE_DIR": str(self.state), "HOV_HOST": "testhost"})
         try:
             spec.loader.exec_module(mod)
-            plain = sqlite3.connect(":memory:").execute("PRAGMA synchronous").fetchone()[0]
             hook_con, mail_con = mod.db_hook(), mod.db()
             try:
                 self.assertEqual(hook_con.execute("PRAGMA synchronous").fetchone()[0], 1, "NORMAL")
                 self.assertEqual(hook_con.execute("PRAGMA busy_timeout").fetchone()[0], mod.HOOK_BUSY_MS)
-                self.assertEqual(mail_con.execute("PRAGMA synchronous").fetchone()[0], plain, "the library's default, FULL as shipped")
+                self.assertEqual(mail_con.execute("PRAGMA synchronous").fetchone()[0], 2, "FULL, set by hov on every build")
+                self.assertEqual(mail_con.execute("PRAGMA fullfsync").fetchone()[0], 1, "a FULL sync reaches the drive on macOS")
             finally:
                 hook_con.close()
                 mail_con.close()
