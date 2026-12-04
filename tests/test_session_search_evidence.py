@@ -231,9 +231,9 @@ class TitleTests(unittest.TestCase):
         self.assertEqual(E.uncut("", 8), "")
 
     def test_helper_files(self):
-        self.assertTrue(E.helper_file("claude/proj/11111111/subagents/agent-a1.jsonl"))
-        self.assertTrue(E.helper_file("claude/proj/agent-a1.jsonl"))
-        self.assertFalse(E.helper_file("claude/proj/11111111.jsonl"))
+        self.assertTrue(E.helper_file("agent/proj/11111111/subagents/agent-a1.jsonl"))
+        self.assertTrue(E.helper_file("agent/proj/agent-a1.jsonl"))
+        self.assertFalse(E.helper_file("agent/proj/11111111.jsonl"))
         self.assertFalse(E.helper_file("codex/2026/rollout-agent-1.jsonl"))
 
 
