@@ -29,6 +29,61 @@ SID_B = "bbbbbbbb-1111-2222-3333-444444444444"
 PY = sys.executable
 ENV_BIN = shutil.which("env")
 
+
+
+def path_python3_runs_hov() -> bool:
+    """Whether the `python3` a `#!/usr/bin/env python3` line finds is one hov runs on."""
+    if not shutil.which("python3"):
+        return False
+    probe = "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)"
+    return subprocess.run(["python3", "-c", probe], check=False, capture_output=True, timeout=30).returncode == 0
+
+
+# The rules of the watch a link keeps on its own script, run where nothing can restart: the one call that would
+# replace the process (os.execv) is replaced by a recorder, and the script is a copy in the test's folder.
+WATCH_PROBE = r'''
+import importlib.util, json, os, sys, threading
+from importlib.machinery import SourceFileLoader
+script = sys.argv[1]
+spec = importlib.util.spec_from_loader("hov_watch_probe", SourceFileLoader("hov_watch_probe", script))
+mod = importlib.util.module_from_spec(spec)
+sys.modules["hov_watch_probe"] = mod
+spec.loader.exec_module(mod)
+version = os.path.join(os.path.dirname(os.path.dirname(script)), "VERSION")
+def put(v):
+    with open(version, "w") as f:
+        f.write(v + "\n")
+calls, refuse = [], []
+def recorded_execv(path, argv):
+    calls.append(path)
+    if refuse:
+        raise OSError("refused by the probe")
+mod.os.execv = recorded_execv
+stop = threading.Event()
+w = mod.ScriptWatch("probe")
+out = {"python": sys.executable}
+def state():
+    return [w.changed, w.new is not None, w.to_ver, len(calls)]
+put("9.9.9"); w.look(); out["first sighting"] = state()
+put("9.9.10"); w.look(); out["changed again"] = state()
+w.look(); out["same at two looks"] = state()
+stop.set(); mod.reexec(w, stop); out["told to stop"] = state()
+stop.clear(); put("9.9.11"); mod.reexec(w, stop); out["changed since the check"] = state()
+w.look(); w.look(); out["settled again"] = state()
+refuse.append(1); mod.reexec(w, stop); out["exec refused"] = state()
+w.look(); w.look(); out["looks after a refusal"] = state() + [w.ready()]
+refuse.clear(); put("9.9.12"); w.look(); w.look(); mod.reexec(w, stop); out["the next change"] = state()
+def hangs(cmd, **kw):
+    raise mod.subprocess.TimeoutExpired(cmd, 1)
+mod.subprocess.run = hangs
+put("9.9.13"); w.look(); w.look(); out["start check hangs"] = state()
+class TwoLines:
+    returncode, stdout, stderr = 0, "hov 9.9.14\nand more\n", ""
+mod.subprocess.run = lambda cmd, **kw: TwoLines
+put("9.9.14"); w.look(); w.look(); out["start check says two lines"] = state()
+print(json.dumps(out))
+'''
+
 FAKE_PEER = r'''
 import json, sys
 mode = sys.argv[1]
@@ -51,6 +106,9 @@ for raw in iter(sys.stdin.buffer.readline, b""):
         if mode == "noack":
             sys.exit(0)
         if mode == "hold":
+            if len(sys.argv) > 2:  # where to say which row is being held
+                with open(sys.argv[2], "a") as f:
+                    f.write(o["m"]["id"] + "\n")
             continue  # never answers: the row stays in flight on the other end
 
         if mode == "nack":
@@ -502,7 +560,10 @@ class RelayCase(unittest.TestCase):
         self.link(self.leaf)
         for host, peer in ((self.hub, "leafhost"), (self.leaf, "hubhost")):
             link = next(r for r in json.loads(host.hov("ls", "--json").stdout) if r["kind"] == "link")
-            self.assertEqual((link["host"], link["link_version"], link["peer_version"], link["link_stale"]), (peer, ver, ver, False))
+            # a `--once` link is down again: the versions are those of its last hello, and whether a process is older
+            # than its script is a fact about a running process, so it is unknown here (UpgradeCase has the up link)
+            self.assertEqual((link["host"], link["state"], link["link_version"], link["peer_version"], link["link_stale"]),
+                             (peer, "down", ver, ver, None))
             self.assertIn(f" this={ver} peer={ver}", host.hov("ls").stdout)
             self.assertNotIn("older than", host.hov("ls").stdout)
         # the peer's version is the peer's text: shown through the display filter, capped, and never trusted
@@ -518,7 +579,9 @@ class RelayCase(unittest.TestCase):
 
     def test_ls_shows_no_version_for_a_link_an_older_hov_holds(self):
         """A hov older than 0.1.22 updates the hello time and nothing else, so the versions an earlier process
-        left in the row are not this link's. `ls` shows them as unknown and says what to do, by which end it is."""
+        left in the row are not this link's. `ls` shows them as unknown and says what to do, by which end this host
+        is. That comes from how the row was made (a relay's row says `stdio`), never from the role the peer announced:
+        a peer that calls itself a hub and was dialed from here still needs this host's link restarted."""
         self.link(self.leaf)
         for host in (self.hub, self.leaf):
             con = host.con()
@@ -533,7 +596,16 @@ class RelayCase(unittest.TestCase):
         self.assertIn("restart this host's `hov link` once)", text)
         text = self.leaf.hov("ls").stdout
         self.assertIn("(this=? for hubhost: the process on this end is a hov older than 0.1.22", text)
-        self.assertIn("it is replaced the next time that hub's link reconnects)", text)
+        self.assertIn("it is replaced the next time the link from that host reconnects)", text)
+        self.assertNotIn("restart this host's", text)
+        con = self.hub.con()
+        with con:
+            con.execute("UPDATE peers SET role='hub'")
+        con.close()
+        text = self.hub.hov("ls").stdout
+        self.assertIn(" hub/up", text)
+        self.assertIn("restart this host's `hov link` once)", text)
+        self.assertNotIn("it is replaced", text)
 
     def test_an_older_mailbox_gains_the_version_columns_and_keeps_its_peers(self):
         """`peers` as every release before 0.1.22 made it. The first command adds the four columns and keeps the
@@ -1064,8 +1136,10 @@ class UpgradeCase(unittest.TestCase):
     Each test runs a real long-lived `hov link` from a copy of the plugin in the test's own folder, so the script
     that process was started through can be changed under it: a new VERSION beside it (the digest a link compares
     covers the script and its VERSION), a broken script, a missing one, or a launch path pointed at another copy.
-    The far end is a real `hov relay`, or the fake peer where a row must stay unanswered. Looks at the disk come
-    every 0.2 s here instead of every 30 s; everything else is as shipped."""
+    The far end is a real `hov relay`, run from a copy of its own (it inherits the fast look, and started from the
+    repository's script it would watch that file: an edit to the working tree during a run then ends it with
+    reason=upgrade and breaks the counts below), or the fake peer where a row must stay unanswered. Looks at the
+    disk come every 0.2 s in the long-lived links here instead of every 30 s; everything else is as shipped."""
 
     LOOK_S = "0.2"
 
@@ -1077,15 +1151,24 @@ class UpgradeCase(unittest.TestCase):
         self.fake = self.root / "fake_peer.py"
         self.fake.write_text(FAKE_PEER)
         self.ver = (HOV.parent.parent / "VERSION").read_text().strip()
+        self.far = self.copy("farside")
         self.procs: list[subprocess.Popen] = []
 
     def tearDown(self):
         for p in self.procs:
-            if p.poll() is None:
-                p.kill()
+            if p.returncode is None:  # not reaped yet, so the id is still this link's and names its group
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)  # the link and the relay it started: each link leads its own group
+                except ProcessLookupError:
+                    pass
             p.wait()
             for f in (p.stdout, p.stderr):
                 f.close()
+        for _ in range(20):  # a relay whose link a test ended may still be writing its last log line
+            shutil.rmtree(self.root, ignore_errors=True)
+            if not self.root.exists():
+                break
+            time.sleep(0.1)
         self.tmp.cleanup()
 
     def copy(self, name: str, version: str | None = None) -> Path:
@@ -1098,22 +1181,23 @@ class UpgradeCase(unittest.TestCase):
 
     def start_link(self, script: Path, via: str, peer: str = "leafhost", **env) -> subprocess.Popen:
         p = subprocess.Popen([PY, "-I", str(script), "link", peer, "--via", via], env={**self.hub.env, "HOV_LINK_STALE_CHECK_S": self.LOOK_S, **env},
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         self.procs.append(p)
         return p
 
-    def relay_via(self, script: Path = HOV, pidfile: Path | None = None, **env) -> str:
-        """A `--via` command that runs the leaf's `hov relay` from `script`; with `pidfile`, each relay it starts
-        leaves its process id there, so a test can take the far end away."""
+    def relay_via(self, script: Path | None = None, pidfile: Path | None = None, **env) -> str:
+        """A `--via` command that runs the leaf's `hov relay` from `script` (the far end's own copy when none is
+        named, never the repository's script); with `pidfile`, each relay it starts leaves its process id there, so
+        a test can take the far end away."""
         parts = [ENV_BIN, f"HOV_STATE_DIR={self.leaf.state}", "HOV_HOST=leafhost", f"HOV_AGENTS_CMD={self.leaf.env['HOV_AGENTS_CMD']}",
-                 "HOV_RELAY_POLL_MS=50", *(f"{k}={v}" for k, v in env.items()), PY, "-I", str(script), "relay"]
+                 "HOV_RELAY_POLL_MS=50", *(f"{k}={v}" for k, v in env.items()), PY, "-I", str(script or self.far), "relay"]
         via = " ".join(shlex.quote(p) for p in parts)
         if pidfile is None:
             return via
         return " ".join(shlex.quote(p) for p in ("sh", "-c", f"echo $$ > {shlex.quote(str(pidfile))}; exec {via}"))
 
-    def fake_via(self, mode: str) -> str:
-        return " ".join(shlex.quote(p) for p in (PY, "-I", str(self.fake), mode))
+    def fake_via(self, mode: str, *more: str) -> str:
+        return " ".join(shlex.quote(p) for p in (PY, "-I", str(self.fake), mode, *more))
 
     def wait_log(self, host: Host, needle: str, count: int = 1, timeout: float = 30) -> str:
         deadline = time.monotonic() + timeout
@@ -1164,14 +1248,14 @@ class UpgradeCase(unittest.TestCase):
         """The fake peer takes the hello, says it is idle and never answers a row, so the row stays in flight. A
         restart then would drop the connection the answer is due on. The link sees the change and stays."""
         script = self.copy("plug")
-        p = self.start_link(script, self.fake_via("hold"), peer="fakehost")
+        held = self.root / "held.txt"
+        p = self.start_link(script, self.fake_via("hold", str(held)), peer="fakehost")
         self.wait_log(self.hub, "link peer=fakehost hello ")
         mid = self.hub.send("fakehost:x", "never answered")
-        self.wait_log(self.hub, "link peer=fakehost hello ")
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not self.hub.con().execute("SELECT 1 FROM peers WHERE host='fakehost' AND state='up'").fetchone():
+        deadline = time.monotonic() + 20
+        while not (held.exists() and mid in held.read_text()):  # the peer has the row and will never answer it
+            self.assertLess(time.monotonic(), deadline, f"the row never reached the peer:\n{self.hub.log()[-2000:]}")
             time.sleep(0.05)
-        time.sleep(0.3)  # the row is offered on the next poll
         (script.parent.parent / "VERSION").write_text("9.9.9\n")
         self.wait_log(self.hub, f"link peer=fakehost script-changed from={self.ver} to=9.9.9")
         self.settle()
@@ -1187,8 +1271,10 @@ class UpgradeCase(unittest.TestCase):
     def test_a_relay_whose_script_changed_says_bye_and_the_link_starts_the_new_one(self):
         """The far end cannot replace itself usefully: the dialing end starts a fresh relay on every connection.
         So it says bye when nothing is crossing and exits 0, and the link, whatever its version, reconnects."""
-        far = self.copy("farplug")
-        p = self.start_link(HOV, self.relay_via(far, HOV_LINK_STALE_CHECK_S=self.LOOK_S))
+        # the dialing end runs from a copy too: started from the repository's own script it would watch that file,
+        # and an edit to the working tree during a run would restart it (seen once, in a loop of this class)
+        near, far = self.copy("nearplug"), self.copy("farplug")
+        p = self.start_link(near, self.relay_via(far, HOV_LINK_STALE_CHECK_S=self.LOOK_S))
         self.wait_log(self.hub, f"link peer=leafhost hello role=leaf proto=1 ver='{self.ver}'")
         self.wait_mail(self.leaf, self.hub.send("leafhost:bob", "before"))
         (far.parent.parent / "VERSION").write_text("9.9.9\n")
@@ -1239,6 +1325,12 @@ class UpgradeCase(unittest.TestCase):
         self.assertEqual(log.count(" hello "), 1)
         self.assertIsNone(p.poll())
         self.assertEqual(self.hub.peers()["leafhost"]["stale"], 0)
+        # the watch was looking all along: the script back in place with a new version beside it is taken
+        script.with_name("hov.moved").rename(script)
+        (script.parent.parent / "VERSION").write_text("9.9.9\n")
+        self.wait_log(self.hub, f"link peer=leafhost re-exec from={self.ver} to=9.9.9")
+        self.wait_log(self.leaf, "relay peer=hubhost hello role=hub proto=1 ver='9.9.9'")
+        self.assertIsNone(p.poll())
 
     def test_the_off_switch_keeps_the_link_and_ls_marks_it(self):
         script = self.copy("plug")
@@ -1261,6 +1353,15 @@ class UpgradeCase(unittest.TestCase):
         link = next(r for r in json.loads(self.hub.hov("ls", "--json").stdout) if r["kind"] == "link")
         self.assertEqual((link["state"], link["link_version"], link["link_stale"]), ("up", self.ver, True))
         self.assertNotIn("re-exec ", self.hub.log())
+        # the mark is a fact about a running process: once the link is down it is unknown, not "older" and not "current"
+        p.terminate()
+        self.assertEqual(p.wait(timeout=10), 0)
+        self.assertEqual(self.hub.peers()["leafhost"]["stale"], 1)
+        link = next(r for r in json.loads(self.hub.hov("ls", "--json").stdout) if r["kind"] == "link")
+        self.assertEqual((link["state"], link["link_version"], link["link_stale"]), ("down", self.ver, None))
+        text = self.hub.hov("ls").stdout
+        self.assertIn(f" this={self.ver} peer={self.ver}", text)
+        self.assertNotIn("older than", text)
 
     def test_a_link_follows_its_launch_path_to_another_copy(self):
         """How an installed plugin upgrades: the new version is another folder and the command on PATH is pointed
@@ -1280,6 +1381,28 @@ class UpgradeCase(unittest.TestCase):
         self.assertIsNone(p.poll())
         self.wait_mail(self.leaf, self.hub.send("leafhost:bob", "after the switch"))
 
+    @unittest.skipUnless(path_python3_runs_hov(), "the command's first line needs a python3 on PATH that hov runs on (3.9 or later)")
+    def test_a_link_started_as_the_command_itself_follows_two_switches(self):
+        """How the systemd unit starts a link: `~/.local/bin/hov link HOST`, the command run through its own first
+        line with no interpreter named. After a switch the process must still be running that command by its path,
+        not the file the path pointed at then, or the next switch would go unseen. So the command is switched twice."""
+        first, second, third = self.copy("v1"), self.copy("v2", "9.9.9"), self.copy("v3", "9.9.10")
+        cmd = self.root / "bin" / "hov"
+        cmd.parent.mkdir()
+        cmd.symlink_to(first)
+        p = subprocess.Popen([str(cmd), "link", "leafhost", "--via", self.relay_via()], env={**self.hub.env, "HOV_LINK_STALE_CHECK_S": self.LOOK_S},
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        self.procs.append(p)
+        self.wait_log(self.leaf, f"relay peer=hubhost hello role=hub proto=1 ver='{self.ver}'")
+        for target, was, now in ((second, self.ver, "9.9.9"), (third, "9.9.9", "9.9.10")):
+            swap = cmd.with_name("hov.next")
+            swap.symlink_to(target)
+            os.replace(swap, cmd)
+            self.wait_log(self.hub, f"link peer=leafhost re-exec from={was} to={now}")
+            self.wait_log(self.leaf, f"relay peer=hubhost hello role=hub proto=1 ver='{now}'")
+        self.assertIsNone(p.poll(), "the link's process must still be the one that was started")
+        self.wait_mail(self.leaf, self.hub.send("leafhost:bob", "after two switches"))
+
     def test_a_link_with_no_connection_restarts_between_attempts(self):
         """A link whose peer is unreachable is still a process holding an old script. Nothing is crossing between
         attempts, so it restarts there, at the second attempt that finds the same new content."""
@@ -1289,8 +1412,40 @@ class UpgradeCase(unittest.TestCase):
         (script.parent.parent / "VERSION").write_text("9.9.9\n")
         log = self.wait_log(self.hub, f"link peer=fakehost re-exec from={self.ver} to=9.9.9", timeout=40)
         self.wait_log(self.hub, "link peer=fakehost connecting attempt=1 ", count=2)
-        self.assertIsNone(p.poll())
         self.assertEqual(log.count(" re-exec "), 1)
+        self.settle()  # once per change: the new process starts from the disk, so more looks restart nothing
+        self.assertIsNone(p.poll())
+        self.assertEqual(self.hub.log().count(" re-exec "), 1)
+
+    def test_the_watch_settles_stops_and_keeps_its_mark_when_the_exec_is_refused(self):
+        """ScriptWatch and reexec themselves, in a process of their own with os.execv replaced by a recorder (the
+        real call would replace the probe). Each state is [changed, settled, version to restart into, exec calls].
+        A change counts only when two looks find the same new content. A process told to stop does not restart. A
+        script that changed after the check is not restarted into. A refused exec is not tried again, and the
+        process stays marked as older than its disk, which is what `ls` shows. A start check that hangs or says
+        more than one line is a script that does not start."""
+        script = self.copy("plug")
+        res = subprocess.run([PY, "-I", "-c", WATCH_PROBE, str(script)], env=self.hub.env, check=False, capture_output=True, text=True, timeout=120)
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        out = json.loads(res.stdout)
+        self.assertEqual(out, {
+            "python": out["python"],
+            "first sighting": [True, False, "?", 0],
+            "changed again": [True, False, "?", 0],
+            "same at two looks": [True, True, "9.9.10", 0],
+            "told to stop": [True, True, "9.9.10", 0],
+            "changed since the check": [False, False, "9.9.10", 0],
+            "settled again": [True, True, "9.9.11", 0],
+            "exec refused": [True, False, "9.9.11", 1],
+            "looks after a refusal": [True, False, "9.9.11", 1, False],
+            "the next change": [True, True, "9.9.12", 2],
+            "start check hangs": [True, False, "9.9.12", 2],
+            "start check says two lines": [True, False, "9.9.12", 2],
+        })
+        log = self.hub.log()
+        self.assertEqual((log.count("probe re-exec from="), log.count("probe re-exec-failed err=refused by the probe")), (2, 1), log)
+        self.assertEqual(log.count(f"probe script-changed-but-does-not-start path={script}"), 2, log)
+        self.assertEqual(log.count("probe script-changed from="), 3, log)
 
     def test_a_once_link_never_watches_its_script(self):
         script = self.copy("plug")

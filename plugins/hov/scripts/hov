@@ -1202,43 +1202,122 @@ def cmd_thread(a: argparse.Namespace) -> int:
     return 0 if rows else 1
 
 
-# How FTS5 says it could not read a query, on every SQLite hov was run against (3.45 to 3.53): a hyphen or colon
-# after a word reads as a column filter ("no such column: 17" for T-17), and the rest are its parser's own words.
-# Any other database error (a locked mailbox, a damaged index) is not one of these and is raised as it is.
+# How FTS5 says it could not read a query, on the SQLite builds hov was run against (3.45.1, 3.50.4 and 3.53.1): a
+# hyphen or colon after a word reads as a column filter ("no such column: 17" for T-17), and the rest are its
+# parser's own words. Any other database error (a locked mailbox, a damaged index) is not one of these and is
+# raised as it is.
 FTS_UNREADABLE = ("no such column", "fts5: syntax error", "unterminated string", "unknown special query")
-WORDS_NOTE = "not FTS5 syntax, so searched for the words as written"
+FTS_BAREWORD = re.compile(r"[0-9A-Za-z_\u0080-\U0010ffff]+\*?")  # what FTS5 reads as one word with no quotes round it
+FTS_COLUMNS = ("subject", "body")  # the columns of messages_fts: `subject:WORD` is a filter FTS5 can read
+REQUOTED_NOTE = "not FTS5 syntax as typed, so searched for: "
+WORDS_NOTE = "not FTS5 syntax as typed, so searched for every word as written, all of them required: "
 
 
-def search_rows(con: sqlite3.Connection, query: str, limit: int) -> tuple[list[sqlite3.Row], bool]:
-    """The messages a search finds, best match first, and whether the words were searched as written (0.1.22).
+def fts_has_word(text: str) -> bool:
+    return any(c.isalnum() for c in text)
+
+
+def fts_string(word: str) -> str:
+    """One word as an FTS5 string. A star that ended it stays outside the quotes, where it still means "starts
+    with"; inside them the tokenizer would drop it."""
+    star = word.endswith("*") and fts_has_word(word)
+    return '"' + (word[:-1] if star else word).replace('"', '""') + '"' + ("*" if star else "")
+
+
+def fts_pieces(query: str) -> tuple[list[tuple[str, str]], bool]:
+    """A query cut into what its writer quoted ("str"), brackets ("par"), white space ("sp") and every other run of
+    characters ("word"), and whether a quote was left open (it is then part of a word)."""
+    out: list[tuple[str, str]] = []
+    i, n, open_quote = 0, len(query), False
+    while i < n:
+        c = query[i]
+        j = -1
+        if c == '"':  # to the quote that closes it; a doubled quote inside is how FTS5 writes one
+            j = query.find('"', i + 1)
+            while j > 0 and query[j:j + 2] == '""':
+                j = query.find('"', j + 2)
+        if j > 0:
+            out.append(("str", query[i:j + 1]))
+            i = j + 1
+        elif c.isspace() or c in "()":
+            out.append(("sp" if c.isspace() else "par", c))
+            i += 1
+        else:
+            open_quote = open_quote or c == '"'
+            j = i + 1
+            while j < n and not query[j].isspace() and query[j] not in '"()':
+                j += 1
+            out.append(("word", query[i:j]))
+            i = j
+    return out, open_quote
+
+
+def fts_retries(query: str) -> list[tuple[str, str]]:
+    """What to search for when FTS5 could not read `query`, each with the note that says how it was read.
+
+    First the query as typed with only the words FTS5 cannot read put in quotes: `T-17`, `fix-venue`, `hub:ceo`.
+    The writer's own quoted phrases, `AND` `OR` `NOT`, brackets, a prefix star and a `subject:` or `body:` filter
+    stay what they were, so `"router restarted" T-17`, `T-17 OR T-18` and `T-1*` mean what they say. A piece with
+    no letter or digit in it is dropped. With a quote left open there is no telling what was meant to be a phrase,
+    so that reading is skipped. Then every word as a quoted string, all of them required, which FTS5 can always
+    read: `OR` is then the word."""
+    pieces, open_quote = fts_pieces(query)
+    tries: list[tuple[str, str]] = []
+    if not open_quote:
+        out: list[str] = []
+        for kind, t in pieces:
+            if kind == "word" and not FTS_BAREWORD.fullmatch(t):
+                col, colon, rest = t.partition(":")
+                if colon and col in FTS_COLUMNS and fts_has_word(rest):
+                    t = col + ":" + (rest if FTS_BAREWORD.fullmatch(rest) else fts_string(rest))
+                else:
+                    t = fts_string(t) if fts_has_word(t) else ""
+            if t.startswith('"') and out and out[-1].endswith('"'):
+                out.append(" ")  # two strings that touch would read as one with a quote inside it
+            out.append(t)
+        tries.append((REQUOTED_NOTE, "".join(out).strip()))
+    words = " ".join(t if kind == "str" else fts_string(t) for kind, t in pieces if kind in ("str", "word") and fts_has_word(t))
+    tries.append((WORDS_NOTE, words))
+    return [(note, t) for i, (note, t) in enumerate(tries) if t and t != query and t not in [x for _, x in tries[:i]]]
+
+
+def search_rows(con: sqlite3.Connection, query: str, limit: int) -> tuple[list[sqlite3.Row], str | None]:
+    """The messages a search finds, best match first, and a note when the query was not searched as typed (0.1.22).
 
     The query goes to FTS5 unchanged first, so a query FTS5 can read finds what it always found: a word, a prefix
-    (`rout*`), a phrase in quotes, `a OR b`, a column filter. When FTS5 cannot read it, each word is searched as a
-    quoted string instead, all of them required, so a task id (`T-17`), a branch name (`fix-venue`) and a hov
-    address (`wm:ceo`) find the mail that holds them. A query with no words in it fails as it did. One function
-    for the command and the MCP tool, so the two cannot disagree about a query."""
+    (`rout*`), a phrase in quotes, `a OR b`, a column filter. When FTS5 cannot read it, the readings in
+    `fts_retries` are tried in turn, so a task id (`T-17`), a branch name (`fix-venue`) and a hov address
+    (`hub:ceo`) find the mail that holds them, and the note carries the query that ran. A query FTS5 cannot read
+    that has no letter or digit in it holds nothing to search for, and fails as it did. One function for the
+    command and the MCP tool, so both read a query the same way."""
     sql = "SELECT m.* FROM messages_fts f JOIN messages m ON m.rowid=f.rowid WHERE messages_fts MATCH ? ORDER BY rank LIMIT ?"
     try:
-        return con.execute(sql, (query, limit)).fetchall(), False
+        return con.execute(sql, (query, limit)).fetchall(), None
     except sqlite3.OperationalError as e:
-        words = query.split()
-        if not words or not str(e).startswith(FTS_UNREADABLE):
+        if not str(e).startswith(FTS_UNREADABLE) or not fts_has_word(query):
             raise
-    return con.execute(sql, (" ".join('"' + w.replace('"', '""') + '"' for w in words), limit)).fetchall(), True
+        unread = e
+    for note, retry in fts_retries(query):
+        try:
+            return con.execute(sql, (retry, limit)).fetchall(), note + shown(retry, 300)
+        except sqlite3.OperationalError as e:
+            if not str(e).startswith(FTS_UNREADABLE):
+                raise
+    raise unread
 
 
 def cmd_search(a: argparse.Namespace) -> int:
     con = db()
     whoami(con)  # as in cmd_thread
     try:
-        rows, as_words = search_rows(con, a.query, a.limit)
+        rows, note = search_rows(con, a.query, a.limit)
     except sqlite3.OperationalError as e:
         if not str(e).startswith(FTS_UNREADABLE):
             raise
-        print(f"hov: bad FTS5 query: {e}", file=sys.stderr)  # a query with no words in it; the MCP tool says the same
+        print(f"hov: bad FTS5 query: {e}", file=sys.stderr)  # nothing in it to search for; the MCP tool says the same
         return 1
-    if as_words:
-        print(f"hov: {WORDS_NOTE}", file=sys.stderr)
+    if note:
+        print(f"hov: {note}", file=sys.stderr)
     if a.json:
         print(json.dumps([row_dict(r) for r in rows]))
     else:
@@ -1742,7 +1821,8 @@ def ls_rows(con: sqlite3.Connection, repo: str | None = None, finished: bool = F
             "last_hello": iso(r["last_hello"]), "last_seen": iso(r["last_seen"]),
             "last_ack": iso(r["last_ack"]) if r["last_ack"] else None, "last_in": iso(r["last_in"]) if r["last_in"] else None,
             "link_version": r["self_ver"] if recorded else None, "peer_version": r["peer_ver"] if recorded else None,
-            "link_stale": bool(r["stale"]) if recorded else None,
+            # a fact about a running process, so unknown once the link is down: the process may be gone or replaced
+            "link_stale": bool(r["stale"]) if recorded and r["state"] == "up" else None,
             "session_id": None, "send_to": None, "status": None, "cwd": None, **NO_LOCATION, "unread": None,
         })
     return out, links
@@ -1766,16 +1846,18 @@ def fmt_ls(out: list[dict], links: list[dict]) -> list[str]:
         at = f"  at={shown(o['repo'], 200)}:{shown(o['branch'] or '-', 200)}" if o.get("repo") else ""
         lines.append(f"{shown(o['addr'], 300):40} {st:18} unread={un}{sid8}{at}")
     for o in links:
-        # `this` is the hov version of the process holding this end of the link, `peer` the one the far end announced
+        # `this` is the hov version of the process that held this end of the link at its last hello, `peer` the one
+        # the far end announced then
         this = f"{shown(o['link_version'] or '?', 32)}{' (older than the script on disk)' if o['link_stale'] else ''}"
         lines.append(f"link {shown(o['host'], 64):35} {shown(o['role'], 16)}/{shown(o['state'], 16):13}"
                      f" hello={shown(o['last_hello'], 40)} ack={shown(o['last_ack'] or '-', 40)} in={shown(o['last_in'] or '-', 40)}"
                      f" this={this} peer={shown(o['peer_version'] or '?', 32)}")
     for o in links:
         if o["link_version"] is None and o["state"] == "up":
-            # the peer's role says which end this is: a leaf is dialed by this host's `hov link`, a hub dialed in
-            how = ("restart this host's `hov link` once" if o["role"] == "leaf"
-                   else "it is replaced the next time that hub's link reconnects")
+            # `via` is this host's own record of which end it is: "stdio" is a relay the far end's link started here,
+            # anything else is this host's `hov link`. The role is what the peer announced, and says nothing of that.
+            how = ("it is replaced the next time the link from that host reconnects" if o["via"] == "stdio"
+                   else "restart this host's `hov link` once")
             lines.append(f"(this=? for {shown(o['host'], 64)}: the process on this end is a hov older than 0.1.22, which records no"
                          f" version and does not pick up an upgrade; {how})")
     unread = sum(1 for o in out if o["kind"] == "finished" and o["transcript"] and o["deliverables_written"] is None)
@@ -3195,12 +3277,12 @@ class McpServer:
             return "\n".join(out)
         if name == "search":
             try:
-                rows, as_words = search_rows(con, args["query"], int(args.get("limit", 20)))
+                rows, note = search_rows(con, args["query"], int(args.get("limit", 20)))
             except sqlite3.OperationalError as e:
                 raise ToolError(f"bad FTS5 query: {e}") from None
             if not rows:
-                return f"no matches ({WORDS_NOTE})" if as_words else "no matches"
-            return "\n".join([*([f"({WORDS_NOTE})"] if as_words else []), FRAMING, *(fmt_row(r, full=False) for r in rows)])
+                return f"no matches ({note})" if note else "no matches"
+            return "\n".join([*([f"({note})"] if note else []), FRAMING, *(fmt_row(r, full=False) for r in rows)])
         if name == "ls":
             sessions, links = ls_rows(con, args.get("repo"), finished=args.get("all") is True)
             lines = fmt_ls(sessions, links)
@@ -3413,7 +3495,8 @@ def coerce_msg(m: object) -> tuple[tuple | None, str | None]:
 # script has changed, settled and been shown to start, leaves at a moment when nothing is crossing: the dialing
 # end (`hov link`) says bye and replaces itself with the new script, same arguments and same process id, and the
 # far end (`hov relay`) says bye and exits, since the dialing end starts a fresh relay on its next connection.
-# Both are the wire's existing `bye`, so a peer of any version reconnects as it would after any closed link, and
+# Both are the wire's existing `bye`, so the peer reconnects as it would after any closed link (run against the
+# released 0.1.16 to 0.1.21, each as the dialing end and as the far end), and
 # PROTO stays 1. HOV_LINK_REEXEC=0 turns the leaving off and keeps the watching, so `ls` still marks the link.
 STALE_CHECK_S = 30
 SCRIPT_START_S = 20
@@ -3426,9 +3509,10 @@ class ScriptWatch:
     script counts only when two looks in a row, an interval apart, find the same new content, so a file caught
     half-written is never restarted into, and only once a fresh interpreter has run that script's `--version` and
     exited 0, so one that cannot start is not either (it is tried once, logged, and left until it changes again).
-    A script that cannot be read is no change. The process's own content is read when the watch is made, at the
-    top of `link` and `relay`, so a restart's new process starts from what is on disk and cannot restart again
-    until the disk changes again."""
+    A script that cannot be read is no change. What a changed script is compared with is the disk as it was when
+    the watch was made, at the top of `link` and `relay`. That is taken for what this process loaded: a script
+    swapped in the moment between the interpreter reading it and the watch being made is not noticed until it
+    changes again. A restart's new process makes its own watch, so it cannot restart again until the disk does."""
 
     def __init__(self, tag: str):
         self.tag = tag
@@ -3495,19 +3579,23 @@ def script_starts() -> str | None:
     return shown(out[4:], 32)
 
 
-def reexec(watch: ScriptWatch) -> None:
+def reexec(watch: ScriptWatch, stop: threading.Event) -> None:
     """Replace this process with the script now at LAUNCH: same interpreter, same arguments, same process id and
-    environment. Returns only when it did not happen (the script changed again since it was checked, or the
-    operating system refused), and the caller carries on as it was. The mailbox is not closed first, so a refused
-    exec leaves a working process; SQLite opens its files close-on-exec, so nothing is carried across."""
-    if not watch.still_new():
+    environment. Returns only when it did not happen (the process was told to stop, the script changed again
+    since it was checked, or the operating system refused), and the caller carries on as it was. `stop` is read
+    here because the look before this call can take as long as the start check, and a stop signal that landed
+    meanwhile must end the process, not be lost in a new one. The mailbox is not closed first, so a refused exec
+    leaves a working process; SQLite opens its files close-on-exec, so nothing is carried across."""
+    if stop.is_set() or not watch.still_new():
         return
     argv = list(getattr(sys, "orig_argv", None) or [sys.executable, *(["-I"] if sys.flags.isolated else []), LAUNCH, *sys.argv[1:]])
     log(f"{watch.tag} re-exec from={VERSION} to={watch.to_ver}")
     try:
         os.execv(sys.executable, argv)
     except OSError as e:
-        watch.refused, watch.new, watch.seen = watch.new, None, None
+        # not tried again until the disk changes again; `seen` keeps it, so `ls` still marks this process as older
+        watch.refused = watch.seen = watch.new
+        watch.new = None
         log(f"{watch.tag} re-exec-failed err={e}")
 
 
@@ -3834,7 +3922,7 @@ class Wire:
 
 def cmd_relay(a: argparse.Namespace) -> int:
     """The far end of a link: the wire on stdin/stdout. Exits when stdin closes, the peer says bye, or a signal arrives."""
-    watch = ScriptWatch("relay")  # first, so it holds what this process loaded
+    watch = ScriptWatch("relay")  # first, so the disk it reads is as near as can be to what this process loaded
     con = db()
     w = Wire(con, a.role, "stdio", sys.stdin.buffer, sys.stdout.buffer, once=False, tag="relay", watch=watch)
 
@@ -3877,7 +3965,7 @@ def _drain(stream, sink: collections.deque) -> None:
 
 def cmd_link(a: argparse.Namespace) -> int:
     """Keep one link to HOST up: spawn ssh (or --via), speak the wire to its stdio, reconnect with capped backoff."""
-    watch = None if a.once else ScriptWatch(f"link peer={a.host}")  # first, so it holds what this process loaded
+    watch = None if a.once else ScriptWatch(f"link peer={a.host}")  # first, as in cmd_relay
     con = db()
     if a.via:
         argv, via = shlex.split(a.via), a.via[:200]
@@ -3898,7 +3986,7 @@ def cmd_link(a: argparse.Namespace) -> int:
     backoff, attempt = 1, 0
     while not stop.is_set():
         if watch is not None and watch.ready():
-            reexec(watch)  # between connections nothing is crossing; returns only when it did not happen
+            reexec(watch, stop)  # between connections nothing is crossing; returns only when it did not happen
         attempt += 1
         log(f"link peer={a.host} connecting attempt={attempt} via={via}")
         ok, short, reason = False, True, "spawn-failed"
@@ -3954,7 +4042,7 @@ def cmd_link(a: argparse.Namespace) -> int:
         if stop.is_set():
             break
         if reason == "upgrade" and watch is not None:
-            reexec(watch)  # the connection is closed and its child reaped; on a refusal the loop reconnects below
+            reexec(watch, stop)  # the connection is closed and its child reaped; on a refusal the loop reconnects below
         if reason in ("loop", "proto-mismatch", "label-mismatch"):
             backoff = BACKOFF_MAX_S  # a configuration error: do not spin
         elif ok and not short:
