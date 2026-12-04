@@ -77,6 +77,11 @@ class KernelTests(unittest.TestCase):
         scores[19] = 1
         self.assertLess(C.fuse(list(range(125)), scores).index(19), 19)
         self.assertEqual(C.fuse(list(range(125)), scores)[120:], list(range(120, 125)))
+        # The card's rank counts as much as the engine's (#1083). The engine lists 0, 1, 2 and the
+        # cards rank them 2, 1, 0: the two ends tie and the middle falls behind both. With the card
+        # counted half, the engine's order stood.
+        scores = [1.0, 2.0, 3.0] + [0.0] * 117
+        self.assertEqual(C.fuse(list(range(125)), scores)[:3], [0, 2, 1])
 
     def test_query_terms_have_prototype_order(self):
         self.assertEqual(C.query_terms("z b-a z"), ["a", "b", "b-a", "z"])
