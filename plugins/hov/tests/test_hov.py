@@ -102,6 +102,47 @@ class HovCase(HovFixture):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["subject"], "deploy")
 
+    def test_search_finds_the_terms_fts5_reads_as_syntax(self):
+        """hov-stack#1080: a task id, a branch name and a hov address each failed with a database error, because
+        FTS5 reads a hyphen or a colon after a word as a column filter. They are searched as written now."""
+        mid = json.loads(self.hov("send", "--as", "ceo", "--to", "alpha", "--subject", "T-17 venue",
+                                  "use the fix-venue branch and ask wm:ceo about the router", "--json").stdout)["ids"][0]
+        self.hov("send", "--as", "ceo", "--to", "alpha", "--subject", "lunch", "tacos for the venue")
+        note = "hov: not FTS5 syntax, so searched for the words as written\n"
+        for query in ("T-17", "fix-venue", "wm:ceo", "fix-venue wm:ceo", "router T-17"):
+            res = self.hov("search", query, "--json")
+            self.assertEqual([r["id"] for r in json.loads(res.stdout)], [mid], query)
+            self.assertEqual(res.stderr, note, query)
+            self.assertIn(mid, self.hov("search", query).stdout, query)
+        # every word is required: one that is nowhere finds nothing, and that is an answer, not an error
+        res = self.hov("search", "fix-venue no-such-branch", "--json")
+        self.assertEqual((json.loads(res.stdout), res.stderr), ([], note))
+
+    def test_search_leaves_a_query_fts5_can_read_as_it_was(self):
+        """The words-as-written search is only for a query FTS5 cannot read. Applied to every query, a prefix would
+        stop matching (`"rout*"` is the five characters), OR would become a word, and a phrase would be two."""
+        self.hov("send", "--as", "ceo", "--to", "alpha", "--subject", "deploy", "the router restarted cleanly")
+        self.hov("send", "--as", "ceo", "--to", "alpha", "--subject", "lunch", "tacos")
+        self.hov("send", "--as", "ceo", "--to", "alpha", "--subject", "cleanly", "the restarted router")
+        for query, subjects in (("rout*", {"deploy", "cleanly"}), ("router OR tacos", {"deploy", "lunch", "cleanly"}),
+                                ('"router restarted"', {"deploy"}), ("subject:cleanly", {"cleanly"}), ("zebra", set())):
+            res = self.hov("search", query, "--json")
+            self.assertEqual({r["subject"] for r in json.loads(res.stdout)}, subjects, query)
+            self.assertEqual(res.stderr, "", query)
+
+    def test_search_with_no_words_is_a_bad_query_and_not_a_missing_fts5(self):
+        """Before 0.1.22 an empty query, and `a AND`, were answered with "hov needs an SQLite with FTS5 ... has none":
+        any error with fts5 in it was read as the module being absent, when FTS5 itself had just answered."""
+        self.hov("send", "--as", "ceo", "--to", "alpha", "an AND gate")
+        for query in ("", "   "):
+            res = self.hov("search", query, check=False)
+            self.assertEqual((res.returncode, res.stdout), (1, ""), query)
+            self.assertTrue(res.stderr.startswith("hov: bad FTS5 query: "), res.stderr)
+            self.assertNotIn("needs an SQLite", res.stderr)
+        res = self.hov("search", "an AND", "--json")  # FTS5 cannot read a dangling AND; the two words are in the mail
+        self.assertEqual(len(json.loads(res.stdout)), 1)
+        self.assertNotIn("needs an SQLite", res.stderr)
+
     def test_ulid_ids_sort_in_send_order(self):
         ids = []
         for i in range(5):

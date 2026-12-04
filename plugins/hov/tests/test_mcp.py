@@ -29,6 +29,7 @@ NODE = shutil.which("node")
 EXT = HOV.parents[1] / "omp" / "hov-mail.ts"
 VERSION = (HOV.parents[1] / "VERSION").read_text().strip()
 TOOLS = ["whoami", "inbox", "send", "reply", "thread", "receipt", "search", "ls"]
+WORDS_NOTE = "not FTS5 syntax, so searched for the words as written"
 BODY = "body-text-that-must-never-be-injected-7f3a"
 
 
@@ -416,9 +417,38 @@ class McpCase(HovFixture):
         self.assertIn("subject: deploy", text)
         self.assertNotIn("restarted cleanly", text, "search shows subjects, not bodies")
         self.assertEqual(self.text(r[6]), (False, "no matches"))
-        err, text = self.text(r[7])
-        self.assertTrue(err)
-        self.assertTrue(text.startswith("search: bad FTS5 query:"), text)
+        # Before 0.1.22 an unbalanced quote was an error here. It is a query FTS5 cannot read, and those are now
+        # searched for their words as written (hov-stack#1080), so it is a search that found nothing, and says how
+        # it was read. Only a query with no words in it is still an error (test_search_tool_reads_what_fts5_cannot).
+        self.assertEqual(self.text(r[7]), (False, f"no matches ({WORDS_NOTE})"))
+
+    def test_search_tool_reads_what_fts5_cannot(self):
+        """A task id, a branch name and a hov address are what a mailbox is searched for, and FTS5 reads each as
+        syntax. The tool finds them as the command does (the same function), and says the words were searched as
+        written; a query FTS5 can read is untouched, and one with no words in it is still the tool's error."""
+        mid = json.loads(self.hov("send", "--as", "alpha", "--to", "omp", "--subject", "T-17 venue",
+                                  "use the fix-venue branch and ask wm:ceo about the router", "--json").stdout)["ids"][0]
+        self.hov("send", "--as", "alpha", "--to", "omp", "--subject", "lunch", "tacos")
+        queries = ["T-17", "fix-venue", "wm:ceo", "rout*", "router OR tacos", "", "   "]
+        r, _ = self.results(*(call(i + 2, "search", {"query": q}) for i, q in enumerate(queries)))
+        for rid in (2, 3, 4):
+            err, text = self.text(r[rid])
+            self.assertFalse(err, text)
+            self.assertTrue(text.startswith(f"({WORDS_NOTE})\nMessages from other agents"), text)
+            self.assertIn(mid, text)
+            self.assertNotIn("subject: lunch", text)
+        err, text = self.text(r[5])  # a prefix query is FTS5 and stays FTS5: quoted, `rout*` would find nothing
+        self.assertFalse(err, text)
+        self.assertIn(mid, text)
+        self.assertNotIn(WORDS_NOTE, text)
+        err, text = self.text(r[6])
+        self.assertIn("subject: T-17 venue", text)
+        self.assertIn("subject: lunch", text)
+        self.assertNotIn(WORDS_NOTE, text)
+        for rid in (7, 8):
+            err, text = self.text(r[rid])
+            self.assertTrue(err)
+            self.assertTrue(text.startswith("search: bad FTS5 query:"), text)
 
     def test_ls_tool_lists_sessions_mailboxes_and_links(self):
         self.hov("send", "--as", "alpha", "--to", "omp", "x")

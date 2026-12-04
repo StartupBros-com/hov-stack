@@ -187,6 +187,31 @@ class RequirementErrors(HovFixture):
             rc, _, err = self.run_main(["inbox", "--as", "alpha"])
             self.assertEqual((rc, err), (1, "hov: database error: database is locked\n"))
 
+    def test_only_a_query_fts5_cannot_read_is_searched_as_words(self):
+        """0.1.22 searches a query FTS5 cannot read for its words as written. Any other database error on that
+        search (a locked mailbox) is raised as it is: searching again would hide it behind an empty result. And
+        FTS5 answering "syntax error" is FTS5 being there, not the missing module 0.1.21 took it for."""
+        class Con:
+            def __init__(self, boom):
+                self.boom, self.queries = boom, []
+
+            def execute(self, _sql, params):
+                self.queries.append(params[0])
+                if len(self.queries) == 1:
+                    raise self.boom
+                return mock.Mock(fetchall=lambda: ["row"])
+
+        locked = Con(sqlite3.OperationalError("database is locked"))
+        with self.assertRaises(sqlite3.OperationalError):
+            self.mod.search_rows(locked, "fix-venue", 5)
+        self.assertEqual(locked.queries, ["fix-venue"])
+        for said in ("no such column: venue", 'fts5: syntax error near ""', "unterminated string", "unknown special query: x"):
+            con = Con(sqlite3.OperationalError(said))
+            self.assertEqual(self.mod.search_rows(con, 'fix-venue "a', 5), (["row"], True), said)
+            self.assertEqual(con.queries, ['fix-venue "a', '"fix-venue" """a"'], said)
+        self.assertIsNone(self.mod.sqlite_problem(sqlite3.OperationalError('fts5: syntax error near ""')))
+        self.assertIn("needs an SQLite with FTS5", self.mod.sqlite_problem(sqlite3.OperationalError("no such module: fts5")))
+
     def test_a_python_older_than_3_9_is_named(self):
         self.assertIsNone(self.mod.python_problem())
         self.assertIsNone(self.mod.python_problem((3, 9, 6)))
