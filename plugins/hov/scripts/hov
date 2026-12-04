@@ -55,8 +55,10 @@ IMPORTANCE = ("low", "normal", "high", "urgent")
 NO_REPLY_KIND, NO_REPLY_IMPORTANCE = "status", "low"
 # Why a peer refused a row, as the wire's nack carries it and `receipt` reports it (0.1.21). A peer may give any
 # reason, so one is capped when stored and always shown as the reason given; for the ones hov itself gives,
-# REFUSAL_TEXT adds what hov means by that word, worded as hov's use of it and not as a finding about the message.
+# REFUSAL_TEXT adds, on a line of its own, what hov means by that word, worded as hov's use of it and not as a
+# finding about the message.
 FOREIGN_SOURCE, TOO_LARGE = "foreign-source", "too-large"
+NO_REASON = "unspecified"  # stored for a refusal that came with no reason; `receipt` says "no reason given"
 REASON_CAP = 80
 REFUSAL_TEXT = {
     FOREIGN_SOURCE: "a message names another host as its sender; a hub takes from a host only mail that host wrote",
@@ -162,10 +164,20 @@ def ident_error(v: object, kind: str) -> str | None:
     return None
 
 
+def is_control(c: str) -> bool:
+    """C0 and C1 controls, DEL, and the line and paragraph separators: what can split a line or drive a terminal
+    (U+009B is a one-character CSI, and U+0085, U+2028 and U+2029 end a line for `str.splitlines`)."""
+    return c < " " or "\x7f" <= c <= "\x9f" or c in "\u2028\u2029"
+
+
 def shown(v: object, cap: int = 200) -> str:
-    """A stored identity field as hook text: anything the validator refuses becomes '?'."""
+    """A stored field as hook or terminal text. Anything the validator refuses becomes '?', and so do the C1
+    controls, the line and paragraph separators and the text-direction embeddings, overrides and isolates
+    (U+202A to U+202E, U+2066 to U+2069). The validator does not refuse those, because a refusal on a link is
+    permanent, so a stored field may hold one; none is shown as itself."""
     s = str(v)
-    return "".join("?" if (c < " " or c == "\x7f" or c in "<>" or "\ud800" <= c <= "\udfff") else c for c in s)[:cap]
+    return "".join("?" if (is_control(c) or c in "<>" or "\u202a" <= c <= "\u202e" or "\u2066" <= c <= "\u2069"
+                           or "\ud800" <= c <= "\udfff") else c for c in s)[:cap]
 
 
 # The count block is pushed into a session's context before its model has asked for anything, so a sender must
@@ -189,9 +201,9 @@ def brief(v: object) -> str:
 
 
 def log(line: str) -> None:
-    # One line per event whatever its fields held: a control character or DEL that reaches a log call (an identity
-    # with a newline did, before 0.1.3) becomes '?', so a line can be neither split nor disguised.
-    line = "".join("?" if (c < " " or c == "\x7f") else c for c in line)
+    # One line per event whatever its fields held: a control character, DEL or line separator that reaches a log
+    # call (an identity with a newline did, before 0.1.3) becomes '?', so a line can be neither split nor disguised.
+    line = "".join("?" if is_control(c) else c for c in line)
     try:
         with os.fdopen(open_private(state_dir() / "hov.log", os.O_WRONLY | os.O_APPEND), "a", encoding="utf-8") as f:
             f.write(f"{iso(now_ms())} {line}\n")
@@ -1092,13 +1104,19 @@ def cmd_receipt(a: argparse.Namespace) -> int:
         read = "unknown on this host"
     print(f"Transport: {TRANSPORT_TEXT[r['transport']]}. Read: {read}.")
     for hop in r["hops"]:
-        why = ""
-        if "reason" in hop:
-            # the reason is the word that was given, by the peer or by this host's own size check; what hov means by
-            # one of its own words follows it, so a peer's word is never printed as this host's finding
-            means = REFUSAL_TEXT.get(hop["reason"])
-            why = f" (reason given: {shown(hop['reason'], REASON_CAP)}" + (f"; hov gives it when {means}" if means else "") + ")"
-        print(f"  {shown(hop['peer'])}: {hop['state']}{why}")
+        line = f"  {shown(hop['peer'])}: {hop['state']}"
+        reason = hop.get("reason")
+        if reason is None:
+            print(line)
+        elif reason == NO_REASON:
+            print(f"{line}, no reason given")
+        else:
+            # The reason is the word that was given, by the peer or by this host's own size check. It runs to the end
+            # of its line and nothing of hov's follows it there; what hov means by one of its own words is the next
+            # line. A shown reason holds no line break, so no peer's word can pass for this host's finding.
+            print(f"{line}, reason given: {shown(reason, REASON_CAP)}")
+            if reason in REFUSAL_TEXT:
+                print(f"    hov gives that reason when {REFUSAL_TEXT[reason]}")
     if r["delivery"]:
         print("Delivery on this host: " + "; ".join(f"{DELIVERY_TEXT[d['what']]} at {d['at']}" for d in r["delivery"]) + ".")
     if r["reply_count"]:
@@ -3438,7 +3456,7 @@ class Wire:
         elif t == "ack":
             self.on_ack(obj.get("id"), None)
         elif t == "nack":
-            self.on_ack(obj.get("id"), str(obj.get("reason") or "unspecified"))
+            self.on_ack(obj.get("id"), str(obj.get("reason") or NO_REASON))
         elif t == "ping":
             self.send({"t": "pong"})
         elif t == "idle":
