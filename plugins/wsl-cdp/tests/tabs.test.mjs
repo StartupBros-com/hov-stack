@@ -710,7 +710,7 @@ test("replay: a real session's calls leave a fraction of the tabs they used to",
     return { end: b.tabs.length - 1, peak, unknown, closed };
   }
   const [before, after] = await Promise.all([replay({ WSL_CDP_TAB_REUSE: "0" }, false), replay({}, true)]);
-  t.diagnostic(`opens ${opens}; before: ${before.end} tabs left (peak ${before.peak}); after: ${after.end} left (peak ${after.peak}); calls that came back to a tab the sweep had closed: ${after.closed} of ${events.length - opens - after.unknown}`);
+  t.diagnostic(`opens ${opens}; before: ${before.end} tabs left (peak ${before.peak}); after: ${after.end} left (peak ${after.peak}); calls that came back to a tab the sweep had closed: ${after.closed} of ${events.length - opens - after.unknown} (${after.unknown} more page calls could not be tied to an open)`);
   assert.equal(before.end, opens, "before: every open is a tab that stays");
   assert.ok(after.end * 4 <= before.end, `after: at most a quarter are left (${after.end} of ${before.end})`);
   assert.ok(after.peak * 2 <= before.peak, `and never more than half as many at once (${after.peak} against ${before.peak})`);
