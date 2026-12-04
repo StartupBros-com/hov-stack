@@ -15,10 +15,10 @@ If this document and the installed `wsl-cdp --help` disagree (plugin-cache lag),
 ## Install (once per machine)
 
 ```bash
-command -v wsl-cdp || bash "${CLAUDE_PLUGIN_ROOT}/install.sh"
+wsl-cdp version >/dev/null 2>&1 || bash "${CLAUDE_PLUGIN_ROOT}/install.sh"
 ```
 
-The installer detects that the scripts sit next to it and installs from local files (no network) to `~/.local/share/wsl-cdp`, with the `wsl-cdp` entry point symlinked into `~/.local/bin`.
+The check fails when wsl-cdp is missing and when the installed copy predates 0.4.0, which has no `version` command and none of the tab commands below. The installer detects that the scripts sit next to it and installs from local files (no network) to `~/.local/share/wsl-cdp`, with the `wsl-cdp` entry point symlinked into `~/.local/bin`.
 
 ## First-time setup (human must be present)
 
@@ -34,14 +34,29 @@ Run `/wsl-cdp:setup` for the guided version. The shape:
 |---|---|
 | `wsl-cdp up` | self-healing start (re-resolves the Windows IP, restarts stale relay, launches browser) |
 | `wsl-cdp doctor` | ALWAYS run this on any failure — it names the first broken link and its exact fix |
-| `wsl-cdp tabs` / `open URL` / `close ID` | tab management |
-| `wsl-cdp text [TAB]` | page innerText — the default way to read a page |
-| `wsl-cdp eval 'JS' [TAB]` | evaluate in the page (returnByValue JSON) |
-| `wsl-cdp screenshot [FILE] [TAB]` | PNG of the rendered page; Read the file to see it |
+| `wsl-cdp read URL [--shot FILE]` | the default way to read a page: loads it in a background tab of its own, waits for it to settle, prints its text, closes the tab |
+| `wsl-cdp open URL` | a tab to keep working in; prints `<id>\t<url>` |
+| `wsl-cdp text TAB` | innerText of a tab you opened |
+| `wsl-cdp eval 'JS' TAB` | evaluate in the page (returnByValue JSON) |
+| `wsl-cdp screenshot FILE TAB` | PNG of the rendered page; Read the file to see it |
+| `wsl-cdp close ID...` | close tabs you opened |
+| `wsl-cdp tabs --mine --long` | this session's tabs: state, age, last use |
+| `wsl-cdp hold ID...` | never close these automatically |
 | `wsl-cdp mcp-add` | per-repo chrome-devtools-mcp wiring for deep work (network traces, many-step interactions); needs a session restart |
 | `wsl-cdp browsers --json` | installed browsers in rank order + which one `up` would use; `recommended`/`running`/`recorded` flags — the input for the setup flow's explicit browser choice |
 
 Trust `doctor` over guesswork: every known failure mode (stale portproxy rule, rebooted-host IP change, firewall, wrong port pair) is detected with a remediation line.
+
+## Tabs
+
+The browser is shared by every session on the machine, and a tab nobody closes stays open for good.
+
+- **To read a page, use `read`.** It leaves nothing open.
+- **To work in a page over several steps**, `open` it once, keep the id it prints, and pass that id to every `text`, `eval` and `screenshot`. Always pass an id: without one, a command acts on whichever tab is newest, which may be another session's.
+- **Close what you opened when you are done with it**: `wsl-cdp close ID`. Close only ids your own `open` printed. Other tabs belong to other sessions or to the user.
+- `open` on an address you already have open, and only ever read, gives you that tab back, reloaded. A tab you ran `eval` in is never handed out again; `open --new` always opens one.
+- wsl-cdp closes tabs it opened once that is safe: only read and unused for 30 minutes; replaced by a newer tab of yours on the same address; or unused for a day. If an id you held is gone, the error says so and names the address to open again.
+- A page that is lost when its tab closes (an unsaved form, a chat with no history) needs `wsl-cdp hold ID`. ChatGPT temporary chats are held without asking, so close each one yourself once what you need from it is saved.
 
 ## Hard rules
 

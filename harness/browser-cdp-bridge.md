@@ -93,8 +93,9 @@ Every constant is load-bearing:
   portproxy + firewall rules. TOCTOU-free (the PowerShell body is passed inline via
   `-EncodedCommand`, no swappable on-disk artifact). Idempotent (delete-then-add;
   run twice ⇒ still one rule).
-- Agent verbs: `tabs` · `open URL` · `close ID` · `eval JS [TAB]` · `text [TAB]` ·
-  `screenshot [FILE] [TAB]` (the last three need node ≥22 — built-in WebSocket; the
+- Agent verbs: `read URL` (a background tab that closes itself) · `tabs` ·
+  `open URL` · `close ID...` · `hold ID...` · `gc` · `eval JS [TAB]` · `text [TAB]` ·
+  `screenshot [FILE] [TAB]` (all but `tabs`, `open` and `close` need node ≥22 — built-in WebSocket; the
   driver rejects pending calls on `ws.onclose` so a dropped socket can't hang, and
   strips C0/DEL control bytes out of untrusted page `innerText`). `print-launch`
   shows the exact browser command line; `url` prints the CDP WebSocket URL.

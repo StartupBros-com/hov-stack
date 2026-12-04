@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// wsl-cdp-drive: WebSocket-layer CDP verbs for the wsl-cdp bridge.
-// Needs node >= 22 (global WebSocket + fetch). No npm dependencies.
+// wsl-cdp-drive: the node half of the wsl-cdp CLI. Needs node >= 22 (global
+// WebSocket + fetch). No npm dependencies.
 //
+// Page verbs (a WebSocket to one tab):
 //   eval <js> [tabId]         Runtime.evaluate, returnByValue, prints the value as JSON
 //   text [tabId]              document.body.innerText of the tab
 //   screenshot <file> [tabId] Page.captureScreenshot (png) written to <file>
@@ -11,22 +12,110 @@
 //                             winPath must be a WINDOWS path the browser can
 //                             read (the CLI wrapper handles staging/translation).
 //
-// Tab selection: explicit tabId, else the first "page" target.
+// Tab verbs (see wsl-cdp-tabs.mjs for the record they keep and the rules):
+//   open <url> [--new]        the caller's own tab on <url> reloaded, else a new
+//                             tab; prints "<id>\t<url>"
+//   read <url> [shotFile]     <url> in a background tab of its own: wait for the
+//                             page to settle, print its text, close the tab
+//   tabs [--mine] [--long] [--json]
+//   hold <tabId>...           never close these automatically
+//   sweep [--print] [--dry-run]
+//                             close the recorded tabs that are safe to close
+//
+// Tab selection for the page verbs: explicit tabId, else the first "page" target.
+import { spawn } from "node:child_process";
+import { mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import * as tabs from "./wsl-cdp-tabs.mjs";
+
 const PORT = process.env.WSL_CDP_PORT || "9223";
 const BASE = `http://127.0.0.1:${PORT}`;
 const TIMEOUT_MS = 20000;
+const RELOAD_WAIT_MS = 15000;
+
+// Bookkeeping. None of it may fail a verb, so every use goes through book().
+// Nothing is written here at load: only the verbs that make a record prepare
+// the state directory, so a caller that never opens a tab through the CLI
+// leaves nothing on disk.
+const NOW = tabs.nowSeconds();
+const CFG = tabs.config();
+const GLOBS = tabs.holdGlobs();
+const ME = tabs.identity();
+const STORE = tabs.openStore(tabs.stateRoot(), PORT);
+function book(fn) {
+  try {
+    return fn();
+  } catch {
+    return undefined;
+  }
+}
+function prepareStore() {
+  try {
+    STORE.ensure();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function envMs(name, fallbackMs) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallbackMs;
+  if (!/^[0-9]+$/.test(raw)) throw new Error(`${name} must be whole seconds (got '${raw}')`);
+  return Number(raw) * 1000;
+}
+
+async function getJson(path) {
+  try {
+    return await (await fetch(`${BASE}${path}`)).json();
+  } catch (e) {
+    throw new Error(`cannot reach the bridge at ${BASE}${path} (${e.message}) — run: wsl-cdp doctor`);
+  }
+}
+const pageMap = (list) => new Map(list.filter((x) => x.type === "page").map((x) => [x.id, x]));
+
+// A tab the sweep closed leaves a short note behind, so the session that still
+// holds its id is told what happened and how to get the page back.
+const buriedDir = () => join(STORE.dir, "closed");
+function bury(id, info) {
+  mkdirSync(buriedDir(), { recursive: true });
+  const path = join(buriedDir(), `${id}.json`);
+  writeFileSync(path, `${JSON.stringify({ ...info, at: NOW })}\n`);
+  // Dated by this call's clock, like every other file here, so the prune and
+  // a test's chosen moment agree.
+  utimesSync(path, NOW, NOW);
+}
+function buried(id) {
+  if (!/^[A-Za-z0-9-]{1,64}$/.test(String(id))) return null;
+  try {
+    return JSON.parse(readFileSync(join(buriedDir(), `${id}.json`), "utf8"));
+  } catch {
+    return null;
+  }
+}
+function pruneBuried() {
+  for (const name of readdirSync(buriedDir())) {
+    const p = join(buriedDir(), name);
+    if (NOW - Math.floor(statSync(p).mtimeMs / 1000) > 7 * 86400) unlinkSync(p);
+  }
+}
 
 async function target(tabId) {
-  let list;
-  try {
-    list = await (await fetch(`${BASE}/json/list`)).json();
-  } catch (e) {
-    throw new Error(`cannot reach the bridge at ${BASE}/json/list (${e.message}) — run: wsl-cdp doctor`);
-  }
+  const list = await getJson("/json/list");
   const t = tabId
     ? list.find((x) => x.id === tabId)
     : list.find((x) => x.type === "page");
-  if (!t) throw new Error(tabId ? `no tab ${tabId}` : "no page targets (wsl-cdp open URL first)");
+  if (!t) {
+    if (!tabId) throw new Error("no page targets (wsl-cdp open URL first)");
+    const note = book(() => buried(tabId));
+    if (note) {
+      throw new Error(
+        `no tab ${tabId}: wsl-cdp closed it ${tabs.fmtAge(NOW - note.at)} ago (${note.reason}). Open the page again: wsl-cdp open ${note.url}`,
+      );
+    }
+    throw new Error(`no tab ${tabId}`);
+  }
   return t;
 }
 
@@ -34,19 +123,44 @@ function connect(wsUrl) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl);
     const pending = new Map();
+    const listeners = new Map();
     let nextId = 1;
     let opened = false;
+    let closedErr = null;
+    const on = (method, fn) => {
+      if (!listeners.has(method)) listeners.set(method, new Set());
+      listeners.get(method).add(fn);
+      return () => listeners.get(method)?.delete(fn);
+    };
     ws.onopen = () => {
       opened = true;
       resolve({
-        send(method, params = {}) {
+        send(method, params = {}, timeoutMs = TIMEOUT_MS) {
+          // A socket that has already closed drops what is sent into it without
+          // an error, so the call would sit until its timer: fail it now.
+          if (closedErr) return Promise.reject(closedErr);
           const id = nextId++;
           return new Promise((res, rej) => {
-            pending.set(id, { res, rej });
+            const timer = setTimeout(() => {
+              if (pending.delete(id)) rej(new Error(`${method} timed out after ${timeoutMs}ms`));
+            }, timeoutMs);
+            pending.set(id, { res, rej, timer });
             ws.send(JSON.stringify({ id, method, params }));
-            setTimeout(() => {
-              if (pending.delete(id)) rej(new Error(`${method} timed out after ${TIMEOUT_MS}ms`));
-            }, TIMEOUT_MS);
+          });
+        },
+        on,
+        // Resolves with the event's params, or null when it has not arrived in time.
+        once(method, timeoutMs) {
+          return new Promise((res) => {
+            const off = on(method, (params) => {
+              clearTimeout(timer);
+              off();
+              res(params);
+            });
+            const timer = setTimeout(() => {
+              off();
+              res(null);
+            }, timeoutMs);
           });
         },
         close: () => ws.close(),
@@ -59,15 +173,22 @@ function connect(wsUrl) {
       // (or forever, for a call whose timer already fired but left the socket
       // open). Pre-open closes are already surfaced by onerror.
       const err = new Error("CDP websocket closed before response (tab closed or browser exited?)");
-      for (const { rej } of pending.values()) rej(err);
+      closedErr = err;
+      for (const { rej, timer } of pending.values()) {
+        clearTimeout(timer);
+        rej(err);
+      }
       pending.clear();
     };
     ws.onmessage = (ev) => {
       const msg = JSON.parse(ev.data);
       if (msg.id && pending.has(msg.id)) {
-        const { res, rej } = pending.get(msg.id);
+        const { res, rej, timer } = pending.get(msg.id);
+        clearTimeout(timer);
         pending.delete(msg.id);
         msg.error ? rej(new Error(msg.error.message)) : res(msg.result);
+      } else if (msg.method && listeners.has(msg.method)) {
+        for (const fn of [...listeners.get(msg.method)]) fn(msg.params);
       }
     };
   });
@@ -83,41 +204,218 @@ async function evaluate(cdp, expression) {
   return r.result.value;
 }
 
-async function withCdp(tabId, action) {
-  const t = await target(tabId);
-  const cdp = await connect(t.webSocketDebuggerUrl);
-  const result = await action(cdp, t);
-  cdp.close();
-  return result;
+// Note on the tab's record what is about to be done to it. Only a tab that
+// already has a record gets one: `open` makes them, and a tab without one
+// stays untouchable. This runs BEFORE the verb touches the page, so a tab that
+// is being driven can never look, to a sweep or to another `open`, like one
+// that was only read. If the note cannot be written the record is deleted,
+// which leaves the tab untouchable rather than wrongly described.
+function touch(page, kind) {
+  try {
+    const rec = STORE.get(page.id);
+    if (!rec) return;
+    try {
+      if (kind === "drive") STORE.mark(page.id, "driven", NOW);
+      if (kind === "read") {
+        STORE.mark(page.id, "read", NOW);
+        STORE.setLanded(page.id, page.url);
+      }
+      if (tabs.matchesHold(page.url, GLOBS)) STORE.mark(page.id, "held", NOW);
+      STORE.used(page.id, NOW);
+      if (ME && rec.owner === ME.owner) STORE.beat(ME, NOW);
+    } catch {
+      STORE.drop(page.id);
+    }
+  } catch {
+    // No record could be read: nothing to keep up to date.
+  }
 }
 
-const [cmd, a1, a2, a3] = process.argv.slice(2);
+// A page whose window is occluded (the Windows display is off, the session is
+// locked) or whose tab sits behind another draws no frames: a screenshot stalls
+// and a page that renders on requestAnimationFrame never fills in. Focus
+// emulation makes this DevTools session hold the page visible (measured: a
+// background tab reads hidden and draws nothing without it, visible and
+// drawing with it). Only `read` asks for it, because only `read` works in a
+// tab it put in the background itself; the other verbs leave the page's own
+// view of its visibility alone.
+async function keepDrawing(cdp) {
+  try {
+    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  } catch {
+    // A browser without the command: the verb reports whatever the page then does.
+  }
+}
+
+async function withCdp(tabId, kind, action, { draw = false } = {}) {
+  const t = await target(tabId);
+  if (kind) touch(t, kind);
+  const cdp = await connect(t.webSocketDebuggerUrl);
+  try {
+    if (draw) await keepDrawing(cdp);
+    return await action(cdp, t);
+  } finally {
+    cdp.close();
+  }
+}
+
+// innerText comes from an uncontrolled page: strip C0 control chars and DEL
+// (but keep \t \n \r) so a hostile page can't inject terminal escapes or
+// NULs into an agent's stdout / a downstream parser.
+function cleanText(raw) {
+  return String(raw ?? "").replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "");
+}
+
+async function capture(cdp, file) {
+  const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
+  const buf = Buffer.from(data, "base64");
+  writeFileSync(file, buf);
+  return buf.length;
+}
+
+// "Loaded" for a reader means more than the load event: a single-page app fires
+// it on an empty shell and fills the page in afterwards. Wait until no request
+// has been in flight for QUIET_MS and the text length has held still across two
+// samples, or until the settle budget runs out, whichever comes first.
+// Long-lived connections (WebSocket, EventSource) never finish, so they do not
+// count as in flight.
+const QUIET_MS = 500;
+const SAMPLE_MS = 250;
+function trackRequests(cdp) {
+  const open = new Set();
+  let quietSince = Date.now();
+  const done = ({ requestId }) => {
+    if (open.delete(requestId) && open.size === 0) quietSince = Date.now();
+  };
+  cdp.on("Network.requestWillBeSent", ({ requestId, type }) => {
+    if (type === "WebSocket" || type === "EventSource") return;
+    open.add(requestId);
+  });
+  cdp.on("Network.loadingFinished", done);
+  cdp.on("Network.loadingFailed", done);
+  return { quietFor: () => (open.size === 0 ? Date.now() - quietSince : 0) };
+}
+
+async function settle(cdp, requests, budgetMs) {
+  const deadline = Date.now() + budgetMs;
+  let last = -1;
+  for (;;) {
+    const len = await evaluate(cdp, "document.body ? document.body.innerText.length : 0");
+    if (len === last && requests.quietFor() >= QUIET_MS) return true;
+    last = len;
+    if (Date.now() + SAMPLE_MS > deadline) return false;
+    await new Promise((r) => setTimeout(r, SAMPLE_MS));
+  }
+}
+
+async function loadAndSettle(cdp, start, { loadMs, settleMs }) {
+  await cdp.send("Page.enable");
+  try {
+    await cdp.send("Network.enable");
+  } catch {
+    // Without request events the text-length check alone decides.
+  }
+  const requests = trackRequests(cdp);
+  const loaded = cdp.once("Page.loadEventFired", loadMs);
+  await start();
+  const fired = await loaded;
+  const settled = await settle(cdp, requests, settleMs);
+  return { fired: fired !== null, settled };
+}
+
+// The automatic sweep runs as its own detached process with no stdio, so the
+// verb that started it returns at once: a caller that captures `open`'s output
+// must never wait on, or see anything from, the cleanup behind it.
+function startSweep() {
+  if (!CFG.sweep) return;
+  book(() => {
+    if (!STORE.sweepDue(NOW, CFG.sweepEvery)) return;
+    spawn(process.execPath, [fileURLToPath(import.meta.url), "sweep"], { detached: true, stdio: "ignore" }).unref();
+  });
+}
+
+// jq's @uri, which the CLI used for this before: everything but the
+// unreserved characters is percent-encoded.
+function uriEncode(s) {
+  return encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+async function newTab(url) {
+  let res;
+  try {
+    res = await fetch(`${BASE}/json/new?${uriEncode(url)}`, { method: "PUT" });
+  } catch (e) {
+    throw new Error(`cannot reach the bridge at ${BASE}/json/new (${e.message}) — run: wsl-cdp doctor`);
+  }
+  if (!res.ok) throw new Error(`the browser refused to open a tab (/json/new answered ${res.status})`);
+  return res.json();
+}
+
+// The tabs showing in a browser window right now, which a person may be
+// looking at. /json/list cannot say which those are: it puts the newest tab
+// first even when that tab was made in the background (measured on a headed
+// browser). The browser-level target list does mark the active tab of each
+// window, but as a "tab" target with an id of its own, so it is matched to
+// pages by address and title, and every match is kept. Tabs and pages come
+// from one answer, so a page that changes its title between two questions
+// cannot slip through. When the browser does not say which tab is showing
+// (headless has no window; the question can fail), the first tab in
+// /json/list is kept instead: the best guess there is.
+async function activePages(list) {
+  const guess = new Set(list.length ? [list[0].id] : []);
+  try {
+    const ver = await getJson("/json/version");
+    const browser = await connect(ver.webSocketDebuggerUrl);
+    try {
+      const { targetInfos } = await browser.send("Target.getTargets", { filter: [{ type: "tab" }, { type: "page" }] }, 5000);
+      const all = targetInfos || [];
+      const showing = all.filter((t) => t.type === "tab" && t.embedderData?.tabActive);
+      if (!showing.length) return guess;
+      return new Set(all.filter((p) => p.type === "page" && showing.some((a) => a.url === p.url && a.title === p.title)).map((p) => p.targetId));
+    } finally {
+      browser.close();
+    }
+  } catch {
+    return guess;
+  }
+}
+
+// Close a tab unless it is the browser's last page tab: closing that one can
+// exit a browser that was started with nothing but a debugging port.
+async function closeTab(id) {
+  const pages = pageMap(await getJson("/json/list"));
+  if (!pages.has(id)) return true;
+  if (pages.size <= 1) return false;
+  return (await fetch(`${BASE}/json/close/${id}`)).ok;
+}
+
+const argv = process.argv.slice(2);
+const cmd = argv[0];
+// eval and upload take page text as arguments, which may itself start with
+// "--": only the tab verbs have flags.
+const TAB_VERBS = new Set(["open", "read", "tabs", "hold", "sweep"]);
+const rest = argv.slice(1);
+const flags = new Set(TAB_VERBS.has(cmd) ? rest.filter((a) => a.startsWith("--")) : []);
+const [a1, a2, a3] = TAB_VERBS.has(cmd) ? rest.filter((a) => !a.startsWith("--")) : rest;
+
 try {
   if (cmd === "eval") {
     if (!a1) throw new Error("usage: wsl-cdp eval JS [TAB_ID]");
-    await withCdp(a2 || undefined, async (cdp) => {
+    await withCdp(a2 || undefined, "drive", async (cdp) => {
       console.log(JSON.stringify(await evaluate(cdp, a1)));
     });
   } else if (cmd === "text") {
-    await withCdp(a1 || undefined, async (cdp) => {
-      const raw = await evaluate(cdp, "document.body.innerText");
-      // innerText comes from an uncontrolled page: strip C0 control chars and DEL
-      // (but keep \t \n \r) so a hostile page can't inject terminal escapes or
-      // NULs into an agent's stdout / a downstream parser.
-      console.log(String(raw ?? "").replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, ""));
+    await withCdp(a1 || undefined, "read", async (cdp) => {
+      console.log(cleanText(await evaluate(cdp, "document.body.innerText")));
     });
   } else if (cmd === "screenshot") {
     if (!a1) throw new Error("usage: wsl-cdp screenshot FILE [TAB_ID]");
-    await withCdp(a2 || undefined, async (cdp, t) => {
-      const { data } = await cdp.send("Page.captureScreenshot", { format: "png" });
-      const { writeFileSync } = await import("node:fs");
-      const buf = Buffer.from(data, "base64");
-      writeFileSync(a1, buf);
-      console.log(`${a1} (${buf.length} bytes, tab ${t.id})`);
+    await withCdp(a2 || undefined, "read", async (cdp, t) => {
+      console.log(`${a1} (${await capture(cdp, a1)} bytes, tab ${t.id})`);
     });
   } else if (cmd === "upload") {
     if (!a1 || !a2) throw new Error("usage: wsl-cdp upload FILE SELECTOR [TAB_ID]");
-    await withCdp(a3 || undefined, async (cdp, t) => {
+    await withCdp(a3 || undefined, "drive", async (cdp, t) => {
       await cdp.send("DOM.enable");
       const { root } = await cdp.send("DOM.getDocument", { depth: 1 });
       const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: root.nodeId, selector: a2 });
@@ -133,8 +431,231 @@ try {
         return true; })()`);
       console.log(`upload set: ${a1} -> ${a2} (tab ${t.id}); the page's own uploader takes it from here`);
     });
+  } else if (cmd === "open") {
+    const url = a1;
+    if (!url) throw new Error("usage: wsl-cdp open [--new] URL");
+    // A caller with no session identity gets what `open` always did: a new
+    // tab and no record.
+    const tracked = Boolean(ME) && prepareStore();
+    let recs = null;
+    let pages = null;
+    if (tracked) {
+      // A failure here is a failure to look, not to open: go on to a new tab.
+      try {
+        pages = pageMap(await getJson("/json/list"));
+        recs = STORE.load();
+        book(() => STORE.beat(ME, NOW));
+      } catch {
+        recs = null;
+      }
+    }
+    let done = false;
+    const mine = recs && !flags.has("--new") ? tabs.pickReuse({ recs, pages, owner: ME.owner, url, now: NOW, cfg: CFG, globs: GLOBS }) : null;
+    if (mine && book(() => STORE.claim(mine.id, NOW))) {
+      try {
+        // Look again now that the tab is claimed: it may have been driven,
+        // held or used since the records were read.
+        const cur = STORE.get(mine.id);
+        if (cur && !cur.driven && !cur.held && cur.used === mine.used) {
+          STORE.used(mine.id, NOW);
+          await withCdp(mine.id, null, async (cdp) => {
+            await cdp.send("Page.enable");
+            const loaded = cdp.once("Page.loadEventFired", RELOAD_WAIT_MS);
+            await cdp.send("Page.reload");
+            await loaded;
+          });
+          // A new tab comes to the front, so a reused one does too.
+          await fetch(`${BASE}/json/activate/${mine.id}`).catch(() => {});
+          console.log(`${mine.id}\t${url}`);
+          done = true;
+          book(() => STORE.log(tabs.logLine("reused", { id: mine.id, owner: ME.owner, reason: "same address, only read", url })));
+        }
+      } catch {
+        // The tab went away or would not reload: a new one below.
+      } finally {
+        book(() => STORE.release(mine.id));
+      }
+    }
+    if (!done) {
+      const t = await newTab(url);
+      console.log(`${t.id}\t${t.url}`);
+      if (tracked) {
+        book(() => STORE.create({ id: t.id, owner: ME.owner, url, held: tabs.matchesHold(url, GLOBS) }, NOW));
+        const note = recs ? book(() => tabs.nudge({ recs, pages, owner: ME.owner, url, now: NOW, newId: t.id })) : null;
+        if (note) console.error(note);
+      }
+    }
+    if (tracked) startSweep();
+  } else if (cmd === "read") {
+    const url = a1;
+    const shot = a2;
+    if (!url) throw new Error("usage: wsl-cdp read URL [--shot FILE]");
+    const loadMs = envMs("WSL_CDP_READ_TIMEOUT", 30000);
+    const settleMs = envMs("WSL_CDP_READ_SETTLE", 8000);
+    const writable = prepareStore();
+    let id = null;
+    const cleanup = async () => {
+      if (!id) return;
+      const tab = id;
+      id = null;
+      const closed = await closeTab(tab).catch(() => false);
+      if (closed) book(() => STORE.drop(tab));
+      else console.error(`wsl-cdp: left tab ${tab} open (it is the browser's last tab, or the close failed)`);
+    };
+    // A read that is stopped part-way still closes its tab; if it is killed
+    // outright, the record below lets the next sweep close it.
+    for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+      process.on(sig, () => cleanup().finally(() => process.exit(130)));
+    }
+    try {
+      // Only the browser-level socket can ask for a background tab; the HTTP
+      // endpoint always fronts the tab it makes. A background tab cannot take
+      // the front from a tab another session is typing into.
+      try {
+        const ver = await getJson("/json/version");
+        const browser = await connect(ver.webSocketDebuggerUrl);
+        try {
+          id = (await browser.send("Target.createTarget", { url: "about:blank", background: true })).targetId;
+        } finally {
+          browser.close();
+        }
+      } catch {
+        id = (await newTab("about:blank")).id;
+      }
+      if (writable) book(() => STORE.create({ id, owner: ME ? ME.owner : "-", url, ephemeral: true, read: true }, NOW));
+      await withCdp(
+        id,
+        null,
+        async (cdp) => {
+          const { fired, settled } = await loadAndSettle(
+            cdp,
+            async () => {
+              const nav = await cdp.send("Page.navigate", { url }, loadMs);
+              if (nav.errorText) throw new Error(`could not load ${url}: ${nav.errorText}`);
+            },
+            { loadMs, settleMs },
+          );
+          const landed = await evaluate(cdp, "location.href");
+          if (!fired) console.error(`wsl-cdp: ${url} did not finish loading within ${loadMs / 1000}s; printing what is there`);
+          else if (!settled) console.error("wsl-cdp: the page was still changing when the wait ran out; printing what is there");
+          if (landed && landed !== url && landed !== `${url}/`) console.error(`wsl-cdp: landed on ${cleanText(landed)}`);
+          if (shot) console.error(`${shot} (${await capture(cdp, shot)} bytes)`);
+          console.log(cleanText(await evaluate(cdp, "document.body ? document.body.innerText : ''")));
+        },
+        { draw: true },
+      );
+    } finally {
+      await cleanup();
+    }
+    if (writable) startSweep();
+  } else if (cmd === "tabs") {
+    if (flags.has("--mine") && !ME) {
+      console.error("wsl-cdp: tabs --mine needs a session identity (CLAUDE_CODE_SESSION_ID or WSL_CDP_OWNER); this shell has none");
+      process.exit(2);
+    }
+    const list = (await getJson("/json/list")).filter((x) => x.type === "page");
+    const recs = STORE.load();
+    const owners = STORE.owners();
+    let rows = list.map((p) => {
+      const rec = recs.get(p.id);
+      const state = !rec ? "-" : ME && rec.owner === ME.owner ? "mine" : tabs.ownerAlive(owners.get(rec.owner)) ? "live" : "gone";
+      const kind = !rec ? "-" : rec.held || tabs.matchesHold(p.url, GLOBS) ? "held" : rec.ephemeral ? "reading" : rec.driven ? "driven" : rec.read ? "read" : "opened";
+      return {
+        id: p.id,
+        url: p.url,
+        title: p.title || "",
+        owner: rec ? rec.owner : null,
+        state,
+        kind,
+        opened: rec ? rec.opened : null,
+        used: rec ? rec.used : null,
+      };
+    });
+    if (flags.has("--mine")) rows = rows.filter((r) => r.state === "mine");
+    const long = flags.has("--long");
+    if (flags.has("--json")) {
+      console.log(JSON.stringify(long ? rows : rows.map(({ id, url }) => ({ id, url })), null, 2));
+    } else {
+      for (const r of rows) {
+        if (!long) console.log(`${r.id}\t${r.url}`);
+        else {
+          const age = r.opened === null ? "-" : tabs.fmtAge(NOW - r.opened);
+          const unused = r.used === null ? "-" : tabs.fmtAge(NOW - r.used);
+          console.log([r.id, r.owner ? r.owner.slice(0, 8) : "-", r.state, r.kind, age, unused, r.url].join("\t"));
+        }
+      }
+    }
+  } else if (cmd === "hold") {
+    const ids = rest.filter((a) => !a.startsWith("--"));
+    if (!ids.length) throw new Error("usage: wsl-cdp hold TAB_ID...");
+    for (const id of ids) {
+      if (!STORE.get(id)) {
+        console.log(`${id}\tno record: nothing closes this tab automatically`);
+        continue;
+      }
+      STORE.mark(id, "held", NOW);
+      console.log(`${id}\theld`);
+    }
+  } else if (cmd === "sweep") {
+    const dry = flags.has("--dry-run");
+    const print = flags.has("--print") || dry;
+    if (!prepareStore()) {
+      if (print) console.error(`wsl-cdp: cannot write the tab records under ${STORE.dir}; nothing swept`);
+      process.exit(0);
+    }
+    const list = (await getJson("/json/list")).filter((x) => x.type === "page");
+    const pages = pageMap(list);
+    const recs = STORE.load();
+    // Only ask the browser which tabs are showing when there is a record to
+    // act on: most sweeps find nothing to do.
+    const active = recs.size ? await activePages(list) : new Set();
+    const plan = tabs.sweepPlan({ recs, pages, owners: STORE.owners(), now: NOW, cfg: CFG, globs: GLOBS, active });
+    if (!dry) for (const id of plan.drop) STORE.drop(id);
+    let closed = 0;
+    for (const c of plan.close) {
+      if (dry) {
+        console.log(["would close", c.id, c.reason, c.page.url].join("\t"));
+        continue;
+      }
+      // Take the tab, then look again: it may have been used, driven or held
+      // since the records were read, or an `open` may be reloading it now.
+      if (!STORE.claim(c.id, NOW)) continue;
+      try {
+        const cur = STORE.get(c.id);
+        if (!cur || cur.used !== c.rec.used || cur.driven !== c.rec.driven || cur.held !== c.rec.held) continue;
+        let ok = false;
+        try {
+          ok = (await fetch(`${BASE}/json/close/${c.id}`)).ok;
+        } catch {
+          ok = false;
+        }
+        if (!ok) continue;
+        closed += 1;
+        STORE.drop(c.id);
+        book(() => bury(c.id, { id: c.id, url: c.rec.url, reason: c.reason }));
+        book(() => STORE.log(tabs.logLine("closed", { id: c.id, owner: c.rec.owner, reason: c.reason, url: c.page.url, title: c.page.title })));
+        if (print) console.log(["closed", c.id, c.reason, c.page.url].join("\t"));
+      } finally {
+        STORE.release(c.id);
+      }
+    }
+    book(pruneBuried);
+    if (print) {
+      const recorded = recs.size - plan.drop.length;
+      const left = recorded - (dry ? plan.close.length : closed);
+      const unrecorded = pages.size - recorded;
+      console.error(
+        `wsl-cdp: ${dry ? `would close ${plan.close.length}` : `closed ${closed}`} of ${recorded} recorded tab${recorded === 1 ? "" : "s"}; ` +
+          `${left} recorded and ${unrecorded} unrecorded tab${unrecorded === 1 ? "" : "s"} ${dry ? "would stay" : "stay"} open`,
+      );
+      if (plan.kept.heldGone) {
+        console.error(
+          `wsl-cdp: ${plan.kept.heldGone} of the held tabs belong to sessions that are gone. Nothing closes a held tab automatically: list them with wsl-cdp tabs --long`,
+        );
+      }
+    }
   } else {
-    console.error("usage: wsl-cdp <eval|text|screenshot|upload> ...");
+    console.error("usage: wsl-cdp <eval|text|screenshot|upload|open|read|tabs|hold|gc> ...");
     process.exit(2);
   }
   process.exit(0);

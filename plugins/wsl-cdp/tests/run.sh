@@ -8,6 +8,13 @@ set -uo pipefail
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" || exit 2
 export WSL_CDP_BIN="${WSL_CDP_BIN:-$(cd .. && pwd)/wsl-cdp}"
 
+# The tab verbs keep records under the state directory. Point every test at a
+# scratch one, so nothing here can write into (or sweep from) the real
+# ~/.local/state/wsl-cdp of the machine the suite runs on.
+WSL_CDP_STATE="$(mktemp -d "${TMPDIR:-/tmp}/wslcdp-state.XXXXXX")" || exit 2
+export WSL_CDP_STATE
+trap 'rm -rf "${WSL_CDP_STATE:?}"' EXIT
+
 fail=0
 run(){ printf '\n== %s ==\n' "$1"; shift; "$@" || fail=1; }
 
@@ -26,6 +33,7 @@ if command -v node >/dev/null 2>&1 && [ -f ./drive.test.mjs ]; then
   nv="$(node --version 2>/dev/null | tr -dc '0-9.' | cut -d. -f1)"
   if [ "${nv:-0}" -ge 22 ] 2>/dev/null; then
     run "drive.test.mjs" node --test ./drive.test.mjs
+    run "tabs.test.mjs" node --test ./tabs.test.mjs
   else
     printf '\n(skip drive.test.mjs: node >=22 required, found %s)\n' "${nv:-none}"
   fi

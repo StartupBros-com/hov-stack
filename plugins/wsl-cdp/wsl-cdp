@@ -24,9 +24,9 @@
 #     profile; the dedicated profile is both mandatory and the security
 #     boundary (never point agents at your primary profile).
 #
-# Usage: wsl-cdp <up|down|status|doctor|url|tabs|open URL|close ID|
-#                 eval JS [TAB]|text [TAB]|screenshot [FILE] [TAB]|
-#                 print-launch|setup-windows|mcp-add>
+# Usage: wsl-cdp <up|down|status|doctor|url|tabs|open URL|read URL|close ID...|
+#                 hold ID...|gc|eval JS [TAB]|text [TAB]|screenshot [FILE] [TAB]|
+#                 print-launch|setup-windows|mcp-add|version>
 # Env:   WSL_CDP_PORT=9223  WSL_CDP_PROXY_PORT=9224
 #        WSL_CDP_WINUSER=<Windows username>  WSL_CDP_BROWSER=/mnt/c/.../browser.exe
 #        WSL_CDP_USERS_ROOT=/mnt/c/Users  (override the Windows users root; testing)
@@ -796,9 +796,24 @@ cmd_mcp_add() {
 }
 
 need_chain() { e2e >/dev/null || { echo "bridge not up (wsl-cdp up; doctor for detail)" >&2; exit 1; }; }
-need_node() {
+have_node() {
   local nv; nv="$(node --version 2>/dev/null | tr -dc '0-9.' | cut -d. -f1)"
-  [ "${nv:-0}" -ge 22 ] 2>/dev/null || { echo "wsl-cdp: node >=22 required for eval/text/screenshot (found: $(node --version 2>/dev/null || echo none))" >&2; exit 1; }
+  [ "${nv:-0}" -ge 22 ] 2>/dev/null
+}
+need_node() {
+  have_node || { echo "wsl-cdp: node >=22 required for eval/text/screenshot/read/gc (found: $(node --version 2>/dev/null || echo none))" >&2; exit 1; }
+}
+valid_tab_id() {
+  case "$1" in ''|*[!0-9A-Fa-f-]*) echo "wsl-cdp: invalid tab id '$1' (expected a CDP hex id from wsl-cdp tabs)" >&2; exit 2 ;; esac
+}
+# The plain way to open a tab: one HTTP call, no record. This is what `open`
+# does on a machine without node, and what it falls back to when the node side
+# prints nothing, so a broken record store can never cost a caller its tab.
+open_plain() { # url
+  local u body
+  u="$(jq -rn --arg u "$1" '$u|@uri')"
+  body="$(curl -sf -m 10 -X PUT "http://127.0.0.1:$PORT/json/new?$u")" || cdp_fail "/json/new" $?
+  printf '%s' "$body" | jq -r '[.id, .url] | @tsv'
 }
 cdp_fail() { # endpoint curl_rc — need_chain already proved /json/version, so a
              # per-endpoint failure is specific, not "bridge down".
@@ -810,7 +825,17 @@ print_usage() {
   cat <<'EOF'
 usage: wsl-cdp <command>
   up | down | status [--json] | doctor [--json] | url    bridge lifecycle + health
-  tabs [--json] | open URL | close ID                     tab management (HTTP CDP)
+  read URL [--shot FILE]                     print a page's text from a tab of its
+                                             own, then close it (leaves nothing open)
+  open [--new] URL                           a tab to keep working in: reloads this
+                                             session's own tab on URL if it only ever
+                                             read it, else opens one (--new: always)
+  close ID...                                close tabs
+  tabs [--json] [--mine] [--long]            list tabs (--mine: this session's;
+                                             --long: owner, state, age, last use)
+  hold ID...                                 never close these tabs automatically
+  gc [--dry-run]                             close recorded tabs that are safe to
+                                             close now (also runs by itself)
   eval JS [TAB] | text [TAB]                              page access (needs node >=22)
   screenshot [FILE] [TAB]
   upload FILE SELECTOR [TAB]                 set FILE on a file-input (drives
@@ -825,12 +850,26 @@ usage: wsl-cdp <command>
                                              outages — launch by hand, up adopts)
   setup-windows                              one-time elevated Windows half (UAC)
   mcp-add                                    per-repo chrome-devtools-mcp entry
+  version                                    installed version
+
+Tabs: the CLI records which session opened each tab. A tab with no record is
+never closed or reloaded for you. A recorded one is closed once that is safe:
+only read and unused for 30 minutes; the session has since opened the same
+address again and left this one unused for 30 minutes; its session gone for 6
+hours; or unused for a day. A tab you drove (eval, upload) is never reloaded.
+Held pages (ChatGPT temporary chats, WSL_CDP_TAB_HOLD patterns, `hold`), a tab
+showing in a window and the last tab are never closed automatically. Each
+automatic close is logged in ~/.local/state/wsl-cdp/tabs.log.
 
 Machine output: status/doctor/tabs/browsers accept --json. tabs/open emit TSV
 rows: <id>\t<url>; browsers emits <rank>\t<name>\t<path>\t<flags>.
 Exit codes: 0 ok · 1 chain/forwarder down · 2 usage/invalid argument · 3 end-to-end fail.
 Env: WSL_CDP_PORT WSL_CDP_PROXY_PORT WSL_CDP_WINUSER WSL_CDP_BROWSER WSL_CDP_USERS_ROOT
      WSL_CDP_WIN_EXEC_TIMEOUT (8s; per-call ceiling on Windows-exe interop calls)
+     WSL_CDP_OWNER (name the session a script's tabs belong to; default: the
+     agent session) WSL_CDP_TAB_HOLD (more held-page patterns, * wildcard)
+     WSL_CDP_TAB_REUSE=0 WSL_CDP_TAB_SWEEP=0 (turn reuse / automatic closing off)
+     WSL_CDP_READ_TIMEOUT (30s) WSL_CDP_READ_SETTLE (8s)
 EOF
 }
 
@@ -841,15 +880,24 @@ no_args() { [ $# -eq 0 ] || { echo "wsl-cdp: '$cmd' takes no arguments (got: $*)
 # probing capability with `wsl-cdp --help; echo $?` must read 0, not 2.
 case "$cmd" in -h|--help|help) print_usage; exit 0 ;; esac
 
-# status/doctor/tabs accept --json and nothing else. Rejecting any other flag or
-# positional (rather than silently ignoring it) is the point: a wrong guess like
-# `tabs --xml` must be a loud error, never a success exit with the default output.
-JSON=0
+# status/doctor/browsers accept --json and nothing else; tabs also takes --mine
+# and --long. Rejecting any other flag or positional (rather than silently
+# ignoring it) is the point: a wrong guess like `tabs --xml` must be a loud
+# error, never a success exit with the default output.
+JSON=0 MINE=0 LONG=0
 case "$cmd" in
-  status|doctor|tabs|browsers)
+  status|doctor|browsers)
     for arg in "$@"; do case "$arg" in
       --json) JSON=1 ;;
       -*) echo "wsl-cdp: unknown option '$arg' for '$cmd' (supported: --json)" >&2; exit 2 ;;
+      *) echo "wsl-cdp: '$cmd' takes no positional arguments (got '$arg')" >&2; exit 2 ;;
+    esac; done ;;
+  tabs)
+    for arg in "$@"; do case "$arg" in
+      --json) JSON=1 ;;
+      --mine) MINE=1 ;;
+      --long) LONG=1 ;;
+      -*) echo "wsl-cdp: unknown option '$arg' for '$cmd' (supported: --json --mine --long)" >&2; exit 2 ;;
       *) echo "wsl-cdp: '$cmd' takes no positional arguments (got '$arg')" >&2; exit 2 ;;
     esac; done ;;
 esac
@@ -919,23 +967,81 @@ case "$cmd" in
                       echo "staged: $upf -> $upwin (cleared at next launch or 'wsl-cdp harden')" ;;
                  esac
                  WSL_CDP_PORT="$PORT" node "$DRIVE" upload "$upwin" "$upsel" "$uptab" ;;
-  tabs)          need_chain
+  tabs)          if [ "$MINE" = 1 ] || [ "$LONG" = 1 ]; then
+                   # Owner, state and last use come from the tab records, which
+                   # only the node side reads.
+                   need_node; need_chain
+                   targs=()
+                   [ "$JSON" = 1 ] && targs+=(--json)
+                   [ "$MINE" = 1 ] && targs+=(--mine)
+                   [ "$LONG" = 1 ] && targs+=(--long)
+                   WSL_CDP_PORT="$PORT" node "$DRIVE" tabs "${targs[@]}"
+                   exit $?
+                 fi
+                 need_chain
                  body="$(curl -sf -m 5 "http://127.0.0.1:$PORT/json/list")" || cdp_fail "/json/list" $?
                  if [ "$JSON" = 1 ]; then
                    printf '%s' "$body" | jq '[.[] | select(.type=="page") | {id, url}]'
                  else
                    printf '%s' "$body" | jq -r '.[] | select(.type=="page") | [.id, .url] | @tsv'
                  fi ;;
-  open)          [ $# -ge 1 ] || { echo "usage: wsl-cdp open URL" >&2; exit 2; }
-                 url="$1"; need_chain
-                 u="$(jq -rn --arg u "$url" '$u|@uri')"
-                 body="$(curl -sf -m 10 -X PUT "http://127.0.0.1:$PORT/json/new?$u")" || cdp_fail "/json/new" $?
-                 printf '%s' "$body" | jq -r '[.id, .url] | @tsv' ;;
-  close)         [ $# -ge 1 ] || { echo "usage: wsl-cdp close TAB_ID" >&2; exit 2; }
-                 id="$1"
-                 case "$id" in *[!0-9A-Fa-f-]*) echo "wsl-cdp: invalid tab id '$id' (expected a CDP hex id from wsl-cdp tabs)" >&2; exit 2 ;; esac
+  open)          fresh=0 url=""
+                 for arg in "$@"; do case "$arg" in
+                   --new) fresh=1 ;;
+                   -*) echo "wsl-cdp: unknown option '$arg' for 'open' (supported: --new)" >&2; exit 2 ;;
+                   *) [ -n "$url" ] || url="$arg" ;;
+                 esac; done
+                 [ -n "$url" ] || { echo "usage: wsl-cdp open [--new] URL" >&2; exit 2; }
                  need_chain
-                 curl -sf -m 5 "http://127.0.0.1:$PORT/json/close/$id" || cdp_fail "/json/close/$id" $? ;;
+                 out=""
+                 if have_node; then
+                   oargs=("$url"); [ "$fresh" = 1 ] && oargs+=(--new)
+                   # stdout stays one "<id>\t<url>" line, for a reused tab as for
+                   # a new one; whatever else the node side has to say goes to
+                   # stderr. A line it printed is the answer even if it then
+                   # failed: opening again would make a second tab.
+                   out="$(WSL_CDP_PORT="$PORT" node "$DRIVE" open "${oargs[@]}")" || true
+                 fi
+                 if [ -n "$out" ]; then printf '%s\n' "$out"; else open_plain "$url"; fi ;;
+  read)          shot="" url=""
+                 while [ $# -gt 0 ]; do case "$1" in
+                   --shot) [ $# -ge 2 ] || { echo "usage: wsl-cdp read URL [--shot FILE]" >&2; exit 2; }
+                           shot="$2"; shift 2 ;;
+                   -*) echo "wsl-cdp: unknown option '$1' for 'read' (supported: --shot FILE)" >&2; exit 2 ;;
+                   *) [ -z "$url" ] || { echo "wsl-cdp: 'read' takes one URL (got '$url' and '$1')" >&2; exit 2; }
+                      url="$1"; shift ;;
+                 esac; done
+                 [ -n "$url" ] || { echo "usage: wsl-cdp read URL [--shot FILE]" >&2; exit 2; }
+                 need_node; need_chain
+                 rargs=("$url"); [ -n "$shot" ] && rargs+=("$shot")
+                 WSL_CDP_PORT="$PORT" node "$DRIVE" read "${rargs[@]}" ;;
+  close)         [ $# -ge 1 ] || { echo "usage: wsl-cdp close TAB_ID..." >&2; exit 2; }
+                 for id in "$@"; do valid_tab_id "$id"; done
+                 need_chain
+                 # A closed tab's record is left for the next sweep, which drops
+                 # the record of any tab that is no longer there.
+                 failed=""
+                 for id in "$@"; do
+                   if curl -sf -m 5 "http://127.0.0.1:$PORT/json/close/$id"; then
+                     [ $# -gt 1 ] && echo
+                   else
+                     failed="$failed $id"
+                   fi
+                 done
+                 [ -z "$failed" ] || cdp_fail "/json/close for$failed" 22 ;;
+  hold)          [ $# -ge 1 ] || { echo "usage: wsl-cdp hold TAB_ID..." >&2; exit 2; }
+                 for id in "$@"; do valid_tab_id "$id"; done
+                 need_node
+                 WSL_CDP_PORT="$PORT" node "$DRIVE" hold "$@" ;;
+  gc)            gargs=(--print)
+                 for arg in "$@"; do case "$arg" in
+                   --dry-run) gargs+=(--dry-run) ;;
+                   -*) echo "wsl-cdp: unknown option '$arg' for 'gc' (supported: --dry-run)" >&2; exit 2 ;;
+                   *) echo "wsl-cdp: 'gc' takes no positional arguments (got '$arg')" >&2; exit 2 ;;
+                 esac; done
+                 need_node; need_chain
+                 WSL_CDP_PORT="$PORT" node "$DRIVE" sweep "${gargs[@]}" ;;
+  version)       no_args "$@"; cat "$HERE/VERSION" 2>/dev/null || echo unknown ;;
   eval)          [ $# -ge 1 ] || { echo "usage: wsl-cdp eval JS [TAB_ID]" >&2; exit 2; }
                  js="$1"; need_node; need_chain
                  WSL_CDP_PORT="$PORT" node "$DRIVE" eval "$js" "${2:-}" ;;

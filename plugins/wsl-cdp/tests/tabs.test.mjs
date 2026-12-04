@@ -1,0 +1,533 @@
+// Tab ownership: the rules (wsl-cdp-tabs.mjs, called directly) and the driver's
+// tab verbs (wsl-cdp-drive.mjs, run as a process against tests/fake-browser.mjs).
+//
+// Every run sets its own owner, state directory and clock. The developer's
+// shell has an agent session id in it and CI has none, so a test that leaned
+// on the ambient environment would pass in one place and prove nothing in the
+// other. The automatic sweep is off except in the one test that is about it:
+// it runs detached, so it would race every tab count here.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import * as tabs from "../wsl-cdp-tabs.mjs";
+import { startBrowser } from "./fake-browser.mjs";
+
+const DRIVE = fileURLToPath(new URL("../wsl-cdp-drive.mjs", import.meta.url));
+const FIXTURE = fileURLToPath(new URL("./fixtures/replay-session.json", import.meta.url));
+const T0 = 1_800_000_000;
+const U = "https://site.example/board";
+const HELD = "https://chat.example/?temporary-chat=true";
+
+function scratch(t) {
+  const dir = mkdtempSync(join(tmpdir(), "wslcdp-tabs-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+// Run the driver. `owner: null` is a caller with no session identity.
+function drive(args, { port, state, owner = "sess-a", pid = process.pid, now = T0, env = {} }) {
+  const e = { ...process.env, WSL_CDP_PORT: String(port), WSL_CDP_STATE: state, WSL_CDP_TAB_NOW: String(now), WSL_CDP_TAB_SWEEP: "0", ...env };
+  for (const k of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "WSL_CDP_OWNER", "WSL_CDP_OWNER_PID"]) delete e[k];
+  if (owner) {
+    e.WSL_CDP_OWNER = owner;
+    e.WSL_CDP_OWNER_PID = String(pid);
+  }
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined) delete e[k];
+    else e[k] = v;
+  }
+  return new Promise((resolve) => {
+    const p = spawn("node", [DRIVE, ...args], { env: e });
+    let stdout = "";
+    let stderr = "";
+    p.stdout.on("data", (d) => (stdout += d));
+    p.stderr.on("data", (d) => (stderr += d));
+    p.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+// What a scripted caller does with `open`: stderr thrown away, the last
+// stdout line's first field is the tab id.
+const idOf = (r) => r.stdout.trimEnd().split("\n").pop().split("\t")[0];
+
+async function rig(t, opts) {
+  const b = await startBrowser(opts);
+  t.after(() => b.close());
+  const state = scratch(t);
+  return { b, state, at: (now, extra = {}) => ({ port: b.port, state, now, ...extra }) };
+}
+
+const cfg = tabs.config({});
+const globs = tabs.holdGlobs({});
+const rec = (id, o = {}) => ({ id, owner: "sess-a", url: U, opened: T0, used: T0, read: false, driven: false, held: false, ephemeral: false, landed: null, ...o });
+const page = (id, url = U) => [id, { id, url, title: "" }];
+const plan = (recs, pages, o = {}) =>
+  tabs.sweepPlan({ recs: new Map(recs.map((r) => [r.id, r])), pages: new Map(pages), owners: new Map(), now: T0 + 86400 * 3, cfg, globs, alive: () => true, ...o });
+const closes = (p) => p.close.map((c) => c.id).sort();
+
+test("reuse: only an own tab that was read, never driven, and still shows the page", () => {
+  const pick = (r, o = {}) =>
+    tabs.pickReuse({ recs: new Map([[r.id, r]]), pages: new Map([page(r.id, o.pageUrl || U)]), owner: "sess-a", url: o.url || U, now: T0 + 600, cfg: o.cfg || cfg, globs });
+  assert.equal(pick(rec("A", { read: true })).id, "A");
+  assert.equal(pick(rec("A")), null, "opened but never read through the CLI: something else may be driving it");
+  assert.equal(pick(rec("A", { read: true, driven: true })), null, "driven");
+  assert.equal(pick(rec("A", { read: true, held: true })), null, "held");
+  assert.equal(pick(rec("A", { read: true, ephemeral: true })), null, "a read's own tab");
+  assert.equal(pick(rec("A", { read: true, owner: "sess-b" })), null, "another session's");
+  assert.equal(pick(rec("A", { read: true }), { pageUrl: "https://site.example/elsewhere" }), null, "navigated away");
+  assert.equal(pick(rec("A", { read: true }), { url: "https://site.example/other" }), null, "a different address");
+  assert.equal(pick(rec("A", { read: true, used: T0 + 600 - cfg.reuseFloor + 1 })), null, "used a moment ago");
+  assert.equal(pick(rec("A", { read: true }), { cfg: { ...cfg, reuse: false } }), null, "reuse switched off");
+  assert.equal(pick(rec("A", { read: true, url: HELD }), { url: HELD, pageUrl: HELD }), null, "a held address");
+  assert.equal(pick(rec("A", { read: true, landed: "https://site.example/login" }), { pageUrl: "https://site.example/login" }).id, "A", "a redirect on the way in still counts");
+});
+
+test("reuse: the most recently used of several wins", () => {
+  const recs = new Map([rec("A", { read: true, used: T0 }), rec("B", { read: true, used: T0 + 100 })].map((r) => [r.id, r]));
+  const got = tabs.pickReuse({ recs, pages: new Map([page("A"), page("B")]), owner: "sess-a", url: U, now: T0 + 600, cfg, globs });
+  assert.equal(got.id, "B");
+});
+
+test("sweep: a tab that was only read is closed once it has sat for half an hour", () => {
+  const other = page("Z", "https://person.example/");
+  assert.deepEqual(closes(plan([rec("A", { read: true, used: T0 })], [page("A"), other], { now: T0 + cfg.idleRead })), ["A"]);
+  assert.deepEqual(closes(plan([rec("A", { read: true, used: T0 })], [page("A"), other], { now: T0 + cfg.idleRead - 1 })), []);
+});
+
+test("sweep: a driven tab is not closed for sitting idle", () => {
+  // Driven, still on the page it was opened on, idle far past half an hour,
+  // and its session never opened that address again: it stays.
+  const p = plan([rec("A", { driven: true })], [page("A"), page("Z")], { now: T0 + 12 * 3600 });
+  assert.deepEqual(closes(p), []);
+});
+
+test("sweep: a driven tab its session has since replaced is closed", () => {
+  const recs = [rec("A", { driven: true, opened: T0, used: T0 + 60 }), rec("B", { driven: true, opened: T0 + 7200, used: T0 + 7300 })];
+  const p = plan(recs, [page("A"), page("B"), page("Z")], { now: T0 + 7300 + 60 });
+  assert.deepEqual(closes(p), ["A"], "the older one, unused for half an hour; the newer one stays");
+  assert.match(p.close[0].reason, /opened this address again/);
+});
+
+test("sweep: a replaced tab that has navigated away, or was never used, stays", () => {
+  const newer = rec("B", { driven: true, opened: T0 + 7200, used: T0 + 7300 });
+  const away = plan([rec("A", { driven: true }), newer], [page("A", "https://site.example/result/41"), page("B"), page("Z")], { now: T0 + 7400 });
+  assert.deepEqual(closes(away), [], "it went somewhere: that page is not the one at the opened address");
+  const unused = plan([rec("A"), newer], [page("A"), page("B"), page("Z")], { now: T0 + 7400 });
+  assert.deepEqual(closes(unused), [], "never read or driven through the CLI: something else may be using it");
+});
+
+test("sweep: held tabs are never offered, whoever owns them and however old", () => {
+  const recs = [rec("A", { read: true, held: true }), rec("B", { read: true, url: HELD }), rec("C", { driven: true })];
+  const pages = [page("A"), page("B", HELD), page("C", HELD), page("Z")];
+  const p = plan(recs, pages, { now: T0 + 86400 * 400, alive: () => false });
+  assert.deepEqual(closes(p), []);
+  assert.equal(p.kept.held, 3);
+  assert.equal(p.kept.heldGone, 3, "counted, so a person can be told they exist");
+});
+
+test("sweep: a gone session's tabs go after the grace, a live session's do not", () => {
+  const recs = [rec("A", { driven: true })];
+  const owners = new Map([["sess-a", { pid: 1, start: "1", at: T0 }]]);
+  const at = T0 + cfg.ownerGrace;
+  assert.deepEqual(closes(plan(recs, [page("A"), page("Z")], { owners, now: at, alive: () => false })), ["A"]);
+  assert.deepEqual(closes(plan(recs, [page("A"), page("Z")], { owners, now: at, alive: () => true })), [], "process still there");
+  assert.deepEqual(closes(plan(recs, [page("A"), page("Z")], { owners, now: at - 1, alive: () => false })), [], "inside the grace");
+  const called = new Map([["sess-a", { pid: 1, start: "1", at: at - 60 }]]);
+  assert.deepEqual(closes(plan(recs, [page("A"), page("Z")], { owners: called, now: at, alive: () => false })), [], "relaunched under a new process and still calling");
+});
+
+test("sweep: anything recorded and unused for a day goes; a tab with no record never does", () => {
+  const p = plan([rec("A", { driven: true })], [page("A"), page("Z")], { now: T0 + cfg.idleMax });
+  assert.deepEqual(closes(p), ["A"]);
+  assert.ok(!closes(p).includes("Z"));
+});
+
+test("sweep: a tab showing in a window and the browser's last tab are kept", () => {
+  const recs = [rec("A", { read: true, used: T0 }), rec("B", { read: true, used: T0 + 5 })];
+  assert.deepEqual(closes(plan(recs, [page("A"), page("B"), page("Z")], { active: new Set(["A"]) })), ["B"]);
+  assert.deepEqual(closes(plan(recs, [page("A"), page("B")])), ["A"], "every page was closable: the most recently used is kept");
+});
+
+test("sweep: a read that was killed leaves a tab the sweep closes; a record with no tab is dropped", () => {
+  const recs = [rec("A", { ephemeral: true, read: true }), rec("GONE", { read: true })];
+  const p = plan(recs, [page("A"), page("Z")], { now: T0 + cfg.ephemeral });
+  assert.deepEqual(closes(p), ["A"]);
+  assert.deepEqual(p.drop, ["GONE"]);
+});
+
+test("identity: none without a session, and a script may name its own", () => {
+  assert.equal(tabs.identity({}), null);
+  assert.equal(tabs.identity({ CLAUDE_CODE_SESSION_ID: "abc-123" }).owner, "abc-123");
+  assert.equal(tabs.identity({ CLAUDE_CODE_SESSION_ID: "abc-123", WSL_CDP_OWNER: "consult-7" }).owner, "consult-7");
+  assert.equal(tabs.identity({ WSL_CDP_OWNER: "../etc" }), null, "an owner is a file name: nothing that could leave the directory");
+  const me = tabs.identity({ WSL_CDP_OWNER: "x", WSL_CDP_OWNER_PID: String(process.pid) });
+  assert.ok(tabs.ownerAlive(me));
+  assert.ok(!tabs.ownerAlive({ pid: process.pid, start: "1" }), "same process id, different process");
+});
+
+test("hold patterns: temporary chats are built in, and more can be added", () => {
+  assert.ok(tabs.matchesHold(HELD, tabs.holdGlobs({})));
+  assert.ok(!tabs.matchesHold(U, tabs.holdGlobs({})));
+  const g = tabs.holdGlobs({ WSL_CDP_TAB_HOLD: "https://bank.example/* *draft=1*" });
+  assert.ok(tabs.matchesHold("https://bank.example/pay", g));
+  assert.ok(tabs.matchesHold("https://site.example/x?draft=1", g));
+  assert.ok(tabs.matchesHold(HELD, g), "the built-in pattern cannot be switched off");
+  assert.ok(!tabs.matchesHold("https://site.example/a.b", tabs.holdGlobs({ WSL_CDP_TAB_HOLD: "https://site.example/a?b" })), "only * is a wildcard");
+});
+
+test("store: a flag can only appear, and a claim is exclusive", (t) => {
+  const s = tabs.openStore(scratch(t), 9);
+  s.ensure();
+  s.create({ id: "AB12", owner: "sess-a", url: U }, T0);
+  s.mark("AB12", "driven", T0 + 1);
+  s.mark("AB12", "read", T0 + 2);
+  s.used("AB12", T0 + 3);
+  const r = s.get("AB12");
+  assert.equal(r.driven, true, "a later read cannot undo it");
+  assert.equal(r.read, true);
+  assert.equal(r.used, T0 + 3);
+  assert.equal(s.load().get("AB12").driven, true);
+  assert.equal(s.claim("AB12", T0), true);
+  assert.equal(s.claim("AB12", T0 + 5), false, "taken");
+  assert.equal(s.claim("AB12", T0 + 61), true, "a claim left by a killed process is taken over after a minute");
+  s.release("AB12");
+  s.drop("AB12");
+  assert.equal(s.get("AB12"), null);
+  assert.deepEqual(readdirSync(s.dir).filter((n) => n.startsWith("AB12")), []);
+  assert.throws(() => s.create({ id: "../x", owner: "a", url: U }, T0));
+});
+
+test("open: reading a page and opening it again later reuses the tab", async (t) => {
+  const { b, at } = await rig(t);
+  const first = await drive(["open", U], at(T0));
+  assert.equal(first.code, 0, first.stderr);
+  const id = idOf(first);
+  assert.equal(first.stdout, `${id}\t${U}\n`);
+  assert.equal((await drive(["text", id], at(T0 + 5))).code, 0);
+  const again = await drive(["open", U], at(T0 + 900));
+  assert.equal(again.stdout, `${id}\t${U}\n`, "the same one line a new tab would print");
+  assert.equal(b.tabs.length, 1);
+  assert.equal(b.find(id).reloads, 1, "reloaded, so the caller sees the page as it is now");
+  assert.ok(b.http.some((h) => h.path === `/json/activate/${id}`), "and brought to the front, like a new tab");
+});
+
+test("open: a tab that was driven is never reloaded", async (t) => {
+  const { b, at } = await rig(t);
+  const a = idOf(await drive(["open", U], at(T0)));
+  assert.equal((await drive(["eval", "1+1", a], at(T0 + 5))).code, 0);
+  await drive(["text", a], at(T0 + 6));
+  const second = idOf(await drive(["open", U], at(T0 + 7200)));
+  assert.notEqual(second, a);
+  assert.equal(b.tabs.length, 2);
+  assert.equal(b.sent(a, "Page.reload"), 0);
+});
+
+test("open: a held page is never reused, reloaded or swept", async (t) => {
+  const { b, at } = await rig(t);
+  const a = idOf(await drive(["open", HELD], at(T0)));
+  await drive(["text", a], at(T0 + 5));
+  const second = idOf(await drive(["open", HELD], at(T0 + 3600)));
+  assert.notEqual(second, a, "two opens with nothing but a read between still give two tabs");
+  assert.equal(b.sent(a, "Page.reload"), 0);
+  b.add("https://person.example/");
+  const sweep = await drive(["sweep", "--print"], at(T0 + 86400 * 30, { owner: null }));
+  assert.equal(sweep.code, 0, sweep.stderr);
+  assert.ok(b.find(a) && b.find(second), "thirty days on, both are still open");
+});
+
+test("open: a tab read a moment ago is not reloaded under whoever is reading it", async (t) => {
+  const { b, at } = await rig(t);
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", a], at(T0 + 1));
+  await drive(["text", a], at(T0 + 70));
+  const second = idOf(await drive(["open", U], at(T0 + 72)));
+  assert.notEqual(second, a, "last read two seconds ago");
+  assert.equal(b.sent(a, "Page.reload"), 0);
+});
+
+test("open --new always opens a tab, and reuse can be switched off", async (t) => {
+  const { b, at } = await rig(t);
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", a], at(T0 + 5));
+  assert.notEqual(idOf(await drive(["open", U, "--new"], at(T0 + 900))), a);
+  assert.notEqual(idOf(await drive(["open", U], at(T0 + 1800, { env: { WSL_CDP_TAB_REUSE: "0" } }))), a);
+  assert.equal(b.tabs.length, 3);
+});
+
+test("open: a caller with no session identity gets a new tab and leaves nothing on disk", async (t) => {
+  const { b, state, at } = await rig(t);
+  const a = idOf(await drive(["open", U], at(T0, { owner: null })));
+  await drive(["text", a], at(T0 + 5, { owner: null }));
+  await drive(["eval", "1", a], at(T0 + 6, { owner: null }));
+  const second = idOf(await drive(["open", U], at(T0 + 900, { owner: null })));
+  assert.notEqual(second, a);
+  assert.equal(b.tabs.length, 2);
+  assert.deepEqual(readdirSync(state), [], "no record, no directory");
+});
+
+test("open: one session never reuses another's tab", async (t) => {
+  const { b, at } = await rig(t);
+  const a = idOf(await drive(["open", U], at(T0, { owner: "sess-a" })));
+  await drive(["text", a], at(T0 + 5, { owner: "sess-a" }));
+  assert.notEqual(idOf(await drive(["open", U], at(T0 + 900, { owner: "sess-b" }))), a);
+  assert.equal(b.tabs.length, 2);
+});
+
+test("a record store that cannot be written costs nobody their tab", async (t) => {
+  const { b, state } = await rig(t);
+  // A state directory under a regular file fails for every user, root included.
+  writeFileSync(join(state, "file"), "");
+  const o = { port: b.port, state: join(state, "file", "nope") };
+  const first = await drive(["open", U], { ...o, now: T0 });
+  assert.equal(first.code, 0, first.stderr);
+  const a = idOf(first);
+  assert.equal(first.stdout, `${a}\t${U}\n`);
+  assert.equal((await drive(["text", a], { ...o, now: T0 + 5 })).code, 0);
+  assert.equal((await drive(["eval", "1", a], { ...o, now: T0 + 6 })).stdout, '"evaluated:1"\n');
+  const second = await drive(["open", U], { ...o, now: T0 + 900 });
+  assert.equal(second.code, 0);
+  assert.notEqual(idOf(second), a, "no record, so no reuse");
+  assert.equal((await drive(["sweep", "--print"], { ...o, now: T0 + 86400 * 9 })).code, 0);
+  assert.equal(b.tabs.length, 2, "and nothing is swept");
+});
+
+test("open: the browser refusing a tab is an error, not a silent success", async (t) => {
+  const { b, at } = await rig(t);
+  b.failNew(true);
+  const r = await drive(["open", U], at(T0));
+  assert.equal(r.code, 1);
+  assert.equal(r.stdout, "");
+});
+
+test("open: a session stacking tabs on one address is told so, on stderr only", async (t) => {
+  const { at } = await rig(t);
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["eval", "1", a], at(T0 + 5));
+  const r = await drive(["open", U], at(T0 + 900));
+  assert.equal(r.stdout, `${idOf(r)}\t${U}\n`, "stdout is still the one line");
+  assert.match(r.stderr, /already has 1 other tab on this address/);
+  assert.match(r.stderr, new RegExp(`wsl-cdp close ${a}`));
+});
+
+test("sweep: closes what is safe, logs it, and tells the next caller where the tab went", async (t) => {
+  const { b, state, at } = await rig(t);
+  const person = b.add("https://person.example/inbox");
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", a], at(T0 + 5));
+  const front = idOf(await drive(["open", "https://site.example/other"], at(T0 + 10)));
+
+  const dry = await drive(["sweep", "--dry-run"], at(T0 + 3600));
+  assert.match(dry.stdout, new RegExp(`would close\\t${a}\\tonly read`));
+  assert.ok(b.find(a), "a dry run closes nothing");
+
+  const r = await drive(["sweep", "--print"], at(T0 + 3600));
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`closed\\t${a}\\tonly read, unused for`));
+  assert.match(r.stderr, /closed 1 of 2 recorded tabs; 1 recorded and 1 unrecorded tab stay open/);
+  assert.equal(b.find(a), undefined);
+  assert.ok(b.find(person.id), "a tab with no record is never closed");
+  assert.ok(b.find(front), "nor the tab in front");
+
+  const log = readFileSync(join(state, "tabs.log"), "utf8");
+  assert.match(log, new RegExp(`closed\\t${a}\\tsess-a\\tonly read`));
+  const late = await drive(["text", a], at(T0 + 3700));
+  assert.equal(late.code, 1);
+  assert.match(late.stderr, new RegExp(`no tab ${a}: wsl-cdp closed it .* ago \\(only read`));
+  assert.match(late.stderr, new RegExp(`wsl-cdp open ${U}`));
+
+  await drive(["sweep", "--print"], at(T0 + 86400 * 60));
+  assert.ok(b.find(person.id), "sixty days on, the unrecorded tab is still there");
+});
+
+test("sweep: the tab showing in the window is kept, wherever it sits in the browser's list", async (t) => {
+  const { b, at } = await rig(t);
+  b.add("https://person.example/");
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", a], at(T0 + 5));
+  // A tab made in the background leads the list but is not the one showing.
+  const bg = b.add("https://site.example/background", { front: false });
+  assert.equal(b.ids()[0], bg.id);
+  assert.equal(b.showing(), a);
+  const r = await drive(["sweep", "--print"], at(T0 + 3600));
+  assert.equal(r.stdout, "", "nothing closed");
+  assert.ok(b.find(a), "a person may be looking at it");
+
+  // The same tab once the person has moved to another: closed, though it
+  // would be kept if the list's first entry were taken for the tab showing.
+  b.show(bg.id);
+  const again = idOf(await drive(["open", "https://site.example/third"], at(T0 + 3601)));
+  b.show(bg.id);
+  assert.equal(b.ids()[0], again);
+  const r2 = await drive(["sweep", "--print"], at(T0 + 3700));
+  assert.match(r2.stdout, new RegExp(`closed\\t${a}\\tonly read`));
+});
+
+test("sweep: a browser that does not say which tab is showing keeps the first one listed", async (t) => {
+  const { b, at } = await rig(t, { window: false });
+  b.add("https://person.example/");
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", a], at(T0 + 5));
+  assert.equal(b.ids()[0], a);
+  const r = await drive(["sweep", "--print"], at(T0 + 3600));
+  assert.equal(r.stdout, "", "first in the list: kept as the best guess");
+  b.add("https://person.example/2");
+  const r2 = await drive(["sweep", "--print"], at(T0 + 3600));
+  assert.match(r2.stdout, new RegExp(`closed\\t${a}\\tonly read`));
+});
+
+test("sweep: a tab that is being reloaded or closed right now is left alone", async (t) => {
+  const { b, state, at } = await rig(t);
+  b.add("https://person.example/");
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", a], at(T0 + 5));
+  b.add("https://person.example/2");
+  const s = tabs.openStore(state, b.port);
+  assert.equal(s.claim(a, T0 + 3600), true);
+  await drive(["sweep", "--print"], at(T0 + 3600));
+  assert.ok(b.find(a), "claimed by another call");
+  s.release(a);
+  await drive(["sweep", "--print"], at(T0 + 3600));
+  assert.equal(b.find(a), undefined);
+});
+
+test("sweep: runs by itself after an open, detached, at most once a minute", async (t) => {
+  const { b, state, at } = await rig(t);
+  b.add("https://person.example/");
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", a], at(T0 + 5));
+  const on = { env: { WSL_CDP_TAB_SWEEP: undefined } };
+  const r = await drive(["open", "https://site.example/other"], at(T0 + 3600, on));
+  assert.equal(r.stdout, `${idOf(r)}\thttps://site.example/other\n`, "the caller gets its line and nothing else");
+  for (let i = 0; i < 100 && b.find(a); i += 1) await new Promise((res) => setTimeout(res, 50));
+  assert.equal(b.find(a), undefined, "the idle read tab was closed behind it");
+  // A second open inside the minute starts no second sweep.
+  const c = idOf(await drive(["open", "https://site.example/third"], at(T0 + 3600 + 20, on)));
+  await drive(["text", c], at(T0 + 3600 + 21, on));
+  const stamp = join(state, "tabs", String(b.port), "sweep.stamp");
+  assert.ok(existsSync(stamp));
+});
+
+test("hold: a held tab is never swept", async (t) => {
+  const { b, at } = await rig(t);
+  b.add("https://person.example/");
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", a], at(T0 + 5));
+  b.add("https://person.example/2");
+  const h = await drive(["hold", a, "FFFF"], at(T0 + 10));
+  assert.match(h.stdout, new RegExp(`${a}\\theld`));
+  assert.match(h.stdout, /FFFF\tno record/);
+  await drive(["sweep", "--print"], at(T0 + 86400 * 30));
+  assert.ok(b.find(a));
+});
+
+test("read: prints the page from a background tab of its own and leaves nothing open", async (t) => {
+  const { b, state, at } = await rig(t);
+  const mine = b.add("https://person.example/typing");
+  const shot = join(state, "shot.png");
+  const r = await drive(["read", U, shot], at(T0, { env: { WSL_CDP_READ_SETTLE: "2" } }));
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, `text of ${U}\n`);
+  assert.equal(readFileSync(shot, "utf8"), "PNG");
+  assert.deepEqual(b.ids(), [mine.id], "the tab count is what it was");
+  const made = b.calls.find((c) => c.method === "Target.createTarget");
+  assert.equal(made.params.background, true, "never takes the front from the tab someone is typing in");
+  assert.ok(!b.http.some((h) => h.path.startsWith("/json/new")));
+  assert.equal(b.calls.filter((c) => c.method === "Emulation.setFocusEmulationEnabled").length, 1, "a background tab draws nothing without it");
+  assert.deepEqual(readdirSync(join(state, "tabs", String(b.port))).filter((n) => n.endsWith(".json")), [], "and no record is left");
+});
+
+test("read: a page that cannot be loaded is an error, and its tab is still closed", async (t) => {
+  const { b, at } = await rig(t);
+  b.add("https://person.example/");
+  const r = await drive(["read", "https://unreachable.example/"], at(T0));
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /could not load https:\/\/unreachable\.example\/: net::ERR_NAME_NOT_RESOLVED/);
+  assert.equal(b.tabs.length, 1);
+});
+
+test("page verbs do not change how a page sees itself", async (t) => {
+  const { b, at } = await rig(t);
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", a], at(T0 + 1));
+  await drive(["eval", "1", a], at(T0 + 2));
+  await drive(["screenshot", join(scratch(t), "s.png"), a], at(T0 + 3));
+  assert.equal(b.calls.filter((c) => c.method === "Emulation.setFocusEmulationEnabled").length, 0);
+});
+
+test("eval: page text that starts with dashes is still the expression", async (t) => {
+  const { b, at } = await rig(t);
+  const a = b.add(U).id;
+  const r = await drive(["eval", "--x", a], at(T0));
+  assert.equal(r.stdout, '"evaluated:--x"\n');
+});
+
+test("tabs --mine --long: a session sees its own tabs and what state each is in", async (t) => {
+  const { b, at } = await rig(t);
+  b.add("https://person.example/");
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["eval", "1", a], at(T0 + 5));
+  const h = idOf(await drive(["open", HELD], at(T0 + 6)));
+  const mine = await drive(["tabs", "--mine", "--long"], at(T0 + 120));
+  const rows = mine.stdout.trimEnd().split("\n").map((l) => l.split("\t"));
+  assert.deepEqual(rows.map((r) => r[0]).sort(), [a, h].sort());
+  assert.deepEqual(rows.find((r) => r[0] === a).slice(1, 4), ["sess-a", "mine", "driven"]);
+  assert.equal(rows.find((r) => r[0] === h)[3], "held");
+  const all = JSON.parse((await drive(["tabs", "--long", "--json"], at(T0 + 120, { owner: "sess-b" }))).stdout);
+  assert.equal(all.length, 3);
+  assert.equal(all.find((r) => r.id === a).state, "live");
+  assert.equal(all.filter((r) => r.owner === null).length, 1);
+  const none = await drive(["tabs", "--mine"], at(T0 + 120, { owner: null }));
+  assert.equal(none.code, 2);
+});
+
+// A real session's calls, replayed. The fixture is one contest session's
+// wsl-cdp calls on 2026-12-04 in order (addresses, tab ids and times replaced
+// by stand-ins): 52 opens, 122 reads, 22 drives and no closes, which left 38
+// of its tabs open in the shared browser. The sweep that `open` starts is run
+// here by hand after each open, since the detached one would race the count.
+test("replay: a real session's calls leave a fraction of the tabs they used to", async (t) => {
+  const events = JSON.parse(readFileSync(FIXTURE, "utf8"));
+  const opens = events.filter((e) => e.op === "open").length;
+  async function replay(env, sweep) {
+    const { b, at } = await rig(t);
+    b.add("https://person.example/");
+    const bound = new Map(); // fixture label -> tab id in this run
+    const unbound = []; // opens whose printed id the transcript did not show
+    let peak = 0;
+    let unknown = 0; // the transcript never showed which open this tab came from
+    let closed = 0; // the session came back to a tab the sweep had closed
+    for (const e of events) {
+      const o = at(T0 + e.t, { env });
+      if (e.op === "open") {
+        const id = idOf(await drive(["open", e.url], o));
+        if (e.tab) bound.set(e.tab, id);
+        else unbound.push(id);
+        if (sweep) await drive(["sweep"], o);
+      } else {
+        if (!bound.has(e.tab) && unbound.length) bound.set(e.tab, unbound.shift());
+        const id = bound.get(e.tab);
+        if (!id) {
+          unknown += 1;
+          continue;
+        }
+        if (!b.find(id)) {
+          closed += 1;
+          continue;
+        }
+        await drive(e.op === "drive" ? ["eval", "1", id] : ["text", id], o);
+      }
+      peak = Math.max(peak, b.tabs.length - 1);
+    }
+    const last = T0 + events[events.length - 1].t;
+    if (sweep) await drive(["sweep"], at(last + 1800, { env }));
+    return { end: b.tabs.length - 1, peak, unknown, closed };
+  }
+  const [before, after] = await Promise.all([replay({ WSL_CDP_TAB_REUSE: "0" }, false), replay({}, true)]);
+  t.diagnostic(`opens ${opens}; before: ${before.end} tabs left (peak ${before.peak}); after: ${after.end} left (peak ${after.peak}); calls that came back to a tab the sweep had closed: ${after.closed} of ${events.length - opens - after.unknown}`);
+  assert.equal(before.end, opens, "before: every open is a tab that stays");
+  assert.ok(after.end * 4 <= before.end, `after: at most a quarter are left (${after.end} of ${before.end})`);
+  assert.ok(after.peak * 2 <= before.peak, `and never more than half as many at once (${after.peak} against ${before.peak})`);
+});
