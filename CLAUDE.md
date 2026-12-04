@@ -45,7 +45,7 @@ Python packages: `uv pip install`, never pip. Python apps: `pipx install`. Node:
 
 ## Model Routing
 
-- Session model for judgment (planning, architecture, contested review, synthesis); delegate mechanical collection and fact-checking. Never lower effort to save tokens. The served model is what the statusline reports, not `CLAUDE_CODE_SUBAGENT_MODEL` (probe history: `harness/model-routing-forensics.md`).
+- Quick lookups and coupled edits stay inline. Delegate for parallel work, bulky evidence or fresh eyes. The lead judges and verifies the result. Never lower effort to save tokens. The statusline shows the served model, not `CLAUDE_CODE_SUBAGENT_MODEL` (`harness/model-routing-forensics.md`).
 - Workflow stage tiers: collect, sweep, verify and judge stages pin `model: 'sonnet'` (`haiku` only for trivial work); analyze and synthesize stay on the session model. A stage that only reads files named in its prompt runs as `lean-reader`, one that needs a read CLI as `lean-collector`, anything that edits, pushes or posts as general-purpose. Verifiers never get `effort: 'low'`; escalate only contested or design-level verdicts, a handful, never the fleet.
 - Workflow fan-out hygiene: hard-cap every data-driven fan-out (`.slice(N)` and schema `maxItems`), dedup findings at a barrier before spawning verifiers, batch related claims per verifier, and keep the verify fleet no larger than its producers (5 producers × an 8-cap = 40 verifiers is a bug). Mark `required` only the fields a later stage reads. Detail: `plugins/hov-stack/skills/agent-swarm/SKILL.md`.
 

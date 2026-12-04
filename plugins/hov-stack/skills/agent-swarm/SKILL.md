@@ -40,9 +40,9 @@ description: >-
   or scaling depth to a token budget. This is the beads-task-pool replacement — a real orchestration
   engine. Reach for it for comprehensive reviews (find → adversarially verify → synthesize), migrations
   (discover → transform → verify), and any "fan out N, verify each, synthesize" shape.
-- **Implementation** — delegate a change to a native general-purpose worker when it has a clear scope
-  and can be tested independently. Give the worker the current requirement and the checks to run;
-  the coordinator reviews the diff and runs the acceptance checks. If Codex is explicitly selected,
+- **Implementation** — a native general-purpose worker is an option for a scoped, independently
+  testable change. When delegating, the coordinator reviews the diff and runs the acceptance
+  checks on the integrated change. If Codex is explicitly selected,
   use `codex exec --cd <worktree>` for worktree edits; `/codex:rescue` writes in its launch directory.
 - **Retained background specialist (rare; Claude Code 2.1.224)** — only when a known later follow-up needs
   the same conversation context; normal Agent/Workflow fan-out remains the default. Launch a persistent
@@ -114,13 +114,13 @@ Full mechanism: `harness/gh-tracking-and-claims.md`.
 - **Pipeline, not barrier, by default.** Only force a `parallel` barrier when a stage genuinely needs all
   prior results at once (dedup across the full set, early-exit on zero, cross-item comparison). Otherwise
   `pipeline` — item A verifies while item B is still being reviewed.
-- **Worker brief schema.** Every packet handed to a worker carries labeled fields: GOAL, CONTEXT (why it
-  exists, what it must not assume), SCOPE (files or surface it owns), ACCEPTANCE, VERIFY (the exact suite
-  or command), TIMEBOX (dollars or minutes), FORBIDDEN, REPORT (the return shape, with a literal example
-  when parallel workers must agree on it), STANDING (what to do when blocked). TIMEBOX and FORBIDDEN are
-  never empty; the rest may be one line. Two parallel workers once shipped a writer storing objects and a
-  reader parsing epochs with both suites green because their packets never pinned the shape;
-  the dispatcher's child prompt used this schema until the dispatcher was retired.
+
+### Worker briefs
+
+Tell the worker what result you need, what it must preserve, and how to check it. Include a budget
+or stop condition when the task has one. If two workers share an interface, give both the same
+contract and check their changes together: a timestamp writer and reader must agree on the format,
+not just pass their separate tests.
 
 ## Cost routing (operationalizes CLAUDE.md)
 
@@ -180,6 +180,5 @@ The shape a big campaign skill (refactor, audit, migration, dead-code) routes th
 4. **Synthesize** — collect the survivors; dedup; a completeness-critic pass for what was missed.
 5. **Gate** — run the project's real tests + the lightest review tier that fits; never merge un-gated.
 
-Scale to the ask: a quick check → a few finders, single-vote verify. "Be comprehensive" → larger finder
-pool, 3–5-vote adversarial pass, synthesis. Log anything you cap (top-N, no-retry) — silent truncation
-reads as "covered everything" when it didn't.
+A quick check can stay inline. For broader coverage, split by independent questions or methods.
+Log anything you cap (top-N, no-retry) so a partial search isn't reported as complete.
