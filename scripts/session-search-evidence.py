@@ -1,0 +1,381 @@
+"""What a search hit shows beside its stored preview: the conversation's title, an excerpt of the
+matched block around the query's words, and how the conversation ended.
+
+Text rules and one bounded reader of store files. session-search.py supplies the index rows, the
+transcript parsers and the redaction, and decides what is printed. Nothing here prints, and no
+error raised here carries transcript text.
+"""
+
+from __future__ import annotations
+
+import collections
+import fcntl
+import os
+import re
+import selectors
+import subprocess
+import time
+from collections.abc import Iterable, Iterator
+
+WIDTH = 240  # characters of the matched block a hit shows
+SLACK = 24  # how far a cut may move to land on a space
+TITLE_CHARS = 100
+ENDING_CHARS = 200
+BLOCK_CAP = 1_000_000  # characters; a longer block keeps its stored preview
+LINE_CAP = 8 << 20  # bytes; a longer transcript line is not parsed
+BUDGET_MS = 750  # what one search may spend reading the archive for excerpts
+READERS = 4  # store files decoded at once
+WORDS_MAX = 32  # query words an excerpt is centred on
+CHUNK = 1 << 20
+
+TOKEN = re.compile(r"[^\W_]+")
+WORD = re.compile(r"(?:[^\W_]|\*)+")
+
+
+# ---- the query's words --------------------------------------------------------
+
+
+def query_words(query: str, upper_only: bool | None = None) -> list[str]:
+    """The words a hit is expected to hold: the query's terms and phrase words, lowercased, in order,
+    without operators and without anything under NOT or a leading "-".
+
+    It reads a query as the index does (session-index-backend.py's lex_query); the tests hold the two
+    to each other. `upper_only` is that file's SESSION_OPS_UPPERCASE_ONLY: lowercase and/or/not are words.
+    """
+    if upper_only is None:
+        upper_only = os.environ.get("SESSION_OPS_UPPERCASE_ONLY", "1") != "0"
+    words: list[str] = []
+    negated = [False]  # one entry per open group
+    pending = False  # a NOT waiting for the term, phrase or group it applies to
+
+    def take(found: Iterable[str]) -> None:
+        nonlocal pending
+        if not negated[-1] ^ pending:
+            for word in found:
+                if word not in words and len(words) < WORDS_MAX:
+                    words.append(word)
+        pending = False
+
+    i, n = 0, len(query)
+    while i < n:
+        c = query[i]
+        if c.isspace():
+            i += 1
+        elif c == "(":
+            negated.append(negated[-1] ^ pending)
+            pending = False
+            i += 1
+        elif c == ")":
+            if len(negated) > 1:
+                negated.pop()
+            i += 1
+        elif c == '"':
+            j = query.find('"', i + 1)
+            j = n if j < 0 else j
+            take(TOKEN.findall(query[i + 1 : j].lower()))
+            i = j + 1
+        elif (
+            c == "-"
+            and (i == 0 or query[i - 1].isspace() or query[i - 1] == "(")
+            and i + 1 < n
+            and (query[i + 1] in '"(*' or TOKEN.match(query, i + 1))
+        ):
+            pending = not pending
+            i += 1
+        else:
+            j = i
+            while j < n and not query[j].isspace() and query[j] not in '"()':
+                j += 1
+            run = query[i:j]
+            i = j
+            if run in ("AND", "OR", "NOT") or (
+                not upper_only and run.lower() in ("and", "or", "not")
+            ):
+                if run.upper() == "NOT":
+                    pending = not pending
+            else:
+                take(word for word in WORD.findall(run.lower()) if word.strip("*"))
+    return words
+
+
+def matcher(words: list[str]) -> re.Pattern[str] | None:
+    """One pattern that finds every whole token matching a query word. The number of the group that
+    matched, less one, is the word's place in `words`; a * in a word stands for any run of letters."""
+    if not words:
+        return None
+    parts = (
+        "(" + r"[^\W_]*".join(re.escape(piece) for piece in word.split("*")) + ")"
+        for word in words
+    )
+    return re.compile(
+        r"(?<![^\W_])(?:" + "|".join(parts) + r")(?![^\W_])", re.IGNORECASE
+    )
+
+
+# ---- the excerpt ----------------------------------------------------------------
+
+
+def best_window(occ: list[tuple[int, int, int]], width: int, nwords: int) -> tuple:
+    """(distinct words, first match, one past the last match) of the earliest `width`-character window
+    holding the most distinct query words. `occ` is (start, end, word) per match, in text order."""
+    best = (0, 0, 0)
+    counts = [0] * nwords
+    distinct = right = 0
+    for left in range(len(occ)):
+        if left and left - 1 < right:
+            word = occ[left - 1][2]
+            counts[word] -= 1
+            distinct -= counts[word] == 0
+        right = max(right, left)
+        limit = occ[left][0] + width
+        while right < len(occ) and occ[right][1] <= limit:
+            word = occ[right][2]
+            distinct += counts[word] == 0
+            counts[word] += 1
+            right += 1
+        if distinct > best[0]:
+            best = (distinct, left, right)
+            if distinct == nwords:
+                break
+    return best
+
+
+def _cut(text: str, lo: int, hi: int, keep_from: int, keep_to: int) -> str:
+    """text[lo:hi] on one line, each end moved up to SLACK characters to fall between words, never
+    into [keep_from, keep_to); "..." marks an end that is not the text's own."""
+    if lo and not text[lo - 1].isspace():
+        for at in range(lo, min(keep_from, lo + SLACK)):
+            if text[at].isspace():
+                lo = at + 1
+                break
+    if hi < len(text) and not text[hi].isspace():
+        for at in range(hi - 1, max(keep_to, hi - SLACK) - 1, -1):
+            if text[at].isspace():
+                hi = at
+                break
+    body = " ".join(text[lo:hi].split())
+    return ("... " if lo else "") + body + (" ..." if hi < len(text) else "")
+
+
+def excerpt(text: str, words: list[str], width: int = WIDTH) -> tuple[str, int]:
+    """(up to `width` characters of `text` around its densest run of distinct query words, how many
+    distinct query words the whole text holds). With none of them in it: the head of the text, 0.
+
+    It cuts and does not redact: give it text that is already safe to print, so a credential the
+    window's edge would have split is replaced whole before the edge is chosen.
+    """
+    pattern = matcher(words)
+    occ = (
+        [(found.start(), found.end(), found.lastindex - 1) for found in pattern.finditer(text)]
+        if pattern
+        else []
+    )
+    if not occ:
+        return _cut(text, 0, min(len(text), width), 0, 0), 0
+    distinct, left, right = best_window(occ, width, len(words))
+    if not distinct:  # every match is longer than the window: show the start of the first
+        left, right = 0, 1
+    start = occ[left][0]
+    end = min(occ[right - 1][1], start + width)
+    lo = max(0, start - (width - (end - start)) // 2)
+    hi = min(len(text), lo + width)
+    lo = max(0, hi - width)
+    return _cut(text, lo, hi, start, end), len({word for _, _, word in occ})
+
+
+# ---- the title and the ending ---------------------------------------------------
+
+# Lines that open a transcript without saying what it is about: harness tags, interruption and
+# continuation notices, a skill's preamble, rules and bare markup.
+WRAPPER = re.compile(
+    r"^\s*(?:<[^>]{1,80}>.*|\[Request interrupted.*|\[Workflow harness.*|Caveat:.*"
+    r"|This session is being continued.*|Base directory for this skill.*|#+\s*$|[-=*_`~\s]*)$",
+    re.IGNORECASE,
+)
+TAGGED = re.compile(r"<([a-zA-Z][\w-]{0,40})>(.*?)</\1>", re.DOTALL)
+# Tagged spans the harness wrote, not the person: dropped whole.
+SKIP_TAGS = frozenset(
+    {
+        "system-reminder",
+        "local-command-stdout",
+        "local-command-stderr",
+        "local-command-caveat",
+        "command-message",
+        "command-name",
+        "command-stdout",
+        "task-notification",
+        "user-prompt-submit-hook",
+        "environment_context",
+        "user_instructions",
+        "bash-stdout",
+        "bash-stderr",
+        "bash-input",
+    }
+)
+# Tagged spans that hold what was asked: read first.
+LIFT_TAGS = ("command-args", "user_query", "task")
+
+
+def meaningful_lines(text: str) -> Iterator[str]:
+    for tag, inner in TAGGED.findall(text):
+        if tag in LIFT_TAGS and inner.strip():
+            text = inner + "\n" + text
+            break
+    text = TAGGED.sub(
+        lambda found: "" if found.group(1) in SKIP_TAGS else found.group(0), text
+    )
+    for line in text.split("\n"):
+        line = " ".join(line.split())
+        if len(line) >= 8 and not WRAPPER.match(line) and TOKEN.search(line):
+            yield line.lstrip("#>*- ")
+
+
+def title_line(first: str | None, users: Iterable[str] = ()) -> str | None:
+    """The first line of the opening prompts that says what the conversation is about; None when no
+    line does. Give it text that is already safe to print."""
+    for text in (first or "", *users):
+        for line in meaningful_lines(text):
+            return line[:TITLE_CHARS]
+    return None
+
+
+def ending_line(last: str | None) -> str | None:
+    """How a transcript ended: the opening of its last assistant message. Give it safe text."""
+    if not last:
+        return None
+    return " ".join(meaningful_lines(last))[:ENDING_CHARS] or None
+
+
+def helper_file(file: str) -> bool:
+    """Is this the transcript of a helper (a subagent), not of the conversation that started it?"""
+    return "/subagents/" in file or file.rsplit("/", 1)[-1].startswith("agent-")
+
+
+# ---- lines out of store files ---------------------------------------------------
+
+
+class Lines:
+    """Cuts the wanted lines out of one decoded stream as its chunks arrive. It parses nothing and
+    keeps no line it was not asked for. Lines count from 1, as hit refs do."""
+
+    def __init__(self, wanted: Iterable[int], limit: int):
+        self.wanted = collections.deque(sorted({n for n in wanted if n > 0}))
+        self.left = limit  # decoded bytes the index has read: nothing past them is looked at
+        self.seen = 0  # line ends passed
+        self.part: bytearray | None = None  # the wanted line being collected
+
+    @property
+    def done(self) -> bool:
+        return not self.wanted or self.left <= 0
+
+    def feed(self, chunk: bytes) -> list[tuple[int, bytes | None]]:
+        """(line number, its bytes) for each wanted line this chunk completes; None for the bytes of
+        a line longer than LINE_CAP."""
+        out: list[tuple[int, bytes | None]] = []
+        chunk = chunk[: self.left]
+        self.left -= len(chunk)
+        pos = 0
+        while self.wanted and pos < len(chunk):
+            target = self.wanted[0]
+            if self.part is None:
+                skip = target - 1 - self.seen
+                if skip:
+                    count = chunk.count(b"\n", pos)
+                    if count < skip:
+                        self.seen += count
+                        return out
+                    pos = len(chunk) - len(chunk[pos:].split(b"\n", skip)[-1])
+                    self.seen += skip
+                self.part = bytearray()
+            end = chunk.find(b"\n", pos)
+            stop = len(chunk) if end < 0 else end
+            if len(self.part) + stop - pos > LINE_CAP:
+                # Still inside this line: the next wanted line counts its end like any other.
+                out.append((target, None))
+                self.wanted.popleft()
+                self.part = None
+                continue
+            self.part += chunk[pos:stop]
+            if end < 0:
+                return out
+            out.append((target, bytes(self.part)))
+            self.wanted.popleft()
+            self.part = None
+            self.seen += 1
+            pos = end + 1
+        return out
+
+
+def _stop(proc: subprocess.Popen) -> None:
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    if proc.stdout is not None:
+        proc.stdout.close()
+    proc.wait()
+
+
+def read_lines(
+    jobs: list[tuple[str, int, Iterable[int]]],
+    zstd: str,
+    deadline: float,
+    readers: int = READERS,
+) -> Iterator[tuple[int, int, bytes | None]]:
+    """Yield (job number, line number, the line's bytes) as each wanted line is cut from its store file.
+
+    A job is (store file, decoded bytes the index has read, wanted line numbers). At most `readers`
+    files are decoded at once, in job order. A line is yielded with None when it is longer than
+    LINE_CAP, and not yielded at all when its file cannot be opened or decoded, ends before the
+    line, or is still being read at `deadline` (time.monotonic seconds).
+
+    Every decoder is killed before this generator finishes, whether it runs out, is closed early or
+    fails: close it (contextlib.closing) when you stop reading it.
+    """
+    waiting = collections.deque(enumerate(jobs))
+    running: dict[int, subprocess.Popen] = {}
+    selector = selectors.DefaultSelector()
+    try:
+        while waiting or running:
+            wait = deadline - time.monotonic()
+            if wait <= 0:  # checked before a decoder is started, so a spent allowance starts none
+                return
+            while waiting and len(running) < readers:
+                number, (path, limit, wanted) = waiting.popleft()
+                lines = Lines(wanted, limit)
+                if lines.done:
+                    continue
+                try:
+                    with open(path, "rb") as fh:
+                        proc = subprocess.Popen(
+                            [zstd, "-dcq"],
+                            stdin=fh,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                        )
+                except OSError:
+                    continue
+                assert proc.stdout is not None
+                try:  # a larger pipe means fewer wakeups; Linux only, and never required
+                    fcntl.fcntl(proc.stdout, fcntl.F_SETPIPE_SZ, CHUNK)
+                except (AttributeError, OSError):
+                    pass
+                running[number] = proc
+                selector.register(proc.stdout, selectors.EVENT_READ, (number, lines))
+            if not running:
+                continue
+            for key, _ in selector.select(wait):
+                number, lines = key.data
+                try:
+                    chunk = os.read(key.fd, CHUNK)
+                except OSError:
+                    chunk = b""
+                for line, data in lines.feed(chunk):
+                    yield number, line, data
+                if not chunk or lines.done:
+                    selector.unregister(key.fileobj)
+                    _stop(running.pop(number))
+    finally:
+        for proc in running.values():
+            _stop(proc)
+        selector.close()
