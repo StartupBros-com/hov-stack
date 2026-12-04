@@ -824,8 +824,13 @@ page = draw(block('graph', `${longId}[Start] -> B\n${longId} -> C`));
 assert.deepEqual(page.page.problems, []);
 pictures(page, 1);
 assert.ok(page.html.includes('tabindex="0" role="region"'));
-page = draw(block('graph', `A[${'x'.repeat(73)}] -> B`));
-assert.ok(page.page.problems.some(p => p.includes('72 characters')));
+// A label has no length limit: a long one wraps 18 characters to a line and is drawn, not shown
+// as source text. 73 characters in one word make 5 lines; 208 characters of words make 12.
+page = draw(block('graph', `A[${'x'.repeat(73)}] -> B[${'a long label '.repeat(16).trim()}]`));
+assert.deepEqual(page.page.problems, []);
+assert.ok(!page.html.includes('data-lang="graph"'));
+assert.equal((page.html.match(/<text /g) || []).length, 17);
+pictures(page, 1);
 console.log('graph/media: rendering, fallback, local paths, CSP, nesting and lead accounting passed');
 pictures(draw(block('fold Proof','~~~graph\n'+graph+'\n~~~\n~~~media\n'+images+'\n~~~')), 0);
 pictures(draw(block('compare','Panel\n~~~graph\n'+graph+'\n~~~\n~~~media\n'+images+'\n~~~')), 3);

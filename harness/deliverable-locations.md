@@ -256,11 +256,17 @@ The numbers left in the renderer say how a part is drawn, not how long a page ma
 | Bound | Value | Past it |
 |---|---|---|
 | Characters in a `stats` big number | 12 | still drawn, but every number in its block shrinks to fit the longest; `--measure` names it |
-| A `graph` | 12 nodes, 18 edges, 72 characters a label | not drawn: its source shows as text; `--measure` names it |
+| A `graph` | 12 nodes, 18 edges | not drawn: its source shows as text; `--measure` names it |
 | Series in one chart | 4 | the rest are left out (the four colours were checked as a set); `--measure` names it |
 
 The page itself carries no note, so a plain open of such a page shows only the source or the
 four series: measure before opening.
+
+A graph label has no length limit: it wraps 18 characters to a line and its box grows taller.
+The 72-character limit it had until 2026-12-04 refused labels the layout could already draw.
+The node and edge limits stay because every box sits in one row or column: 12 boxes are
+already 2,666 pixels wide, so a bigger graph needs a layout that wraps into rows, not a
+higher number.
 
 The count measures length and where the answer sits, not whether a page worked for its reader.
 
@@ -419,7 +425,7 @@ The rule that decides whether it stays, declared on 2026-12-01 before the line w
 
 **Result, 2026-12-04: stopped at 7 of 10, and the budget removed.** The count stopped at 7
 qualifying pages, measured with the renderer at `f22d2c4` by `over_line_judge.py`, a read-only
-script outside the repo. Its first version missed one open; the fix was recorded on #1042.
+script outside the repo, deleted on 2026-12-04 once this result was recorded. Its first version missed one open; the fix was recorded on #1042.
 
 - 1 of 7 ended within the limits; 7 of 7 were opened no more than twice.
 - The six pages past a limit belonged to sessions no longer running, so at most 4 of 10 could
