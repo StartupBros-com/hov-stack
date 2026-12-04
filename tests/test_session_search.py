@@ -3790,6 +3790,9 @@ def credential_texts():
             PEM_BODY[:19],
         ),  # no END line: a cut preview
         ("the old token was " + github[:9], github[4:9]),  # a token cut at the end
+        # a URL cut at the end of a preview: inside its password, and right before its @
+        ("run it with postgres://app:" + DB_PASSWORD[:7], DB_PASSWORD[:7]),
+        ("run it with postgres://app:" + DB_PASSWORD, DB_PASSWORD),
     ]
     return out
 
@@ -3813,6 +3816,8 @@ class RedactionTests(unittest.TestCase):
             "skip the sk-learn step",
             "pwd",
             "see https://example.test/a:b@c",
+            "listening on http://localhost:8080",
+            "clone ssh://git@example.test:repo",
             "",
         ]
         for text in [t for t, _v in credential_texts()] + benign:
@@ -3822,6 +3827,28 @@ class RedactionTests(unittest.TestCase):
             S.redact("how do we rotate the heron signing key"),
             "how do we rotate the heron signing key",
         )
+
+    def test_a_url_cut_before_its_at_sign_loses_its_password_and_a_port_is_kept(self):
+        for shown in (DB_PASSWORD[:1], DB_PASSWORD[:7], DB_PASSWORD, "12345a", "123456"):
+            with self.subTest(cut_after=shown):
+                self.assertEqual(
+                    S.redact("run it with postgres://app:" + shown),
+                    "run it with postgres://app:<redacted>",
+                )
+        for text in (
+            "listening on http://localhost:8080",
+            "open http://localhost:80",
+            "see https://example.test:8443/a:b",
+            "clone ssh://git@example.test:repo",
+            "see https://example.test:",
+            # The price of leaving host:port alone: five digits or fewer stay as they are.
+            "run it with postgres://app:12345",
+            # Only the end of a text is a cut: the same words mid-text are left to the other rules.
+            "postgres://app:" + DB_PASSWORD[:7] + " was the old address",
+        ):
+            with self.subTest(kept=text):
+                self.assertEqual(S.redact(text), text)
+                self.assertEqual(S.apply_redactions(text), text)
 
     def test_papercuts_table_alone_leaks_a_key_block_cut_before_its_end(self):
         spec = importlib.util.spec_from_file_location(
@@ -3940,6 +3967,35 @@ class RedactedOutputTests(Case):
         first = next(h for h in hits if h["session"] == U1)
         cut = self.cli("show", first["ref"], "--context", "0", "--max-chars", "45")
         self.assertIn("ghp_<reda [...]", cut[1])  # the cut comes after redaction
+
+    def test_a_preview_cut_inside_a_urls_password_shows_none_of_it(self):
+        lead, start = "flamingo migration note ", "postgres://app:"
+        # The stored preview is a block's first 200 characters: pad so it ends 5 characters
+        # into the password, before the @ that the whole-URL rule needs.
+        pad = ("ab" * 100)[: 200 - len(lead) - len(start) - 5 - 1] + " "
+        url = f"{start}{DB_PASSWORD}@db.example.test:5432/app"
+        self.put("proj/" + U1 + ".jsonl", say(lead + pad + url + " is the address"))
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        raw = json.loads(self.cli("search", "flamingo", "--json", "--no-redact")[1])
+        self.assertTrue(  # the fixture cuts where it says
+            raw["hits"][0]["preview"].endswith(start + DB_PASSWORD[:5]), raw["hits"]
+        )
+        for args in (
+            [],
+            ["--json"],
+            ["--robot-format", "jsonl"],
+            ["--robot-format", "compact"],
+            ["--json", "--fields", "content"],
+            ["--json", "--group-by", "file"],
+            ["--json", "--max-content-length", "500"],
+        ):
+            with self.subTest(args=args):
+                code, out, err = self.cli("search", "flamingo", *args)
+                self.assertEqual(code, 0, err)
+                self.assertNotIn("app:" + DB_PASSWORD[:5], out)
+        shown = json.loads(self.cli("search", "flamingo", "--json")[1])["hits"][0]
+        self.assertTrue(shown["preview"].endswith(start + "<redacted>"), shown)
 
     def test_first_context_redacts_neighboring_lines(self):
         token = fake_secrets()["github"]
