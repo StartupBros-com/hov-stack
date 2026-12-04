@@ -55,7 +55,8 @@ Rows are `cell | cell | cell`, one per line. Start a row with `good:`, `bad:`, `
   ```graph        boxes and arrows     one edge per line: A[Fetch files] --> B[Check files], then B -> C.
                                        Reuse IDs to branch or join. Optional first line: flowchart LR
                                        (left to right, the default) or flowchart TD (top down).
-                                       No cycles; at most 12 nodes, 18 edges, 72 characters per label.
+                                       No cycles; at most 12 nodes and 18 edges. A long label wraps
+                                       onto more lines and its box grows taller.
                                        Wide graphs scroll (keyboard focusable). Other Mermaid syntax
                                        stays source text: use a mermaid fence to quote it unchanged.
   ```media        captioned files      images/first run.png | The warning before the fix
