@@ -4395,9 +4395,11 @@ class HitEvidenceTests(Case):
                     self.assertEqual(
                         (hit["title"], hit["ending"]), (f"the {word} count is ready", None)
                     )
-        # The block itself is whole in the archive: its excerpt is redacted, not dropped.
-        (whole,) = self.hits("postgres", "--group-by", "file")["hits"]
-        self.assertIn("postgres://app:<redacted>@db.example.test", whole["snippet"])
+        # The blocks themselves are whole in the archive: their excerpts are redacted, not dropped.
+        whole = self.hits("postgres", "--group-by", "file")["hits"]
+        self.assertEqual(len(whole), 2)
+        for hit in whole:
+            self.assertIn("postgres://app:<redacted>@db.example.test", hit["snippet"])
 
     def test_the_card_cuts_the_evidence_allows_for_are_the_cards_own(self):
         card = S.CARDS.Accumulator()
