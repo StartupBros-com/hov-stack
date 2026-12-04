@@ -3207,6 +3207,124 @@ class SearchTests(Case):
             (third["hits"], "next_cursor" in third), (whole["hits"][4:], False)
         )
 
+    def test_first_context_adds_show_to_the_selected_page_only(self):
+        self.fill()
+        search = ("search", "heron", "--limit", "1", "--offset", "1")
+        code, ordinary, err = self.cli(*search, "--json")
+        self.assertEqual(code, 0, err)
+        original = json.loads(ordinary)
+        hit = original["hits"][0]
+        code, passage, err = self.cli("show", hit["ref"], "--context", "1")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"> {hit['line']}:{hit['block']} ", passage)
+        code, combined, err = self.cli(*search, "--first-context", "1", "--json")
+        self.assertEqual(code, 0, err)
+        actual = json.loads(combined)
+        self.assertEqual(
+            actual.pop("first_passage"),
+            {
+                "ref": hit["ref"],
+                "block": hit["block"],
+                "text": passage,
+            },
+        )
+        self.assertEqual(actual, original)
+        code, plain, err = self.cli(*search)
+        self.assertEqual(code, 0, err)
+        code, both, err = self.cli(*search, "--first-context", "1")
+        self.assertEqual(
+            (code, both), (0, plain + "First matched passage:\n" + passage), err
+        )
+
+    def test_first_context_reads_version_and_block_even_with_minimal_fields(self):
+        key = U1 + ".jsonl"
+        self.put("proj/" + key, say("original osprey"))
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        self.put(
+            "proj/" + key,
+            say(
+                [
+                    {"type": "text", "text": "unmatched"},
+                    {"type": "text", "text": "second marten block"},
+                ],
+                who="assistant",
+            ),
+        )
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        for query, version, block in [("marten", 2, 1), ("osprey", 1, 0)]:
+            ref = claude_file(key, version) + ":1"
+            args = ("search", query, "--json", "--fields", "minimal")
+            code, out, err = self.cli(*args, "--first-context", "0")
+            self.assertEqual(code, 0, err)
+            got = json.loads(out)
+            passage = got.pop("first_passage")
+            self.assertEqual(got, json.loads(self.cli(*args)[1]))
+            self.assertEqual(
+                passage,
+                {
+                    "ref": ref,
+                    "block": block,
+                    "text": self.cli("show", ref, "--context", "0")[1],
+                },
+            )
+            self.assertIn(query, passage["text"])
+        # Parser no longer yields the second block: do not return the first one as evidence.
+        parse = S.PARSERS["claude"]
+        with mock.patch.dict(
+            S.PARSERS, {"claude": lambda record: list(parse(record))[:1]}
+        ):
+            code, out, _err = self.cli(
+                "search", "marten", "--json", "--first-context", "2"
+            )
+        self.assertEqual(code, 1)
+        result = json.loads(out)
+        self.assertEqual(result["hits"][0]["block"], 1)
+        self.assertIsNone(result["first_passage"])
+        self.assertIn("first_passage_error", result)
+
+    def test_first_context_empty_or_unavailable(self):
+        self.fill()
+        for fmt in ("json", "compact"):
+            code, out, err = self.cli(
+                "search", "absentword", "--robot-format", fmt, "--first-context", "2"
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(
+                (json.loads(out)["hits"], json.loads(out)["first_passage"]), ([], None)
+            )
+        original = self.cli("search", "vault helper", "--json")
+        # Replace the same native source, not a second file with the same basename.
+        self.store = os.path.join(self.tmp, "other-store")
+        self.put("proj-a/" + U1 + ".jsonl", lines("not the indexed passage", 10))
+        self.capture()
+        ref = json.loads(original[1])["hits"][0]["ref"]
+        self.assertIn("not the indexed passage", self.cli("show", ref)[1])
+        code, out, _err = self.cli(
+            "search", "vault helper", "--json", "--first-context", "1"
+        )
+        self.assertEqual(code, 1)
+        result = json.loads(out)
+        self.assertEqual(result["hits"], json.loads(original[1])["hits"])
+        self.assertIsNone(result["first_passage"])
+        self.assertNotIn("not the indexed passage", out)
+
+    def test_first_context_rejects_unsupported_combinations(self):
+        for flags in [
+            ("--no-redact",),
+            ("--robot-format", "sessions"),
+            ("--robot-format", "jsonl"),
+            ("--aggregate", "agent"),
+            ("--dry-run",),
+            ("--fields", "minimal"),
+        ]:
+            with (
+                self.subTest(flags=flags),
+                self.assertRaisesRegex(SystemExit, "--first-context"),
+            ):
+                self.cli("search", "heron", "--first-context", "2", *flags)
+
     def test_show_prints_the_transcript_around_a_hit(self):
         self.fill()
         ref = next(hit for hit in self.find("vault helper") if hit["session"] == U1)[
@@ -3646,6 +3764,22 @@ class RedactedOutputTests(Case):
         first = next(h for h in hits if h["session"] == U1)
         cut = self.cli("show", first["ref"], "--context", "0", "--max-chars", "45")
         self.assertIn("ghp_<reda [...]", cut[1])  # the cut comes after redaction
+
+    def test_first_context_redacts_neighboring_lines(self):
+        token = fake_secrets()["github"]
+        self.put(
+            "proj/" + U1 + ".jsonl",
+            say("private token: " + token) + say("needlepenguin"),
+        )
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        for flags in ([], ["--json"]):
+            code, out, err = self.cli(
+                "search", "needlepenguin", "--first-context", "1", *flags
+            )
+            self.assertEqual(code, 0, err)
+            self.assertNotIn(token, out)
+            self.assertIn("<redacted>", out)
 
     def test_a_leaked_token_is_still_found_and_no_redact_prints_it(self):
         github, _bearer, password, _key = self.fill()

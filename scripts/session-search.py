@@ -1961,7 +1961,15 @@ def aggregate(index: Index, args, flt: Filter, fields: list, expl: dict) -> dict
     }
 
 
-def search(index: Index, args) -> int:
+@dataclass
+class SearchPage:
+    result: dict
+    hits: list[dict]  # before --fields projection, for file names and source refs
+    offset: int
+    limit: int
+
+
+def search(index: Index, args, archive, store: str) -> int:
     deadline = time.monotonic() + args.timeout / 1000.0 if args.timeout else None
     index.timed_out = False
     index.card_fallback = False
@@ -1971,14 +1979,37 @@ def search(index: Index, args) -> int:
     index.db.set_progress_handler(
         lambda: int(deadline is not None and time.monotonic() >= deadline), 1000
     )
+    prefix = None
     try:
-        return search_snapshot(index, args, deadline)
+        page = search_snapshot(index, args, deadline)
+        if args.first_context is not None and page.hits:
+            # A partial page can survive a query timeout; this one primary-key
+            # lookup belongs to opening its result, not to ranking candidates.
+            index.db.set_progress_handler(None, 0)
+            prefix = index.db.execute(
+                "SELECT store_off,guard FROM streams WHERE file=?",
+                (page.hits[0]["file"],),
+            ).fetchone()
     finally:
         index.db.set_progress_handler(None, 0)
         index.db.execute("ROLLBACK")
+    # Don't hold the index snapshot while decompressing the archive or writing stdout.
+    code = 0
+    if args.first_context is not None:
+        passage = None
+        if page.hits:
+            passage = first_passage(
+                archive, store, page.hits[0], args.first_context, prefix
+            )
+            if passage is None:
+                page.result["first_passage_error"] = "first matched block unavailable"
+                code = 1
+        page.result["first_passage"] = passage
+    print_search_page(page, args)
+    return code
 
 
-def search_snapshot(index: Index, args, deadline: float | None) -> int:
+def search_snapshot(index: Index, args, deadline: float | None) -> SearchPage:
     started = time.monotonic()
     flt = Filter(args)
     payload = {}
@@ -2063,8 +2094,7 @@ def search_snapshot(index: Index, args, deadline: float | None) -> int:
             result["error"] = (
                 "file-card order unavailable; retry the search from its first page"
             )
-        print(json.dumps(result, indent=2))
-        return 0
+        return SearchPage(result, [], offset, limit)
     need = offset + limit + 1 if limit else 0
     everything = ordered_collect(index, args, flt, need, deadline)
     if (
@@ -2117,16 +2147,23 @@ def search_snapshot(index: Index, args, deadline: float | None) -> int:
             "wildcard_truncated": "wildcard_truncated"
             in (getattr(index, "last_stderr", "") or ""),
             "group_by": args.group_by,
-            "ranking_order": None
-            if result.get("ranking_unavailable")
-            else args._order,
+            "ranking_order": None if result.get("ranking_unavailable") else args._order,
         }
         if args.request_id:
             meta["request_id"] = args.request_id
         result["_meta"] = meta
+    return SearchPage(result, hits, offset, limit)
+
+
+def print_search_page(page: SearchPage, args) -> None:
+    result = page.result
+    if args.aggregate:
+        print(json.dumps(result, indent=2))
+        return
+    shaped = result["hits"]
     fmt = args.robot_format or ("json" if args.json else None)
     if fmt == "sessions":
-        for name in dict.fromkeys(h["file"] for h in hits):
+        for name in dict.fromkeys(h["file"] for h in page.hits):
             print(name)
     elif fmt == "jsonl":
         for h in shaped:
@@ -2141,24 +2178,31 @@ def search_snapshot(index: Index, args, deadline: float | None) -> int:
         print(json.dumps(result, separators=(",", ":")))
     else:
         if args.explain:
-            print("explanation: " + json.dumps(expl["parsed"]["structure"]))
-        if retry_of is not None:
             print(
-                f"no session holds every word of {json.dumps(retry_of)}; showing sessions with any of them"
+                "explanation: "
+                + json.dumps(result["explanation"]["parsed"]["structure"])
             )
-        if not hits:
+        if "or_retry_of" in result:
+            print(
+                f"no session holds every word of {json.dumps(result['or_retry_of'])}; showing sessions with any of them"
+            )
+        if not shaped:
             print("no match")
         for number, hit in enumerate(shaped, 1):
             print(
-                f"{number + offset}. {hit['agent']} {hit['session']}  {hit['last_active'] or '-'}  {hit['workspace'] or '-'}"
+                f"{number + page.offset}. {hit['agent']} {hit['session']}  {hit['last_active'] or '-'}  {hit['workspace'] or '-'}"
             )
             print(f"   {hit['ref']}")
             print("   " + " ".join(hit["preview"].split())[:200])
-        if more:
-            print(f"more: --offset {offset + limit}")
-        if index.timed_out or result.get("ranking_unavailable"):
+        if "next_cursor" in result:
+            print(f"more: --offset {page.offset + page.limit}")
+        if "error" in result:
             print(result["error"])
-    return 0
+        if "first_passage_error" in result:
+            print(result["first_passage_error"])
+        if result.get("first_passage"):
+            print("First matched passage:")
+            print(result["first_passage"]["text"], end="")
 
 
 def shape_hit(hit: dict, args, expl, mark=None) -> dict:
@@ -2209,8 +2253,46 @@ def dry_run(backend: str, args) -> int:
     return 0
 
 
-def show(archive, store: str, args) -> int:
-    file, _, line_text = args.ref.rpartition(":")
+SHOW_MAX_CHARS = 4000
+
+
+def first_passage(archive, store, hit, context, prefix) -> dict | None:
+    """Only publish the buffered passage if its indexed source and matched block survived."""
+    if prefix is None:
+        log("the first match is no longer in the index")
+        return None
+    with io.StringIO() as buf:
+        try:
+            code = show(
+                archive,
+                store,
+                hit["ref"],
+                context=context,
+                out=buf,
+                required_block=hit["block"],
+                prefix=prefix,
+            )
+        except (archive.StoreError, OSError, sqlite3.Error) as error:
+            log(f"cannot open the first matched passage: {error}")
+            return None
+        if code:
+            return None
+        return {"ref": hit["ref"], "block": hit["block"], "text": buf.getvalue()}
+
+
+def show(
+    archive,
+    store: str,
+    ref: str,
+    *,
+    context: int,
+    max_chars: int = SHOW_MAX_CHARS,
+    no_redact: bool = False,
+    out=None,
+    required_block: int | None = None,
+    prefix: tuple[int, bytes] | None = None,
+) -> int:
+    file, _, line_text = ref.rpartition(":")
     if not file or not line_text.isdigit():
         raise SystemExit("session-search: show wants a hit's ref, <agent>/<key>:<line>")
     target = int(line_text)
@@ -2234,7 +2316,16 @@ def show(archive, store: str, args) -> int:
         if stream is None or stream.broken:
             log(f"the archive holds no {file}")
             return 1
-        low, high = max(1, target - args.context), target + args.context
+        if prefix is not None:
+            offset, guard = prefix
+            if (
+                stream.store_bytes < offset
+                or guard_of(reader.stream_path(stream), offset) != guard
+            ):
+                log("the archive no longer matches the indexed source")
+                return 1
+        low, high = max(1, target - context), target + context
+        saw_target = required_block is None
         number, last_ts, carry = 0, 0, b""
         for chunk in reader.read(stream):
             lines = (carry + chunk).split(b"\n")
@@ -2242,7 +2333,7 @@ def show(archive, store: str, args) -> int:
             for line in lines:
                 number += 1
                 if number > high:
-                    return 0
+                    return 0 if saw_target else 1
                 if base_agent(agent) == "claude" and line.startswith(
                     b'{"type":"api-request'
                 ):
@@ -2259,21 +2350,23 @@ def show(archive, store: str, args) -> int:
                 for block, (role, kind, text) in enumerate(
                     PARSERS[base_agent(agent)](record)
                 ):
-                    if not args.no_redact:
+                    if not no_redact:
                         text = redact(text)
+                    if number == target and block == required_block:
+                        saw_target = True
                     mark = ">" if number == target else " "
                     print(
-                        f"{mark} {number}:{block} {kind} {role} {iso(last_ts) or '-'}"
+                        f"{mark} {number}:{block} {kind} {role} {iso(last_ts) or '-'}",
+                        file=out,
                     )
                     print(
-                        text
-                        if len(text) <= args.max_chars
-                        else text[: args.max_chars] + " [...]"
+                        text if len(text) <= max_chars else text[:max_chars] + " [...]",
+                        file=out,
                     )
-                    print()
+                    print(file=out)
     finally:
         reader.close()
-    return 0
+    return 0 if saw_target else 1
 
 
 def status(archive, store: str, index: Index) -> dict:
@@ -2391,6 +2484,13 @@ def build_parser() -> argparse.ArgumentParser:
     find = sub.add_parser("search", help="the best-matching sessions for a query")
     find.add_argument("query")
     find.add_argument(
+        "--first-context",
+        type=int,
+        choices=(0, 1, 2),
+        metavar="N",
+        help="open the first returned hit with N surrounding lines (0–2; redacted text or JSON)",
+    )
+    find.add_argument(
         "--limit", type=int, default=None, help="hits to print (default 10; 0: all)"
     )
     find.add_argument(
@@ -2504,7 +2604,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--context", type=int, default=2, help="transcript lines before and after"
     )
     view.add_argument(
-        "--max-chars", type=int, default=4000, help="characters printed per block"
+        "--max-chars",
+        type=int,
+        default=SHOW_MAX_CHARS,
+        help="characters printed per block",
     )
     view.add_argument(
         "--no-redact",
@@ -2542,7 +2645,28 @@ def main(argv: list | None = None) -> int:
     folder = args.index or default_index()
     backend = args.backend or os.environ.get("SESSION_SEARCH_BACKEND") or BACKEND_SCRIPT
     if args.command == "show":
-        return show(archive, store, args)
+        return show(
+            archive,
+            store,
+            args.ref,
+            context=args.context,
+            max_chars=args.max_chars,
+            no_redact=args.no_redact,
+        )
+    if (
+        args.command == "search"
+        and args.first_context is not None
+        and (
+            args.aggregate
+            or args.dry_run
+            or args.no_redact
+            or args.robot_format in ("sessions", "jsonl")
+            or (args.fields and not (args.json or args.robot_format))
+        )
+    ):
+        raise SystemExit(
+            "session-search: --first-context requires an ordinary redacted text or JSON-object search"
+        )
     if args.command == "search" and args.dry_run:
         return dry_run(backend, args)
     if args.command != "index":
@@ -2553,7 +2677,7 @@ def main(argv: list | None = None) -> int:
             return 1
         try:
             if args.command == "search":
-                return search(index, args)
+                return search(index, args, archive, store)
             report = status(archive, store, index)
             if args.json:
                 print(json.dumps(report, sort_keys=True))
