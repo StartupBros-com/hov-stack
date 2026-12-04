@@ -625,8 +625,6 @@ class McpCase(HovFixture):
         self.assertNotIn("boss", lines[1])
         self.assertEqual(text.count("</hov-mail>"), 1)
 
-    # ------------------------------------------------------------ notify as a Codex UserPromptSubmit hook (0.1.23)
-
     @staticmethod
     def codex_input(session_id="019a0000-0000-7000-8000-00000000c0de"):
         # the fields Codex 0.174 serializes for a UserPromptSubmit hook (codex-rs/hooks/src/events/user_prompt_submit.rs)
