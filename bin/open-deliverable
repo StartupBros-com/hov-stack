@@ -7,7 +7,7 @@
 #   --print    resolve the branch and URL, print them, launch nothing
 #   --raw      hand a Markdown file to the browser as it is, without rendering it
 #   --measure  open nothing; print what a reader of the page faces (the "page:" line below).
-#              Run it before opening: every open is a tab the operator has to look at
+#              Run it before opening to catch a part that did not draw
 #   --kit      list the ready-made page parts (big numbers, bars, a trend line, steps,
 #              side-by-side panels, a fold). A .md page built from them opens as designed HTML
 #
@@ -17,14 +17,13 @@
 # to delete. Every other file and every URL opens unchanged.
 #
 # --measure says what a reader of a local .md or .html page faces, in one line:
-#   page: 412 words, 3 pictures, 22 words before the first one (within budget)
-# The budget is a page read in about two minutes: at most 700 words showing, the answer within
-# the first 60, a picture once the page passes 350 words, tables of at most 5 columns and 12
-# rows. Text inside a fold is not counted. A page past the budget gets one "  over:" line per
-# limit and two lines on how to fix it. An open adds one line of its own for a page past the
-# budget or with a block that needs a fix, naming what is wrong and these two commands, and
-# nothing for any other page; the page is open either way. DELIVERABLE_MEASURE=1 prints the
-# whole count after every open instead, DELIVERABLE_MEASURE=0 prints nothing after any.
+#   page: 412 words, 3 pictures, 22 words before the first one
+# Text inside a fold is not counted with the rest; it is added as "N more words folded". In a
+# hand-written page that is text inside a <details> element, and a chart drawn from styled
+# boxes counts as a picture once its wrapper is a <figure> or carries role="img". The line is
+# facts, not a verdict: a page has no word budget. A part that could not be drawn as written
+# gets a "  fix:" line under it. An open prints its launch line and nothing more;
+# DELIVERABLE_MEASURE=1 prints the count after every open of a local page as well.
 #
 # Exit codes: 0 launched (or printed with --print, --measure or --kit), 2 usage / missing file,
 #             3 no viewer on this host (headless or SSH, or the only launcher failed): the path
@@ -50,10 +49,10 @@ root=$(cd -P "$(dirname "$self")/.." 2>/dev/null && pwd)
 
 print_only=0
 raw=0
-measure=over # after an open: "over" speaks only for a page past the budget, "all" for every page
+measure=0 # 1: print the count after every open of a local page
 measure_only=0
 [ "${DELIVERABLE_RAW:-0}" = 1 ] && raw=1
-case ${DELIVERABLE_MEASURE:-} in 1) measure=all ;; 0) measure=off ;; esac
+[ "${DELIVERABLE_MEASURE:-0}" = 1 ] && measure=1
 while [ $# -gt 0 ]; do
   case $1 in
     --print) print_only=1; shift ;;
@@ -62,7 +61,7 @@ while [ $# -gt 0 ]; do
     --kit)
       [ -f "$root/lib/deliverable-blocks.txt" ] || { echo "open-deliverable: the block list is not installed beside this script" >&2; exit 2; }
       cat "$root/lib/deliverable-blocks.txt"; exit 0 ;;
-    -h|--help) sed -n '2,41p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -71,58 +70,25 @@ target=${1:-}
 
 is_page() { case $1 in *.[mM][dD]|*.[mM][aA][rR][kK][dD][oO][wW][nN]|*.[hH][tT][mM]|*.[hH][tT][mM][lL]) return 0 ;; esac; return 1; }
 
-# Print what a reader of the page faces and, when it is past a limit, how to fix it. Prints
-# nothing without node or the renderer: measuring never fails an open. $2 is "opened" when
-# the page was just launched. What the limits rest on, how this line was tested and why an
-# open speaks only for a page past them: harness/deliverable-locations.md, "Page blocks and
-# the measured line".
+# Print what a reader of the page faces, and a line for each part that needs a fix. Prints
+# nothing without node or the renderer: measuring never fails an open. What the count rests on,
+# and why an open prints nothing more by default: harness/deliverable-locations.md, "Page blocks
+# and the measured line".
 measure_page() {
   local out
   command -v node >/dev/null 2>&1 && [ -f "$root/lib/deliverable-render.js" ] || return 0
   out=$(cd / && node "$root/lib/deliverable-render.js" --measure "$1" 2>/dev/null) || return 0
-  [ -n "$out" ] || return 0
-  printf '%s\n' "$out"
-  case $out in *"(within budget)"*) return 0 ;; esac
-  echo "The operator reads a page in about two minutes: the answer first, pictures over paragraphs, long evidence in a fold or a linked file. No fact has to go: move it."
-  case $1 in
-    *.[hH][tT][mM]|*.[hH][tT][mM][lL])
-      echo "In a hand-written page, text inside a <details> element is folded and not counted, and a chart drawn from styled boxes counts as a picture once its wrapper is a <figure> or carries role=\"img\". \`open-deliverable --kit\` lists ready-made parts for a page written as Markdown, if rewriting is quicker than trimming." ;;
-    *)
-      echo "\`open-deliverable --kit\` lists ready-made parts (big numbers, bars, a trend line, steps, side-by-side panels, a fold) that you write as short Markdown blocks." ;;
-  esac
-  [ "${2:-}" = opened ] && echo "It is open as it is. To replace it, fix the page and run this again."
+  [ -z "$out" ] || printf '%s\n' "$out"
   return 0
 }
 
-# The one line an open adds for a page past the budget or with a block that needs a fix: what is
-# wrong, and the two commands that say how to fix it. Prints nothing for any other page, or
-# without node or the renderer. A session that never read the help still runs this command to
-# show its page, so this is where it hears the budget.
-#
-# The page is already open when this runs, and a caller may wait only seconds for the command to
-# return (design-rails' decide.mjs waits five, then opens the page a second time). So a file
-# over 20 MB is not read at all, and the renderer stops measuring any page after a second and a
-# half and says nothing about it.
-over_line() {
-  local past bytes
-  command -v node >/dev/null 2>&1 && [ -f "$root/lib/deliverable-render.js" ] || return 0
-  bytes=$(wc -c < "$1" 2>/dev/null) || return 0
-  [ "${bytes:-0}" -le 20000000 ] || return 0
-  past=$(cd / && node "$root/lib/deliverable-render.js" --over "$1" 2>/dev/null) || return 0
-  [ -n "$past" ] || return 0
-  printf '%s. It is open as it is. `open-deliverable --measure %q` says how to fix it; `open-deliverable --kit` lists ready-made parts.\n' "$past" "$1"
-}
-
-# Every successful launch ends here: the line callers already read, then that one line for a
-# page that needs it, or the whole count for every page under DELIVERABLE_MEASURE=1. Only a
-# regular file is measured: reading a named pipe would keep this command waiting for ever.
+# Every successful launch ends here: the line callers already read, then, under
+# DELIVERABLE_MEASURE=1, the count for a local page. Only a regular file is measured: reading a
+# named pipe would keep this command waiting for ever.
 launched() {
   echo "$1"
-  if [ "$kind" = file ] && [ -f "$src" ] && is_page "$src"; then
-    case $measure in
-      all) measure_page "$src" opened ;;
-      over) over_line "$src" ;;
-    esac
+  if [ "$measure" = 1 ] && [ "$kind" = file ] && [ -f "$src" ] && is_page "$src"; then
+    measure_page "$src"
   fi
   exit 0
 }
