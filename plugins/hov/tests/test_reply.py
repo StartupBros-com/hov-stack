@@ -89,12 +89,44 @@ class ReplyCase(HovFixture):
         receipt = json.loads(self.hov("receipt", root["ids"][0], "--json").stdout)
         self.assertEqual((receipt["reply_count"], receipt["replies"]), (0, []))
 
+    def test_a_receipt_counts_mail_back_to_the_sender_and_never_another_recipients(self):
+        # one send to two names is one thread: each receipt counts what its own recipient sent back, never the other's
+        out = self.sent("send", "--as", "ceo", "--to", "alpha", "--to", "beta", "question")
+        to = {self.row(mid)[2]: mid for mid in out["ids"]}
+        from_beta = self.sent("reply", "--as", "beta", to["beta"], "beta answers")["ids"][0]
+
+        def replies(mid):
+            receipt = json.loads(self.hov("receipt", mid, "--json").stdout)
+            self.assertEqual(receipt["reply_count"], len(receipt["replies"]))
+            return [r["id"] for r in receipt["replies"]]
+
+        self.assertEqual((replies(to["alpha"]), replies(to["beta"])), ([], [from_beta]))
+        self.assertIn("Replies in the thread: none.", self.hov("receipt", to["alpha"]).stdout)
+        text = self.hov("receipt", to["beta"]).stdout
+        self.assertIn("A reply says what its writer made of the message.", text)
+        self.assertNotIn("the recipient made of it", text)  # the writer is named on the line above; who it is, is not claimed
+        # nor is mail in the thread that is not addressed to the sender an answer to the sender: a third session
+        # writing to the recipient, and the sender writing again under a new name
+        self.hov("send", "--as", "gamma", "--to", "alpha", "--thread", out["thread"], "a third session, to the recipient")
+        self.hov("send", "--as", "ceo-renamed", "--to", "alpha", "--thread", out["thread"], "the sender, renamed")
+        self.assertEqual(replies(to["alpha"]), [])
+        # the recipient's own answer counts, whatever else the thread holds
+        from_alpha = self.sent("reply", "--as", "alpha", to["alpha"], "alpha answers")["ids"][0]
+        self.assertEqual((replies(to["alpha"]), replies(to["beta"])), ([from_alpha], [from_beta]))
+
     def test_an_answer_under_another_name_is_still_an_answer_in_the_thread(self):
         # mail to a session by its title, answered under its 8-character id: joined on the thread, never on a name
         root = self.sent("send", "--as", "ceo", "--to", "alpha", "question")
         out = self.sent("reply", "--as", "aaaaaaaa", root["ids"][0], "answered under the id")
         receipt = json.loads(self.hov("receipt", root["ids"][0], "--json").stdout)
         self.assertEqual([(r["id"], r["from"]) for r in receipt["replies"]], [(out["ids"][0], "testhost:aaaaaaaa")])
+        # and it stays counted when the sender then writes to that other name; what that name answers next
+        # belongs to the message it was then sent
+        thanks = self.sent("reply", "--as", "ceo", out["ids"][0], "thanks")["ids"][0]
+        again = self.sent("reply", "--as", "aaaaaaaa", thanks, "any time")["ids"][0]
+        for mid, want in ((root["ids"][0], out["ids"][0]), (thanks, again)):
+            receipt = json.loads(self.hov("receipt", mid, "--json").stdout)
+            self.assertEqual([r["id"] for r in receipt["replies"]], [want])
 
     def test_a_reply_to_a_broadcast_goes_to_its_sender_only(self):
         self.hov("whoami", "--as", "alpha")  # around before the broadcast, so it is alpha's mail

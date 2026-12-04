@@ -54,14 +54,15 @@ IMPORTANCE = ("low", "normal", "high", "urgent")
 # so two sessions trading status notes have nothing prompting either to answer.
 NO_REPLY_KIND, NO_REPLY_IMPORTANCE = "status", "low"
 # Why a peer refused a row, as the wire's nack carries it and `receipt` reports it (0.1.21). A peer may give any
-# reason, so one is capped when stored and shown as peer text; REFUSAL_TEXT explains the ones hov itself gives.
+# reason, so one is capped when stored and always shown as the reason given; for the ones hov itself gives,
+# REFUSAL_TEXT adds what hov means by that word, worded as hov's use of it and not as a finding about the message.
 FOREIGN_SOURCE, TOO_LARGE = "foreign-source", "too-large"
 REASON_CAP = 80
 REFUSAL_TEXT = {
-    FOREIGN_SOURCE: "it names another host as its sender, and a hub takes from a host only mail that host wrote",
-    "spoof": "it names the receiving host as its own sender",
-    TOO_LARGE: "it is too large for one wire line",
-    "store-refused": "the receiving mailbox could not store it",
+    FOREIGN_SOURCE: "a message names another host as its sender; a hub takes from a host only mail that host wrote",
+    "spoof": "a message names the receiving host as its own sender",
+    TOO_LARGE: "a message is too large for one wire line",
+    "store-refused": "the receiving mailbox could not store a message",
 }
 BODY_CAP = 4000
 AGENTS_CMD_DEFAULT = "claude agents --json"
@@ -164,7 +165,7 @@ def ident_error(v: object, kind: str) -> str | None:
 def shown(v: object, cap: int = 200) -> str:
     """A stored identity field as hook text: anything the validator refuses becomes '?'."""
     s = str(v)
-    return "".join("?" if (c < " " or c == "\x7f" or c in "<>") else c for c in s)[:cap]
+    return "".join("?" if (c < " " or c == "\x7f" or c in "<>" or "\ud800" <= c <= "\udfff") else c for c in s)[:cap]
 
 
 # The count block is pushed into a session's context before its model has asked for anything, so a sender must
@@ -174,9 +175,9 @@ def shown(v: object, cap: int = 200) -> str:
 # The cost: a Claude Code session is named by its title, and a title is words with spaces, so a titled session
 # is '?' in every count block it is named in (its host still shows, and `hov inbox` names it). A token can still
 # spell a slug such as do-this-now; it sits in a name slot inside the frame the skill calls untrusted peer text.
-# The host half goes through the same rule: it is what a linked peer asserts, validated at the link to a slug of
-# at most 64 characters, and a stored value from before validation is a sentence at worst, so it is a token or
-# '?' here like the name.
+# The host half goes through the same rule: it is what a linked peer asserts. The link checks only that it is
+# text of 1 to 64 characters with no ':' or '*' and no space at either end, so it can be a sentence, and it is a
+# token or '?' here like the name.
 BRIEF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}\Z")
 SENDERS_SHOWN = 5
 
@@ -1002,7 +1003,7 @@ def receipt(mid: str) -> dict | None:
 
     How far it travelled (`transport`, `hops`, with the reason a peer gave for a refusal), what this host's own
     delivery did with it (`delivery`: a count shown, its body shown, a session woken; direct local mail only), whether
-    its reader read it (`read`), and who else has written in its thread since (`replies`). Read-only and without an
+    its reader read it (`read`), and the later mail in its thread that came back to its sender (`replies`). Read-only and without an
     identity: nothing is marked read and no first contact is recorded. The first six keys are 0.1.19's.
     """
     if not db_path().exists():
@@ -1030,12 +1031,23 @@ def receipt(mid: str) -> dict | None:
                 first = con.execute(f"SELECT MIN(ts) FROM {table} WHERE {cond}msg_id=?", (mid,)).fetchone()[0]
                 if first is not None:
                     delivery.append({"what": what, "at": iso(first)})
-        # Rule: the answer is a message in the thread. Anyone but the sender who wrote in it after this message.
-        others = con.execute(
-            "SELECT id, from_host, from_name, kind, ts FROM messages WHERE thread_id=? AND rowid>?"
-            " AND NOT (from_host=? AND from_name=?) ORDER BY rowid",
-            (msg["thread_id"], msg["rid"], msg["from_host"], msg["from_name"]),
-        ).fetchall()
+        # Rule: the answer is a message in the thread. A reply to this message is later mail in its thread, addressed
+        # to its sender, from the name it was sent to or from a name its sender had not by then written to separately
+        # in that thread. Joined on the thread, never on the name alone: a session answers under its title or under
+        # its 8-character id. A name the sender wrote to separately (one `send` to two names is one thread) has a
+        # message and a receipt of its own.
+        # One pass over the thread in the order its rows were stored, so the cost grows with the thread and not with
+        # its square: `written_to` is the set of names the sender has written to separately up to the row in hand.
+        sender, addressee = (msg["from_host"], msg["from_name"]), (msg["to_host"], msg["to_name"])
+        written_to: set[tuple[str, str]] = set()
+        others = []
+        for r in con.execute("SELECT rowid AS rid, id, from_host, from_name, to_host, to_name, kind, ts FROM messages"
+                             " WHERE thread_id=? ORDER BY rowid", (msg["thread_id"],)):
+            src, dst = (r["from_host"], r["from_name"]), (r["to_host"], r["to_name"])
+            if src == sender:
+                written_to.add(dst)  # the message itself adds only its own addressee, whose answers count regardless
+            elif r["rid"] > msg["rid"] and dst == sender and (src == addressee or src not in written_to):
+                others.append(r)
         return {"id": mid, "thread": msg["thread_id"], "to": f"{msg['to_host']}:{msg['to_name']}",
                 "transport": t["transport"], "read": t["read"], "hops": t["hops"],
                 "sent": iso(msg["ts"]), "read_at": iso(t["read_at"]) if t["read_at"] is not None else None,
@@ -1075,15 +1087,17 @@ def cmd_receipt(a: argparse.Namespace) -> int:
     if r["read"] == "recorded":
         read = f"destination mailbox recorded a read at {r['read_at']}"
     elif r["read"] == "not_recorded":
-        read = "no destination read recorded" + (f", {ago} after it was sent" if ago else "")
+        read = "no destination read recorded" + (f" in the {ago} since it was sent" if ago else "")
     else:
         read = "unknown on this host"
     print(f"Transport: {TRANSPORT_TEXT[r['transport']]}. Read: {read}.")
     for hop in r["hops"]:
         why = ""
         if "reason" in hop:
-            # the reason is the peer's word: explained when it is one hov gives, shown as peer text otherwise
-            why = f" ({REFUSAL_TEXT.get(hop['reason']) or 'reason given: ' + shown(hop['reason'], REASON_CAP)})"
+            # the reason is the word that was given, by the peer or by this host's own size check; what hov means by
+            # one of its own words follows it, so a peer's word is never printed as this host's finding
+            means = REFUSAL_TEXT.get(hop["reason"])
+            why = f" (reason given: {shown(hop['reason'], REASON_CAP)}" + (f"; hov gives it when {means}" if means else "") + ")"
         print(f"  {shown(hop['peer'])}: {hop['state']}{why}")
     if r["delivery"]:
         print("Delivery on this host: " + "; ".join(f"{DELIVERY_TEXT[d['what']]} at {d['at']}" for d in r["delivery"]) + ".")
@@ -1091,7 +1105,7 @@ def cmd_receipt(a: argparse.Namespace) -> int:
         last = r["replies"][-1]
         print(f"Replies in the thread: {r['reply_count']}, the latest {shown(last['id'])} from {shown(last['from'])} at {last['at']}."
               f" Read: {hov_cmd()} thread {shlex.quote(shown(r['thread']))}")
-        print("This host reports mailbox records, not understanding. The replies are the record of what the recipient made of it.")
+        print("This host reports mailbox records, not understanding. A reply says what its writer made of the message.")
     else:
         print("Replies in the thread: none. That says nothing either way: a recipient may act on a message, or decline it, without replying.")
         print("This host reports mailbox records, not understanding.")
@@ -2871,7 +2885,7 @@ MCP_TOOLS: list[McpTool] = [
      "description": "Every message in a thread, oldest first, given the thread id or any message id in it.",
      "inputSchema": _obj({"id": _s(200)}, ["id"])},
     {"name": "receipt", "title": "Check a sent message",
-     "description": "Look up the exact ID of a message sent from this host. Reports how far it travelled (with the reason a host gave for refusing it), what this host's delivery did with it, whether a read is recorded, and who has replied in its thread. Mailbox records, not understanding. No message text or broadcast reader identities.",
+     "description": "Look up the exact ID of a message sent from this host. Reports how far it travelled (with the reason a host gave for refusing it), what this host's delivery did with it, whether a read is recorded, and the later mail in its thread that came back to its sender. Mailbox records, not understanding. No message text or broadcast reader identities.",
      "inputSchema": _obj({"id": _s(200)}, ["id"])},
     {"name": "search", "title": "Search mail",
      "description": "Full-text search over subjects and bodies (SQLite FTS5 query syntax), best match first.",
@@ -3187,6 +3201,11 @@ SSH_OPTS = (
     "-o", "ControlMaster=no", "-o", "ControlPath=none",
 )
 LINE_CAP = 4 * 1024 * 1024
+# A frame hov writes nests two levels (a row inside a `msg` frame; `meta` crosses as text). A line nested deeper than
+# this cap is junk: skipped, not refused, since past the parser's own limit there is no id to refuse it by.
+# The cap is far under any interpreter's recursion limit, so no later repr, str or json.dumps of a peer's value can
+# exceed that limit: JSON that json.loads accepts can still be too deep for those, and the depths differ by version.
+DEPTH_CAP = 32
 BATCH = 200
 INFLIGHT_CAP = 1000
 RESEND_AFTER_MS = 30_000
@@ -3203,6 +3222,7 @@ def _env_number(name: str, default: float, floor: float) -> float:
 
 
 def encodable(s: str) -> bool:
+    """False for text no file can hold: half of a surrogate pair, which a JSON "\\ud800" escape yields."""
     try:
         s.encode("utf-8")
         return True
@@ -3217,6 +3237,17 @@ def encode_line(obj: dict) -> bytes | None:
     except (ValueError, UnicodeError):
         return None
     return data if len(data) <= LINE_CAP else None
+
+
+def too_deep(obj: object) -> bool:
+    """True when a parsed JSON value nests objects and arrays more than DEPTH_CAP levels. Walks level by level."""
+    level = [obj]
+    for _ in range(DEPTH_CAP):
+        level = [c for v in level if isinstance(v, (dict, list)) for c in (v.values() if isinstance(v, dict) else v)
+                 if isinstance(c, (dict, list))]
+        if not level:
+            return False
+    return True
 
 
 def coerce_msg(m: object) -> tuple[tuple | None, str | None]:
@@ -3273,6 +3304,10 @@ class Wire:
         self.peer_role: str | None = None
         self.q: queue.Queue = queue.Queue()
         self.inflight: dict[str, int] = {}
+        # ids this connection handed the peer and has no answer for yet. An ack or nack counts only for one of these,
+        # and once: a peer cannot mark a row it was never offered, and a second answer cannot rewrite the first.
+        # Unlike `inflight` it does not expire, so an answer slower than RESEND_AFTER_MS still counts
+        self.handed: set[str] = set()
         self.self_idle = False
         self.peer_idle = False
         self.started = self.last_rx = self.last_tx = now_ms()
@@ -3386,9 +3421,9 @@ class Wire:
             return False
         try:
             obj = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: nesting past what this interpreter's parser takes
             obj = None
-        if not isinstance(obj, dict):
+        if not isinstance(obj, dict) or too_deep(obj):
             # before hello: login banners, shell noise, a runtime manager's warnings; after it: logged and skipped
             log(f"{self.tag} peer={self.peer or '?'} skipped-junk via={self.via} line={line[:200]!r}")
             return False
@@ -3417,7 +3452,8 @@ class Wire:
 
     def on_hello(self, obj: dict) -> None:
         host, proto, role = obj.get("host"), obj.get("proto"), obj.get("role") or "leaf"
-        if not isinstance(host, str) or not 1 <= len(host) <= 64 or ":" in host or "*" in host or host != host.strip():
+        if (not isinstance(host, str) or not 1 <= len(host) <= 64 or ":" in host or "*" in host or host != host.strip()
+                or not encodable(host)):
             self.fail("bad-hello", f"host={host!r}")
             return
         if proto != PROTO:
@@ -3476,13 +3512,15 @@ class Wire:
             if not self.send(frame):
                 return
             self.inflight[r["id"]] = ts
+            self.handed.add(r["id"])
 
     def on_msg(self, m: object) -> None:
         row, err = coerce_msg(m)
         if row is None:
             mid = m.get("id") if isinstance(m, dict) else None
             log(f"{self.tag} peer={self.peer} nack id={mid!r} reason={err}")
-            self.send({"t": "nack", "id": mid if isinstance(mid, str) else None, "reason": err})
+            # an id that cannot be written back (half a surrogate pair) is left out: the refusal still goes, the link stays
+            self.send({"t": "nack", "id": mid if isinstance(mid, str) and encodable(mid) else None, "reason": err})
             return
         if self.me in (row[2], row[3]):
             # origin_host and from_host are what the peer asserts; a row claiming this host as its source never
@@ -3525,22 +3563,24 @@ class Wire:
         log(f"{self.tag} in id={row[0]} peer={self.peer} from={row[3]}:{row[4]} to={row[5]}:{row[6]} new={cur.rowcount == 1}")
 
     def on_ack(self, mid: object, nack_reason: str | None) -> None:
-        if not isinstance(mid, str) or not mid:
-            return
+        if not isinstance(mid, str) or mid not in self.handed:
+            return  # not an answer to a row this connection handed over, or a second answer for one already answered
+        self.handed.discard(mid)
         self.inflight.pop(mid, None)
         ts = now_ms()
+        # the reason is the peer's text: filtered and capped once, for the table and for the log alike
+        reason = shown(nack_reason, REASON_CAP) if nack_reason else None
         with self.con:
             self.con.execute(
                 "INSERT OR IGNORE INTO relay_log(msg_id, peer, direction, ts) VALUES (?,?,?,?)",
-                (mid, self.peer, "nack" if nack_reason else "out", ts),
+                (mid, self.peer, "nack" if reason else "out", ts),
             )
-            if nack_reason:
+            if reason:
                 # kept beside the mark so `receipt` can say why; the first answer stands, as relay_log's does
-                self.con.execute("INSERT OR IGNORE INTO refusals(msg_id, peer, reason, ts) VALUES (?,?,?,?)",
-                                 (mid, self.peer, shown(nack_reason, REASON_CAP), ts))
+                self.con.execute("INSERT OR IGNORE INTO refusals(msg_id, peer, reason, ts) VALUES (?,?,?,?)", (mid, self.peer, reason, ts))
             self.con.execute("UPDATE peers SET last_ack=?, last_seen=? WHERE host=?", (ts, ts, self.peer))
-        if nack_reason:
-            log(f"{self.tag} out-rejected id={mid} peer={self.peer} reason={nack_reason}")
+        if reason:
+            log(f"{self.tag} out-rejected id={mid} peer={self.peer} reason={reason}")
         else:
             log(f"{self.tag} out id={mid} peer={self.peer}")
 
@@ -3691,7 +3731,7 @@ def build_parser() -> argparse.ArgumentParser:
                               "entry per recipient that was restarted or that the mail waits for.")
     s.add_argument("--to", action="append", required=True, help="name | host:name | host:* | *  (repeatable); a session also answers to its 8-character id")
     s.add_argument("--subject", default="")
-    s.add_argument("--thread", default=None, help="thread id to reply into")
+    s.add_argument("--thread", default=None, help="thread id to write into (to answer a message: hov reply MESSAGE_ID)")
     s.add_argument("--kind", choices=KINDS, default="note")
     s.add_argument("--importance", choices=IMPORTANCE, default="normal")
     s.add_argument("--as", dest="as_name", default=None, help="sender name override")

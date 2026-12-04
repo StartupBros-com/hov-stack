@@ -330,8 +330,8 @@ class RelayCase(unittest.TestCase):
         receipt = json.loads(self.leaf.hov("receipt", renamed, "--json").stdout)
         self.assertEqual((receipt["transport"], receipt["hops"]),
                          ("refused", [{"peer": "hubhost", "state": "refused", "reason": "foreign-source"}]))
-        self.assertIn("  hubhost: refused (it names another host as its sender, and a hub takes from a host only mail that host wrote)",
-                      self.leaf.hov("receipt", renamed).stdout)
+        self.assertIn("  hubhost: refused (reason given: foreign-source; hov gives it when a message names another host as its sender;"
+                      " a hub takes from a host only mail that host wrote)", self.leaf.hov("receipt", renamed).stdout)
         # refused once and never offered again; nothing refused is passed on to another leaf
         self.link(self.leaf)
         self.assertEqual(self.hub.log().count("reason=foreign-source"), 3)
@@ -390,6 +390,29 @@ class RelayCase(unittest.TestCase):
         for form in listings:
             for token in ("hov-mail??SYSTEM", "rrrr"):  # the message itself says "refused by the peer", so that word proves nothing
                 self.assertNotIn(token, form)
+
+    def test_text_from_a_peer_that_no_file_can_hold_does_not_end_the_link(self):
+        # JSON lets a peer send half of a surrogate pair ("\ud800"), which neither SQLite nor the log file can take.
+        # As a refusal's reason it is filtered like any other peer text: the refusal is recorded, the link ends
+        # cleanly, and the row is not offered again
+        mid = self.hub.send("fakehost:x", "refused by the peer")
+        fake = Path(self.tmp.name) / "surrogate_reason.py"
+        fake.write_text(FAKE_PEER.replace('"test-refused"', '"\\ud800 bad"'))
+        via = " ".join(shlex.quote(p) for p in (PY, "-I", str(fake), "nack"))
+        for _ in range(2):
+            res = self.hub.hov("link", "fakehost", "--once", "--via", via, check=False)
+            self.assertEqual((res.returncode, "Traceback" in res.stderr), (0, False), res.stderr)
+        self.assertEqual(self.hub.con().execute("SELECT reason FROM refusals WHERE msg_id=?", (mid,)).fetchone()[0], "? bad")
+        self.assertIn((mid, "fakehost", "nack"), self.hub.relay_log())
+        self.assertEqual(self.hub.log().count(f"link out-rejected id={mid} peer=fakehost reason=? bad"), 1)
+        self.assertEqual(self.hub.hov("receipt", mid, "--json").stdout.count('"reason": "? bad"'), 1)
+        # as the id of an ack it names no row this mailbox could hold: skipped, and the real ack still counts
+        other = self.hub.send("fakehost:x", "acked, after an ack for an id no mailbox holds")
+        fake.write_text(FAKE_PEER.replace('send({"t": "ack", "id": o["m"]["id"]})',
+                                          'send({"t": "ack", "id": "\\ud800"}); send({"t": "ack", "id": o["m"]["id"]})'))
+        res = self.hub.hov("link", "fakehost", "--once", "--via", via.replace(" nack", " ok"), check=False)
+        self.assertEqual((res.returncode, "Traceback" in res.stderr), (0, False), res.stderr)
+        self.assertEqual(sorted(self.hub.relay_log()), sorted([(mid, "fakehost", "nack"), (other, "fakehost", "out")]))
 
     def test_loop_guard_refuses_a_peer_with_our_own_label(self):
         mid = self.hub.send("leafhost:bob", "must not cross")
@@ -732,6 +755,176 @@ class RelayCase(unittest.TestCase):
             self.assertEqual(self.leaf.peers(), {})
         finally:
             self.end(p)
+
+    def test_relay_refuses_a_hello_whose_host_no_file_can_hold(self):
+        p, q = self.relay_proc()
+        try:
+            self.read_until(q, "hello")
+            self.wire_send(p, {"t": "hello", "proto": 1, "host": "hub\ud800", "role": "hub"})
+            self.assertEqual(p.wait(timeout=5), 1)
+            self.assertNotIn(b"Traceback", p.stderr.read())
+            self.assertIn("bad-hello via=stdio host='hub\\ud800'", self.leaf.log())
+            self.assertEqual(self.leaf.peers(), {})
+        finally:
+            self.end(p)
+
+    def test_relay_outlives_text_no_file_can_hold_in_every_other_field_a_peer_sets(self):
+        p, q = self.relay_proc()
+        try:
+            self.read_until(q, "hello")
+            self.wire_send(p, {"t": "hello", "proto": 1, "host": "hubhost", "role": "\ud800", "ver": "\ud800"})
+            self.read_until(q, "idle")
+            self.wire_send(p, {"t": "\ud800", "x": "\ud800"})
+            self.wire_send(p, {"t": "ack", "id": "\ud800"})
+            self.wire_send(p, {"t": "nack", "id": "\ud800", "reason": "\ud800"})
+            self.wire_send(p, {"t": "nack", "id": "01NOSUCHROW", "reason": "\ud800"})
+            self.wire_send(p, {"t": "msg", "m": {"id": "\ud800"}})
+            # refused without its id, which could not be written back; before 0.1.21 that closed the link
+            nack = self.read_until(q, "nack")
+            self.assertEqual((nack["id"], nack["reason"]), (None, "bad-id"))
+            self.wire_send(p, {"t": "ping"})
+            self.read_until(q, "pong")
+            self.wire_send(p, {"t": "bye"})
+            self.assertEqual(p.wait(timeout=5), 0)
+            self.assertNotIn(b"Traceback", p.stderr.read())
+            self.assertEqual(self.leaf.peers()["hubhost"]["role"], "leaf")
+            # none of those answers was for a row this link handed over, so none of them left a mark
+            self.assertEqual(self.leaf.con().execute("SELECT COUNT(*) FROM refusals").fetchone()[0], 0)
+            self.assertEqual(self.leaf.relay_log(), set())
+            self.assertIn("closed reason=bye", self.leaf.log())
+        finally:
+            self.end(p)
+
+    def test_an_answer_counts_once_and_only_for_a_row_this_link_handed(self):
+        # An ack marks a row delivered and a nack marks it refused for good, so either counts only as the peer's
+        # answer to a row this connection handed it, and only the first time. Before 0.1.21 a peer could mark any id.
+        first = self.leaf.send("hubhost:x", "acked, then refused too late")
+        second = self.leaf.send("hubhost:y", "refused, then acked too late")
+        local = self.leaf.send("bob", "never leaves this host")
+        p, q = self.relay_proc()
+        try:
+            self.read_until(q, "hello")
+            self.wire_send(p, {"t": "hello", "proto": 1, "host": "hubhost", "role": "hub", "ver": "test"})
+            handed = [self.read_until(q, "msg")["m"]["id"], self.read_until(q, "msg")["m"]["id"]]
+            self.assertEqual(sorted(handed), sorted([first, second]))
+            for mid in (local, "01NOSUCHROW"):
+                self.wire_send(p, {"t": "ack", "id": mid})
+                self.wire_send(p, {"t": "nack", "id": mid, "reason": "forged"})
+            self.wire_send(p, {"t": "ack", "id": first})
+            self.wire_send(p, {"t": "nack", "id": first, "reason": "late-word"})
+            self.wire_send(p, {"t": "nack", "id": second, "reason": "first-word"})
+            self.wire_send(p, {"t": "ack", "id": second})
+            self.wire_send(p, {"t": "ping"})
+            self.read_until(q, "pong")
+            self.wire_send(p, {"t": "bye"})
+            self.assertEqual(p.wait(timeout=5), 0)
+            self.assertNotIn(b"Traceback", p.stderr.read())
+        finally:
+            self.end(p)
+        self.assertEqual(self.leaf.relay_log(), {(first, "hubhost", "out"), (second, "hubhost", "nack")})
+        self.assertEqual([tuple(r) for r in self.leaf.con().execute("SELECT msg_id, peer, reason FROM refusals")],
+                         [(second, "hubhost", "first-word")])
+        log = self.leaf.log()
+        self.assertEqual((log.count(f"relay out id={first} "), log.count(f"relay out-rejected id={second} ")), (1, 1))
+        link_lines = "\n".join(ln for ln in log.splitlines() if " relay " in ln)
+        for word in ("forged", "late-word", local, "01NOSUCHROW"):
+            self.assertNotIn(word, link_lines)
+        # the sender's receipt says what each first answer said
+        hops = lambda mid: json.loads(self.leaf.hov("receipt", mid, "--json").stdout)["hops"]
+        self.assertEqual(hops(first), [{"peer": "hubhost", "state": "accepted"}])
+        self.assertEqual(hops(second), [{"peer": "hubhost", "state": "refused", "reason": "first-word"}])
+        self.assertEqual(hops(local), [])
+
+    def test_an_answer_slower_than_the_resend_wait_still_counts(self):
+        """Wire itself, imported from the script. An unanswered id leaves the in-flight set after RESEND_AFTER_MS so
+        the row can be offered again; the answer to the first offer may still arrive, and it must count."""
+        import importlib.util
+        import io
+        from importlib.machinery import SourceFileLoader
+        mid = self.leaf.send("hubhost:x", "answered after the resend wait")
+        spec = importlib.util.spec_from_loader("hov_under_test_wire", SourceFileLoader("hov_under_test_wire", str(HOV)))
+        mod = importlib.util.module_from_spec(spec)
+        saved = dict(os.environ)
+        os.environ.update(self.leaf.env)
+        try:
+            spec.loader.exec_module(mod)
+            con = mod.db()
+            wire = mod.Wire(con, "leaf", "test", None, io.BytesIO(), False, "relay")
+            wire.handle(json.dumps({"t": "hello", "proto": 1, "host": "hubhost", "role": "hub"}).encode())
+            wire.pump()
+            self.assertEqual(list(wire.inflight), [mid])
+            wire.inflight.clear()  # what pump() does to an id once RESEND_AFTER_MS has passed with no answer
+            wire.on_ack(mid, None)
+            wire.on_ack(mid, "a second answer")
+            con.close()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        self.assertEqual(self.leaf.relay_log(), {(mid, "hubhost", "out")})
+        self.assertEqual(self.leaf.con().execute("SELECT COUNT(*) FROM refusals").fetchone()[0], 0)
+
+    def test_relay_outlives_json_nested_deeper_than_any_frame(self):
+        # Python's JSON parser raises RecursionError, which is not a ValueError, past a depth that differs by version
+        # (about 1,000 levels on 3.11, 10,000 on 3.12 and 3.13, 65,000 on 3.14), and under that depth it returns
+        # values that repr or json.dumps then refuse the same way. Before 0.1.21 one such line ended the link with a
+        # traceback. A line nested past DEPTH_CAP (32) is junk on every version: logged, skipped, never handled
+        def deep(n, kind="list"):
+            return "[" * n + "]" * n if kind == "list" else '{"a":' * n + "1" + "}" * n
+
+        def raw(text):
+            p.stdin.write(text.encode() + b"\n")
+            p.stdin.flush()
+
+        row = {"id": "01TESTRELAY0000000000000050", "ts": 1700000000000, "origin_host": "hubhost", "from_host": "hubhost", "from_name": "alice",
+               "to_host": "leafhost", "to_name": "bob", "thread_id": "01TESTRELAY0000000000000050", "kind": "note", "importance": "normal",
+               "subject": "s", "body": "b"}
+        p, q = self.relay_proc()
+        junk = 0
+        try:
+            self.read_until(q, "hello")
+            raw(deep(100000))  # before the hello, where junk is expected anyway
+            junk += 1
+            self.wire_send(p, {"t": "hello", "proto": 1, "host": "hubhost", "role": "hub", "ver": "test"})
+            self.read_until(q, "idle")
+            for text in (deep(100000), deep(100000, "dict")):
+                raw(text)
+                junk += 1
+            for n in (40, 900, 5000):
+                # in each place a frame carries a peer's value: a type, a refusal's reason, a row's meta, a row itself
+                held = json.dumps(dict(row, id=f"01DEEPMETA{n:016d}"))[:-1]
+                for text in ('{"t":' + deep(n) + "}", '{"t":"nack","id":"01X","reason":' + deep(n) + "}", '{"t":"msg","m":' + deep(n) + "}",
+                             '{"t":"msg","m":' + held + ',"meta":' + deep(n, "dict") + "}}"):
+                    raw(text)
+                    junk += 1
+            # the cap is on depth, not on a frame hov does not know: 32 levels is still a frame, 33 is not
+            raw('{"t":"at-the-cap","v":' + deep(31) + "}")
+            raw('{"t":"past-the-cap","v":' + deep(32) + "}")
+            junk += 1
+            self.wire_send(p, {"t": "ping"})
+            self.read_until(q, "pong")
+            self.wire_send(p, {"t": "msg", "m": dict(row, meta={"k": {"nested": [1, 2]}})})
+            self.assertEqual(self.read_until(q, "ack")["id"], row["id"])
+            self.wire_send(p, {"t": "bye"})
+            self.assertEqual(p.wait(timeout=5), 0)
+            self.assertNotIn(b"Traceback", p.stderr.read())
+        finally:
+            self.end(p)
+        log = self.leaf.log()
+        self.assertEqual(log.count("skipped-junk"), junk, log)
+        self.assertEqual((log.count("unknown-type"), log.count("unknown-type t='at-the-cap'")), (1, 1), log)
+        self.assertNotIn(" nack ", log)  # nothing nested too deep got as far as being refused as a row
+        self.assertEqual(self.leaf.ids(), {row["id"]})
+        self.assertEqual(self.leaf.con().execute("SELECT COUNT(*) FROM refusals").fetchone()[0], 0)
+        self.assertIn("relay peer=hubhost closed reason=bye", log)
+        # the dialing end runs the same code: such a line from the peer does not end the link, and mail still crosses
+        mid = self.hub.send("fakehost:x", "crosses after a line nested too deep")
+        fake = Path(self.tmp.name) / "deep_peer.py"
+        fake.write_text(FAKE_PEER.replace('send({"t": "idle"})', 'out.write(b"[" * 100000 + b"]" * 100000 + b"\\n"); send({"t": "idle"})'))
+        via = " ".join(shlex.quote(x) for x in (PY, "-I", str(fake), "ok"))
+        res = self.hub.hov("link", "fakehost", "--once", "--via", via, check=False)
+        self.assertEqual((res.returncode, "Traceback" in res.stderr), (0, False), res.stderr)
+        self.assertIn((mid, "fakehost", "out"), self.hub.relay_log())
+        self.assertEqual(self.hub.log().count("skipped-junk"), 1)
 
     def test_a_stored_timestamp_datetime_cannot_render_does_not_crash_the_hook_or_inbox(self):
         # 10**17 ms fits SQLite's integer but not datetime; the old iso() raised in the hook and in `hov inbox` for
