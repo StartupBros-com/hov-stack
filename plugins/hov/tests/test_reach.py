@@ -667,6 +667,10 @@ class ReachCase(HovFixture):
         out = self.hov("inbox", "--as", "alpha").stdout
         last = out.rstrip("\n").splitlines()[-1]
         self.assertTrue(last.startswith("You are testhost:alpha. Reply: "), out)
-        self.assertTrue(last.endswith(f" send --to 'testhost:a sender with spaces' --thread {sent['thread']} \"text\""), out)
+        self.assertTrue(last.endswith(f" reply {sent['ids'][0]} \"text\""), out)
+        # the printed command, run as printed, lands in the thread and goes to the sender whose name has spaces
+        again = json.loads(self.hov("reply", "--as", "alpha", sent["ids"][0], "--json", "an answer").stdout)
+        self.assertEqual(again["thread"], sent["thread"])
+        self.assertIn("an answer", self.hov("inbox", "--as", "a sender with spaces").stdout)
         self.hov("send", "--as", "ceo", "--to", "beta", "--kind", "status", "fyi")
         self.assertNotIn("Reply:", self.hov("inbox", "--as", "beta").stdout)

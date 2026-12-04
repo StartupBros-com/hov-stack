@@ -28,7 +28,7 @@ from test_hov import HOV, SID_A, HovFixture
 NODE = shutil.which("node")
 EXT = HOV.parents[1] / "omp" / "hov-mail.ts"
 VERSION = (HOV.parents[1] / "VERSION").read_text().strip()
-TOOLS = ["whoami", "inbox", "send", "thread", "receipt", "search", "ls"]
+TOOLS = ["whoami", "inbox", "send", "reply", "thread", "receipt", "search", "ls"]
 BODY = "body-text-that-must-never-be-injected-7f3a"
 
 
@@ -119,7 +119,7 @@ class McpCase(HovFixture):
 
     # ------------------------------------------------------------ MCP: protocol
 
-    def test_initialize_names_the_server_and_lists_seven_tools(self):
+    def test_initialize_names_the_server_and_lists_its_tools(self):
         r, _ = self.results(rpc(2, "tools/list"))
         init = r[1]["result"]
         self.assertEqual(init["protocolVersion"], "2025-06-18")
@@ -313,28 +313,64 @@ class McpCase(HovFixture):
         self.assertEqual(json.loads(text), payload)
         return payload, res.stdout
 
+    def stamp(self, sql, *args):
+        """One stored millisecond instant, as `receipt` prints it."""
+        ms = self.db().execute(sql, args).fetchone()[0]
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ms / 1000))
+
     def test_local_receipt_reports_only_a_destination_inbox_read(self):
         sent = json.loads(self.hov("send", "--as", "alpha", "--to", "omp", "--thread", "shared-thread", "--subject", "private-subject", BODY, "--json").stdout)
         mid = sent["ids"][0]
-        expected = {"id": mid, "thread": "shared-thread", "to": "testhost:omp", "transport": "local", "read": "not_recorded", "hops": []}
+        # the six fields 0.1.19 printed, then what 0.1.21 adds beside them
+        expected = {"id": mid, "thread": "shared-thread", "to": "testhost:omp", "transport": "local", "read": "not_recorded", "hops": [],
+                    "sent": self.stamp("SELECT ts FROM messages WHERE id=?", mid), "read_at": None, "delivery": [],
+                    "reply_count": 0, "replies": []}
 
         def check():
             payload, stdout = self.check_receipt_parity(mid)
             self.assertEqual(payload, expected)
+            self.assertEqual(list(payload)[:6], ["id", "thread", "to", "transport", "read", "hops"])
             for output in (stdout, self.hov("receipt", mid).stdout):
                 self.assertNotIn(BODY, output)
                 self.assertNotIn("private-subject", output)
+                self.assertNotIn("reader", output)  # the session a count was shown to is never named
 
         check()
+        self.assertIn("no destination read recorded", self.hov("receipt", mid).stdout)
         notice = json.loads(self.hov("notify", "--as", "omp", "--session", "reader", "--json").stdout)
         self.assertEqual(notice["new"], 1)
         self.assertIn(BODY, self.hov("inbox", "--as", "omp", "--keep").stdout)
+        # a count shown to a session is this host's own delivery record: reported, and still not a read
+        expected["delivery"] = [{"what": "count_shown", "at": self.stamp("SELECT MIN(ts) FROM deliveries WHERE msg_id=?", mid)}]
         check()
+        self.assertIn("Delivery on this host: a count was shown to a session at ", self.hov("receipt", mid).stdout)
         self.assertIn(BODY, self.hov("inbox", "--as", "omp").stdout)
         expected["read"] = "recorded"
+        expected["read_at"] = self.stamp("SELECT MIN(ts) FROM reads WHERE msg_id=?", mid)
         check()
         for wrong in ("shared-thread", mid[:-1], "missing"):
             self.check_receipt_parity(wrong, 1)
+
+    def test_receipt_shows_the_reply_that_declined_a_message_its_reader_read(self):
+        # "Read" is not "applied": the receipt of a message that was read and then declined points at the reply.
+        mid = json.loads(self.hov("send", "--as", "alpha", "--to", "omp", "--kind", "task", "--json", "switch the venue").stdout)["ids"][0]
+        self.assertIn("Replies in the thread: none. That says nothing either way", self.hov("receipt", mid).stdout)
+        self.assertIn("switch the venue", self.hov("inbox", "--as", "omp").stdout)
+        rid = json.loads(self.hov("reply", "--as", "omp", mid, "--json", "Not applied: my brief says otherwise.").stdout)["ids"][0]
+        self.hov("send", "--as", "alpha", "--to", "omp", "--thread", mid, "the sender writing again is not an answer")
+        payload, _ = self.check_receipt_parity(mid)
+        self.assertEqual((payload["read"], payload["reply_count"]), ("recorded", 1))
+        self.assertEqual(payload["replies"], [{"id": rid, "from": "testhost:omp", "kind": "reply",
+                                               "at": self.stamp("SELECT ts FROM messages WHERE id=?", rid)}])
+        text = self.hov("receipt", mid).stdout
+        self.assertIn(f"Replies in the thread: 1, the latest {rid} from testhost:omp", text)
+        self.assertIn("mailbox records, not understanding", text)
+        self.assertNotIn("Not applied", text)  # a receipt never prints message text, a reply's included
+        # only the latest five are listed; the count is of all of them
+        for i in range(6):
+            self.hov("reply", "--as", "omp", mid, f"more {i}")
+        payload, _ = self.check_receipt_parity(mid)
+        self.assertEqual((payload["reply_count"], len(payload["replies"])), (7, 5))
 
     def test_receipt_does_not_name_broadcast_readers(self):
         self.hov("whoami", "--as", "private-reader")
@@ -342,7 +378,9 @@ class McpCase(HovFixture):
             sent = json.loads(self.hov("send", "--as", "alpha", "--to", address, "--json", BODY).stdout)
             mid = sent["ids"][0]
             self.assertIn(BODY, self.hov("inbox", "--as", "private-reader").stdout)
-            expected = {"id": mid, "thread": sent["thread"], "to": to, "transport": "broadcast", "read": "unknown", "hops": []}
+            expected = {"id": mid, "thread": sent["thread"], "to": to, "transport": "broadcast", "read": "unknown", "hops": [],
+                        "sent": self.stamp("SELECT ts FROM messages WHERE id=?", mid), "read_at": None, "delivery": [],
+                        "reply_count": 0, "replies": []}
             payload, _ = self.check_receipt_parity(mid)
             self.assertEqual(payload, expected)
             self.assertNotIn("private-reader", self.hov("receipt", mid).stdout)
