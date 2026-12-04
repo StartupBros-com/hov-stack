@@ -1088,6 +1088,38 @@ class FileCardOrderTests(unittest.TestCase):
             self.assertEqual(
                 self.refs(run("--exclude-session", "family")), self.refs(full)[1:]
             )
+            # A first page that timed out, or whose cards went pending under it, leaves a cursor of
+            # best-file sessions over the baseline file order. Its pages keep one file per session.
+            state = {
+                "offset": 1,
+                "limit": 1,
+                "order": "baseline",
+                "session_order": "best-file",
+            }
+            fallen = (
+                S.base64.urlsafe_b64encode(json.dumps(state).encode())
+                .decode()
+                .rstrip("=")
+            )
+            second = run("--cursor", fallen, "--robot-meta")
+            self.assertEqual(
+                calls.read_text().splitlines(),
+                ["120 heron --group-by file", "480 heron --group-by file"],
+            )
+            self.assertEqual(
+                (
+                    [h["session"] for h in second["hits"]],
+                    second["_meta"]["session_order"],
+                    second["_meta"]["ranking_order"],
+                ),
+                (["second"], "best-file", "baseline"),
+            )
+            self.assertEqual(
+                self.cursor_state(second["next_cursor"]), {**state, "offset": 2}
+            )
+            third = run("--cursor", second["next_cursor"])
+            self.assertEqual([h["session"] for h in third["hits"]], ["third"])
+            self.assertNotIn("next_cursor", third)
 
     def test_sessions_by_best_file_under_aggregate_and_an_any_word_retry(self):
         counts = self.sessions("--aggregate", "agent", "--limit", "9")
@@ -1277,10 +1309,11 @@ class FileCardOrderTests(unittest.TestCase):
             )
             keep = Path(tmp, "keep")
             keep.write_text("claude" + "/000.jsonl\n")
-            for order, asks in (
-                (("--session-order", "baseline"), ["20", "80"]),
-                # Sessions by their best file ask for the files the cards rank.
-                ((), ["1200", "4800"]),
+            for order, asks, allowed in (
+                (("--session-order", "baseline"), ["20", "80"], "200"),
+                # Sessions by their best file ask for the files the cards rank: 60 times
+                # the rows to read before the allowance ends, so it gets a longer one.
+                ((), ["1200", "4800"], "400"),
             ):
                 with self.subTest(order=order):
                     calls.write_text("")
@@ -1295,7 +1328,7 @@ class FileCardOrderTests(unittest.TestCase):
                         "--limit",
                         "1",
                         "--timeout",
-                        "400",
+                        allowed,
                         "--sessions-from",
                         str(keep),
                         *order,

@@ -1952,7 +1952,9 @@ def ordered_collect(
             index,
             args,
             flt,
-            max(120, need) if use_cards and need else need,
+            # Sessions by their best file take the files the cards rank even on a page that
+            # cannot use the cards, so that page is not asked for in several small steps.
+            max(120, need) if (use_cards or best_file) and need else need,
             deadline,
             by_file=rank_files,
             sessions=need if best_file else 0,
