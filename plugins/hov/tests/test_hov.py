@@ -102,6 +102,80 @@ class HovCase(HovFixture):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["subject"], "deploy")
 
+    def test_search_finds_the_terms_fts5_reads_as_syntax(self):
+        """hov-stack#1080: a task id, a branch name and a hov address each failed with a database error, because
+        FTS5 reads a hyphen or a colon after a word as a column filter. They are searched as written now, and the
+        note carries the query that ran."""
+        mid = json.loads(self.hov("send", "--as", "ceo", "--to", "alpha", "--subject", "T-17 venue",
+                                  "use the fix-venue branch and ask hub:ceo about the router", "--json").stdout)["ids"][0]
+        self.hov("send", "--as", "ceo", "--to", "alpha", "--subject", "lunch", "tacos for the venue")
+        note = "hov: not FTS5 syntax as typed, so searched for: "
+        for query, ran in (("T-17", '"T-17"'), ("fix-venue", '"fix-venue"'), ("hub:ceo", '"hub:ceo"'),
+                           ("fix-venue hub:ceo", '"fix-venue" "hub:ceo"'), ("router T-17", 'router "T-17"')):
+            res = self.hov("search", query, "--json")
+            self.assertEqual([r["id"] for r in json.loads(res.stdout)], [mid], query)
+            self.assertEqual(res.stderr, f"{note}{ran}\n", query)
+            self.assertIn(mid, self.hov("search", query).stdout, query)
+        # every word is required: one that is nowhere finds nothing, and that is an answer, not an error
+        res = self.hov("search", "fix-venue no-such-branch", "--json")
+        self.assertEqual((json.loads(res.stdout), res.stderr), ([], f'{note}"fix-venue" "no-such-branch"\n'))
+
+    def test_search_keeps_the_rest_of_a_query_when_one_word_is_unreadable(self):
+        """Only the words FTS5 cannot read are put in quotes. A phrase the writer quoted stays a phrase, OR stays
+        OR, a prefix star still means "starts with" (also on the quoted word), brackets and a column filter stay.
+        Splitting the whole query into words, as the first draft of 0.1.22 did, found the wrong mail for each of
+        these and did not say so."""
+        for subject, body in (("adjacent", "the router restarted on T-17"), ("apart", "restarted the other router for T-17"),
+                              ("eighteen", "only T-18 here"), ("venue", "nothing about tasks")):
+            self.hov("send", "--as", "ceo", "--to", "alpha", "--subject", subject, body)
+        note = "hov: not FTS5 syntax as typed, so searched for: "
+        for query, ran, subjects in (
+                ('"router restarted" T-17', '"router restarted" "T-17"', {"adjacent"}),
+                ("T-17 OR T-18", '"T-17" OR "T-18"', {"adjacent", "apart", "eighteen"}),
+                ("T-1*", '"T-1"*', {"adjacent", "apart", "eighteen"}),
+                ("rout* T-17", 'rout* "T-17"', {"adjacent", "apart"}),
+                ("subject:apart T-17", 'subject:apart "T-17"', {"apart"}),
+                ("(T-17 OR T-18) AND only", '("T-17" OR "T-18") AND only', {"eighteen"}),
+                ("T-17 NOT other", '"T-17" NOT other', {"adjacent"})):
+            res = self.hov("search", query, "--json")
+            self.assertEqual(({r["subject"] for r in json.loads(res.stdout)}, res.stderr), (subjects, f"{note}{ran}\n"), query)
+        # A reading FTS5 still cannot take (OR with nothing after it), or a quote left open, falls to every word as
+        # written, all of them required, and the note says that: `OR` is then a word to find, not a choice.
+        words = "hov: not FTS5 syntax as typed, so searched for every word as written, all of them required: "
+        res = self.hov("search", "T-17 OR", "--json")
+        self.assertEqual((json.loads(res.stdout), res.stderr), ([], f'{words}"T-17" "OR"\n'))
+        res = self.hov("search", '"router restarted T-17', "--json")
+        self.assertEqual(({r["subject"] for r in json.loads(res.stdout)}, res.stderr),
+                         ({"adjacent", "apart"}, f'{words}"""router" "restarted" "T-17"\n'))
+
+    def test_search_leaves_a_query_fts5_can_read_as_it_was(self):
+        """The words-as-written search is only for a query FTS5 cannot read. Applied to every query, a prefix would
+        stop matching (`"rout*"` is the five characters), OR would become a word, and a phrase would be two."""
+        self.hov("send", "--as", "ceo", "--to", "alpha", "--subject", "deploy", "the router restarted cleanly")
+        self.hov("send", "--as", "ceo", "--to", "alpha", "--subject", "lunch", "tacos")
+        self.hov("send", "--as", "ceo", "--to", "alpha", "--subject", "cleanly", "the restarted router")
+        for query, subjects in (("rout*", {"deploy", "cleanly"}), ("router OR tacos", {"deploy", "lunch", "cleanly"}),
+                                ('"router restarted"', {"deploy"}), ("subject:cleanly", {"cleanly"}), ("zebra", set())):
+            res = self.hov("search", query, "--json")
+            self.assertEqual({r["subject"] for r in json.loads(res.stdout)}, subjects, query)
+            self.assertEqual(res.stderr, "", query)
+
+    def test_search_with_no_words_is_a_bad_query_and_not_a_missing_fts5(self):
+        """Before 0.1.22 an empty query, and `a AND`, were answered with "hov needs an SQLite with FTS5 ... has none":
+        any error with fts5 in it was read as the module being absent, when FTS5 itself had just answered."""
+        self.hov("send", "--as", "ceo", "--to", "alpha", "an AND gate")
+        # nothing to search for: a query FTS5 cannot read with no letter or digit in it is an error, not an empty answer
+        for query in ("", "   ", '"', "*", "-", "(((", "* ("):
+            res = self.hov("search", query, "--json", check=False)
+            self.assertEqual((res.returncode, res.stdout), (1, ""), query)
+            self.assertTrue(res.stderr.startswith("hov: bad FTS5 query: "), res.stderr)
+            self.assertNotIn("needs an SQLite", res.stderr)
+        res = self.hov("search", '""', "--json")  # an empty string is FTS5 it can read: it finds nothing, as it always did
+        self.assertEqual((json.loads(res.stdout), res.stderr), ([], ""))
+        res = self.hov("search", "an AND", "--json")  # FTS5 cannot read a dangling AND; the two words are in the mail
+        self.assertEqual(len(json.loads(res.stdout)), 1)
+        self.assertEqual(res.stderr, 'hov: not FTS5 syntax as typed, so searched for every word as written, all of them required: "an" "AND"\n')
+
     def test_ulid_ids_sort_in_send_order(self):
         ids = []
         for i in range(5):
@@ -888,7 +962,7 @@ class HovCase(HovFixture):
         env = dict(self.env)
         env["HOV_AS"] = "ceo"
         script = (
-            "import importlib.util, io, contextlib, sys\n"
+            "import importlib.machinery, importlib.util, io, contextlib, sys\n"
             "spec = importlib.util.spec_from_loader('hovmod', importlib.machinery.SourceFileLoader('hovmod', sys.argv[1]))\n"
             "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
             "with contextlib.redirect_stdout(io.StringIO()):\n"

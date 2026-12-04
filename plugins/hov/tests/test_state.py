@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import gc
 import importlib.util
 import io
 import json
@@ -127,6 +128,7 @@ class StateModes(HovFixture):
         os.chmod(self.box / "mail.db", 0o644)
         mod = load_hov("hov_under_test_chmod_refused")
         refused = PermissionError(1, "Operation not permitted")
+        gc.collect()  # as in `RequirementErrors.run_main`
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, self.default_env, clear=True), \
                 mock.patch.object(mod.os, "chmod", side_effect=refused), \
@@ -149,6 +151,9 @@ class RequirementErrors(HovFixture):
         self.addCleanup(patcher.stop)
 
     def run_main(self, argv: list[str], stdin: str = "") -> tuple[int, str, str]:
+        # Python 3.13 and later warn on stderr when a database connection an earlier test left open is collected.
+        # Collect those now, so the stderr captured below is only what this call wrote.
+        gc.collect()
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sys, "stdin", io.StringIO(stdin)), contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err):
@@ -186,6 +191,59 @@ class RequirementErrors(HovFixture):
                              (0, "", ""))
             rc, _, err = self.run_main(["inbox", "--as", "alpha"])
             self.assertEqual((rc, err), (1, "hov: database error: database is locked\n"))
+
+    def test_only_a_query_fts5_cannot_read_is_searched_another_way(self):
+        """0.1.22 searches a query FTS5 cannot read another way: with only its unreadable words in quotes, then with
+        every word in quotes. Any other database error on any of those searches (a locked mailbox) is raised as it
+        is: searching again would hide it behind an empty result. When no reading can be searched, what FTS5 said
+        about the query as typed is what is raised. And FTS5 answering "syntax error" is FTS5 being there, not the
+        missing module 0.1.21 took it for."""
+        class Con:
+            def __init__(self, *booms):
+                self.booms, self.queries = list(booms), []
+
+            def execute(self, _sql, params):
+                self.queries.append(params[0])
+                boom = self.booms.pop(0) if self.booms else None
+                if boom is not None:
+                    raise boom
+                return mock.Mock(fetchall=lambda: ["row"])
+
+        def unread(said="fts5: syntax error near \"x\""):
+            return sqlite3.OperationalError(said)
+
+        requoted, words = self.mod.REQUOTED_NOTE, self.mod.WORDS_NOTE
+        locked = Con(sqlite3.OperationalError("database is locked"))
+        with self.assertRaises(sqlite3.OperationalError):
+            self.mod.search_rows(locked, "fix-venue", 5)
+        self.assertEqual(locked.queries, ["fix-venue"])
+        for said in ("no such column: venue", 'fts5: syntax error near ""', "unterminated string", "unknown special query: x"):
+            con = Con(unread(said))
+            self.assertEqual(self.mod.search_rows(con, "fix-venue T-1* OR x", 5), (["row"], requoted + '"fix-venue" "T-1"* OR x'), said)
+            self.assertEqual(con.queries, ["fix-venue T-1* OR x", '"fix-venue" "T-1"* OR x'], said)
+        con = Con(unread(), unread())  # the first reading is unreadable too (OR with nothing after it): every word, then
+        self.assertEqual(self.mod.search_rows(con, "fix-venue OR", 5), (["row"], words + '"fix-venue" "OR"'))
+        self.assertEqual(con.queries, ["fix-venue OR", '"fix-venue" OR', '"fix-venue" "OR"'])
+        con = Con(unread())  # a quote left open: no telling what the phrase was, so straight to every word
+        self.assertEqual(self.mod.search_rows(con, 'fix-venue "a', 5), (["row"], words + '"fix-venue" """a"'))
+        self.assertEqual(con.queries, ['fix-venue "a', '"fix-venue" """a"'])
+        con = Con(unread(), sqlite3.OperationalError("database is locked"))
+        with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+            self.mod.search_rows(con, "fix-venue", 5)
+        self.assertEqual(con.queries, ["fix-venue", '"fix-venue"'])
+        con = Con(unread("no such column: venue"), unread(), unread())  # no reading can be searched: the first answer stands
+        with self.assertRaisesRegex(sqlite3.OperationalError, "no such column: venue"):
+            self.mod.search_rows(con, "fix-venue OR", 5)
+        self.assertEqual(len(con.queries), 3)
+        con = Con(unread('fts5: syntax error near ""'))  # no letter or digit: nothing to search for, so no second search
+        with self.assertRaisesRegex(sqlite3.OperationalError, "syntax error"):
+            self.mod.search_rows(con, "- * (", 5)
+        self.assertEqual(con.queries, ["- * ("])
+        # the note shows the query that ran through the display filter: a control character in it is not echoed
+        con = Con(unread())
+        self.assertEqual(self.mod.search_rows(con, "fix-venue\x1b[31m", 5)[1], requoted + '"fix-venue?[31m"')
+        self.assertIsNone(self.mod.sqlite_problem(sqlite3.OperationalError('fts5: syntax error near ""')))
+        self.assertIn("needs an SQLite with FTS5", self.mod.sqlite_problem(sqlite3.OperationalError("no such module: fts5")))
 
     def test_a_python_older_than_3_9_is_named(self):
         self.assertIsNone(self.mod.python_problem())
