@@ -31,19 +31,15 @@ Rules: one paragraph, no bullet list in the deliverable itself; 3-6
 numbered sub-questions, one mission per prompt; embed all context so the
 researcher never has to ask; verifiable/citable facts only, no opinions.
 
-An implementation brief (a worker that edits or runs things rather than
-researches) uses the labeled worker-brief schema in `agent-swarm/SKILL.md`
-instead: GOAL, CONTEXT, SCOPE, ACCEPTANCE, VERIFY, TIMEBOX, FORBIDDEN,
-REPORT, STANDING, with TIMEBOX and FORBIDDEN never empty (dotfiles#1202).
+For implementation, use the [worker brief guidance](../plugins/hov-stack/skills/agent-swarm/SKILL.md#worker-briefs) instead.
 
 ## Sizing the fan-out
 
-Classify the mission, then let the unit count size the dispatch — one
-subagent per unit, no more; going past ~5 means the mission genuinely
-contains that many independent units:
+A single factual lookup can stay inline. When splitting research, group related
+questions in one brief and give each researcher a distinct assignment:
 
-- **Straightforward** — one factual answer, a single good source settles
-  it: one researcher, minimum-query tier from the table below.
+- **Straightforward** — one good source settles the question; if delegated,
+  one researcher is enough. See the query guidance below.
 - **Breadth-first** — the mission decomposes into independent
   sub-questions (compare X/Y/Z, survey a landscape): the unit is the
   sub-question; each brief carries a different sub-question.
