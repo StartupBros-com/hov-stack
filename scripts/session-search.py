@@ -29,8 +29,9 @@ The order of sessions. By default a session stands where its best file stands in
 that file order and shows that file's hit (`--session-order best-file`). A card
 scores the query against its file's title, prompts and replies, so a conversation
 about the words tends to stand above one that mentions them once. Every default
-search therefore asks the backend for at least 120 files and scores their cards,
-and asks for more files when those hold fewer sessions than the page needs.
+search therefore asks the backend for 120 files and scores their cards; when those
+hold fewer sessions than the page needs, one more ask brings the other sessions,
+which follow in baseline order.
 `--session-order baseline` is the backend's own session order, each session at
 its best-matching block; a first page gets it as well while cards are unavailable
 or backfilling. `--robot-meta` names the order used (`_meta.session_order`, with
@@ -42,8 +43,10 @@ Three search defaults serve an agent asking from inside a session. Its own sessi
 what it found (`--timeout`, 0 for none). A query with no hit is searched once more
 with its words and phrases joined by OR, and the output names the query it replaced
 (`or_retry_of`); a query that uses OR or NOT is never rewritten (`--no-or-retry`).
-A page reached by `--offset` is searched the same way, so it continues the list its
-first page showed; a cursor's later pages stay on the query its first page ran.
+A page reached by `--offset` with no cursor is searched the way a first page is,
+retry included, in the order that search gets now; a cursor keeps the query and the
+order of its first page and says so when the cards have changed under it. Text
+output's `more:` line names `--session-order baseline` when its page was in that order.
 A doc is one text, thinking, tool-call or tool-result block; its id is
 `<agent>/<key>:<line>:<block>`, where line is the 1-based line of the
 transcript. Only whole lines are indexed: a last line with no newline yet waits
@@ -1711,6 +1714,10 @@ class Filter:
 
 
 BIG_ASK = 1 << 30
+SESSION_ORDER_WITH_FILES = (
+    "session-search: --session-order, and a cursor of sessions in best-file order, "
+    "take session grouping; leave out --group-by file"
+)
 FIELD_ALIASES = {
     "source_path": "file",
     "line_number": "line",
@@ -1784,13 +1791,11 @@ def collect(
     deadline: float | None,
     *,
     by_file: bool | None = None,
-    sessions: int = 0,
 ) -> list:
     """Up to `need` hits (all of them when need is 0) that pass the filter, best first. A filter drops hits after
     the backend ranked them, so the backend is asked for more until `need` survive or it has no more to give.
     Excluded sessions alone add only the places they can take, up to the overfetch a narrowing filter costs.
-    `by_file` (default: what --group-by says) asks for one hit per file. `sessions` keeps asking until the hits
-    come from that many sessions as well, for a caller that will keep one file per session."""
+    `by_file` (default: what --group-by says) asks for one hit per file."""
     if by_file is None:
         by_file = args.group_by == "file"
     grouping = ["--group-by", "file"] if by_file else []
@@ -1801,13 +1806,9 @@ def collect(
         ask = BIG_ASK
     hits: list[dict] = []
     previous: list[dict] = []
-    held: set[str] = set()  # the sessions of `hits`, kept only when the caller asked for sessions
-
-    def enough() -> bool:
-        return bool(need) and len(hits) >= need and len(held) >= sessions
 
     def consume(line: str) -> None:
-        if enough():
+        if need and len(hits) >= need:
             return
         if deadline is not None and time.monotonic() >= deadline:
             index.timed_out = True
@@ -1825,8 +1826,6 @@ def collect(
             return
         if cursor is None or not flt.passes(cursor, file, session):
             return
-        if sessions:
-            held.add(session)
         hits.append(
             {
                 "session": session,
@@ -1851,7 +1850,6 @@ def collect(
             None if deadline is None else max(0.001, deadline - time.monotonic())
         )
         hits = []
-        held.clear()
         index.backend_output = None
         index.backend_lines = 0
         index.backend_line = consume
@@ -1875,14 +1873,13 @@ def collect(
                 deadline is None or time.monotonic() < deadline
             ):
                 hits = []
-                held.clear()
                 index.backend_lines = 0
                 for line in io.StringIO(raw):
                     index.backend_lines += bool(line.strip())
                     consume(line)
-                    if (
-                        deadline is not None and time.monotonic() >= deadline
-                    ) or enough():
+                    if (deadline is not None and time.monotonic() >= deadline) or (
+                        need and len(hits) >= need
+                    ):
                         break
         finally:
             index.backend_line = None
@@ -1893,7 +1890,7 @@ def collect(
             # Every attempt is a longer prefix of the same ranking. Keep the
             # longest eligible prefix admitted before expiry, including prior attempts.
             return hits if len(hits) >= len(previous) else previous
-        if not need or enough() or index.backend_lines < ask or ask >= BIG_ASK:
+        if not need or len(hits) >= need or index.backend_lines < ask or ask >= BIG_ASK:
             return hits
         previous = hits
         ask = min(BIG_ASK, ask * 4)
@@ -1905,11 +1902,15 @@ def ordered_collect(
     """One eligible prefix and one order, independent of page boundaries.
 
     `--group-by file` is the backend's file order, its first 120 eligible files ranked again by their cards
-    when the cards are usable. Session grouping in best-file order (the default) is that same file order with
-    each session's first file kept: a session stands where its best file stands and shows that file's hit.
-    Session grouping in baseline order is the backend's own session order. A first page that asks for
-    best-file order while the cards are not usable gets baseline order, at baseline's cost. The session order
-    used is left in args._session_used for the cursor and the metadata."""
+    when the cards are usable. Session grouping in baseline order is the backend's own session order. Session
+    grouping in best-file order (the default) takes those 120 files, keeps each session's first, and lets the
+    sessions they do not hold follow in baseline order: a session with a file among the 120 stands where its
+    best file stands and shows that file's hit. The backend ranks blocks once and prints the first of each
+    session or of each file, so with no filter this is the file order with each session's first file kept,
+    at the cost of two asks instead of every matching file. Under a filter a session past the 120 files is
+    listed as baseline order lists it: only when the file of its best block passes. A first page that asks
+    for best-file order while the cards are not usable gets baseline order, at baseline's cost. The session
+    order used is left in args._session_used for the cursor and the metadata."""
     cards = CARDS.Store(index.db)
     wanted = getattr(args, "_order", "auto")
     by_session = args.group_by == "session"
@@ -1947,23 +1948,25 @@ def ordered_collect(
             index.card_fallback = True
             return []  # Never apply an old offset to a changed card order.
         args._card_revision = revision
-    try:
-        hits = collect(
-            index,
-            args,
-            flt,
-            # Sessions by their best file take the files the cards rank even on a page that
-            # cannot use the cards, so that page is not asked for in several small steps.
-            max(120, need) if (use_cards or best_file) and need else need,
-            deadline,
-            by_file=rank_files,
-            sessions=need if best_file else 0,
-        )
-    except sqlite3.OperationalError:
-        if not expired():
-            raise
-        index.timed_out = True
-        hits = []
+
+    def gather(wanted_hits: int, by_file: bool) -> list:
+        try:
+            return collect(index, args, flt, wanted_hits, deadline, by_file=by_file)
+        except sqlite3.OperationalError:
+            if not expired():
+                raise
+            index.timed_out = True
+            return []
+
+    if best_file:
+        # The files the cards rank, whatever the page: its other sessions come from one more ask below.
+        files_wanted = 120
+    elif use_cards and need:
+        files_wanted = max(120, need)
+    else:
+        files_wanted = need
+    hits = gather(files_wanted, rank_files)
+    more_files = len(hits) >= 120  # fewer: the backend had no more files, so no more sessions
     args._order = "baseline"
     if use_cards and os.path.exists(index.pending_path):
         use_cards = False
@@ -1994,6 +1997,9 @@ def ordered_collect(
         first: dict[str, dict] = {}
         for hit in hits:
             first.setdefault(hit["session"], hit)
+        if more_files and (not need or len(first) < need):
+            for hit in gather(need, False):  # nothing, once the allowance has ended
+                first.setdefault(hit["session"], hit)
         hits = list(first.values())
     return hits[:need] if need else hits
 
@@ -2419,10 +2425,7 @@ def search_snapshot(index: Index, args, deadline: float | None) -> SearchPage:
         raise SystemExit("session-search: invalid cursor session order")
     if args.group_by != "session":
         if args.session_order or prior == "best-file":
-            raise SystemExit(
-                "session-search: --session-order, and a cursor of sessions in best-file order, "
-                "take session grouping; leave out --group-by file"
-            )
+            raise SystemExit(SESSION_ORDER_WITH_FILES)
     elif prior and args.session_order and args.session_order != prior:
         raise SystemExit(
             f"session-search: this cursor's pages are in {prior} session order; "
@@ -2613,7 +2616,13 @@ def print_search_page(page: SearchPage, args) -> None:
             if hit.get("ending") and hit["ending"] not in snippet:
                 print(f"   ended: {hit['ending']}")
         if "next_cursor" in result:
-            print(f"more: --offset {page.offset + page.limit}")
+            # An --offset page has no cursor to say which order its first page was in.
+            order = (
+                " --session-order baseline"
+                if getattr(args, "_session_used", None) == "baseline"
+                else ""
+            )
+            print(f"more: --offset {page.offset + page.limit}{order}")
         if "error" in result:
             print(result["error"])
         if "first_passage_error" in result:
@@ -3199,6 +3208,12 @@ def main(argv: list | None = None) -> int:
         )
     if args.command == "search":
         args._no_effect = carried_no_effect(args)
+    if (
+        args.command == "search"
+        and args.session_order
+        and args.group_by != "session"
+    ):
+        raise SystemExit(SESSION_ORDER_WITH_FILES)  # before --dry-run, which runs no search
     if args.command == "search" and args.dry_run:
         return dry_run(backend, args)
     if args.command != "index":

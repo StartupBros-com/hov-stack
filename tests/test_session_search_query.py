@@ -1041,6 +1041,11 @@ class FileCardOrderTests(unittest.TestCase):
             (("--cursor", first["next_cursor"], "--group-by", "file"), "--group-by"),
             (("--session-order", "best-file", "--group-by", "file"), "--group-by"),
             (("--session-order", "baseline", "--group-by", "file"), "--group-by"),
+            # --dry-run runs no search, and is refused all the same.
+            (
+                ("--session-order", "baseline", "--group-by", "file", "--dry-run"),
+                "--group-by",
+            ),
         ):
             with self.subTest(args=args):
                 with self.assertRaises(SystemExit) as stop:
@@ -1056,9 +1061,14 @@ class FileCardOrderTests(unittest.TestCase):
             backend.write_text(
                 "import json, sys\n"
                 f"with open({str(calls)!r}, 'a') as fh: fh.write(' '.join(sys.argv[3:]) + '\\n')\n"
-                "for i in range(min(int(sys.argv[3]), 137)):\n"
-                " print(json.dumps({'id': 'claude' + '/%03d.jsonl:1:0' % i, "
-                "'session': ['family', 'second', 'third'][max(0, i - 134)], 'preview': str(i)}))\n"
+                # As the real backend does: the first row of each file, or of each session.
+                "by_file, seen, left = '--group-by' in sys.argv, set(), int(sys.argv[3])\n"
+                "for i in range(137):\n"
+                " session = ['family', 'second', 'third'][max(0, i - 134)]\n"
+                " if left and (by_file or session not in seen):\n"
+                "  seen.add(session); left -= 1\n"
+                "  print(json.dumps({'id': 'claude' + '/%03d.jsonl:1:0' % i, "
+                "'session': session, 'preview': str(i)}))\n"
             )
 
             def run(*args):
@@ -1074,11 +1084,17 @@ class FileCardOrderTests(unittest.TestCase):
                 [h["session"] for h in full["hits"]], ["family", "second", "third"]
             )
             self.assertEqual([h["preview"] for h in full["hits"]][1:], ["135", "136"])
-            first = run("--limit", "2")
-            # 120 files hold one session, so the backend is asked again for more files.
+            # Every hit takes the same two asks: the files the cards rank, then every session.
             self.assertEqual(
                 calls.read_text().splitlines(),
-                ["120 heron --group-by file", "480 heron --group-by file"],
+                ["120 heron --group-by file", f"{S.BIG_ASK:d} heron"],
+            )
+            first = run("--limit", "2")
+            # 120 files hold one session, so the backend is asked once more, for the sessions
+            # the page needs. The file ask does not grow.
+            self.assertEqual(
+                calls.read_text().splitlines(),
+                ["120 heron --group-by file", "3 heron"],
             )
             self.assertEqual(
                 self.refs(first) + self.refs(run("--cursor", first["next_cursor"])),
@@ -1104,7 +1120,7 @@ class FileCardOrderTests(unittest.TestCase):
             second = run("--cursor", fallen, "--robot-meta")
             self.assertEqual(
                 calls.read_text().splitlines(),
-                ["120 heron --group-by file", "480 heron --group-by file"],
+                ["120 heron --group-by file", "3 heron"],
             )
             self.assertEqual(
                 (
@@ -1120,6 +1136,37 @@ class FileCardOrderTests(unittest.TestCase):
             third = run("--cursor", second["next_cursor"])
             self.assertEqual([h["session"] for h in third["hits"]], ["third"])
             self.assertNotIn("next_cursor", third)
+
+    def test_best_file_asks_for_other_sessions_only_past_the_files_the_cards_rank(self):
+        files = self.refs(self.query("--limit", "0"))
+        seen = []
+        real = S.Index.run_backend
+
+        def spy(index, *call, timeout=None):
+            if call[0] == "query":
+                seen.append((int(call[2]), "--group-by" in call))
+            return real(index, *call, timeout=timeout)
+
+        with mock.patch.object(S.Index, "run_backend", spy):
+            # The 120 files are 120 sessions here: a page of 9 is theirs alone.
+            short = self.sessions("--limit", "9")
+            self.assertEqual(seen, [(120, True)])
+            del seen[:]
+            # A page past them: the same 120 files, then one ask for the sessions it needs.
+            deep = self.sessions("--limit", "130")
+            self.assertEqual(seen, [(120, True), (131, False)])
+            del seen[:]
+            page = self.sessions("--cursor", deep["next_cursor"])
+            self.assertEqual(seen, [(120, True), (261, False)])
+            del seen[:]
+            everything = self.sessions("--limit", "0")
+            self.assertEqual(seen, [(120, True), (S.BIG_ASK, False)])
+        # The sessions past the 120 files follow in the backend's order, each listed once.
+        self.assertEqual(self.refs(short), files[:9])
+        self.assertEqual(self.refs(deep), files[:130])
+        self.assertEqual(self.refs(page), files[130:])
+        self.assertEqual(self.refs(everything), files)
+        self.assertEqual(len(set(files)), 137)
 
     def test_sessions_by_best_file_under_aggregate_and_an_any_word_retry(self):
         counts = self.sessions("--aggregate", "agent", "--limit", "9")
@@ -1188,14 +1235,13 @@ class FileCardOrderTests(unittest.TestCase):
                                     "card" if usable else "baseline",
                                 )
                                 # Sessions fall back to baseline order with the cards; files have no session order.
-                                self.assertEqual(
-                                    meta.get("session_order"),
-                                    None
-                                    if grouping == "file"
-                                    else "best-file"
-                                    if usable
-                                    else "baseline",
-                                )
+                                if grouping == "file":
+                                    self.assertNotIn("session_order", meta)
+                                else:
+                                    self.assertEqual(
+                                        meta["session_order"],
+                                        "best-file" if usable else "baseline",
+                                    )
 
     def test_card_only_revision_requires_restart(self):
         with tempfile.TemporaryDirectory(prefix="card-revision-") as tmp:
@@ -1387,22 +1433,28 @@ class FileCardOrderTests(unittest.TestCase):
                 loaded.append(file)
                 return real(index, file)
 
-            with mock.patch.object(S.Index, "cursor", cursor):
-                code, out, err = self.cli(
-                    "--backend",
-                    str(backend),
-                    "search",
-                    "heron",
-                    "--json",
-                    "--limit",
-                    "0",
-                    "--timeout",
-                    "2000",
-                )
-            self.assertEqual(code, 0, err)
-            self.assertEqual(len(json.loads(out)["hits"]), 137)
-            self.assertEqual(len(loaded), 137)
-            self.assertEqual(len(set(loaded)), 137)
+            # Baseline order makes one ask. Best-file order makes two (120 files, then every
+            # session), and reads each row it is handed once.
+            for order, reads in ((("--session-order", "baseline"), 137), ((), 120 + 137)):
+                with self.subTest(order=order):
+                    del loaded[:]
+                    with mock.patch.object(S.Index, "cursor", cursor):
+                        code, out, err = self.cli(
+                            "--backend",
+                            str(backend),
+                            "search",
+                            "heron",
+                            "--json",
+                            "--limit",
+                            "0",
+                            "--timeout",
+                            "2000",
+                            *order,
+                        )
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(len(json.loads(out)["hits"]), 137)
+                    self.assertEqual(len(loaded), reads)
+                    self.assertEqual(len(set(loaded)), 137)
             backend.write_text(
                 "import subprocess, sys, time\n"
                 "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])\n"
@@ -1513,6 +1565,7 @@ class FileCardOrderTests(unittest.TestCase):
             shutil.copytree(self.index_dir, target)
             with mock.patch.object(self.__class__, "index_dir", target):
                 first = self.query("--limit", "3")
+                by_session = self.sessions("--limit", "9")
                 with sqlite3.connect(Path(target, "driver.sqlite3")) as db:
                     db.execute(
                         "UPDATE file_cards SET analyzed=? WHERE file='clau"
@@ -1522,6 +1575,19 @@ class FileCardOrderTests(unittest.TestCase):
                 page = self.query("--cursor", first["next_cursor"])
                 self.assertTrue(page["ranking_unavailable"])
                 self.assertNotIn("next_cursor", page)
+                # Sessions by their best file: the status still reads usable, the scoring fails,
+                # and the page is refused instead of counting its offset over another order.
+                later = self.sessions(
+                    "--cursor", by_session["next_cursor"], "--robot-meta"
+                )
+                self.assertTrue(later["ranking_unavailable"])
+                self.assertEqual((later["hits"], later["count"]), ([], 0))
+                self.assertNotIn("next_cursor", later)
+                self.assertIsNone(later["_meta"]["session_order"])
+                # A first page falls back to the old order and says so.
+                again = self.sessions("--limit", "9", "--robot-meta")
+                self.assertEqual(again["_meta"]["ranking_order"], "baseline")
+                self.assertEqual(len(again["hits"]), 9)
                 for table in ("file_cards", "card_df", "card_totals", "card_meta"):
                     with sqlite3.connect(Path(target, "driver.sqlite3")) as db:
                         db.execute("DROP TABLE " + table)
