@@ -32,9 +32,6 @@ TOKEN = re.compile(r"[^\W_]+")
 WORD = re.compile(r"(?:[^\W_]|\*)+")
 
 
-# ---- the query's words --------------------------------------------------------
-
-
 def query_words(query: str, upper_only: bool | None = None) -> list[str]:
     """The words a hit is expected to hold: the query's terms and phrase words, lowercased, in order,
     without operators and without anything under NOT or a leading "-".
@@ -112,9 +109,6 @@ def matcher(words: list[str]) -> re.Pattern[str] | None:
     )
 
 
-# ---- the excerpt ----------------------------------------------------------------
-
-
 def best_window(occ: list[tuple[int, int, int]], width: int, nwords: int) -> tuple:
     """(distinct words, first match, one past the last match) of the earliest `width`-character window
     holding the most distinct query words. `occ` is (start, end, word) per match, in text order."""
@@ -182,8 +176,6 @@ def excerpt(text: str, words: list[str], width: int = WIDTH) -> tuple[str, int]:
     lo = max(0, hi - width)
     return _cut(text, lo, hi, start, end), len({word for _, _, word in occ})
 
-
-# ---- the title and the ending ---------------------------------------------------
 
 # Lines that open a transcript without saying what it is about: harness tags, interruption and
 # continuation notices, a skill's preamble, rules and bare markup.
@@ -256,9 +248,6 @@ def uncut(text: str, cap: int) -> str:
 def helper_file(file: str) -> bool:
     """Is this the transcript of a helper (a subagent), not of the conversation that started it?"""
     return "/subagents/" in file or file.rsplit("/", 1)[-1].startswith("agent-")
-
-
-# ---- lines out of store files ---------------------------------------------------
 
 
 class Lines:

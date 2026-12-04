@@ -4063,8 +4063,6 @@ class HitEvidenceTests(Case):
         cost = result["_meta"]["evidence"]
         self.assertEqual((cost["from_block"], cost["from_preview"]), (0, {why: 1}))
 
-    # ---- the excerpt ------------------------------------------------------------
-
     def test_words_past_the_stored_preview_are_shown_from_the_block(self):
         deep = self.conversation()
         result = self.hits("osprey quorum")
@@ -4131,8 +4129,6 @@ class HitEvidenceTests(Case):
         self.assertEqual(grouped["snippet_source"], "block")
         self.assertIn("the osprey quorum failed", grouped["snippet"])
 
-    # ---- the title --------------------------------------------------------------
-
     def test_a_helper_file_carries_its_main_conversations_title(self):
         self.conversation()
         for flags in ([], ["--group-by", "file"]):
@@ -4156,8 +4152,6 @@ class HitEvidenceTests(Case):
                 )
         (main,) = self.hits("tern colony")["hits"]
         self.assertEqual(main["title"], "survey the tern colony")
-
-    # ---- what is not read -------------------------------------------------------
 
     def test_a_search_that_prints_no_excerpt_starts_no_reader(self):
         self.conversation()
@@ -4189,8 +4183,6 @@ class HitEvidenceTests(Case):
                     self.assertIn("osprey quorum failed", json.loads(out)["hits"][0]["snippet"])
                     self.assertTrue(os.path.exists(pids))
                     os.unlink(pids)
-
-    # ---- when the block cannot be shown -----------------------------------------
 
     def test_a_slow_archive_read_keeps_the_stored_preview_and_leaves_no_reader(self):
         deep = self.conversation()
@@ -4273,8 +4265,6 @@ class HitEvidenceTests(Case):
             self.assert_preview_stands(self.hits("osprey quorum"), "unreadable", deep)
         # The check on the store's bytes comes before any decoding, not after it.
         self.assertFalse(os.path.exists(pids), "a changed store file was decoded")
-
-    # ---- credentials ------------------------------------------------------------
 
     def secrets(self):
         """Credentials where a rule applied after the cut would miss them: a token the excerpt's
