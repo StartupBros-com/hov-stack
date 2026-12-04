@@ -9,9 +9,11 @@
 #   --uninstall  remove installed files and symlink
 # Env: WSL_CDP_REF=<branch|tag|sha> (default main; release tags look like wsl-cdp--v0.3.7), HTTPS_PROXY/HTTP_PROXY honored.
 #
-# What it does: resolves the current commit of the repo, downloads the four
+# What it does: resolves the current commit of the repo, downloads the
 # scripts pinned to that commit (so a mid-install push can't tear the set),
 # installs them to ~/.local/share/wsl-cdp, symlinks wsl-cdp into ~/.local/bin.
+# Each file goes in by write-then-rename and the CLI goes in last, so a session
+# that calls wsl-cdp while an install runs never meets a missing or half-new set.
 # No checksum/signature verification yet: there are no signed releases to
 # verify against — the commit pin is a consistency guarantee, not authenticity.
 set -euo pipefail
@@ -23,6 +25,10 @@ REF="${WSL_CDP_REF:-main}"
 DEST="$HOME/.local/share/wsl-cdp"
 BIN="$HOME/.local/bin"
 FILES=(wsl-cdp wsl-cdp-forward.py wsl-cdp-drive.mjs wsl-cdp-setup.ps1)
+# The tab-record module joined in 0.4.0. A driver that imports it cannot run
+# without it; a driver from an earlier tag (WSL_CDP_REF) has no such file.
+TABS=wsl-cdp-tabs.mjs
+needs_tabs() { grep -q "$TABS" "$1/wsl-cdp-drive.mjs"; }
 FORCE=0 QUIET=0 UNINSTALL=0
 for a in "$@"; do case "$a" in
   --force) FORCE=1 ;; --quiet) QUIET=1 ;; --uninstall) UNINSTALL=1 ;;
@@ -71,6 +77,9 @@ for f in "${FILES[@]}"; do [ -f "$SRC_DIR/$f" ] || { LOCAL=0; break; }; done
 if [ "$LOCAL" = 1 ]; then
   info "installing from local files in $SRC_DIR"
   INSTALL_SOURCE="$SRC_DIR"
+  if needs_tabs "$SRC_DIR" && [ ! -s "$SRC_DIR/$TABS" ]; then
+    err "$SRC_DIR/wsl-cdp-drive.mjs needs $TABS, which is not beside it"; exit 1
+  fi
 else
   TMP="$(mktemp -d)" || exit 1
   cleanup() { rm -rf "$TMP"; }
@@ -86,17 +95,47 @@ else
   [ -n "$SHA" ] || { warn "could not resolve $REF via GitHub API (rate limit?); falling back to ref-addressed downloads"; SHA="$REF"; }
   info "installing $OWNER_REPO@${SHA:0:12}"
 
-  for f in "${FILES[@]}"; do
+  fetch() { # name
     curl -fsSL "${PROXY_ARGS[@]}" \
-      "https://raw.githubusercontent.com/$OWNER_REPO/$SHA/$PLUGIN_DIR/$f" -o "$TMP/$f" \
-      || { err "download failed: $f"; exit 1; }
+      "https://raw.githubusercontent.com/$OWNER_REPO/$SHA/$PLUGIN_DIR/$1" -o "$TMP/$1"
+  }
+  for f in "${FILES[@]}"; do
+    fetch "$f" || { err "download failed: $f"; exit 1; }
     [ -s "$TMP/$f" ] || { err "downloaded $f is empty"; exit 1; }
   done
+  if needs_tabs "$TMP"; then
+    fetch "$TABS" || { err "download failed: $TABS"; exit 1; }
+    [ -s "$TMP/$TABS" ] || { err "downloaded $TABS is empty"; exit 1; }
+  fi
+  # `wsl-cdp version` reads this; without it the verb prints "unknown".
+  fetch VERSION || { rm -f "$TMP/VERSION"; warn "could not download VERSION: wsl-cdp version will print unknown"; }
   INSTALL_SOURCE="$TMP"
 fi
 
-for f in "${FILES[@]}"; do install -m 0755 "$INSTALL_SOURCE/$f" "$DEST/$f"; done
-ln -sf "$DEST/wsl-cdp" "$BIN/wsl-cdp"
+# Put each file in place by write-then-rename: a session that calls wsl-cdp
+# while this runs finds the old file or the new one, never a missing or
+# half-written one. The order matters for the same reason. The module the
+# driver imports goes in before the driver, and the CLI, which is what callers
+# start, goes in last, so every state on the way (new module with the old
+# driver, new driver with the old CLI) is one that works.
+put() { # name mode
+  [ -s "$INSTALL_SOURCE/$1" ] || return 0
+  install -m "$2" "$INSTALL_SOURCE/$1" "$DEST/.$1.new.$$"
+  mv -f "$DEST/.$1.new.$$" "$DEST/$1"
+}
+if needs_tabs "$INSTALL_SOURCE"; then put "$TABS" 0755; fi
+put wsl-cdp-forward.py 0755
+put wsl-cdp-setup.ps1 0755
+put wsl-cdp-drive.mjs 0755
+put VERSION 0644
+put wsl-cdp 0755
+# The entry link is left alone when it already points here, and swapped by
+# rename when it does not: `ln -sf` takes the old link away before it makes the
+# new one, and a session that ran wsl-cdp in between would find no command.
+if [ "$(readlink "$BIN/wsl-cdp" 2>/dev/null)" != "$DEST/wsl-cdp" ]; then
+  ln -s "$DEST/wsl-cdp" "$BIN/.wsl-cdp.new.$$"
+  mv -fT "$BIN/.wsl-cdp.new.$$" "$BIN/wsl-cdp"
+fi
 ok "installed to $DEST (entry: $BIN/wsl-cdp)"
 
 case ":$PATH:" in
