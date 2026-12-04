@@ -256,8 +256,11 @@ The numbers left in the renderer say how a part is drawn, not how long a page ma
 | Bound | Value | Past it |
 |---|---|---|
 | Characters in a `stats` big number | 12 | still drawn, but every number in its block shrinks to fit the longest; `--measure` names it |
-| A `graph` | 12 nodes, 18 edges, 72 characters a label | not drawn: its source shows, with a note |
-| Series in one chart | 4 | the rest are left out, with a note: the four colours were checked as a set |
+| A `graph` | 12 nodes, 18 edges, 72 characters a label | not drawn: its source shows as text; `--measure` names it |
+| Series in one chart | 4 | the rest are left out (the four colours were checked as a set); `--measure` names it |
+
+The page itself carries no note, so a plain open of such a page shows only the source or the
+four series: measure before opening.
 
 The count measures length and where the answer sits, not whether a page worked for its reader.
 
@@ -272,7 +275,8 @@ turned the one line off while it was on, is still accepted and changes nothing. 
 reads only regular files, so a named pipe with a page's name is not waited on; it has no size or
 time limit of its own. The page that took 39 seconds to measure on 2026-12-01 (2.8 MB of
 unclosed `<table>` tags) was slow in the table-size count, which went with the budget; it now
-measures in under a second.
+measures in 0.07 seconds, and a 20 MB page in 0.55 (2026-12-04). `tests/deliverable-blocks.test.sh`
+holds the first under 5 seconds.
 
 ### The test, and what it does not show
 
@@ -434,7 +438,8 @@ What the seven show, observations rather than tests:
 - What the operator typed next, over 15 pages opened from 2026-12-01 to 2026-12-04 (these seven
   and nine from sessions started after the parts shipped, one page in both): a go-ahead on 6
   pages of 503 to 2,804 words, a question, pushback or new direction on 6 of 814 to 5,432, and
-  nothing on 3. Word counts are the files as they stand on 2026-12-04. Each of the first two
+  nothing about the page on 3 (two with no reply at all, one with only "any movement on any of
+  our issues/problems?" 17 hours later). Word counts are the files as they stand on 2026-12-04. Each of the first two
   groups held one page built from parts. The questions asked for a missing fact or the main
   number ("what number is most important in the table?"). His reply also answers the session's
   chat message, so this cannot isolate the page.

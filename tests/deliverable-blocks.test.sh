@@ -378,11 +378,18 @@ SH
     fi
     rm -f "$tmp/pipe.html"
   fi
+  # The asked-for count has no time limit of its own, so it has to be quick on a page built to be
+  # slow: 2.8 MB of unclosed tables took 39 seconds while tables were sized for the budget.
+  node -e 'process.stdout.write("<!doctype html><title>T</title>" + "<table><tr><td>one</td>".repeat(120000))' > "$tmp/slow.html"
+  SECONDS=0
+  out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$BIN" "$tmp/slow.html" 2>&1); rc=$?
+  [ "$rc" -eq 0 ] && [ "$(sed -n 2p <<<"$out")" = 'page: 120000 words, 0 pictures, 0 words before the first one' ] && [ "$SECONDS" -lt 5 ] && ok || bad "asked-for count on a page of unclosed tables: rc=$rc seconds=$SECONDS out=$(cut -c1-300 <<<"$out")"
+  rm -f "$tmp/slow.html"
   # A bare copy of the script has nothing to measure with and stays silent rather than guess.
   out=$(DELIVERABLE_MEASURE=1 DELIVERABLE_BROWSER="$tmp/browser" "$tmp/alone/bin/open-deliverable" "$tmp/f.md" 2>&1); rc=$?
   [ "$rc" -eq 0 ] && has "$out" 'launched: ' && lacks "$out" 'page: ' && ok || bad "a bare copy of the script claimed to have measured the page: rc=$rc out=$out"
   # The renderer refuses an option it does not know, --over included (it went with the budget),
-  # and never takes one for a file name: as the first of two names the page would be written over.
+  # and never takes one for a file name: read as one, `--over page.md` makes the page the output.
   cp "$tmp/f.md" "$tmp/keep.md"
   out=$(node "$RENDER" --over "$tmp/keep.md" 2>&1); rc=$?
   [ "$rc" -eq 2 ] && has "$out" 'unknown option --over' && cmp -s "$tmp/f.md" "$tmp/keep.md" && ok || bad "--over was not refused, or the page changed: rc=$rc out=$out"
