@@ -1451,30 +1451,44 @@ class FileCardOrderTests(unittest.TestCase):
                             *order,
                         )
                     self.assertEqual(code, 0, err)
-                    self.assertEqual(len(json.loads(out)["hits"]), 137)
+                    result = json.loads(out)
+                    # Says which way a short result went: the 2 s budget, or the drain itself.
+                    self.assertFalse(result.get("timed_out"), "The backend outran the 2 s budget")
+                    self.assertEqual(len(result["hits"]), 137)
                     self.assertEqual(len(loaded), reads)
                     self.assertEqual(len(set(loaded)), 137)
+            # The PID file appears whole or not at all: a kill between open() and write()
+            # would otherwise leave it empty, and Path("/proc", "", "stat") is /proc/stat.
+            partial = Path(tmp, "child.partial")
             backend.write_text(
-                "import subprocess, sys, time\n"
+                "import os, subprocess, sys, time\n"
                 "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])\n"
-                f"with open({str(child_pid)!r}, 'w') as fh: fh.write(str(child.pid))\n"
+                f"with open({str(partial)!r}, 'w') as fh: fh.write(str(child.pid))\n"
+                f"os.replace({str(partial)!r}, {str(child_pid)!r})\n"
                 "time.sleep(10)\n"
             )
-            started = time.monotonic()
-            code, out, err = self.cli(
-                "--backend",
-                str(backend),
-                "search",
-                "heron",
-                "--json",
-                "--timeout",
-                "500",
-            )
-            self.assertEqual(code, 0, err)
-            self.assertTrue(json.loads(out)["timed_out"])
-            self.assertLess(time.monotonic() - started, 1.5)
-            # A timeout before the backend could start its grandchild is not a cleanup test.
-            self.assertTrue(child_pid.is_file(), "Fixture never recorded its grandchild")
+            # A timeout before the backend could start its grandchild is not a cleanup test,
+            # and a loaded one-core runner occasionally misses that start (1 in 150 at 500 ms
+            # under a busy loop, PR 1094). Only that precondition is retried; the timeout
+            # assertions hold on every attempt and the cleanup assertion below is not retried.
+            for _ in range(3):
+                started = time.monotonic()
+                code, out, err = self.cli(
+                    "--backend",
+                    str(backend),
+                    "search",
+                    "heron",
+                    "--json",
+                    "--timeout",
+                    "500",
+                )
+                self.assertEqual(code, 0, err)
+                self.assertTrue(json.loads(out)["timed_out"])
+                self.assertLess(time.monotonic() - started, 1.5)
+                if child_pid.is_file():
+                    break
+            else:
+                self.fail("Fixture never recorded its grandchild in 3 attempts")
             # SIGKILL delivery and the transition to zombie are asynchronous.
             status = Path("/proc", child_pid.read_text(), "stat")
             deadline = time.monotonic() + 1.0
