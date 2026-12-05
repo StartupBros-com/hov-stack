@@ -707,7 +707,10 @@ try {
         console.log(`${id}\tno record: nothing closes this tab automatically; once what it holds is saved, close it with wsl-cdp close ${id}`);
         continue;
       }
+      // The window runs from the release: a tab last used hours ago must not
+      // close at the next sweep, before the follow-up time it was promised.
       STORE.setReleased(id, after);
+      STORE.used(id, NOW);
       console.log(`${id}\treleased: closes once unused for ${tabs.fmtAge(after)}; an eval, upload or hold in it first cancels this`);
     }
   } else if (cmd === "sweep") {

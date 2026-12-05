@@ -662,20 +662,38 @@ test("release: a temporary chat whose reply is saved closes once it has sat unus
 });
 
 test("release: an eval, upload or hold in the tab afterwards takes the release back", async (t) => {
-  const { b, at } = await rig(t);
+  const { b, state, at } = await rig(t);
   const a = idOf(await drive(["open", HELD], at(T0)));
   const h = idOf(await drive(["open", HELD], at(T0 + 1)));
+  const u = idOf(await drive(["open", HELD], at(T0 + 2)));
   b.add("https://person.example/");
-  await drive(["release", a, h, "--after=60"], at(T0 + 10));
+  await drive(["release", a, h, u, "--after=60"], at(T0 + 10));
   // The follow-up lands in the same second as the release: whole-second stamps
   // could not tell these apart, so the drive deletes the marker instead.
   await drive(["eval", "1", a], at(T0 + 10));
   await drive(["hold", h], at(T0 + 11));
+  // The fake page has no file input, so the upload itself fails; the release is
+  // taken back before the verb touches the page.
+  const up = await drive(["upload", "/nonexistent.txt", "input[type=file]", u], at(T0 + 12));
+  assert.notEqual(up.code, 0);
+  assert.equal(tabs.openStore(state, b.port).get(u).released, null);
   const s = await drive(["sweep", "--print"], at(T0 + 86400 * 30, { owner: null }));
   assert.equal(s.code, 0, s.stderr);
-  assert.ok(b.find(a) && b.find(h), "both are held again, thirty days on");
+  assert.ok(b.find(a) && b.find(h) && b.find(u), "all three are held again, thirty days on");
   const rows = JSON.parse((await drive(["tabs", "--long", "--json"], at(T0 + 86400 * 30))).stdout);
-  assert.deepEqual(rows.filter((x) => x.id === a || x.id === h).map((x) => x.kind), ["held", "held"]);
+  assert.deepEqual(rows.filter((x) => [a, h, u].includes(x.id)).map((x) => x.kind), ["held", "held", "held"]);
+});
+
+test("release: the window runs from the release, not from a use long before it", async (t) => {
+  const { b, at } = await rig(t);
+  const a = idOf(await drive(["open", HELD], at(T0)));
+  b.add("https://person.example/");
+  // Last used at T0; the reply is saved and the tab released four hours later.
+  await drive(["release", a], at(T0 + 4 * 3600));
+  await drive(["sweep", "--print"], at(T0 + 4 * 3600 + 60));
+  assert.ok(b.find(a), "a minute after the release it is still open");
+  const s = await drive(["sweep", "--print"], at(T0 + 7 * 3600));
+  assert.match(s.stdout, new RegExp(`closed\\t${a}\\treleased, unused for 3h`));
 });
 
 test("release: a drive between the sweep's look and its close keeps the tab", async (t) => {
