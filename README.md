@@ -109,7 +109,7 @@ This repository is the `hov` marketplace, and `./setup` adds it. To add it by ha
 
 Neither `./setup` nor `/hov-setup` installs this one; add it with `/plugin install hov@hov`.
 
-- `hov`: a mailbox between your agent sessions. One Claude Code session sends with `/hov:hov`, and the other gets the mail at its next prompt or tool call, framed as untrusted peer text; a session that skips permission prompts gets only the sender and the count. On Linux and WSL, a session idle at its prompt is woken when direct mail arrives: the woken turn starts from the count and the senders, never a message body, runs under that session's own permissions, and each idle session keeps one small Python watcher for it. It needs Python 3.9 or later with an SQLite that has FTS5. Reaching Codex or another machine takes extra setup, which `plugins/hov/README.md` describes.
+- `hov`: a mailbox between your agent sessions. One Claude Code session sends with `/hov:hov`, and the other gets the mail at its next prompt or tool call, framed as untrusted peer text; a session that skips permission prompts gets only the sender and the count. On Linux, WSL and macOS, a session idle at its prompt is woken when direct mail arrives: the woken turn starts from the count and the senders, never a message body, runs under that session's own permissions, and each idle session keeps one small Python watcher for it. It needs Python 3.9 or later with an SQLite that has FTS5. Reaching Codex or another machine takes extra setup, which `plugins/hov/README.md` describes.
 
 ## More that `/hov-setup` offers
 

@@ -2182,8 +2182,9 @@ def cmd_hook(a: argparse.Namespace) -> int:
 # turn's own hooks with no wake and no cap, so these bounds do not cover two sessions kept busy by each other. One watcher per session: a newer Stop's watcher replaces the older,
 # the next prompt or main-thread tool call retires it (see stand_down), and a new session id in the same process
 # (/clear, /resume) retires the old id's (see retire_stale_watchers). None outside a `cli` session: under `claude -p`
-# an exit-2 Stop hook starts another turn and the run never ends. Linux only: the watcher finds its Claude Code process
-# and that process's version in /proc, and without them it does not arm. A watcher ends on its own when its Claude
+# an exit-2 Stop hook starts another turn and the run never ends. Linux and macOS: the watcher finds its Claude Code
+# process and that process's version in /proc, or on macOS through sysctl (0.1.24, issue 1111), and where it cannot
+# read them it does not arm. A watcher ends on its own when its Claude
 # Code process is gone, on SIGTERM, SIGHUP or SIGINT, and a minute before the hook's timeout; a session idle longer
 # than that is not woken, and its next prompt delivers the mail as before. A watcher killed outright leaves its file
 # for the next SessionStart to remove (see retire_stale_watchers).
@@ -2199,6 +2200,9 @@ WAKE_STDIN_S = 5  # the hook input is read for this long at most
 WAKE_RECHECK_TICKS = 20  # the mailbox is queried when its files change, and at least this often anyway
 WAKE_MIN_CLAUDE = (2, 1, 319)  # the oldest Claude Code whose hook runner was read to background an asyncRewake Stop hook
 WAKE_STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+# macOS has no sigtimedwait: there the wait between looks is a one-shot timer's SIGALRM, blocked with the stop signals.
+WAKE_BLOCKED = WAKE_STOP_SIGNALS if hasattr(signal, "sigtimedwait") else (*WAKE_STOP_SIGNALS, signal.SIGALRM)
+MACOS = sys.platform == "darwin"
 SHELLS = frozenset(("sh", "bash", "dash", "zsh", "fish", "ksh", "mksh", "ash", "busybox", "env"))
 SID_FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
@@ -2261,7 +2265,9 @@ def retire_stale_watchers(sid: str) -> None:
 
 
 def proc_info(pid: int) -> tuple[int, str, int, str] | None:
-    """(ppid, comm, start time, state) of a process from /proc, or None when it is gone or there is no /proc."""
+    """(ppid, comm, start time, state) of a process from /proc (macOS: sysctl), or None when it is gone or unreadable."""
+    if MACOS:
+        return mac_proc_info(pid)
     try:
         raw = Path(f"/proc/{pid}/stat").read_bytes().decode("utf-8", "replace")
     except OSError:
@@ -2274,19 +2280,49 @@ def proc_info(pid: int) -> tuple[int, str, int, str] | None:
         return None
 
 
-def printing(pid: int, comm: str) -> bool:
-    """Whether `pid` is a Claude Code process started with -p/--print. Anything else is never in print mode."""
+def proc_command(pid: int) -> tuple[str, list[bytes] | None]:
+    """(executable path, argv) of a process; "" and None for whichever cannot be read.
+
+    Linux reads /proc/<pid>/exe, the file the process runs with links resolved, and /proc/<pid>/cmdline. macOS reads
+    KERN_PROCARGS2, whose path is the one the process was started by, links not resolved.
+    """
+    if MACOS:
+        got = mac_proc_args(pid)
+        return got if got is not None else ("", None)
     try:
         exe = os.readlink(f"/proc/{pid}/exe")
     except OSError:
         exe = ""
-    if comm != "claude" and not VERSION_RE.match(comm) and "/claude/" not in exe and os.path.basename(exe) != "claude":
-        return False  # the native installer names the process after its version (see claude_version)
     try:
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[1:]
+        argv: list[bytes] | None = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
     except OSError:
-        return False
-    return any(a in (b"-p", b"--print") or a.startswith(b"--print=") for a in argv)
+        argv = None
+    return exe, argv
+
+
+def exe_names(exe: str) -> tuple[str, ...]:
+    """The file names an executable path gives: its own, and on macOS also its target's, since there the path is the
+    one the process was started by (`~/.local/bin/claude`, a link to `.../versions/<version>`)."""
+    names = (os.path.basename(exe),)
+    if MACOS and os.path.isabs(exe):
+        names += (os.path.basename(os.path.realpath(exe)),)
+    return names
+
+
+def printing(pid: int, comm: str) -> bool:
+    """Whether `pid` is a Claude Code process started with -p/--print. Anything else is never in print mode.
+
+    A Claude Code process whose command line cannot be read counts as -p on macOS (no watcher arms) and as not -p on
+    Linux, where /proc/<pid>/cmdline of a live process of the same user is always readable.
+    """
+    exe, argv = proc_command(pid)
+    names = exe_names(exe)
+    if comm != "claude" and not VERSION_RE.match(comm) and "/claude/" not in exe \
+            and not any(n == "claude" or VERSION_RE.match(n) for n in names):
+        return False  # the native installer names the process after its version (see claude_version)
+    if argv is None:
+        return MACOS
+    return any(a in (b"-p", b"--print") or a.startswith(b"--print=") for a in argv[1:])
 
 
 VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)\Z")
@@ -2298,19 +2334,14 @@ def claude_version(pid: int, comm: str) -> tuple[int, ...] | None:
     The native installer runs `.../claude/versions/<version>`, so the process's name and executable are the version.
     An npm install runs node on `.../@anthropic-ai/claude-code/cli.js` (or a link to it), whose package.json has it.
     """
-    try:
-        exe = os.readlink(f"/proc/{pid}/exe")
-    except OSError:
-        exe = ""
-    for name in (comm, os.path.basename(exe)):
+    exe, argv = proc_command(pid)
+    for name in (comm, *exe_names(exe)):
         m = VERSION_RE.match(name)
         if m:
             return tuple(int(x) for x in m.groups())
-    try:
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[1:4]
-    except OSError:
+    if argv is None:
         return None
-    for a in argv:
+    for a in argv[1:4]:
         try:
             pkg = Path(os.fsdecode(a)).resolve().parent / "package.json"
             meta = json.loads(pkg.read_text(encoding="utf-8")) if pkg.name and pkg.is_file() else None
@@ -2326,9 +2357,12 @@ def watch_anchor() -> tuple[int, int | None, str, bool]:
     """The process this watcher belongs to: (pid, start time, comm, in print mode).
 
     That is the first ancestor that is not a shell: the Claude Code session that ran the hook. Its start time tells
-    a live session from a reused pid. Without /proc (macOS) it is the parent with no start time, and no watcher arms.
+    a live session from a reused pid. Where processes cannot be read (no /proc, or a macOS whose sysctl answers fail
+    mac_reads_ok) it is the parent with no start time, and no watcher arms.
     """
     pid = os.getppid()
+    if MACOS and not mac_reads_ok():
+        return pid, None, "", False
     for _ in range(8):
         info = proc_info(pid)
         if info is None:
@@ -2344,6 +2378,101 @@ def anchor_alive(pid: int, start: int) -> bool:
     """Whether process `pid`, started at `start`, still runs: a reused pid has another start time."""
     info = proc_info(pid)
     return info is not None and info[2] == start and info[3] not in ("Z", "X")
+
+
+# macOS has no /proc. The same facts come from sysctl: KERN_PROC_PID gives a process's struct kinfo_proc (parent,
+# name, start time, state) and KERN_PROCARGS2 its executable path and argv. ctypes is imported on macOS only, at the
+# first read. The struct's layout is the 64-bit one (arm64 and x86_64 alike); mac_reads_ok checks it against this
+# process's own parent and start time before a watcher arms, so a layout that moved means no wake, never a wrong one.
+KINFO = {"size": 648, "sec": 0, "usec": 8, "stat": 36, "pid": 40, "comm": 243, "ppid": 560}
+MAC_STATE = {1: "I", 2: "R", 3: "S", 4: "T", 5: "Z"}  # p_stat: SIDL, SRUN (any live process), SSLEEP, SSTOP, SZOMB
+CTL_KERN, KERN_ARGMAX, KERN_PROC, KERN_PROC_PID, KERN_PROCARGS2 = 1, 8, 14, 1, 49
+_mac_sysctl = None
+_mac_ok: bool | None = None
+
+
+def mac_sysctl(mib: tuple[int, ...], size: int) -> bytes | None:
+    """The bytes sysctl(3) returns for `mib`, at most `size`; None when the call fails or libc cannot be loaded."""
+    global _mac_sysctl
+    try:
+        if _mac_sysctl is None:
+            import ctypes
+            import ctypes.util
+            libc = ctypes.CDLL(ctypes.util.find_library("c") or "/usr/lib/libSystem.B.dylib", use_errno=True)
+            fn = libc.sysctl
+            fn.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                           ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+            fn.restype = ctypes.c_int
+            _mac_sysctl = (ctypes, fn)
+        ctypes, fn = _mac_sysctl
+        name = (ctypes.c_int * len(mib))(*mib)
+        buf = ctypes.create_string_buffer(size)
+        n = ctypes.c_size_t(size)
+        if fn(name, len(mib), buf, ctypes.byref(n), None, 0) != 0:
+            return None
+        return buf.raw[:n.value]
+    except (OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
+def parse_kinfo_proc(raw: bytes, pid: int) -> tuple[int, str, int, str] | None:
+    """(ppid, comm, start time in microseconds, state) from a struct kinfo_proc, or None when it is not `pid`'s.
+
+    sysctl answers a pid that does not exist with no bytes at all, so a short buffer is a gone process.
+    """
+    k = KINFO
+    if len(raw) < k["size"] or int.from_bytes(raw[k["pid"]:k["pid"] + 4], "little", signed=True) != pid:
+        return None
+    sec = int.from_bytes(raw[k["sec"]:k["sec"] + 8], "little", signed=True)
+    usec = int.from_bytes(raw[k["usec"]:k["usec"] + 4], "little", signed=True)
+    if sec <= 0 or not 0 <= usec < 1_000_000:
+        return None
+    comm = raw[k["comm"]:k["comm"] + 17].split(b"\0", 1)[0].decode("utf-8", "replace")
+    ppid = int.from_bytes(raw[k["ppid"]:k["ppid"] + 4], "little", signed=True)
+    return ppid, comm, sec * 1_000_000 + usec, MAC_STATE.get(raw[k["stat"]], "?")
+
+
+def parse_procargs2(raw: bytes) -> tuple[str, list[bytes]] | None:
+    """(executable path, argv) from a KERN_PROCARGS2 buffer: argc as an int32, the path, NUL padding, then argv."""
+    if len(raw) < 4:
+        return None
+    argc = int.from_bytes(raw[:4], "little", signed=True)
+    path, sep, rest = raw[4:].partition(b"\0")
+    parts = rest.lstrip(b"\0").split(b"\0")
+    if not sep or argc < 1 or len(parts) < argc:
+        return None
+    return os.fsdecode(path), parts[:argc]
+
+
+def mac_proc_info(pid: int) -> tuple[int, str, int, str] | None:
+    if pid <= 0:
+        return None
+    raw = mac_sysctl((CTL_KERN, KERN_PROC, KERN_PROC_PID, pid), KINFO["size"])
+    return parse_kinfo_proc(raw, pid) if raw is not None else None
+
+
+def mac_proc_args(pid: int) -> tuple[str, list[bytes]] | None:
+    """A process's executable path and argv, or None. sysctl gives EINVAL alike for a process that is gone, a zombie
+    and one it will not show, so None says only that the command line is unknown."""
+    if pid <= 0:
+        return None
+    raw = mac_sysctl((CTL_KERN, KERN_ARGMAX), 4)
+    argmax = int.from_bytes(raw, "little") if raw is not None and len(raw) == 4 else 0
+    if argmax <= 0:
+        return None
+    raw = mac_sysctl((CTL_KERN, KERN_PROCARGS2, pid), argmax)
+    return parse_procargs2(raw) if raw is not None else None
+
+
+def mac_reads_ok() -> bool:
+    """Whether sysctl reads this process right: its parent, a start time that holds still and is a date after 2001,
+    and a running state. Checked once per process; until it passes, no watcher arms."""
+    global _mac_ok
+    if _mac_ok is None:
+        me, again = mac_proc_info(os.getpid()), mac_proc_info(os.getpid())
+        _mac_ok = bool(me and again and me[0] == os.getppid() and me[2] == again[2]
+                       and 978_307_200_000_000 < me[2] <= int((time.time() + 60) * 1_000_000) and me[3] in ("R", "S"))
+    return _mac_ok
 
 
 def file_signature(paths: tuple[str, ...]) -> tuple:
@@ -2522,7 +2651,10 @@ def cmd_wake(a: argparse.Namespace) -> int:
         return 0
     assert isinstance(sid, str)  # wake_file accepted it
     anchor, anchor_start, anchor_comm, in_print = watch_anchor()
-    if in_print or anchor_start is None:
+    if anchor_start is None:
+        log(f"wake-skip session={sid} process=unreadable")
+        return 0
+    if in_print:
         return 0
     version = claude_version(anchor, anchor_comm)
     if version is None or version < WAKE_MIN_CLAUDE:
@@ -2541,7 +2673,7 @@ def cmd_wake(a: argparse.Namespace) -> int:
     token = f"{os.getpid()}.{os.urandom(6).hex()} {anchor} {anchor_start}"  # retire_stale_watchers reads the anchor
     # A stop signal is taken only in the wait between looks at the mailbox, never inside one, where a claim could
     # commit with no wake to show for it. Every way out of the loop removes this watcher's file.
-    signal.pthread_sigmask(signal.SIG_BLOCK, WAKE_STOP_SIGNALS)
+    signal.pthread_sigmask(signal.SIG_BLOCK, WAKE_BLOCKED)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}")
     with os.fdopen(open_private(tmp, os.O_WRONLY | os.O_TRUNC), "w", encoding="utf-8") as f:
@@ -2590,10 +2722,30 @@ def watch(path: Path, token: str, me: Me, sid: str, ppid: int, anchor: int, anch
             if spent and not spent_logged:
                 log(f"wake-spent session={sid}")
                 spent_logged = True
-        got = signal.sigtimedwait(WAKE_STOP_SIGNALS, tick)
+        got = wait_stop_signal(tick)
         if got is not None:
-            log(f"wake-stopped session={sid} signal={got.si_signo}")
+            log(f"wake-stopped session={sid} signal={got}")
             return 0
+
+
+def wait_stop_signal(tick: float) -> int | None:
+    """Wait up to `tick` seconds for one of the stop signals cmd_wake blocked: its number, or None at the timeout."""
+    if hasattr(signal, "sigtimedwait"):
+        got = signal.sigtimedwait(WAKE_STOP_SIGNALS, tick)
+        return got.si_signo if got is not None else None
+    return wait_by_alarm(tick)
+
+
+def wait_by_alarm(tick: float) -> int | None:
+    """wait_stop_signal where there is no sigtimedwait (macOS): a one-shot timer's SIGALRM, blocked like the stop
+    signals, ends the sigwait when no stop signal came first."""
+    signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM,))  # an unblocked SIGALRM would end the process
+    signal.setitimer(signal.ITIMER_REAL, max(tick, 0.001))
+    try:
+        got = signal.sigwait((*WAKE_STOP_SIGNALS, signal.SIGALRM))
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    return None if got == signal.SIGALRM else int(got)
 
 # ---------------------------------------------------------------- finished sessions (#902)
 #
