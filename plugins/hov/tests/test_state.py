@@ -350,7 +350,7 @@ class HookCommandsWithoutPython(unittest.TestCase):
         self.commands = {ev: hooks[ev][0]["hooks"][0]["command"] for ev in self.EVENTS}
 
     def run_hook(self, event: str, path: Path, stdin: str = "") -> subprocess.CompletedProcess:
-        env = {"PATH": str(path), "CLAUDE_PLUGIN_ROOT": str(self.ROOT)}
+        env = {"PATH": str(path), "CLAUDE_PLUGIN_ROOT": str(self.ROOT), "HOV_BIN_LINK": ""}  # SessionStart runs follow_install
         return subprocess.run(["/bin/sh", "-c", self.commands[event]], input=stdin, capture_output=True, text=True,
                               env=env, timeout=10)
 

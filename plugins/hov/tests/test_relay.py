@@ -138,6 +138,7 @@ class Host:
             "HOV_HOST": label,
             "HOV_AGENTS_CMD": f"{shutil.which('cat')} {fixture}",
             "HOV_RELAY_POLL_MS": "50",
+            "HOV_BIN_LINK": "",  # no run here may repoint the real ~/.local/bin/hov (follow_install, test_follow.py)
         }
 
     def hov(self, *args, stdin=None, check=True):

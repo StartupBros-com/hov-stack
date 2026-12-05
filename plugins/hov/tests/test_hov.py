@@ -42,6 +42,7 @@ class HovFixture(unittest.TestCase):
             "HOV_AGENTS_CMD": f"{shutil.which('cat')} {fixture}",
             # transcripts are read from here (hov ls), never from the real ~/.claude
             "CLAUDE_CONFIG_DIR": str(Path(self.tmp.name) / "claude"),
+            "HOV_BIN_LINK": "",  # no run here may repoint the real ~/.local/bin/hov (follow_install, test_follow.py)
         }
 
     def tearDown(self):
