@@ -40,6 +40,14 @@
 //                 deletes `released`, so a release being made at that moment
 //                 sees the token change and withdraws itself
 //   <id>.claim    an `open` is reloading it, or a sweep is closing it, right now
+//   <id>.relinked the browser discarded the tab and it came back under this id
+//                 (see relinkPlan): the id it had before, and when
+// And per store:
+//   look.json     every page the last sweep saw, id -> address and title: the
+//                 evidence a discarded tab is matched by
+//   saved/<id>.txt the text of a held tab saved before an idle close
+//   closed/<id>.json what happened to a tab that is gone, for whoever still
+//                 holds its id
 // The flags are separate files because several calls can touch one tab at the
 // same moment. A flag file can only appear, so no call can undo another's:
 // rewriting one shared file could lose "driven", and a tab that lost it would
@@ -107,6 +115,13 @@ export const DEFAULTS = {
   idleSignIn: 10 * 60,
   // The automatic sweep runs at most this often.
   sweepEvery: 60,
+  // Off unless set. A held tab that nobody has used through the CLI for this
+  // long has its text saved under <state>/tabs/<port>/saved/ and is then
+  // closed. Held tabs otherwise stay until someone releases them, and on
+  // 2026-12-05 sessions that ended or forgot left them open by the dozen.
+  // Keyed on time unused alone: the session may still be running, so the text
+  // is saved first, and only when two reads a few seconds apart agree.
+  saveIdle: 0,
 };
 
 const ENV_NAMES = {
@@ -119,6 +134,7 @@ const ENV_NAMES = {
   keepReleased: "WSL_CDP_TAB_KEEP_RELEASED",
   idleSignIn: "WSL_CDP_TAB_IDLE_SIGNIN",
   sweepEvery: "WSL_CDP_TAB_SWEEP_EVERY",
+  saveIdle: "WSL_CDP_TAB_SAVE_IDLE",
 };
 
 export function config(env = process.env) {
@@ -225,8 +241,44 @@ export function procStart(pid) {
     return null;
   }
 }
-export function ownerAlive(o) {
-  return Boolean(o && o.pid && o.start && procStart(o.pid) === o.start);
+// Is the session behind these tabs still running? First by the process seen at
+// its last call. That alone reads a session as gone once its process changes,
+// as it does on a resume, so a running session's own registry entry counts
+// too: Claude Code writes <config>/sessions/<pid>.json with the session id and
+// the process's start time. This can only ever find a session alive that the
+// first check missed, never the other way round.
+export function ownerAlive(o, owner = null, env = process.env) {
+  if (o && o.pid && o.start && procStart(o.pid) === o.start) return true;
+  return Boolean(owner) && runningSessions(sessionsDir(env)).has(owner);
+}
+export function sessionsDir(env = process.env) {
+  if (env.WSL_CDP_SESSIONS_DIR !== undefined) return env.WSL_CDP_SESSIONS_DIR;
+  return join(env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "sessions");
+}
+// The session ids whose registry entry names a process that is running now,
+// read once per directory per call: a sweep asks for every record. Only the
+// entries of running processes are opened, out of hundreds left behind.
+const sessionCache = new Map();
+export function runningSessions(dir) {
+  if (!dir) return new Set();
+  if (sessionCache.has(dir)) return sessionCache.get(dir);
+  const live = new Set();
+  let names = [];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    names = [];
+  }
+  for (const name of names) {
+    const m = /^([1-9][0-9]{0,8})\.json$/.exec(name);
+    if (!m) continue;
+    const start = procStart(Number(m[1]));
+    if (!start) continue;
+    const s = readJson(join(dir, name));
+    if (s && typeof s.sessionId === "string" && String(s.procStart) === start && Number(s.pid) === Number(m[1])) live.add(s.sessionId);
+  }
+  sessionCache.set(dir, live);
+  return live;
 }
 
 export function stateRoot(env = process.env) {
@@ -355,6 +407,17 @@ export function openStore(root, port) {
         // Unreadable: treated as not recorded.
       }
     }
+    // The id the tab had before the browser discarded it, and when the sweep
+    // followed it here.
+    rec.relinked = null;
+    if (has(`${id}.relinked`)) {
+      try {
+        const m = /^([A-Za-z0-9-]{1,64}) ([0-9]{1,12})$/.exec(readFileSync(file(id, "relinked"), "utf8").trim());
+        if (m) rec.relinked = { from: m[1], at: Number(m[2]) };
+      } catch {
+        // Unreadable: treated as never relinked.
+      }
+    }
     return rec;
   };
   // Throws when the marker is there and cannot be removed (see clearReleased).
@@ -474,7 +537,52 @@ export function openStore(root, port) {
     },
     drop(id) {
       if (!okId(id)) return;
-      for (const ext of ["json", ...FLAGS, "released", "cancel", "landed", "claim"]) remove(file(id, ext));
+      for (const ext of ["json", ...FLAGS, "released", "cancel", "landed", "relinked", "claim"]) remove(file(id, ext));
+    },
+    // Move a record to the id its tab came back under after the browser
+    // discarded it (see relinkPlan). The caller holds a claim on `to`. The new
+    // record is created only if `to` has none, so a record `open` made for a
+    // tab of its own in the meantime stands. Its last use is the old one's: a
+    // discard is not a use. Then the markers follow, then the old record goes.
+    // True when moved.
+    relink(from, to, at) {
+      if (!okId(from) || !okId(to) || from === to) return false;
+      const rec = readJson(file(from, "json"));
+      const used = mtime(file(from, "json"));
+      if (!rec || rec.id !== from || used === null) return false;
+      const target = file(to, "json");
+      const tmp = `${target}.${process.pid}.tmp`;
+      try {
+        writeFileSync(tmp, `${JSON.stringify({ ...rec, id: to })}\n`);
+        utimesSync(tmp, used, used);
+        linkSync(tmp, target); // fails when `to` already has a record
+      } catch {
+        return false;
+      } finally {
+        remove(tmp);
+      }
+      for (const flag of FLAGS) {
+        const at0 = mtime(file(from, flag));
+        if (at0 !== null) touchFile(file(to, flag), at0);
+      }
+      for (const ext of ["released", "landed", "cancel"]) {
+        try {
+          writeAtomic(file(to, ext), readFileSync(file(from, ext), "utf8"));
+        } catch {
+          // Not there.
+        }
+      }
+      writeAtomic(file(to, "relinked"), `${from} ${at}\n`);
+      this.drop(from);
+      return true;
+    },
+    // What the last sweep saw: { at, pages: { id: { url, title } } }, or null.
+    look() {
+      const v = readJson(join(dir, "look.json"));
+      return v && v.pages && typeof v.pages === "object" ? v : null;
+    },
+    writeLook(look) {
+      writeAtomic(join(dir, "look.json"), `${JSON.stringify(look)}\n`);
     },
     // Take a tab for the length of one reload or close, so two calls made at
     // the same moment cannot both act on it. The claim appears whole, with its
@@ -550,8 +658,14 @@ export function openStore(root, port) {
 // go" has an answer: what was done, the tab, its owner, why, its address and
 // its title. Tabs and newlines are squeezed out of the free-text fields.
 export function logLine(action, { id, owner, reason, url, title }) {
-  const clean = (s) => String(s ?? "").replace(/[\t\r\n]+/g, " ").slice(0, 300);
-  return [action, id, owner || "-", clean(reason), clean(url), clean(title)].join("\t");
+  return [action, id, owner || "-", cleanLine(reason), cleanLine(url), cleanLine(title)].join("\t");
+}
+// One line of free text from a page (an address, a title) for a log or a
+// file header: no tabs, line breaks or other control characters, at most 300.
+export function cleanLine(s) {
+  return String(s ?? "")
+    .replace(/[\x00-\x1F\x7F]+/g, " ")
+    .slice(0, 300);
 }
 
 function sameUrl(a, b) {
@@ -576,6 +690,9 @@ export function pickReuse({ recs, pages, owner, url, now, cfg, globs }) {
   let best = null;
   for (const rec of recs.values()) {
     if (rec.owner !== owner || !rec.read || rec.driven || rec.held || rec.ephemeral) continue;
+    // A tab the browser discarded since its last use answers nothing until a
+    // person brings it back, so a reload in it would only use up open's wait.
+    if (rec.relinked && rec.relinked.at >= rec.used) continue;
     if (!sameUrl(rec.url, url)) continue;
     const page = pages.get(rec.id);
     if (!page || !atOpenedUrl(rec, page) || matchesHold(page.url, globs)) continue;
@@ -583,6 +700,39 @@ export function pickReuse({ recs, pages, owner, url, now, cfg, globs }) {
     if (!best || rec.used > best.used) best = rec;
   }
   return best;
+}
+
+// A tab the browser discards to save memory comes back under a new id, showing
+// the same address and title, and answers nothing until a person shows it
+// again (measured on Chrome, 2026-12-05). Its old id is gone from the list, so
+// its record would be dropped as a closed tab's, and the tab, with no record,
+// would never be closed by any rule. On 2026-12-05 that was 12 of 26 open tabs.
+//
+// Each group is one missing record and the pages it may have become: pages
+// with no record that the last sweep did not see, showing the address the
+// record's tab showed in that look. A record that was not in the look, or that
+// shares its address there with another missing record, is left out, and is
+// dropped as before. Which page, if any, is the discarded tab is the caller's
+// to find out by asking each one, since nothing in the list says.
+export function relinkGroups({ recs, pages, look }) {
+  const prev = look && look.pages && typeof look.pages === "object" ? look.pages : null;
+  if (!prev) return [];
+  const byUrl = new Map();
+  for (const rec of recs.values()) {
+    if (pages.has(rec.id) || rec.ephemeral) continue;
+    const seen = prev[rec.id];
+    if (!seen || typeof seen.url !== "string" || !seen.url) continue;
+    if (!byUrl.has(seen.url)) byUrl.set(seen.url, { url: seen.url, from: [], to: [] });
+    byUrl.get(seen.url).from.push(rec.id);
+  }
+  for (const [id, page] of pages) {
+    if (recs.has(id) || prev[id]) continue;
+    const g = byUrl.get(page.url);
+    if (g) g.to.push(id);
+  }
+  return [...byUrl.values()]
+    .filter((g) => g.from.length === 1 && g.to.length > 0)
+    .map((g) => ({ url: g.url, from: g.from[0], to: g.to, seen: prev[g.from[0]] }));
 }
 
 // Which recorded tabs are safe to close, and why. Records whose tab is already
@@ -606,9 +756,12 @@ export function pickReuse({ recs, pages, owner, url, now, cfg, globs }) {
 //   sign-in     showing a sign-in page, unused for idleSignIn, and not held:
 //               no pattern holds a sign-in page (see isHeld), only `hold` or a
 //               conversation seen in the tab earlier
+//   saved       held and not released, unused for saveIdle, when that is set:
+//               the caller saves the page's text first, and keeps the tab if
+//               it cannot (`save: true`)
 //
 // Never offered: a held tab that is not released, whoever owns it and however
-// long it has sat; a tab in `active`, the ones showing in a browser window
+// long it has sat, unless saveIdle is set; a tab in `active`, the ones showing in a browser window
 // right now (a person may be looking at them); and the browser's last page tab
 // (closing it can exit the browser). `kept.heldGone` counts the held tabs whose
 // session is gone, so a person can be told they exist. Closing those is a
@@ -635,7 +788,7 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, signIn = BUILT
     if (idle < cfg.ownerGrace) return null;
     const o = owners.get(rec.owner);
     const lastCall = o ? o.at : rec.used;
-    return now - lastCall >= cfg.ownerGrace && !alive(o) ? `its session is gone (no call for ${fmtAge(now - lastCall)})` : null;
+    return now - lastCall >= cfg.ownerGrace && !alive(o, rec.owner) ? `its session is gone (no call for ${fmtAge(now - lastCall)})` : null;
   };
   for (const rec of recs.values()) {
     const page = pages.get(rec.id);
@@ -647,6 +800,10 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, signIn = BUILT
     const held = isHeld(rec, page, globs, signIn);
     const released = isReleased(rec);
     if (held && !released) {
+      if (cfg.saveIdle > 0 && idle >= cfg.saveIdle && !active.has(rec.id)) {
+        close.push({ id: rec.id, reason: `held, unused for ${fmtAge(idle)}; its text was saved first`, idle, rec, page, signIn: false, capped: false, save: true });
+        continue;
+      }
       kept.held += 1;
       if (gone(rec, idle)) kept.heldGone += 1;
       continue;
@@ -707,7 +864,7 @@ export function surplusReleased({ recs, pages, cfg, globs, signIn = BUILT_IN_SIG
 // The note `open` writes to stderr when a session is stacking tabs up. Agents
 // read what the commands they run print, so this reaches them at the moment
 // they open one more.
-export function nudge({ recs, pages, owner, url, now, newId, globs = holdGlobs({}), signIn = BUILT_IN_SIGNIN }) {
+export function nudge({ recs, pages, owner, url, now, newId, globs = holdGlobs({}), signIn = BUILT_IN_SIGNIN, saveIdle = 0 }) {
   // A released tab is already on its way out, so it is not counted.
   const live = [...recs.values()].filter((r) => r.owner === owner && r.id !== newId && pages.has(r.id) && !r.ephemeral && !isReleased(r));
   const heldNow = (r) => isHeld(r, pages.get(r.id), globs, signIn);
@@ -730,13 +887,17 @@ export function nudge({ recs, pages, owner, url, now, newId, globs = holdGlobs({
       `wsl-cdp: close the ones it is done with, oldest first: wsl-cdp close ${shown.map((r) => r.id).join(" ")}`
     );
   }
-  // Held tabs are never closed for the session unless it releases them, so
-  // past a handful it is told how many of its own it is keeping. Whether one is
+  // Held tabs are not closed for the session unless it releases them (or, where
+  // WSL_CDP_TAB_SAVE_IDLE is set, they sit unused that long), so past a
+  // handful it is told how many of its own it is keeping. Whether one is
   // finished with is its call.
   const heldMine = live.filter(heldNow).sort(oldestFirst);
   if (heldMine.length + 1 >= 8) {
+    const why = saveIdle > 0
+      ? `pages that are lost when closed: nothing closes them for you until unused for ${fmtAge(saveIdle)}, and then their text is saved first`
+      : "pages that are lost when closed, so nothing closes them for you";
     return (
-      `wsl-cdp: this session is keeping ${heldMine.length + 1} held tabs open (pages that are lost when closed, so nothing closes them for you)\n` +
+      `wsl-cdp: this session is keeping ${heldMine.length + 1} held tabs open (${why})\n` +
       `wsl-cdp: when what you need from one is saved, close it (wsl-cdp close ID), or let it close once unused for ${fmtAge(DEFAULTS.idleReleased)} (wsl-cdp release ID). Oldest: ${heldMine.slice(0, 5).map(describe).join(", ")}`
     );
   }

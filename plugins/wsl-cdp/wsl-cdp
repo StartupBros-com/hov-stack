@@ -866,10 +866,12 @@ hours; on a sign-in page and unused for 10 minutes; or unused for a day. A
 tab you drove (eval, upload) is never reloaded. Held pages (ChatGPT temporary
 chats, WSL_CDP_TAB_HOLD patterns, `hold`) are never closed automatically until
 someone releases them (`release`, once what they hold is saved); a session
-keeps its 2 newest released tabs, and older ones close. A pattern never holds
-a tab while it shows a sign-in page. A tab showing in a window and the last
-tab are never closed automatically. Each automatic close is logged in
-~/.local/state/wsl-cdp/tabs.log.
+keeps its 2 newest released tabs, and older ones close. With
+WSL_CDP_TAB_SAVE_IDLE set, a held tab unused that long has its text saved
+first, then closes. A pattern never holds a tab while it shows a sign-in page.
+A tab showing in a window and the last tab are never closed automatically. A
+tab the browser discards comes back under a new id; its record follows it.
+Each automatic close is logged in ~/.local/state/wsl-cdp/tabs.log.
 
 Machine output: status/doctor/tabs/browsers accept --json. tabs/open emit TSV
 rows: <id>\t<url>; browsers emits <rank>\t<name>\t<path>\t<flags>.
@@ -880,6 +882,8 @@ Env: WSL_CDP_PORT WSL_CDP_PROXY_PORT WSL_CDP_WINUSER WSL_CDP_BROWSER WSL_CDP_USE
      agent session) WSL_CDP_TAB_HOLD (more held-page patterns, * wildcard)
      WSL_CDP_TAB_SIGNIN (more sign-in page patterns) WSL_CDP_TAB_KEEP_RELEASED (2)
      WSL_CDP_TAB_REUSE=0 WSL_CDP_TAB_SWEEP=0 (turn reuse / automatic closing off)
+     WSL_CDP_TAB_SAVE_IDLE (0 = off; seconds before an unused held tab is saved
+     and closed)
      WSL_CDP_READ_TIMEOUT (30s) WSL_CDP_READ_SETTLE (8s)
 EOF
 }

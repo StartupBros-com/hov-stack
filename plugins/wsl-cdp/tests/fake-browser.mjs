@@ -89,6 +89,20 @@ export async function startBrowser({ text = (tab) => `text of ${tab.url}`, windo
     return tab;
   };
   const find = (id) => tabs.find((t) => t.id === id);
+  // As measured on Chrome: a tab the browser discards to save memory comes back
+  // under a new id with the same address and title, in the same place, and its
+  // socket opens but answers nothing until a person shows the tab again.
+  const discard = (id) => {
+    const i = tabs.findIndex((t) => t.id === id);
+    if (i < 0) return null;
+    const old = tabs[i];
+    const tab = { ...old, id: newId(), discarded: true };
+    tabs.splice(i, 1, tab);
+    if (showing === id) showing = tab.id;
+    for (const s of sockets.get(id) || []) s.destroy();
+    sockets.delete(id);
+    return tab;
+  };
   const remove = (id) => {
     const i = tabs.findIndex((t) => t.id === id);
     if (i < 0) return false;
@@ -185,6 +199,7 @@ export async function startBrowser({ text = (tab) => `text of ${tab.url}`, windo
         const msg = JSON.parse(f.payload.toString("utf8"));
         calls.push({ tab: tabId, method: msg.method, params: msg.params });
         const tab = tabId ? find(tabId) : null;
+        if (tab && tab.discarded) continue;
         const reply = (result) => send({ id: msg.id, result });
         if (msg.method === "Target.getTargets") {
           // As a headed browser answers: for each page, a "page" target under
@@ -232,6 +247,7 @@ export async function startBrowser({ text = (tab) => `text of ${tab.url}`, windo
           }
           else if (expr.includes("innerText.length")) value = tab ? text(tab).length : 0;
           else if (expr.includes("innerText")) value = tab ? text(tab) : "";
+          else if (expr.includes("outerHTML")) value = tab ? `<html><body>${text(tab)}</body></html>` : "";
           else value = `evaluated:${expr}`;
           reply({ result: { type: typeof value, value } });
         } else if (msg.method === "Page.captureScreenshot") {
@@ -252,6 +268,12 @@ export async function startBrowser({ text = (tab) => `text of ${tab.url}`, windo
     add,
     find,
     remove,
+    discard,
+    // A person showing a discarded tab: it loads again, under the same id.
+    wake: (id) => {
+      const tab = find(id);
+      if (tab) tab.discarded = false;
+    },
     ids: () => tabs.map((t) => t.id),
     showing: () => showing,
     // A person clicking a tab: it shows, and the list order does not move.
