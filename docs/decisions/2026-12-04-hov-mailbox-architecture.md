@@ -90,8 +90,8 @@ Declared before any design was proposed. A claim of "better" may rest only on ce
 | A3 | Mixed versions on one link keep working | shown: 0.1.19 with 0.1.18 over ssh; 0.1.21 with 0.1.19 and with 0.1.20 over a pipe, in both roles | not applicable |
 | A4 | A host speaks only for itself | built in 0.1.21 (the hub's source check, and an answer counting only from the peer a row was handed to); the six planted negatives that concern it (of twenty-one) each fail the test written for them | unverified |
 | B1 | A busy session sees mail at its next step | shipped | unverified |
-| B2 | An idle session is woken by direct mail | shown live on one host, and counted once in real use (19 wakes in one stretch, none labelled unrelated to the woken session); on macOS from 0.1.24, shown with real Claude Code against a stand-in model; a relayed wake is not shown | unverified |
-| B3 | A finished session can be reached | shipped on one host (restart, `ask`); relayed mail restarts nobody | unverified |
+| B2 | An idle session is woken by direct mail | shown live on one host, and counted once in real use (19 wakes in one stretch, none labelled unrelated to the woken session); on macOS from 0.1.24, shown with the real model, interactive and `--bg`; a relayed wake shown once, Linux to a Mac over ssh with scratch mailboxes | unverified |
+| B3 | A finished session can be reached | shipped on one host (restart, `ask`), and restart shown once on a Mac; relayed mail restarts nobody | unverified |
 | B4 | Mail never lands in a subagent's context | fixed in 0.1.18 | unverified |
 | B5 | Codex and OMP are reached | OMP pushed on a timer; Codex told at its next prompt by a hook its user installs and trusts (0.1.23) | pull |
 | B6 | A session picks mail up without being told to | not met in the one test run: Codex with `gpt-5`, given the count block beside an unrelated request, opened its mail in 0 of 3 turns (0.1.24 runs); Claude Code sessions unverified, since every run so far told the session to report | unverified |
@@ -228,10 +228,23 @@ Added with hov 0.1.23. No rule changes. One cell moves, B5, and none moves to **
 
 Added with hov 0.1.24 (hov-stack#1111). No rule changes. Two cells gain evidence, B2 and B6, and none moves to **shown ahead**.
 
-- **Idle wake on macOS.** The watcher reads its Claude Code process through `sysctl` on a Mac, where it read `/proc` only, and checks those reads against its own process before it arms. On one Mac mini (macOS 15.8.3, Apple silicon, stock Python 3.9.6), real Claude Code 2.1.337 against a stand-in model server, with the plugin's own hooks, armed a watcher 0.5 s after its turn ended and was woken 0.5 s after mail was sent, with the count block and no body. Two `claude -p` runs armed nothing. The whole suite ran there with none failed and 2 skipped, and six planted faults in the new reads were each caught on Linux and on the Mac. Not shown: a real model on a Mac, a `--bg` session there, an Intel Mac or another macOS version.
+- **Idle wake on macOS.** The watcher reads its Claude Code process through `sysctl` on a Mac, where it read `/proc` only, and checks those reads against its own process before it arms. On one Mac mini (macOS 15.8.3, Apple silicon, stock Python 3.9.6), real Claude Code 2.1.337 against a stand-in model server, with the plugin's own hooks, armed a watcher 0.5 s after its turn ended and was woken 0.5 s after mail was sent, with the count block and no body. Two `claude -p` runs armed nothing. The whole suite ran there with none failed and 2 skipped, and six planted faults in the new reads were each caught on Linux and on the Mac. Not shown: a real model on a Mac, a `--bg` session there, an Intel Mac or another macOS version. (The first two were shown later the same day: see **A Mac with the real model**, below.)
 - **What a real Codex model does with the block (cell B6).** Predeclared on hov-stack#1111: "a real model acts on the block" only if, under one unrelated prompt, the hook arm opens the inbox in at least 2 of 3 turns and the no-hook arm in 0 of 3. The hook arm opened it in 0 of 3 (`gpt-5` through OpenAI's API, block delivered 3 of 3), so the claim is not made. Asked to read its mail, the model did. The predeclared runs were planned on one host's configured Codex route, which refused every turn carrying the block (`developer message must appear before conversation content`), so they were moved to OpenAI's API, a change recorded on the issue before the main batch was read. The README now names that refusal and its fix: remove the hook on such a route and keep the MCP tools. The hook itself is unchanged.
 
 **Limits of 0.1.24.** As for 0.1.23, plus: the Mac's process reads assume the 64-bit `kinfo_proc` layout and were run on Apple silicon only; a Mac on which they fail arms no watcher and logs `wake-skip ... process=unreadable`. The B6 run is one model, three turns an arm and one prompt.
+
+## A Mac with the real model
+
+Added on 2026-12-05 with no release and no code change. Cells B2 and B3 gain evidence; none moves to **shown ahead**.
+
+- **Setup.** The same Mac mini, with Claude Code 2.1.337 signed in, in the account's own permission mode (auto). The plugin was fetched by `claude plugin marketplace add` and `claude plugin install hov@hov` into a scratch config folder: 0.1.24, with `scripts/hov` byte-identical to the tag. It was loaded per session from that folder, with a scratch mailbox per run.
+- **Wake and reply.** Three interactive sessions and one `--bg` session were each woken within a second of `hov send`. Each woken prompt carried the count and no body. The prompt hook delivered the body in the same turn, and each model replied in the thread.
+- **Restart.** After `claude stop`, the next send restarted the `--bg` session, and it replied.
+- **Across a link.** Mail sent from a scratch mailbox on a Linux host crossed `hov link --once` over ssh and woke an idle `--bg` session on the Mac. Its reply crossed back on the next `--once`.
+- **Countermetrics.** Status-kind mail woke nothing in 30 s, and `claude -p` armed no watcher.
+- **What no turn did.** No woken turn ran `hov inbox`: outside bypass mode the hook had already shown the body.
+
+Three fresh readers checked the raw logs and transcripts against pass lines written before the scored runs, and could not refute these results. One run each for `--bg`, restart and link. Not run on a Mac: bypass mode, where the model has to run `inbox` itself; an enabled marketplace install; a long-lived link unit; an Intel Mac or another macOS version.
 
 ## What closes this
 
