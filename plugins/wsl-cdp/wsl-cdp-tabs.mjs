@@ -39,6 +39,11 @@
 //   <id>.cancel   a fresh token from the last drive or `hold`, written before it
 //                 deletes `released`, so a release being made at that moment
 //                 sees the token change and withdraws itself
+//   <id>.fingerprint
+//                 what the page showed when it was released (a hash) and the
+//                 window it was released with. A drive that takes the release
+//                 back leaves it; a `hold` deletes it. See sweepPlan's
+//                 `unchanged`.
 //   <id>.claim    an `open` is reloading it, or a sweep is closing it, right now
 // The flags are separate files because several calls can touch one tab at the
 // same moment. A flag file can only appear, so no call can undo another's:
@@ -129,6 +134,10 @@ export function config(env = process.env) {
   }
   cfg.reuse = env.WSL_CDP_TAB_REUSE !== "0";
   cfg.sweep = env.WSL_CDP_TAB_SWEEP !== "0";
+  // Off unless set: a held tab whose release a drive took back closes once
+  // its page is seen to be exactly as it was at the release (sweepPlan's
+  // `unchanged`). Off, the sweep only reports such tabs (gc, sweep --dry-run).
+  cfg.closeUnchanged = env.WSL_CDP_TAB_CLOSE_UNCHANGED === "1";
   return cfg;
 }
 
@@ -355,6 +364,15 @@ export function openStore(root, port) {
         // Unreadable: treated as not recorded.
       }
     }
+    // What the page showed at its last release, or null. Anything but a whole
+    // hash and window counts as none: the tab then stays held.
+    rec.fingerprint = null;
+    if (has(`${id}.fingerprint`)) {
+      const fp = readJson(file(id, "fingerprint"));
+      if (fp && /^[0-9a-f]{64}$/.test(fp.sha256) && Number.isInteger(fp.after) && fp.after >= 0) {
+        rec.fingerprint = { sha256: fp.sha256, after: fp.after };
+      }
+    }
     return rec;
   };
   // Throws when the marker is there and cannot be removed (see clearReleased).
@@ -460,6 +478,21 @@ export function openStore(root, port) {
       unlinkReleased(id);
       return false;
     },
+    // The token the last drive or `hold` wrote ("" when none has). `release`
+    // reads it before it reads the page and again after the release stands, so
+    // a fingerprint is only kept when no drive began in between.
+    cancelToken(id) {
+      return okId(id) ? cancelToken(id) : "";
+    },
+    // What the page showed when it was released: a hash of its address and
+    // text, and the window it was released with.
+    setFingerprint(id, sha256, after, now) {
+      if (!okId(id) || !/^[0-9a-f]{64}$/.test(sha256) || !Number.isInteger(after) || after < 0 || after > 999_999_999) return;
+      writeAtomic(file(id, "fingerprint"), `${JSON.stringify({ v: 1, sha256, after, at: now })}\n`);
+    },
+    clearFingerprint(id) {
+      if (okId(id)) remove(file(id, "fingerprint"));
+    },
     setLanded(id, url) {
       if (!okId(id) || !url) return;
       try {
@@ -474,7 +507,7 @@ export function openStore(root, port) {
     },
     drop(id) {
       if (!okId(id)) return;
-      for (const ext of ["json", ...FLAGS, "released", "cancel", "landed", "claim"]) remove(file(id, ext));
+      for (const ext of ["json", ...FLAGS, "released", "cancel", "landed", "fingerprint", "claim"]) remove(file(id, ext));
     },
     // Take a tab for the length of one reload or close, so two calls made at
     // the same moment cannot both act on it. The claim appears whole, with its
@@ -599,20 +632,30 @@ export function pickReuse({ recs, pages, owner, url, now, cfg, globs }) {
 //   released    someone said what it holds is saved (`release`), and it has sat
 //               unused for the seconds they gave, or its session has released
 //               keepReleased newer tabs since and this one has sat unused for
-//               reuseFloor. This is the only way a held tab is ever closed
-//               automatically. Until then a released held tab is kept, as if
+//               reuseFloor. Until then a released held tab is kept, as if
 //               held; a released tab that is not held can still go earlier
 //               under the rules above.
+//   unchanged   held, released once, and the release taken back by a drive
+//               since; it has sat unused for the window it was released with.
+//               Offered with the hash of what the page showed at the release
+//               (`unchanged` on the close), and closed only if the page, read
+//               again just before the close, still hashes the same: the drive
+//               that took the release back (a follow-up that failed before it
+//               pasted, a check of the page, another session's look) left
+//               nothing on it that was not there when it was saved. Closed only
+//               when cfg.closeUnchanged is on; otherwise the caller reports it.
 //   sign-in     showing a sign-in page, unused for idleSignIn, and not held:
 //               no pattern holds a sign-in page (see isHeld), only `hold` or a
 //               conversation seen in the tab earlier
 //
-// Never offered: a held tab that is not released, whoever owns it and however
-// long it has sat; a tab in `active`, the ones showing in a browser window
-// right now (a person may be looking at them); and the browser's last page tab
-// (closing it can exit the browser). `kept.heldGone` counts the held tabs whose
-// session is gone, so a person can be told they exist. Closing those is a
-// person's call.
+// `released` and `unchanged` are the only ways a held tab is ever closed
+// automatically. Never offered: any other held tab that is not released,
+// whoever owns it and however long it has sat; a tab in `active`, the ones
+// showing in a browser window right now (a person may be looking at them); and
+// the browser's last page tab (closing it can exit the browser). `kept.held`
+// counts the held tabs that are not released, `unchanged` candidates among
+// them, and `kept.heldGone` those whose session is gone, so a person can be
+// told they exist.
 //
 // A close of a tab showing a sign-in page carries `signIn: true`, whatever its
 // reason: no pattern held it only because of that page, and the page can move
@@ -649,6 +692,19 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, signIn = BUILT
     if (held && !released) {
       kept.held += 1;
       if (gone(rec, idle)) kept.heldGone += 1;
+      const fp = rec.fingerprint;
+      if (fp && idle >= fp.after && !active.has(rec.id)) {
+        close.push({
+          id: rec.id,
+          reason: `released, then driven without changing the page, unused for ${fmtAge(idle)}`,
+          idle,
+          rec,
+          page,
+          signIn: false,
+          capped: false,
+          unchanged: fp.sha256,
+        });
+      }
       continue;
     }
     if (active.has(rec.id)) continue;

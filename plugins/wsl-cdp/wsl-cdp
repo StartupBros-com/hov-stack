@@ -840,6 +840,9 @@ usage: wsl-cdp <command>
                                              even a held one, or sooner once its
                                              session has 2 newer released tabs; a
                                              later eval, upload or hold cancels this
+                                             (with WSL_CDP_TAB_CLOSE_UNCHANGED=1, an
+                                             eval or upload that leaves the page as
+                                             it was at the release does not)
   gc [--dry-run]                             close recorded tabs that are safe to
                                              close now (also runs by itself)
   eval JS [TAB] | text [TAB]                              page access (needs node >=22)
