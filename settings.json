@@ -70,6 +70,7 @@
       "Bash(supabase status:*)",
       "Bash(wsl-cdp text:*)",
       "Bash(wsl-cdp tabs:*)",
+      "Bash(wsl-cdp read:*)",
       "Bash(wsl-cdp url)",
       "Bash(hov ls:*)",
       "mcp__x__search_posts_all",
