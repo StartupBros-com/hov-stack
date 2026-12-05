@@ -159,6 +159,19 @@ const BUILT_IN_LASTING = ["https://chatgpt.com/c/*temporary-chat=true*"];
 export function lastingHoldGlobs(env = process.env) {
   return [...BUILT_IN_LASTING, ...extraGlobs(env.WSL_CDP_TAB_HOLD)];
 }
+
+// Recorded tabs showing a page that leaves a lasting hold but without the flag
+// yet. The first message is often sent by an eval on the start page, and
+// nothing may touch the tab again before a redirect to sign-in, so whatever
+// reads the browser's list writes the flag. Released tabs are left as they are.
+export function unmarkedLasting(recs, pages, lasting = BUILT_IN_LASTING) {
+  const ids = [];
+  for (const rec of recs.values()) {
+    const page = pages.get(rec.id);
+    if (page && !rec.held && !isReleased(rec) && matchesHold(page.url, lasting)) ids.push(rec.id);
+  }
+  return ids;
+}
 // Sign-in pages. A tab showing one holds nothing of the session's: whatever it
 // was opened for never loaded. WSL_CDP_TAB_SIGNIN adds patterns. Each is
 // anchored on scheme and host; the built-in one is the address ChatGPT sent
@@ -601,11 +614,12 @@ export function pickReuse({ recs, pages, owner, url, now, cfg, globs }) {
 // session is gone, so a person can be told they exist. Closing those is a
 // person's call.
 //
-// A close for a sign-in page carries `signIn: true`: the page can move on
-// between this look and the close, so the caller looks at it once more. A
-// close for the released count carries `capped: true`: a follow-up in a newer
-// released tab takes that tab's release back, which can bring this one back
-// inside the count, so the caller works the count out again.
+// A close of a tab showing a sign-in page carries `signIn: true`, whatever its
+// reason: no pattern held it only because of that page, and the page can move
+// on between this look and the close, so the caller looks at it once more. A
+// close for the released count carries `capped: true`: a newer released tab
+// may since have closed or had its release taken back, either of which can
+// bring this one back inside the count, so the caller counts again.
 export function sweepPlan({ recs, pages, owners, now, cfg, globs, signIn = BUILT_IN_SIGNIN, active = new Set(), alive = ownerAlive }) {
   const drop = [];
   let close = [];
@@ -639,8 +653,8 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, signIn = BUILT
     }
     if (active.has(rec.id)) continue;
     let reason = null;
-    let onSignIn = false;
     let capped = false;
+    const onSignIn = matchesHold(page.url, signIn);
     if (released && idle >= rec.released) {
       reason = `released, unused for ${fmtAge(idle)}`;
     } else if (released && surplus.has(rec.id) && idle >= cfg.reuseFloor) {
@@ -651,11 +665,8 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, signIn = BUILT
       continue;
     } else if (rec.ephemeral) {
       if (idle >= cfg.ephemeral) reason = "left behind by a read that was interrupted";
-    } else if (matchesHold(page.url, signIn)) {
-      if (idle >= cfg.idleSignIn) {
-        reason = `on a sign-in page, unused for ${fmtAge(idle)}`;
-        onSignIn = true;
-      }
+    } else if (onSignIn) {
+      if (idle >= cfg.idleSignIn) reason = `on a sign-in page, unused for ${fmtAge(idle)}`;
     } else if (idle >= cfg.idleRead && atOpenedUrl(rec, page)) {
       if (rec.read && !rec.driven) reason = `only read, unused for ${fmtAge(idle)}`;
       else if ((rec.read || rec.driven) && newest.get(key(rec)) > rec.opened) {

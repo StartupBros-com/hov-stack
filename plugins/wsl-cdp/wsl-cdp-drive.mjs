@@ -295,6 +295,29 @@ async function waitOutClaim(id) {
   return true;
 }
 
+// A drive on a held start page is often the one that sends the first message,
+// and touch ran before it, while the address was still the start page's. Look
+// at the address once the verb is done, so a conversation it reached keeps its
+// lasting hold. The tab's last use is left as touch set it.
+async function noteConversation(cdp, t) {
+  if (!tabs.matchesHold(t.url, GLOBS) || tabs.matchesHold(t.url, LASTING)) return;
+  const rec = book(() => STORE.get(t.id));
+  if (!rec || rec.held) return;
+  let href = "";
+  try {
+    href = await evaluate(cdp, "location.href");
+  } catch {
+    return;
+  }
+  if (tabs.matchesHold(href, LASTING)) book(() => STORE.mark(t.id, "held", NOW));
+}
+
+// Whatever reads the browser's list writes the lasting hold for a recorded
+// conversation it sees (tabs.unmarkedLasting).
+function noteConversations(recs, pages) {
+  for (const id of tabs.unmarkedLasting(recs, pages, LASTING)) book(() => STORE.mark(id, "held", NOW));
+}
+
 async function withCdp(tabId, kind, action, { draw = false } = {}) {
   let t = await target(tabId);
   if (kind) {
@@ -305,7 +328,9 @@ async function withCdp(tabId, kind, action, { draw = false } = {}) {
   const cdp = await connect(t.webSocketDebuggerUrl);
   try {
     if (draw) await keepDrawing(cdp);
-    return await action(cdp, t);
+    const out = await action(cdp, t);
+    if (kind === "drive") await noteConversation(cdp, t);
+    return out;
   } finally {
     cdp.close();
   }
@@ -656,6 +681,7 @@ try {
     }
     const list = (await getJson("/json/list")).filter((x) => x.type === "page");
     const recs = STORE.load();
+    noteConversations(recs, pageMap(list));
     const owners = STORE.owners();
     let rows = list.map((p) => {
       const rec = recs.get(p.id);
@@ -746,6 +772,8 @@ try {
     // Only ask the browser which tabs are showing when there is a record to
     // act on: most sweeps find nothing to do.
     const active = recs.size ? await activePages(list) : new Set();
+    // Written before planning; the plan holds these tabs by their address anyway.
+    if (!dry) noteConversations(recs, pages);
     const plan = tabs.sweepPlan({ recs, pages, owners: STORE.owners(), now: NOW, cfg: CFG, globs: GLOBS, signIn: SIGNIN, active });
     if (!dry) for (const id of plan.drop) STORE.drop(id);
     let closed = 0;
@@ -764,20 +792,24 @@ try {
           return Boolean(cur) && cur.used === c.rec.used && cur.driven === c.rec.driven && cur.held === c.rec.held && cur.released === c.rec.released;
         };
         if (!unchanged()) continue;
-        // A follow-up in a newer released tab takes its release back, which
-        // can bring this one back inside the session's count.
-        if (c.capped && !tabs.surplusReleased({ recs: STORE.load(), pages, cfg: CFG, globs: GLOBS, signIn: SIGNIN }).has(c.id)) continue;
-        // A sign-in page may have been signed through since the list was
-        // read, and the tab is then on the page it was opened for. A drive
-        // can land while the list is fetched, so the record is read again.
-        if (c.signIn) {
-          let shown = null;
+        // Two closes rest on the browser as it was when the list was read: a
+        // sign-in page may have been signed through since, and the tab is
+        // then on the page it was opened for; and a newer released tab may
+        // have closed, or had its release taken back by a follow-up, which
+        // brings this one back inside the session's count. Those look at the
+        // browser again, and since a drive can land while the list is fetched,
+        // at the record again after it.
+        if (c.signIn || c.capped) {
+          let fresh = null;
           try {
-            shown = (await getJson("/json/list", 5000)).find((x) => x.id === c.id) || null;
+            fresh = pageMap(await getJson("/json/list", 5000));
           } catch {
-            shown = null;
+            fresh = null;
           }
-          if (!shown || !tabs.matchesHold(shown.url, SIGNIN) || !unchanged()) continue;
+          const shown = fresh ? fresh.get(c.id) : null;
+          if (!shown || !unchanged()) continue;
+          if (c.signIn && !tabs.matchesHold(shown.url, SIGNIN)) continue;
+          if (c.capped && !tabs.surplusReleased({ recs: STORE.load(), pages: fresh, cfg: CFG, globs: GLOBS, signIn: SIGNIN }).has(c.id)) continue;
         }
         let ok = false;
         try {
