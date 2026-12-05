@@ -34,6 +34,9 @@
 //   <id>.released what the page holds is saved elsewhere: close it once it has
 //                 sat unused for the number of seconds written in it, held or not
 //   <id>.landed   the address seen on the first read (a redirect on the way in)
+//   <id>.cancel   a fresh token from the last drive or `hold`, written before it
+//                 deletes `released`, so a release being made at that moment
+//                 sees the token change and withdraws itself
 //   <id>.claim    an `open` is reloading it, or a sweep is closing it, right now
 // The flags are separate files because several calls can touch one tab at the
 // same moment. A flag file can only appear, so no call can undo another's:
@@ -58,6 +61,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -289,6 +293,21 @@ export function openStore(root, port) {
     }
     return rec;
   };
+  // Throws when the marker is there and cannot be removed (see clearReleased).
+  const unlinkReleased = (id) => {
+    try {
+      unlinkSync(file(id, "released"));
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+  };
+  const cancelToken = (id) => {
+    try {
+      return readFileSync(file(id, "cancel"), "utf8").trim();
+    } catch {
+      return "";
+    }
+  };
   return {
     dir,
     // Throws when the state directory cannot be written. Callers treat that as
@@ -350,12 +369,32 @@ export function openStore(root, port) {
     // is then never closed automatically, rather than closed with a follow-up
     // in it that nothing saved.
     clearReleased(id) {
+      if (okId(id)) unlinkReleased(id);
+    },
+    // A drive or `hold` takes a release back in two steps: a fresh token first,
+    // then the marker removed. markReleased reads the token before publishing
+    // its marker and again after, so a drive that began in between, even one
+    // whose removal ran before the marker existed, is still seen.
+    cancelRelease(id) {
       if (!okId(id)) return;
-      try {
-        unlinkSync(file(id, "released"));
-      } catch (e) {
-        if (e.code !== "ENOENT") throw e;
-      }
+      writeAtomic(file(id, "cancel"), `${randomUUID()}\n`);
+      unlinkReleased(id);
+    },
+    // Release a tab. The clock restarts before the marker is visible, so no
+    // sweep sees an old use together with a new release; a sweep that read the
+    // old use first finds it changed when it looks again after claiming the
+    // tab. True when the release stands, false when a drive or hold began while
+    // it was being made and it was withdrawn. `beforePublish` runs just before
+    // the marker is written, so a test can stand in for a drive at that moment.
+    markReleased(id, after, now, beforePublish = () => {}) {
+      if (!okId(id) || !Number.isInteger(after) || after < 0 || after > 999_999_999) return false;
+      const token = cancelToken(id);
+      utimesSync(file(id, "json"), now, now);
+      beforePublish();
+      writeAtomic(file(id, "released"), `${after}\n`);
+      if (cancelToken(id) === token) return true;
+      unlinkReleased(id);
+      return false;
     },
     setLanded(id, url) {
       if (!okId(id) || !url) return;
@@ -371,7 +410,7 @@ export function openStore(root, port) {
     },
     drop(id) {
       if (!okId(id)) return;
-      for (const ext of ["json", ...FLAGS, "released", "landed", "claim"]) remove(file(id, ext));
+      for (const ext of ["json", ...FLAGS, "released", "cancel", "landed", "claim"]) remove(file(id, ext));
     },
     // Take a tab for the length of one reload or close, so two calls made at
     // the same moment cannot both act on it. The claim appears whole, with its

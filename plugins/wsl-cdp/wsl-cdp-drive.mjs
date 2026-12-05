@@ -240,8 +240,9 @@ function touch(page, kind) {
     try {
       if (kind === "drive") {
         // A drive in a released tab is a follow-up whose answer nothing has
-        // saved yet, so the release no longer holds.
-        STORE.clearReleased(page.id);
+        // saved yet, so the release no longer holds. The token it writes first
+        // also stops a release being made at this moment (see release below).
+        STORE.cancelRelease(page.id);
         STORE.mark(page.id, "driven", NOW);
       }
       if (kind === "read") {
@@ -684,7 +685,7 @@ try {
         console.log(`${id}\tno record: nothing closes this tab automatically`);
         continue;
       }
-      STORE.clearReleased(id);
+      STORE.cancelRelease(id);
       STORE.mark(id, "held", NOW);
       console.log(`${id}\theld`);
     }
@@ -709,8 +710,10 @@ try {
       }
       // The window runs from the release: a tab last used hours ago must not
       // close at the next sweep, before the follow-up time it was promised.
-      STORE.setReleased(id, after);
-      STORE.used(id, NOW);
+      if (!STORE.markReleased(id, after, NOW)) {
+        console.log(`${id}\twithdrawn: an eval, upload or hold began in it while it was being released, so it stays held; release it again once what it holds is saved`);
+        continue;
+      }
       console.log(`${id}\treleased: closes once unused for ${tabs.fmtAge(after)}; an eval, upload or hold in it first cancels this`);
     }
   } else if (cmd === "sweep") {

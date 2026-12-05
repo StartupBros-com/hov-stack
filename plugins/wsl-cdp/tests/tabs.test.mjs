@@ -180,8 +180,43 @@ test("store: a release is written, read back, taken back, and dropped with the r
   writeFileSync(join(s.dir, "AB12.released"), "soon\n");
   assert.equal(s.get("AB12").released, null, "a marker that is not a number releases nothing");
   s.setReleased("AB12", 60);
+  s.cancelRelease("AB12");
+  assert.equal(s.get("AB12").released, null);
+  assert.ok(existsSync(join(s.dir, "AB12.cancel")));
+  s.setReleased("AB12", 60);
   s.drop("AB12");
   assert.deepEqual(readdirSync(s.dir).filter((n) => n.startsWith("AB12")), []);
+});
+
+test("store: a release restarts the clock before its marker is visible", (t) => {
+  // Last used four hours ago. A sweep that saw the marker beside the old use
+  // would close the tab at once, before the window it was promised.
+  const s = tabs.openStore(scratch(t), 9);
+  s.ensure();
+  s.create({ id: "AB12", owner: "sess-a", url: HELD, held: true }, T0);
+  const now = T0 + 4 * 3600;
+  let seen = null;
+  assert.equal(s.markReleased("AB12", 3 * 3600, now, () => { seen = s.get("AB12"); }), true);
+  assert.equal(seen.used, now, "the clock had restarted when the marker went up");
+  assert.equal(seen.released, null);
+  const after = s.get("AB12");
+  assert.equal(after.released, 3 * 3600);
+  assert.deepEqual(closes(plan([after], [page("AB12", HELD), page("Z")], { now: now + 60 })), []);
+});
+
+test("store: a drive or hold that begins while a release is being made withdraws it", (t) => {
+  // The drive lands after the release has looked but before its marker is up:
+  // the drive's removal finds nothing to remove, and only the token shows it.
+  const s = tabs.openStore(scratch(t), 9);
+  s.ensure();
+  s.create({ id: "AB12", owner: "sess-a", url: HELD, held: true }, T0);
+  s.cancelRelease("AB12"); // an earlier drive: its token is already there
+  assert.equal(s.markReleased("AB12", 60, T0 + 10, () => s.cancelRelease("AB12")), false);
+  assert.equal(s.get("AB12").released, null, "withdrawn, so the follow-up's answer is not closed with the tab");
+  assert.deepEqual(closes(plan([s.get("AB12")], [page("AB12", HELD), page("Z")], { now: T0 + 86400 * 30 })), []);
+  // With nothing in between, the same release stands.
+  assert.equal(s.markReleased("AB12", 60, T0 + 20), true);
+  assert.equal(s.get("AB12").released, 60);
 });
 
 test("nudge: released tabs are not counted against the session", () => {
