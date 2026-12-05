@@ -837,8 +837,9 @@ usage: wsl-cdp <command>
   hold ID...                                 never close these tabs automatically
   release ID... [--after SECONDS]            what these hold is saved: close each
                                              once unused that long (default 3h),
-                                             even a held one; a later eval, upload
-                                             or hold in it cancels this
+                                             even a held one, or sooner once its
+                                             session has 2 newer released tabs; a
+                                             later eval, upload or hold cancels this
   gc [--dry-run]                             close recorded tabs that are safe to
                                              close now (also runs by itself)
   eval JS [TAB] | text [TAB]                              page access (needs node >=22)
@@ -861,11 +862,13 @@ Tabs: the CLI records which session opened each tab. A tab with no record is
 never closed or reloaded for you. A recorded one is closed once that is safe:
 only read and unused for 30 minutes; the session has since opened the same
 address again and left this one unused for 30 minutes; its session gone for 6
-hours; or unused for a day. A tab you drove (eval, upload) is never reloaded.
-Held pages (ChatGPT temporary chats, WSL_CDP_TAB_HOLD patterns, `hold`) are
-never closed automatically until someone releases them (`release`, once what
-they hold is saved). A tab showing in a window and the last tab are never
-closed automatically. Each automatic close is logged in
+hours; on a sign-in page and unused for 10 minutes; or unused for a day. A
+tab you drove (eval, upload) is never reloaded. Held pages (ChatGPT temporary
+chats, WSL_CDP_TAB_HOLD patterns, `hold`) are never closed automatically until
+someone releases them (`release`, once what they hold is saved); a session
+keeps its 2 newest released tabs, and older ones close. A pattern never holds
+a tab while it shows a sign-in page. A tab showing in a window and the last
+tab are never closed automatically. Each automatic close is logged in
 ~/.local/state/wsl-cdp/tabs.log.
 
 Machine output: status/doctor/tabs/browsers accept --json. tabs/open emit TSV
@@ -875,6 +878,7 @@ Env: WSL_CDP_PORT WSL_CDP_PROXY_PORT WSL_CDP_WINUSER WSL_CDP_BROWSER WSL_CDP_USE
      WSL_CDP_WIN_EXEC_TIMEOUT (8s; per-call ceiling on Windows-exe interop calls)
      WSL_CDP_OWNER (name the session a script's tabs belong to; default: the
      agent session) WSL_CDP_TAB_HOLD (more held-page patterns, * wildcard)
+     WSL_CDP_TAB_SIGNIN (more sign-in page patterns) WSL_CDP_TAB_KEEP_RELEASED (2)
      WSL_CDP_TAB_REUSE=0 WSL_CDP_TAB_SWEEP=0 (turn reuse / automatic closing off)
      WSL_CDP_READ_TIMEOUT (30s) WSL_CDP_READ_SETTLE (8s)
 EOF

@@ -22,6 +22,10 @@ const FIXTURE = fileURLToPath(new URL("./fixtures/replay-session.json", import.m
 const T0 = 1_800_000_000;
 const U = "https://site.example/board";
 const HELD = "https://chat.example/?temporary-chat=true";
+// Where ChatGPT sent agent tabs opened on a temporary chat, 2026-12-05: the
+// held address survives only URL-encoded, so no hold pattern matches it.
+const SIGNIN = "https://chatgpt.com/auth/login?next=%2F%3Ftemporary-chat%3Dtrue%26mweb_fallback%3D1";
+const CONV = "https://chatgpt.com/c/6b13-test?temporary-chat=true";
 
 function scratch(t) {
   const dir = mkdtempSync(join(tmpdir(), "wslcdp-tabs-"));
@@ -166,6 +170,91 @@ test("sweep: a released tab still keeps the window guards, and a released page t
   assert.deepEqual(closes(plan([recs[0]], [page("A", HELD)], { now: T0 + 3600 })), [], "nor is the browser's last tab closed");
 });
 
+test("held: a flag always holds, a pattern holds by page or opened address, never on a sign-in page", () => {
+  assert.equal(tabs.isHeld(rec("A", { url: HELD }), { url: HELD }, globs), true, "a start page");
+  assert.equal(tabs.isHeld(rec("A", { url: U }), { url: CONV }, globs), true, "navigated into a temporary chat");
+  assert.equal(tabs.isHeld(rec("A", { url: HELD }), { url: "https://chat.example/c/1" }, globs), true, "opened on a held address, now elsewhere");
+  assert.equal(tabs.isHeld(rec("A", { url: HELD }), { url: SIGNIN }, globs), false, "sent to sign in: nothing it was opened for is there");
+  assert.equal(tabs.isHeld(rec("A", { url: HELD, held: true }), { url: SIGNIN }, globs), true, "held by hand, or by a conversation seen earlier");
+  assert.equal(tabs.isHeld(rec("A"), { url: U }, globs), false);
+  const lasting = tabs.lastingHoldGlobs({});
+  assert.ok(tabs.matchesHold(CONV, lasting), "a conversation leaves a lasting hold");
+  assert.ok(!tabs.matchesHold("https://chatgpt.com/?temporary-chat=true&model=pro", lasting), "a start page does not");
+  assert.ok(tabs.matchesHold("https://bank.example/x", tabs.lastingHoldGlobs({ WSL_CDP_TAB_HOLD: "https://bank.example/*" })), "added patterns stay lasting");
+  const signIn = tabs.signInGlobs({ WSL_CDP_TAB_SIGNIN: "https://id.example/*" });
+  assert.ok(tabs.matchesHold(SIGNIN, signIn) && tabs.matchesHold("https://id.example/login", signIn));
+  assert.ok(!tabs.matchesHold("https://evil.example/?u=https://chatgpt.com/auth/x", signIn), "anchored on scheme and host");
+});
+
+test("sweep: a tab sent to a sign-in page goes after ten minutes, unless held by a flag or showing", () => {
+  const recs = [
+    rec("A", { url: HELD, driven: true }),
+    rec("B", { url: HELD, driven: true, held: true }),
+    rec("C", { url: U, read: true }),
+    rec("D", { url: HELD, driven: true }),
+  ];
+  const pages = [page("A", SIGNIN), page("B", SIGNIN), page("C", SIGNIN), page("D", SIGNIN), page("Z")];
+  assert.deepEqual(closes(plan(recs, pages, { now: T0 + cfg.idleSignIn - 1 })), []);
+  const p = plan(recs, pages, { now: T0 + cfg.idleSignIn, active: new Set(["D"]) });
+  assert.deepEqual(closes(p), ["A", "C"]);
+  assert.match(p.close[0].reason, /^on a sign-in page, unused for 10m$/);
+  assert.ok(p.close.every((c) => c.signIn), "marked, so the sweep looks at the page again before closing it");
+  assert.equal(p.kept.held, 1, "B");
+});
+
+test("sweep: any close of a tab on a sign-in page asks for the page to be looked at again", () => {
+  // With the sign-in wait set longer than a day, the day's idle limit picks the
+  // tab instead; it was only closable because no pattern holds a sign-in page.
+  const recs = [rec("A", { url: HELD, driven: true }), rec("E", { url: HELD, ephemeral: true }), rec("R", { url: U, read: true })];
+  const p = plan(recs, [page("A", SIGNIN), page("E", SIGNIN), page("R"), page("Z")], { now: T0 + cfg.idleMax, cfg: { ...cfg, idleSignIn: 2 * 86400 } });
+  assert.deepEqual(closes(p), ["A", "E", "R"]);
+  assert.deepEqual(p.close.filter((c) => c.signIn).map((c) => c.id).sort(), ["A", "E"]);
+  assert.match(p.close.find((c) => c.id === "A").reason, /^unused for /);
+});
+
+test("held: a recorded conversation without its lasting flag is found, so whoever sees it can write one", () => {
+  const recs = new Map(
+    [
+      rec("A", { url: HELD, driven: true }),
+      rec("B", { url: HELD, driven: true, held: true }),
+      rec("C", { url: HELD, driven: true, released: 3600 }),
+      rec("D", { url: HELD, driven: true }),
+      rec("E", { url: HELD, driven: true }),
+    ].map((r) => [r.id, r]),
+  );
+  const pages = new Map([page("A", CONV), page("B", CONV), page("C", CONV), page("D", HELD)]);
+  assert.deepEqual(tabs.unmarkedLasting(recs, pages, tabs.lastingHoldGlobs({})), ["A"], "not one already flagged, released, on a start page or closed");
+});
+
+test("sweep: a start page that may hold a pasted message stays, even once its session opened a newer one", () => {
+  // The send was confirmed but no conversation address appeared: the chat is
+  // in this tab and nowhere else.
+  const recs = [rec("A", { url: HELD, driven: true, opened: T0 }), rec("B", { url: HELD, driven: true, opened: T0 + 7200, used: T0 + 7200 })];
+  const p = plan(recs, [page("A", HELD), page("B", HELD), page("Z")], { now: T0 + 86400 * 30, alive: () => false });
+  assert.deepEqual(closes(p), []);
+  assert.equal(p.kept.held, 2);
+});
+
+test("sweep: a session keeps its two newest released tabs open; its older released tabs go", () => {
+  const W = 3 * 3600;
+  const r = (id, used, o = {}) => rec(id, { url: HELD, driven: true, held: true, released: W, used, opened: used, ...o });
+  const recs = [r("R1", T0), r("R2", T0 + 100), r("R3", T0 + 200), r("R4", T0 + 300), r("S1", T0, { owner: "sess-b" }), r("H1", T0, { released: null })];
+  const pages = [...recs.map((x) => page(x.id, HELD)), page("Z")];
+  const p = plan(recs, pages, { now: T0 + 400 });
+  assert.deepEqual(closes(p), ["R1", "R2"], "R3 and R4 are the newest two; another session's and an unreleased tab are not counted");
+  assert.match(p.close.find((c) => c.id === "R1").reason, /^released, and its session has released 2 newer tabs since$/);
+  assert.deepEqual(closes(plan(recs, pages, { now: T0 + 100 + cfg.reuseFloor - 1 })), ["R1"], "R2 was used a moment ago");
+  assert.deepEqual(closes(plan(recs, pages, { now: T0 + 400, active: new Set(["R1"]) })), ["R2"], "showing in a window");
+  assert.deepEqual(closes(plan(recs, pages, { now: T0 + 400, cfg: { ...cfg, keepReleased: 0 } })), ["R1", "R2", "R3", "R4", "S1"]);
+  // Released pages that are not chats do not count: they cannot push a saved chat out.
+  const others = [rec("N1", { url: U, read: true, released: W, used: T0 + 390 }), rec("N2", { url: HELD, driven: true, released: W, used: T0 + 395 })];
+  const withOthers = plan([...recs, ...others], [...pages, page("N1"), page("N2", SIGNIN)], { now: T0 + 400 });
+  assert.deepEqual(closes(withOthers), ["R1", "R2"]);
+  assert.deepEqual([...tabs.surplusReleased({ recs: new Map([...recs, ...others].map((x) => [x.id, x])), pages: new Map([...pages, page("N1"), page("N2", SIGNIN)]), cfg, globs })].sort(), ["R1", "R2"]);
+  assert.equal(tabs.config({ WSL_CDP_TAB_KEEP_RELEASED: "5" }).keepReleased, 5);
+  assert.equal(tabs.config({ WSL_CDP_TAB_IDLE_SIGNIN: "60" }).idleSignIn, 60);
+});
+
 test("store: a release is written, read back, taken back, and dropped with the record", (t) => {
   const s = tabs.openStore(scratch(t), 9);
   s.ensure();
@@ -227,6 +316,16 @@ test("nudge: released tabs are not counted against the session", () => {
   assert.match(note(live), /wsl-cdp release ID/);
   const released = live.map((r, i) => (i < 4 ? { ...r, released: 3600 } : r));
   assert.equal(note(released), null, "five held and unreleased, plus the new one, is under the line");
+});
+
+test("nudge: start pages in flight count as held, not as tabs to close; sign-in pages count as tabs to close", () => {
+  const live = Array.from({ length: 12 }, (_, i) => rec(`P${i}`, { url: HELD, driven: true }));
+  const note = (url) =>
+    tabs.nudge({ recs: new Map(live.map((r) => [r.id, r])), pages: new Map(live.map((r) => page(r.id, url))), owner: "sess-a", url: U, now: T0 + 60, newId: "NEW", globs });
+  assert.match(note(HELD), /keeping 13 held tabs open/);
+  assert.doesNotMatch(note(HELD), /wsl-cdp close P/);
+  assert.match(note(SIGNIN), /now has 13 tabs open/);
+  assert.match(note(SIGNIN), /wsl-cdp close P0/);
 });
 
 test("sweep: a gone session's tabs go after the grace, a live session's do not", () => {
@@ -636,7 +735,8 @@ test("sweep: a tab opened while the sweep is looking keeps its record", async (t
   await sweeping;
   const kept = tabs.openStore(state, b.port).get(n);
   assert.ok(kept, "a record with no place in an older list is not a closed tab's record");
-  assert.equal(kept.held, true, "so the tab is still known to be one that must not be closed");
+  // A start page is held by the address it was opened on, which the record keeps.
+  assert.equal(tabs.isHeld(kept, null, globs), true, "so the tab is still known to be one that must not be closed");
 });
 
 test("sweep: runs by itself after an open, detached, at most once a minute", async (t) => {
@@ -746,6 +846,185 @@ test("release: a drive between the sweep's look and its close keeps the tab", as
   const r = await sweeping;
   assert.equal(r.code, 0, r.stderr);
   assert.ok(b.find(a), "it looked again once it had taken the tab");
+});
+
+test("sign-in: a temporary chat sent to sign in closes ten minutes on; one held by hand, or that reached a conversation, stays", async (t) => {
+  const { b, at } = await rig(t);
+  const a = idOf(await drive(["open", HELD], at(T0)));
+  const h = idOf(await drive(["open", HELD], at(T0 + 1)));
+  const c = idOf(await drive(["open", HELD], at(T0 + 2)));
+  // An eval lands before the redirect: it must not leave a hold behind.
+  await drive(["eval", "1", a], at(T0 + 3));
+  b.find(a).url = SIGNIN;
+  b.find(h).url = SIGNIN;
+  await drive(["hold", h], at(T0 + 4));
+  // This one got as far as a conversation, and a later redirect lost it.
+  b.find(c).url = CONV;
+  await drive(["eval", "1", c], at(T0 + 5));
+  b.find(c).url = SIGNIN;
+  b.add("https://person.example/");
+  await drive(["sweep", "--print"], at(T0 + 3 + cfg.idleSignIn - 1));
+  assert.ok(b.find(a), "inside the ten minutes");
+  const s = await drive(["sweep", "--print"], at(T0 + 3 + cfg.idleSignIn));
+  assert.equal(s.code, 0, s.stderr);
+  assert.match(s.stdout, new RegExp(`closed\\t${a}\\ton a sign-in page, unused for 10m`));
+  assert.equal(b.find(a), undefined);
+  assert.ok(b.find(h) && b.find(c), "held by hand, and held since it showed a conversation");
+  const rows = JSON.parse((await drive(["tabs", "--long", "--json"], at(T0 + 86400 * 30))).stdout);
+  assert.deepEqual(rows.filter((x) => [h, c].includes(x.id)).map((x) => x.kind), ["held", "held"]);
+});
+
+test("sign-in: a conversation reached after the last drive keeps its hold once a sweep or a listing has seen it", async (t) => {
+  const { b, state, at } = await rig(t);
+  const a = idOf(await drive(["open", HELD], at(T0)));
+  const l = idOf(await drive(["open", HELD], at(T0 + 1)));
+  // The send happens on the start page; the address changes afterwards.
+  await drive(["eval", "1", a], at(T0 + 2));
+  await drive(["eval", "1", l], at(T0 + 3));
+  b.add("https://person.example/");
+  const s = tabs.openStore(state, b.port);
+  b.find(l).url = CONV;
+  assert.equal((await drive(["tabs", "--long"], at(T0 + 60))).code, 0);
+  assert.ok(s.get(l).held && !s.get(a).held, "the listing saw only the one conversation");
+  b.find(a).url = CONV;
+  await drive(["sweep", "--dry-run"], at(T0 + 61));
+  assert.ok(!s.get(a).held, "a dry run writes nothing");
+  await drive(["sweep"], at(T0 + 62));
+  assert.ok(s.get(a).held, "the sweep saw it");
+  assert.equal(s.get(a).used, T0 + 2, "and left its last use alone");
+  b.find(a).url = SIGNIN;
+  b.find(l).url = SIGNIN;
+  const r = await drive(["sweep", "--print"], at(T0 + 3600));
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(b.find(a) && b.find(l), "a conversation lost to a sign-in page is not closed unless released");
+});
+
+test("sign-in: a drive that moves a start page on to a conversation leaves the lasting hold", async (t) => {
+  const { b, state, at } = await rig(t);
+  const a = idOf(await drive(["open", HELD], at(T0)));
+  b.add("https://person.example/");
+  const r = await drive(["eval", `location.assign(${JSON.stringify(CONV)})`, a], at(T0 + 2));
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(tabs.openStore(state, b.port).get(a).held, "it looked at the address after the drive");
+  b.find(a).url = SIGNIN;
+  await drive(["sweep", "--print"], at(T0 + 3600));
+  assert.ok(b.find(a));
+});
+
+test("sign-in: a page signed through before a close for another reason is kept", async (t) => {
+  const { b, at } = await rig(t);
+  const a = idOf(await drive(["open", HELD], at(T0)));
+  b.find(a).url = SIGNIN;
+  b.add("https://person.example/");
+  // The sign-in wait is longer than the day's idle limit, so that limit picks the tab.
+  const gate = b.hold("/json/list");
+  const sweeping = drive(["sweep", "--print"], at(T0 + cfg.idleMax + 60, { env: { WSL_CDP_TAB_IDLE_SIGNIN: String(2 * 86400) } }));
+  await gate.arrived;
+  b.find(a).url = HELD;
+  gate.release();
+  const r = await sweeping;
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(b.find(a), "back on its start page, it is held again");
+});
+
+test("sign-in: a page signed through between the sweep's look and its close is kept", async (t) => {
+  const { b, at } = await rig(t);
+  const a = idOf(await drive(["open", HELD], at(T0)));
+  b.find(a).url = SIGNIN;
+  b.add("https://person.example/");
+  // The sweep's tab list is answered as the page was; the page then moves on
+  // before the sweep closes it.
+  const gate = b.hold("/json/list");
+  const sweeping = drive(["sweep", "--print"], at(T0 + 3600));
+  await gate.arrived;
+  b.find(a).url = HELD;
+  gate.release();
+  const r = await sweeping;
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(b.find(a), "it looked at the page again before closing it");
+});
+
+test("sign-in: a drive that lands while the sweep re-reads the tab list keeps the tab", async (t) => {
+  const { b, state, at } = await rig(t);
+  const a = idOf(await drive(["open", HELD], at(T0)));
+  b.find(a).url = SIGNIN;
+  b.add("https://person.example/");
+  const look = b.hold("/json/list");
+  const again = b.hold("/json/list");
+  const sweeping = drive(["sweep", "--print"], at(T0 + 3600));
+  await look.arrived;
+  look.release();
+  await again.arrived;
+  // The sweep has taken the tab and compared its record; a drive notes itself
+  // before it waits for the sweep to let go.
+  const driving = drive(["eval", "1", a], at(T0 + 3600));
+  await until("the drive's note", () => tabs.openStore(state, b.port).get(a).driven);
+  again.release();
+  const r = await sweeping;
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(b.find(a), "the record was read again after the list");
+  assert.equal((await driving).code, 0);
+});
+
+test("release: a tab back inside the count when the sweep closes is kept", async (t) => {
+  const { b, state, at } = await rig(t);
+  const ids = [];
+  for (let i = 0; i < 3; i += 1) {
+    const id = idOf(await drive(["open", HELD], at(T0 + i)));
+    await drive(["release", id], at(T0 + 10 * (i + 1)));
+    ids.push(id);
+  }
+  b.add("https://person.example/");
+  // The sweep has read the records; a follow-up in the newest tab takes its
+  // release back before the sweep gets to the oldest.
+  const gate = b.hold("/json/list");
+  const sweeping = drive(["sweep", "--print"], at(T0 + 3600));
+  await gate.arrived;
+  tabs.openStore(state, b.port).cancelRelease(ids[2]);
+  gate.release();
+  const r = await sweeping;
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(b.find(ids[0]), "with the newest no longer released, the oldest is one of the two");
+});
+
+test("release: a newer released tab that closed since the sweep's look no longer counts", async (t) => {
+  const { b, at } = await rig(t);
+  const ids = [];
+  for (let i = 0; i < 3; i += 1) {
+    const id = idOf(await drive(["open", HELD], at(T0 + i)));
+    await drive(["release", id], at(T0 + 10 * (i + 1)));
+    ids.push(id);
+  }
+  b.add("https://person.example/");
+  // The sweep's list still shows the newest; it closes before the sweep acts.
+  // Its record stays for a later sweep, as `close` leaves it.
+  const gate = b.hold("/json/list");
+  const sweeping = drive(["sweep", "--print"], at(T0 + 3600));
+  await gate.arrived;
+  b.remove(ids[2]);
+  gate.release();
+  const r = await sweeping;
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(b.find(ids[0]) && b.find(ids[1]), "two released chats are left, so both stay");
+});
+
+test("release: a session's older released tabs close once it has released two newer ones", async (t) => {
+  const { b, at } = await rig(t);
+  const ids = [];
+  for (let i = 0; i < 3; i += 1) {
+    const id = idOf(await drive(["open", HELD], at(T0 + i)));
+    await drive(["eval", "1", id], at(T0 + 5 + i));
+    ids.push(id);
+  }
+  b.add("https://person.example/");
+  for (const [i, id] of ids.entries()) {
+    const r = await drive(["release", id], at(T0 + 10 * (i + 1)));
+    assert.match(r.stdout, /released: closes once unused for 3h, or sooner once this session has released 2 newer tabs; /);
+  }
+  const s = await drive(["sweep", "--print"], at(T0 + 30 + cfg.reuseFloor));
+  assert.equal(s.code, 0, s.stderr);
+  assert.match(s.stdout, new RegExp(`closed\\t${ids[0]}\\treleased, and its session has released 2 newer tabs since`));
+  assert.deepEqual(ids.map((id) => Boolean(b.find(id))), [false, true, true]);
 });
 
 test("release: a bad window or no tab id is refused", async (t) => {

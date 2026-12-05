@@ -223,7 +223,13 @@ export async function startBrowser({ text = (tab) => `text of ${tab.url}`, windo
         } else if (msg.method === "Runtime.evaluate") {
           const expr = msg.params.expression;
           let value;
+          const goes = /^location\.assign\(("[^"]*")\)$/.exec(expr);
           if (expr === "location.href") value = tab ? tab.url : "";
+          // A page script that moves the page on, as a sent first message does.
+          else if (goes) {
+            if (tab) tab.url = JSON.parse(goes[1]);
+            value = null;
+          }
           else if (expr.includes("innerText.length")) value = tab ? text(tab).length : 0;
           else if (expr.includes("innerText")) value = tab ? text(tab) : "";
           else value = `evaluated:${expr}`;
