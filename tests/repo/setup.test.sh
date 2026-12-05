@@ -470,9 +470,20 @@ ok "$n_armed_node of $n_armed hook commands are node hooks; each started node on
 forget_base "$HOME"
 printf '{\n  "permissions": {"allow": ["Bash(echo theirs)"]},\n  "theirOwnKey": true\n}\n' > "$S"
 theirs_before=$(sha256sum < "$S")
-n_backups=$(ls -d "$HOME"/.hov-stack-backups/*/ | wc -l)
+LC_ALL=C ls -d "$HOME"/.hov-stack-backups/*/ > "$WORK/backup-dirs.before"
+n_backups=$(wc -l < "$WORK/backup-dirs.before")
 bash "$ROOT/setup" > "$WORK/run2.log" 2>&1 || { cat "$WORK/run2.log"; fail "second setup run exited non-zero"; }
-[ "$(ls -d "$HOME"/.hov-stack-backups/*/ | wc -l)" = "$n_backups" ] || fail "second run created a backup"
+LC_ALL=C ls -d "$HOME"/.hov-stack-backups/*/ > "$WORK/backup-dirs.after"
+if [ "$(wc -l < "$WORK/backup-dirs.after")" != "$n_backups" ]; then
+  # Print paths, not backup contents or unrelated setup output.
+  printf '%s\n' 'Second setup backup messages:' >&2
+  grep -F 'backed up ' "$WORK/run2.log" | sed -n '1,40p' >&2 || true
+  while IFS= read -r backup; do
+    printf 'New backup: %s\n' "${backup#"$HOME"/}" >&2
+    (cd "$backup" && find . -mindepth 1 -print) | sed -n '1,40p' >&2 || true
+  done < <(LC_ALL=C comm -13 "$WORK/backup-dirs.before" "$WORK/backup-dirs.after")
+  fail "second run created a backup"
+fi
 grep -q "settings.json already exists" "$WORK/run2.log" || fail "second run did not notice the existing settings.json"
 [ "$(sha256sum < "$S")" = "$theirs_before" ] || fail "customized settings.json was modified"
 W=$HOME/.claude/settings.hov-stack.json
