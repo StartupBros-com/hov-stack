@@ -42,6 +42,7 @@ Run `/wsl-cdp:setup` for the guided version. The shape:
 | `wsl-cdp close ID...` | close tabs you opened |
 | `wsl-cdp tabs --mine --long` | this session's tabs: state, age, last use |
 | `wsl-cdp hold ID...` | never close these automatically |
+| `wsl-cdp release ID... [--after SECONDS]` | saved: close once unused that long (default 3 hours), even if held |
 | `wsl-cdp mcp-add` | per-repo chrome-devtools-mcp wiring for deep work (network traces, many-step interactions); needs a session restart |
 | `wsl-cdp browsers --json` | installed browsers in rank order + which one `up` would use; `recommended`/`running`/`recorded` flags — the input for the setup flow's explicit browser choice |
 
@@ -56,7 +57,7 @@ The browser is shared by every session on the machine, and a tab nobody closes s
 - **Close what you opened when you are done with it**: `wsl-cdp close ID`. Close only ids your own `open` printed. Other tabs belong to other sessions or to the user.
 - `open` on an address you already have open, and only ever read, gives you that tab back, reloaded. Like a new tab, it may still be loading when `open` returns. A tab you ran `eval` in is never handed out again; `open --new` always opens one.
 - wsl-cdp closes tabs it opened once that is safe: only read and unused for 30 minutes; replaced by a newer tab of yours on the same address; or unused for a day. If an id you held is gone, the error says so and names the address to open again.
-- A page that is lost when its tab closes (an unsaved form, a chat with no history) needs `wsl-cdp hold ID`. ChatGPT temporary chats are held without asking, so close each one yourself once what you need from it is saved.
+- A page that is lost when its tab closes (an unsaved form, a chat with no history) needs `wsl-cdp hold ID`. ChatGPT temporary chats are held without asking. Once what you need from one is saved somewhere that lasts, close it (`wsl-cdp close ID`). If you may still send a follow-up, `wsl-cdp release ID` instead: it closes by itself after 3 hours unused, and an `eval` in it before then takes the release back.
 
 ## Hard rules
 

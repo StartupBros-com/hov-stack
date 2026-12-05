@@ -25,7 +25,8 @@
 #     boundary (never point agents at your primary profile).
 #
 # Usage: wsl-cdp <up|down|status|doctor|url|tabs|open URL|read URL|close ID...|
-#                 hold ID...|gc|eval JS [TAB]|text [TAB]|screenshot [FILE] [TAB]|
+#                 hold ID...|release ID... [--after S]|gc|eval JS [TAB]|text [TAB]|
+#                 screenshot [FILE] [TAB]|
 #                 print-launch|setup-windows|mcp-add|version>
 # Env:   WSL_CDP_PORT=9223  WSL_CDP_PROXY_PORT=9224
 #        WSL_CDP_WINUSER=<Windows username>  WSL_CDP_BROWSER=/mnt/c/.../browser.exe
@@ -834,6 +835,10 @@ usage: wsl-cdp <command>
   tabs [--json] [--mine] [--long]            list tabs (--mine: this session's;
                                              --long: owner, state, age, last use)
   hold ID...                                 never close these tabs automatically
+  release ID... [--after SECONDS]            what these hold is saved: close each
+                                             once unused that long (default 3h),
+                                             even a held one; a later eval, upload
+                                             or hold in it cancels this
   gc [--dry-run]                             close recorded tabs that are safe to
                                              close now (also runs by itself)
   eval JS [TAB] | text [TAB]                              page access (needs node >=22)
@@ -857,9 +862,11 @@ never closed or reloaded for you. A recorded one is closed once that is safe:
 only read and unused for 30 minutes; the session has since opened the same
 address again and left this one unused for 30 minutes; its session gone for 6
 hours; or unused for a day. A tab you drove (eval, upload) is never reloaded.
-Held pages (ChatGPT temporary chats, WSL_CDP_TAB_HOLD patterns, `hold`), a tab
-showing in a window and the last tab are never closed automatically. Each
-automatic close is logged in ~/.local/state/wsl-cdp/tabs.log.
+Held pages (ChatGPT temporary chats, WSL_CDP_TAB_HOLD patterns, `hold`) are
+never closed automatically until someone releases them (`release`, once what
+they hold is saved). A tab showing in a window and the last tab are never
+closed automatically. Each automatic close is logged in
+~/.local/state/wsl-cdp/tabs.log.
 
 Machine output: status/doctor/tabs/browsers accept --json. tabs/open emit TSV
 rows: <id>\t<url>; browsers emits <rank>\t<name>\t<path>\t<flags>.
@@ -1056,6 +1063,19 @@ case "$cmd" in
                  for id in "$@"; do valid_tab_id "$id"; done
                  need_node
                  WSL_CDP_PORT="$PORT" node "$DRIVE" hold "$@" ;;
+  release)       rargs=() nids=0
+                 while [ $# -gt 0 ]; do case "$1" in
+                   --after) [ $# -ge 2 ] || { echo "wsl-cdp: release --after takes a number of seconds" >&2; exit 2; }
+                            case "$2" in ''|*[!0-9]*|??????????*) echo "wsl-cdp: release --after takes a number of seconds (got '$2')" >&2; exit 2 ;; esac
+                            rargs+=("--after=$2"); shift 2 ;;
+                   --after=*) case "${1#--after=}" in ''|*[!0-9]*|??????????*) echo "wsl-cdp: release --after takes a number of seconds (got '${1#--after=}')" >&2; exit 2 ;; esac
+                              rargs+=("$1"); shift ;;
+                   -*) echo "wsl-cdp: unknown option '$1' for 'release' (supported: --after SECONDS)" >&2; exit 2 ;;
+                   *) valid_tab_id "$1"; rargs+=("$1"); nids=$((nids + 1)); shift ;;
+                 esac; done
+                 [ "$nids" -ge 1 ] || { echo "usage: wsl-cdp release TAB_ID... [--after SECONDS]" >&2; exit 2; }
+                 need_node
+                 WSL_CDP_PORT="$PORT" node "$DRIVE" release "${rargs[@]}" ;;
   gc)            gargs=(--print)
                  for arg in "$@"; do case "$arg" in
                    --dry-run) gargs+=(--dry-run) ;;

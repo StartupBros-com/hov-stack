@@ -144,6 +144,56 @@ test("sweep: held tabs are never offered, whoever owns them and however old", ()
   assert.equal(p.kept.heldGone, 3, "counted, so a person can be told they exist");
 });
 
+test("sweep: a released held tab goes once unused for its window, and not a second before", () => {
+  const W = 3 * 3600;
+  const recs = [
+    rec("A", { driven: true, url: HELD, held: true, released: W }),
+    rec("B", { driven: true, url: HELD, held: true, released: 60 }),
+    rec("C", { driven: true, url: HELD, held: true }),
+  ];
+  const pages = [page("A", HELD), page("B", HELD), page("C", HELD), page("Z")];
+  assert.deepEqual(closes(plan(recs, pages, { now: T0 + W - 1 })), ["B"], "each tab keeps its own window");
+  const p = plan(recs, pages, { now: T0 + W });
+  assert.deepEqual(closes(p), ["A", "B"]);
+  assert.match(p.close.find((c) => c.id === "A").reason, /^released, unused for 3h$/);
+  assert.equal(p.kept.held, 1, "a released tab is not counted as kept");
+  assert.deepEqual(closes(plan(recs, pages, { now: T0 + 86400 * 400, alive: () => false })), ["A", "B"], "the unreleased one stays however old");
+});
+
+test("sweep: a released tab still keeps the window guards, and a released page that is not held can go earlier", () => {
+  const recs = [rec("A", { url: HELD, held: true, released: 60 }), rec("B", { read: true, released: 86400 * 7 })];
+  assert.deepEqual(closes(plan(recs, [page("A", HELD), page("B"), page("Z")], { now: T0 + 3600, active: new Set(["A"]) })), ["B"], "A is showing in a window; B was only read and sat 30 minutes");
+  assert.deepEqual(closes(plan([recs[0]], [page("A", HELD)], { now: T0 + 3600 })), [], "nor is the browser's last tab closed");
+});
+
+test("store: a release is written, read back, taken back, and dropped with the record", (t) => {
+  const s = tabs.openStore(scratch(t), 9);
+  s.ensure();
+  s.create({ id: "AB12", owner: "sess-a", url: HELD, held: true }, T0);
+  assert.equal(s.get("AB12").released, null);
+  s.setReleased("AB12", 3600);
+  assert.equal(s.get("AB12").released, 3600);
+  assert.equal(s.load().get("AB12").released, 3600);
+  s.clearReleased("AB12");
+  assert.equal(s.get("AB12").released, null);
+  s.clearReleased("AB12"); // twice is fine
+  writeFileSync(join(s.dir, "AB12.released"), "soon\n");
+  assert.equal(s.get("AB12").released, null, "a marker that is not a number releases nothing");
+  s.setReleased("AB12", 60);
+  s.drop("AB12");
+  assert.deepEqual(readdirSync(s.dir).filter((n) => n.startsWith("AB12")), []);
+});
+
+test("nudge: released tabs are not counted against the session", () => {
+  const live = Array.from({ length: 9 }, (_, i) => rec(`H${i}`, { url: HELD, held: true, driven: true }));
+  const pages = new Map(live.map((r) => page(r.id, HELD)));
+  const note = (rs) => tabs.nudge({ recs: new Map(rs.map((r) => [r.id, r])), pages, owner: "sess-a", url: U, now: T0 + 60, newId: "NEW" });
+  assert.match(note(live), /keeping 10 held tabs open/);
+  assert.match(note(live), /wsl-cdp release ID/);
+  const released = live.map((r, i) => (i < 4 ? { ...r, released: 3600 } : r));
+  assert.equal(note(released), null, "five held and unreleased, plus the new one, is under the line");
+});
+
 test("sweep: a gone session's tabs go after the grace, a live session's do not", () => {
   const recs = [rec("A", { driven: true })];
   const owners = new Map([["sess-a", { pid: 1, start: "1", at: T0 }]]);
@@ -588,6 +638,70 @@ test("hold: a held tab is never swept", async (t) => {
   assert.match(h.stdout, /FFFF\tno record/);
   await drive(["sweep", "--print"], at(T0 + 86400 * 30));
   assert.ok(b.find(a));
+});
+
+test("release: a temporary chat whose reply is saved closes once it has sat unused that long", async (t) => {
+  const { b, state, at } = await rig(t);
+  const a = idOf(await drive(["open", HELD], at(T0)));
+  await drive(["eval", "1", a], at(T0 + 5));
+  b.add("https://person.example/");
+  const r = await drive(["release", a, "--after", "600", "FFFF"], at(T0 + 10));
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`${a}\\treleased: closes once unused for 10m`));
+  assert.match(r.stdout, /FFFF\tno record: nothing closes this tab automatically; .*wsl-cdp close FFFF/);
+  const long = (await drive(["tabs", "--mine", "--long"], at(T0 + 20))).stdout;
+  assert.match(long, new RegExp(`${a}\\tsess-a\\tmine\\treleased\\t`));
+  // A read restarts the clock but keeps the release.
+  await drive(["text", a], at(T0 + 300));
+  await drive(["sweep", "--print"], at(T0 + 10 + 600));
+  assert.ok(b.find(a), "600 seconds after the release, but only 310 after the read");
+  const s = await drive(["sweep", "--print"], at(T0 + 300 + 600));
+  assert.match(s.stdout, new RegExp(`closed\\t${a}\\treleased, unused for 10m`));
+  assert.equal(b.find(a), undefined);
+  assert.match(readFileSync(join(state, "tabs.log"), "utf8"), new RegExp(`closed\\t${a}\\tsess-a\\treleased`));
+});
+
+test("release: an eval, upload or hold in the tab afterwards takes the release back", async (t) => {
+  const { b, at } = await rig(t);
+  const a = idOf(await drive(["open", HELD], at(T0)));
+  const h = idOf(await drive(["open", HELD], at(T0 + 1)));
+  b.add("https://person.example/");
+  await drive(["release", a, h, "--after=60"], at(T0 + 10));
+  // The follow-up lands in the same second as the release: whole-second stamps
+  // could not tell these apart, so the drive deletes the marker instead.
+  await drive(["eval", "1", a], at(T0 + 10));
+  await drive(["hold", h], at(T0 + 11));
+  const s = await drive(["sweep", "--print"], at(T0 + 86400 * 30, { owner: null }));
+  assert.equal(s.code, 0, s.stderr);
+  assert.ok(b.find(a) && b.find(h), "both are held again, thirty days on");
+  const rows = JSON.parse((await drive(["tabs", "--long", "--json"], at(T0 + 86400 * 30))).stdout);
+  assert.deepEqual(rows.filter((x) => x.id === a || x.id === h).map((x) => x.kind), ["held", "held"]);
+});
+
+test("release: a drive between the sweep's look and its close keeps the tab", async (t) => {
+  const { b, state, at } = await rig(t);
+  const a = idOf(await drive(["open", HELD], at(T0)));
+  b.add("https://person.example/");
+  await drive(["release", a, "--after", "60"], at(T0 + 5));
+  // The sweep plans to close it, then waits on the tab list; the follow-up's
+  // drive lands in that gap, in the same second, so `used` does not move.
+  const gate = b.hold("/json/list");
+  const sweeping = drive(["sweep", "--print"], at(T0 + 3600));
+  await gate.arrived;
+  tabs.openStore(state, b.port).clearReleased(a);
+  gate.release();
+  const r = await sweeping;
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(b.find(a), "it looked again once it had taken the tab");
+});
+
+test("release: a bad window or no tab id is refused", async (t) => {
+  const { at } = await rig(t);
+  for (const args of [["release"], ["release", "--after", "soon", "AB12"], ["release", "AB12", "--after"], ["release", "AB12", "--keep"]]) {
+    const r = await drive(args, at(T0));
+    assert.equal(r.code, 1, args.join(" "));
+    assert.match(r.stderr, /release/);
+  }
 });
 
 test("read: prints the page from a background tab of its own and leaves nothing open", async (t) => {

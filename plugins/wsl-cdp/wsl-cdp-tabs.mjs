@@ -31,12 +31,15 @@
 //   <id>.read     the tab's text or picture has been taken
 //   <id>.driven   an eval or upload has run in it
 //   <id>.held     never close automatically
+//   <id>.released what the page holds is saved elsewhere: close it once it has
+//                 sat unused for the number of seconds written in it, held or not
 //   <id>.landed   the address seen on the first read (a redirect on the way in)
 //   <id>.claim    an `open` is reloading it, or a sweep is closing it, right now
 // The flags are separate files because several calls can touch one tab at the
 // same moment. A flag file can only appear, so no call can undo another's:
 // rewriting one shared file could lose "driven", and a tab that lost it would
-// look safe to reload.
+// look safe to reload. `released` is the one marker that is taken away: a drive
+// or a `hold` deletes it. Losing it can only keep a tab open, never close one.
 //
 // Everything here is bookkeeping around the real work, so nothing in it may
 // fail a verb: callers wrap it, and a record that cannot be written leaves the
@@ -78,6 +81,11 @@ export const DEFAULTS = {
   idleMax: 24 * 3600,
   // A `read` that was killed before it could close its own tab.
   ephemeral: 5 * 60,
+  // How long a tab given `release` (with no --after) may sit unused before it
+  // is closed. A choice, not a measurement: the three follow-ups seen in
+  // released-style chats came 7 minutes, 47 minutes and just over 2 hours after
+  // the reply was saved, and a follow-up's drive cancels the release anyway.
+  idleReleased: 3 * 3600,
   // The automatic sweep runs at most this often.
   sweepEvery: 60,
 };
@@ -88,6 +96,7 @@ const ENV_NAMES = {
   ownerGrace: "WSL_CDP_TAB_OWNER_GRACE",
   idleMax: "WSL_CDP_TAB_IDLE_MAX",
   ephemeral: "WSL_CDP_TAB_EPHEMERAL",
+  idleReleased: "WSL_CDP_TAB_IDLE_RELEASED",
   sweepEvery: "WSL_CDP_TAB_SWEEP_EVERY",
 };
 
@@ -240,6 +249,9 @@ function clearDeadClaim(path, deadText) {
 
 const FLAGS = ["read", "driven", "held"];
 
+// Has someone said this tab's content is saved (see `released` above)?
+export const isReleased = (rec) => Number.isInteger(rec.released);
+
 // One store per bridge port: two bridges are two browsers, and their tab ids
 // are unrelated.
 export function openStore(root, port) {
@@ -255,6 +267,18 @@ export function openStore(root, port) {
     if (!rec || rec.id !== id || typeof rec.owner !== "string" || typeof rec.url !== "string" || used === null) return null;
     for (const flag of FLAGS) rec[flag] = has(`${id}.${flag}`);
     rec.used = used;
+    // Seconds the tab may sit unused once released, or null. A marker that
+    // cannot be read, or holds anything but a number, counts as no release:
+    // the tab stays.
+    rec.released = null;
+    if (has(`${id}.released`)) {
+      try {
+        const raw = readFileSync(file(id, "released"), "utf8").trim();
+        if (/^[0-9]{1,9}$/.test(raw)) rec.released = Number(raw);
+      } catch {
+        // Unreadable: not released.
+      }
+    }
     rec.landed = null;
     if (has(`${id}.landed`)) {
       try {
@@ -314,6 +338,25 @@ export function openStore(root, port) {
       if (!okId(id) || !FLAGS.includes(flag)) return;
       touchFile(file(id, flag), now);
     },
+    // The caller has saved what the page holds: the tab may be closed once it
+    // has sat unused for `after` seconds.
+    setReleased(id, after) {
+      if (!okId(id) || !Number.isInteger(after) || after < 0 || after > 999_999_999) return;
+      writeAtomic(file(id, "released"), `${after}\n`);
+    },
+    // A drive or a `hold` takes a release back. This throws when the marker is
+    // there and cannot be removed, so a drive that cannot cancel the release
+    // drops the whole record instead (see touch in wsl-cdp-drive.mjs): the tab
+    // is then never closed automatically, rather than closed with a follow-up
+    // in it that nothing saved.
+    clearReleased(id) {
+      if (!okId(id)) return;
+      try {
+        unlinkSync(file(id, "released"));
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+    },
     setLanded(id, url) {
       if (!okId(id) || !url) return;
       try {
@@ -328,7 +371,7 @@ export function openStore(root, port) {
     },
     drop(id) {
       if (!okId(id)) return;
-      for (const ext of ["json", ...FLAGS, "landed", "claim"]) remove(file(id, ext));
+      for (const ext of ["json", ...FLAGS, "released", "landed", "claim"]) remove(file(id, ext));
     },
     // Take a tab for the length of one reload or close, so two calls made at
     // the same moment cannot both act on it. The claim appears whole, with its
@@ -450,12 +493,18 @@ export function pickReuse({ recs, pages, owner, url, now, cfg, globs }) {
 //               that is over: the session took a fresh one for the next round.
 //   gone        its session's process is gone and has not called for ownerGrace
 //   stale       nobody has used it through the CLI for idleMax
+//   released    someone said what it holds is saved (`release`), and it has sat
+//               unused for the seconds they gave. This is the only way a held
+//               tab is ever closed automatically. Until then a released held
+//               tab is kept, as if held; a released tab that is not held can
+//               still go earlier under the rules above.
 //
-// Never offered: a held tab, whoever owns it and however long it has sat; a
-// tab in `active`, the ones showing in a browser window right now (a person
-// may be looking at them); and the browser's last page tab (closing it can
-// exit the browser). `kept.heldGone` counts the held tabs whose session is
-// gone, so a person can be told they exist. Closing those is a person's call.
+// Never offered: a held tab that is not released, whoever owns it and however
+// long it has sat; a tab in `active`, the ones showing in a browser window
+// right now (a person may be looking at them); and the browser's last page tab
+// (closing it can exit the browser). `kept.heldGone` counts the held tabs whose
+// session is gone, so a person can be told they exist. Closing those is a
+// person's call.
 export function sweepPlan({ recs, pages, owners, now, cfg, globs, active = new Set(), alive = ownerAlive }) {
   const drop = [];
   let close = [];
@@ -479,14 +528,21 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, active = new S
       continue;
     }
     const idle = now - rec.used;
-    if (rec.held || matchesHold(page.url, globs) || matchesHold(rec.url, globs)) {
+    const held = rec.held || matchesHold(page.url, globs) || matchesHold(rec.url, globs);
+    const released = isReleased(rec);
+    if (held && !released) {
       kept.held += 1;
       if (gone(rec, idle)) kept.heldGone += 1;
       continue;
     }
     if (active.has(rec.id)) continue;
     let reason = null;
-    if (rec.ephemeral) {
+    if (released && idle >= rec.released) {
+      reason = `released, unused for ${fmtAge(idle)}`;
+    } else if (held) {
+      // Released, but not unused for long enough yet.
+      continue;
+    } else if (rec.ephemeral) {
       if (idle >= cfg.ephemeral) reason = "left behind by a read that was interrupted";
     } else if (idle >= cfg.idleRead && atOpenedUrl(rec, page)) {
       if (rec.read && !rec.driven) reason = `only read, unused for ${fmtAge(idle)}`;
@@ -510,7 +566,8 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, active = new S
 // read what the commands they run print, so this reaches them at the moment
 // they open one more.
 export function nudge({ recs, pages, owner, url, now, newId }) {
-  const live = [...recs.values()].filter((r) => r.owner === owner && r.id !== newId && pages.has(r.id) && !r.ephemeral);
+  // A released tab is already on its way out, so it is not counted.
+  const live = [...recs.values()].filter((r) => r.owner === owner && r.id !== newId && pages.has(r.id) && !r.ephemeral && !isReleased(r));
   const mine = live.filter((r) => !r.held);
   const describe = (r) => `${r.id} (${r.driven ? "driven" : r.read ? "read" : "opened"}, unused ${fmtAge(now - r.used)})`;
   const oldestFirst = (a, b) => a.used - b.used;
@@ -530,13 +587,14 @@ export function nudge({ recs, pages, owner, url, now, newId }) {
       `wsl-cdp: close the ones it is done with, oldest first: wsl-cdp close ${shown.map((r) => r.id).join(" ")}`
     );
   }
-  // Held tabs are never closed for the session, so past a handful it is told
-  // how many of its own it is keeping. Whether one is finished with is its call.
+  // Held tabs are never closed for the session unless it releases them, so
+  // past a handful it is told how many of its own it is keeping. Whether one is
+  // finished with is its call.
   const heldMine = live.filter((r) => r.held).sort(oldestFirst);
   if (heldMine.length + 1 >= 8) {
     return (
       `wsl-cdp: this session is keeping ${heldMine.length + 1} held tabs open (pages that are lost when closed, so nothing closes them for you)\n` +
-      `wsl-cdp: when what you need from one is saved, close it yourself. Oldest: ${heldMine.slice(0, 5).map(describe).join(", ")}`
+      `wsl-cdp: when what you need from one is saved, close it (wsl-cdp close ID), or let it close once unused for ${fmtAge(DEFAULTS.idleReleased)} (wsl-cdp release ID). Oldest: ${heldMine.slice(0, 5).map(describe).join(", ")}`
     );
   }
   return null;

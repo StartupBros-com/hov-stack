@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The tab verbs through the bash CLI, end to end against tests/fake-browser.mjs:
 # argument checks, the one-line contract of `open` that scripted callers parse,
-# the fall back to the plain path, and close/hold/gc/read/version. The rules
+# the fall back to the plain path, and close/hold/release/gc/read/version. The rules
 # themselves are tested in tabs.test.mjs.
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -22,6 +22,13 @@ assert_exit "close: a first word that is not an id -> 2" 2 "$CLI" close 'zz;rm' 
 assert_exit "close '' -> 2" 2 "$CLI" close ''
 assert_exit "hold (no ID) -> 2" 2 "$CLI" hold
 assert_exit "hold ../x -> 2" 2 "$CLI" hold ../x
+assert_exit "release (no ID) -> 2" 2 "$CLI" release
+assert_exit "release --after 60 (no ID) -> 2" 2 "$CLI" release --after 60
+assert_exit "release ../x -> 2" 2 "$CLI" release ../x
+assert_exit "release ID --after soon -> 2" 2 "$CLI" release ABCD --after soon
+assert_exit "release ID --after (no value) -> 2" 2 "$CLI" release ABCD --after
+assert_exit "release ID --after=1234567890 -> 2" 2 "$CLI" release ABCD --after=1234567890
+assert_exit "release ID --bogus -> 2" 2 "$CLI" release ABCD --bogus
 assert_exit "gc --bogus -> 2" 2 "$CLI" gc --bogus
 assert_exit "gc positional -> 2" 2 "$CLI" gc stray
 assert_exit "version extra arg -> 2" 2 "$CLI" version extra
@@ -151,5 +158,16 @@ case "$left" in *"$R"*) _no "the idle read tab is still open" ;; *) _ok "the idl
 assert_contains "the close is logged" "$(cat "$t/state/tabs.log")" "closed	$R	sess-sh	only read"
 late="$(cli 9100 text "$R" 2>&1)"
 assert_contains "the session that comes back is told where its tab went" "$late" "wsl-cdp closed it"
+
+# release: a held page whose content is saved goes once it has sat unused that long
+T="$(cli 9200 open 'https://chat.example/?temporary-chat=true' 2>/dev/null | cut -f1)"
+cli 9201 eval 1 "$T" >/dev/null
+cli 9202 open https://site.example/front >/dev/null 2>&1
+assert_contains "release marks the tab" "$(cli 9203 release "$T" --after 60)" "$T	released"
+assert_contains "gc leaves it inside its window" "$(cli 9250 gc 2>&1)" "recorded"
+assert_contains "the released tab is still open" "$(cli 0 tabs)" "$T"
+gc="$(cli 9300 gc 2>&1)"
+assert_contains "gc closes the released tab once unused that long" "$gc" "closed	$T	released, unused for"
+case "$(cli 0 tabs)" in *"$T"*) _no "the released tab is gone" ;; *) _ok "the released tab is gone" ;; esac
 
 t_summary
