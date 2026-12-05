@@ -73,6 +73,87 @@ def script_sum(path: str = LAUNCH) -> str | None:
     return hashlib.sha256(body + b"\0" + version).hexdigest()[:16]
 
 
+def bin_link() -> Path | None:
+    """The link hov keeps pointed at the installed copy (follow_install): `~/.local/bin/hov`, where the README links it
+    and what a peer's `hov link` runs over ssh. `HOV_BIN_LINK` names another path; set empty, no link is kept."""
+    v = os.environ.get("HOV_BIN_LINK")
+    if v is None:
+        return Path.home() / ".local" / "bin" / "hov"
+    return Path(v) if v else None
+
+
+def installed_script(target: str) -> str | None:
+    """The script a link to `target` should lead to instead, or None to leave the link as it is.
+
+    Only for a `target` inside a marketplace install of hov, `<config>/plugins/cache/<marketplace>/hov/<version>/
+    scripts/hov`: the script of the one user-scope copy that `<config>/plugins/installed_plugins.json` records for
+    `hov@<marketplace>`, when that copy sits in the same cache folder, its script exists, and it is not `target`.
+    The target is read as written, so a version folder Claude Code already removed (14 days after an update) still
+    names its config."""
+    parts = Path(target).parts
+    if len(parts) < 8 or parts[-1] != "hov" or parts[-2] != "scripts" or parts[-4] != "hov" or parts[-6:-8:-1] != ("cache", "plugins"):
+        return None
+    market, plugins = parts[-5], Path(*parts[:-6])
+    try:
+        entries = json.loads((plugins / "installed_plugins.json").read_text(encoding="utf-8"))["plugins"][f"hov@{market}"]
+        roots = [e["installPath"] for e in entries if e.get("scope") == "user"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if len(roots) != 1 or not isinstance(roots[0], str):
+        return None
+    root = Path(roots[0])
+    script = root / "scripts" / "hov"
+    if os.path.realpath(root.parent) != os.path.realpath(plugins / "cache" / market / "hov") or not script.is_file():
+        return None
+    if os.path.realpath(script) == os.path.realpath(target):
+        return None
+    return str(script)
+
+
+_follow_failed: set = set()  # failures already logged by this process, so a link that looks every 30 s logs one
+
+
+def follow_install() -> str | None:
+    """Point the link (bin_link) at the installed copy when it leads into another version folder of a marketplace
+    install of hov (installed_script); returns the new target when it moved the link. A regular file, a missing path
+    and a link that leads anywhere else (a checkout, a copy, another plugin) are left as they are. The swap renames a
+    new link over the old, so a process starting through the path finds the old target or the new one, never neither.
+    A link started through the path picks the change up at its next looks (ScriptWatch), as it does a hand-made one.
+    It runs before commands, in a hook and on every look of a long-lived link, so nothing it meets may raise."""
+    try:
+        link = bin_link()
+        if link is None:
+            return None
+        try:
+            written = os.readlink(link)
+        except OSError:
+            return None  # missing, or not a link
+        target = os.path.normpath(os.path.join(link.parent, written))  # a relative link is relative to its own folder
+        new = installed_script(target)
+        if new is None:
+            return None
+        tmp = link.with_name(f".{link.name}.{os.getpid()}.{time.monotonic_ns()}")
+        try:
+            os.symlink(new, tmp)
+            if os.readlink(link) != written:
+                raise OSError("the link changed while hov was replacing it")
+            os.replace(tmp, link)
+        except OSError as e:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            if (str(link), target) not in _follow_failed:
+                _follow_failed.add((str(link), target))
+                log(f"bin-link-follow-failed link={link} from={target} to={new} err={e}")
+            return None
+        log(f"bin-link-follow link={link} from={target} to={new}")
+        return new
+    except Exception as e:  # a home that cannot be found, a record nested past the parser's depth
+        if type(e).__name__ not in _follow_failed:
+            _follow_failed.add(type(e).__name__)
+            log(f"bin-link-follow-failed err={type(e).__name__}")
+        return None
+
+
 KINDS = ("note", "task", "handoff", "reply", "status")
 IMPORTANCE = ("low", "normal", "high", "urgent")
 # Mail that asks for no answer: it never wakes a session (wake_candidates) and never gets a Reply line (deliver),
@@ -2101,6 +2182,7 @@ def cmd_hook(a: argparse.Namespace) -> int:
         stand_down(sid)
     elif event == "SessionStart":
         retire_stale_watchers(sid)
+        follow_install()  # this hook runs from the copy Claude Code installed: the first run after an update
     note = ""
     global _listings_until, _lookup_by
     _lookup_by = event
@@ -3749,6 +3831,7 @@ class ScriptWatch:
         return self.new is not None and self.leave
 
     def look(self) -> None:
+        follow_install()  # first: a link moved now is a changed script to this look and the next
         cur = script_sum()
         if cur is None or self.base is None:
             return  # unreadable: nothing to compare
@@ -4441,6 +4524,10 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     why = python_problem()
     if why is None:
+        # Not for hooks (they run per tool call; SessionStart's does it once a session), nor for a link or a relay:
+        # their watch takes what is on disk as what they loaded, so a link moved first would never be restarted into.
+        if args.cmd not in ("hook", "wake", "link", "relay"):
+            follow_install()
         try:
             return args.fn(args)
         except sqlite3.Error as e:
