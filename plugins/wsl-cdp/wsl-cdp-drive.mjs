@@ -497,22 +497,28 @@ async function probePages(pages, ids) {
 
 // Follow records whose tab the browser discarded to the id it came back under
 // (tabs.relinkGroups). A group moves only when exactly one of its pages is
-// silent and none could not be asked. Returns the record ids to keep this time
-// although their tab is missing, and the page ids to leave out of the next
-// look, both for a group that could not be settled now: a look that held
-// those pages would rule them out for good.
+// silent and none could not be asked. Returns the moves made; the record ids
+// to keep this time although their tab is missing, with their entry in the
+// last look to carry on; and the page ids to leave out of the next look. The
+// last three are for a group that could not be settled now: a look that held
+// those pages would rule them out for good, and one without the record's
+// entry would leave nothing to match it against.
 async function relinkDiscarded({ recs, pages, dry, print }) {
   const keep = new Set();
   const hide = new Set();
+  // For a record kept unsettled, its entry in the last look, which the next
+  // look carries on: without it the next sweep could not match the record.
+  const carry = new Map();
+  const moves = [];
   const groups = tabs.relinkGroups({ recs, pages, look: book(() => STORE.look()) });
-  if (!groups.length) return { keep, hide, moved: 0 };
+  if (!groups.length) return { keep, hide, carry, moves, moved: 0 };
   const answers = await probePages(pages, [...new Set(groups.flatMap((g) => g.to))]);
-  let moved = 0;
   for (const g of groups) {
     const silent = g.to.filter((id) => answers.get(id) === "silent");
     const unsure = g.to.some((id) => answers.get(id) === "error");
     if (unsure) {
       keep.add(g.from);
+      carry.set(g.from, g.seen);
       for (const id of g.to) hide.add(id);
       continue;
     }
@@ -529,12 +535,13 @@ async function relinkDiscarded({ recs, pages, dry, print }) {
     }
     if (!book(() => STORE.claim(to, clock()))) {
       keep.add(g.from);
+      carry.set(g.from, g.seen);
       hide.add(to);
       continue;
     }
     try {
       if (!book(() => STORE.relink(g.from, to, NOW))) continue;
-      moved += 1;
+      moves.push({ from: g.from, to });
       book(() => bury(g.from, { id: g.from, to, url: g.url, reason: "discarded by the browser" }));
       const page = pages.get(to);
       book(() => STORE.log(tabs.logLine("relinked", { id: `${g.from}->${to}`, owner: rec.owner, reason: "the browser discarded it; same address, silent", url: page.url, title: page.title })));
@@ -543,7 +550,7 @@ async function relinkDiscarded({ recs, pages, dry, print }) {
       book(() => STORE.release(to));
     }
   }
-  return { keep, hide, moved };
+  return { keep, hide, carry, moves, moved: moves.length };
 }
 
 // Save what an idle held tab shows before the sweep closes it: its text, and
@@ -583,7 +590,10 @@ async function saveTab(c) {
   };
   const answers = await probePages(new Map([[c.id, c.page]]), [c.id]);
   if (answers.get(c.id) === "silent") {
-    if (!c.rec.relinked) return null;
+    // Only a tab still discarded holds nothing to read. One used since the
+    // sweep followed it was shown and answered, and its silence now means
+    // something else: it is kept, as any tab that does not answer is.
+    if (!tabs.stillDiscarded(c.rec)) return null;
     return {
       saved: write(
         `${base}.txt`,
@@ -982,20 +992,19 @@ try {
     // Records first, then the browser's list. The other way round, a tab that
     // `open` made in between would have a record and no place in the list, and
     // its record would be thrown away as a closed tab's.
-    let recs = STORE.load();
+    const recs = STORE.load();
     const list = (await getJson("/json/list")).filter((x) => x.type === "page");
     const pages = pageMap(list);
     // A record whose tab the browser discarded follows the tab to its new id;
     // only then is anything planned, so the tab is planned under its record.
     const relinked = await relinkDiscarded({ recs, pages, dry, print });
-    if (relinked.moved) recs = STORE.load();
-    // What this sweep saw, for the next one to match discarded tabs against.
-    // A page whose group could not be settled now is left out, so the next
-    // sweep can still take it for the tab it may be.
-    if (!dry) {
-      const seen = {};
-      for (const p of list) if (!relinked.hide.has(p.id)) seen[p.id] = { url: p.url, title: p.title || "" };
-      book(() => STORE.writeLook({ at: NOW, pages: seen }));
+    // Only the moved records are read again. The probes take seconds, and a
+    // record an `open` made meanwhile has no place in the list read before
+    // them: reading every record again would drop that one as a closed tab's.
+    for (const { from, to } of relinked.moves) {
+      recs.delete(from);
+      const moved = book(() => STORE.get(to));
+      if (moved) recs.set(to, moved);
     }
     // Only ask the browser which tabs are showing when there is a record to
     // act on: most sweeps find nothing to do.
@@ -1005,6 +1014,7 @@ try {
     const plan = tabs.sweepPlan({ recs, pages, owners: STORE.owners(), now: NOW, cfg: CFG, globs: GLOBS, signIn: SIGNIN, active });
     if (!dry) for (const id of plan.drop) if (!relinked.keep.has(id)) STORE.drop(id);
     let closed = 0;
+    const closedIds = new Set();
     let saves = 0;
     for (const c of plan.close) {
       if (dry) {
@@ -1059,6 +1069,7 @@ try {
         }
         if (!ok) continue;
         closed += 1;
+        closedIds.add(c.id);
         STORE.drop(c.id);
         // Where the page went, and for a saved one where its text is: the
         // address shown last, since a chat's opened address is its start page.
@@ -1071,8 +1082,20 @@ try {
         STORE.release(c.id);
       }
     }
-    book(() => pruneOld(buriedDir(), 7 * 86400));
-    book(() => pruneOld(join(STORE.dir, "saved"), SAVED_KEEP_S));
+    if (!dry) {
+      // What this sweep saw, for the next one to match discarded tabs against:
+      // the pages listed, less the ones it closed, which the next sweep would
+      // otherwise count as gone at their address. A page whose group could not
+      // be settled now is left out, so the next sweep can still take it for the
+      // tab it may be, and that group's record keeps its entry from the last
+      // look, so the next sweep can still match it.
+      const seen = {};
+      for (const p of list) if (!relinked.hide.has(p.id) && !closedIds.has(p.id)) seen[p.id] = { url: p.url, title: p.title || "" };
+      for (const [id, entry] of relinked.carry) if (entry) seen[id] = entry;
+      book(() => STORE.writeLook({ at: NOW, pages: seen }));
+      book(() => pruneOld(buriedDir(), 7 * 86400));
+      book(() => pruneOld(join(STORE.dir, "saved"), SAVED_KEEP_S));
+    }
     if (print) {
       const recorded = recs.size - plan.drop.length;
       const left = recorded - (dry ? plan.close.length : closed);

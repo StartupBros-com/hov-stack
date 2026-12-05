@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +22,8 @@ const CONV = "https://chatgpt.com/c/6b13-test?temporary-chat=true";
 
 function scratch(t) {
   const dir = mkdtempSync(join(tmpdir(), "wslcdp-discard-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // A detached sweep a page verb started may still be writing its look.
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   return dir;
 }
 function drive(args, { port, state, owner = "sess-a", now = T0, env = {} }) {
@@ -84,6 +85,81 @@ test("relink: a missing record is matched to the pages new since the last look t
   assert.deepEqual(groups([rec("A"), rec("B")], [page("N", HELD)], look([["A", HELD], ["B", HELD]])), [], "two missing records on one address");
   assert.deepEqual(groups([rec("A", { ephemeral: true })], [page("N", CONV)], prev), [], "a read's own tab");
   assert.deepEqual(groups([rec("A")], [page("N", CONV), page("M", CONV)], prev)[0].to.sort(), ["M", "N"], "several candidates go to the caller to tell apart");
+  assert.deepEqual(groups([rec("A")], [page("N", CONV)], look([["A", CONV], ["P", CONV]])), [], "a page with no record on that address is gone too: either could be the silent one");
+  assert.deepEqual(groups([rec("A"), rec("E", { ephemeral: true })], [page("N", CONV)], look([["A", CONV], ["E", CONV]])), [], "so is a read's own tab");
+  assert.equal(groups([rec("A")], [page("N", CONV)], look([["A", CONV], ["P", U]])).length, 1, "one gone elsewhere is no matter");
+});
+
+test("relink: a person's tab on the same address, gone at the same time, is never taken for the record's", async (t) => {
+  const { b, state, at } = await rig(t);
+  b.add("https://person.example/");
+  const a = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", a], at(T0 + 5));
+  const p = b.add(U, { front: false });
+  await drive(["sweep", "--print"], at(T0 + 10, { env: quick() }));
+  b.remove(a);
+  const n = b.discard(p.id).id;
+  const r = await drive(["sweep", "--print"], at(T0 + 20, { env: quick() }));
+  assert.equal(r.code, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /relinked/);
+  const s = tabs.openStore(state, b.port);
+  assert.equal(s.get(n), null, "the person's tab stays without a record");
+  assert.equal(s.get(a), null, "and the closed tab's record is dropped as before");
+  await drive(["sweep", "--print"], at(T0 + 20 + cfg.idleRead, { env: quick() }));
+  assert.ok(b.find(n), "so no rule closes it");
+});
+
+test("relink: a tab the sweep closed itself is not counted as gone at its address", async (t) => {
+  const { b, state, at } = await rig(t);
+  b.add("https://person.example/");
+  const person = b.add("https://person.example/2").id;
+  const x = idOf(await drive(["open", U], at(T0)));
+  await drive(["text", x], at(T0));
+  const a = idOf(await drive(["open", U], at(T0 + 1, { owner: "sess-b" })));
+  await drive(["eval", "1", a], at(T0 + cfg.idleRead, { owner: "sess-b" }));
+  // The person looks at their own tab: a showing tab keeps every page at its
+  // address and title, so a showing `a` would keep `x` open too.
+  b.show(person);
+  const r1 = await drive(["sweep", "--print"], at(T0 + cfg.idleRead + 10, { env: quick() }));
+  assert.match(r1.stdout, new RegExp(`^closed\\t${x}\\t`, "m"), `the read tab closes\n${r1.stdout}\n${r1.stderr}`);
+  assert.ok(b.find(a), "the driven one on the same address stays");
+  const n = b.discard(a).id;
+  const r2 = await drive(["sweep", "--print"], at(T0 + cfg.idleRead + 20, { env: quick() }));
+  assert.match(r2.stdout, new RegExp(`^relinked\\t${a}\\t${n}\\t`, "m"));
+});
+
+test("relink: a tab opened while the sweep waits on its probes keeps its record", async (t) => {
+  const { b, state, at } = await rig(t);
+  b.add("https://person.example/");
+  const a = idOf(await drive(["open", CONV], at(T0)));
+  await drive(["sweep", "--print"], at(T0 + 10, { env: quick() }));
+  const n = b.discard(a).id;
+  const sweeping = drive(["sweep", "--print"], at(T0 + 20, { env: quick({ WSL_CDP_PROBE_MS: "1500" }) }));
+  await until("the probe", () => b.calls.some((c) => c.tab === n && c.method === "Runtime.evaluate"));
+  const c = idOf(await drive(["open", "https://chatgpt.com/c/during?temporary-chat=true"], at(T0 + 21)));
+  const r = await sweeping;
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, new RegExp(`^relinked\\t${a}\\t${n}\\t`, "m"));
+  const s = tabs.openStore(state, b.port);
+  assert.ok(s.get(c), "the record made meanwhile is not dropped as a closed tab's");
+  assert.ok(s.get(c).held, "with its markers");
+});
+
+test("relink: a group that could not be asked is tried again by the next sweep", async (t) => {
+  const { b, state, at } = await rig(t);
+  b.add("https://person.example/");
+  const a = idOf(await drive(["open", CONV], at(T0)));
+  await drive(["sweep", "--print"], at(T0 + 10, { env: quick() }));
+  const n = b.discard(a).id;
+  b.refuse(n);
+  const r1 = await drive(["sweep", "--print"], at(T0 + 20, { env: quick() }));
+  assert.equal(r1.code, 0, r1.stderr);
+  assert.doesNotMatch(r1.stdout, /relinked/);
+  const s = tabs.openStore(state, b.port);
+  assert.ok(s.get(a), "kept while its group is unsettled");
+  b.allow(n);
+  const r2 = await drive(["sweep", "--print"], at(T0 + 30, { env: quick() }));
+  assert.match(r2.stdout, new RegExp(`^relinked\\t${a}\\t${n}\\t`, "m"));
 });
 
 test("relink: open does not reuse a tab the browser discarded since its last use", () => {
@@ -276,6 +352,43 @@ test("save: a tab followed from a discard closes with a note of its address, and
   assert.match(readFileSync(join(dir, `${n}.txt`), "utf8"), /the browser had discarded this tab, so nothing of the page was in memory/);
   assert.ok(!b.calls.some((c) => c.tab === n && /innerText/.test(c.params?.expression || "")), "the silent one was never read");
   assert.match(readFileSync(join(dir, `${n2}.txt`), "utf8"), /text of https:\/\/chatgpt\.com\/c\/woken/, "shown again, it answered, and its text was read");
+});
+
+test("save: a tab followed from a discard and used since is kept when it goes silent, not closed with a note", async (t) => {
+  const { b, state, at } = await rig(t);
+  b.add("https://person.example/");
+  const person = b.add("https://person.example/2").id;
+  const a = idOf(await drive(["open", CONV], at(T0)));
+  b.show(person); // a showing tab is never saved and closed: keep `a` in the background
+  await drive(["sweep", "--print"], at(T0 + 10, { env: quick() }));
+  const n = b.discard(a).id;
+  await drive(["sweep", "--print"], at(T0 + 20, { env: quick() }));
+  b.wake(n);
+  assert.equal((await drive(["eval", "1", n], at(T0 + 30))).code, 0);
+  b.find(n).discarded = true; // silent again under the same id: a dialog, say
+  const r = await drive(["sweep", "--print"], at(T0 + 4000, { env: quick({ WSL_CDP_TAB_SAVE_IDLE: "600" }) }));
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(b.find(n), "kept: once used, its silence is not a discard");
+  assert.equal(existsSync(join(state, "tabs", String(b.port), "saved", `${n}.txt`)), false);
+});
+
+test("sweep: a dry run deletes no saved text and no closed tab's note; a real one prunes them", async (t) => {
+  const { b, state, at } = await rig(t);
+  b.add("https://person.example/");
+  idOf(await drive(["open", U], at(T0)));
+  const dir = join(state, "tabs", String(b.port));
+  const old = T0 - 86400 * 60;
+  const files = [join(dir, "saved", "OLD.txt"), join(dir, "closed", "OLD.json")];
+  for (const f of files) {
+    mkdirSync(join(f, ".."), { recursive: true });
+    writeFileSync(f, "{}");
+    utimesSync(f, old, old);
+  }
+  const dry = await drive(["sweep", "--dry-run"], at(T0 + 10));
+  assert.equal(dry.code, 0, dry.stderr);
+  for (const f of files) assert.ok(existsSync(f), `${f} kept by a dry run`);
+  await drive(["sweep"], at(T0 + 20));
+  for (const f of files) assert.equal(existsSync(f), false, `${f} pruned by a real sweep`);
 });
 
 test("sweep: page verbs start it too once there is a record store, and never make one", async (t) => {

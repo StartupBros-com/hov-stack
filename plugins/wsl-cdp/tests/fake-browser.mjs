@@ -76,6 +76,7 @@ export async function startBrowser({ text = (tab) => `text of ${tab.url}`, windo
   let reload = { takes: true, finishes: true };
   const gates = []; // { prefix, used, arrive, released, hang }
   let showing = null; // id of the tab a person sees in the window
+  const refused = new Set(); // tab ids whose DevTools connection fails
   const newId = () => {
     seq += 1;
     return `${seq.toString(16).toUpperCase().padStart(4, "0")}${"A".repeat(28)}`;
@@ -176,6 +177,9 @@ export async function startBrowser({ text = (tab) => `text of ${tab.url}`, windo
   }
 
   server.on("upgrade", (req, socket) => {
+    // A tab whose DevTools connection fails outright (refuse): it cannot be
+    // asked anything, which is not the same as asked and silent.
+    if (refused.has(req.url.slice("/devtools/page/".length))) return void socket.destroy();
     socket.write(
       "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
         `Sec-WebSocket-Accept: ${wsAccept(req.headers["sec-websocket-key"])}\r\n\r\n`,
@@ -269,6 +273,8 @@ export async function startBrowser({ text = (tab) => `text of ${tab.url}`, windo
     find,
     remove,
     discard,
+    refuse: (id) => refused.add(id),
+    allow: (id) => refused.delete(id),
     // A person showing a discarded tab: it loads again, under the same id.
     wake: (id) => {
       const tab = find(id);

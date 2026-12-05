@@ -692,7 +692,7 @@ export function pickReuse({ recs, pages, owner, url, now, cfg, globs }) {
     if (rec.owner !== owner || !rec.read || rec.driven || rec.held || rec.ephemeral) continue;
     // A tab the browser discarded since its last use answers nothing until a
     // person brings it back, so a reload in it would only use up open's wait.
-    if (rec.relinked && rec.relinked.at >= rec.used) continue;
+    if (stillDiscarded(rec)) continue;
     if (!sameUrl(rec.url, url)) continue;
     const page = pages.get(rec.id);
     if (!page || !atOpenedUrl(rec, page) || matchesHold(page.url, globs)) continue;
@@ -710,13 +710,21 @@ export function pickReuse({ recs, pages, owner, url, now, cfg, globs }) {
 //
 // Each group is one missing record and the pages it may have become: pages
 // with no record that the last sweep did not see, showing the address the
-// record's tab showed in that look. A record that was not in the look, or that
-// shares its address there with another missing record, is left out, and is
-// dropped as before. Which page, if any, is the discarded tab is the caller's
-// to find out by asking each one, since nothing in the list says.
+// record's tab showed in that look. A record that was not in the look is left
+// out, and is dropped as before. So is one whose address in the look was also
+// shown by any other page that is gone now, with a record or without: a
+// person's tab there, discarded at the same time, would come back just as
+// silent, and nothing would say which was which. Which page, if any, is the
+// discarded tab is the caller's to find out by asking each one, since nothing
+// in the list says.
 export function relinkGroups({ recs, pages, look }) {
   const prev = look && look.pages && typeof look.pages === "object" ? look.pages : null;
   if (!prev) return [];
+  const gone = new Map();
+  for (const [id, seen] of Object.entries(prev)) {
+    if (pages.has(id) || !seen || typeof seen.url !== "string" || !seen.url) continue;
+    gone.set(seen.url, (gone.get(seen.url) || 0) + 1);
+  }
   const byUrl = new Map();
   for (const rec of recs.values()) {
     if (pages.has(rec.id) || rec.ephemeral) continue;
@@ -731,8 +739,16 @@ export function relinkGroups({ recs, pages, look }) {
     if (g) g.to.push(id);
   }
   return [...byUrl.values()]
-    .filter((g) => g.from.length === 1 && g.to.length > 0)
+    .filter((g) => g.from.length === 1 && gone.get(g.url) === 1 && g.to.length > 0)
     .map((g) => ({ url: g.url, from: g.from[0], to: g.to, seen: prev[g.from[0]] }));
+}
+
+// Whether a record the sweep followed from a discarded id has stayed unused
+// since: then its tab is still discarded, as far as anything here knows, and
+// answers nothing. Once used through the CLI it was shown and answered, and a
+// later silence is something else (a page blocked on a dialog does that too).
+export function stillDiscarded(rec) {
+  return Boolean(rec && rec.relinked) && rec.relinked.at >= rec.used;
 }
 
 // Which recorded tabs are safe to close, and why. Records whose tab is already
