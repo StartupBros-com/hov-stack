@@ -12,7 +12,7 @@
 // render, so a touch takes effect within the refresh interval) masks the account
 // name and hides the session name and id for screenshots. CC provides every
 // field except two
-// better-ccflare facts:
+// HoV Router facts:
 //   - the actually-served MAIN-CHAIN model, read from the transcript tail where
 //     CC records the proxy's rewritten model verbatim (sidechain/subagent
 //     records are skipped, so fleet traffic cannot fake a main-chain remap);
@@ -280,7 +280,7 @@ function safeName(value) {
 // reads as a remap.
 const normModel = (m) => (m || '').replace(/\[[^\]]*\]/g, '').trim();
 
-// Actually-served model for this chat's MAIN chain: better-ccflare rewrites the
+// Actually-served model for this chat's MAIN chain: HoV Router rewrites the
 // model field on responses (e.g. claude-fable-5 -> gpt-5.6-sol) and Claude Code
 // records it verbatim in the transcript. Tail the transcript and take the last
 // assistant record that is not a sidechain (subagent) message. Best-effort:
@@ -742,7 +742,7 @@ function main(raw) {
     const cwd = typeof d.cwd === 'string' && d.cwd ? d.cwd : typeof d.workspace?.current_dir === 'string' ? d.workspace.current_dir : '';
     const g = git(cwd || process.cwd());
     let account = null;
-    // better-ccflare serving-account badge; never let it break the render.
+    // HoV Router serving-account badge; never let it break the render.
     try { account = servingAccount(d.session_id); } catch { /* no badge */ }
     const route = (s) => { try { return s.route ? accountBadge(account, s, priv) : null; } catch { return null; } };
     // The session's own title leads the line (accent, bold). It is free text the
