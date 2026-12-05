@@ -207,6 +207,21 @@
  * that sessions act differently (0 of 1,377 later replies speak of an
  * earlier decision as the session's own), or the line's effect on summary
  * length (the list itself has a median of about 2,200 characters).
+ *   Resource-limit sentence (2026-12-05, asked for by the operator). Defect:
+ * a limit on memory, cores, disk or time that a session set for itself, with
+ * no measurement of the job behind it, rode the summary into later windows
+ * and held work there. On one host, of 23 holds that named the limit's figure,
+ * 10 had it in the last summary before the hold, about five of them under
+ * this heading (a sorting heuristic, not a full read). The harm, seen apart
+ * from compaction: a memory gate of 9 to 14 GB, set without measuring the job,
+ * held for hours a job that then ran in 28 seconds at 971 MB. A limit drawn
+ * from the machine's free space at the time is no measurement of the job.
+ *   Measure, declared before any summary was read: of summaries written after
+ * this sentence goes live, how many list a resource limit under the heading
+ * with no figure measured from the job beside it. Counter-numbers: a resource
+ * cap the user set, a project rule or a caution that goes missing from the
+ * summary, and a measured limit dropped. This count shares its window with the
+ * reword above, whose restarted count has not been read.
  *
  * OUTSIDE READ, OFF UNLESS A HOST TURNS IT ON: whenever the list is emitted,
  * lib/outside-read.js may also start one detached reader and add one line
@@ -227,7 +242,7 @@ const PRESERVE_LIST = `Preserve these in the summary, verbatim where present in 
 3. The verification ledger: claims verified (command run + observed outcome) vs claims still unverified. Never restate an unverified claim as fact.
 4. Exact file paths and file:line references central to the task, and resolved locations (credentials, configs, endpoints) that were looked up.
 5. The immediate next action that was planned or in progress when compaction hit.
-6. Your own earlier decisions, limits and rulings, listed apart under the heading "${OWN_DECISIONS_HEADING}" Only two things go under item 2: the user's own words, and a plan or choice of yours the user approved, next to the words that approved it. Nothing the user instructed or approved goes under the heading, even when the approval was a blanket "proceed". A project rule or a tool's refusal is named as that; any other limit on the work (yours, a helper's, a reviewer's, an outside note's) goes here. A caution about a destructive, irreversible or outward-facing step, or about a secret, keeps its force whoever wrote it: mark it "caution, in force".`;
+6. Your own earlier decisions, limits and rulings, listed apart under the heading "${OWN_DECISIONS_HEADING}" Only two things go under item 2: the user's own words, and a plan or choice of yours the user approved, next to the words that approved it. Nothing the user instructed or approved goes under the heading, even when the approval was a blanket "proceed". A project rule or a tool's refusal is named as that; any other limit on the work (yours, a helper's, a reviewer's, an outside note's) goes here. A limit on resources (memory, cores, disk, time, money) goes here only beside the figure measured from the job itself that set it (its peak memory, its run time), never the machine's free space at the time; a limit with no such figure is dropped. A caution about a destructive, irreversible or outward-facing step, or about a secret, keeps its force whoever wrote it: mark it "caution, in force".`;
 
 // How mods/idle-compact/hooks/register.ts opens the instructions it compacts
 // with. A user who types this as a /compact focus gets the list too.
