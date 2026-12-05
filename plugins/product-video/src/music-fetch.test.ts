@@ -411,3 +411,62 @@ test(
     });
   },
 );
+
+test(
+  'forced fetch preserves the previous audio and licence when replacement metadata is invalid',
+  { skip: mediaToolsMissing },
+  async () => {
+    await withDirectory(async (directory) => {
+      const source = synthesise(directory, 'src.mp3', ['-c:a', 'libmp3lame']);
+      const outDirectory = path.join(directory, 'out');
+      const bytes = await readFile(source);
+      const { audioPath, licencePath } = await fetchOpenverseMusic(
+        { id: 'track-1', outDirectory },
+        { client: clientFor(detail(), bytes), now },
+      );
+      const licence = await readFile(licencePath);
+      const original = await readFile(audioPath);
+      await assert.rejects(
+        fetchOpenverseMusic(
+          { id: 'track-1', outDirectory, force: true },
+          {
+            client: clientFor(detail({ provider: 'p'.repeat(201) }), bytes),
+            now,
+          },
+        ),
+        /openverse.provider/,
+      );
+      assert.deepEqual(await readFile(audioPath), original);
+      assert.deepEqual(await readFile(licencePath), licence);
+      assert.deepEqual((await readdir(outDirectory)).sort(), [
+        'music.licence.json',
+        'music.mp3',
+      ]);
+    });
+  },
+);
+
+test('fetch honors the generation lock before downloading', async () => {
+  await withDirectory(async (directory) => {
+    const lockPath = path.join(directory, '.music-generate.lock');
+    await writeFile(lockPath, 'generation owns this lock');
+    const calls: string[] = [];
+    await assert.rejects(
+      fetchOpenverseMusic(
+        { id: 'track-1', outDirectory: directory, force: true },
+        {
+          client: clientFor(
+            detail(),
+            Buffer.from('unused'),
+            'audio/mpeg',
+            calls,
+          ),
+          now,
+        },
+      ),
+      /Another music operation is writing to/,
+    );
+    assert.deepEqual(calls, []);
+    assert.equal(await readFile(lockPath, 'utf8'), 'generation owns this lock');
+  });
+});
