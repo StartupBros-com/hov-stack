@@ -167,7 +167,7 @@ mandatory and the outcome typed. A carefully recorded negative result is a posit
 time delay.
 
 Durability: NOTES.md is gitignored and dies with the worktree; the PR body is the durable copy.
-For repos with real perf/eval surface (a private evals repository, better-ccflare) prefer an in-tree
+For repos with real perf/eval surface (a private evals repository, HoV Router) prefer an in-tree
 `docs/NEGATIVE_EVIDENCE.md` so the ledger accumulates and stays greppable. Everywhere else the
 PR body is enough — a per-repo ledger in a docs site fails the Ceremony Test.
 

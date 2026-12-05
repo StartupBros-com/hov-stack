@@ -253,7 +253,7 @@ from 2.1.283, unless the organization requires Trusted Devices.
   sender's delivery notice is the signal: fall back to a PR or issue comment.
   Bare-mode sessions bind no socket and are unreachable by design.
 - Remote Control (phone or web steering of a local session) is refused while
-  `ANTHROPIC_BASE_URL` points at ccflare: on 2.1.284 `claude remote-control`
+  `ANTHROPIC_BASE_URL` points at HoV Router: on 2.1.284 `claude remote-control`
   refuses with "Remote Control is only available when using Claude via
   api.anthropic.com. ANTHROPIC_BASE_URL is set and does not point at
   api.anthropic.com" (verified 2026-09-28; the 2026-08-08 probe agrees). The
@@ -267,7 +267,7 @@ from 2.1.283, unless the organization requires Trusted Devices.
   because Claude Code applies the settings `env` itself. The Remote Control
   docs say to remove it from that block too. A Remote Control session would
   therefore need a config without that entry (not tried). By construction,
-  that session then talks to api.anthropic.com directly, with no ccflare
+  that session then talks to api.anthropic.com directly, with no HoV Router
   account pool and no guard in front of it. Not adopted; no stated need
   (Ground Truth vet X5).
 

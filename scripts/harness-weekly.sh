@@ -372,7 +372,7 @@ else:
   # Codex CLI (dotfiles#1377). The pnpm check above lists @openai/codex when it is behind
   # but WARNs only on a major gap; this WARNs on any stable gap that outlives a day, on a
   # held or rejected candidate, on an updater that has stopped (codex-auto-update.timer
-  # is opt-in), and on an aging verified-version record that better-ccflare reads.
+  # is opt-in), and on an aging verified-version record that HoV Router reads.
   bash "$SCRIPTS/codex-update.sh" --report || echo "WARN codex staleness check crashed (see output above)"
   echo
   # The hand-installed upstream binaries (xf, ru, csctf, cass). Until the
