@@ -19,6 +19,9 @@
 //                             page to settle, print its text, close the tab
 //   tabs [--mine] [--long] [--json]
 //   hold <tabId>...           never close these automatically
+//   release <tabId>... [--after SECONDS]
+//                             what these hold is saved: close each once it has
+//                             sat unused that long (default 3 h), even if held
 //   sweep [--print] [--dry-run]
 //                             close the recorded tabs that are safe to close
 //
@@ -235,7 +238,13 @@ function touch(page, kind) {
     const rec = STORE.get(page.id);
     if (!rec) return;
     try {
-      if (kind === "drive") STORE.mark(page.id, "driven", NOW);
+      if (kind === "drive") {
+        // A drive in a released tab is a follow-up whose answer nothing has
+        // saved yet, so the release no longer holds. The token it writes first
+        // also stops a release being made at this moment (see release below).
+        STORE.cancelRelease(page.id);
+        STORE.mark(page.id, "driven", NOW);
+      }
       if (kind === "read") {
         STORE.mark(page.id, "read", NOW);
         STORE.setLanded(page.id, page.url);
@@ -461,7 +470,7 @@ const argv = process.argv.slice(2);
 const cmd = argv[0];
 // eval and upload take page text as arguments, which may itself start with
 // "--": only the tab verbs have flags.
-const TAB_VERBS = new Set(["open", "read", "tabs", "hold", "sweep"]);
+const TAB_VERBS = new Set(["open", "read", "tabs", "hold", "release", "sweep"]);
 const rest = argv.slice(1);
 const flags = new Set(TAB_VERBS.has(cmd) ? rest.filter((a) => a.startsWith("--")) : []);
 const [a1, a2, a3] = TAB_VERBS.has(cmd) ? rest.filter((a) => !a.startsWith("--")) : rest;
@@ -642,7 +651,7 @@ try {
     let rows = list.map((p) => {
       const rec = recs.get(p.id);
       const state = !rec ? "-" : ME && rec.owner === ME.owner ? "mine" : tabs.ownerAlive(owners.get(rec.owner)) ? "live" : "gone";
-      const kind = !rec ? "-" : rec.held || tabs.matchesHold(p.url, GLOBS) ? "held" : rec.ephemeral ? "reading" : rec.driven ? "driven" : rec.read ? "read" : "opened";
+      const kind = !rec ? "-" : tabs.isReleased(rec) ? "released" : rec.held || tabs.matchesHold(p.url, GLOBS) ? "held" : rec.ephemeral ? "reading" : rec.driven ? "driven" : rec.read ? "read" : "opened";
       return {
         id: p.id,
         url: p.url,
@@ -676,8 +685,36 @@ try {
         console.log(`${id}\tno record: nothing closes this tab automatically`);
         continue;
       }
+      STORE.cancelRelease(id);
       STORE.mark(id, "held", NOW);
       console.log(`${id}\theld`);
+    }
+  } else if (cmd === "release") {
+    let after = CFG.idleReleased;
+    const ids = [];
+    for (let i = 0; i < rest.length; i += 1) {
+      const a = rest[i];
+      if (a === "--after" || a.startsWith("--after=")) {
+        const v = a === "--after" ? rest[(i += 1)] : a.slice("--after=".length);
+        if (!/^[0-9]{1,9}$/.test(v ?? "")) throw new Error("release --after takes a whole number of seconds");
+        after = Number(v);
+      } else if (a.startsWith("--")) {
+        throw new Error(`unknown option '${a}' for release (supported: --after SECONDS)`);
+      } else ids.push(a);
+    }
+    if (!ids.length) throw new Error("usage: wsl-cdp release TAB_ID... [--after SECONDS]");
+    for (const id of ids) {
+      if (!STORE.get(id)) {
+        console.log(`${id}\tno record: nothing closes this tab automatically; once what it holds is saved, close it with wsl-cdp close ${id}`);
+        continue;
+      }
+      // The window runs from the release: a tab last used hours ago must not
+      // close at the next sweep, before the follow-up time it was promised.
+      if (!STORE.markReleased(id, after, NOW)) {
+        console.log(`${id}\twithdrawn: an eval, upload or hold began in it while it was being released, so it stays held; release it again once what it holds is saved`);
+        continue;
+      }
+      console.log(`${id}\treleased: closes once unused for ${tabs.fmtAge(after)}; an eval, upload or hold in it first cancels this`);
     }
   } else if (cmd === "sweep") {
     const dry = flags.has("--dry-run");
@@ -703,12 +740,13 @@ try {
         console.log(["would close", c.id, c.reason, c.page.url].join("\t"));
         continue;
       }
-      // Take the tab, then look again: it may have been used, driven or held
-      // since the records were read, or an `open` may be reloading it now.
+      // Take the tab, then look again: it may have been used, driven, held or
+      // had its release taken back since the records were read, or an `open`
+      // may be reloading it now.
       if (!STORE.claim(c.id, NOW)) continue;
       try {
         const cur = STORE.get(c.id);
-        if (!cur || cur.used !== c.rec.used || cur.driven !== c.rec.driven || cur.held !== c.rec.held) continue;
+        if (!cur || cur.used !== c.rec.used || cur.driven !== c.rec.driven || cur.held !== c.rec.held || cur.released !== c.rec.released) continue;
         let ok = false;
         try {
           ok = (await http(`/json/close/${c.id}`, {}, 5000)).ok;
@@ -741,7 +779,7 @@ try {
       }
     }
   } else {
-    console.error("usage: wsl-cdp <eval|text|screenshot|upload|open|read|tabs|hold|gc> ...");
+    console.error("usage: wsl-cdp <eval|text|screenshot|upload|open|read|tabs|hold|release|gc> ...");
     process.exit(2);
   }
   process.exit(0);

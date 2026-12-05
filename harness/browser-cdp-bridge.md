@@ -94,7 +94,7 @@ Every constant is load-bearing:
   `-EncodedCommand`, no swappable on-disk artifact). Idempotent (delete-then-add;
   run twice ⇒ still one rule).
 - Agent verbs: `read URL` (a background tab that closes itself) · `tabs` ·
-  `open URL` · `close ID...` · `hold ID...` · `gc` · `eval JS [TAB]` · `text [TAB]` ·
+  `open URL` · `close ID...` · `hold ID...` · `release ID...` · `gc` · `eval JS [TAB]` · `text [TAB]` ·
   `screenshot [FILE] [TAB]` (all but `tabs`, `open` and `close` need node ≥22 — built-in WebSocket; the
   driver rejects pending calls on `ws.onclose` so a dropped socket can't hang, and
   strips C0/DEL control bytes out of untrusted page `innerText`). `print-launch`
