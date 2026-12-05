@@ -602,26 +602,21 @@ export function pickReuse({ recs, pages, owner, url, now, cfg, globs }) {
 // person's call.
 //
 // A close for a sign-in page carries `signIn: true`: the page can move on
-// between this look and the close, so the caller looks at it once more.
+// between this look and the close, so the caller looks at it once more. A
+// close for the released count carries `capped: true`: a follow-up in a newer
+// released tab takes that tab's release back, which can bring this one back
+// inside the count, so the caller works the count out again.
 export function sweepPlan({ recs, pages, owners, now, cfg, globs, signIn = BUILT_IN_SIGNIN, active = new Set(), alive = ownerAlive }) {
   const drop = [];
   let close = [];
   const kept = { held: 0, heldGone: 0 };
   const key = (rec) => `${rec.owner}\n${rec.url}`;
   const newest = new Map(); // owner + address -> when that owner last opened it
-  const releasedBy = new Map(); // owner -> that owner's released tabs still open
   for (const rec of recs.values()) {
-    if (!pages.has(rec.id)) continue;
-    if (isReleased(rec)) releasedBy.set(rec.owner, [...(releasedBy.get(rec.owner) || []), rec]);
-    if (rec.ephemeral) continue;
+    if (!pages.has(rec.id) || rec.ephemeral) continue;
     if (!newest.has(key(rec)) || rec.opened > newest.get(key(rec))) newest.set(key(rec), rec.opened);
   }
-  // Past the newest keepReleased of a session's released tabs, by last use.
-  const surplus = new Set();
-  for (const list of releasedBy.values()) {
-    list.sort((a, b) => b.used - a.used || b.opened - a.opened);
-    for (const rec of list.slice(cfg.keepReleased)) surplus.add(rec.id);
-  }
+  const surplus = surplusReleased({ recs, pages, cfg, globs, signIn });
   const gone = (rec, idle) => {
     if (idle < cfg.ownerGrace) return null;
     const o = owners.get(rec.owner);
@@ -645,10 +640,12 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, signIn = BUILT
     if (active.has(rec.id)) continue;
     let reason = null;
     let onSignIn = false;
+    let capped = false;
     if (released && idle >= rec.released) {
       reason = `released, unused for ${fmtAge(idle)}`;
     } else if (released && surplus.has(rec.id) && idle >= cfg.reuseFloor) {
       reason = `released, and its session has released ${cfg.keepReleased} newer tab${cfg.keepReleased === 1 ? "" : "s"} since`;
+      capped = true;
     } else if (held) {
       // Released, but not unused for long enough yet.
       continue;
@@ -667,7 +664,7 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, signIn = BUILT
     }
     if (!reason) reason = gone(rec, idle);
     if (!reason && idle >= cfg.idleMax) reason = `unused for ${fmtAge(idle)}`;
-    if (reason) close.push({ id: rec.id, reason, idle, rec, page, signIn: onSignIn });
+    if (reason) close.push({ id: rec.id, reason, idle, rec, page, signIn: onSignIn, capped });
   }
   if (close.length && close.length >= pages.size) {
     // Keep the one used most recently.
@@ -675,6 +672,25 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, signIn = BUILT
     close = close.filter((c) => c !== keep);
   }
   return { drop, close, kept };
+}
+
+// The released tabs past each session's newest keepReleased, by last use. Only
+// held released tabs are counted, the chats a follow-up could go into: a
+// released page of any other kind closes under the other rules, and counting
+// it would push a saved chat out early.
+export function surplusReleased({ recs, pages, cfg, globs, signIn = BUILT_IN_SIGNIN }) {
+  const byOwner = new Map();
+  for (const rec of recs.values()) {
+    const page = pages.get(rec.id);
+    if (!page || !isReleased(rec) || !isHeld(rec, page, globs, signIn)) continue;
+    byOwner.set(rec.owner, [...(byOwner.get(rec.owner) || []), rec]);
+  }
+  const surplus = new Set();
+  for (const list of byOwner.values()) {
+    list.sort((a, b) => b.used - a.used || b.opened - a.opened);
+    for (const rec of list.slice(cfg.keepReleased)) surplus.add(rec.id);
+  }
+  return surplus;
 }
 
 // The note `open` writes to stderr when a session is stacking tabs up. Agents

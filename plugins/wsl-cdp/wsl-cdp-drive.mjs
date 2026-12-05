@@ -759,10 +759,17 @@ try {
       // may be reloading it now.
       if (!STORE.claim(c.id, NOW)) continue;
       try {
-        const cur = STORE.get(c.id);
-        if (!cur || cur.used !== c.rec.used || cur.driven !== c.rec.driven || cur.held !== c.rec.held || cur.released !== c.rec.released) continue;
+        const unchanged = () => {
+          const cur = STORE.get(c.id);
+          return Boolean(cur) && cur.used === c.rec.used && cur.driven === c.rec.driven && cur.held === c.rec.held && cur.released === c.rec.released;
+        };
+        if (!unchanged()) continue;
+        // A follow-up in a newer released tab takes its release back, which
+        // can bring this one back inside the session's count.
+        if (c.capped && !tabs.surplusReleased({ recs: STORE.load(), pages, cfg: CFG, globs: GLOBS, signIn: SIGNIN }).has(c.id)) continue;
         // A sign-in page may have been signed through since the list was
-        // read, and the tab is then on the page it was opened for.
+        // read, and the tab is then on the page it was opened for. A drive
+        // can land while the list is fetched, so the record is read again.
         if (c.signIn) {
           let shown = null;
           try {
@@ -770,7 +777,7 @@ try {
           } catch {
             shown = null;
           }
-          if (!shown || !tabs.matchesHold(shown.url, SIGNIN)) continue;
+          if (!shown || !tabs.matchesHold(shown.url, SIGNIN) || !unchanged()) continue;
         }
         let ok = false;
         try {

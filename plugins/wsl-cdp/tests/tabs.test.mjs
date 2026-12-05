@@ -222,6 +222,11 @@ test("sweep: a session keeps its two newest released tabs open; its older releas
   assert.deepEqual(closes(plan(recs, pages, { now: T0 + 100 + cfg.reuseFloor - 1 })), ["R1"], "R2 was used a moment ago");
   assert.deepEqual(closes(plan(recs, pages, { now: T0 + 400, active: new Set(["R1"]) })), ["R2"], "showing in a window");
   assert.deepEqual(closes(plan(recs, pages, { now: T0 + 400, cfg: { ...cfg, keepReleased: 0 } })), ["R1", "R2", "R3", "R4", "S1"]);
+  // Released pages that are not chats do not count: they cannot push a saved chat out.
+  const others = [rec("N1", { url: U, read: true, released: W, used: T0 + 390 }), rec("N2", { url: HELD, driven: true, released: W, used: T0 + 395 })];
+  const withOthers = plan([...recs, ...others], [...pages, page("N1"), page("N2", SIGNIN)], { now: T0 + 400 });
+  assert.deepEqual(closes(withOthers), ["R1", "R2"]);
+  assert.deepEqual([...tabs.surplusReleased({ recs: new Map([...recs, ...others].map((x) => [x.id, x])), pages: new Map([...pages, page("N1"), page("N2", SIGNIN)]), cfg, globs })].sort(), ["R1", "R2"]);
   assert.equal(tabs.config({ WSL_CDP_TAB_KEEP_RELEASED: "5" }).keepReleased, 5);
   assert.equal(tabs.config({ WSL_CDP_TAB_IDLE_SIGNIN: "60" }).idleSignIn, 60);
 });
@@ -860,6 +865,49 @@ test("sign-in: a page signed through between the sweep's look and its close is k
   const r = await sweeping;
   assert.equal(r.code, 0, r.stderr);
   assert.ok(b.find(a), "it looked at the page again before closing it");
+});
+
+test("sign-in: a drive that lands while the sweep re-reads the tab list keeps the tab", async (t) => {
+  const { b, state, at } = await rig(t);
+  const a = idOf(await drive(["open", HELD], at(T0)));
+  b.find(a).url = SIGNIN;
+  b.add("https://person.example/");
+  const look = b.hold("/json/list");
+  const again = b.hold("/json/list");
+  const sweeping = drive(["sweep", "--print"], at(T0 + 3600));
+  await look.arrived;
+  look.release();
+  await again.arrived;
+  // The sweep has taken the tab and compared its record; a drive notes itself
+  // before it waits for the sweep to let go.
+  const driving = drive(["eval", "1", a], at(T0 + 3600));
+  await until("the drive's note", () => tabs.openStore(state, b.port).get(a).driven);
+  again.release();
+  const r = await sweeping;
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(b.find(a), "the record was read again after the list");
+  assert.equal((await driving).code, 0);
+});
+
+test("release: a tab back inside the count when the sweep closes is kept", async (t) => {
+  const { b, state, at } = await rig(t);
+  const ids = [];
+  for (let i = 0; i < 3; i += 1) {
+    const id = idOf(await drive(["open", HELD], at(T0 + i)));
+    await drive(["release", id], at(T0 + 10 * (i + 1)));
+    ids.push(id);
+  }
+  b.add("https://person.example/");
+  // The sweep has read the records; a follow-up in the newest tab takes its
+  // release back before the sweep gets to the oldest.
+  const gate = b.hold("/json/list");
+  const sweeping = drive(["sweep", "--print"], at(T0 + 3600));
+  await gate.arrived;
+  tabs.openStore(state, b.port).cancelRelease(ids[2]);
+  gate.release();
+  const r = await sweeping;
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(b.find(ids[0]), "with the newest no longer released, the oldest is one of the two");
 });
 
 test("release: a session's older released tabs close once it has released two newer ones", async (t) => {
