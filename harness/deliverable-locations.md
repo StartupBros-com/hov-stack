@@ -500,7 +500,24 @@ rule from the always-on sentence in CLAUDE.md and get fixed when they actually d
 
 ## The measurement
 
-Rerun the 2026-09-02 scan in thirty days: `find ~ -maxdepth 3 -name '*.html' -mtime -30` plus
-an untracked-file pass over `~/SITES/*` for HTML and report files outside
-`.claude/deliverables/`, `docs/`, or a named external workspace. Baseline fourteen.
-Success is zero net-new strays and no writes to `~/reports/` in eli5 or show-me transcripts.
+The scan: `find ~ -maxdepth 3 -name '*.html'` plus `git ls-files --others --exclude-standard`
+in every `~/SITES/*` checkout and worktree, keeping HTML, PDF and report-named Markdown outside
+`.claude/deliverables/`, `docs/`, or a named external workspace, then judging each hit by hand.
+An untracked page under `docs/` still counts. Baseline: fourteen strays on 2026-09-02.
+The success line was zero net-new strays, and no writes to `~/reports/` from eli5 or show-me.
+
+Re-run on 2026-12-04, two months late (it was due 2026-10-02):
+
+- Last 30 days: zero strays. The one hit was a downloaded documentation page left in a repo
+  root, which is scratch rather than a page for the operator.
+- Since the baseline: two net-new strays, both in September. One is a Markdown checklist written
+  to `~/reports/` on 2026-09-03; no transcript shows who wrote it, so the eli5/show-me half of
+  the success line is unconfirmed for that file. The other is a recovery report folder written
+  loose in `~` on 2026-09-15 and 16, dated by its own files. None since mid-September.
+- Limits: modified time is not creation time. The 2026-10-28 restore reset the dates of the
+  files it brought back, and two candidates dated that day turned out to be older pages.
+  Gitignored folders are invisible to the untracked pass. Three worktrees whose git link points
+  at a Windows path could not be read.
+
+The rule has held since mid-September, so no further re-run is scheduled. Run the same scan
+again when a stray turns up.

@@ -16,7 +16,8 @@ WSL 127.0.0.1:9223 ──(local relay)──► WIN_IP:9224 ──(netsh portpro
 ```bash
 wsl-cdp setup-windows   # once, elevated (UAC): portproxy + scoped firewall rule
 wsl-cdp up              # launches the browser (agent profile) + the relay, verifies end-to-end
-wsl-cdp open https://github.com/notifications
+wsl-cdp read https://github.com/notifications   # the page's text, from a tab that closes itself
+wsl-cdp open https://github.com/notifications   # or a tab to keep working in; prints its id
 wsl-cdp text            # read the page as the agent sees it
 wsl-cdp screenshot      # PNG through the agent's eyes
 ```
@@ -72,7 +73,14 @@ Requirements: WSL2 (NAT networking), `jq`, `python3` (stdlib only), node ≥ 22 
 |---|---|
 | `up` / `down` | bring the chain up (self-healing) / stop the relay |
 | `status [--json]` / `doctor [--json]` | per-link health, exit code = first broken link, remediation attached; `--json` emits `{ok, exit, checks:[…]}` for scripts |
-| `tabs [--json]` / `open URL` / `close ID` | tab management (HTTP CDP endpoints) |
+| `read URL [--shot FILE]` | load a page in a background tab of its own, wait for it to settle, print its text (and save a screenshot), close the tab (needs node ≥ 22) |
+| `open [--new] URL` | open a tab and print `<id>\t<url>`; a session that already has the address open and has only read it gets that tab back, reloaded |
+| `close ID...` | close tabs; a word that is not a tab id is skipped and named, and the exit code is then 2 |
+| `tabs [--json]` | every page tab in the browser |
+| `tabs --mine` / `tabs --long` | this session's tabs / every tab with its owner, state, age and last use (needs node ≥ 22) |
+| `hold ID...` | never close these tabs automatically |
+| `gc [--dry-run]` | close the tabs the rules below allow, now, and print each one; `--dry-run` only lists them |
+| `version` | the installed version |
 | `eval JS [TAB]` / `text [TAB]` / `screenshot [FILE] [TAB]` | page access over the WebSocket layer (needs node ≥ 22) |
 | `upload FILE SELECTOR [TAB]` | set FILE on a page's file input (`DOM.setFileInputFiles` + the `input`/`change` events its JS listens for) — drives upload UIs that have no API, e.g. a GitHub repo's social-preview image; `/mnt/<drive>` files pass straight through, Linux-side files are staged to the Windows side and cleared at the next launch or `harden` (doctor warns while any linger) |
 | `browsers [--json]` | installed browsers in autodetect rank order, flagged `recommended` / `running` / `recorded`; `--json` adds which one `up` would use (`selected` + `source`) — the input for an explicit browser choice at setup time |
@@ -83,9 +91,23 @@ Requirements: WSL2 (NAT networking), `jq`, `python3` (stdlib only), node ≥ 22 
 
 `tabs` and `open` print tab-separated rows: `<id>\t<url>` (one page target per line) — pipe to `cut -f1` for ids, `cut -f2` for urls. `tabs --json` gives `[{id, url}, …]` instead. `browsers` prints `<rank>\t<name>\t<path>\t<flags>` (flags comma-joined, `-` when none); its `--json` shape is `{browsers: [{rank, name, path, running, recorded, recommended}], selected, source}` with `running` null when Windows interop is down (unknown, never assumed false).
 
+### Tabs: who opened what, and what closes
+
+Every agent session on the machine drives the same browser, so a tab nobody closes stays open for good. From 0.4.0 `open` and `read` write a small record for each tab they make: which session opened it, on what address, when it was last used, and whether it was only read (`text`, `screenshot`) or driven (`eval`, `upload`). The records live in `~/.local/state/wsl-cdp/tabs/<port>/`. The session is the one Claude Code names in `CLAUDE_CODE_SESSION_ID`; a script can name its own with `WSL_CDP_OWNER`. A caller with neither gets the old behaviour: a new tab every time, no record. The one exception is `read`, which records its own short-lived tab for every caller, so that a tab left by a killed `read` is still closed.
+
+- **Reuse.** `open URL` hands a session back its own tab when it already has that address open, has only ever read it, the page is still on that address and nothing used it in the last minute. The tab is reloaded and brought to the front, as a new one would be, and `open` returns once the reload is under way: like a new tab, the page may still be loading. A tab whose reload has not started within 4 seconds is left alone and a new one is opened. A tab that was driven is never reloaded, and neither is a held one. `open --new`, or `WSL_CDP_TAB_REUSE=0`, always opens a tab.
+- **Closing.** After an `open` or a `read`, at most once a minute, a detached pass closes recorded tabs that are safe to close: one that was only read, or that its session replaced with a newer tab on the same address, once it has gone unused for 30 minutes and is still on the address it was opened on; one whose session has ended, unused for 6 hours; any unused for a day; and a `read` tab left behind by a killed call, after 5 minutes. `wsl-cdp gc` runs the same pass on demand and `gc --dry-run` lists what it would close.
+- **Never closed automatically:** a tab with no record (anything a person opened, and every tab that predates 0.4.0); a held tab; a tab showing in a browser window; the browser's last tab. `read` follows the last of these too: when its tab is the only one the browser has, it leaves the tab open and says so, because closing it would close the browser.
+- **One call at a time on a tab.** While a reuse is reloading a tab or the pass is closing one, an `eval`, `text` or `screenshot` on that tab waits for it, up to 10 seconds, and then acts on what is there. The pass and the reuse look at a tab's record again after taking it, so a tab that was driven a moment ago is neither reloaded nor closed.
+- **A browser that stops answering.** Every request to the browser has a time limit (10 seconds, less for the steps `open` can do without). When the browser does not give `open` a tab in that time, `open` fails and does not ask again, since a slow browser may still make the first one.
+- **Held tabs.** `wsl-cdp hold ID` marks a tab as never to be closed or reloaded. ChatGPT temporary chats (`*temporary-chat=true*`) are held from the moment they open, because the chat is lost when its tab closes; `WSL_CDP_TAB_HOLD` adds more address patterns, comma-separated, `*` as the wildcard. Held tabs are the one class that still grows without limit: whoever opens them closes them.
+- **Finding out.** Each automatic close and each reuse is one line in `~/.local/state/wsl-cdp/tabs.log`. A command given the id of a tab the pass closed says so, with the reason and the address to open again.
+
+Tabs restored by a browser restart come back under new ids, so they have no record and are never closed automatically.
+
 **Exit codes:** `0` ok · `1` chain/forwarder down (or a CDP call failed after the chain proved healthy) · `2` usage error / invalid argument / unknown flag · `3` end-to-end check failed. Unknown flags and stray arguments are rejected loudly rather than ignored, so a wrong guess never returns a false success.
 
-Environment: `WSL_CDP_PORT` (9223) · `WSL_CDP_PROXY_PORT` (9224) · `WSL_CDP_WINUSER` (autodetected) · `WSL_CDP_BROWSER` (autodetected: Chrome → Edge → Brave, Brave last because of the updater contention above; once a profile has been launched, its recorded browser outranks autodetection) · `WSL_CDP_USERS_ROOT` (`/mnt/c/Users`; override the Windows users root, mainly for tests) · `WSL_CDP_WIN_EXEC_TIMEOUT` (`8`; seconds each Windows-exe interop call may take before it is treated as wedged).
+Environment: `WSL_CDP_PORT` (9223) · `WSL_CDP_PROXY_PORT` (9224) · `WSL_CDP_WINUSER` (autodetected) · `WSL_CDP_BROWSER` (autodetected: Chrome → Edge → Brave, Brave last because of the updater contention above; once a profile has been launched, its recorded browser outranks autodetection) · `WSL_CDP_USERS_ROOT` (`/mnt/c/Users`; override the Windows users root, mainly for tests) · `WSL_CDP_WIN_EXEC_TIMEOUT` (`8`; seconds each Windows-exe interop call may take before it is treated as wedged) · `WSL_CDP_OWNER` (the session a tab is recorded under; defaults to `CLAUDE_CODE_SESSION_ID`) · `WSL_CDP_STATE` (`~/.local/state/wsl-cdp`) · `WSL_CDP_TAB_REUSE` / `WSL_CDP_TAB_SWEEP` (`0` switches reuse / the automatic pass off) · `WSL_CDP_TAB_HOLD` (extra address patterns to hold) · `WSL_CDP_TAB_REUSE_FLOOR` (`60`) · `WSL_CDP_TAB_IDLE_READ` (`1800`) · `WSL_CDP_TAB_OWNER_GRACE` (`21600`) · `WSL_CDP_TAB_IDLE_MAX` (`86400`), all in seconds.
 
 ## How it compares
 
