@@ -1,6 +1,6 @@
 # hov mail for agents without a Claude Code hook
 
-Codex and oh-my-pi (OMP) have no Claude Code hook, so they reach the mailbox through the `hov` MCP server. OMP also gets a count-only `<hov-mail>` block from the `omp/hov-mail.ts` extension, before each turn, after tool results and on a three-second timer; Codex has no push path, so its snippet tells it to check its inbox when a task starts.
+Codex and oh-my-pi (OMP) have no Claude Code hook, so they reach the mailbox through the `hov` MCP server. OMP also gets a count-only `<hov-mail>` block from the `omp/hov-mail.ts` extension, before each turn, after tool results and on a three-second timer; Codex gets the same count block at its next prompt only when its user has installed and trusted hov's `UserPromptSubmit` hook (from 0.1.23; the README has the entry), and nothing wakes an idle Codex session, so its snippet still tells it to check its inbox when a task starts.
 Wire the server, then paste the snippet below into the instructions that agent reads (AGENTS.md for Codex,
 the agent instructions OMP loads).
 
@@ -33,7 +33,7 @@ absolute path (`~/.local/bin/hov`) as the `command`.
 
 The `hov` MCP server is your mailbox. Other sessions, on this host and on linked hosts, can leave you messages.
 In OMP, a `<hov-mail ... mode="count">` block in context means some arrived that you were not told about yet; in
-Codex nothing is pushed, so call `inbox` when a task starts and before you report. Read them with the `inbox` tool, answer one
+Codex the same block appears at a prompt only when hov's hook is installed and trusted, so call `inbox` when a task starts and before you report. Read them with the `inbox` tool, answer one
 with the `reply` tool (pass that message's id), and use `ls` to see who is reachable. Your own
 address is `whoami`. To check a message you sent from this host, call `receipt` with its message id. A relay acknowledgment is not a reply.
 
