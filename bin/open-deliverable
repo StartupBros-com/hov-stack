@@ -28,7 +28,9 @@
 # Exit codes: 0 launched (or printed with --print, --measure or --kit), 2 usage / missing file,
 #             3 no viewer on this host (headless or SSH, or the only launcher failed): the path
 #               and URL are printed so the caller can report them; nothing else to do here.
-#               Also 3 when --measure has no node or renderer to measure with.
+#               Also 3, with a "not shown:" line, when the session is in WSL and Windows
+#               programs cannot start from it (interop down), and when --measure has no node or
+#               renderer to measure with.
 #
 # Why this exists (dotfiles #908): under Claude Code, `open`/`xdg-open` exit 0 and show nothing
 # (the session env carries BROWSER=true), Windows' default browser on the WSL host is Edge, and
@@ -41,6 +43,17 @@
 #
 # "launched:" means the browser process was handed the URL and detached; a detached launch
 # cannot confirm rendering, so the caller still reports the path.
+#
+# In WSL a Windows browser runs only through the WSLInterop binfmt_misc entry. When that entry
+# is gone (dotfiles #1643: four days in October 2026), Linux hands brave.exe to /bin/sh, which
+# reads it as a shell script, and the open used to print "launched:" with nothing on screen
+# (dotfiles #1646). Before starting a Windows program the opener now reads that table, the one
+# bin/wsl-interop-heal.sh repairs every 5 minutes, and when it shows Windows programs cannot
+# start it prints
+#   open-deliverable: not shown: Windows programs cannot start from this WSL session (...)
+# on stderr, the path on stdout, and exits 3. When the table cannot tell (WSL1, no table to
+# read) the launch goes ahead as before. WSL_INTEROP_BINFMT_DIR and WSL_INTEROP_OSRELEASE point
+# the check at other files, as they do for the healer; the tests stand in a fake table with them.
 set -u
 
 # The checkout this script lives in: the renderer and the block list sit beside it under lib/.
@@ -61,7 +74,7 @@ while [ $# -gt 0 ]; do
     --kit)
       [ -f "$root/lib/deliverable-blocks.txt" ] || { echo "open-deliverable: the block list is not installed beside this script" >&2; exit 2; }
       cat "$root/lib/deliverable-blocks.txt"; exit 0 ;;
-    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^# --raw from the environment\.$/p' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -122,6 +135,53 @@ fi
 # What a local absolute path is appended to in a file URL the browser on this host can open.
 file_prefix="file://"
 if [ "$os" != Darwin ] && [ "$is_wsl" = 1 ]; then file_prefix="file://wsl.localhost/${distro:-Ubuntu}"; fi
+
+# WSL2 starts Windows programs through a binfmt_misc entry that hands them to /init: WSLInterop,
+# or WSLInterop-late on newer WSL. interop_down prints why they cannot start and returns 0 only
+# when the table shows they cannot; whenever it cannot tell, it returns 1 and the launch goes
+# ahead as before, so the check never blocks a launch that would have worked:
+#   - WSL1 (kernel release ending "-Microsoft") runs them without binfmt_misc;
+#   - no table to read (a sandbox with its own /proc, say) is unknown, not down;
+#   - any enabled entry whose interpreter is /init counts, whatever WSL names it.
+binfmt_dir=${WSL_INTEROP_BINFMT_DIR:-/proc/sys/fs/binfmt_misc}
+osrelease_file=${WSL_INTEROP_OSRELEASE:-/proc/sys/kernel/osrelease}
+interop_down() {
+  local e state
+  case $(head -n 1 "$osrelease_file" 2>/dev/null) in *-Microsoft) return 1 ;; esac
+  state=$(head -n 1 "$binfmt_dir/status" 2>/dev/null)
+  [ -n "$state" ] || return 1
+  if [ "$state" != enabled ]; then
+    echo "binfmt_misc is switched off: $binfmt_dir/status says $state"
+    return 0
+  fi
+  for e in "$binfmt_dir"/*; do
+    case ${e##*/} in register|status) continue ;; esac
+    [ "$(head -n 1 "$e" 2>/dev/null)" = enabled ] && grep -Fqx 'interpreter /init' "$e" 2>/dev/null && return 1
+  done
+  echo "no enabled entry in $binfmt_dir hands them to /init; WSLInterop is missing or off"
+  return 0
+}
+
+# A Windows program is a PE file, which starts with "MZ": the magic WSL registers /init for.
+# A bare name is looked up on PATH first. Anything else (a Linux browser named in
+# DELIVERABLE_BROWSER, a wrapper script) runs without interop and is not checked.
+windows_program() {
+  local p=$1
+  case $p in */*) ;; *) p=$(command -v -- "$p" 2>/dev/null) || return 1 ;; esac
+  [ "$(head -c 2 -- "$p" 2>/dev/null)" = MZ ]
+}
+
+# A launch that would not reach the screen: say so, print the path the caller reports (as every
+# other failure here does), and exit 3.
+not_shown() {
+  echo "open-deliverable: not shown: $1" >&2
+  echo "open-deliverable: the page is $url" >&2
+  [ "$kind" = file ] && echo "$src"
+  exit 3
+}
+interop_message() {
+  printf 'Windows programs cannot start from this WSL session (%s). Restore with: sudo systemctl restart systemd-binfmt.service' "$1"
+}
 
 # Render a Markdown file to a page in the cache and print the page's path. Never fails the
 # open: with no node, no renderer beside this script, or a renderer error, the page is the
@@ -206,10 +266,13 @@ elif [ "$is_wsl" = 1 ]; then
   LAUNCH_CWD=/mnt/c
   if [ -n "$exe" ]; then
     if [ "$print_only" = 1 ]; then echo "would open: $url via wsl $(basename "$exe")$note"; exit 0; fi
+    if windows_program "$exe" && why=$(interop_down); then not_shown "$(interop_message "$why")"; fi
     launch "$exe" "$url"
     launched "launched: $url via wsl $(basename "$exe")$note"
   fi
-  # No Brave: Windows' default browser (Edge here), better than nothing.
+  # No Brave: Windows' default browser (Edge here), better than nothing. cmd.exe is a Windows
+  # program too, so a dead interop stops here with the reason rather than a bare start failure.
+  if [ "$print_only" = 0 ] && why=$(interop_down); then not_shown "$(interop_message "$why")"; fi
   if [ "$kind" = file ]; then win=$(wslpath -w "$abs" 2>/dev/null) || win=""; else win=$url; fi
   [ -n "$win" ] || { echo "open-deliverable: wslpath could not translate $abs" >&2; echo "$src"; exit 3; }
   if [ "$print_only" = 1 ]; then echo "would open: $win via wsl cmd.exe start (default browser)$note"; exit 0; fi

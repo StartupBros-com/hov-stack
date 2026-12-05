@@ -6,9 +6,11 @@
 #   Two skills ended with `open <file>` and, under Claude Code's BROWSER=true, showed the
 #   operator nothing while exiting 0 (dotfiles #908). The opener is the one place per-host
 #   logic lives; if its branch detection or URL shape regresses, every deliverable-producing
-#   skill regresses with it. Everything here runs with --print, so CI never opens a browser.
-#   The WSL and macOS branches are not exercised by CI (ubuntu runner, no display): run this
-#   file by hand on those hosts before trusting a change to their branches.
+#   skill regresses with it. Everything here runs with --print or launches a fake browser
+#   script, so CI never opens a browser. The real WSL and macOS launches are not exercised by
+#   CI (ubuntu runner, no display): run this file by hand on those hosts before trusting a
+#   change to their branches. The WSL interop cases (22-29) stand in a fake binfmt_misc table
+#   and run on any host; those that would start a fake .exe run off WSL only (see case 22's note).
 set -uo pipefail
 
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
@@ -199,6 +201,119 @@ out=$(XDG_CACHE_HOME=/proc/nope "$BIN" --print "$tmp/docs/report.md" 2>&1); rc=$
 want=$(sed -n 's/^sha256: `\([0-9a-f]\{64\}\)`.*/\1/p' "$REPO/lib/vendor/markdown-it/UPSTREAM.md" | head -1)
 got=$( { sha256sum "$REPO/lib/vendor/markdown-it/markdown-it.umd.min.js" 2>/dev/null || shasum -a 256 "$REPO/lib/vendor/markdown-it/markdown-it.umd.min.js"; } | cut -d' ' -f1)
 [ -n "$want" ] && [ "$want" = "$got" ] && ok || bad "vendored markdown-it hash: recorded=$want actual=$got"
+
+# ---- In WSL, a Windows browser is not started when Windows programs cannot run -------------
+# WHY: from 2026-10-02 to 10-06 the WSLInterop binfmt_misc entry was gone (dotfiles #1643). The
+# opener still found brave.exe on the /mnt/c mount, Linux ran it through /bin/sh, and every open
+# printed "launched:" with nothing on screen for four days (dotfiles #1646). These cases pretend
+# to be WSL (WSL_DISTRO_NAME) over a fake table (WSL_INTEROP_BINFMT_DIR) and fake browsers.
+# Each fake writes its arguments to $FAKE_MARK when it runs, so a case can see whether a launch
+# happened. The fake Windows browser starts with "MZ" like a real .exe; off WSL, Linux runs it
+# through /bin/sh. On a real WSL host it is never used: /init hands any MZ file to Windows,
+# which shows an "Unsupported 16-Bit Application" dialog on the operator's screen (seen
+# 2026-12-04). There the down cases name no browser, so the opener reaches the real brave.exe
+# (or the cmd.exe fallback) and the check under test stops it; the launch case runs off WSL only.
+fake_table() { # fake_table <status|absent> [name=enabled|disabled]...
+  local st=$1 kv; shift
+  rm -rf "$tmp/binfmt"; mkdir -p "$tmp/binfmt"
+  [ "$st" = absent ] || printf '%s\n' "$st" > "$tmp/binfmt/status"
+  for kv in "$@"; do printf '%s\ninterpreter /init\nflags: PF\n' "${kv#*=}" > "$tmp/binfmt/${kv%%=*}"; done
+}
+cat > "$tmp/fakebrave.exe" <<'EOF'
+MZ=1; printf '%s\n' "$@" > "$FAKE_MARK"
+EOF
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "$FAKE_MARK"\n' > "$tmp/linux-browser"
+chmod +x "$tmp/fakebrave.exe" "$tmp/linux-browser"
+winfake="$tmp/fakebrave.exe"
+[ "$on_wsl" = 1 ] && winfake=""
+mark="$tmp/launch-mark"
+printf '6.6.87.2-microsoft-standard-WSL2\n' > "$tmp/osrelease-wsl2"
+printf '4.4.0-19041-Microsoft\n' > "$tmp/osrelease-wsl1"
+osr=$tmp/osrelease-wsl2
+wsl_open() { # wsl_open <browser or ""> <target>: run the opener as WSL over the fake table
+  rm -f "$mark"
+  WSL_DISTRO_NAME=Fake WSL_INTEROP_BINFMT_DIR="$tmp/binfmt" WSL_INTEROP_OSRELEASE="$osr" \
+    DELIVERABLE_BROWSER="$1" FAKE_MARK="$mark" "$BIN" "$2" >"$tmp/out" 2>"$tmp/err"
+}
+marked() { local _; for _ in $(seq 30); do [ -s "$mark" ] && return 0; sleep 0.1; done; return 1; }
+not_marked() { sleep 0.5; [ ! -e "$mark" ]; }
+
+# 22. Interop down (no entry): exit 3, "not shown" with the reason and the restore command,
+#     the path on stdout for the caller to report, and no launch.
+fake_table enabled
+wsl_open "$winfake" "$tmp/page.html"; rc=$?
+[ "$rc" -eq 3 ] && ok || bad "interop down: rc=$rc out=$(cat "$tmp/out") err=$(cat "$tmp/err")"
+grep -Fq "open-deliverable: not shown: Windows programs cannot start from this WSL session (no enabled entry in $tmp/binfmt hands them to /init; WSLInterop is missing or off)" "$tmp/err" && ok || bad "interop down: no reason line: $(cat "$tmp/err")"
+grep -Fq 'sudo systemctl restart systemd-binfmt.service' "$tmp/err" && ok || bad "interop down: no restore command: $(cat "$tmp/err")"
+grep -Fq 'file://wsl.localhost/Fake' "$tmp/err" && ok || bad "interop down: page url not named: $(cat "$tmp/err")"
+[ "$(cat "$tmp/out")" = "$tmp/page.html" ] && ok || bad "interop down: stdout is not the path: $(cat "$tmp/out")"
+grep -Fq 'launched:' "$tmp/out" "$tmp/err" && bad "interop down: still printed launched" || ok
+if [ "$on_wsl" = 0 ]; then not_marked && ok || bad "interop down: the browser was started anyway"; fi
+
+# 23. An entry that is present but disabled is down too.
+fake_table enabled WSLInterop=disabled
+wsl_open "$winfake" "$tmp/page.html"; rc=$?
+[ "$rc" -eq 3 ] && grep -Fq 'WSLInterop is missing or off' "$tmp/err" && ok || bad "disabled entry: rc=$rc err=$(cat "$tmp/err")"
+
+# 24. binfmt_misc switched off as a whole, entry or not, is down.
+fake_table disabled WSLInterop=enabled
+wsl_open "$winfake" "$tmp/page.html"; rc=$?
+[ "$rc" -eq 3 ] && grep -Fq "binfmt_misc is switched off: $tmp/binfmt/status says disabled" "$tmp/err" && ok || bad "binfmt off: rc=$rc err=$(cat "$tmp/err")"
+
+# 25. An enabled entry for some other interpreter (this host also registers python3.12) does
+#     not start Windows programs: still down.
+fake_table enabled
+printf 'enabled\ninterpreter /usr/bin/python3.12\nflags: \noffset 0\nmagic cb0d0d0a\n' > "$tmp/binfmt/python3.12"
+wsl_open "$winfake" "$tmp/page.html"; rc=$?
+[ "$rc" -eq 3 ] && grep -Fq 'WSLInterop is missing or off' "$tmp/err" && ok || bad "other entry only: rc=$rc err=$(cat "$tmp/err")"
+
+# 26. Launches go ahead as before, exit 0, the browser started with the wsl.localhost URL and
+#     nothing on stderr, when interop is up under any entry name that hands MZ files to /init,
+#     and when the table cannot tell: no table to read, or WSL1 (which needs no binfmt_misc).
+#     Off WSL only: on a WSL host each launch would hand the fake MZ file to Windows (see above).
+launch_case() { # launch_case <label>: the last wsl_open launched the fake browser
+  [ "$rc" -eq 0 ] && grep -Fq 'launched: file://wsl.localhost/Fake' "$tmp/out" && ok || bad "$1: rc=$rc out=$(cat "$tmp/out") err=$(cat "$tmp/err")"
+  [ -s "$tmp/err" ] && bad "$1: stderr not empty: $(cat "$tmp/err")" || ok
+  marked && grep -Fq 'file://wsl.localhost/Fake' "$mark" && ok || bad "$1: browser not started with the url"
+}
+if [ "$on_wsl" = 0 ]; then
+  for entry in WSLInterop WSLInterop-late WSLInterop-renamed; do
+    fake_table enabled "$entry=enabled"
+    wsl_open "$tmp/fakebrave.exe" "$tmp/page.html"; rc=$?
+    launch_case "interop up ($entry)"
+  done
+  fake_table absent
+  wsl_open "$tmp/fakebrave.exe" "$tmp/page.html"; rc=$?
+  launch_case "no table to read"
+  fake_table enabled
+  osr=$tmp/osrelease-wsl1
+  wsl_open "$tmp/fakebrave.exe" "$tmp/page.html"; rc=$?
+  osr=$tmp/osrelease-wsl2
+  launch_case "WSL1 with an empty table"
+else
+  echo "skip: case 26 (launches that go ahead) runs off WSL only" >&2
+fi
+
+# 27. A Linux browser named in DELIVERABLE_BROWSER needs no interop: it launches even when
+#     interop is down.
+fake_table enabled
+wsl_open "$tmp/linux-browser" "$tmp/page.html"; rc=$?
+[ "$rc" -eq 0 ] && grep -Fq 'launched:' "$tmp/out" && ok || bad "linux browser, interop down: rc=$rc err=$(cat "$tmp/err")"
+marked && ok || bad "linux browser, interop down: not started"
+
+# 28. A URL target: exit 3, the URL in the message, nothing on stdout (there is no file path).
+fake_table enabled
+wsl_open "$winfake" 'https://example.com/r'; rc=$?
+[ "$rc" -eq 3 ] && grep -Fq 'the page is https://example.com/r' "$tmp/err" && [ ! -s "$tmp/out" ] && ok || bad "url, interop down: rc=$rc out=$(cat "$tmp/out") err=$(cat "$tmp/err")"
+
+# 29. No browser named: on a host without Brave this reaches the cmd.exe fallback, on a WSL host
+#     with Brave it reaches brave.exe; both stop before starting anything. --print is unchanged:
+#     it still resolves a branch and launches nothing.
+fake_table enabled
+wsl_open "" "$tmp/page.html"; rc=$?
+[ "$rc" -eq 3 ] && grep -Fq 'not shown: Windows programs cannot start' "$tmp/err" && ok || bad "default browser, interop down: rc=$rc err=$(cat "$tmp/err")"
+out=$(WSL_DISTRO_NAME=Fake WSL_INTEROP_BINFMT_DIR="$tmp/binfmt" WSL_INTEROP_OSRELEASE="$osr" DELIVERABLE_BROWSER="$tmp/fakebrave.exe" "$BIN" --print "$tmp/page.html" 2>&1); rc=$?
+[ "$rc" -eq 0 ] && grep -Fq 'would open: file://wsl.localhost/Fake' <<<"$out" && ok || bad "--print with interop down: rc=$rc out=$out"
 
 if [ "$fail" -eq 0 ]; then
   echo "ok — open-deliverable: $pass passed, $fail failed"
