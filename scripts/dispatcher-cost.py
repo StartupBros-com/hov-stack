@@ -3,12 +3,12 @@
 the always-on work dispatcher's ledger `ended` event (issue #444, R10/KTD6).
 
 Reuses spend-report.py's window_row (identical SQL, one source of truth for
-"how do we sum a time window over the ccflare ledger") via importlib, since
+"how do we sum a time window over the router ledger") via importlib, since
 the sibling module has a hyphenated filename and cannot be `import`ed as a
 normal module.
 
 argv: <start_ms> <end_ms> -- epoch milliseconds bracketing the claude -p
-run (same units as the ccflare `requests.timestamp` column).
+run (same units as the router's `requests.timestamp` column).
 
 Prints exactly one JSON object to stdout and ALWAYS exits 0: this is a
 best-effort lookup called from claude-loop.sh's EXIT trap, which must never
@@ -59,7 +59,7 @@ def main() -> int:
         return 0
 
     if not os.path.exists(DB):
-        print(f"WARN dispatcher-cost: ccflare DB missing at {DB}", file=sys.stderr)
+        print(f"WARN dispatcher-cost: router DB missing at {DB}", file=sys.stderr)
         print(json.dumps(NULLS))
         return 0
 

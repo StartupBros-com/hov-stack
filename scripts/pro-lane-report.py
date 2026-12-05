@@ -3,7 +3,7 @@
 
 Why this exists: the harness spends against three separate usage pools
 (Claude Max, Codex agentic, ChatGPT Pro chat) and only the first has a
-durable weekly read (`spend-report.py` over the better-ccflare ledger). The
+durable weekly read (`spend-report.py` over the HoV Router ledger). The
 Pro chat pool's sync lane — pro-gate's oracle bridge — already writes one
 JSON line per run to `$PRO_GATE_HOME/ledger.jsonl` (default
 `~/.pro-review-daemon`), with the two numbers that decide whether the lane

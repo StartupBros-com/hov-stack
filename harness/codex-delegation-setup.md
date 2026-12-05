@@ -1,6 +1,6 @@
 ---
 name: codex-delegation-setup
-description: "How Claude Code delegates to Codex through the ccflare pool — channels, model provenance, and auth posture"
+description: "How Claude Code delegates to Codex through the HoV Router pool — channels, model provenance, and auth posture"
 metadata: 
   node_type: memory
   type: project
@@ -18,11 +18,11 @@ Codex CLI is optional. Use these channels when a task explicitly calls for Codex
 
 **Retired quota preflight (hov-stack#882).** `codex-quota-guard` rewrote or denied a Bash Codex call when the direct ChatGPT account was explicitly exhausted. `codex-pick` gave scripts the same fallback. The top-level provider pin (dotfiles#1002) sends requests through the local pool, which rotates across every ChatGPT account per request.
 
-**Pool traps.** Plain model ids such as `gpt-6.2-sol` route through the pool since hov-router#324. After every ccflare restart the pool's capability profiles fail closed until ordinary traffic primes the Codex catalog (hov-router#325, open; plain-id routing right after a restart is untested). A profile `defaultEffort` overrides the CLI's own `reasoning.effort` and is then rejected as a conflict, so Codex at max or ultra fails through a profile that sets one (hov-router#326, open; the pool profiles set none). Codex cannot decode the pool's `/v1/models` list and falls back to `~/.codex/models_cache.json` (hov-router#1028).
+**Pool traps.** Plain model ids such as `gpt-6.2-sol` route through the pool since hov-router#324. After every router restart the pool's capability profiles fail closed until ordinary traffic primes the Codex catalog (hov-router#325, open; plain-id routing right after a restart is untested). A profile `defaultEffort` overrides the CLI's own `reasoning.effort` and is then rejected as a conflict, so Codex at max or ultra fails through a profile that sets one (hov-router#326, open; the pool profiles set none). Codex cannot decode the pool's `/v1/models` list and falls back to `~/.codex/models_cache.json` (hov-router#1028).
 
-**Provenance boundary.** Claude Code traffic through ccflare can be served by Anthropic or Codex accounts regardless of the requested Claude label. The statusline's `via <upstream-model>` badge names what served it. Verify the served model family before claiming an independent adversarial pass. `/pro-gate` is the browser-Pro terminal lane and uses a separate pool.
+**Provenance boundary.** Claude Code traffic through HoV Router can be served by Anthropic or Codex accounts regardless of the requested Claude label. The statusline's `via <upstream-model>` badge names what served it. Verify the served model family before claiming an independent adversarial pass. `/pro-gate` is the browser-Pro terminal lane and uses a separate pool.
 
-**Auth posture:** The ccflare Codex pool uses ChatGPT subscriptions. An ambient `OPENAI_API_KEY` (injected by the shell that launches `claude`, not in any static config) only feeds a reachability probe — benign — but is stripped from the codex paths above. To fully silence the `codex doctor` mixed-auth warning, `unset OPENAI_API_KEY` in the claude launcher.
+**Auth posture:** The HoV Router Codex pool uses ChatGPT subscriptions. An ambient `OPENAI_API_KEY` (injected by the shell that launches `claude`, not in any static config) only feeds a reachability probe — benign — but is stripped from the codex paths above. To fully silence the `codex doctor` mixed-auth warning, `unset OPENAI_API_KEY` in the claude launcher.
 
 **Historical routing audit (bg job 7be38e52, validated 2026-07-03):**
 - **Transport was direct during this audit.** ccflare could not refresh its stored OAuth for `acct-a` after a Codex re-auth rotated the refresh token. The top-level ccflare provider pin described above supersedes that direct setup.

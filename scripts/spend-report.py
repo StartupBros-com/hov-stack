@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Weekly spend visibility over the better-ccflare request ledger (report-only).
+"""Weekly spend visibility over the HoV Router request ledger (report-only).
 
-Why ccflare and not transcripts: ANTHROPIC_BASE_URL routes all Claude Code
-traffic through better-ccflare, whose `requests` table records per-request
+Why the router ledger and not transcripts: ANTHROPIC_BASE_URL routes all Claude Code
+traffic through HoV Router, whose `requests` table records per-request
 cost_usd plus model/token attribution — the only durable, queryable spend
 record on this box (statusline cost is render-only and freezes during subagent
 runs; onwatch is retired; ccusage is ad-hoc). Codex is NOT in this ledger
@@ -64,11 +64,11 @@ def report_ccflare() -> int:
         prev7 = window_row(cur, now_ms - 14 * DAY_MS, now_ms - 7 * DAY_MS)
         last30 = window_row(cur, now_ms - 30 * DAY_MS, now_ms)
         print(
-            f"ccflare 7d:  ${last7[0]:,.0f} plan-equivalent  "
+            f"router 7d:  ${last7[0]:,.0f} plan-equivalent  "
             f"({last7[1]:,} requests, {last7[2] / 1e6:,.0f}M tokens)"
         )
         print(
-            f"ccflare prior 7d: ${prev7[0]:,.0f}   30d: ${last30[0]:,.0f} "
+            f"router prior 7d: ${prev7[0]:,.0f}   30d: ${last30[0]:,.0f} "
             f"({last30[1]:,} requests)"
         )
         if prev7[0] > 0 and last7[0] >= WOW_FLOOR_USD and last7[0] > WOW_RATIO * prev7[0]:
@@ -98,7 +98,7 @@ def report_ccflare() -> int:
     print(f"ledger size: {size_gib:.1f} GiB (+{wal_gib:.1f} WAL); backup residue is reclaim-sweep's job")
     if size_gib > DB_SIZE_FLAG_GIB:
         print(
-            f"[WARN] ccflare DB {size_gib:.1f} GiB exceeds {DB_SIZE_FLAG_GIB} GiB — "
+            f"[WARN] router DB {size_gib:.1f} GiB exceeds {DB_SIZE_FLAG_GIB} GiB — "
             f"consider pruning old request rows (retention started 2026-06-16)"
         )
         flags += 1
@@ -107,7 +107,7 @@ def report_ccflare() -> int:
 
 def report_ccusage() -> None:
     # Supplementary cross-tool view (claude + codex + ...): ccusage
-    # reads local transcripts, including ~/.codex/sessions, which the ccflare
+    # reads local transcripts, including ~/.codex/sessions, which the router
     # ledger cannot see. Nicety, not a guard: failure is reported in-body but
     # never WARNs — a flaky npx fetch on an offline Monday should not page.
     since = time.strftime("%Y%m%d", time.localtime(time.time() - 8 * 86400))
@@ -128,7 +128,7 @@ def report_ccusage() -> None:
             f"${total:,.0f} across {len(days)} day(s)"
         )
     except Exception as e:  # noqa: BLE001 — any failure gets the same one-liner
-        print(f"spend: ccusage rollup unavailable ({type(e).__name__}) — ccflare numbers above are unaffected")
+        print(f"spend: ccusage rollup unavailable ({type(e).__name__}) — router numbers above are unaffected")
 
 
 def main() -> int:
@@ -137,9 +137,9 @@ def main() -> int:
         try:
             flags += report_ccflare()
         except sqlite3.Error as e:
-            print(f"WARN spend report: ccflare DB unreadable ({e}) — the spend feed is DEAD, not quiet")
+            print(f"WARN spend report: router DB unreadable ({e}) — the spend feed is DEAD, not quiet")
     else:
-        print(f"WARN spend report: ccflare DB missing at {DB} — the spend feed is DEAD, not quiet")
+        print(f"WARN spend report: router DB missing at {DB} — the spend feed is DEAD, not quiet")
     report_ccusage()
     print(f"spend-flagged:{flags}")
     return 0

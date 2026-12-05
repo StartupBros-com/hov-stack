@@ -1,6 +1,6 @@
-# ccflare shell launch transport scope
+# HoV Router shell launch transport scope
 
-The `.bashrc` `claude()` function probes the configured gateway's key-gated
+The `.bashrc` `claude()` function (the block marked `hov-router-launcher`; its fallback log lives under `${XDG_STATE_HOME:-$HOME/.local/state}/hov-router-launcher`) probes the configured gateway's key-gated
 `/api/api-keys` endpoint before launching a new CLI child. The timeout default
 applies only after a 200 response with the managed `x-api-key: btr-…` channel.
 It supplies `API_FORCE_IDLE_TIMEOUT=false` to that child when no explicit value
@@ -73,7 +73,7 @@ under `env -u CLAUDE_CODE_OAUTH_TOKEN`. `~/.secrets` exports a setup-token for
 the private evals repository harbor agent, which passes it through to its own runs. Claude
 Code ranks that env token above the stored `/login` credentials, and Artifact,
 Claude Design and connector calls go straight to api.anthropic.com with the
-CLI's own token (never through ccflare), so an inherited token would make
+CLI's own token (never through HoV Router), so an inherited token would make
 them use whichever account minted it. Without a stored login (a fresh host,
 an mcpOAuth-only file, or a macOS keychain store) the token may be the only
 credential, so it is kept. The check reads key presence with jq, never a
@@ -83,7 +83,7 @@ bypasses the function for a deliberate env-token launch. Headless scripts and
 background daemon that hosts `cad` and `/bg` sessions already ran without the
 token while carrying the other `~/.secrets` variables.
 
-`tests/ccflare-launcher.test.sh` uses fake curl/Claude executables and
+`tests/hov-router-launcher.test.sh` uses fake curl/Claude executables and
 scratch settings. The extractor redirects only the fixed policy-root literal
 in its scratch copy; production has no policy-root environment override and
 fixtures never change host policy. It verifies launch arguments, scoped env, explicit overrides,
@@ -93,7 +93,7 @@ configuration; normal-configuration CLI validation remains a separate rollout
 check. No existing agent needs to be interrupted for these tests.
 
 
-The focused `tests/test_ccflare_launcher_lifetime.py` suite adds real
+The focused `tests/test_hov_router_launcher_lifetime.py` suite adds real
 filesystem and Bash PTY coverage with stub providers: file/symlink source bases,
 inline kind and last-occurrence semantics, unwritable source cancellation,
 SIGSTOP/continue, Ctrl-Z/fg and Ctrl-C cleanup. Static source inspection of the

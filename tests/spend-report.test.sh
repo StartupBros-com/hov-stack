@@ -4,7 +4,7 @@
 # The ccusage package spec is the CCUSAGE_SPEC module constant, which
 # follows the latest release. A flaky npx fetch stays an informational
 # line by design (an offline Monday must not page). Runs the REAL script
-# under a PATH-stubbed npx and a scratch HOME (so the ccflare ledger is
+# under a PATH-stubbed npx and a scratch HOME (so the router ledger is
 # absent).
 set -uo pipefail
 
