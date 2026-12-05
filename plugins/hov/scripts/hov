@@ -155,10 +155,10 @@ def follow_install() -> str | None:
 
     The move swaps a new link with the old in one step (exchange), so a process starting through the path finds the
     old target or the new one, never neither, and then reads what the swap took out. The old link: it is removed. A
-    link to the same new copy: another hov got there first, and that is a success too. Anything else (a file or a link
-    another writer put at the path after hov read it): it is swapped back and kept, so nothing is overwritten; the path
-    leads to the new copy only for the moment between the two swaps. Where the host cannot swap in one step the link
-    is left as it is, never replaced by a plain rename. A link started through the path picks the change up at its
+    link whose text is exactly the one hov writes for the new copy: another hov got there first, and that is a success
+    too. Anything else (a file, or a link another writer put at the path after hov read it, however it is spelled): it
+    is swapped back and kept, so nothing is overwritten; the path leads to the new copy only for the moment between
+    the two swaps. Where the host cannot swap in one step the link is left as it is, never replaced by a plain rename. A link started through the path picks the change up at its
     next looks (ScriptWatch), as it does a hand-made one. It runs before commands, in a hook and on every look of a
     long-lived link, so nothing it meets may raise."""
     try:
@@ -194,7 +194,7 @@ def follow_install() -> str | None:
         try:
             now = os.readlink(link)
             if now != written:
-                if os.path.normpath(os.path.join(link.parent, now)) == os.path.normpath(new):
+                if now == new:  # the exact text hov writes; any other spelling may lead elsewhere
                     remove_own(tmp)  # another hov process moved it first
                     return new
                 raise OSError("the link changed while hov was replacing it")
@@ -212,7 +212,7 @@ def follow_install() -> str | None:
                 os.unlink(tmp)
             log(f"bin-link-follow link={link} from={target} to={new}")
             return new
-        if back is not None and os.path.normpath(os.path.join(link.parent, back)) == os.path.normpath(new):
+        if back == new:  # exact text only: a path like <new>/scripts/x/../hov can resolve elsewhere
             with contextlib.suppress(OSError):
                 os.unlink(tmp)  # another hov process moved it first
             return new

@@ -319,6 +319,24 @@ class FollowCase(unittest.TestCase):
         self.assertEqual(os.readlink(kept[0]), str(checkout))
         self.assertIn(f"the second is at {kept[0]}", self.t.log(), "the log says where the second change went")
 
+    def test_a_link_spelled_like_the_new_copy_but_leading_elsewhere_is_kept(self):
+        """Pro review of #1144: `<new>/scripts/jump/../hov` reads like the new copy once `..` is collapsed as text, but
+        `jump` is a link into a checkout, so it resolves to the checkout's `hov`. Only the exact text hov writes counts
+        as another hov's move; this one is swapped back and kept."""
+        _, new = self.old_and_new()
+        child = self.t.root / "checkout" / "child"
+        child.mkdir(parents=True)
+        (self.t.root / "checkout" / "hov").write_text("#!/bin/sh\n# the checkout's hov\n")
+        (new.parent / "jump").symlink_to(child)
+        spelled = str(new.parent / "jump" / ".." / "hov")
+        self.assertEqual(os.path.normpath(spelled), str(new), "the spelling collapses to the new copy as text")
+        self.assertEqual(os.path.realpath(spelled), os.path.realpath(self.t.root / "checkout" / "hov"))
+        res = self.race(lambda link: self.put_atomically(link, lambda p: p.symlink_to(spelled)))
+        self.assertIsNone(res)
+        self.assertEqual(os.readlink(self.t.link), spelled, "the writer's link is back at the path, as written")
+        self.assertIn("bin-link-follow-kept", self.t.log())
+        self.assertEqual([p.name for p in self.t.bindir.iterdir()], ["hov"])
+
     def test_two_hov_processes_moving_it_at_once_both_succeed(self):
         """The common case after an update: many sessions start at once. The one that loses finds the new link
         already there and counts that as done, without a failure line."""
