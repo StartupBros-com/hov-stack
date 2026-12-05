@@ -83,7 +83,7 @@ synthesizing.
 
 ## Native WebSearch
 
-Native `WebSearch` works through better-ccflare since better-ccflare#441
+Native `WebSearch` works through HoV Router since better-ccflare#441
 (deployed 2026-10-05, one live search confirmed that day): the search runs
 natively on a first-party Anthropic account. It is a lane for one bounded
 single-fact lookup with no attribution, comparison or discovery intent (the
@@ -93,7 +93,7 @@ and every query counted toward the minimums above, use `exa-cli` /
 
 Only a Claude Code session the operator started may use it, in its main loop
 or in a subagent it spawns. Scripted traffic must not reach Anthropic-backed
-accounts (better-ccflare `AGENTS.md`). So anything a script, timer, cron job,
+accounts (HoV Router `AGENTS.md`). So anything a script, timer, cron job,
 daemon or loop launches (headless `claude -p`, `claude-loop`,
 `pro-review-daemon`) uses `exa-cli` / `firecrawl-cli`, and so does every
 subagent such a run spawns, even when `WebSearch` is in its tool list.

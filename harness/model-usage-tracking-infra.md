@@ -14,14 +14,14 @@ Verified 2026-06-26 while building token-eater.
 > does not exist, so everything onwatch-sourced below is unavailable. What does not depend on
 > onwatch: the statusline's 5h/7d Anthropic quota (Claude Code puts
 > `rate_limits.{five_hour,seven_day}` on stdin), the actually-served model badge
-> (better-ccflare's localhost per-session endpoint). The onwatch mechanics below record
+> (HoV Router's localhost per-session endpoint). The onwatch mechanics below record
 > how it read grok credits.
 
 - **onwatch** (not installed; mechanics for a rebuild) (`localhost:9211`) tracked **grok, anthropic, codex** (and minimax, openrouter). The grok dashboard (`localhost:9211/?provider=grok`) shows real credits %util + weekly reset (e.g. 11% used, resets Jun 30 20:00 ET). **Caveat (2026-06-27): grok is AUTHED-ONLY** — the open Prometheus `/metrics` endpoint still exposes `onwatch_quota_utilization_percent`/`reset_timestamp` for **anthropic + codex only**; grok lives behind the dashboard and the `/api/*` JSON endpoints return **401**. To read grok balance programmatically (e.g. from token-eater) you must authenticate to onwatch's API or get grok added to open `/metrics`.
 - **grok CLI** itself exposes **no headless balance**: no `grok usage`/`credits` subcommand (`grok models` is the only usage-ish one), `/usage` is TUI-only, real data behind `console.x.ai/team/default/rate-limits`. The CLI talks to `api.x.ai/v1` (API-key billing — a *different* pool than subscription credits) and `cli-chat-proxy.grok.com/v1` (session). So the balance source for grok is **onwatch** (authed), not the CLI; self-metering is the fallback.
 - **HOW onwatch reads grok (reverse-engineered 2026-06-27):** it calls gRPC `grok.com/grok_api_v2.GrokBuildBilling/GetGrokCredits` (`application/grpc-web+proto`, bearer = `~/.grok/auth.json` `.key`) and stores snapshots in `~/.onwatch/data/onwatch.db` → table **`grok_quota_values`** (`utilization`, `resets_at`, `status`). The DB is the easy read (no `sqlite3` CLI on this box — use `python3` sqlite, `mode=ro`). anthropic/codex util+reset are in the open `/metrics` (`onwatch_quota_utilization_percent{...quota_type="seven_day"}`). token-eater's `scripts/onwatch-usage.sh` consumes both; replicating the gRPC call directly (for no-onwatch members) is blocked on the request `.proto` (empty msg → grpc-status 12). See token-eater issue #9.
-- **Codex transport uses the local ccflare pool.** The top-level
-  `model_provider = "better_ccflare"` pin (dotfiles#1002) routes requests through the
+- **Codex transport uses the local HoV Router pool.** The top-level
+  `model_provider = "hov_router"` pin (dotfiles#1002; the id was `better_ccflare` before 8.0.0) routes requests through the
   pool, which rotates across every ChatGPT account per request. The old
   `codex-quota-guard` preflight could rewrite or deny a call when its direct account
   was explicitly exhausted. It was retired in hov-stack#882.

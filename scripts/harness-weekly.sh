@@ -92,9 +92,9 @@ chmod 600 "$REPORT"
   [ "$reclaim_rc" -eq 0 ] \
     || echo "WARN reclaim sweep crashed or refused to plan (exit $reclaim_rc; output above)"
   echo
-  echo "## spend visibility (report-only — plan-equivalent trend + model mix from the ccflare ledger; no budgets, no caps)"
+  echo "## spend visibility (report-only — plan-equivalent trend + model mix from the router ledger; no budgets, no caps)"
   # The one recurring read of the only durable spend record on this box
-  # (ccflare requests.cost_usd; the dispatcher ledger's window_cost_usd sums it
+  # (the router's requests.cost_usd; the dispatcher ledger's window_cost_usd sums it
   # over a run's window). Before this section, every historical dollar
   # figure ever produced was a one-off manual SQL query (2026-07-02 audit;
   # omnigent/Databricks eval 2026-08-08). Dollars are plan-equivalent, never
@@ -107,7 +107,7 @@ chmod 600 "$REPORT"
   echo
   echo "## Pro lanes (report-only — sync-lane runs, queue wait, lock-timeouts and headroom from the pro-gate ledger; async-lane freshness from the configured root; pro-lane health row and attention-minutes from the health check's state file; umbrella #849 step 3)"
   # The ChatGPT Pro chat pool is the third usage pool and had no weekly read
-  # at all: spend-report covers the ccflare ledger (Claude Code only) and
+  # at all: spend-report covers the router ledger (Claude Code only) and
   # Codex is its own untracked lane. pro-gate's ledger already records
   # pre_slot_secs and the lock-timeout outcome per run — the two numbers that
   # say whether the single-account sync lane is the bottleneck (EDT days
@@ -372,7 +372,7 @@ else:
   # Codex CLI (dotfiles#1377). The pnpm check above lists @openai/codex when it is behind
   # but WARNs only on a major gap; this WARNs on any stable gap that outlives a day, on a
   # held or rejected candidate, on an updater that has stopped (codex-auto-update.timer
-  # is opt-in), and on an aging verified-version record that better-ccflare reads.
+  # is opt-in), and on an aging verified-version record that HoV Router reads.
   bash "$SCRIPTS/codex-update.sh" --report || echo "WARN codex staleness check crashed (see output above)"
   echo
   # The hand-installed upstream binaries (xf, ru, csctf, cass). Until the

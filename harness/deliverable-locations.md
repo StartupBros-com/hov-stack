@@ -184,7 +184,7 @@ described below.
 
 | Host | Route | Verified |
 |---|---|---|
-| WSL2 | Brave's own executable under the Windows user's AppData (or Program Files), launched detached with `file://wsl.localhost/<distro>/<abs path>`; without Brave, `cmd.exe /c start` on the Windows path (the default browser, Edge on this host) | 2026-09-03: window titled with the test page in the operator's daily Brave |
+| WSL2 | Brave's own executable under the Windows user's AppData (or Program Files), launched detached with `file://wsl.localhost/<distro>/<abs path>`; without Brave, `cmd.exe /c start` on the Windows path (the default browser, Edge on this host). Before either it reads the binfmt_misc table: when Windows programs cannot start (WSLInterop missing or off, dotfiles #1646) it prints `not shown:` with the reason and the restore command and exits 3 instead of a false `launched:` | 2026-09-03: window titled with the test page in the operator's daily Brave; 2026-12-04: same with the check in place, and the refusal against a fake table |
 | macOS | `open -a "Brave Browser"` when installed, else `open` | untested |
 | Linux desktop | `brave-browser`, `brave`, `google-chrome`, `chromium`, `chromium-browser`, or `firefox` on PATH, else `xdg-open` with `BROWSER` unset | untested |
 | Headless or SSH | prints the path and URL, exits 3; the skill reports the path | by design |

@@ -248,7 +248,7 @@ has "$out" "codex current: 0.156.0" && ok || bad "1: no current line: $out"
 jq -e 'keys == ["packageName","schemaVersion","verifiedAt","version"] and .schemaVersion == 1
   and .packageName == "@openai/codex"
   and (.verifiedAt | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"))' \
-  "$C/state/verified-version.json" >/dev/null 2>&1 && ok || bad "1: record shape is not what better-ccflare reads"
+  "$C/state/verified-version.json" >/dev/null 2>&1 && ok || bad "1: record shape is not what HoV Router reads"
 [ "$(outcome)" = current ] && ok || bad "1: status outcome is '$(outcome)', not current"
 
 # ── 2. the default is report-only ─────────────────────────────────────────────────────

@@ -94,7 +94,7 @@ STUB
 chmod +x "$TMP/bin/claude"
 
 # Deterministic cost + live-sessions seams (real ones would probe the runner's
-# ccflare DB / process table — variance this suite does not want).
+# router DB / process table — variance this suite does not want).
 cat >"$TMP/bin/cost-stub.py" <<'STUB'
 print('{"window_cost_usd": 1.25, "tokens": 10}')
 STUB
