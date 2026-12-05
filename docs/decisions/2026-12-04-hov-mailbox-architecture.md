@@ -85,13 +85,13 @@ Declared before any design was proposed. A claim of "better" may rest only on ce
 
 | Cell | What a user gets | hov after 0.1.21 | Against Agent Mail |
 |---|---|---|---|
-| A1 | Mail sent while the destination host is unreachable arrives once after reconnect | shown: 3 of 3 three-store trials on one machine, and one run over real ssh to a second machine | not run. Its README lists under Limitations: "Single-machine coordination. Designed for agents running on the same machine or accessing the same filesystem. Not a distributed system." |
+| A1 | Mail sent while the destination host is unreachable arrives once after reconnect | shown: 3 of 3 three-store trials on one machine, and one run over real ssh to a second machine; on a Mac's own mailbox, a message written while its relay was down crossed once after the link came back, with no restart by hand (one run) | not run. Its README lists under Limitations: "Single-machine coordination. Designed for agents running on the same machine or accessing the same filesystem. Not a distributed system." |
 | A2 | No listener, no bearer token, no server to keep up | outbound ssh only | its MCP tools run over stdio or an HTTP server, on loopback port 8765 by default, with a bearer token or JWT to configure before exposing it further (its README). The lab ran its command line with no server |
 | A3 | Mixed versions on one link keep working | shown: 0.1.19 with 0.1.18 over ssh; 0.1.21 with 0.1.19 and with 0.1.20 over a pipe, in both roles | not applicable |
 | A4 | A host speaks only for itself | built in 0.1.21 (the hub's source check, and an answer counting only from the peer a row was handed to); the six planted negatives that concern it (of twenty-one) each fail the test written for them | unverified |
 | B1 | A busy session sees mail at its next step | shipped | unverified |
-| B2 | An idle session is woken by direct mail | shown live on one host, and counted once in real use (19 wakes in one stretch, none labelled unrelated to the woken session); on macOS from 0.1.24, shown with the real model, interactive and `--bg`; a relayed wake shown once, Linux to a Mac over ssh with scratch mailboxes | unverified |
-| B3 | A finished session can be reached | shipped on one host (restart, `ask`), and restart shown once on a Mac; relayed mail restarts nobody | unverified |
+| B2 | An idle session is woken by direct mail | shown live on one host, and counted once in real use (19 wakes in one stretch, none labelled unrelated to the woken session); on macOS from 0.1.24, shown with the real model, interactive and `--bg`; relayed wakes shown on a Mac's own config over a long-lived link, Linux to Mac in auto mode and with permissions bypassed, and Mac to Linux (one run each) | run once (v0.3.41, its own install, on the same Mac): an idle session got no turn in 120 s after its mail arrived; at the next prompt the model fetched the mail and replied |
+| B3 | A finished session can be reached | shipped on one host (restart, `ask`), and restart shown on a Mac twice; relayed mail restarts nobody (seen on a Mac: no restart until a send from that host's own shell) | unverified |
 | B4 | Mail never lands in a subagent's context | fixed in 0.1.18 | unverified |
 | B5 | Codex and OMP are reached | OMP pushed on a timer; Codex told at its next prompt by a hook its user installs and trusts (0.1.23) | pull |
 | B6 | A session picks mail up without being told to | not met in the one test run: Codex with `gpt-5`, given the count block beside an unrelated request, opened its mail in 0 of 3 turns (0.1.24 runs); Claude Code sessions unverified, since every run so far told the session to report | unverified |
@@ -110,7 +110,7 @@ Declared before any design was proposed. A claim of "better" may rest only on ce
 | E2 | Human-readable archive in Git | **ceded**: SQLite with full-text search and `thread`; decisions belong on the record (rule 1) | it has it |
 | E3 | Operator TUI and web view | **ceded**: `claude agents` is the window | it has them |
 | E4 | Contact and identity policy | **ceded**: names come from sessions; rule 5 covers hosts | it has it |
-| F1 | Install and upkeep | one standard-library Python file, no service | a binary, plus a server for its full features |
+| F1 | Install and upkeep | one standard-library Python file, no service | a binary, plus a server for its full features; installed once on a Mac by its own installer (see **A Mac's own config, across hosts**) |
 | F2 | Context spent per message | bodies capped at 4,000 characters, counts in bypass mode | unverified |
 | F3 | Delay from the mailbox lock | measured on one host: 30 of the first 30 direct messages after the fix handed over or read (hov-stack#925, closed) | not applicable |
 
@@ -244,7 +244,21 @@ Added on 2026-12-05 with no release and no code change. Cells B2 and B3 gain evi
 - **Countermetrics.** Status-kind mail woke nothing in 30 s, and `claude -p` armed no watcher.
 - **What no turn did.** No woken turn ran `hov inbox`: outside bypass mode the hook had already shown the body.
 
-Three fresh readers checked the raw logs and transcripts against pass lines written before the scored runs, and could not refute these results. One run each for `--bg`, restart and link. Not run on a Mac: bypass mode, where the model has to run `inbox` itself; an enabled marketplace install; a long-lived link unit; an Intel Mac or another macOS version.
+Three fresh readers checked the raw logs and transcripts against pass lines written before the scored runs, and could not refute these results. One run each for `--bg`, restart and link. Not run on a Mac in that pass: bypass mode, where the model has to run `inbox` itself; an enabled marketplace install; a long-lived link unit; an Intel Mac or another macOS version. (The first two, and a long-lived link run from a shell, were run next: see **A Mac's own config, across hosts**, below.)
+
+## A Mac's own config, across hosts
+
+Added on 2026-12-05 with no release and no code change. Cells A1, B2, B3 and F1 gain evidence; none moves to **shown ahead**.
+
+- **Setup.** The same Mac's own Claude Code config: `hov@hov` 0.1.24 installed from the marketplace and enabled at user scope, `~/.local/bin/hov` linked to the installed copy, and the Mac's own mailbox. A Linux host with a scratch mailbox dialed it with one `hov link` run from a shell, which stayed up for 28 minutes. Each session's first prompt said that answering mail about the files in its folder was part of its task; none said how to read mail. One run of each.
+- **Relayed wake.** Mail from the Linux host woke an idle `--bg` session on the Mac within a second of arriving, three times: once in auto mode, where the prompt hook delivered the body, and twice with permissions bypassed, where only the count arrived and the model ran `hov inbox` itself. Each replied in the thread with the right answer, and each reply crossed back. Mail from a shell on the Mac woke an idle session on the Linux host the same way.
+- **Restart.** Relayed mail to a stopped session on the Mac restarted nothing in 69 s. A send from the Mac's own shell restarted it, and it answered both messages.
+- **Reconnect.** With the Mac's relay killed, the link was up again 2 s later with no restart by hand, and a message written on the Mac during the gap crossed once.
+- **Beside the rest of the marketplace.** With all 13 other plugins in this marketplace installed and enabled next to hov, a new session woke and replied. No session's transcript holds a hook error, and nothing was added to the Mac's LaunchAgents or crontab.
+- **Claude Code's own messaging.** SendMessage reached an idle session on the Mac. To a stopped one it failed, and hov's hint named the `hov send` that leaves mail and restarts it.
+- **Agent Mail on the same Mac.** v0.3.41, installed by its README's one-line installer with `--no-service`, its server started by hand, its agent instructions in the project's `CLAUDE.md`, and the same first-prompt cue. An idle session got no turn in 120 s after its mail arrived; at the next prompt the model fetched the mail with Agent Mail's MCP tool and replied. Its installer wrote MCP entries carrying its bearer token for 9 clients, 7 of them tools with no configuration on that Mac, and added a `PATH` block to the shell profile. Its uninstaller left its Claude Code entries, the `PATH` block, and a backup of each config file it edited with the token still in it.
+
+Three fresh readers checked the two hosts' logs and the coexistence files against pass lines written before the runs and confirmed the transport results. The model-side results were read from the session transcripts by the session that ran them, so they are not independent. Not shown: a link kept by a launchd job or a Mac as the hub, an upgrade on a Mac, a session that picks mail up without the cue (cell B6), Agent Mail across hosts.
 
 ## What closes this
 
