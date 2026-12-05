@@ -30,7 +30,9 @@
 //                 when the tab was last used through the CLI.
 //   <id>.read     the tab's text or picture has been taken
 //   <id>.driven   an eval or upload has run in it
-//   <id>.held     never close automatically
+//   <id>.held     never close automatically: written by `hold`, and by any
+//                 call that finds the tab on a conversation page (see
+//                 lastingHoldGlobs). A hold pattern alone writes nothing.
 //   <id>.released what the page holds is saved elsewhere: close it once it has
 //                 sat unused for the number of seconds written in it, held or not
 //   <id>.landed   the address seen on the first read (a redirect on the way in)
@@ -90,6 +92,19 @@ export const DEFAULTS = {
   // released-style chats came 7 minutes, 47 minutes and just over 2 hours after
   // the reply was saved, and a follow-up's drive cancels the release anyway.
   idleReleased: 3 * 3600,
+  // A count, not seconds: how many released tabs a session keeps open for
+  // follow-ups. Its older released tabs close at the next sweep, whatever
+  // window they were given. A small sample: the saved replies of 2026-12-05
+  // cover 61 temporary chats, and the seven follow-ups among them all came
+  // from one session, 27 to 91 minutes after the reply before, each into one
+  // of that session's two newest chats. A follow-up's drive takes its tab's
+  // release back first, so the tab it lands in is never one of these.
+  keepReleased: 2,
+  // A tab left on a sign-in page holds nothing: wsl-cdp never signs in, and
+  // a person signing in is looking at the tab, which keeps it. On 2026-12-05,
+  // 7 of 34 open tabs were ChatGPT sign-in pages, held because the address
+  // they were opened on was a temporary chat's.
+  idleSignIn: 10 * 60,
   // The automatic sweep runs at most this often.
   sweepEvery: 60,
 };
@@ -101,6 +116,8 @@ const ENV_NAMES = {
   idleMax: "WSL_CDP_TAB_IDLE_MAX",
   ephemeral: "WSL_CDP_TAB_EPHEMERAL",
   idleReleased: "WSL_CDP_TAB_IDLE_RELEASED",
+  keepReleased: "WSL_CDP_TAB_KEEP_RELEASED",
+  idleSignIn: "WSL_CDP_TAB_IDLE_SIGNIN",
   sweepEvery: "WSL_CDP_TAB_SWEEP_EVERY",
 };
 
@@ -119,12 +136,36 @@ export function config(env = process.env) {
 // temporary chat is the known case: its address stops resolving once the tab
 // is gone and history never lists it. WSL_CDP_TAB_HOLD adds patterns (`*` is
 // the only wildcard); the built-in one cannot be switched off.
+//
+// A pattern holds a tab while either the page it shows or the address it was
+// opened on matches, so a start page that already has a message pasted into
+// it is kept before its address changes. That is decided afresh on every
+// look, not written down (see isHeld).
 const BUILT_IN_HOLD = ["*temporary-chat=true*"];
-export function holdGlobs(env = process.env) {
-  const extra = String(env.WSL_CDP_TAB_HOLD || "")
+const extraGlobs = (raw) =>
+  String(raw || "")
     .split(/[\s,]+/)
     .filter(Boolean);
-  return [...BUILT_IN_HOLD, ...extra];
+export function holdGlobs(env = process.env) {
+  return [...BUILT_IN_HOLD, ...extraGlobs(env.WSL_CDP_TAB_HOLD)];
+}
+// Where a held page has something in it that nothing else has: a temporary
+// chat with a conversation. A tab seen on one of these gets the lasting `held`
+// flag, which stays whatever the page does next. A start page does not: an
+// eval that lands before a redirect to sign-in would otherwise leave a hold on
+// an empty page for good. WSL_CDP_TAB_HOLD patterns are lasting too, as they
+// always were.
+const BUILT_IN_LASTING = ["https://chatgpt.com/c/*temporary-chat=true*"];
+export function lastingHoldGlobs(env = process.env) {
+  return [...BUILT_IN_LASTING, ...extraGlobs(env.WSL_CDP_TAB_HOLD)];
+}
+// Sign-in pages. A tab showing one holds nothing of the session's: whatever it
+// was opened for never loaded. WSL_CDP_TAB_SIGNIN adds patterns. Each is
+// anchored on scheme and host; the built-in one is the address ChatGPT sent
+// agent tabs to on 2026-12-05.
+const BUILT_IN_SIGNIN = ["https://chatgpt.com/auth/*"];
+export function signInGlobs(env = process.env) {
+  return [...BUILT_IN_SIGNIN, ...extraGlobs(env.WSL_CDP_TAB_SIGNIN)];
 }
 function globToRegExp(glob) {
   const escaped = glob.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"));
@@ -133,6 +174,16 @@ function globToRegExp(glob) {
 export function matchesHold(url, globs) {
   const u = String(url || "");
   return globs.some((g) => globToRegExp(g).test(u));
+}
+// Is this tab held right now? Every rule that asks goes through here: the
+// sweep, the nudge and the `tabs` listing. A `held` flag (from `hold`, or a
+// conversation page seen earlier) always holds. A pattern holds while the page
+// or the address the tab was opened on matches, except while the page is a
+// sign-in page: then nothing the tab was opened for is in it.
+export function isHeld(rec, page, globs, signIn = BUILT_IN_SIGNIN) {
+  if (rec.held) return true;
+  if (page && matchesHold(page.url, signIn)) return false;
+  return matchesHold(page ? page.url : "", globs) || matchesHold(rec.url, globs);
 }
 
 // The session a call is made for. WSL_CDP_OWNER lets a script name its own
@@ -533,10 +584,15 @@ export function pickReuse({ recs, pages, owner, url, now, cfg, globs }) {
 //   gone        its session's process is gone and has not called for ownerGrace
 //   stale       nobody has used it through the CLI for idleMax
 //   released    someone said what it holds is saved (`release`), and it has sat
-//               unused for the seconds they gave. This is the only way a held
-//               tab is ever closed automatically. Until then a released held
-//               tab is kept, as if held; a released tab that is not held can
-//               still go earlier under the rules above.
+//               unused for the seconds they gave, or its session has released
+//               keepReleased newer tabs since and this one has sat unused for
+//               reuseFloor. This is the only way a held tab is ever closed
+//               automatically. Until then a released held tab is kept, as if
+//               held; a released tab that is not held can still go earlier
+//               under the rules above.
+//   sign-in     showing a sign-in page, unused for idleSignIn, and not held:
+//               no pattern holds a sign-in page (see isHeld), only `hold` or a
+//               conversation seen in the tab earlier
 //
 // Never offered: a held tab that is not released, whoever owns it and however
 // long it has sat; a tab in `active`, the ones showing in a browser window
@@ -544,15 +600,27 @@ export function pickReuse({ recs, pages, owner, url, now, cfg, globs }) {
 // (closing it can exit the browser). `kept.heldGone` counts the held tabs whose
 // session is gone, so a person can be told they exist. Closing those is a
 // person's call.
-export function sweepPlan({ recs, pages, owners, now, cfg, globs, active = new Set(), alive = ownerAlive }) {
+//
+// A close for a sign-in page carries `signIn: true`: the page can move on
+// between this look and the close, so the caller looks at it once more.
+export function sweepPlan({ recs, pages, owners, now, cfg, globs, signIn = BUILT_IN_SIGNIN, active = new Set(), alive = ownerAlive }) {
   const drop = [];
   let close = [];
   const kept = { held: 0, heldGone: 0 };
   const key = (rec) => `${rec.owner}\n${rec.url}`;
   const newest = new Map(); // owner + address -> when that owner last opened it
+  const releasedBy = new Map(); // owner -> that owner's released tabs still open
   for (const rec of recs.values()) {
-    if (!pages.has(rec.id) || rec.ephemeral) continue;
+    if (!pages.has(rec.id)) continue;
+    if (isReleased(rec)) releasedBy.set(rec.owner, [...(releasedBy.get(rec.owner) || []), rec]);
+    if (rec.ephemeral) continue;
     if (!newest.has(key(rec)) || rec.opened > newest.get(key(rec))) newest.set(key(rec), rec.opened);
+  }
+  // Past the newest keepReleased of a session's released tabs, by last use.
+  const surplus = new Set();
+  for (const list of releasedBy.values()) {
+    list.sort((a, b) => b.used - a.used || b.opened - a.opened);
+    for (const rec of list.slice(cfg.keepReleased)) surplus.add(rec.id);
   }
   const gone = (rec, idle) => {
     if (idle < cfg.ownerGrace) return null;
@@ -567,7 +635,7 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, active = new S
       continue;
     }
     const idle = now - rec.used;
-    const held = rec.held || matchesHold(page.url, globs) || matchesHold(rec.url, globs);
+    const held = isHeld(rec, page, globs, signIn);
     const released = isReleased(rec);
     if (held && !released) {
       kept.held += 1;
@@ -576,13 +644,21 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, active = new S
     }
     if (active.has(rec.id)) continue;
     let reason = null;
+    let onSignIn = false;
     if (released && idle >= rec.released) {
       reason = `released, unused for ${fmtAge(idle)}`;
+    } else if (released && surplus.has(rec.id) && idle >= cfg.reuseFloor) {
+      reason = `released, and its session has released ${cfg.keepReleased} newer tab${cfg.keepReleased === 1 ? "" : "s"} since`;
     } else if (held) {
       // Released, but not unused for long enough yet.
       continue;
     } else if (rec.ephemeral) {
       if (idle >= cfg.ephemeral) reason = "left behind by a read that was interrupted";
+    } else if (matchesHold(page.url, signIn)) {
+      if (idle >= cfg.idleSignIn) {
+        reason = `on a sign-in page, unused for ${fmtAge(idle)}`;
+        onSignIn = true;
+      }
     } else if (idle >= cfg.idleRead && atOpenedUrl(rec, page)) {
       if (rec.read && !rec.driven) reason = `only read, unused for ${fmtAge(idle)}`;
       else if ((rec.read || rec.driven) && newest.get(key(rec)) > rec.opened) {
@@ -591,7 +667,7 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, active = new S
     }
     if (!reason) reason = gone(rec, idle);
     if (!reason && idle >= cfg.idleMax) reason = `unused for ${fmtAge(idle)}`;
-    if (reason) close.push({ id: rec.id, reason, idle, rec, page });
+    if (reason) close.push({ id: rec.id, reason, idle, rec, page, signIn: onSignIn });
   }
   if (close.length && close.length >= pages.size) {
     // Keep the one used most recently.
@@ -604,10 +680,11 @@ export function sweepPlan({ recs, pages, owners, now, cfg, globs, active = new S
 // The note `open` writes to stderr when a session is stacking tabs up. Agents
 // read what the commands they run print, so this reaches them at the moment
 // they open one more.
-export function nudge({ recs, pages, owner, url, now, newId }) {
+export function nudge({ recs, pages, owner, url, now, newId, globs = holdGlobs({}), signIn = BUILT_IN_SIGNIN }) {
   // A released tab is already on its way out, so it is not counted.
   const live = [...recs.values()].filter((r) => r.owner === owner && r.id !== newId && pages.has(r.id) && !r.ephemeral && !isReleased(r));
-  const mine = live.filter((r) => !r.held);
+  const heldNow = (r) => isHeld(r, pages.get(r.id), globs, signIn);
+  const mine = live.filter((r) => !heldNow(r));
   const describe = (r) => `${r.id} (${r.driven ? "driven" : r.read ? "read" : "opened"}, unused ${fmtAge(now - r.used)})`;
   const oldestFirst = (a, b) => a.used - b.used;
   const same = mine.filter((r) => sameUrl(r.url, url)).sort(oldestFirst);
@@ -629,7 +706,7 @@ export function nudge({ recs, pages, owner, url, now, newId }) {
   // Held tabs are never closed for the session unless it releases them, so
   // past a handful it is told how many of its own it is keeping. Whether one is
   // finished with is its call.
-  const heldMine = live.filter((r) => r.held).sort(oldestFirst);
+  const heldMine = live.filter(heldNow).sort(oldestFirst);
   if (heldMine.length + 1 >= 8) {
     return (
       `wsl-cdp: this session is keeping ${heldMine.length + 1} held tabs open (pages that are lost when closed, so nothing closes them for you)\n` +

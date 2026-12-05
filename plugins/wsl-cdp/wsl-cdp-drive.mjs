@@ -52,6 +52,8 @@ const CLAIM_WAIT_MS = 10000;
 const NOW = tabs.nowSeconds();
 const CFG = tabs.config();
 const GLOBS = tabs.holdGlobs();
+const LASTING = tabs.lastingHoldGlobs();
+const SIGNIN = tabs.signInGlobs();
 const ME = tabs.identity();
 const STORE = tabs.openStore(tabs.stateRoot(), PORT);
 function book(fn) {
@@ -249,7 +251,10 @@ function touch(page, kind) {
         STORE.mark(page.id, "read", NOW);
         STORE.setLanded(page.id, page.url);
       }
-      if (tabs.matchesHold(page.url, GLOBS)) STORE.mark(page.id, "held", NOW);
+      // Only a conversation page leaves a lasting hold. A start page is held
+      // while it shows that address (tabs.isHeld) and no longer: written down
+      // here, the hold would outlast a redirect to a sign-in page.
+      if (tabs.matchesHold(page.url, LASTING)) STORE.mark(page.id, "held", NOW);
       STORE.used(page.id, NOW);
       if (ME && rec.owner === ME.owner) STORE.beat(ME, NOW);
     } catch {
@@ -565,8 +570,12 @@ try {
       }
       console.log(`${t.id}\t${t.url}`);
       if (tracked) {
-        book(() => STORE.create({ id: t.id, owner: ME.owner, url, held: tabs.matchesHold(url, GLOBS) }, NOW));
-        const note = recs ? book(() => tabs.nudge({ recs, pages, owner: ME.owner, url, now: NOW, newId: t.id })) : null;
+        // Only a conversation address or a WSL_CDP_TAB_HOLD pattern gives the
+        // record a `held` flag at once. A tab opened on a temporary chat's
+        // start page is held by the sweep for as long as it is not on a
+        // sign-in page, so a redirect there leaves nothing held.
+        book(() => STORE.create({ id: t.id, owner: ME.owner, url, held: tabs.matchesHold(url, LASTING) }, NOW));
+        const note = recs ? book(() => tabs.nudge({ recs, pages, owner: ME.owner, url, now: NOW, newId: t.id, globs: GLOBS, signIn: SIGNIN })) : null;
         if (note) console.error(note);
       }
     }
@@ -651,7 +660,7 @@ try {
     let rows = list.map((p) => {
       const rec = recs.get(p.id);
       const state = !rec ? "-" : ME && rec.owner === ME.owner ? "mine" : tabs.ownerAlive(owners.get(rec.owner)) ? "live" : "gone";
-      const kind = !rec ? "-" : tabs.isReleased(rec) ? "released" : rec.held || tabs.matchesHold(p.url, GLOBS) ? "held" : rec.ephemeral ? "reading" : rec.driven ? "driven" : rec.read ? "read" : "opened";
+      const kind = !rec ? "-" : tabs.isReleased(rec) ? "released" : tabs.isHeld(rec, p, GLOBS, SIGNIN) ? "held" : rec.ephemeral ? "reading" : rec.driven ? "driven" : rec.read ? "read" : "opened";
       return {
         id: p.id,
         url: p.url,
@@ -710,11 +719,16 @@ try {
       }
       // The window runs from the release: a tab last used hours ago must not
       // close at the next sweep, before the follow-up time it was promised.
+      // The one exception is the session's own count: past its keepReleased
+      // newest released tabs, the oldest go sooner (tabs.sweepPlan).
       if (!STORE.markReleased(id, after, NOW)) {
         console.log(`${id}\twithdrawn: an eval, upload or hold began in it while it was being released, so it stays held; release it again once what it holds is saved`);
         continue;
       }
-      console.log(`${id}\treleased: closes once unused for ${tabs.fmtAge(after)}; an eval, upload or hold in it first cancels this`);
+      const keep = CFG.keepReleased;
+      console.log(
+        `${id}\treleased: closes once unused for ${tabs.fmtAge(after)}, or sooner once this session has released ${keep} newer tab${keep === 1 ? "" : "s"}; an eval, upload or hold in it first cancels this`,
+      );
     }
   } else if (cmd === "sweep") {
     const dry = flags.has("--dry-run");
@@ -732,7 +746,7 @@ try {
     // Only ask the browser which tabs are showing when there is a record to
     // act on: most sweeps find nothing to do.
     const active = recs.size ? await activePages(list) : new Set();
-    const plan = tabs.sweepPlan({ recs, pages, owners: STORE.owners(), now: NOW, cfg: CFG, globs: GLOBS, active });
+    const plan = tabs.sweepPlan({ recs, pages, owners: STORE.owners(), now: NOW, cfg: CFG, globs: GLOBS, signIn: SIGNIN, active });
     if (!dry) for (const id of plan.drop) STORE.drop(id);
     let closed = 0;
     for (const c of plan.close) {
@@ -747,6 +761,17 @@ try {
       try {
         const cur = STORE.get(c.id);
         if (!cur || cur.used !== c.rec.used || cur.driven !== c.rec.driven || cur.held !== c.rec.held || cur.released !== c.rec.released) continue;
+        // A sign-in page may have been signed through since the list was
+        // read, and the tab is then on the page it was opened for.
+        if (c.signIn) {
+          let shown = null;
+          try {
+            shown = (await getJson("/json/list", 5000)).find((x) => x.id === c.id) || null;
+          } catch {
+            shown = null;
+          }
+          if (!shown || !tabs.matchesHold(shown.url, SIGNIN)) continue;
+        }
         let ok = false;
         try {
           ok = (await http(`/json/close/${c.id}`, {}, 5000)).ok;
