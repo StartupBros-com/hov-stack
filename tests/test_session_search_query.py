@@ -1468,14 +1468,28 @@ class FileCardOrderTests(unittest.TestCase):
                 "heron",
                 "--json",
                 "--timeout",
-                "100",
+                "500",
             )
             self.assertEqual(code, 0, err)
             self.assertTrue(json.loads(out)["timed_out"])
             self.assertLess(time.monotonic() - started, 1.5)
-            # A killed grandchild may briefly remain a zombie awaiting init.
+            # A timeout before the backend could start its grandchild is not a cleanup test.
+            self.assertTrue(child_pid.is_file(), "Fixture never recorded its grandchild")
+            # SIGKILL delivery and the transition to zombie are asynchronous.
             status = Path("/proc", child_pid.read_text(), "stat")
-            self.assertTrue(not status.exists() or status.read_text().split()[2] == "Z")
+            deadline = time.monotonic() + 1.0
+            while True:
+                try:
+                    # The parenthesized command name can contain spaces or parentheses.
+                    state = status.read_bytes().rsplit(b")", 1)[1].split()[0]
+                except (FileNotFoundError, ProcessLookupError):
+                    break
+                if state == b"Z":
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.fail(f"Grandchild remained alive after 1 second (state {state!r})")
+                time.sleep(min(0.01, remaining))
 
     def test_full_order_promotion_tail_pages_offsets_and_legacy_cursor(self):
         full = self.query("--limit", "0")
