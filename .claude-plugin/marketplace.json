@@ -84,13 +84,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/wsl-cdp",
-        "sha": "f2172de4bcf138f138fe31dda18a4e657409b0c3"
+        "sha": "e3a338b7e69a98394213e86b097ec20317d73a1c"
       },
       "description": "Drive your real, logged-in Windows browser (Chrome, Edge, or Brave) from Claude Code inside WSL2 over the Chrome DevTools Protocol. Read authenticated dashboards, take real screenshots, and run a guided one-time setup; sends native-Windows users to the official extension instead.",
       "metadata": {
-        "version": "0.6.1",
-        "releaseId": 470219638,
-        "releaseTag": "wsl-cdp--v0.6.1"
+        "version": "0.7.0",
+        "releaseId": 470724926,
+        "releaseTag": "wsl-cdp--v0.7.0"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 WSL2 only \u00b7 2-min setup \u00b7 auto-updates",
@@ -293,13 +293,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov",
-        "sha": "52e2cc1027c54da60219804d6822090e282ed9a2"
+        "sha": "f9f6136f8800060670aaf8e0998b1a55b4abe78d"
       },
       "description": "Fleet mailbox for coding agents. A per-host SQLite mailbox with FTS5 search, a stdlib-only CLI (send, inbox, thread, search, ls), hooks that deliver mail into Claude Code sessions as hook context text at the next prompt or tool call and wake a session idle at its prompt when direct mail arrives, an outbound ssh link that carries mail between hosts store-and-forward, and an MCP server plus a count-only notifier for agents without a Claude Code hook (Codex, oh-my-pi). Mail changes what a session reads, never what it may do.",
       "metadata": {
-        "version": "0.1.25",
-        "releaseId": 470677067,
-        "releaseTag": "hov--v0.1.25"
+        "version": "0.1.26",
+        "releaseId": 470737959,
+        "releaseTag": "hov--v0.1.26"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 macOS, Linux, WSL \u00b7 needs Python 3.9+ \u00b7 auto-updates",
