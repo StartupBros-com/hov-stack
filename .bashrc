@@ -175,7 +175,7 @@ save() {
 }
 
 # --- hov-router-launcher begin (tests redirect only the fixed policy-root literal) ---
-# better-ccflare probe-then-decide launcher (the author's infrastructure repository plan
+# HoV Router probe-then-decide launcher (the author's infrastructure repository plan
 # 2026-08-30-0030, R8/R11/R13/R14, KTD4/KTD5). A bash function, not a
 # ~/.local/bin shadow, because mise's shim PATH ordering would bypass a file
 # shadow — function precedence over PATH lookup is the mechanism (new pattern;
@@ -257,7 +257,7 @@ claude() {
         # ("x-api-key: btr-…"), NOT ANTHROPIC_AUTH_TOKEN: Claude Code treats a
         # token var as an auth source and disables claude.ai login/connectors,
         # while a custom header is invisible to that detection — and x-api-key
-        # is the channel better-ccflare checks FIRST (extract-api-key.ts), so
+        # is the channel HoV Router checks FIRST (extract-api-key.ts), so
         # it wins even alongside the login's own Authorization header.
         { IFS= read -r base_url; IFS= read -r auth_hdr; IFS= read -r model_pin; } \
             < <(jq -r '(.env.ANTHROPIC_BASE_URL // ""), (.env.ANTHROPIC_CUSTOM_HEADERS // ""), (.model // "")' "$settings" 2>/dev/null)

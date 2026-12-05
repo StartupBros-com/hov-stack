@@ -118,8 +118,8 @@ private overlay's `env` file.
 | Terminal review and one-shot consult | ChatGPT Pro, sync lane |
 | Long-horizon research and drafting | ChatGPT Pro, async lane |
 
-Track headroom separately for each lane. Codex uses the local ccflare pool
-via the top-level `model_provider = "better_ccflare"` pin (dotfiles#1002).
+Track headroom separately for each lane. Codex uses the local HoV Router pool
+via the top-level `model_provider = "hov_router"` pin (dotfiles#1002).
 The pool rotates across every ChatGPT account per request. The old
 `codex-quota-guard` checked and could rewrite or deny calls for an exhausted
 direct account. It was retired in hov-stack#882 after the provider pin.
