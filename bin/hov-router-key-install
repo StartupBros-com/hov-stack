@@ -19,9 +19,10 @@
 # Hygiene (KTD3): hidden prompt (no scrollback), the key never appears in
 # argv or output; atomic read-modify-write (os.replace) with a re-read
 # verify-and-retry-once so a racing live-session settings rewrite cannot
-# silently drop the key. Rotation reminder: revoke/delete the old server-side
-# key first — HoV Router refuses to mint a duplicate name (see
-# docs/ccflare-shared-access.md in the author's infrastructure repository).
+# silently drop the key. Rotation: mint a new, differently named key, install
+# it here, then delete the old one server-side. Reusing a name means deleting
+# the old key first, since HoV Router refuses a duplicate name (see
+# docs/hov-router-shared-access.md in the author's infrastructure repository).
 set -euo pipefail
 
 SETTINGS="${CLAUDE_HOME:-$HOME/.claude}/settings.json"
