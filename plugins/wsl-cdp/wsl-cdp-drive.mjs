@@ -27,7 +27,6 @@
 //
 // Tab selection for the page verbs: explicit tabId, else the first "page" target.
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -342,57 +341,6 @@ async function withCdp(tabId, kind, action, { draw = false } = {}) {
 // NULs into an agent's stdout / a downstream parser.
 function cleanText(raw) {
   return String(raw ?? "").replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "");
-}
-
-// What a page shows, as one hash: its address, the text of its main region
-// (the whole body when it has none, so a sidebar that lists other pages does
-// not count), and what is typed or ticked in its fields, which innerText
-// leaves out. Password fields are skipped. Runs of whitespace count as one
-// space, since a new turn or a typed word adds more than whitespace. Measured
-// on 2026-12-05: ten idle ChatGPT conversations hashed the same five minutes
-// apart; the one that changed had a reply arriving. The page answers with one
-// string, so nothing it returns is taken for anything but text.
-const FINGERPRINT_JS = `JSON.stringify((() => {
-  const root = document.querySelector("main") || document.body;
-  if (!root) return [location.href, "", []];
-  const skip = /^(hidden|password|file|submit|button|reset|image)$/i;
-  const fields = [...root.querySelectorAll("textarea, input, select, [contenteditable=true]")]
-    .filter((el) => !skip.test(el.type || ""))
-    .map((el) => (el.isContentEditable ? el.innerText : /^(checkbox|radio)$/i.test(el.type || "") ? String(el.checked) : el.value) || "");
-  return [location.href, root.innerText, fields];
-})())`;
-function fingerprintOf(raw) {
-  let parts = null;
-  try {
-    parts = JSON.parse(raw);
-  } catch {
-    parts = null;
-  }
-  const flat = Array.isArray(parts) ? [parts[0], parts[1], ...(Array.isArray(parts[2]) ? parts[2] : [])] : [raw];
-  const text = flat.map((s) => cleanText(s).replace(/\s+/g, " ").trim()).join("\n");
-  return createHash("sha256").update(text).digest("hex");
-}
-// The fingerprint of a tab's page, or null when it cannot be had in a few
-// seconds (the browser is stalled, the tab is frozen or gone). A read only:
-// the record is not touched, so neither the tab's last use nor its release
-// changes.
-const FINGERPRINT_MS = 4000;
-async function pageFingerprint(id) {
-  const until = Date.now() + FINGERPRINT_MS;
-  const left = () => Math.max(1, until - Date.now());
-  let cdp = null;
-  try {
-    const t = pageMap(await getJson("/json/list", left())).get(id);
-    if (!t) return null;
-    cdp = await connect(t.webSocketDebuggerUrl, left());
-    const r = await cdp.send("Runtime.evaluate", { expression: FINGERPRINT_JS, returnByValue: true }, left());
-    if (r.exceptionDetails || typeof r.result?.value !== "string") return null;
-    return fingerprintOf(r.result.value);
-  } catch {
-    return null;
-  } finally {
-    if (cdp) cdp.close();
-  }
 }
 
 async function capture(cdp, file) {
@@ -773,8 +721,6 @@ try {
         continue;
       }
       STORE.cancelRelease(id);
-      // A hold is the last word: no earlier release's fingerprint may close it.
-      STORE.clearFingerprint(id);
       STORE.mark(id, "held", NOW);
       console.log(`${id}\theld`);
     }
@@ -797,30 +743,17 @@ try {
         console.log(`${id}\tno record: nothing closes this tab automatically; once what it holds is saved, close it with wsl-cdp close ${id}`);
         continue;
       }
-      // What the page shows now is what the caller says is saved. Read before
-      // the release is made, between two looks at the cancel token: a drive
-      // that began in between may have changed the page as it was read, so
-      // that read is not kept. A page that cannot be read leaves the release
-      // as it always was, with no fingerprint.
-      const token = book(() => STORE.cancelToken(id));
-      const shown = await pageFingerprint(id);
       // The window runs from the release: a tab last used hours ago must not
       // close at the next sweep, before the follow-up time it was promised.
       // The one exception is the session's own count: past its keepReleased
       // newest released tabs, the oldest go sooner (tabs.sweepPlan).
       if (!STORE.markReleased(id, after, NOW)) {
-        book(() => STORE.clearFingerprint(id));
         console.log(`${id}\twithdrawn: an eval, upload or hold began in it while it was being released, so it stays held; release it again once what it holds is saved`);
         continue;
       }
-      if (shown && book(() => STORE.cancelToken(id)) === token) book(() => STORE.setFingerprint(id, shown, after, NOW));
-      else book(() => STORE.clearFingerprint(id));
       const keep = CFG.keepReleased;
-      const takenBack = CFG.closeUnchanged
-        ? "an eval, upload or hold in it first cancels this, though after an eval or upload that leaves the page as it is now it still closes once unused that long"
-        : "an eval, upload or hold in it first cancels this";
       console.log(
-        `${id}\treleased: closes once unused for ${tabs.fmtAge(after)}, or sooner once this session has released ${keep} newer tab${keep === 1 ? "" : "s"}; ${takenBack}`,
+        `${id}\treleased: closes once unused for ${tabs.fmtAge(after)}, or sooner once this session has released ${keep} newer tab${keep === 1 ? "" : "s"}; an eval, upload or hold in it first cancels this`,
       );
     }
   } else if (cmd === "sweep") {
@@ -844,29 +777,8 @@ try {
     const plan = tabs.sweepPlan({ recs, pages, owners: STORE.owners(), now: NOW, cfg: CFG, globs: GLOBS, signIn: SIGNIN, active });
     if (!dry) for (const id of plan.drop) STORE.drop(id);
     let closed = 0;
-    let would = 0;
-    let unchangedKept = 0;
     for (const c of plan.close) {
-      // A tab offered because its page is as it was at its release closes only
-      // once the page has been read again and still matches. With the rule
-      // off, a sweep that prints says what it would do, and one that does not
-      // print reads nothing.
-      if (c.unchanged && (dry || !CFG.closeUnchanged)) {
-        if (!print) continue;
-        const now = await pageFingerprint(c.id);
-        const verdict =
-          now !== c.unchanged
-            ? `would keep: ${now ? "the page has changed since its release" : "its page could not be read"}`
-            : CFG.closeUnchanged
-              ? "would close"
-              : "would close with WSL_CDP_TAB_CLOSE_UNCHANGED=1";
-        if (now === c.unchanged && !CFG.closeUnchanged) unchangedKept += 1;
-        if (now === c.unchanged && CFG.closeUnchanged) would += 1;
-        console.log([verdict, c.id, c.reason, c.page.url].join("\t"));
-        continue;
-      }
       if (dry) {
-        would += 1;
         console.log(["would close", c.id, c.reason, c.page.url].join("\t"));
         continue;
       }
@@ -877,28 +789,9 @@ try {
       try {
         const unchanged = () => {
           const cur = STORE.get(c.id);
-          return (
-            Boolean(cur) &&
-            cur.used === c.rec.used &&
-            cur.driven === c.rec.driven &&
-            cur.held === c.rec.held &&
-            cur.released === c.rec.released &&
-            (cur.fingerprint?.sha256 ?? null) === (c.rec.fingerprint?.sha256 ?? null)
-          );
+          return Boolean(cur) && cur.used === c.rec.used && cur.driven === c.rec.driven && cur.held === c.rec.held && cur.released === c.rec.released;
         };
         if (!unchanged()) continue;
-        // The page itself, read now: anything on it that was not there at the
-        // release keeps the tab, and so does a page that cannot be read. A
-        // drive that lands during the read moves the record, which the second
-        // look catches.
-        if (c.unchanged) {
-          const now = await pageFingerprint(c.id);
-          if (now !== c.unchanged) {
-            if (print) console.log(["kept", c.id, now ? "the page has changed since its release" : "its page could not be read", c.page.url].join("\t"));
-            continue;
-          }
-          if (!unchanged()) continue;
-        }
         // Two closes rest on the browser as it was when the list was read: a
         // sign-in page may have been signed through since, and the tab is
         // then on the page it was opened for; and a newer released tab may
@@ -937,20 +830,15 @@ try {
     book(pruneBuried);
     if (print) {
       const recorded = recs.size - plan.drop.length;
-      const left = recorded - (dry ? would : closed);
+      const left = recorded - (dry ? plan.close.length : closed);
       const unrecorded = pages.size - recorded;
       console.error(
-        `wsl-cdp: ${dry ? `would close ${would}` : `closed ${closed}`} of ${recorded} recorded tab${recorded === 1 ? "" : "s"}; ` +
+        `wsl-cdp: ${dry ? `would close ${plan.close.length}` : `closed ${closed}`} of ${recorded} recorded tab${recorded === 1 ? "" : "s"}; ` +
           `${left} recorded and ${unrecorded} unrecorded tab${unrecorded === 1 ? "" : "s"} ${dry ? "would stay" : "stay"} open`,
       );
-      if (unchangedKept) {
-        console.error(
-          `wsl-cdp: ${unchangedKept} held tab${unchangedKept === 1 ? " shows" : "s show"} exactly what ${unchangedKept === 1 ? "it" : "they"} showed when released, and a drive since took the release back. WSL_CDP_TAB_CLOSE_UNCHANGED=1 lets the sweep close such tabs`,
-        );
-      }
       if (plan.kept.heldGone) {
         console.error(
-          `wsl-cdp: ${plan.kept.heldGone} of the held tabs belong to sessions that are gone. Only a release lets the sweep close a held tab: list them with wsl-cdp tabs --long`,
+          `wsl-cdp: ${plan.kept.heldGone} of the held tabs belong to sessions that are gone. Nothing closes a held tab automatically: list them with wsl-cdp tabs --long`,
         );
       }
     }

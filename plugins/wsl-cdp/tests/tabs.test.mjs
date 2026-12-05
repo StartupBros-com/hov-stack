@@ -164,48 +164,6 @@ test("sweep: a released held tab goes once unused for its window, and not a seco
   assert.deepEqual(closes(plan(recs, pages, { now: T0 + 86400 * 400, alive: () => false })), ["A", "B"], "the unreleased one stays however old");
 });
 
-test("sweep: a held tab whose release a drive took back is offered once unused for that window, with the hash its page must still match", () => {
-  const FP = { sha256: "a".repeat(64), after: 600 };
-  const recs = [
-    rec("A", { driven: true, url: HELD, held: true, fingerprint: FP }),
-    rec("B", { driven: true, url: HELD, held: true }),
-    rec("S", { driven: true, url: HELD, held: true, fingerprint: FP }),
-  ];
-  const pages = [page("A", HELD), page("B", HELD), page("S", HELD), page("Z")];
-  assert.deepEqual(closes(plan(recs, pages, { now: T0 + 599 })), [], "not before the window it was released with");
-  const p = plan(recs, pages, { now: T0 + 600, active: new Set(["S"]) });
-  assert.deepEqual(closes(p), ["A"], "never one that was never released, nor one showing in a window");
-  const a = p.close.find((c) => c.id === "A");
-  assert.equal(a.unchanged, FP.sha256);
-  assert.match(a.reason, /^released, then driven without changing the page, unused for 10m$/);
-  assert.equal(p.kept.held, 3, "an offered tab is still counted as held until its page is checked");
-  assert.deepEqual(closes(plan(recs, pages, { now: T0 + 86400 * 400, alive: () => false })), ["A", "S"], "the one never released stays however old");
-});
-
-test("store: a fingerprint is written, read back, ignored when malformed, cleared by hold's call, and dropped with the record", (t) => {
-  const s = tabs.openStore(scratch(t), 9);
-  s.ensure();
-  s.create({ id: "AB12", owner: "sess-a", url: HELD, held: true }, T0);
-  assert.equal(s.get("AB12").fingerprint, null);
-  const sha = "b".repeat(64);
-  s.setFingerprint("AB12", sha, 3600, T0);
-  assert.deepEqual(s.get("AB12").fingerprint, { sha256: sha, after: 3600 });
-  assert.deepEqual(s.load().get("AB12").fingerprint, { sha256: sha, after: 3600 });
-  assert.equal(s.load().size, 1, "the fingerprint is not read as a record of its own");
-  s.setFingerprint("AB12", "not-a-hash", 60, T0);
-  assert.deepEqual(s.get("AB12").fingerprint, { sha256: sha, after: 3600 }, "a bad hash is not written");
-  writeFileSync(join(s.dir, "AB12.fingerprint"), '{"sha256":"short","after":60}\n');
-  assert.equal(s.get("AB12").fingerprint, null, "a malformed fingerprint counts as none");
-  s.setFingerprint("AB12", sha, 60, T0);
-  s.cancelRelease("AB12");
-  assert.deepEqual(s.get("AB12").fingerprint, { sha256: sha, after: 60 }, "a drive's cancel leaves it");
-  s.clearFingerprint("AB12");
-  assert.equal(s.get("AB12").fingerprint, null);
-  s.setFingerprint("AB12", sha, 60, T0);
-  s.drop("AB12");
-  assert.deepEqual(readdirSync(s.dir).filter((n) => n.startsWith("AB12")), []);
-});
-
 test("sweep: a released tab still keeps the window guards, and a released page that is not held can go earlier", () => {
   const recs = [rec("A", { url: HELD, held: true, released: 60 }), rec("B", { read: true, released: 86400 * 7 })];
   assert.deepEqual(closes(plan(recs, [page("A", HELD), page("B"), page("Z")], { now: T0 + 3600, active: new Set(["A"]) })), ["B"], "A is showing in a window; B was only read and sat 30 minutes");
@@ -859,72 +817,6 @@ test("release: an eval, upload or hold in the tab afterwards takes the release b
   assert.ok(b.find(a) && b.find(h) && b.find(u), "all three are held again, thirty days on");
   const rows = JSON.parse((await drive(["tabs", "--long", "--json"], at(T0 + 86400 * 30))).stdout);
   assert.deepEqual(rows.filter((x) => [a, h, u].includes(x.id)).map((x) => x.kind), ["held", "held", "held"]);
-});
-
-test("release: with WSL_CDP_TAB_CLOSE_UNCHANGED=1, a drive that leaves the page as it was does not keep the tab past its window", async (t) => {
-  const { b, state, at } = await rig(t);
-  const on = (now) => at(now, { env: { WSL_CDP_TAB_CLOSE_UNCHANGED: "1" } });
-  const a = idOf(await drive(["open", HELD], at(T0)));
-  const m = idOf(await drive(["open", HELD], at(T0 + 1)));
-  const h = idOf(await drive(["open", HELD], at(T0 + 2)));
-  b.add("https://person.example/");
-  const r = await drive(["release", a, m, h, "--after", "600"], on(T0 + 10));
-  assert.equal(r.code, 0, r.stderr);
-  assert.match(r.stdout, new RegExp(`${a}\\treleased: .*after an eval or upload that leaves the page as it is now it still closes`));
-  const store = tabs.openStore(state, b.port);
-  assert.match(store.get(a).fingerprint.sha256, /^[0-9a-f]{64}$/);
-  assert.equal(store.get(a).fingerprint.after, 600);
-  assert.equal(store.get(a).read, false, "reading the page for the fingerprint is not a use of the tab");
-  // A follow-up that only looks; one that moves the page on; a hold.
-  await drive(["eval", "1", a], at(T0 + 20));
-  await drive(["eval", 'location.assign("https://chat.example/c/next?temporary-chat=true")', m], at(T0 + 20));
-  await drive(["hold", h], at(T0 + 20));
-  assert.equal(store.get(a).released, null, "the drive took the release back, as before");
-  assert.equal(store.get(h).fingerprint, null, "a hold clears it");
-  await drive(["sweep", "--print"], on(T0 + 20 + 599));
-  assert.ok(b.find(a), "inside its window it stays");
-  const s = await drive(["sweep", "--print"], on(T0 + 20 + 600));
-  assert.equal(s.code, 0, s.stderr);
-  assert.match(s.stdout, new RegExp(`closed\\t${a}\\treleased, then driven without changing the page, unused for 10m`));
-  assert.match(s.stdout, new RegExp(`kept\\t${m}\\tthe page has changed since its release`));
-  assert.equal(b.find(a), undefined);
-  assert.ok(b.find(m) && b.find(h), "a changed page and a held one stay");
-  assert.match(readFileSync(join(state, "tabs.log"), "utf8"), new RegExp(`closed\\t${a}\\tsess-a\\treleased, then driven`));
-  await drive(["sweep", "--print"], on(T0 + 86400 * 30));
-  assert.ok(b.find(m) && b.find(h), "thirty days on, both still stay");
-});
-
-test("release: with the rule off, gc says which held tabs are unchanged since their release and closes none", async (t) => {
-  const { b, at } = await rig(t);
-  const a = idOf(await drive(["open", HELD], at(T0)));
-  b.add("https://person.example/");
-  const r = await drive(["release", a, "--after", "60"], at(T0 + 10));
-  assert.match(r.stdout, /an eval, upload or hold in it first cancels this$/m);
-  await drive(["eval", "1", a], at(T0 + 20));
-  const dry = await drive(["sweep", "--dry-run"], at(T0 + 100));
-  assert.match(dry.stdout, new RegExp(`would close with WSL_CDP_TAB_CLOSE_UNCHANGED=1\\t${a}\\t`));
-  assert.match(dry.stderr, /would close 0 of /);
-  const s = await drive(["sweep", "--print"], at(T0 + 100));
-  assert.match(s.stdout, new RegExp(`would close with WSL_CDP_TAB_CLOSE_UNCHANGED=1\\t${a}\\t`));
-  assert.match(s.stderr, /1 held tab shows exactly what it showed when released/);
-  assert.ok(b.find(a));
-  const quiet = await drive(["sweep"], at(T0 + 200));
-  assert.equal(quiet.stdout, "");
-  assert.ok(b.find(a), "a sweep that does not print reads nothing and closes nothing");
-});
-
-test("release: a page that cannot be read in time is released without a fingerprint, as before", async (t) => {
-  const { b, state, at } = await rig(t);
-  const a = idOf(await drive(["open", HELD], at(T0)));
-  b.add("https://person.example/");
-  b.hang("/json/list");
-  const r = await drive(["release", a, "--after", "60"], at(T0 + 10));
-  assert.equal(r.code, 0, r.stderr);
-  assert.match(r.stdout, new RegExp(`${a}\\treleased`));
-  assert.ok(r.ms < 8000, `release waited ${r.ms} ms on a stalled browser`);
-  const cur = tabs.openStore(state, b.port).get(a);
-  assert.equal(cur.released, 60);
-  assert.equal(cur.fingerprint, null);
 });
 
 test("release: the window runs from the release, not from a use long before it", async (t) => {
