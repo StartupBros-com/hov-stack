@@ -9,6 +9,7 @@ to a checkout, a regular file, a link into another plugin's folder, a record nam
 
 from __future__ import annotations
 
+import errno
 import importlib.machinery
 import importlib.util
 import json
@@ -245,6 +246,128 @@ class FollowCase(unittest.TestCase):
             self.assertIsNone(mod.follow_install())
         self.assertEqual(self.t.log().count("bin-link-follow-failed"), 1, self.t.log())
         self.assertEqual(os.readlink(self.t.link), str(old))
+
+    # another writer at the path while hov moves it (#1141): a barrier just before the swap
+
+    def race(self, put):
+        """Run follow_install with `put(link)` called at the last moment before hov's swap, as another writer would.
+        Returns what follow_install returned."""
+        mod = load_hov()
+        real = mod.exchange
+        calls = []
+
+        def racing(a, b):
+            if not calls:
+                put(self.t.link)
+            calls.append((a, b))
+            return real(a, b)
+
+        with mock.patch.dict(os.environ, self.t.env(), clear=True), mock.patch.object(mod, "exchange", racing):
+            return mod.follow_install()
+
+    def old_and_new(self):
+        old, new = self.t.version("9.9.1"), self.t.version("9.9.2")
+        self.t.link.symlink_to(old)
+        self.t.record(self.t.entry("9.9.2"))
+        return old, new
+
+    def put_atomically(self, link: Path, make) -> None:
+        aside = link.with_name(".writer-tmp")
+        make(aside)
+        os.replace(aside, link)
+
+    def test_a_file_put_at_the_link_while_hov_moves_it_is_kept(self):
+        self.old_and_new()
+        wrapper = b"#!/bin/sh\nexec /opt/hov/bin/hov \"$@\"\n"
+        res = self.race(lambda link: self.put_atomically(link, lambda p: p.write_bytes(wrapper)))
+        self.assertIsNone(res)
+        self.assertFalse(self.t.link.is_symlink())
+        self.assertEqual(self.t.link.read_bytes(), wrapper, "the file another writer put there must survive")
+        self.assertIn("bin-link-follow-kept", self.t.log())
+        self.assertEqual([p.name for p in self.t.bindir.iterdir()], ["hov"], "hov's own new link is cleaned up")
+
+    def test_a_link_to_a_checkout_put_while_hov_moves_it_is_kept(self):
+        self.old_and_new()
+        checkout = self.t.version("0.0.0-dev", folder=self.t.root / "checkout" / "plugins" / "hov")
+        self.race(lambda link: self.put_atomically(link, lambda p: p.symlink_to(checkout)))
+        self.assertEqual(os.readlink(self.t.link), str(checkout))
+        self.assertEqual([p.name for p in self.t.bindir.iterdir()], ["hov"])
+
+    def test_a_second_writer_between_hovs_two_swaps_loses_nothing(self):
+        """One writer puts a file at the path just before hov's swap, a second puts a link just before hov's swap-back.
+        The swap-back then carries the second writer's link to hov's temporary name, which hov must not remove."""
+        self.old_and_new()
+        wrapper = b"#!/bin/sh\n# first writer\n"
+        checkout = self.t.version("0.0.0-dev", folder=self.t.root / "checkout" / "plugins" / "hov")
+        mod = load_hov()
+        real = mod.exchange
+        calls = []
+
+        def racing(a, b):
+            calls.append((a, b))
+            if len(calls) == 1:
+                self.put_atomically(self.t.link, lambda p: p.write_bytes(wrapper))
+            elif len(calls) == 2:
+                self.put_atomically(self.t.link, lambda p: p.symlink_to(checkout))
+            return real(a, b)
+
+        with mock.patch.dict(os.environ, self.t.env(), clear=True), mock.patch.object(mod, "exchange", racing):
+            self.assertIsNone(mod.follow_install())
+        self.assertEqual(self.t.link.read_bytes(), wrapper, "the first writer's file is back at the path")
+        kept = [p for p in self.t.bindir.iterdir() if p.name != "hov"]
+        self.assertEqual(len(kept), 1, "the second writer's link survives under hov's temporary name")
+        self.assertEqual(os.readlink(kept[0]), str(checkout))
+        self.assertIn(f"the second is at {kept[0]}", self.t.log(), "the log says where the second change went")
+
+    def test_two_hov_processes_moving_it_at_once_both_succeed(self):
+        """The common case after an update: many sessions start at once. The one that loses finds the new link
+        already there and counts that as done, without a failure line."""
+        _, new = self.old_and_new()
+        res = self.race(lambda link: self.put_atomically(link, lambda p: p.symlink_to(new)))
+        self.assertEqual(res, str(new))
+        self.assertEqual(os.readlink(self.t.link), str(new))
+        self.assertNotIn("bin-link-follow-failed", self.t.log())
+        self.assertNotIn("bin-link-follow-kept", self.t.log())
+        self.assertEqual([p.name for p in self.t.bindir.iterdir()], ["hov"])
+
+    def test_a_link_already_moved_before_hov_looks_again_counts_as_done(self):
+        """The other ordering of the same race: the other process wins before this one's re-check."""
+        _, new = self.old_and_new()
+        mod = load_hov()
+        real_readlink = os.readlink
+        reads = []
+
+        def readlink(p, *a, **k):
+            reads.append(p)
+            if len(reads) == 2 and Path(p) == self.t.link:  # the re-check just before the swap
+                self.put_atomically(self.t.link, lambda q: q.symlink_to(new))
+            return real_readlink(p, *a, **k)
+
+        with mock.patch.dict(os.environ, self.t.env(), clear=True), mock.patch.object(mod.os, "readlink", readlink):
+            self.assertEqual(mod.follow_install(), str(new))
+        self.assertEqual(os.readlink(self.t.link), str(new))
+        self.assertNotIn("bin-link-follow-failed", self.t.log())
+        self.assertEqual([p.name for p in self.t.bindir.iterdir()], ["hov"])
+
+    def test_without_an_atomic_swap_the_link_is_left_as_it_is(self):
+        old, _ = self.old_and_new()
+        mod = load_hov()
+        no_swap = OSError(errno.EINVAL, "Invalid argument")
+        with mock.patch.dict(os.environ, self.t.env(), clear=True), mock.patch.object(mod, "exchange", side_effect=no_swap):
+            self.assertIsNone(mod.follow_install())
+            self.assertIsNone(mod.follow_install())
+        self.assertEqual(os.readlink(self.t.link), str(old), "no plain rename stands in for the swap")
+        self.assertEqual(self.t.log().count("bin-link-follow-failed"), 1, self.t.log())
+        self.assertEqual([p.name for p in self.t.bindir.iterdir()], ["hov"])
+
+    def test_this_host_swaps_two_names_in_one_step(self):
+        """The real call, no mock: two names trade places, including a file and a link."""
+        mod = load_hov()
+        a, b = self.t.root / "a", self.t.root / "b"
+        a.write_text("file")
+        b.symlink_to("/somewhere")
+        mod.exchange(a, b)
+        self.assertEqual((os.readlink(a), b.read_text()), ("/somewhere", "file"))
 
     def test_no_error_escapes_the_check(self):
         mod = load_hov()
