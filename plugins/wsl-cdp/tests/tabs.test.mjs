@@ -16,6 +16,8 @@ import { fileURLToPath } from "node:url";
 import * as tabs from "../wsl-cdp-tabs.mjs";
 import { startBrowser } from "./fake-browser.mjs";
 
+// The rules called directly read the session registry too: point it nowhere.
+process.env.WSL_CDP_SESSIONS_DIR = "";
 const DRIVE = fileURLToPath(new URL("../wsl-cdp-drive.mjs", import.meta.url));
 const CLI = fileURLToPath(new URL("../wsl-cdp", import.meta.url));
 const FIXTURE = fileURLToPath(new URL("./fixtures/replay-session.json", import.meta.url));
@@ -36,7 +38,10 @@ function scratch(t) {
 // Run the driver, or with `bin` the bash CLI in front of it. `owner: null` is
 // a caller with no session identity.
 function drive(args, { port, state, owner = "sess-a", pid = process.pid, now = T0, env = {}, bin = null }) {
-  const e = { ...process.env, WSL_CDP_PORT: String(port), WSL_CDP_STATE: state, WSL_CDP_TAB_NOW: String(now), WSL_CDP_TAB_SWEEP: "0", ...env };
+  // Tab settings a machine exports for every session (WSL_CDP_TAB_SAVE_IDLE
+  // turns on the idle save) are left behind, and no session registry is read.
+  const ambient = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("WSL_CDP_TAB_")));
+  const e = { ...ambient, WSL_CDP_SESSIONS_DIR: "", WSL_CDP_PORT: String(port), WSL_CDP_STATE: state, WSL_CDP_TAB_NOW: String(now), WSL_CDP_TAB_SWEEP: "0", ...env };
   for (const k of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "WSL_CDP_OWNER", "WSL_CDP_OWNER_PID"]) delete e[k];
   if (owner) {
     e.WSL_CDP_OWNER = owner;

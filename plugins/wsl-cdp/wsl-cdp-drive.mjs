@@ -27,7 +27,7 @@
 //
 // Tab selection for the page verbs: explicit tabId, else the first "page" target.
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as tabs from "./wsl-cdp-tabs.mjs";
@@ -44,6 +44,28 @@ const HTTP_MS = 10000;
 const REUSE_MS = 4000;
 // How long a page verb waits for a reload or close that is under way on its tab.
 const CLAIM_WAIT_MS = 10000;
+// A tab the browser has discarded accepts a connection and then answers
+// nothing. Measured on Chrome, 2026-12-05: a loaded tab and one still loading
+// answered a one-line evaluate in under 50 ms; a discarded one was still
+// silent at 2.5 s and 20 s, and asking did not bring it back. The sweep asks
+// the pages a missing record may have become for this long, all at once.
+const PROBE_MS = msFromEnv("WSL_CDP_PROBE_MS", 2500);
+// Before an idle held tab is closed, its text is read twice this far apart and
+// must not have changed, so a reply still being written is not cut off.
+const SAVE_GAP_MS = msFromEnv("WSL_CDP_SAVE_GAP_MS", 3000);
+// How long the save may wait for the page to answer. A tab that stays silent
+// this long is only treated as discarded if the sweep followed it to a new id.
+const SAVE_READ_MS = msFromEnv("WSL_CDP_SAVE_READ_MS", 10000);
+// At most this many tabs are saved and closed per sweep, the rest at the next
+// one: each takes a few seconds, and a sweep's claims stop counting for other
+// calls a minute after the sweep began.
+const SAVES_PER_SWEEP = 8;
+// Saved texts are deleted after this long.
+const SAVED_KEEP_S = 30 * 86400;
+function msFromEnv(name, fallback) {
+  const raw = process.env[name];
+  return raw !== undefined && /^[0-9]{1,7}$/.test(raw) ? Number(raw) : fallback;
+}
 
 // Bookkeeping. None of it may fail a verb, so every use goes through book().
 // Nothing is written here at load: only the verbs that make a record prepare
@@ -110,11 +132,27 @@ function buried(id) {
     return null;
   }
 }
-function pruneBuried() {
-  for (const name of readdirSync(buriedDir())) {
-    const p = join(buriedDir(), name);
-    if (NOW - Math.floor(statSync(p).mtimeMs / 1000) > 7 * 86400) unlinkSync(p);
+function pruneOld(dir, keepSeconds) {
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name);
+    if (NOW - Math.floor(statSync(p).mtimeMs / 1000) > keepSeconds) unlinkSync(p);
   }
+}
+
+// What a call holding an id that is gone is told. The sweep leaves one of two
+// notes: it closed the tab (and maybe saved its text first), or the browser
+// discarded the tab and it lives on under another id.
+function goneMessage(tabId, note) {
+  const ago = tabs.fmtAge(NOW - note.at);
+  if (note.to) {
+    return (
+      `no tab ${tabId}: the browser discarded it to save memory ${ago} ago or less, and it is now tab ${note.to}. ` +
+      `A discarded tab holds nothing until a person shows it again, and a page verb in it waits and fails. ` +
+      `Its address: ${note.url}`
+    );
+  }
+  const saved = note.saved ? ` Its text was saved first: ${note.saved}${note.html ? ` (the page's HTML: ${note.html})` : ""}.` : "";
+  return `no tab ${tabId}: wsl-cdp closed it ${ago} ago (${note.reason}).${saved} Open the page again: wsl-cdp open ${note.url}`;
 }
 
 async function target(tabId) {
@@ -125,11 +163,7 @@ async function target(tabId) {
   if (!t) {
     if (!tabId) throw new Error("no page targets (wsl-cdp open URL first)");
     const note = book(() => buried(tabId));
-    if (note) {
-      throw new Error(
-        `no tab ${tabId}: wsl-cdp closed it ${tabs.fmtAge(NOW - note.at)} ago (${note.reason}). Open the page again: wsl-cdp open ${note.url}`,
-      );
-    }
+    if (note) throw new Error(goneMessage(tabId, note));
     throw new Error(`no tab ${tabId}`);
   }
   return t;
@@ -402,13 +436,197 @@ async function loadAndSettle(cdp, start, { loadMs, settleMs }) {
 
 // The automatic sweep runs as its own detached process with no stdio, so the
 // verb that started it returns at once: a caller that captures `open`'s output
-// must never wait on, or see anything from, the cleanup behind it.
-function startSweep() {
+// must never wait on, or see anything from, the cleanup behind it. `open` and
+// `read` start it, and so do the verbs that only look (text, eval, screenshot,
+// upload, tabs --long), but those only once some call has made the record
+// store: a machine that never opened a tab through the CLI gets nothing on disk.
+// Without them, a released tab past its window sat for over an hour on
+// 2026-12-05 because no session happened to open a page.
+function startSweep({ onlyIfStore = false } = {}) {
   if (!CFG.sweep) return;
   book(() => {
+    if (onlyIfStore && !existsSync(STORE.dir)) return;
     if (!STORE.sweepDue(NOW, CFG.sweepEvery)) return;
     spawn(process.execPath, [fileURLToPath(import.meta.url), "sweep"], { detached: true, stdio: "ignore" }).unref();
   });
+}
+
+// Said wherever unrecorded tabs are counted. Nothing of wsl-cdp's ever closes
+// one, and on 2026-12-05 most of them were tabs the browser had discarded
+// before this release followed discarded tabs to their new ids.
+const UNRECORDED_HINT =
+  "wsl-cdp: a tab with no record is never closed automatically. Tabs a person opened, tabs restored by a browser restart, " +
+  "and tabs the browser discarded before wsl-cdp 0.7.0 have none; chrome://discards shows which were discarded (Loading state 'unloaded'). " +
+  "Close the ones nobody needs with wsl-cdp close ID";
+
+// This call's clock: NOW, moved on by the time the process has run. A sweep
+// that saves tabs runs for many seconds, and its claims are dated by this so
+// that they hold for a minute from when each was made.
+const STARTED_MS = Date.now();
+const clock = () => NOW + Math.floor((Date.now() - STARTED_MS) / 1000);
+
+// Does each of these pages answer? "silent" when the socket opens and a
+// one-line evaluate gets no answer in PROBE_MS, or the socket does not open in
+// that time (both are what a discarded tab does), "answered" when anything
+// comes back, "error" when the connection is refused. All asked at once.
+async function probePages(pages, ids) {
+  const out = new Map();
+  await Promise.all(
+    ids.map(async (id) => {
+      const p = pages.get(id);
+      if (!p || !p.webSocketDebuggerUrl) return out.set(id, "error");
+      let cdp = null;
+      try {
+        cdp = await connect(p.webSocketDebuggerUrl, PROBE_MS);
+      } catch (e) {
+        return out.set(id, /did not open within/.test(e.message) ? "silent" : "error");
+      }
+      try {
+        await cdp.send("Runtime.evaluate", { expression: "1", returnByValue: true }, PROBE_MS);
+        out.set(id, "answered");
+      } catch (e) {
+        // A protocol error is still an answer; a socket that closed is not.
+        out.set(id, /timed out after/.test(e.message) ? "silent" : /websocket closed/.test(e.message) ? "error" : "answered");
+      } finally {
+        cdp.close();
+      }
+    }),
+  );
+  return out;
+}
+
+// Follow records whose tab the browser discarded to the id it came back under
+// (tabs.relinkGroups). A group moves only when exactly one of its pages is
+// silent and none could not be asked. Returns the moves made; the record ids
+// to keep this time although their tab is missing, with their entry in the
+// last look to carry on; and the page ids to leave out of the next look. The
+// last three are for a group that could not be settled now: a look that held
+// those pages would rule them out for good, and one without the record's
+// entry would leave nothing to match it against.
+async function relinkDiscarded({ recs, pages, dry, print }) {
+  const keep = new Set();
+  const hide = new Set();
+  // For a record kept unsettled, its entry in the last look, which the next
+  // look carries on: without it the next sweep could not match the record.
+  const carry = new Map();
+  const moves = [];
+  const groups = tabs.relinkGroups({ recs, pages, look: book(() => STORE.look()) });
+  if (!groups.length) return { keep, hide, carry, moves, moved: 0 };
+  const answers = await probePages(pages, [...new Set(groups.flatMap((g) => g.to))]);
+  for (const g of groups) {
+    const silent = g.to.filter((id) => answers.get(id) === "silent");
+    const unsure = g.to.some((id) => answers.get(id) === "error");
+    if (unsure) {
+      keep.add(g.from);
+      carry.set(g.from, g.seen);
+      for (const id of g.to) hide.add(id);
+      continue;
+    }
+    // None silent: every page there is a live one someone opened, and the
+    // record's tab was closed. More than one: two discarded tabs on one
+    // address, and nothing says which was this one.
+    if (silent.length !== 1) continue;
+    const to = silent[0];
+    const rec = recs.get(g.from);
+    if (dry) {
+      keep.add(g.from);
+      console.log(["would relink", g.from, to, g.url].join("\t"));
+      continue;
+    }
+    if (!book(() => STORE.claim(to, clock()))) {
+      keep.add(g.from);
+      carry.set(g.from, g.seen);
+      hide.add(to);
+      continue;
+    }
+    try {
+      if (!book(() => STORE.relink(g.from, to, NOW))) continue;
+      moves.push({ from: g.from, to });
+      book(() => bury(g.from, { id: g.from, to, url: g.url, reason: "discarded by the browser" }));
+      const page = pages.get(to);
+      book(() => STORE.log(tabs.logLine("relinked", { id: `${g.from}->${to}`, owner: rec.owner, reason: "the browser discarded it; same address, silent", url: page.url, title: page.title })));
+      if (print) console.log(["relinked", g.from, to, g.url].join("\t"));
+    } finally {
+      book(() => STORE.release(to));
+    }
+  }
+  return { keep, hide, carry, moves, moved: moves.length };
+}
+
+// Save what an idle held tab shows before the sweep closes it: its text, and
+// its HTML when that is not huge, under <store>/saved/, readable by this user
+// only. The text is read twice SAVE_GAP_MS apart and must be the same and not
+// empty both times, so a page still being written is kept. A tab that does
+// not answer is kept too, unless the sweep followed it from an id the browser
+// discarded: then nothing of the page is in memory, and a note of its address
+// and title is all there is to save. Returns the saved paths, or null to keep
+// the tab.
+const HTML_MAX = 20 * 1024 * 1024;
+async function saveTab(c) {
+  const dir = join(STORE.dir, "saved");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const base = join(dir, c.id);
+  const iso = (s) => new Date(s * 1000).toISOString();
+  const head = (what) =>
+    [
+      `# wsl-cdp: ${what}`,
+      `# tab: ${c.id}${c.rec.relinked ? ` (was ${c.rec.relinked.from} before the browser discarded it)` : ""}`,
+      `# owner: ${c.rec.owner}`,
+      `# address: ${tabs.cleanLine(c.page.url)}`,
+      `# title: ${tabs.cleanLine(c.page.title)}`,
+      `# opened: ${iso(c.rec.opened)}  last used: ${iso(c.rec.used)}  saved: ${iso(clock())}`,
+      `# why: ${c.reason}`,
+      "",
+    ].join("\n");
+  const write = (path, text) => {
+    writeFileSync(path, text, { mode: 0o600 });
+    // Confirm it is all there before anything is closed on the strength of it.
+    if (readFileSync(path, "utf8") !== text) throw new Error(`could not save ${path}`);
+    // Dated by this call's clock, like the notes in closed/, so the prune and
+    // a test's chosen moment agree.
+    const t = clock();
+    utimesSync(path, t, t);
+    return path;
+  };
+  const answers = await probePages(new Map([[c.id, c.page]]), [c.id]);
+  if (answers.get(c.id) === "silent") {
+    // Only a tab still discarded holds nothing to read. One used since the
+    // sweep followed it was shown and answered, and its silence now means
+    // something else: it is kept, as any tab that does not answer is.
+    if (!tabs.stillDiscarded(c.rec)) return null;
+    return {
+      saved: write(
+        `${base}.txt`,
+        `${head("the browser had discarded this tab, so nothing of the page was in memory to save before it was closed")}\n`,
+      ),
+    };
+  }
+  if (answers.get(c.id) !== "answered") return null;
+  let cdp;
+  try {
+    cdp = await connect(c.page.webSocketDebuggerUrl, SAVE_READ_MS);
+  } catch {
+    return null;
+  }
+  try {
+    const read = () => cdp.send("Runtime.evaluate", { expression: "document.body ? document.body.innerText : ''", returnByValue: true }, SAVE_READ_MS);
+    const first = (await read()).result?.value;
+    await new Promise((r) => setTimeout(r, SAVE_GAP_MS));
+    const second = (await read()).result?.value;
+    if (typeof first !== "string" || !first.trim() || first !== second) return null;
+    const out = { saved: write(`${base}.txt`, `${head("saved this tab's text before closing it")}\n${cleanText(first)}\n`) };
+    try {
+      const html = (await cdp.send("Runtime.evaluate", { expression: "document.documentElement.outerHTML", returnByValue: true }, SAVE_READ_MS)).result?.value;
+      if (typeof html === "string" && html.length <= HTML_MAX) out.html = write(`${base}.html`, html);
+    } catch {
+      // The text is what was promised; the HTML is a bonus.
+    }
+    return out;
+  } catch {
+    return null;
+  } finally {
+    cdp.close();
+  }
 }
 
 // jq's @uri, which the CLI used for this before: everything but the
@@ -511,15 +729,18 @@ try {
     await withCdp(a2 || undefined, "drive", async (cdp) => {
       console.log(JSON.stringify(await evaluate(cdp, a1)));
     });
+    startSweep({ onlyIfStore: true });
   } else if (cmd === "text") {
     await withCdp(a1 || undefined, "read", async (cdp) => {
       console.log(cleanText(await evaluate(cdp, "document.body.innerText")));
     });
+    startSweep({ onlyIfStore: true });
   } else if (cmd === "screenshot") {
     if (!a1) throw new Error("usage: wsl-cdp screenshot FILE [TAB_ID]");
     await withCdp(a2 || undefined, "read", async (cdp, t) => {
       console.log(`${a1} (${await capture(cdp, a1)} bytes, tab ${t.id})`);
     });
+    startSweep({ onlyIfStore: true });
   } else if (cmd === "upload") {
     if (!a1 || !a2) throw new Error("usage: wsl-cdp upload FILE SELECTOR [TAB_ID]");
     await withCdp(a3 || undefined, "drive", async (cdp, t) => {
@@ -538,6 +759,7 @@ try {
         return true; })()`);
       console.log(`upload set: ${a1} -> ${a2} (tab ${t.id}); the page's own uploader takes it from here`);
     });
+    startSweep({ onlyIfStore: true });
   } else if (cmd === "open") {
     const url = a1;
     if (!url) throw new Error("usage: wsl-cdp open [--new] URL");
@@ -600,7 +822,7 @@ try {
         // start page is held by the sweep for as long as it is not on a
         // sign-in page, so a redirect there leaves nothing held.
         book(() => STORE.create({ id: t.id, owner: ME.owner, url, held: tabs.matchesHold(url, LASTING) }, NOW));
-        const note = recs ? book(() => tabs.nudge({ recs, pages, owner: ME.owner, url, now: NOW, newId: t.id, globs: GLOBS, signIn: SIGNIN })) : null;
+        const note = recs ? book(() => tabs.nudge({ recs, pages, owner: ME.owner, url, now: NOW, newId: t.id, globs: GLOBS, signIn: SIGNIN, saveIdle: CFG.saveIdle })) : null;
         if (note) console.error(note);
       }
     }
@@ -685,7 +907,7 @@ try {
     const owners = STORE.owners();
     let rows = list.map((p) => {
       const rec = recs.get(p.id);
-      const state = !rec ? "-" : ME && rec.owner === ME.owner ? "mine" : tabs.ownerAlive(owners.get(rec.owner)) ? "live" : "gone";
+      const state = !rec ? "-" : ME && rec.owner === ME.owner ? "mine" : tabs.ownerAlive(owners.get(rec.owner), rec.owner) ? "live" : "gone";
       const kind = !rec ? "-" : tabs.isReleased(rec) ? "released" : tabs.isHeld(rec, p, GLOBS, SIGNIN) ? "held" : rec.ephemeral ? "reading" : rec.driven ? "driven" : rec.read ? "read" : "opened";
       return {
         id: p.id,
@@ -711,7 +933,11 @@ try {
           console.log([r.id, r.owner ? r.owner.slice(0, 8) : "-", r.state, r.kind, age, unused, r.url].join("\t"));
         }
       }
+      // A person reading the long listing is told what the rows with no
+      // record are, on stderr, so the listing itself parses as before.
+      if (long && rows.some((r) => r.owner === null)) console.error(UNRECORDED_HINT);
     }
+    startSweep({ onlyIfStore: true });
   } else if (cmd === "hold") {
     const ids = rest.filter((a) => !a.startsWith("--"));
     if (!ids.length) throw new Error("usage: wsl-cdp hold TAB_ID...");
@@ -769,29 +995,53 @@ try {
     const recs = STORE.load();
     const list = (await getJson("/json/list")).filter((x) => x.type === "page");
     const pages = pageMap(list);
+    // A record whose tab the browser discarded follows the tab to its new id;
+    // only then is anything planned, so the tab is planned under its record.
+    const relinked = await relinkDiscarded({ recs, pages, dry, print });
+    // Only the moved records are read again. The probes take seconds, and a
+    // record an `open` made meanwhile has no place in the list read before
+    // them: reading every record again would drop that one as a closed tab's.
+    for (const { from, to } of relinked.moves) {
+      recs.delete(from);
+      const moved = book(() => STORE.get(to));
+      if (moved) recs.set(to, moved);
+    }
     // Only ask the browser which tabs are showing when there is a record to
     // act on: most sweeps find nothing to do.
     const active = recs.size ? await activePages(list) : new Set();
     // Written before planning; the plan holds these tabs by their address anyway.
     if (!dry) noteConversations(recs, pages);
     const plan = tabs.sweepPlan({ recs, pages, owners: STORE.owners(), now: NOW, cfg: CFG, globs: GLOBS, signIn: SIGNIN, active });
-    if (!dry) for (const id of plan.drop) STORE.drop(id);
+    if (!dry) for (const id of plan.drop) if (!relinked.keep.has(id)) STORE.drop(id);
     let closed = 0;
+    const closedIds = new Set();
+    let saves = 0;
     for (const c of plan.close) {
       if (dry) {
         console.log(["would close", c.id, c.reason, c.page.url].join("\t"));
         continue;
       }
+      if (c.save && saves >= SAVES_PER_SWEEP) continue;
       // Take the tab, then look again: it may have been used, driven, held or
       // had its release taken back since the records were read, or an `open`
       // may be reloading it now.
-      if (!STORE.claim(c.id, NOW)) continue;
+      if (!STORE.claim(c.id, clock())) continue;
       try {
         const unchanged = () => {
           const cur = STORE.get(c.id);
           return Boolean(cur) && cur.used === c.rec.used && cur.driven === c.rec.driven && cur.held === c.rec.held && cur.released === c.rec.released;
         };
         if (!unchanged()) continue;
+        // A held tab is closed for sitting idle only once what it shows is on
+        // disk, and only if nothing used it while that was being written: the
+        // save takes seconds, and the claim stops other verbs from starting on
+        // it only for the moment they check.
+        let keepNote = null;
+        if (c.save) {
+          saves += 1;
+          keepNote = await saveTab(c).catch(() => null);
+          if (!keepNote || !unchanged()) continue;
+        }
         // Two closes rest on the browser as it was when the list was read: a
         // sign-in page may have been signed through since, and the tab is
         // then on the page it was opened for; and a newer released tab may
@@ -819,15 +1069,33 @@ try {
         }
         if (!ok) continue;
         closed += 1;
+        closedIds.add(c.id);
         STORE.drop(c.id);
-        book(() => bury(c.id, { id: c.id, url: c.rec.url, reason: c.reason }));
-        book(() => STORE.log(tabs.logLine("closed", { id: c.id, owner: c.rec.owner, reason: c.reason, url: c.page.url, title: c.page.title })));
-        if (print) console.log(["closed", c.id, c.reason, c.page.url].join("\t"));
+        // Where the page went, and for a saved one where its text is: the
+        // address shown last, since a chat's opened address is its start page.
+        const url = c.save ? c.page.url : c.rec.url;
+        book(() => bury(c.id, { id: c.id, url, reason: c.reason, ...(keepNote || {}) }));
+        const reason = keepNote ? `${c.reason}: ${keepNote.saved}` : c.reason;
+        book(() => STORE.log(tabs.logLine("closed", { id: c.id, owner: c.rec.owner, reason, url: c.page.url, title: c.page.title })));
+        if (print) console.log(["closed", c.id, reason, c.page.url].join("\t"));
       } finally {
         STORE.release(c.id);
       }
     }
-    book(pruneBuried);
+    if (!dry) {
+      // What this sweep saw, for the next one to match discarded tabs against:
+      // the pages listed, less the ones it closed, which the next sweep would
+      // otherwise count as gone at their address. A page whose group could not
+      // be settled now is left out, so the next sweep can still take it for the
+      // tab it may be, and that group's record keeps its entry from the last
+      // look, so the next sweep can still match it.
+      const seen = {};
+      for (const p of list) if (!relinked.hide.has(p.id) && !closedIds.has(p.id)) seen[p.id] = { url: p.url, title: p.title || "" };
+      for (const [id, entry] of relinked.carry) if (entry) seen[id] = entry;
+      book(() => STORE.writeLook({ at: NOW, pages: seen }));
+      book(() => pruneOld(buriedDir(), 7 * 86400));
+      book(() => pruneOld(join(STORE.dir, "saved"), SAVED_KEEP_S));
+    }
     if (print) {
       const recorded = recs.size - plan.drop.length;
       const left = recorded - (dry ? plan.close.length : closed);
@@ -836,10 +1104,13 @@ try {
         `wsl-cdp: ${dry ? `would close ${plan.close.length}` : `closed ${closed}`} of ${recorded} recorded tab${recorded === 1 ? "" : "s"}; ` +
           `${left} recorded and ${unrecorded} unrecorded tab${unrecorded === 1 ? "" : "s"} ${dry ? "would stay" : "stay"} open`,
       );
+      if (relinked.moved) console.error(`wsl-cdp: followed ${relinked.moved} tab${relinked.moved === 1 ? "" : "s"} the browser discarded to ${relinked.moved === 1 ? "its" : "their"} new id`);
+      if (unrecorded) console.error(UNRECORDED_HINT);
       if (plan.kept.heldGone) {
-        console.error(
-          `wsl-cdp: ${plan.kept.heldGone} of the held tabs belong to sessions that are gone. Nothing closes a held tab automatically: list them with wsl-cdp tabs --long`,
-        );
+        const how = CFG.saveIdle > 0
+          ? `A held tab closes only once unused for ${tabs.fmtAge(CFG.saveIdle)} (WSL_CDP_TAB_SAVE_IDLE), with its text saved first`
+          : "Nothing closes a held tab automatically unless WSL_CDP_TAB_SAVE_IDLE is set";
+        console.error(`wsl-cdp: ${plan.kept.heldGone} of the held tabs belong to sessions that are gone. ${how}: list them with wsl-cdp tabs --long`);
       }
     }
   } else {

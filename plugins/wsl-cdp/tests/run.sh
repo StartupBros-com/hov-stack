@@ -34,6 +34,7 @@ if command -v node >/dev/null 2>&1 && [ -f ./drive.test.mjs ]; then
   if [ "${nv:-0}" -ge 22 ] 2>/dev/null; then
     run "drive.test.mjs" node --test ./drive.test.mjs
     run "tabs.test.mjs" node --test ./tabs.test.mjs
+    run "discard.test.mjs" node --test ./discard.test.mjs
   else
     printf '\n(skip drive.test.mjs: node >=22 required, found %s)\n' "${nv:-none}"
   fi

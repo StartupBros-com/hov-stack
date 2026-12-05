@@ -53,7 +53,8 @@ port="$(cat "$t/port")"
 NOW=1800000000
 cli() { # seconds-from-NOW args...
   local at="$1"; shift
-  env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID WSL_CDP_PORT="$port" WSL_CDP_STATE="$t/state" \
+  env -u CLAUDE_CODE_SESSION_ID -u CLAUDE_PID -u WSL_CDP_TAB_SAVE_IDLE -u WSL_CDP_TAB_HOLD -u WSL_CDP_TAB_SIGNIN \
+    WSL_CDP_SESSIONS_DIR= WSL_CDP_PORT="$port" WSL_CDP_STATE="$t/state" \
     WSL_CDP_OWNER=sess-sh WSL_CDP_OWNER_PID=$$ WSL_CDP_TAB_SWEEP=0 WSL_CDP_TAB_NOW=$((NOW + at)) "$CLI" "$@"
 }
 count() { cli 0 tabs | wc -l | tr -d ' '; }
