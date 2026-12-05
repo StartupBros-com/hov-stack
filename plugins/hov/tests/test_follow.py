@@ -17,7 +17,6 @@ import shlex
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -78,7 +77,7 @@ class Layout:
 
     def hov(self, *args, script: Path = HOV, stdin: str | None = None, **env) -> subprocess.CompletedProcess:
         (self.root / "agents.json").write_text("[]")
-        return subprocess.run([PY, "-I", str(script), *args], input=stdin, capture_output=True, text=True,
+        return subprocess.run([PY, "-I", str(script), *args], check=False, input=stdin, capture_output=True, text=True,
                               env=self.env(**env), timeout=60)
 
     def log(self) -> str:
@@ -249,9 +248,10 @@ class FollowCase(unittest.TestCase):
 
     def test_no_error_escapes_the_check(self):
         mod = load_hov()
-        with mock.patch.dict(os.environ, self.t.env(HOV_BIN_LINK=""), clear=True):
-            with mock.patch.object(mod, "bin_link", side_effect=RuntimeError("Could not determine home directory.")):
-                self.assertIsNone(mod.follow_install())
+        env = mock.patch.dict(os.environ, self.t.env(HOV_BIN_LINK=""), clear=True)
+        no_home = mock.patch.object(mod, "bin_link", side_effect=RuntimeError("Could not determine home directory."))
+        with env, no_home:
+            self.assertIsNone(mod.follow_install())
         self.assertIn("bin-link-follow-failed err=RuntimeError", self.t.log())
 
 
