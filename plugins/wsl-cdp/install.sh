@@ -5,6 +5,8 @@
 #
 # Flags (pass after `bash -s --`):
 #   --force      skip the "already installed" note (install always overwrites in place)
+#   --if-older   install only when the runtime is missing or older than the VERSION
+#                beside this installer; never replace a newer one (the plugin's check)
 #   --quiet      errors only
 #   --uninstall  remove installed files and symlink
 # Env: WSL_CDP_REF=<branch|tag|sha> (default main; release tags look like wsl-cdp--v0.3.7), HTTPS_PROXY/HTTP_PROXY honored.
@@ -29,9 +31,9 @@ FILES=(wsl-cdp wsl-cdp-forward.py wsl-cdp-drive.mjs wsl-cdp-setup.ps1)
 # without it; a driver from an earlier tag (WSL_CDP_REF) has no such file.
 TABS=wsl-cdp-tabs.mjs
 needs_tabs() { grep -q "$TABS" "$1/wsl-cdp-drive.mjs"; }
-FORCE=0 QUIET=0 UNINSTALL=0
+FORCE=0 QUIET=0 UNINSTALL=0 IF_OLDER=0
 for a in "$@"; do case "$a" in
-  --force) FORCE=1 ;; --quiet) QUIET=1 ;; --uninstall) UNINSTALL=1 ;;
+  --force) FORCE=1 ;; --quiet) QUIET=1 ;; --uninstall) UNINSTALL=1 ;; --if-older) IF_OLDER=1 ;;
   *) echo "unknown flag: $a (see header for flags)" >&2; exit 2 ;;
 esac; done
 
@@ -53,6 +55,29 @@ if [ "$UNINSTALL" = 1 ]; then
   info "  Remove-NetFirewallRule -DisplayName 'wsl-cdp bridge*'   (wildcard: rules are port-scoped)"
   info "  and the agent profile dir %USERPROFILE%\\.wsl-cdp"
   exit 0
+fi
+
+# --if-older: the plugin runs this on every load. A runtime that is already there is
+# kept unless it is older than the plugin's files, so a plugin update reaches a machine
+# that installed an earlier runtime. Sessions on different plugin versions share the one
+# runtime, so an older plugin never replaces a newer runtime. A runtime that cannot say
+# its version (missing, before 0.4.0, or "unknown") is installed over.
+is_version() { [[ "$1" =~ ^[0-9]+(\.[0-9]+)*$ ]]; }
+if [ "$IF_OLDER" = 1 ]; then
+  want="$(tr -d '[:space:]' <"$(dirname "${BASH_SOURCE[0]:-/dev/null}")/VERSION" 2>/dev/null || true)"
+  have="$("$BIN/wsl-cdp" version 2>/dev/null | tr -d '[:space:]' || true)"
+  is_version "$have" || have=""
+  if ! is_version "$want"; then
+    # Nothing beside this installer to compare with (piped from curl): keep any runtime.
+    [ -n "$have" ] && exit 0
+  elif [ -n "$have" ]; then
+    newest="$(printf '%s\n%s\n' "$have" "$want" | sort -V | tail -n 1)"
+    if [ "$newest" = "$have" ]; then
+      [ "$have" = "$want" ] || info "runtime $have is newer than this plugin's $want; left as it is"
+      exit 0
+    fi
+  fi
+  info "runtime ${have:-not installed or of unknown version} -> ${want:-current}: installing"
 fi
 
 # Preflight. WSL2 is the tool's platform, so non-WSL is a hard stop, not a warn.

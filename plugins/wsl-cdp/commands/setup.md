@@ -5,7 +5,7 @@ description: Guided one-time wsl-cdp setup — install, the elevated Windows ste
 Walk the user through first-time wsl-cdp setup. They should be at the machine: one UAC click and the first site logins are theirs. Narrate each step before you run it. If this text and the installed `wsl-cdp --help` disagree (plugin-cache lag), the installed CLI wins.
 
 1. **Route check.** `grep -qi microsoft /proc/version` — if not WSL2, stop: they should use the official Claude in Chrome extension instead, and this setup does not apply.
-2. **Install.** `command -v wsl-cdp || bash "${CLAUDE_PLUGIN_ROOT}/install.sh"` — then `wsl-cdp doctor` to show the baseline (expect FAILs before the Windows step; that is normal).
+2. **Install.** `bash "${CLAUDE_PLUGIN_ROOT}/install.sh" --if-older` (installs when wsl-cdp is missing or older than this plugin, never over a newer one) — then `wsl-cdp doctor` to show the baseline (expect FAILs before the Windows step; that is normal).
 3. **Elevated Windows half.** Tell the user a UAC prompt is about to appear on their Windows desktop, then run `wsl-cdp setup-windows`. It is idempotent and scoped: one portproxy rule, one firewall rule limited to the WSL subnet. If the poll times out because they were away, give them the printed manual command and wait.
 4. **Choose the agent browser.** Run `wsl-cdp browsers --json`. The choice matters because the FIRST launch binds the agent profile to a vendor (recorded next to the profile; switching later means logging into every site again). Route on what you see:
    - The command errors instead of printing JSON (Windows username undetected, interop down): run `wsl-cdp doctor`, set `WSL_CDP_WINUSER`, retry.

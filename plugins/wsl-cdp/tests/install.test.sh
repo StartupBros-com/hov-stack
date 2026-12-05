@@ -91,4 +91,42 @@ else
   _no "the installed driver can load the module it imports"
 fi
 
+echo "install.sh --if-older: the plugin's check on every load"
+# A copy of the plugin, so its VERSION can be set without touching the repo's.
+plug="$t/plug"
+mkdir -p "$plug"
+for f in install.sh wsl-cdp wsl-cdp-forward.py wsl-cdp-drive.mjs wsl-cdp-setup.ps1 wsl-cdp-tabs.mjs; do cp "$HERE/$f" "$plug/$f"; done
+echo 0.9.0 >"$plug/VERSION"
+if_older(){ # home [extra flags]: prints the installer's output; MV_LOG records what landed
+  local home="$1"; shift
+  : >"$t/mv.log"
+  env MV_LOG="$t/mv.log" HOME="$home" PATH="$t/bin:$PATH" WSL_CDP_PROC_VERSION="$t/proc-version" NO_COLOR=1 \
+    bash "$plug/install.sh" --if-older "$@" 2>&1
+}
+h="$t/home-if-older"
+rt="$h/.local/share/wsl-cdp"
+if_older "$h" --quiet >/dev/null
+assert_eq "no runtime: it installs" 0.9.0 "$("$h/.local/bin/wsl-cdp" version)"
+out="$(if_older "$h")"
+assert_eq "the same version: nothing lands" "" "$(cat "$t/mv.log")"
+assert_eq "the same version: nothing is printed" "" "$out"
+echo 0.4.0 >"$rt/VERSION"
+if_older "$h" --quiet >/dev/null
+assert_eq "an older runtime is replaced" 0.9.0 "$("$h/.local/bin/wsl-cdp" version)"
+echo 0.10.0 >"$rt/VERSION"
+out="$(if_older "$h")"
+assert_eq "a newer runtime (0.10.0 against 0.9.0, compared as versions) is kept" 0.10.0 "$("$h/.local/bin/wsl-cdp" version)"
+assert_eq "a newer runtime: nothing lands" "" "$(cat "$t/mv.log")"
+assert_contains "a newer runtime: it says why it left it" "$out" "runtime 0.10.0 is newer than this plugin's 0.9.0"
+rm -f "$rt/VERSION"
+if_older "$h" --quiet >/dev/null
+assert_eq "a runtime that reports unknown is replaced" 0.9.0 "$("$h/.local/bin/wsl-cdp" version)"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "usage: wsl-cdp up|open|eval" >&2; exit 2' >"$rt/wsl-cdp"
+if_older "$h" --quiet >/dev/null
+assert_eq "a runtime with no version command (before 0.4.0) is replaced" 0.9.0 "$("$h/.local/bin/wsl-cdp" version)"
+rm -f "$plug/VERSION"
+echo 0.4.0 >"$rt/VERSION"
+if_older "$h" --quiet >/dev/null
+assert_eq "no VERSION beside the installer: a working runtime is kept" 0.4.0 "$("$h/.local/bin/wsl-cdp" version)"
+
 t_summary

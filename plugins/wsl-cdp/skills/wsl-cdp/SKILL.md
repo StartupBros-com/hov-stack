@@ -12,13 +12,13 @@ If this document and the installed `wsl-cdp --help` disagree (plugin-cache lag),
 1. Confirm WSL2: `grep -qi microsoft /proc/version`. If that fails you are NOT in WSL — stop and use the official Claude in Chrome extension instead (`claude --chrome`); this tool is pointless there.
 2. If the task does not need the user's logins or a real rendered page (plain fetching, testing your own app), use headless Playwright inside WSL instead. This bridge is for what only a real, authenticated browser can do.
 
-## Install (once per machine)
+## Install or update
 
 ```bash
-wsl-cdp version >/dev/null 2>&1 || bash "${CLAUDE_PLUGIN_ROOT}/install.sh"
+bash "${CLAUDE_PLUGIN_ROOT}/install.sh" --if-older
 ```
 
-The check fails when wsl-cdp is missing and when the installed copy predates 0.4.0, which has no `version` command and none of the tab commands below. The installer detects that the scripts sit next to it and installs from local files (no network) to `~/.local/share/wsl-cdp`, with the `wsl-cdp` entry point symlinked into `~/.local/bin`.
+Run it each time you load this skill: it is silent and installs nothing when the runtime is current. It installs when wsl-cdp is missing, cannot report its version, or is older than this plugin, so a plugin update reaches a machine with an earlier runtime (an older runtime has no `release`, for one). It never replaces a newer runtime. The installer detects that the scripts sit next to it and installs from local files (no network) to `~/.local/share/wsl-cdp`, with the `wsl-cdp` entry point symlinked into `~/.local/bin`.
 
 ## First-time setup (human must be present)
 
