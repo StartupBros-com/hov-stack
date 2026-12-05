@@ -60,6 +60,9 @@ test('the list: items 1 to 5 as they were, item 6 keeps the session\'s own decis
   // sentence after it closes that reading.
   assert.match(six, /Only two things go under item 2: the user's own words, and a plan or choice of yours the user approved, next to the words that approved it\. Nothing the user instructed or approved goes under the heading, even when the approval was a blanket "proceed"\. A project rule or a tool's refusal is named as that;/);
   assert.match(six, /any other limit on the work \(yours, a helper's, a reviewer's, an outside note's\) goes here\./);
+  // A self-set resource limit carried with no measurement read as a standing
+  // rule in later windows, so it rides only beside the job's own figure.
+  assert.match(six, /goes here\. A limit on resources \(memory, cores, disk, time, money\) goes here only beside the figure measured from the job itself that set it \(its peak memory, its run time\), never the machine's free space at the time; a limit with no such figure is dropped\. A caution/);
   // Without this sentence the line would mark safety cautions as open to change.
   assert.match(six, /A caution about a destructive, irreversible or outward-facing step, or about a secret, keeps its force whoever wrote it: mark it "caution, in force"\.$/);
 });
