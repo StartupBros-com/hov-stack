@@ -18,7 +18,7 @@ model ran. Workflow stage tiers moved to `plugins/hov-stack/skills/agent-swarm/S
 - **2026-07-23 ccflare forensics** — the haiku-pin-ran-sonnet effect is
   CLIENT-side: Claude Code resolves Workflow `agent()` pins against
   `CLAUDE_CODE_SUBAGENT_MODEL` before any request is built (a haiku pin was not
-  honored). ccflare performs no model rewriting on anthropic-native accounts —
+  honored). HoV Router performs no model rewriting on anthropic-native accounts —
   its modelMappings exist only on non-Anthropic accounts (codex/grok/<mac-host>).
 - Standing consequence: when the tier matters, check the run's *reported* model;
   never assume one from config or prose.

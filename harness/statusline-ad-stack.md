@@ -22,7 +22,7 @@ independent historical observations:
   in the transcript, displayed when it differs from the requested model. Its age
   comes from that record's timestamp. A new user turn does not make it current.
 - **last session route:** the account most recently associated with the session
-  when better-ccflare recorded response forwarding (normally at entry into
+  when HoV Router recorded response forwarding (normally at entry into
   `forwardToClient`, also on direct terminal forwarding). This is neither
   dispatch-start nor proof of successful stream completion. Subagents share the
   session ID, so this account need not correspond to the last main-chain reply.
