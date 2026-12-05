@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -111,15 +112,55 @@ def installed_script(target: str) -> str | None:
 
 
 _follow_failed: set = set()  # failures already logged by this process, so a link that looks every 30 s logs one
+_exchange_fn: list = []  # the loaded swap call, or [None] when this host has none
+
+
+def exchange(a: Path, b: Path) -> None:
+    """Swap the names `a` and `b` in one step, so each now names what the other did: renameat2(RENAME_EXCHANGE) on
+    Linux, renamex_np(RENAME_SWAP) on macOS (flag 2 in both: linux/fs.h, sys/stdio.h). Raises OSError when the swap
+    did not happen, including a host or filesystem without it; nothing falls back to a plain rename, which would
+    destroy whatever another writer just put at `b`."""
+    if not _exchange_fn:
+        fn = None
+        try:
+            import ctypes
+            import ctypes.util
+            if sys.platform == "darwin":
+                libc = ctypes.CDLL(ctypes.util.find_library("c") or "/usr/lib/libSystem.B.dylib", use_errno=True)
+                f = libc.renamex_np
+                f.argtypes, f.restype = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint], ctypes.c_int
+                fn = (ctypes, lambda x, y: f(x, y, 2))
+            elif sys.platform.startswith("linux"):
+                libc = ctypes.CDLL(None, use_errno=True)
+                f = libc.renameat2
+                f.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+                f.restype = ctypes.c_int
+                fn = (ctypes, lambda x, y: f(-100, x, -100, y, 2))  # AT_FDCWD, RENAME_EXCHANGE
+        except (ImportError, OSError, AttributeError):
+            fn = None
+        _exchange_fn.append(fn)
+    fn = _exchange_fn[0]
+    if fn is None:
+        raise OSError(errno.ENOSYS, "this host has no atomic rename-exchange")
+    ctypes, call = fn
+    if call(os.fsencode(a), os.fsencode(b)) != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
 
 
 def follow_install() -> str | None:
     """Point the link (bin_link) at the installed copy when it leads into another version folder of a marketplace
     install of hov (installed_script); returns the new target when it moved the link. A regular file, a missing path
-    and a link that leads anywhere else (a checkout, a copy, another plugin) are left as they are. The swap renames a
-    new link over the old, so a process starting through the path finds the old target or the new one, never neither.
-    A link started through the path picks the change up at its next looks (ScriptWatch), as it does a hand-made one.
-    It runs before commands, in a hook and on every look of a long-lived link, so nothing it meets may raise."""
+    and a link that leads anywhere else (a checkout, a copy, another plugin) are left as they are.
+
+    The move swaps a new link with the old in one step (exchange), so a process starting through the path finds the
+    old target or the new one, never neither, and then reads what the swap took out. The old link: it is removed. A
+    link whose text is exactly the one hov writes for the new copy: another hov got there first, and that is a success
+    too. Anything else (a file, or a link another writer put at the path after hov read it, however it is spelled): it
+    is swapped back and kept, so nothing is overwritten; the path leads to the new copy only for the moment between
+    the two swaps. Where the host cannot swap in one step the link is left as it is, never replaced by a plain rename. A link started through the path picks the change up at its
+    next looks (ScriptWatch), as it does a hand-made one. It runs before commands, in a hook and on every look of a
+    long-lived link, so nothing it meets may raise."""
     try:
         link = bin_link()
         if link is None:
@@ -132,21 +173,62 @@ def follow_install() -> str | None:
         new = installed_script(target)
         if new is None:
             return None
+
+        def failed(why: str) -> None:
+            if (str(link), target) not in _follow_failed:
+                _follow_failed.add((str(link), target))
+                log(f"bin-link-follow-failed link={link} from={target} to={new} err={why}")
+
+        def remove_own(path: Path) -> None:
+            """Remove `path` only while it is hov's own new link: never a name hov cannot identify."""
+            with contextlib.suppress(OSError):
+                if os.readlink(path) == new:
+                    os.unlink(path)
+
         tmp = link.with_name(f".{link.name}.{os.getpid()}.{time.monotonic_ns()}")
         try:
             os.symlink(new, tmp)
-            if os.readlink(link) != written:
-                raise OSError("the link changed while hov was replacing it")
-            os.replace(tmp, link)
         except OSError as e:
+            failed(str(e))
+            return None
+        try:
+            now = os.readlink(link)
+            if now != written:
+                if now == new:  # the exact text hov writes; any other spelling may lead elsewhere
+                    remove_own(tmp)  # another hov process moved it first
+                    return new
+                raise OSError("the link changed while hov was replacing it")
+            exchange(tmp, link)
+        except OSError as e:
+            remove_own(tmp)
+            failed(str(e))
+            return None
+        try:
+            back = os.readlink(tmp)
+        except OSError:
+            back = None  # a file or a folder: whatever it is, it is not hov's to drop
+        if back == written:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
-            if (str(link), target) not in _follow_failed:
-                _follow_failed.add((str(link), target))
-                log(f"bin-link-follow-failed link={link} from={target} to={new} err={e}")
+            log(f"bin-link-follow link={link} from={target} to={new}")
+            return new
+        if back == new:  # exact text only: a path like <new>/scripts/x/../hov can resolve elsewhere
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)  # another hov process moved it first
+            return new
+        try:
+            exchange(tmp, link)
+        except OSError as e:
+            failed(f"swap-back failed ({e}); what was at the link is now at {tmp}")
             return None
-        log(f"bin-link-follow link={link} from={target} to={new}")
-        return new
+        remove_own(tmp)
+        if os.path.lexists(tmp):  # a second writer changed the path between hov's two swaps: both changes are kept
+            log(f"bin-link-follow-kept link={link}: it changed twice while hov was moving it; the first change is "
+                f"back at the link and the second is at {tmp}")
+        elif (str(link), target, "kept") not in _follow_failed:
+            _follow_failed.add((str(link), target, "kept"))
+            log(f"bin-link-follow-kept link={link}: it changed while hov was moving it, so hov put it back as it found it")
+        return None
     except Exception as e:  # a home that cannot be found, a record nested past the parser's depth
         if type(e).__name__ not in _follow_failed:
             _follow_failed.add(type(e).__name__)
