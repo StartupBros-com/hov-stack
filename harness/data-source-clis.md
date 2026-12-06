@@ -35,6 +35,9 @@ require a map.
   `config/resend-bws-bindings.example.json`. This tree holds no bindings file.
   A missing file or an unbound record is `credential_unbound` (exit 3);
   a malformed file is `bindings_invalid` (exit 2).
+- `vastai` reads an optional exact-record binding from `VASTAI_BWS_BINDINGS_FILE`,
+  else `vastai-bws-bindings.json` in the overlay; see
+  `config/vastai-bws-bindings.example.json`. Without one it lists the bws project.
 - `supabase-api PROJECT` takes a 20-letter ref or an alias from the project map
   `supabase-projects.json`, overridden by `SUPABASE_API_PROJECTS_FILE`; see
   `config/supabase-projects.example.json`.
@@ -1043,8 +1046,27 @@ Rules that bite on the first call:
 - **Credential:** env `VAST_API_KEY` → bws `VAST_API_KEY` → `~/.secrets`.
   `vastai --where` names the source and never the value. Exit 4: nothing
   found (seed with the account's secrets helper).
-  Exit 5: bws failed or hung (retry, never re-seed). Exit 3: venv missing, the
-  two recreate commands were printed. Exit 2: refused, reason on stderr.
+  Exit 5: bws failed, hung or stayed rate limited (retry, never re-seed). Exit
+  3: venv missing, the two recreate commands were printed. Exit 2: refused,
+  reason on stderr.
+- **bws rate limit.** bws answers a burst of parallel calls on one token with
+  `429 Too Many Requests` ("Slow down! … Try again in 1s"). Measured
+  2026-12-05: 18 of 24 parallel `bws secret list` calls refused, 0 of 24
+  parallel `bws secret get` calls. That day twelve `vastai` calls from parallel
+  campaign agents ended in exit 5 after two attempts 2 s apart. The wrapper now
+  retries a 429 with jittered exponential backoff (six calls, about 23 s of
+  waiting on average and 35 s at most) and says "rate limited (429)" when it
+  gives up; other bws failures are
+  retried once, as before. Its exit-5 message is its own classification and
+  never relays bws's stderr.
+- **Exact-record binding (optional).** With `vastai-bws-bindings.json` in the
+  overlay (or `VASTAI_BWS_BINDINGS_FILE`; shape in
+  `config/vastai-bws-bindings.example.json`) the wrapper reads the key with
+  one `bws secret get <id>`, checks the record's id, key and project, and
+  never lists the project, which reads every value in it. A bound get that
+  stays rate limited or hangs is exit 5 with no list; any other bound-get
+  failure, or a file that does not bind `VAST_API_KEY`, warns naming the file
+  and lists the project instead.
 - **Refused by the wrapper:** `set api-key` (plaintext key file), `--api-key`
   (key in argv), `--explain` and `--curl` (both print the full key), a
   non-loopback `--url` or `VAST_URL` (sends the key to that host), `update`
@@ -1056,6 +1078,19 @@ Rules that bite on the first call:
   read, misc (offer search). No user write (cannot mint keys or account ssh
   keys), no billing write (cannot move credit). Every write it can do is an
   instance operation; the blast radius is instances and what they cost.
+- **Sandboxes need a VM offer.** A standard instance is a Docker container
+  with no user namespaces and no systemd, so `bwrap`, `unshare -U` and
+  `systemd-run --user` fail there. Search with `vms_enabled=True` and rent the
+  vendor's KVM image by its fully qualified name, `--image
+  docker.io/vastai/kvm:ubuntu_terminal`. Campaign observations, not vendor
+  guarantees: a campaign status line from 2026-11-26 records vast running the
+  kvm image as a plain container until the name was fully qualified (two
+  instances destroyed first). On 2026-12-05 one VM took 3-6 minutes after
+  `actual_status` read `running` before `vast-ssh <id> -- true` answered, so
+  keep polling through the connection refusals; Ubuntu 22.04's bubblewrap
+  0.6.1 lacks `--size`, so that campaign built 0.10.0 from source; and the VM
+  (30 vCPU, about $0.37/h with a 100 GB disk) ran a real `bwrap --unshare-all`
+  sandbox under a systemd user scope for scored jobs.
 - **`ssh-url`** ignores `--raw`, prints `ssh://root@HOST:PORT`, and can cache a
   `-1` port if asked before the instance has one. `vast-ssh` accepts only a
   proper URL line and keeps a per-instance known_hosts file under

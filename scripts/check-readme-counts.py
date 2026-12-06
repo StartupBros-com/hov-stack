@@ -76,6 +76,7 @@ OVERLAY_FILES = {
     "stripe-accounts.json": "an overlay file; config/stripe-accounts.example.json shows its shape",
     "supabase-projects.json": "an overlay file; config/supabase-projects.example.json shows its shape",
     "migration-targets.json": "an overlay file; config/migration-targets.example.json shows its shape",
+    "vastai-bws-bindings.json": "an overlay file; config/vastai-bws-bindings.example.json shows its shape",
     "repo-routes.json": "an overlay file that replaces the tracked placeholder",
 }
 # A backticked name with no slash that reads as a file: a dotfile or a name with an extension.

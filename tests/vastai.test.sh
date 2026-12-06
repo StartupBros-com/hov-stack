@@ -14,9 +14,17 @@
 # through; a plaintext key file draws a warning; a missing venv is exit 3 with
 # the recreate commands; nothing found is exit 4; a failing or hung bws is exit
 # 5 (never the exit-4 "missing", whose fix would re-seed a key that may still
-# exist). Planted negatives: the fake venv binary records what it received, so
-# a wrapper that leaked the key into argv, or forwarded the test-only
-# VASTAI_BWS_TIMEOUT_SECONDS, fails here.
+# exist). A bws answer of 429 Too Many Requests is retried with jittered
+# backoff, six calls in all, then exit 5 naming the rate limit; any other bws
+# failure is retried once. With an exact-record binding (vastai-bws-bindings.json
+# in the overlay, or VASTAI_BWS_BINDINGS_FILE) the wrapper runs one `bws secret
+# get <id>` and checks the record's id, key and project; a bound get that is
+# rate limited is exit 5 with no list call, and any other bound-get failure or a
+# malformed binding warns naming the file and falls back to listing the project.
+# Planted negatives: the fake venv binary records what it received, so a
+# wrapper that leaked the key into argv, or forwarded the test-only
+# VASTAI_BWS_TIMEOUT_SECONDS or VASTAI_BWS_BACKOFF_SECONDS, fails here; the
+# fake bws's rate-limit stderr carries a planted key that must never be relayed.
 #
 # vast-ssh contract: resolves ssh://user@host:port through the sibling wrapper,
 # execs ssh with the agent key, BatchMode, a per-instance known_hosts file and
@@ -34,6 +42,7 @@ VSSH="$REPO/bin/vast-ssh"
 TMP=$(mktemp -d /tmp/vastai-test.XXXXXX) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 unset VAST_API_KEY VASTAI_VENV VAST_SSH_KEY VASTAI_BWS_TIMEOUT_SECONDS VAST_URL XDG_CONFIG_HOME VASTAI_NO_UPDATE_CHECK
+unset VASTAI_BWS_BACKOFF_SECONDS VASTAI_BWS_BINDINGS_FILE HOV_STACK_OVERLAY
 
 pass=0 fail=0
 ok() { pass=$((pass + 1)); }
@@ -71,6 +80,9 @@ ENV_KEY=envkey00000000000000000000000000000000000000000000000000000001
 BWS_KEY=bwskey00000000000000000000000000000000000000000000000000000002
 FILE_KEY=filekey0000000000000000000000000000000000000000000000000000003
 INSTANCE_KEY=instkey0000000000000000000000000000000000000000000000000004
+PLANTED_KEY=plantedkey00000000000000000000000000000000000000000000000005
+BIND_ID=00000000-0000-4000-8000-0000000000a1
+BIND_PROJECT=00000000-0000-4000-8000-0000000000b2
 
 # Fake vendor binary: records argv and the environment it received (the key is
 # a fixture value, so printing it here is safe). Scenario cases mirror the real
@@ -82,6 +94,7 @@ cat >"$VENV/bin/vastai" <<EOF
   printf 'argv:%s\n' "\$*"
   printf 'env_key:%s\n' "\${VAST_API_KEY:-absent}"
   printf 'timeout_env:%s\n' "\${VASTAI_BWS_TIMEOUT_SECONDS:-absent}"
+  printf 'backoff_env:%s\n' "\${VASTAI_BWS_BACKOFF_SECONDS:-absent}"
   printf 'url_env:%s\n' "\${VAST_URL:-absent}"
   printf 'noupdate_env:%s\n' "\${VASTAI_NO_UPDATE_CHECK:-absent}"
 } | tee -a "$VENDOR_LOG" >&2
@@ -153,6 +166,42 @@ EOF
   chmod +x "$FAKEBIN/bws"
 }
 
+# Scripted bws: the first $1 calls answer with bws 2.1.0's rate-limit error,
+# whose stderr here also carries a planted key the wrapper must never relay.
+# Later `secret list` calls answer the project listing; later `secret get`
+# calls answer per $2: ok (the bound record), wrong-project (the record's
+# projectId differs from the binding's) or missing (bws's error for an id it
+# cannot find).
+make_bws_scripted() {
+  cat >"$FAKEBIN/bws" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$CALLS"
+n=\$(wc -l <"$CALLS")
+if [ "\$n" -le $1 ]; then
+  printf 'Error: \n   0: Received error message from server: [429 Too Many Requests] {"object":"error","message":"Slow down! Too many requests. Try again in 1s.","echo":"%s"}\n' "$PLANTED_KEY" >&2
+  exit 1
+fi
+case "\$4" in
+  list) printf '[{"key": "VAST_API_KEY", "value": "%s"}]\n' "$BWS_KEY" ;;
+  get)
+    case "$2" in
+      ok) printf '{"id": "%s", "key": "VAST_API_KEY", "projectId": "%s", "value": "%s"}\n' "\$5" "$BIND_PROJECT" "$BWS_KEY" ;;
+      wrong-project) printf '{"id": "%s", "key": "VAST_API_KEY", "projectId": "other-project", "value": "%s"}\n' "\$5" "$BWS_KEY" ;;
+      missing) echo 'Error: 0: Resource not found.' >&2; exit 1 ;;
+    esac ;;
+esac
+EOF
+  chmod +x "$FAKEBIN/bws"
+}
+
+write_binding() {
+  # $1 = path (default: the overlay's vastai-bws-bindings.json under the scratch HOME).
+  local path=${1:-$HOMEDIR/.config/hov-stack/vastai-bws-bindings.json}
+  mkdir -p "$(dirname "$path")"
+  printf '{"project_id": "%s", "records": {"VAST_API_KEY": {"id": "%s", "key": "VAST_API_KEY"}}}\n' \
+    "$BIND_PROJECT" "$BIND_ID" >"$path"
+}
+
 make_bws_sleep() {
   cat >"$FAKEBIN/bws" <<EOF
 #!/usr/bin/env bash
@@ -166,6 +215,12 @@ EOF
 run_wrap() {
   # Remaining args = argv for the wrapper. Sets $OUT (stdout+stderr), $ST.
   OUT=$(HOME="$HOMEDIR" PATH="$BASE_PATH" VASTAI_VENV="$VENV" timeout 20 "$WRAP" "$@" 2>&1)
+  ST=$?
+}
+
+run_wrap_fast() {
+  # run_wrap with the rate-limit backoff scaled down, so six attempts take well under a second.
+  OUT=$(HOME="$HOMEDIR" PATH="$BASE_PATH" VASTAI_VENV="$VENV" VASTAI_BWS_BACKOFF_SECONDS=0.01 timeout 20 "$WRAP" "$@" 2>&1)
   ST=$?
 }
 
@@ -241,6 +296,71 @@ ST=$?
 status_is "$ST" 5 "where/bws-hang is exit 5"
 contains "$OUT" "did not respond within 1s" "where/bws-hang names the bound"
 
+# bws rate limit: jittered backoff, never the planted stderr.
+# 2026-12-05: 18 of 24 parallel `bws secret list` calls answered 429 and a
+# vastai call failed with exit 5 after two fast attempts. Default backoff here.
+reset_home; configure_bws_files; make_bws_scripted 2 ok
+run_wrap --where
+status_is "$ST" 0 "rate-limit/recovers exit"
+equals "$OUT" "bws:VAST_API_KEY" "rate-limit/recovers prints the source only"
+equals "$(wc -l <"$CALLS" | tr -d ' ')" 3 "rate-limit/recovers on the third call"
+omits "$OUT" "$PLANTED_KEY" "rate-limit/recovers never relays bws stderr"
+
+reset_home; configure_bws_files; make_bws_scripted 99 ok
+run_wrap_fast --where
+status_is "$ST" 5 "rate-limit/exhausted is exit 5"
+contains "$OUT" "rate limited (429)" "rate-limit/exhausted names the rate limit"
+contains "$OUT" "do not re-seed" "rate-limit/exhausted warns against re-seeding"
+equals "$(wc -l <"$CALLS" | tr -d ' ')" 6 "rate-limit/exhausted stops after six calls"
+omits "$OUT" "$PLANTED_KEY" "rate-limit/exhausted never relays bws stderr"
+omits "$OUT" "Slow down" "rate-limit/exhausted prints its own classification, not bws's text"
+
+# Exact-record binding: one `bws secret get`, identity-checked.
+reset_home; configure_bws_files; make_bws_scripted 0 ok; write_binding
+run_wrap --where
+status_is "$ST" 0 "binding/ok exit"
+equals "$OUT" "bws:VAST_API_KEY" "binding/ok prints the source only"
+equals "$(cat "$CALLS")" "--color no secret get $BIND_ID -o json" "binding/ok runs one exact get and no list"
+
+reset_home; configure_bws_files; make_bws_scripted 0 ok; write_binding
+run_wrap show user
+contains "$OUT" "env_key:$BWS_KEY" "binding/ok injects the bound record's value"
+
+reset_home; configure_bws_files; make_bws_scripted 0 ok; write_binding "$HOMEDIR/elsewhere/bindings.json"
+OUT=$(HOME="$HOMEDIR" PATH="$BASE_PATH" VASTAI_VENV="$VENV" VASTAI_BWS_BINDINGS_FILE="$HOMEDIR/elsewhere/bindings.json" timeout 20 "$WRAP" --where 2>&1)
+ST=$?
+status_is "$ST" 0 "binding/override exit"
+equals "$(cat "$CALLS")" "--color no secret get $BIND_ID -o json" "binding/override reads VASTAI_BWS_BINDINGS_FILE"
+
+reset_home; configure_bws_files; make_bws_scripted 0 wrong-project; write_binding
+run_wrap --where
+status_is "$ST" 0 "binding/wrong-project falls back to the list"
+contains "$OUT" "vastai-bws-bindings.json" "binding/wrong-project warning names the bindings file"
+contains "$OUT" "bws:VAST_API_KEY" "binding/wrong-project still resolves through the list"
+equals "$(tail -n 1 "$CALLS")" "--color no secret list fixture-project" "binding/wrong-project lists after the get"
+omits "$OUT" "$BWS_KEY" "binding/wrong-project never prints the key"
+
+reset_home; configure_bws_files; make_bws_scripted 0 missing; write_binding
+run_wrap --where
+status_is "$ST" 0 "binding/stale-id falls back to the list"
+contains "$OUT" "vastai-bws-bindings.json" "binding/stale-id warning names the bindings file"
+equals "$(wc -l <"$CALLS" | tr -d ' ')" 2 "binding/stale-id: one get, one list"
+
+reset_home; configure_bws_files; make_bws_scripted 0 ok
+mkdir -p "$HOMEDIR/.config/hov-stack"
+printf '{"project_id": "x", "records": {}}\n' >"$HOMEDIR/.config/hov-stack/vastai-bws-bindings.json"
+run_wrap --where
+status_is "$ST" 0 "binding/malformed falls back to the list"
+contains "$OUT" "vastai-bws-bindings.json" "binding/malformed warning names the bindings file"
+equals "$(cat "$CALLS")" "--color no secret list fixture-project" "binding/malformed makes no get"
+
+reset_home; configure_bws_files; make_bws_scripted 99 ok; write_binding
+run_wrap_fast --where
+status_is "$ST" 5 "binding/rate-limited is exit 5"
+contains "$OUT" "rate limited (429)" "binding/rate-limited names the rate limit"
+equals "$(grep -c 'secret list' "$CALLS")" 0 "binding/rate-limited never falls back to the heavier list"
+equals "$(wc -l <"$CALLS" | tr -d ' ')" 6 "binding/rate-limited stops after six gets"
+
 # bws unconfigured (no token files) and no bws binary: plain missing, exit 4.
 reset_home
 run_wrap --where
@@ -265,6 +385,10 @@ equals "$(wc -l <"$CALLS" | tr -d ' ')" 0 "env present: bws not consulted"
 reset_home; configure_bws_files; make_bws_with_key "$BWS_KEY"
 OUT=$(HOME="$HOMEDIR" PATH="$BASE_PATH" VASTAI_VENV="$VENV" VASTAI_BWS_TIMEOUT_SECONDS=9 timeout 20 "$WRAP" show user 2>&1)
 contains "$OUT" "timeout_env:absent" "VASTAI_BWS_TIMEOUT_SECONDS never reaches the vendor process"
+
+reset_home; configure_bws_files; make_bws_with_key "$BWS_KEY"
+OUT=$(HOME="$HOMEDIR" PATH="$BASE_PATH" VASTAI_VENV="$VENV" VASTAI_BWS_BACKOFF_SECONDS=9 timeout 20 "$WRAP" show user 2>&1)
+contains "$OUT" "backoff_env:absent" "VASTAI_BWS_BACKOFF_SECONDS never reaches the vendor process"
 
 # Vendor global flags before the command still resolve the command words; a
 # loopback --url is the one accepted form.
