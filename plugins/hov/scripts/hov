@@ -170,6 +170,10 @@ def follow_install() -> str | None:
         except OSError:
             return None  # missing, or not a link
         target = os.path.normpath(os.path.join(link.parent, written))  # a relative link is relative to its own folder
+        if os.path.realpath(os.path.join(link.parent, written)) != os.path.realpath(target):
+            # normpath drops `x/..` without reading `x`: through a symlinked folder the link leads somewhere else (a
+            # checkout), never into the cache folder `target` names. A folder that no longer exists compares equal.
+            return None
         new = installed_script(target)
         if new is None:
             return None

@@ -160,6 +160,19 @@ class FollowCase(unittest.TestCase):
         self.t.link.symlink_to(checkout)
         self.assert_untouched("a development host's link to its checkout")
 
+    def test_a_link_spelled_through_a_symlinked_folder_into_a_checkout_is_never_repointed(self):
+        """#1148: `<old>/scripts/jump/../hov`, with `jump` a symlink to `<checkout>/scripts/child`. Read as written the
+        text names a cache version folder, but the link runs the checkout's hov, so it is left as it is."""
+        old = self.t.version("9.9.1")
+        self.t.version("9.9.2")
+        self.t.record(self.t.entry("9.9.2"))
+        checkout = self.t.version("9.9.0", folder=self.t.root / "hov-stack" / "plugins" / "hov")
+        (checkout.parent / "child").mkdir()
+        (old.parent / "jump").symlink_to(checkout.parent / "child")
+        self.t.link.symlink_to(f"{old.parent / 'jump'}/../hov")
+        self.assertEqual(os.path.realpath(self.t.link), os.path.realpath(checkout), "the layout: the link runs the checkout")
+        self.assert_untouched("a link whose text names a cache folder but which runs a checkout")
+
     def test_a_regular_file_is_never_replaced(self):
         self.t.version("9.9.2")
         self.t.record(self.t.entry("9.9.2"))
