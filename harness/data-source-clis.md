@@ -1,4 +1,4 @@
-# Data-source CLIs: gsc, ga4, discord-cli, resend-cli, dfs, exa-cli, firecrawl-cli, stripe-api, posthog-api, supabase-api, vercel, vastai, and fal-api
+# Data-source CLIs: gsc, ga4, discord-cli, resend-cli, dfs, exa-cli, firecrawl-cli, stripe-api, posthog-api, supabase-api, vercel, vastai, nebius, and fal-api
 
 Detail demoted out of the always-loaded `CLAUDE.md` (2026-08-11). That
 file keeps the routing decision and the measured traps — the facts that change
@@ -1189,6 +1189,87 @@ Rules that bite on the first call:
   hands any same-user caller the running instance, a deny-only basic-user
   token (`runas /trustlevel:0x20000`) hops fine, and Claude Code on native
   Windows runs its shell commands unsandboxed.
+
+## Nebius AI Cloud GPU rental: `nebius`
+
+Nebius rents preemptible H100, H200, B200 and B300 GPUs (plus RTX PRO 6000 and
+L40S) at spot prices, in 10 regions, each with its own default project. There
+are two ways to rent:
+
+- **Container job** (`nebius ai job`, "Serverless AI"): a stock image plus a
+  command, the same shape as a vast.ai instance with an onstart script. There
+  is no VM to manage.
+- **VM** (`nebius compute instance`): a machine you ssh into.
+
+Checked with CLI 0.12.315 on 2026-12-06.
+
+**Install and sign-in are per host.** `./setup` does not install the CLI, so
+check `command -v nebius` first. The official installer
+(`https://artifacts.nebius.cloud/cli/install.sh`) edits shell rc files. To skip
+that, fetch the binary it would fetch and put it on PATH yourself:
+`https://artifacts.nebius.cloud/cli/release/<version>/<linux|darwin>/<x86_64|arm64>/nebius`.
+`https://artifacts.nebius.cloud/cli/release/stable` names the current version.
+
+Agents sign in as a service account, never as the operator:
+
+- The CLI reads a service-account key only from a file
+  (`profile create <name> --endpoint api.nebius.cloud
+  --service-account-file-path <file> --parent-id <project>`).
+- No environment variable sets the config path, so the profile goes in a
+  config file of its own that every call passes with `-c`.
+- Keep the key file mode 600 in a private directory under `/dev/shm`, and
+  remove it when the work ends.
+- A host that rents on Nebius names its sign-in helper in its own overlay
+  rules.
+
+**This spends real money with no hard stop.** The balance is prepaid, and
+Nebius budgets only send email. Every rental therefore carries all three of
+these:
+
+1. A max-price pricing policy.
+2. A `--timeout` or a timed delete.
+3. A leftovers check after delete.
+
+Never pass `--follows-spot-price`, which has no cap.
+
+| Step | Command |
+|---|---|
+| Price | Keyless: `curl -s 'https://api.nebius.cloud/billing/v1alpha1/spot-price?pageSize=200'`. Each row has `productTitle`, `region` and `price.value` in $/GPU-hour. Prices differ sharply by region. On 2026-12-06 at 08:58 UTC: H100 0.79 in eu-north1; H200 0.79 in eu-north1, eu-north2 and us-central1, and 1.09 in eu-west1; B200 2.00 in us-central1 and 2.05 in me-west1; B300 1.00 in uk-south1, 2.60 in us-north1 and 14.70 in eu-west2. On-demand list prices on nebius.com/prices are several times higher (H100 4.50, B300 9.50). |
+| Cap the price | `nebius billing pricing-policy create --parent-id <project> --name <job> --compute-instance-spec-v1-platform <platform> --pricing-max-price-v1-max-price <$/GPU-h, three decimals>`, then take `.metadata.id`. The platform names the GPU: `gpu-h100-sxm` for H100. The VM or job cannot bill above that price. |
+| Container job | `nebius ai job create --parent-id <project> --name <job> --image <image> --gpu h100:1 --preemptible --spot-pricing-policy-id <policy> --timeout 20m --disk-size 100Gi --inject-file onstart.sh:/opt/onstart.sh --env K=V --container-command bash --args /opt/onstart.sh`. Run it with `--dry-run` first, then with `--async`. `--async` prints no job id, so find it with `ai job list --parent-id <project> --filter 'metadata.name = "<job>"'`. `--spot-pricing-policy-id` requires `--preemptible` and cannot be combined with `--follows-spot-price` or `--on-demand`. `--cpu amd:N` replaces `--gpu` for a CPU-only job, but an account's CPU-only quota (`compute.instance.non-gpu.vcpu`) can be 0, and then `--dry-run` already answers `ResourceExhausted` (seen 2026-12-06). |
+| Watch | `nebius --format json ai job get --id <id>`, then read `.status.state`. On the H100 run the job went PROVISIONING, STARTING, IMAGE_PULLING, COMPLETED. Create to container start took 4 min 9 s, most of it the pull of a stock PyTorch image; the script ran 3 s. That run saw no other terminal state. |
+| Logs | `nebius ai job logs <id> --since 2h` (`--follow`, `--tail N`). Container output was there after the job ended. |
+| Clean up a job | `nebius ai job delete --id <id>` took about 94 s. Then `nebius billing pricing-policy delete --id <policy>`: the job before the policy. |
+| VM | A new project has no network: `nebius vpc network create-default --parent-id <project> --name default-network`. `--name` is required even though `--help` lists it as optional. Then `nebius compute instance create --async --parent-id <project> --name <job> --resources-platform <platform> --resources-preset <preset> --preemptible-on-preemption stop --recovery-policy fail --spot-pricing-policy-id <policy>` plus a managed boot disk (`--boot-disk-managed-disk-source-image-family-image-family ubuntu24.04-cuda13.0`), a network interface with a public IP, and `--cloud-init-user-data` carrying your ssh key. The CLI default recovery policy `recover` is rejected for preemptible VMs. `--async` prints a bare operation id; look the VM up with `compute instance get-by-name`. It read STOPPED (reconciling), then STARTING, then RUNNING in 43 to 63 s. Delete took about 40 s. |
+| Leftovers | Per project: `compute instance list`, `compute disk list`, `billing pricing-policy list`, `vpc allocation list` (public IPs) and `ai job list`, each with `--parent-id <project>`. An empty `ai job list` prints `{}`. |
+
+Rules that bite:
+
+- **A preempted VM stops; it is not deleted.** Its boot disk keeps billing
+  until you delete the VM and the disk.
+- **Quota.** Preemptible VMs count against
+  `compute.instance.preemptible.count` (8 per region), not against the GPU
+  quota. A 1x B300 VM ran in uk-south1 with B300 quota 0.
+- **`--timeout` (5m to 168h, default 24h) is the only stop that survives a
+  dead client, and it counts from create, not from container start.** On
+  2026-12-06 a `--timeout 5m` H100 job created at 09:31:08 started its
+  container at 09:33:17 and read `FAILED` with code `TimeoutExceeded` by
+  09:36:16. At that moment its VM still read `RUNNING`, so delete the job and
+  check leftovers anyway. Set the timeout to the provisioning time (2 to 4
+  minutes) plus the run.
+- **`--inject-file`** files are read-only in the container, at most 64 KiB
+  each. A larger payload goes in the image, a `--volume`, or a download the
+  script runs.
+- **Interruptible prices across vendors are not like for like.** A vast.ai
+  `min_bid` is a floor that a higher bid can take from you. A Nebius spot price
+  is what the VM bills, up to your policy's cap.
+- **Launchers add a risk here, not a guard.** SkyPilot 0.14.3 cannot use a key
+  scoped to projects: `sky check nebius` lists the tenant's projects, answers
+  `PERMISSION_DENIED`, and asks for editor on the whole tenant (run
+  2026-12-06). Its Nebius spot VMs are created with `follows_spot_price`, the
+  uncapped mode this guide rules out (its Nebius provisioner at v0.14.3).
+  dstack 0.22.10 does set a max price, from its cached price list, but needs
+  its own server. Rent with the `nebius` CLI.
 
 ## fal.ai model runs: `fal-api`, live money
 
