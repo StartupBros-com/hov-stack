@@ -1413,7 +1413,7 @@ class EchoRuleTests(unittest.TestCase):
             "session-search.py --store /p search x",
             "cd x\nsession-search search y",
             "uv run session-search search y 2>&1 | tail",
-            "~/.claude/scripts/session-search.py show claude/abc:12",
+            "~/.claude/scripts/session-search.py show codex/abc:12",
             "cass view /x/y.jsonl -n 4",
             "env -u X cass-vec search q",
             "if true; then cass search x; fi",
