@@ -1734,6 +1734,34 @@ class CassDbSearchTests(CassDbCase):
                          (U1, "claude-cassdb", U1 + "/subagents/agent-a7.jsonl", "/work/alpha"))
         self.assertIn("wrenfield", self.show(hit["ref"]))
 
+    def test_a_rebuilt_codex_pi_or_factory_file_names_casss_workspace_in_a_header_and_claude_gets_none(self):
+        pi = {"type": "message", "id": "m1", "timestamp": "2026-01-10T08:00:00.000Z",
+              "message": {"role": "user", "content": [{"type": "text", "text": "the halyard pi question"}]}}
+        factory = {"type": "message", "id": "m2",
+                   "message": {"role": "user", "content": [{"type": "text", "text": "the halyard factory question"}]}}
+        codex = {"type": "response_item", "timestamp": "2026-01-10T08:00:00.000Z",
+                 "payload": {"type": "message", "role": "user",
+                             "content": [{"type": "input_text", "text": "the halyard codex question"}]}}
+        self.cass.add("pi_agent", "remote-box:pi", [("user", "the halyard pi question", pi)], workspace="/work/pi")
+        self.cass.add("factory", "remote-box:factory", [("user", "the halyard factory question", factory)],
+                      workspace="/work/factory")
+        self.cass.add("codex", "remote-box:codex", [("user", "the halyard codex question", codex)],
+                      workspace="/work/codex")
+        self.cass.add("claude_code", "remote-box:claude", [("user", "the halyard claude question", None)])
+        self.assertEqual(self.cass_import()["stored"], 4, self.stderr)
+        self.assertEqual(sorted((hit["agent"], hit["workspace"]) for hit in self.search("halyard")),
+                         [("claude-cassdb", "/work/alpha"), ("codex-cassdb", "/work/codex"),
+                          ("factory-cassdb", "/work/factory"), ("pi-cassdb", "/work/pi")])
+        firsts = {}
+        for key in self.store_files():
+            label = key.split("/", 1)[0]
+            firsts[label] = json.loads(zstd_decode(os.path.join(self.store, "data", key)).splitlines()[0])
+        self.assertEqual(firsts["pi-cassdb"], {"type": "session", "cwd": "/work/pi",
+                                               "timestamp": "2026-01-10T08:00:00.000Z"})
+        self.assertEqual(firsts["codex-cassdb"]["payload"], {"cwd": "/work/codex"})
+        self.assertEqual(firsts["factory-cassdb"]["type"], "session_start")
+        self.assertEqual(firsts["claude-cassdb"]["type"], "user")
+
     def test_conversations_with_no_session_get_distinct_sessions_and_an_agent_with_no_parser_is_searched(self):
         for n in range(2):
             self.cass.add("cursor", "/home/user/.cursor/state.vscdb", [("user", f"the larkspur rollout {n}", None)],

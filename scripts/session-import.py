@@ -85,7 +85,9 @@ The database lane (`cassdb`) keeps the same rules, with these differences:
     record cass kept with the message (MessagePack, in `extra_bin`). A record of
     the shape the agent's parser reads goes as it was, once even when cass made
     several messages of it. Any other message becomes a line holding its text,
-    cass's time for it and the conversation's working directory; a system
+    cass's time for it and the conversation's working directory; a Codex, pi or
+    Factory file opens with its native header line naming that directory,
+    since their records do not carry it; a system
     message is written as the user's, since only Codex's parser reads one. A
     line depends only on its message, the one before and the working
     directory, so a conversation that continues another rebuilds to bytes that
@@ -1209,6 +1211,24 @@ def lane_label(agent: str) -> bool:
     return len(parts) >= 2 and parts[1] == LANE
 
 
+def header_line(base: str, created, workdir) -> dict | None:
+    """The first line of a rebuilt Codex, pi or Factory transcript: their message records carry no working
+    directory (the native file names it once, in a header cass does not keep), and session-search takes a
+    file's workspace from the first line that names one. None for Claude, whose records carry their own."""
+    if not workdir:
+        return None
+    if base == "codex":
+        line = {"type": "session_meta", "payload": {"cwd": workdir}}
+    elif base == "pi":
+        line = {"type": "session", "cwd": workdir}
+    elif base == "factory":
+        line = {"type": "session_start", "cwd": workdir}
+    else:
+        return None
+    when = iso_time(created)
+    return {**line, "timestamp": when} if when else line
+
+
 def session_id(base: str, key: str) -> str | None:
     """The session a key's file belongs to, the way session-search groups files (its `session_of`)."""
     parts = key.split("/")
@@ -1530,7 +1550,7 @@ class CassDbImporter(Importer):
         os.makedirs(self.scratch, mode=0o700, exist_ok=True)
         out = tempfile.TemporaryFile(dir=self.scratch)  # noqa: SIM115 -- returned open; the caller closes it
         try:
-            base, previous = entry["base"], None
+            base, previous, headed = entry["base"], None, False
             for role, created, content, blob in self.con.execute(
                     "SELECT role, created_at, content, extra_bin FROM messages WHERE conversation_id=? ORDER BY idx",
                     (entry["cid"],)):
@@ -1546,7 +1566,13 @@ class CassDbImporter(Importer):
                     previous = blob
                 else:
                     previous = None
-                for line in message_lines(base, role, content, created, record, shape, entry["workdir"]):
+                lines = message_lines(base, role, content, created, record, shape, entry["workdir"])
+                if lines and not headed:
+                    headed = True
+                    header = header_line(base, created, entry["workdir"])
+                    if header:
+                        out.write(dump_line(header))
+                for line in lines:
                     out.write(dump_line(jsonable(line, self.n)))
             out.flush()
         except sqlite3.Error as error:
