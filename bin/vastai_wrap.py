@@ -9,6 +9,16 @@ so agents never need that file, and it closes the headless traps the
   credential chain   VAST_API_KEY env -> Bitwarden Secrets Manager (bws, key
                      VAST_API_KEY in the project named by ~/.config/bws/
                      sb-project-id) -> ~/.secrets (parsed, never sourced)
+  bws record         with an exact-record binding (vastai-bws-bindings.json in
+                     the overlay, or VASTAI_BWS_BINDINGS_FILE; shape in
+                     config/vastai-bws-bindings.example.json) one `bws secret
+                     get <id>`, accepted only when the record's id, key and
+                     project match; without one, or when that get fails for any
+                     reason but the rate limit, `bws secret list <project>`
+  bws rate limit     bws answers bursts of parallel calls with 429 Too Many
+                     Requests; such a call is retried with jittered
+                     exponential backoff, six calls in all. Any other bws
+                     failure is retried once
   injection          the key reaches the vendor process as an environment
                      variable only; it is never placed in argv or on disk
   --where            print the source that resolved and exit; never the value
@@ -44,8 +54,10 @@ so agents never need that file, and it closes the headless traps the
                      before it reaches the caller
   exit 3             venv missing; the recreate commands are printed
   exit 4             no credential in any source
-  exit 5             the credential store could not be read (bws failed or
-                     timed out); do not re-seed, the key may still exist
+  exit 5             the credential store could not be read (bws failed, timed
+                     out or stayed rate limited); do not re-seed, the key may
+                     still exist. The message is the wrapper's own
+                     classification; bws's stderr is never relayed
 
 Everything else is passed to the vendor binary unchanged:
   ~/.local/share/vastai-cli/venv/bin/vastai   (override: VASTAI_VENV)
@@ -61,6 +73,7 @@ harness/data-source-clis.md.
 
 import json
 import os
+import random
 import re
 import shlex
 import subprocess
@@ -77,6 +90,21 @@ PINNED_VERSION = "1.8.3"
 KEY_PATTERN = re.compile(r"^[A-Za-z0-9_\-]{16,512}$")
 # Overridable only so vastai.test.sh can bound a hung fake `bws`.
 BWS_TIMEOUT = int(os.environ.get("VASTAI_BWS_TIMEOUT_SECONDS", "30"))
+# bws 2.1.0 answers a burst of parallel calls with "[429 Too Many Requests] ...
+# Slow down! Too many requests. Try again in 1s." Measured 2026-12-05 on the
+# operator's token: 18 of 24 parallel `secret list` calls refused, 0 of 24
+# parallel `secret get` calls. Twelve vastai calls had failed with exit 5 that
+# day, each after two attempts 2 s apart (bws stderr was discarded then, so the
+# rate limit is the measured likely cause, not a recorded one). Callers that
+# sleep the same fixed interval collide again, so a rate-limited call backs off
+# with jitter instead.
+RATE_LIMITED = re.compile(r"\b429 Too Many Requests\b|Slow down! Too many requests")
+RATE_LIMIT_ATTEMPTS = 6
+# Base of the backoff in seconds (attempt n sleeps 0.5-1.5 x base x 2**n, at
+# most 8 x base). Overridable only so vastai.test.sh runs six attempts quickly.
+BWS_BACKOFF = float(os.environ.get("VASTAI_BWS_BACKOFF_SECONDS", "1"))
+BINDINGS_NAME = "vastai-bws-bindings.json"
+BINDING_ID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 # The vendor's global options as its argparse parser defines them (cli/main.py).
 # argparse accepts any unambiguous prefix of a long option, so `--cur` is
 # `--curl`, `--ur` is `--url` and `--ret 3` consumes a value like `--retry 3`:
@@ -121,24 +149,54 @@ def _validate(value):
     return value if KEY_PATTERN.fullmatch(value) else None
 
 
-def _bws_key():
-    """(key, failure). failure is None, "bws_timeout" or "bws_unavailable".
-    Token or project file absent means bws is not configured here: fall through."""
-    home = Path.home()
-    access = _read(home / ".config/bws/token", 4096)
-    project = _read(home / ".config/bws/sb-project-id", 1024)
-    access = access.strip() if access else None
-    project = project.strip() if project else None
-    if not access or not project:
-        return None, None
-    result = None
-    # One retry: a transient bws failure must not read as a missing key, whose
-    # fix (re-seeding) would overwrite a live value.
-    for attempt in range(2):
+def bindings_path():
+    override = os.environ.get("VASTAI_BWS_BINDINGS_FILE")
+    if override:
+        return Path(override)
+    overlay = os.environ.get("HOV_STACK_OVERLAY")
+    if overlay:
+        return Path(overlay) / BINDINGS_NAME
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "hov-stack" / BINDINGS_NAME
+
+
+def _warn_binding(path, problem):
+    print(f"vastai: warning: {problem} ({path}); listing the bws project instead.", file=sys.stderr)
+
+
+def _binding():
+    """The exact-record binding for ENV_NAME as {id, key, project_id}, or None.
+    No file is the normal unbound case; a file that does not bind ENV_NAME warns."""
+    path = bindings_path()
+    if not path.is_file():
+        return None, path
+    try:
+        data = json.loads(_read(path, 64 * 1024) or "")
+        record = data["records"][ENV_NAME]
+        binding = {"id": record["id"], "key": record["key"], "project_id": data["project_id"]}
+    except (ValueError, TypeError, KeyError):
+        _warn_binding(path, f"the bindings file does not bind {ENV_NAME}")
+        return None, path
+    if (not all(isinstance(value, str) for value in binding.values()) or binding["key"] != ENV_NAME
+            or not BINDING_ID.match(binding["id"])):
+        _warn_binding(path, f"the bindings file does not bind {ENV_NAME}")
+        return None, path
+    return binding, path
+
+
+def _run_bws(args, access, retry_other=True):
+    """(stdout, failure) for one bws command. failure is None, "bws_timeout",
+    "bws_rate_limited" or "bws_unavailable". A rate-limited call is retried with
+    jittered backoff up to RATE_LIMIT_ATTEMPTS calls; any other failure once
+    (unless retry_other is false), so a transient one never reads as a missing
+    key, whose fix (re-seeding) would overwrite a live value. bws's stderr is
+    read for the 429 only, never relayed."""
+    failure = "bws_unavailable"
+    other_failures = 0
+    for attempt in range(RATE_LIMIT_ATTEMPTS):
         try:
             result = subprocess.run(
-                ["bws", "--color", "no", "secret", "list", project],
-                capture_output=True, text=True, errors="replace", timeout=BWS_TIMEOUT,
+                ["bws", "--color", "no", *args],
+                capture_output=True, text=True, errors="replace", timeout=BWS_TIMEOUT, check=False,
                 env={**os.environ, "BWS_ACCESS_TOKEN": access},
             )
         except subprocess.TimeoutExpired:
@@ -146,13 +204,67 @@ def _bws_key():
         except OSError:
             return None, "bws_unavailable"
         if not result.returncode:
+            if len(result.stdout) > 1024 * 1024:
+                return None, "bws_unavailable"
+            return result.stdout, None
+        if attempt + 1 == RATE_LIMIT_ATTEMPTS:
+            failure = "bws_rate_limited" if RATE_LIMITED.search(result.stderr) else "bws_unavailable"
             break
-        if not attempt:
-            time.sleep(2)
-    if result.returncode or len(result.stdout) > 1024 * 1024:
-        return None, "bws_unavailable"
+        if RATE_LIMITED.search(result.stderr):
+            failure = "bws_rate_limited"
+            time.sleep(random.uniform(0.5, 1.5) * BWS_BACKOFF * min(2 ** attempt, 8))
+            continue
+        failure = "bws_unavailable"
+        other_failures += 1
+        if other_failures == 2 or not retry_other:
+            break
+        time.sleep(2)
+    return None, failure
+
+
+def _bound_key(stdout, binding):
+    """The bound record's value, or None when the answer is not that record."""
     try:
-        entries = json.loads(result.stdout)
+        record = json.loads(stdout)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    if (record.get("id"), record.get("key"), record.get("projectId")) != (
+            binding["id"], binding["key"], binding["project_id"]):
+        return None
+    return str(record.get("value") or "")
+
+
+def _bws_key():
+    """(key, failure). failure is None, "bws_timeout", "bws_rate_limited" or
+    "bws_unavailable". Token or project file absent means bws is not configured
+    here: fall through."""
+    home = Path.home()
+    access = _read(home / ".config/bws/token", 4096)
+    project = _read(home / ".config/bws/sb-project-id", 1024)
+    access = access.strip() if access else None
+    project = project.strip() if project else None
+    if not access or not project:
+        return None, None
+    binding, path = _binding()
+    if binding:
+        # Any failure but the rate limit or a hang falls back to the list, which
+        # has its own retry, so the get is not retried for it (a stale id would
+        # cost 2 s on every call). A rate limit or a hang would hit the list
+        # harder, and the list reads every value in the project: stop there.
+        stdout, failure = _run_bws(["secret", "get", binding["id"], "-o", "json"], access, retry_other=False)
+        if failure in ("bws_rate_limited", "bws_timeout"):
+            return None, failure
+        value = None if failure else _bound_key(stdout, binding)
+        if value is not None:
+            return _validate(value), None
+        _warn_binding(path, "the bound record could not be read or is not the bound id, key and project")
+    stdout, failure = _run_bws(["secret", "list", project], access)
+    if failure:
+        return None, failure
+    try:
+        entries = json.loads(stdout)
     except (ValueError, TypeError):
         return None, "bws_unavailable"
     if not isinstance(entries, list):
@@ -197,6 +309,11 @@ def credentials():
     if failure == "bws_timeout":
         print(f"vastai: bws did not respond within {BWS_TIMEOUT}s and no local {ENV_NAME} was found. "
               "Retry later; do not re-seed the key, it may still exist.", file=sys.stderr)
+        sys.exit(5)
+    if failure == "bws_rate_limited":
+        print(f"vastai: bws stayed rate limited (429) for {RATE_LIMIT_ATTEMPTS} calls in a row and no local "
+              f"{ENV_NAME} was found. Too many bws calls are running at once on this token: retry in a "
+              "minute; do not re-seed the key, it may still exist.", file=sys.stderr)
         sys.exit(5)
     if failure == "bws_unavailable":
         print(f"vastai: bws could not be read (failed twice or returned unreadable output) and no local "
@@ -396,6 +513,7 @@ def main(argv=None):
 
     env = dict(os.environ)
     env.pop("VASTAI_BWS_TIMEOUT_SECONDS", None)
+    env.pop("VASTAI_BWS_BACKOFF_SECONDS", None)
     env.pop("VASTAI_MANIFEST_URL", None)
     env["VASTAI_NO_UPDATE_CHECK"] = "1"
     flags = {canonical_flag(token) for token in args}
