@@ -2,6 +2,8 @@
 
 All notable changes to wsl-cdp. Format follows [Keep a Changelog](https://keepachangelog.com/); versions are [GitHub releases](https://github.com/StartupBros-com/hov-stack/releases).
 
+This file stops at 0.3.6. From 0.3.7 on, each release's notes are a file of their own in [`docs/release-notes/`](docs/release-notes/), one per version.
+
 ## [0.3.6] — 2026-09-26
 
 **Hardened Tool Drop pin in a released tree.** Release workflows run from the tag's tree, so v0.3.5 still announced through the retired marketplace workflow even after `main` moved to the hardened OIDC train. This release carries the pin (tracked in the author's private app repo).
