@@ -469,6 +469,31 @@ The dedicated browser profile wsl-cdp launches for agents, run as its own instan
 
 A human signs it into each site once, and it keeps those sessions across restarts and reboots but never saved passwords, which every launch scrubs. It should hold only the logins agents need, because anything that can reach its debug port can act as it. It stays bound to the browser vendor that first launched it.
 
+### Tab record
+
+What the bridge keeps for a tab an agent session opened in the **Agent profile**: the owning session, the address it was opened on, when it was last used, and markers for what has happened in it. A tab with no record belongs to a person, or to a tool that knows nothing of the records, and the bridge never touches it.
+*Avoid:* tracked tab, owned tab
+
+The markers only accumulate (read, driven, held), so no call can undo another's, and a tab that was driven is never reloaded, because it may hold something that exists nowhere else. The record is keyed on the browser's own identifier for the tab, and that identifier does not last as long as the tab: when the browser discards a background tab to save memory, the tab stays in the strip under a new identifier. Each **Tab sweep** therefore keeps a look, the address and title of every page it saw and did not close, and moves a record whose identifier has gone to a new one only when its tab was the only page gone at that address and exactly one new tab there does not answer. Anything less certain leaves the record unmoved, which costs a tab the sweep cannot reach rather than a record moved onto a tab nobody recorded.
+
+### Held tab
+
+A tab with a **Tab record** that no idle rule closes, because what it shows may exist nowhere else, such as a chat reply nobody has read.
+
+A tab is held by an explicit hold, by any call that finds it on a conversation page, or while its page or the address it was opened on matches a configured hold pattern, except while the page is a sign-in page, since nothing it was opened for is there. A **Tab sweep** closes a held tab only once it is a **Released tab**, or, where the operator has turned on save-then-close, after saving its text first and keeping the tab when the save fails; a held tab the sweep followed from a discard, and that nobody has used since, then closes with only a note of its address and title, because none of its page is in memory to save. Without save-then-close, a held tab whose session has ended is counted and left for a person.
+
+### Released tab
+
+A tab someone has declared saved elsewhere, which lets a **Tab sweep** close it even when it is a **Held tab**.
+
+It closes once it has sat unused for the time given with the release, or, if it is also held, once its session has released a set number of newer held tabs and this one has sat unused a while. Release is the one marker that can be taken away: a later drive or hold in the tab withdraws it, so losing it can only keep a tab open, never close one.
+
+### Tab sweep
+
+The bridge's pass over the **Agent profile**'s tabs that drops the **Tab record** of each tab that is gone and closes recorded tabs that are safe to close: one only read and left idle on the page it was opened on, one its session has replaced with a newer tab at the same address, one whose session has ended, one nobody has used for long, one left behind by a read that was interrupted, a **Released tab**, an idle sign-in page, or, with save-then-close on, a **Held tab** whose text it saved first.
+
+It never touches a tab without a record, a held tab that is not released (save-then-close aside), a tab showing in a browser window, or the browser's last tab. It starts in the background behind almost any bridge call, at most once per interval, never on a timer, so tabs can sit past their limits while no agent uses the browser.
+
 ## Config sync
 
 The vocabulary for how the harness's tracked configuration reaches a host's live Claude Code configuration, and why the direction differs by file.
