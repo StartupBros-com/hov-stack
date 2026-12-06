@@ -1452,11 +1452,6 @@ class RecoveryRunTests(RecoveryCase):
         self.assertEqual((hit["session"], hit["agent"], hit["stream"]), (U1, "claude", U1 + ".jsonl"))
 
 
-# ---- the cass database lane ----------------------------------------------------
-
-U3 = "33333333-3333-4333-8333-333333333333"
-
-
 class Ext:
     def __init__(self, kind, data):
         self.kind, self.data = kind, data

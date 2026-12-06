@@ -958,8 +958,6 @@ class RecoveryImporter(Importer):
         return self.summary(started)
 
 
-# ---- the cass database lane ---------------------------------------------------
-
 CASSDB_LEDGER = os.path.join(IMPORTS, "cass-db.jsonl")
 # cass's names for the agents session-search has a parser for. Any other agent's conversations are kept as
 # Claude-shaped lines under `claude-cassdb-<its name>`, so they are searched like Claude's.
