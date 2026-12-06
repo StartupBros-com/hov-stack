@@ -159,6 +159,41 @@ def say(text, who="user", ts="2026-11-20T10:00:00.000Z", cwd="/work/alpha"):
     return json.dumps(record).encode() + b"\n"
 
 
+def jsonl(*records):
+    return b"".join(json.dumps(r).encode() + b"\n" for r in records)
+
+
+def said(content, who="user", ts="2026-11-20T10:00:00.000Z", cwd="/work/alpha"):
+    """One Claude Code transcript record: a message with string or block-list content."""
+    return {
+        "type": who,
+        "timestamp": ts,
+        "cwd": cwd,
+        "message": {"role": who, "content": content},
+    }
+
+
+def bash_call(call_id, command, cwd="/work/alpha"):
+    return said(
+        [
+            {
+                "type": "tool_use",
+                "id": call_id,
+                "name": "Bash",
+                "input": {"command": command, "description": "run it"},
+            }
+        ],
+        "assistant",
+        cwd=cwd,
+    )
+
+
+def bash_result(call_id, text, cwd="/work/alpha"):
+    return said(
+        [{"type": "tool_result", "tool_use_id": call_id, "content": text}], cwd=cwd
+    )
+
+
 def lines(prefix, count, **kwargs):
     return b"".join(say(f"{prefix}-{n:d}", **kwargs) for n in range(count))
 
@@ -1363,6 +1398,127 @@ class DocTests(unittest.TestCase):
 
 
 # ---- reading the store from an offset ----------------------------------------------
+
+
+class EchoRuleTests(unittest.TestCase):
+    def test_a_search_is_a_command_that_runs_one_not_one_that_names_it(self):
+        runs = [
+            "~/.claude/scripts/session-search.py search osprey --limit 5",
+            "python3 -I ~/.claude/scripts/session-search.py search x",
+            "timeout 60s cass search 'x' --robot",
+            "cd /tmp && session-search search x | head",
+            "FOO=1 cass-rerank x",
+            "echo $(session-search search x)",
+            "echo `session-search search x`",
+            "session-search.py --store /p search x",
+            "cd x\nsession-search search y",
+            "uv run session-search search y 2>&1 | tail",
+            "~/.claude/scripts/session-search.py show codex/abc:12",
+            "cass view /x/y.jsonl -n 4",
+            "env -u X cass-vec search q",
+            "if true; then cass search x; fi",
+        ]
+        names = [
+            "grep -n search scripts/session-search.py",
+            "sed -n 1,40p ~/.claude/scripts/session-search.py",
+            "echo 'session-search search x'",
+            'echo "a; session-search search x"',
+            "session-search.py status",
+            "session-search.py index --json",
+            "# session-search search x",
+            "cat session-search.py | head",
+            "cass index --full",
+            "rg -F 'cass search' docs",
+            "git commit -m 'session-search search fix'",
+        ]
+        self.assertEqual([c for c in runs if not S.runs_search(c)], [])
+        self.assertEqual([c for c in names if S.runs_search(c)], [])
+        self.assertEqual(S.call_command({"command": "cass search x"}), "cass search x")
+        self.assertEqual(
+            S.call_command('{"command": ["bash", "-lc", "session-search search q"]}'),
+            "session-search search q",
+        )
+        self.assertEqual(S.call_command({"cmd": "cass search z"}), "cass search z")
+        self.assertIsNone(S.call_command("*** Begin Patch"))
+
+    def test_each_doc_names_its_call_and_the_call_it_answers(self):
+        codex_call = {
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "shell",
+                "arguments": json.dumps(
+                    {"command": ["bash", "-lc", "session-search search q"]}
+                ),
+                "call_id": "c1",
+            },
+        }
+        codex_output = {
+            "type": "response_item",
+            "payload": {"type": "function_call_output", "call_id": "c1", "output": "hits"},
+        }
+        pi_call = {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "looking"},
+                    {
+                        "type": "toolCall",
+                        "id": "p1",
+                        "name": "bash",
+                        "arguments": {"command": "cass search x"},
+                    },
+                ],
+            },
+        }
+        pi_result = {
+            "type": "message",
+            "message": {"role": "toolResult", "toolCallId": "p1", "content": "hits"},
+        }
+        factory_call = {
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "f1",
+                        "name": "Execute",
+                        "input": {"command": "heron --check"},
+                    }
+                ],
+            },
+        }
+        # An empty text block makes no doc, so the call is doc 0, as the parser numbers it.
+        claude_call = said(
+            [
+                {"type": "text", "text": "  "},
+                {
+                    "type": "tool_use",
+                    "id": "t9",
+                    "name": "Bash",
+                    "input": {"command": "cass search x"},
+                },
+            ],
+            "assistant",
+        )
+        for agent, record, links in (
+            ("codex", codex_call, [("tool_input", "c1", None, True)]),
+            ("codex", codex_output, [("tool_output", None, "c1", False)]),
+            (
+                "pi",
+                pi_call,
+                [("assistant_text", None, None, False), ("tool_input", "p1", None, True)],
+            ),
+            ("pi", pi_result, [("tool_output", None, "p1", False)]),
+            ("factory", factory_call, [("tool_input", "f1", None, False)]),
+            ("claude", claude_call, [("tool_input", "t9", None, True)]),
+        ):
+            self.assertEqual(S.doc_links(agent, record), links, (agent, record))
+            self.assertEqual(
+                len(S.doc_links(agent, record)), len(list(S.PARSERS[agent](record)))
+            )
 
 
 class OffsetTests(Case):
@@ -3050,7 +3206,10 @@ class SearchTests(Case):
         self.assertEqual(code, 0, err)
         return json.loads(out), seen
 
-    def test_the_asking_session_is_left_out_unless_kept(self):
+    def test_the_asking_session_is_kept_and_exclude_session_still_leaves_one_out(self):
+        # Changed with #1154: the asking session stays in the hits, as cass keeps it; only its search
+        # echoes are dropped (test_the_asking_sessions_search_echoes_are_dropped). The assertions that
+        # it was left out by default became the assertions that it is kept.
         self.fill()
         self.put(
             "proj-a/" + U1 + "/subagents/agent-a.jsonl",
@@ -3060,12 +3219,10 @@ class SearchTests(Case):
         self.assertEqual(self.cli("index")[0], 0)
         everyone = {U1, U2, U3, "ab12cd", U4}
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": U1}):
-            self.assertEqual(
-                {h["session"] for h in self.find("heron")}, everyone - {U1}
-            )
+            self.assertEqual({h["session"] for h in self.find("heron")}, everyone)
             self.assertEqual(
                 {h["session"] for h in self.find("heron", "--group-by", "file")},
-                everyone - {U1},
+                everyone,
             )
             self.assertEqual(
                 {h["session"] for h in self.find("heron", "--keep-own-session")},
@@ -3073,11 +3230,25 @@ class SearchTests(Case):
             )
             self.assertEqual(
                 {h["session"] for h in self.find("heron", "--exclude-session", U2)},
-                everyone - {U1, U2},
+                everyone - {U2},
+            )
+            # The old default stays one flag away.
+            self.assertEqual(
+                {h["session"] for h in self.find("heron", "--exclude-session", U1)},
+                everyone - {U1},
+            )
+            self.assertEqual(
+                {
+                    h["session"]
+                    for h in self.find(
+                        "heron", "--exclude-session", U1, "--group-by", "file"
+                    )
+                },
+                everyone - {U1},
             )
             code, out, err = self.cli("search", "heron", "--aggregate", "agent")
             self.assertEqual(
-                (code, json.loads(out)["aggregations"]["agent"]["claude"]), (0, 1), err
+                (code, json.loads(out)["aggregations"]["agent"]["claude"]), (0, 3), err
             )
         self.assertEqual({h["session"] for h in self.find("heron")}, everyone)
         self.assertEqual(
@@ -3109,8 +3280,21 @@ class SearchTests(Case):
         )
         self.capture()
         self.assertEqual(self.cli("index")[0], 0)
+        baseline = ("--session-order", "baseline")
+        # The asking session is kept, but its echoes may be dropped, so its places are asked for as well;
+        # --keep-own-session drops nothing and asks for none.
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": U1}):
-            baseline = ("--session-order", "baseline")
+            for extra, asked in (
+                ((), 120 + 26),
+                (baseline, 2 + 1),
+                (("--keep-own-session",), 120),
+                (("--keep-own-session", *baseline), 2),
+            ):
+                result, asks = self.asks("kestrel", "--limit", "1", *extra)
+                self.assertEqual(
+                    (asks[0][0], result["hits"][0]["session"]), (asked, U1), extra
+                )
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": U1}):
             for extra, first_ask in (
                 # Sessions by their best file (the default) and files both rank the
                 # fixed eligible card prefix of files: one place per left-out file.
@@ -3122,7 +3306,9 @@ class SearchTests(Case):
                 # a narrowing filter still overfetches
                 (("--agent", "claude", *baseline), 2 * 10 + 1),
             ):
-                result, asks = self.asks("kestrel", "--limit", "1", *extra)
+                result, asks = self.asks(
+                    "kestrel", "--limit", "1", "--exclude-session", U1, *extra
+                )
                 self.assertEqual(asks[0][0], first_ask, extra)
                 self.assertEqual(len(result["hits"]), 1, extra)
                 self.assertIn(result["hits"][0]["session"], {U2, U3}, extra)
@@ -3257,10 +3443,107 @@ class SearchTests(Case):
         self.assertNotIn("streams_session", plan())
         self.assertEqual(self.cli("index")[0], 0)
         self.assertIn("streams_session", plan())
+        self.assertNotIn(
+            U1,
+            {
+                h["session"]
+                for h in self.find(
+                    "heron", "--group-by", "file", "--exclude-session", U1
+                )
+            },
+        )
+
+    def put_echo_sessions(self):
+        """U1 asks; each word queried below is in one block of its session only, so the backend's best block
+        for that session is that block."""
+        self.put(
+            "proj-a/" + U1 + ".jsonl",
+            jsonl(
+                # a user prompt that names the tool is not running it: kept (plover)
+                said("please run session-search search for the plover notes"),
+                # a call that runs a search, and its result: dropped (osprey, nest)
+                bash_call("t1", "~/.claude/scripts/session-search.py search osprey --limit 5"),
+                bash_result("t1", "1. nest notes and a tern sighting"),
+                # a call that only reads the script, and its result: kept (grebe, comment)
+                bash_call("t2", "rg -n grebe ~/.claude/scripts/session-search.py"),
+                bash_result("t2", "12: matched in a comment"),
+                # one message: its text block is kept (avocet), its search call dropped (robot)
+                said(
+                    [
+                        {"type": "text", "text": "checking the avocet list"},
+                        {
+                            "type": "tool_use",
+                            "id": "t3",
+                            "name": "Bash",
+                            "input": {"command": "timeout 60 cass search dunlin --robot"},
+                        },
+                    ],
+                    "assistant",
+                ),
+                # the result of that call, found by its id on the line before: dropped (harrier)
+                bash_result("t3", "harrier results"),
+            ),
+        )
+        # Another session's search call and its result are never echoes of the asking session.
+        self.put(
+            "proj-b/" + U2 + ".jsonl",
+            jsonl(
+                bash_call("u1", "cass search osprey nest", cwd="/work/bravo"),
+                bash_result("u1", "a list of matches", cwd="/work/bravo"),
+            ),
+        )
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+
+    def test_the_asking_sessions_search_echoes_are_dropped(self):
+        self.put_echo_sessions()
+
+        def where(*args):
+            return {(h["session"], h["line"], h["block"]) for h in self.find(*args)}
+
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": U1}):
-            self.assertNotIn(
-                U1, {h["session"] for h in self.find("heron", "--group-by", "file")}
+            for word, kept in (
+                ("plover", {(U1, 1, 0)}),
+                ("grebe", {(U1, 4, 0)}),
+                ("comment", {(U1, 5, 0)}),
+                ("avocet", {(U1, 6, 0)}),
+            ):
+                self.assertEqual(where(word), kept, word)
+            for word, others in (
+                ("osprey", {(U2, 1, 0)}),
+                ("nest", {(U2, 1, 0)}),
+                ("robot", set()),
+                ("harrier", set()),
+            ):
+                self.assertEqual(where(word), others, word)
+                self.assertEqual(
+                    where(word, "--group-by", "file"), others, (word, "file")
+                )
+            # --keep-own-session keeps the echoes too.
+            self.assertEqual(
+                where("osprey", "--keep-own-session"), {(U1, 2, 0), (U2, 1, 0)}
             )
+            self.assertEqual(where("robot", "--keep-own-session"), {(U1, 6, 1)})
+            self.assertEqual(where("harrier", "--keep-own-session"), {(U1, 7, 0)})
+            # --exclude-session leaves the whole session out, the asking one included.
+            self.assertEqual(where("plover", "--exclude-session", U1), set())
+            code, out, err = self.cli("search", "--json", "--robot-meta", "nest")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["_meta"]["own_session"], {"dropped": 1})
+        # With no asking session, nothing is an echo.
+        self.assertEqual(where("osprey"), {(U1, 2, 0), (U2, 1, 0)})
+
+    def test_an_asking_session_hit_that_cannot_be_read_in_time_is_kept(self):
+        self.put_echo_sessions()
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": U1}),
+            mock.patch.object(S, "ECHO_BUDGET_MS", 0),
+        ):
+            code, out, err = self.cli("search", "--json", "--robot-meta", "osprey")
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual({h["session"] for h in result["hits"]}, {U1, U2})
+        self.assertEqual(result["_meta"]["own_session"], {"kept unread": 1})
 
     def test_a_search_stops_after_two_minutes_unless_told_otherwise(self):
         self.fill()

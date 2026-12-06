@@ -38,8 +38,11 @@ or backfilling. `--robot-meta` names the order used (`_meta.session_order`, with
 `ranking_order` card or baseline). A cursor keeps the order of its first page; one
 printed before this choice existed continues in baseline order.
 Three search defaults serve an agent asking from inside a session. Its own session
-(CLAUDE_CODE_SESSION_ID) is left out of the hits (`--keep-own-session` keeps it,
-`--exclude-session` leaves out others). A search stops after 120 seconds and prints
+(CLAUDE_CODE_SESSION_ID) stays in the hits, as cass keeps it, except its search
+echoes: a tool call that runs session-search search or show, cass search, view or
+expand, cass-rerank or cass-vec, and that call's result, found by its call id
+(`--keep-own-session` keeps them too; `--exclude-session` leaves a whole session
+out, the asking one included). A search stops after 120 seconds and prints
 what it found (`--timeout`, 0 for none). A query with no hit is searched once more
 with its words and phrases joined by OR, and the output names the query it replaced
 (`or_retry_of`); a query that uses OR or NOT is never rewritten (`--no-or-retry`).
@@ -514,6 +517,145 @@ PARSERS = {
     "pi": pi_docs,
     "factory": factory_docs,
 }
+
+# A search echo is a tool call that runs one of these, or that call's result. A program that reads the
+# archive back to an agent counts with the subcommands that do so (None: every subcommand).
+SEARCH_PROGRAMS = {
+    "session-search": {"search", "show"},
+    "session-search.py": {"search", "show"},
+    "cass": {"search", "view", "expand"},
+    "cass-rerank": None,
+    "cass-vec": None,
+}
+# Words that run the command after them: an env assignment, these, and their own options are skipped.
+COMMAND_WRAPPERS = {
+    "command", "env", "exec", "nice", "nohup", "python", "python3", "stdbuf", "sudo", "time",
+    "timeout", "uv",
+}  # fmt: skip
+SHELLS = {"bash", "sh", "zsh", "dash"}
+# Shell words that come before a command word: skipped like a wrapper.
+SHELL_KEYWORDS = {"!", "{", "}", "if", "then", "else", "elif", "do", "while", "until"}
+SHELL_OPERATORS = "();<>|&`"
+
+
+# Options of COMMAND_WRAPPERS that take the next word as their value.
+WRAPPER_VALUE_OPTIONS = {
+    "-C", "-D", "-g", "-k", "-n", "-p", "-r", "-s", "-t", "-u", "-U", "-W", "-X", "--adjustment", "--chdir",
+    "--directory", "--env-file", "--from", "--kill-after", "--project", "--python", "--signal", "--unset", "--with",
+}  # fmt: skip
+
+
+def stage_runs_search(words: list[str]) -> bool:
+    words = list(words)
+    while words and words[0] in SHELL_KEYWORDS:
+        words.pop(0)
+    while words and (
+        re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0])
+        or os.path.basename(words[0]) in COMMAND_WRAPPERS
+    ):
+        words.pop(0)
+        # The wrapper's own options, their values, a duration (`timeout 60s`) and `uv run`.
+        while words and (
+            words[0].startswith("-")
+            or re.fullmatch(r"\d+(\.\d+)?[smhd]?", words[0])
+            or words[0] == "run"
+        ):
+            if words.pop(0) in WRAPPER_VALUE_OPTIONS and words:
+                words.pop(0)
+    if not words or os.path.basename(words[0]) not in SEARCH_PROGRAMS:
+        return False
+    subcommands = SEARCH_PROGRAMS[os.path.basename(words[0])]
+    named = [w for w in words[1:] if not w.startswith("-")]
+    # The subcommand may follow one option value (`--store DIR search`).
+    return subcommands is None or any(w in subcommands for w in named[:2])
+
+
+def runs_search(command: str) -> bool:
+    """Whether a shell command runs a search program (SEARCH_PROGRAMS) as the command word of any stage,
+    quotes respected: grepping, editing, echoing or naming the script is not running it."""
+    for line in command.splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=SHELL_OPERATORS)
+        lexer.whitespace_split = True
+        try:
+            tokens = list(lexer)
+        except ValueError:  # an unclosed quote, as in one line of a multi-line string
+            tokens = line.split()
+        stage: list[str] = []
+        for token in tokens + [";"]:
+            if token and set(token) <= set(SHELL_OPERATORS):
+                if stage_runs_search(stage):
+                    return True
+                stage = []
+            else:
+                stage.append(token)
+    return False
+
+
+def call_command(value) -> str | None:
+    """The shell command line a tool call's input runs, or None: a `command` or `cmd` field (a string,
+    or an argv whose shell `-c` script is taken), searched in a JSON object or a JSON string of one."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(value, dict):
+        return None
+    command = value.get("command", value.get("cmd"))
+    if isinstance(command, list) and all(isinstance(w, str) for w in command):
+        if (
+            len(command) >= 3
+            and os.path.basename(command[0]) in SHELLS
+            and command[-2].startswith("-")
+            and "c" in command[-2]
+        ):
+            return command[-1]
+        return shlex.join(command)
+    return command if isinstance(command, str) else None
+
+
+def doc_links(agent: str, record: dict) -> list[tuple]:
+    """(kind, call id, id of the call it answers, whether it runs a search) for each doc PARSERS makes of
+    `record`, in the same order. Each block of a message is parsed on its own, so a doc lines up with the
+    block it came from whatever the parser skips."""
+    base = base_agent(agent)
+    parse = PARSERS[base]
+    if base == "codex":
+        payload = record.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
+        out = []
+        for _role, kind, _text in parse(record):
+            if kind == "tool_input":
+                command = call_command(
+                    payload.get("arguments") or payload.get("input") or payload.get("action")
+                )
+                out.append(
+                    (kind, payload.get("call_id"), None, bool(command and runs_search(command)))
+                )
+            elif kind == "tool_output":
+                out.append((kind, None, payload.get("call_id"), False))
+            else:
+                out.append((kind, None, None, False))
+        return out
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list) or (base == "pi" and message.get("role") == "toolResult"):
+        out = []
+        for _role, kind, _text in parse(record):
+            answers = message.get("toolCallId") if kind == "tool_output" and base == "pi" else None
+            out.append((kind, None, answers, False))
+        return out
+    out = []
+    for block in content:
+        for _role, kind, _text in parse(dict(record, message=dict(message, content=[block]))):
+            if kind == "tool_input":
+                command = call_command(block.get("arguments" if base == "pi" else "input"))
+                out.append((kind, block.get("id"), None, bool(command and runs_search(command))))
+            elif kind == "tool_output":
+                out.append((kind, None, block.get("tool_use_id"), False))
+            else:
+                out.append((kind, None, None, False))
+    return out
 
 
 def card_line(accumulator, agent: str, line: bytes) -> None:
@@ -1663,7 +1805,9 @@ def read_sessions(source: str | None) -> set | None:
 class Filter:
     """--agent and --workspace (each repeatable, a hit matching any value of a flag passes), the time window,
     --sessions-from and the excluded sessions, applied to one hit's stream cursor. The asking agent's own session
-    (CLAUDE_CODE_SESSION_ID, set in every Claude Code shell) is excluded unless --keep-own-session is given."""
+    (CLAUDE_CODE_SESSION_ID, set in every Claude Code shell) stays, as cass keeps it, but collect() drops its
+    search echoes (`echo`, set by search_snapshot) unless --keep-own-session is given. Its main transcript and
+    its subagents' files share the id."""
 
     def __init__(self, args):
         self.agents = set(args.agent or ())
@@ -1672,10 +1816,14 @@ class Filter:
         self.sessions = read_sessions(getattr(args, "sessions_from", None))
         self.exclude = set(getattr(args, "exclude_session", None) or ())
         own = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
-        if own and not getattr(args, "keep_own_session", False):
-            self.exclude.add(
-                own
-            )  # its main transcript and its subagents' files share this id
+        self.own = (
+            own
+            if own
+            and own not in self.exclude
+            and not getattr(args, "keep_own_session", False)
+            else None
+        )
+        self.echo: Callable[[dict, Cursor], bool] | None = None
         self.narrows = bool(
             self.agents
             or self.workspaces
@@ -1684,18 +1832,31 @@ class Filter:
             or self.sessions is not None
         )
 
+    def dropped(self, session: str, hit: dict, cursor) -> bool:
+        """Whether a hit that passed is one of the asking session's search echoes."""
+        return (
+            self.own is not None
+            and session == self.own
+            and self.echo is not None
+            and self.echo(hit, cursor)
+        )
+
     def excluded_slots(self, index: Index, by_file: bool, cap: int) -> int:
-        """At most how many places of a ranked list the excluded sessions can take, never more than `cap`: one
-        each when hits are grouped by session, one per indexed file of theirs when grouped by file."""
-        if not self.exclude:
+        """At most how many places of a ranked list the excluded sessions, and the asking session whose echoes
+        are dropped, can take, never more than `cap`: one each when hits are grouped by session, one per indexed
+        file of theirs when grouped by file."""
+        left_out = set(self.exclude)
+        if self.own is not None and self.echo is not None:
+            left_out.add(self.own)
+        if not left_out:
             return 0
         if not by_file:
-            return min(cap, len(self.exclude))
+            return min(cap, len(left_out))
         index.query_wait()
-        marks = ",".join("?" * len(self.exclude))
+        marks = ",".join("?" * len(left_out))
         found = index.db.execute(
             f"SELECT count(*) FROM streams WHERE session IN ({marks})",
-            sorted(self.exclude),
+            sorted(left_out),
         ).fetchone()[0]
         return min(cap, found)
 
@@ -1832,21 +1993,22 @@ def collect(
             return
         if cursor is None or not flt.passes(cursor, file, session):
             return
-        hits.append(
-            {
-                "session": session,
-                "agent": cursor.agent,
-                "workspace": cursor.cwd,
-                "ref": f"{file}:{line_no}",
-                "file": file,
-                "stream": cursor.key,
-                "version": cursor.version,
-                "line": line_number,
-                "block": block_number,
-                "last_active": iso(cursor.last_ts),
-                "preview": found.get("preview", ""),
-            }
-        )
+        hit = {
+            "session": session,
+            "agent": cursor.agent,
+            "workspace": cursor.cwd,
+            "ref": f"{file}:{line_no}",
+            "file": file,
+            "stream": cursor.key,
+            "version": cursor.version,
+            "line": line_number,
+            "block": block_number,
+            "last_active": iso(cursor.last_ts),
+            "preview": found.get("preview", ""),
+        }
+        if flt.dropped(session, hit, cursor):
+            return
+        hits.append(hit)
 
     while True:
         if deadline is not None and time.monotonic() >= deadline:
@@ -2229,6 +2391,103 @@ def block_excerpt(
     }, ""
 
 
+ECHO_LOOKBACK = 400  # lines before an asking-session hit searched for the call its result answers
+ECHO_BUDGET_MS = 750  # what one search may spend reading the archive to find the asking session's echoes
+
+
+class OwnEcho:
+    """Tells collect() whether a hit of the asking session is one of its search echoes: a tool call that runs
+    a search (runs_search), or the result of such a call, found by its call id among the ECHO_LOOKBACK lines
+    before it. Lines are read from the store bytes the index read, within ECHO_BUDGET_MS for the whole search.
+    A hit whose line cannot be read in time, or whose block no longer starts with what the index stored, is
+    kept."""
+
+    def __init__(self, archive, store: str, deadline: float | None):
+        self.archive = archive
+        self.store = store
+        self.deadline = deadline
+        self.stop: float | None = None  # set by the first check: the query's own time is not the budget's
+        self.reader = None
+        self.counts: collections.Counter = collections.Counter()
+        self.seen: dict[tuple, bool] = {}  # one decision per block, however often the backend is asked
+
+    def __call__(self, hit: dict, cursor) -> bool:
+        block = (hit["file"], hit["line"], hit["block"])
+        if block in self.seen:
+            return self.seen[block]
+        if self.stop is None:
+            self.stop = time.monotonic() + ECHO_BUDGET_MS / 1000.0
+            if self.deadline is not None:
+                self.stop = min(self.stop, self.deadline)
+        echo = self.read(hit, cursor)
+        self.counts[
+            "dropped" if echo else "kept" if echo is False else "kept unread"
+        ] += 1
+        self.seen[block] = bool(echo)
+        return bool(echo)
+
+    def close(self) -> None:
+        if self.reader is not None:
+            self.reader.close()
+            self.reader = None
+
+    def read(self, hit: dict, cursor) -> bool | None:
+        """Whether the hit is an echo; None when its line could not be read and matched."""
+        archive = self.archive
+        if archive.ZSTD is None or time.monotonic() >= self.stop:
+            return None
+        try:
+            if self.reader is None:
+                self.reader = archive.Archive(self.store, [], readonly=True)
+        except (archive.StoreError, OSError, sqlite3.Error):
+            return None
+        path, _trouble = indexed_store_file(
+            archive,
+            self.reader,
+            hit,
+            (cursor.store_off, cursor.content_off, cursor.guard),
+        )
+        if path is None:
+            return None
+        line = hit["line"]
+        job = (path, cursor.content_off, range(max(1, line - ECHO_LOOKBACK), line + 1))
+        searches: dict = {}  # call id -> whether that call runs a search
+        with contextlib.closing(
+            EVIDENCE.read_lines([job], archive.ZSTD, self.stop)
+        ) as found:
+            for _job, number, data in found:
+                try:
+                    record = json.loads(data) if data is not None else None
+                except (ValueError, RecursionError):
+                    record = None
+                if not isinstance(record, dict):
+                    if number == line:
+                        return None
+                    continue
+                links = doc_links(hit["agent"], record)
+                if number < line:
+                    for kind, call, _answers, search in links:
+                        if kind == "tool_input" and call:
+                            searches[call] = search
+                    continue
+                blocks = list(PARSERS[base_agent(hit["agent"])](record))
+                preview = hit.get("preview") or ""
+                if (
+                    hit["block"] >= len(blocks)
+                    or len(links) != len(blocks)
+                    or not preview
+                    or not blocks[hit["block"]][2].startswith(preview)
+                ):
+                    return None
+                kind, _call, answers, search = links[hit["block"]]
+                if kind == "tool_input":
+                    return search
+                if kind == "tool_output":
+                    return bool(answers) and searches.get(answers, False)
+                return False
+        return None
+
+
 def hit_evidence(
     archive,
     store: str,
@@ -2361,7 +2620,11 @@ def search(index: Index, args, archive, store: str) -> int:
     rows = None
     cards = blocks = False
     try:
-        page = search_snapshot(index, args, deadline)
+        echo = OwnEcho(archive, store, deadline)
+        try:
+            page = search_snapshot(index, args, deadline, echo)
+        finally:
+            echo.close()
         # A partial page can survive a query timeout; the keyed lookups below belong
         # to opening its results, not to ranking candidates.
         index.db.set_progress_handler(None, 0)
@@ -2395,6 +2658,8 @@ def search(index: Index, args, archive, store: str) -> int:
         ]
         if cost is not None and "_meta" in page.result:
             page.result["_meta"]["evidence"] = cost
+    if echo.counts and "_meta" in page.result:
+        page.result["_meta"]["own_session"] = dict(sorted(echo.counts.items()))
     code = 0
     if args.first_context is not None:
         passage = None
@@ -2417,9 +2682,12 @@ def search(index: Index, args, archive, store: str) -> int:
     return code
 
 
-def search_snapshot(index: Index, args, deadline: float | None) -> SearchPage:
+def search_snapshot(
+    index: Index, args, deadline: float | None, echo: OwnEcho | None = None
+) -> SearchPage:
     started = time.monotonic()
     flt = Filter(args)
+    flt.echo = echo
     payload = {}
     if args.cursor:
         try:
@@ -3059,7 +3327,8 @@ def build_parser() -> argparse.ArgumentParser:
     find.add_argument(
         "--keep-own-session",
         action="store_true",
-        help="keep the hits of the session named by CLAUDE_CODE_SESSION_ID, which are left out by default",
+        help="keep the search echoes of the session named by CLAUDE_CODE_SESSION_ID too (its calls that run a "
+        "search and their results), which are left out by default; the rest of that session is always kept",
     )
     find.add_argument(
         "--no-or-retry",
