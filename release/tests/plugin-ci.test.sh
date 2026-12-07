@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shellcheck source=/dev/null
 source "$(dirname "${BASH_SOURCE[0]}")/prelude.sh"
 
 commit() { git add -A; git -c user.name=t -c user.email=t@t commit -qm "${1:-fixture}"; }

@@ -1,6 +1,9 @@
 # shellcheck shell=bash
 # Sourced by the release suites that share this harness. Not a test.
 # ROOT is this file's directory plus ../.., which is the repo root.
+# Suites use "shellcheck source=/dev/null" on the source line. Following this
+# file makes ROOT a constant, and the CI shellcheck then requires every
+# "$ROOT/..." source to be an input. It was not, when ROOT was inline.
 # Callers read ROOT. It is not exported: child processes did not see it before.
 # shellcheck disable=SC2034
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
