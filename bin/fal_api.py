@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import importlib.util
 import json
 import mimetypes
 import os
@@ -47,6 +48,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+_spec = importlib.util.spec_from_file_location(
+    "_hov_cli_parse", Path(__file__).resolve().parent / "hov_cli_parse.py")
+_cli_parse = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_cli_parse)
+bounded_int = _cli_parse.bounded_int
+pair = _cli_parse.pair
+_read = _cli_parse._read
 
 VERSION = "0.1.0"
 QUEUE_HOST = "queue.fal.run"
@@ -109,25 +118,6 @@ def scrub(text):
     return KEY_SCRUB.sub("[redacted-key]", text)
 
 
-def bounded_int(low, high):
-    def parse(value):
-        try:
-            number = int(value)
-        except ValueError:
-            raise argparse.ArgumentTypeError(f"must be an integer from {low} to {high}") from None
-        if not low <= number <= high:
-            raise argparse.ArgumentTypeError(f"must be an integer from {low} to {high}")
-        return number
-    return parse
-
-
-def pair(value):
-    key, sep, val = value.partition("=")
-    if not sep or not key:
-        raise argparse.ArgumentTypeError("must be key=value")
-    return key, val
-
-
 def method(value):
     upper = value.upper()
     if upper not in METHODS:
@@ -186,17 +176,6 @@ def build_parser():
     sub.add_argument("--confirm-destructive", action="store_true",
                      help="confirm a write outside the read-only list after human approval")
     return parser
-
-
-def _read(path, maximum):
-    try:
-        with Path(path).open("rb") as handle:
-            data = handle.read(maximum + 1)
-        if len(data) > maximum:
-            return None
-        return data.decode("utf-8")
-    except (OSError, UnicodeError):
-        return None
 
 
 def source_metadata():
