@@ -165,6 +165,7 @@ import time
 import urllib.parse
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import BinaryIO, Literal
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -1743,10 +1744,38 @@ REL_RE = re.compile(r"^-(\d+)([smhdw])$")
 REL_UNIT = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 
 
+def parse_calendar_bound(value: str, end: bool) -> int:
+    """Epoch seconds for a whole --since/--until date or datetime; ValueError for anything else, so a
+    time-zone suffix is never dropped. A date is UTC (as an upper bound, its last second); a datetime is UTC
+    unless it ends in an offset."""
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        day = datetime.strptime(value, "%Y-%m-%d")
+        return calendar.timegm(day.timetuple()) + (86399 if end else 0)
+
+    match = re.fullmatch(
+        r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
+        r"(?:\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})?",
+        value,
+        re.IGNORECASE,
+    )
+    if match is None:
+        raise ValueError(f"invalid calendar bound: {value!r}")
+    y, m, d, hh, mm, ss, offset = match.groups()
+    offset_seconds = 0
+    if offset and offset.upper() != "Z":
+        sign = 1 if offset[0] == "+" else -1
+        oh, om = int(offset[1:3]), int(offset[4:6])
+        if oh > 23 or om > 59:
+            raise ValueError(f"invalid offset: {offset}")
+        offset_seconds = sign * (oh * 3600 + om * 60)
+    local = datetime(int(y), int(m), int(d), int(hh), int(mm), int(ss))
+    return calendar.timegm(local.timetuple()) - offset_seconds
+
+
 def when(value: str, end: bool = False) -> int:
-    """A date (YYYY-MM-DD, UTC; as an upper bound it covers the whole day), a datetime (YYYY-MM-DDTHH:MM:SS), a
-    keyword (now, today, yesterday: as an upper bound the end of that day) or an offset back from now (-7d, -24h,
-    -30m, -1w, -90s), as epoch seconds."""
+    """A date (YYYY-MM-DD, UTC; as an upper bound it covers the whole day), a datetime (YYYY-MM-DDTHH:MM:SS, UTC
+    unless it ends in ±HH:MM), a keyword (now, today, yesterday: as an upper bound the end of that day) or an offset
+    back from now (-7d, -24h, -30m, -1w, -90s), as epoch seconds."""
     text = value.strip().lower()
     t = now()
     day0 = t - t % 86400
@@ -1759,13 +1788,13 @@ def when(value: str, end: bool = False) -> int:
     rel = REL_RE.match(text)
     if rel:
         return t - int(rel.group(1)) * REL_UNIT[rel.group(2)]
-    stamp = parse_ts(value if "T" in value else value + "T00:00:00")
-    if not stamp:
+    try:
+        return parse_calendar_bound(value.strip(), end)
+    except ValueError:
         raise SystemExit(
-            f"session-search: cannot read {value!r} as a date (want YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS, "
-            "now, today, yesterday or an offset such as -7d, -24h, -30m, -1w)"
-        )
-    return stamp + 86399 if end and "T" not in value else stamp
+            f"session-search: cannot read {value!r} as a date (want YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS with an "
+            "optional Z or ±HH:MM, now, today, yesterday or an offset such as -7d, -24h, -30m, -1w)"
+        ) from None
 
 
 def time_bounds(args) -> tuple:
@@ -3276,7 +3305,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     find.add_argument(
         "--since",
-        help="only sessions active on or after this: YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS (UTC), "
+        help="only sessions active on or after this: YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS (UTC; or end it in ±HH:MM), "
         "now, today, yesterday, or an offset -7d -24h -30m -1w",
     )
     find.add_argument(

@@ -3144,6 +3144,25 @@ class SearchTests(Case):
             self.cli("search", "quetzal", "--group-by", "block")
         self.assertEqual(error.exception.code, 2)
 
+    def test_calendar_filters_respect_offset_at_the_inclusive_boundary(self):
+        for key, utc in zip((U1, U2, U3), ("15:59:59", "16:00:00", "16:00:01"), strict=True):
+            self.put(f"proj/{key}.jsonl", say("kingfisher", ts=f"2026-06-10T{utc}Z"))
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        for bound in (
+            "2026-06-10T16:00:00Z",
+            "2026-06-10t16:00:00z",
+            "2026-06-10T16:00:00Z\n",
+            "2026-06-10T12:00:00-04:00",
+            "2026-06-10T21:30:00+05:30",
+        ):
+            for flag, expected in (("--since", {U2, U3}), ("--until", {U1, U2})):
+                with self.subTest(bound=bound, flag=flag):
+                    self.assertEqual({hit["session"] for hit in self.find("kingfisher", flag, bound)}, expected)
+        for bad in ("2026-06-10T16:00:00oops", "2026-06-10T16:00:00+25:00"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(SystemExit, "cannot read"):
+                self.cli("search", "kingfisher", "--since", bad)
+
     def test_filters(self):
         self.fill()
         self.assertEqual(
