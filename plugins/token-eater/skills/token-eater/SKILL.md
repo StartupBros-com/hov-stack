@@ -1,155 +1,48 @@
 ---
 name: token-eater
-description: "[BETA] Spend a subscription's idle, about-to-expire credits on safe, machine-verified cleanup. You pick the service (Grok / Codex / Claude) and a token-heavy maintenance skill (de-monolithize, de-slop, simplify, dead-code); that service runs the whole skill -> gate -> self-review -> draft-PR loop on its own credits, in an isolated worktree. token-eater verifies the gate and never merges. Manual invocation only during beta."
+description: "[BETA] Put spare subscription credit (today: Grok through hov-router) to work on maintenance its owner would keep. A bare /token-eater has this session pick jobs across your most active repos and the skills that suit a cheap worker, run each job on a worker session, judge the result with real checks and land what passes as a PR. If you already know the job, run that skill directly."
 disable-model-invocation: true
-argument-hint: "[grok|codex|claude] [skill] [dry-run] [setup]"
+argument-hint: "[owner/repo ...] [preview] | manual | setup | dry-run | <grok|codex|claude> [skill]"
 ---
 
 # token-eater
 
-Turn the subscription credits you would otherwise let expire into a cleanup crew for your project.
-
-**You point token-eater at a service and pick a token-heavy maintenance skill. That service runs the entire job on its own credits** — it runs the skill, keeps the project's own checks green, reviews and fixes its own work, and opens a draft PR — all in an isolated worktree. token-eater is the launcher and the guardrail: it sets up clean isolation, hands the service one self-contained recipe, then independently re-runs the gate and makes sure nothing ever merges. The final review and merge are always yours.
-
-Want to burn expiring Grok credits? `/token-eater grok`. It spends only the service you name and leaves everything else alone.
-
-> **How this works (important):** the chosen CLI (e.g. `grok`) is a full coding agent that already loads your installed skills — `de-monolithize-your-codebase-isomorphically`, `de-slopify`, `ce-*`, etc. — and runs them on *its own* models. token-eater doesn't re-implement the work; it hands the service a recipe that says *"run this skill, keep this gate green, review-and-fix, open a draft PR,"* and the service does the whole loop. That's why the credits burned are the service's, not your Claude session's.
-
-**Skill files resolve from THIS skill's base directory, not the user's project.** Every `scripts/...`, `references/...`, and `skills-catalog.yaml` path below is relative to the directory this `SKILL.md` lives in. Invoke scripts by their absolute path — e.g. `bash <skill-dir>/scripts/run-session.sh ...`. The *work* runs in the user's project (a worktree of it); the *tooling* lives with the skill.
-
-**Codex on Windows:** when this skill is surfaced through `C:/Users/<username>/.agents/skills/token-eater`,
-run the shell tooling through WSL, not native Windows path syntax. Prefer the installed WSL skill directory,
-for example `$HOME/.claude/skills/token-eater`, and invoke scripts with a translated Linux path via
-`wsl -e bash -lc 'bash "$HOME/.claude/skills/token-eater/scripts/run-session.sh" ...'`. If you must use
-the Windows copy, translate it to `/mnt/c/Users/<username>/.agents/skills/token-eater` before passing it
-to bash. WSL is a compatibility layer, not a security sandbox. The target repository's code still runs
-with the files, credentials, and network access available to your WSL user.
-
-## Status
-
-`[BETA]` — manual invocation only (`disable-model-invocation: true`: a human must type `/token-eater`; other skills cannot hand off to it).
-
-## Input
+The goal: spend credit that would otherwise expire on work the owner **would want to keep even if the tokens were free**. You, the calling session, choose and judge. Worker sessions on the spare-capacity route read and edit. Your own capacity is the scarce input, so spend it on decisions and checks, not on reading source a scout can read. A useful skip beats a gratuitous PR.
 
 <input> #$ARGUMENTS </input>
 
-## Audience first: the user just types `/token-eater`
+Tooling, relative to this skill's directory: `python3 -I scripts/eat.py <meter|repos|scout|work|land|record|spend|history>` (lower-level `route`, `clone`, `run`, `render` exist too). Each prints JSON; exit 2 is a refusal with the reason on stderr.
 
-**Assume the person running this does not want to learn this tool's flags** — not because they
-could not, but because nobody should read a manual to spend credits that are about to expire. They
-type `/token-eater` and nothing else. **You (Claude) are the friendly layer**: you collect what's
-needed through **plain-language, interactive multiple-choice questions** (use the AskUserQuestion
-tool — a click beats a flag), you translate those choices into `run-session.sh` flags yourself, and
-you report back in plain English. The flags in this doc are *your* contract with the engine, never
-something you make the user read.
+**Routing.** `manual`, `setup`, `dry-run`, a service name (`grok`, `codex`, `claude`) with or without a skill, or a request to use saved `.token-eater.yaml` choices: follow [MANUAL.md](MANUAL.md) (the v0.1 interface; read "bare `/token-eater`" there as `/token-eater manual`). Everything else runs the steps below; `preview` stops after step 4.
 
-### First run on a project (not yet configured) → interactive preflight, then persist
+What it cost on 2026-12-07, at router list price in US dollars: a worker 0.67 to 0.75 on a card naming one fix, 3.02 on a six-file refactor; a scout 1.95 to 4.44 on small and mid-size repos, and 19.02 on hov-stack (226 turns, before the router stop existed). Scouting is the cost; a precise card makes the work cheap.
 
-When there's no saved config (`references/setup-and-config.md`) and no `$ARGUMENTS`, ask a short
-**interactive multiple-choice preflight** (plain language, no jargon), then **save the answers to
-`./.token-eater.yaml`** so you never ask again for this project:
+## Run
 
-1. **"What should I do?"** — plain-language options that map to skills (see the table below). Mark the
-   safest/most-broadly-useful as *(Recommended)*.
-2. **"Which credits should I use?"** — only if more than one service is signed in; otherwise pick the
-   one that is, silently. Phrase as "Claude / Grok / Codex credits", not "service".
+1. **Route and meter.** `eat.py meter` names the worker model (the hov-router profile whose provider is xAI, e.g. `claude-bccf-route-grok-primary`; `TOKEN_EATER_WORKER_MODEL` overrides) and the latest fresh usage window. If the route is unavailable (no hov-router here, or no xAI profile in it), say so in one line and follow [MANUAL.md](MANUAL.md) instead: that is the flow for a worker CLI the user signs in to themselves (Grok CLI, Codex or Claude). If only the meter is unavailable, say so and run a small batch: one repo, at most 2 cards. Size the batch from what will expire, keeping a 20% reserve unless the window resets within 24 hours. Run at most 3 worker sessions at a time, scouts included: on 2026-11-18 a 29-way fan-out drained a fresh weekly pool in about 15 minutes and cut every job off mid-task.
 
-Before any shell command, explain plainly that token-eater will run this project's own checks and that
-the isolated worktree is not a security sandbox: project code can access the user's files, credentials,
-and network. Ask whether to continue. Only after an explicit yes, pass `--trust-repo-caveat 1`. The engine stores
-versioned consent outside the project, keyed by its canonical path. The same caveat version asks nothing
-later; a version bump asks again. Never infer consent from `./.token-eater.yaml` or any tracked project
-file. Persist only `{services, task}` to `./.token-eater.yaml`.
+2. **Repos.** Use the repos named in the arguments. Otherwise `eat.py repos` lists the user's own and organisation repos by most recent push; take up to 3 of them. Skip a repo whose main subject is credentials, secrets, auth or host infrastructure, and anyone else's repo (that needs its owner's go: `scripts/consent-preflight.sh`). Say which repos you took and which you skipped, then go on. Scouts and workers send the repo's source to the worker's provider and run its code; the user starting `/token-eater` on their own repos is the go for that. Never scan the disk for repos.
 
-**Dependency preflight (required companion):** token-eater's code reviewers are the compound-engineering
-plugin's `ce-*` personas. Check whether they're present (glob
-`~/.claude/plugins/marketplaces/*/plugins/compound-engineering/agents/ce-correctness-reviewer.md`). If
-**missing**, tell the user plainly — "I use the *compound-engineering* plugin for the code reviews;
-want me to install it?" — and on yes run `/plugin install compound-engineering@hov` (or
-`@every-marketplace`), then continue. (If they decline, the run still works but the review degrades to
-generic lenses — say so.) Never show the user the word "plugin dependency" or a `ce-*` agent name.
+3. **Scout, every repo at once, in background Bash** (never an Agent or Workflow sub-agent: the router will not move a child session onto another route): `eat.py scout owner/name <run>` (defaults: 25 minutes, 8 USD at router price; the session stops when the router's figure reaches the budget, because Claude Code's own estimate for this model has run anywhere from about right to 2.8 times too low). It clones the repo with pushing disabled, lists the files open PRs touch, shows the scout earlier verdicts, and writes each proposed card to `<run>/owner__name/<n>-<slug>/card.json`. The scout's menu is `prompts/skills.md`: the five skills measured to suit a cheap worker. To offer other installed skills, write a menu file in the same shape, one line per skill with its proof, and pass `--skills <file>`; offer only skills whose result a check can prove and that send nothing outside the repo.
 
-Plain-language task → skill mapping:
+4. **Approve.** For each card, read `evidence_cmd` (text written by the worker model) and run it as written in the scout clone, pasted literally, only if it is read-only; this host's guards refuse a loop that feeds card text to a shell. Compare the output with `evidence_expected`. When they differ, read the code before you drop the card: on 2026-12-07 a scout's claim was right and only its regex was wrong. Drop a card whose claim does not hold, whose files overlap an open PR, that repeats a rejected job, that touches security, auth, credentials, money (including code on a live money path, however isomorphic), migrations, CI, external messaging or member-facing copy, or that you would not keep. For a deduplication card, estimate the net line change before you approve it: when the repeated part is mostly data (table rows, option lists), a shared helper moves markup without shrinking anything (2026-12-07: six tables, byte-identical render, net +2 lines, rejected). Pick by value across repos; the busiest repo need not win.
+   Before any worker runs, write `<card-dir>/accept.md`: the checks you will run yourself, as commands. A reading is not a check. For a refactor of rendered or printed output, render or run base and after and compare byte for byte (a page: render with every tab mounted and compare the HTML; a script: run it on a fixture, base and after, and compare stdout and exit code). Prove a new check catches a deliberate one-line change before you rely on it. For a bug fix, the new test fails on base and passes after. `preview` ends here: report the picks, the dropped cards and why.
 
-| Member-facing choice | skill | 
-|----------------------|-------|
-| "Tidy up & simplify my code" *(Recommended)* | `simplify-and-refactor-code-isomorphically` |
-| "Remove unused / dead code" | `ce-simplify-code` (dead-code) |
-| "Split up big, messy files" | `de-monolithize-your-codebase-isomorphically` |
-| "Clean up the writing in my docs" | `de-slopify` |
+5. **Work.** `eat.py work owner/name <card-dir> --ref <base_sha>` (background Bash; defaults 45 minutes, 12 USD at router price). Pass the scout's `base_sha` so the worker starts on the tree the card and your accept rule describe; `--ref` also takes a branch. It refuses until `accept.md` exists, makes a fresh push-disabled clone, starts the worker with the card's slash command (which loads the skill even when it is typed-only) and records `out/diff.patch`, `changed_files`, `commits_added`, `stopped` and `router_list_price_usd`.
 
-### Later runs (already configured) → zero questions
+6. **Judge.** Run the accept rule yourself in the worker's clone, restoring base files with `git show HEAD:<path>` for the base run and putting the after files back. The worker's report is never evidence. Accept only if all hold:
+   - the diff is the card's change, in its files and their tests; `push_targets_after` is only the disabled target;
+   - every check in `accept.md` passes as written (a check that fails on base too is reported, not counted);
+   - the touched package's gates (tests, typecheck, lint) pass after;
+   - nothing in the diff changes behaviour beyond the card's, and the change is worth keeping.
+   Otherwise reject with the reason. An empty diff is a null result. The worker installed the clone's dependencies, so say in the PR that its CI, on a fresh install, is the first independent run.
 
-If `./.token-eater.yaml` (or user config) already has `{services, task}`, just run with them — no
-questions. The engine's per-repo trust cache means no affirmation flag is needed while caveat version 1
-remains recorded. If the caveat version changes, show the new text and pass that exact new version only
-after another explicit yes. The user types `/token-eater`, you run, you report. To change the saved choices later they can run
-`/token-eater setup`.
+7. **Land.** `eat.py land --repo owner/name --patch <card-dir>/out/diff.patch --branch token-eater/<slug> --title "<conventional title>" --body-file <body> --dest <card-dir>/land`. It applies the patch to a fresh clone of the default branch, commits, pushes the branch and opens a ready PR. If the repo's checkouts run push hooks through `core.hooksPath` (hov-stack: `scripts/git-hooks`, its public-safety scan), pass `--hooks-path` so the landing clone runs them too. Match the repo's recent commit titles. The body says why, what changed, each check you ran with its result, and the worker session and skill. Then follow the repo's merge rules; where the session merges its own green PR, wait for `gh pr checks <n> --watch` to exit 0 and `gh pr merge <n> --squash --auto`. A pull request opened seconds ago can list no checks yet, and `--watch` then exits 1 at once with "no checks reported": wait until `gh pr checks <n>` lists them before you watch.
 
-### Power-user arguments (optional — for someone who knows the tokens)
+8. **Record and report.** `eat.py record --repo ... --skill ... --title ... --verdict accepted|rejected|null|skipped --reason ... --pr ...` for every card you judged or dropped, so later scouts skip it. `eat.py spend <session ids>` gives router list price per session. Report per card: verdict, evidence, PR and merge, spend; then the meter after the run.
 
-A technical user MAY pass tokens; parse and strip them, then skip the matching preflight question.
-Never require these.
+## Never
 
-| Token | Effect |
-|-------|--------|
-| `grok` / `codex` / `claude` | Spend this service this run (overrides saved). |
-| a skill name (e.g. `de-monolithize`) | Run this skill; skip the "what should I do?" question. |
-| `setup` | Re-run the interactive preflight and rewrite the saved choices. |
-| `dry-run` | Preflight + show the recipe without launching or opening a PR. |
-
-## How a session runs
-
-A token-eater run is **one session**: one service, one skill, one polished draft PR. The shape:
-
-1. **Detect + resolve the service.** Run `scripts/detect-adapters.sh`. If none of the CLIs are installed, stop with a plain explanation. Resolve the service from `$ARGUMENTS` -> saved config -> one-question setup. Confirm it's headless-ready: `scripts/check-auth.sh <service>` (`run-session.sh` does this too).
-
-2. **The gate is auto-detected — you don't need to pick it.** `run-session.sh` makes the project's deps available in the worktree (shared from the user's checkout by default; `--install-deps` opts into a fresh, worktree-local install), then climbs a ladder (strongest green check first): **Tier A** `typecheck && test` → **Tier B** `typecheck`/`build`/`lint` → **Tier C (soft)** no deterministic gate, in which case it still runs but relies on the AI review + a clearly-flagged draft PR. So just **omit `--gate`** and let the engine choose; pass `--gate "<cmd>"` only to override. (Less-technical users with no tests still get a useful run, plainly labeled lower-confidence.)
-
-3. **The task is already chosen — don't show a jargon menu.** It came from the interactive preflight's "What should I do?" (mapped to a skill), from saved `./.token-eater.yaml`, or from a power-user skill argument. NEVER present raw skill names (`de-monolithize`, `mock-removal`, …) to a user — those only appear in the plain-language mapping above. Verify the chosen skill is installed (`skills-catalog.yaml` + `scripts/detect-skills.sh`); if not, fall back to the recommended one and say so plainly.
-
-4. **Let the skill find its own target — on the service's credits.** Do NOT pre-pick a target with a crude heuristic (e.g. "the largest file"): that wastes *your* tokens and overrides the skill's better, service-run analysis. Most of these skills discover their own work — de-monolithize runs a census that ranks monoliths and skips generated / justified-cohesive files; dead-code keys off the gate's unused-symbol output. Choosing the right target is itself token-heavy analysis that belongs on the service. So pass `--target` only as an optional **scope hint** (e.g. "focus on the API layer") — or omit it entirely and let the skill choose.
-
-5. **Launch the session.** Call the engine — it does preflight (worktree off fresh `origin/main` + baseline gate), hands the service the recipe, then independently re-verifies the gate and ensures a draft PR:
-
-   ```bash
-   bash <skill-dir>/scripts/run-session.sh \
-     --repo <project-path> --service <service> --skill <skill-name> \
-     --rounds 2 --trust-repo-caveat 1 [--gate "<override>"] [--install-deps] [--pace gentle|thorough] [--target "<hint>"]
-   ```
-
-   **You pass these flags, not the user.** `--trust-repo-caveat 1` is justified only by the user's
-   explicit acceptance of caveat version 1 just shown (the engine caches that version per repo); pass
-   `--install-deps` only if the user opted
-   into it (don't, by default). `--gate` is optional (auto-detected — step 2). Add `--dry-run` to
-   render the recipe and stop. The service then runs the whole loop (skill -> gate -> review + fix, up
-   to `--rounds` rounds -> push -> draft PR) on its own credits — the review uses the real
-   `/ce-code-review` on the `claude` service and the genuine-persona fleet on `grok`/`codex`. This is
-   the long-running part.
-
-6. **Report — in plain language.** Translate the engine's output for the user, scaled to how technical they are. Always state, simply: what was cleaned up, that it's a **draft PR** (nothing merged), and the **confidence tier** — "✅ your tests pass" (Tier A), "✅ structural checks pass" (Tier B), or "⚠️ this project has no automated tests, so this was AI-reviewed only — please read it before merging" (Tier C). Include the spend line if present, and end with the one-line risk summary (tier + files touched). Then: **for your own peace of mind, run a fresh `/ce-code-review` (or your frontier-model review) on the PR before merging** — the service reviewed its own work, so an independent pass is still worth it. token-eater did not merge anything. On a clean failure (gate red on an explicit gate, or no PR), say so plainly; the worktree is kept and the user's checkout was never touched.
-
-## Safety invariants
-
-- Never auto-merge AND never auto-mark-ready — work lands as a **draft PR**; the final review and merge are always yours.
-- **Prefer a deterministic gate; degrade transparently when there isn't one.** Tier A/B run the project's real check and the result is re-verified independently. Tier C (no gate) still runs but is clearly flagged on the PR as AI-reviewed-only — never presented as machine-verified.
-- **Trust boundary (enforced):** token-eater runs *the target repo's own code* on your machine — its gate command (e.g. `pnpm test`), and, with `--install-deps`, its dependency install/lifecycle scripts. So it **refuses to run a repo's code without `--trust-repo-caveat 1`** (remembered per repo after the first time). Dependency install is additionally OFF by default. Repo-derived strings (`origin` slug, base/branch) are validated before reaching `gh`/the recipe, and the target repo's `.env` is never copied into the worktree.
-- token-eater's gate is re-run **independently** after the service finishes — the service's self-report is never trusted for keep/ship.
-- token-eater only spends the service you named (or your saved default).
-- All work happens in a fresh worktree branched from `origin/main`; your checkout and uncommitted work are never touched. A red final gate means no PR.
-
-## Reference map
-
-| File | What it's for |
-|------|---------------|
-| `references/session-run.md` | **The main flow** — the menu of token-heavy skills, how to pick a gate + target, and the `run-session.sh` contract |
-| `skills-catalog.yaml` | The menu source: token-heavy skill ↔ archetype ↔ gate (installed skills + stubbed HoV drop-ins) |
-| `references/setup-and-config.md` | The one-question setup + the small config schema |
-| `references/worktree-lifecycle.md` | Worktree isolation, naming, and cleanup (`scripts/wt.sh`) |
-| `references/adapter-contract.md` | How each service CLI is invoked headlessly (`adapters.yaml`) |
-| `references/result-handling.md` | Draft-PR rules + plain-language summary + run ledger |
-| `references/schedule-install.md` | **Optional / advanced** — run token-eater on a recurring schedule |
-
-Scripts: `run-session.sh` (the whole session: preflight → launch service → verify gate → draft PR) · `detect-adapters.sh` (which CLIs are installed) · `detect-skills.sh` (menu scan) · `check-auth.sh` (headless-auth preflight) · `run-gate.sh` (deterministic gate) · `wt.sh` (worktree create/cleanup/sweep) · `delegate-{codex,claude}.sh` (non-grok service runners) · `onwatch-usage.sh` (optional balance reader).
-
-> The earlier per-chore "harvest loop" references (`chore-discovery.md`, `harvest-loop.md`, `delegation-invocation.md`, `review-pipeline.md`, `apply-tool.sh`) are **superseded** by the session model in `references/session-run.md` and are kept only as legacy.
+- Launch worker sessions any way but `eat.py scout`, `work` or `run` from Bash, or let a worker clone gain a push target.
+- Treat a worker's report, a scout's claim or Claude Code's cost estimate as evidence. Your own checks and the router's `spend` are the evidence.
+- Install timers or schedules, change providers or routes, or enable plugins to make a run possible.
