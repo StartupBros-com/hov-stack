@@ -15,6 +15,7 @@ send, edit, delete, and every non-GET api call require it.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -28,6 +29,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+_spec = importlib.util.spec_from_file_location(
+    "_hov_cli_parse", Path(__file__).resolve().parent / "hov_cli_parse.py")
+_cli_parse = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_cli_parse)
+bounded_int = _cli_parse.bounded_int
+_read = _cli_parse._read
 
 VERSION = "0.2.0"
 API_BASE = "https://discord.com/api/v10"
@@ -57,18 +65,6 @@ def snowflake(value):
     if not re.fullmatch(r"[1-9][0-9]{0,19}", value) or int(value) > 2**64 - 1:
         raise argparse.ArgumentTypeError("must be a positive decimal Discord snowflake (64-bit)")
     return value
-
-
-def bounded_int(low, high):
-    def parse(value):
-        try:
-            number = int(value)
-        except ValueError:
-            raise argparse.ArgumentTypeError(f"must be an integer from {low} to {high}") from None
-        if not low <= number <= high:
-            raise argparse.ArgumentTypeError(f"must be an integer from {low} to {high}")
-        return number
-    return parse
 
 
 def search_query(value):
@@ -174,17 +170,6 @@ def build_parser():
     api.add_argument("--confirm-write", action="store_true",
                      help="confirm a non-GET call after obtaining human approval")
     return parser
-
-
-def _read(path, maximum):
-    try:
-        with Path(path).open("rb") as handle:
-            data = handle.read(maximum + 1)
-        if len(data) > maximum:
-            return None
-        return data.decode("utf-8")
-    except (OSError, UnicodeError):
-        return None
 
 
 def source_metadata():
