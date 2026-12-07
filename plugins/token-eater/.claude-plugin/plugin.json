@@ -1,7 +1,7 @@
 {
   "name": "token-eater",
-  "version": "0.1.4",
-  "description": "Spend your about-to-expire AI credits on safe, reviewed code cleanup. Just run /token-eater: it tidies your code in an isolated copy, verifies it, reviews it, and opens a draft PR. Never merges.",
+  "version": "0.2.0",
+  "description": "Put spare AI credit to work on maintenance your repos need. /token-eater picks jobs across your most active repos, has cheap Grok sessions do them, checks each result itself and lands what passes as a pull request.",
   "author": {
     "name": "StartupBros / House of Vibe",
     "url": "https://houseofvibe.ai"
@@ -17,6 +17,8 @@
     "de-monolithize",
     "simplify",
     "dead-code",
-    "draft-pr"
+    "pull-request",
+    "grok",
+    "orchestrator"
   ]
 }

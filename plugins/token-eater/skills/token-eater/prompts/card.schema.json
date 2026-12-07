@@ -1,0 +1,13 @@
+{"type":"object","required":["repo","examined","jobs"],"properties":{
+ "repo":{"type":"string"},
+ "examined":{"type":"array","items":{"type":"string"},"description":"areas you looked at and passed over, one line each"},
+ "skip_reason":{"type":"string"},
+ "jobs":{"type":"array","maxItems":3,"items":{"type":"object","required":["skill","title","paths","observation","evidence_cmd","evidence_expected","acceptance","worth"],"properties":{
+  "skill":{"type":"string"},"title":{"type":"string"},
+  "paths":{"type":"array","items":{"type":"string"}},
+  "observation":{"type":"string"},
+  "evidence_cmd":{"type":"string","description":"read-only shell command, under 10 s from the repo root, whose output shows the problem"},
+  "evidence_expected":{"type":"string"},
+  "acceptance":{"type":"string","description":"commands that pass on base and after (or fail on base and pass after, for a bug) and prove behaviour is kept"},
+  "est_lines_removed":{"type":"integer"},"est_lines_added":{"type":"integer"},
+  "worth":{"type":"string"},"risk":{"type":"string"}}}}}}

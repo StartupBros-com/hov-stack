@@ -17,7 +17,7 @@
         "path": "plugins/token-eater",
         "sha": "7dbcde4f612b05ae380385805503703ec55a4adf"
       },
-      "description": "Spend expiring AI credits on isolated, verified code cleanup that opens a draft pull request and never merges.",
+      "description": "Spend expiring AI credit on maintenance your repos need: cheap Grok sessions do the work, your session checks every result, and what passes lands as a pull request.",
       "metadata": {
         "version": "0.1.4",
         "releaseId": 446520814,
@@ -25,11 +25,11 @@
       },
       "card": {
         "rows": [
-          "\u26a1 **Use it or lose it** \u00b7 your AI credits expire monthly; this spends the leftovers",
-          "\ud83e\uddf9 **Safe cleanup** \u00b7 works in an isolated copy, verifies + reviews its own changes",
-          "\ud83d\udee1\ufe0f **You stay in control** \u00b7 opens a draft PR, never merges without you"
+          "\u26a1 **Use it or lose it** \u00b7 spare AI credit goes to maintenance your repos actually need",
+          "\ud83e\udded **Your session picks and judges** \u00b7 cheap Grok workers do the jobs; every result is checked before a pull request",
+          "\ud83d\udee1\ufe0f **Workers can't push** \u00b7 each job runs in a throwaway copy, and only accepted work lands"
         ],
-        "run": "Then run `/token-eater` on your messiest repo"
+        "run": "Then run `/token-eater` with hov-router set up, or `/token-eater manual` without it"
       }
     },
     {
