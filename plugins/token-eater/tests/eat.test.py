@@ -23,6 +23,12 @@ SPEC = importlib.util.spec_from_file_location("eat", HERE.parent / "skills/token
 eat = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(eat)
 
+# `land` commits in a fresh clone under the caller's git identity. CI runners have none configured
+# (2026-12-07: "Author identity unknown"), so the tests supply one; these variables outrank git config.
+for _key, _value in (("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
+                     ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.invalid")):
+    os.environ.setdefault(_key, _value)
+
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 prompt = sys.stdin.read()
@@ -323,6 +329,7 @@ class Land(unittest.TestCase):
             self.assertEqual(sh("git", "rev-parse", "te/fix", cwd=origin), result["commit"])
             self.assertEqual(sh("git", "log", "-1", "--format=%s%n%n%b", "te/fix", cwd=origin),
                              "fix(app): one thing\n\nWhy and how it was checked.")
+            self.assertEqual(sh("git", "log", "-1", "--format=%an %ae", "te/fix", cwd=origin), "t t@example.invalid")
             self.assertEqual(sh("git", "rev-parse", "main", cwd=origin), sh("git", "rev-parse", "HEAD", cwd=src))
             gh = json.loads(log.read_text())
             self.assertEqual(gh[:2], ["pr", "create"])
