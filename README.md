@@ -201,6 +201,7 @@ from the overlay too, each adding to this repository's. An overlay
   - `memory-filename-allowlist.txt`, the memory audit's reviewed-name list (the tracked copy has no entries);
   - `ga4-properties.json`, `posthog-projects.json`, `resend-bws-bindings.json`, `stripe-accounts.json`, `supabase-projects.json` and `migration-targets.json`, whose shapes `config/*.example.json` show;
   - `vastai-bws-bindings.json`, optional: it lets `vastai` read its key with one exact `bws secret get`, and without it `vastai` lists the bws project (shape in `config/vastai-bws-bindings.example.json`);
+  - `compute-pool.json`, optional: the compute venues `compute-pool` shows, with each one's state, credit, expiry and missing steps; without it the command lists no venues (shape in `config/compute-pool.example.json`);
   - `repo-routes.json`, which replaces the tracked placeholder;
   - `reclaim-sweep-keep`, paths `reclaim-sweep` never removes, one absolute glob per line (`systemd/README.md`). Without it there is no keep list; one that cannot be read or parsed makes the sweep refuse to plan or apply.
 
