@@ -60,8 +60,8 @@ test('a harmless command is allowed', async () => {
 
 test('protected files: force_ask directly, deny in adapter runs', async () => {
   const targets = [
-    path.join(WS, 'settings.json'),
-    path.join(WS, 'sub', 'managed-settings.json'),
+    path.join(WS, '.claude', 'settings.json'),
+    path.join(WS, 'sub', '.claude', 'managed-settings.json'),
     path.join(HOME, '.gemini', 'config', 'hooks.json'),
     path.join(WS, '.agents', 'hooks.json'),
     path.join(HOME, '.gemini', 'antigravity-cli', 'settings.json'),
@@ -71,6 +71,72 @@ test('protected files: force_ask directly, deny in adapter runs', async () => {
     assert.strictEqual((await decide(write(t), BASE)).decision, 'force_ask', t);
     assert.strictEqual((await decide(write(t), ADAPTER)).decision, 'deny', t);
   }
+});
+
+test('an ordinary project settings.json is not protected', async () => {
+  for (const t of [path.join(WS, '.vscode', 'settings.json'), path.join(WS, 'node_modules', 'x', 'settings.json')]) {
+    assert.strictEqual((await decide(write(t), BASE)).decision, 'allow', t);
+    assert.strictEqual((await decide(write(t), ADAPTER)).decision, 'allow', t);
+  }
+});
+
+test('a broad TMPDIR does not widen adapter confinement', async () => {
+  for (const tmp of ['/', '/etc', path.dirname(HOME)]) {
+    const out = await decide(write('/etc/agy-guard-x'), { ...ADAPTER, TMPDIR: tmp });
+    assert.strictEqual(out.decision, 'deny', 'TMPDIR=' + tmp);
+  }
+});
+
+test('file:// and ~ paths are normalised', async () => {
+  const hooks = path.join(HOME, '.gemini', 'config', 'hooks.json');
+  assert.strictEqual((await decide(write('file://' + hooks), BASE)).decision, 'force_ask');
+  assert.strictEqual((await decide(write('~/.gemini/config/hooks.json'), BASE)).decision, 'force_ask');
+  assert.strictEqual((await decide(write('~/.gemini/config/hooks.json'), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(write('file:///etc/passwd'), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(write('https://example.com/x'), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(write('/tmp/a\u0000b'), ADAPTER)).decision, 'deny');
+});
+
+test('write tools without a usable path fail closed in adapter runs', async () => {
+  assert.strictEqual((await decide(call('write_file', { FileName: '/etc/x' }), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(call('write_file', { Path: ['/etc/x'] }), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(call('find_and_replace_file', { Path: '/etc/x' }), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(call('write_file', { Path: ['/etc/x'] }), BASE)).decision, 'force_ask');
+});
+
+test('empty or relative HOME does not open the protected-file check', async () => {
+  // With HOME unusable the guard falls back to the passwd home.
+  const hooks = path.join(os.userInfo().homedir, '.gemini', 'config', 'hooks.json');
+  for (const h of ['', '.']) {
+    assert.strictEqual((await decide(write(hooks), { ...BASE, HOME: h })).decision, 'force_ask', 'HOME=' + h);
+    assert.strictEqual((await decide(write(hooks), { ...ADAPTER, HOME: h })).decision, 'deny', 'HOME=' + h);
+  }
+});
+
+test('the artifact directory is writable in adapter runs', async () => {
+  const art = path.join(OUTSIDE, 'brain', 'c1');
+  const out = await decide(write(path.join(art, 'walkthrough.md')) && call('write_file', { Path: path.join(art, 'walkthrough.md') }, { artifactDirectoryPath: art }), ADAPTER);
+  assert.strictEqual(out.decision, 'allow');
+});
+
+test('a stalled git cannot push the guard past its deadline', async () => {
+  const shim = path.join(root, 'slow-bin');
+  fs.mkdirSync(shim, { recursive: true });
+  fs.writeFileSync(path.join(shim, 'git'), '#!/bin/sh\nexec sleep 20\n', { mode: 0o755 });
+  const seg = 'cd ' + WS + ' && git commit -m x; ';
+  const t0 = Date.now();
+  const res = await new Promise((resolve) => {
+    const child = spawn(process.execPath, [path.resolve(__dirname, '..', JS)], {
+      env: { ...process.env, ...ADAPTER, PATH: shim + ':' + process.env.PATH, HOV_AGY_DEADLINE_MS: '1500' },
+    });
+    let stdout = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.on('close', (code) => resolve({ code, stdout }));
+    child.stdin.end(JSON.stringify(cmd(seg.repeat(8))));
+  });
+  assert.strictEqual(res.code, 0);
+  assert.strictEqual(JSON.parse(res.stdout).decision, 'deny');
+  assert.ok(Date.now() - t0 < 5000);
 });
 
 test('a symlink to a protected file is protected', async () => {
