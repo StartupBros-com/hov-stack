@@ -489,7 +489,8 @@ class ScoutAndWork(unittest.TestCase):
 
     def test_scout_writes_one_folder_per_card_and_shows_open_pr_files(self):
         run = self.root / "run"
-        code, out, _ = self.main("scout", str(self.src), str(run), "--model", "m", "--minutes", "1", mode="cards")
+        code, out, _ = self.main("scout", str(self.src), str(run), "--model", "m", "--minutes", "1", "--no-trial", "test",
+                                 mode="cards")
         self.assertEqual(code, 0)
         result = json.loads(out)
         dirs = [Path(c["dir"]) for c in result["cards"]]
@@ -505,7 +506,8 @@ class ScoutAndWork(unittest.TestCase):
     def test_scout_offers_only_the_menu_skills_a_worker_has(self):
         run = self.root / "run"
         os.environ["FAKE_SKILLS"] = "tdd,de-slopify,batch"
-        code, out, _ = self.main("scout", str(self.src), str(run), "--model", "m", "--minutes", "1", mode="cards")
+        code, out, _ = self.main("scout", str(self.src), str(run), "--model", "m", "--minutes", "1", "--no-trial", "test",
+                                 mode="cards")
         self.assertEqual(code, 0)
         result = json.loads(out)
         self.assertEqual(result["menu"], ["tdd", "de-slopify"])
@@ -519,10 +521,58 @@ class ScoutAndWork(unittest.TestCase):
 
     def test_scout_refuses_when_a_worker_has_none_of_the_menu(self):
         os.environ["FAKE_SKILLS"] = "batch,simplify"
-        code, out, err = self.main("scout", str(self.src), str(self.root / "run"), "--model", "m", mode="cards")
+        code, out, err = self.main("scout", str(self.src), str(self.root / "run"), "--model", "m", "--no-trial", "test",
+                                   mode="cards")
         self.assertEqual((code, out), (2, ""))
         self.assertIn("none of the menu's skills", err)
         self.assertFalse(self.log.exists(), "no scout session may start")
+
+    def test_scout_refuses_until_the_caller_says_which_trial_skill_it_offers(self):
+        run = self.root / "run"
+        code, out, err = self.main("scout", str(self.src), str(run), "--model", "m", mode="cards")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("--trial NAME --trial-proof TEXT", err)
+        self.assertIn("--no-trial REASON", err)
+        self.assertFalse(run.exists(), "nothing is cloned before the decision")
+        code, _, err = self.main("scout", str(self.src), str(run), "--model", "m", "--trial", "tdd", mode="cards")
+        self.assertEqual(code, 2)
+        self.assertIn("--trial needs --trial-proof", err)
+
+    def trial_skill(self, name, description):
+        config = self.root / "config"
+        (config / "skills" / name).mkdir(parents=True, exist_ok=True)
+        (config / "skills" / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\nbody\n")
+        os.environ["CLAUDE_CONFIG_DIR"] = str(config)
+
+    def test_a_trial_skill_joins_the_menu_from_its_own_description_and_a_trial_with_no_job_is_recorded(self):
+        self.trial_skill("stub-finder", "Find stubs and fake results.\n  Replace one.")
+        os.environ["FAKE_SKILLS"] = "tdd,stub-finder"
+        run = self.root / "run"
+        code, out, err = self.main("scout", str(self.src), str(run), "--model", "m", "--minutes", "1",
+                                   "--trial", "stub-finder", "--trial-proof", "a repro\n fails before,  passes after",
+                                   mode="cards")
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["menu"], ["tdd", "stub-finder"])
+        self.assertIn("- stub-finder: (trial) Find stubs and fake results. Replace one. Proof: a repro fails before, passes after\n",
+                      json.loads(self.log.read_text())["prompt"])
+        self.assertEqual(result["trial"], {"skill": "stub-finder", "jobs": 0, "recorded": "skipped (skill)"})
+        entries = eat.read_history(str(self.src), 1, dict(os.environ))
+        self.assertEqual([(e["skill"], e["title"], e["verdict"], e["cause"]) for e in entries],
+                         [("stub-finder", "trial: stub-finder", "skipped", "skill")])
+        self.assertEqual(eat.track_record(dict(os.environ))["stub-finder"], {"skipped (skill)": 1})
+
+    def test_a_trial_the_worker_lacks_or_the_menu_has_is_refused_before_the_scout_starts(self):
+        self.trial_skill("stub-finder", "Find stubs.")
+        os.environ["FAKE_SKILLS"] = "tdd,library-updater"
+        for n, (name, words) in enumerate((("stub-finder", "does not have the skill stub-finder"),
+                                           ("library-updater", "already on the menu"))):
+            code, out, err = self.main("scout", str(self.src), str(self.root / f"run{n}"), "--model", "m",
+                                       "--trial", name, "--trial-proof", "gates pass", mode="cards")
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn(words, err)
+        self.assertFalse(self.log.exists(), "no scout session may start")
+        self.assertEqual(eat.read_history(None, 1, dict(os.environ)), [])
 
     def test_work_refuses_until_checks_are_frozen(self):
         card_dir = self.root / "card"
@@ -834,6 +884,25 @@ class Checks(unittest.TestCase):
         self.assertEqual(rows["tdd"]["description"], "Test first. Red, green.")
         self.assertEqual((rows["kit:tidy"]["description"], rows["kit:tidy"]["model_invocable"]), ("Tidy one file.", False))
         self.assertEqual((rows["batch"]["file"], rows["batch"]["description"]), (None, None))
+        self.assertEqual(result["candidates"], [], "on the menu, not invocable, or not described")
+
+    def test_skills_offers_trial_candidates_untried_first(self):
+        config = self.root / "config"
+        for name in ("alpha", "zeta"):
+            (config / "skills" / name).mkdir(parents=True)
+            (config / "skills" / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Do {name}.\n---\n")
+        own = self.root / "plugin"
+        (own / "skills" / "token-eater").mkdir(parents=True)
+        (own / "skills" / "token-eater" / "SKILL.md").write_text("---\nname: token-eater\ndescription: Eat tokens.\n---\n")
+        os.environ.update(CLAUDE_CONFIG_DIR=str(config), FAKE_SKILLS="alpha,zeta,tdd,token-eater:token-eater",
+                          FAKE_PLUGINS=json.dumps([{"name": "token-eater", "path": str(own)}]))
+        eat.write_history(dict(os.environ), {"repo": "o/r", "skill": "alpha", "title": "trial: alpha",
+                                             "verdict": "skipped", "cause": "skill"})
+        code, out, err = self.main("skills", "--model", "m", "--out", str(self.root / "skills.json"))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["candidates"], ["zeta", "alpha"])
+        rows = {r["name"]: r for r in json.loads((self.root / "skills.json").read_text())["skills"]}
+        self.assertEqual(rows["token-eater:token-eater"]["description"], "Eat tokens.", "excluded by name, not by a gap")
 
 
 

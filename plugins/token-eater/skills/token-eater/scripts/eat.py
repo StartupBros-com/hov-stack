@@ -334,6 +334,28 @@ def menu_names(lines):
     return [MENU_LINE.match(line).group(1) for line in lines]
 
 
+def trial_line(name, inventory, menu, proof):
+    """The menu line for one skill outside the menu, from its own description, or why it cannot be offered."""
+    row = next((r for r in inventory if r["name"] == name), None)
+    if row is None:
+        raise RuntimeError(f"a worker here does not have the skill {name}; pick a trial from `eat.py skills` candidates")
+    if not row["model_invocable"]:
+        raise RuntimeError(f"{name} turns off model invocation, so a worker could not run it; pick another trial")
+    if not row["description"]:
+        raise RuntimeError(f"{name} has no description for a scout to read; pick another trial")
+    if name in menu:
+        raise RuntimeError(f"{name} is already on the menu; a trial is a skill outside it")
+    return f"- {name}: (trial) {row['description']} Proof: {' '.join(proof.split())}"
+
+
+def trial_candidates(inventory, menu, record):
+    """Skills a trial could offer: a worker can run them, they say what they do, and they are not on the menu.
+    Untried first, so each run learns about a skill no run has tried."""
+    names = [r["name"] for r in inventory if r["model_invocable"] and r["description"] and r["name"] not in menu
+             and r["name"].split(":")[-1] != "token-eater"]
+    return sorted(names, key=lambda n: (sum(record.get(n, {}).values()), n))
+
+
 def frontmatter(path):
     text = path.read_text(encoding="utf-8", errors="replace")
     if not text.startswith("---"):
@@ -409,12 +431,16 @@ def skills(args, env):
             probe = probe_skills(clone, model, env)
     if probe["status"] != "available":
         return {"status": "unavailable", "reason": probe["reason"]}
-    kept, dropped = filter_menu(load_menu(args.menu), installed(probe))
+    menu = load_menu(args.menu)
+    kept, dropped = filter_menu(menu, installed(probe))
+    inventory, record = skill_inventory(probe, clone, env), track_record(env)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"probe_session": probe["session_id"], "skills": skill_inventory(probe, clone, env),
+    out.write_text(json.dumps({"probe_session": probe["session_id"], "skills": inventory,
                                "slash_commands": probe["slash_commands"]}, indent=1) + "\n", encoding="utf-8")
+    on_menu = set(menu_names([line for line in menu.splitlines() if MENU_LINE.match(line)]))
     return {"status": "available", "installed": len(probe["skills"]), "menu": menu_names(kept), "menu_dropped": dropped,
-            "inventory_file": str(out), "sandbox_enabled": probe["sandbox_enabled"], "track_record": track_record(env)}
+            "candidates": trial_candidates(inventory, on_menu, record), "inventory_file": str(out),
+            "sandbox_enabled": probe["sandbox_enabled"], "track_record": record}
 
 
 def is_test_file(path):
@@ -992,6 +1018,11 @@ def open_pr_files(repo):
 
 def scout(args, env):
     """Clone, list open-PR files, render, run one scout, and split its cards into one folder each."""
+    if args.trial and not (args.trial_proof or "").strip():
+        raise RuntimeError("--trial needs --trial-proof: what a check can prove about that skill's result")
+    if not (args.trial or args.no_trial or args.skills):
+        raise RuntimeError("say which skill outside the menu this scout tries: --trial NAME --trial-proof TEXT, "
+                           "or why none: --no-trial REASON (candidates: `eat.py skills`)")
     root = Path(args.run_dir) / args.repo.replace("/", "__")
     here = root / "scout"
     if here.exists():
@@ -1005,14 +1036,19 @@ def scout(args, env):
     menu, dropped, probe = load_menu(args.skills), [], probe_skills(here / "clone", model, env)
     if probe["status"] == "available":
         kept, dropped = filter_menu(menu, installed(probe))
-        (here / "skills.json").write_text(json.dumps({"probe_session": probe["session_id"],
-                                                     "skills": skill_inventory(probe, here / "clone", env),
+        inventory = skill_inventory(probe, here / "clone", env)
+        (here / "skills.json").write_text(json.dumps({"probe_session": probe["session_id"], "skills": inventory,
                                                      "slash_commands": probe["slash_commands"]}, indent=1) + "\n",
                                           encoding="utf-8")
+        if args.trial:
+            kept.append(trial_line(args.trial, inventory, set(menu_names(kept)) | set(dropped), args.trial_proof))
         if not kept:
             raise RuntimeError(f"a worker in {args.repo} has none of the menu's skills ({', '.join(dropped)}); install one, "
-                               f"or offer an installed skill in a --skills menu file (inventory: {here / 'skills.json'})")
+                               f"or offer an installed skill as --trial (inventory: {here / 'skills.json'})")
         menu = "\n".join(kept)
+    elif args.trial:
+        raise RuntimeError(f"a trial needs the skills a worker has, and the probe got none ({probe['reason']}); "
+                           "scout with --no-trial")
     (here / "menu.md").write_text(menu + "\n", encoding="utf-8")
     files = here / "open-pr-files.txt"
     files.write_text(open_pr_files(args.repo), encoding="utf-8")
@@ -1042,7 +1078,20 @@ def scout(args, env):
         "examined": result.get("examined"), "cards": cards,
         "menu": menu_names([line for line in menu.splitlines() if MENU_LINE.match(line)]), "menu_dropped": dropped,
         "skills_probe": "installed skills read" if probe["status"] == "available" else f"menu not filtered: {probe['reason']}",
+        "trial": None,
     }
+    if args.trial:
+        jobs = sum(1 for c in cards if str(c.get("skill") or "").lstrip("/") == args.trial)
+        outcome["trial"] = {"skill": args.trial, "jobs": jobs}
+        if not jobs and summary.get("subtype") == "success" and not summary.get("timed_out") and result:
+            # A finished scout that found no job for the trial says something about the skill: keep it, so the
+            # next run's candidates put untried skills first and this repo's scout sees it was tried.
+            reason = " ".join(str(result.get("skip_reason") or "the scout proposed no job for it").split())[:400]
+            write_history(env, {"repo": args.repo, "skill": args.trial, "title": f"trial: {args.trial}",
+                                "verdict": "skipped", "cause": "skill", "reason": reason, "pr": None})
+            outcome["trial"]["recorded"] = "skipped (skill)"
+    elif args.no_trial:
+        outcome["trial"] = {"skill": None, "reason": args.no_trial}
     (here / "result.json").write_text(json.dumps(outcome, indent=1) + "\n", encoding="utf-8")
     return code, outcome
 
@@ -1071,21 +1120,18 @@ def history_path(env):
     return Path(state) / "token-eater/history.jsonl"
 
 
-def record(args, env):
+def write_history(env, fields):
     path = history_path(env)
     path.parent.mkdir(parents=True, exist_ok=True)
-    entry = {
-        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "repo": args.repo,
-        "skill": args.skill,
-        "title": args.title,
-        "verdict": args.verdict,
-        "cause": args.cause,
-        "reason": args.reason,
-        "pr": args.pr,
-    }
+    entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **fields}
     with path.open("a", encoding="utf-8") as log:
         log.write(json.dumps(entry) + "\n")
+    return entry
+
+
+def record(args, env):
+    entry = write_history(env, {"repo": args.repo, "skill": args.skill, "title": args.title, "verdict": args.verdict,
+                                "cause": args.cause, "reason": args.reason, "pr": args.pr})
     print(json.dumps(entry))
     return 0
 
@@ -1176,6 +1222,10 @@ def main(argv=None, env=None):
     o.add_argument("--ref", default="main")
     o.add_argument("--days", type=int, default=60, help="history window shown to the scout")
     o.add_argument("--skills", help="skill menu file (default prompts/skills.md); filtered to what a worker has")
+    trial = o.add_mutually_exclusive_group()
+    trial.add_argument("--trial", metavar="NAME", help="one installed skill outside the menu to offer this scout")
+    trial.add_argument("--no-trial", metavar="REASON", help="why this scout gets no trial skill")
+    o.add_argument("--trial-proof", metavar="TEXT", help="with --trial: what a check can prove about its result")
     o.add_argument("--minutes", type=int, default=25)
     o.add_argument("--budget-usd", type=float, default=8.0)
     o.add_argument("--model")
