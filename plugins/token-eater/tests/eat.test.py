@@ -70,6 +70,12 @@ if mode == "refactor":
     open("app.sh", "w").write("printf '%s\\n' hello\n")
 if mode == "break":
     open("app.sh", "w").write("echo bye\n")
+if mode in ("helper", "wired"):
+    # A fix with an on-card helper and its test: "helper" fixes app.sh inline and leaves the helper unused.
+    open("app.sh", "w").write("echo Hello\n" if mode == "helper" else "bash shout.sh\n")
+    open("shout.sh", "w").write("echo Hello\n")
+    os.makedirs("tests", exist_ok=True)
+    open("tests/test_shout.sh", "w").write('test "$(bash shout.sh)" = Hello\n')
 if mode == "fix":
     open("app.sh", "w").write("echo Hello\n")
     os.makedirs("tests", exist_ok=True)
@@ -637,13 +643,13 @@ class Checks(unittest.TestCase):
             code = eat.main(["--db", str(self.root / "none.db"), *argv])
         return code, out.getvalue(), err.getvalue()
 
-    def card(self, n, **checks):
+    def card(self, n, paths=("app.sh",), **checks):
         repo = self.run_dir / "o__r"
         if not (repo / "scout" / "clone").exists():
             eat.make_clone(str(self.origin), repo / "scout" / "clone", "main")
         card_dir = repo / f"{n}-card"
         (card_dir / "checks").mkdir(parents=True)
-        (card_dir / "card.json").write_text(json.dumps(dict(CARD, skill="tdd", title=f"card {n}", paths=["app.sh"])))
+        (card_dir / "card.json").write_text(json.dumps(dict(CARD, skill="tdd", title=f"card {n}", paths=list(paths))))
         for name, body in checks.items():
             (card_dir / "checks" / name.replace("_", ".")).write_text(body)
         return card_dir
@@ -726,6 +732,17 @@ class Checks(unittest.TestCase):
         self.assertEqual((verdict["passed"], sorted(verdict["changed"])), (True, ["A tests/test_app.sh", "M app.sh"]))
         self.assertIn("the worker's tests fail on base code, as they should; see results.red.tail for why", verdict["notes"])
         self.assertNotEqual(verdict["results"]["red"]["exit"], 0)
+
+    def test_judge_notes_an_added_helper_that_only_its_test_uses(self):
+        unused = self.judged(self.card(1, paths=("app.sh", "shout.sh"), pass_sh=PASS_SH, repro_sh=REPRO_SH),
+                             "fix", "helper")
+        self.assertTrue(unused["passed"], unused["problems"])
+        self.assertIn("adds shout.sh, which no file outside tests names: if the change is meant to use it, nothing does yet",
+                      unused["notes"])
+        wired = self.judged(self.card(2, paths=("app.sh", "shout.sh"), pass_sh=PASS_SH, repro_sh=REPRO_SH),
+                            "fix", "wired")
+        self.assertTrue(wired["passed"], wired["problems"])
+        self.assertFalse([n for n in wired["notes"] if n.startswith("adds ")], wired["notes"])
 
     def test_work_starts_on_the_frozen_base_and_refuses_another_ref(self):
         card_dir = self.card(1, pass_sh=PASS_SH, repro_sh=REPRO_SH)

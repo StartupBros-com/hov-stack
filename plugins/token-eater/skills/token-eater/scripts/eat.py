@@ -30,7 +30,7 @@ import time
 import uuid
 from contextlib import closing
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROUTER_DB = Path.home() / ".config/hov-router/hov-router.db"
 PROMPTS = Path(__file__).resolve().parent.parent / "prompts"
@@ -451,6 +451,27 @@ def is_test_file(path):
     return bool(TEST_NAME.fullmatch(parts[-1])) or any(p in TEST_DIRS for p in parts[:-1])
 
 
+def unused_additions(clone, changes):
+    """Added non-test files whose name no other non-test file mentions: a helper the change never
+    calls, with only its own test behind it. Route files, scripts and migrations are legitimately
+    unnamed, so this is a note for the reader of the patch, never a failure."""
+    found = []
+    for status, path in changes:
+        if status != "A" or is_test_file(path):
+            continue
+        name = PurePosixPath(path)
+        stem = name.parent.name if name.stem == "index" else name.stem
+        if len(stem) < 3:
+            continue
+        try:
+            hits = git("grep", "-l", "-F", "-e", stem, cwd=clone).splitlines()
+        except RuntimeError:  # git grep exits 1 when nothing matches
+            hits = []
+        if not any(h != path and not is_test_file(h) for h in hits):
+            found.append(path)
+    return found
+
+
 def on_card(path, card_paths):
     roots = [p.strip("/") for p in card_paths if p.strip("/")]
     return any(path == r or path.startswith(r + "/") for r in roots)
@@ -622,6 +643,8 @@ def judge(args, env):
                 problems.append(f"changes {path}, which is neither on the card nor a test file")
         if push_targets(clone) != [PUSH_DISABLED]:
             problems.append(f"the worker clone gained push targets: {push_targets(clone)}")
+        for path in unused_additions(clone, changes):
+            notes.append(f"adds {path}, which no file outside tests names: if the change is meant to use it, nothing does yet")
         results["pass"] = run_check("pass.sh", clone, checks, env, args.minutes)
         if results["pass"]["exit"] != 0:
             problems.append("pass.sh fails on the result")
