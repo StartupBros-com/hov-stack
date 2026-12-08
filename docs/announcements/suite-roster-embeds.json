@@ -26,7 +26,7 @@
     },
     {
      "name": "🍽️ token-eater — stop letting paid credits expire",
-     "value": "**What:** turns leftover, about-to-expire AI credits into small, safe code cleanups.\n**Why:** those credits are money you already spent. Burn them on a tidier codebase instead of letting them vanish at midnight.\n**When:** end of a billing cycle, or anytime you want zero-effort cleanup. It works on an isolated copy and only ever opens a *draft* pull request — it **never merges**.\n​",
+     "value": "**What:** your Claude session picks a few small, checkable fixes across your most active repos, and cheap Grok sessions do the work.\n**Why:** credit you already paid for lapses at each reset. Spend it on fixes that are proven before they land instead of letting it vanish.\n**When:** whenever your Grok credit has room to spare. Workers get a copy with no push access. Your session writes the pass test before they start, checks the result itself, then opens a normal pull request that follows your repo's merge rules. No hov-router? It runs the old way: draft pull requests only.\n​",
      "inline": false
     },
     {
