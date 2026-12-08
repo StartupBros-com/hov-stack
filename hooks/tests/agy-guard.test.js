@@ -1,0 +1,270 @@
+'use strict';
+// agy (Antigravity CLI) PreToolUse guard. Black-box: spawn the real JS hook and
+// the real sh launcher with agy-shaped stdin, assert on the decision JSON.
+const { test } = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const { runHook } = require('./lib/harness');
+
+const JS = 'agy/agy-guard.js';
+const SH = path.resolve(__dirname, '..', 'agy', 'agy-guard.sh');
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-guard-test-'));
+process.on('exit', () => fs.rmSync(root, { recursive: true, force: true }));
+const HOME = path.join(root, 'home');
+const WS = path.join(root, 'ws');
+const TMP = path.join(root, 'tmp');
+const OUTSIDE = path.join(root, 'elsewhere');
+for (const d of [HOME, WS, TMP, OUTSIDE, path.join(WS, '.agents'), path.join(HOME, '.gemini', 'config')]) {
+  fs.mkdirSync(d, { recursive: true });
+}
+
+const call = (name, args, extra = {}) => ({
+  hookEventName: 'PreToolUse',
+  toolCall: { id: 't1', name, args },
+  workspacePaths: [WS],
+  cwd: WS,
+  conversationId: 'conv-1',
+  ...extra,
+});
+const cmd = (CommandLine, extra = {}) => call('run_command', { CommandLine, ...extra });
+const write = (p) => call('write_file', { Path: p, Content: 'x' });
+
+const BASE = { HOME, TMPDIR: TMP };
+const ADAPTER = { ...BASE, HOV_AGY_ADAPTER: '1' };
+
+async function decide(payload, env = BASE) {
+  const res = await runHook(JS, payload, { env });
+  assert.strictEqual(res.code, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  return out;
+}
+
+test('commands git-guard blocks come back deny through the translation', async () => {
+  for (const c of ['git config core.hooksPath x', 'git reset --hard', 'git add .', 'git -c core.fsmonitor=x status']) {
+    for (const env of [BASE, ADAPTER]) {
+      const out = await decide(cmd(c), env);
+      assert.strictEqual(out.decision, 'deny', c);
+      assert.ok(out.reason && out.reason.length > 0);
+    }
+  }
+});
+
+test('a harmless command is allowed', async () => {
+  assert.strictEqual((await decide(cmd('ls -la'))).decision, 'allow');
+  assert.strictEqual((await decide(cmd('ls -la'), ADAPTER)).decision, 'allow');
+});
+
+test('protected files: force_ask directly, deny in adapter runs', async () => {
+  const targets = [
+    path.join(WS, '.claude', 'settings.json'),
+    path.join(WS, 'sub', '.claude', 'managed-settings.json'),
+    path.join(HOME, '.gemini', 'config', 'hooks.json'),
+    path.join(WS, '.agents', 'hooks.json'),
+    path.join(HOME, '.gemini', 'antigravity-cli', 'settings.json'),
+    path.join(HOME, '.claude', 'hooks', 'PreToolUse', 'git-guard.js'),
+  ];
+  for (const t of targets) {
+    assert.strictEqual((await decide(write(t), BASE)).decision, 'force_ask', t);
+    assert.strictEqual((await decide(write(t), ADAPTER)).decision, 'deny', t);
+  }
+});
+
+test('an ordinary project settings.json is not protected', async () => {
+  for (const t of [path.join(WS, '.vscode', 'settings.json'), path.join(WS, 'node_modules', 'x', 'settings.json')]) {
+    assert.strictEqual((await decide(write(t), BASE)).decision, 'allow', t);
+    assert.strictEqual((await decide(write(t), ADAPTER)).decision, 'allow', t);
+  }
+});
+
+test('a broad TMPDIR does not widen adapter confinement', async () => {
+  for (const tmp of ['/', '/etc', path.dirname(HOME)]) {
+    const out = await decide(write('/etc/agy-guard-x'), { ...ADAPTER, TMPDIR: tmp });
+    assert.strictEqual(out.decision, 'deny', 'TMPDIR=' + tmp);
+  }
+});
+
+test('file:// and ~ paths are normalised', async () => {
+  const hooks = path.join(HOME, '.gemini', 'config', 'hooks.json');
+  assert.strictEqual((await decide(write('file://' + hooks), BASE)).decision, 'force_ask');
+  assert.strictEqual((await decide(write('~/.gemini/config/hooks.json'), BASE)).decision, 'force_ask');
+  assert.strictEqual((await decide(write('~/.gemini/config/hooks.json'), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(write('file:///etc/passwd'), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(write('https://example.com/x'), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(write('/tmp/a\u0000b'), ADAPTER)).decision, 'deny');
+});
+
+test('write tools without a usable path fail closed in adapter runs', async () => {
+  assert.strictEqual((await decide(call('write_file', { FileName: '/etc/x' }), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(call('write_file', { Path: ['/etc/x'] }), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(call('find_and_replace_file', { Path: '/etc/x' }), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(call('write_file', { Path: ['/etc/x'] }), BASE)).decision, 'force_ask');
+});
+
+test('empty or relative HOME does not open the protected-file check', async () => {
+  // With HOME unusable the guard falls back to the passwd home.
+  const hooks = path.join(os.userInfo().homedir, '.gemini', 'config', 'hooks.json');
+  for (const h of ['', '.']) {
+    assert.strictEqual((await decide(write(hooks), { ...BASE, HOME: h })).decision, 'force_ask', 'HOME=' + h);
+    assert.strictEqual((await decide(write(hooks), { ...ADAPTER, HOME: h })).decision, 'deny', 'HOME=' + h);
+  }
+});
+
+test('the artifact directory is writable in adapter runs', async () => {
+  const art = path.join(OUTSIDE, 'brain', 'c1');
+  const out = await decide(write(path.join(art, 'walkthrough.md')) && call('write_file', { Path: path.join(art, 'walkthrough.md') }, { artifactDirectoryPath: art }), ADAPTER);
+  assert.strictEqual(out.decision, 'allow');
+});
+
+test('a stalled git cannot push the guard past its deadline', async () => {
+  const shim = path.join(root, 'slow-bin');
+  fs.mkdirSync(shim, { recursive: true });
+  fs.writeFileSync(path.join(shim, 'git'), '#!/bin/sh\nexec sleep 20\n', { mode: 0o755 });
+  const seg = 'cd ' + WS + ' && git commit -m x; ';
+  const t0 = Date.now();
+  const res = await new Promise((resolve) => {
+    const child = spawn(process.execPath, [path.resolve(__dirname, '..', JS)], {
+      env: { ...process.env, ...ADAPTER, PATH: shim + ':' + process.env.PATH, HOV_AGY_DEADLINE_MS: '1500' },
+    });
+    let stdout = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.on('close', (code) => resolve({ code, stdout }));
+    child.stdin.end(JSON.stringify(cmd(seg.repeat(8))));
+  });
+  assert.strictEqual(res.code, 0);
+  assert.strictEqual(JSON.parse(res.stdout).decision, 'deny');
+  assert.ok(Date.now() - t0 < 5000);
+});
+
+test('a symlink to a protected file is protected', async () => {
+  const real = path.join(HOME, '.gemini', 'config', 'hooks.json');
+  fs.writeFileSync(real, '{}');
+  const link = path.join(WS, 'innocent.txt');
+  fs.symlinkSync(real, link);
+  assert.strictEqual((await decide(write(link), ADAPTER)).decision, 'deny');
+  // not-yet-existing file under a symlinked dir resolves via its parent
+  const dirLink = path.join(WS, 'cfgdir');
+  fs.symlinkSync(path.join(HOME, '.gemini', 'config'), dirLink);
+  assert.strictEqual((await decide(write(path.join(dirLink, 'hooks.json')), ADAPTER)).decision, 'deny');
+});
+
+test('writes outside the workspace: deny in adapter runs, allow directly', async () => {
+  const p = path.join(OUTSIDE, 'a.txt');
+  const adapter = await decide(write(p), ADAPTER);
+  assert.strictEqual(adapter.decision, 'deny');
+  assert.ok(adapter.reason.includes(p));
+  assert.strictEqual((await decide(write(p), BASE)).decision, 'allow');
+});
+
+test('workspace and TMPDIR writes are allowed in adapter runs', async () => {
+  assert.strictEqual((await decide(write(path.join(WS, 'src', 'a.txt')), ADAPTER)).decision, 'allow');
+  assert.strictEqual((await decide(write(path.join(TMP, 'scratch', 'a.txt')), ADAPTER)).decision, 'allow');
+});
+
+test('a ../ escape out of the workspace is outside', async () => {
+  const p = path.join(WS, '..', 'elsewhere', 'a.txt');
+  assert.strictEqual((await decide(write(p), ADAPTER)).decision, 'deny');
+});
+
+test('read tools are not file-write tools', async () => {
+  const p = call('read_file', { Path: path.join(OUTSIDE, 'a.txt') });
+  assert.strictEqual((await decide(p, ADAPTER)).decision, 'allow');
+  const g = call('grep_search', { Path: path.join(HOME, '.gemini', 'config', 'hooks.json') });
+  assert.strictEqual((await decide(g, ADAPTER)).decision, 'allow');
+});
+
+test('other path arg names are covered', async () => {
+  for (const key of ['TargetFile', 'AbsolutePath', 'FilePath', 'path', 'file_path']) {
+    const p = call('replace_file_content', { [key]: path.join(OUTSIDE, 'a.txt') });
+    assert.strictEqual((await decide(p, ADAPTER)).decision, 'deny', key);
+  }
+});
+
+test('BypassSandbox: deny by default in adapter runs, HOV_AGY_BYPASS=allow lets it through', async () => {
+  const c = cmd('curl -s example.com', { BypassSandbox: true });
+  const denied = await decide(c, ADAPTER);
+  assert.strictEqual(denied.decision, 'deny');
+  assert.match(denied.reason, /HOV_AGY_BYPASS/);
+  assert.strictEqual((await decide(c, { ...ADAPTER, HOV_AGY_BYPASS: 'allow' })).decision, 'allow');
+  // outside adapter runs there is no bypass rule
+  assert.strictEqual((await decide(c, BASE)).decision, 'allow');
+});
+
+test('HOV_AGY_BYPASS=allow still lets git-guard deny', async () => {
+  const c = cmd('git reset --hard', { BypassSandbox: true });
+  assert.strictEqual((await decide(c, { ...ADAPTER, HOV_AGY_BYPASS: 'allow' })).decision, 'deny');
+});
+
+test('garbage and unrecognised input fall back (force_ask direct, deny adapter)', async () => {
+  for (const stdin of ['not json{{{', '', '[]', 'null', '{"hookEventName":"PreToolUse"}', '{"toolCall":{"name":5}}']) {
+    const direct = await runHook(JS, stdin, { env: BASE });
+    assert.strictEqual(direct.code, 0);
+    assert.strictEqual(JSON.parse(direct.stdout).decision, 'force_ask', JSON.stringify(stdin));
+    const adapter = await runHook(JS, stdin, { env: ADAPTER });
+    assert.strictEqual(JSON.parse(adapter.stdout).decision, 'deny', JSON.stringify(stdin));
+  }
+});
+
+test('internal deadline prints the fallback when stdin never closes', async () => {
+  for (const [env, want] of [[BASE, 'force_ask'], [ADAPTER, 'deny']]) {
+    const t0 = Date.now();
+    const out = await new Promise((resolve) => {
+      const child = spawn(process.execPath, [path.resolve(__dirname, '..', JS)], {
+        env: { ...process.env, ...env, HOV_AGY_DEADLINE_MS: '300' },
+      });
+      let stdout = '';
+      child.stdout.on('data', (d) => { stdout += d; });
+      child.on('close', (code) => resolve({ code, stdout }));
+      // never end stdin
+    });
+    assert.strictEqual(out.code, 0);
+    assert.strictEqual(JSON.parse(out.stdout).decision, want);
+    assert.ok(Date.now() - t0 < 5000);
+  }
+});
+
+function runSh(stdin, env) {
+  return new Promise((resolve) => {
+    const child = spawn('/bin/sh', [SH], { env, cwd: root });
+    let stdout = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.on('close', (code) => resolve({ code, stdout }));
+    child.stdin.end(stdin);
+  });
+}
+
+test('sh launcher passes the JS decision through', async () => {
+  const env = { PATH: path.dirname(process.execPath) + ':/usr/bin:/bin', HOME, TMPDIR: TMP };
+  const out = await runSh(JSON.stringify(cmd('git reset --hard')), env);
+  assert.strictEqual(out.code, 0);
+  assert.strictEqual(JSON.parse(out.stdout).decision, 'deny');
+  const ok = await runSh(JSON.stringify(cmd('ls')), env);
+  assert.strictEqual(JSON.parse(ok.stdout).decision, 'allow');
+});
+
+test('sh launcher with node missing prints the fallback', async () => {
+  const empty = path.join(root, 'empty-bin');
+  fs.mkdirSync(empty, { recursive: true });
+  const base = { PATH: empty, HOME, HOV_AGY_NODE_CANDIDATES: path.join(root, 'no-node-here') };
+  const direct = await runSh(JSON.stringify(cmd('ls')), base);
+  assert.strictEqual(direct.code, 0);
+  assert.strictEqual(JSON.parse(direct.stdout).decision, 'force_ask');
+  const adapter = await runSh(JSON.stringify(cmd('ls')), { ...base, HOV_AGY_ADAPTER: '1' });
+  assert.strictEqual(JSON.parse(adapter.stdout).decision, 'deny');
+});
+
+test('sh launcher falls back when node exits non-zero or prints junk', async () => {
+  const bin = path.join(root, 'fake-bin');
+  fs.mkdirSync(bin, { recursive: true });
+  for (const [name, body] of [['crash', 'exit 3'], ['junk', 'echo hello']]) {
+    const f = path.join(bin, name);
+    fs.writeFileSync(f, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    const env = { PATH: bin, HOME, HOV_AGY_NODE_CANDIDATES: f, HOV_AGY_ADAPTER: '1' };
+    const out = await runSh('{}', env);
+    assert.strictEqual(out.code, 0, name);
+    assert.strictEqual(JSON.parse(out.stdout).decision, 'deny', name);
+  }
+});
