@@ -1,7 +1,9 @@
 # Plan: adaptive gate + service-aware review (power-user AND House-of-Vibe ready)
 
-Status: proposed (2026-06-29). Owner: this branch. Engine file `scripts/run-session.sh` is also
-edited by a parallel effort — implement in small focused commits, rebase on each push.
+Status: historical (2026-12-08). The gate tiers below were built into the 0.1 launcher
+(`scripts/run-session.sh`, still behind `/token-eater manual`). Since 0.2 a bare `/token-eater`
+judges each job with checks frozen before its worker starts (`eat.py judge`). Kept for the
+reasoning trail, not as a plan to carry out.
 
 ## Goal — progressive disclosure
 

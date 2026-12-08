@@ -1,3 +1,10 @@
+> **Historical (superseded 2026-12-08).** The 2026-06-29 plan for getting the 0.1 launcher to
+> House of Vibe members. The marketplace install it describes shipped. The compound-engineering
+> companion it requires applies only to the manual path ([MANUAL.md](skills/token-eater/MANUAL.md));
+> since 0.2 a bare `/token-eater` judges each job with checks frozen before its worker starts
+> (`eat.py judge`). For current behavior read [SKILL.md](skills/token-eater/SKILL.md). Kept for the
+> reasoning trail.
+
 # Delivery plan — getting token-eater to House of Vibe members
 
 Decisions (2026-06-29): ship token-eater as a **Claude Code plugin** in a **new HoV-branded

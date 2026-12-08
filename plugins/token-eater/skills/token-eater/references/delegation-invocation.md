@@ -1,3 +1,7 @@
+> **Legacy (superseded).** This per-chore runbook predates the session model. The manual path
+> ([MANUAL.md](../MANUAL.md)) follows [session-run.md](session-run.md), and a bare `/token-eater`
+> follows [SKILL.md](../SKILL.md) with `scripts/eat.py`. Kept as history; don't follow it.
+
 # Delegation invocation
 
 This playbook runs one eligible chore on one service. It is the isolation and verification boundary for token-eater: every delegated task runs in a fresh git worktree, returns a constrained 5-field result, and survives only if the deterministic gate passes (R12, R13, R15). Service failures are classified so the run loop can park a service and continue with the next one in your list.
