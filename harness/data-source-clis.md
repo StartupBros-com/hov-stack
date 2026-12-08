@@ -1271,6 +1271,41 @@ Rules that bite:
   dstack 0.22.10 does set a max price, from its cached price list, but needs
   its own server. Rent with the `nebius` CLI.
 
+## Compute venues, prices and leftovers: `compute-pool`
+
+`compute-pool` is the step before and after every rental. It rents nothing: renting
+stays in `vastai` and the host's Nebius helper. It reads the host's venue file (the
+host's own amounts, dates and tool paths, kept in the overlay as
+`compute-pool.json`; shape: `config/compute-pool.example.json`) and the wired
+venues' own tools.
+
+| Need | Command |
+|---|---|
+| Where can I rent, what credit is there, what is missing | `compute-pool status`: every venue with its state (`wired`: an agent can rent there today; `granted`: credit exists but a human step is missing; `applied`, `paid`, `off`), its tool, its credit and expiry (`USE SOON` at 14 days or fewer), allowed use and the missing human steps. Only the vast prepaid balance is read live; every other figure prints with its as-of date and source. `--offline` skips the live read. |
+| What one GPU costs now | `compute-pool prices --gpu H100` (families H100, H200, B200, A100, L40S, RTX4090, RTX5090; anything else goes to vast as one `gpu_name`). The 3 cheapest single-GPU offers per venue and tier (`--limit N`): vast on-demand (`dph_total`, verified, reliability above 0.98), vast interruptible (`min_bid`, the machine's floor), Nebius preemptible (the public spot price per GPU hour, disk extra). Below them: the credit on file at each wired venue, and the credit at venues agents cannot use yet, with the missing step. |
+| Label a machine at create time | `compute-pool stamp --owner <campaign> --ttl 3h` prints the flags: `--label 'owner=<owner>;expires=<unix>'` for `vastai create instance`; `--labels pool-owner=<owner>,pool-expires=<unix>` and `--boot-disk-managed-disk-labels` (same value) for `nebius compute instance create`; `--labels` and `--timeout` for `nebius ai job create`. An owner is a campaign slug or a session id. |
+| What is billing now | `compute-pool ls`: every vast instance and every Nebius instance, disk and job in all regions (one Nebius sign-in), with owner and expiry from its labels. `EXPIRED` and `UNLABELLED` rows print first; the known $/h is summed (Nebius rows carry no rate). |
+| Clean up | `compute-pool sweep` lists the labelled resources past their own expiry; `--apply` destroys them, instances and jobs before disks. An unlabelled resource is reported and never destroyed: label it (`compute-pool label <venue> <id> --owner <owner> --ttl 2h`, `--kind disk` for a Nebius disk) or destroy it by hand. |
+
+Every read verb takes `--json`. Exit status: 0 ok; 1 a venue read failed (the
+rows that did read still print); 2 a usage error or a malformed venue file.
+
+- **The tier is where the money goes.** On 2026-12-05 a campaign rented an
+  H100 SXM on-demand at $2.400/h. On 2026-12-08 `prices --gpu H100` read the
+  cheapest verified on-demand at $1.735 and the interruptible floor at $0.653,
+  with Nebius preemptible at $1.275 (different days, so a guide, not a
+  measured loss). Run `prices` before each rental. A job that checkpoints and
+  resumes goes interruptible (the vast Interruptible row: bid above the
+  floor); a timed scorer stays on-demand.
+- **gpuhunt was compared and is not used.** dstack's price catalog (0.1.38,
+  2026-12-08) adds a whole disk to vast's price and serves Nebius from an
+  offline catalog that lagged the live spot price on 2026-12-06. `prices`
+  reads vast's search and Nebius's spot API directly, both without a key.
+- Nebius's spot API answers Python's default User-Agent with 403; `prices`
+  sends its own.
+- Offer ids churn within minutes: search again right before
+  `create instance`.
+
 ## fal.ai model runs: `fal-api`, live money
 
 `fal-api` (`bin/fal-api`, a shim to `fal_api.py`) is a stdlib client for
@@ -1499,7 +1534,7 @@ Every deployed copy is a **symlink**, so edits to the versioned source take
 effect immediately — no re-install step. `./setup` links each wrapper that
 `lib/manifest.sh`'s `DATA_CLIS` names (`bin/gsc`, `bin/dfs`,
 `bin/exa-cli`, `bin/firecrawl-cli`, `bin/ga4`,
-`bin/discord-cli`, `bin/resend-cli`, `bin/stripe-api`, `bin/posthog-api`, `bin/supabase-api`, `bin/fal-api`, `bin/vastai`, `bin/vast-ssh`) into `~/.local/bin/` as a direct symlink into the checkout.
+`bin/discord-cli`, `bin/resend-cli`, `bin/stripe-api`, `bin/posthog-api`, `bin/supabase-api`, `bin/fal-api`, `bin/vastai`, `bin/vast-ssh`, `bin/compute-pool`) into `~/.local/bin/` as a direct symlink into the checkout.
 A path there that already holds something else (a `vastai` of your own, a link
 into another copy) is left alone and named in setup's `commands` row, and that
 wrapper still runs as `~/.claude/bin/<name>`; `./setup --check` names any not yet

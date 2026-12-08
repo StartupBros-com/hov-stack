@@ -55,6 +55,7 @@ export const DATA_COMMANDS = [
   ["firecrawl-cli"],
   ["vastai", "live money"],
   ["vast-ssh"],
+  ["compute-pool"],
 ];
 const DATA = "data-commands";
 // session-search (scripts/session-search.py) is not an offer: every checkout ships it, and its
