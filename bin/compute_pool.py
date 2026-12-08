@@ -38,6 +38,8 @@ Guide: harness/data-source-clis.md, "compute-pool".
 """
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -45,10 +47,14 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
-from datetime import UTC, datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
+
+UTC = timezone.utc  # datetime.UTC needs Python 3.11; a host's python3 may be 3.9
 
 POOL_NAME = "compute-pool.json"
 POOL_ENV = "COMPUTE_POOL_FILE"
@@ -61,6 +67,8 @@ NEBIUS_EXPIRES = "pool-expires"
 ADAPTERS = ("vast", "nebius")
 STATES = ("wired", "granted", "applied", "paid", "off")
 CALL_TIMEOUT = int(os.environ.get("COMPUTE_POOL_CALL_TIMEOUT", "180"))
+LOCK_WAIT = float(os.environ.get("COMPUTE_POOL_LOCK_WAIT", "120"))
+VAST_PASSES = max(1, int(os.environ.get("COMPUTE_POOL_VAST_PASSES", "6")))
 SOON_DAYS = 14
 
 
@@ -211,6 +219,10 @@ def run(argv, timeout=CALL_TIMEOUT):
 
 def last_line(text):
     lines = [ln for ln in (text or "").strip().splitlines() if ln.strip()]
+    # the vastai wrapper closes with its own note ("vastai: the vendor reported an API error and
+    # exited 0; exiting 1 instead."); the vendor's message, e.g. the 429, is the line before it
+    if len(lines) > 1 and lines[-1].startswith("vastai: the vendor reported"):
+        lines.pop()
     return lines[-1][:300] if lines else ""
 
 
@@ -262,6 +274,24 @@ def vast_resources(venue):
             "owner": owner, "expires": expires, "label": r.get("label"),
         })
     return found
+
+
+def vast_current(venue, res):
+    """(owner, expires) as vast holds the instance's label now; None when it is gone."""
+    rc, out, err = run(tool_argv(venue) + ["show", "instance", res["id"], "--raw"])
+    if rc != 0:
+        raise RuntimeError(last_line(err) or f"exit {rc}")
+    try:
+        data = parse_json(out)
+    except ValueError as exc:
+        raise RuntimeError(f"unexpected show instance output ({exc})")
+    inst = data.get("instances") if isinstance(data, dict) and "instances" in data else data
+    if not inst:
+        return None
+    try:
+        return parse_vast_label(inst.get("label"))
+    except AttributeError:
+        raise RuntimeError("unexpected show instance output (not one instance)") from None
 
 
 def vast_destroy(venue, res):
@@ -350,10 +380,25 @@ def nebius_resources(venue):
     return found, errors
 
 
+NEBIUS_NOUNS = {"instance": ["compute", "instance"], "disk": ["compute", "disk"], "job": ["ai", "job"]}
+
+
+def nebius_current(venue, res):
+    """(owner, expires) as Nebius holds the resource's labels now; None when it is gone."""
+    rc, out, err = run(tool_argv(venue) + NEBIUS_NOUNS[res["kind"]] + ["get", "--id", res["id"], "--format", "json"])
+    if rc != 0:
+        if "ResourceNotFound" in (err or "") or "ResourceNotFound" in (out or ""):
+            return None
+        raise RuntimeError(last_line(err) or f"exit {rc}")
+    try:
+        item = parse_json(out)
+    except ValueError as exc:
+        raise RuntimeError(f"unexpected get output ({exc})")
+    return parse_nebius_labels(((item or {}).get("metadata") or {}).get("labels"))
+
+
 def nebius_destroy(venue, res):
-    verb = {"instance": ["compute", "instance", "delete"], "disk": ["compute", "disk", "delete"],
-            "job": ["ai", "job", "delete"]}[res["kind"]]
-    return run(tool_argv(venue) + verb + ["--id", res["id"]])
+    return run(tool_argv(venue) + NEBIUS_NOUNS[res["kind"]] + ["delete", "--id", res["id"]])
 
 
 def nebius_label_cmd(venue, res_id, owner, expires, kind="instance"):
@@ -395,29 +440,49 @@ def vast_prices(venue, names, limit):
     query = f"gpu_name in [{','.join(names)}] num_gpus=1 verified=true rentable=true reliability>0.98"
     rows, errors = [], []
     for tier, extra in (("on-demand", []), ("interruptible", ["--type", "bid"])):
-        rc, out, err = run(tool_argv(venue) + ["search", "offers", "--raw", "--limit", "40",
-                                               "-o", "dph_total"] + extra + [query])
-        if rc != 0:
-            errors.append(f"{venue['name']} {tier}: {last_line(err) or f'exit {rc}'}")
+        # vast answers each search with a different subset of the matching machines
+        # (2026-12-08, RTX 4090: 55 per search, 135 across six), so one search shows the
+        # cheapest of a sample. Merge several; each misses a given machine about 60% of the time.
+        # A burst of searches draws HTTP 429; the vendor retries it, but by default for only ~0.4 s
+        # (3 tries). --retry 8 backs off ~5 s: 36 of 36 searches in three back-to-back reads, vs 28.
+        argv = tool_argv(venue) + ["--retry", "8", "search", "offers", "--raw", "--limit", "1000",
+                                   "-o", "dph_total"] + extra + [query]
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            results = list(workers.map(run, [argv] * VAST_PASSES))
+        # one row per machine, at its cheapest offer: a machine shows up under several offer ids
+        # (one per GPU slot; 182 ids for 135 machines), which would fill the top N with one host
+        best, failures, answered = {}, [], 0
+        for rc, out, err in results:
+            if rc != 0:
+                failures.append(last_line(err) or f"exit {rc}")
+                continue
+            try:
+                found = parse_json(out) or []
+            except ValueError as exc:
+                failures.append(f"unexpected search output ({exc})")
+                continue
+            answered += 1
+            for o in found:
+                price = _float(o.get("min_bid") if tier == "interruptible" else o.get("dph_total"))
+                if price is None:
+                    continue
+                key = o.get("machine_id") or ("offer", o.get("id"))
+                if key not in best or price < best[key][0]:
+                    best[key] = (price, o)
+        if not answered:
+            errors.append(f"{venue['name']} {tier}: {failures[0]}")
             continue
-        try:
-            offers = parse_json(out)
-        except ValueError as exc:
-            errors.append(f"{venue['name']} {tier}: unexpected search output ({exc})")
-            continue
-        priced = []
-        for o in offers or []:
-            price = _float(o.get("min_bid") if tier == "interruptible" else o.get("dph_total"))
-            if price is not None:
-                priced.append((price, o))
-        priced.sort(key=lambda p: p[0])
+        searches, machines = f"{answered} of {VAST_PASSES}", len(best)
+        priced = sorted(best.values(), key=lambda p: p[0])
+        basis = ("min_bid: the machine's floor; bid above it, an outbid instance is stopped"
+                 if tier == "interruptible" else "dph_total: GPU plus the offer's default disk")
         for price, o in priced[:limit]:
             rows.append({
                 "venue": venue["name"], "tier": tier, "usd_per_gpu_hour": price,
                 "gpu": o.get("gpu_name"), "where": o.get("geolocation") or "",
                 "offer": str(o.get("id")), "reliability": _float(o.get("reliability2") or o.get("reliability")),
-                "basis": ("min_bid: the machine's floor; bid above it, an outbid instance is stopped"
-                          if tier == "interruptible" else "dph_total: GPU plus the offer's default disk"),
+                "searches": answered, "searches_tried": VAST_PASSES, "machines_seen": machines,
+                "basis": f"{basis}; {searches} searches merged, {machines} machines seen",
             })
     return rows, errors
 
@@ -478,9 +543,16 @@ def cmd_prices(args):
             for v in venues if v["name"] not in wired and credit_on_file(v)
             and v.get("state", "wired") in ("granted", "wired")]
     credit = {v["name"]: credit_on_file(v) for v in venues if v["name"] in wired}
+    floors = {}
+    for r in rows:
+        k = (r["venue"], r["tier"])
+        floors[k] = min(floors.get(k, r["usd_per_gpu_hour"]), r["usd_per_gpu_hour"])
+    od, bid = floors.get(("vast", "on-demand")), floors.get(("vast", "interruptible"))
+    under = round((1 - bid / od) * 100) if od and bid is not None and bid < od else None
     if args.json:
         print(json.dumps({"gpu": key, "vast_names": names, "rows": rows, "credit_on_file": credit,
-                          "credit_not_wired": idle, "errors": errors}, indent=1))
+                          "credit_not_wired": idle, "vast_interruptible_pct_under_on_demand": under,
+                          "errors": errors}, indent=1))
         return 1 if errors else 0
     print(f"{args.gpu}, one GPU, cheapest per venue and tier, read {iso(now())}:")
     if not rows and not errors:
@@ -500,6 +572,12 @@ def cmd_prices(args):
     for i in idle:
         print(f"credit not spendable yet at {i['venue']} [{i['state']}]: " + "; ".join(i["credit"])
               + (f" -- missing: {'; '.join(i['missing'])}" if i["missing"] else ""))
+    if under is not None:
+        # 2026-12-08: all seven H100/RTX 4090 jobs of 12-05/06 were rented on-demand, and each
+        # wrote results per tile, arm, fit or source, so an outbid stop would have cost one unit
+        print(f"vast interruptible floor is {under}% under on-demand. Bid when the job saves its "
+              "results per unit or checkpoints and can be relaunched to resume: an outbid instance "
+              "stops with its disk kept (and billing). On-demand only for one long run that cannot resume.")
     print("Offer ids churn within minutes: search again right before `create instance`.")
     for e in errors:
         print(f"READ FAILED  {e}", file=sys.stderr)
@@ -524,10 +602,43 @@ def _int(v):
 def _iso_to_ts(text):
     if not text:
         return None
+    s = str(text).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    # before Python 3.11, fromisoformat takes no "Z" and at most six fraction digits
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
     try:
-        return int(datetime.fromisoformat(str(text)).timestamp())
+        return int(datetime.fromisoformat(s).timestamp())
     except ValueError:
         return None
+
+
+def lock_path():
+    explicit = os.environ.get("COMPUTE_POOL_LOCK")
+    if explicit:
+        return Path(explicit)
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / f"compute-pool-{os.getuid()}.lock"
+
+
+@contextlib.contextmanager
+def label_lock():
+    """Held by `label` and around each re-check and delete in `sweep --apply`, so a
+    relabel through this tool cannot land between the check and the delete."""
+    path = lock_path()
+    with open(path, "a", encoding="utf-8") as fh:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise UsageError(f"another compute-pool label or sweep still holds {path}; try again")
+                time.sleep(0.2)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def adapter_venues(venues, only=None):
@@ -686,7 +797,8 @@ def cmd_label(args):
         argv = vast_label_cmd(venue, args.id, owner, expires)
     else:
         argv = nebius_label_cmd(venue, args.id, owner, expires, args.kind)
-    rc, out, err = run(argv)
+    with label_lock():
+        rc, out, err = run(argv)
     if rc != 0:
         print(f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}", file=sys.stderr)
         return 1
@@ -702,11 +814,28 @@ def cmd_sweep(args):
     # instances and jobs before disks: a disk still attached to its instance cannot go first
     expired.sort(key=lambda r: (r["kind"] == "disk", r["venue"], r["id"]))
     unlabelled = [r for r in rows if r["flag"] == "UNLABELLED"]
-    report = {"expired": expired, "unlabelled": unlabelled, "errors": errors, "destroyed": [], "failed": []}
+    report = {"expired": expired, "unlabelled": unlabelled, "errors": errors, "destroyed": [], "skipped": [],
+              "failed": []}
     if args.apply:
         for r in expired:
             v = by_name[r["venue"]]
-            rc, out, err = vast_destroy(v, r) if v["adapter"] == "vast" else nebius_destroy(v, r)
+            vast = v["adapter"] == "vast"
+            # The listing can be minutes old: delete only what is still labelled as listed
+            # and still past its expiry, read again under the lock `label` takes.
+            with label_lock():
+                try:
+                    current = vast_current(v, r) if vast else nebius_current(v, r)
+                except RuntimeError as exc:
+                    report["failed"].append({**r, "result": f"re-check failed, not destroyed: {exc}"})
+                    continue
+                if current is None:
+                    report["skipped"].append({**r, "result": "gone before the delete"})
+                    continue
+                if current != (r["owner"], r["expires"]) or current[1] > now():
+                    report["skipped"].append({**r, "result": "relabelled since the listing: owner "
+                                              f"{current[0]}, expires {iso(current[1]) if current[1] else 'none'}"})
+                    continue
+                rc, out, err = vast_destroy(v, r) if vast else nebius_destroy(v, r)
             (report["destroyed"] if rc == 0 else report["failed"]).append(
                 {**r, "result": "ok" if rc == 0 else (last_line(err) or last_line(out) or f"exit {rc}")})
     if args.json:
@@ -720,6 +849,8 @@ def cmd_sweep(args):
                   f"expired {iso(r['expires'])})")
         for r in report["destroyed"]:
             print(f"destroyed: {r['venue']} {r['kind']} {r['id']}")
+        for r in report["skipped"]:
+            print(f"kept: {r['venue']} {r['kind']} {r['id']}: {r['result']}")
         for r in report["failed"]:
             print(f"FAILED to destroy {r['venue']} {r['kind']} {r['id']}: {r['result']}", file=sys.stderr)
         for r in unlabelled:

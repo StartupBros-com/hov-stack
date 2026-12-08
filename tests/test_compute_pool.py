@@ -32,6 +32,8 @@ FAKE_VASTAI = textwrap.dedent('''\
     with open(d / "calls.log", "a") as f:
         f.write(json.dumps(["vastai"] + sys.argv[1:]) + "\\n")
     a = sys.argv[1:]
+    if a[:1] == ["--retry"]:
+        a = a[2:]
     fail = os.environ.get("FAKE_VAST_FAIL", "")
     if a[:2] == ["show", "user"]:
         print(json.dumps({"credit": 5.6499, "balance": 0}))
@@ -39,9 +41,32 @@ FAKE_VASTAI = textwrap.dedent('''\
         if fail == "instances":
             print("Failed with error 401: bad key", file=sys.stderr); sys.exit(1)
         print((d / "vast_instances.json").read_text())
+    elif a[:2] == ["show", "instance"]:
+        if fail == "instance":
+            print("Failed with error 502: bad gateway", file=sys.stderr); sys.exit(1)
+        override = d / f"recheck_{a[2]}.json"
+        if override.exists():
+            row = json.loads(override.read_text())
+        else:
+            rows = json.loads((d / "vast_instances.json").read_text())
+            row = next((r for r in rows if str(r["id"]) == a[2]), None)
+        # as vast answers (2026-12-08): the bare instance, or {"instances": null} when gone
+        print(json.dumps(row if row else {"instances": None}))
     elif a[:2] == ["search", "offers"]:
         (d / "last_query.txt").write_text(a[-1])
-        print((d / ("vast_bid.json" if "--type" in a else "vast_od.json")).read_text())
+        tier = "bid" if "--type" in a else "od"
+        n = 0  # this call's pass number, claimed atomically: searches run in parallel
+        while True:
+            try:
+                os.close(os.open(d / f"pass_{tier}_{n}", os.O_CREAT | os.O_EXCL)); break
+            except FileExistsError:
+                n += 1
+        if (d / f"fail_{tier}_{n}").exists():  # still rate limited after the vendor's own retries
+            print('{"error": true, "status_code": 429, "msg": "API requests too frequent"}', file=sys.stderr)
+            print("vastai: the vendor reported an API error and exited 0; exiting 1 instead.", file=sys.stderr)
+            sys.exit(1)
+        subset = d / f"vast_{tier}_{n}.json"
+        print((subset if subset.exists() else d / f"vast_{tier}.json").read_text())
     elif a[:2] in (["destroy", "instance"], ["label", "instance"]):
         print("ok")
     else:
@@ -63,6 +88,16 @@ FAKE_NEBIUS_HELPER = textwrap.dedent('''\
     elif a[:1] == ["--exec"]:
         os.environ["PATH"] = str(d / "nebius-bin") + os.pathsep + os.environ["PATH"]
         os.execvp(a[1], a[1:])
+    elif "get" in a:
+        rid = a[a.index("--id") + 1]
+        override = d / f"recheck_{rid}.json"
+        item = json.loads(override.read_text()) if override.exists() else next(
+            (i for f in sorted(d.glob("nebius_*_project-*.json"))
+             for i in json.loads(f.read_text())["items"] if i["metadata"]["id"] == rid), None)
+        if item is None:
+            print(f"Resource not found ResourceNotFound: service compute, resource ID: {rid}", file=sys.stderr)
+            sys.exit(13)
+        print(json.dumps(item))
     else:
         print("ok")
 ''')
@@ -162,6 +197,7 @@ class ComputePoolCLI(unittest.TestCase):
     def run_cli(self, *args, env=None):
         e = {"PATH": os.environ["PATH"], "HOME": str(self.d), "FAKE_DIR": str(self.d),
              "COMPUTE_POOL_FILE": str(self.d / "pool.json"), "COMPUTE_POOL_NOW": str(NOW),
+             "COMPUTE_POOL_LOCK": str(self.d / "label.lock"),
              "COMPUTE_POOL_NEBIUS_SPOT_URL": (self.d / "spot.json").as_uri()}
         e.update(env or {})
         return subprocess.run([str(CLI), *args], check=False, capture_output=True, text=True, env=e, timeout=60)
@@ -267,6 +303,47 @@ class ComputePoolCLI(unittest.TestCase):
         report = json.loads(p.stdout)
         self.assertEqual({r["id"] for r in report["destroyed"]},
                          {"102", "computeinstance-exp", "computedisk-exp"})
+        # each delete comes straight after a fresh read of that same resource
+        calls = self.calls()
+        for destroy in destroys:
+            before = calls[calls.index(destroy) - 1]
+            self.assertIn("get" if destroy[0] == "nebius-helper" else "show", before)
+            self.assertIn(destroy[-1] if destroy[0] == "nebius-helper" else destroy[3], before)
+
+    def test_sweep_apply_keeps_what_was_relabelled_or_gone_since_the_listing(self):
+        # vast 102: expiry renewed after the listing (the review's reproduction);
+        # the Nebius instance: new owner, still past; the expired disk: deleted by hand meanwhile
+        self.write("recheck_102.json", vast_row(102, f"owner=camp-b;expires={NOW + 7200}"))
+        self.write("recheck_computeinstance-exp.json", nebius_item(
+            "computeinstance-exp", {"pool-owner": "camp-d", "pool-expires": str(NOW - 60)}))
+        self.write("recheck_computedisk-exp.json", None)
+        p = self.run_cli("sweep", "--apply", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.destroy_calls(), [])
+        report = json.loads(p.stdout)
+        kept = {r["id"]: r["result"] for r in report["skipped"]}
+        self.assertEqual(set(kept), {"102", "computeinstance-exp", "computedisk-exp"})
+        self.assertIn("relabelled", kept["102"])
+        self.assertIn("owner camp-d", kept["computeinstance-exp"])
+        self.assertEqual(kept["computedisk-exp"], "gone before the delete")
+
+    def test_sweep_apply_does_not_destroy_when_the_recheck_fails(self):
+        p = self.run_cli("sweep", "--apply", "--venue", "vast", "--json", env={"FAKE_VAST_FAIL": "instance"})
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(self.destroy_calls(), [])
+        report = json.loads(p.stdout)
+        self.assertEqual([r["id"] for r in report["failed"]], ["102"])
+        self.assertIn("re-check failed", report["failed"][0]["result"])
+
+    def test_label_waits_for_a_sweep_holding_the_lock(self):
+        import fcntl
+        with open(self.d / "label.lock", "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            p = self.run_cli("label", "vast", "103", "--owner", "job-129", "--ttl", "2h",
+                             env={"COMPUTE_POOL_LOCK_WAIT": "0.5"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("still holds", p.stderr)
+        self.assertEqual([c for c in self.calls() if "label" in c], [])
 
 
     def test_stamp_labels_parse_back(self):
@@ -316,6 +393,53 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(by_tier[("nebius", "preemptible")], [1.275])  # h200 row not matched
         self.assertEqual([i["venue"] for i in out["credit_not_wired"]], ["azure", "oldcloud"])
         self.assertEqual(out["credit_on_file"]["nebius"], ["$25.00 promo code (as of 2027-01-10)"])
+        self.assertEqual(out["vast_interruptible_pct_under_on_demand"], 62)  # 1 - 0.653 / 1.735
+        text = self.run_cli("prices", "--gpu", "H100").stdout
+        self.assertIn("vast interruptible floor is 62% under on-demand. Bid when the job saves", text)
+
+    def test_prices_merges_vast_searches_that_return_different_machines(self):
+        # vast answers each search with a different subset of machines: here only the fourth
+        # and sixth searches return machine 80, under two offer ids (one per GPU slot)
+        def offer(oid, machine, dph):
+            return {"id": oid, "machine_id": machine, "gpu_name": "H100 SXM", "dph_total": dph,
+                    "min_bid": 1.7, "reliability2": 0.99, "geolocation": "US"}
+        dear, mid = offer(7, 70, 2.40), offer(10, 90, 2.0)
+        for n in range(6):
+            self.write(f"vast_od_{n}.json", [dear, mid] + ([offer(8, 80, 1.735)] if n == 3 else [])
+                       + ([offer(9, 80, 1.735)] if n == 5 else []))
+        p = self.run_cli("prices", "--gpu", "H100", "--venue", "vast", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        on_demand = [r for r in json.loads(p.stdout)["rows"] if r["tier"] == "on-demand"]
+        # one row per machine: the twin offer 9 does not take a place in the top 3
+        self.assertEqual([r["usd_per_gpu_hour"] for r in on_demand], [1.735, 2.0, 2.4])
+        self.assertEqual((on_demand[0]["searches"], on_demand[0]["machines_seen"]), (6, 3))
+        self.assertIn("6 of 6 searches merged, 3 machines seen", on_demand[0]["basis"])
+        searches = [c for c in self.calls() if c[3:5] == ["search", "offers"]]
+        self.assertEqual(len(searches), 12)  # six per tier
+        self.assertTrue(all(c[1:3] == ["--retry", "8"] for c in searches))
+        # one search alone, as before the merge, misses the floor
+        for f in self.d.glob("pass_*"):
+            f.unlink()
+        p = self.run_cli("prices", "--gpu", "H100", "--venue", "vast", "--json",
+                         env={"COMPUTE_POOL_VAST_PASSES": "1"})
+        one = [r for r in json.loads(p.stdout)["rows"] if r["tier"] == "on-demand"]
+        self.assertEqual([r["usd_per_gpu_hour"] for r in one], [2.0, 2.4])
+
+    def test_prices_reports_vast_searches_lost_to_the_rate_limit(self):
+        for n in (1, 4):
+            (self.d / f"fail_od_{n}").touch()
+        for n in range(6):
+            (self.d / f"fail_bid_{n}").touch()
+        p = self.run_cli("prices", "--gpu", "H100", "--venue", "vast", "--json")
+        out = json.loads(p.stdout)
+        on_demand = [r for r in out["rows"] if r["tier"] == "on-demand"]
+        self.assertEqual([r["searches"] for r in on_demand], [4, 4])  # merged what answered
+        self.assertIn("4 of 6 searches merged", on_demand[0]["basis"])
+        self.assertFalse([r for r in out["rows"] if r["tier"] == "interruptible"])
+        self.assertEqual(p.returncode, 1)  # a tier with no answer is a failed read, not an empty market
+        self.assertEqual(len(out["errors"]), 1)
+        self.assertIn("vast interruptible", out["errors"][0])
+        self.assertIn("429", out["errors"][0])
 
     def test_prices_for_a_gpu_nebius_does_not_rent(self):
         p = self.run_cli("prices", "--gpu", "RTX4090", "--json")
@@ -343,6 +467,13 @@ class Helpers(unittest.TestCase):
         self.assertEqual(pool.parse_vast_label("expires=1800000000"), (None, None))
         self.assertEqual(pool.parse_vast_label(None), (None, None))
         self.assertEqual(pool.parse_vast_label("job owner=a-1;expires=1800000000 note"), ("a-1", 1800000000))
+
+    def test_iso_timestamps_parse_on_any_python(self):
+        # Nebius sends a "Z" and up to nine fraction digits; Python before 3.11 takes neither
+        self.assertEqual(pool._iso_to_ts("2027-01-15T08:00:00Z"), NOW)
+        self.assertEqual(pool._iso_to_ts("2027-01-15T08:00:00.783547123Z"), NOW)
+        self.assertEqual(pool._iso_to_ts("2027-01-15T08:00:00+00:00"), NOW)
+        self.assertIsNone(pool._iso_to_ts("yesterday"))
 
     def test_ttl(self):
         self.assertEqual(pool.parse_ttl("2d"), 2 * DAY)
