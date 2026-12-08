@@ -336,6 +336,8 @@ def menu_names(lines):
 
 def trial_line(name, inventory, menu, proof):
     """The menu line for one skill outside the menu, from its own description, or why it cannot be offered."""
+    if name in menu:
+        raise RuntimeError(f"{name} is already on the menu; a trial is a skill outside it")
     row = next((r for r in inventory if r["name"] == name), None)
     if row is None:
         raise RuntimeError(f"a worker here does not have the skill {name}; pick a trial from `eat.py skills` candidates")
@@ -343,8 +345,6 @@ def trial_line(name, inventory, menu, proof):
         raise RuntimeError(f"{name} turns off model invocation, so a worker could not run it; pick another trial")
     if not row["description"]:
         raise RuntimeError(f"{name} has no description for a scout to read; pick another trial")
-    if name in menu:
-        raise RuntimeError(f"{name} is already on the menu; a trial is a skill outside it")
     return f"- {name}: (trial) {row['description']} Proof: {' '.join(proof.split())}"
 
 

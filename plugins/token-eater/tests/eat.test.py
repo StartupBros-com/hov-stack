@@ -473,8 +473,12 @@ class ScoutAndWork(unittest.TestCase):
             (bindir / name).chmod(0o755)
         self.log = self.root / "claude-call.json"
         self.old_env = dict(os.environ)
+        # An empty HOME and config folder: skill descriptions come only from what a test writes, so a run on a
+        # host with skills installed sees what CI sees.
+        (self.root / "home").mkdir()
         os.environ.update(PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", FAKE_CLAUDE_LOG=str(self.log),
-                          XDG_STATE_HOME=str(self.root / "state"))
+                          XDG_STATE_HOME=str(self.root / "state"), HOME=str(self.root / "home"),
+                          CLAUDE_CONFIG_DIR=str(self.root / "config"))
         self.db = self.root / "none.db"
 
     def tearDown(self):
