@@ -144,12 +144,31 @@ test('settings.json env is the fallback when the process env lacks the values', 
   }
 });
 
+test('an environment API key alone does not stop the refresh', async () => {
+  // Interactive Claude Code uses ANTHROPIC_API_KEY only once the user approves it at its prompt
+  // (customApiKeyResponses in ~/.claude.json), and still logs "skipped: no credential" for a
+  // rejected one, so the key's presence says nothing about whether discovery ran.
+  const gw = await gateway(ok(MODELS));
+  const fx = fixture();
+  try {
+    const res = await fetchNow(envFor(fx, gw.base, { ANTHROPIC_API_KEY: 'k' }));
+    assert.strictEqual(res.code, 0);
+    assert.strictEqual(gw.seen.length, 1);
+    assert.strictEqual(gw.seen[0].headers['x-gateway-key'], SECRET);
+    assert.ok(!('x-api-key' in gw.seen[0].headers), 'the env key is never sent');
+    assert.ok(fs.existsSync(fx.cache));
+    noSecret(res);
+  } finally {
+    await gw.close();
+    fx.done();
+  }
+});
+
 test('skip conditions: no request, no file', async (t) => {
   const cases = {
     'discovery switched off': { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '' },
     'no custom headers': { ANTHROPIC_CUSTOM_HEADERS: '' },
     'only malformed header lines': { ANTHROPIC_CUSTOM_HEADERS: 'no colon here\n: empty name\nname-only:' },
-    'API key present (Claude Code discovers itself)': { ANTHROPIC_API_KEY: 'k' },
     'auth token present': { ANTHROPIC_AUTH_TOKEN: 't' },
     'provider variable set': { CLAUDE_CODE_USE_BEDROCK: '1' },
     'base URL is the Anthropic API': { ANTHROPIC_BASE_URL: 'https://api.anthropic.com' },
@@ -298,7 +317,7 @@ test('the hook is silent and starts nothing when the skip conditions hold', asyn
   const gw = await gateway(ok(MODELS));
   const fx = fixture();
   try {
-    const res = await runHook(HOOK, 'not-json{{{', { env: envFor(fx, gw.base, { ANTHROPIC_API_KEY: 'k' }) });
+    const res = await runHook(HOOK, 'not-json{{{', { env: envFor(fx, gw.base, { ANTHROPIC_AUTH_TOKEN: 't' }) });
     assert.strictEqual(res.code, 0);
     assert.strictEqual(res.stdout, '');
     await new Promise((r) => setTimeout(r, 300));

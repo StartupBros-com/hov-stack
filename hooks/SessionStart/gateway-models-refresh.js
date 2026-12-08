@@ -20,8 +20,10 @@
  *     under CLAUDE_CONFIG_DIR (else ~/.claude)/cache, mode 600.
  * It acts only when discovery is switched on
  * (CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY), ANTHROPIC_BASE_URL is a
- * non-Anthropic address, no CLAUDE_CODE_USE_* provider is set, no credential
- * would resolve, and ANTHROPIC_CUSTOM_HEADERS has a header.
+ * non-Anthropic address, no CLAUDE_CODE_USE_* provider is set, no auth token
+ * or apiKeyHelper is set, and ANTHROPIC_CUSTOM_HEADERS has a header. An
+ * ANTHROPIC_API_KEY in the environment does not stop it (see plan()); the
+ * request never sends that key.
  *
  * The cache is read at session start, so a refresh helps the NEXT session; one
  * already running keeps its list.
@@ -48,7 +50,6 @@ const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const WANTED_ENV = [
   'ANTHROPIC_BASE_URL',
   'ANTHROPIC_CUSTOM_HEADERS',
-  'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
   'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY',
   'CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS',
@@ -130,8 +131,11 @@ function plan() {
   if (!s.ANTHROPIC_BASE_URL) return null;
   const base = normalizeBase(s.ANTHROPIC_BASE_URL);
   if (!base) return null;
-  // Claude Code's own request would run with one of these; leave it to Claude Code.
-  if (s.ANTHROPIC_AUTH_TOKEN || s.ANTHROPIC_API_KEY || s.apiKeyHelper) return null;
+  // Claude Code's own request runs with either of these; leave it to Claude Code. An
+  // ANTHROPIC_API_KEY in the environment does not count: interactive Claude Code uses it only
+  // after the user approves it at its prompt (customApiKeyResponses), and with a rejected key it
+  // still logs "skipped: no credential". When the key is in use, the cost is one duplicate GET.
+  if (s.ANTHROPIC_AUTH_TOKEN || s.apiKeyHelper) return null;
   const headers = parseHeaders(s.ANTHROPIC_CUSTOM_HEADERS);
   if (Object.keys(headers).length === 0) return null;
   const t = s.CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS;
