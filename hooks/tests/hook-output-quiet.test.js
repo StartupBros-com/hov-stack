@@ -162,6 +162,11 @@ function findStdoutCallSites(src) {
 // the entry, don't just carry it forward.
 const ALLOWLIST = [
   {
+    file: 'agy/agy-guard.js',
+    text: "writeSync(1, JSON.stringify(obj) + '\\n')",
+    reason: 'agy decision protocol: agy needs a decision object on every call (no-op silence is not allowed), never raw input',
+  },
+  {
     file: 'run-with-flags.js',
     text: 'process.stdout.write(result.stdout)',
     reason: 'legacy spawnSync relay of a child hook whose own entry already routes through writeHookOutput',

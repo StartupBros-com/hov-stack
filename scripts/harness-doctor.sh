@@ -1268,6 +1268,60 @@ PY
 while IFS= read -r m; do [ -n "$m" ] && warn "$m"; done <<< "$_codex_trust"
 [ "$WARNS" -eq "$w0" ] && ok "every live codex hook entry has a trust entry and all absolute command paths exist"
 
+echo "== 10e2. agy (Antigravity CLI) hooks carry dcg and agy-guard =="
+w0=$WARNS
+# agy fails open on every hook failure (crash, timeout, missing command), so a
+# registered-but-broken hook is a silent hole. When agy is installed, its user
+# hooks file must name a dcg hook and an agy-guard.sh hook, and every hook command's
+# executable must resolve. Warn-only: the owner's config stage installs the file.
+if ! command -v agy >/dev/null 2>&1; then
+  ok "not applicable: agy is not on PATH"
+else
+  _agy_hooks=${AGY_HOOKS_FILE:-$HOME/.gemini/config/hooks.json}
+  _agy_out=$(python3 - "$_agy_hooks" <<'PY'
+import json, os, shlex, shutil, sys
+path = sys.argv[1]
+try:
+    data = json.load(open(path))
+except FileNotFoundError:
+    print(f"agy hooks file missing: {path}")
+    sys.exit(0)
+except Exception as error:
+    print(f"agy hooks file unreadable: {path}: {error}")
+    sys.exit(0)
+commands = []
+for group in data.values() if isinstance(data, dict) else []:
+    for entry in (group or {}).get("PreToolUse", []) if isinstance(group, dict) else []:
+        for hook in entry.get("hooks", []):
+            commands.append(hook.get("command", ""))
+def exe(command):
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    return tokens[0] if tokens else None
+names = [os.path.basename(exe(c) or "") for c in commands]
+if "dcg" not in names:
+    print("agy hooks have no PreToolUse hook running dcg")
+if "agy-guard.sh" not in names:
+    print("agy hooks have no PreToolUse hook running agy-guard.sh")
+for command in commands:
+    e = exe(command)
+    if not e:
+        print(f"agy hook command cannot be parsed: {command!r}")
+        continue
+    if os.sep in e:
+        ok = os.path.isfile(e) and os.access(e, os.X_OK)
+    else:
+        ok = shutil.which(e) is not None
+    if not ok:
+        print(f"agy hook executable does not resolve: {e}")
+PY
+  ) || warn "check 10e2: agy hooks scan errored (python3)"
+  while IFS= read -r m; do [ -n "$m" ] && warn "$m"; done <<< "$_agy_out"
+  [ "$WARNS" -eq "$w0" ] && ok "agy hooks run dcg and agy-guard.sh and every command resolves"
+fi
+
 echo "== 10f. fx skill bridge + settings in sync with repo =="
 w0=$WARNS
 # Same bridge shape as check 10d's codex/sync.sh: fx/sync.sh check emits DRIFT
