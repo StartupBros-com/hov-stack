@@ -1084,12 +1084,15 @@ def scout(args, env):
         jobs = sum(1 for c in cards if str(c.get("skill") or "").lstrip("/") == args.trial)
         outcome["trial"] = {"skill": args.trial, "jobs": jobs}
         if not jobs and summary.get("subtype") == "success" and not summary.get("timed_out") and result:
-            # A finished scout that found no job for the trial says something about the skill: keep it, so the
-            # next run's candidates put untried skills first and this repo's scout sees it was tried.
-            reason = " ".join(str(result.get("skip_reason") or "the scout proposed no job for it").split())[:400]
+            # Keep a finished scout's miss, so the next run's candidates put untried skills first and this repo's
+            # next scout sees the trial. No cause: a scout cannot tell a skill that does not fit from code it
+            # could not run (it installs nothing).
+            short = args.trial.split(":")[-1].lower()
+            notes = [str(e) for e in result.get("examined") or [] if short in str(e).lower()]
+            reason = " ".join((" ".join(notes) or str(result.get("skip_reason") or "") or "no job proposed for it").split())
             write_history(env, {"repo": args.repo, "skill": args.trial, "title": f"trial: {args.trial}",
-                                "verdict": "skipped", "cause": "skill", "reason": reason, "pr": None})
-            outcome["trial"]["recorded"] = "skipped (skill)"
+                                "verdict": "skipped", "cause": "", "reason": reason[:400], "pr": None})
+            outcome["trial"]["recorded"] = "skipped"
     elif args.no_trial:
         outcome["trial"] = {"skill": None, "reason": args.no_trial}
     (here / "result.json").write_text(json.dumps(outcome, indent=1) + "\n", encoding="utf-8")

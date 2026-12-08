@@ -80,7 +80,9 @@ if mode == "cards":
             {"skill": "ce-simplify-code", "title": "Delete one dead file", "paths": ["b.tsx"]}]
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "sess-1",
                   "num_turns": 3, "total_cost_usd": 0.12, "result": "done",
-                  "structured_output": {"repo": "o/r", "examined": ["x"], "jobs": jobs}}))
+                  "structured_output": {"repo": "o/r", "examined": ["x", *(["Stub-finder: nothing fits here."]
+                                                                          if "(trial)" in prompt else [])],
+                                        "jobs": jobs}}))
 '''
 
 
@@ -556,11 +558,11 @@ class ScoutAndWork(unittest.TestCase):
         self.assertEqual(result["menu"], ["tdd", "stub-finder"])
         self.assertIn("- stub-finder: (trial) Find stubs and fake results. Replace one. Proof: a repro fails before, passes after\n",
                       json.loads(self.log.read_text())["prompt"])
-        self.assertEqual(result["trial"], {"skill": "stub-finder", "jobs": 0, "recorded": "skipped (skill)"})
+        self.assertEqual(result["trial"], {"skill": "stub-finder", "jobs": 0, "recorded": "skipped"})
         entries = eat.read_history(str(self.src), 1, dict(os.environ))
-        self.assertEqual([(e["skill"], e["title"], e["verdict"], e["cause"]) for e in entries],
-                         [("stub-finder", "trial: stub-finder", "skipped", "skill")])
-        self.assertEqual(eat.track_record(dict(os.environ))["stub-finder"], {"skipped (skill)": 1})
+        self.assertEqual([(e["skill"], e["title"], e["verdict"], e["cause"], e["reason"]) for e in entries],
+                         [("stub-finder", "trial: stub-finder", "skipped", "", "Stub-finder: nothing fits here.")])
+        self.assertEqual(eat.track_record(dict(os.environ))["stub-finder"], {"skipped": 1})
 
     def test_a_trial_the_worker_lacks_or_the_menu_has_is_refused_before_the_scout_starts(self):
         self.trial_skill("stub-finder", "Find stubs.")
