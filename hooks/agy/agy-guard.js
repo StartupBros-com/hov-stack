@@ -13,7 +13,8 @@
  * rather than locking them out).
  *
  * Env switches:
- *   HOV_AGY_ADAPTER=1      adapter run: deny instead of ask, confine writes
+ *   HOV_AGY_ADAPTER=1      adapter run: deny instead of ask, confine writes, refuse the
+ *                          background-work tools (BACKGROUND_TOOLS)
  *   HOV_AGY_BYPASS=allow   adapter run: let BypassSandbox:true commands run after
  *                          dcg and git-guard judged them (default: deny)
  *   HOV_AGY_DEADLINE_MS    internal deadline, default 10000 (below hooks.json's 15 s)
@@ -42,6 +43,12 @@ function emit(obj) {
 const GUARDED_BASENAMES = new Set(['settings.json', 'settings.local.json', 'managed-settings.json']);
 const CONFIG_DIRS = new Set(['.claude', '.gemini', '.agents', '.antigravity-cli', 'antigravity-cli']);
 const PATH_KEYS = ['Path', 'TargetFile', 'AbsolutePath', 'FilePath', 'path', 'file_path'];
+// Tools that start work outliving the turn or running beside it, which an adapter run cannot
+// show its client: schedule (one-shot or cron wakeups of the conversation), run_workflow, and
+// the swarm coordinator tool (named `swarm` in agy's own coordinator docs, implemented as
+// manage_swarm; both are matched). The adapter refuses them too, but in auto mode only after
+// they have started; this hook is the layer that stops them first.
+const BACKGROUND_TOOLS = new Set(['schedule', 'run_workflow', 'swarm', 'manage_swarm']);
 const READ_ONLY = /^(read|view|list|grep|find|search|codebase)/i;
 const WRITE_ISH = /(replace|edit|write|delete|create|move|rename|remove|patch|save|append|insert|mkdir|copy)/i;
 
@@ -150,6 +157,13 @@ function evaluate(input) {
   const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
   const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
   const inAdapter = adapter();
+
+  if (inAdapter && BACKGROUND_TOOLS.has(tc.name.toLowerCase())) {
+    return {
+      decision: 'deny',
+      reason: tc.name + ' is refused in adapter runs: it starts work that keeps running after the turn or beside it, which the client cannot show. Do the work in this turn instead.',
+    };
+  }
 
   if (tc.name === 'run_command') {
     if (typeof args.CommandLine !== 'string') return fallbackDecision();

@@ -198,6 +198,28 @@ test('HOV_AGY_BYPASS=allow still lets git-guard deny', async () => {
   assert.strictEqual((await decide(c, { ...ADAPTER, HOV_AGY_BYPASS: 'allow' })).decision, 'deny');
 });
 
+test('background-work tools: denied in adapter runs, left alone in direct sessions', async () => {
+  const calls = [
+    call('schedule', { Prompt: 'check again', Cron: '*/5 * * * *' }),
+    call('run_workflow', { Script: 'print(1)' }),
+    call('swarm', { action: 'add', name: 'parser', brief: 'own src/parser.rs' }),
+    call('manage_swarm', { action: 'status' }),
+    call('Schedule', { Prompt: 'x' }),
+  ];
+  for (const c of calls) {
+    const denied = await decide(c, ADAPTER);
+    assert.strictEqual(denied.decision, 'deny', c.toolCall.name);
+    assert.match(denied.reason, /adapter runs/, c.toolCall.name);
+    // HOV_AGY_BYPASS widens commands only, never these tools
+    assert.strictEqual((await decide(c, { ...ADAPTER, HOV_AGY_BYPASS: 'allow' })).decision, 'deny', c.toolCall.name);
+    assert.strictEqual((await decide(c, BASE)).decision, 'allow', c.toolCall.name);
+  }
+  // in-turn delegation and the swarm's read-only board tools stay allowed
+  for (const name of ['invoke_subagent', 'read_board']) {
+    assert.strictEqual((await decide(call(name, { prompt: 'x' }), ADAPTER)).decision, 'allow', name);
+  }
+});
+
 test('garbage and unrecognised input fall back (force_ask direct, deny adapter)', async () => {
   for (const stdin of ['not json{{{', '', '[]', 'null', '{"hookEventName":"PreToolUse"}', '{"toolCall":{"name":5}}']) {
     const direct = await runHook(JS, stdin, { env: BASE });
