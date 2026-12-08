@@ -368,9 +368,90 @@ class ComputePoolCLI(unittest.TestCase):
         p = self.run_cli("label", "nebius", "computedisk-orphan", "--owner", "camp-a", "--ttl", "1d", "--kind", "disk")
         self.assertEqual(p.returncode, 0, p.stderr)
         calls = self.calls()
-        self.assertEqual(calls[0], ["vastai", "label", "instance", "103", f"owner=job-129;expires={NOW + 7200}"])
-        self.assertEqual(calls[1], ["nebius-helper", "compute", "disk", "update", "--id", "computedisk-orphan",
+        # vast: read the label on the machine first (for its session token), then write
+        self.assertEqual(calls[0], ["vastai", "show", "instance", "103", "--raw"])
+        self.assertEqual(calls[1], ["vastai", "label", "instance", "103", f"owner=job-129;expires={NOW + 7200}"])
+        self.assertEqual(calls[2], ["nebius-helper", "compute", "disk", "update", "--id", "computedisk-orphan",
                                     "--labels-add", f"pool-owner=camp-a,pool-expires={NOW + DAY}"])
+
+    def label_calls(self):
+        return [c for c in self.calls() if c[:2] == ["vastai", "label"]]
+
+    def test_label_keeps_the_renting_session_token(self):
+        # rented by session 0a1b2c3d with a free-text label; another session adopts and renews it
+        self.write("recheck_103.json", vast_row(103, "job-7.s-0a1b2c3d"))
+        other = {"CLAUDE_CODE_SESSION_ID": "ffffeeee-0000-4000-8000-000000000000"}
+        p = self.run_cli("label", "vast", "103", "--owner", "camp-a", "--ttl", "2h", env=other)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("session 0a1b2c3d kept", p.stdout)
+        first = f"owner=camp-a;expires={NOW + 7200};.s-0a1b2c3d"
+        self.write("recheck_103.json", vast_row(103, first))
+        p = self.run_cli("label", "vast", "103", "--owner", "camp-a", "--ttl", "3h", env=other)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([c[-1] for c in self.label_calls()],
+                         [first, f"owner=camp-a;expires={NOW + 3 * 3600};.s-0a1b2c3d"])
+        self.assertEqual(pool.parse_vast_label(self.label_calls()[-1][-1]), ("camp-a", NOW + 3 * 3600))
+
+    def test_label_never_adds_its_own_session_token(self):
+        p = self.run_cli("label", "vast", "103", "--owner", "camp-a", "--ttl", "2h",
+                         env={"CLAUDE_CODE_SESSION_ID": "ffffeeee-0000-4000-8000-000000000000"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.label_calls()[0][-1], f"owner=camp-a;expires={NOW + 7200}")
+
+    def test_label_writes_nothing_when_the_read_fails_or_the_machine_is_gone(self):
+        p = self.run_cli("label", "vast", "103", "--owner", "camp-a", "--ttl", "2h", env={"FAKE_VAST_FAIL": "instance"})
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("nothing was written", p.stderr)
+        p = self.run_cli("label", "vast", "999", "--owner", "camp-a", "--ttl", "2h")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("no instance 999", p.stderr)
+        self.assertEqual(self.label_calls(), [])
+
+    def test_stamp_appends_the_session_token(self):
+        cases = (({"CLAUDE_CODE_SESSION_ID": "0a1b2c3d-1111-4000-8000-000000000000"}, "0a1b2c3d"),
+                 ({"CODEX_COMPANION_SESSION_ID": "9f8e7d6c-2222-4000-8000-000000000000"}, "9f8e7d6c"),
+                 ({"CLAUDE_CODE_SESSION_ID": "0A1B2C3D-upper", "CODEX_COMPANION_SESSION_ID": "9f8e7d6c-x"}, "9f8e7d6c"),
+                 ({"CLAUDE_CODE_SESSION_ID": "0a1b2c3"}, None),
+                 ({}, None))
+        for env, token in cases:
+            p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "1h", "--json", env=env)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out["session"], token, env)
+            label = out["vast"].split("'")[1]
+            self.assertEqual(pool.parse_vast_label(label), ("camp-a", NOW + 3600))
+            self.assertEqual(pool.parse_vast_session(label), token)
+            if token:
+                self.assertTrue(label.endswith(f";.s-{token}"))
+                self.assertIn(f"pool-session={token}", out["nebius"])
+                self.assertIn(f"pool-session={token}", out["nebius_boot_disk"])
+            else:
+                self.assertNotIn(".s-", label)
+                self.assertNotIn("pool-session", out["nebius"])
+
+    def test_ls_shows_session_and_idle_now(self):
+        self.write("vast_instances.json", [
+            {**vast_row(201, f"owner=camp-a;expires={NOW + 3600};.s-0a1b2c3d", dph=0.40),
+             "gpu_util": 0.0, "cpu_util": 0.24, "cpu_cores_effective": 3.0},
+            {**vast_row(202, f"owner=camp-a;expires={NOW + 3600}", dph=0.60),
+             "gpu_util": 0.0, "cpu_util": 33.56333333333333, "cpu_cores_effective": 3.0},
+            {**vast_row(203, f"owner=camp-a;expires={NOW + 3600}", status="loading"),
+             "gpu_util": None, "cpu_util": 0.0, "cpu_cores_effective": 3.0},
+        ])
+        self.write("nebius_instance_project-a.json", {"items": [nebius_item(
+            "computeinstance-s", {"pool-owner": "camp-a", "pool-expires": str(NOW + 60), "pool-session": "0a1b2c3d"})]})
+        p = self.run_cli("ls", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rows = {r["id"]: r for r in json.loads(p.stdout)["resources"]}
+        self.assertEqual([rows[i]["idle_now"] for i in ("201", "202", "203")], [True, False, None])
+        self.assertEqual(rows["201"]["session"], "0a1b2c3d")
+        self.assertIsNone(rows["202"]["session"])
+        self.assertEqual(rows["computeinstance-s"]["session"], "0a1b2c3d")
+        self.assertIsNone(rows["computeinstance-s"]["idle_now"])
+        p = self.run_cli("ls", "--venue", "vast")
+        self.assertIn("running  IDLE NOW", p.stdout)
+        self.assertIn("owner camp-a, session 0a1b2c3d", p.stdout)
+        self.assertIn("Idle now: 1 running vast rental(s) billing $0.40/h", p.stdout)
 
     def test_label_refuses_a_venue_that_is_not_wired(self):
         p = self.run_cli("label", "azure", "vm-1", "--owner", "x", "--ttl", "1h")
@@ -467,6 +548,32 @@ class Helpers(unittest.TestCase):
         self.assertEqual(pool.parse_vast_label("expires=1800000000"), (None, None))
         self.assertEqual(pool.parse_vast_label(None), (None, None))
         self.assertEqual(pool.parse_vast_label("job owner=a-1;expires=1800000000 note"), ("a-1", 1800000000))
+
+    def test_session_token_parse(self):
+        self.assertEqual(pool.parse_vast_session("owner=a;expires=1800000000;.s-0a1b2c3d"), "0a1b2c3d")
+        self.assertEqual(pool.parse_vast_session("job-7.s-0a1b2c3d"), "0a1b2c3d")
+        self.assertIsNone(pool.parse_vast_session("job-7.s-0a1b2c3d note"))
+        self.assertIsNone(pool.parse_vast_session("job-7.s-0A1B2C3D"))
+        self.assertIsNone(pool.parse_vast_session(None))
+        self.assertEqual(pool.parse_nebius_session({"pool-session": "0a1b2c3d"}), "0a1b2c3d")
+        self.assertIsNone(pool.parse_nebius_session({"pool-session": "nope"}))
+
+    def test_idle_now_vectors(self):
+        # readings recorded from a 3-core test rental on 2026-12-06, then the edges
+        cases = [
+            ((None, None, 0.0, 3.0), None), (("loading", None, 0.0, 3.0), None),
+            (("running", 0.0, 0.24, 3.0), True), (("running", 0.0, 33.56333333333333, 3.0), False),
+            (("running", 0.0, 66.74333333333333, 3.0), False), (("running", 0.0, 0.0, 3.0), True),
+            (("exited", 0.0, 0.0, 3.0), None),
+            (("running", 0.0, 12.49, 4.0), True), (("running", 0.0, 12.5, 4.0), False),
+            (("running", 37.0, 0.0, 3.0), False),
+            (("running", None, 0.0, 3.0), None), (("running", -1, 0.0, 3.0), None),
+            (("running", "0", 0.0, 3.0), None), (("running", float("nan"), 0.0, 3.0), None),
+            (("running", 0.0, None, 3.0), None), (("running", 0.0, -2, 3.0), None),
+            (("running", 0.0, 0.0, 0), None), (("running", True, 0.0, 3.0), None),
+        ]
+        for args, want in cases:
+            self.assertIs(pool.idle_now(*args), want, args)
 
     def test_iso_timestamps_parse_on_any_python(self):
         # Nebius sends a "Z" and up to nine fraction digits; Python before 3.11 takes neither
