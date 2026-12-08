@@ -1,6 +1,6 @@
 {
   "name": "token-eater",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Put spare AI credit to work on maintenance your repos need. /token-eater picks jobs across your most active repos and the skills a worker has, freezes a check for each job before any work starts, has cheap Grok sessions do them, and lands what passes as a pull request.",
   "author": {
     "name": "StartupBros / House of Vibe",
