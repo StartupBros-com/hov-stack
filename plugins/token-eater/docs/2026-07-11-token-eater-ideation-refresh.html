@@ -151,6 +151,19 @@
 </header>
 
 <div class="note">
+  <b>Status, 2026-12-08: partly resolved, kept as history.</b> token-eater 0.2 to 0.4.2 added a second
+  flow beside the launcher this page ranks against. On a host with hov-router's Grok route, a bare
+  <code>/token-eater</code> has the session pick jobs across active repos, freeze a check for each before any
+  work, run cheap Grok workers, and judge and land the results itself. Elsewhere, members' hosts
+  included, a bare run still takes the launcher's flow, now called the manual path. Of the seven ideas, #1 (what did this cost me) shipped as <code>eat.py spend</code> and
+  <code>history</code>; #3 (compounding) shipped in part, since past results feed the next scout; #5's
+  first half is met another way, since no change lands on the worker's own word. #2 (OS containment),
+  #4 (recipe chains), #6 (leaving beta) and #7 (shared delegation core) are not built. Open work is
+  tracked in <a href="https://github.com/StartupBros-com/hov-stack/issues/1175">issue #1175</a> and the
+  issues labelled <code>plugin:token-eater</code>.
+</div>
+
+<div class="note">
   <b>This is a resume of the 2026-06-26 doc, not a fresh sheet.</b> The original grounding, the six ideas
   it produced, and its rejection table are carried forward — §02 is an honest ledger of what became of
   each. The new grounding (§01), refreshed axes (§03), ranked ideas (§04), and cuts (§05) reflect the

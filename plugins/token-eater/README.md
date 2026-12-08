@@ -25,7 +25,7 @@ Got AI credit that expires unused? token-eater puts it to work on maintenance yo
 
 ## What it costs
 
-On 2026-12-07, at the router's list price, a worker cost $0.67 to $0.75 on a job naming one fix and $3.02 on a six-file refactor. A scout cost $1.95 to $19.02, depending on the repo's size. Scouting is most of the bill, so each scout has a budget, 25 minutes and $8 by default, and stops when the router's figure reaches it. Claude Code's own estimate for this model has run anywhere from about right to 2.8 times too low, so token-eater reads the router instead.
+On 2026-12-07 and 08, at the router's list price, a worker cost $0.49 to $0.94 on a job naming one fix and $3.02 on a six-file refactor. A scout cost $1.21 to $4.44 on small and mid-size repos, and $19.02 on one large repo before the router stop existed. Scouting is most of the bill, so each scout has a budget, 25 minutes and $8 by default, and stops when the router's figure reaches it. Claude Code's own estimate for this model has run anywhere from about right to 2.8 times too low, so token-eater reads the router instead.
 
 ## Safety
 
