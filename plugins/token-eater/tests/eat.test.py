@@ -33,7 +33,20 @@ FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 prompt = sys.stdin.read()
 record = {"argv": sys.argv[1:], "cwd": os.getcwd(), "prompt": prompt,
-          "env": {k: os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_TOKEN", "TOKEN_EATER_DELEGATED", "GIT_TERMINAL_PROMPT")}}
+          "env": {k: os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_TOKEN", "TOKEN_EATER_DELEGATED", "GIT_TERMINAL_PROMPT",
+                                                 "GIT_SSH_COMMAND", "SSH_AUTH_SOCK", "GIT_CONFIG_COUNT")}}
+if "stream-json" in sys.argv:
+    # The skill probe. Real sessions print hook events, then the init event, then a result; the init
+    # event appears here only when FAKE_SKILLS is set, so tests can also show a probe that gets none.
+    with open(os.environ["FAKE_CLAUDE_LOG"] + ".probe", "a") as log:
+        log.write(json.dumps(record) + "\n")
+    print(json.dumps({"type": "system", "subtype": "hook_response", "hook_name": "SessionStart"}))
+    if "FAKE_SKILLS" in os.environ:
+        skills = [s for s in os.environ["FAKE_SKILLS"].split(",") if s]
+        print(json.dumps({"type": "system", "subtype": "init", "skills": skills, "slash_commands": ["cost", *skills],
+                          "plugins": json.loads(os.environ.get("FAKE_PLUGINS", "[]")), "sandbox_enabled": False}))
+    print(json.dumps({"type": "result", "subtype": "success", "total_cost_usd": 0}))
+    sys.exit(0)
 open(os.environ["FAKE_CLAUDE_LOG"], "w").write(json.dumps(record))
 mode = os.environ.get("FAKE_CLAUDE_MODE", "")
 if mode == "spend":
@@ -53,6 +66,14 @@ if mode == "edit":
     with open("app.txt", "a") as f:
         f.write("changed\n")
     open("new.txt", "w").write("new\n")
+if mode == "refactor":
+    open("app.sh", "w").write("printf '%s\\n' hello\n")
+if mode == "break":
+    open("app.sh", "w").write("echo bye\n")
+if mode == "fix":
+    open("app.sh", "w").write("echo Hello\n")
+    os.makedirs("tests", exist_ok=True)
+    open("tests/test_app.sh", "w").write('test "$(bash greet.sh)" = Hello\n')
 jobs = []
 if mode == "cards":
     jobs = [{"skill": "tdd", "title": "Fix the Footer: false props!", "paths": ["a.tsx"]},
@@ -181,6 +202,7 @@ class Worker(unittest.TestCase):
         self.log = root / "claude-call.json"
         self.env = dict(os.environ, PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", FAKE_CLAUDE_LOG=str(self.log))
         self.env["GH_TOKEN"] = "real-looking-token"
+        self.env["SSH_AUTH_SOCK"] = str(root / "agent.sock")
         self.prompt = root / "prompt.txt"
         self.prompt.write_text("do one thing")
         self.out = root / "out"
@@ -229,9 +251,49 @@ class Worker(unittest.TestCase):
         self.assertEqual(call["cwd"], str(self.clone.resolve()))
         self.assertEqual(call["env"]["GH_TOKEN"], "disabled-by-token-eater")
         self.assertEqual(call["env"]["TOKEN_EATER_DELEGATED"], "1")
+        self.assertEqual((call["env"]["GIT_SSH_COMMAND"], call["env"]["SSH_AUTH_SOCK"]), ("false", None))
+        self.assertFalse(Path(str(self.log) + ".probe").exists(), "a prompt that is not /skill needs no probe")
         summary = json.loads(out)
         self.assertEqual((summary["session_id"], summary["changed_files"], summary["commits_added"]), ("sess-1", [], 0))
         self.assertEqual(summary["structured_output"], {"repo": "o/r", "examined": ["x"], "jobs": []})
+
+    def probes(self):
+        path = Path(str(self.log) + ".probe")
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_probe_reads_installed_skills_from_init_with_the_workers_argv_and_env(self):
+        probe = eat.probe_skills(self.clone, "claude-bccf-route-grok-primary",
+                                 dict(self.env, FAKE_SKILLS="tdd,private-skills:simplify"))
+        self.assertEqual(probe["status"], "available")
+        self.assertEqual(probe["skills"], ["private-skills:simplify", "tdd"])
+        [call] = self.probes()
+        self.assertEqual(call["prompt"], "/cost")
+        self.assertEqual(call["cwd"], str(self.clone.resolve()))
+        argv = call["argv"]
+        self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
+        self.assertIn("--verbose", argv)
+        self.assertEqual(argv[argv.index("--allowedTools") + 1], eat.ROLES["work"]["allowed"])
+        self.assertEqual((call["env"]["GH_TOKEN"], call["env"]["GIT_SSH_COMMAND"]), ("disabled-by-token-eater", "false"))
+
+    def test_work_refuses_a_slash_skill_the_worker_lacks_before_any_spend(self):
+        self.prompt.write_text("/ce-simplify-code tidy one file")
+        code, out, err = self.call(self.args("work"), dict(self.env, FAKE_SKILLS="tdd"))
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("/ce-simplify-code", err)
+        self.assertIn("before any spend", err)
+        self.assertFalse(self.log.exists(), "the worker session must not start")
+        self.assertEqual(len(self.probes()), 1)
+
+    def test_work_runs_an_installed_skill_and_says_whether_it_was_checked(self):
+        self.prompt.write_text("/tdd fix one bug")
+        code, out, _ = self.call(self.args("work"), dict(self.env, FAKE_SKILLS="tdd"))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["skill_check"], "installed")
+        self.log.unlink()
+        code, out, _ = self.call(self.args("work", out=str(self.out) + "-2"))
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["skill_check"].startswith("not checked: the probe printed no init event"))
+        self.assertTrue(self.log.exists())
 
     def test_worker_diff_includes_new_files(self):
         code, out, _ = self.call(self.args("work"), dict(self.env, FAKE_CLAUDE_MODE="edit"))
@@ -284,87 +346,38 @@ class Worker(unittest.TestCase):
             self.fail("grandchild survived the deadline")
 
 
+class Containment(unittest.TestCase):
+    def test_contained_env_resets_every_credential_helper_and_blocks_git_over_ssh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "r"
+            repo.mkdir()
+            sh("git", "init", "--quiet", cwd=repo)
+            sh("git", "config", "credential.helper", "!f() { echo password=leaked; }; f", cwd=repo)
+            sh("git", "config", "credential.https://example.invalid.helper", "!f() { echo password=leaked-url; }; f", cwd=repo)
+            env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
+                       GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.abbrev", GIT_CONFIG_VALUE_0="9",
+                       SSH_AUTH_SOCK=str(Path(tmp) / "agent.sock"))
+            query = "protocol=https\nhost=example.invalid\nusername=u\n\n"
+            fill = ["git", "credential", "fill"]
+            control = subprocess.run(fill, check=False, cwd=repo, input=query, text=True, capture_output=True, env=env)
+            self.assertIn("password=leaked", control.stdout)
+            contained = eat.contained_env(env)
+            run = subprocess.run(fill, check=False, cwd=repo, input=query, text=True, capture_output=True, env=contained)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertNotIn("leaked", run.stdout + run.stderr)
+            self.assertEqual(contained["GIT_CONFIG_VALUE_0"], "9")
+            self.assertEqual((contained["GIT_CONFIG_COUNT"], contained["GIT_CONFIG_KEY_1"], contained["GIT_CONFIG_VALUE_1"]),
+                             ("2", "credential.helper", ""))
+            self.assertEqual(contained["GIT_SSH_COMMAND"], "false")
+            self.assertNotIn("SSH_AUTH_SOCK", contained)
+            self.assertEqual(contained["GH_TOKEN"], eat.DISABLED_TOKEN)
+
+
 FAKE_GH = r'''#!/usr/bin/env python3
 import json, os, sys
 open(os.environ["FAKE_GH_LOG"], "w").write(json.dumps(sys.argv[1:]))
 print("https://github.com/o/r/pull/7")
 '''
-
-
-class Land(unittest.TestCase):
-    def test_commits_the_patch_on_a_new_branch_pushes_it_and_opens_a_ready_pr(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            src = make_repo(root)
-            origin = root / "origin.git"
-            sh("git", "clone", "--quiet", "--bare", str(src), str(origin))
-            work = root / "work"
-            eat.make_clone(str(origin), work, "main")
-            (work / "app.txt").write_text("base\nfixed\n")
-            (work / "added.txt").write_text("new\n")
-            sh("git", "add", "--all", "--intent-to-add", cwd=work)
-            patch = root / "diff.patch"
-            patch.write_text(sh("git", "diff", "--binary", "HEAD", cwd=work) + "\n")
-            body = root / "body.md"
-            body.write_text("Why and how it was checked.")
-            bindir = root / "bin"
-            bindir.mkdir()
-            (bindir / "gh").write_text(FAKE_GH)
-            (bindir / "gh").chmod(0o755)
-            log = root / "gh.json"
-            old_env = dict(os.environ)
-            os.environ.update(PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", FAKE_GH_LOG=str(log))
-            try:
-                out = io.StringIO()
-                with redirect_stdout(out):
-                    code = eat.main(["land", "--repo", str(origin), "--gh-repo", "o/r", "--patch", str(patch),
-                                     "--branch", "te/fix", "--title", "fix(app): one thing",
-                                     "--body-file", str(body), "--dest", str(root / "land")])
-            finally:
-                os.environ.clear()
-                os.environ.update(old_env)
-            self.assertEqual(code, 0)
-            result = json.loads(out.getvalue())
-            self.assertEqual((result["pr"], sorted(result["files"])), ("https://github.com/o/r/pull/7", ["added.txt", "app.txt"]))
-            self.assertEqual(sh("git", "rev-parse", "te/fix", cwd=origin), result["commit"])
-            self.assertEqual(sh("git", "log", "-1", "--format=%s%n%n%b", "te/fix", cwd=origin),
-                             "fix(app): one thing\n\nWhy and how it was checked.")
-            self.assertEqual(sh("git", "log", "-1", "--format=%an %ae", "te/fix", cwd=origin), "t t@example.invalid")
-            self.assertEqual(sh("git", "rev-parse", "main", cwd=origin), sh("git", "rev-parse", "HEAD", cwd=src))
-            gh = json.loads(log.read_text())
-            self.assertEqual(gh[:2], ["pr", "create"])
-            self.assertNotIn("--draft", gh)
-            self.assertEqual(gh[gh.index("--repo") + 1], "o/r")
-
-
-class LandHooks(unittest.TestCase):
-    def test_a_refusing_pre_push_hook_in_hooks_path_stops_the_push(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            src = make_repo(root)
-            hooks = src / "scripts" / "git-hooks"
-            hooks.mkdir(parents=True)
-            (hooks / "pre-push").write_text("#!/bin/sh\necho scan refused >&2\nexit 1\n")
-            (hooks / "pre-push").chmod(0o755)
-            sh("git", "add", "-A", cwd=src)
-            sh("git", "commit", "--quiet", "-m", "hooks", cwd=src)
-            origin = root / "origin.git"
-            sh("git", "clone", "--quiet", "--bare", str(src), str(origin))
-            work = root / "work"
-            eat.make_clone(str(origin), work, "main")
-            (work / "app.txt").write_text("base\nfixed\n")
-            patch = root / "diff.patch"
-            patch.write_text(sh("git", "diff", "--binary", "HEAD", cwd=work) + "\n")
-            body = root / "body.md"
-            body.write_text("why")
-            err = io.StringIO()
-            with redirect_stdout(io.StringIO()), redirect_stderr(err):
-                code = eat.main(["land", "--repo", str(origin), "--gh-repo", "o/r", "--patch", str(patch),
-                                 "--branch", "te/fix", "--title", "fix: x", "--body-file", str(body),
-                                 "--dest", str(root / "land"), "--hooks-path", "scripts/git-hooks"])
-            self.assertEqual(code, 2)
-            self.assertIn("scan refused", err.getvalue())
-            self.assertNotIn("te/fix", sh("git", "branch", "--list", cwd=origin))
 
 
 class Repos(unittest.TestCase):
@@ -410,6 +423,22 @@ class History(unittest.TestCase):
                 eat.main(["history", "--repo", "o/a"], env)
             entries = json.loads(buf.getvalue())["entries"]
             self.assertEqual([(e["title"], e["verdict"]) for e in entries], [("t1", "rejected")])
+
+    def test_cause_is_recorded_shown_to_the_scout_and_counted_per_skill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"XDG_STATE_HOME": tmp}
+            with redirect_stdout(io.StringIO()):
+                eat.main(["record", "--repo", "o/a", "--skill", "tdd", "--title", "t1", "--verdict", "rejected",
+                          "--cause", "plan", "--reason", "dropped"], env)
+                eat.main(["record", "--repo", "o/b", "--skill", "/tdd", "--title", "t2", "--verdict", "accepted"], env)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                eat.main(["render", "scout", "--repo", "o/a"], env)
+            self.assertIn("- rejected (plan): t1 (tdd) - dropped", out.getvalue())
+            self.assertEqual(eat.track_record(env), {"tdd": {"rejected (plan)": 1, "accepted": 1}})
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                eat.main(["record", "--repo", "o/a", "--skill", "tdd", "--title", "t", "--verdict", "null",
+                          "--cause", "luck"], env)
 
 
 CARD = {
@@ -466,27 +495,296 @@ class ScoutAndWork(unittest.TestCase):
         self.assertIn("open/a.tsx", call["prompt"])
         self.assertIn("--json-schema", call["argv"])
         self.assertEqual(eat.push_targets(Path(result["scout_clone"])), [eat.PUSH_DISABLED])
+        self.assertTrue(result["skills_probe"].startswith("menu not filtered: the probe printed no init event"))
+        self.assertIn("- library-updater:", call["prompt"])
 
-    def test_work_refuses_until_accept_md_exists_then_runs_the_card(self):
+    def test_scout_offers_only_the_menu_skills_a_worker_has(self):
+        run = self.root / "run"
+        os.environ["FAKE_SKILLS"] = "tdd,de-slopify,batch"
+        code, out, _ = self.main("scout", str(self.src), str(run), "--model", "m", "--minutes", "1", mode="cards")
+        self.assertEqual(code, 0)
+        result = json.loads(out)
+        self.assertEqual(result["menu"], ["tdd", "de-slopify"])
+        self.assertIn("library-updater", result["menu_dropped"])
+        prompt = json.loads(self.log.read_text())["prompt"]
+        self.assertIn("- tdd:", prompt)
+        self.assertNotIn("- library-updater:", prompt)
+        inventory = json.loads(next(run.glob("*/scout/skills.json")).read_text())
+        self.assertEqual([s["name"] for s in inventory["skills"]], ["batch", "de-slopify", "tdd"])
+
+    def test_scout_refuses_when_a_worker_has_none_of_the_menu(self):
+        os.environ["FAKE_SKILLS"] = "batch,simplify"
+        code, out, err = self.main("scout", str(self.src), str(self.root / "run"), "--model", "m", mode="cards")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("none of the menu's skills", err)
+        self.assertFalse(self.log.exists(), "no scout session may start")
+
+    def test_work_refuses_until_checks_are_frozen(self):
         card_dir = self.root / "card"
         card_dir.mkdir()
         (card_dir / "card.json").write_text(json.dumps(CARD))
         code, _, err = self.main("work", str(self.src), str(card_dir), "--model", "m", "--minutes", "1")
         self.assertEqual(code, 2)
-        self.assertIn("accept.md", err)
+        self.assertIn("check.json", err)
         self.assertFalse((card_dir / "clone").exists())
         self.assertFalse(self.log.exists())
-        (card_dir / "accept.md").write_text("ACCEPT only if the rendered HTML is identical.")
-        code, out, _ = self.main("work", str(self.src), str(card_dir), "--model", "m", "--minutes", "1", mode="edit")
-        self.assertEqual(code, 0)
-        summary = json.loads(out)
-        self.assertEqual(summary["changed_files"], ["app.txt", "new.txt"])
-        call = json.loads(self.log.read_text())
-        self.assertTrue(call["prompt"].startswith("/private-skills:simplify-and-refactor-code-isomorphically-local "))
-        self.assertNotIn("--json-schema", call["argv"])
-        code, _, err = self.main("work", str(self.src), str(card_dir), "--model", "m", "--minutes", "1")
+
+PASS_SH = 'bash greet.sh >/dev/null || exit 1\n[ -d tests ] || exit 0\nfor t in tests/*.sh; do bash "$t" || exit 1; done\n'
+SAME_SH = "bash greet.sh\n"
+REPRO_SH = 'test "$(bash greet.sh)" = Hello\n'
+BREAK_PATCH = "diff --git a/app.sh b/app.sh\n--- a/app.sh\n+++ b/app.sh\n@@ -1 +1 @@\n-echo hello\n+echo bye\n"
+
+
+class Checks(unittest.TestCase):
+    """check, work, judge and land on a two-file shell repo: greet.sh prints what app.sh prints."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        src = self.root / "src"
+        src.mkdir()
+        sh("git", "init", "--quiet", "--initial-branch=main", cwd=src)
+        (src / "app.sh").write_text("echo hello\n")
+        (src / "greet.sh").write_text("bash app.sh\n")
+        sh("git", "add", ".", cwd=src)
+        sh("git", "commit", "--quiet", "-m", "base", cwd=src)
+        self.origin = self.root / "origin.git"
+        sh("git", "clone", "--quiet", "--bare", str(src), str(self.origin))
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        (bindir / "claude").write_text(FAKE_CLAUDE)
+        (bindir / "gh").write_text(FAKE_GH)
+        for name in ("claude", "gh"):
+            (bindir / name).chmod(0o755)
+        self.log = self.root / "claude-call.json"
+        self.gh_log = self.root / "gh.json"
+        self.old_env = dict(os.environ)
+        os.environ.update(PATH=f"{bindir}{os.pathsep}{os.environ['PATH']}", FAKE_CLAUDE_LOG=str(self.log),
+                          FAKE_GH_LOG=str(self.gh_log), XDG_STATE_HOME=str(self.root / "state"))
+        self.run_dir = self.root / "run"
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.old_env)
+        self.tmp.cleanup()
+
+    def main(self, *argv, mode=""):
+        os.environ["FAKE_CLAUDE_MODE"] = mode
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = eat.main(["--db", str(self.root / "none.db"), *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def card(self, n, **checks):
+        repo = self.run_dir / "o__r"
+        if not (repo / "scout" / "clone").exists():
+            eat.make_clone(str(self.origin), repo / "scout" / "clone", "main")
+        card_dir = repo / f"{n}-card"
+        (card_dir / "checks").mkdir(parents=True)
+        (card_dir / "card.json").write_text(json.dumps(dict(CARD, skill="tdd", title=f"card {n}", paths=["app.sh"])))
+        for name, body in checks.items():
+            (card_dir / "checks" / name.replace("_", ".")).write_text(body)
+        return card_dir
+
+    def judged(self, card_dir, kind, mode):
+        code, _, err = self.main("check", str(card_dir), "--kind", kind)
+        self.assertEqual(code, 0, err)
+        code, _, err = self.main("work", str(self.origin), str(card_dir), "--model", "m", "--minutes", "1", mode=mode)
+        self.assertEqual(code, 0, err)
+        code, out, err = self.main("judge", str(card_dir))
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def move_main(self, path, text):
+        scratch = self.root / f"move-{path}"
+        sh("git", "clone", "--quiet", str(self.origin), str(scratch))
+        (scratch / path).write_text(text)
+        sh("git", "add", ".", cwd=scratch)
+        sh("git", "commit", "--quiet", "-m", f"move {path}", cwd=scratch)
+        sh("git", "push", "--quiet", "origin", "main", cwd=scratch)
+        return sh("git", "rev-parse", "HEAD", cwd=scratch)
+
+    def land(self, card_dir, *extra):
+        body = self.root / "body.md"
+        body.write_text("Why and how it was checked.")
+        return self.main("land", "--repo", str(self.origin), "--gh-repo", "o/r", "--card-dir", str(card_dir),
+                         "--branch", "te/fix", "--title", "fix(app): say Hello", "--body-file", str(body), *extra)
+
+    def test_check_needs_its_files_and_refuses_a_same_check_that_cannot_see_a_change(self):
+        card_dir = self.card(1, pass_sh=PASS_SH, same_sh=SAME_SH)
+        code, _, err = self.main("check", str(card_dir), "--kind", "same")
+        self.assertEqual(code, 2)
+        self.assertIn("break.patch", err)
+        (card_dir / "checks" / "break.patch").write_text(BREAK_PATCH)
+        (card_dir / "checks" / "same.sh").write_text("echo ok\n")
+        code, out, _ = self.main("check", str(card_dir), "--kind", "same")
+        lock = json.loads(out)
+        self.assertEqual((code, lock["ready"]), (0, False))
+        self.assertIn("would not notice", lock["problems"][0])
+        code, _, err = self.main("work", str(self.origin), str(card_dir), "--model", "m", "--minutes", "1")
+        self.assertEqual(code, 2)
+        self.assertIn("not ready", err)
+        self.assertFalse((card_dir / "clone").exists())
+
+    def test_a_same_card_passes_a_refactor_and_fails_a_behaviour_change(self):
+        good = self.card(1, pass_sh=PASS_SH, same_sh=SAME_SH, break_patch=BREAK_PATCH)
+        verdict = self.judged(good, "same", "refactor")
+        self.assertEqual((verdict["passed"], verdict["problems"], verdict["changed"]), (True, [], ["M app.sh"]))
+        self.assertTrue(any("break.patch does not apply to the result" in n for n in verdict["notes"]))
+        code, _, err = self.main("work", str(self.origin), str(good), "--model", "m", "--minutes", "1")
         self.assertEqual(code, 2)
         self.assertIn("fresh clone", err)
+        bad = self.card(2, pass_sh=PASS_SH, same_sh=SAME_SH, break_patch=BREAK_PATCH)
+        verdict = self.judged(bad, "same", "break")
+        self.assertFalse(verdict["passed"])
+        self.assertIn("same.sh prints something different", verdict["problems"][0])
+        self.assertIn("+bye", verdict["problems"][0])
+
+    def test_judge_refuses_out_of_scope_files_and_checks_changed_after_freezing(self):
+        card_dir = self.card(1, pass_sh=PASS_SH, same_sh=SAME_SH, break_patch=BREAK_PATCH)
+        verdict = self.judged(card_dir, "same", "edit")
+        self.assertFalse(verdict["passed"])
+        self.assertIn("changes app.txt, which is neither on the card nor a test file", verdict["problems"])
+        self.assertIn("changes new.txt, which is neither on the card nor a test file", verdict["problems"])
+        (card_dir / "check" / "base-same.out").write_text("anything the worker likes\n")
+        code, _, err = self.main("judge", str(card_dir))
+        self.assertEqual(code, 2)
+        self.assertIn("base-same.out changed", err)
+        (card_dir / "checks" / "pass.sh").write_text("exit 0\n")
+        code, _, err = self.main("judge", str(card_dir))
+        self.assertEqual(code, 2)
+        self.assertIn("changed after `eat.py check` froze it", err)
+
+    def test_a_fix_card_needs_a_failing_repro_and_checks_the_workers_test_on_base(self):
+        loose = self.card(1, pass_sh=PASS_SH, repro_sh="true\n")
+        _code, out, _ = self.main("check", str(loose), "--kind", "fix")
+        self.assertIn("does not reproduce", json.loads(out)["problems"][0])
+        card_dir = self.card(2, pass_sh=PASS_SH, repro_sh=REPRO_SH)
+        verdict = self.judged(card_dir, "fix", "fix")
+        self.assertEqual((verdict["passed"], sorted(verdict["changed"])), (True, ["A tests/test_app.sh", "M app.sh"]))
+        self.assertIn("the worker's tests fail on base code, as they should; see results.red.tail for why", verdict["notes"])
+        self.assertNotEqual(verdict["results"]["red"]["exit"], 0)
+
+    def test_work_starts_on_the_frozen_base_and_refuses_another_ref(self):
+        card_dir = self.card(1, pass_sh=PASS_SH, repro_sh=REPRO_SH)
+        code, out, _ = self.main("check", str(card_dir), "--kind", "fix")
+        base = json.loads(out)["base_sha"]
+        moved = self.move_main("README", "moved\n")
+        code, _, err = self.main("work", str(self.origin), str(card_dir), "--model", "m", "--ref", moved)
+        self.assertEqual(code, 2)
+        self.assertIn("frozen on", err)
+        code, out, _ = self.main("work", str(self.origin), str(card_dir), "--model", "m", mode="fix")
+        self.assertEqual((code, json.loads(out)["base_sha"]), (0, base))
+
+    def test_land_rechecks_on_the_moved_tip_then_pushes_and_opens_a_ready_pr(self):
+        card_dir = self.card(1, pass_sh=PASS_SH, repro_sh=REPRO_SH)
+        self.judged(card_dir, "fix", "fix")
+        tip = self.move_main("README", "unrelated\n")
+        code, out, err = self.land(card_dir)
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual((result["tip"], result["recheck"]), (tip, {"pass": 0, "repro": 0}))
+        self.assertEqual((result["pr"], sorted(result["files"])),
+                         ("https://github.com/o/r/pull/7", ["app.sh", "tests/test_app.sh"]))
+        self.assertEqual(sh("git", "rev-parse", "te/fix", cwd=self.origin), result["commit"])
+        self.assertEqual(sh("git", "rev-parse", "te/fix~1", cwd=self.origin), tip)
+        self.assertEqual(sh("git", "log", "-1", "--format=%s%n%n%b", "te/fix", cwd=self.origin),
+                         "fix(app): say Hello\n\nWhy and how it was checked.")
+        self.assertEqual(sh("git", "log", "-1", "--format=%an %ae", "te/fix", cwd=self.origin), "t t@example.invalid")
+        gh = json.loads(self.gh_log.read_text())
+        self.assertEqual(gh[:2], ["pr", "create"])
+        self.assertNotIn("--draft", gh)
+        self.assertEqual(gh[gh.index("--repo") + 1], "o/r")
+        status = eat.status(argparse.Namespace(run_dir=str(self.run_dir)))
+        self.assertEqual([(c["repo"], c["state"], c.get("pr")) for c in status["cards"]],
+                         [("o/r", "landed", "https://github.com/o/r/pull/7")])
+
+    def test_land_refuses_a_patch_that_applies_on_the_moved_tip_but_fails_the_checks_there(self):
+        card_dir = self.card(1, pass_sh=PASS_SH, repro_sh=REPRO_SH)
+        self.judged(card_dir, "fix", "fix")
+        self.move_main("greet.sh", "echo hi\n")
+        code, _, err = self.land(card_dir)
+        self.assertEqual(code, 2)
+        self.assertIn("nothing was committed or pushed", err)
+        self.assertIn("repro.sh fails", err)
+        self.assertNotIn("te/fix", sh("git", "branch", "--list", cwd=self.origin))
+        self.assertFalse(self.gh_log.exists())
+
+    def test_land_refuses_an_unpassed_verdict_or_a_patch_edited_after_judging(self):
+        card_dir = self.card(1, pass_sh=PASS_SH, repro_sh=REPRO_SH)
+        code, _, err = self.main("check", str(card_dir), "--kind", "fix")
+        code, _, err = self.land(card_dir)
+        self.assertEqual(code, 2)
+        self.assertIn("judge.json", err)
+        self.judged(card_dir, "fix", "fix")
+        with open(card_dir / "judged.patch", "a") as f:
+            f.write("\n")
+        code, _, err = self.land(card_dir)
+        self.assertEqual(code, 2)
+        self.assertIn("changed after `eat.py judge`", err)
+        self.assertNotIn("te/fix", sh("git", "branch", "--list", cwd=self.origin))
+
+    def test_a_refusing_pre_push_hook_in_hooks_path_stops_the_push(self):
+        scratch = self.root / "hooks"
+        sh("git", "clone", "--quiet", str(self.origin), str(scratch))
+        hooks = scratch / "scripts" / "git-hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "pre-push").write_text("#!/bin/sh\necho scan refused >&2\nexit 1\n")
+        (hooks / "pre-push").chmod(0o755)
+        sh("git", "add", "-A", cwd=scratch)
+        sh("git", "commit", "--quiet", "-m", "hooks", cwd=scratch)
+        sh("git", "push", "--quiet", "origin", "main", cwd=scratch)
+        card_dir = self.card(1, pass_sh=PASS_SH, repro_sh=REPRO_SH)
+        self.judged(card_dir, "fix", "fix")
+        code, _, err = self.land(card_dir, "--hooks-path", "scripts/git-hooks")
+        self.assertEqual(code, 2)
+        self.assertIn("scan refused", err)
+        self.assertNotIn("te/fix", sh("git", "branch", "--list", cwd=self.origin))
+
+    def test_a_pre_push_hook_that_cannot_start_hits_the_push_deadline(self):
+        scratch = self.root / "hooks"
+        sh("git", "clone", "--quiet", str(self.origin), str(scratch))
+        (scratch / "hooks").mkdir()
+        # One line: the kernel reads "/bin/sh\\necho" as the interpreter, git cannot exec it, and the
+        # push then waited forever on 2026-12-07.
+        (scratch / "hooks" / "pre-push").write_text("#!/bin/sh\\necho never\\n")
+        (scratch / "hooks" / "pre-push").chmod(0o755)
+        sh("git", "add", "-A", cwd=scratch)
+        sh("git", "commit", "--quiet", "-m", "hooks", cwd=scratch)
+        sh("git", "push", "--quiet", "origin", "main", cwd=scratch)
+        card_dir = self.card(1, pass_sh=PASS_SH, repro_sh=REPRO_SH)
+        self.judged(card_dir, "fix", "fix")
+        old, eat.PUSH_SECONDS = eat.PUSH_SECONDS, 3
+        try:
+            started = time.monotonic()
+            code, _, err = self.land(card_dir, "--hooks-path", "hooks")
+        finally:
+            eat.PUSH_SECONDS = old
+        self.assertEqual(code, 2)
+        self.assertIn("did not finish in 3 s", err)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertNotIn("te/fix", sh("git", "branch", "--list", cwd=self.origin))
+
+    def test_skills_lists_what_a_worker_has_with_descriptions_and_filters_the_menu(self):
+        config = self.root / "config"
+        (config / "skills" / "tdd").mkdir(parents=True)
+        (config / "skills" / "tdd" / "SKILL.md").write_text("---\nname: tdd\ndescription: >-\n  Test first.\n  Red, green.\n---\nbody\n")
+        kit = self.root / "kit"
+        (kit / "skills" / "tidy").mkdir(parents=True)
+        (kit / "skills" / "tidy" / "SKILL.md").write_text("---\nname: tidy\ndescription: Tidy one file.\n"
+                                                         "disable-model-invocation: true\n---\n")
+        os.environ.update(CLAUDE_CONFIG_DIR=str(config), FAKE_SKILLS="tdd,kit:tidy,batch",
+                          FAKE_PLUGINS=json.dumps([{"name": "kit", "path": str(kit)}]))
+        out_file = self.root / "skills.json"
+        code, out, err = self.main("skills", "--model", "m", "--out", str(out_file))
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual((result["installed"], result["menu"]), (3, ["tdd"]))
+        rows = {r["name"]: r for r in json.loads(out_file.read_text())["skills"]}
+        self.assertEqual(rows["tdd"]["description"], "Test first. Red, green.")
+        self.assertEqual((rows["kit:tidy"]["description"], rows["kit:tidy"]["model_invocable"]), ("Tidy one file.", False))
+        self.assertEqual((rows["batch"]["file"], rows["batch"]["description"]), (None, None))
+
 
 
 class Render(unittest.TestCase):

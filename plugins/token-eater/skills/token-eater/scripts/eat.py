@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 """token-eater's deterministic half for the orchestrated (bare /token-eater) path.
 
-It finds the spare-capacity worker route, reads that route's meter, makes push-disabled clones,
-runs one bounded headless worker session in one clone, reads back what each session cost, and
-lands a patch the flagship has already accepted as a ready PR. The calling flagship session
-chooses, approves and judges: nothing here decides whether a change is worth keeping, worker
-clones can never push, and nothing here merges or posts anywhere but the PR.
+It finds the spare-capacity worker route, reads that route's meter, lists the skills a worker
+would have (with a session that sends no model request), makes push-disabled clones, freezes a
+card's checks before any worker runs, runs one bounded headless worker session in one clone, runs
+the frozen checks on the result, reads back what each session cost, and lands a judged patch as a
+ready PR after re-running the checks on the current tip. The calling flagship session chooses and
+judges what is worth keeping: nothing here decides that, worker clones have no push target, and
+nothing here merges or posts anywhere but the PR.
 
 Subcommands print one JSON object on stdout. Exit 0 means the object was produced (read its
 fields); exit 2 means a refusal or unusable input, with the reason on stderr.
 """
 
 import argparse
+import difflib
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from contextlib import closing
@@ -43,6 +49,25 @@ ROLES = {
     },
     "work": {"allowed": "Bash,Read,Edit,Write,Glob,Grep,Skill,Task", "denied": ""},
 }
+DISABLED_TOKEN = "disabled-by-token-eater"
+# A session whose whole prompt is a local command prints its init event (skills, slash commands,
+# plugins) and sends no model request. A session killed at init still logged one failed request.
+PROBE_PROMPT = "/cost"
+PROBE_SECONDS = 120
+SKILL_NAME = r"[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?"
+MENU_LINE = re.compile(rf"- ({SKILL_NAME}): ")
+CHECK_MINUTES = 20
+# A push runs the repo's pre-push hook. One that cannot start (git: "cannot exec") left `git push`
+# waiting forever on 2026-12-07, so the push gets a deadline and its whole process group is stopped.
+PUSH_SECONDS = 900
+# Files a worker may change beyond the card's paths: tests, but not the config that decides which
+# tests run or how, which a worker could otherwise use to switch the checks off.
+TEST_NAME = re.compile(r"test_[^/]*\.py|[^/]*_test\.[A-Za-z0-9]+|[^/]*\.(test|spec)\.[A-Za-z0-9]+")
+TEST_DIRS = {"tests", "test", "__tests__", "spec"}
+TEST_CONFIG = re.compile(
+    r"conftest\.py|.*\.config\.[A-Za-z0-9]+|pytest\.ini|tox\.ini|setup\.(py|cfg)|package\.json|pyproject\.toml"
+    r"|Cargo\.toml|tsconfig.*\.json|\..*"
+)
 
 # Columns a read may touch. A view or a changed schema cannot widen the read into credentials.
 _COLUMNS = {
@@ -198,6 +223,458 @@ def push_targets(clone):
     return sorted({line.split()[1] for line in lines if line.endswith("(push)")})
 
 
+def contained_env(env):
+    """Environment for worker sessions and check scripts. GitHub tokens get a dead value (gh's git
+    credential helper then hands git that value), git's credential helpers are switched off, git
+    over SSH fails and the SSH agent is withheld. On 2026-12-07 this host's SSH key authenticated to
+    GitHub, so a clone whose push URL alone was disabled could still have pushed to an explicit
+    git@github.com address. This stops accidental pushes. It is not a sandbox: a session that sets
+    these variables back can still use whatever this user can."""
+    child = {k: v for k, v in env.items() if k != "SSH_AUTH_SOCK"}
+    count = child.get("GIT_CONFIG_COUNT", "")
+    n = int(count) if count.isdigit() else 0
+    child.update({
+        "GH_TOKEN": DISABLED_TOKEN,
+        "GITHUB_TOKEN": DISABLED_TOKEN,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_SSH_COMMAND": "false",
+        # An empty credential.helper resets the helper list (git-config(1)), and command-line config
+        # (which these variables are) is read after every config file, URL-scoped helpers included.
+        f"GIT_CONFIG_KEY_{n}": "credential.helper",
+        f"GIT_CONFIG_VALUE_{n}": "",
+        "GIT_CONFIG_COUNT": str(n + 1),
+        "TOKEN_EATER_DELEGATED": "1",
+    })
+    return child
+
+
+def worker_cmd(model, session_id, role, budget_usd, schema=None, stream=False):
+    """The argv every worker session starts with. The skill probe uses it too, so it sees exactly
+    the skills a worker would."""
+    cmd = ["claude", "-p", "--model", model, "--session-id", session_id]
+    cmd += ["--output-format", "stream-json", "--verbose"] if stream else ["--output-format", "json"]
+    cmd += ["--permission-mode", "acceptEdits", "--allowedTools", ROLES[role]["allowed"],
+            "--max-budget-usd", str(budget_usd)]
+    if ROLES[role]["denied"]:
+        cmd += ["--disallowedTools", ROLES[role]["denied"]]
+    if schema:
+        cmd += ["--json-schema", schema]
+    return cmd
+
+
+def stop_group(proc, grace=30):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
+def init_names(event, key):
+    return sorted({s for s in event.get(key) or [] if isinstance(s, str)})
+
+
+def probe_skills(clone, model, env, timeout=PROBE_SECONDS):
+    """Skills and slash commands a worker started in `clone` would have, read from the init event of
+    a session whose whole prompt is a local command. That session sends no model request: on
+    2026-12-07 the router logged 0 requests for /cost and /context sessions on the worker route."""
+    session_id = str(uuid.uuid4())
+    proc = subprocess.Popen(
+        worker_cmd(model, session_id, "work", 1.0, stream=True), cwd=clone, env=contained_env(env),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(PROBE_PROMPT, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        stop_group(proc, grace=5)
+        return {"status": "unavailable", "reason": f"no answer within {timeout} s", "session_id": session_id}
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "system" and event.get("subtype") == "init":
+            plugins = [{"name": p.get("name"), "path": p.get("path")}
+                       for p in event.get("plugins") or [] if isinstance(p, dict)]
+            return {"status": "available", "session_id": session_id, "skills": init_names(event, "skills"),
+                    "slash_commands": init_names(event, "slash_commands"), "plugins": plugins,
+                    "sandbox_enabled": event.get("sandbox_enabled")}
+    tail = " ".join(err.split())[-300:]
+    return {"status": "unavailable", "session_id": session_id,
+            "reason": f"the probe printed no init event (exit {proc.returncode}){': ' + tail if tail else ''}"}
+
+
+def installed(probe):
+    return set(probe["skills"]) | set(probe["slash_commands"])
+
+
+def load_menu(path):
+    menu = Path(path or PROMPTS / "skills.md").read_text(encoding="utf-8").strip()
+    if not menu:
+        raise ValueError("the skill menu is empty")
+    return menu
+
+
+def filter_menu(text, names):
+    """Menu lines whose skill a worker has, and the names it lacks. Only '- name: ...' lines count."""
+    kept, dropped = [], []
+    for line in text.splitlines():
+        match = MENU_LINE.match(line)
+        if match:
+            (kept if match.group(1) in names else dropped).append(line if match.group(1) in names else match.group(1))
+    return kept, dropped
+
+
+def menu_names(lines):
+    return [MENU_LINE.match(line).group(1) for line in lines]
+
+
+def frontmatter(path):
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if not text.startswith("---"):
+        return {}
+    meta, key = {}, None
+    for line in text.split("---", 2)[1].splitlines():
+        if line and not line[0].isspace() and ":" in line:
+            key, _, value = line.partition(":")
+            key = key.strip()
+            meta[key] = value.strip().strip(">-|").strip().strip('"')
+        elif key and line.strip():
+            meta[key] = (meta[key] + " " + line.strip()).strip()
+    return meta
+
+
+def skill_file(name, plugins, clone, env):
+    home = Path(env.get("HOME") or Path.home())
+    config = Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude")
+    if ":" in name:
+        plugin, skill = name.split(":", 1)
+        roots = [Path(p["path"]) for p in plugins if p.get("name") == plugin and p.get("path")]
+        roots.append(config / "skills" / plugin)
+        candidates = [c for r in roots for c in (r / "skills" / skill / "SKILL.md", r / "commands" / f"{skill}.md")]
+    else:
+        roots = (Path(clone) / ".claude/skills", config / "skills", home / ".agents/skills")
+        candidates = [r / name / "SKILL.md" for r in roots]
+        candidates += [r / f"{name}.md" for r in (Path(clone) / ".claude/commands", config / "commands")]
+    return next((c for c in candidates if c.is_file()), None)
+
+
+def skill_inventory(probe, clone, env):
+    """Every installed skill with the file that defines it and its description. Built-in skills
+    have no file here, so they come back without one."""
+    rows = []
+    for name in probe["skills"]:
+        path = skill_file(name, probe["plugins"], clone, env)
+        meta = frontmatter(path) if path else {}
+        rows.append({
+            "name": name,
+            "file": str(path) if path else None,
+            "description": " ".join((meta.get("description") or "").split())[:300] or None,
+            "model_invocable": meta.get("disable-model-invocation", "").lower() != "true",
+        })
+    return rows
+
+
+def track_record(env, days=180):
+    """Verdicts per skill across every repo, split by cause where one was recorded."""
+    counts = {}
+    for entry in read_history(None, days, env):
+        skill = str(entry.get("skill") or "").lstrip("/")
+        label = str(entry.get("verdict")) + (f" ({entry['cause']})" if entry.get("cause") else "")
+        counts.setdefault(skill, {})
+        counts[skill][label] = counts[skill].get(label, 0) + 1
+    return counts
+
+
+def skills(args, env):
+    """Probe the skills a worker would have, write the inventory, and say which menu lines survive."""
+    model = args.model or find_route(args.provider, args.db, env).get("model")
+    if not model:
+        raise RuntimeError(f"no worker route for provider {args.provider}; set TOKEN_EATER_WORKER_MODEL or pass --model")
+    out = Path(args.out) if args.out else history_path(env).parent / "skills.json"
+    if args.dir:
+        clone = Path(args.dir).resolve()
+        if not (clone / ".git").exists() or any(t != PUSH_DISABLED for t in push_targets(clone)):
+            raise RuntimeError(f"{clone} is not a push-disabled clone; make one with `eat.py clone`")
+        probe = probe_skills(clone, model, env)
+    else:
+        # No repo: an empty directory shows the user's and plugins' skills, which is what a trial picks from.
+        with tempfile.TemporaryDirectory(prefix="token-eater-skills-") as empty:
+            clone = Path(empty)
+            probe = probe_skills(clone, model, env)
+    if probe["status"] != "available":
+        return {"status": "unavailable", "reason": probe["reason"]}
+    kept, dropped = filter_menu(load_menu(args.menu), installed(probe))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"probe_session": probe["session_id"], "skills": skill_inventory(probe, clone, env),
+                               "slash_commands": probe["slash_commands"]}, indent=1) + "\n", encoding="utf-8")
+    return {"status": "available", "installed": len(probe["skills"]), "menu": menu_names(kept), "menu_dropped": dropped,
+            "inventory_file": str(out), "sandbox_enabled": probe["sandbox_enabled"], "track_record": track_record(env)}
+
+
+def is_test_file(path):
+    """A file a worker may add or change beyond the card's paths: a test, never test config."""
+    parts = path.split("/")
+    if TEST_CONFIG.fullmatch(parts[-1]):
+        return False
+    return bool(TEST_NAME.fullmatch(parts[-1])) or any(p in TEST_DIRS for p in parts[:-1])
+
+
+def on_card(path, card_paths):
+    roots = [p.strip("/") for p in card_paths if p.strip("/")]
+    return any(path == r or path.startswith(r + "/") for r in roots)
+
+
+def file_hashes(folder):
+    folder = Path(folder)
+    if not folder.is_dir():
+        return {}
+    return {str(p.relative_to(folder)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+def drop_tree(clone, dest):
+    dest = Path(dest)
+    if dest.exists():
+        subprocess.run(["git", "worktree", "remove", "--force", "--force", str(dest)], cwd=clone,
+                       capture_output=True, check=False)
+        shutil.rmtree(dest, ignore_errors=True)
+    subprocess.run(["git", "worktree", "prune"], cwd=clone, capture_output=True, check=False)
+
+
+def add_tree(clone, dest, sha):
+    drop_tree(clone, dest)
+    Path(dest).parent.mkdir(parents=True, exist_ok=True)
+    git("worktree", "add", "--quiet", "--detach", str(dest), sha, cwd=clone)
+
+
+def run_check(name, tree, checks, env, minutes):
+    """Run one check script with the tree as its working directory and the contained environment.
+    `$CHECKS` names the checks folder, so a script can call its helpers there."""
+    tree = Path(tree).resolve()
+    child = contained_env(env)
+    child["CHECKS"] = str(Path(checks).resolve())
+    started = time.monotonic()
+    proc = subprocess.Popen(["bash", str(Path(checks).resolve() / name)], cwd=tree, env=child,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, errors="replace", start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=minutes * 60)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        stop_group(proc, grace=5)
+        try:
+            out, err = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+        code = None
+    out = out.replace(str(tree), "<tree>")
+    return {"script": name, "exit": code, "timed_out": code is None, "seconds": round(time.monotonic() - started),
+            "out": out, "tail": (err + out)[-1500:]}
+
+
+def same_result(a, b):
+    return a["exit"] == b["exit"] and a["out"] == b["out"]
+
+
+def output_diff(a, b, label_a, label_b, lines=30):
+    diff = difflib.unified_diff(a["out"].splitlines(), b["out"].splitlines(), label_a, label_b, lineterm="", n=1)
+    text = list(diff)[:lines]
+    if a["exit"] != b["exit"]:
+        text.insert(0, f"exit {a['exit']} -> {b['exit']}")
+    return "\n".join(text)
+
+
+def brief(result):
+    return {k: v for k, v in result.items() if k != "out"} | {"out_sha256": hashlib.sha256(result["out"].encode()).hexdigest()}
+
+
+def read_lock(card_dir):
+    lock_file = Path(card_dir) / "check.json"
+    if not lock_file.is_file():
+        raise RuntimeError(f"no check.json in {card_dir}: write the checks and run `eat.py check` before any worker runs")
+    lock = json.loads(lock_file.read_text(encoding="utf-8"))
+    if not lock.get("ready"):
+        raise RuntimeError(f"the checks in {card_dir} are not ready: {'; '.join(lock.get('problems') or [])}")
+    if file_hashes(Path(card_dir) / "checks") != lock.get("files"):
+        raise RuntimeError(f"{Path(card_dir) / 'checks'} changed after `eat.py check` froze it; "
+                           "a check rewritten after the work exists cannot judge that work")
+    return lock
+
+
+def check(args, env):
+    """Run the card's checks on the base tree and freeze them. `same` (a refactor): pass.sh passes,
+    and a planted break.patch changes what same.sh prints. `fix` (a bug): repro.sh fails on base."""
+    card_dir = Path(args.card_dir).resolve()
+    checks = card_dir / "checks"
+    if not (card_dir / "card.json").is_file():
+        raise RuntimeError(f"no card.json in {card_dir}")
+    if (card_dir / "clone").exists():
+        raise RuntimeError(f"a worker already ran on {card_dir}; its checks stay as they were frozen")
+    needed = ["pass.sh"] + (["same.sh", "break.patch"] if args.kind == "same" else ["repro.sh"])
+    missing = [n for n in needed if not (checks / n).is_file()]
+    if missing:
+        raise RuntimeError(f"{checks} lacks {', '.join(missing)}")
+    source = Path(args.clone).resolve() if args.clone else card_dir.parent / "scout" / "clone"
+    if not (source / ".git").exists():
+        raise RuntimeError(f"{source} is not a clone; pass --clone with the scout's clone")
+    base = git("rev-parse", "--verify", f"{args.base or 'HEAD'}^{{commit}}", cwd=source)
+    hashes = file_hashes(checks)
+    trees = card_dir / "check"
+    results, problems = {}, []
+    try:
+        add_tree(source, trees / "base", base)
+        results["pass"] = run_check("pass.sh", trees / "base", checks, env, args.minutes)
+        if (checks / "same.sh").is_file():
+            results["same"] = run_check("same.sh", trees / "base", checks, env, args.minutes)
+        if args.kind == "same":
+            if results["pass"]["exit"] != 0:
+                problems.append("pass.sh fails on base, so it cannot show that the work broke nothing")
+            add_tree(source, trees / "broken", base)
+            try:
+                git("apply", str(checks / "break.patch"), cwd=trees / "broken")
+            except RuntimeError as e:
+                problems.append(f"break.patch does not apply to base: {e}")
+            else:
+                results["broken"] = run_check("same.sh", trees / "broken", checks, env, args.minutes)
+                if same_result(results["broken"], results["same"]):
+                    problems.append("same.sh prints the same with break.patch applied, so it would not notice a change")
+        else:
+            results["repro"] = run_check("repro.sh", trees / "base", checks, env, args.minutes)
+            if results["repro"]["exit"] == 0:
+                problems.append("repro.sh passes on base, so it does not reproduce the bug")
+    finally:
+        for name in ("base", "broken"):
+            drop_tree(source, trees / name)
+    trees.mkdir(parents=True, exist_ok=True)
+    if "same" in results:
+        (trees / "base-same.out").write_text(results["same"]["out"], encoding="utf-8")
+    lock = {"kind": args.kind, "base_sha": base, "source": str(source), "files": hashes, "ready": not problems,
+            "problems": problems, "results": {k: brief(v) for k, v in results.items()}}
+    (card_dir / "check.json").write_text(json.dumps(lock, indent=1) + "\n", encoding="utf-8")
+    return lock
+
+
+def judge(args, env):
+    """Run the frozen checks on the worker's result. Mechanical only: whether the change is worth
+    keeping stays the calling session's call."""
+    card_dir = Path(args.card_dir).resolve()
+    lock = read_lock(card_dir)
+    checks, clone = card_dir / "checks", card_dir / "clone"
+    card = json.loads((card_dir / "card.json").read_text(encoding="utf-8"))
+    summary_file = card_dir / "out" / "summary.json"
+    if not summary_file.is_file():
+        raise RuntimeError(f"no worker result in {card_dir / 'out'}; run `eat.py work` first")
+    base = lock["base_sha"]
+    problems, notes, results = [], [], {}
+    if git("rev-parse", "HEAD", cwd=clone) != base and json.loads(summary_file.read_text()).get("commits_added") == 0:
+        problems.append(f"the worker clone is not on the frozen base {base[:12]}")
+    git("add", "--all", "--intent-to-add", cwd=clone)
+    patch = git("diff", "--binary", base, cwd=clone) + "\n"
+    (card_dir / "judged.patch").write_text(patch, encoding="utf-8")
+    changes = [line.split("\t", 1) for line in git("diff", "--name-status", "--no-renames", base, cwd=clone).splitlines()]
+    verdict = {"card": card.get("title"), "skill": card.get("skill"), "kind": lock["kind"], "base_sha": base,
+               "changed": [f"{s} {p}" for s, p in changes], "patch": str(card_dir / "judged.patch"),
+               "patch_sha256": hashlib.sha256(patch.encode()).hexdigest(), "checks_files": lock["files"]}
+    if not changes:
+        verdict.update(passed=False, null=True, problems=["the worker changed nothing"], notes=[], results={})
+    else:
+        for status, path in changes:
+            if on_card(path, card.get("paths") or []):
+                continue
+            if status == "D":
+                problems.append(f"deletes {path}, which is not on the card")
+            elif not is_test_file(path):
+                problems.append(f"changes {path}, which is neither on the card nor a test file")
+        if push_targets(clone) != [PUSH_DISABLED]:
+            problems.append(f"the worker clone gained push targets: {push_targets(clone)}")
+        results["pass"] = run_check("pass.sh", clone, checks, env, args.minutes)
+        if results["pass"]["exit"] != 0:
+            problems.append("pass.sh fails on the result")
+        if (checks / "same.sh").is_file():
+            # The worker's shell can reach the card folder, so the saved base output is checked
+            # against the hash frozen with the lock before anything is compared with it.
+            saved = (card_dir / "check" / "base-same.out").read_text(encoding="utf-8")
+            if hashlib.sha256(saved.encode()).hexdigest() != lock["results"]["same"]["out_sha256"]:
+                raise RuntimeError(f"{card_dir / 'check' / 'base-same.out'} changed after `eat.py check`; judge cannot trust it")
+            base_same = {"exit": lock["results"]["same"]["exit"], "out": saved}
+            results["same"] = run_check("same.sh", clone, checks, env, args.minutes)
+            if not same_result(base_same, results["same"]):
+                problems.append("same.sh prints something different after the work:\n"
+                                + output_diff(base_same, results["same"], "base", "after"))
+        trees = card_dir / "check"
+        if lock["kind"] == "same":
+            # The break was caught on base; catch it on the result too, or the work made the check blind.
+            add_tree(clone, trees / "after-broken", base)
+            try:
+                git("apply", "--binary", str(card_dir / "judged.patch"), cwd=trees / "after-broken")
+                git("apply", str(checks / "break.patch"), cwd=trees / "after-broken")
+            except RuntimeError:
+                notes.append("break.patch does not apply to the result, so same.sh's sensitivity was not re-proven there")
+            else:
+                results["after_broken"] = run_check("same.sh", trees / "after-broken", checks, env, args.minutes)
+                if same_result(results["after_broken"], results["same"]):
+                    problems.append("same.sh no longer notices break.patch on the result")
+            finally:
+                drop_tree(clone, trees / "after-broken")
+        else:
+            results["repro"] = run_check("repro.sh", clone, checks, env, args.minutes)
+            if results["repro"]["exit"] != 0:
+                problems.append("repro.sh still fails after the work")
+            tests = [p for s, p in changes if s != "D" and is_test_file(p)]
+            if tests:
+                # Secondary evidence: the worker's own tests on base code should fail.
+                add_tree(clone, trees / "red", base)
+                try:
+                    for path in tests:
+                        target = trees / "red" / path
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(clone / path, target)
+                    results["red"] = run_check("pass.sh", trees / "red", checks, env, args.minutes)
+                finally:
+                    drop_tree(clone, trees / "red")
+                if results["red"]["exit"] == 0:
+                    notes.append("pass.sh with the worker's tests passes on base code: those tests do not catch the bug")
+                else:
+                    notes.append("the worker's tests fail on base code, as they should; see results.red.tail for why")
+            else:
+                notes.append("the worker added or changed no test file")
+        verdict.update(passed=not problems, null=False, problems=problems, notes=notes,
+                       results={k: brief(v) for k, v in results.items()})
+    (card_dir / "judge.json").write_text(json.dumps(verdict, indent=1) + "\n", encoding="utf-8")
+    return verdict
+
+
+def status(args):
+    """Where each card of a run stands, so a later session can pick the run up from disk."""
+    cards = []
+    for card_file in sorted(Path(args.run_dir).glob("*/*/card.json")):
+        d = card_file.parent
+        card = json.loads(card_file.read_text(encoding="utf-8"))
+        state, extra = "proposed", {}
+        for name, label in (("check.json", "checked"), ("out/summary.json", "worked"),
+                            ("judge.json", "judged"), ("landed.json", "landed")):
+            f = d / name
+            if not f.is_file():
+                continue
+            data = json.loads(f.read_text(encoding="utf-8"))
+            state = label
+            if name == "check.json" and not data.get("ready"):
+                state = "checks not ready"
+            if name == "judge.json":
+                state = "judged: " + ("null" if data.get("null") else "passed" if data.get("passed") else "failed")
+            if name == "landed.json":
+                extra["pr"] = data.get("pr")
+        cards.append({"dir": str(d), "repo": d.parent.name.replace("__", "/", 1), "skill": card.get("skill"),
+                      "title": card.get("title"), "state": state, **extra})
+    return {"run": str(Path(args.run_dir).resolve()), "cards": cards}
+
+
 def run_worker(args, env, quiet=False):
     clone = Path(args.dir).resolve()
     out = Path(args.out)
@@ -212,22 +689,20 @@ def run_worker(args, env, quiet=False):
     model = args.model or find_route(args.provider, args.db, env).get("model")
     if not model:
         return fail(f"no worker route for provider {args.provider}; set TOKEN_EATER_WORKER_MODEL or pass --model")
-    role = ROLES[args.role]
+    skill_check = None
+    slash = re.match(rf"/({SKILL_NAME})(?:\s|$)", prompt) if args.role == "work" else None
+    if slash:
+        # A missing skill fails quietly: on 2026-12-07 `claude -p "/no-such-skill ..."` exited
+        # "success" with a note that the command was not installed. Check first, for free.
+        probe = probe_skills(clone, model, env)
+        if probe["status"] == "available" and slash.group(1) not in installed(probe):
+            return fail(f"refusing before any spend: a worker in {clone} has no skill or command "
+                        f"/{slash.group(1)} (probe session {probe['session_id']} sent no model request)")
+        skill_check = "installed" if probe["status"] == "available" else f"not checked: {probe['reason']}"
     session_id = str(uuid.uuid4())
-    cmd = ["claude", "-p", "--model", model, "--session-id", session_id, "--output-format", "json",
-           "--permission-mode", "acceptEdits"]
-    cmd += ["--allowedTools", role["allowed"], "--max-budget-usd", str(args.budget_usd)]
-    if role["denied"]:
-        cmd += ["--disallowedTools", role["denied"]]
-    if args.schema:
-        cmd += ["--json-schema", Path(args.schema).read_text(encoding="utf-8")]
-    child_env = dict(env)
-    child_env.update(
-        GH_TOKEN="disabled-by-token-eater",
-        GITHUB_TOKEN="disabled-by-token-eater",
-        GIT_TERMINAL_PROMPT="0",
-        TOKEN_EATER_DELEGATED="1",
-    )
+    schema = Path(args.schema).read_text(encoding="utf-8") if args.schema else None
+    cmd = worker_cmd(model, session_id, args.role, args.budget_usd, schema)
+    child_env = contained_env(env)
     out.mkdir(parents=True, exist_ok=True)
     base = git("rev-parse", "HEAD", cwd=clone)
     started = time.monotonic()
@@ -256,12 +731,7 @@ def run_worker(args, env, quiet=False):
                     stopped = "router_budget"
                     break
         if stopped:
-            os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
+            stop_group(proc)
     summary = {
         "role": args.role,
         "model": model,
@@ -270,6 +740,7 @@ def run_worker(args, env, quiet=False):
         "exit": proc.returncode,
         "timed_out": stopped == "deadline",
         "stopped": stopped,
+        "skill_check": skill_check,
         "duration_s": round(time.monotonic() - started),
     }
     try:
@@ -300,14 +771,25 @@ def run_worker(args, env, quiet=False):
     return 0
 
 
-def land(args):
-    """Open a ready PR for a judged patch from a fresh, push-capable clone outside every checkout."""
-    dest = Path(args.dest)
+def land(args, env):
+    """Open a ready PR for a judged card from a fresh, push-capable clone outside every checkout,
+    after re-running the frozen checks on the current tip of the base branch with the patch applied."""
+    card_dir = Path(args.card_dir).resolve()
+    lock = read_lock(card_dir)
+    verdict_file = card_dir / "judge.json"
+    if not verdict_file.is_file():
+        raise RuntimeError(f"no judge.json in {card_dir}; run `eat.py judge` first")
+    verdict = json.loads(verdict_file.read_text(encoding="utf-8"))
+    if not verdict.get("passed"):
+        raise RuntimeError(f"the judged result did not pass: {'; '.join(verdict.get('problems') or [])}")
+    patch = card_dir / "judged.patch"
+    text = patch.read_text(encoding="utf-8")
+    if hashlib.sha256(text.encode()).hexdigest() != verdict.get("patch_sha256") or verdict.get("checks_files") != lock["files"]:
+        raise RuntimeError("judged.patch or the checks changed after `eat.py judge`; judge again")
+    checks = card_dir / "checks"
+    dest = Path(args.dest) if args.dest else card_dir / "land"
     if dest.exists():
         raise RuntimeError(f"{dest} already exists")
-    patch = Path(args.patch).resolve(strict=True)
-    if not patch.read_text(encoding="utf-8").strip():
-        raise RuntimeError("the patch is empty")
     url, remote = clone_source(args.repo)
     clone_args = ["clone", "--quiet", "--single-branch", "--branch", args.base]
     if remote:
@@ -318,14 +800,48 @@ def land(args):
         if not (dest / args.hooks_path).is_dir():
             raise RuntimeError(f"--hooks-path {args.hooks_path} is not a directory in {args.repo}")
         git("config", "core.hooksPath", args.hooks_path, cwd=dest)
+    tip = git("rev-parse", "HEAD", cwd=dest)
+    recheck, problems = {}, []
+    if (checks / "same.sh").is_file():
+        # Compare against the tip as it is now, not the scout's base: main may have moved.
+        tip_tree = card_dir / "check" / "tip"
+        add_tree(dest, tip_tree, tip)
+        try:
+            recheck["same_tip"] = run_check("same.sh", tip_tree, checks, env, args.minutes)
+        finally:
+            drop_tree(dest, tip_tree)
     git("apply", "--3way", "--index", str(patch), cwd=dest)
+    recheck["pass"] = run_check("pass.sh", dest, checks, env, args.minutes)
+    if recheck["pass"]["exit"] != 0:
+        problems.append("pass.sh fails")
+    if "same_tip" in recheck:
+        recheck["same"] = run_check("same.sh", dest, checks, env, args.minutes)
+        if not same_result(recheck["same_tip"], recheck["same"]):
+            problems.append("same.sh differs:\n" + output_diff(recheck["same_tip"], recheck["same"], "tip", "tip+patch"))
+    if lock["kind"] == "fix":
+        recheck["repro"] = run_check("repro.sh", dest, checks, env, args.minutes)
+        if recheck["repro"]["exit"] != 0:
+            problems.append("repro.sh fails")
+    if problems:
+        raise RuntimeError(f"re-check on {args.base} at {tip[:12]} with the patch failed, so nothing was committed or "
+                           f"pushed ({dest}): {'; '.join(problems)}\n{recheck['pass']['tail'][-600:]}")
     files = git("diff", "--cached", "--name-only", cwd=dest).splitlines()
     body = Path(args.body_file).read_text(encoding="utf-8").strip()
     message = dest / ".git" / "TOKEN_EATER_MSG"
     message.write_text(f"{args.title}\n\n{body}\n", encoding="utf-8")
     git("commit", "--quiet", "-F", str(message), cwd=dest)
-    result = {"dest": str(dest.resolve()), "branch": args.branch, "commit": git("rev-parse", "HEAD", cwd=dest), "files": files}
-    git("push", "--quiet", "-u", "origin", args.branch, cwd=dest)
+    result = {"dest": str(dest.resolve()), "branch": args.branch, "tip": tip, "commit": git("rev-parse", "HEAD", cwd=dest),
+              "files": files, "recheck": {k: v["exit"] for k, v in recheck.items()}}
+    push = subprocess.Popen(["git", "push", "--quiet", "-u", "origin", args.branch], cwd=dest, text=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        _, err = push.communicate(timeout=PUSH_SECONDS)
+    except subprocess.TimeoutExpired:
+        stop_group(push, grace=5)
+        raise RuntimeError(f"git push did not finish in {PUSH_SECONDS} s (a pre-push hook that never returns?); "
+                           f"the commit stays in {dest}") from None
+    if push.returncode:
+        raise RuntimeError(f"git push failed: {err.strip()[:300]}")
     gh_repo = args.gh_repo or args.repo
     pr = subprocess.run(
         ["gh", "pr", "create", "--repo", gh_repo, "--base", args.base, "--head", args.branch,
@@ -335,6 +851,7 @@ def land(args):
     if pr.returncode:
         raise RuntimeError(f"branch pushed, but gh pr create failed: {pr.stderr.strip()[:300]}")
     result["pr"] = pr.stdout.strip().splitlines()[-1] if pr.stdout.strip() else ""
+    (card_dir / "landed.json").write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
     return result
 
 
@@ -414,12 +931,11 @@ def render(args, env):
     if args.kind == "scout":
         files = Path(args.open_pr_files).read_text(encoding="utf-8").strip() if args.open_pr_files else ""
         lines = [
-            f"- {e.get('verdict')}: {e.get('title')} ({e.get('skill')}){' - ' + e['reason'] if e.get('reason') else ''}"
+            f"- {e.get('verdict')}{' (' + e['cause'] + ')' if e.get('cause') else ''}: {e.get('title')} ({e.get('skill')})"
+            f"{' - ' + e['reason'] if e.get('reason') else ''}"
             for e in read_history(args.repo, args.days, env)
         ]
-        menu = Path(getattr(args, "skills", None) or PROMPTS / "skills.md").read_text(encoding="utf-8").strip()
-        if not menu:
-            raise ValueError("the skill menu is empty")
+        menu = load_menu(getattr(args, "skills", None))
         values = {"REPO": args.repo, "OPEN_PR_FILES": files or "(none)", "HISTORY": "\n".join(lines) or "(none)",
                   "SKILLS": menu}
         template = (PROMPTS / "scout.md").read_text(encoding="utf-8")
@@ -428,7 +944,7 @@ def render(args, env):
         missing = [f for f in CARD_FIELDS if not card.get(f)]
         if missing:
             raise ValueError(f"card lacks {', '.join(missing)}")
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+(:[A-Za-z0-9_.-]+)?", card["skill"].lstrip("/")):
+        if not re.fullmatch(SKILL_NAME, card["skill"].lstrip("/")):
             raise ValueError(f"not a slash-skill name: {card['skill']!r}")
         if not (isinstance(card["paths"], list) and all(isinstance(x, str) for x in card["paths"])):
             raise ValueError("card paths must be a list of strings")
@@ -472,14 +988,31 @@ def scout(args, env):
         raise RuntimeError(f"{here} already exists; use a new run directory")
     here.mkdir(parents=True)
     base = make_clone(args.repo, here / "clone", args.ref)["base_sha"]
+    model = args.model or find_route(args.provider, args.db, env).get("model")
+    if not model:
+        raise RuntimeError(f"no worker route for provider {args.provider}; set TOKEN_EATER_WORKER_MODEL or pass --model")
+    # Offer the scout only skills a worker in this repo has; a card naming a missing one is wasted.
+    menu, dropped, probe = load_menu(args.skills), [], probe_skills(here / "clone", model, env)
+    if probe["status"] == "available":
+        kept, dropped = filter_menu(menu, installed(probe))
+        (here / "skills.json").write_text(json.dumps({"probe_session": probe["session_id"],
+                                                     "skills": skill_inventory(probe, here / "clone", env),
+                                                     "slash_commands": probe["slash_commands"]}, indent=1) + "\n",
+                                          encoding="utf-8")
+        if not kept:
+            raise RuntimeError(f"a worker in {args.repo} has none of the menu's skills ({', '.join(dropped)}); install one, "
+                               f"or offer an installed skill in a --skills menu file (inventory: {here / 'skills.json'})")
+        menu = "\n".join(kept)
+    (here / "menu.md").write_text(menu + "\n", encoding="utf-8")
     files = here / "open-pr-files.txt"
     files.write_text(open_pr_files(args.repo), encoding="utf-8")
     prompt = here / "prompt.md"
-    spec = argparse.Namespace(kind="scout", repo=args.repo, open_pr_files=str(files), days=args.days, skills=args.skills)
+    spec = argparse.Namespace(kind="scout", repo=args.repo, open_pr_files=str(files), days=args.days,
+                              skills=str(here / "menu.md"))
     prompt.write_text(render(spec, env), encoding="utf-8")
     run = argparse.Namespace(role="scout", dir=str(here / "clone"), prompt_file=str(prompt), out=str(here / "out"),
                              schema=str(PROMPTS / "card.schema.json"), minutes=args.minutes,
-                             budget_usd=args.budget_usd, model=args.model, provider=args.provider, db=args.db)
+                             budget_usd=args.budget_usd, model=model, provider=args.provider, db=args.db)
     code = run_worker(run, env, quiet=True)
     summary_file = here / "out" / "summary.json"
     if not summary_file.is_file():
@@ -497,18 +1030,21 @@ def scout(args, env):
         "session_id": summary.get("session_id"), "exit": summary.get("exit"), "subtype": summary.get("subtype"),
         "timed_out": summary.get("timed_out"), "skip_reason": result.get("skip_reason"),
         "examined": result.get("examined"), "cards": cards,
+        "menu": menu_names([line for line in menu.splitlines() if MENU_LINE.match(line)]), "menu_dropped": dropped,
+        "skills_probe": "installed skills read" if probe["status"] == "available" else f"menu not filtered: {probe['reason']}",
     }
 
 
 def work(args, env):
-    """Run one approved card in a fresh clone; refuses until accept.md sits beside card.json."""
+    """Run one approved card in a fresh clone at the base its frozen checks ran on; refuses until
+    `eat.py check` froze ready checks, and if they changed since."""
     card_dir = Path(args.card_dir)
-    accept = card_dir / "accept.md"
-    if not accept.is_file() or not accept.read_text(encoding="utf-8").strip():
-        raise RuntimeError(f"no accept.md in {card_dir}: write the accept rule before any worker runs")
+    lock = read_lock(card_dir)
+    if args.ref and not lock["base_sha"].startswith(args.ref):
+        raise RuntimeError(f"the checks were frozen on {lock['base_sha'][:12]}; the worker starts there, not on {args.ref}")
     if (card_dir / "clone").exists():
         raise RuntimeError(f"{card_dir / 'clone'} already exists; each worker gets a fresh clone")
-    base = make_clone(args.repo, card_dir / "clone", args.ref)["base_sha"]
+    base = make_clone(args.repo, card_dir / "clone", lock["base_sha"])["base_sha"]
     prompt = card_dir / "prompt.md"
     spec = argparse.Namespace(kind="work", repo=args.repo, card=str(card_dir / "card.json"), base=base)
     prompt.write_text(render(spec, env), encoding="utf-8")
@@ -532,6 +1068,7 @@ def record(args, env):
         "skill": args.skill,
         "title": args.title,
         "verdict": args.verdict,
+        "cause": args.cause,
         "reason": args.reason,
         "pr": args.pr,
     }
@@ -551,7 +1088,7 @@ def read_history(repo, days, env):
                 entry = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(entry, dict) and entry.get("repo") == repo and str(entry.get("at", "")) >= cutoff:
+            if isinstance(entry, dict) and repo in (None, entry.get("repo")) and str(entry.get("at", "")) >= cutoff:
                 entries.append(entry)
     return entries
 
@@ -594,6 +1131,9 @@ def main(argv=None, env=None):
     k.add_argument("--skill", required=True)
     k.add_argument("--title", required=True)
     k.add_argument("--verdict", choices=["accepted", "rejected", "null", "skipped"], required=True)
+    k.add_argument("--cause", choices=["skill", "plan", "rule", "infra"], default="",
+                   help="why: the skill's work fell short, the planner dropped it, a rule set before the work said "
+                        "no, or the run broke (deadline, budget, missing skill)")
     k.add_argument("--reason", default="")
     k.add_argument("--pr", default="")
     n = sub.add_parser("render", help="fill a scout or work prompt template")
@@ -604,16 +1144,17 @@ def main(argv=None, env=None):
     n.add_argument("--skills", help="scout: skill menu file, one '- name: when to use it. Proof: ...' line each")
     n.add_argument("--card", help="work: one approved card (JSON)")
     n.add_argument("--base", help="work: the clone's base commit")
-    g = sub.add_parser("land", help="commit a judged patch on a new branch, push it and open a ready PR")
+    g = sub.add_parser("land", help="re-check a judged card on the current tip, then push a branch and open a ready PR")
     g.add_argument("--repo", required=True, help="owner/repo (or a clone URL or path, with --gh-repo)")
     g.add_argument("--gh-repo", help="owner/repo for gh when --repo is a URL or path")
-    g.add_argument("--patch", required=True)
+    g.add_argument("--card-dir", required=True, help="the judged card; its judged.patch is what lands")
     g.add_argument("--branch", required=True)
     g.add_argument("--title", required=True, help="commit subject and PR title")
     g.add_argument("--body-file", required=True, help="commit body and PR body")
-    g.add_argument("--dest", required=True, help="new directory for the landing clone")
+    g.add_argument("--dest", help="new directory for the landing clone (default <card-dir>/land)")
     g.add_argument("--base", default="main")
     g.add_argument("--hooks-path", help="repo-relative hooks directory the repo's checkouts use (core.hooksPath)")
+    g.add_argument("--minutes", type=int, default=CHECK_MINUTES, help="per check script")
     y = sub.add_parser("repos", help="the user's repos ranked by most recent push, for a bare /token-eater")
     y.add_argument("--days", type=int, default=14)
     y.add_argument("--limit", type=int, default=8)
@@ -622,19 +1163,37 @@ def main(argv=None, env=None):
     o.add_argument("run_dir")
     o.add_argument("--ref", default="main")
     o.add_argument("--days", type=int, default=60, help="history window shown to the scout")
-    o.add_argument("--skills", help="skill menu file (default prompts/skills.md)")
+    o.add_argument("--skills", help="skill menu file (default prompts/skills.md); filtered to what a worker has")
     o.add_argument("--minutes", type=int, default=25)
     o.add_argument("--budget-usd", type=float, default=8.0)
     o.add_argument("--model")
     o.add_argument("--provider", default="xai")
-    q = sub.add_parser("work", help="run one approved card in a fresh clone; needs accept.md beside card.json")
+    q = sub.add_parser("work", help="run one approved card in a fresh clone; needs ready frozen checks")
     q.add_argument("repo", help="owner/repo")
     q.add_argument("card_dir")
-    q.add_argument("--ref", default="main")
+    q.add_argument("--ref", help="must match the base the checks were frozen on (the default)")
     q.add_argument("--minutes", type=int, default=45)
     q.add_argument("--budget-usd", type=float, default=12.0)
     q.add_argument("--model")
     q.add_argument("--provider", default="xai")
+    e = sub.add_parser("check", help="run a card's checks on base and freeze them (checks/pass.sh and more)")
+    e.add_argument("card_dir")
+    e.add_argument("--kind", choices=["same", "fix"], required=True,
+                   help="same: a refactor (same.sh, break.patch); fix: a bug (repro.sh fails on base)")
+    e.add_argument("--clone", help="clone at the card's base (default <card-dir>/../scout/clone)")
+    e.add_argument("--base", help="commit in that clone (default its HEAD)")
+    e.add_argument("--minutes", type=int, default=CHECK_MINUTES, help="per check script")
+    j = sub.add_parser("judge", help="run the frozen checks on the worker's result and write judge.json")
+    j.add_argument("card_dir")
+    j.add_argument("--minutes", type=int, default=CHECK_MINUTES, help="per check script")
+    t = sub.add_parser("status", help="where each card of a run stands")
+    t.add_argument("run_dir")
+    v = sub.add_parser("skills", help="skills a worker would have, the menu lines that survive, and an inventory file")
+    v.add_argument("--dir", help="a push-disabled clone to probe in (default: an empty directory)")
+    v.add_argument("--menu", help="menu file to filter (default prompts/skills.md)")
+    v.add_argument("--out", help="inventory file (default <state>/token-eater/skills.json)")
+    v.add_argument("--model")
+    v.add_argument("--provider", default="xai")
     a = p.parse_args(argv)
 
     if a.cmd == "route":
@@ -668,11 +1227,16 @@ def main(argv=None, env=None):
         except (RuntimeError, ValueError) as e:
             return fail(str(e))
         return 0
-    if a.cmd == "land":
+    if a.cmd in ("land", "check", "judge", "skills"):
+        if a.cmd != "skills" and not 1 <= a.minutes <= 180:
+            return fail("--minutes must be 1..180")
         try:
-            print(json.dumps(land(a)))
-        except (OSError, RuntimeError) as e:
+            print(json.dumps({"land": land, "check": check, "judge": judge, "skills": skills}[a.cmd](a, env), indent=1))
+        except (OSError, RuntimeError, ValueError, KeyError) as e:
             return fail(str(e))
+        return 0
+    if a.cmd == "status":
+        print(json.dumps(status(a), indent=1))
         return 0
     if a.cmd in ("scout", "work"):
         if not 1 <= a.minutes <= 180 or not (math.isfinite(a.budget_usd) and a.budget_usd > 0):
