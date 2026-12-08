@@ -20,6 +20,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -34,12 +35,18 @@ from pathlib import Path, PurePosixPath
 
 ROUTER_DB = Path.home() / ".config/hov-router/hov-router.db"
 PROMPTS = Path(__file__).resolve().parent.parent / "prompts"
+WRAP_GATE = Path(__file__).resolve().parent / "wrap_gate.py"
+# A scout is told to answer with what it has once it has used this share of its budget or its minutes,
+# so the hard stop at the full amount stays a backstop rather than the usual end.
+WRAP_SHARE = 0.8
 PUSH_DISABLED = "token-eater-push-disabled"
 COMMIT_REF = re.compile(r"[0-9a-f]{7,40}")
 # How often a running worker's router spend is read. Claude Code cannot price the route's model
 # ("unrecognized_model"), so its own --max-budget-usd undercounts: on 2026-12-07 a scout it put at
 # $6.68 cost $19.02 at router list price. The router's figure is the one the budget is held to.
-POLL_SECONDS = 60
+# On 2026-12-08 a scout spent about 0.5 USD a minute, and a 60-second poll let it end 1.35 USD past a
+# 4 USD budget. Each read is bounded by the session's start time, which keeps it to milliseconds.
+POLL_SECONDS = 20
 METER_MAX_AGE_MS = 15 * 60 * 1000
 ROLES = {
     # Scouts read and report. Workers edit inside their clone. Neither can push (see clone/run).
@@ -74,7 +81,7 @@ _COLUMNS = {
     "accounts": {"id", "provider", "name"},
     "usage_snapshots": {"account_id", "window_key", "append_order", "timestamp", "resets_at", "active", "utilization"},
     "route_profile_config": {"scope", "profiles_json"},
-    "requests": {"client_session_id", "cost_usd", "routed_provider", "routed_model", "success"},
+    "requests": {"client_session_id", "cost_usd", "routed_provider", "routed_model", "success", "timestamp"},
 }
 
 
@@ -248,7 +255,7 @@ def contained_env(env):
     return child
 
 
-def worker_cmd(model, session_id, role, budget_usd, schema=None, stream=False):
+def worker_cmd(model, session_id, role, budget_usd, schema=None, stream=False, settings=None):
     """The argv every worker session starts with. The skill probe uses it too, so it sees exactly
     the skills a worker would."""
     cmd = ["claude", "-p", "--model", model, "--session-id", session_id]
@@ -259,7 +266,17 @@ def worker_cmd(model, session_id, role, budget_usd, schema=None, stream=False):
         cmd += ["--disallowedTools", ROLES[role]["denied"]]
     if schema:
         cmd += ["--json-schema", schema]
+    if settings:
+        cmd += ["--settings", settings]
     return cmd
+
+
+def wrap_settings():
+    """Session settings that put the wrap-up gate (scripts/wrap_gate.py) before every tool call. It
+    runs in the scout's clone, so it is called by absolute path in isolated mode. Where a host allows
+    only managed hooks, the gate never runs and the scout ends at the hard stop, as before 0.4.2."""
+    hook = {"type": "command", "command": f"python3 -I {shlex.quote(str(WRAP_GATE))}"}
+    return json.dumps({"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [hook]}]}})
 
 
 def stop_group(proc, grace=30):
@@ -350,10 +367,16 @@ def trial_line(name, inventory, menu, proof):
 
 def trial_candidates(inventory, menu, record):
     """Skills a trial could offer: a worker can run them, they say what they do, and they are not on the menu.
-    Untried first, so each run learns about a skill no run has tried."""
+    Untried first, so each run learns about a skill no run has tried. A verdict caused by the run breaking
+    (infra) says nothing about the skill, so it does not count as a try (2026-12-08: two trials killed by a
+    shell limit went to the back of 153 candidates)."""
     names = [r["name"] for r in inventory if r["model_invocable"] and r["description"] and r["name"] not in menu
              and r["name"].split(":")[-1] != "token-eater"]
-    return sorted(names, key=lambda n: (sum(record.get(n, {}).values()), n))
+
+    def tries(name):
+        return sum(n for label, n in record.get(name, {}).items() if not label.endswith("(infra)"))
+
+    return sorted(names, key=lambda n: (tries(n), n))
 
 
 def frontmatter(path):
@@ -760,13 +783,25 @@ def run_worker(args, env, quiet=False):
         skill_check = "installed" if probe["status"] == "available" else f"not checked: {probe['reason']}"
     session_id = str(uuid.uuid4())
     schema = Path(args.schema).read_text(encoding="utf-8") if args.schema else None
-    cmd = worker_cmd(model, session_id, args.role, args.budget_usd, schema)
     child_env = contained_env(env)
     out.mkdir(parents=True, exist_ok=True)
+    wrap_file = None
+    if args.role == "scout":
+        wrap_file = (out / "wrap-up").resolve()
+        wrap_file.unlink(missing_ok=True)
+        child_env["TOKEN_EATER_WRAP_FILE"] = str(wrap_file)
+    cmd = worker_cmd(model, session_id, args.role, args.budget_usd, schema,
+                     settings=wrap_settings() if wrap_file else None)
     base = git("rev-parse", "HEAD", cwd=clone)
+    # Written before the session starts: a caller killed mid-run (2026-12-08: a 10-minute shell limit)
+    # leaves no summary, and this is then the only record of which router session was whose.
+    since_ms = time.time_ns() // 1_000_000 - 60_000
+    (out / "session.json").write_text(json.dumps({"session_id": session_id, "role": args.role, "model": model,
+                                                  "started": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                                  "pid": os.getpid()}) + "\n", encoding="utf-8")
     started = time.monotonic()
     deadline = started + args.minutes * 60
-    stopped = None
+    stopped = wrapped = None
     with open(out / "envelope.json", "w") as stdout, open(out / "stderr.log", "w") as stderr:
         proc = subprocess.Popen(
             cmd, cwd=clone, env=child_env, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr,
@@ -785,10 +820,17 @@ def run_worker(args, env, quiet=False):
             try:
                 proc.wait(timeout=min(POLL_SECONDS, left))
             except subprocess.TimeoutExpired:
-                spent = session_price(session_id, args.db)
+                spent = session_price(session_id, args.db, since_ms)
                 if spent is not None and spent >= args.budget_usd:
                     stopped = "router_budget"
                     break
+                if wrap_file and not wrapped:
+                    if spent is not None and spent >= WRAP_SHARE * args.budget_usd:
+                        wrapped = "budget"
+                    elif time.monotonic() - started >= WRAP_SHARE * args.minutes * 60:
+                        wrapped = "time"
+                    if wrapped:
+                        wrap_file.write_text(wrapped + "\n", encoding="utf-8")
         if stopped:
             stop_group(proc)
     summary = {
@@ -796,9 +838,11 @@ def run_worker(args, env, quiet=False):
         "model": model,
         "dir": str(clone),
         "base_sha": base,
+        "session_id": session_id,
         "exit": proc.returncode,
         "timed_out": stopped == "deadline",
         "stopped": stopped,
+        "wrapped_up": wrapped,
         "skill_check": skill_check,
         "duration_s": round(time.monotonic() - started),
     }
@@ -808,7 +852,7 @@ def run_worker(args, env, quiet=False):
         envelope = {}
     if isinstance(envelope, dict):
         summary.update(
-            session_id=envelope.get("session_id"),
+            session_id=envelope.get("session_id") or session_id,
             is_error=envelope.get("is_error"),
             subtype=envelope.get("subtype"),
             num_turns=envelope.get("num_turns"),
@@ -823,7 +867,7 @@ def run_worker(args, env, quiet=False):
     summary["diffstat"] = git("diff", "--shortstat", base, cwd=clone)
     (out / "diff.patch").write_text(git("diff", "--binary", base, cwd=clone) + "\n", encoding="utf-8")
     summary["push_targets_after"] = push_targets(clone)
-    summary["router_list_price_usd"] = session_price(session_id, args.db)
+    summary["router_list_price_usd"] = session_price(session_id, args.db, since_ms)
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     if not quiet:
         print(json.dumps(summary))
@@ -914,9 +958,9 @@ def land(args, env):
     return result
 
 
-def session_price(session_id, db):
+def session_price(session_id, db, since_ms=None):
     """Router list price so far for one session, or None when the router cannot be read."""
-    spend = read_spend([session_id], db)
+    spend = read_spend([session_id], db, since_ms)
     if spend.get("status") != "available":
         return None
     return spend["sessions"][session_id].get("list_price_usd", 0.0)
@@ -944,7 +988,10 @@ def active_repos(days, limit, now_s):
     return picked[:limit]
 
 
-def read_spend(sessions, db):
+def read_spend(sessions, db, since_ms=None):
+    """Router list price per session. With since_ms (epoch milliseconds), only rows from then on are
+    read: the session id sits inside a JSON header, so an unbounded read parses every row (on
+    2026-12-08, 1.3 million rows: 0.9 s warm and 17 s cold, against 2 ms bounded)."""
     conn = open_router(db)
     if conn is None:
         return {"status": "unavailable", "reason": f"no readable hov-router database at {db}"}
@@ -952,13 +999,24 @@ def read_spend(sessions, db):
     # Claude Code sends a JSON session header ({"device_id":..., "session_id":...}); older rows hold the bare id.
     sid = """CASE WHEN json_valid(client_session_id) THEN json_extract(client_session_id, '$.session_id')
                   ELSE client_session_id END"""
-    sql = f"""
-        SELECT {sid} AS sid, count(*), sum(coalesce(cost_usd, 0)), sum(CASE WHEN success THEN 0 ELSE 1 END),
-               group_concat(DISTINCT routed_provider), group_concat(DISTINCT routed_model)
-        FROM requests WHERE {sid} IN ({marks}) GROUP BY sid"""
+
+    def query(bounded):
+        sql = f"""
+            SELECT {sid} AS sid, count(*), sum(coalesce(cost_usd, 0)), sum(CASE WHEN success THEN 0 ELSE 1 END),
+                   group_concat(DISTINCT routed_provider), group_concat(DISTINCT routed_model)
+            FROM requests WHERE {'timestamp >= ? AND ' if bounded else ''}{sid} IN ({marks}) GROUP BY sid"""
+        return conn.execute(sql, ([since_ms] if bounded else []) + list(sessions)).fetchall()
+
     try:
         with closing(conn):
-            rows = conn.execute(sql, sessions).fetchall()
+            try:
+                rows = query(since_ms is not None)
+            except sqlite3.DatabaseError:
+                if since_ms is None:
+                    raise
+                # A router whose requests have no readable timestamp still answers unbounded: a budget
+                # stop that reads nothing would never fire.
+                rows = query(False)
     except sqlite3.Error as e:
         return {"status": "unavailable", "reason": f"router requests unreadable: {type(e).__name__}"}
     found = {
@@ -1097,7 +1155,8 @@ def scout(args, env):
     outcome = {
         "repo": args.repo, "base_sha": base, "scout_clone": str(here / "clone"),
         "session_id": summary.get("session_id"), "exit": summary.get("exit"), "subtype": summary.get("subtype"),
-        "timed_out": summary.get("timed_out"), "skip_reason": result.get("skip_reason"),
+        "timed_out": summary.get("timed_out"), "stopped": summary.get("stopped"),
+        "wrapped_up": summary.get("wrapped_up"), "skip_reason": result.get("skip_reason"),
         "examined": result.get("examined"), "cards": cards,
         "menu": menu_names([line for line in menu.splitlines() if MENU_LINE.match(line)]), "menu_dropped": dropped,
         "skills_probe": "installed skills read" if probe["status"] == "available" else f"menu not filtered: {probe['reason']}",
@@ -1106,12 +1165,15 @@ def scout(args, env):
     if args.trial:
         jobs = sum(1 for c in cards if str(c.get("skill") or "").lstrip("/") == args.trial)
         outcome["trial"] = {"skill": args.trial, "jobs": jobs}
-        if not jobs and summary.get("subtype") == "success" and not summary.get("timed_out") and result:
+        short = args.trial.split(":")[-1].lower()
+        notes = [str(e) for e in result.get("examined") or [] if short in str(e).lower()]
+        # A scout told to wrap up early may never have looked for the trial's job: keep its miss only
+        # when it says what it checked for the trial.
+        finished = summary.get("subtype") == "success" and not summary.get("timed_out") and result
+        if not jobs and finished and (notes or not summary.get("wrapped_up")):
             # Keep a finished scout's miss, so the next run's candidates put untried skills first and this repo's
             # next scout sees the trial. No cause: a scout cannot tell a skill that does not fit from code it
             # could not run (it installs nothing).
-            short = args.trial.split(":")[-1].lower()
-            notes = [str(e) for e in result.get("examined") or [] if short in str(e).lower()]
             reason = " ".join((" ".join(notes) or str(result.get("skip_reason") or "") or "no job proposed for it").split())
             write_history(env, {"repo": args.repo, "skill": args.trial, "title": f"trial: {args.trial}",
                                 "verdict": "skipped", "cause": "", "reason": reason[:400], "pr": None})
@@ -1182,8 +1244,151 @@ def history(args, env):
     return 0
 
 
+# Claude Code 2.1.339 stops a background Bash command after 10 minutes unless the call carries a longer
+# timeout, and the stop reaches the processes the command started: on 2026-12-08 two scouts' sessions died
+# with eat.py, though each ran in its own process group. A long command therefore runs in a process forked
+# twice, outside the caller's process tree, while the caller only waits for it. If the caller is stopped,
+# the run keeps its budget stop, deadline and summary; the same command run again waits for that run and
+# prints its output, and another scout or worker for the same target is refused while one runs.
+LONG_COMMANDS = ("scout", "work", "run")
+RUNNER = "TOKEN_EATER_RUNNER"
+WAIT_SECONDS = 1
+REPLAY_SECONDS = 12 * 3600
+KEEP_JOB_DAYS = 7
+
+
+def jobs_root(env):
+    return history_path(env).parent / "jobs"
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # A runner whose new parent never reaps it stays a zombie: dead all the same.
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
+def job_state(job):
+    """done, running, dead, or None before the runner has written its pid."""
+    if (job / "exit").is_file():
+        return "done"
+    try:
+        pid = int((job / "pid").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return "running" if pid_alive(pid) else "dead"
+
+
+def job_target(a):
+    if a.cmd == "scout":
+        return a.repo
+    return str(Path(a.card_dir if a.cmd == "work" else a.dir).resolve())
+
+
+def replay(job):
+    sys.stderr.write((job / "stderr").read_text(encoding="utf-8", errors="replace"))
+    sys.stdout.write((job / "stdout").read_text(encoding="utf-8", errors="replace"))
+    return int((job / "exit").read_text(encoding="utf-8").strip() or 70)
+
+
+def wait_job(job, start_grace=30):
+    begun = time.monotonic()
+    while True:
+        state = job_state(job)
+        if state == "done":
+            return replay(job)
+        if state == "dead" or (state is None and time.monotonic() - begun > start_grace):
+            sys.stderr.write((job / "stderr").read_text(encoding="utf-8", errors="replace")
+                             if (job / "stderr").is_file() else "")
+            return fail(f"the run in {job} stopped before it finished")
+        time.sleep(WAIT_SECONDS)
+
+
+def run_job(job, argv, env):
+    """The detached side: run the command with its output in the job folder, then write its exit code."""
+    for fd, name in ((1, "stdout"), (2, "stderr")):
+        target = os.open(job / name, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        os.dup2(target, fd)
+        os.close(target)
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+    # The interpreter's own streams write to descriptors 1 and 2, which now point at the job files.
+    sys.stdout, sys.stderr = sys.__stdout__ or sys.stdout, sys.__stderr__ or sys.stderr
+    (job / "pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    code = 70
+    try:
+        code = main(argv, {**env, RUNNER: str(job)})
+    except BaseException as e:  # noqa: BLE001 - whatever stops the run, the waiter must learn it ended
+        sys.stderr.write(f"token-eater: the run failed: {e!r}\n")
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        (job / "exit.tmp").write_text(f"{code}\n", encoding="utf-8")
+        (job / "exit.tmp").replace(job / "exit")
+    return code
+
+
+def run_detached(argv, env, a):
+    root = jobs_root(env)
+    job = root / hashlib.sha256(json.dumps([os.getcwd(), argv]).encode()).hexdigest()[:16]
+    state = job_state(job)
+    # Only a finished session is replayed: a refusal before any spend runs again once its cause is fixed.
+    if (state == "done" and (job / "exit").read_text(encoding="utf-8").strip() == "0"
+            and time.time() - (job / "exit").stat().st_mtime < REPLAY_SECONDS):
+        print(f"token-eater: this exact command already ran ({job}); its output follows", file=sys.stderr)
+        return replay(job)
+    starting = state is None and (job / "meta.json").is_file() and time.time() - (job / "meta.json").stat().st_mtime < 60
+    if state == "running" or starting:
+        print(f"token-eater: this exact command is already running ({job}); waiting for it", file=sys.stderr)
+        return wait_job(job)
+    target = job_target(a)
+    for meta_file in sorted(root.glob("*/meta.json")):
+        other = meta_file.parent
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        other_state = job_state(other)
+        if other_state == "done" and time.time() - (other / "exit").stat().st_mtime > KEEP_JOB_DAYS * 86400:
+            shutil.rmtree(other, ignore_errors=True)
+        elif other != job and meta.get("cmd") == a.cmd and meta.get("target") == target and (
+                other_state == "running" or (other_state is None and time.time() - meta_file.stat().st_mtime < 60)):
+            return fail(f"a {a.cmd} for {target} is already running ({other}); to wait for it, run its "
+                        f"command again from {meta.get('cwd')}: eat.py {shlex.join(meta.get('argv') or [])}")
+    shutil.rmtree(job, ignore_errors=True)
+    job.mkdir(parents=True)
+    (job / "meta.json").write_text(json.dumps({
+        "cmd": a.cmd, "target": target, "argv": argv, "cwd": os.getcwd(),
+        "started": datetime.now().astimezone().isoformat(timespec="seconds")}) + "\n", encoding="utf-8")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    child = os.fork()
+    if child == 0:
+        code = 70
+        try:
+            os.setsid()
+            if os.fork() == 0:
+                code = run_job(job, argv, env)
+            else:
+                code = 0
+        finally:
+            os._exit(code)
+    os.waitpid(child, 0)
+    print(f"token-eater: running in a process of its own ({job}): if this command is stopped, the run goes on; "
+          "run the same command again to wait for it", file=sys.stderr)
+    return wait_job(job)
+
+
 def main(argv=None, env=None):
     env = dict(os.environ if env is None else env)
+    argv = list(sys.argv[1:] if argv is None else argv)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--db", type=Path, default=ROUTER_DB, help="hov-router database (read-only)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1297,9 +1502,15 @@ def main(argv=None, env=None):
         except RuntimeError as e:
             return fail(str(e))
         return 0
-    if a.cmd == "run":
+    if a.cmd in LONG_COMMANDS:
         if not 1 <= a.minutes <= 180 or not (math.isfinite(a.budget_usd) and a.budget_usd > 0):
             return fail("--minutes must be 1..180 and --budget-usd positive")
+        if not env.get(RUNNER) and env.get("TOKEN_EATER_DETACH", "1") != "0":
+            try:
+                return run_detached(argv, env, a)
+            except OSError as e:
+                return fail(f"could not start the run in a process of its own: {e}")
+    if a.cmd == "run":
         try:
             return run_worker(a, env)
         except (OSError, RuntimeError) as e:
@@ -1327,8 +1538,6 @@ def main(argv=None, env=None):
         print(json.dumps(status(a, env), indent=1))
         return 0
     if a.cmd in ("scout", "work"):
-        if not 1 <= a.minutes <= 180 or not (math.isfinite(a.budget_usd) and a.budget_usd > 0):
-            return fail("--minutes must be 1..180 and --budget-usd positive")
         try:
             if a.cmd == "work":
                 return work(a, env)

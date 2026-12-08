@@ -28,13 +28,17 @@ SPEC.loader.exec_module(eat)
 for _key, _value in (("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
                      ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.invalid")):
     os.environ.setdefault(_key, _value)
+# Long commands run inline here, so a test's patches to eat's module reach them; class Detached runs them
+# the way a caller does.
+os.environ["TOKEN_EATER_DETACH"] = "0"
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 prompt = sys.stdin.read()
 record = {"argv": sys.argv[1:], "cwd": os.getcwd(), "prompt": prompt,
           "env": {k: os.environ.get(k) for k in ("GH_TOKEN", "GITHUB_TOKEN", "TOKEN_EATER_DELEGATED", "GIT_TERMINAL_PROMPT",
-                                                 "GIT_SSH_COMMAND", "SSH_AUTH_SOCK", "GIT_CONFIG_COUNT")}}
+                                                 "GIT_SSH_COMMAND", "SSH_AUTH_SOCK", "GIT_CONFIG_COUNT",
+                                                 "TOKEN_EATER_WRAP_FILE")}}
 if "stream-json" in sys.argv:
     # The skill probe. Real sessions print hook events, then the init event, then a result; the init
     # event appears here only when FAKE_SKILLS is set, so tests can also show a probe that gets none.
@@ -48,13 +52,16 @@ if "stream-json" in sys.argv:
     print(json.dumps({"type": "result", "subtype": "success", "total_cost_usd": 0}))
     sys.exit(0)
 open(os.environ["FAKE_CLAUDE_LOG"], "w").write(json.dumps(record))
+with open(os.environ["FAKE_CLAUDE_LOG"] + ".sessions", "a") as log:
+    log.write(f"{os.getpid()} {os.getppid()}\n")
+time.sleep(float(os.environ.get("FAKE_CLAUDE_SLEEP") or 0))
 mode = os.environ.get("FAKE_CLAUDE_MODE", "")
 if mode == "spend":
     import sqlite3
     sid = sys.argv[sys.argv.index("--session-id") + 1]
     with sqlite3.connect(os.environ["FAKE_ROUTER_DB"]) as db:
-        db.execute("INSERT INTO requests VALUES (?, 9.5, 'xai', 'grok-4.7', 1, 'k')",
-                   (json.dumps({"device_id": "d", "session_id": sid}),))
+        db.execute("INSERT INTO requests VALUES (?, 9.5, 'xai', 'grok-4.7', 1, 'k', ?)",
+                   (json.dumps({"device_id": "d", "session_id": sid}), int(time.time() * 1000)))
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
     open(os.environ["FAKE_CLAUDE_LOG"] + ".child", "w").write(str(child.pid))
     time.sleep(600)
@@ -84,10 +91,32 @@ jobs = []
 if mode == "cards":
     jobs = [{"skill": "tdd", "title": "Fix the Footer: false props!", "paths": ["a.tsx"]},
             {"skill": "ce-simplify-code", "title": "Delete one dead file", "paths": ["b.tsx"]}]
+if mode == "wrap":
+    # A scout that keeps calling tools (and, with a router, keeps spending) until the hook from its own
+    # --settings denies a tool call, then answers with the card it has, as a real session would.
+    import sqlite3
+    hook = json.loads(sys.argv[sys.argv.index("--settings") + 1])["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    sid = sys.argv[sys.argv.index("--session-id") + 1]
+    def ask(tool):
+        return subprocess.run(hook, shell=True, input=json.dumps({"tool_name": tool}), capture_output=True,
+                              text=True).stdout.strip()
+    for _ in range(600):
+        if ask("Bash"):
+            break
+        if os.environ.get("FAKE_ROUTER_DB"):
+            with sqlite3.connect(os.environ["FAKE_ROUTER_DB"]) as db:
+                db.execute("INSERT INTO requests VALUES (?, 0.5, 'xai', 'grok-4.7', 1, 'k', ?)",
+                           (json.dumps({"device_id": "d", "session_id": sid}), int(time.time() * 1000)))
+        time.sleep(0.1)
+    else:
+        sys.exit(3)
+    open(os.environ["FAKE_CLAUDE_LOG"] + ".hook", "w").write(json.dumps({"Bash": ask("Bash"), "final": ask("StructuredOutput")}))
+    jobs = [{"skill": "tdd", "title": "Found before the wrap-up", "paths": ["a.tsx"]}]
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": "sess-1",
                   "num_turns": 3, "total_cost_usd": 0.12, "result": "done",
                   "structured_output": {"repo": "o/r", "examined": ["x", *(["Stub-finder: nothing fits here."]
-                                                                          if "(trial)" in prompt else [])],
+                                                                          if "(trial)" in prompt
+                                                                          and not os.environ.get("FAKE_NO_NOTES") else [])],
                                         "jobs": jobs}}))
 '''
 
@@ -118,7 +147,7 @@ def make_db(path, profiles, now_ms):
             CREATE TABLE route_profile_config (scope TEXT, profiles_json TEXT, revision INTEGER,
                 updated_at INTEGER, source TEXT);
             CREATE TABLE requests (client_session_id TEXT, cost_usd REAL, routed_provider TEXT,
-                routed_model TEXT, success INTEGER, api_key_id TEXT);
+                routed_model TEXT, success INTEGER, api_key_id TEXT, timestamp INTEGER);
             """
         )
         db.execute("INSERT INTO accounts VALUES ('acc-x', 'grok', 'xai', 'SECRET', 'SECRET')")
@@ -130,11 +159,12 @@ def make_db(path, profiles, now_ms):
         ]
         db.executemany("INSERT INTO usage_snapshots VALUES (?,?,?,?,?,?,?)", rows)
         db.executemany(
-            "INSERT INTO requests VALUES (?,?,?,?,?, 'k')",
+            "INSERT INTO requests VALUES (?,?,?,?,?, 'k', ?)",
             [
-                (json.dumps({"device_id": "d", "account_uuid": "", "session_id": "s1"}), 0.5, "xai", "grok-4.7", 1),
-                ("s1", 0.25, "xai", "grok-4.7", 0),
-                (json.dumps({"device_id": "d", "session_id": "s2"}), 1.0, "anthropic", "opus", 1),
+                (json.dumps({"device_id": "d", "account_uuid": "", "session_id": "s1"}), 0.5, "xai", "grok-4.7", 1,
+                 now_ms - 7_200_000),
+                ("s1", 0.25, "xai", "grok-4.7", 0, now_ms - 60_000),
+                (json.dumps({"device_id": "d", "session_id": "s2"}), 1.0, "anthropic", "opus", 1, now_ms - 60_000),
             ],
         )
 
@@ -192,6 +222,17 @@ class RouterReads(unittest.TestCase):
         self.assertEqual(spend["sessions"]["s1"]["failed"], 1)
         self.assertEqual(spend["sessions"]["s3"], {"requests": 0})
         self.assertEqual(spend["total_list_price_usd"], 1.75)
+
+    def test_spend_since_reads_only_rows_from_then_and_answers_without_a_timestamp_column(self):
+        since = self.now - 600_000
+        s1 = eat.read_spend(["s1"], self.db, since)["sessions"]["s1"]
+        self.assertEqual((s1["requests"], s1["list_price_usd"]), (1, 0.25))
+        old = Path(self.tmp.name) / "old.db"
+        with sqlite3.connect(old) as db:
+            db.execute("CREATE TABLE requests (client_session_id TEXT, cost_usd REAL, routed_provider TEXT, "
+                       "routed_model TEXT, success INTEGER)")
+            db.execute("INSERT INTO requests VALUES ('s1', 2.0, 'xai', 'grok-4.7', 1)")
+        self.assertEqual(eat.session_price("s1", old, since), 2.0, "a budget stop must still read a price")
 
 
 class Worker(unittest.TestCase):
@@ -264,6 +305,10 @@ class Worker(unittest.TestCase):
         summary = json.loads(out)
         self.assertEqual((summary["session_id"], summary["changed_files"], summary["commits_added"]), ("sess-1", [], 0))
         self.assertEqual(summary["structured_output"], {"repo": "o/r", "examined": ["x"], "jobs": []})
+        self.assertEqual(argv[argv.index("--settings") + 1], eat.wrap_settings())
+        self.assertEqual(call["env"]["TOKEN_EATER_WRAP_FILE"], str((self.out / "wrap-up").resolve()))
+        self.assertIsNone(summary["wrapped_up"])
+        self.assertFalse((self.out / "wrap-up").exists(), "a scout that answers in time is never told to wrap up")
 
     def probes(self):
         path = Path(str(self.log) + ".probe")
@@ -311,8 +356,12 @@ class Worker(unittest.TestCase):
         patch = (self.out / "diff.patch").read_text()
         self.assertIn("+changed", patch)
         self.assertIn("new.txt", patch)
-        argv = json.loads(self.log.read_text())["argv"]
+        call = json.loads(self.log.read_text())
+        argv = call["argv"]
         self.assertNotIn("--disallowedTools", argv)
+        # A stopped worker's diff is kept anyway, so a worker gets its whole budget and no wrap-up gate.
+        self.assertNotIn("--settings", argv)
+        self.assertIsNone(call["env"]["TOKEN_EATER_WRAP_FILE"])
 
     def test_refuses_a_clone_that_can_push(self):
         sh("git", "remote", "set-url", "--push", "origin", str(self.src), cwd=self.clone)
@@ -337,7 +386,38 @@ class Worker(unittest.TestCase):
         self.assertEqual(summary["router_list_price_usd"], 9.5)
         self.assertLess(summary["duration_s"], 60)
         call = json.loads(self.log.read_text())
-        self.assertIn("--session-id", call["argv"])
+        sid = call["argv"][call["argv"].index("--session-id") + 1]
+        # A stopped session prints no envelope; its id still comes back, and was on disk before it started.
+        self.assertEqual(summary["session_id"], sid)
+        self.assertEqual(json.loads((self.out / "session.json").read_text())["session_id"], sid)
+
+    def wrap_run(self, extra, env):
+        old = eat.POLL_SECONDS
+        eat.POLL_SECONDS = 0.2
+        try:
+            code, out, _ = self.call(self.args("scout", **extra), dict(self.env, FAKE_CLAUDE_MODE="wrap", **env))
+        finally:
+            eat.POLL_SECONDS = old
+        self.assertEqual(code, 0)
+        return json.loads(out)
+
+    def test_a_scout_near_its_budget_is_told_to_answer_and_keeps_its_cards(self):
+        db = Path(self.tmp.name) / "router.db"
+        make_db(db, PROFILES, int(time.time() * 1000))
+        summary = self.wrap_run({"minutes": 2, "budget_usd": 20.0, "db": db}, {"FAKE_ROUTER_DB": str(db)})
+        self.assertEqual((summary["wrapped_up"], summary["stopped"]), ("budget", None))
+        self.assertGreaterEqual(summary["router_list_price_usd"], 16.0)
+        self.assertLess(summary["router_list_price_usd"], 20.0)
+        self.assertEqual([j["title"] for j in summary["structured_output"]["jobs"]], ["Found before the wrap-up"])
+        hook = json.loads(Path(str(self.log) + ".hook").read_text())
+        self.assertEqual(json.loads(hook["Bash"])["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(hook["final"], "", "the final answer is never denied")
+
+    def test_a_scout_near_its_deadline_is_told_to_answer_before_it_is_stopped(self):
+        summary = self.wrap_run({"minutes": 0.1}, {})
+        self.assertEqual((summary["wrapped_up"], summary["stopped"], summary["timed_out"]), ("time", None, False))
+        self.assertEqual(len(summary["structured_output"]["jobs"]), 1)
+        self.assertEqual((self.out / "wrap-up").read_text(), "time\n")
 
     def test_deadline_kills_the_whole_process_group(self):
         code, out, _ = self.call(self.args("work", minutes=0.05), dict(self.env, FAKE_CLAUDE_MODE="hang"))
@@ -352,6 +432,31 @@ class Worker(unittest.TestCase):
             time.sleep(0.1)
         else:
             self.fail("grandchild survived the deadline")
+
+
+class WrapGate(unittest.TestCase):
+    """scripts/wrap_gate.py run the way Claude Code runs a PreToolUse hook: event JSON on stdin."""
+
+    def ask(self, env, event):
+        r = subprocess.run([sys.executable, "-I", str(eat.WRAP_GATE)], input=event, env=env, capture_output=True,
+                           text=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_denies_every_tool_but_the_final_answer_once_the_flag_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            flag = Path(tmp) / "wrap-up"
+            env = dict(os.environ, TOKEN_EATER_WRAP_FILE=str(flag))
+            bash = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}})
+            self.assertEqual(self.ask(env, bash), "", "no flag, no decision")
+            flag.write_text("budget\n")
+            decision = json.loads(self.ask(env, bash))["hookSpecificOutput"]
+            self.assertEqual((decision["hookEventName"], decision["permissionDecision"]), ("PreToolUse", "deny"))
+            self.assertIn("StructuredOutput", decision["permissionDecisionReason"])
+            self.assertEqual(self.ask(env, json.dumps({"tool_name": "StructuredOutput"})), "")
+            self.assertEqual(self.ask(env, "not json"), "", "an unreadable event gets no decision")
+            del env["TOKEN_EATER_WRAP_FILE"]
+            self.assertEqual(self.ask(env, bash), "", "outside a scout the hook says nothing")
 
 
 class Containment(unittest.TestCase):
@@ -451,6 +556,11 @@ class History(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 eat.main(["record", "--repo", "o/a", "--skill", "tdd", "--title", "t", "--verdict", "null",
                           "--cause", "luck"], env)
+
+    def test_a_verdict_the_run_caused_does_not_count_as_a_try(self):
+        inventory = [{"name": n, "model_invocable": True, "description": "d"} for n in ("a", "b", "c")]
+        record = {"a": {"skipped (infra)": 2}, "b": {"skipped": 1}}
+        self.assertEqual(eat.trial_candidates(inventory, set(), record), ["a", "c", "b"])
 
 
 CARD = {
@@ -573,6 +683,22 @@ class ScoutAndWork(unittest.TestCase):
         self.assertEqual([(e["skill"], e["title"], e["verdict"], e["cause"], e["reason"]) for e in entries],
                          [("stub-finder", "trial: stub-finder", "skipped", "", "Stub-finder: nothing fits here.")])
         self.assertEqual(eat.track_record(dict(os.environ))["stub-finder"], {"skipped": 1})
+
+    def test_a_scout_told_to_wrap_up_records_no_trial_miss_unless_it_says_what_it_checked(self):
+        self.trial_skill("stub-finder", "Find stubs.")
+        os.environ.update(FAKE_SKILLS="tdd,stub-finder", FAKE_NO_NOTES="1")
+        old = eat.POLL_SECONDS, eat.WRAP_SHARE
+        eat.POLL_SECONDS, eat.WRAP_SHARE = 0.2, 0.0  # wrap up at the first poll
+        try:
+            code, out, err = self.main("scout", str(self.src), str(self.root / "run"), "--model", "m", "--minutes", "1",
+                                       "--trial", "stub-finder", "--trial-proof", "gates pass", mode="wrap")
+        finally:
+            eat.POLL_SECONDS, eat.WRAP_SHARE = old
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual((result["wrapped_up"], len(result["cards"])), ("time", 1))
+        self.assertEqual(result["trial"], {"skill": "stub-finder", "jobs": 0})
+        self.assertEqual(eat.read_history(None, 1, dict(os.environ)), [])
 
     def test_a_trial_the_worker_lacks_or_the_menu_has_is_refused_before_the_scout_starts(self):
         self.trial_skill("stub-finder", "Find stubs.")
@@ -927,6 +1053,116 @@ class Checks(unittest.TestCase):
         rows = {r["name"]: r for r in json.loads((self.root / "skills.json").read_text())["skills"]}
         self.assertEqual(rows["token-eater:token-eater"]["description"], "Eat tokens.", "excluded by name, not by a gap")
 
+
+
+def kill_tree(pid):
+    """Kill a process and everything under it by parent pid, as Claude Code stops a background command."""
+    children = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            children.setdefault(int(stat.read_text().rsplit(")", 1)[1].split()[1]), []).append(int(stat.parent.name))
+        except (OSError, IndexError, ValueError):
+            continue
+    todo, tree = [pid], []
+    while todo:
+        tree.append(todo.pop())
+        todo.extend(children.get(tree[-1], []))
+    for member in tree:
+        try:
+            os.kill(member, 9)
+        except ProcessLookupError:
+            pass
+    return tree
+
+
+@unittest.skipUnless(Path("/proc/self/stat").exists(), "walks /proc to kill a process tree")
+class Detached(unittest.TestCase):
+    """scout, work and run as a caller runs them: in a process of their own, so stopping the caller
+    stops none of the run."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.src = make_repo(self.root)
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        for name, body in (("claude", FAKE_CLAUDE), ("gh", "#!/bin/sh\nprintf 'open/a.tsx\\n'\n")):
+            (bindir / name).write_text(body)
+            (bindir / name).chmod(0o755)
+        (self.root / "home").mkdir()
+        self.log = self.root / "claude-call.json"
+        self.env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}", "FAKE_CLAUDE_LOG": str(self.log),
+                    "XDG_STATE_HOME": str(self.root / "state"), "HOME": str(self.root / "home"),
+                    "CLAUDE_CONFIG_DIR": str(self.root / "config"), "TOKEN_EATER_DETACH": "1",
+                    "FAKE_CLAUDE_MODE": "cards", "FAKE_CLAUDE_SLEEP": "3"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def argv(self, run):
+        return [sys.executable, "-I", str(HERE.parent / "skills/token-eater/scripts/eat.py"), "--db",
+                str(self.root / "none.db"), "scout", str(self.src), str(run), "--model", "m", "--minutes", "1",
+                "--no-trial", "test"]
+
+    def sessions(self):
+        path = Path(str(self.log) + ".sessions")
+        return path.read_text().splitlines() if path.is_file() else []
+
+    def start(self, run):
+        caller = subprocess.Popen(self.argv(run), cwd=self.root, env=self.env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
+        for _ in range(300):
+            if self.sessions():
+                return caller
+            time.sleep(0.05)
+        caller.kill()
+        self.fail(f"no session started: {caller.communicate()}")
+
+    def test_a_scout_outlives_its_stopped_caller_and_the_same_command_prints_its_result(self):
+        run = self.root / "run"
+        caller = self.start(run)
+        worker_pid, worker_parent = map(int, self.sessions()[0].split())
+        killed = kill_tree(caller.pid)
+        caller.communicate()
+        self.assertNotIn(worker_pid, killed, "the session is outside the caller's process tree")
+        self.assertNotIn(worker_parent, killed)
+        again = subprocess.run(check=False, args=self.argv(run), cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("this exact command is already running", again.stderr)
+        result = json.loads(again.stdout)
+        self.assertEqual([c["title"] for c in result["cards"]], ["Fix the Footer: false props!", "Delete one dead file"])
+        self.assertEqual(len(self.sessions()), 1, "waiting started no second session")
+        replayed = subprocess.run(check=False, args=self.argv(run), cwd=self.root, env=self.env, capture_output=True, text=True,
+                                  timeout=60)
+        self.assertEqual((replayed.returncode, json.loads(replayed.stdout)), (0, result))
+        self.assertIn("already ran", replayed.stderr)
+        self.assertEqual(len(self.sessions()), 1)
+
+    def test_a_second_scout_for_a_repo_being_scouted_is_refused_until_the_first_ends(self):
+        first = self.start(self.root / "run1")
+        second = subprocess.run(check=False, args=self.argv(self.root / "run2"), cwd=self.root, env=self.env, capture_output=True,
+                                text=True, timeout=60)
+        self.assertEqual(second.returncode, 2)
+        self.assertIn(f"a scout for {self.src} is already running", second.stderr)
+        self.assertIn("run1", second.stderr, "names the command to wait on")
+        out, err = first.communicate(timeout=60)
+        self.assertEqual(first.returncode, 0, err)
+        self.assertEqual(len(json.loads(out)["cards"]), 2)
+        self.assertEqual(len(self.sessions()), 1)
+        third = subprocess.run(check=False, args=self.argv(self.root / "run3"), cwd=self.root, env={**self.env, "FAKE_CLAUDE_SLEEP": "0"},
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(third.returncode, 0, third.stderr)
+
+    def test_a_refusal_before_any_session_is_not_replayed(self):
+        run = self.root / "run"
+        argv = self.argv(run)
+        argv[argv.index("--no-trial"):argv.index("--no-trial") + 2] = ["--trial", "x"]
+        first = subprocess.run(check=False, args=argv, cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(first.returncode, 2)
+        self.assertIn("--trial needs --trial-proof", first.stderr)
+        again = subprocess.run(check=False, args=argv, cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertNotIn("already ran", again.stderr)
+        self.assertEqual(self.sessions(), [])
 
 
 class Render(unittest.TestCase):
