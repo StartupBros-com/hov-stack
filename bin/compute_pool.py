@@ -49,11 +49,13 @@ Guide: harness/data-source-clis.md, "compute-pool".
 
 import argparse
 import contextlib
+import decimal
 import fcntl
 import json
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -497,7 +499,7 @@ AZURE_KINDS = {
 
 def azure_dump():
     """Runs inside `<tool> --exec`, with a signed-in `az` on PATH: one sign-in for the listing."""
-    out = {"errors": []}
+    out = {"errors": [], "read": []}
     for key, args in (("groups", ["group", "list"]), ("resources", ["resource", "list"]),
                       ("vms", ["vm", "list", "-d"]), ("disks", ["disk", "list"])):
         rc, stdout, stderr = run(["az"] + args + ["-o", "json", "--only-show-errors"], timeout=120)
@@ -510,6 +512,8 @@ def azure_dump():
         except ValueError:
             out["errors"].append(f"{' '.join(args)}: unreadable JSON")
             out[key] = []
+            continue
+        out["read"].append(key)
     print(json.dumps(out))
     return 0
 
@@ -545,10 +549,18 @@ def azure_resources(venue):
     except ValueError as exc:
         raise RuntimeError(f"unexpected listing ({exc})")
     vms, disks = _by_id(dump.get("vms")), _by_id(dump.get("disks"))
+    errors = list(dump.get("errors") or [])
     pool_groups = {(g.get("name") or "").lower(): g for g in dump.get("groups") or [] if _pool_tagged(g.get("tags"))}
     inside = {name: [] for name in pool_groups}
     found = []
-    for item in dump.get("resources") or []:
+    resources = dump.get("resources") or []
+    if "groups" not in (dump.get("read") or []) and resources:
+        # Without the group list a VM inside a renewed rental group would read as a loose
+        # resource with its own (stale) tags, and sweep would delete it: list none of them.
+        errors.append(f"{len(resources)} resources not listed: without the group list, a resource "
+                      "inside a rental group cannot be told from a loose one")
+        resources = []
+    for item in resources:
         kind = AZURE_KINDS.get((item.get("type") or "").lower())
         if not kind:
             continue  # networks, NICs, security groups: no charge of their own
@@ -581,12 +593,16 @@ def azure_resources(venue):
             "session": parse_nebius_session(g.get("tags")), "idle_now": None,
             "gpu_util": None, "cpu_util": None, "cpu_cores_effective": None,
         })
-    return found, dump.get("errors") or []
+    return found, errors
 
 
-def azure_current(venue, res):
-    """(owner, expires) as Azure holds the tags now; None when the group or resource is gone."""
-    rc, out, err = run(tool_argv(venue) + ["tag", "list", "--resource-id", res["id"], "-o", "json"])
+class KeepResource(Exception):
+    """The re-check found a reason to keep a resource that is not a failure (sweep: `kept:`)."""
+
+
+def _azure_tags_now(venue, rid):
+    """The tags Azure holds on `rid` now; None when it is gone."""
+    rc, out, err = run(tool_argv(venue) + ["tag", "list", "--resource-id", rid, "-o", "json"])
     if rc != 0:
         text = f"{err or ''}{out or ''}"
         if "ResourceNotFound" in text or "ResourceGroupNotFound" in text:
@@ -596,7 +612,27 @@ def azure_current(venue, res):
         item = parse_json(out)
     except ValueError as exc:
         raise RuntimeError(f"unexpected tag output ({exc})")
-    return parse_nebius_labels(((item or {}).get("properties") or {}).get("tags"))
+    return ((item or {}).get("properties") or {}).get("tags") or {}
+
+
+def _azure_group_id(rid):
+    """The resource group id a resource id sits in; None for a group id itself."""
+    head, sep, _ = rid.partition("/providers/")
+    return head if sep and "/resourcegroups/" in head.lower() else None
+
+
+def azure_current(venue, res):
+    """(owner, expires) as Azure holds the tags now; None when the group or resource is gone.
+    A loose resource found inside a rental group is kept: the group's tags rule it."""
+    group_id = _azure_group_id(res["id"]) if res["kind"] != "group" else None
+    if group_id:
+        group_tags = _azure_tags_now(venue, group_id)
+        if group_tags is None:
+            return None
+        if _pool_tagged(group_tags):
+            raise KeepResource(f"inside the rental group {group_id}, which its own tags govern")
+    tags = _azure_tags_now(venue, res["id"])
+    return None if tags is None else parse_nebius_labels(tags)
 
 
 def azure_destroy(venue, res):
@@ -810,10 +846,14 @@ def azure_prices(venue, key, token, limit):
         row = {
             "venue": venue["name"], "tier": tier, "usd_per_gpu_hour": round(price / gpus, 4),
             "gpu": f"{size} ({gpus}x {model.upper()} {mem}GB, {vcpus} vCPU)", "where": item.get("armRegionName") or "",
-            "offer": None, "reliability": None, "vcpus": vcpus, "usd_per_vm_hour": round(price, 4),
+            "offer": None, "reliability": None, "vcpus": vcpus, "usd_per_vm_hour": price,
+            # the lowest --max-price Azure takes at today's price: it allows five decimals and
+            # refuses a ceiling under the current price, so round up, never to nearest
+            "max_price": (float(decimal.Decimal(str(price)).quantize(decimal.Decimal("0.00001"), decimal.ROUND_CEILING))
+                          if tier == "spot" else None),
             "basis": ("list price per GPU hour, whole VM / GPUs; Linux; disk extra. "
                       + ("Spot: needs the size's vCPUs free in the region's Spot quota (az vm list-usage); "
-                         "pass --max-price at or above the VM price" if tier == "spot" else
+                         "--max-price at or above the row's max_price (--json)" if tier == "spot" else
                          "on-demand: needs the size's vCPUs free in its family quota")),
         }
         k = (tier, size, row["where"])
@@ -1101,7 +1141,9 @@ def cmd_stamp(args):
              "vast": f"--label '{vast_label(owner, expires, session)}'",
              "nebius": f"--labels {nebius_label_value(owner, expires, session)}",
              "nebius_boot_disk": f"--boot-disk-managed-disk-labels {nebius_label_value(owner, expires, session)}",
-             "azure_group": f"pool-{owner}-{expires}",
+             # random suffix: sessions share an owner, so two stamps can land in the same second,
+             # and Azure's group create is create-or-update; the tags, not the name, carry meaning
+             "azure_group": f"pool-{owner}-{expires}-{secrets.token_hex(3)}",
              "azure_tags": "--tags " + " ".join(azure_tags(owner, expires, session))}
     if args.json:
         print(json.dumps(lines, indent=1))
@@ -1145,6 +1187,23 @@ def cmd_label(args):
         elif venue["adapter"] == "nebius":
             argv = nebius_label_cmd(venue, args.id, owner, expires, args.kind)
         else:
+            # sweep reads only a rental group's tags, so tags on a resource inside one would
+            # report a renewal that protects nothing: renew the group instead
+            group_id = _azure_group_id(args.id)
+            try:
+                group_tags = _azure_tags_now(venue, group_id) if group_id else {}
+            except RuntimeError as exc:
+                print(f"label failed: could not read the resource's group, so nothing was written: {exc}",
+                      file=sys.stderr)
+                return 1
+            if group_tags is None:
+                print(f"label failed: {venue['name']} has no group {group_id}", file=sys.stderr)
+                return 1
+            if _pool_tagged(group_tags):
+                print(f"label refused: {args.id} is inside the rental group {group_id}, and sweep goes by the "
+                      f"group's tags; renew the group: compute-pool label {venue['name']} {group_id} "
+                      f"--owner {owner} --ttl {args.ttl}", file=sys.stderr)
+                return 2
             argv = azure_label_cmd(venue, args.id, owner, expires)
         rc, out, err = run(argv)
     if rc != 0:
@@ -1176,6 +1235,9 @@ def cmd_sweep(args):
             with label_lock():
                 try:
                     current = current_of[v["adapter"]](v, r)
+                except KeepResource as exc:
+                    report["skipped"].append({**r, "result": str(exc)})
+                    continue
                 except RuntimeError as exc:
                     report["failed"].append({**r, "result": f"re-check failed, not destroyed: {exc}"})
                     continue

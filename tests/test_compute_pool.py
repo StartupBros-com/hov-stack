@@ -553,11 +553,13 @@ FAKE_AZURE_HELPER = textwrap.dedent('''\
     elif a[:2] == ["tag", "list"]:
         rid = a[a.index("--resource-id") + 1]
         recheck = json.loads((d / "az_recheck.json").read_text()) if (d / "az_recheck.json").exists() else {}
-        if rid in recheck:
-            tags = recheck[rid]
+        recheck = {k.lower(): v for k, v in recheck.items()}
+        if rid.lower() in recheck:
+            tags = recheck[rid.lower()]
         else:
+            # Azure matches ids without regard to case
             items = json.loads((d / "az_groups.json").read_text()) + json.loads((d / "az_resources.json").read_text())
-            hit = [i for i in items if i["id"] == rid]
+            hit = [i for i in items if i["id"].lower() == rid.lower()]
             tags = hit[0].get("tags") or {} if hit else None
         if tags is None:
             print(f"ERROR: (ResourceNotFound) The Resource '{rid}' was not found.", file=sys.stderr)
@@ -696,6 +698,30 @@ class AzureAdapter(unittest.TestCase):
         self.assertTrue(any("no read access" in e for e in out["errors"]), out["errors"])
         self.assertIn(self.ip, {r["id"] for r in out["resources"]})
 
+    def test_without_the_group_list_no_loose_resource_can_be_swept(self):
+        # a rental group renewed to the future, its VM still carrying the stamp's past expiry:
+        # without the group list that VM would read as a loose, expired resource
+        groups = json.loads((self.d / "az_groups.json").read_text())
+        groups[0]["tags"]["pool-expires"] = str(NOW + 3600)
+        self.write("az_groups.json", groups)
+        resources = json.loads((self.d / "az_resources.json").read_text())
+        resources[0]["tags"] = {"pool-owner": "camp-a", "pool-expires": str(NOW - 60)}
+        self.write("az_resources.json", resources)
+        p = self.run_cli("sweep", "--apply", "--json", env={"FAKE_AZ_FAIL": "groups"})
+        self.assertEqual(p.returncode, 1)
+        out = json.loads(p.stdout)
+        self.assertEqual(self.destroy_calls(), [])
+        self.assertEqual(out["expired"], [])
+        self.assertTrue(any("cannot be told from a loose one" in e for e in out["errors"]), out["errors"])
+
+    def test_sweep_keeps_a_loose_resource_whose_group_became_a_rental_group(self):
+        self.write("az_recheck.json", {az_id("shared-rg"): {"pool-owner": "camp-c", "pool-expires": str(NOW + 600)}})
+        p = self.run_cli("sweep", "--apply", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn(self.ip, json.dumps(self.destroy_calls()))
+        kept = {r["id"]: r["result"] for r in json.loads(p.stdout)["skipped"]}
+        self.assertIn("inside the rental group", kept[self.ip])
+
     def test_sweep_dry_run_deletes_nothing(self):
         p = self.run_cli("sweep")
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -735,16 +761,34 @@ class AzureAdapter(unittest.TestCase):
         p = self.run_cli("label", "azure", self.stray, "--owner", "camp-z", "--ttl", "2h",
                          env={"CLAUDE_CODE_SESSION_ID": "ffffeeee-0000-4000-8000-000000000000"})
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(self.calls(), [["azure-helper", "tag", "update", "--resource-id", self.stray,
-                                         "--operation", "Merge", "--tags", "pool-owner=camp-z",
-                                         f"pool-expires={NOW + 7200}"]])
+        self.assertEqual(self.calls(), [
+            ["azure-helper", "tag", "list", "--resource-id", az_id("shared-rg"), "-o", "json"],
+            ["azure-helper", "tag", "update", "--resource-id", self.stray, "--operation", "Merge", "--tags",
+             "pool-owner=camp-z", f"pool-expires={NOW + 7200}"]])
+
+    def test_label_refuses_a_resource_inside_a_rental_group_and_names_the_group(self):
+        p = self.run_cli("label", "azure", self.vm, "--owner", "camp-a", "--ttl", "3h")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn(f"compute-pool label azure {az_id(self.rental.upper())} --owner camp-a --ttl 3h", p.stderr)
+        self.assertEqual([c for c in self.calls() if "update" in c], [])
+
+    def test_stamp_gives_each_rental_its_own_group(self):
+        names = set()
+        for _ in range(2):
+            p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "3h", "--json")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            names.add(json.loads(p.stdout)["azure_group"])
+        self.assertEqual(len(names), 2, names)
+        for name in names:
+            self.assertRegex(name, rf"^pool-camp-a-{NOW + 3 * 3600}-[0-9a-f]{{6}}$")
 
     def test_stamp_prints_a_tagged_rental_group_and_spot_vm_flags(self):
         p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "3h",
                          env={"CLAUDE_CODE_SESSION_ID": "abcdef12-0000-4000-8000-000000000000"})
         self.assertEqual(p.returncode, 0, p.stderr)
         tags = f"--tags pool-owner=camp-a pool-expires={NOW + 3 * 3600} pool-session=abcdef12"
-        group = f"pool-camp-a-{NOW + 3 * 3600}"
+        group = p.stdout.split("az group create --name ")[1].split()[0]
+        self.assertRegex(group, rf"^pool-camp-a-{NOW + 3 * 3600}-[0-9a-f]{{6}}$")
         self.assertIn(f"az group create --name {group} --location <region> {tags}", p.stdout)
         self.assertIn(f"az vm create --resource-group {group} ... {tags} --priority Spot --eviction-policy Delete",
                       p.stdout)
@@ -769,12 +813,14 @@ class AzureAdapter(unittest.TestCase):
         p = self.run_cli("prices", "--gpu", "A100", "--json",
                          env={"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "prices1.json").as_uri()})
         self.assertEqual(p.returncode, 0, p.stderr)
-        rows = [(r["tier"], r["gpu"].split()[0], r["usd_per_gpu_hour"], r["vcpus"], r["where"])
+        rows = [(r["tier"], r["gpu"].split()[0], r["usd_per_gpu_hour"], r["vcpus"], r["where"],
+                 r["usd_per_vm_hour"], r["max_price"])
                 for r in json.loads(p.stdout)["rows"]]
+        # max_price rounds up to Azure's five decimals: a ceiling under the price is refused
         self.assertEqual(rows, [
-            ("spot", "Standard_NC24ads_A100_v4", 0.6788, 24, "eastus"),
-            ("spot", "Standard_NC48ads_A100_v4", 0.6788, 48, "eastus"),
-            ("on-demand", "Standard_NC24ads_A100_v4", 3.673, 24, "eastus"),
+            ("spot", "Standard_NC24ads_A100_v4", 0.6788, 24, "eastus", 0.67877, 0.67877),
+            ("spot", "Standard_NC48ads_A100_v4", 0.6788, 48, "eastus", 1.357541, 1.35755),
+            ("on-demand", "Standard_NC24ads_A100_v4", 3.673, 24, "eastus", 3.673, None),
         ])
 
     def test_prices_rate_limit_names_the_retry_and_exits_1(self):
