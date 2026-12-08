@@ -57,7 +57,7 @@ test("the data commands are lib/manifest.sh's DATA_CLIS, in its order", async ()
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
-  assert.equal(names.length, 13);
+  assert.equal(names.length, 14);
   assert.deepEqual(
     DATA_COMMANDS.map(([name]) => name),
     names,
@@ -146,6 +146,7 @@ const DATA_NAMES = [
   "firecrawl-cli",
   "vastai",
   "vast-ssh",
+  "compute-pool",
 ];
 // The config dir's bin/<name> (what ./setup links), and a directory of links to it.
 function dataCommands(dir, cfg, names = DATA_NAMES, linked = names) {
@@ -171,7 +172,7 @@ test("data commands PATH runs from the config dir get one line, in DATA_CLIS ord
     const text = readFileSync(target, "utf8");
     const line = source("data-commands").replace(
       "{commands}",
-      "`gsc`, `ga4`, `discord-cli`, `resend-cli`, `stripe-api`, `posthog-api`, `supabase-api`, `fal-api` (live money), `dfs`, `exa-cli`, `firecrawl-cli`, `vastai` (live money), `vast-ssh`",
+      "`gsc`, `ga4`, `discord-cli`, `resend-cli`, `stripe-api`, `posthog-api`, `supabase-api`, `fal-api` (live money), `dfs`, `exa-cli`, `firecrawl-cli`, `vastai` (live money), `vast-ssh`, `compute-pool`",
     );
     assert.ok(text.endsWith(`${source("gh")}\n${line}\n`), text);
     assert.ok(!text.includes("{commands}"));

@@ -1,0 +1,42 @@
+{
+  "_comment": "Shape of the host's venue file for compute-pool. The real file holds amounts, dates and tool paths, so it lives in the overlay ($HOV_STACK_OVERLAY/compute-pool.json or ~/.config/hov-stack/compute-pool.json), never in this tree. state: wired (an agent can rent there today), granted (credit exists, a human step is missing), applied, paid, off. adapter: vast or nebius for venues compute-pool can list, null otherwise. credit: hand-entered figures print with their as_of date and source, never as live.",
+  "venues": [
+    {
+      "name": "vast",
+      "state": "wired",
+      "adapter": "vast",
+      "tool": "vastai",
+      "rents": "GPU and CPU machines by the hour, on-demand or interruptible (bid)",
+      "allowed": "any lawful compute; no crypto mining on card-bought credit",
+      "credit": [],
+      "missing": [],
+      "notes": "prepaid balance is read live by `status`"
+    },
+    {
+      "name": "nebius",
+      "state": "wired",
+      "adapter": "nebius",
+      "tool": "/path/to/nebius-agent.sh",
+      "rents": "preemptible H100/H200/B200/B300 VMs and container jobs, 10 regions",
+      "allowed": "see the venue's terms",
+      "credit": [
+        {"what": "AI Cloud promo code", "usd": 25, "expires": null, "as_of": "2026-12-07", "source": "grant email; not redeemed"}
+      ],
+      "missing": ["redeem the promo code in the console (Billing > Apply promo code)"],
+      "notes": "no balance read in the CLI; every preemptible VM carries a max-price policy and a timed delete"
+    },
+    {
+      "name": "example-cloud",
+      "state": "granted",
+      "adapter": null,
+      "tool": null,
+      "rents": "GPU VMs",
+      "allowed": "see the venue's terms",
+      "credit": [
+        {"what": "startup credit", "usd": 200, "expires": "2027-01-06", "as_of": "2026-12-07", "source": "operator-reported"}
+      ],
+      "missing": ["a credential an agent can use", "GPU quota"],
+      "notes": null
+    }
+  ]
+}
