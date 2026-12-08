@@ -423,6 +423,10 @@ class History(unittest.TestCase):
                 eat.main(["history", "--repo", "o/a"], env)
             entries = json.loads(buf.getvalue())["entries"]
             self.assertEqual([(e["title"], e["verdict"]) for e in entries], [("t1", "rejected")])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                eat.main(["history"], env)
+            self.assertEqual([e["title"] for e in json.loads(buf.getvalue())["entries"]], ["t1", "t2"])
 
     def test_cause_is_recorded_shown_to_the_scout_and_counted_per_skill(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -511,6 +515,7 @@ class ScoutAndWork(unittest.TestCase):
         self.assertNotIn("- library-updater:", prompt)
         inventory = json.loads(next(run.glob("*/scout/skills.json")).read_text())
         self.assertEqual([s["name"] for s in inventory["skills"]], ["batch", "de-slopify", "tdd"])
+        self.assertEqual(json.loads(next(run.glob("*/scout/result.json")).read_text()), result)
 
     def test_scout_refuses_when_a_worker_has_none_of_the_menu(self):
         os.environ["FAKE_SKILLS"] = "batch,simplify"
@@ -533,6 +538,7 @@ PASS_SH = 'bash greet.sh >/dev/null || exit 1\n[ -d tests ] || exit 0\nfor t in 
 SAME_SH = "bash greet.sh\n"
 REPRO_SH = 'test "$(bash greet.sh)" = Hello\n'
 BREAK_PATCH = "diff --git a/app.sh b/app.sh\n--- a/app.sh\n+++ b/app.sh\n@@ -1 +1 @@\n-echo hello\n+echo bye\n"
+BREAK_GREET = "diff --git a/greet.sh b/greet.sh\n--- a/greet.sh\n+++ b/greet.sh\n@@ -1 +1 @@\n-bash app.sh\n+bash app.sh | tr a-z A-Z\n"
 
 
 class Checks(unittest.TestCase):
@@ -695,9 +701,30 @@ class Checks(unittest.TestCase):
         self.assertEqual(gh[:2], ["pr", "create"])
         self.assertNotIn("--draft", gh)
         self.assertEqual(gh[gh.index("--repo") + 1], "o/r")
-        status = eat.status(argparse.Namespace(run_dir=str(self.run_dir)))
+        status = eat.status(argparse.Namespace(run_dir=str(self.run_dir)), dict(os.environ))
         self.assertEqual([(c["repo"], c["state"], c.get("pr")) for c in status["cards"]],
                          [("o/r", "landed", "https://github.com/o/r/pull/7")])
+
+    def test_a_fix_card_proves_a_same_check_beside_it_and_status_marks_recorded_cards(self):
+        lone = self.card(1, pass_sh=PASS_SH, repro_sh=REPRO_SH, break_patch=BREAK_GREET)
+        _code, out, _ = self.main("check", str(lone), "--kind", "fix")
+        self.assertIn("break.patch has no same.sh to break", json.loads(out)["problems"])
+        blind = self.card(2, pass_sh=PASS_SH, repro_sh=REPRO_SH, same_sh="echo ok\n", break_patch=BREAK_GREET)
+        _code, out, _ = self.main("check", str(blind), "--kind", "fix")
+        self.assertIn("same.sh prints the same with break.patch applied, so it would not notice a change",
+                      json.loads(out)["problems"])
+        card_dir = self.card(3, pass_sh=PASS_SH, repro_sh=REPRO_SH, same_sh="cat greet.sh\n", break_patch=BREAK_GREET)
+        verdict = self.judged(card_dir, "fix", "fix")
+        self.assertEqual((verdict["passed"], verdict["problems"]), (True, []))
+        self.assertNotEqual(verdict["results"]["after_broken"]["out_sha256"], verdict["results"]["same"]["out_sha256"])
+        self.assertEqual(verdict["results"]["repro"]["exit"], 0)
+        with redirect_stdout(io.StringIO()):
+            eat.main(["record", "--repo", "o/r", "--skill", "tdd", "--title", "card 1", "--verdict", "skipped",
+                      "--cause", "plan"])
+        status = {c["title"]: c["state"] for c in eat.status(argparse.Namespace(run_dir=str(self.run_dir)),
+                                                              dict(os.environ))["cards"]}
+        self.assertEqual(status, {"card 1": "recorded: skipped (plan)", "card 2": "checks not ready",
+                                  "card 3": "judged: passed"})
 
     def test_land_refuses_a_patch_that_applies_on_the_moved_tip_but_fails_the_checks_there(self):
         card_dir = self.card(1, pass_sh=PASS_SH, repro_sh=REPRO_SH)

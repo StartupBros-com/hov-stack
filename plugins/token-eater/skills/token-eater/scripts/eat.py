@@ -508,8 +508,9 @@ def read_lock(card_dir):
 
 
 def check(args, env):
-    """Run the card's checks on the base tree and freeze them. `same` (a refactor): pass.sh passes,
-    and a planted break.patch changes what same.sh prints. `fix` (a bug): repro.sh fails on base."""
+    """Run the card's checks on the base tree and freeze them. pass.sh passes on base. `same` (a
+    refactor): a planted break.patch changes what same.sh prints. `fix` (a bug): repro.sh fails on
+    base; a same.sh and break.patch beside it are proven the same way."""
     card_dir = Path(args.card_dir).resolve()
     checks = card_dir / "checks"
     if not (card_dir / "card.json").is_file():
@@ -532,9 +533,11 @@ def check(args, env):
         results["pass"] = run_check("pass.sh", trees / "base", checks, env, args.minutes)
         if (checks / "same.sh").is_file():
             results["same"] = run_check("same.sh", trees / "base", checks, env, args.minutes)
-        if args.kind == "same":
-            if results["pass"]["exit"] != 0:
-                problems.append("pass.sh fails on base, so it cannot show that the work broke nothing")
+        if results["pass"]["exit"] != 0:
+            problems.append("pass.sh fails on base, so it cannot show that the work broke nothing")
+        if (checks / "break.patch").is_file() and "same" not in results:
+            problems.append("break.patch has no same.sh to break")
+        elif (checks / "break.patch").is_file():
             add_tree(source, trees / "broken", base)
             try:
                 git("apply", str(checks / "break.patch"), cwd=trees / "broken")
@@ -544,7 +547,7 @@ def check(args, env):
                 results["broken"] = run_check("same.sh", trees / "broken", checks, env, args.minutes)
                 if same_result(results["broken"], results["same"]):
                     problems.append("same.sh prints the same with break.patch applied, so it would not notice a change")
-        else:
+        if args.kind == "fix":
             results["repro"] = run_check("repro.sh", trees / "base", checks, env, args.minutes)
             if results["repro"]["exit"] == 0:
                 problems.append("repro.sh passes on base, so it does not reproduce the bug")
@@ -608,7 +611,7 @@ def judge(args, env):
                 problems.append("same.sh prints something different after the work:\n"
                                 + output_diff(base_same, results["same"], "base", "after"))
         trees = card_dir / "check"
-        if lock["kind"] == "same":
+        if "broken" in lock["results"]:
             # The break was caught on base; catch it on the result too, or the work made the check blind.
             add_tree(clone, trees / "after-broken", base)
             try:
@@ -622,7 +625,7 @@ def judge(args, env):
                     problems.append("same.sh no longer notices break.patch on the result")
             finally:
                 drop_tree(clone, trees / "after-broken")
-        else:
+        if lock["kind"] == "fix":
             results["repro"] = run_check("repro.sh", clone, checks, env, args.minutes)
             if results["repro"]["exit"] != 0:
                 problems.append("repro.sh still fails after the work")
@@ -650,8 +653,9 @@ def judge(args, env):
     return verdict
 
 
-def status(args):
+def status(args, env):
     """Where each card of a run stands, so a later session can pick the run up from disk."""
+    recorded = {(e.get("repo"), e.get("title")): e for e in read_history(None, 3650, env)}
     cards = []
     for card_file in sorted(Path(args.run_dir).glob("*/*/card.json")):
         d = card_file.parent
@@ -670,7 +674,13 @@ def status(args):
                 state = "judged: " + ("null" if data.get("null") else "passed" if data.get("passed") else "failed")
             if name == "landed.json":
                 extra["pr"] = data.get("pr")
-        cards.append({"dir": str(d), "repo": d.parent.name.replace("__", "/", 1), "skill": card.get("skill"),
+        repo = d.parent.name.replace("__", "/", 1)
+        entry = recorded.get((repo, card.get("title")))
+        if entry:
+            extra["recorded"] = entry.get("verdict") + (f" ({entry['cause']})" if entry.get("cause") else "")
+            if state in ("proposed", "checks not ready", "checked"):
+                state = "recorded: " + extra["recorded"]
+        cards.append({"dir": str(d), "repo": repo, "skill": card.get("skill"),
                       "title": card.get("title"), "state": state, **extra})
     return {"run": str(Path(args.run_dir).resolve()), "cards": cards}
 
@@ -1025,7 +1035,7 @@ def scout(args, env):
         card_dir.mkdir()
         (card_dir / "card.json").write_text(json.dumps(job, indent=2) + "\n", encoding="utf-8")
         cards.append({"dir": str(card_dir), "skill": job.get("skill"), "title": job.get("title")})
-    return code, {
+    outcome = {
         "repo": args.repo, "base_sha": base, "scout_clone": str(here / "clone"),
         "session_id": summary.get("session_id"), "exit": summary.get("exit"), "subtype": summary.get("subtype"),
         "timed_out": summary.get("timed_out"), "skip_reason": result.get("skip_reason"),
@@ -1033,6 +1043,8 @@ def scout(args, env):
         "menu": menu_names([line for line in menu.splitlines() if MENU_LINE.match(line)]), "menu_dropped": dropped,
         "skills_probe": "installed skills read" if probe["status"] == "available" else f"menu not filtered: {probe['reason']}",
     }
+    (here / "result.json").write_text(json.dumps(outcome, indent=1) + "\n", encoding="utf-8")
+    return code, outcome
 
 
 def work(args, env):
@@ -1123,8 +1135,8 @@ def main(argv=None, env=None):
     w.add_argument("--provider", default="xai")
     s = sub.add_parser("spend", help="router requests and list price per worker session id")
     s.add_argument("sessions", nargs="+")
-    h = sub.add_parser("history", help="earlier token-eater verdicts for a repo")
-    h.add_argument("--repo", required=True)
+    h = sub.add_parser("history", help="earlier token-eater verdicts, for one repo or all")
+    h.add_argument("--repo", help="owner/name; every repo when left out")
     h.add_argument("--days", type=int, default=60)
     k = sub.add_parser("record", help="append one verdict to the history")
     k.add_argument("--repo", required=True)
@@ -1236,7 +1248,7 @@ def main(argv=None, env=None):
             return fail(str(e))
         return 0
     if a.cmd == "status":
-        print(json.dumps(status(a), indent=1))
+        print(json.dumps(status(a, env), indent=1))
         return 0
     if a.cmd in ("scout", "work"):
         if not 1 <= a.minutes <= 180 or not (math.isfinite(a.budget_usd) and a.budget_usd > 0):
