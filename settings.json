@@ -658,6 +658,16 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/SessionStart/gateway-models-refresh.js\"",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "Stop": [

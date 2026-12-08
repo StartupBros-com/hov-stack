@@ -89,6 +89,17 @@ const NEUTRALIZE = [
   // lib/permission-rule-overlap reads project settings from here; a runner
   // launched inside a Claude session would otherwise lend fixtures its rules.
   'CLAUDE_PROJECT_DIR',
+  // SessionStart/gateway-models-refresh.js acts on these; a runner launched
+  // behind a gateway must not make fixtures fetch from it.
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY',
+  'CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS',
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_FOUNDRY',
 ];
 
 // One throwaway home per test process, shared by every spawn AND by the test
