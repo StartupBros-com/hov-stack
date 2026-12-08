@@ -27,9 +27,13 @@ compute-pool.json, then ${XDG_CONFIG_HOME:-~/.config}/hov-stack/compute-pool.jso
 Shape: config/compute-pool.example.json.
 
 Labels. vast.ai takes one free-text label per instance; compute-pool writes
-"owner=<owner>;expires=<unix seconds>". Nebius takes key=value labels on instances,
-disks and jobs; compute-pool writes pool-owner=<owner> and pool-expires=<unix seconds>.
-An owner is lowercase letters, digits and "-" (a campaign slug, or a session id).
+"owner=<owner>;expires=<unix seconds>;.s-<session>". Nebius takes key=value labels on
+instances, disks and jobs; compute-pool writes pool-owner=<owner>, pool-expires=<unix
+seconds> and pool-session=<session>. An owner is lowercase letters, digits and "-" (a
+campaign slug, or a session id). The session is the first 8 hex characters of the
+renting agent session's id (CLAUDE_CODE_SESSION_ID, else CODEX_COMPANION_SESSION_ID),
+left out when neither is set; `label` keeps the one already on the machine. Other tools
+read these keys and the trailing ".s-" token, so changing the format is a breaking change.
 
 Exit status: 0 ok; 1 a venue read failed (the rows that did read are still printed);
 2 usage or a bad venue file. --json on every read verb.
@@ -41,6 +45,7 @@ import argparse
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import shlex
@@ -62,8 +67,12 @@ OWNER = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
 TTL = re.compile(r"^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?$")
 VAST_LABEL = re.compile(r"(?:^|[;,\s])owner=([a-z0-9-]+)\b.*?(?:^|[;,\s])expires=(\d{9,11})\b|"
                         r"(?:^|[;,\s])expires=(\d{9,11})\b.*?(?:^|[;,\s])owner=([a-z0-9-]+)\b")
+VAST_SESSION = re.compile(r"\.s-([0-9a-f]{8})\Z")
+SESSION_HEX = re.compile(r"[0-9a-f]{8}")
+SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "CODEX_COMPANION_SESSION_ID")
 NEBIUS_OWNER = "pool-owner"
 NEBIUS_EXPIRES = "pool-expires"
+NEBIUS_SESSION = "pool-session"
 ADAPTERS = ("vast", "nebius")
 STATES = ("wired", "granted", "applied", "paid", "off")
 CALL_TIMEOUT = int(os.environ.get("COMPUTE_POOL_CALL_TIMEOUT", "180"))
@@ -164,8 +173,46 @@ def check_owner(owner):
     return owner
 
 
-def vast_label(owner, expires):
-    return f"owner={owner};expires={expires}"
+def session_token():
+    """The first 8 hex characters of this agent session's id; None outside an agent shell."""
+    for name in SESSION_ENVS:
+        head = (os.environ.get(name) or "")[:8]
+        if SESSION_HEX.fullmatch(head):
+            return head
+    return None
+
+
+def vast_label(owner, expires, session=None):
+    return f"owner={owner};expires={expires}" + (f";.s-{session}" if session else "")
+
+
+def parse_vast_session(label):
+    m = VAST_SESSION.search(label) if isinstance(label, str) else None
+    return m.group(1) if m else None
+
+
+def nebius_label_value(owner, expires, session=None):
+    return f"{NEBIUS_OWNER}={owner},{NEBIUS_EXPIRES}={expires}" + (f",{NEBIUS_SESSION}={session}" if session else "")
+
+
+def _reading(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def idle_now(status, gpu_util, cpu_util, cores):
+    """True when a running vast rental reads GPU 0% and CPU under half of one of its cores.
+
+    cpu_util is a percentage of the rental's own effective cores, not the host's: a rental
+    of 3 cores read 0.24 idle, 33.6 with one busy process and 66.7 with two (2026-12-06).
+    None when the rental is not running or a reading is missing or unusable.
+    """
+    if status != "running" or not _reading(gpu_util) or gpu_util < 0:
+        return None
+    if gpu_util > 0:
+        return False
+    if not _reading(cpu_util) or cpu_util < 0 or not _reading(cores) or cores <= 0:
+        return None
+    return cpu_util < 50.0 / cores
 
 
 def parse_vast_label(label):
@@ -186,6 +233,11 @@ def parse_nebius_labels(labels):
     except ValueError:
         exp = None
     return owner, exp
+
+
+def parse_nebius_session(labels):
+    value = (labels or {}).get(NEBIUS_SESSION)
+    return value if isinstance(value, str) and SESSION_HEX.fullmatch(value) else None
 
 
 def iso(ts):
@@ -264,6 +316,8 @@ def vast_resources(venue):
         gpus = r.get("num_gpus")
         gpu = f"{gpus}x {r.get('gpu_name')}" if gpus and r.get("gpu_name") else (r.get("gpu_name") or "cpu")
         state = r.get("actual_status") or r.get("cur_state") or "?"
+        gpu_util, cpu_util, cores = (r.get(k) if _reading(r.get(k)) else None
+                                     for k in ("gpu_util", "cpu_util", "cpu_cores_effective"))
         found.append({
             "venue": venue["name"], "kind": "instance", "id": str(r.get("id")),
             "where": r.get("geolocation") or "",
@@ -272,13 +326,22 @@ def vast_resources(venue):
             "usd_per_hour": _float(r.get("dph_total")),
             "started": _int(r.get("start_date")),
             "owner": owner, "expires": expires, "label": r.get("label"),
+            "session": parse_vast_session(r.get("label")),
+            "idle_now": idle_now(r.get("actual_status"), gpu_util, cpu_util, cores),
+            "gpu_util": gpu_util, "cpu_util": cpu_util, "cpu_cores_effective": cores,
         })
     return found
 
 
 def vast_current(venue, res):
     """(owner, expires) as vast holds the instance's label now; None when it is gone."""
-    rc, out, err = run(tool_argv(venue) + ["show", "instance", res["id"], "--raw"])
+    inst = vast_show(venue, res["id"])
+    return None if inst is None else parse_vast_label(inst.get("label"))
+
+
+def vast_show(venue, res_id):
+    """The instance as vast holds it now; None when it is gone."""
+    rc, out, err = run(tool_argv(venue) + ["show", "instance", res_id, "--raw"])
     if rc != 0:
         raise RuntimeError(last_line(err) or f"exit {rc}")
     try:
@@ -288,18 +351,17 @@ def vast_current(venue, res):
     inst = data.get("instances") if isinstance(data, dict) and "instances" in data else data
     if not inst:
         return None
-    try:
-        return parse_vast_label(inst.get("label"))
-    except AttributeError:
-        raise RuntimeError("unexpected show instance output (not one instance)") from None
+    if isinstance(inst, dict):
+        return inst
+    raise RuntimeError("unexpected show instance output (not one instance)")
 
 
 def vast_destroy(venue, res):
     return run(tool_argv(venue) + ["destroy", "instance", res["id"], "-y"])
 
 
-def vast_label_cmd(venue, res_id, owner, expires):
-    return tool_argv(venue) + ["label", "instance", res_id, vast_label(owner, expires)]
+def vast_label_cmd(venue, res_id, owner, expires, session=None):
+    return tool_argv(venue) + ["label", "instance", res_id, vast_label(owner, expires, session)]
 
 
 
@@ -375,6 +437,8 @@ def nebius_resources(venue):
             "state": status.get("state") or "?", "usd_per_hour": None,
             "started": _iso_to_ts(meta.get("created_at")),
             "owner": owner, "expires": expires, "label": meta.get("name"),
+            "session": parse_nebius_session(meta.get("labels")), "idle_now": None,
+            "gpu_util": None, "cpu_util": None, "cpu_cores_effective": None,
         })
     errors = dump.get("errors") or []
     return found, errors
@@ -403,8 +467,8 @@ def nebius_destroy(venue, res):
 
 def nebius_label_cmd(venue, res_id, owner, expires, kind="instance"):
     noun = {"instance": ["compute", "instance"], "disk": ["compute", "disk"]}[kind]
-    return tool_argv(venue) + noun + ["update", "--id", res_id, "--labels-add",
-                                      f"{NEBIUS_OWNER}={owner},{NEBIUS_EXPIRES}={expires}"]
+    # --labels-add touches only the keys it names, so a pool-session already there stays
+    return tool_argv(venue) + noun + ["update", "--id", res_id, "--labels-add", nebius_label_value(owner, expires)]
 
 
 
@@ -746,10 +810,14 @@ def cmd_ls(args):
     t = now()
     if not rows:
         print("Nothing billable on " + ", ".join(v["name"] for v in adapter_venues(venues, args.venue)) + ".")
-    burn = 0.0
+    burn = idle_burn = 0.0
+    idle = 0
     for r in sorted(rows, key=lambda r: (r["flag"] != "EXPIRED", r["flag"] != "UNLABELLED", r["venue"], r["id"])):
         if r["usd_per_hour"]:
             burn += r["usd_per_hour"]
+        if r["idle_now"]:
+            idle += 1
+            idle_burn += r["usd_per_hour"] or 0.0
         rate = f"${r['usd_per_hour']:.3f}/h" if r["usd_per_hour"] is not None else "rate n/a"
         age = f"up {span(t - r['started'])}" if r["started"] else ""
         if r["expires"] is not None:
@@ -758,11 +826,16 @@ def cmd_ls(args):
         else:
             when = "no expiry label"
         owner = r["owner"] or "no owner label"
+        session = f", session {r['session']}" if r["session"] else ""
         flag = f"{r['flag']}  " if r["flag"] else ""
-        print(f"{flag}{r['venue']} {r['kind']} {r['id']}  {r['where']}  {r['what']}  {r['state']}  {rate}  {age}  "
-              f"owner {owner}, {when}")
+        busy = {True: "  IDLE NOW", False: "  busy"}.get(r["idle_now"], "")
+        print(f"{flag}{r['venue']} {r['kind']} {r['id']}  {r['where']}  {r['what']}  {r['state']}{busy}  {rate}  {age}  "
+              f"owner {owner}{session}, {when}")
     if burn:
         print(f"Known burn: ${burn:.2f}/h across rows with a rate (Nebius rows carry no rate).")
+    if idle:
+        print(f"Idle now: {idle} running vast rental(s) billing ${idle_burn:.2f}/h read GPU 0% and CPU under half "
+              "of one core; vast's readings trail the machine by 20 to 150 s.")
     for e in errors:
         print(f"READ FAILED  {e}", file=sys.stderr)
     return 1 if errors else 0
@@ -771,15 +844,17 @@ def cmd_ls(args):
 def cmd_stamp(args):
     owner = check_owner(args.owner)
     expires = now() + parse_ttl(args.ttl)
+    session = session_token()
     _, venues = load_pool()
-    lines = {"owner": owner, "expires": expires, "expires_utc": iso(expires),
-             "vast": f"--label '{vast_label(owner, expires)}'",
-             "nebius": f"--labels {NEBIUS_OWNER}={owner},{NEBIUS_EXPIRES}={expires}",
-             "nebius_boot_disk": f"--boot-disk-managed-disk-labels {NEBIUS_OWNER}={owner},{NEBIUS_EXPIRES}={expires}"}
+    lines = {"owner": owner, "expires": expires, "expires_utc": iso(expires), "session": session,
+             "vast": f"--label '{vast_label(owner, expires, session)}'",
+             "nebius": f"--labels {nebius_label_value(owner, expires, session)}",
+             "nebius_boot_disk": f"--boot-disk-managed-disk-labels {nebius_label_value(owner, expires, session)}"}
     if args.json:
         print(json.dumps(lines, indent=1))
         return 0
-    print(f"owner {owner}, expires {iso(expires)} ({expires})")
+    print(f"owner {owner}, expires {iso(expires)} ({expires}), "
+          + (f"session {session}" if session else "no session (no agent session id in the environment)"))
     print(f"vastai create instance ... {lines['vast']}")
     print(f"nebius compute instance create ... {lines['nebius']} {lines['nebius_boot_disk']}")
     print(f"nebius ai job create ... {lines['nebius']}   (also pass --timeout {args.ttl})")
@@ -793,16 +868,30 @@ def cmd_label(args):
     expires = now() + parse_ttl(args.ttl)
     _, venues = load_pool()
     venue = adapter_venues(venues, args.venue)[0]
-    if venue["adapter"] == "vast":
-        argv = vast_label_cmd(venue, args.id, owner, expires)
-    else:
-        argv = nebius_label_cmd(venue, args.id, owner, expires, args.kind)
+    session = None
     with label_lock():
+        if venue["adapter"] == "vast":
+            # vast keeps one label, so carry the session token already on it: a renewal by
+            # another session must not change who rented the machine
+            try:
+                inst = vast_show(venue, args.id)
+            except RuntimeError as exc:
+                print(f"label failed: could not read the current label, so nothing was written: {exc}",
+                      file=sys.stderr)
+                return 1
+            if inst is None:
+                print(f"label failed: {venue['name']} has no instance {args.id}", file=sys.stderr)
+                return 1
+            session = parse_vast_session(inst.get("label"))
+            argv = vast_label_cmd(venue, args.id, owner, expires, session)
+        else:
+            argv = nebius_label_cmd(venue, args.id, owner, expires, args.kind)
         rc, out, err = run(argv)
     if rc != 0:
         print(f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}", file=sys.stderr)
         return 1
-    print(f"labelled {venue['name']} {args.id}: owner {owner}, expires {iso(expires)}")
+    kept = f", session {session} kept" if session else ""
+    print(f"labelled {venue['name']} {args.id}: owner {owner}, expires {iso(expires)}{kept}")
     return 0
 
 
