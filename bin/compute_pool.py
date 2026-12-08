@@ -20,9 +20,9 @@ after a rental:
   stamp            the labels to add when creating a machine, for each venue:
                    compute-pool stamp --owner <campaign> --ttl 3h
   label            write owner and expiry onto a machine that was created without them
-  sweep            list the labelled resources whose own expiry has passed; with
-                   --apply, destroy them through the venue's tool. Unlabelled
-                   resources are reported, never destroyed
+  sweep            list the labelled resources whose own expiry has passed (by more
+                   than --grace, default 0); with --apply, destroy them through the
+                   venue's tool. Unlabelled resources are reported, never destroyed
 
 The venue list is the host's own (amounts, expiry dates, tool paths), so it lives in
 the overlay, never in this tree: COMPUTE_POOL_FILE, then $HOV_STACK_OVERLAY/
@@ -168,15 +168,24 @@ def now():
     return int(override) if override else int(time.time())
 
 
-def parse_ttl(text):
+def duration(text, flag):
     m = TTL.fullmatch(text or "")
     if not m or not any(m.groups()):
-        raise UsageError(f"bad --ttl {text!r}: use forms like 45m, 3h, 1h30m, 2d")
+        raise UsageError(f"bad {flag} {text!r}: use forms like 45m, 3h, 1h30m, 2d")
     d, h, mi = (int(g or 0) for g in m.groups())
-    seconds = d * 86400 + h * 3600 + mi * 60
+    return d * 86400 + h * 3600 + mi * 60
+
+
+def parse_ttl(text):
+    seconds = duration(text, "--ttl")
     if seconds <= 0:
         raise UsageError("--ttl must be more than zero")
     return seconds
+
+
+def parse_grace(text):
+    """How long past its own expiry `sweep` leaves a resource alone: 0, or a --ttl form."""
+    return 0 if text == "0" else duration(text, "--grace")
 
 
 def check_owner(owner):
@@ -1215,23 +1224,27 @@ def cmd_label(args):
 
 
 def cmd_sweep(args):
+    grace = parse_grace(args.grace)
     _, venues = load_pool()
     rows, errors = gather(venues, args.venue)
     by_name = {v["name"]: v for v in venues}
-    expired = [r for r in rows if r["flag"] == "EXPIRED"]
+    t = now()
+    # A job that overran its own expiry gets `grace` to finish or be renewed with `label`.
+    in_grace = [r for r in rows if r["flag"] == "EXPIRED" and r["expires"] + grace > t]
+    expired = [r for r in rows if r["flag"] == "EXPIRED" and r["expires"] + grace <= t]
     # machines, jobs and Azure groups before disks, snapshots and IPs: a disk or IP still
     # attached to its machine cannot go first
     expired.sort(key=lambda r: (r["kind"] in ("disk", "snapshot", "ip"), r["venue"], r["id"]))
     current_of = {"vast": vast_current, "nebius": nebius_current, "azure": azure_current}
     destroy = {"vast": vast_destroy, "nebius": nebius_destroy, "azure": azure_destroy}
     unlabelled = [r for r in rows if r["flag"] == "UNLABELLED"]
-    report = {"expired": expired, "unlabelled": unlabelled, "errors": errors, "destroyed": [], "skipped": [],
-              "failed": []}
+    report = {"expired": expired, "in_grace": in_grace, "grace_seconds": grace, "unlabelled": unlabelled,
+              "errors": errors, "destroyed": [], "skipped": [], "failed": []}
     if args.apply:
         for r in expired:
             v = by_name[r["venue"]]
             # The listing can be minutes old: delete only what is still labelled as listed
-            # and still past its expiry, read again under the lock `label` takes.
+            # and still past its expiry and grace, read again under the lock `label` takes.
             with label_lock():
                 try:
                     current = current_of[v["adapter"]](v, r)
@@ -1244,7 +1257,7 @@ def cmd_sweep(args):
                 if current is None:
                     report["skipped"].append({**r, "result": "gone before the delete"})
                     continue
-                if current != (r["owner"], r["expires"]) or current[1] > now():
+                if current != (r["owner"], r["expires"]) or current[1] + grace > now():
                     report["skipped"].append({**r, "result": "relabelled since the listing: owner "
                                               f"{current[0]}, expires {iso(current[1]) if current[1] else 'none'}"})
                     continue
@@ -1254,12 +1267,15 @@ def cmd_sweep(args):
     if args.json:
         print(json.dumps(report, indent=1))
     else:
-        if not expired:
+        if not expired and not in_grace:
             print("No labelled resource is past its expiry.")
         for r in expired:
             verb = "would destroy" if not args.apply else "destroying"
             print(f"{verb}: {r['venue']} {r['kind']} {r['id']} ({r['what']}, owner {r['owner']}, "
                   f"expired {iso(r['expires'])})")
+        for r in in_grace:
+            print(f"inside the {args.grace} grace, left for now: {r['venue']} {r['kind']} {r['id']} ({r['what']}, "
+                  f"owner {r['owner']}, expired {iso(r['expires'])}, destroyable from {iso(r['expires'] + grace)})")
         for r in report["destroyed"]:
             print(f"destroyed: {r['venue']} {r['kind']} {r['id']}")
         for r in report["skipped"]:
@@ -1312,6 +1328,8 @@ def build_parser():
     s = sub.add_parser("sweep", help="resources past their own expiry label; --apply destroys them")
     s.add_argument("--venue")
     s.add_argument("--apply", action="store_true")
+    s.add_argument("--grace", default="0", help="leave a resource alone until this long past its expiry "
+                   "(30m, 1h; default 0), so an overrunning job can finish or be renewed with `label`")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_sweep)
     return p

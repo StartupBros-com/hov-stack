@@ -338,6 +338,39 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual([r["id"] for r in report["failed"]], ["102"])
         self.assertIn("re-check failed", report["failed"][0]["result"])
 
+    def test_sweep_grace_destroys_only_what_expired_before_it(self):
+        # vast 102 expired 10 minutes ago, exactly at the edge of a 10m grace, so it goes;
+        # the Nebius instance and disk expired a minute ago and stay
+        p = self.run_cli("sweep", "--apply", "--grace", "10m", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.destroy_calls(), [["vastai", "destroy", "instance", "102", "-y"]])
+        report = json.loads(p.stdout)
+        self.assertEqual(report["grace_seconds"], 600)
+        self.assertEqual({r["id"] for r in report["in_grace"]}, {"computeinstance-exp", "computedisk-exp"})
+        self.assertEqual([r["id"] for r in report["destroyed"]], ["102"])
+
+    def test_sweep_grace_dry_run_names_what_it_leaves_for_now(self):
+        p = self.run_cli("sweep", "--grace", "30m")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.destroy_calls(), [])
+        self.assertNotIn("would destroy", p.stdout)
+        self.assertNotIn("No labelled resource is past its expiry.", p.stdout)
+        self.assertIn("inside the 30m grace, left for now: vast instance 102", p.stdout)
+        self.assertIn("inside the 30m grace, left for now: nebius instance computeinstance-exp", p.stdout)
+
+    def test_sweep_grace_zero_matches_no_grace(self):
+        p = self.run_cli("sweep", "--apply", "--grace", "0", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual({r["id"] for r in json.loads(p.stdout)["destroyed"]},
+                         {"102", "computeinstance-exp", "computedisk-exp"})
+
+    def test_sweep_rejects_a_bad_grace_before_reading_any_venue(self):
+        for bad in ("30", "-5m", "soon", ""):
+            p = self.run_cli("sweep", "--apply", "--grace", bad)
+            self.assertEqual(p.returncode, 2, (bad, p.stdout, p.stderr))
+            self.assertIn("--grace", p.stderr)
+        self.assertEqual(self.calls(), [])
+
     def test_label_waits_for_a_sweep_holding_the_lock(self):
         import fcntl
         with open(self.d / "label.lock", "a") as fh:
@@ -756,6 +789,12 @@ class AzureAdapter(unittest.TestCase):
         kept = {r["id"]: r["result"] for r in json.loads(p.stdout)["skipped"]}
         self.assertIn("relabelled", kept[az_id(self.rental)])
         self.assertEqual(kept[self.ip], "gone before the delete")
+
+    def test_sweep_grace_leaves_a_group_that_expired_a_minute_ago(self):
+        p = self.run_cli("sweep", "--apply", "--grace", "30m", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.destroy_calls(), [])
+        self.assertEqual({r["id"] for r in json.loads(p.stdout)["in_grace"]}, {az_id(self.rental), self.ip})
 
     def test_label_merges_owner_and_expiry_without_its_own_session(self):
         p = self.run_cli("label", "azure", self.stray, "--owner", "camp-z", "--ttl", "2h",
