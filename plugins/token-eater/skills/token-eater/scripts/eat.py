@@ -1244,8 +1244,151 @@ def history(args, env):
     return 0
 
 
+# Claude Code 2.1.339 stops a background Bash command after 10 minutes unless the call carries a longer
+# timeout, and the stop reaches the processes the command started: on 2026-12-08 two scouts' sessions died
+# with eat.py, though each ran in its own process group. A long command therefore runs in a process forked
+# twice, outside the caller's process tree, while the caller only waits for it. If the caller is stopped,
+# the run keeps its budget stop, deadline and summary; the same command run again waits for that run and
+# prints its output, and another scout or worker for the same target is refused while one runs.
+LONG_COMMANDS = ("scout", "work", "run")
+RUNNER = "TOKEN_EATER_RUNNER"
+WAIT_SECONDS = 1
+REPLAY_SECONDS = 12 * 3600
+KEEP_JOB_DAYS = 7
+
+
+def jobs_root(env):
+    return history_path(env).parent / "jobs"
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # A runner whose new parent never reaps it stays a zombie: dead all the same.
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
+def job_state(job):
+    """done, running, dead, or None before the runner has written its pid."""
+    if (job / "exit").is_file():
+        return "done"
+    try:
+        pid = int((job / "pid").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return "running" if pid_alive(pid) else "dead"
+
+
+def job_target(a):
+    if a.cmd == "scout":
+        return a.repo
+    return str(Path(a.card_dir if a.cmd == "work" else a.dir).resolve())
+
+
+def replay(job):
+    sys.stderr.write((job / "stderr").read_text(encoding="utf-8", errors="replace"))
+    sys.stdout.write((job / "stdout").read_text(encoding="utf-8", errors="replace"))
+    return int((job / "exit").read_text(encoding="utf-8").strip() or 70)
+
+
+def wait_job(job, start_grace=30):
+    begun = time.monotonic()
+    while True:
+        state = job_state(job)
+        if state == "done":
+            return replay(job)
+        if state == "dead" or (state is None and time.monotonic() - begun > start_grace):
+            sys.stderr.write((job / "stderr").read_text(encoding="utf-8", errors="replace")
+                             if (job / "stderr").is_file() else "")
+            return fail(f"the run in {job} stopped before it finished")
+        time.sleep(WAIT_SECONDS)
+
+
+def run_job(job, argv, env):
+    """The detached side: run the command with its output in the job folder, then write its exit code."""
+    for fd, name in ((1, "stdout"), (2, "stderr")):
+        target = os.open(job / name, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        os.dup2(target, fd)
+        os.close(target)
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+    # The interpreter's own streams write to descriptors 1 and 2, which now point at the job files.
+    sys.stdout, sys.stderr = sys.__stdout__ or sys.stdout, sys.__stderr__ or sys.stderr
+    (job / "pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    code = 70
+    try:
+        code = main(argv, {**env, RUNNER: str(job)})
+    except BaseException as e:  # noqa: BLE001 - whatever stops the run, the waiter must learn it ended
+        sys.stderr.write(f"token-eater: the run failed: {e!r}\n")
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        (job / "exit.tmp").write_text(f"{code}\n", encoding="utf-8")
+        (job / "exit.tmp").replace(job / "exit")
+    return code
+
+
+def run_detached(argv, env, a):
+    root = jobs_root(env)
+    job = root / hashlib.sha256(json.dumps([os.getcwd(), argv]).encode()).hexdigest()[:16]
+    state = job_state(job)
+    # Only a finished session is replayed: a refusal before any spend runs again once its cause is fixed.
+    if (state == "done" and (job / "exit").read_text(encoding="utf-8").strip() == "0"
+            and time.time() - (job / "exit").stat().st_mtime < REPLAY_SECONDS):
+        print(f"token-eater: this exact command already ran ({job}); its output follows", file=sys.stderr)
+        return replay(job)
+    starting = state is None and (job / "meta.json").is_file() and time.time() - (job / "meta.json").stat().st_mtime < 60
+    if state == "running" or starting:
+        print(f"token-eater: this exact command is already running ({job}); waiting for it", file=sys.stderr)
+        return wait_job(job)
+    target = job_target(a)
+    for meta_file in sorted(root.glob("*/meta.json")):
+        other = meta_file.parent
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        other_state = job_state(other)
+        if other_state == "done" and time.time() - (other / "exit").stat().st_mtime > KEEP_JOB_DAYS * 86400:
+            shutil.rmtree(other, ignore_errors=True)
+        elif other != job and meta.get("cmd") == a.cmd and meta.get("target") == target and (
+                other_state == "running" or (other_state is None and time.time() - meta_file.stat().st_mtime < 60)):
+            return fail(f"a {a.cmd} for {target} is already running ({other}); to wait for it, run its "
+                        f"command again from {meta.get('cwd')}: eat.py {shlex.join(meta.get('argv') or [])}")
+    shutil.rmtree(job, ignore_errors=True)
+    job.mkdir(parents=True)
+    (job / "meta.json").write_text(json.dumps({
+        "cmd": a.cmd, "target": target, "argv": argv, "cwd": os.getcwd(),
+        "started": datetime.now().astimezone().isoformat(timespec="seconds")}) + "\n", encoding="utf-8")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    child = os.fork()
+    if child == 0:
+        code = 70
+        try:
+            os.setsid()
+            if os.fork() == 0:
+                code = run_job(job, argv, env)
+            else:
+                code = 0
+        finally:
+            os._exit(code)
+    os.waitpid(child, 0)
+    print(f"token-eater: running in a process of its own ({job}): if this command is stopped, the run goes on; "
+          "run the same command again to wait for it", file=sys.stderr)
+    return wait_job(job)
+
+
 def main(argv=None, env=None):
     env = dict(os.environ if env is None else env)
+    argv = list(sys.argv[1:] if argv is None else argv)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--db", type=Path, default=ROUTER_DB, help="hov-router database (read-only)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1359,9 +1502,15 @@ def main(argv=None, env=None):
         except RuntimeError as e:
             return fail(str(e))
         return 0
-    if a.cmd == "run":
+    if a.cmd in LONG_COMMANDS:
         if not 1 <= a.minutes <= 180 or not (math.isfinite(a.budget_usd) and a.budget_usd > 0):
             return fail("--minutes must be 1..180 and --budget-usd positive")
+        if not env.get(RUNNER) and env.get("TOKEN_EATER_DETACH", "1") != "0":
+            try:
+                return run_detached(argv, env, a)
+            except OSError as e:
+                return fail(f"could not start the run in a process of its own: {e}")
+    if a.cmd == "run":
         try:
             return run_worker(a, env)
         except (OSError, RuntimeError) as e:
@@ -1389,8 +1538,6 @@ def main(argv=None, env=None):
         print(json.dumps(status(a, env), indent=1))
         return 0
     if a.cmd in ("scout", "work"):
-        if not 1 <= a.minutes <= 180 or not (math.isfinite(a.budget_usd) and a.budget_usd > 0):
-            return fail("--minutes must be 1..180 and --budget-usd positive")
         try:
             if a.cmd == "work":
                 return work(a, env)

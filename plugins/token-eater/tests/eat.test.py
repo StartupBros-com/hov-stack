@@ -28,6 +28,9 @@ SPEC.loader.exec_module(eat)
 for _key, _value in (("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
                      ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.invalid")):
     os.environ.setdefault(_key, _value)
+# Long commands run inline here, so a test's patches to eat's module reach them; class Detached runs them
+# the way a caller does.
+os.environ["TOKEN_EATER_DETACH"] = "0"
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
@@ -49,6 +52,9 @@ if "stream-json" in sys.argv:
     print(json.dumps({"type": "result", "subtype": "success", "total_cost_usd": 0}))
     sys.exit(0)
 open(os.environ["FAKE_CLAUDE_LOG"], "w").write(json.dumps(record))
+with open(os.environ["FAKE_CLAUDE_LOG"] + ".sessions", "a") as log:
+    log.write(f"{os.getpid()} {os.getppid()}\n")
+time.sleep(float(os.environ.get("FAKE_CLAUDE_SLEEP") or 0))
 mode = os.environ.get("FAKE_CLAUDE_MODE", "")
 if mode == "spend":
     import sqlite3
@@ -1047,6 +1053,116 @@ class Checks(unittest.TestCase):
         rows = {r["name"]: r for r in json.loads((self.root / "skills.json").read_text())["skills"]}
         self.assertEqual(rows["token-eater:token-eater"]["description"], "Eat tokens.", "excluded by name, not by a gap")
 
+
+
+def kill_tree(pid):
+    """Kill a process and everything under it by parent pid, as Claude Code stops a background command."""
+    children = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            children.setdefault(int(stat.read_text().rsplit(")", 1)[1].split()[1]), []).append(int(stat.parent.name))
+        except (OSError, IndexError, ValueError):
+            continue
+    todo, tree = [pid], []
+    while todo:
+        tree.append(todo.pop())
+        todo.extend(children.get(tree[-1], []))
+    for member in tree:
+        try:
+            os.kill(member, 9)
+        except ProcessLookupError:
+            pass
+    return tree
+
+
+@unittest.skipUnless(Path("/proc/self/stat").exists(), "walks /proc to kill a process tree")
+class Detached(unittest.TestCase):
+    """scout, work and run as a caller runs them: in a process of their own, so stopping the caller
+    stops none of the run."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.src = make_repo(self.root)
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        for name, body in (("claude", FAKE_CLAUDE), ("gh", "#!/bin/sh\nprintf 'open/a.tsx\\n'\n")):
+            (bindir / name).write_text(body)
+            (bindir / name).chmod(0o755)
+        (self.root / "home").mkdir()
+        self.log = self.root / "claude-call.json"
+        self.env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}", "FAKE_CLAUDE_LOG": str(self.log),
+                    "XDG_STATE_HOME": str(self.root / "state"), "HOME": str(self.root / "home"),
+                    "CLAUDE_CONFIG_DIR": str(self.root / "config"), "TOKEN_EATER_DETACH": "1",
+                    "FAKE_CLAUDE_MODE": "cards", "FAKE_CLAUDE_SLEEP": "3"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def argv(self, run):
+        return [sys.executable, "-I", str(HERE.parent / "skills/token-eater/scripts/eat.py"), "--db",
+                str(self.root / "none.db"), "scout", str(self.src), str(run), "--model", "m", "--minutes", "1",
+                "--no-trial", "test"]
+
+    def sessions(self):
+        path = Path(str(self.log) + ".sessions")
+        return path.read_text().splitlines() if path.is_file() else []
+
+    def start(self, run):
+        caller = subprocess.Popen(self.argv(run), cwd=self.root, env=self.env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
+        for _ in range(300):
+            if self.sessions():
+                return caller
+            time.sleep(0.05)
+        caller.kill()
+        self.fail(f"no session started: {caller.communicate()}")
+
+    def test_a_scout_outlives_its_stopped_caller_and_the_same_command_prints_its_result(self):
+        run = self.root / "run"
+        caller = self.start(run)
+        worker_pid, worker_parent = map(int, self.sessions()[0].split())
+        killed = kill_tree(caller.pid)
+        caller.communicate()
+        self.assertNotIn(worker_pid, killed, "the session is outside the caller's process tree")
+        self.assertNotIn(worker_parent, killed)
+        again = subprocess.run(check=False, args=self.argv(run), cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("this exact command is already running", again.stderr)
+        result = json.loads(again.stdout)
+        self.assertEqual([c["title"] for c in result["cards"]], ["Fix the Footer: false props!", "Delete one dead file"])
+        self.assertEqual(len(self.sessions()), 1, "waiting started no second session")
+        replayed = subprocess.run(check=False, args=self.argv(run), cwd=self.root, env=self.env, capture_output=True, text=True,
+                                  timeout=60)
+        self.assertEqual((replayed.returncode, json.loads(replayed.stdout)), (0, result))
+        self.assertIn("already ran", replayed.stderr)
+        self.assertEqual(len(self.sessions()), 1)
+
+    def test_a_second_scout_for_a_repo_being_scouted_is_refused_until_the_first_ends(self):
+        first = self.start(self.root / "run1")
+        second = subprocess.run(check=False, args=self.argv(self.root / "run2"), cwd=self.root, env=self.env, capture_output=True,
+                                text=True, timeout=60)
+        self.assertEqual(second.returncode, 2)
+        self.assertIn(f"a scout for {self.src} is already running", second.stderr)
+        self.assertIn("run1", second.stderr, "names the command to wait on")
+        out, err = first.communicate(timeout=60)
+        self.assertEqual(first.returncode, 0, err)
+        self.assertEqual(len(json.loads(out)["cards"]), 2)
+        self.assertEqual(len(self.sessions()), 1)
+        third = subprocess.run(check=False, args=self.argv(self.root / "run3"), cwd=self.root, env={**self.env, "FAKE_CLAUDE_SLEEP": "0"},
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(third.returncode, 0, third.stderr)
+
+    def test_a_refusal_before_any_session_is_not_replayed(self):
+        run = self.root / "run"
+        argv = self.argv(run)
+        argv[argv.index("--no-trial"):argv.index("--no-trial") + 2] = ["--trial", "x"]
+        first = subprocess.run(check=False, args=argv, cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(first.returncode, 2)
+        self.assertIn("--trial needs --trial-proof", first.stderr)
+        again = subprocess.run(check=False, args=argv, cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertNotIn("already ran", again.stderr)
+        self.assertEqual(self.sessions(), [])
 
 
 class Render(unittest.TestCase):
