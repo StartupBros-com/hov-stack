@@ -1294,28 +1294,39 @@ for group in data.values() if isinstance(data, dict) else []:
     for entry in (group or {}).get("PreToolUse", []) if isinstance(group, dict) else []:
         for hook in entry.get("hooks", []):
             commands.append(hook.get("command", ""))
-def exe(command):
+SHELLS = {"sh", "bash", "dash", "zsh"}
+def parse(command):
+    """Return (launcher, script); script is the shell-launched path, else None."""
     try:
         tokens = shlex.split(command)
     except ValueError:
-        return None
-    return tokens[0] if tokens else None
-names = [os.path.basename(exe(c) or "") for c in commands]
+        return None, None
+    if not tokens:
+        return None, None
+    # "/bin/sh <script>" runs the script without needing its exec bit.
+    if os.path.basename(tokens[0]) in SHELLS:
+        for t in tokens[1:]:
+            if not t.startswith("-"):
+                return tokens[0], t
+    return tokens[0], None
+def resolves(launcher):
+    if os.sep in launcher:
+        return os.path.isfile(launcher) and os.access(launcher, os.X_OK)
+    return shutil.which(launcher) is not None
+parsed = [parse(c) for c in commands]
+names = [os.path.basename(script or launcher or "") for launcher, script in parsed]
 if "dcg" not in names:
     print("agy hooks have no PreToolUse hook running dcg")
 if "agy-guard.sh" not in names:
     print("agy hooks have no PreToolUse hook running agy-guard.sh")
-for command in commands:
-    e = exe(command)
-    if not e:
+for command, (launcher, script) in zip(commands, parsed):
+    if not launcher:
         print(f"agy hook command cannot be parsed: {command!r}")
         continue
-    if os.sep in e:
-        ok = os.path.isfile(e) and os.access(e, os.X_OK)
-    else:
-        ok = shutil.which(e) is not None
-    if not ok:
-        print(f"agy hook executable does not resolve: {e}")
+    if not resolves(launcher):
+        print(f"agy hook executable does not resolve: {launcher}")
+    if script is not None and not (os.path.isfile(script) and os.access(script, os.R_OK)):
+        print(f"agy hook script is not a readable file: {script}")
 PY
   ) || warn "check 10e2: agy hooks scan errored (python3)"
   while IFS= read -r m; do [ -n "$m" ] && warn "$m"; done <<< "$_agy_out"
