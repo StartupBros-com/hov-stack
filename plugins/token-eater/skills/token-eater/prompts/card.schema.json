@@ -4,7 +4,7 @@
  "skip_reason":{"type":"string"},
  "jobs":{"type":"array","maxItems":3,"items":{"type":"object","required":["skill","title","paths","observation","evidence_cmd","evidence_expected","acceptance","worth"],"properties":{
   "skill":{"type":"string"},"title":{"type":"string"},
-  "paths":{"type":"array","items":{"type":"string"}},
+  "paths":{"type":"array","items":{"type":"string"},"description":"every file the job changes, creates or deletes, a new shared helper included; a folder covers every file inside it. Tests may be added beyond these; any other change fails the judge"},
   "observation":{"type":"string"},
   "evidence_cmd":{"type":"string","description":"read-only shell command, under 10 s from the repo root, whose output shows the problem"},
   "evidence_expected":{"type":"string"},

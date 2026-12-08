@@ -8,13 +8,13 @@ Got AI credit that expires unused? token-eater puts it to work on maintenance yo
 
 ## What a run does
 
-1. **Your session picks the work.** It looks at the repos you've pushed to most recently and sends a cheap scout session into a fresh copy of each, told to read and not edit, with pushing disabled. Every scout proposes up to three small jobs, each with a command that shows the problem. Your session runs those commands itself and keeps only the jobs whose claim holds and that you would keep even if the tokens were free.
-2. **It writes the acceptance test before any work starts.** For a refactor that means rendering or running the code before and after and comparing the output byte for byte. For a bug fix it means a new test that fails first. It also checks that the test catches a deliberate one-line change.
-3. **A cheap worker session does the job** in its own throwaway copy of the repo, with pushing disabled.
-4. **Your session judges the result** by running the acceptance test and the repo's own tests, type checks and lint. The worker's own report never counts as evidence.
-5. **What passes lands as a pull request**, with every check and its result in the description. After that your repo's usual rules apply. Where they let a session merge its own green pull request, it merges once CI passes. Otherwise you merge it.
+1. **Your session picks the work.** It looks at the repos you've pushed to most recently and sends a cheap scout session into a fresh copy of each, told to read and not edit, with pushing disabled. The scout may assign only skills a worker in that copy actually has, which token-eater reads from a session that sends no model request. Every scout proposes up to three small jobs, each with a command that shows the problem. Your session runs those commands itself and keeps only the jobs whose claim holds and that you would keep even if the tokens were free.
+2. **It freezes the check before any work starts.** Your session writes each job's check as scripts, and `eat.py check` runs them on the unchanged code: the repo's own tests, type checks and lint must pass there. For a refactor, a script prints the behaviour to keep, and a deliberate one-line break must change what it prints. For a bug fix, a script must fail because of the bug. Once frozen, the check cannot change.
+3. **A cheap worker session does the job** in its own throwaway copy of the repo, at the commit the check ran on.
+4. **The frozen check judges the result.** `eat.py judge` re-runs it on the worker's copy and fails any change outside the job's files and their tests. Your session then reads the change itself. The worker's own report never counts as evidence.
+5. **What passes lands as a pull request.** `eat.py land` applies the change to your main branch as it is now and runs the check again there, so a change that main has since overtaken is never pushed. The description lists every check and its result. After that your repo's usual rules apply. Where they let a session merge its own green pull request, it merges once CI passes. Otherwise you merge it.
 
-`/token-eater preview` stops after step 2 and shows what it would do. `/token-eater owner/repo` limits the run to the repos you name.
+`/token-eater preview` stops after step 2 and shows what it would do. `/token-eater resume <run>` carries a stopped run on from where it was. `/token-eater owner/repo` limits the run to the repos you name.
 
 ## What it needs
 
@@ -30,7 +30,7 @@ On 2026-12-07, at the router's list price, a worker cost $0.67 to $0.75 on a job
 ## Safety
 
 - **Your source code goes to the worker's provider.** Scouts and workers send the repo's code to xAI through the router and run its code on your machine. Starting `/token-eater` on your own repos is your go for that. Someone else's repo needs its owner's go first.
-- **Workers can't push.** Each scout and worker gets its own fresh copy of the repo with no push target, and its GitHub token is turned off. Only your session pushes, and only work it has accepted.
+- **Workers can't push by accident.** Each scout and worker gets its own fresh copy of the repo with no push target. Its GitHub tokens, git's credential helpers and git over SSH are switched off, so a `git push` fails. A session that set out to undo that could, so this is a guard against mistakes, not a sandbox. Only your session pushes, and only work that passed its check.
 - **Off-limits work.** It never proposes security, auth, credentials, billing or anything else that moves money, migrations, CI config, outside messaging, or copy your members or customers read.
 - **A throwaway copy is not a sandbox.** Code the worker runs can reach your files and network, the same as anything you run yourself.
 
@@ -40,7 +40,7 @@ On 2026-12-07, at the router's list price, a worker cost $0.67 to $0.75 on a job
 
 ## For builders
 
-`skills/token-eater/SKILL.md` is the run. `scripts/eat.py` is its tooling: `meter`, `repos`, `scout`, `work`, `land`, `record` and `spend`, each printing JSON. `prompts/` holds the scout and worker prompts and `skills.md`, the menu of skills a scout can assign: the five measured to suit a cheap worker. Pass `--skills <file>` to offer others.
+`skills/token-eater/SKILL.md` is the run. `scripts/eat.py` is its tooling: `meter`, `repos`, `skills`, `scout`, `check`, `work`, `judge`, `land`, `record`, `status` and `spend`, each printing JSON. `prompts/` holds the scout and worker prompts and `skills.md`, the menu of skills a scout can assign: the five measured to suit a cheap worker, cut to the ones a worker has. `eat.py skills` lists every skill a worker would have, with its description and past verdicts. Pass `--skills <file>` to offer others.
 
 ## Releases and HoVStack
 

@@ -27,7 +27,7 @@
         "rows": [
           "\u26a1 **Use it or lose it** \u00b7 spare AI credit goes to maintenance your repos actually need",
           "\ud83e\udded **Your session picks and judges** \u00b7 cheap Grok workers do the jobs; every result is checked before a pull request",
-          "\ud83d\udee1\ufe0f **Workers can't push** \u00b7 each job runs in a throwaway copy, and only accepted work lands"
+          "\ud83e\uddea **The check comes first** \u00b7 each job's check is frozen before a worker starts, then re-run on today's main before anything lands"
         ],
         "run": "Then run `/token-eater` with hov-router set up, or `/token-eater manual` without it"
       }

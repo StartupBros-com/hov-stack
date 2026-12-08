@@ -7,7 +7,7 @@ Goal: find up to 3 maintenance jobs that a separate worker session could finish 
 Skills a worker can run (pick the one that fits each job):
 @@SKILLS@@
 
-Never propose work on: security, auth, credentials, billing or anything that moves money, migrations, CI or workflow config, external messaging, member-facing copy, generated or vendored files, or a fix that already landed. Do not propose open-ended sweeps: each job names its files.
+Never propose work on: security, auth, credentials, billing or anything that moves money, migrations, CI or workflow config, external messaging, member-facing copy, generated or vendored files, or a fix that already landed. Do not propose open-ended sweeps: each job names its files. `paths` must list every file the job will change, create or delete, a new shared helper included (a folder covers every file inside it): a judge fails any other change except to tests.
 
 Files touched by open pull requests (leave them alone, someone is working there):
 @@OPEN_PR_FILES@@
