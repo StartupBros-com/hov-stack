@@ -15,13 +15,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/token-eater",
-        "sha": "f39a7b20cf12179f120699c0041e9d3296dce5ea"
+        "sha": "6288457e72d916298beec313020ec8605a24e487"
       },
       "description": "Spend expiring AI credit on maintenance your repos need: cheap Grok sessions do the work, your session checks every result, and what passes lands as a pull request.",
       "metadata": {
-        "version": "0.4.1",
-        "releaseId": 473267080,
-        "releaseTag": "token-eater--v0.4.1"
+        "version": "0.4.2",
+        "releaseId": 473415280,
+        "releaseTag": "token-eater--v0.4.2"
       },
       "card": {
         "rows": [
