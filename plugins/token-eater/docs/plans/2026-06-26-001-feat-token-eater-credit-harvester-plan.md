@@ -9,8 +9,8 @@ origin: 2026-06-26-surplus-credit-harvester-requirements.md
 > fleet-scheduler architecture: drain/protect postures, capability tiers, cost-routing,
 > idle windows, reserve floors, and a balance oracle. That design was deliberately
 > collapsed to a much simpler meta-skill — **you pick the service, and it spends that
-> service on any gate-verifiable chore.** That meta-skill was itself replaced in 0.2: for the
-> current design, read `skills/token-eater/SKILL.md` and `scripts/eat.py`, not this file.
+> service on any gate-verifiable chore.** That meta-skill is now the manual path (`MANUAL.md`); for
+> the current design, read `skills/token-eater/SKILL.md` and `scripts/eat.py`, not this file.
 
 # feat: token-eater — surplus model-credit harvester skill
 

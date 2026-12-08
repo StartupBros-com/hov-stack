@@ -1,9 +1,10 @@
 > **Historical (superseded 2026-12-08).** The 2026-06-29 plan for getting the 0.1 launcher to
-> House of Vibe members. The marketplace install it describes shipped. The compound-engineering
-> companion it requires applies only to the manual path ([MANUAL.md](skills/token-eater/MANUAL.md));
-> since 0.2 a bare `/token-eater` judges each job with checks frozen before its worker starts
-> (`eat.py judge`). For current behavior read [SKILL.md](skills/token-eater/SKILL.md). Kept for the
-> reasoning trail.
+> House of Vibe members. The marketplace install it describes shipped, and this plan's flow is now
+> the manual path ([MANUAL.md](skills/token-eater/MANUAL.md)), which still asks for the
+> compound-engineering companion. A bare `/token-eater` takes that path on any host without
+> hov-router's Grok route, members' hosts included. Where the route exists, since 0.2 a bare run picks
+> jobs itself and judges each with checks frozen before its worker starts (`eat.py judge`). For current
+> behavior read [SKILL.md](skills/token-eater/SKILL.md). Kept for the reasoning trail.
 
 # Delivery plan — getting token-eater to House of Vibe members
 
