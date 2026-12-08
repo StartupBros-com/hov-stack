@@ -768,13 +768,11 @@ class Checks(unittest.TestCase):
         self.assertIn("scan refused", err)
         self.assertNotIn("te/fix", sh("git", "branch", "--list", cwd=self.origin))
 
-    def test_a_pre_push_hook_that_cannot_start_hits_the_push_deadline(self):
+    def push_hook(self, body):
         scratch = self.root / "hooks"
         sh("git", "clone", "--quiet", str(self.origin), str(scratch))
         (scratch / "hooks").mkdir()
-        # One line: the kernel reads "/bin/sh\\necho" as the interpreter, git cannot exec it, and the
-        # push then waited forever on 2026-12-07.
-        (scratch / "hooks" / "pre-push").write_text("#!/bin/sh\\necho never\\n")
+        (scratch / "hooks" / "pre-push").write_text(body)
         (scratch / "hooks" / "pre-push").chmod(0o755)
         sh("git", "add", "-A", cwd=scratch)
         sh("git", "commit", "--quiet", "-m", "hooks", cwd=scratch)
@@ -788,9 +786,34 @@ class Checks(unittest.TestCase):
         finally:
             eat.PUSH_SECONDS = old
         self.assertEqual(code, 2)
-        self.assertIn("did not finish in 3 s", err)
         self.assertLess(time.monotonic() - started, 30)
         self.assertNotIn("te/fix", sh("git", "branch", "--list", cwd=self.origin))
+        return err
+
+    @staticmethod
+    def sleepers():
+        found = []
+        for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                if cmdline.read_bytes() == b"sleep\x0061.7\x00":
+                    found.append(cmdline.parent.name)
+            except OSError:
+                continue
+        return found
+
+    def test_a_push_that_hangs_is_stopped_at_the_deadline_with_its_hook(self):
+        err = self.push_hook("#!/bin/sh\nsleep 61.7\n")
+        self.assertIn("did not finish in 3 s", err)
+        deadline = time.monotonic() + 10
+        while self.sleepers() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertEqual(self.sleepers(), [], "the hook's sleep outlived the push")
+
+    def test_a_pre_push_hook_that_cannot_start_never_pushes_and_never_hangs(self):
+        # One line: the kernel reads "/bin/sh\\necho" as the interpreter and git cannot exec it.
+        # git 2.43 then waits forever (hence the deadline); newer git fails at once. Either way: no push, no hang.
+        err = self.push_hook("#!/bin/sh\\necho never\\n")
+        self.assertTrue("did not finish in 3 s" in err or "cannot exec" in err, err)
 
     def test_skills_lists_what_a_worker_has_with_descriptions_and_filters_the_menu(self):
         config = self.root / "config"
