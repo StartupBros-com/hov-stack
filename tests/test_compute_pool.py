@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+import urllib.parse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -240,6 +241,8 @@ class ComputePoolCLI(unittest.TestCase):
             ([{"name": "x"}, {"name": "x"}], "duplicate venue"),
             ([{"name": "x", "adapter": "vast"}], 'needs "tool"'),
             ([{"name": "x", "credit": [{"expires": "soon"}]}], "YYYY-MM-DD"),
+            ([{"name": "x", "adapter": "azure", "tool": "az-helper", "regions": "eastus"}], "list of region names"),
+            ([{"name": "x", "adapter": "gcp", "tool": "gcloud"}], "vast, nebius, azure"),
         ):
             self.registry = {"venues": venues}
             self.write_registry()
@@ -534,6 +537,267 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("READ FAILED  nebius spot-price", p.stderr)
         self.assertIn("vast", p.stdout)
+
+
+FAKE_AZURE_HELPER = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
+    d = Path(os.environ["FAKE_DIR"])
+    a = sys.argv[1:]
+    with open(d / "calls.log", "a") as f:
+        f.write(json.dumps(["azure-helper"] + (a[:1] if a[:1] == ["--exec"] else a)) + "\\n")
+    if a[:1] == ["--exec"]:
+        os.environ["PATH"] = str(d / "azure-bin") + os.pathsep + os.environ["PATH"]
+        os.execvp(a[1], a[1:])
+    elif a[:2] == ["tag", "list"]:
+        rid = a[a.index("--resource-id") + 1]
+        recheck = json.loads((d / "az_recheck.json").read_text()) if (d / "az_recheck.json").exists() else {}
+        if rid in recheck:
+            tags = recheck[rid]
+        else:
+            items = json.loads((d / "az_groups.json").read_text()) + json.loads((d / "az_resources.json").read_text())
+            hit = [i for i in items if i["id"] == rid]
+            tags = hit[0].get("tags") or {} if hit else None
+        if tags is None:
+            print(f"ERROR: (ResourceNotFound) The Resource '{rid}' was not found.", file=sys.stderr)
+            sys.exit(3)
+        print(json.dumps({"name": "default", "properties": {"tags": tags}}))
+    else:
+        print("ok")
+''')
+
+FAKE_AZ = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
+    d = Path(os.environ["FAKE_DIR"])
+    a = sys.argv[1:]
+    with open(d / "calls.log", "a") as f:
+        f.write(json.dumps(["az"] + a) + "\\n")
+    name = {"group": "groups", "resource": "resources", "vm": "vms", "disk": "disks"}[a[0]]
+    if os.environ.get("FAKE_AZ_FAIL") == name:
+        print("ERROR: (AuthorizationFailed) no read access", file=sys.stderr); sys.exit(1)
+    print((d / f"az_{name}.json").read_text())
+''')
+
+SUB = "/subscriptions/00000000-0000-4000-8000-000000000000"
+
+
+def az_id(group, rtype=None, name=None):
+    return f"{SUB}/resourceGroups/{group}" + (f"/providers/{rtype}/{name}" if rtype else "")
+
+
+def az_price(size, sku_suffix, price, region="eastus", windows=False):
+    return {"armSkuName": size, "skuName": f"{size}{sku_suffix}", "armRegionName": region, "retailPrice": price,
+            "productName": f"Series {'Windows' if windows else 'Linux'}", "type": "Consumption"}
+
+
+class AzureAdapter(unittest.TestCase):
+    """The Azure adapter alone: a fake venue tool (`--exec`, tag reads and writes, deletes)
+    and a fake `az` for the listing; nothing reaches Azure."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="compute-pool-azure-")
+        self.addCleanup(self.temp.cleanup)
+        self.d = Path(self.temp.name)
+        (self.d / "azure-bin").mkdir()
+        for path, body in ((self.d / "azure-helper", FAKE_AZURE_HELPER), (self.d / "azure-bin/az", FAKE_AZ)):
+            path.write_text(body)
+            path.chmod(0o755)
+        self.write("pool.json", {"venues": [
+            {"name": "azure", "state": "wired", "adapter": "azure", "tool": str(self.d / "azure-helper"),
+             "regions": ["eastus"], "credit": [{"what": "sponsorship", "usd": 200, "as_of": "2027-01-10"}]}]})
+        self.rental = f"pool-camp-a-{NOW - 60}"
+        self.vm = az_id(self.rental.upper(), "Microsoft.Compute/virtualMachines", "gpu1")
+        self.stray = az_id("shared-rg", "Microsoft.Compute/virtualMachines", "stray")
+        self.ip = az_id("shared-rg", "Microsoft.Network/publicIPAddresses", "ip1")
+        self.disk = az_id("shared-rg", "Microsoft.Compute/disks", "data1")
+        expired = {"pool-owner": "camp-a", "pool-expires": str(NOW - 60), "pool-session": "abcdef12"}
+        self.write("az_groups.json", [
+            {"id": az_id(self.rental), "name": self.rental, "location": "eastus", "tags": expired,
+             "properties": {"provisioningState": "Succeeded"}},
+            {"id": az_id("pool-camp-b-1"), "name": "pool-camp-b-1", "location": "eastus",
+             "tags": {"pool-owner": "camp-b", "pool-expires": str(NOW + 3600)},
+             "properties": {"provisioningState": "Succeeded"}},
+            {"id": az_id("shared-rg"), "name": "shared-rg", "location": "eastus", "tags": {"managed-by": "x"},
+             "properties": {"provisioningState": "Succeeded"}},
+        ])
+        self.write("az_resources.json", [
+            {"id": self.vm, "name": "gpu1", "type": "Microsoft.Compute/virtualMachines", "location": "eastus",
+             "resourceGroup": self.rental.upper(), "tags": None},
+            {"id": az_id(self.rental, "Microsoft.Compute/disks", "gpu1_os"), "name": "gpu1_os",
+             "type": "Microsoft.Compute/disks", "location": "eastus", "resourceGroup": self.rental, "tags": {}},
+            {"id": self.stray, "name": "stray", "type": "Microsoft.Compute/virtualMachines", "location": "westus",
+             "resourceGroup": "shared-rg", "tags": None},
+            {"id": self.ip, "name": "ip1", "type": "Microsoft.Network/publicIPAddresses", "location": "eastus",
+             "resourceGroup": "shared-rg", "tags": {"pool-owner": "camp-c", "pool-expires": str(NOW - 5)}},
+            {"id": self.disk, "name": "data1", "type": "Microsoft.Compute/disks", "location": "eastus",
+             "resourceGroup": "shared-rg", "tags": {"pool-owner": "camp-c", "pool-expires": str(NOW + 600)}},
+            {"id": az_id("shared-rg", "Microsoft.Network/virtualNetworks", "vnet"), "name": "vnet",
+             "type": "Microsoft.Network/virtualNetworks", "location": "eastus", "resourceGroup": "shared-rg"},
+        ])
+        self.write("az_vms.json", [
+            {"id": self.vm, "hardwareProfile": {"vmSize": "Standard_NC24ads_A100_v4"}, "priority": "Spot",
+             "powerState": "VM running", "timeCreated": "2027-01-15T07:00:00.1234567+00:00"},
+            {"id": self.stray.upper(), "hardwareProfile": {"vmSize": "Standard_D2as_v5"}, "priority": None,
+             "powerState": "VM deallocated"},
+        ])
+        self.write("az_disks.json", [
+            {"id": az_id(self.rental, "Microsoft.Compute/disks", "gpu1_os"), "diskSizeGB": 30, "diskState": "Attached"},
+            {"id": self.disk, "diskSizeGB": 256, "diskState": "Unattached", "timeCreated": "2027-01-15T06:00:00Z"},
+        ])
+
+    def write(self, name, value):
+        (self.d / name).write_text(json.dumps(value))
+
+    def run_cli(self, *args, env=None):
+        e = {"PATH": os.environ["PATH"], "HOME": str(self.d), "FAKE_DIR": str(self.d),
+             "COMPUTE_POOL_FILE": str(self.d / "pool.json"), "COMPUTE_POOL_NOW": str(NOW),
+             "COMPUTE_POOL_LOCK": str(self.d / "label.lock")}
+        e.update(env or {})
+        return subprocess.run([str(CLI), *args], check=False, capture_output=True, text=True, env=e, timeout=60)
+
+    def calls(self):
+        log = self.d / "calls.log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def destroy_calls(self):
+        return [c for c in self.calls() if "delete" in c]
+
+    def test_ls_lists_rental_groups_as_one_row_and_flags_strays(self):
+        p = self.run_cli("ls", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rows = {r["id"]: r for r in json.loads(p.stdout)["resources"]}
+        group = rows[az_id(self.rental)]
+        self.assertEqual((group["kind"], group["flag"], group["owner"], group["session"]),
+                         ("group", "EXPIRED", "camp-a", "abcdef12"))
+        # the VM is matched to its group although Azure upper-cased the group name in its id
+        self.assertEqual(group["what"], "resource group: vm Standard_NC24ads_A100_v4 Spot, disk 30 GiB")
+        self.assertNotIn(self.vm, rows)
+        self.assertEqual(rows[az_id("pool-camp-b-1")]["what"], "resource group: nothing billable")
+        self.assertEqual(rows[az_id("pool-camp-b-1")]["flag"], "")
+        stray = rows[self.stray]
+        self.assertEqual((stray["kind"], stray["flag"], stray["state"], stray["what"]),
+                         ("vm", "UNLABELLED", "VM deallocated", "vm Standard_D2as_v5"))
+        self.assertEqual((rows[self.ip]["kind"], rows[self.ip]["flag"]), ("ip", "EXPIRED"))
+        self.assertEqual((rows[self.disk]["what"], rows[self.disk]["flag"]), ("disk 256 GiB", ""))
+        self.assertEqual(rows[self.disk]["started"], NOW - 2 * 3600)
+        # the shared group, the network and the second rental's absent VM add no rows
+        self.assertEqual(len(rows), 5)
+        # one sign-in: the helper runs once, with --exec; az then lists four ways inside it
+        self.assertEqual([c for c in self.calls() if c[0] == "azure-helper"], [["azure-helper", "--exec"]])
+        self.assertEqual([c[1] for c in self.calls() if c[0] == "az"], ["group", "resource", "vm", "disk"])
+
+    def test_ls_read_failure_is_exit_1_with_the_rest_printed(self):
+        p = self.run_cli("ls", "--json", env={"FAKE_AZ_FAIL": "vms"})
+        self.assertEqual(p.returncode, 1)
+        out = json.loads(p.stdout)
+        self.assertTrue(any("no read access" in e for e in out["errors"]), out["errors"])
+        self.assertIn(self.ip, {r["id"] for r in out["resources"]})
+
+    def test_sweep_dry_run_deletes_nothing(self):
+        p = self.run_cli("sweep")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.destroy_calls(), [])
+        self.assertIn(f"would destroy: azure group {az_id(self.rental)}", p.stdout)
+        self.assertIn(f"left alone, no owner/expiry label: azure vm {self.stray}", p.stdout)
+
+    def test_sweep_apply_deletes_the_expired_group_whole_then_loose_resources(self):
+        p = self.run_cli("sweep", "--apply", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        destroys = self.destroy_calls()
+        self.assertEqual(destroys, [
+            ["azure-helper", "group", "delete", "--name", self.rental, "--yes", "--no-wait"],
+            ["azure-helper", "resource", "delete", "--ids", self.ip],
+        ])
+        flat = json.dumps(destroys)
+        for untouchable in (self.stray, self.disk, "pool-camp-b-1", self.vm):
+            self.assertNotIn(untouchable, flat)
+        calls = self.calls()
+        for destroy, rid in zip(destroys, (az_id(self.rental), self.ip)):
+            self.assertEqual(calls[calls.index(destroy) - 1], ["azure-helper", "tag", "list", "--resource-id", rid,
+                                                                 "-o", "json"])
+
+    def test_sweep_apply_keeps_what_was_renewed_or_gone_since_the_listing(self):
+        self.write("az_recheck.json", {
+            az_id(self.rental): {"pool-owner": "camp-a", "pool-expires": str(NOW + 3600)},
+            self.ip: None,
+        })
+        p = self.run_cli("sweep", "--apply", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.destroy_calls(), [])
+        kept = {r["id"]: r["result"] for r in json.loads(p.stdout)["skipped"]}
+        self.assertIn("relabelled", kept[az_id(self.rental)])
+        self.assertEqual(kept[self.ip], "gone before the delete")
+
+    def test_label_merges_owner_and_expiry_without_its_own_session(self):
+        p = self.run_cli("label", "azure", self.stray, "--owner", "camp-z", "--ttl", "2h",
+                         env={"CLAUDE_CODE_SESSION_ID": "ffffeeee-0000-4000-8000-000000000000"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.calls(), [["azure-helper", "tag", "update", "--resource-id", self.stray,
+                                         "--operation", "Merge", "--tags", "pool-owner=camp-z",
+                                         f"pool-expires={NOW + 7200}"]])
+
+    def test_stamp_prints_a_tagged_rental_group_and_spot_vm_flags(self):
+        p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "3h",
+                         env={"CLAUDE_CODE_SESSION_ID": "abcdef12-0000-4000-8000-000000000000"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        tags = f"--tags pool-owner=camp-a pool-expires={NOW + 3 * 3600} pool-session=abcdef12"
+        group = f"pool-camp-a-{NOW + 3 * 3600}"
+        self.assertIn(f"az group create --name {group} --location <region> {tags}", p.stdout)
+        self.assertIn(f"az vm create --resource-group {group} ... {tags} --priority Spot --eviction-policy Delete",
+                      p.stdout)
+        self.assertIn(f"az group delete --name {group} --yes --no-wait", p.stdout)
+        # what stamp writes, ls reads back
+        owner, expires = pool.parse_nebius_labels(dict(t.split("=") for t in tags.split()[1:]))
+        self.assertEqual((owner, expires), ("camp-a", NOW + 3 * 3600))
+
+    def test_prices_per_gpu_linux_spot_and_on_demand_in_the_venue_regions(self):
+        page2 = self.d / "prices2.json"
+        page2.write_text(json.dumps({"Items": [
+            az_price("Standard_NC48ads_A100_v4", " Spot", 1.357541),
+            az_price("Standard_NC24ads_A100_v4", " Spot", 0.5, region="westus"),
+        ], "NextPageLink": None}))
+        self.write("prices1.json", {"Items": [
+            az_price("Standard_NC24ads_A100_v4", " Spot", 0.67877),
+            az_price("Standard_NC24ads_A100_v4", " Spot", 0.88279, windows=True),
+            az_price("Standard_NC24ads_A100_v4", " Low Priority", 0.4),
+            az_price("Standard_NC24ads_A100_v4", "", 3.673),
+            az_price("Standard_NC24ads_A100_v9", " Spot", 0.1),
+        ], "NextPageLink": page2.as_uri()})
+        p = self.run_cli("prices", "--gpu", "A100", "--json",
+                         env={"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "prices1.json").as_uri()})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rows = [(r["tier"], r["gpu"].split()[0], r["usd_per_gpu_hour"], r["vcpus"], r["where"])
+                for r in json.loads(p.stdout)["rows"]]
+        self.assertEqual(rows, [
+            ("spot", "Standard_NC24ads_A100_v4", 0.6788, 24, "eastus"),
+            ("spot", "Standard_NC48ads_A100_v4", 0.6788, 48, "eastus"),
+            ("on-demand", "Standard_NC24ads_A100_v4", 3.673, 24, "eastus"),
+        ])
+
+    def test_prices_rate_limit_names_the_retry_and_exits_1(self):
+        p = self.run_cli("prices", "--gpu", "H100", "--json",
+                         env={"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "absent.json").as_uri()})
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("azure retail prices", json.dumps(json.loads(p.stdout)["errors"]))
+
+    def test_prices_for_a_family_azure_does_not_rent_reads_nothing(self):
+        p = self.run_cli("prices", "--gpu", "RTX4090", "--json",
+                         env={"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "absent.json").as_uri()})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["rows"], [])
+
+    def test_prices_url_names_every_size_of_the_family_and_each_region(self):
+        url = pool.azure_prices_url(pool.azure_sizes_for("a100", "a100"), ["eastus", "westus3"])
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["$filter"][0]
+        for size in ("Standard_NC24ads_A100_v4", "Standard_NC48ads_A100_v4", "Standard_NC96ads_A100_v4",
+                     "Standard_ND96asr_v4", "Standard_ND96amsr_A100_v4"):
+            self.assertIn(f"armSkuName eq '{size}'", query)
+        self.assertNotIn("H100", query)
+        self.assertIn("(armRegionName eq 'eastus' or armRegionName eq 'westus3')", query)
+        self.assertIn("priceType eq 'Consumption'", query)
 
 
 class Helpers(unittest.TestCase):

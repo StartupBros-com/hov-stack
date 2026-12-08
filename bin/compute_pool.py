@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """compute-pool -- one read-only view of every compute venue the fleet can spend on.
 
-Renting stays in each venue's own tool (`vastai`, the host's Nebius helper). This
-command answers the questions an agent has before and after a rental:
+Renting stays in each venue's own tool (`vastai`, the host's Nebius helper, `az` run
+as the agents' identity). This command answers the questions an agent has before and
+after a rental:
 
   status           every venue the host knows: whether an agent can use it today,
                    the tool that rents there, credit left and when it expires (live
@@ -12,8 +13,10 @@ command answers the questions an agent has before and after a rental:
                    owner and expiry written on it at create time; UNLABELLED and
                    EXPIRED rows are flagged
   prices           the cheapest live single-GPU offers on the wired venues (vast.ai
-                   on-demand and interruptible floor, Nebius preemptible spot), beside
-                   the credit held at each venue and the credit not yet spendable
+                   on-demand and interruptible floor, Nebius preemptible spot, Azure
+                   Spot and pay-as-you-go list prices per GPU, with the vCPUs each size
+                   takes from quota), beside the credit held at each venue and the
+                   credit not yet spendable
   stamp            the labels to add when creating a machine, for each venue:
                    compute-pool stamp --owner <campaign> --ttl 3h
   label            write owner and expiry onto a machine that was created without them
@@ -29,7 +32,10 @@ Shape: config/compute-pool.example.json.
 Labels. vast.ai takes one free-text label per instance; compute-pool writes
 "owner=<owner>;expires=<unix seconds>;.s-<session>". Nebius takes key=value labels on
 instances, disks and jobs; compute-pool writes pool-owner=<owner>, pool-expires=<unix
-seconds> and pool-session=<session>. An owner is lowercase letters, digits and "-" (a
+seconds> and pool-session=<session>. Azure carries the same three as tags, on a
+resource group made for the rental ("pool-<owner>-<expires>", listed and swept as one
+row with everything in it) or on a VM, disk, snapshot or public IP outside such a
+group. An owner is lowercase letters, digits and "-" (a
 campaign slug, or a session id). The session is the first 8 hex characters of the
 renting agent session's id (CLAUDE_CODE_SESSION_ID, else CODEX_COMPANION_SESSION_ID),
 left out when neither is set; `label` keeps the one already on the machine. Other tools
@@ -54,6 +60,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -73,7 +81,7 @@ SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "CODEX_COMPANION_SESSION_ID")
 NEBIUS_OWNER = "pool-owner"
 NEBIUS_EXPIRES = "pool-expires"
 NEBIUS_SESSION = "pool-session"
-ADAPTERS = ("vast", "nebius")
+ADAPTERS = ("vast", "nebius", "azure")
 STATES = ("wired", "granted", "applied", "paid", "off")
 CALL_TIMEOUT = int(os.environ.get("COMPUTE_POOL_CALL_TIMEOUT", "180"))
 LOCK_WAIT = float(os.environ.get("COMPUTE_POOL_LOCK_WAIT", "120"))
@@ -124,6 +132,9 @@ def load_pool():
             raise UsageError(f"{where}: adapter must be one of {', '.join(ADAPTERS)} or null")
         if adapter and not isinstance(v.get("tool"), str):
             raise UsageError(f"{where}: an adapter venue needs \"tool\" (the command that rents there)")
+        regions = v.get("regions")
+        if regions is not None and not (isinstance(regions, list) and all(isinstance(r, str) and r for r in regions)):
+            raise UsageError(f"{where}: \"regions\" is a list of region names, e.g. [\"eastus\"]")
         for c in v.get("credit", []) or []:
             if not isinstance(c, dict):
                 raise UsageError(f"{where}: credit entries are objects")
@@ -471,6 +482,142 @@ def nebius_label_cmd(venue, res_id, owner, expires, kind="instance"):
     return tool_argv(venue) + noun + ["update", "--id", res_id, "--labels-add", nebius_label_value(owner, expires)]
 
 
+# Azure: the venue's tool runs `az` as the agents' identity and takes `--exec CMD...` to run
+# CMD with `az` signed in. Owner, expiry and session are tags with the Nebius keys. A rental
+# goes in a resource group of its own carrying those tags (see `stamp`): deleting the group
+# takes the VM, its disks, NIC and public IP with it, which deleting the VM alone does not.
+AZURE_KINDS = {
+    "microsoft.compute/virtualmachines": "vm",
+    "microsoft.compute/virtualmachinescalesets": "vmss",
+    "microsoft.compute/disks": "disk",
+    "microsoft.compute/snapshots": "snapshot",
+    "microsoft.network/publicipaddresses": "ip",
+}
+
+
+def azure_dump():
+    """Runs inside `<tool> --exec`, with a signed-in `az` on PATH: one sign-in for the listing."""
+    out = {"errors": []}
+    for key, args in (("groups", ["group", "list"]), ("resources", ["resource", "list"]),
+                      ("vms", ["vm", "list", "-d"]), ("disks", ["disk", "list"])):
+        rc, stdout, stderr = run(["az"] + args + ["-o", "json", "--only-show-errors"], timeout=120)
+        if rc != 0:
+            out["errors"].append(f"{' '.join(args)}: {last_line(stderr) or f'exit {rc}'}")
+            out[key] = []
+            continue
+        try:
+            out[key] = json.loads(stdout or "[]") or []
+        except ValueError:
+            out["errors"].append(f"{' '.join(args)}: unreadable JSON")
+            out[key] = []
+    print(json.dumps(out))
+    return 0
+
+
+def _by_id(items):
+    # Azure spells one id in more than one case (resource group names come back upper-cased)
+    return {(i.get("id") or "").lower(): i for i in items or []}
+
+
+def _pool_tagged(tags):
+    tags = tags or {}
+    return NEBIUS_OWNER in tags or NEBIUS_EXPIRES in tags
+
+
+def _azure_what(kind, item, vm, disk):
+    if kind in ("vm", "vmss"):
+        size = ((vm or {}).get("hardwareProfile") or {}).get("vmSize") or (item.get("sku") or {}).get("name") or "?"
+        prio = (vm or {}).get("priority")
+        return f"{kind} {size}" + (f" {prio}" if prio and prio != "Regular" else "")
+    if kind == "disk":
+        size = (disk or {}).get("diskSizeGB")
+        return f"disk {size} GiB" if size else "disk"
+    return {"snapshot": "snapshot", "ip": "public IP"}.get(kind, kind)
+
+
+def azure_resources(venue):
+    argv = tool_argv(venue) + ["--exec", sys.executable, str(Path(__file__).resolve()), "_azure-dump"]
+    rc, out, err = run(argv)
+    if rc != 0:
+        raise RuntimeError(last_line(err) or f"exit {rc}")
+    try:
+        dump = parse_json(out)
+    except ValueError as exc:
+        raise RuntimeError(f"unexpected listing ({exc})")
+    vms, disks = _by_id(dump.get("vms")), _by_id(dump.get("disks"))
+    pool_groups = {(g.get("name") or "").lower(): g for g in dump.get("groups") or [] if _pool_tagged(g.get("tags"))}
+    inside = {name: [] for name in pool_groups}
+    found = []
+    for item in dump.get("resources") or []:
+        kind = AZURE_KINDS.get((item.get("type") or "").lower())
+        if not kind:
+            continue  # networks, NICs, security groups: no charge of their own
+        rid = item.get("id") or "?"
+        vm, disk = vms.get(rid.lower()), disks.get(rid.lower())
+        what = _azure_what(kind, item, vm, disk)
+        group = (item.get("resourceGroup") or "").lower()
+        if group in inside:
+            inside[group].append(what)
+            continue
+        state = ((vm or {}).get("powerState") or (disk or {}).get("diskState")
+                 or (item.get("provisioningState")) or "?")
+        owner, expires = parse_nebius_labels(item.get("tags"))
+        found.append({
+            "venue": venue["name"], "kind": kind, "id": rid, "where": item.get("location") or "?",
+            "what": what, "state": state, "usd_per_hour": None,
+            "started": _iso_to_ts((vm or disk or {}).get("timeCreated")),
+            "owner": owner, "expires": expires, "label": item.get("name"),
+            "session": parse_nebius_session(item.get("tags")), "idle_now": None,
+            "gpu_util": None, "cpu_util": None, "cpu_cores_effective": None,
+        })
+    for name, g in pool_groups.items():
+        owner, expires = parse_nebius_labels(g.get("tags"))
+        held = inside[name]
+        found.append({
+            "venue": venue["name"], "kind": "group", "id": g.get("id") or name, "where": g.get("location") or "?",
+            "what": "resource group: " + (", ".join(held) if held else "nothing billable"),
+            "state": ((g.get("properties") or {}).get("provisioningState")) or "?", "usd_per_hour": None,
+            "started": None, "owner": owner, "expires": expires, "label": g.get("name"),
+            "session": parse_nebius_session(g.get("tags")), "idle_now": None,
+            "gpu_util": None, "cpu_util": None, "cpu_cores_effective": None,
+        })
+    return found, dump.get("errors") or []
+
+
+def azure_current(venue, res):
+    """(owner, expires) as Azure holds the tags now; None when the group or resource is gone."""
+    rc, out, err = run(tool_argv(venue) + ["tag", "list", "--resource-id", res["id"], "-o", "json"])
+    if rc != 0:
+        text = f"{err or ''}{out or ''}"
+        if "ResourceNotFound" in text or "ResourceGroupNotFound" in text:
+            return None
+        raise RuntimeError(last_line(err) or f"exit {rc}")
+    try:
+        item = parse_json(out)
+    except ValueError as exc:
+        raise RuntimeError(f"unexpected tag output ({exc})")
+    return parse_nebius_labels(((item or {}).get("properties") or {}).get("tags"))
+
+
+def azure_destroy(venue, res):
+    if res["kind"] == "group":
+        # the group's contents go with it; --no-wait: a GPU VM takes minutes to delete
+        return run(tool_argv(venue) + ["group", "delete", "--name", res["label"], "--yes", "--no-wait"])
+    # waits, so a disk listed after its VM is detached by the time its own delete runs
+    return run(tool_argv(venue) + ["resource", "delete", "--ids", res["id"]], timeout=max(CALL_TIMEOUT, 900))
+
+
+def azure_tags(owner, expires, session=None):
+    tags = [f"{NEBIUS_OWNER}={owner}", f"{NEBIUS_EXPIRES}={expires}"]
+    return tags + ([f"{NEBIUS_SESSION}={session}"] if session else [])
+
+
+def azure_label_cmd(venue, res_id, owner, expires):
+    # Merge touches only the tags it names, so a pool-session already there stays
+    return tool_argv(venue) + ["tag", "update", "--resource-id", res_id, "--operation", "Merge",
+                               "--tags"] + azure_tags(owner, expires)
+
+
 
 # GPU families the fleet has rented, as vast.ai spells them in `search offers`
 # (spaces become "_" in a query). Anything else passes through as one vast name.
@@ -578,6 +725,108 @@ def nebius_prices(venue, token, limit):
     return picked[:limit], []
 
 
+# Azure GPU sizes: armSkuName -> (GPU model token, GPUs, vCPUs, GPU memory per GPU in GB),
+# from the Learn size pages (2026-12-08). Whole-GPU sizes only; the vCPUs are what the size
+# takes from the region's Spot (or family) quota, so a quota below that cannot start it.
+AZURE_SIZES = {
+    "Standard_NC24ads_A100_v4": ("a100", 1, 24, 80),
+    "Standard_NC48ads_A100_v4": ("a100", 2, 48, 80),
+    "Standard_NC96ads_A100_v4": ("a100", 4, 96, 80),
+    "Standard_ND96asr_v4": ("a100", 8, 96, 40),
+    "Standard_ND96amsr_A100_v4": ("a100", 8, 96, 80),
+    "Standard_NC40ads_H100_v5": ("h100", 1, 40, 94),
+    "Standard_NC80adis_H100_v5": ("h100", 2, 80, 94),
+    "Standard_ND96isr_H100_v5": ("h100", 8, 96, 80),
+    "Standard_ND96isr_H200_v5": ("h200", 8, 96, 141),
+    "Standard_ND96isr_MI300X_v5": ("mi300x", 8, 96, 192),
+    "Standard_NV36ads_A10_v5": ("a10", 1, 36, 24),
+    "Standard_NV72ads_A10_v5": ("a10", 2, 72, 24),
+    "Standard_NC4as_T4_v3": ("t4", 1, 4, 16),
+    "Standard_NC8as_T4_v3": ("t4", 1, 8, 16),
+    "Standard_NC16as_T4_v3": ("t4", 1, 16, 16),
+    "Standard_NC64as_T4_v3": ("t4", 4, 64, 16),
+    "Standard_NC6s_v3": ("v100", 1, 6, 16),
+    "Standard_NC12s_v3": ("v100", 2, 12, 16),
+    "Standard_NC24s_v3": ("v100", 4, 24, 16),
+}
+AZURE_PRICES_URL = "https://prices.azure.com/api/retail/prices"
+AZURE_PRICE_PAGES = 5
+
+
+def azure_sizes_for(key, token):
+    return sorted(s for s, (model, *_rest) in AZURE_SIZES.items() if model in (key, token))
+
+
+def azure_prices_url(sizes, regions):
+    """One filtered query per family: the Retail Prices API allows a handful of requests a
+    minute (x-ms-ratelimit-remaining-retailprices-requests read 9 on 2026-12-08)."""
+    clauses = ["serviceName eq 'Virtual Machines'", "priceType eq 'Consumption'",
+               "(" + " or ".join(f"armSkuName eq '{s}'" for s in sizes) + ")"]
+    if regions:
+        clauses.append("(" + " or ".join(f"armRegionName eq '{r}'" for r in regions) + ")")
+    return AZURE_PRICES_URL + "?" + urllib.parse.urlencode({"$filter": " and ".join(clauses)})
+
+
+def azure_prices(venue, key, token, limit):
+    sizes = azure_sizes_for(key, token)
+    if not sizes:
+        return [], []
+    regions = venue.get("regions") or []
+    url = os.environ.get("COMPUTE_POOL_AZURE_PRICES_URL") or azure_prices_url(sizes, regions)
+    items = []
+    for _ in range(AZURE_PRICE_PAGES):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "compute-pool/1", "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            wait = exc.headers.get("x-ms-ratelimit-retailprices-retry-after") if exc.headers else None
+            return [], [f"{venue['name']} retail prices: HTTP {exc.code}"
+                        + (f", retry after {wait} s" if wait else "")]
+        except (OSError, ValueError) as exc:
+            return [], [f"{venue['name']} retail prices: {exc}"]
+        items += data.get("Items") or []
+        url = data.get("NextPageLink")
+        if not url:
+            break
+    else:
+        narrow = "set the venue's \"regions\" to narrow the query"
+        return [], [f"{venue['name']} retail prices: more than {AZURE_PRICE_PAGES} pages; {narrow}"]
+    best = {}
+    for item in items:
+        size, sku = item.get("armSkuName"), item.get("skuName") or ""
+        if size not in sizes or "Windows" in (item.get("productName") or "") or sku.endswith("Low Priority"):
+            continue
+        if regions and item.get("armRegionName") not in regions:
+            continue
+        try:
+            price = float(item.get("retailPrice"))  # unrounded: it is divided by the GPU count next
+        except (TypeError, ValueError):
+            continue
+        if price <= 0:
+            continue
+        model, gpus, vcpus, mem = AZURE_SIZES[size]
+        tier = "spot" if sku.endswith(" Spot") else "on-demand"
+        row = {
+            "venue": venue["name"], "tier": tier, "usd_per_gpu_hour": round(price / gpus, 4),
+            "gpu": f"{size} ({gpus}x {model.upper()} {mem}GB, {vcpus} vCPU)", "where": item.get("armRegionName") or "",
+            "offer": None, "reliability": None, "vcpus": vcpus, "usd_per_vm_hour": round(price, 4),
+            "basis": ("list price per GPU hour, whole VM / GPUs; Linux; disk extra. "
+                      + ("Spot: needs the size's vCPUs free in the region's Spot quota (az vm list-usage); "
+                         "pass --max-price at or above the VM price" if tier == "spot" else
+                         "on-demand: needs the size's vCPUs free in its family quota")),
+        }
+        k = (tier, size, row["where"])
+        if k not in best or price < best[k]["usd_per_vm_hour"]:
+            best[k] = row
+    picked = []
+    for tier in ("spot", "on-demand"):
+        # at one price per GPU, the size that takes fewer vCPUs of quota first
+        rows = sorted((r for r in best.values() if r["tier"] == tier), key=lambda r: (r["usd_per_gpu_hour"], r["vcpus"]))
+        picked += rows[:limit]
+    return picked, []
+
+
 def credit_on_file(venue):
     out = []
     for c in venue.get("credit", []) or []:
@@ -597,8 +846,10 @@ def cmd_prices(args):
     for v in adapter_venues(venues, args.venue):
         if v["adapter"] == "vast":
             r, e = vast_prices(v, names, args.limit)
-        else:
+        elif v["adapter"] == "nebius":
             r, e = nebius_prices(v, token, args.limit)
+        else:
+            r, e = azure_prices(v, key, token, args.limit)
         rows += r
         errors += e
     wired = {v["name"] for v in adapter_venues(venues)}
@@ -723,7 +974,7 @@ def gather(venues, only=None):
             if v["adapter"] == "vast":
                 rows += vast_resources(v)
             else:
-                found, errs = nebius_resources(v)
+                found, errs = (nebius_resources if v["adapter"] == "nebius" else azure_resources)(v)
                 rows += found
                 errors += [f"{v['name']}: {e}" for e in errs]
         except RuntimeError as exc:
@@ -832,7 +1083,7 @@ def cmd_ls(args):
         print(f"{flag}{r['venue']} {r['kind']} {r['id']}  {r['where']}  {r['what']}  {r['state']}{busy}  {rate}  {age}  "
               f"owner {owner}{session}, {when}")
     if burn:
-        print(f"Known burn: ${burn:.2f}/h across rows with a rate (Nebius rows carry no rate).")
+        print(f"Known burn: ${burn:.2f}/h across rows with a rate (Nebius and Azure rows carry no rate).")
     if idle:
         print(f"Idle now: {idle} running vast rental(s) billing ${idle_burn:.2f}/h read GPU 0% and CPU under half "
               "of one core; vast's readings trail the machine by 20 to 150 s.")
@@ -849,7 +1100,9 @@ def cmd_stamp(args):
     lines = {"owner": owner, "expires": expires, "expires_utc": iso(expires), "session": session,
              "vast": f"--label '{vast_label(owner, expires, session)}'",
              "nebius": f"--labels {nebius_label_value(owner, expires, session)}",
-             "nebius_boot_disk": f"--boot-disk-managed-disk-labels {nebius_label_value(owner, expires, session)}"}
+             "nebius_boot_disk": f"--boot-disk-managed-disk-labels {nebius_label_value(owner, expires, session)}",
+             "azure_group": f"pool-{owner}-{expires}",
+             "azure_tags": "--tags " + " ".join(azure_tags(owner, expires, session))}
     if args.json:
         print(json.dumps(lines, indent=1))
         return 0
@@ -858,6 +1111,11 @@ def cmd_stamp(args):
     print(f"vastai create instance ... {lines['vast']}")
     print(f"nebius compute instance create ... {lines['nebius']} {lines['nebius_boot_disk']}")
     print(f"nebius ai job create ... {lines['nebius']}   (also pass --timeout {args.ttl})")
+    group = lines["azure_group"]
+    print(f"az group create --name {group} --location <region> {lines['azure_tags']}")
+    print(f"az vm create --resource-group {group} ... {lines['azure_tags']} --priority Spot --eviction-policy Delete "
+          "--max-price <USD/h ceiling> --os-disk-delete-option Delete --nic-delete-option Delete")
+    print(f"  when the job ends: az group delete --name {group} --yes --no-wait   (sweep deletes the group once expired)")
     if not adapter_venues(venues):
         print("(no wired venues in the venue file; the flags above are still valid)")
     return 0
@@ -884,8 +1142,10 @@ def cmd_label(args):
                 return 1
             session = parse_vast_session(inst.get("label"))
             argv = vast_label_cmd(venue, args.id, owner, expires, session)
-        else:
+        elif venue["adapter"] == "nebius":
             argv = nebius_label_cmd(venue, args.id, owner, expires, args.kind)
+        else:
+            argv = azure_label_cmd(venue, args.id, owner, expires)
         rc, out, err = run(argv)
     if rc != 0:
         print(f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}", file=sys.stderr)
@@ -900,20 +1160,22 @@ def cmd_sweep(args):
     rows, errors = gather(venues, args.venue)
     by_name = {v["name"]: v for v in venues}
     expired = [r for r in rows if r["flag"] == "EXPIRED"]
-    # instances and jobs before disks: a disk still attached to its instance cannot go first
-    expired.sort(key=lambda r: (r["kind"] == "disk", r["venue"], r["id"]))
+    # machines, jobs and Azure groups before disks, snapshots and IPs: a disk or IP still
+    # attached to its machine cannot go first
+    expired.sort(key=lambda r: (r["kind"] in ("disk", "snapshot", "ip"), r["venue"], r["id"]))
+    current_of = {"vast": vast_current, "nebius": nebius_current, "azure": azure_current}
+    destroy = {"vast": vast_destroy, "nebius": nebius_destroy, "azure": azure_destroy}
     unlabelled = [r for r in rows if r["flag"] == "UNLABELLED"]
     report = {"expired": expired, "unlabelled": unlabelled, "errors": errors, "destroyed": [], "skipped": [],
               "failed": []}
     if args.apply:
         for r in expired:
             v = by_name[r["venue"]]
-            vast = v["adapter"] == "vast"
             # The listing can be minutes old: delete only what is still labelled as listed
             # and still past its expiry, read again under the lock `label` takes.
             with label_lock():
                 try:
-                    current = vast_current(v, r) if vast else nebius_current(v, r)
+                    current = current_of[v["adapter"]](v, r)
                 except RuntimeError as exc:
                     report["failed"].append({**r, "result": f"re-check failed, not destroyed: {exc}"})
                     continue
@@ -924,7 +1186,7 @@ def cmd_sweep(args):
                     report["skipped"].append({**r, "result": "relabelled since the listing: owner "
                                               f"{current[0]}, expires {iso(current[1]) if current[1] else 'none'}"})
                     continue
-                rc, out, err = vast_destroy(v, r) if vast else nebius_destroy(v, r)
+                rc, out, err = destroy[v["adapter"]](v, r)
             (report["destroyed"] if rc == 0 else report["failed"]).append(
                 {**r, "result": "ok" if rc == 0 else (last_line(err) or last_line(out) or f"exit {rc}")})
     if args.json:
@@ -966,7 +1228,8 @@ def build_parser():
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_ls)
     s = sub.add_parser("prices", help="cheapest live offers for one GPU on the wired venues, beside the credit held")
-    s.add_argument("--gpu", required=True, help="H100, H200, B200, A100, L40S, RTX4090, RTX5090, or one vast gpu_name")
+    s.add_argument("--gpu", required=True, help="H100, H200, B200, A100, L40S, RTX4090, RTX5090, or one vast gpu_name "
+                   "(Azure also reads T4, A10, V100, MI300X)")
     s.add_argument("--venue")
     s.add_argument("--limit", type=int, default=3, help="offers per venue and tier (default 3)")
     s.add_argument("--json", action="store_true")
@@ -981,7 +1244,8 @@ def build_parser():
     s.add_argument("id")
     s.add_argument("--owner", required=True)
     s.add_argument("--ttl", required=True)
-    s.add_argument("--kind", choices=("instance", "disk"), default="instance", help="Nebius only")
+    s.add_argument("--kind", choices=("instance", "disk"), default="instance",
+                   help="Nebius only; an Azure id (group or resource) names its own kind")
     s.set_defaults(fn=cmd_label)
     s = sub.add_parser("sweep", help="resources past their own expiry label; --apply destroys them")
     s.add_argument("--venue")
@@ -995,6 +1259,8 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_nebius-dump"]:
         return nebius_dump(argv[1])
+    if argv[:1] == ["_azure-dump"]:
+        return azure_dump()
     args = build_parser().parse_args(argv)
     try:
         return args.fn(args)
