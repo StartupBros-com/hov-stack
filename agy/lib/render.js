@@ -738,8 +738,12 @@ function probeGuard(guardCmd, env) {
     timeout: 10000,
     env,
   });
-  if (res.error || res.status !== 0) {
-    return { ok: false, reason: `the ${GUARD_GROUP} hook did not exit cleanly for '{}'` };
+  // A fast hook can exit 0 before libuv finishes writing stdin, raising EPIPE
+  // on res.error even though the child succeeded and wrote valid JSON.
+  const realError = res.error && !(res.error.code === 'EPIPE' && res.status === 0);
+  if (realError || res.status !== 0) {
+    const detail = res.error ? (res.error.code || res.error.message) : `exit ${res.status}`;
+    return { ok: false, reason: `the ${GUARD_GROUP} hook did not exit cleanly for '{}' (${detail})` };
   }
   try {
     const parsed = JSON.parse((res.stdout || '').trim());
