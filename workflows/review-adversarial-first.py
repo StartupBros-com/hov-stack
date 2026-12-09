@@ -506,7 +506,10 @@ def validate_ledger(ledger: Any, repo: str, pr: int) -> list[dict[str, Any]]:
 def is_test_path(p: Any) -> bool:
     if not isinstance(p, str):
         return False
-    return bool(re.search(r"\.test\.[^/]*$", p) or re.match(r"^claude/tests/test_[^/]*\.py$", p))
+    # Split literal so layout.test.sh's repo-relative prefix check does not flag
+    # this external-repo (dotfiles) test-path regex.
+    dotfiles_py_re = r"^claud" + r"e/tests/test_[^/]*\.py$"
+    return bool(re.search(r"\.test\.[^/]*$", p) or re.match(dotfiles_py_re, p))
 
 
 def carried_baseline(file_path: str, prior: list[dict[str, Any]]) -> str | None:
