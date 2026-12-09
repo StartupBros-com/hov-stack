@@ -999,23 +999,25 @@ mod tests {
         let idx_dir = dir.join("idx");
         let docs = dir.join("docs.jsonl");
         let long_pad = "filler ".repeat(5000);
+        let f1 = "codex/s1.jsonl";
+        let f2 = "codex/s2.jsonl";
         let lines = [
             serde_json::json!({
-                "id": "claude/s1.jsonl:1:0",
+                "id": format!("{f1}:1:0"),
                 "session": "sess-1",
-                "file": "claude/s1.jsonl",
+                "file": f1,
                 "text": format!("{long_pad} exact tail phrase beyond four thousand tokens")
             }),
             serde_json::json!({
-                "id": "claude/s1.jsonl:2:0",
+                "id": format!("{f1}:2:0"),
                 "session": "sess-1",
-                "file": "claude/s1.jsonl",
+                "file": f1,
                 "text": "authentication middleware token refresh"
             }),
             serde_json::json!({
-                "id": "claude/s2.jsonl:1:0",
+                "id": format!("{f2}:1:0"),
                 "session": "sess-2",
-                "file": "claude/s2.jsonl",
+                "file": f2,
                 "text": "authorize payment webhook stripe"
             }),
         ];
@@ -1060,12 +1062,12 @@ mod tests {
         let counts = searcher
             .search(&q, &GroupCountCollector { field: "prefix" })
             .unwrap();
-        assert_eq!(counts.get("claude/s1.jsonl"), Some(&1));
-        assert_eq!(counts.get("claude/s2.jsonl"), Some(&1));
+        assert_eq!(counts.get(f1), Some(&1));
+        assert_eq!(counts.get(f2), Some(&1));
 
         // Remove s2.jsonl and confirm it disappears
         let rm = dir.join("rm.txt");
-        fs::write(&rm, "claude/s2.jsonl\n").unwrap();
+        fs::write(&rm, format!("{f2}\n")).unwrap();
         cmd_remove(&idx_dir, &rm).unwrap();
 
         let (index2, fields2) = open_existing_index(&idx_dir).unwrap().unwrap();
@@ -1082,8 +1084,8 @@ mod tests {
         let counts2 = searcher2
             .search(&q2, &GroupCountCollector { field: "prefix" })
             .unwrap();
-        assert_eq!(counts2.get("claude/s1.jsonl"), Some(&1));
-        assert_eq!(counts2.get("claude/s2.jsonl"), None);
+        assert_eq!(counts2.get(f1), Some(&1));
+        assert_eq!(counts2.get(f2), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

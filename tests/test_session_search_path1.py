@@ -200,8 +200,9 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
             calls.append(s)
             return orig_loads(s, *a, **kw)
 
+        ref = S.file_name("claude", f"{U1}.jsonl", 1) + ":24"
         with mock.patch.object(S.json, "loads", side_effect=counting_loads):
-            code, out, err = self.run_cli("show", f"claude/{U1}.jsonl:24", "--context", "1")
+            code, out, err = self.run_cli("show", ref, "--context", "1")
         self.assertEqual(code, 0, err)
         self.assertIn("> 24:0 user_prompt user", out)
         self.assertIn("valid target message 24", out)
