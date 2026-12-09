@@ -34,9 +34,12 @@ and `hooks/agy/agy-guard.sh` resolve cleanly. Under `--no-dcg` (or without
 `dcg` installed), those keys are not written.
 
 Personal preferences (`model`, `colorScheme`, `trustedWorkspaces`,
-`altScreenMode`, etc.) are never modified. After initial seeding, a base record
-at `${XDG_STATE_HOME:-~/.local/state}/hov-stack/agy-settings-base.json` lets
-later syncs respect any deliberate change you make in `/settings`.
+`altScreenMode`, etc.) are never modified. Public defaults also seed
+`statusLine` (`statusline-stack/agy-statusline.sh`), dynamic terminal `title`
+(`statusline-stack/agy-title.sh`), and `clearScrollbackOnResize: false`. After
+initial seeding, a base record at
+`${XDG_STATE_HOME:-~/.local/state}/hov-stack/agy-settings-base.json` lets later
+syncs respect any deliberate change you make in `/settings` or `/title`.
 
 ## Private host overlay (`<overlay>/agy/`)
 

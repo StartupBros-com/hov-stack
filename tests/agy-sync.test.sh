@@ -142,6 +142,12 @@ if (!Array.isArray(s.permissions?.allow) || !s.permissions.allow.includes("mcp(h
 if (!s.statusLine || s.statusLine.type !== "command" || !String(s.statusLine.command || "").includes("agy-statusline.sh")) {
   console.error("missing statusLine seed:", s.statusLine); process.exit(1);
 }
+if (!s.title || s.title.type !== "command" || !String(s.title.command || "").includes("agy-title.sh")) {
+  console.error("missing title seed:", s.title); process.exit(1);
+}
+if (s.clearScrollbackOnResize !== false) {
+  console.error("missing clearScrollbackOnResize=false seed:", s.clearScrollbackOnResize); process.exit(1);
+}
 const sk = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
 const hovEntry = sk.entries.find((e) => e.path.endsWith("/plugins/hov-stack/skills"));
 if (!hovEntry || JSON.stringify(hovEntry.exclude) !== JSON.stringify(["hov-setup", "verify-review"])) {

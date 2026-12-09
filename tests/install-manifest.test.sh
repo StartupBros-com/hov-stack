@@ -136,6 +136,32 @@ if grep -Fq "{ key = 'phys:Delete', mods = 'SHIFT', action = act.SendString '\\x
 else
   bad "tracked WezTerm config no longer maps Shift+Delete to forward word deletion"
 fi
+if grep -Fq "{ key = 'Enter', mods = 'ALT', action = act.DisableDefaultAssignment }," "$REPO/windows/wezterm.lua" \
+   && grep -Fq "{ key = '_', mods = 'CTRL', action = act.DisableDefaultAssignment }," "$REPO/windows/wezterm.lua" \
+   && grep -Fq "{ key = '-', mods = 'CTRL|SHIFT', action = act.DisableDefaultAssignment }," "$REPO/windows/wezterm.lua" \
+   && grep -Fq "{ key = 'v', mods = 'ALT', action = paste_clipboard_image_or_text() }," "$REPO/windows/wezterm.lua"; then
+  ok
+else
+  bad "tracked WezTerm config is missing agy keybinding / Alt+V clipboard integration"
+fi
+if grep -Fq "ScrollToPrompt" "$REPO/windows/wezterm.lua"; then
+  bad "tracked WezTerm config still intercepts Shift+Up/Down via ScrollToPrompt (blocks agy half-page scroll)"
+else
+  ok
+fi
+if grep -Fq "parse_agy_title" "$REPO/windows/wezterm.lua" \
+   && grep -Fq "wezterm.on('open-uri'" "$REPO/windows/wezterm.lua" \
+   && grep -Fq "wezterm.on('bell'" "$REPO/windows/wezterm.lua"; then
+  ok
+else
+  bad "tracked WezTerm config is missing agy title parsing, WSL open-uri, or bell toast integration"
+fi
+if grep -Fq "parse_pi_title" "$REPO/windows/wezterm.lua" \
+   || grep -Fq "agent_cmd('pi'" "$REPO/windows/wezterm.lua"; then
+  bad "tracked WezTerm config still carries retired Pi launcher/title references"
+else
+  ok
+fi
 # The Windows vast.ai shims stay hops into the WSL wrapper (dotfiles#1767 follow-up):
 # each runs `sh -c` inside WSL so $HOME resolves there and no user name is spelled;
 # the sh twins need MSYS_NO_PATHCONV or Git Bash rewrites /-leading arguments into
