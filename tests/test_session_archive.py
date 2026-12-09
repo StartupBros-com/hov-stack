@@ -313,6 +313,22 @@ class FollowedFilesTests(Case):
             ("codex", "2026/11/24/rollout-1.jsonl"),
         ])
 
+    def test_antigravity_follows_only_transcript_full_jsonl(self):
+        agy_root = os.path.join(self.tmp, "agy-brain")
+        os.makedirs(agy_root, exist_ok=True)
+        sid = "b7cb02d3-306f-4c66-b83c-2e71960b91b9"
+        for rel in (
+            f"{sid}/.system_generated/logs/transcript_full.jsonl",
+            f"{sid}/.system_generated/logs/transcript.jsonl",
+            f"{sid}/.system_generated/logs/chunks/transcript/00000000.jsonl",
+            f"{sid}/.system_generated/logs/chunks/transcript_full/00000000.jsonl",
+            f"{sid}/scratch/notes.jsonl",
+            "stray.jsonl",
+        ):
+            self.put(rel, b"x", root=agy_root)
+        keys = sorted(key for key, _, _ in A.walk(A.Root("antigravity", agy_root, 0)))
+        self.assertEqual(keys, [f"{sid}/.system_generated/logs/transcript_full.jsonl"])
+
 
 class SecondFolderTests(Case):
     """One session's file under more than one project folder (a worktree move, a resume elsewhere)."""
@@ -2167,7 +2183,8 @@ class CommandLineTests(Case):
                          [A.Root("extra", os.path.join(home, "some/where"), 2), A.Root("flat", "/srv/logs", 0)])
         self.assertEqual([(root.agent, os.path.relpath(root.path, home), root.depth) for root in A.parse_roots(None)],
                          [("claude", ".claude/projects", 1), ("codex", ".codex/sessions", 0),
-                          ("pi", ".pi/agent/sessions", 1), ("factory", ".factory/sessions", 1)])
+                          ("pi", ".pi/agent/sessions", 1), ("factory", ".factory/sessions", 1),
+                          ("antigravity", ".gemini/antigravity-cli/brain", 0)])
 
     def test_missing_zstd_is_exit_3_with_the_reason(self):
         empty = os.path.join(self.tmp, "no-tools")

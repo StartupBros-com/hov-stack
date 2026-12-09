@@ -144,6 +144,7 @@ DEFAULT_ROOTS = (
     ("codex", ".codex/sessions", 0),
     ("pi", ".pi/agent/sessions", 1),
     ("factory", ".factory/sessions", 1),
+    ("antigravity", ".gemini/antigravity-cli/brain", 0),
 )
 
 COUNTERS = ("scanned", "changed", "appended", "streams", "versions", "proved", "moved", "covered", "adopted",
@@ -215,6 +216,12 @@ def tail_hash(data: bytes) -> bytes:
 
 def followed(agent: str, parts: tuple) -> bool:
     """Is this file part of a session's record? `parts` is its path below the root."""
+    # Antigravity writes four .jsonl sets per conversation (transcript.jsonl,
+    # transcript_full.jsonl, chunks/transcript/*, chunks/transcript_full/*).
+    # Keep only transcript_full.jsonl so content is untruncated, tool args stay
+    # native JSON, and the archive never duplicates 4x.
+    if agent == "antigravity" or agent.startswith("antigravity-"):
+        return len(parts) == 4 and parts[1:] == (".system_generated", "logs", "transcript_full.jsonl")
     name = parts[-1]
     if name.endswith(".jsonl"):
         return True
