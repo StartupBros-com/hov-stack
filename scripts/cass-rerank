@@ -35,6 +35,11 @@ import sys
 import urllib.request
 
 CASS = os.environ.get("CASS_BIN", os.path.expanduser("~/.local/bin/cass"))
+SESSION_SEARCH = os.environ.get(
+    "SESSION_SEARCH_SCRIPT",
+    os.path.join(os.path.dirname(os.path.realpath(__file__)), "session-search.py"),
+)
+DEFAULT_BACKEND = os.environ.get("CASS_RERANK_BACKEND", "auto")
 ENDPOINT = os.environ.get("CASS_RERANK_ENDPOINT", "")
 DEFAULT_MODEL = os.environ.get("CASS_RERANK_MODEL", "local-rerank")
 KEY_FILE = os.path.expanduser("~/.config/cass-rerank/key")
@@ -123,6 +128,61 @@ def cass_search(query, n):
         raise ValueError("cass search hits must be objects; inspect native search output")
     return hits
 
+
+def session_search_index_dir():
+    xdg = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.environ.get("SESSION_SEARCH_DIR") or os.path.join(xdg, "session-search-fmt3")
+
+
+def resolve_lexical_backend(choice):
+    """Pick 'session-search' or 'cass'. In auto mode, use session-search when its index is
+    present and the caller did not explicitly pin CASS_BIN."""
+    if choice in ("session-search", "cass"):
+        return choice
+    if "CASS_BIN" in os.environ:
+        return "cass"
+    driver = os.path.join(session_search_index_dir(), "driver.sqlite3")
+    if os.path.isfile(SESSION_SEARCH) and os.path.isfile(driver):
+        return "session-search"
+    return "cass"
+
+
+def session_search_lexical(query, n):
+    timeout_ms = search_timeout_ms()
+    cap_s = timeout_ms / 1000 + SUBPROCESS_GRACE_S
+    cmd = [
+        sys.executable, "-I", SESSION_SEARCH,
+        "search", query, "--json", "--limit", str(n), "--timeout", str(timeout_ms),
+    ]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=cap_s)
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"session-search did not exit within {cap_s:g} seconds") from e
+    except OSError as e:
+        raise RuntimeError(f"cannot run session-search: {diagnostic(e)}") from e
+    if p.returncode != 0:
+        detail = diagnostic(p.stderr or p.stdout) or "no diagnostic output"
+        raise RuntimeError(f"session-search exited {p.returncode}: {detail}")
+    try:
+        payload = json.loads(p.stdout)
+    except json.JSONDecodeError as e:
+        raise ValueError("session-search returned malformed JSON") from e
+    if not isinstance(payload, dict) or not isinstance(payload.get("hits"), list):
+        raise ValueError("session-search response must contain a hits list")
+    out = []
+    for h in payload["hits"]:
+        if not isinstance(h, dict):
+            raise ValueError("session-search hits must be objects")
+        ref = h.get("ref") or ""
+        source_path = ref.rsplit(":", 1)[0] if ":" in ref else (h.get("file") or h.get("session") or "")
+        out.append({
+            **h,
+            "source_path": source_path,
+            "line_number": h.get("line"),
+            "snippet": h.get("snippet") or h.get("preview") or "",
+        })
+    return out
+
 def dedupe_by_source(hits, want):
     """Collapse hits to one per source conversation, keeping the best-ranked.
 
@@ -208,16 +268,19 @@ def main():
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     ap.add_argument("--require-rerank", action="store_true",
                     help="fail instead of returning lexical fallback when scoring fails")
+    ap.add_argument("--backend", choices=("auto", "session-search", "cass"), default=DEFAULT_BACKEND,
+                    help="lexical candidate backend (default auto: session-search when indexed, else cass)")
     a = ap.parse_args()
 
+    lexical = session_search_lexical if resolve_lexical_backend(a.backend) == "session-search" else cass_search
     try:
         if a.no_dedupe:
-            raw = cass_search(a.query, a.candidates)
+            raw = lexical(a.query, a.candidates)
             hits = raw
         else:
             # Over-fetch, then collapse: asking for exactly `candidates` and then
             # deduping would shrink the window rather than diversify it.
-            raw = cass_search(a.query, min(a.candidates * max(1, a.overfetch), 500))
+            raw = lexical(a.query, min(a.candidates * max(1, a.overfetch), 500))
             hits = dedupe_by_source(raw, a.candidates)
     except Exception as e:
         return fail("lexical retrieval failed", e, a.json)
