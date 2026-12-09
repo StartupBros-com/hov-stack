@@ -202,10 +202,12 @@ SKIP_TAGS = frozenset(
         "bash-stdout",
         "bash-stderr",
         "bash-input",
+        "ADDITIONAL_METADATA",
+        "USER_SETTINGS_CHANGE",
     }
 )
 # Tagged spans that hold what was asked: read first.
-LIFT_TAGS = ("command-args", "user_query", "task")
+LIFT_TAGS = ("command-args", "user_query", "task", "USER_REQUEST")
 
 
 def meaningful_lines(text: str) -> Iterator[str]:
