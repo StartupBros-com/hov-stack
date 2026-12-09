@@ -17,7 +17,8 @@
  *                          background-work tools (BACKGROUND_TOOLS)
  *   HOV_AGY_BYPASS=allow   adapter run: let BypassSandbox:true commands run after
  *                          dcg and git-guard judged them (default: deny)
- *   HOV_AGY_DEADLINE_MS    internal deadline, default 10000 (below hooks.json's 15 s)
+ *   HOV_AGY_DEADLINE_MS    internal deadline, default 10000 (well below the hook's
+ *                          30 s timeout in agy's hooks.json)
  */
 
 const fs = require('node:fs');
@@ -51,6 +52,8 @@ const PATH_KEYS = ['Path', 'TargetFile', 'AbsolutePath', 'FilePath', 'path', 'fi
 const BACKGROUND_TOOLS = new Set(['schedule', 'run_workflow', 'swarm', 'manage_swarm']);
 const READ_ONLY = /^(read|view|list|grep|find|search|codebase)/i;
 const WRITE_ISH = /(replace|edit|write|delete|create|move|rename|remove|patch|save|append|insert|mkdir|copy)/i;
+// No READ_ONLY name is run_command, a BACKGROUND_TOOLS name or an MCP tool, so this answer never skips a rule.
+const isReadOnlyName = (name) => READ_ONLY.test(name) && !WRITE_ISH.test(name);
 
 /** The user's home as an absolute path, or null when neither $HOME nor the passwd entry gives one. */
 function homeDir() {
@@ -131,7 +134,17 @@ function isProtected(p, cwd, home) {
   return false;
 }
 
-function gitGuardVerdict(command, cwd, sessionId) {
+// Claude Code's Bash guards, run on agy's run_command in this order. Each exports run(rawInput),
+// which takes a Claude-shaped PreToolUse payload and returns either that payload unchanged (no
+// opinion) or a hookSpecificOutput decision. whatsapp-guard also runs the Discord and Resend
+// write guards (the message sends); runner-guard stops CI-runner restarts and process-group kills.
+const BASH_GUARDS = ['git-guard', 'whatsapp-guard', 'runner-guard'];
+
+/**
+ * The first deny or ask any Bash guard gives, translated for agy. An ask becomes force_ask in
+ * the operator's own sessions and deny in adapter runs, where nobody is at agy's prompt.
+ */
+function bashGuardVerdict(command, cwd, sessionId) {
   const raw = JSON.stringify({
     hook_event_name: 'PreToolUse',
     tool_name: 'Bash',
@@ -139,15 +152,17 @@ function gitGuardVerdict(command, cwd, sessionId) {
     cwd,
     session_id: sessionId,
   });
-  const out = require('../PreToolUse/git-guard.js').run(raw);
-  if (typeof out !== 'string' || out === raw) return null;
-  let parsed;
-  try { parsed = JSON.parse(out); } catch (_) { return null; }
-  const h = parsed && parsed.hookSpecificOutput;
-  if (!h) return null;
-  const reason = h.permissionDecisionReason || 'git-guard';
-  if (h.permissionDecision === 'deny') return { decision: 'deny', reason };
-  if (h.permissionDecision === 'ask') return { decision: 'force_ask', reason };
+  for (const name of BASH_GUARDS) {
+    const out = require('../PreToolUse/' + name + '.js').run(raw);
+    if (typeof out !== 'string' || out === raw) continue;
+    let parsed;
+    try { parsed = JSON.parse(out); } catch (_) { continue; }
+    const h = parsed && parsed.hookSpecificOutput;
+    if (!h) continue;
+    const reason = h.permissionDecisionReason || name;
+    if (h.permissionDecision === 'deny') return { decision: 'deny', reason };
+    if (h.permissionDecision === 'ask') return { decision: adapter() ? 'deny' : 'force_ask', reason };
+  }
   return null;
 }
 
@@ -165,20 +180,40 @@ function evaluate(input) {
     };
   }
 
+  // agy reaches an MCP tool through call_mcp_tool (lazy) or as mcp_<server>_<tool> (eager).
+  const hovTool = /^mcp_hov_/i.test(tc.name)
+    || (tc.name === 'call_mcp_tool' && String(args.ServerName || '').toLowerCase() === 'hov');
+  if (inAdapter && hovTool) {
+    return {
+      decision: 'deny',
+      reason: 'The hov mailbox tools belong to hand-typed agy sessions (address agy). This run answers a Claude Code session through HoV Router, so reading or sending here would take mail meant for them.',
+    };
+  }
+
   if (tc.name === 'run_command') {
     if (typeof args.CommandLine !== 'string') return fallbackDecision();
-    const v = gitGuardVerdict(args.CommandLine, cwd, input.conversationId);
+    const v = bashGuardVerdict(args.CommandLine, cwd, input.conversationId);
     if (v) return v;
-    if (inAdapter && args.BypassSandbox === true && process.env.HOV_AGY_BYPASS !== 'allow') {
-      return {
-        decision: 'deny',
-        reason: 'Sandbox bypass refused in adapter runs: the command was blocked by agy\'s sandbox and may not run outside it. Set HOV_AGY_BYPASS=allow to permit bypasses after dcg and git-guard.',
-      };
+    if (args.BypassSandbox === true) {
+      if (!inAdapter) {
+        // agy retries a command its sandbox blocked with BypassSandbox:true, unprompted in auto
+        // mode; the operator sees that retry before it runs outside the sandbox.
+        return {
+          decision: 'force_ask',
+          reason: 'This command asks to run outside agy\'s sandbox (BypassSandbox), usually after the sandbox blocked it.',
+        };
+      }
+      if (process.env.HOV_AGY_BYPASS !== 'allow') {
+        return {
+          decision: 'deny',
+          reason: 'Sandbox bypass refused in adapter runs: the command was blocked by agy\'s sandbox and may not run outside it. Set HOV_AGY_BYPASS=allow to permit bypasses after dcg and the guards.',
+        };
+      }
     }
     return { decision: 'allow' };
   }
 
-  if (READ_ONLY.test(tc.name) && !WRITE_ISH.test(tc.name)) return { decision: 'allow' };
+  if (isReadOnlyName(tc.name)) return { decision: 'allow' };
   const home = homeDir();
   const writeIsh = WRITE_ISH.test(tc.name);
   let raw = [];
@@ -243,6 +278,12 @@ if (process.argv[2] === '--worker') {
   process.stdin.on('data', (d) => { buf += d; });
   process.stdin.on('error', () => emit(fallbackDecision()));
   process.stdin.on('end', () => {
+    // A read-only tool name is decided here from the name alone (no file system, no git), the
+    // same answer evaluate() gives, without paying for a second node process on every read.
+    try {
+      const tc = JSON.parse(buf).toolCall;
+      if (tc && typeof tc.name === 'string' && isReadOnlyName(tc.name)) return emit({ decision: 'allow' });
+    } catch (_) { /* the worker decides */ }
     try {
       const child = require('node:child_process').spawn(process.execPath, [__filename, '--worker'], { stdio: ['pipe', 'pipe', 'ignore'] });
       let out = '';

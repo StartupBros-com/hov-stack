@@ -3495,7 +3495,7 @@ def cmd_ask(a: argparse.Namespace) -> int:
 # stdio (newline-delimited JSON-RPC 2.0, MCP 2025-06-18) that exposes whoami/inbox/send/thread/search/ls as
 # tools: the agent pulls its own mail. `hov notify` is the push half: an OMP extension runs it at its delivery checkpoints
 # and prints what it returns into the run as a custom message, and a Codex UserPromptSubmit hook runs it with
-# --codex-hook at each prompt (0.1.23; notify_codex_hook). It is count-only, always; a body crosses into an
+# --codex-hook at each prompt (0.1.23; notify_codex_hook), and an agy PreInvocation hook runs it with --agy-hook (notify_agy_hook). It is count-only, always; a body crosses into an
 # agent's context only when that agent asks for it with the inbox tool. Both share `pending_for` and `deliver`
 # with the hook, so the frame, the once-per-session record and the log line are the same three ways in.
 
@@ -3513,6 +3513,8 @@ def cmd_notify(a: argparse.Namespace) -> int:
     """
     if getattr(a, "codex_hook", False):
         return notify_codex_hook(a)
+    if getattr(a, "agy_hook", False):
+        return notify_agy_hook(a)
     sid = a.session
     if not sid:
         print("hov notify: --session ID is required (the agent's own session or process id; or set HOV_SESSION_ID)", file=sys.stderr)
@@ -3568,21 +3570,62 @@ def notify_codex_hook(a: argparse.Namespace) -> int:
         a.session = payload["session_id"]
     if a.event == "notify":
         a.event = CODEX_HOOK_EVENT
-    a.codex_hook, a.json = False, False
+    text = notify_hook_text(a, "codex-hook")
+    if text.startswith("<"):
+        sys.stdout.write(text)
+    return 0
+
+
+AGY_HOOK_EVENT = "agy-invocation"
+
+
+def notify_agy_hook(a: argparse.Namespace) -> int:
+    """`hov notify --agy-hook`: what an Antigravity CLI (agy) `PreInvocation` hook runs.
+
+    agy runs the hook before every model call with a JSON object on stdin (`invocationNum`, 0 for the first call
+    of a turn, and `conversationId` among the fields) and reads stdout as JSON: `{"injectSteps": [{"systemMessage":
+    {"systemMessage": TEXT}}]}` adds a message to the conversation, empty stdout changes nothing. Injected
+    messages stay in the conversation, so this injects only what the session was not handed yet (the deliveries
+    table makes that once per message). Only invocation 0 looks at the mailbox: the later calls of a turn return
+    before it opens, so a many-call turn pays nothing. It exits 0 and prints nothing on any failure, with one line
+    in hov.log: a mail notice is never worth holding up a turn. In a HoV Router adapter run (HOV_AGY_ADAPTER=1)
+    agy answers a Claude Code session, which has its own mailbox, so the hook prints nothing there.
+    """
+    try:
+        raw = "" if sys.stdin is None or sys.stdin.isatty() else sys.stdin.read(CODEX_HOOK_STDIN_CAP)
+        payload = json.loads(raw) if raw.strip() else {}
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        payload = {}
+    if not isinstance(payload, dict) or os.environ.get("HOV_AGY_ADAPTER") == "1":
+        return 0
+    num = payload.get("invocationNum", 0)
+    if isinstance(num, bool) or not isinstance(num, int) or num != 0:
+        return 0
+    if not a.session and isinstance(payload.get("conversationId"), str):
+        a.session = payload["conversationId"]
+    if a.event == "notify":
+        a.event = AGY_HOOK_EVENT
+    text = notify_hook_text(a, "agy-hook")
+    if text.startswith("<"):
+        print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text.rstrip("\n")}}]}))
+    return 0
+
+
+def notify_hook_text(a: argparse.Namespace, label: str) -> str:
+    """Run notify's count path for a hook mode and return what it printed ('' on any failure, with one hov.log line)."""
+    a.codex_hook, a.agy_hook, a.json = False, False, False
     out, err = io.StringIO(), io.StringIO()
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = cmd_notify(a)
-    except Exception as e:  # a hook that fails says so in the log and never to the prompt
+    except Exception as e:  # a hook that fails says so in the log and never to the session
         rc = 1
         err.write(f"{type(e).__name__}: {e}")
-    text = out.getvalue()
-    if rc == 0 and text.startswith("<"):
-        sys.stdout.write(text)
-    elif rc != 0:
-        said = (err.getvalue().strip().splitlines() or [""])[-1]
-        log(f"notify codex-hook printed nothing: exit {rc}: {said[:200]}")
-    return 0
+    if rc == 0:
+        return out.getvalue()
+    said = (err.getvalue().strip().splitlines() or [""])[-1]
+    log(f"notify {label} printed nothing: exit {rc}: {said[:200]}")
+    return ""
 
 
 MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -4732,13 +4775,15 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--role", choices=("leaf", "hub"), default="leaf")
     r.set_defaults(fn=cmd_relay)
 
-    n = sub.add_parser("notify", help="count-only delivery for an agent without a Claude Code hook (what the OMP extension runs at delivery checkpoints, and a Codex hook runs with --codex-hook)")
+    n = sub.add_parser("notify", help="count-only delivery for an agent without a Claude Code hook (what the OMP extension runs at delivery checkpoints, a Codex hook runs with --codex-hook, and an agy PreInvocation hook runs with --agy-hook)")
     n.add_argument("--as", dest="as_name", default=None, help="this agent's mail name (or HOV_AS); required")
     n.add_argument("--session", default=os.environ.get("HOV_SESSION_ID") or None, help="the agent's own session id; each message is handed to a session once (default: $HOV_SESSION_ID)")
     n.add_argument("--event", default="notify", help="recorded with the delivery (default: notify)")
     n.add_argument("--json", action="store_true")
     n.add_argument("--codex-hook", action="store_true",
                    help="run as a Codex UserPromptSubmit hook: the session id comes from the hook's JSON on stdin, the count block or nothing is printed, and the exit is 0 on every failure (see the README)")
+    n.add_argument("--agy-hook", action="store_true",
+                   help="run as an Antigravity CLI (agy) PreInvocation hook: the session id comes from the hook's JSON on stdin, only invocation 0 of a turn looks at the mailbox, a JSON injectSteps line or nothing is printed, and the exit is 0 on every failure (see the README)")
     n.set_defaults(fn=cmd_notify)
 
     m = sub.add_parser("mcp", help="MCP server on stdio exposing the mailbox as tools (for Codex, OMP and any MCP client)")
