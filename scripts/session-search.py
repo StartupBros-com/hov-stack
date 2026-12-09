@@ -512,11 +512,70 @@ def pi_docs(record: dict) -> Iterator[tuple]:
             yield role, kind, text
 
 
+AGY_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+AGY_META_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>",
+    re.DOTALL,
+)
+
+
+def _unwrap_agy_user_input(text: str) -> str:
+    """Extract the human request from Antigravity's <USER_REQUEST> wrapper so card titles
+    and snippets show the real prompt instead of literal '<USER_REQUEST>'."""
+    m = AGY_USER_REQ_RE.search(text)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    return AGY_META_RE.sub("", text).strip()
+
+
+def antigravity_docs(record: dict) -> Iterator[tuple[str, str, str]]:
+    """Docs for one Antigravity CLI (agy) transcript_full.jsonl step."""
+    rtype = record.get("type")
+    if rtype == "USER_INPUT":
+        raw = record.get("content")
+        if isinstance(raw, str):
+            text = _unwrap_agy_user_input(raw)
+            if text:
+                yield "user", "user_prompt", text
+    elif rtype == "PLANNER_RESPONSE":
+        thinking = record.get("thinking")
+        if isinstance(thinking, str) and thinking.strip():
+            yield "assistant", "thinking", thinking
+        content = record.get("content")
+        if isinstance(content, str) and content.strip():
+            yield "assistant", "assistant_text", content
+        tool_calls = record.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                name = tc.get("name") or ""
+                text = (
+                    (f"{name} " if name else "")
+                    + json.dumps(tc.get("args"), ensure_ascii=False)
+                )
+                if text.strip():
+                    yield "assistant", "tool_input", text
+    elif rtype == "GENERIC":
+        parts = [
+            p
+            for p in (record.get("content"), record.get("error"))
+            if isinstance(p, str) and p.strip()
+        ]
+        if parts:
+            yield "tool", "tool_output", "\n".join(parts)
+    elif rtype == "ERROR_MESSAGE":
+        err = record.get("error") or record.get("content")
+        if isinstance(err, str) and err.strip():
+            yield "tool", "tool_output", err
+
+
 PARSERS = {
     "claude": claude_docs,
     "codex": codex_docs,
     "pi": pi_docs,
     "factory": factory_docs,
+    "antigravity": antigravity_docs,
 }
 
 # A search echo is a tool call that runs one of these, or that call's result. A program that reads the
@@ -602,7 +661,7 @@ def call_command(value) -> str | None:
             return None
     if not isinstance(value, dict):
         return None
-    command = value.get("command", value.get("cmd"))
+    command = value.get("command", value.get("cmd", value.get("CommandLine")))
     if isinstance(command, list) and all(isinstance(w, str) for w in command):
         if (
             len(command) >= 3
@@ -621,6 +680,32 @@ def doc_links(agent: str, record: dict) -> list[tuple]:
     block it came from whatever the parser skips."""
     base = base_agent(agent)
     parse = PARSERS[base]
+    if base == "antigravity":
+        out = []
+        if record.get("type") == "PLANNER_RESPONSE":
+            thinking = record.get("thinking")
+            if isinstance(thinking, str) and thinking.strip():
+                out.append(("thinking", None, None, False))
+            content = record.get("content")
+            if isinstance(content, str) and content.strip():
+                out.append(("assistant_text", None, None, False))
+            tool_calls = record.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    name = tc.get("name") or ""
+                    text = (
+                        (f"{name} " if name else "")
+                        + json.dumps(tc.get("args"), ensure_ascii=False)
+                    )
+                    if text.strip():
+                        command = call_command(tc.get("args"))
+                        out.append(("tool_input", None, None, bool(command and runs_search(command))))
+            return out
+        for _role, kind, _text in parse(record):
+            out.append((kind, None, None, False))
+        return out
     if base == "codex":
         payload = record.get("payload")
         payload = payload if isinstance(payload, dict) else {}
@@ -697,11 +782,12 @@ def parse_ts(value) -> int:
 
 def indexed(agent: str, key: str) -> bool:
     """Is this stream a transcript the index reads?"""
-    return (
-        base_agent(agent) in PARSERS
-        and key.endswith(".jsonl")
-        and key.rsplit("/", 1)[-1] != "journal.jsonl"
-    )
+    base = base_agent(agent)
+    if base not in PARSERS:
+        return False
+    if base == "antigravity":
+        return key.endswith("/.system_generated/logs/transcript_full.jsonl")
+    return key.endswith(".jsonl") and key.rsplit("/", 1)[-1] != "journal.jsonl"
 
 
 def session_of(agent: str, key: str) -> str:
@@ -1383,7 +1469,7 @@ class Indexer:
             return
         if not isinstance(record, dict):
             return
-        ts = parse_ts(record.get("timestamp")) or cursor.last_ts
+        ts = parse_ts(record.get("timestamp") or record.get("created_at")) or cursor.last_ts
         cursor.last_ts = ts or cursor.last_ts
         if ts and not cursor.first_ts:
             cursor.first_ts = ts
@@ -1844,7 +1930,11 @@ class Filter:
         self.since, self.until = time_bounds(args)
         self.sessions = read_sessions(getattr(args, "sessions_from", None))
         self.exclude = set(getattr(args, "exclude_session", None) or ())
-        own = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
+        own = (
+            os.environ.get("CLAUDE_CODE_SESSION_ID")
+            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            or ""
+        ).strip()
         self.own = (
             own
             if own
@@ -3109,7 +3199,7 @@ def show(
                     continue
                 if not isinstance(record, dict):
                     continue
-                last_ts = parse_ts(record.get("timestamp")) or last_ts
+                last_ts = parse_ts(record.get("timestamp") or record.get("created_at")) or last_ts
                 if number < low:
                     continue
                 for block, (role, kind, text) in enumerate(
@@ -3412,6 +3502,9 @@ AGENT_ALIASES = {
     "pi_agent": "pi",
     "pi-agent": "pi",
     "droid": "factory",
+    "agy": "antigravity",
+    "antigravity-cli": "antigravity",
+    "antigravity_cli": "antigravity",
 }
 # Flags asking for what this tool does not have: the search runs and names them as having no effect.
 NO_EFFECT_FLAGS = (

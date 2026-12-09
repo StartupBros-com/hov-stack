@@ -139,6 +139,9 @@ if (s.toolPermission !== "always-proceed" || s.allowNonWorkspaceAccess !== true 
 if (!Array.isArray(s.permissions?.allow) || !s.permissions.allow.includes("mcp(hov/*)")) {
   console.error("missing mcp(hov/*):", s.permissions); process.exit(1);
 }
+if (!s.statusLine || s.statusLine.type !== "command" || !String(s.statusLine.command || "").includes("agy-statusline.sh")) {
+  console.error("missing statusLine seed:", s.statusLine); process.exit(1);
+}
 const sk = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
 const hovEntry = sk.entries.find((e) => e.path.endsWith("/plugins/hov-stack/skills"));
 if (!hovEntry || JSON.stringify(hovEntry.exclude) !== JSON.stringify(["hov-setup", "verify-review"])) {
@@ -230,7 +233,12 @@ const fs = require("fs");
 const h = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
 if (h.dcg) { console.error("dcg unexpectedly added"); process.exit(1); }
 if (!h["hov-stack-guard"]) { console.error("guard missing"); process.exit(1); }
-if (fs.existsSync(process.argv[2])) { console.error("settings.json unexpectedly seeded without dcg"); process.exit(1); }
+if (fs.existsSync(process.argv[2])) {
+  const s = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+  for (const k of ["toolPermission", "allowNonWorkspaceAccess", "artifactReviewPolicy"]) {
+    if (k in s) { console.error("autonomy key unexpectedly seeded without dcg:", k, s); process.exit(1); }
+  }
+}
 ' "$H/home/.gemini/config/hooks.json" "$H/home/.gemini/antigravity-cli/settings.json" \
   && ok || bad "unguarded no-dcg safety gate"
 

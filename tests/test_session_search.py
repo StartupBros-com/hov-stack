@@ -220,7 +220,7 @@ class Case(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="session-search-test-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.sources = {}
-        for agent in ("claude", "codex", "pi", "factory"):
+        for agent in ("claude", "codex", "pi", "factory", "antigravity"):
             self.sources[agent] = os.path.join(self.tmp, agent)
             os.makedirs(self.sources[agent])
         self.roots = [
@@ -228,12 +228,13 @@ class Case(unittest.TestCase):
             A.Root("codex", self.sources["codex"], 0),
             A.Root("pi", self.sources["pi"], 1),
             A.Root("factory", self.sources["factory"], 1),
+            A.Root("antigravity", self.sources["antigravity"], 0),
         ]
         self.store = os.path.join(self.tmp, "store")
         self.index_dir = os.path.join(self.tmp, "index")
         self.clock = 1_700_000_000_000_000_000
-        # The same environment locally as in CI: a Claude Code shell names its own session, which search leaves out.
-        env = mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""})
+        # The same environment locally as in CI: an agent shell names its own session, which search filters.
+        env = mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "", "ANTIGRAVITY_CONVERSATION_ID": ""})
         env.start()
         self.addCleanup(env.stop)
         if self.backend is None:
@@ -1503,6 +1504,19 @@ class EchoRuleTests(unittest.TestCase):
             ],
             "assistant",
         )
+        agy_call = {
+            "type": "PLANNER_RESPONSE",
+            "thinking": "check prior sessions",
+            "content": "running search",
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "session-search.py search x"}},
+                {"name": "read_file", "args": {"Path": "/tmp/a.txt"}},
+            ],
+        }
+        agy_user = {
+            "type": "USER_INPUT",
+            "content": "<USER_REQUEST>\nFix the router\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>",
+        }
         for agent, record, links in (
             ("codex", codex_call, [("tool_input", "c1", None, True)]),
             ("codex", codex_output, [("tool_output", None, "c1", False)]),
@@ -1514,6 +1528,17 @@ class EchoRuleTests(unittest.TestCase):
             ("pi", pi_result, [("tool_output", None, "p1", False)]),
             ("factory", factory_call, [("tool_input", "f1", None, False)]),
             ("claude", claude_call, [("tool_input", "t9", None, True)]),
+            (
+                "antigravity",
+                agy_call,
+                [
+                    ("thinking", None, None, False),
+                    ("assistant_text", None, None, False),
+                    ("tool_input", None, None, True),
+                    ("tool_input", None, None, False),
+                ],
+            ),
+            ("antigravity", agy_user, [("user_prompt", None, None, False)]),
         ):
             self.assertEqual(S.doc_links(agent, record), links, (agent, record))
             self.assertEqual(
@@ -4120,8 +4145,84 @@ class SearchTests(Case):
                 self.assertEqual(got, self.cli("search", "heron", "--json", "--agent", ours))
                 self.assertTrue(json.loads(got[1])["hits"])
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
-            S.main(["search", "heron", "--agent", "antigravity"])
+            S.main(["search", "heron", "--agent", "unknown_agent"])
         self.assertIn("invalid choice", err.getvalue())
+
+    def test_antigravity_end_to_end_index_search_alias_title_and_show(self):
+        sid = "11111111-2222-3333-4444-555555555555"
+        key = f"{sid}/.system_generated/logs/transcript_full.jsonl"
+        recs = [
+            {
+                "type": "USER_INPUT",
+                "created_at": "2026-12-09T07:06:17Z",
+                "content": (
+                    "<USER_REQUEST>\nUnify antigravity zebraforge hooks cleanly\n</USER_REQUEST>\n"
+                    "<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>"
+                ),
+            },
+            {
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-09T07:06:20Z",
+                "thinking": "Inspect zebraforge hook schema first",
+                "content": "Checking zebraforge layout now.",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "session-search.py search zebraforge"}}
+                ],
+            },
+            {
+                "type": "GENERIC",
+                "created_at": "2026-12-09T07:06:25Z",
+                "content": "Command exited with code 0\nzebraforge verified",
+            },
+        ]
+        self.put(key, b"".join((json.dumps(r) + "\n").encode() for r in recs), agent="antigravity")
+        # Truncated twin must not be archived or indexed.
+        self.put(
+            f"{sid}/.system_generated/logs/transcript.jsonl",
+            (json.dumps({"type": "USER_INPUT", "created_at": "2026-12-09T07:06:17Z", "content": "zebraforge truncated"}) + "\n").encode(),
+            agent="antigravity",
+        )
+        self.capture()
+        self.assertEqual(self.cli("index")[0], 0)
+        rc, out, _ = self.cli("search", "zebraforge", "--json", "--agent", "agy", "--since", "2026-12-09")
+        self.assertEqual(rc, 0)
+        hits = json.loads(out)["hits"]
+        self.assertTrue(hits)
+        self.assertTrue(all(h["agent"] == "antigravity" for h in hits))
+        self.assertTrue(all(h["session"] == sid for h in hits))
+        self.assertTrue(all(h["stream"].endswith("transcript_full.jsonl") for h in hits))
+        # Card title unwraps <USER_REQUEST> rather than showing literal tag.
+        titles = {h.get("title") for h in hits if h.get("title")}
+        self.assertTrue(any("Unify antigravity zebraforge hooks cleanly" in t for t in titles), titles)
+        self.assertFalse(any("<USER_REQUEST>" in t for t in titles), titles)
+        # Same hits via canonical --agent antigravity.
+        self.assertEqual(
+            self.cli("search", "zebraforge", "--json", "--agent", "agy"),
+            self.cli("search", "zebraforge", "--json", "--agent", "antigravity"),
+        )
+        # `show` renders created_at timestamp cleanly.
+        rc_show, show_out, _ = self.cli("show", hits[0]["ref"])
+        self.assertEqual(rc_show, 0)
+        self.assertIn("2026-12-09T07:06:", show_out)
+        # Own-session echo suppression honors ANTIGRAVITY_CONVERSATION_ID.
+        old_cc = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+        old_agy = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = sid
+        try:
+            rc_echo, echo_out, _ = self.cli("search", "zebraforge", "--json", "--agent", "agy")
+            self.assertEqual(rc_echo, 0)
+            echo_hits = json.loads(echo_out)["hits"]
+            self.assertFalse(
+                any(h["kind"] == "tool_input" and "session-search.py" in h["preview"] for h in echo_hits),
+                echo_hits,
+            )
+        finally:
+            if old_cc is not None:
+                os.environ["CLAUDE_CODE_SESSION_ID"] = old_cc
+            if old_agy is None:
+                os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+            else:
+                os.environ["ANTIGRAVITY_CONVERSATION_ID"] = old_agy
 
     def test_fields_answer_every_requested_name_and_null_what_they_cannot(self):
         self.fill()

@@ -409,6 +409,14 @@ class ReadLinesTests(unittest.TestCase):
         self.assertEqual(self.read([(path, 4, []), (path, 0, [1])], zstd=slow, seconds=5.0), [])
         self.assertFalse(os.path.exists(pids))
 
+    def test_title_line_lifts_antigravity_user_request_and_skips_metadata(self):
+        wrapped = (
+            "<USER_REQUEST>\nPort the verification workflow to agy\n</USER_REQUEST>\n"
+            "<ADDITIONAL_METADATA>\nThe current local time is 2026-12-09\n</ADDITIONAL_METADATA>\n"
+            "<USER_SETTINGS_CHANGE>\nModel Selection changed\n</USER_SETTINGS_CHANGE>"
+        )
+        self.assertEqual(E.title_line(wrapped), "Port the verification workflow to agy")
+
 
 if __name__ == "__main__":
     unittest.main()
