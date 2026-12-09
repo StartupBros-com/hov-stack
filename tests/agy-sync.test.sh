@@ -112,13 +112,23 @@ for f in \
   assert_eq "$mode" "600" "mode 0600 on $(basename "$f")"
 done
 
-# Verify hook order: dcg (versioned path!) -> hov-stack-guard -> hov-mail, and settings keys.
+# Verify hook order: dcg (versioned path!) -> hov-stack-guard -> hov-mail -> auto-format -> papercut -> verify-on-stop, and settings keys.
 "$NODE_BIN" -e '
 const fs = require("fs");
 const h = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
 const keys = Object.keys(h);
-if (keys[0] !== "dcg" || keys[1] !== "hov-stack-guard" || keys[2] !== "hov-mail") {
+const want = ["dcg", "hov-stack-guard", "hov-mail", "hov-stack-auto-format", "hov-stack-papercut", "hov-stack-verify-on-stop"];
+if (JSON.stringify(keys.slice(0, want.length)) !== JSON.stringify(want)) {
   console.error("bad hook order:", keys); process.exit(1);
+}
+if (h["hov-stack-auto-format"].PostToolUse[0].matcher !== "write_file|edit_file") {
+  console.error("bad auto-format matcher:", h["hov-stack-auto-format"]); process.exit(1);
+}
+if (h["hov-stack-papercut"].PostToolUse[0].matcher !== "*") {
+  console.error("bad papercut matcher:", h["hov-stack-papercut"]); process.exit(1);
+}
+if (h["hov-stack-verify-on-stop"].Stop[0].timeout !== 270) {
+  console.error("bad verify-on-stop timeout:", h["hov-stack-verify-on-stop"]); process.exit(1);
 }
 const dcgCmd = h.dcg.PreToolUse[0].hooks[0].command;
 if (!dcgCmd.endsWith("/v0.18.1/dcg")) { console.error("dcg not resolved:", dcgCmd); process.exit(1); }
