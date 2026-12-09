@@ -37,11 +37,15 @@ those, just answer directly.
    > state exactly what — don't guess silently.
 
 2. **Invoke direct Codex (read-only, OPENAI_API_KEY stripped so it uses the
-   ChatGPT subscription rather than API credits).** Write the prompt to a scratch file and pipe it via stdin to avoid quoting hell:
+   ChatGPT subscription rather than API credits).** Write the prompt to a fresh
+   per-invocation file (`"$CLAUDE_JOB_DIR/tmp/codex-consult.md"` when inside a
+   Claude background job, otherwise a fresh literal `/tmp/<unique-dir>/codex-consult.md` —
+   avoid `${VAR:-...}` parameter expansion, which Claude Code's worktree verifier refuses)
+   and pipe it via stdin to avoid quoting hell:
 
    ```bash
    env -u OPENAI_API_KEY codex exec -s read-only --skip-git-repo-check \
-     -c model_reasoning_effort="high" - < "${CLAUDE_JOB_DIR:-/tmp}/codex-consult.md"
+     -c model_reasoning_effort="high" - < /tmp/<unique-dir>/codex-consult.md
    ```
 
    - Effort: **`high`** by default. Bump to **`xhigh`** for architecture, security

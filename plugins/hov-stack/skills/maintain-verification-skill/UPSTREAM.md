@@ -30,8 +30,9 @@ live skill, pinned to the commit above.
   point at the generator) -- the prior wording documented only two of the
   three branches.
 - Step 0 (`Locate the target`): `.cursor/skills/verify-*/` translated to
-  `<repo>/.claude/skills/verify-*/`, the same path translation applied
-  throughout the paired `create-verification-skill/SKILL.md`. This step's
+  `<repo>/.claude/skills/verify-*/` or `<repo>/.agents/skills/verify-*/`,
+  the same dual-harness path translation applied throughout the paired
+  `create-verification-skill/SKILL.md`. This step's
   two right-arrow characters (`Several candidates → ask which one; none →
   stop`) were also replaced with the ASCII `->` used everywhere else in the
   port; left undocumented until this pass.

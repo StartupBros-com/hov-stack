@@ -22,9 +22,9 @@ description: >-
 |---|---|---|
 | `ntm` — spawn N terminal agents | **Subagents** (`Agent` tool): launch many in one message → concurrent; specialized agent types; background by default | **Subagents** (`invoke_subagent` with `TypeName`, `Role`, `Model`): launch many in one message → concurrent; reactive wakeup on reply |
 | `beads` — shared task pool + dependency graph | **The Workflow tool** (`Workflow`): deterministic `pipeline`/`parallel`, fan-out, loop-until-dry, adversarial-verify | **`run_workflow`** (Python): deterministic `parallel`/`pipeline`/`phase`/`agent(schema=...)` with full Python stdlib |
-| `agent-mail` — file-reservation coordination | **Worktree isolation** (`isolation:"worktree"` / `codex exec --cd <wt>`): physical isolation ⇒ no protocol | **Workspace isolation** (`Workspace:"share"` / `"branch"` on `invoke_subagent` & `run_workflow`, or `wt-new.sh`) |
+| `agent-mail` — file-reservation coordination | **Worktree isolation** (`isolation:"worktree"` / `codex exec --cd <wt>`): physical isolation ⇒ no protocol | **Workspace isolation** (`invoke_subagent(..., Workspace:"share"\|"branch")`, `agent(..., workspace="share"\|"branch")` inside `run_workflow`, or `wt-new.sh`) |
 | `bv` / triage | plain code in a Workflow script, or a judgment subagent | plain Python in `run_workflow`, or a judgment subagent; `/swarm` board when explicitly invoked |
-| multi-model peer scoring | **`/ce-pov oracle`** (compound-engineering cross-model panel), or `/ce-pov` with a named peer such as `codex` (compose, don't re-implement) | **`/codex-consult`** / `codex exec -s read-only`, or `pro-gate` for final PR review |
+| multi-model peer scoring | **`/ce-pov oracle`** (compound-engineering cross-model panel), or `/ce-pov` with a named peer such as `codex` (compose, don't re-implement) | **`/codex-consult`** / `codex exec -s read-only` (and `/review-adversarial-first` via `workflows/review-adversarial-first.py` when requested by name) |
 
 ## Pick the lightest engine that fits
 

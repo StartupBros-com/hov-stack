@@ -32,6 +32,7 @@ const PUBLIC_SKILL_SPECS = [
     rel: 'plugins/hov-stack/skills',
     exclude: [
       'hov-setup',
+      'verify-review',
     ],
   },
   { rel: 'plugins/design-rails/skills' },

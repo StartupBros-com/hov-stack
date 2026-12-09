@@ -131,7 +131,7 @@ if (!Array.isArray(s.permissions?.allow) || !s.permissions.allow.includes("mcp(h
 }
 const sk = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
 const hovEntry = sk.entries.find((e) => e.path.endsWith("/plugins/hov-stack/skills"));
-if (!hovEntry || JSON.stringify(hovEntry.exclude) !== JSON.stringify(["hov-setup"])) {
+if (!hovEntry || JSON.stringify(hovEntry.exclude) !== JSON.stringify(["hov-setup", "verify-review"])) {
   console.error("unexpected plugins/hov-stack/skills exclude list:", hovEntry); process.exit(1);
 }
 ' "$H/home/.gemini/config/hooks.json" "$H/home/.gemini/antigravity-cli/settings.json" "$H/home/.gemini/config/skills.json" \
