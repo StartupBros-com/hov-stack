@@ -176,6 +176,37 @@ test('read tools are not file-write tools', async () => {
   assert.strictEqual((await decide(g, ADAPTER)).decision, 'allow');
 });
 
+test('the read-only fast path answers as the worker does, and never for a write or a command', async () => {
+  // the parent answers read-only names itself; the --worker child runs the full evaluation
+  const worker = async (payload, env) => {
+    const out = await new Promise((resolve) => {
+      const child = spawn(process.execPath, [path.resolve(__dirname, '..', JS), '--worker'], { env: { ...process.env, ...env } });
+      let stdout = '';
+      child.stdout.on('data', (d) => { stdout += d; });
+      child.on('close', () => resolve(stdout));
+      child.stdin.end(JSON.stringify(payload));
+    });
+    return JSON.parse(out).decision;
+  };
+  const payloads = [
+    call('read_file', { Path: path.join(HOME, '.gemini', 'config', 'hooks.json') }),
+    call('list_dir', { Path: OUTSIDE }),
+    call('grep_search', { Query: 'x', SearchPath: WS }),
+    call('codebase_search', { Query: 'x' }),
+    call('view_file', { AbsolutePath: '/etc/hostname' }),
+    call('read_and_replace', { Path: path.join(OUTSIDE, 'a.txt') }),
+    call('write_file', { Path: path.join(OUTSIDE, 'a.txt'), Content: 'x' }),
+    cmd('git reset --hard'),
+    call('schedule', { Prompt: 'x' }),
+  ];
+  for (const p of payloads) {
+    for (const env of [BASE, ADAPTER]) {
+      assert.strictEqual((await decide(p, env)).decision, await worker(p, env), p.toolCall.name);
+    }
+  }
+  assert.strictEqual((await decide(payloads[5], ADAPTER)).decision, 'deny', 'a read-named write tool still goes to the worker');
+});
+
 test('other path arg names are covered', async () => {
   for (const key of ['TargetFile', 'AbsolutePath', 'FilePath', 'path', 'file_path']) {
     const p = call('replace_file_content', { [key]: path.join(OUTSIDE, 'a.txt') });
@@ -189,13 +220,66 @@ test('BypassSandbox: deny by default in adapter runs, HOV_AGY_BYPASS=allow lets 
   assert.strictEqual(denied.decision, 'deny');
   assert.match(denied.reason, /HOV_AGY_BYPASS/);
   assert.strictEqual((await decide(c, { ...ADAPTER, HOV_AGY_BYPASS: 'allow' })).decision, 'allow');
-  // outside adapter runs there is no bypass rule
-  assert.strictEqual((await decide(c, BASE)).decision, 'allow');
+  // outside adapter runs a bypass asks the operator (next test); HOV_AGY_BYPASS does not apply there
+  assert.strictEqual((await decide(c, { ...BASE, HOV_AGY_BYPASS: 'allow' })).decision, 'force_ask');
 });
 
 test('HOV_AGY_BYPASS=allow still lets git-guard deny', async () => {
   const c = cmd('git reset --hard', { BypassSandbox: true });
   assert.strictEqual((await decide(c, { ...ADAPTER, HOV_AGY_BYPASS: 'allow' })).decision, 'deny');
+});
+
+test('BypassSandbox in a direct session asks; a sandboxed command does not', async () => {
+  const bypass = await decide(cmd('curl -s example.com', { BypassSandbox: true }), BASE);
+  assert.strictEqual(bypass.decision, 'force_ask');
+  assert.match(bypass.reason, /sandbox/i);
+  assert.strictEqual((await decide(cmd('curl -s example.com', { BypassSandbox: false }), BASE)).decision, 'allow');
+  // git-guard still decides first: a blocked command is denied, not asked
+  assert.strictEqual((await decide(cmd('git reset --hard', { BypassSandbox: true }), BASE)).decision, 'deny');
+});
+
+test('message sends ask in direct sessions and are denied in adapter runs', async () => {
+  const sends = [
+    'discord-cli send 123 --content-file /tmp/m.txt --confirm-write',
+    'discord-cli api POST /channels/1/messages --body /tmp/b.json --confirm-write',
+    'resend-cli emails send --from a@example.com --to b@example.com --subject s --text t --confirm-send',
+    'wacli --store /tmp/wacli send text --to 123 --message hi',
+  ];
+  for (const c of sends) {
+    const direct = await decide(cmd(c), BASE);
+    assert.strictEqual(direct.decision, 'force_ask', c);
+    assert.ok(direct.reason && direct.reason.length > 0, c);
+    assert.strictEqual((await decide(cmd(c), ADAPTER)).decision, 'deny', c);
+    assert.strictEqual((await decide(cmd(c), { ...ADAPTER, HOV_AGY_BYPASS: 'allow' })).decision, 'deny', c);
+  }
+});
+
+test('reads through the same CLIs stay allowed', async () => {
+  for (const c of [
+    'discord-cli messages 123 --limit 5',
+    'resend-cli emails list --limit 5',
+    'discord-cli --where',
+  ]) {
+    assert.strictEqual((await decide(cmd(c), BASE)).decision, 'allow', c);
+    assert.strictEqual((await decide(cmd(c), ADAPTER)).decision, 'allow', c);
+  }
+});
+
+test('a wacli call with shell-expanded values is denied everywhere', async () => {
+  const c = 'wacli --store "$STORE" send text --to 123 --message hi';
+  assert.strictEqual((await decide(cmd(c), BASE)).decision, 'deny');
+  assert.strictEqual((await decide(cmd(c), ADAPTER)).decision, 'deny');
+});
+
+test('runner-guard: runner restarts and process-group kills are denied', async () => {
+  for (const c of ['sudo systemctl restart actions.runner.org.host.service', 'kill -9 -1226368']) {
+    for (const env of [BASE, ADAPTER]) {
+      const out = await decide(cmd(c), env);
+      assert.strictEqual(out.decision, 'deny', c);
+      assert.match(out.reason, /Blocked/, c);
+    }
+  }
+  assert.strictEqual((await decide(cmd('systemctl status actions.runner.org.host.service'), BASE)).decision, 'allow');
 });
 
 test('background-work tools: denied in adapter runs, left alone in direct sessions', async () => {
