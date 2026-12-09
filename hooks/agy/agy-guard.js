@@ -42,6 +42,7 @@ function emit(obj) {
 // Basenames settings-guard treats as the permission surface, honoured only inside
 // the config dirs of the tools that read them (an app's own settings.json is not one).
 const GUARDED_BASENAMES = new Set(['settings.json', 'settings.local.json', 'managed-settings.json']);
+const AGY_AGENT_CONFIG_BASENAMES = new Set(['hooks.json', 'skills.json', 'mcp_config.json', 'plugins.json']);
 const CONFIG_DIRS = new Set(['.claude', '.gemini', '.agents', '.antigravity-cli', 'antigravity-cli']);
 const PATH_KEYS = ['Path', 'TargetFile', 'AbsolutePath', 'FilePath', 'path', 'file_path'];
 // Tools that start work outliving the turn or running beside it, which an adapter run cannot
@@ -118,6 +119,10 @@ function isProtected(p, cwd, home) {
   const real = resolveReal(p, cwd);
   const exact = [
     path.join(home, '.gemini', 'config', 'hooks.json'),
+    path.join(home, '.gemini', 'config', 'AGENTS.md'),
+    path.join(home, '.gemini', 'config', 'skills.json'),
+    path.join(home, '.gemini', 'config', 'mcp_config.json'),
+    path.join(home, '.gemini', 'config', 'plugins.json'),
     path.join(home, '.gemini', 'antigravity-cli', 'settings.json'),
   ];
   const hooksDir = path.join(home, '.claude', 'hooks');
@@ -125,7 +130,7 @@ function isProtected(p, cwd, home) {
     const base = path.basename(cand);
     const parent = path.basename(path.dirname(cand));
     if (GUARDED_BASENAMES.has(base) && CONFIG_DIRS.has(parent)) return true;
-    if (base === 'hooks.json' && parent === '.agents') return true;
+    if (AGY_AGENT_CONFIG_BASENAMES.has(base) && parent === '.agents') return true;
     for (const e of exact) {
       if (cand === e || cand === resolveReal(e)) return true;
     }

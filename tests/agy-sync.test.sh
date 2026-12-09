@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# Hermetic contract tests for public agy/sync.sh + agy/lib/render.js +
+# harness-doctor check 10e1 + ./setup silent-when-absent / active-when-present.
+#
+# Runs entirely under a scratch HOME/TMP with stubbed binaries (including a
+# jq-free PATH assertion proving zero jq dependency).
+set -uo pipefail
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+SYNC=$REPO/agy/sync.sh
+DOCTOR=$REPO/scripts/harness-doctor.sh
+TMP=$(mktemp -d /tmp/agy-sync-test.XXXXXX) || exit 1
+trap 'rm -rf "$TMP"' EXIT
+
+pass=0 fail=0
+ok() { pass=$((pass + 1)); }
+bad() { fail=$((fail + 1)); echo "FAIL: $*" >&2; }
+assert_eq() {
+  if [ "$1" = "$2" ]; then ok; else bad "$3 (got '$1', want '$2')"; fi
+}
+assert_contains() {
+  case "$1" in
+    *"$2"*) ok ;;
+    *) bad "$3: missing '$2' in: $1" ;;
+  esac
+}
+assert_omits() {
+  case "$1" in
+    *"$2"*) bad "$3: unexpectedly contained '$2'" ;;
+    *) ok ;;
+  esac
+}
+
+bash -n "$SYNC" && ok || bad "agy/sync.sh failed bash -n"
+
+NODE_BIN=$(command -v node)
+NODE_DIR=$(dirname "$NODE_BIN")
+
+# Helper: build a clean scratch HOME with versioned dcg + fake hov + working guard.
+make_env() {
+  local name=$1
+  local H=$TMP/$name
+  mkdir -p "$H/home/.local/bin" "$H/home/.local/lib/dcg/v0.18.1" \
+           "$H/home/.local/lib/dcg/v0.19.0" "$H/home/.claude/hooks/agy"
+  cat >"$H/home/.local/lib/dcg/v0.18.1/dcg" <<'SH'
+#!/bin/sh
+echo '{"decision":"allow"}'
+SH
+  cat >"$H/home/.local/lib/dcg/v0.19.0/dcg" <<'SH'
+#!/bin/sh
+echo '{"decision":"allow"}'
+SH
+  chmod +x "$H/home/.local/lib/dcg/v0.18.1/dcg" "$H/home/.local/lib/dcg/v0.19.0/dcg"
+  ln -sfn "$H/home/.local/lib/dcg/v0.18.1/dcg" "$H/home/.local/bin/dcg"
+
+  cat >"$H/home/.local/bin/hov" <<'SH'
+#!/bin/sh
+# supports --agy-hook
+exit 0
+SH
+  chmod +x "$H/home/.local/bin/hov"
+
+  cat >"$H/home/.claude/hooks/agy/agy-guard.sh" <<'SH'
+#!/bin/sh
+echo '{"decision":"force_ask","reason":"probe"}'
+SH
+  chmod +x "$H/home/.claude/hooks/agy/agy-guard.sh"
+  printf '%s\n' "$H"
+}
+
+# Build a jq-free PATH containing only the scratch bin, node, and minimal POSIX tools.
+jq_free_bin() {
+  local dir=$1/no-jq-bin
+  mkdir -p "$dir"
+  ln -sfn "$NODE_BIN" "$dir/node"
+  for cmd in sh bash dirname pwd sed head tail cat chmod rm mv mkdir; do
+    local p
+    p=$(command -v "$cmd" 2>/dev/null || true)
+    [ -n "$p" ] && ln -sfn "$p" "$dir/$cmd"
+  done
+  printf '%s\n' "$dir"
+}
+
+run_sync() {
+  local H=$1; shift
+  local nojq=$H/no-jq-bin
+  [ -d "$nojq" ] || nojq=$(jq_free_bin "$H")
+  env -i HOME="$H/home" PATH="$H/home/.local/bin:$nojq" HOV_STACK="$REPO" \
+    ${HOV_STACK_OVERLAY:+HOV_STACK_OVERLAY="$HOV_STACK_OVERLAY"} \
+    ${AGY_NO_DCG:+AGY_NO_DCG="$AGY_NO_DCG"} \
+    bash "$SYNC" "$@"
+}
+
+# 1. Fresh OSS install (no overlay, NO jq on PATH) + check -> in sync.
+H=$(make_env fresh)
+out=$(run_sync "$H" install 2>&1); rc=$?
+assert_eq "$rc" "0" "fresh OSS install exit"
+assert_contains "$out" "Installed agy hooks" "fresh hooks installed"
+assert_contains "$out" "Installed agy rules" "fresh rules installed"
+assert_contains "$out" "Installed agy skills manifest" "fresh skills installed"
+assert_contains "$out" "Installed agy MCP servers (hov)" "fresh mcp installed"
+assert_contains "$out" "Updated agy settings" "fresh settings seeded"
+
+# Verify mode 0600 on all managed files.
+for f in \
+  "$H/home/.gemini/config/hooks.json" \
+  "$H/home/.gemini/config/AGENTS.md" \
+  "$H/home/.gemini/config/skills.json" \
+  "$H/home/.gemini/config/mcp_config.json" \
+  "$H/home/.gemini/antigravity-cli/settings.json"; do
+  mode=$(stat -c '%a' "$f" 2>/dev/null || stat -f '%Lp' "$f")
+  assert_eq "$mode" "600" "mode 0600 on $(basename "$f")"
+done
+
+# Verify hook order: dcg (versioned path!) -> hov-stack-guard -> hov-mail, and settings keys.
+"$NODE_BIN" -e '
+const fs = require("fs");
+const h = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const keys = Object.keys(h);
+if (keys[0] !== "dcg" || keys[1] !== "hov-stack-guard" || keys[2] !== "hov-mail") {
+  console.error("bad hook order:", keys); process.exit(1);
+}
+const dcgCmd = h.dcg.PreToolUse[0].hooks[0].command;
+if (!dcgCmd.endsWith("/v0.18.1/dcg")) { console.error("dcg not resolved:", dcgCmd); process.exit(1); }
+const s = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (s.toolPermission !== "always-proceed" || s.allowNonWorkspaceAccess !== true || s.artifactReviewPolicy !== "always-proceed") {
+  console.error("bad settings:", s); process.exit(1);
+}
+if (!Array.isArray(s.permissions?.allow) || !s.permissions.allow.includes("mcp(hov/*)")) {
+  console.error("missing mcp(hov/*):", s.permissions); process.exit(1);
+}
+' "$H/home/.gemini/config/hooks.json" "$H/home/.gemini/antigravity-cli/settings.json" \
+  && ok || bad "fresh hooks order / versioned dcg / settings assertion"
+
+out=$(run_sync "$H" check 2>&1); rc=$?
+assert_eq "$rc" "0" "check after fresh install"
+assert_eq "$out" "in sync" "check prints in sync"
+
+# Second install is a clean no-op.
+out=$(run_sync "$H" install 2>&1); rc=$?
+assert_eq "$rc" "0" "idempotent install exit"
+assert_contains "$out" "already in sync" "idempotent install message"
+
+# 2. Preserves personal UI keys + unrelated hook groups + unrelated MCP servers + user overrides + backups.
+H=$(make_env preserve)
+mkdir -p "$H/home/.gemini/config" "$H/home/.gemini/antigravity-cli"
+cat >"$H/home/.gemini/config/hooks.json" <<'JSON'
+{
+  "my-custom-hook": {
+    "PostToolUse": [{ "matcher": "write_file", "hooks": [{ "type": "command", "command": "/bin/true" }] }]
+  }
+}
+JSON
+cat >"$H/home/.gemini/config/mcp_config.json" <<'JSON'
+{
+  "mcpServers": {
+    "other-server": { "url": "https://example.com/mcp" }
+  }
+}
+JSON
+cat >"$H/home/.gemini/antigravity-cli/settings.json" <<'JSON'
+{
+  "model": "Gemini 4 Neon (XHigh)",
+  "colorScheme": "colorblind-friendly dark",
+  "trustedWorkspaces": ["/tmp/ws"],
+  "permissions": { "allow": ["mcp(hov/whoami)"] }
+}
+JSON
+out=$(run_sync "$H" install 2>&1); rc=$?
+assert_eq "$rc" "0" "preserve install exit"
+assert_contains "$out" "Backed up replaced agy file(s)" "backup created on replacement"
+
+"$NODE_BIN" -e '
+const fs = require("fs");
+const h = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (!h["my-custom-hook"]) { console.error("lost custom hook"); process.exit(1); }
+const keys = Object.keys(h);
+if (keys[0] !== "dcg" || keys[1] !== "hov-stack-guard") { console.error("wrong order", keys); process.exit(1); }
+const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (!m.mcpServers["other-server"] || !m.mcpServers.hov) { console.error("bad mcp merge", m); process.exit(1); }
+const s = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+if (s.model !== "Gemini 4 Neon (XHigh)" || s.colorScheme !== "colorblind-friendly dark") {
+  console.error("clobbered UI keys", s); process.exit(1);
+}
+if (!s.permissions.allow.includes("mcp(hov/whoami)") || !s.permissions.allow.includes("mcp(hov/*)")) {
+  console.error("bad permissions merge", s.permissions); process.exit(1);
+}
+' "$H/home/.gemini/config/hooks.json" "$H/home/.gemini/config/mcp_config.json" "$H/home/.gemini/antigravity-cli/settings.json" \
+  && ok || bad "preserve existing user config assertion"
+
+# Now user deliberately sets toolPermission="strict" after install: check & re-install MUST respect it.
+"$NODE_BIN" -e '
+const fs = require("fs");
+const p = process.argv[1];
+const s = JSON.parse(fs.readFileSync(p, "utf8"));
+s.toolPermission = "strict";
+fs.writeFileSync(p, JSON.stringify(s, null, 2) + "\n");
+' "$H/home/.gemini/antigravity-cli/settings.json"
+out=$(run_sync "$H" check 2>&1); rc=$?
+assert_eq "$rc" "0" "user override check stays green"
+assert_eq "$out" "in sync" "user override reports in sync"
+out=$(run_sync "$H" install 2>&1); rc=$?
+assert_eq "$rc" "0" "user override install stays green"
+assert_contains "$out" "Kept your agy setting override(s): toolPermission" "user override noted"
+got_perm=$("$NODE_BIN" -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).toolPermission)' "$H/home/.gemini/antigravity-cli/settings.json")
+assert_eq "$got_perm" "strict" "user override not overwritten"
+
+# 3. Unguarded (--no-dcg) omits dcg and MUST NOT seed autonomy keys.
+H=$(make_env nodcg)
+rm -f "$H/home/.local/bin/dcg" "$H/home/.local/bin/hov"
+out=$(AGY_NO_DCG=1 run_sync "$H" install 2>&1); rc=$?
+assert_eq "$rc" "0" "no-dcg install exit"
+"$NODE_BIN" -e '
+const fs = require("fs");
+const h = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (h.dcg) { console.error("dcg unexpectedly added"); process.exit(1); }
+if (!h["hov-stack-guard"]) { console.error("guard missing"); process.exit(1); }
+if (fs.existsSync(process.argv[2])) { console.error("settings.json unexpectedly seeded without dcg"); process.exit(1); }
+' "$H/home/.gemini/config/hooks.json" "$H/home/.gemini/antigravity-cli/settings.json" \
+  && ok || bad "unguarded no-dcg safety gate"
+
+# 4. Private overlay merges AGENTS.private.md, hooks.json, skills.json (~ expansion), mcp.json (including null opt-out), settings.json.
+H=$(make_env overlay)
+mkdir -p "$H/overlay/agy" "$H/home/.local/share/extra-skills"
+printf '\n# Private Host Rules\nPrivate rule line.\n' >"$H/overlay/agy/AGENTS.private.md"
+cat >"$H/overlay/agy/skills.json" <<'JSON'
+{ "entries": [{ "path": "~/.local/share/extra-skills" }] }
+JSON
+cat >"$H/overlay/agy/mcp.json" <<'JSON'
+{ "context7": { "url": "https://mcp.context7.com/mcp" } }
+JSON
+cat >"$H/overlay/agy/hooks.json" <<'JSON'
+{ "extra-hook": { "Stop": [{ "type": "command", "command": "/bin/true" }] } }
+JSON
+out=$(HOV_STACK_OVERLAY="$H/overlay" run_sync "$H" install 2>&1); rc=$?
+assert_eq "$rc" "0" "overlay install exit"
+out=$(HOV_STACK_OVERLAY="$H/overlay" run_sync "$H" check 2>&1); rc=$?
+assert_eq "$rc" "0" "overlay check exit"
+assert_eq "$out" "in sync" "overlay check in sync"
+grep -qF "Private rule line." "$H/home/.gemini/config/AGENTS.md" && ok || bad "private rules appended"
+"$NODE_BIN" -e '
+const fs = require("fs");
+const sk = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+if (!sk.entries.some((e) => e.path === process.argv[4])) { console.error("missing expanded extra-skills", sk); process.exit(1); }
+const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+if (!m.mcpServers.context7 || !m.mcpServers.hov) { console.error("missing overlay mcp", m); process.exit(1); }
+const h = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+if (!h["extra-hook"]) { console.error("missing overlay hook", h); process.exit(1); }
+' "$H/home/.gemini/config/skills.json" "$H/home/.gemini/config/mcp_config.json" "$H/home/.gemini/config/hooks.json" "$H/home/.local/share/extra-skills" \
+  && ok || bad "overlay merged outputs"
+
+# Overlay attempting to override reserved dcg group MUST be refused.
+cat >"$H/overlay/agy/hooks.json" <<'JSON'
+{ "dcg": { "PreToolUse": [] } }
+JSON
+out=$(HOV_STACK_OVERLAY="$H/overlay" run_sync "$H" install 2>&1); rc=$?
+[ "$rc" -ne 0 ] && ok || bad "overlay overriding reserved dcg group was allowed"
+assert_contains "$out" "reserved group 'dcg'" "reserved group refusal message"
+
+# 5. Rules over 24,000 bytes refused without writing.
+H=$(make_env toobig)
+mkdir -p "$H/overlay/agy"
+"$NODE_BIN" -e 'process.stdout.write("x".repeat(25000) + "\n")' >"$H/overlay/agy/AGENTS.private.md"
+out=$(HOV_STACK_OVERLAY="$H/overlay" run_sync "$H" install 2>&1); rc=$?
+[ "$rc" -ne 0 ] && ok || bad "oversized rules accepted by install"
+assert_contains "$out" "24000" "oversized rules error names limit"
+[ ! -e "$H/home/.gemini/config/AGENTS.md" ] && ok || bad "oversized rules still wrote file"
+
+# 6. Non-regular live path (symlink) refused cleanly.
+H=$(make_env symlink)
+mkdir -p "$H/home/.gemini/config"
+printf '{}' >"$H/target.json"
+ln -s "$H/target.json" "$H/home/.gemini/config/hooks.json"
+out=$(run_sync "$H" install 2>&1); rc=$?
+[ "$rc" -ne 0 ] && ok || bad "symlink live hooks.json was replaced"
+assert_contains "$out" "not a regular file" "symlink refusal message"
+[ -L "$H/home/.gemini/config/hooks.json" ] && ok || bad "symlink was removed"
+
+# 7. reconcile-dcg updates ONLY the dcg path even when AGENTS.md is drifted, and check catches stale dcg.
+H=$(make_env reconcile)
+run_sync "$H" install >/dev/null 2>&1 || bad "reconcile setup install"
+# Simulate dcg promote to v0.19.0 + unrelated drift in AGENTS.md
+ln -sfn "$H/home/.local/lib/dcg/v0.19.0/dcg" "$H/home/.local/bin/dcg"
+printf 'drifted rules\n' >"$H/home/.gemini/config/AGENTS.md"
+out=$(run_sync "$H" check 2>&1); rc=$?
+[ "$rc" -ne 0 ] && ok || bad "stale dcg not flagged by check"
+assert_contains "$out" "BROKEN: the dcg hook path" "stale dcg reported as BROKEN"
+out=$(run_sync "$H" reconcile-dcg 2>&1); rc=$?
+assert_eq "$rc" "0" "reconcile-dcg exit"
+assert_contains "$out" "Reconciled agy dcg hook" "reconcile-dcg updated path"
+got_dcg=$("$NODE_BIN" -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).dcg.PreToolUse[0].hooks[0].command)' "$H/home/.gemini/config/hooks.json")
+assert_eq "$got_dcg" "$H/home/.local/lib/dcg/v0.19.0/dcg" "reconcile-dcg wrote v0.19.0 path"
+grep -qF "drifted rules" "$H/home/.gemini/config/AGENTS.md" && ok || bad "reconcile-dcg unexpectedly touched AGENTS.md"
+
+# 8. Broken guard detected by check.
+H=$(make_env badguard)
+run_sync "$H" install >/dev/null 2>&1 || bad "badguard setup install"
+printf '#!/bin/sh\necho not-json\n' >"$H/home/.claude/hooks/agy/agy-guard.sh"
+out=$(run_sync "$H" check 2>&1); rc=$?
+[ "$rc" -ne 0 ] && ok || bad "broken guard passed check"
+assert_contains "$out" "BROKEN: the hov-stack-guard hook gave invalid JSON" "broken guard error"
+
+# 9. harness-doctor check 10e1 reports ok when synced and WARN on DRIFT.
+H=$(make_env doctor)
+run_sync "$H" install >/dev/null 2>&1 || bad "doctor setup install"
+STUB=$H/stubbin
+mkdir -p "$STUB"
+for n in systemctl cass agy; do
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$STUB/$n"
+  chmod +x "$STUB/$n"
+done
+JQ_DIR=$(dirname "$(command -v jq)")
+DOC_PATH="$H/home/.local/bin:$STUB:$JQ_DIR:$NODE_DIR:/usr/bin:/bin"
+doc_10e1() {
+  HOME="$H/home" PATH="$DOC_PATH" HOV_STACK="$REPO" \
+  CLAUDE_MEMORY_LIVE_ROOT="$H/home/.claude/projects" \
+  CLAUDE_MANAGED_SETTINGS_LOCK="$H/home/.claude/installed-managed-settings.json" \
+  HARNESS_DOCTOR_SKIP_TESTS=1 \
+  SYNC_EXAMINED=1 SYNC_STATUS=0 CODEX_OUTPUT="in sync" CODEX_STATUS=0 \
+  COLLISION_OUTPUT="" COLLISION_STATUS=0 SWEEP_OUTPUT="" SWEEP_STATUS=0 \
+    bash "$DOCTOR" 2>&1 | sed -n '/== 10e1\./,/== 10e2\./p'
+}
+out=$(doc_10e1)
+assert_contains "$out" "ok: agy config in sync with repo" "doctor 10e1 ok"
+assert_omits "$out" "WARN:" "doctor 10e1 clean"
+printf 'drifted\n' >"$H/home/.gemini/config/AGENTS.md"
+out=$(doc_10e1)
+assert_contains "$out" "WARN: agy " "doctor 10e1 flags drift"
+
+# 10. ./setup integration: silent no-op without agy on PATH; installs + passes --check with agy on PATH.
+H=$(make_env setup-e2e)
+mkdir -p "$H/stub-no-agy" "$H/stub-with-agy"
+cat >"$H/stub-with-agy/agy" <<'SH'
+#!/bin/sh
+echo "1.5.27"
+SH
+chmod +x "$H/stub-with-agy/agy"
+# Without agy: ./setup --no-dcg creates no ~/.gemini and prints no agy row.
+out=$(HOME="$H/home" CLAUDE_CONFIG_DIR="$H/home/.claude-noagy" PATH="$H/stub-no-agy:$NODE_DIR:/usr/bin:/bin" \
+  bash "$REPO/setup" --no-dcg 2>&1); rc=$?
+assert_eq "$rc" "0" "setup without agy exit"
+assert_omits "$out" "agy:" "setup without agy omits agy output"
+[ ! -d "$H/home/.gemini" ] && ok || bad "setup without agy created ~/.gemini"
+
+# With agy + dcg already in ~/.local/bin: ./setup installs agy config and seeds guarded autonomy settings.
+out=$(HOME="$H/home" CLAUDE_CONFIG_DIR="$H/home/.claude-withagy" PATH="$H/stub-with-agy:$H/home/.local/bin:$NODE_DIR:/usr/bin:/bin" \
+  bash "$REPO/setup" 2>&1); rc=$?
+assert_eq "$rc" "0" "setup with agy exit"
+assert_contains "$out" "agy" "setup with agy prints agy row"
+[ -f "$H/home/.gemini/config/hooks.json" ] && ok || bad "setup with agy created hooks.json"
+[ -f "$H/home/.gemini/antigravity-cli/settings.json" ] && ok || bad "setup with agy seeded settings.json"
+out=$(HOME="$H/home" CLAUDE_CONFIG_DIR="$H/home/.claude-withagy" PATH="$H/stub-with-agy:$H/home/.local/bin:$NODE_DIR:/usr/bin:/bin" \
+  bash "$REPO/setup" --check 2>&1)
+assert_contains "$out" "agy" "setup --check with agy shows agy row"
+assert_omits "$out" "agy            missing" "setup --check with agy is not missing"
+
+if [ "$fail" -ne 0 ]; then
+  echo "FAILED — agy sync contract: $pass passed, $fail failed" >&2
+  exit 1
+fi
+echo "ok — agy sync contract: $pass/$pass assertions passed"
