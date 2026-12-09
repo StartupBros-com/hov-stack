@@ -738,6 +738,16 @@ class McpCase(HovFixture):
         res = self.hov("notify", "--agy-hook", "--as", "agy", stdin=json.dumps({"conversationId": "c-1"}))
         self.assertIn('count="1"', self.agy_text(res))
 
+    def test_an_agy_hook_in_an_adapter_run_does_nothing(self):
+        # HoV Router's adapter runs agy behind a Claude Code session and sets HOV_AGY_ADAPTER=1; the agy mailbox
+        # belongs to hand-typed agy sessions, and its notice would stay in that Claude Code conversation.
+        self.hov("send", "--as", "alpha", "--to", "agy", BODY)
+        res = self.hov("notify", "--agy-hook", "--as", "agy", stdin=self.agy_input(), env_extra={"HOV_AGY_ADAPTER": "1"})
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
+        self.assertEqual(self.db().execute("SELECT count(*) FROM deliveries").fetchone()[0], 0)
+        direct = self.hov("notify", "--agy-hook", "--as", "agy", stdin=self.agy_input(), env_extra={"HOV_AGY_ADAPTER": "0"})
+        self.assertIn('count="1"', self.agy_text(direct))
+
     def test_an_agy_hook_frame_survives_a_hostile_stored_identity(self):
         self.insert_hostile_row("agy")
         text = self.agy_text(self.hov("notify", "--agy-hook", "--as", "agy", stdin=self.agy_input()))

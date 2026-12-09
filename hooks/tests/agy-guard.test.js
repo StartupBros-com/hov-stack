@@ -304,6 +304,24 @@ test('background-work tools: denied in adapter runs, left alone in direct sessio
   }
 });
 
+test('hov mailbox tools: denied in adapter runs, left alone in direct sessions', async () => {
+  const calls = [
+    call('call_mcp_tool', { ServerName: 'hov', ToolName: 'inbox', Arguments: {} }),
+    call('call_mcp_tool', { ServerName: 'HOV', ToolName: 'send', Arguments: { to: 'x', body: 'y' } }),
+    call('mcp_hov_inbox', {}),
+    call('mcp_hov_send', { to: 'x', body: 'y' }),
+  ];
+  for (const c of calls) {
+    const denied = await decide(c, ADAPTER);
+    assert.strictEqual(denied.decision, 'deny', c.toolCall.name);
+    assert.match(denied.reason, /hand-typed agy sessions/, c.toolCall.name);
+    assert.strictEqual((await decide(c, BASE)).decision, 'allow', c.toolCall.name);
+  }
+  // another MCP server is not the mailbox
+  const other = call('call_mcp_tool', { ServerName: 'context7', ToolName: 'query-docs', Arguments: {} });
+  assert.strictEqual((await decide(other, ADAPTER)).decision, 'allow');
+});
+
 test('garbage and unrecognised input fall back (force_ask direct, deny adapter)', async () => {
   for (const stdin of ['not json{{{', '', '[]', 'null', '{"hookEventName":"PreToolUse"}', '{"toolCall":{"name":5}}']) {
     const direct = await runHook(JS, stdin, { env: BASE });

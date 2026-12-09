@@ -52,7 +52,7 @@ const PATH_KEYS = ['Path', 'TargetFile', 'AbsolutePath', 'FilePath', 'path', 'fi
 const BACKGROUND_TOOLS = new Set(['schedule', 'run_workflow', 'swarm', 'manage_swarm']);
 const READ_ONLY = /^(read|view|list|grep|find|search|codebase)/i;
 const WRITE_ISH = /(replace|edit|write|delete|create|move|rename|remove|patch|save|append|insert|mkdir|copy)/i;
-// No READ_ONLY name is run_command or a BACKGROUND_TOOLS name, so this answer never skips a rule.
+// No READ_ONLY name is run_command, a BACKGROUND_TOOLS name or an MCP tool, so this answer never skips a rule.
 const isReadOnlyName = (name) => READ_ONLY.test(name) && !WRITE_ISH.test(name);
 
 /** The user's home as an absolute path, or null when neither $HOME nor the passwd entry gives one. */
@@ -177,6 +177,16 @@ function evaluate(input) {
     return {
       decision: 'deny',
       reason: tc.name + ' is refused in adapter runs: it starts work that keeps running after the turn or beside it, which the client cannot show. Do the work in this turn instead.',
+    };
+  }
+
+  // agy reaches an MCP tool through call_mcp_tool (lazy) or as mcp_<server>_<tool> (eager).
+  const hovTool = /^mcp_hov_/i.test(tc.name)
+    || (tc.name === 'call_mcp_tool' && String(args.ServerName || '').toLowerCase() === 'hov');
+  if (inAdapter && hovTool) {
+    return {
+      decision: 'deny',
+      reason: 'The hov mailbox tools belong to hand-typed agy sessions (address agy). This run answers a Claude Code session through HoV Router, so reading or sending here would take mail meant for them.',
     };
   }
 

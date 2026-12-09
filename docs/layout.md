@@ -55,6 +55,7 @@ install nowhere under `~/.claude` and `./setup` never touches them:
 | `config/`                                                               | tool configs the owner’s checkout links (`DOTFILES_LINKS`) beside the harness's policy files `sync.sh` reads in place |
 | `dcg/`, `windows/`                                                      | the DCG guard install and the Windows-side copies, each with its own installer                             |
 | `harnesses/codex/skills/` | Codex-only skills installed by `scripts/skills-localize.sh` |
+| `agy/` | `AGENTS.md`, the public half of the Antigravity CLI's global rules, which the owner's agy install reads in place (`DOTFILES_UNLINKED`) |
 | `hosts.tsv`                                                             | the host-to-role table `lib/profile.sh` reads in place; absent from this copy, so each host keeps a copy of the fleet table in the private overlay (`<overlay>/hosts.tsv`), and `sync.sh check` reports a host whose live tree has neither |
 | `tests/repo/`                                                           | suites about the repository itself (`setup`, the suite runner, this layout), run by CI directly            |
 | `docs/`, `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `STRATEGY.md`, `LICENSE`, `NOTICE.md`, `.github/`, `.gitleaks.toml`, `.public-safety-allow`, `.public-safety-repos`, `.compound-engineering/`, `renovate.json` | repository docs and CI config, read in place (`DOTFILES_UNLINKED`)                                         |

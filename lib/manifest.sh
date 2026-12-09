@@ -231,6 +231,8 @@ DOTFILES_TOPICS=(
 # Both consumers enumerate via `git ls-files`, so untracked local scratch (.claude/worktrees,
 # .pytest_cache, .pi) never reaches this list and neither does .git — only repo content does.
 DOTFILES_UNLINKED=(
+  agy              # AGENTS.md, the public half of agy's global rules; the owner's agy
+                   # install reads it in place from this checkout, links nowhere
   .claude-plugin   # marketplace manifest; joins at the flip, links nowhere
   release          # marketplace release tooling; joins at the flip, links nowhere
   .compound-engineering  # config.yaml for the compound-engineering plugin; read
