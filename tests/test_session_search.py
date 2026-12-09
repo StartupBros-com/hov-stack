@@ -1415,6 +1415,8 @@ class EchoRuleTests(unittest.TestCase):
             "cd x\nsession-search search y",
             "uv run session-search search y 2>&1 | tail",
             "~/.claude/scripts/session-search.py show codex/abc:12",
+            "python3 ~/.claude/scripts/session-handoff.py pack --agent codex",
+            "session-handoff list --all",
             "cass view /x/y.jsonl -n 4",
             "env -u X cass-vec search q",
             "if true; then cass search x; fi",
@@ -1431,6 +1433,7 @@ class EchoRuleTests(unittest.TestCase):
             "cass index --full",
             "rg -F 'cass search' docs",
             "git commit -m 'session-search search fix'",
+            "echo 'session-handoff pack --agent codex'",
         ]
         self.assertEqual([c for c in runs if not S.runs_search(c)], [])
         self.assertEqual([c for c in names if S.runs_search(c)], [])
@@ -4174,6 +4177,11 @@ class SearchTests(Case):
                 "created_at": "2026-12-09T07:06:25Z",
                 "content": "Command exited with code 0\nzebraforge verified",
             },
+            {
+                "type": "CHECKPOINT",
+                "created_at": "2026-12-09T07:07:00Z",
+                "content": "Compaction summary: verified quartzbeacon checkpoint state.",
+            },
         ]
         self.put(key, b"".join((json.dumps(r) + "\n").encode() for r in recs), agent="antigravity")
         # Truncated twin must not be archived or indexed.
@@ -4204,6 +4212,12 @@ class SearchTests(Case):
         rc_show, show_out, _ = self.cli("show", hits[0]["ref"])
         self.assertEqual(rc_show, 0)
         self.assertIn("2026-12-09T07:06:", show_out)
+        # CHECKPOINT records (compaction summaries) are indexed as assistant_text.
+        rc_cp, cp_out, _ = self.cli("search", "quartzbeacon", "--json", "--agent", "agy")
+        self.assertEqual(rc_cp, 0)
+        cp_hits = json.loads(cp_out)["hits"]
+        self.assertTrue(cp_hits)
+        self.assertEqual(cp_hits[0]["kind"], "assistant_text")
         # Own-session echo suppression honors ANTIGRAVITY_CONVERSATION_ID.
         old_cc = os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
         old_agy = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")

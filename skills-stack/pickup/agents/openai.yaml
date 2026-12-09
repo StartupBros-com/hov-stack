@@ -1,0 +1,9 @@
+interface:
+  display_name: "Pickup"
+  short_description: "Continue work from a recent Claude Code, Antigravity, or Codex session"
+  default_prompt: "Use $pickup to load a live handoff pack from the most recent Claude Code, Antigravity, or Codex session in this worktree or repo and continue the task."
+policy:
+  # Mirrors `disable-model-invocation: true` in the Claude frontmatter, which Codex
+  # does not read. Pickup is invoked explicitly when switching harnesses; it is never
+  # loaded automatically on fresh tasks.
+  allow_implicit_invocation: false

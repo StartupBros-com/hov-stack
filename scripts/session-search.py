@@ -568,6 +568,10 @@ def antigravity_docs(record: dict) -> Iterator[tuple[str, str, str]]:
         err = record.get("error") or record.get("content")
         if isinstance(err, str) and err.strip():
             yield "tool", "tool_output", err
+    elif rtype == "CHECKPOINT":
+        content = record.get("content")
+        if isinstance(content, str) and content.strip():
+            yield "assistant", "assistant_text", content
 
 
 PARSERS = {
@@ -583,6 +587,8 @@ PARSERS = {
 SEARCH_PROGRAMS = {
     "session-search": {"search", "show"},
     "session-search.py": {"search", "show"},
+    "session-handoff": {"pack", "list"},
+    "session-handoff.py": {"pack", "list"},
     "cass": {"search", "view", "expand"},
     "cass-rerank": None,
     "cass-vec": None,
