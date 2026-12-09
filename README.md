@@ -75,7 +75,7 @@ On an install whose `settings.json` setup has a record of creating, hov-stack ke
 - `settings.json`: the allow / ask / deny lists I run under bypass-permissions mode (282 / 72 / 70 entries)
 - `bin/procps/` corrects local `pgrep -f`, `pkill -f`, and `pidwait -f` self-matches in Claude Code tool shells. Run `:` once to activate in a new session. See [activation and supported forms](harness/pgrep-standins.md).
 - `plugins/hov-stack/skills/` (also reachable as `skills/`): 48 skills, 32 of them slash-command only so they never cost tokens until called, plus patches to 3 third-party skills in `skills-patches/` (papers, de-slopify's fact-check scripts, and security-audit-for-saas's lockfile-history, worm-sweep and EOL-check scripts), each with a note of its upstream
-- `skills-stack/`: 3 more slash-command skills (big-picture, memory-mine, review-adversarial-first) that run this repo's scripts, so `./setup` links them and the plugin does not include them
+- `skills-stack/`: 4 more slash-command skills (big-picture, memory-mine, pickup, review-adversarial-first) that run this repo's scripts, so `./setup` links them and the plugin does not include them
 - `harnesses/codex/skills/`: Codex-only skills, installed by `scripts/skills-localize.sh`.
 - `windows/`: the Windows side of a WSL2 machine (the WezTerm config, the Windows Terminal config in `windows-terminal.json`, and the vast.ai hops for native Windows shells)
 - `sync.sh` deploys role-specific systemd units and the managed deny floor; `./setup` runs it during its role phase. Standalone systemd units are documented, with copy-and-enable commands, in `systemd/README.md`.

@@ -39,6 +39,7 @@
 #   skills-localize.sh apply  → rsync each listed skill's folder into ~/.codex/skills/<name>/
 #                               (same copy semantics as the Claude tree; symlinked entries
 #                               are never touched). The folder is plugins/hov-stack/skills/<name>/,
+#                               else skills-stack/<name>/,
 #                               else harnesses/codex/skills/<name>/ (Codex-only skills),
 #                               else skills/<name>/ in a skill-plugins folder.
 #                               The rsync is recursive, so agents/openai.yaml and any
@@ -63,6 +64,11 @@ writing-for-agents
 
 # --- Review bar. Operates on a diff, no fan-out, framework-agnostic.
 review-animations
+
+# --- Cross-harness handoff pickup. Pure stdlib CLI call (~/.claude/scripts/session-handoff.py),
+#     no Claude subagents or hooks, invoke-only (agents/openai.yaml sets allow_implicit_invocation: false).
+#     Exists specifically so Codex can pick up a rate-limited Claude Code or Antigravity session.
+pickup
 
 # --- Friction capture. One stdlib CLI call, no fan-out, no Claude-specific tooling.
 #     Listed deliberately even though it costs always-on budget in Codex: Codex has

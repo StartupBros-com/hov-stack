@@ -149,6 +149,7 @@ INSTALLED_PLUGINS="${SKILLS_INSTALLED_PLUGINS:-$HOME/.claude/plugins/installed_p
 # plugins/hov-stack/skills/, harnesses/codex/skills/, codex-skills.txt, overlays, notes
 # and saved layer state.
 LOCAL="${SKILLS_LOCAL_DIR:-$HERE/plugins/hov-stack/skills}"
+STACK_SKILLS="${SKILLS_STACK_DIR:-$HERE/skills-stack}"
 CODEX_ONLY="${SKILLS_CODEX_ONLY_DIR:-$HERE/harnesses/codex/skills}"
 PATCHES="${SKILLS_PATCHES_DIR:-$HERE/skills-patches}"
 NOTE_CLAUDE="${SKILLS_NOTE_FILE:-$HERE/local-tooling-note.md}"
@@ -429,12 +430,13 @@ deploy_forks() {
 }
 
 # codex_source <name> — print the folder deploy_codex copies <name> from: the skill pack,
-# then harnesses/codex/skills, then the skill-plugins folders. Fails when none holds it.
+# then skills-stack, then harnesses/codex/skills, then the skill-plugins folders. Fails when none holds it.
 # The Codex-only folder comes before plugin folders because a Claude plugin's copy can
 # run commands through ${CLAUDE_PLUGIN_ROOT}, which Codex never sets (papercut, #249).
 codex_source() {
   local folder
   if [ -d "$LOCAL/$1" ]; then printf '%s\n' "$LOCAL/$1"; return 0; fi
+  if [ -d "$STACK_SKILLS/$1" ]; then printf '%s\n' "$STACK_SKILLS/$1"; return 0; fi
   if [ -d "$CODEX_ONLY/$1" ]; then printf '%s\n' "$CODEX_ONLY/$1"; return 0; fi
   for folder in ${PLUGIN_FOLDERS[@]+"${PLUGIN_FOLDERS[@]}"}; do
     if [ -d "$folder/skills/$1" ]; then printf '%s\n' "$folder/skills/$1"; return 0; fi
@@ -1344,7 +1346,7 @@ audit() {
 # checkout that holds one, so an input missing here deploys only at the 03:00 run.
 print_sources() {
   local p
-  for p in "$HERE" "$LOCAL" "$CODEX_ONLY" "$PATCHES" "$NOTE_CLAUDE" "$NOTE_CODEX" "$CODEX_LIST" \
+  for p in "$HERE" "$LOCAL" "$STACK_SKILLS" "$CODEX_ONLY" "$PATCHES" "$NOTE_CLAUDE" "$NOTE_CODEX" "$CODEX_LIST" \
     "$LEGACY" "$RETIRED" ${OVERLAY:+"$OVERLAY"} ${HOST_PATCHES:+"$HOST_PATCHES"} \
     ${CODEX_HOST_LIST:+"$CODEX_HOST_LIST"} ${RETIRED_HOST_LIST:+"$RETIRED_HOST_LIST"} \
     ${PLUGIN_LIST:+"$PLUGIN_LIST"} ${PLUGIN_FOLDERS[@]+"${PLUGIN_FOLDERS[@]}"}; do
