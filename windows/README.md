@@ -13,7 +13,8 @@ and the disk-layout scripts on 2026-11-24 (see
 wezterm.lua                      # WezTerm config, deployed to %USERPROFILE%\.wezterm.lua
 windows-terminal.json            # Windows Terminal config
 ssh-config                       # Shared OpenSSH template
-bin/                             # Hops into WSL tools, deployed to %USERPROFILE%\.local\bin
+bin/                             # Windows helpers & WSL hops, deployed to %USERPROFILE%\.local\bin
+                                 # (wezterm-clip2path.ps1, vastai, vast-ssh + .cmd twins)
 sync-claude-skills-to-codex.sh   # Shows the curated WSL Claude workflows to the
 sync-claude-skills-to-codex.ps1  # Windows Codex app
 tests/                           # The bridge's test

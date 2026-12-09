@@ -27,13 +27,21 @@ local function shell_quote(s)
   return "'" .. (s:gsub("'", "'\\''")) .. "'"
 end
 
--- Build a login-shell argv that execs one agent command in place.
+-- Build a login-shell argv that emits an initial OSC 7 cwd (so splits from a
+-- directly-launched agent pane keep their WSL project path), exports the
+-- shared non-interactive agent env, and execs the agent in place.
 local function agent_cmd(_name_prefix, cmd_args)
   local quoted = {}
   for _, a in ipairs(cmd_args) do
     table.insert(quoted, shell_quote(a))
   end
-  local sh = 'exec ' .. table.concat(quoted, ' ')
+  local sh = table.concat({
+    'p=${PWD//%/%25}; p=${p// /%20};',
+    'printf \'\\033]7;file://%s%s\\033\\\\\' "${HOSTNAME:-localhost}" "$p";',
+    'case " ${GOFLAGS:-} " in *" -modcacherw "*) ;; *) export GOFLAGS="${GOFLAGS:+${GOFLAGS} }-modcacherw" ;; esac;',
+    'export DESIGN_RAILS_OPENER="${DESIGN_RAILS_OPENER:-open-deliverable}" CASS_AUTO_REFRESH="${CASS_AUTO_REFRESH:-0}";',
+    'exec ' .. table.concat(quoted, ' '),
+  }, ' ')
   return { 'bash', '-lc', sh }
 end
 
@@ -80,44 +88,29 @@ config.launch_menu = {
     domain = { DomainName = wsl_domain_name },
   },
   {
-    label = 'Pi',
+    label = 'Antigravity (agy)',
     domain = { DomainName = wsl_domain_name },
-    args = agent_cmd('pi', { 'pi' }),
+    args = agent_cmd('agy', { 'agy' }),
   },
   {
-    label = 'Pi (resume session)',
+    label = 'Antigravity (continue last)',
     domain = { DomainName = wsl_domain_name },
-    args = agent_cmd('pi-resume', { 'pi', '--resume' }),
+    args = agent_cmd('agy-continue', { 'agy', '--continue' }),
   },
   {
-    label = 'Pi (continue last)',
+    label = 'Antigravity (plan mode)',
     domain = { DomainName = wsl_domain_name },
-    args = agent_cmd('pi-continue', { 'pi', '--continue' }),
-  },
-  {
-    label = 'Pi (plan preset)',
-    domain = { DomainName = wsl_domain_name },
-    args = agent_cmd('pi-plan', { 'pi', '--preset', 'plan' }),
-  },
-  {
-    label = 'Pi (implement preset)',
-    domain = { DomainName = wsl_domain_name },
-    args = agent_cmd('pi-impl', { 'pi', '--preset', 'implement' }),
-  },
-  {
-    label = 'Pi (quick preset)',
-    domain = { DomainName = wsl_domain_name },
-    args = agent_cmd('pi-quick', { 'pi', '--preset', 'quick' }),
-  },
-  {
-    label = 'Pi (review loop)',
-    domain = { DomainName = wsl_domain_name },
-    args = agent_cmd('pi-review', { 'pi', '/review-max' }),
+    args = agent_cmd('agy-plan', { 'agy', '--mode', 'plan' }),
   },
   {
     label = 'Claude Code',
     domain = { DomainName = wsl_domain_name },
     args = agent_cmd('claude', { 'claude' }),
+  },
+  {
+    label = 'Claude Code (continue last)',
+    domain = { DomainName = wsl_domain_name },
+    args = agent_cmd('claude-continue', { 'claude', '--continue' }),
   },
   {
     label = 'Codex',
@@ -425,9 +418,30 @@ local function pane_select_activate_mode()
   }
 end
 
+local function file_exists(path)
+  if not path or path == '' then
+    return false
+  end
+  local f = io.open(path, 'r')
+  if f then
+    f:close()
+    return true
+  end
+  return false
+end
+
+local function resolve_clip2path_helper()
+  local profile = os.getenv 'USERPROFILE' or 'C:\\Users\\user'
+  local managed = profile .. '\\.local\\bin\\wezterm-clip2path.ps1'
+  if file_exists(managed) then
+    return managed
+  end
+  return profile .. '\\bin\\wezterm-clip2path.ps1'
+end
+
 local function paste_clipboard_image_or_text()
   return wezterm.action_callback(function(window, pane)
-    local helper = (os.getenv 'USERPROFILE' or 'C:\\Users\\user') .. '\\bin\\wezterm-clip2path.ps1'
+    local helper = resolve_clip2path_helper()
     local path_style = (pane and pane.domain_name == 'local') and 'windows' or 'wsl'
     local success, stdout, stderr = wezterm.run_child_process {
       'powershell.exe',
@@ -443,7 +457,14 @@ local function paste_clipboard_image_or_text()
     if success and stdout then
       local text = stdout:gsub('[\r\n]+$', '')
       if text ~= '' then
-        pane:send_text(text)
+        -- Prefer bracketed paste so agy (paste_media_paths) and shells treat
+        -- pasted image paths or text as a real paste event, not raw keystrokes.
+        local ok = pcall(function()
+          pane:send_paste(text)
+        end)
+        if not ok then
+          pane:send_text(text)
+        end
         return
       end
     end
@@ -464,8 +485,8 @@ config.font_size = 11.2
 config.line_height = 0.98
 config.cell_width = 0.98
 config.window_padding = { left = 8, right = 8, top = 6, bottom = 4 }
--- 64GB profile: tuned per the wezterm agent-swarm skill for sustained heavy
--- pi/claude/codex output across many panes. Memory footprint estimate: 3-8 GB.
+-- 64GB profile: tuned for sustained heavy agy/claude/codex output across many
+-- panes. Memory footprint estimate: 3-8 GB.
 config.scrollback_lines = 200000
 config.mux_output_parser_buffer_size = 2 * 1024 * 1024
 config.mux_output_parser_coalesce_delay_ms = 2
@@ -483,6 +504,15 @@ config.show_new_tab_button_in_tab_bar = false
 config.switch_to_last_active_tab_when_closing_tab = true
 config.hide_mouse_cursor_when_typing = true
 config.status_update_interval = 3000
+-- Quiet bells on screen; unfocused panes emit Windows toast notifications via
+-- the `bell` event handler below.
+config.audible_bell = 'Disabled'
+config.visual_bell = {
+  fade_in_duration_ms = 75,
+  fade_out_duration_ms = 75,
+  target = 'CursorColor',
+}
+config.notification_handling = 'SuppressFromFocusedPane'
 -- F24 via Caps Lock remap proved flaky on Windows/WezTerm on this machine,
 -- so use a reliable real chord for the leader control plane instead.
 config.leader = { key = 'Space', mods = 'CTRL', timeout_milliseconds = 900 }
@@ -494,12 +524,26 @@ local domain_vsplit_action = act.Nop
 local domain_hsplit_action = act.Nop
 
 config.keys = {
-  -- Preserve Claude Code multiline input while Kitty keyboard mode is disabled.
+  -- Preserve Claude Code and agy multiline input while Kitty keyboard mode is disabled.
   { key = 'Enter', mods = 'SHIFT', action = act.SendString '\x0a' },
+  -- Release Alt+Enter from WezTerm fullscreen toggle so agy receives newline fallback.
+  { key = 'Enter', mods = 'ALT', action = act.DisableDefaultAssignment },
   -- Preserve word deletion muscle memory without relying on modifier reporting.
   { key = 'phys:Backspace', mods = 'SHIFT', action = act.SendString '\x17' },
   { key = 'phys:Delete', mods = 'SHIFT', action = act.SendString '\x1bd' },
+  -- Release Ctrl+_ / Ctrl+Shift+- from WezTerm DecreaseFontSize (Ctrl+- still
+  -- shrinks font size) so agy edit.undo and readline undo receive \x1f.
+  { key = '_', mods = 'CTRL', action = act.DisableDefaultAssignment },
+  { key = '_', mods = 'CTRL|SHIFT', action = act.DisableDefaultAssignment },
+  { key = '-', mods = 'CTRL|SHIFT', action = act.DisableDefaultAssignment },
+  -- Forward Ctrl+Shift+Z as CSI-u to agy edit.redo without enabling Kitty
+  -- keyboard mode (Leader+z already handles TogglePaneZoomState).
+  { key = 'z', mods = 'CTRL|SHIFT', action = act.SendString '\x1b[122;6u' },
+  { key = 'Z', mods = 'CTRL|SHIFT', action = act.SendString '\x1b[122;6u' },
   { key = 'v', mods = 'CTRL', action = act.PasteFrom 'Clipboard' },
+  -- Alt+V (agy's Windows image-paste shortcut) and Ctrl+Alt+V save clipboard
+  -- images to a WSL path so agy attaches them without slowing down plain Ctrl+V.
+  { key = 'v', mods = 'ALT', action = paste_clipboard_image_or_text() },
   { key = 'v', mods = 'CTRL|ALT', action = paste_clipboard_image_or_text() },
 
   -- Workspace + domain control plane
@@ -552,8 +596,6 @@ config.keys = {
   },
   { key = 'p', mods = 'CTRL|SHIFT', action = act.ActivateCommandPalette },
   { key = 'f', mods = 'CTRL|SHIFT', action = act.Search 'CurrentSelectionOrEmptyString' },
-  { key = 'UpArrow', mods = 'SHIFT', action = act.ScrollToPrompt(-1) },
-  { key = 'DownArrow', mods = 'SHIFT', action = act.ScrollToPrompt(1) },
   {
     key = 'u',
     mods = 'CTRL|SHIFT',
@@ -573,7 +615,7 @@ config.keys = {
       args = login_shell(),
     },
   },
-  -- Ctrl+Alt+V smart-pastes clipboard content; keep Ctrl+V as normal text paste.
+  -- Alt+V / Ctrl+Alt+V smart-paste clipboard images or text; keep Ctrl+V as fast text paste.
   {
     key = 'p',
     mods = 'CTRL|ALT',
@@ -611,8 +653,8 @@ if quick_domains then
 end
 
 -- Windows Terminal-style right click: copy selection if there is one, otherwise paste.
--- In apps that capture mouse reporting (like Pi), hold Shift while right-clicking
--- if you need WezTerm to handle the click instead of passing it through.
+-- In apps that capture mouse reporting (like agy altscreen), hold Shift while
+-- right-clicking if you need WezTerm to handle the click instead of passing it through.
 config.mouse_bindings = {
   {
     event = { Down = { streak = 1, button = 'Right' } },
@@ -691,14 +733,11 @@ if workspace_switcher then
 end
 
 local agent_profiles = {
-  { id = 'pi', label = 'Pi', args = agent_cmd('pi', { 'pi' }) },
-  { id = 'pi-resume', label = 'Pi · resume…', args = agent_cmd('pi-resume', { 'pi', '--resume' }) },
-  { id = 'pi-continue', label = 'Pi · continue', args = agent_cmd('pi-continue', { 'pi', '--continue' }) },
-  { id = 'pi-plan', label = 'Pi · plan', args = agent_cmd('pi-plan', { 'pi', '--preset', 'plan' }) },
-  { id = 'pi-implement', label = 'Pi · implement', args = agent_cmd('pi-impl', { 'pi', '--preset', 'implement' }) },
-  { id = 'pi-quick', label = 'Pi · quick', args = agent_cmd('pi-quick', { 'pi', '--preset', 'quick' }) },
-  { id = 'pi-review', label = 'Pi · review', args = agent_cmd('pi-review', { 'pi', '/review-max' }) },
+  { id = 'agy', label = 'Antigravity (agy)', args = agent_cmd('agy', { 'agy' }) },
+  { id = 'agy-continue', label = 'Antigravity · continue', args = agent_cmd('agy-continue', { 'agy', '--continue' }) },
+  { id = 'agy-plan', label = 'Antigravity · plan', args = agent_cmd('agy-plan', { 'agy', '--mode', 'plan' }) },
   { id = 'claude', label = 'Claude Code', args = agent_cmd('claude', { 'claude' }) },
+  { id = 'claude-continue', label = 'Claude Code · continue', args = agent_cmd('claude-continue', { 'claude', '--continue' }) },
   { id = 'codex', label = 'Codex', args = agent_cmd('codex', { 'codex', '--no-alt-screen' }) },
 }
 
@@ -868,9 +907,10 @@ table.insert(config.keys, { key = 'p', mods = 'LEADER', action = project_agent_p
 table.insert(config.keys, { key = 'a', mods = 'CTRL|SHIFT', action = agent_here_picker() })
 table.insert(config.keys, { key = 'a', mods = 'CTRL|ALT', action = project_agent_picker() })
 
--- Pi session recovery shortcuts.
--- <leader>r = spawn `pi --resume` in current project (pick a saved session).
--- <leader>c = spawn `pi --continue` in current project (last session).
+-- Agent quick-launch shortcuts in the current project.
+-- <leader>g = spawn a fresh `agy` session in the current project.
+-- <leader>c = spawn `agy --continue` in the current project (continue last session).
+-- <leader>r = spawn `claude --resume` in the current project (interactive picker).
 local function spawn_in_current_project(name_prefix, cmd_args)
   return wezterm.action_callback(function(window, pane)
     window:perform_action(act.SpawnCommandInNewTab {
@@ -882,12 +922,16 @@ local function spawn_in_current_project(name_prefix, cmd_args)
 end
 
 table.insert(config.keys, {
-  key = 'r', mods = 'LEADER',
-  action = spawn_in_current_project('pi-resume', { 'pi', '--resume' }),
+  key = 'g', mods = 'LEADER',
+  action = spawn_in_current_project('agy', { 'agy' }),
 })
 table.insert(config.keys, {
   key = 'c', mods = 'LEADER',
-  action = spawn_in_current_project('pi-continue', { 'pi', '--continue' }),
+  action = spawn_in_current_project('agy-continue', { 'agy', '--continue' }),
+})
+table.insert(config.keys, {
+  key = 'r', mods = 'LEADER',
+  action = spawn_in_current_project('claude-resume', { 'claude', '--resume' }),
 })
 local function pane_cwd_name(pane)
   if not pane or not pane.current_working_dir then
@@ -930,7 +974,6 @@ end
 local noisy_processes = {
   ['bash'] = true,
   ['zsh'] = true,
-  ['pi'] = true,
   ['node'] = true,
   ['wslhost.exe'] = true,
 }
@@ -974,7 +1017,7 @@ local agent_status_icons = {
 }
 
 local agent_detection_patterns = {
-  pi = { 'π', ' pi ', 'pi%-', 'pi ', '/pi$', 'pi%.js', 'pi%-coding%-agent' },
+  agy = { '✦ agy', 'antigravity', '^agy$', '^agy ', ' agy ', '/agy$' },
   claude = { 'claude', 'claude%-code', '@anthropic%-ai/claude%-code' },
   codex = { 'codex' },
   aider = { 'aider' },
@@ -1129,21 +1172,6 @@ local function compact_repo_name(name, max_len)
   return name:sub(1, max_len)
 end
 
-local function compact_lane_name(name)
-  local aliases = {
-    review = 'rev',
-    verify = 'vfy',
-    brainstorm = 'brain',
-    compound = 'cmp',
-    changelog = 'chg',
-    browser = 'web',
-    resolve = 'fix',
-    commit = 'git',
-    debug = 'dbg',
-  }
-  return aliases[name] or name
-end
-
 local function process_icon(proc)
   if not proc or proc == '' then
     return ''
@@ -1193,50 +1221,55 @@ local function tab_layout_badge(tab)
   return badge
 end
 
-local function parse_pi_title(title)
+local valid_agy_states = {
+  working = true,
+  waiting = true,
+  idle = true,
+  error = true,
+}
+
+-- Parse titles emitted by statusline-stack/agy-title.mjs:
+--   ✦ agy · <repo> · <state>[ · <model>][ · <topic>]
+local function parse_agy_title(title)
   title = clean_pane_title(title)
   if title == '' then
     return nil
   end
 
-  local parsed = {
-    icon = '',
-    repo = '',
-    lane = '',
-    model = '',
-    state = '',
+  local rest = title:match('^✦%s+agy%s+·%s+(.+)$')
+  if not rest then
+    return nil
+  end
+
+  local parts = split_title_parts(rest, ' · ')
+  local state = (parts[2] or ''):lower()
+  if not valid_agy_states[state] then
+    state = 'idle'
+  end
+
+  local model = parts[3] or ''
+  if model == '-' then
+    model = ''
+  end
+
+  return {
+    icon = '✦',
+    repo = parts[1] or '',
+    state = state,
+    model = model,
+    topic = parts[4] or '',
     raw = title,
   }
-
-  local modern_icon, modern_rest = title:match('^(%S+)%s+π%s+(.+)$')
-  if modern_rest then
-    parsed.icon = modern_icon
-    local parts = split_title_parts(modern_rest, ' · ')
-    parsed.repo = parts[1] or ''
-    parsed.lane = parts[2] or ''
-    parsed.model = parts[3] or ''
-    parsed.state = parts[4] or ''
-    return parsed
-  end
-
-  local legacy = split_title_parts(title, ' %- ')
-  if #legacy >= 2 and (legacy[1] == 'π' or legacy[1] == 'pi') then
-    parsed.repo = legacy[#legacy] or ''
-    parsed.lane = #legacy > 2 and legacy[2] or ''
-    return parsed
-  end
-
-  return nil
 end
 
 local function detect_agent_type(title, proc)
-  if parse_pi_title(title) then
-    return 'pi'
+  if parse_agy_title(title) then
+    return 'agy'
   end
 
   local proc_base = basename(proc or ''):lower()
-  if proc_base == 'pi' then
-    return 'pi'
+  if proc_base == 'agy' then
+    return 'agy'
   end
 
   local haystacks = {
@@ -1263,9 +1296,15 @@ local function progress_to_agent_status(progress)
   if progress == 'Indeterminate' then
     return 'working'
   end
+  if progress == 'Alert' then
+    return 'waiting'
+  end
   if type(progress) == 'table' then
     if progress.Error ~= nil then
       return 'error'
+    end
+    if progress.Alert ~= nil then
+      return 'waiting'
     end
     if progress.Percentage ~= nil then
       return progress.Percentage >= 100 and 'idle' or 'working'
@@ -1276,6 +1315,17 @@ end
 
 local function infer_agent_status(title, proc, progress)
   local progress_status = progress_to_agent_status(progress)
+  local parsed = parse_agy_title(title)
+  if parsed then
+    if parsed.state == 'error' or parsed.state == 'waiting' or parsed.state == 'working' then
+      return parsed.state
+    end
+    if progress_status then
+      return progress_status
+    end
+    return parsed.state
+  end
+
   if progress_status then
     return progress_status
   end
@@ -1283,11 +1333,6 @@ local function infer_agent_status(title, proc, progress)
   local agent_type = detect_agent_type(title, proc)
   if not agent_type then
     return nil
-  end
-
-  local parsed = parse_pi_title(title)
-  if parsed and parsed.state ~= '' then
-    return 'working'
   end
 
   return 'idle'
@@ -1377,40 +1422,44 @@ local function tab_agent_badge(tab)
   }
 end
 
-local function build_compact_pi_tab_title(parsed, max_width)
+local function display_width(text)
+  if not text or text == '' then
+    return 0
+  end
+  local ok, w = pcall(wezterm.column_width, text)
+  if ok and type(w) == 'number' then
+    return w
+  end
+  return #text
+end
+
+local function build_compact_agy_tab_title(parsed, max_width)
   max_width = max_width or 32
   local repo = compact_repo_name(parsed.repo, max_width >= 28 and 16 or 12)
-  local lane = compact_lane_name(parsed.lane)
-  local state = parsed.state
-  local model = parsed.model
-  local icon = parsed.icon ~= '' and parsed.icon or '󰚩'
+  local topic = parsed.topic
+  local icon = parsed.icon ~= '' and parsed.icon or '✦'
+  local base = icon .. ' ' .. repo
 
-  local candidates = {
-    icon .. ' ' .. repo,
-    icon .. ' ' .. repo .. (lane ~= '' and ' · ' .. lane or ''),
-    icon .. ' ' .. repo .. (lane ~= '' and ' · ' .. lane or '') .. (state ~= '' and ' · ' .. state or ''),
-    icon .. ' ' .. repo .. (lane ~= '' and ' · ' .. lane or '') .. (model ~= '' and ' · ' .. model or '') .. (state ~= '' and ' · ' .. state or ''),
-  }
-
-  for i = #candidates, 1, -1 do
-    if #candidates[i] <= max_width - 2 then
-      return candidates[i]
+  if topic ~= '' then
+    local with_topic = base .. ' · ' .. topic
+    if display_width(with_topic) <= max_width - 4 then
+      return with_topic
     end
   end
 
-  return icon .. ' ' .. repo
+  return base
 end
 
 local function full_window_title(tab)
   local pane = tab.active_pane
   local pane_title = clean_pane_title(pane.title)
-  local parsed = parse_pi_title(pane_title)
+  local parsed = parse_agy_title(pane_title)
   if parsed then
     local parts = { parsed.repo }
-    if parsed.lane ~= '' then table.insert(parts, parsed.lane) end
+    if parsed.topic ~= '' then table.insert(parts, parsed.topic) end
     if parsed.model ~= '' then table.insert(parts, parsed.model) end
-    if parsed.state ~= '' then table.insert(parts, parsed.state) end
-    return (parsed.icon ~= '' and (parsed.icon .. ' ') or '') .. 'π ' .. table.concat(parts, ' · ')
+    if parsed.state ~= '' and parsed.state ~= 'idle' then table.insert(parts, parsed.state) end
+    return '✦ agy · ' .. table.concat(parts, ' · ')
   end
   return pane_title
 end
@@ -1420,11 +1469,11 @@ local function tab_title(tab, max_width)
   local cwd = pane_cwd_name(pane)
   local proc = pane_process_name(pane)
   local pane_title = clean_pane_title(pane.title)
-  local parsed = parse_pi_title(pane_title)
+  local parsed = parse_agy_title(pane_title)
   local title = ''
 
   if parsed then
-    title = build_compact_pi_tab_title(parsed, max_width)
+    title = build_compact_agy_tab_title(parsed, max_width)
   elseif pane_title ~= '' and pane_title ~= home_label then
     title = pane_title
   elseif cwd ~= '' and cwd ~= home_label then
@@ -1505,15 +1554,18 @@ wezterm.on('update-right-status', function(window, pane)
     table.insert(parts, { text = domain, color = 'status_domain' })
   end
 
-  local parsed = parse_pi_title(clean_pane_title(pane.title))
-  if parsed and parsed.lane ~= '' then
-    table.insert(parts, { text = parsed.lane, color = 'status_zoom' })
-  end
-  if parsed and parsed.model ~= '' then
-    table.insert(parts, { text = parsed.model, color = 'status_workspace' })
-  end
-  if parsed and parsed.state ~= '' then
-    table.insert(parts, { text = parsed.state, color = 'status_state' })
+  local parsed = parse_agy_title(clean_pane_title(pane.title))
+  if parsed then
+    table.insert(parts, { text = '✦ agy', color = 'status_zoom' })
+    if parsed.model ~= '' then
+      table.insert(parts, { text = parsed.model, color = 'status_workspace' })
+    end
+    if parsed.state ~= '' and parsed.state ~= 'idle' then
+      table.insert(parts, {
+        text = parsed.state,
+        color = 'status_agent_' .. parsed.state,
+      })
+    end
   end
 
   if pane and pane.is_zoomed then
@@ -1549,6 +1601,176 @@ wezterm.on('format-window-title', function(tab, pane, tabs, panes, cfg)
   local zoomed = tab.active_pane.is_zoomed and '[Z] ' or ''
   local tab_index = #tabs > 1 and string.format('[%d/%d] ', tab.tab_index + 1, #tabs) or ''
   return zoomed .. tab_index .. full_window_title(tab)
+end)
+
+-- Rate-limited Windows toast on terminal bell when the ringing pane is not the
+-- focused active pane (matches `notification_handling = 'SuppressFromFocusedPane'`).
+local bell_toast_last_by_pane = {}
+wezterm.on('bell', function(window, pane)
+  if not window then
+    return
+  end
+
+  local active_pane = window:active_pane()
+  if window:is_focused() and active_pane and pane_id_of(active_pane) == pane_id_of(pane) then
+    return
+  end
+
+  local pane_id = pane_id_of(pane) or 'unknown'
+  local now = os.time()
+  local last = bell_toast_last_by_pane[pane_id] or 0
+  if now - last < 5 then
+    return
+  end
+  bell_toast_last_by_pane[pane_id] = now
+
+  local title = mux_pane_title(pane)
+  local parsed = parse_agy_title(title)
+  if parsed then
+    local heading = 'Antigravity · ' .. (parsed.repo ~= '' and parsed.repo or 'agy')
+    local body = 'Needs attention'
+    if parsed.state == 'waiting' then
+      body = 'Waiting for approval or answer'
+    elseif parsed.state == 'error' then
+      body = 'Stopped with an error'
+    elseif parsed.state == 'idle' then
+      body = 'Finished turn'
+    end
+    if parsed.topic ~= '' then
+      body = body .. ' — ' .. parsed.topic
+    end
+    pcall(function()
+      window:toast_notification(heading, body, nil, 4000)
+    end)
+    return
+  end
+
+  local label = title ~= '' and title or pane_cwd_name(pane)
+  if label == '' then
+    label = 'Terminal'
+  end
+  pcall(function()
+    window:toast_notification('WezTerm · ' .. label, 'Attention requested', nil, 4000)
+  end)
+end)
+
+-- Translate WSL `file:///...` OSC 8 hyperlinks (e.g. from agy or statuslines)
+-- so Ctrl+Click opens code/line anchors in VS Code Remote-WSL and opens HTML,
+-- PDF, or media files via \\wsl.localhost\<distro>\... on Windows.
+local function url_decode(str)
+  return (str:gsub('%%(%x%x)', function(hex)
+    return string.char(tonumber(hex, 16))
+  end))
+end
+
+local windows_direct_extensions = {
+  html = true,
+  htm = true,
+  pdf = true,
+  png = true,
+  jpg = true,
+  jpeg = true,
+  gif = true,
+  webp = true,
+  svg = true,
+  mp4 = true,
+  mov = true,
+  webm = true,
+  mkv = true,
+  mp3 = true,
+  wav = true,
+}
+
+local function wsl_posix_to_windows_path(posix_path, wsl_distro)
+  local drive, rest = posix_path:match('^/mnt/([A-Za-z])(/.*)$')
+  if drive and rest then
+    return drive:upper() .. ':' .. rest:gsub('/', '\\')
+  end
+  return '\\\\wsl.localhost\\' .. wsl_distro .. posix_path:gsub('/', '\\')
+end
+
+local function resolve_vscode_cli()
+  local local_app_data = os.getenv 'LOCALAPPDATA'
+  if local_app_data and local_app_data ~= '' then
+    local user_code = local_app_data .. '\\Programs\\Microsoft VS Code\\bin\\code.cmd'
+    if file_exists(user_code) then
+      return user_code
+    end
+  end
+  local program_files = os.getenv 'ProgramFiles'
+  if program_files and program_files ~= '' then
+    local sys_code = program_files .. '\\Microsoft VS Code\\bin\\code.cmd'
+    if file_exists(sys_code) then
+      return sys_code
+    end
+  end
+  return nil
+end
+
+wezterm.on('open-uri', function(_window, pane, uri)
+  if type(uri) ~= 'string' then
+    return
+  end
+
+  local raw_path = uri:match('^file://[^/]*(/.*)$')
+  if not raw_path then
+    return
+  end
+
+  local domain_name = pane_mux_domain_name(pane)
+  local wsl_distro = domain_name:match('^WSL:(.+)$')
+  if not wsl_distro then
+    -- Only hijack file:///... on non-WSL panes when the path is clearly POSIX.
+    if raw_path:match('^/[A-Za-z]:/') then
+      return
+    end
+    wsl_distro = distro
+  end
+
+  local path_part, fragment = raw_path:match('^([^#?]+)#?(.*)$')
+  path_part = url_decode(path_part or raw_path)
+  if path_part:match('^/[A-Za-z]:/') then
+    return
+  end
+
+  local line_num = nil
+  if fragment and fragment ~= '' then
+    line_num = fragment:match('^L(%d+)')
+  end
+  if not line_num then
+    local stripped, inline_line = path_part:match('^(.-):(%d+):%d+$')
+    if not stripped then
+      stripped, inline_line = path_part:match('^(.-):(%d+)$')
+    end
+    if stripped and inline_line then
+      path_part = stripped
+      line_num = inline_line
+    end
+  end
+
+  local ext = (path_part:match('%.([A-Za-z0-9]+)$') or ''):lower()
+  local win_path = wsl_posix_to_windows_path(path_part, wsl_distro)
+
+  if windows_direct_extensions[ext] and not line_num then
+    wezterm.open_with(win_path)
+    return false
+  end
+
+  local code_bin = resolve_vscode_cli()
+  if code_bin then
+    local target = line_num and (path_part .. ':' .. line_num) or path_part
+    wezterm.background_child_process {
+      code_bin,
+      '--remote',
+      'wsl+' .. wsl_distro,
+      '--goto',
+      target,
+    }
+    return false
+  end
+
+  wezterm.open_with(win_path)
+  return false
 end)
 
 return config

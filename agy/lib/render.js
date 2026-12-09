@@ -297,6 +297,12 @@ function buildContext(env) {
     ? env.AGY_STATUSLINE_SCRIPT
     : (isReadableFile(cfgStatusline) ? cfgStatusline : repoStatusline);
 
+  const cfgTitle = path.join(claudeCfg, 'statusline-stack', 'agy-title.sh');
+  const repoTitle = path.join(hovStack, 'statusline-stack', 'agy-title.sh');
+  const titleScript = env.AGY_TITLE_SCRIPT !== undefined
+    ? env.AGY_TITLE_SCRIPT
+    : (isReadableFile(cfgTitle) ? cfgTitle : repoTitle);
+
   // Resolve hov CLI if present on PATH or ~/.local/bin/hov (or explicitly set).
   let hovBin = '';
   if (env.AGY_HOV_BIN !== undefined) {
@@ -332,6 +338,7 @@ function buildContext(env) {
     papercutScript,
     verifyOnStopScript,
     statuslineScript,
+    titleScript,
     hovBin,
     hovHasHook,
     noSettings: env.AGY_NO_SETTINGS === '1',
@@ -600,6 +607,13 @@ function buildDesired(ctx) {
         command: `/bin/sh ${ctx.statuslineScript}`,
       };
     }
+    if (isReadableFile(ctx.titleScript)) {
+      desiredSettings.title = {
+        type: 'command',
+        command: `/bin/sh ${ctx.titleScript}`,
+      };
+    }
+    desiredSettings.clearScrollbackOnResize = false;
     const overlaySettingsPath = ctx.env.AGY_SETTINGS_OVERLAY !== undefined
       ? ctx.env.AGY_SETTINGS_OVERLAY
       : (ctx.overlayDir ? path.join(ctx.overlayDir, 'settings.json') : '');

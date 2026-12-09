@@ -166,6 +166,7 @@ DOTFILES_MODES=(
 # machine, so each machine keeps its own.
 DOTFILES_COPIES=(
   "windows/wezterm.lua|.wezterm.lua"
+  "windows/bin/wezterm-clip2path.ps1|.local/bin/wezterm-clip2path.ps1"
   # vast.ai hops for native Windows shells: each execs the WSL wrapper through
   # `wsl.exe -e`; the venv, credential chain and guards stay in WSL. The sh
   # twins serve Git Bash (Claude Code's Bash tool), the .cmd twins cmd/PowerShell.
