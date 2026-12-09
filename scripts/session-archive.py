@@ -120,7 +120,8 @@ from typing import Callable, Iterator, Optional
 
 TAIL = 4096                    # bytes before the cursor that a growing source must still match
 CHUNK = 1 << 20
-LONG_MIN = 8 << 20             # appends this large get zstd's long-distance window
+FRAME_BYTES = 1 << 20          # max uncompressed bytes per zstd frame (keeps random-access seeks O(1) and decoder RSS tiny)
+LONG_MIN = 8 << 20             # appends this large in one frame get zstd's long-distance window
 COMMIT_EVERY = 100             # files per state commit; the store is fsynced per file
 DEFAULT_MAX_BYTES = 8 << 30    # bytes read or decoded per pass before the rest waits for the next one
 DEFAULT_MAX_SECONDS = 15 * 60  # a pass takes no new file after storing this long (the unit's timeout is 45 min)
@@ -295,15 +296,25 @@ def walk(root: Root, problem: Optional[Callable[[str, OSError], None]] = None, f
             folders[row] = (directory, len(parts), 0, read_at)
 
 
-def frame_scan(path: str, size: int) -> int:
-    """Offset where the last structurally complete zstd frame ends (RFC 8878).
+def frame_bytes() -> int:
+    """Max uncompressed bytes per zstd frame (SESSION_ARCHIVE_FRAME_BYTES override, 0 for uncapped)."""
+    raw = os.environ.get("SESSION_ARCHIVE_FRAME_BYTES")
+    if raw is not None:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return FRAME_BYTES
 
-    Only used to find where a trailing partial frame starts; zstd itself decides
-    whether the bytes before it are sound (see Archive.reconcile).
-    """
-    good = 0
+
+def frame_spans(path: str, start: int, end: int) -> list[tuple[int, int]]:
+    """[(frame_start, frame_end), ...] for every structurally complete zstd frame in [start, end) (RFC 8878)."""
+    spans: list[tuple[int, int]] = []
+    good = start
     with open(path, "rb") as fh:
-        while good + 5 <= size:
+        while good + 5 <= end:
             fh.seek(good)
             head = fh.read(5)
             if len(head) < 5 or head[:4] != ZSTD_MAGIC:
@@ -313,7 +324,7 @@ def frame_scan(path: str, size: int) -> int:
             pos = good + 5 + (0 if single else 1) + (0, 1, 2, 4)[descriptor & 3] + (
                 (1 if single else 0), 2, 4, 8)[descriptor >> 6]
             complete = False
-            while pos + 3 <= size:
+            while pos + 3 <= end:
                 fh.seek(pos)
                 block = int.from_bytes(fh.read(3), "little")
                 kind = (block >> 1) & 3
@@ -327,10 +338,21 @@ def frame_scan(path: str, size: int) -> int:
                 break
             if (descriptor >> 2) & 1:
                 pos += 4
-            if pos > size:
+            if pos > end:
                 break
+            spans.append((good, pos))
             good = pos
-    return good
+    return spans
+
+
+def frame_scan(path: str, size: int) -> int:
+    """Offset where the last structurally complete zstd frame ends (RFC 8878).
+
+    Only used to find where a trailing partial frame starts; zstd itself decides
+    whether the bytes before it are sound (see Archive.reconcile).
+    """
+    spans = frame_spans(path, 0, size)
+    return spans[-1][1] if spans else 0
 
 
 def decode(path: str, upto: Optional[int] = None) -> Iterator[bytes]:
@@ -666,10 +688,10 @@ class Archive:
         return self.new_stream(agent, key, version), b""
 
     def append(self, stream: Stream, fd: int, snap: os.stat_result, window: bytes) -> Stream:
-        """Compress source bytes [cursor, snap.st_size) onto the stream's store file as one frame."""
+        """Compress source bytes [cursor, snap.st_size) onto the stream's store file in capped zstd frames."""
         path = self.stream_path(stream)
         start, end = stream.content_bytes, snap.st_size
-        command = [ZSTD, "-q", "-c", "-3", "-T1"] + (["--long=27"] if end - start >= LONG_MIN else [])
+        cap = frame_bytes()
         try:
             os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
             created = not os.path.exists(path)
@@ -680,40 +702,46 @@ class Archive:
             before = os.fstat(out.fileno()).st_size
             if before != stream.store_bytes:
                 raise StoreError(f"store file changed during the pass: {path}")
-            try:
-                proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.PIPE)
-            except OSError as error:
-                raise StoreError(f"cannot start zstd: {error}") from error
             failure: Optional[Exception] = None
             hasher = hashlib.blake2b(digest_size=16)
             tail = window
             offset = start
-            try:
-                while offset < end and failure is None:
-                    try:
-                        chunk = os.pread(fd, min(CHUNK, end - offset), offset)
-                    except OSError as error:
-                        failure = SourceError(f"read failed: {error}")
-                        break
-                    if not chunk:
-                        failure = Skipped("the source shrank while it was read")
-                        break
-                    proc.stdin.write(chunk)
-                    hasher.update(chunk)
-                    tail = (tail + chunk)[-TAIL:]
-                    offset += len(chunk)
-            except OSError:
-                pass                     # zstd went away; its exit code and stderr say why
-            finally:
+            while offset < end and failure is None:
+                frame_end = min(end, offset + cap) if cap > 0 else end
+                command = [ZSTD, "-q", "-c", "-3", "-T1"] + (
+                    ["--long=27"] if frame_end - offset >= LONG_MIN else []
+                )
                 try:
-                    proc.stdin.close()
+                    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.PIPE)
+                except OSError as error:
+                    failure = StoreError(f"cannot start zstd: {error}")
+                    break
+                try:
+                    while offset < frame_end and failure is None:
+                        try:
+                            chunk = os.pread(fd, min(CHUNK, frame_end - offset), offset)
+                        except OSError as error:
+                            failure = SourceError(f"read failed: {error}")
+                            break
+                        if not chunk:
+                            failure = Skipped("the source shrank while it was read")
+                            break
+                        proc.stdin.write(chunk)
+                        hasher.update(chunk)
+                        tail = (tail + chunk)[-TAIL:]
+                        offset += len(chunk)
                 except OSError:
-                    pass
-            detail = proc.stderr.read().decode("utf-8", "replace").strip()
-            proc.stderr.close()
-            code = proc.wait()
-            if failure is None and (code != 0 or offset < end):
-                failure = StoreError(f"zstd failed writing {path}: {detail or 'exit %d' % code}")
+                    pass                     # zstd went away; its exit code and stderr say why
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                detail = proc.stderr.read().decode("utf-8", "replace").strip()
+                proc.stderr.close()
+                code = proc.wait()
+                if failure is None and (code != 0 or offset < frame_end):
+                    failure = StoreError(f"zstd failed writing {path}: {detail or 'exit %d' % code}")
             if failure is None:
                 # The source may have been written while it was read. An append is
                 # fine; a rewrite is not, and both move the mtime. Accept only when

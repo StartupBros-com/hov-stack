@@ -12,6 +12,9 @@
 __pycache__/
 *.pyc
 
+# Rust build output for the optional Tantivy index backend.
+scripts/session-index-tantivy/target/
+
 # Compound Engineering skill scratch; durable CE artifacts live under docs/.
 .context/compound-engineering/
 

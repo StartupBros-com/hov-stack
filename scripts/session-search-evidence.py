@@ -256,10 +256,18 @@ class Lines:
     """Cuts the wanted lines out of one decoded stream as its chunks arrive. It parses nothing and
     keeps no line it was not asked for. Lines count from 1, as hit refs do."""
 
-    def __init__(self, wanted: Iterable[int], limit: int):
+    def __init__(
+        self,
+        wanted: Iterable[int],
+        limit: int,
+        *,
+        first_line: int = 1,
+        skip_partial: bool = False,
+    ):
         self.wanted = collections.deque(sorted({n for n in wanted if n > 0}))
-        self.left = limit  # decoded bytes the index has read: nothing past them is looked at
-        self.seen = 0  # line ends passed
+        self.left = max(0, limit)  # decoded bytes remaining up to the indexed boundary
+        self.seen = max(0, first_line - 1)  # line ends passed before this stream offset
+        self.skip_partial = bool(skip_partial)  # discard bytes up to the first \n (finishes prior split line)
         self.part: bytearray | None = None  # the wanted line being collected
 
     @property
@@ -273,8 +281,17 @@ class Lines:
         chunk = chunk[: self.left]
         self.left -= len(chunk)
         pos = 0
+        if self.skip_partial:
+            nl = chunk.find(b"\n")
+            if nl < 0:
+                return out
+            pos = nl + 1
+            self.skip_partial = False
         while self.wanted and pos < len(chunk):
             target = self.wanted[0]
+            if target <= self.seen:
+                self.wanted.popleft()
+                continue
             if self.part is None:
                 skip = target - 1 - self.seen
                 if skip:
@@ -315,17 +332,19 @@ def _stop(proc: subprocess.Popen) -> None:
 
 
 def read_lines(
-    jobs: list[tuple[str, int, Iterable[int]]],
+    jobs: list[tuple],
     zstd: str,
     deadline: float,
     readers: int = READERS,
 ) -> Iterator[tuple[int, int, bytes | None]]:
     """Yield (job number, line number, the line's bytes) as each wanted line is cut from its store file.
 
-    A job is (store file, decoded bytes the index has read, wanted line numbers). At most `readers`
-    files are decoded at once, in job order. A line is yielded with None when it is longer than
-    LINE_CAP, and not yielded at all when its file cannot be opened or decoded, ends before the
-    line, or is still being read at `deadline` (time.monotonic seconds).
+    A job is (store file, decoded bytes the index has read, wanted line numbers), optionally followed
+    by a seek checkpoint (store_off, content_off, first_line, skip_partial) pointing to a zstd frame
+    boundary at or before the earliest wanted line. At most `readers` files are decoded at once, in
+    job order. A line is yielded with None when it is longer than LINE_CAP, and not yielded at all
+    when its file cannot be opened or decoded, ends before the line, or is still being read at
+    `deadline` (time.monotonic seconds).
 
     Every decoder is killed before this generator finishes, whether it runs out, is closed early or
     fails: close it (contextlib.closing) when you stop reading it.
@@ -339,12 +358,30 @@ def read_lines(
             if wait <= 0:  # checked before a decoder is started, so a spent allowance starts none
                 return
             while waiting and len(running) < readers:
-                number, (path, limit, wanted) = waiting.popleft()
-                lines = Lines(wanted, limit)
+                number, job = waiting.popleft()
+                if len(job) == 3:
+                    path, limit, wanted = job
+                    store_off, content_off, first_line, skip_partial = 0, 0, 1, False
+                else:
+                    path, limit, wanted, store_off, content_off, first_line, skip_partial = job
+                wanted_list = sorted({n for n in wanted if n > 0})
+                if not wanted_list:
+                    continue
+                # Defensive guard: never seek past the earliest wanted line.
+                if first_line > wanted_list[0] or store_off < 0 or content_off < 0 or content_off > limit:
+                    store_off, content_off, first_line, skip_partial = 0, 0, 1, False
+                lines = Lines(
+                    wanted_list,
+                    limit - content_off,
+                    first_line=first_line,
+                    skip_partial=skip_partial,
+                )
                 if lines.done:
                     continue
                 try:
                     with open(path, "rb") as fh:
+                        if store_off:
+                            os.lseek(fh.fileno(), store_off, os.SEEK_SET)
                         proc = subprocess.Popen(
                             [zstd, "-dcq"],
                             stdin=fh,

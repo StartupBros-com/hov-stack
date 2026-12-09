@@ -171,6 +171,33 @@ from typing import BinaryIO, Literal
 HERE = os.path.dirname(os.path.realpath(__file__))
 ARCHIVE_SCRIPT = os.path.join(HERE, "session-archive.py")
 BACKEND_SCRIPT = os.path.join(HERE, "session-index-backend.py")
+TANTIVY_BIN = os.path.join(
+    HERE, "session-index-tantivy", "target", "release", "session-index-tantivy"
+)
+
+
+def resolve_backend(spec: str | None) -> str:
+    """Resolve a backend selector ('python', 'tantivy', or a path) to an executable or script path."""
+    if not spec or spec == "python":
+        return BACKEND_SCRIPT
+    if spec == "tantivy":
+        if os.path.isfile(TANTIVY_BIN) and os.access(TANTIVY_BIN, os.X_OK):
+            return TANTIVY_BIN
+        found = shutil.which("session-index-tantivy")
+        if found:
+            return found
+        raise SystemExit(
+            "session-search: tantivy backend binary not found; build it with "
+            f"`cargo build --release --manifest-path {os.path.join(HERE, 'session-index-tantivy', 'Cargo.toml')}`"
+        )
+    return spec
+
+
+def backend_argv(backend_path: str, *args: str) -> list[str]:
+    """Command vector for running a backend: Python scripts run under `python3 -I`, compiled binaries directly."""
+    if backend_path.endswith(".py") or not os.access(backend_path, os.X_OK):
+        return [sys.executable, "-I", backend_path, *args]
+    return [backend_path, *args]
 _cards_spec = importlib.util.spec_from_file_location(
     "session_search_cards", os.path.join(HERE, "session-search-cards.py")
 )
@@ -209,6 +236,18 @@ CREATE TABLE IF NOT EXISTS streams(
   store_off INTEGER NOT NULL, content_off INTEGER NOT NULL, guard BLOB NOT NULL, carry BLOB NOT NULL,
   lines INTEGER NOT NULL, first_ts INTEGER NOT NULL, last_ts INTEGER NOT NULL, docs INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS frame_offsets(
+  file TEXT NOT NULL, first_line INTEGER NOT NULL,
+  store_off INTEGER NOT NULL, content_off INTEGER NOT NULL, skip_partial INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(file, first_line));
+CREATE TABLE IF NOT EXISTS echo_blocks(
+  file TEXT NOT NULL, line INTEGER NOT NULL, block INTEGER NOT NULL,
+  PRIMARY KEY(file, line, block));
+CREATE TABLE IF NOT EXISTS echo_calls(
+  file TEXT NOT NULL, call_id TEXT NOT NULL,
+  PRIMARY KEY(file, call_id));
+CREATE TABLE IF NOT EXISTS echo_streams(
+  file TEXT PRIMARY KEY, store_off INTEGER NOT NULL, content_off INTEGER NOT NULL);
 """
 
 COUNTERS = (
@@ -1004,6 +1043,38 @@ class Index:
         ).fetchone()
         return Cursor(*row) if row else None
 
+    def seek_checkpoint(self, file: str, line: int) -> tuple[int, int, int, int]:
+        """(store_off, content_off, first_line, skip_partial) for the latest zstd frame at or before `line`."""
+        try:
+            row = self.db.execute(
+                "SELECT store_off, content_off, first_line, skip_partial FROM frame_offsets "
+                "WHERE file=? AND first_line <= ? ORDER BY first_line DESC LIMIT 1",
+                (file, max(1, line)),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return (0, 0, 1, 0)
+        return (int(row[0]), int(row[1]), int(row[2]), int(row[3])) if row else (0, 0, 1, 0)
+
+    def echo_indexed(self, file: str, store_off: int, content_off: int) -> bool:
+        try:
+            row = self.db.execute(
+                "SELECT 1 FROM echo_streams WHERE file=? AND store_off=? AND content_off=? LIMIT 1",
+                (file, store_off, content_off),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        return row is not None
+
+    def is_echo_block(self, file: str, line: int, block: int) -> bool:
+        try:
+            row = self.db.execute(
+                "SELECT 1 FROM echo_blocks WHERE file=? AND line=? AND block=? LIMIT 1",
+                (file, line, block),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        return row is not None
+
     def offsets(self) -> dict:
         return {
             row[0]: (row[1], row[2])
@@ -1028,7 +1099,7 @@ class Index:
         if not os.path.isdir(self.backend_dir) or self.backend_empty():
             return False
         done = subprocess.run(
-            [sys.executable, "-I", self.backend_path, "check", self.backend_dir],
+            backend_argv(self.backend_path, "check", self.backend_dir),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -1043,7 +1114,7 @@ class Index:
             return self.stream_backend(args, timeout)
         try:
             done = subprocess.run(
-                [sys.executable, "-I", self.backend_path, *args],
+                backend_argv(self.backend_path, *args),
                 capture_output=True,
                 timeout=timeout,
                 check=False,
@@ -1070,7 +1141,7 @@ class Index:
         scanned = 0
         with (
             subprocess.Popen(
-                [sys.executable, "-I", self.backend_path, *args],
+                backend_argv(self.backend_path, *args),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
@@ -1203,7 +1274,14 @@ class Indexer:
         self.removals: list = []  # files to take out of the index before the batch goes in
         self.cards = CARDS.Store(index.db)
         self.ready_cards: dict = {}
+        self.ready_frames: dict = {}  # file -> [(first_line, store_off, content_off, skip_partial)]
+        self.ready_echo_blocks: dict = {}  # file -> [(line, block)]
+        self.ready_echo_calls: dict = {}  # file -> set[str]
+        self.ready_echo_covered: set = set()  # files whose full prefix is echo-indexed
         self.active_card = None
+        self.active_echo_calls: set = set()
+        self.active_echo_new_calls: set = set()
+        self.active_echo_blocks: list = []
         # Test seams: a capture pass or a kill can land at each of these points.
         self.before_decode: Callable[[], None] = lambda: None
         self.after_decode: Callable[[], None] = lambda: None
@@ -1246,6 +1324,10 @@ class Indexer:
             return
         self.index.db.execute("BEGIN IMMEDIATE")
         self.index.db.execute("DELETE FROM streams")
+        self.index.db.execute("DELETE FROM frame_offsets")
+        self.index.db.execute("DELETE FROM echo_blocks")
+        self.index.db.execute("DELETE FROM echo_calls")
+        self.index.db.execute("DELETE FROM echo_streams")
         self.cards.clear()
         self.index.db.execute("COMMIT")
         self.index.reset_backend()
@@ -1272,9 +1354,10 @@ class Indexer:
         self.index.db.execute("BEGIN IMMEDIATE")
         for name in files:
             self.cards.remove(name)
-        self.index.db.executemany(
-            "DELETE FROM streams WHERE file=?", [(name,) for name in files]
-        )
+        for table in ("streams", "frame_offsets", "echo_blocks", "echo_calls", "echo_streams"):
+            self.index.db.executemany(
+                f"DELETE FROM {table} WHERE file=?", [(name,) for name in files]
+            )
         self.index.db.execute("COMMIT")
         os.unlink(self.index.pending_path)
         self.n["recovered"] = len(files)
@@ -1388,8 +1471,26 @@ class Indexer:
                 0,
             )
             self.active_card = CARDS.Accumulator()
+            self.active_echo_calls = set()
+            echo_covered = True
         else:
             self.active_card = self.cards.accumulator(cursor)
+            echo_covered = self.index.echo_indexed(file, cursor.store_off, cursor.content_off)
+            if echo_covered:
+                try:
+                    self.active_echo_calls = {
+                        r[0]
+                        for r in self.index.db.execute(
+                            "SELECT call_id FROM echo_calls WHERE file=?", (file,)
+                        )
+                    }
+                except sqlite3.OperationalError:
+                    self.active_echo_calls = set()
+                    echo_covered = False
+            else:
+                self.active_echo_calls = set()
+        self.active_echo_new_calls = set()
+        self.active_echo_blocks = []
         if self.batch is None:
             with contextlib.ExitStack() as stack:
                 self.batch = stack.enter_context(open(self.index.batch_path, "wb"))
@@ -1397,6 +1498,8 @@ class Indexer:
         mark = (self.batch.tell(), self.batch_text, self.n["docs"], self.n["bad_lines"])
         parts = [cursor.carry] if cursor.carry else []
         decoded = 0
+        stream_frames: list[tuple[int, int, int, int]] = []
+        cur_content = cursor.content_off
         self.before_decode()
         try:
             if cursor.store_off and guard_of(path, cursor.store_off) != cursor.guard:
@@ -1404,18 +1507,36 @@ class Indexer:
                 self.discard(mark, "the committed prefix changed before decoding", path)
                 return
             prefix_guard = guard_of(path, store_end)
-            for chunk in decode_from(self.A, path, cursor.store_off, store_end):
-                decoded += len(chunk)
-                self.n["bytes_decoded"] += len(chunk)
-                cut = chunk.rfind(b"\n")
-                if cut < 0:
-                    parts.append(chunk)
-                    continue
-                whole = b"".join(parts) + chunk[:cut]
-                parts = [chunk[cut + 1 :]] if cut + 1 < len(chunk) else []
-                for line in whole.split(b"\n"):
-                    cursor.lines += 1
-                    self.one_line(cursor, line)
+            spans = (
+                self.A.frame_spans(path, cursor.store_off, store_end)
+                if hasattr(self.A, "frame_spans")
+                else []
+            )
+            if not spans or spans[-1][1] != store_end:
+                spans = [(cursor.store_off, store_end)]
+            for f_start, f_end in spans:
+                has_carry = any(parts)
+                stream_frames.append(
+                    (
+                        cursor.lines + (2 if has_carry else 1),
+                        f_start,
+                        cur_content,
+                        1 if has_carry else 0,
+                    )
+                )
+                for chunk in decode_from(self.A, path, f_start, f_end):
+                    decoded += len(chunk)
+                    cur_content += len(chunk)
+                    self.n["bytes_decoded"] += len(chunk)
+                    cut = chunk.rfind(b"\n")
+                    if cut < 0:
+                        parts.append(chunk)
+                        continue
+                    whole = b"".join(parts) + chunk[:cut]
+                    parts = [chunk[cut + 1 :]] if cut + 1 < len(chunk) else []
+                    for line in whole.split(b"\n"):
+                        cursor.lines += 1
+                        self.one_line(cursor, line)
         except (self.A.StoreError, OSError) as error:
             self.n["store_errors"] += 1
             self.discard(mark, str(error), path)
@@ -1459,6 +1580,13 @@ class Indexer:
             self.n["grown" if existed else "new"] += 1
         self.ready.append(cursor)
         self.ready_cards[file] = self.active_card
+        self.ready_frames[file] = stream_frames
+        if echo_covered:
+            self.ready_echo_covered.add(file)
+            if self.active_echo_blocks:
+                self.ready_echo_blocks[file] = list(self.active_echo_blocks)
+            if self.active_echo_new_calls:
+                self.ready_echo_calls[file] = set(self.active_echo_new_calls)
         self.n["indexed"] += 1
 
     def one_line(self, cursor: Cursor, line: bytes) -> None:
@@ -1481,9 +1609,23 @@ class Indexer:
             cursor.first_ts = ts
         if cursor.cwd is None:
             cursor.cwd = workdir_of(record)
-        for block, (role, kind, text) in enumerate(
-            PARSERS[base_agent(cursor.agent)](record)
-        ):
+        blocks = list(PARSERS[base_agent(cursor.agent)](record))
+        if any(k in ("tool_input", "tool_output") for _r, k, _t in blocks):
+            links = doc_links(cursor.agent, record)
+            if len(links) == len(blocks):
+                for block_idx, (lkind, call_id, answers, is_search) in enumerate(links):
+                    if lkind == "tool_input" and is_search:
+                        if call_id:
+                            self.active_echo_calls.add(call_id)
+                            self.active_echo_new_calls.add(call_id)
+                        self.active_echo_blocks.append((cursor.lines, block_idx))
+                    elif (
+                        lkind == "tool_output"
+                        and answers
+                        and answers in self.active_echo_calls
+                    ):
+                        self.active_echo_blocks.append((cursor.lines, block_idx))
+        for block, (role, kind, text) in enumerate(blocks):
             if self.active_card is not None:
                 self.active_card.add(role, kind, text, base_agent(cursor.agent))
             doc = {
@@ -1532,9 +1674,10 @@ class Indexer:
         self.after_backend()
         db = self.index.db
         db.execute("BEGIN IMMEDIATE")
-        db.executemany(
-            "DELETE FROM streams WHERE file=?", [(name,) for name in self.removals]
-        )
+        for table in ("streams", "frame_offsets", "echo_blocks", "echo_calls", "echo_streams"):
+            db.executemany(
+                f"DELETE FROM {table} WHERE file=?", [(name,) for name in self.removals]
+            )
         db.executemany(
             f"INSERT OR REPLACE INTO streams({Index._COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
@@ -1557,6 +1700,47 @@ class Indexer:
                 for c in self.ready
             ],
         )
+        frame_rows = [
+            (c.file, fl, so, co, sp)
+            for c in self.ready
+            for fl, so, co, sp in self.ready_frames.get(c.file, ())
+        ]
+        if frame_rows:
+            db.executemany(
+                "INSERT OR REPLACE INTO frame_offsets(file, first_line, store_off, content_off, skip_partial) "
+                "VALUES (?,?,?,?,?)",
+                frame_rows,
+            )
+        echo_block_rows = [
+            (c.file, ln, blk)
+            for c in self.ready
+            for ln, blk in self.ready_echo_blocks.get(c.file, ())
+        ]
+        if echo_block_rows:
+            db.executemany(
+                "INSERT OR IGNORE INTO echo_blocks(file, line, block) VALUES (?,?,?)",
+                echo_block_rows,
+            )
+        echo_call_rows = [
+            (c.file, cid)
+            for c in self.ready
+            for cid in self.ready_echo_calls.get(c.file, ())
+        ]
+        if echo_call_rows:
+            db.executemany(
+                "INSERT OR IGNORE INTO echo_calls(file, call_id) VALUES (?,?)",
+                echo_call_rows,
+            )
+        echo_stream_rows = [
+            (c.file, c.store_off, c.content_off)
+            for c in self.ready
+            if c.file in self.ready_echo_covered
+        ]
+        if echo_stream_rows:
+            db.executemany(
+                "INSERT OR REPLACE INTO echo_streams(file, store_off, content_off) VALUES (?,?,?)",
+                echo_stream_rows,
+            )
         for cursor in self.ready:
             accumulator = self.ready_cards[cursor.file]
             if accumulator is None:
@@ -1576,6 +1760,10 @@ class Indexer:
         self.batch_text = 0
         self.ready, self.removals = [], []
         self.ready_cards = {}
+        self.ready_frames = {}
+        self.ready_echo_blocks = {}
+        self.ready_echo_calls = {}
+        self.ready_echo_covered = set()
 
     # ---- a run ---------------------------------------------------------------------
 
@@ -2399,16 +2587,23 @@ def evidence_wanted(args) -> tuple[bool, bool]:
 
 def evidence_rows(index: Index, hits: list, cards: bool, blocks: bool) -> dict:
     """What the index holds about these hits' files, read inside the search's snapshot: where each
-    file's indexed bytes end, and the cards a title and an ending are cut from. The archive is read
-    afterwards, outside the snapshot."""
-    rows: dict = {"streams": {}, "cards": {}, "mains": {}}
+    file's indexed bytes end, the nearest zstd frame seek checkpoint, and the cards a title and an
+    ending are cut from. The archive is read afterwards, outside the snapshot."""
+    rows: dict = {"streams": {}, "seeks": {}, "cards": {}, "mains": {}}
     sessions = {hit["file"]: hit["session"] for hit in hits}
     if blocks:
+        min_lines: dict[str, int] = {}
+        for hit in hits:
+            f = hit["file"]
+            ln = hit["line"]
+            if f not in min_lines or ln < min_lines[f]:
+                min_lines[f] = ln
         for file in sessions:
             rows["streams"][file] = index.db.execute(
                 "SELECT store_off, content_off, guard FROM streams WHERE file=?",
                 (file,),
             ).fetchone()
+            rows["seeks"][file] = index.seek_checkpoint(file, min_lines.get(file, 1))
     if not cards:
         return rows
     store = CARDS.Store(index.db)
@@ -2527,14 +2722,22 @@ class OwnEcho:
     A hit whose line cannot be read in time, or whose block no longer starts with what the index stored, is
     kept."""
 
-    def __init__(self, archive, store: str, deadline: float | None):
+    def __init__(
+        self,
+        archive,
+        store: str,
+        deadline: float | None,
+        index: Index | None = None,
+    ):
         self.archive = archive
         self.store = store
         self.deadline = deadline
+        self.index = index
         self.stop: float | None = None  # set by the first check: the query's own time is not the budget's
         self.reader = None
         self.counts: collections.Counter = collections.Counter()
         self.seen: dict[tuple, bool] = {}  # one decision per block, however often the backend is asked
+        self._indexed_files: dict[tuple, bool] = {}
 
     def __call__(self, hit: dict, cursor) -> bool:
         block = (hit["file"], hit["line"], hit["block"])
@@ -2544,6 +2747,21 @@ class OwnEcho:
             self.stop = time.monotonic() + ECHO_BUDGET_MS / 1000.0
             if self.deadline is not None:
                 self.stop = min(self.stop, self.deadline)
+        if time.monotonic() >= self.stop:
+            self.counts["kept unread"] += 1
+            self.seen[block] = False
+            return False
+        if self.index is not None:
+            key = (hit["file"], cursor.store_off, cursor.content_off)
+            covered = self._indexed_files.get(key)
+            if covered is None:
+                covered = self.index.echo_indexed(*key)
+                self._indexed_files[key] = covered
+            if covered:
+                echo = self.index.is_echo_block(hit["file"], hit["line"], hit["block"])
+                self.counts["dropped" if echo else "kept"] += 1
+                self.seen[block] = echo
+                return echo
         echo = self.read(hit, cursor)
         self.counts[
             "dropped" if echo else "kept" if echo is False else "kept unread"
@@ -2575,7 +2793,13 @@ class OwnEcho:
         if path is None:
             return None
         line = hit["line"]
-        job = (path, cursor.content_off, range(max(1, line - ECHO_LOOKBACK), line + 1))
+        lo_line = max(1, line - ECHO_LOOKBACK)
+        cp = (
+            self.index.seek_checkpoint(hit["file"], lo_line)
+            if self.index is not None
+            else (0, 0, 1, 0)
+        )
+        job = (path, cursor.content_off, range(lo_line, line + 1), *cp)
         searches: dict = {}  # call id -> whether that call runs a search
         with contextlib.closing(
             EVIDENCE.read_lines([job], archive.ZSTD, self.stop)
@@ -2698,8 +2922,9 @@ def hit_evidence(
                 continue
             for number in numbers:
                 waiting.setdefault((len(jobs), hits[number]["line"]), []).append(number)
+            cp = rows.get("seeks", {}).get(file, (0, 0, 1, 0))
             jobs.append(
-                (path, rows["streams"][file][1], [hits[n]["line"] for n in numbers])
+                (path, rows["streams"][file][1], [hits[n]["line"] for n in numbers], *cp)
             )
     finally:
         if reader is not None:
@@ -2745,7 +2970,7 @@ def search(index: Index, args, archive, store: str) -> int:
     rows = None
     cards = blocks = False
     try:
-        echo = OwnEcho(archive, store, deadline)
+        echo = OwnEcho(archive, store, deadline, index=index)
         try:
             page = search_snapshot(index, args, deadline, echo)
         finally:
@@ -2790,7 +3015,7 @@ def search(index: Index, args, archive, store: str) -> int:
         passage = None
         if page.hits:
             passage = first_passage(
-                archive, store, page.hits[0], args.first_context, prefix
+                archive, store, page.hits[0], args.first_context, prefix, index_folder=index.folder
             )
             if passage is None:
                 page.result["first_passage_error"] = "first matched block unavailable"
@@ -3092,7 +3317,7 @@ def shape_hit(
 
 def dry_run(backend: str, args) -> int:
     done = subprocess.run(
-        [sys.executable, "-I", backend, "explain", args.query],
+        backend_argv(backend, "explain", args.query),
         stdout=subprocess.PIPE,
         check=True,
     )
@@ -3117,7 +3342,9 @@ def dry_run(backend: str, args) -> int:
 SHOW_MAX_CHARS = 4000
 
 
-def first_passage(archive, store, hit, context, prefix) -> dict | None:
+def first_passage(
+    archive, store, hit, context, prefix, *, index_folder: str | None = None
+) -> dict | None:
     """Only publish the buffered passage if its indexed source and matched block survived."""
     if prefix is None:
         log("the first match is no longer in the index")
@@ -3132,6 +3359,7 @@ def first_passage(archive, store, hit, context, prefix) -> dict | None:
                 out=buf,
                 required_block=hit["block"],
                 prefix=prefix,
+                index_folder=index_folder,
             )
         except (archive.StoreError, OSError, sqlite3.Error) as error:
             log(f"cannot open the first matched passage: {error}")
@@ -3139,6 +3367,43 @@ def first_passage(archive, store, hit, context, prefix) -> dict | None:
         if code:
             return None
         return {"ref": hit["ref"], "block": hit["block"], "text": buf.getvalue()}
+
+
+def _show_seek_checkpoint(
+    index_folder: str | None, file: str, line: int, path: str, store_bytes: int
+) -> tuple[int, int, int]:
+    """(store_off, first_line, skip_partial) from driver.sqlite3 if valid for this store file, else (0, 1, 0)."""
+    if not index_folder or line <= 1:
+        return (0, 1, 0)
+    state = os.path.join(index_folder, "driver.sqlite3")
+    if not os.path.exists(state):
+        return (0, 1, 0)
+    try:
+        db = sqlite3.connect(
+            "file:" + urllib.parse.quote(os.path.abspath(state)) + "?mode=ro",
+            uri=True,
+            isolation_level=None,
+        )
+    except sqlite3.Error:
+        return (0, 1, 0)
+    try:
+        srow = db.execute(
+            "SELECT store_off, guard FROM streams WHERE file=?", (file,)
+        ).fetchone()
+        if srow is None or store_bytes < srow[0] or guard_of(path, srow[0]) != srow[1]:
+            return (0, 1, 0)
+        cp = db.execute(
+            "SELECT store_off, first_line, skip_partial FROM frame_offsets "
+            "WHERE file=? AND first_line <= ? ORDER BY first_line DESC LIMIT 1",
+            (file, line),
+        ).fetchone()
+        if cp is None or cp[0] <= 0 or cp[0] >= store_bytes or cp[1] > line:
+            return (0, 1, 0)
+        return (int(cp[0]), int(cp[1]), int(cp[2]))
+    except (sqlite3.Error, OSError):
+        return (0, 1, 0)
+    finally:
+        db.close()
 
 
 def show(
@@ -3152,6 +3417,7 @@ def show(
     out=None,
     required_block: int | None = None,
     prefix: tuple[int, bytes] | None = None,
+    index_folder: str | None = None,
 ) -> int:
     file, _, line_text = ref.rpartition(":")
     if not file or not line_text.isdigit():
@@ -3177,24 +3443,42 @@ def show(
         if stream is None or stream.broken:
             log(f"the archive holds no {file}")
             return 1
+        path = reader.stream_path(stream)
         if prefix is not None:
             offset, guard = prefix
-            if (
-                stream.store_bytes < offset
-                or guard_of(reader.stream_path(stream), offset) != guard
-            ):
+            if stream.store_bytes < offset or guard_of(path, offset) != guard:
                 log("the archive no longer matches the indexed source")
                 return 1
         low, high = max(1, target - context), target + context
+        ts_lookback = max(1, low - 5)
+        cp_store_off, cp_first_line, cp_skip_partial = _show_seek_checkpoint(
+            index_folder, file, ts_lookback, path, stream.store_bytes
+        )
         saw_target = required_block is None
-        number, last_ts, carry = 0, 0, b""
-        for chunk in reader.read(stream):
+        number = cp_first_line - 1
+        last_ts = 0
+        carry = b""
+        skip_partial = bool(cp_skip_partial)
+        chunks = (
+            decode_from(archive, path, cp_store_off, stream.store_bytes)
+            if cp_store_off
+            else reader.read(stream)
+        )
+        for chunk in chunks:
+            if skip_partial:
+                nl = chunk.find(b"\n")
+                if nl < 0:
+                    continue
+                chunk = chunk[nl + 1 :]
+                skip_partial = False
             lines = (carry + chunk).split(b"\n")
             carry = lines.pop()
             for line in lines:
                 number += 1
                 if number > high:
                     return 0 if saw_target else 1
+                if number < ts_lookback:
+                    continue
                 if base_agent(agent) == "claude" and line.startswith(
                     b'{"type":"api-request'
                 ):
@@ -3228,6 +3512,106 @@ def show(
     finally:
         reader.close()
     return 0 if saw_target else 1
+
+
+def list_sessions(index: Index, args) -> int:
+    """List indexed sessions from `streams` + `file_cards` (most recently active first)."""
+    since, until = time_bounds(args)
+    agents = set(args.agent or ())
+    workspaces = list(args.workspace or ())
+    safe = (lambda text: text) if args.no_redact else redact
+    index.db.execute("BEGIN")
+    try:
+        rows = index.db.execute(
+            "SELECT session, agent, cwd, first_ts, last_ts, docs, file FROM streams "
+            "ORDER BY last_ts DESC, file ASC"
+        ).fetchall()
+        grouped: dict[str, dict] = {}
+        for sess, agent, cwd, first_ts, last_ts, docs, file in rows:
+            base = base_agent(agent)
+            if agents and base not in agents:
+                continue
+            if workspaces and not any(cwd and w in cwd for w in workspaces):
+                continue
+            entry = grouped.get(sess)
+            if entry is None:
+                grouped[sess] = {
+                    "session": sess,
+                    "agent": base,
+                    "workspace": cwd,
+                    "first_ts": first_ts,
+                    "last_ts": last_ts,
+                    "files": 1,
+                    "docs": docs,
+                    "_files": [file],
+                }
+            else:
+                entry["files"] += 1
+                entry["docs"] += docs
+                if first_ts and (not entry["first_ts"] or first_ts < entry["first_ts"]):
+                    entry["first_ts"] = first_ts
+                if last_ts > entry["last_ts"]:
+                    entry["last_ts"] = last_ts
+                if not entry["workspace"] and cwd:
+                    entry["workspace"] = cwd
+                entry["_files"].append(file)
+        filtered = []
+        for entry in grouped.values():
+            if since and entry["last_ts"] < since:
+                continue
+            if until and (not entry["first_ts"] or entry["first_ts"] > until):
+                continue
+            filtered.append(entry)
+        filtered.sort(key=lambda e: (-e["last_ts"], e["session"]))
+        total = len(filtered)
+        offset = max(0, args.offset)
+        page = filtered[offset : offset + args.limit] if args.limit else filtered[offset:]
+        store = CARDS.Store(index.db)
+        out_items = []
+        for entry in page:
+            title = None
+            # Prefer non-helper main transcript for the session title.
+            ordered_files = sorted(entry["_files"], key=lambda f: (EVIDENCE.helper_file(f), f))
+            for f in ordered_files[:4]:
+                try:
+                    crow = store.row(f)
+                    if crow:
+                        acc = CARDS.Accumulator.loads(crow[0])
+                        title = EVIDENCE.title_line(
+                            safe(EVIDENCE.uncut(acc.first or "", CARD_FIRST)),
+                            [safe(EVIDENCE.uncut(t, CARD_USER)) for t in acc.users],
+                        )
+                        if title:
+                            break
+                except (CARDS.InvalidCard, sqlite3.DatabaseError, ValueError, KeyError, TypeError):
+                    pass
+            out_items.append(
+                {
+                    "session": entry["session"],
+                    "agent": entry["agent"],
+                    "workspace": entry["workspace"],
+                    "first_active": iso(entry["first_ts"]),
+                    "last_active": iso(entry["last_ts"]),
+                    "files": entry["files"],
+                    "docs": entry["docs"],
+                    "title": title,
+                }
+            )
+    finally:
+        index.db.execute("ROLLBACK")
+    if args.json:
+        print(json.dumps({"total": total, "sessions": out_items}, ensure_ascii=False))
+    else:
+        if not out_items:
+            print("no sessions")
+        for item in out_items:
+            ws = item["workspace"] or "-"
+            ttl = item["title"] or "-"
+            print(
+                f"{item['last_active'] or '-':20s}  {item['agent']:11s}  {item['session']}  "
+                f"files={item['files']}  docs={item['docs']}  [{ws}]  {ttl}"
+            )
+    return 0
 
 
 def status(archive, store: str, index: Index) -> dict:
@@ -3493,6 +3877,33 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print credentials as they were written",
     )
+    sess = sub.add_parser(
+        "sessions", help="list indexed sessions, most recently active first"
+    )
+    sess.add_argument(
+        "--agent", action="append", type=agent_name, choices=sorted(PARSERS), help="repeatable"
+    )
+    sess.add_argument(
+        "--workspace",
+        action="append",
+        help="only sessions whose working directory contains this text; repeatable",
+    )
+    sess.add_argument("--days", type=int, help="only sessions active in the last N days")
+    sess.add_argument("--today", action="store_true", help="only sessions active today (UTC)")
+    sess.add_argument(
+        "--yesterday", action="store_true", help="only sessions active yesterday (UTC)"
+    )
+    sess.add_argument(
+        "--week", action="store_true", help="only sessions active in the last 7 days"
+    )
+    sess.add_argument("--since", help="only sessions active on or after this timestamp")
+    sess.add_argument("--until", help="only sessions that began on or before this timestamp")
+    sess.add_argument("--limit", type=int, default=20, help="sessions to print (default 20; 0: all)")
+    sess.add_argument("--offset", type=int, default=0, help="skip this many sessions")
+    sess.add_argument("--json", action="store_true")
+    sess.add_argument(
+        "--no-redact", action="store_true", help="print titles without credential redaction"
+    )
     report = sub.add_parser(
         "status", help="what is indexed, what is waiting, the last run"
     )
@@ -3603,7 +4014,7 @@ def main(argv: list | None = None) -> int:
     os.umask(0o077)  # the index holds transcript text; it is private to its owner
     store = args.store or archive.default_store()
     folder = args.index or default_index()
-    backend = args.backend or os.environ.get("SESSION_SEARCH_BACKEND") or BACKEND_SCRIPT
+    backend = resolve_backend(args.backend or os.environ.get("SESSION_SEARCH_BACKEND"))
     if args.command == "show":
         return show(
             archive,
@@ -3612,6 +4023,7 @@ def main(argv: list | None = None) -> int:
             context=args.context,
             max_chars=args.max_chars,
             no_redact=args.no_redact,
+            index_folder=folder,
         )
     if (
         args.command == "search"
@@ -3646,6 +4058,8 @@ def main(argv: list | None = None) -> int:
         try:
             if args.command == "search":
                 return search(index, args, archive, store)
+            if args.command == "sessions":
+                return list_sessions(index, args)
             report = status(archive, store, index)
             if args.json:
                 print(json.dumps(report, sort_keys=True))
