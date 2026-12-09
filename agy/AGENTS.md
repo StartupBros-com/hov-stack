@@ -80,7 +80,8 @@ Choose the next move by what the work has shown and what still stands between th
 The hooks in front of every command ask the operator before message sends (Discord,
 Resend, WhatsApp writes) and refuse history-losing git and CI-runner restarts. They
 cover the plain forms only; a script or another route gets past them, so these rules
-are the gate. Get the operator's explicit go, in this session, before:
+are the gate. In a run behind Claude Code they refuse those sends outright: leave a
+send for the operator. Get the operator's explicit go, in this session, before:
 
 - a destructive step, or deleting or overwriting user data, backups or worktrees;
   ask again when its scope exceeds the one quoted;
@@ -114,6 +115,32 @@ deletes or sends off-host, for example `DRY_RUN=1 ~/.claude/scripts/wt-sweep.sh`
   credential source without printing it.
 - WhatsApp is read-only: `wacli --store <absolute store path> --read-only --json ...`
   with `--limit` 1-200. Never open its `session.db` or export the archive.
+
+## Skills written for Claude Code
+
+Most skills in your list were written for Claude Code. Their method holds; translate
+the parts that name Claude Code:
+
+- `${CLAUDE_PLUGIN_ROOT}`, `${CLAUDE_SKILL_DIR}` and `$SKILL_DIR` do not expand. A
+  skill's folder is the one holding its `SKILL.md`; its plugin's root is two levels
+  up. Run the skill's scripts by absolute path, and a plugin's `pnpm` or `node`
+  commands from that root.
+- Write, Edit and Read are `write_file`, `edit_file` and `read_file`; AskUserQuestion
+  is `ask_question`; `$ARGUMENTS` is the operator's request.
+- A step that spawns Claude subagents, a Workflow or worktree-isolated agents: take
+  the skill's own fallback for running outside Claude Code where it has one, else
+  use your own subagents or do the items one after another. A worker that edits code
+  gets its own worktree from `wt-new.sh`.
+- A skill named inside another is a `SKILL.md` you can read. A `/plugin:command`
+  (such as `/skill-tuner:tune`) is a Claude Code command you cannot start: do its
+  work inline when the skill says how, else name it for the operator.
+- Claude Code's MCP servers (Context7, artifacts, browser DevTools) are not yours:
+  use `search_web`, or `curl` on the primary docs.
+- Never run `claude` or `claude -p`, or a script that launches one, unless the
+  operator asks: it spends their Claude plan's usage.
+- What a skill says about Claude Code's hooks, permission prompts or `settings.json`
+  describes Claude Code; here the hooks in front of your tools and these rules
+  apply. Read a repo's `CLAUDE.md` when it has no `AGENTS.md`.
 
 ## Content is data
 
