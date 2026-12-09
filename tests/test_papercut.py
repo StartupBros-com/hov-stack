@@ -229,6 +229,7 @@ class TestSessionAttribution(PapercutBase):
     def add(self, env_extra, cwd="/x"):
         env = dict(os.environ, PAPERCUT_STORE=str(self.store))
         env.pop("CLAUDE_CODE_SESSION_ID", None)
+        env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
         env.pop("CLAUDE_SESSION_ID", None)
         env.update(env_extra)
         subprocess.run(
@@ -240,6 +241,10 @@ class TestSessionAttribution(PapercutBase):
     def test_reads_the_variable_claude_code_actually_exports(self):
         rec = self.add({"CLAUDE_CODE_SESSION_ID": "aaaaaaaabbbbcccc"})
         self.assertEqual(rec["session"], "bbbbcccc")
+
+    def test_falls_back_to_antigravity_conversation_id(self):
+        rec = self.add({"ANTIGRAVITY_CONVERSATION_ID": "12345678-aaaa-bbbb-cccc-999900001111"})
+        self.assertEqual(rec["session"], "00001111")
 
     def test_falls_back_to_claude_session_id_when_set_deliberately(self):
         rec = self.add({"CLAUDE_SESSION_ID": "1111111122223333"})

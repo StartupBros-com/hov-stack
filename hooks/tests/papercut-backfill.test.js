@@ -482,3 +482,59 @@ test('usage errors exit 2', async () => {
   assert.strictEqual(missing.code, 2);
   assert.match(missing.stderr, /no transcripts directory/);
 });
+
+test('backfills non-zero agy run_command exits from transcript_full.jsonl idempotently', async () => {
+  const brain = path.join(base, 'agy-brain');
+  const sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const logsDir = path.join(brain, sid, '.system_generated', 'logs');
+  fs.mkdirSync(path.join(logsDir, 'chunks'), { recursive: true });
+  const ts = ago(15);
+  const rows = [
+    {
+      step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts,
+      tool_calls: [
+        { name: 'run_command', args: { CommandLine: `cd ${CWD} && pytest -q` } },
+        { name: 'run_command', args: { CommandLine: `cd ${CWD} && echo ok` } },
+        { name: 'run_command', args: { CommandLine: `cd ${CWD} && git reset --hard` } },
+        { name: 'run_command', args: { CommandLine: `cd ${CWD} && false` } },
+      ],
+    },
+    {
+      step_index: 2, type: 'GENERIC', status: 'DONE', created_at: ts,
+      content: 'Created At: 2026-12-09\nCommand exited with code 127.\n\nCommand output:\n/bin/bash: line 1: pytest: command not found\n',
+    },
+    {
+      step_index: 3, type: 'GENERIC', status: 'DONE', created_at: ts,
+      content: 'Created At: 2026-12-09\nCommand exited with code 0.\n\nCommand output:\nok\n',
+    },
+    {
+      step_index: 4, type: 'GENERIC', status: 'DONE', created_at: ts,
+      content: 'Encountered error in tool execution: tool call denied by pre-tool hook: BLOCKED by dcg',
+    },
+    {
+      step_index: 5, type: 'GENERIC', status: 'DONE', created_at: ts,
+      content: 'Created At: 2026-12-09\nCommand exited with code 1.\n\nNo output from the command.\n',
+    },
+  ];
+  const body = rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
+  fs.writeFileSync(path.join(logsDir, 'transcript_full.jsonl'), body);
+  // Compact transcript and chunk duplicates must be ignored.
+  fs.writeFileSync(path.join(logsDir, 'transcript.jsonl'), body);
+  fs.writeFileSync(path.join(logsDir, 'chunks', 'chunk_0000.jsonl'), body);
+
+  const res = await run(['--days', '1', '--agy-brain', brain]);
+  assert.strictEqual(res.code, 0, res.stderr);
+  const recs = storeRecords();
+  assert.strictEqual(recs.length, 1, JSON.stringify(recs));
+  assert.strictEqual(recs[0].tool, 'Bash');
+  assert.strictEqual(recs[0].sig, 'command_not_found:pytest');
+  assert.strictEqual(recs[0].session, 'eeeeeeee');
+  assert.strictEqual(recs[0].tu, 'agy:eeeeeeee:2');
+  assert.strictEqual(recs[0].source, 'transcript');
+
+  // Second run must be idempotent.
+  const again = await run(['--days', '1', '--agy-brain', brain]);
+  assert.strictEqual(again.code, 0, again.stderr);
+  assert.strictEqual(storeRecords().length, 1);
+  assert.strictEqual(coverage().tools.Bash.already, 1);
+});

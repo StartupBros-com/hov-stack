@@ -103,7 +103,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 reap_superseded() {
   [ -n "${LIB:-}" ] && [ -d "$LIB" ] || return 0
 
-  local keep pin hooked live d
+  local keep pin hooked live agy_live f d
   keep=$(ls -1d "$LIB"/v*/ 2>/dev/null | sed 's|/$||' | sort -V | tail -2)
 
   # Pin 2: whatever ~/.local/bin/dcg resolves to right now.
@@ -113,20 +113,22 @@ reap_superseded() {
     case $pin in "$LIB"/v*) keep=$(printf '%s\n%s\n' "$keep" "$pin") ;; esac
   fi
 
-  # Pin 3: whatever the LIVE hook names. Matched literally (grep -F) against each
-  # candidate directory rather than by parsing JSON: no regex escaping, and a
-  # settings file we cannot read simply yields no extra pin. The TRACKED repo copy
-  # names the symlink and records no version (dotfiles#1201), so only the live
-  # file can carry a versioned path.
+  # Pin 3: whatever the LIVE hooks name (Claude Code settings.json and agy
+  # hooks.json). Matched literally (grep -F) against each candidate directory
+  # rather than by parsing JSON: no regex escaping, and a file we cannot read
+  # simply yields no extra pin. agy fails open on missing hook binaries, so
+  # reaping a version its hooks.json still names would silently disarm it.
   live=${DCG_LIVE_SETTINGS:-$HOME/.claude/settings.json}
-  if [ -r "$live" ]; then
+  agy_live=${DCG_AGY_HOOKS:-$HOME/.gemini/config/hooks.json}
+  for f in "$live" "$agy_live"; do
+    [ -r "$f" ] || continue
     for d in $(ls -1d "$LIB"/v*/ 2>/dev/null | sed 's|/$||'); do
-      if grep -qF "$d/dcg" "$live" 2>/dev/null; then
+      if grep -qF "$d/dcg" "$f" 2>/dev/null; then
         keep=$(printf '%s\n%s\n' "$keep" "$d")
         hooked=$d
       fi
     done
-  fi
+  done
 
   for d in $(ls -1d "$LIB"/v*/ 2>/dev/null | sed 's|/$||' | sort -V); do
     case $d in "$LIB"/v*) ;; *) continue ;; esac   # must live under $LIB
@@ -537,6 +539,19 @@ if [ -x "$HERE/../sync.sh" ]; then
     echo "        The OLD binary is what Claude Code will invoke. Fix with:"
     echo "        bash $HERE/../sync.sh reconcile-dcg"
     say "dcg promoted to v$latest but the hook still points at v$cur — guard NOT updated" input
+  fi
+fi
+
+# Re-point agy's live hooks.json too when present (narrow verb: only updates
+# the dcg hook path so unrelated rules/skills drift cannot block the promote).
+agy_live_hooks=${DCG_AGY_HOOKS:-$HOME/.gemini/config/hooks.json}
+if [ -x "$HERE/../agy/sync.sh" ] && [ -f "$agy_live_hooks" ]; then
+  if AGY_HOOKS_LIVE="$agy_live_hooks" AGY_DCG_BIN="$cand" bash "$HERE/../agy/sync.sh" reconcile-dcg >/dev/null 2>&1; then
+    echo "  live agy hook re-pointed to v$latest ($agy_live_hooks)"
+  else
+    echo "  WARN: promote succeeded but agy hooks.json still names v$cur."
+    echo "        Fix with: bash $HERE/../agy/sync.sh reconcile-dcg"
+    say "dcg promoted to v$latest but agy hooks.json still points at v$cur — agy guard NOT updated" input
   fi
 fi
 

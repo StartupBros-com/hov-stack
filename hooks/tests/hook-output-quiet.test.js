@@ -167,6 +167,21 @@ const ALLOWLIST = [
     reason: 'agy decision protocol: agy needs a decision object on every call (no-op silence is not allowed), never raw input',
   },
   {
+    file: 'agy/agy-auto-format.js',
+    text: "process.stdout.write(run(data) + '\\n')",
+    reason: 'agy PostToolUse protojson protocol: emits only literal "{}" (never raw input)',
+  },
+  {
+    file: 'agy/agy-papercut-log.js',
+    text: "process.stdout.write(run(data) + '\\n')",
+    reason: 'agy PostToolUse protojson protocol: emits only literal "{}" (never raw input)',
+  },
+  {
+    file: 'agy/agy-verify-on-stop.js',
+    text: "process.stdout.write(run(data) + '\\n')",
+    reason: 'agy Stop protojson protocol: emits only "{}" or {"decision":"continue","reason":...} (never raw input)',
+  },
+  {
     file: 'run-with-flags.js',
     text: 'process.stdout.write(result.stdout)',
     reason: 'legacy spawnSync relay of a child hook whose own entry already routes through writeHookOutput',

@@ -211,8 +211,9 @@ function sessionStartMs(input) {
         if (!t) continue;
         try {
           const obj = JSON.parse(t);
-          if (obj && obj.timestamp) {
-            const ms = Date.parse(obj.timestamp);
+          const rawTs = obj && (obj.timestamp || obj.created_at);
+          if (rawTs) {
+            const ms = Date.parse(rawTs);
             if (Number.isFinite(ms)) return ms;
           }
         } catch { /* truncated or non-JSON line, keep scanning */ }

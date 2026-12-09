@@ -189,8 +189,8 @@
 #      lines to add there, and it leaves a symlink or a file of yours at that path alone.
 #   6. Never reads or writes memory, projects/, credentials, or anything outside the config
 #      dir, ~/.hov-stack-backups, ~/.local (dcg and the data commands' links in ~/.local/bin;
-#      with --update also the install records under ~/.local/state/hov-stack and gh, uv,
-#      cass and jsm in ~/.local/bin) and this
+#      with --update or agy also records under ~/.local/state/hov-stack and gh, uv,
+#      cass and jsm in ~/.local/bin), ~/.gemini (only when agy is on PATH) and this
 #      checkout (its git state, with --update, and with --adopt in a shallow checkout),
 #      apart from reading the overlay. No sudo.
 #      Only dcg's download and the claude plugin commands use the network; with --update
@@ -1370,6 +1370,39 @@ role_row() {
   row role "$state" "$role_text"
 }
 
+# Antigravity CLI (agy) setup: silent no-op unless agy is on PATH.
+agy_run() {  # agy_run check|install
+  local output rc=0 first=""
+  agy_text=
+  command -v agy >/dev/null 2>&1 && [ -f "$HOV_STACK/agy/sync.sh" ] || return 0
+  output=$(HOV_STACK="$HOV_STACK" CLAUDE_CONFIG_DIR="$CFG" AGY_NO_DCG="${no_dcg:-0}" \
+    AGY_BACKUP_DIR="${BACKUP:-}" bash "$HOV_STACK/agy/sync.sh" "$1" 2>&1) || rc=$?
+  if [ "$1" = install ] && [ -n "$output" ]; then
+    printf '%s\n' "$output" | sed 's/^/  agy: /'
+  fi
+  if [ "$rc" -eq 0 ]; then
+    agy_text=$(printf '%s\n' "$output" | tail -n 1)
+    [ -n "$agy_text" ] || agy_text="in sync"
+  else
+    first=$(printf '%s\n' "$output" | sed -n -e '/^DRIFT: /p' -e '/^BROKEN: /p' | head -n 1)
+    [ -n "$first" ] || first=$(printf '%s\n' "$output" | tail -n 1)
+    agy_text=${first:-"agy sync $1 failed (exit $rc)"}
+  fi
+  return "$rc"
+}
+
+agy_row() {  # agy_row run|check
+  local mode=install state=ok
+  [ "$1" = check ] && mode=check
+  command -v agy >/dev/null 2>&1 && [ -f "$HOV_STACK/agy/sync.sh" ] || return 0
+  agy_run "$mode" || state=failed
+  if [ "$1" = check ] && [ "$state" = failed ]; then
+    state=missing
+    agy_text="$agy_text; run ./setup"
+  fi
+  row agy "$state" "$agy_text"
+}
+
 # --adopt (#650): give a settings.json setup has no record of creating the record it would have
 # had, on its owner's yes, so later runs merge into it. That record is the seed setup most likely
 # wrote: the nearest of those this checkout's history gives. Each
@@ -2004,6 +2037,15 @@ sync_main() {
   role_refresh_failed=0
   role_run refresh || role_refresh_failed=1
   if [ -n "$role_text" ] && [ "$role_text" != "nothing to change" ]; then text="$text; $role_text"; fi
+  agy_refresh_failed=0
+  if command -v agy >/dev/null 2>&1 && [ -f "$HOV_STACK/agy/sync.sh" ]; then
+    agy_run install || agy_refresh_failed=1
+    if [ "$agy_refresh_failed" = 1 ]; then
+      text="$text; agy sync warning: $agy_text"
+    elif [ -n "$agy_text" ] && [ "$agy_text" != "agy config already in sync" ]; then
+      text="$text; agy config updated"
+    fi
+  fi
   [ "$sync_kept" = 0 ] || text="$text; $sync_kept path(s) left alone"
   if [ "$moved" = 1 ]; then
     n=$(git_in rev-list --count "$from..$to" 2>/dev/null) || n="?"
@@ -2020,7 +2062,7 @@ sync_main() {
   [ -z "$sync_merge_warn" ] || text="$text; the merge left something for you: $sync_merge_warn"
   # 6. Result.
   if [ "$moved" = 1 ]; then
-    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ]; then sync_finish warning "$mv_text; $text"
+    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ] || [ "$agy_refresh_failed" = 1 ]; then sync_finish warning "$mv_text; $text"
     else sync_finish moved "$mv_text; $text"
     fi
   else
@@ -2028,7 +2070,7 @@ sync_main() {
     if [ "$pulled" = 1 ]; then text="hov-stack is up to date at ${head:0:7}; $text"
     else text="hov-stack is at ${head:0:7} (no pull); $text"
     fi
-    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ]; then sync_finish warning "$text"
+    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ] || [ "$agy_refresh_failed" = 1 ]; then sync_finish warning "$text"
     else sync_finish current "$text"
     fi
   fi
@@ -2126,6 +2168,7 @@ if [ "$check" = 1 ]; then
   fi
 
   instructions_row --check
+  agy_row check
   printf '%s\n' "${rows[@]}"
   if [ "$not_ok" -eq 0 ]; then
     echo "hov-stack --check: every step is in place."
@@ -2457,6 +2500,7 @@ if [ "$update" = 1 ]; then
 fi
 
 instructions_row
+agy_row run
 role_row refresh
 echo "hov-stack: status"
 printf '%s\n' "${rows[@]}"
@@ -2478,6 +2522,10 @@ if [ "$st_commands" = ok ]; then
 fi
 if [ "$st_dcg" = ok ]; then
   echo "  - dcg, which stops a command that would wipe files or git history before it runs."
+  have_any=1
+fi
+if [ "${st_agy:-}" = ok ]; then
+  echo "  - Antigravity CLI (agy) rules, guards, skills and settings synced under ~/.gemini/."
   have_any=1
 fi
 if [ "$st_plugins" = ok ]; then

@@ -29,7 +29,7 @@ skill is what replaces "run every topic reviewer" as the default.
 
 ## Step 2 — run the workflow (exact invocation)
 
-Invoke the saved Workflow by name with `args: {target, repo}` — do not inline the
+**On Claude Code**, invoke the saved JS Workflow by name with `args: {target, repo}` — do not inline the
 script. The tracked script is `workflows/review-adversarial-first.js`;
 `./setup` links `~/.claude/workflows` to this checkout's `workflows/`, so the
 name resolves on every host that ran it. Exact call:
@@ -40,6 +40,23 @@ Workflow({
   args: { target: "<PR number|branch|path>", repo: "<owner/repo>" }
 })
 ```
+
+**On Antigravity CLI (`agy`)**, invoke the native Python twin `workflows/review-adversarial-first.py`
+with `run_workflow` (spawning only the 3 refute-by-default lenses in `parallel()`, while Collect,
+`red-first.sh`, Judge, `review-rounds.py record`/`confirm`, and Cleanup run deterministically in Python).
+Spell out the absolute path (do not use `~`):
+
+```
+run_workflow(
+  ScriptPath="<absolute path of ~/.claude>/workflows/review-adversarial-first.py",
+  Args={"target": "<PR number|branch|path>", "repo": "<owner/repo>"},
+  Cwd="<absolute repo checkout path>",
+  Description="Adversarial-first review of <target>"
+)
+```
+
+Parse the JSON object printed under `Output:` (or on a typed stop, the `payload=` line in the error message) —
+its schema and Step 3–5 decision rules are identical to the Claude Code JS workflow.
 
 For a **later** numeric PR round, `trusted_head_sha` is required: pass the
 exact captured 40-hex head only for the operator-authorized, authored/current

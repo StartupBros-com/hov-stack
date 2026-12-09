@@ -1268,6 +1268,30 @@ PY
 while IFS= read -r m; do [ -n "$m" ] && warn "$m"; done <<< "$_codex_trust"
 [ "$WARNS" -eq "$w0" ] && ok "every live codex hook entry has a trust entry and all absolute command paths exist"
 
+echo "== 10e1. agy (Antigravity CLI) config in sync with repo =="
+w0=$WARNS
+_agy_script_root=$(cd "$(dirname "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd -P)
+AGY_SYNC=${AGY_SYNC_SCRIPT:-$HD_ROOT/agy/sync.sh}
+[ -f "$AGY_SYNC" ] || AGY_SYNC=$_agy_script_root/agy/sync.sh
+if ! command -v agy >/dev/null 2>&1; then
+  ok "not applicable: agy is not on PATH"
+elif [ -f "$AGY_SYNC" ]; then
+  _agy_sync_out=$(bash "$AGY_SYNC" check 2>&1); _agy_sync_status=$?
+  _agy_sync_issues=0
+  while IFS= read -r line; do
+    case "$line" in
+      DRIFT:*) warn "agy ${line#DRIFT: }"; _agy_sync_issues=$((_agy_sync_issues + 1)) ;;
+      BROKEN:*) warn "agy ${line#BROKEN: }"; _agy_sync_issues=$((_agy_sync_issues + 1)) ;;
+    esac
+  done <<< "$_agy_sync_out"
+  if [ "$_agy_sync_status" -ne 0 ] && [ "$_agy_sync_issues" -eq 0 ]; then
+    warn "agy sync check failed (exit $_agy_sync_status): $(printf '%s\n' "$_agy_sync_out" | tail -1)"
+  fi
+  [ "$WARNS" -eq "$w0" ] && ok "agy config in sync with repo"
+else
+  ok "not applicable: no agy/sync.sh in $HD_ROOT"
+fi
+
 echo "== 10e2. agy (Antigravity CLI) hooks carry dcg and agy-guard =="
 w0=$WARNS
 # agy fails open on every hook failure (crash, timeout, missing command), so a
