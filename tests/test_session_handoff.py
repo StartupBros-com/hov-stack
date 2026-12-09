@@ -622,6 +622,101 @@ class SessionHandoffTests(unittest.TestCase):
         self.assertIn("pickup", [ln.strip() for ln in codex_skills if ln.strip() and not ln.strip().startswith("#")])
         self.assertEqual((skill_dir / "LICENSE").read_bytes(), (REPO / "LICENSE").read_bytes())
 
+    def test_skills_localize_deploys_stack_pickup_to_claude_and_codex_preserving_symlinks(self):
+        with tempfile.TemporaryDirectory(prefix="pickup-localize-") as td:
+            root = Path(td)
+            fake_home = root / "home"
+            claude_skills = fake_home / ".claude" / "skills"
+            codex_skills = fake_home / ".codex" / "skills"
+            agents_skills = fake_home / ".agents" / "skills"
+            local_dir = root / "local"
+            stack_dir = root / "stack"
+            codex_only = root / "codex-only"
+            patches_dir = root / "patches"
+            state_dir = root / "state"
+            plugin_dir = root / "plugin"
+            fake_bin = root / "bin"
+            for d in (
+                claude_skills,
+                codex_skills,
+                agents_skills,
+                local_dir,
+                stack_dir / "pickup" / "agents",
+                stack_dir / "existing-link",
+                codex_only,
+                patches_dir,
+                plugin_dir / ".claude-plugin",
+                fake_bin,
+            ):
+                d.mkdir(parents=True, exist_ok=True)
+            (plugin_dir / ".claude-plugin" / "plugin.json").write_text('{"name":"dummy"}\n', encoding="utf-8")
+            jsm_stub = fake_bin / "jsm"
+            jsm_stub.write_text('#!/bin/sh\nprintf "managed 1.0\\n"\n', encoding="utf-8")
+            jsm_stub.chmod(0o755)
+
+            pickup_src = REPO / "skills-stack" / "pickup"
+            (stack_dir / "pickup" / "SKILL.md").write_bytes((pickup_src / "SKILL.md").read_bytes())
+            (stack_dir / "pickup" / "agents" / "openai.yaml").write_bytes(
+                (pickup_src / "agents" / "openai.yaml").read_bytes()
+            )
+            (stack_dir / "existing-link" / "SKILL.md").write_text(
+                "---\nname: existing-link\ndescription: linked\n---\nbody\n", encoding="utf-8"
+            )
+            os.symlink(stack_dir / "existing-link", claude_skills / "existing-link")
+
+            codex_list = root / "codex-skills.txt"
+            codex_list.write_text("pickup\n", encoding="utf-8")
+            plugin_list = root / "skill-plugins"
+            plugin_list.write_text(f"{plugin_dir}\n", encoding="utf-8")
+
+            env = {
+                **os.environ,
+                "HOME": str(fake_home),
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "SKILLS_DIR": str(claude_skills),
+                "CODEX_SKILLS_DIR": str(codex_skills),
+                "AGENTS_SKILLS_DIR": str(agents_skills),
+                "SKILLS_LOCAL_DIR": str(local_dir),
+                "SKILLS_STACK_DIR": str(stack_dir),
+                "SKILLS_CODEX_ONLY_DIR": str(codex_only),
+                "SKILLS_PATCHES_DIR": str(patches_dir),
+                "SKILLS_LOCALIZE_STATE": str(state_dir),
+                "CODEX_SKILLS_LIST": str(codex_list),
+                "CODEX_SKILLS_HOST_LIST": "",
+                "RETIRED_SKILLS_HOST_LIST": "",
+                "SKILL_PLUGINS_LIST": str(plugin_list),
+            }
+            env.pop("HOV_STACK_OVERLAY", None)
+            localize = REPO / "scripts" / "skills-localize.sh"
+
+            r_apply = subprocess.run(
+                ["bash", str(localize), "apply"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_apply.returncode, 0, r_apply.stdout + r_apply.stderr)
+            self.assertTrue((claude_skills / "pickup" / "SKILL.md").is_file())
+            self.assertTrue((codex_skills / "pickup" / "SKILL.md").is_file())
+            self.assertTrue((codex_skills / "pickup" / "agents" / "openai.yaml").is_file())
+            self.assertTrue((claude_skills / "existing-link").is_symlink())
+            self.assertEqual(
+                (claude_skills / "pickup" / "SKILL.md").read_bytes(),
+                (pickup_src / "SKILL.md").read_bytes(),
+            )
+
+            # check mode must pass with 0 drift even with plugin folders enabled (check_unowned active)
+            r_check = subprocess.run(
+                ["bash", str(localize), "check"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_check.returncode, 0, r_check.stdout + r_check.stderr)
+            self.assertNotIn("DRIFT:", r_check.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

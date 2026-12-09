@@ -22,6 +22,12 @@
 #                                 is skipped, and check reports an existing real
 #                                 ~/.claude/skills/<name> as a duplicate DRIFT. Codex still
 #                                 gets the fork.
+#   skills-stack/<name>/          harness-coupled skills (run ~/.claude/scripts/...) → deployed
+#                                 into ~/.claude/skills/ alongside plugins/hov-stack/skills/
+#                                 (existing ./setup symlinks are preserved untouched) and into
+#                                 ~/.codex/skills/ when codex-skills.txt lists them.
+#                                 SKILLS_STACK_DIR names another dir (empty disables when
+#                                 SKILLS_LOCAL_DIR is overridden in hermetic tests).
 #   harnesses/codex/skills/<name>/  Codex-only skills → deployed into ~/.codex/skills/ when
 #                                 codex-skills.txt lists them, never into the Claude tree.
 #                                 Looked up after the pack and before skill-plugins folders.
@@ -149,7 +155,15 @@ INSTALLED_PLUGINS="${SKILLS_INSTALLED_PLUGINS:-$HOME/.claude/plugins/installed_p
 # plugins/hov-stack/skills/, harnesses/codex/skills/, codex-skills.txt, overlays, notes
 # and saved layer state.
 LOCAL="${SKILLS_LOCAL_DIR:-$HERE/plugins/hov-stack/skills}"
-STACK_SKILLS="${SKILLS_STACK_DIR:-$HERE/skills-stack}"
+# Match HOST_PATCHES's hermetic-test rule: when a caller overrides SKILLS_LOCAL_DIR
+# without setting SKILLS_STACK_DIR, do not pull this checkout's skills-stack/ into it.
+if [ -n "${SKILLS_STACK_DIR+set}" ]; then
+  STACK_SKILLS=$SKILLS_STACK_DIR
+elif [ -z "${SKILLS_LOCAL_DIR+set}" ]; then
+  STACK_SKILLS="$HERE/skills-stack"
+else
+  STACK_SKILLS=""
+fi
 CODEX_ONLY="${SKILLS_CODEX_ONLY_DIR:-$HERE/harnesses/codex/skills}"
 PATCHES="${SKILLS_PATCHES_DIR:-$HERE/skills-patches}"
 NOTE_CLAUDE="${SKILLS_NOTE_FILE:-$HERE/local-tooling-note.md}"
@@ -403,29 +417,34 @@ plugin_skill_names() {
 }
 
 deploy_forks() {
-  [ -d "$LOCAL" ] || return 0
-  local d name plugin provided=""
+  local src_root d name plugin provided="" label_dir
+  [ -d "$LOCAL" ] || { [ -n "$STACK_SKILLS" ] && [ -d "$STACK_SKILLS" ]; } || return 0
   if ! provided=$(plugin_skill_names); then
     note "WARN: could not list plugin-provided skills ($(printf '%s' "$provided" | head -n1)) — deploying every fork"
     provided=""
   fi
-  for d in "$LOCAL"/*/; do
-    [ -d "$d" ] || continue
-    name=$(basename "$d")
-    [ -n "$name" ] || continue
-    [ -f "$d/SKILL.md" ] || { note "WARN: plugins/hov-stack/skills/$name has no SKILL.md — skipped"; continue; }
-    plugin=$(printf '%s\n' "$provided" | awk -F'\t' -v n="$name" '$1 == n { print $2; exit }')
-    if [ -n "$plugin" ]; then
-      if [ "$MODE" = check ]; then
-        if [ -d "$SKILLS/$name" ] && [ ! -L "$SKILLS/$name" ]; then
-          note "DRIFT: ~/.claude/skills/$name duplicates plugin skill $plugin:$name; remove it"; drift=1
+  for src_root in "$LOCAL" ${STACK_SKILLS:+"$STACK_SKILLS"}; do
+    [ -d "$src_root" ] || continue
+    label_dir="plugins/hov-stack/skills"
+    [ "$src_root" = "$LOCAL" ] || label_dir="skills-stack"
+    for d in "$src_root"/*/; do
+      [ -d "$d" ] || continue
+      name=$(basename "$d")
+      [ -n "$name" ] || continue
+      [ -f "$d/SKILL.md" ] || { note "WARN: $label_dir/$name has no SKILL.md — skipped"; continue; }
+      plugin=$(printf '%s\n' "$provided" | awk -F'\t' -v n="$name" '$1 == n { print $2; exit }')
+      if [ -n "$plugin" ]; then
+        if [ "$MODE" = check ]; then
+          if [ -d "$SKILLS/$name" ] && [ ! -L "$SKILLS/$name" ]; then
+            note "DRIFT: ~/.claude/skills/$name duplicates plugin skill $plugin:$name; remove it"; drift=1
+          fi
+        else
+          note "skip claude fork $name: plugin skill $plugin:$name provides it"
         fi
-      else
-        note "skip claude fork $name: plugin skill $plugin:$name provides it"
+        continue
       fi
-      continue
-    fi
-    sync_fork "$d" "$SKILLS" "$name" "claude"
+      sync_fork "$d" "$SKILLS" "$name" "claude"
+    done
   done
 }
 
@@ -436,7 +455,7 @@ deploy_forks() {
 codex_source() {
   local folder
   if [ -d "$LOCAL/$1" ]; then printf '%s\n' "$LOCAL/$1"; return 0; fi
-  if [ -d "$STACK_SKILLS/$1" ]; then printf '%s\n' "$STACK_SKILLS/$1"; return 0; fi
+  if [ -n "$STACK_SKILLS" ] && [ -d "$STACK_SKILLS/$1" ]; then printf '%s\n' "$STACK_SKILLS/$1"; return 0; fi
   if [ -d "$CODEX_ONLY/$1" ]; then printf '%s\n' "$CODEX_ONLY/$1"; return 0; fi
   for folder in ${PLUGIN_FOLDERS[@]+"${PLUGIN_FOLDERS[@]}"}; do
     if [ -d "$folder/skills/$1" ]; then printf '%s\n' "$folder/skills/$1"; return 0; fi
@@ -502,6 +521,7 @@ check_unowned() {
     if [ "$name" = sbh ] && command -v sbh >/dev/null 2>&1; then continue; fi
     [ ! -f "$d/.claude-plugin/plugin.json" ] || continue  # a plugin folder made in place
     [ ! -d "$LOCAL/$name" ] || continue
+    [ -z "$STACK_SKILLS" ] || [ ! -d "$STACK_SKILLS/$name" ] || continue
     case $owned in *" $name "*) continue ;; esac
     suffix=
     for folder in "${PLUGIN_FOLDERS[@]}"; do
@@ -994,7 +1014,7 @@ layer_skill() {
   local label="$1" root="$2" skill="$3" noteline="$4" dir="$2/$3" rel live old stale=0
   local -a towrite=()
   valid_skill_name "$skill" || return 0
-  if [ ! -d "$dir" ] || [ -L "$dir" ] || [ -f "$LOCAL/$skill/SKILL.md" ] || codex_plugin_fork "$label" "$skill"; then
+  if [ ! -d "$dir" ] || [ -L "$dir" ] || [ -f "$LOCAL/$skill/SKILL.md" ] || { [ -n "$STACK_SKILLS" ] && [ -f "$STACK_SKILLS/$skill/SKILL.md" ]; } || codex_plugin_fork "$label" "$skill"; then
     drop_state "$label" "$skill"; return 0
   fi
   if [ ! -e "$STATE/$label/manifest/$skill" ] && legacy_hits "$label" "$dir" "$skill"; then
@@ -1346,7 +1366,7 @@ audit() {
 # checkout that holds one, so an input missing here deploys only at the 03:00 run.
 print_sources() {
   local p
-  for p in "$HERE" "$LOCAL" "$STACK_SKILLS" "$CODEX_ONLY" "$PATCHES" "$NOTE_CLAUDE" "$NOTE_CODEX" "$CODEX_LIST" \
+  for p in "$HERE" "$LOCAL" ${STACK_SKILLS:+"$STACK_SKILLS"} "$CODEX_ONLY" "$PATCHES" "$NOTE_CLAUDE" "$NOTE_CODEX" "$CODEX_LIST" \
     "$LEGACY" "$RETIRED" ${OVERLAY:+"$OVERLAY"} ${HOST_PATCHES:+"$HOST_PATCHES"} \
     ${CODEX_HOST_LIST:+"$CODEX_HOST_LIST"} ${RETIRED_HOST_LIST:+"$RETIRED_HOST_LIST"} \
     ${PLUGIN_LIST:+"$PLUGIN_LIST"} ${PLUGIN_FOLDERS[@]+"${PLUGIN_FOLDERS[@]}"}; do
