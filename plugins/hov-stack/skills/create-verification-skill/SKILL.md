@@ -7,7 +7,7 @@ argument-hint: "[app-or-surface name, optional -- defaults to the repo's primary
 
 # Create a verification skill
 
-Every serious project needs a scripted way to drive the real app and prove behavior: launch it, exercise a feature the way a user would, and capture evidence. This skill generates that as a project-local skill (`<repo>/.claude/skills/verify-<app>/`) tailored to the repo. Write the generator's output for the next agent, not for a human: it will be read cold, mid-task, by an agent that has never seen the app.
+Every serious project needs a scripted way to drive the real app and prove behavior: launch it, exercise a feature the way a user would, and capture evidence. This skill generates that as a project-local skill (`<repo>/.claude/skills/verify-<app>/`, or `<repo>/.agents/skills/verify-<app>/` in an `agy`-only repo; where both harnesses share a repo, keep one copy in `.claude/skills/` and reference it from `.agents/skills.json`) tailored to the repo. Write the generator's output for the next agent, not for a human: it will be read cold, mid-task, by an agent that has never seen the app.
 
 ## 1. Interview the repo, not the user
 
@@ -25,7 +25,7 @@ If the checkout doesn't build or start as-is, fix that first (or report it preci
 
 Check the installed roster before choosing `verify-<app>`; a project skill that shadows an installed one, for example `verify-review`, gets a different app name.
 
-Write `<repo>/.claude/skills/verify-<app>/SKILL.md` with YAML frontmatter (`name: verify-<app>`, `disable-model-invocation: true` because it starts and kills real processes and must run only when named, and a `description` that names the app, the surface, and when to reach for it -- without frontmatter the skill never registers) and these sections, each grounded in what the interview actually found (no placeholders left):
+Write `<repo>/.claude/skills/verify-<app>/SKILL.md` (or `<repo>/.agents/skills/verify-<app>/SKILL.md` in an `agy`-only repo) with YAML frontmatter (`name: verify-<app>`, `disable-model-invocation: true` because it starts and kills real processes and must run only when named, and a `description` that names the app, the surface, and when to reach for it -- without frontmatter the skill never registers) and these sections, each grounded in what the interview actually found (no placeholders left):
 
 - **Launch:** the exact command that starts the app for verification, and how to tell it's ready (a log line, a prompt). Launch must reach a usable state from an empty data dir, including any migrations and seed data. Ready means usable, not just that a process answers. A database health check can pass while its init scripts are still running. Include teardown. For a short-lived CLI or TUI there is no server to keep alive: launch means build the binary (or install deps) once, then start each drive in its own isolated PTY or tmux session.
 - **Doctor:** one read-only check that answers "is this instance worth driving?": process up, right version/build, port owned by us, auth valid. Never drive an instance the verification run did not start. The doctor check must prove that (a port owned by us, a build/version stamp, a scratch data or config directory named for this run), not just that something is listening. An agent runs this first whenever anything looks off.

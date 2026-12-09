@@ -129,7 +129,12 @@ if (s.toolPermission !== "always-proceed" || s.allowNonWorkspaceAccess !== true 
 if (!Array.isArray(s.permissions?.allow) || !s.permissions.allow.includes("mcp(hov/*)")) {
   console.error("missing mcp(hov/*):", s.permissions); process.exit(1);
 }
-' "$H/home/.gemini/config/hooks.json" "$H/home/.gemini/antigravity-cli/settings.json" \
+const sk = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+const hovEntry = sk.entries.find((e) => e.path.endsWith("/plugins/hov-stack/skills"));
+if (!hovEntry || JSON.stringify(hovEntry.exclude) !== JSON.stringify(["hov-setup"])) {
+  console.error("unexpected plugins/hov-stack/skills exclude list:", hovEntry); process.exit(1);
+}
+' "$H/home/.gemini/config/hooks.json" "$H/home/.gemini/antigravity-cli/settings.json" "$H/home/.gemini/config/skills.json" \
   && ok || bad "fresh hooks order / versioned dcg / settings assertion"
 
 out=$(run_sync "$H" check 2>&1); rc=$?

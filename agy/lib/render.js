@@ -31,13 +31,7 @@ const PUBLIC_SKILL_SPECS = [
   {
     rel: 'plugins/hov-stack/skills',
     exclude: [
-      'agent-swarm',
-      'codex-consult',
-      'create-verification-skill',
-      'maintain-verification-skill',
-      'goal-brief',
       'hov-setup',
-      'verify-review',
     ],
   },
   { rel: 'plugins/design-rails/skills' },

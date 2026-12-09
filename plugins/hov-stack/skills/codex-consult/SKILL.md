@@ -37,11 +37,11 @@ those, just answer directly.
    > state exactly what — don't guess silently.
 
 2. **Invoke direct Codex (read-only, OPENAI_API_KEY stripped so it uses the
-   ChatGPT subscription rather than API credits).** Pipe the prompt via stdin to avoid quoting hell:
+   ChatGPT subscription rather than API credits).** Write the prompt to a scratch file and pipe it via stdin to avoid quoting hell:
 
    ```bash
    env -u OPENAI_API_KEY codex exec -s read-only --skip-git-repo-check \
-     -c model_reasoning_effort="high" - < "$CLAUDE_JOB_DIR/tmp/codex-consult.md"
+     -c model_reasoning_effort="high" - < "${CLAUDE_JOB_DIR:-/tmp}/codex-consult.md"
    ```
 
    - Effort: **`high`** by default. Bump to **`xhigh`** for architecture, security
@@ -56,7 +56,7 @@ those, just answer directly.
 3. **Synthesize — never just forward.** Return exactly three parts:
    - **The question** you asked (one line).
    - **Codex's answer**, quoted verbatim (don't paraphrase its core claims).
-   - **Claude's synthesis:** where you agree, where you disagree *and why*, and the
+   - **Your synthesis:** where you agree, where you disagree *and why*, and the
      **final recommendation**. When you and Codex disagree, say which view you trust
      more for *this specific* question and the reason.
 
