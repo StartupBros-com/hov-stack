@@ -218,10 +218,11 @@ DOTFILES_HARNESS=(
   workflows
 )
 
-# Top-level directories that own their own installer: dcg/ has dcg/install.sh, and
-# harnesses/ now holds only codex/skills, which scripts/skills-localize.sh installs.
+# Top-level directories that own their own installer: agy/ has agy/sync.sh, dcg/ has
+# dcg/install.sh, and harnesses/ holds codex/skills (installed by scripts/skills-localize.sh).
 # Named here only so manifest_check can count them as covered.
 DOTFILES_TOPICS=(
+  agy
   dcg
   harnesses
   windows
@@ -231,8 +232,6 @@ DOTFILES_TOPICS=(
 # Both consumers enumerate via `git ls-files`, so untracked local scratch (.claude/worktrees,
 # .pytest_cache, .pi) never reaches this list and neither does .git — only repo content does.
 DOTFILES_UNLINKED=(
-  agy              # AGENTS.md, the public half of agy's global rules; the owner's agy
-                   # install reads it in place from this checkout, links nowhere
   .claude-plugin   # marketplace manifest; joins at the flip, links nowhere
   release          # marketplace release tooling; joins at the flip, links nowhere
   .compound-engineering  # config.yaml for the compound-engineering plugin; read
