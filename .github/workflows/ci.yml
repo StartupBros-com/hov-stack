@@ -58,6 +58,26 @@ jobs:
           node-version: 22
       - name: Hook tests
         run: bash hooks/tests/run.sh
+      # Dual-run native hook parity gate (Phase 1, #1218): build the unified
+      # ScriptC binary with pinned SHA-256 verification and --node-islands=off,
+      # then verify byte-for-byte differential parity and run all 7 existing
+      # Bash-guard test suites against the compiled executable.
+      - name: Build native hooks binary (pinned scriptc, --node-islands=off)
+        run: |
+          node scripts/build-native-hooks.mjs \
+            --install-scriptc \
+            --tools-dir "$RUNNER_TEMP/scriptc-tools" \
+            --out "$RUNNER_TEMP/native-hooks/hov-hooks"
+          node scripts/build-native-hooks.mjs \
+            --check \
+            --out "$RUNNER_TEMP/native-hooks/hov-hooks"
+      - name: Native hooks differential parity and existing 7-guard test suites
+        env:
+          HOV_NATIVE_TEST_BIN: ${{ runner.temp }}/native-hooks/hov-hooks
+          TMPDIR: /tmp
+        run: |
+          node --test hooks/tests/native-hooks-parity.test.js
+          node scripts/run-native-hook-suites.mjs "$HOV_NATIVE_TEST_BIN"
 
   suites:
     name: suites and secrets scan

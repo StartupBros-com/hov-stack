@@ -212,6 +212,86 @@ case $_hn_arm in
     fi
     ;;
 esac
+# Native hook dispatch (Phase 1, #1218): when a locally built `hov-hooks` binary
+# exists for this exact hooks checkout and is at least as new as every source
+# file compiled into it, exec the compiled binary directly for the 5 always-on
+# PreToolUse/Bash guards instead of starting Node.js.
+#   - Kill switch: set HOV_NATIVE_HOOKS=0 to force the Node path immediately.
+#   - Scope: strictly the 5 registered Bash guards (grep-cost-guard, git-guard
+#     via run-with-flags with standard,strict and unset CLAUDE_PLUGIN_ROOT,
+#     heavy-job-admission, whatsapp-guard, shape-rewrite). Always runs the guard
+#     (never skips), so seam heartbeats stay intact.
+#   - Freshness: binary must exist, be executable, have readable `.root` and
+#     `.files` sidecars, match the invoked hooks directory by device/inode
+#     (`[ -ef ]`, following symlinks such as ~/.claude/hooks -> checkout/hooks
+#     while rejecting worktrees or temp overlays), and have every listed source
+#     file present and not newer (`! -nt`) than the binary. Any mismatch falls
+#     back silently to the Node path below.
+#   - Lives in a helper function (4-space indented `case` arms) AFTER the skip-
+#     gate `case` block so tests/test_hook_seam_check.py and
+#     hook-launcher-golden.test.js continue to see only the 5 skippable gates.
+_hn_try_native() {
+  case ${HOV_NATIVE_HOOKS:-1} in
+    0 | false | FALSE | off | OFF | no | NO) return ;;
+  esac
+  [ -z "$_hn_arm" ] && return
+  [ -n "$_hn_stdin" ] && return
+  _hn_nsub=
+  _hn_ndir=
+  case $1 in
+    */PreToolUse/grep-cost-guard.js)
+      [ $# -eq 1 ] && _hn_nsub=grep-cost-guard && _hn_ndir=${1%/PreToolUse/grep-cost-guard.js} ;;
+    */PreToolUse/heavy-job-admission.js)
+      [ $# -eq 1 ] && _hn_nsub=heavy-job-admission && _hn_ndir=${1%/PreToolUse/heavy-job-admission.js} ;;
+    */PreToolUse/whatsapp-guard.js)
+      [ $# -eq 1 ] && _hn_nsub=whatsapp-guard && _hn_ndir=${1%/PreToolUse/whatsapp-guard.js} ;;
+    */PreToolUse/shape-rewrite.js)
+      [ $# -eq 1 ] && _hn_nsub=shape-rewrite && _hn_ndir=${1%/PreToolUse/shape-rewrite.js} ;;
+    */run-with-flags.js)
+      if [ $# -eq 4 ] && [ "$2" = pre:git-guard ] && [ "$3" = PreToolUse/git-guard.js ] && [ "$4" = standard,strict ] && [ -z "$CLAUDE_PLUGIN_ROOT" ]; then
+        _hn_nsub=git-guard
+        _hn_ndir=${1%/run-with-flags.js}
+      fi
+      ;;
+  esac
+  [ -n "$_hn_nsub" ] && [ -n "$_hn_ndir" ] || return
+  _hn_nbin=${HOV_NATIVE_BIN:-${HOV_NATIVE_BIN_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.hov-stack/bin}/hov-hooks}
+  [ -f "$_hn_nbin" ] && [ -x "$_hn_nbin" ] && [ -r "$_hn_nbin.root" ] && [ -r "$_hn_nbin.files" ] || return
+  _hn_nroot=
+  IFS= read -r _hn_nroot <"$_hn_nbin.root" || [ -n "$_hn_nroot" ] || return
+  [ -n "$_hn_nroot" ] && [ "$_hn_ndir" -ef "$_hn_nroot" ] || return
+  _hn_nok=1
+  _hn_ncnt=0
+  while IFS= read -r _hn_nf || [ -n "$_hn_nf" ]; do
+    [ -n "$_hn_nf" ] || continue
+    _hn_ncnt=$((_hn_ncnt + 1))
+    if [ ! -f "$_hn_ndir/$_hn_nf" ] || [ "$_hn_ndir/$_hn_nf" -nt "$_hn_nbin" ]; then
+      _hn_nok=0
+      break
+    fi
+  done <"$_hn_nbin.files"
+  [ "$_hn_nok" = 1 ] && [ "$_hn_ncnt" -gt 0 ] || return
+  if [ "$_hn_nsub" = heavy-job-admission ]; then
+    _hn_node=
+    set -f
+    _hn_nifs=$IFS
+    IFS=:
+    for _hn_nd in $PATH; do
+      case $_hn_nd in
+        '' | /mnt/* | */mise/shims | */mise/shims/ | */.asdf/shims | */.asdf/shims/ | */asdf/shims | */asdf/shims/) continue ;;
+      esac
+      if [ -f "$_hn_nd/node" ] && [ -x "$_hn_nd/node" ]; then
+        _hn_node=$_hn_nd/node
+        break
+      fi
+    done
+    IFS=$_hn_nifs
+    set +f
+    HOV_HOOKS_DIR=$_hn_ndir HOV_NODE_BIN=${_hn_node:-node} exec "$_hn_nbin" "$_hn_nsub"
+  fi
+  HOV_HOOKS_DIR=$_hn_ndir exec "$_hn_nbin" "$_hn_nsub"
+}
+_hn_try_native "$@"
 # `set -f`: the unquoted $PATH split below must not glob-expand an entry holding
 # `*`, `?` or `[` into other directories, which the shell's own command lookup
 # never does. Nothing after it relies on globbing ("$@" is quoted).

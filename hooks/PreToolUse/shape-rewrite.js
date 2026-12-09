@@ -32,7 +32,8 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { shellTokens, analyzeCommand } = require('./heavy-job-admission.js');
+const { analyzeCommand } = require('./heavy-job-admission.js');
+const { shellTokens } = require('../lib/shell-words');
 const { logDenial } = require('../PostToolUseFailure/papercut-log.js');
 const { writeHookOutput } = require('../lib/hook-output');
 const { permissionRuleMayApply } = require('../lib/permission-rule-overlap');

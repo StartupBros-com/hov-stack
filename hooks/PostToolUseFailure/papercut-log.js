@@ -109,18 +109,18 @@ const KEY_BLOCK = new RegExp(
   '(-----BEGIN [A-Z ]*PRIV' + 'ATE KEY-----)[\\s\\S]*?(-----END [A-Z ]*PRIV' + 'ATE KEY-----)', 'g');
 
 const REDACTIONS = [
-  [KEY_BLOCK, '$1<redacted>$2'],
-  [/\b(bearer\s+)[\w./+=-]{12,}/gi, '$1<redacted>'],
-  [/\b(authorization\s*[:=]\s*)\S+/gi, '$1<redacted>'],
-  [/\b(sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-)[\w-]{8,}/g, '$1<redacted>'],
+  { re: KEY_BLOCK, rep: '$1<redacted>$2' },
+  { re: /\b(bearer\s+)[\w./+=-]{12,}/gi, rep: '$1<redacted>' },
+  { re: /\b(authorization\s*[:=]\s*)\S+/gi, rep: '$1<redacted>' },
+  { re: /\b(sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-)[\w-]{8,}/g, rep: '$1<redacted>' },
   // Stripe uses an UNDERSCORE (sk_live_/sk_test_), so the hyphenated `sk-` rule
   // above never matched it. Measured gap: a live Stripe key passed through clean.
-  [/\b((?:sk|pk|rk)_(?:live|test)_)[\w]{8,}/g, '$1<redacted>'],
-  [/\b(AIza)[\w-]{20,}/g, '$1<redacted>'],                       // Google API key
-  [/\b(eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b/g, '$1.<redacted>'], // bare JWT, no Bearer label
+  { re: /\b((?:sk|pk|rk)_(?:live|test)_)[\w]{8,}/g, rep: '$1<redacted>' },
+  { re: /\b(AIza)[\w-]{20,}/g, rep: '$1<redacted>' },                       // Google API key
+  { re: /\b(eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b/g, rep: '$1.<redacted>' }, // bare JWT, no Bearer label
   // {1,64} rather than +: the leading run is a URI scheme, which is short, and
   // unbounded it is quadratic on long non-matching input (see MAX_INPUT_CHARS).
-  [/([\w+.-]{1,64}):\/\/([^\s:@/]+):([^\s@/]+)@/g, '$1://$2:<redacted>@'],
+  { re: /([\w+.-]{1,64}):\/\/([^\s:@/]+):([^\s@/]+)@/g, rep: '$1://$2:<redacted>@' },
   // No leading \b: the secret-bearing name is usually PREFIXED (PGPASSWORD,
   // MYSQL_PWD, GITHUB_TOKEN), and \b would anchor past the prefix and miss it.
   //
@@ -131,13 +131,13 @@ const REDACTIONS = [
   // (dotfiles#1069). Bounding cannot lose a match: every start position is
   // still attempted, so a longer name matches later in itself and only the
   // captured group is shorter. Truncation stays as the second line of defence.
-  [/([\w-]{0,64}(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key))(["']?\s*[:=]\s*["']?)[^\s"',;&)]{4,}/gi,
-    '$1$2<redacted>'],
+  { re: /([\w-]{0,64}(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key))(["']?\s*[:=]\s*["']?)[^\s"',;&)]{4,}/gi,
+    rep: '$1$2<redacted>' },
 ];
 
 function redact(s) {
   let out = String(s);
-  for (const [re, rep] of REDACTIONS) out = out.replace(re, rep);
+  for (const entry of REDACTIONS) out = out.replace(entry.re, entry.rep);
   return out;
 }
 
@@ -619,16 +619,23 @@ function appendRecord(cwd, line, { keepMtime = false } = {}) {
     const dir = storeDir();
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `${projectSlug(cwd)}.jsonl`);
-    let before = null;
+    let hasBefore = false;
+    let beforeSize = 0;
+    let beforeAtime = new Date(0);
+    let beforeMtime = new Date(0);
     try {
-      before = fs.statSync(file);
-      if (before.size > MAX_LOG_BYTES) return false;
+      const st = fs.statSync(file);
+      if (st.size > MAX_LOG_BYTES) return false;
+      hasBefore = true;
+      beforeSize = st.size;
+      beforeAtime = st.atime;
+      beforeMtime = st.mtime;
     } catch { /* first write for this project */ }
     fs.appendFileSync(file, line);
     if (keepMtime) {
       try {
-        if (fs.statSync(file).size === (before ? before.size : 0) + Buffer.byteLength(line)) {
-          fs.utimesSync(file, before ? before.atime : new Date(), before ? before.mtime : new Date(0));
+        if (fs.statSync(file).size === (hasBefore ? beforeSize : 0) + Buffer.byteLength(line)) {
+          fs.utimesSync(file, hasBefore ? beforeAtime : new Date(), hasBefore ? beforeMtime : new Date(0));
         }
       } catch { /* best effort: the record is written */ }
     }

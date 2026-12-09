@@ -153,6 +153,18 @@ function beatPath(cwd) {
   return path.join(seamDir(), `${keyFor(cwd)}.beat`);
 }
 
+let autoBeatEnabled = true;
+
+/**
+ * Multi-call dispatchers (`hooks/bin/hov-hooks.js`) load all guard modules at
+ * startup and call `beat(undefined, guardName)` explicitly once they know
+ * which guard is actually executing, so disabled hooks and non-beating guards
+ * preserve exact Node parity.
+ */
+function setAutoBeatEnabled(enabled) {
+  autoBeatEnabled = Boolean(enabled);
+}
+
 /**
  * Record that the PreToolUse seam dispatched for this project. Fire-and-forget.
  *
@@ -161,8 +173,9 @@ function beatPath(cwd) {
  * integration. The field only records which guard happened to beat LAST; the
  * checker does not depend on it.
  */
-function beat(cwd) {
+function beat(cwd, guardOverride) {
   if (process.env.CLAUDE_SEAM_HEARTBEAT === '0') return false;
+  if (guardOverride === undefined && !autoBeatEnabled) return false;
   // Hoisted so the failure path can clean up the RIGHT temp file. A first cut
   // recomputed it as beatPath('') when cwd was undefined, which hashes to a
   // different name than the one actually written — the cleanup silently missed
@@ -173,7 +186,7 @@ function beat(cwd) {
     // session — wt-sweep.sh does exactly that. Treated as "cannot beat".
     const dir = cwd === undefined ? process.cwd() : cwd;
     target = beatPath(dir);
-    const guard = path.basename(process.argv[1] || 'unknown').replace(/\.js$/, '');
+    const guard = guardOverride || path.basename(process.argv[1] || 'unknown').replace(/\.js$/, '');
     const body = `${JSON.stringify({ ts: Date.now(), ppid: process.ppid, guard, cwd: dir })}\n`;
     // Written temp-then-rename because the checker now reads the cwd out of the
     // BODY, so a torn file is no longer harmless the way it was when only mtime
@@ -208,4 +221,4 @@ function beat(cwd) {
   }
 }
 
-module.exports = { beat, beatPath, keyFor, seamDir };
+module.exports = { beat, beatPath, keyFor, seamDir, setAutoBeatEnabled };

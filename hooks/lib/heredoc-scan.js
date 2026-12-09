@@ -1099,10 +1099,11 @@ function compoundPairs(tokens) {
       cmdPos = false;
       continue;
     }
+    const closers = COMPOUND_CLOSERS.get(word);
     if (COMPOUND_OPENERS.has(word)) {
       open(k, word);
       cmdPos = word !== 'for' && word !== 'select' && word !== 'case';
-    } else if (COMPOUND_CLOSERS.has(word) && top && COMPOUND_CLOSERS.get(word).includes(top.kind)) {
+    } else if (closers && top && closers.includes(top.kind)) {
       close(k);
       cmdPos = false;
     } else if (word === 'function') {

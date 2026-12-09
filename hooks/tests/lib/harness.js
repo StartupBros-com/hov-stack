@@ -100,6 +100,12 @@ const NEUTRALIZE = [
   'CLAUDE_CODE_USE_BEDROCK',
   'CLAUDE_CODE_USE_VERTEX',
   'CLAUDE_CODE_USE_FOUNDRY',
+  // Native hook dispatch overrides: keep test runs hermetic against any host build.
+  'HOV_NATIVE_HOOKS',
+  'HOV_NATIVE_BIN',
+  'HOV_NATIVE_BIN_DIR',
+  'HOV_HOOKS_DIR',
+  'HOV_NODE_BIN',
 ];
 
 // One throwaway home per test process, shared by every spawn AND by the test
@@ -165,13 +171,31 @@ function buildEnv(overrides = {}) {
 /**
  * Spawn `node <script> [argv...]`, feed `stdin`, resolve with the result.
  * Never rejects — a spawn error resolves as {code:-1, stderr}.
+ *
+ * When `HOV_NATIVE_DISPATCH_MAP` is set (JSON map of scriptRel -> [exe, ...prefixArgs],
+ * used by `scripts/run-native-hook-suites.mjs` for CI dual-run verification), matching
+ * hooks spawn the compiled native binary instead of Node.
  */
 function spawnNode(scriptRel, { argv = [], stdin = '', env = {}, cwd } = {}) {
   const scriptAbs = path.isAbsolute(scriptRel) ? scriptRel : path.join(HOOKS_DIR, scriptRel);
+  let exe = process.execPath;
+  let args = [scriptAbs, ...argv];
+  let nativeEnv = null;
+  if (process.env.HOV_NATIVE_DISPATCH_MAP) {
+    try {
+      const map = JSON.parse(process.env.HOV_NATIVE_DISPATCH_MAP);
+      const spec = map && map[scriptRel];
+      if (Array.isArray(spec) && spec.length >= 1) {
+        exe = spec[0];
+        args = [...spec.slice(1), ...argv];
+        nativeEnv = { HOV_HOOKS_DIR: HOOKS_DIR, HOV_NODE_BIN: process.execPath };
+      }
+    } catch { /* invalid map falls back to Node */ }
+  }
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [scriptAbs, ...argv], {
+    const child = spawn(exe, args, {
       cwd: cwd || HOOKS_DIR,
-      env: buildEnv(env),
+      env: buildEnv(nativeEnv ? { ...nativeEnv, ...env } : env),
     });
     let stdout = '';
     let stderr = '';

@@ -40,6 +40,7 @@
 
 'use strict';
 
+const { execFileSync } = require('child_process');
 const { deny, allow, setDenyContext } = require('../lib/pretooluse-decision');
 const { writeHookOutput } = require('../lib/hook-output');
 
@@ -418,7 +419,6 @@ function extractCwd(command, fallbackCwd = process.cwd(), expand = (s) => s) {
 function rebaseInProgress(cwd) {
   if (!cwd) return false;
   try {
-    const { execFileSync } = require('child_process');
     const fs = require('fs');
     const path = require('path');
     const gitDir = execFileSync('git', ['rev-parse', '--git-dir'], {
@@ -515,7 +515,6 @@ function run(rawInput) {
       if (isDangerousAdd(gitCommand)) {
         let hint = '';
         try {
-          const { execFileSync } = require('child_process');
           const addCwd =
             extractCwd(gitCommand, segmentCwd, expand) || segmentCwd || process.cwd();
           // --no-optional-locks: a hint killed at its 3 s timeout mid-status must not
@@ -619,7 +618,6 @@ function run(rawInput) {
       }
 
       try {
-        const { execFileSync } = require('child_process');
         const cwd = extractCwd(gitCommand, segmentCwd, expand);
         // Repo unknowable (unexpandable $VAR in cd/-C): cannot attribute a
         // branch, so stay silent — same posture as the not-a-repo catch below.

@@ -21,15 +21,16 @@ function getHookProfile() {
 }
 
 function getDisabledHookIds() {
+  const out = new Set();
   const raw = String(process.env.HOOK_DISABLED || '');
-  if (!raw.trim()) return new Set();
+  if (!raw.trim()) return out;
 
-  return new Set(
-    raw
-      .split(',')
-      .map(v => normalizeId(v))
-      .filter(Boolean)
-  );
+  const parts = raw.split(',');
+  for (let i = 0; i < parts.length; i += 1) {
+    const id = normalizeId(parts[i]);
+    if (id) out.add(id);
+  }
+  return out;
 }
 
 function parseProfiles(rawProfiles, fallback = ['standard', 'strict']) {

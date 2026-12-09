@@ -7,7 +7,8 @@ const { writeHookOutput } = require('../lib/hook-output');
 const { executedPieces, NestingTooDeep, MAX_NESTING } = require('../lib/heredoc-scan');
 const { permissionRuleMayApply } = require('../lib/permission-rule-overlap');
 
-const HEADROOM_SCRIPT = path.resolve(__dirname, '..', '..', 'scripts', 'heavy-job-headroom.js');
+const HOOKS_ROOT = process.env.HOV_HOOKS_DIR || path.resolve(__dirname, '..');
+const HEADROOM_SCRIPT = path.resolve(HOOKS_ROOT, '..', 'scripts', 'heavy-job-headroom.js');
 const HEAVY_SCRIPTS = new Set(['build', 'typecheck', 'compile']);
 const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh', 'ksh']);
 const PREFIX_WORDS = new Set(['!', '{', 'do', 'then', 'else', 'elif', 'if', 'while', 'until']);
@@ -84,7 +85,11 @@ function parseCommandGroups(tokens, start = 0) {
   const groups = [];
   let job = [];
   let segments = [];
-  const newSegment = () => Object.assign([], { meta: [] });
+  const newSegment = () => {
+    const s = [];
+    s.meta = [];
+    return s;
+  };
   let segment = newSegment();
   const flushSegment = () => {
     if (segment.length) segments.push(segment);
@@ -392,10 +397,11 @@ function shellQuote(value) {
 // and a package-manager operand as a quoted argument passes -- both measured
 // live 2026-09-02 -- so the rewritten text now carries nothing the verifier
 // objects to while the file keeps every runtime check verbatim.
-const SUPERVISOR_SCRIPT = path.resolve(__dirname, '..', 'lib', 'heavy-job-admission-run.sh');
+const SUPERVISOR_SCRIPT = path.resolve(HOOKS_ROOT, 'lib', 'heavy-job-admission-run.sh');
+const NODE_BIN = process.env.HOV_NODE_BIN || (process.argv[0] === 'scriptc' ? 'node' : process.execPath);
 
 function admissionCommand(command) {
-  return `bash ${shellQuote(SUPERVISOR_SCRIPT)} ${shellQuote(process.execPath)} ${shellQuote(HEADROOM_SCRIPT)} ${shellQuote(command)}`;
+  return `bash ${shellQuote(SUPERVISOR_SCRIPT)} ${shellQuote(NODE_BIN)} ${shellQuote(HEADROOM_SCRIPT)} ${shellQuote(command)}`;
 }
 
 function run(rawInput) {
