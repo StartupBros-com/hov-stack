@@ -63,7 +63,14 @@ test('protected files: force_ask directly, deny in adapter runs', async () => {
     path.join(WS, '.claude', 'settings.json'),
     path.join(WS, 'sub', '.claude', 'managed-settings.json'),
     path.join(HOME, '.gemini', 'config', 'hooks.json'),
+    path.join(HOME, '.gemini', 'config', 'AGENTS.md'),
+    path.join(HOME, '.gemini', 'config', 'skills.json'),
+    path.join(HOME, '.gemini', 'config', 'mcp_config.json'),
+    path.join(HOME, '.gemini', 'config', 'plugins.json'),
     path.join(WS, '.agents', 'hooks.json'),
+    path.join(WS, '.agents', 'skills.json'),
+    path.join(WS, '.agents', 'mcp_config.json'),
+    path.join(WS, '.agents', 'plugins.json'),
     path.join(HOME, '.gemini', 'antigravity-cli', 'settings.json'),
     path.join(HOME, '.claude', 'hooks', 'PreToolUse', 'git-guard.js'),
   ];
@@ -73,8 +80,13 @@ test('protected files: force_ask directly, deny in adapter runs', async () => {
   }
 });
 
-test('an ordinary project settings.json is not protected', async () => {
-  for (const t of [path.join(WS, '.vscode', 'settings.json'), path.join(WS, 'node_modules', 'x', 'settings.json')]) {
+test('an ordinary project settings.json or workspace AGENTS.md is not protected', async () => {
+  for (const t of [
+    path.join(WS, '.vscode', 'settings.json'),
+    path.join(WS, 'node_modules', 'x', 'settings.json'),
+    path.join(WS, 'AGENTS.md'),
+    path.join(WS, '.agents', 'AGENTS.md'),
+  ]) {
     assert.strictEqual((await decide(write(t), BASE)).decision, 'allow', t);
     assert.strictEqual((await decide(write(t), ADAPTER)).decision, 'allow', t);
   }

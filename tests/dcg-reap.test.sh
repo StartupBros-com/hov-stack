@@ -75,6 +75,7 @@ reap() {
     LIB=$H/lib/dcg
     BIN=$H/bin/dcg
     DCG_LIVE_SETTINGS=$H/settings.json
+    DCG_AGY_HOOKS=$H/agy-hooks.json
     . "$TMP/fn.sh"
     reap_superseded
   ) >"$H/out" 2>&1
@@ -151,6 +152,26 @@ H=$(build_lib contain v0.14.4 v0.14.4)
 mkdir -p "$H/outside"; : > "$H/outside/canary"
 reap "$H" >/dev/null
 [ -f "$H/outside/canary" ] && ok || bad "the reaper escaped \$LIB and removed $H/outside"
+
+# 8. PLANTED NEGATIVE (agy). Claude's settings.json and ~/.local/bin/dcg are
+#    both current (v0.14.4), while agy's hooks.json still names v0.11.0.
+#    agy fails open on missing hook binaries, so v0.11.0 MUST survive while
+#    unpinned superseded versions (v0.10.0, v0.12.0) are still reaped.
+H=$(build_lib agyold v0.14.4 v0.14.4)
+printf '{ "dcg": { "PreToolUse": [ { "matcher": "run_command", "hooks": [ { "type": "command", "command": "%s" } ] } ] } }\n' \
+  "$H/lib/dcg/v0.11.0/dcg" > "$H/agy-hooks.json"
+rc=$(reap "$H")
+[ "$rc" = 0 ] && ok || bad "agy-pinned reap exited $rc"
+alive "$H" v0.11.0 && ok \
+  || bad "DELETED THE VERSION AGY HOOKS.JSON NAMES (v0.11.0) — this silently disarms dcg in agy"
+alive "$H" v0.14.4 && ok || bad "agy-pinned case removed the current version"
+if alive "$H" v0.10.0 || alive "$H" v0.12.0; then
+  bad "agy pin over-kept: unpinned superseded versions survived"
+else
+  ok
+fi
+grep -qF 'pinned v0.11.0' "$H/out" && ok \
+  || bad "agy non-obvious pin was not reported :: $(cat "$H/out")"
 
 if [ "$fail" -eq 0 ]; then
   echo "ok — dcg reap keep/remove contract: $pass/$((pass + fail)) assertions passed"
