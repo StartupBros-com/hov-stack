@@ -87,7 +87,7 @@ try {
     });
     const summary = (res.stdout || '')
       .split('\n')
-      .filter((l) => l.startsWith('ℹ tests ') || l.startsWith('ℹ pass ') || l.startsWith('ℹ fail '))
+      .filter((l) => /^(?:ℹ|#) (?:tests|pass|fail) /.test(l))
       .join(' | ');
     const note = suite.note ? ` (${suite.note})` : '';
     const status = res.status === 0 ? 'PASS' : 'FAIL';
