@@ -319,7 +319,12 @@ def session_id() -> str:
     dogfooding; the CLAUDE_SESSION_ID fallback is kept only in case a caller sets
     it deliberately.
     """
-    raw = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CLAUDE_SESSION_ID") or ""
+    raw = (
+        os.environ.get("CLAUDE_CODE_SESSION_ID")
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or os.environ.get("CLAUDE_SESSION_ID")
+        or ""
+    )
     return raw[-8:]
 
 
