@@ -291,6 +291,12 @@ function buildContext(env) {
   }
   const guardCmd = env.AGY_GUARD_CMD || `/bin/sh ${guardScript}`;
 
+  const cfgStatusline = path.join(claudeCfg, 'statusline-stack', 'agy-statusline.sh');
+  const repoStatusline = path.join(hovStack, 'statusline-stack', 'agy-statusline.sh');
+  const statuslineScript = env.AGY_STATUSLINE_SCRIPT !== undefined
+    ? env.AGY_STATUSLINE_SCRIPT
+    : (isReadableFile(cfgStatusline) ? cfgStatusline : repoStatusline);
+
   // Resolve hov CLI if present on PATH or ~/.local/bin/hov (or explicitly set).
   let hovBin = '';
   if (env.AGY_HOV_BIN !== undefined) {
@@ -322,6 +328,7 @@ function buildContext(env) {
     dcgBin,
     guardScript,
     guardCmd,
+    statuslineScript,
     hovBin,
     hovHasHook,
     noSettings: env.AGY_NO_SETTINGS === '1',
@@ -540,6 +547,12 @@ function buildDesired(ctx) {
     }
     if (managedMcp.hov) {
       desiredSettings.permissions = { allow: ['mcp(hov/*)'] };
+    }
+    if (isReadableFile(ctx.statuslineScript)) {
+      desiredSettings.statusLine = {
+        type: 'command',
+        command: `/bin/sh ${ctx.statuslineScript}`,
+      };
     }
     const overlaySettingsPath = ctx.env.AGY_SETTINGS_OVERLAY !== undefined
       ? ctx.env.AGY_SETTINGS_OVERLAY
