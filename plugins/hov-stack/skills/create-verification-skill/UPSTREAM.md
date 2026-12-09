@@ -62,10 +62,12 @@ than a branch.
   rather than inventing a new convention.
 - Body, line 9 (`.cursor/skills/verify-<app>/`): translated to
   `<repo>/.claude/skills/verify-<app>/` -- Claude Code's project-skill root
-  differs from Cursor's. Same translation repeated at the start of section 2
+  differs from Cursor's (plus `<repo>/.agents/skills/verify-<app>/` in
+  `agy`-only repos, or an `.agents/skills.json` `include_only` entry for
+  dual-harness repos). Same translation repeated at the start of section 2
   (`Write .cursor/skills/... -> Write <repo>/.claude/skills/...`) and section
   3 (`Create .cursor/skills/.../features/README.md -> Create
-  <repo>/.claude/skills/.../features/README.md`). "You write the
+  <skill-dir>/features/README.md` matching section 2). "You write the
   generator's output" reworded to "Write the generator's output" (voice
   only, imperative throughout).
 - Surface bullet: appended "(or the one named by this skill's argument)" to
