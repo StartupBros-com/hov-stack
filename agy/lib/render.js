@@ -23,6 +23,9 @@ const DEFAULT_RULES_MAX_BYTES = 24000;
 const GUARD_GROUP = 'hov-stack-guard';
 const DCG_GROUP = 'dcg';
 const HOV_MAIL_GROUP = 'hov-mail';
+const AUTO_FORMAT_GROUP = 'hov-stack-auto-format';
+const PAPERCUT_GROUP = 'hov-stack-papercut';
+const VERIFY_ON_STOP_GROUP = 'hov-stack-verify-on-stop';
 const RESERVED_HOOK_GROUPS = new Set([DCG_GROUP, GUARD_GROUP]);
 
 // Public skill roots shipped by hov-stack. Each entry's path is resolved against
@@ -31,11 +34,6 @@ const PUBLIC_SKILL_SPECS = [
   {
     rel: 'plugins/hov-stack/skills',
     exclude: [
-      'agent-swarm',
-      'codex-consult',
-      'create-verification-skill',
-      'maintain-verification-skill',
-      'goal-brief',
       'hov-setup',
       'verify-review',
     ],
@@ -279,17 +277,19 @@ function buildContext(env) {
     }
   }
 
-  // Resolve agy-guard.sh: prefer $CFG/hooks/agy/agy-guard.sh (linked by ./setup),
-  // fall back to $HOV_STACK/hooks/agy/agy-guard.sh for standalone agy-only installs.
-  let guardScript = '';
-  if (env.AGY_GUARD_SCRIPT) {
-    guardScript = env.AGY_GUARD_SCRIPT;
-  } else {
-    const cfgGuard = path.join(claudeCfg, 'hooks', 'agy', 'agy-guard.sh');
-    const repoGuard = path.join(hovStack, 'hooks', 'agy', 'agy-guard.sh');
-    guardScript = isReadableFile(cfgGuard) ? cfgGuard : repoGuard;
-  }
+  const resolveHookScript = (filename) => {
+    const cfgScript = path.join(claudeCfg, 'hooks', 'agy', filename);
+    const repoScript = path.join(hovStack, 'hooks', 'agy', filename);
+    return isReadableFile(cfgScript) ? cfgScript : repoScript;
+  };
+
+  // Resolve agy-guard.sh and companion lifecycle hooks: prefer $CFG/hooks/agy/
+  // (linked by ./setup), fall back to $HOV_STACK/hooks/agy/ for standalone installs.
+  const guardScript = env.AGY_GUARD_SCRIPT || resolveHookScript('agy-guard.sh');
   const guardCmd = env.AGY_GUARD_CMD || `/bin/sh ${guardScript}`;
+  const autoFormatScript = resolveHookScript('agy-auto-format.sh');
+  const papercutScript = resolveHookScript('agy-papercut-log.sh');
+  const verifyOnStopScript = resolveHookScript('agy-verify-on-stop.sh');
 
   const cfgStatusline = path.join(claudeCfg, 'statusline-stack', 'agy-statusline.sh');
   const repoStatusline = path.join(hovStack, 'statusline-stack', 'agy-statusline.sh');
@@ -328,6 +328,9 @@ function buildContext(env) {
     dcgBin,
     guardScript,
     guardCmd,
+    autoFormatScript,
+    papercutScript,
+    verifyOnStopScript,
     statuslineScript,
     hovBin,
     hovHasHook,
@@ -422,6 +425,49 @@ function buildDesired(ctx) {
           type: 'command',
           command: `${ctx.hovBin} notify --agy-hook --as agy`,
           timeout: 5,
+        },
+      ],
+    };
+  }
+  if (isReadableFile(ctx.autoFormatScript)) {
+    managedHooks[AUTO_FORMAT_GROUP] = {
+      PostToolUse: [
+        {
+          matcher: 'write_file|edit_file',
+          hooks: [
+            {
+              type: 'command',
+              command: `/bin/sh ${ctx.autoFormatScript}`,
+              timeout: 20,
+            },
+          ],
+        },
+      ],
+    };
+  }
+  if (isReadableFile(ctx.papercutScript)) {
+    managedHooks[PAPERCUT_GROUP] = {
+      PostToolUse: [
+        {
+          matcher: '*',
+          hooks: [
+            {
+              type: 'command',
+              command: `/bin/sh ${ctx.papercutScript}`,
+              timeout: 5,
+            },
+          ],
+        },
+      ],
+    };
+  }
+  if (isReadableFile(ctx.verifyOnStopScript)) {
+    managedHooks[VERIFY_ON_STOP_GROUP] = {
+      Stop: [
+        {
+          type: 'command',
+          command: `/bin/sh ${ctx.verifyOnStopScript}`,
+          timeout: 270,
         },
       ],
     };

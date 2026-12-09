@@ -144,6 +144,7 @@ test('a stalled git cannot push the guard past its deadline', async () => {
     let stdout = '';
     child.stdout.on('data', (d) => { stdout += d; });
     child.on('close', (code) => resolve({ code, stdout }));
+    child.stdin.on('error', () => {});
     child.stdin.end(JSON.stringify(cmd(seg.repeat(8))));
   });
   assert.strictEqual(res.code, 0);
@@ -368,6 +369,7 @@ function runSh(stdin, env) {
     let stdout = '';
     child.stdout.on('data', (d) => { stdout += d; });
     child.on('close', (code) => resolve({ code, stdout }));
+    child.stdin.on('error', () => {});
     child.stdin.end(stdin);
   });
 }

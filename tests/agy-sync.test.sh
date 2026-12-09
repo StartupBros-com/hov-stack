@@ -112,13 +112,23 @@ for f in \
   assert_eq "$mode" "600" "mode 0600 on $(basename "$f")"
 done
 
-# Verify hook order: dcg (versioned path!) -> hov-stack-guard -> hov-mail, and settings keys.
+# Verify hook order: dcg (versioned path!) -> hov-stack-guard -> hov-mail -> auto-format -> papercut -> verify-on-stop, and settings keys.
 "$NODE_BIN" -e '
 const fs = require("fs");
 const h = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
 const keys = Object.keys(h);
-if (keys[0] !== "dcg" || keys[1] !== "hov-stack-guard" || keys[2] !== "hov-mail") {
+const want = ["dcg", "hov-stack-guard", "hov-mail", "hov-stack-auto-format", "hov-stack-papercut", "hov-stack-verify-on-stop"];
+if (JSON.stringify(keys.slice(0, want.length)) !== JSON.stringify(want)) {
   console.error("bad hook order:", keys); process.exit(1);
+}
+if (h["hov-stack-auto-format"].PostToolUse[0].matcher !== "write_file|edit_file") {
+  console.error("bad auto-format matcher:", h["hov-stack-auto-format"]); process.exit(1);
+}
+if (h["hov-stack-papercut"].PostToolUse[0].matcher !== "*") {
+  console.error("bad papercut matcher:", h["hov-stack-papercut"]); process.exit(1);
+}
+if (h["hov-stack-verify-on-stop"].Stop[0].timeout !== 270) {
+  console.error("bad verify-on-stop timeout:", h["hov-stack-verify-on-stop"]); process.exit(1);
 }
 const dcgCmd = h.dcg.PreToolUse[0].hooks[0].command;
 if (!dcgCmd.endsWith("/v0.18.1/dcg")) { console.error("dcg not resolved:", dcgCmd); process.exit(1); }
@@ -132,7 +142,12 @@ if (!Array.isArray(s.permissions?.allow) || !s.permissions.allow.includes("mcp(h
 if (!s.statusLine || s.statusLine.type !== "command" || !String(s.statusLine.command || "").includes("agy-statusline.sh")) {
   console.error("missing statusLine seed:", s.statusLine); process.exit(1);
 }
-' "$H/home/.gemini/config/hooks.json" "$H/home/.gemini/antigravity-cli/settings.json" \
+const sk = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+const hovEntry = sk.entries.find((e) => e.path.endsWith("/plugins/hov-stack/skills"));
+if (!hovEntry || JSON.stringify(hovEntry.exclude) !== JSON.stringify(["hov-setup", "verify-review"])) {
+  console.error("unexpected plugins/hov-stack/skills exclude list:", hovEntry); process.exit(1);
+}
+' "$H/home/.gemini/config/hooks.json" "$H/home/.gemini/antigravity-cli/settings.json" "$H/home/.gemini/config/skills.json" \
   && ok || bad "fresh hooks order / versioned dcg / settings assertion"
 
 out=$(run_sync "$H" check 2>&1); rc=$?

@@ -483,3 +483,22 @@ test('a verify command that exits 124 by itself is a failure, not a timeout', as
     assert.doesNotMatch(reasonOf(res), /TIMED OUT/);
   } finally { rmTmp(dir); }
 });
+
+test('sessionStartMs reads agy created_at timestamps for change-gating', async () => {
+  const { dir, canary } = gitProject({ typecheckExit: 1, nodeModules: true });
+  try {
+    fs.appendFileSync(path.join(dir, 'old.ts'), '// pre-existing drift\n');
+    const old = new Date(Date.now() - 10 * 86400000);
+    fs.utimesSync(path.join(dir, 'old.ts'), old, old);
+    const tp = path.join(dir, 'transcript_full.jsonl');
+    fs.writeFileSync(
+      tp,
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: new Date(Date.now() - 60000).toISOString() }) + '\n',
+    );
+    const p = { cwd: dir, stop_hook_active: false, transcript_path: tp };
+    assertQuietPassThrough(await runHook(HOOK, p, { env: trustEnv(dir) }));
+    assert.ok(!fs.existsSync(canary), 'pre-existing drift must be skipped when agy created_at is parsed');
+  } finally {
+    rmTmp(dir);
+  }
+});
