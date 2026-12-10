@@ -18,6 +18,9 @@
  *   discord-write-guard  PreToolUse/discord-write-guard.js
  *   resend-write-guard   PreToolUse/resend-write-guard.js
  *   shape-rewrite        PreToolUse/shape-rewrite.js
+ *   runner-guard         PreToolUse/runner-guard.js
+ *   agy-guard            agy/agy-guard.js (Antigravity CLI PreToolUse guard supervisor)
+ *   agy-guard-worker     agy/agy-guard.js --worker (deadline-isolated evaluator)
  *   bash-all             Unified 5-in-1 Bash guard multiplexer (hardStop > deny > ask > rewrite > allow > pass)
  *
  * Introspection (no stdin read, no seam beat):
@@ -46,6 +49,8 @@ const whatsappGuard = require('../PreToolUse/whatsapp-guard.js');
 const discordWriteGuard = require('../PreToolUse/discord-write-guard.js');
 const resendWriteGuard = require('../PreToolUse/resend-write-guard.js');
 const shapeRewrite = require('../PreToolUse/shape-rewrite.js');
+const runnerGuard = require('../PreToolUse/runner-guard.js');
+const agyGuard = require('../agy/agy-guard.js');
 
 const SUBCOMMANDS = [
   'grep-cost-guard',
@@ -56,6 +61,9 @@ const SUBCOMMANDS = [
   'discord-write-guard',
   'resend-write-guard',
   'shape-rewrite',
+  'runner-guard',
+  'agy-guard',
+  'agy-guard-worker',
   'bash-all',
 ];
 
@@ -140,6 +148,7 @@ function dispatch(subcmd, raw) {
   if (subcmd === 'discord-write-guard') return discordWriteGuard.run(raw);
   if (subcmd === 'resend-write-guard') return resendWriteGuard.run(raw);
   if (subcmd === 'shape-rewrite') return shapeRewrite.run(raw);
+  if (subcmd === 'runner-guard') return runnerGuard.run(raw);
   return null;
 }
 
@@ -161,6 +170,7 @@ function emitBeatForSubcommand(subcmd) {
     subcmd === 'discord-write-guard' ||
     subcmd === 'resend-write-guard' ||
     subcmd === 'shape-rewrite' ||
+    subcmd === 'runner-guard' ||
     subcmd === 'bash-all'
   ) {
     beat(undefined, subcmd);
@@ -174,6 +184,13 @@ if (require.main === module) {
     process.stdout.write(`hov-hooks 1 (${runtime})\n`);
   } else if (subcmd === '--list') {
     process.stdout.write(`${SUBCOMMANDS.join('\n')}\n`);
+  } else if (subcmd === 'agy-guard') {
+    const workerArgs = process.argv[0] === 'scriptc'
+      ? ['agy-guard-worker']
+      : [__filename, 'agy-guard-worker'];
+    agyGuard.runParent(process.execPath, workerArgs);
+  } else if (subcmd === 'agy-guard-worker') {
+    agyGuard.runWorker();
   } else {
     const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
     emitBeatForSubcommand(subcmd);
