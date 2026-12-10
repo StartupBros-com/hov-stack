@@ -203,10 +203,10 @@ const LONG_ONLY = {
   '--ns': { value: true },
   '--nslist': { value: true },
 };
-const LONG_OPTIONS = new Map([
-  ...Object.values(OPTIONS).map((spec) => [spec.long, spec]),
-  ...Object.entries(LONG_ONLY),
-]);
+/** @type {Map<string, { long?: string, value?: boolean, safe?: boolean, full?: boolean, icase?: boolean, exact?: boolean, pass0?: boolean, inert?: boolean }>} */
+const LONG_OPTIONS = new Map();
+for (const spec of Object.values(OPTIONS)) LONG_OPTIONS.set(spec.long, spec);
+for (const [flag, spec] of Object.entries(LONG_ONLY)) LONG_OPTIONS.set(flag, spec);
 
 const SIGNALS = new Set(['HUP', 'INT', 'QUIT', 'ILL', 'TRAP', 'ABRT', 'IOT', 'BUS', 'FPE', 'KILL', 'USR1',
   'SEGV', 'USR2', 'PIPE', 'ALRM', 'TERM', 'STKFLT', 'CHLD', 'CLD', 'CONT', 'STOP', 'TSTP', 'TTIN', 'TTOU',
@@ -468,14 +468,16 @@ function findInvocations(command, table = null) {
   const scan = { hits: [], ambiguous: false };
   scanCommand(command, 0, scan, true);
   const seen = new Set();
-  return scan.hits.filter((hit) => {
+  const out = [];
+  for (const hit of scan.hits) {
     // Remove each proven occurrence before deduplicating refusal text.
-    if (table && !scan.ambiguous && hit.eligible && supportedArgv(hit.tool, hit.argv, table)) return false;
+    if (table && !scan.ambiguous && hit.eligible && supportedArgv(hit.tool, hit.argv, table)) continue;
     const key = `${hit.tool}\0${hit.pattern}\0${hit.icase}\0${hit.exact}`;
-    if (seen.has(key)) return false;
+    if (seen.has(key)) continue;
     seen.add(key);
-    return true;
-  }).map(({ tool, pattern, icase, exact }) => ({ tool, pattern, icase, exact }));
+    out.push({ tool: hit.tool, pattern: hit.pattern, icase: hit.icase, exact: hit.exact });
+  }
+  return out;
 }
 
 /** The command line pgrep -f sees for the shell Claude Code starts for `command`. */

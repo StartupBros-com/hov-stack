@@ -1202,10 +1202,10 @@ fresh_whatsapp_root=$TMP/whatsapp-hook-runtime
 mkdir -p "$fresh_whatsapp_root/.claude"
 ln -s "$REPO/hooks" "$fresh_whatsapp_root/.claude/hooks"
 fresh_whatsapp_command=$(jq -r '
-  [.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("whatsapp-guard.js")) | .command]
+  [.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("hov-hooks.js") and contains("bash-all")) | .command]
   | if length == 1 then .[0] else empty end
 ' "$REPO/settings.json")
-if [ -n "$fresh_whatsapp_command" ]; then ok; else bad "the tracked settings.json does not register the WhatsApp guard exactly once"; fi
+if [ -n "$fresh_whatsapp_command" ]; then ok; else bad "the tracked settings.json does not register the consolidated Bash/WhatsApp guard (hov-hooks.js bash-all) exactly once"; fi
 # A non-wacli Bash call is a no-op for this guard: quiet pass-through means
 # exit 0 and empty stdout (issue #1339), not an echo of the probe input --
 # exit 0 with a crashed/MODULE_NOT_FOUND hook's empty stdout would otherwise
@@ -1922,27 +1922,21 @@ if jq -e --arg realhome "$HOME" --arg home "$CLAUDE_HOME" '
     .hooks.PreToolUse as $groups
     | ([ $groups[] | .hooks[]? | .command
         | (. == "$HOME/.local/bin/dcg" or (startswith($realhome + "/.local/") and test("/\\.local/(lib/dcg/v[0-9]+\\.[0-9]+\\.[0-9]+|bin)/dcg$"))) ] | index(true)) as $dcg
-    | ([ $groups[] | .hooks[]? | .command ] | index("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/PreToolUse/grep-cost-guard.js\"")) as $guard
-    | ([ $groups[] | .hooks[]? | .command ] | index("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/PreToolUse/heavy-job-admission.js\"")) as $heavy
-    | ([ $groups[] | .hooks[]? | .command ] | index("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/PreToolUse/whatsapp-guard.js\"")) as $whatsapp
-    | $dcg != null and $guard == ($dcg + 1) and $heavy == ($guard + 1) and $whatsapp == ($heavy + 1)
+    | ([ $groups[] | .hooks[]? | .command ] | index("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/bin/hov-hooks.js\" \"bash-all\"")) as $bash_all
+    | $dcg != null and $bash_all == ($dcg + 1)
   ' "$CLAUDE_HOME/settings.json" >/dev/null; then
   ok
 else
-  bad "settings.json: grep-cost/heavy-job/WhatsApp guards are not registered immediately after DCG in order"
+  bad "settings.json: consolidated bash-all guard is not registered immediately after DCG"
 fi
 if jq -e --arg home "$CLAUDE_HOME" '
     ([.hooks.PreToolUse[]?.hooks[]? | select(
-      .command == ("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/PreToolUse/grep-cost-guard.js\"")
-      or .command == ("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/PreToolUse/heavy-job-admission.js\"")
-    )] | length == 2 and all(.[]; has("timeout") | not))
-    and ([.hooks.PreToolUse[]?.hooks[]? | select(
-      .command == ("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/PreToolUse/whatsapp-guard.js\"")
-    )] | length == 1 and all(.[]; .timeout == 5))
+      .command == ("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/bin/hov-hooks.js\" \"bash-all\"")
+    )] | length == 1 and all(.[]; has("timeout") | not))
   ' "$CLAUDE_HOME/settings.json" >/dev/null; then
   ok
 else
-  bad "settings.json: resource/WhatsApp hook timing is wrong"
+  bad "settings.json: consolidated bash-all hook timing is wrong"
 fi
 
 # -- installed CLAUDE_ENV_FILE behavior -------------------------------------
@@ -2099,7 +2093,8 @@ fi
 route_hooks=$(jq '[.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("canonical-worktree-route-guard.js"))] | length' "$REPO/settings.json")
 if [ "$route_hooks" = 1 ]; then ok; else bad "canonical settings must contain exactly one repo-route guard"; fi
 # Existing unrelated hook groups remain present in the canonical config.
-if jq -e '.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("git-guard.js"))' "$REPO/settings.json" >/dev/null; then ok; else bad "unrelated PreToolUse hooks disappeared"; fi
+if jq -e '.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("hov-hooks.js") and contains("bash-all"))' "$REPO/settings.json" >/dev/null \
+  && jq -e '.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("settings-guard.js"))' "$REPO/settings.json" >/dev/null; then ok; else bad "unrelated PreToolUse hooks disappeared"; fi
 
 # -- UNITS deploy loop (#370/#373) ------------------------------------------
 # Every unit is covered the same way: no per-unit special case, because each

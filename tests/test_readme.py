@@ -72,9 +72,14 @@ class RealReadme(unittest.TestCase):
         self.assertEqual(problems(served=json.loads(MANIFEST.read_text(encoding="utf-8"))), [])
 
     def test_a_hook_registered_through_run_with_flags_is_counted(self):
-        # git-guard is registered only as run-with-flags.js's argument; dcg runs nothing under hooks/.
+        # auto-format is registered only through run-with-flags.js; git-guard and the other
+        # 6 Bash-only guards are registered through bin/hov-hooks.js bash-all; dcg runs nothing under hooks/.
         self.assertIn("git-guard", FACTS["pre_tool_names"])
+        self.assertIn("runner-guard", FACTS["pre_tool_names"])
+        self.assertIn("pgrep-self-match-guard", FACTS["pre_tool_names"])
         self.assertNotIn("dcg", FACTS["pre_tool_names"])
+        self.assertEqual(FACTS["pre_tool"], 11)
+        self.assertEqual(FACTS["hook_scripts"], 18)
 
 
 class PlantedFailures(unittest.TestCase):

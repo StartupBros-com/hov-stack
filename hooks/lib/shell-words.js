@@ -76,23 +76,38 @@ function isSubstitution(token) {
   return token && typeof token === 'object' && token.type === 'command-substitution';
 }
 
+function isAssignmentAt(command, start) {
+  if (start < 0 || start >= command.length) return false;
+  const c0 = command.charCodeAt(start);
+  const firstOk = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 === 95;
+  if (!firstOk) return false;
+  for (let i = start + 1; i < command.length; i += 1) {
+    const c = command.charCodeAt(i);
+    if (c === 61) return true; // '='
+    const ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95;
+    if (!ok) return false;
+  }
+  return false;
+}
+
 function shellTokens(command, { preserveWords = false } = {}) {
   const tokens = [];
-  let current = '';
+  let currentParts = [];
   let quote = null;
   let started = false;
   let embedded = [];
   let wordStart = -1;
   let quoted = false;
-  let fragments = [''];
+  let fragments = [];
+  let fragParts = [];
   const ops = [];
   const meta = [];
   const begin = (at) => {
     if (wordStart < 0) wordStart = at;
   };
   const append = (text) => {
-    current += text;
-    fragments[fragments.length - 1] += text;
+    currentParts.push(text);
+    fragParts.push(text);
   };
   const push = (token, op = false, info = { op }) => {
     tokens.push(token);
@@ -108,32 +123,42 @@ function shellTokens(command, { preserveWords = false } = {}) {
     embedded.push(substitution(nested.payload));
     // Output is unknown. Keep its place in the argv word, but never rescan
     // the already-scanned heredoc opener in a fresh shell payload.
-    current += '$()';
-    fragments.push('');
+    currentParts.push('$()');
+    fragments.push(fragParts.join(''));
+    fragParts = [];
     started = true;
   };
   const flush = () => {
-    if (started)
-      push(current, false, {
+    if (started) {
+      fragments.push(fragParts.join(''));
+      push(currentParts.join(''), false, {
         op: false,
         quoted,
         fragments,
-        assignment: /^[A-Za-z_][A-Za-z0-9_]*=/.test(command.slice(wordStart)),
+        assignment: isAssignmentAt(command, wordStart),
       });
+    }
     for (const token of embedded) push(token);
     embedded = [];
-    current = '';
+    currentParts = [];
     started = false;
     wordStart = -1;
     quoted = false;
-    fragments = [''];
+    fragments = [];
+    fragParts = [];
   };
 
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
     if (quote === "'") {
-      if (ch === "'") quote = null;
-      else append(ch);
+      const end = command.indexOf("'", i);
+      if (end < 0) {
+        append(command.slice(i));
+        break;
+      }
+      if (end > i) append(command.slice(i, end));
+      quote = null;
+      i = end;
       continue;
     }
     if (quote === '"') {
@@ -153,7 +178,16 @@ function shellTokens(command, { preserveWords = false } = {}) {
           addSubstitution(nested);
           i = nested.end;
         } else append(ch);
-      } else append(ch);
+      } else {
+        let end = i + 1;
+        while (end < command.length) {
+          const c = command[end];
+          if (c === '"' || c === '\\' || c === '$' || c === '`') break;
+          end += 1;
+        }
+        append(command.slice(i, end));
+        i = end - 1;
+      }
       continue;
     }
     if (ch === '$' && command[i + 1] === '(') {
@@ -226,8 +260,22 @@ function shellTokens(command, { preserveWords = false } = {}) {
       continue;
     }
     begin(i);
-    append(ch);
+    let end = i + 1;
+    while (end < command.length) {
+      const c = command[end];
+      const code = command.charCodeAt(end);
+      if (
+        code <= 32 || code > 127 ||
+        c === '$' || c === '`' || c === "'" || c === '"' || c === '\\' ||
+        c === '<' || c === '>' || c === '|' || c === ';' || c === '&' || c === '(' || c === ')'
+      ) {
+        break;
+      }
+      end += 1;
+    }
+    append(command.slice(i, end));
     started = true;
+    i = end - 1;
   }
   flush();
   if (preserveWords) {

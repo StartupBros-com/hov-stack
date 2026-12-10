@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Run all 7 existing Bash-guard test suites against a compiled native
+ * Run all 10 existing hook test suites against a compiled native
  * `hov-hooks` binary (with `SCRIPTC_DEFERRED_REPORT=all`).
  *
  * Usage:
  *   node scripts/run-native-hook-suites.mjs <path-to-hov-hooks-binary>
  *
  * Redirects `hooks/tests/lib/harness.js`'s `spawnNode()` via `HOV_NATIVE_DISPATCH_MAP`
- * so every black-box subprocess test in all 7 suites exercises the native binary.
+ * so every black-box subprocess test in all 10 suites exercises the native binary.
  * Excludes only `whatsapp-guard.test.js`'s Node-internals preload probe
  * (`NODE_OPTIONS=--require` inspecting `process.moduleLoadList`), which is
  * inapplicable to a compiled native binary and is explicitly reported.
@@ -39,6 +39,7 @@ const dispatchMap = {
   'PreToolUse/resend-write-guard.js': [binPath, 'resend-write-guard'],
   'PreToolUse/shape-rewrite.js': [binPath, 'shape-rewrite'],
   'PreToolUse/runner-guard.js': [binPath, 'runner-guard'],
+  'PreToolUse/pgrep-self-match-guard.js': [binPath, 'pgrep-self-match-guard'],
   'agy/agy-guard.js': [binPath, 'agy-guard'],
 };
 
@@ -57,6 +58,7 @@ const suites = [
   { file: 'resend-write-guard.test.js' },
   { file: 'shape-rewrite.test.js' },
   { file: 'runner-guard.test.js' },
+  { file: 'pgrep-self-match-guard.test.js' },
   { file: 'agy-guard.test.js' },
 ];
 

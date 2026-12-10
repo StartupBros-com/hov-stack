@@ -447,8 +447,8 @@ class SeamCoverageTests(SeamCheckBase):
         self.assertEqual(set(HSC.BEAT_COVERED_TOOLS), covered)
 
     def test_bash_stays_covered_while_a_guard_that_always_starts_is_registered(self):
-        """Bash must keep at least one node-hook guard the launcher never skips (grep-cost-guard,
-        heavy-job-admission, whatsapp-guard, git-guard, shape-rewrite), else its beat disappears."""
+        """Bash must keep at least one node-hook guard the launcher never skips (hov-hooks.js
+        bash-all, which runs the 7 Bash-only guards and always beats), else its beat disappears."""
         import re
 
         settings = json.loads((CLAUDE / "settings.json").read_text(encoding="utf8"))
@@ -462,7 +462,7 @@ class SeamCoverageTests(SeamCheckBase):
                 cmd = h["command"]
                 if "node-hook" in cmd and not any(f"/{g}" in cmd for g in gated):
                     always.append(cmd)
-        self.assertGreaterEqual(len(always), 3, always)
+        self.assertGreaterEqual(len(always), 1, always)
         self.assertIn("Bash", self.covered_tools(settings, gated))
 
     def test_planted_negative_gating_every_bash_guard_drops_bash_from_the_covered_set(self):
@@ -479,7 +479,7 @@ class SeamCoverageTests(SeamCheckBase):
                 m = re.search(r"/([\w-]+\.js)\"", h["command"])
                 if "node-hook" in h["command"] and m:
                     every.add(m.group(1))
-        self.assertIn("grep-cost-guard.js", every)
+        self.assertIn("hov-hooks.js", every)
         self.assertNotIn("Bash", self.covered_tools(settings, every | {"loop-guard.js", "settings-guard.js", "runner-guard.js", "peer-loop-guard.js", "pgrep-self-match-guard.js"}))
         self.assertNotEqual(set(HSC.BEAT_COVERED_TOOLS), self.covered_tools(settings, every | {"loop-guard.js", "settings-guard.js", "runner-guard.js", "peer-loop-guard.js", "pgrep-self-match-guard.js"}))
 

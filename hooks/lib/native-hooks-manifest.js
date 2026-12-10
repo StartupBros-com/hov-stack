@@ -51,6 +51,7 @@ const NATIVE_HOOK_SOURCES = [
   'PreToolUse/git-guard.js',
   'PreToolUse/grep-cost-guard.js',
   'PreToolUse/heavy-job-admission.js',
+  'PreToolUse/pgrep-self-match-guard.js',
   'PreToolUse/resend-write-guard.js',
   'PreToolUse/runner-guard.js',
   'PreToolUse/shape-rewrite.js',

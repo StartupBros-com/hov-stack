@@ -19,9 +19,10 @@
  *   resend-write-guard   PreToolUse/resend-write-guard.js
  *   shape-rewrite        PreToolUse/shape-rewrite.js
  *   runner-guard         PreToolUse/runner-guard.js
+ *   pgrep-self-match-guard PreToolUse/pgrep-self-match-guard.js
  *   agy-guard            agy/agy-guard.js (Antigravity CLI PreToolUse guard supervisor)
  *   agy-guard-worker     agy/agy-guard.js --worker (deadline-isolated evaluator)
- *   bash-all             Unified 5-in-1 Bash guard multiplexer (hardStop > deny > ask > rewrite > allow > pass)
+ *   bash-all             Unified 7-in-1 Bash guard multiplexer (hardStop > deny > ask > rewrite > allow > pass)
  *
  * Introspection (no stdin read, no seam beat):
  *   hov-hooks --version
@@ -46,11 +47,40 @@ const gitGuard = require('../PreToolUse/git-guard.js');
 const grepCostGuard = require('../PreToolUse/grep-cost-guard.js');
 const heavyJobAdmission = require('../PreToolUse/heavy-job-admission.js');
 const whatsappGuard = require('../PreToolUse/whatsapp-guard.js');
-const discordWriteGuard = require('../PreToolUse/discord-write-guard.js');
-const resendWriteGuard = require('../PreToolUse/resend-write-guard.js');
 const shapeRewrite = require('../PreToolUse/shape-rewrite.js');
-const runnerGuard = require('../PreToolUse/runner-guard.js');
-const agyGuard = require('../agy/agy-guard.js');
+
+// Lazy static requires keep ScriptC's static module graph 100% intact while
+// letting Node.js fallback skip parsing guards that the current subcommand or
+// payload cannot trigger.
+let _discordWriteGuard = null;
+let _resendWriteGuard = null;
+let _runnerGuard = null;
+let _pgrepSelfMatchGuard = null;
+let _agyGuard = null;
+function getDiscordWriteGuard() {
+  if (!_discordWriteGuard) _discordWriteGuard = require('../PreToolUse/discord-write-guard.js');
+  return _discordWriteGuard;
+}
+function getResendWriteGuard() {
+  if (!_resendWriteGuard) _resendWriteGuard = require('../PreToolUse/resend-write-guard.js');
+  return _resendWriteGuard;
+}
+function getRunnerGuard() {
+  if (!_runnerGuard) _runnerGuard = require('../PreToolUse/runner-guard.js');
+  return _runnerGuard;
+}
+function getPgrepSelfMatchGuard() {
+  if (!_pgrepSelfMatchGuard) _pgrepSelfMatchGuard = require('../PreToolUse/pgrep-self-match-guard.js');
+  return _pgrepSelfMatchGuard;
+}
+function getAgyGuard() {
+  if (!_agyGuard) _agyGuard = require('../agy/agy-guard.js');
+  return _agyGuard;
+}
+// Sound necessary conditions (identical to hooks/bin/node-hook's proven gates):
+// every letter of kill/systemctl and pgrep/pkill/pidwait lies in U+0060..U+007F.
+const RUNNER_RAW_HINT = /kill|systemctl|\\u00[67]/;
+const PGREP_RAW_HINT = /pgrep|pkill|pidwait|\\u00[67]/;
 
 const SUBCOMMANDS = [
   'grep-cost-guard',
@@ -62,9 +92,24 @@ const SUBCOMMANDS = [
   'resend-write-guard',
   'shape-rewrite',
   'runner-guard',
+  'pgrep-self-match-guard',
   'agy-guard',
   'agy-guard-worker',
   'bash-all',
+];
+
+/**
+ * Canonical list of hooks/PreToolUse/*.js guards multiplexed by `bash-all`
+ * (read by scripts/check-readme-counts.py and tests/hook-registrations.test.py).
+ */
+const BASH_ALL_SCRIPTS = [
+  'PreToolUse/git-guard.js',
+  'PreToolUse/grep-cost-guard.js',
+  'PreToolUse/heavy-job-admission.js',
+  'PreToolUse/whatsapp-guard.js',
+  'PreToolUse/runner-guard.js',
+  'PreToolUse/pgrep-self-match-guard.js',
+  'PreToolUse/shape-rewrite.js',
 ];
 
 /**
@@ -97,7 +142,7 @@ function classifyOutput(output, raw) {
 }
 
 /**
- * Run all 5 always-on PreToolUse/Bash guards in deterministic order and return
+ * Run all 7 Bash-only PreToolUse guards in deterministic order and return
  * the highest-precedence verdict (short-circuiting on deny / hardStop).
  *
  * Clears `pretooluse-decision`'s process-level `denyContext` between guards so
@@ -130,6 +175,16 @@ function runBashAll(raw) {
   consider(whatsappGuard.run);
   if (best.rank >= 4) return best.output;
 
+  if (RUNNER_RAW_HINT.test(raw)) {
+    consider(getRunnerGuard().run);
+    if (best.rank >= 4) return best.output;
+  }
+
+  if (PGREP_RAW_HINT.test(raw)) {
+    consider(getPgrepSelfMatchGuard().run);
+    if (best.rank >= 4) return best.output;
+  }
+
   consider(shapeRewrite.run);
   return best.output;
 }
@@ -145,10 +200,11 @@ function dispatch(subcmd, raw) {
   if (subcmd === 'git-guard-raw') return gitGuard.run(raw);
   if (subcmd === 'heavy-job-admission') return heavyJobAdmission.run(raw);
   if (subcmd === 'whatsapp-guard') return whatsappGuard.run(raw);
-  if (subcmd === 'discord-write-guard') return discordWriteGuard.run(raw);
-  if (subcmd === 'resend-write-guard') return resendWriteGuard.run(raw);
+  if (subcmd === 'discord-write-guard') return getDiscordWriteGuard().run(raw);
+  if (subcmd === 'resend-write-guard') return getResendWriteGuard().run(raw);
   if (subcmd === 'shape-rewrite') return shapeRewrite.run(raw);
-  if (subcmd === 'runner-guard') return runnerGuard.run(raw);
+  if (subcmd === 'runner-guard') return getRunnerGuard().run(raw);
+  if (subcmd === 'pgrep-self-match-guard') return getPgrepSelfMatchGuard().run(raw);
   return null;
 }
 
@@ -171,6 +227,7 @@ function emitBeatForSubcommand(subcmd) {
     subcmd === 'resend-write-guard' ||
     subcmd === 'shape-rewrite' ||
     subcmd === 'runner-guard' ||
+    subcmd === 'pgrep-self-match-guard' ||
     subcmd === 'bash-all'
   ) {
     beat(undefined, subcmd);
@@ -188,9 +245,9 @@ if (require.main === module) {
     const workerArgs = process.argv[0] === 'scriptc'
       ? ['agy-guard-worker']
       : [__filename, 'agy-guard-worker'];
-    agyGuard.runParent(process.execPath, workerArgs);
+    getAgyGuard().runParent(process.execPath, workerArgs);
   } else if (subcmd === 'agy-guard-worker') {
-    agyGuard.runWorker();
+    getAgyGuard().runWorker();
   } else {
     const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
     emitBeatForSubcommand(subcmd);
@@ -206,6 +263,7 @@ if (require.main === module) {
 
 module.exports = {
   SUBCOMMANDS,
+  BASH_ALL_SCRIPTS,
   classifyOutput,
   runBashAll,
   dispatch,
