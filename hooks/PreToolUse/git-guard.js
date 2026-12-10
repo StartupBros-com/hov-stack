@@ -344,7 +344,7 @@ function unquote(value) {
 // commands, so the prose immunity above is preserved. A path that still holds
 // an unexpandable `$VAR` resolves to null = "repo unknowable", and branch
 // checks stay silent exactly like the existing not-a-git-repo posture.
-function gitCommands(command) {
+function gitCommands(command, baseCwd = process.cwd()) {
   const path = require('path');
   const quoted = [];
   const scrub = command
@@ -378,7 +378,7 @@ function gitCommands(command) {
   };
 
   const hits = [];
-  let cwd = process.cwd();
+  let cwd = typeof baseCwd === 'string' && baseCwd ? baseCwd : process.cwd();
   for (let segment of scrub.split(/\s*(?:&&|\|\||;|\||\n)\s*/)) {
     segment = segment.trim();
     const cd = /^cd\s+("[^"]*"|'[^']*'|\S+)$/.exec(segment);
@@ -476,7 +476,8 @@ function run(rawInput) {
       }
     }
 
-    const hits = gitCommands(command.trim());
+    const inputCwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
+    const hits = gitCommands(command.trim(), inputCwd);
 
     // 5. Block: an AI attribution trailer written INTO the commit message. Runs
     //    on the RAW command like 2b, because heredoc bodies — where the trailer
@@ -516,7 +517,7 @@ function run(rawInput) {
         let hint = '';
         try {
           const addCwd =
-            extractCwd(gitCommand, segmentCwd, expand) || segmentCwd || process.cwd();
+            extractCwd(gitCommand, segmentCwd, expand) || segmentCwd || inputCwd;
           // --no-optional-locks: a hint killed at its 3 s timeout mid-status must not
           // leave a partial index.lock behind (dotfiles#1590).
           const files = execFileSync('git', ['--no-optional-locks', 'status', '--porcelain'], {

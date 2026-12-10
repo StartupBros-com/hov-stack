@@ -22,9 +22,15 @@ guard="$here/agy-guard.js"
 
 node=$(command -v node 2>/dev/null)
 if [ -z "$node" ]; then
-  for c in ${HOV_AGY_NODE_CANDIDATES:-/usr/bin/node /usr/local/bin/node /opt/homebrew/bin/node}; do
-    if [ -x "$c" ]; then node=$c; break; fi
-  done
+  if [ -n "${HOV_AGY_NODE_CANDIDATES:-}" ]; then
+    for c in $HOV_AGY_NODE_CANDIDATES; do
+      if [ -x "$c" ]; then node=$c; break; fi
+    done
+  else
+    for c in /usr/bin/node /usr/local/bin/node /opt/homebrew/bin/node "$HOME/.local/share/mise/shims/node"; do
+      if [ -x "$c" ]; then node=$c; break; fi
+    done
+  fi
 fi
 [ -n "$node" ] || fallback
 [ -f "$guard" ] || fallback

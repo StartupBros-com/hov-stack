@@ -406,3 +406,53 @@ test('sh launcher falls back when node exits non-zero or prints junk', async () 
     assert.strictEqual(JSON.parse(out.stdout).decision, 'deny', name);
   }
 });
+
+test('git commit and push on main are denied using payload.cwd even when hook process cwd is not a git repo', async () => {
+  const { execFileSync } = require('node:child_process');
+  const repo = path.join(root, 'main-repo');
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'pipe' });
+
+  const runFromOutside = (commandLine) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [path.resolve(__dirname, '..', JS)], {
+        cwd: OUTSIDE,
+        env: { ...process.env, ...BASE, CLAUDE_SEAM_HEARTBEAT: '0', PAPERCUT_STORE: '/dev/null' },
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d; });
+      child.stderr.on('data', (d) => { stderr += d; });
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+      child.stdin.end(JSON.stringify(call('run_command', { CommandLine: commandLine }, { cwd: repo, workspacePaths: [repo] })));
+    });
+
+  for (const c of ['git commit -m "blocked"', 'git push']) {
+    const res = await runFromOutside(c);
+    assert.strictEqual(res.code, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.strictEqual(out.decision, 'deny', `expected deny for ${c}, got ${res.stdout}`);
+    assert.match(out.reason, /on main/i);
+  }
+
+  execFileSync('git', ['checkout', '-b', 'feat/allowed'], { cwd: repo, stdio: 'pipe' });
+  const ok = await runFromOutside('git commit -m "allowed on feature"');
+  assert.strictEqual(ok.code, 0, ok.stderr);
+  assert.strictEqual(JSON.parse(ok.stdout).decision, 'allow', ok.stdout);
+});
+
+test('sh launcher finds node via mise shim when node is not on PATH', async () => {
+  const miseHome = path.join(root, 'mise-home');
+  const shims = path.join(miseHome, '.local', 'share', 'mise', 'shims');
+  fs.mkdirSync(shims, { recursive: true });
+  fs.symlinkSync(process.execPath, path.join(shims, 'node'));
+  const empty = path.join(root, 'empty-bin-mise');
+  fs.mkdirSync(empty, { recursive: true });
+  const env = { PATH: empty, HOME: miseHome, TMPDIR: TMP, CLAUDE_SEAM_HEARTBEAT: '0', PAPERCUT_STORE: '/dev/null' };
+  // Use a harmless payload; when PATH has no node, the mise shim should run agy-guard.js
+  // (or if /usr/bin/node exists on host, either real node still produces allow — check not fallback).
+  const out = await runSh(JSON.stringify(cmd('ls')), env);
+  assert.strictEqual(out.code, 0);
+  const parsed = JSON.parse(out.stdout);
+  assert.strictEqual(parsed.decision, 'allow', out.stdout);
+});
