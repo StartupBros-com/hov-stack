@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import collections
 import fcntl
+import json
 import os
 import re
 import selectors
+import struct
 import subprocess
 import time
 from collections.abc import Iterable, Iterator
@@ -331,24 +333,165 @@ def _stop(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
+_NATIVE_HDR = struct.Struct("<IIi")
+
+
+def _read_lines_native(
+    jobs: list[tuple],
+    extractor: str,
+    deadline: float,
+    workers: int,
+) -> tuple[bool, Iterator[tuple[int, int, bytes | None]]]:
+    """Run one parallel native `extract-lines` helper process over all jobs.
+
+    Returns `(started, generator)`. If the helper exits nonzero before yielding any line (for
+    example an older binary without `extract-lines`), callers fall back to `zstd -dcq`.
+    """
+    remaining_ms = int((deadline - time.monotonic()) * 1000)
+    if remaining_ms <= 0:
+        return True, iter(())
+
+    payload_jobs = []
+    for job in jobs:
+        if len(job) == 3:
+            path, limit, wanted = job
+            store_off, content_off, first_line, skip_partial = 0, 0, 1, False
+        else:
+            path, limit, wanted, store_off, content_off, first_line, skip_partial = job
+        payload_jobs.append(
+            {
+                "path": path,
+                "limit": int(limit),
+                "wanted": sorted({int(n) for n in wanted if n > 0}),
+                "store_off": int(store_off),
+                "content_off": int(content_off),
+                "first_line": int(first_line),
+                "skip_partial": bool(skip_partial),
+            }
+        )
+    req_bytes = json.dumps(
+        {
+            "deadline_ms": remaining_ms,
+            "line_cap": LINE_CAP,
+            "workers": max(workers, 8),
+            "jobs": payload_jobs,
+        }
+    ).encode("utf-8")
+
+    try:
+        proc = subprocess.Popen(
+            [extractor, "extract-lines"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return False, iter(())
+
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        proc.stdin.write(req_bytes)
+        proc.stdin.close()
+    except OSError:
+        _stop(proc)
+        return False, iter(())
+
+    # Probe first chunk before committing to native mode so an old binary without `extract-lines`
+    # falls back cleanly to `zstd -dcq`.
+    fd = proc.stdout.fileno()
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ)
+    buf = bytearray()
+
+    def _fill(need: int) -> bool:
+        while len(buf) < need:
+            wait = deadline - time.monotonic()
+            if wait <= 0:
+                return False
+            if not sel.select(wait):
+                return False
+            try:
+                chunk = os.read(fd, max(CHUNK, need - len(buf)))
+            except OSError:
+                return False
+            if not chunk:
+                return False
+            buf.extend(chunk)
+        return True
+
+    first_ok = _fill(_NATIVE_HDR.size)
+    if not first_ok and not buf:
+        rc = proc.poll()
+        if rc is None:
+            wait = max(0.0, min(0.05, deadline - time.monotonic()))
+            try:
+                rc = proc.wait(timeout=wait)
+            except subprocess.TimeoutExpired:
+                rc = None
+        sel.close()
+        _stop(proc)
+        # Nonzero exit with zero output -> unsupported subcommand/error -> fall back to zstd.
+        if rc not in (None, 0):
+            return False, iter(())
+        return True, iter(())
+
+    def _gen() -> Iterator[tuple[int, int, bytes | None]]:
+        pos = 0
+        try:
+            while True:
+                if len(buf) - pos < _NATIVE_HDR.size:
+                    if pos:
+                        del buf[:pos]
+                        pos = 0
+                    if not _fill(_NATIVE_HDR.size):
+                        return
+                job_idx, line_no, byte_len = _NATIVE_HDR.unpack_from(buf, pos)
+                pos += _NATIVE_HDR.size
+                if byte_len < 0:
+                    yield job_idx, line_no, None
+                    continue
+                if len(buf) - pos < byte_len:
+                    if pos:
+                        del buf[:pos]
+                        pos = 0
+                    if not _fill(byte_len):
+                        return
+                data = bytes(buf[pos : pos + byte_len])
+                pos += byte_len
+                yield job_idx, line_no, data
+        finally:
+            sel.close()
+            _stop(proc)
+
+    return True, _gen()
+
+
 def read_lines(
     jobs: list[tuple],
     zstd: str,
     deadline: float,
     readers: int = READERS,
+    extractor: str | None = None,
 ) -> Iterator[tuple[int, int, bytes | None]]:
     """Yield (job number, line number, the line's bytes) as each wanted line is cut from its store file.
 
     A job is (store file, decoded bytes the index has read, wanted line numbers), optionally followed
     by a seek checkpoint (store_off, content_off, first_line, skip_partial) pointing to a zstd frame
-    boundary at or before the earliest wanted line. At most `readers` files are decoded at once, in
-    job order. A line is yielded with None when it is longer than LINE_CAP, and not yielded at all
-    when its file cannot be opened or decoded, ends before the line, or is still being read at
-    `deadline` (time.monotonic seconds).
+    boundary at or before the earliest wanted line. When `extractor` names a `session-index-tantivy`
+    binary, extraction runs in parallel in one native process using libzstd + SIMD newline scanning,
+    falling back transparently to `zstd -dcq` if unavailable. Otherwise at most `readers` files are
+    decoded at once, in job order. A line is yielded with None when it is longer than LINE_CAP, and
+    not yielded at all when its file cannot be opened or decoded, ends before the line, or is still
+    being read at `deadline` (time.monotonic seconds).
 
     Every decoder is killed before this generator finishes, whether it runs out, is closed early or
     fails: close it (contextlib.closing) when you stop reading it.
     """
+    if extractor and jobs:
+        started, gen = _read_lines_native(jobs, extractor, deadline, readers)
+        if started:
+            yield from gen
+            return
     waiting = collections.deque(enumerate(jobs))
     running: dict[int, subprocess.Popen] = {}
     selector = selectors.DefaultSelector()

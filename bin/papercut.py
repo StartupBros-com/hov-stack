@@ -160,28 +160,15 @@ REDACTIONS = [
     (re.compile(r"\b((?:sk|pk|rk)_(?:live|test)_)\w{8,}"), r"\1<redacted>"),
     (re.compile(r"\b(AIza)[\w-]{20,}"), r"\1<redacted>"),                        # Google API key
     (re.compile(r"\b(eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b"), r"\1.<redacted>"),  # bare JWT
-    # {1,64} rather than +: the leading run is a URI scheme, which is short.
-    # Unbounded, it costs 4.4s on a 40,000-character run of word characters
-    # (measured 2026-09-08) for the same reason as the rule below.
-    (re.compile(r"([\w+.-]{1,64})://([^\s:@/]+):([^\s@/]+)@"), r"\1://\2:<redacted>@"),
-    # No leading \b: the secret-bearing name is usually PREFIXED (PGPASSWORD,
-    # MYSQL_PWD, GITHUB_TOKEN), and \b would anchor past the prefix and miss it.
-    #
-    # {0,64} rather than *: an unbounded greedy run in front of an alternation
-    # is retried at every start position, which is quadratic in the body
-    # length. Measured 2026-09-08 against a 40,000-character run of word
-    # characters, this one rule took 40.2s, and cmd_adopt calls redact() about
-    # fifty times per dossier -- so one adopt burned 142s of CPU, which is 77%
-    # of the whole python suite and part of what pushed the CI job past its
-    # 20-minute ceiling (dotfiles#1069).
-    #
-    # Bounding cannot lose a match. The engine still attempts every start
-    # position, so a name longer than the bound still matches at a later start;
-    # only group 1 is shorter, and the characters it no longer captures are
-    # left untouched in the surrounding text rather than dropped. Verified
-    # byte-identical output on four bodies and seven credential fixtures,
-    # including an 87-character name, at 0.09s instead of 28.3s.
-    (re.compile(r"([\w-]{0,64}(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key"
+    # Single scheme character before :// — earlier prefixes stay untouched in
+    # the surrounding text, avoiding backtracking across long word runs while
+    # matching the exact same userinfo URLs byte-for-byte.
+    (re.compile(r"([\w+.-])://([^\s:@/]+):([^\s@/]+)@"), r"\1://\2:<redacted>@"),
+    # No leading \b and no [\w-]{0,64} prefix: any prefix before the secret-bearing
+    # name (PGPASSWORD, MYSQL_PWD, GITHUB_TOKEN) is left untouched in the surrounding
+    # text rather than captured and echoed back, which avoids O(64*N) backtracking
+    # on long blocks while staying byte-identical across all inputs.
+    (re.compile(r"((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key"
                 r"|private[_-]?key))([\"']?\s*[:=]\s*[\"']?)[^\s\"',;&)]{4,}", re.I),
      r"\1\2<redacted>"),
 ]

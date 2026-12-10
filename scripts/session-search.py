@@ -189,6 +189,15 @@ def find_tantivy_bin() -> str | None:
     return None
 
 
+def native_extractor(zstd_bin: str | None = None) -> str | None:
+    """Return the native parallel zstd line extractor binary when real zstd is configured."""
+    if os.environ.get("SESSION_SEARCH_NATIVE_EXTRACT") == "0":
+        return None
+    if zstd_bin is not None and os.path.basename(zstd_bin) != "zstd":
+        return None
+    return find_tantivy_bin()
+
+
 def backend_for_index(folder: str) -> str | None:
     """Inspect `<folder>/backend/manifest.json` to detect a built Tantivy index."""
     manifest = os.path.join(folder, "backend", "manifest.json")
@@ -318,7 +327,6 @@ _PREFIXES = r"sk-|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|ASIA|glpat-|[spr]k_(?:
 _NAME = (
     r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)"
 )
-_NAMES = r"[\w-]{0,64}" + _NAME
 # One cheap search decides whether a text needs the rules at all. It must match
 # wherever a rule below or in papercut's table would change the text (the tests
 # check that on every fixture): the key-block header, URL userinfo, a webhook
@@ -346,11 +354,12 @@ EXTRA_REDACTIONS = [
         r"\1<redacted>",
     ),
     # a secret-bearing name in JSON-escaped text (a tool call's input), where
-    # papercut's rule stops at the backslash of \"
+    # papercut's rule stops at the backslash of \". No [\w-]{0,64} prefix: any
+    # leading identifier characters stay untouched in surrounding text.
     (
         re.compile(
             r"("
-            + _NAMES
+            + _NAME
             + r"(?:\\[\"']\s*[:=]\s*(?:\\[\"'])?|\s*[:=]\s*\\[\"']))[^\s\"'\\,;&)]{4,}",
             re.IGNORECASE,
         ),
@@ -2837,7 +2846,12 @@ class OwnEcho:
         job = (path, cursor.content_off, range(lo_line, line + 1), *cp)
         searches: dict = {}  # call id -> whether that call runs a search
         with contextlib.closing(
-            EVIDENCE.read_lines([job], archive.ZSTD, self.stop)
+            EVIDENCE.read_lines(
+                [job],
+                archive.ZSTD,
+                self.stop,
+                extractor=native_extractor(archive.ZSTD),
+            )
         ) as found:
             for _job, number, data in found:
                 try:
@@ -2965,7 +2979,14 @@ def hit_evidence(
         if reader is not None:
             reader.close()
     if jobs:
-        with contextlib.closing(EVIDENCE.read_lines(jobs, archive.ZSTD, stop)) as lines_read:
+        with contextlib.closing(
+            EVIDENCE.read_lines(
+                jobs,
+                archive.ZSTD,
+                stop,
+                extractor=native_extractor(archive.ZSTD),
+            )
+        ) as lines_read:
             for job, line, data in lines_read:
                 for number in waiting.pop((job, line), ()):
                     cut, trouble = block_excerpt(hits[number], data, words, safe, width)

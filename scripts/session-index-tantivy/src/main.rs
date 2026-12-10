@@ -3,9 +3,12 @@ mod query_parser;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use query_parser::{explain_query, glob_matches, lex_query, parse_query, Expr};
 use serde::{Deserialize, Serialize};
@@ -1317,13 +1320,282 @@ fn cmd_query(index_dir: &Path, limit: usize, q: &str, group_by: &str) -> tantivy
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct ExtractRequest {
+    #[serde(default = "default_deadline_ms")]
+    deadline_ms: u64,
+    #[serde(default = "default_line_cap")]
+    line_cap: usize,
+    #[serde(default = "default_extract_workers")]
+    workers: usize,
+    jobs: Vec<ExtractJob>,
+}
+
+fn default_deadline_ms() -> u64 {
+    2500
+}
+
+fn default_line_cap() -> usize {
+    1 << 20
+}
+
+fn default_extract_workers() -> usize {
+    8
+}
+
+#[derive(Deserialize)]
+struct ExtractJob {
+    path: String,
+    limit: i64,
+    wanted: Vec<usize>,
+    #[serde(default)]
+    store_off: i64,
+    #[serde(default)]
+    content_off: i64,
+    #[serde(default = "default_first_line")]
+    first_line: usize,
+    #[serde(default)]
+    skip_partial: bool,
+}
+
+fn default_first_line() -> usize {
+    1
+}
+
+/// Extract wanted 1-based lines from one zstd-compressed archive stream directly via libzstd +
+/// SIMD `memchr` newline scanning (zero subprocess spawns, zero OS pipes). Matches the exact
+/// `Lines` state machine and defensive seek guards in `scripts/session-search-evidence.py`.
+fn extract_one_job(
+    job_idx: u32,
+    job: &ExtractJob,
+    line_cap: usize,
+    deadline: Instant,
+    stop_flag: &AtomicBool,
+    tx: &mpsc::Sender<(u32, u32, Option<Vec<u8>>)>,
+) {
+    let mut wanted: Vec<usize> = job.wanted.iter().copied().filter(|&n| n > 0).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted.is_empty() || job.limit <= 0 {
+        return;
+    }
+
+    let (mut store_off, mut content_off, mut first_line, mut skip_partial) = (
+        job.store_off,
+        job.content_off,
+        job.first_line,
+        job.skip_partial,
+    );
+    if first_line > wanted[0] || store_off < 0 || content_off < 0 || content_off > job.limit {
+        store_off = 0;
+        content_off = 0;
+        first_line = 1;
+        skip_partial = false;
+    }
+    let mut left = (job.limit - content_off) as u64;
+    if left == 0 {
+        return;
+    }
+
+    let mut file = match File::open(&job.path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    if store_off > 0 && file.seek(SeekFrom::Start(store_off as u64)).is_err() {
+        return;
+    }
+    let mut dec = match zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(
+        64 * 1024,
+        file,
+    )) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+
+    let mut seen = first_line.saturating_sub(1);
+    let mut w_idx = 0usize;
+    let mut part: Option<Vec<u8>> = None;
+    let mut buf = vec![0u8; 256 * 1024];
+
+    while w_idx < wanted.len() && left > 0 {
+        if stop_flag.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            break;
+        }
+        let n = match dec.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let take = (n as u64).min(left) as usize;
+        let chunk = &buf[..take];
+        left -= take as u64;
+        let mut pos = 0usize;
+
+        if skip_partial {
+            match memchr::memchr(b'\n', chunk) {
+                Some(nl) => {
+                    pos = nl + 1;
+                    skip_partial = false;
+                }
+                None => continue,
+            }
+        }
+
+        while w_idx < wanted.len() && pos < chunk.len() {
+            let target = wanted[w_idx];
+            if target <= seen {
+                w_idx += 1;
+                continue;
+            }
+            if part.is_none() {
+                let skip = target - 1 - seen;
+                if skip > 0 {
+                    let mut skipped = 0usize;
+                    let mut next_pos: Option<usize> = None;
+                    for rel in memchr::memchr_iter(b'\n', &chunk[pos..]) {
+                        skipped += 1;
+                        if skipped == skip {
+                            next_pos = Some(pos + rel + 1);
+                            break;
+                        }
+                    }
+                    if let Some(np) = next_pos {
+                        pos = np;
+                        seen += skip;
+                    } else {
+                        seen += skipped;
+                        break;
+                    }
+                }
+                part = Some(Vec::new());
+            }
+            let p = part.as_mut().unwrap();
+            let end_opt = memchr::memchr(b'\n', &chunk[pos..]).map(|r| pos + r);
+            let stop = end_opt.unwrap_or(chunk.len());
+            if p.len() + (stop - pos) > line_cap {
+                if tx.send((job_idx, target as u32, None)).is_err() {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    return;
+                }
+                w_idx += 1;
+                part = None;
+                continue;
+            }
+            p.extend_from_slice(&chunk[pos..stop]);
+            if let Some(end) = end_opt {
+                let data = part.take().unwrap();
+                if tx.send((job_idx, target as u32, Some(data))).is_err() {
+                    stop_flag.store(true, Ordering::Relaxed);
+                    return;
+                }
+                w_idx += 1;
+                seen += 1;
+                pos = end + 1;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn cmd_extract_lines() -> tantivy::Result<()> {
+    let mut raw = String::new();
+    io::stdin().read_to_string(&mut raw)?;
+    let req: ExtractRequest = serde_json::from_str(&raw)
+        .map_err(|e| tantivy::TantivyError::InvalidArgument(format!("bad extract request: {e}")))?;
+    if req.jobs.is_empty() || req.deadline_ms == 0 {
+        return Ok(());
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(req.deadline_ms);
+    let n_jobs = req.jobs.len();
+    let n_workers = req.workers.clamp(1, 16).min(n_jobs);
+    let next_job = AtomicUsize::new(0);
+    let stop_flag = AtomicBool::new(false);
+    let (tx, rx) = mpsc::channel::<(u32, u32, Option<Vec<u8>>)>();
+
+    let write_res: io::Result<()> = std::thread::scope(|s| {
+        for _ in 0..n_workers {
+            let tx_w = tx.clone();
+            let jobs_ref = &req.jobs;
+            let next_ref = &next_job;
+            let stop_ref = &stop_flag;
+            let line_cap = req.line_cap;
+            s.spawn(move || loop {
+                if stop_ref.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                    break;
+                }
+                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                if idx >= jobs_ref.len() {
+                    break;
+                }
+                extract_one_job(
+                    idx as u32,
+                    &jobs_ref[idx],
+                    line_cap,
+                    deadline,
+                    stop_ref,
+                    &tx_w,
+                );
+            });
+        }
+        drop(tx);
+
+        let stdout = io::stdout();
+        let mut out = BufWriter::new(stdout.lock());
+        while let Ok((job_idx, line_no, data_opt)) = rx.recv() {
+            let mut hdr = [0u8; 12];
+            hdr[0..4].copy_from_slice(&job_idx.to_le_bytes());
+            hdr[4..8].copy_from_slice(&line_no.to_le_bytes());
+            match data_opt {
+                Some(data) => {
+                    let len = data.len() as i32;
+                    hdr[8..12].copy_from_slice(&len.to_le_bytes());
+                    if let Err(e) = out.write_all(&hdr).and_then(|_| out.write_all(&data)) {
+                        stop_flag.store(true, Ordering::Relaxed);
+                        return if e.kind() == io::ErrorKind::BrokenPipe {
+                            Ok(())
+                        } else {
+                            Err(e)
+                        };
+                    }
+                }
+                None => {
+                    hdr[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+                    if let Err(e) = out.write_all(&hdr) {
+                        stop_flag.store(true, Ordering::Relaxed);
+                        return if e.kind() == io::ErrorKind::BrokenPipe {
+                            Ok(())
+                        } else {
+                            Err(e)
+                        };
+                    }
+                }
+            }
+            if let Err(e) = out.flush() {
+                stop_flag.store(true, Ordering::Relaxed);
+                return if e.kind() == io::ErrorKind::BrokenPipe {
+                    Ok(())
+                } else {
+                    Err(e)
+                };
+            }
+        }
+        Ok(())
+    });
+
+    write_res.map_err(Into::into)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: session-index-tantivy <build|update|remove|query|explain|check> ...");
+        eprintln!(
+            "usage: session-index-tantivy <build|update|remove|query|explain|check|extract-lines> ..."
+        );
         process::exit(2);
     }
     let res: tantivy::Result<()> = match args[1].as_str() {
+        "extract-lines" => cmd_extract_lines(),
         "build" | "update" => {
             if args.len() < 4 {
                 eprintln!("usage: session-index-tantivy {} <docs.jsonl> <dir>", args[1]);
@@ -1668,6 +1940,90 @@ mod tests {
             d0.get_first(fields.id).unwrap().as_str().unwrap(),
             format!("{f_exact}:1:0")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_one_job_multiframe_seek_skip_partial_and_line_cap() {
+        let dir = tmp_dir("extract");
+        let zst_path = dir.join("multi.jsonl.zst");
+
+        // Two concatenated zstd frames with line 3 split across the frame boundary.
+        let part1 = b"line1-alpha\nline2-beta\nline3-first-half-";
+        let part2 = b"second-half\nline4-gamma\nline5-too-long-payload\nline6-delta\n";
+        let f1 = zstd::encode_all(&part1[..], 3).unwrap();
+        let f2 = zstd::encode_all(&part2[..], 3).unwrap();
+        let mut combined = Vec::with_capacity(f1.len() + f2.len());
+        combined.extend_from_slice(&f1);
+        combined.extend_from_slice(&f2);
+        fs::write(&zst_path, &combined).unwrap();
+
+        let total_raw = (part1.len() + part2.len()) as i64;
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // 1. Read from byte 0 across both concatenated frames, including the split line 3
+        let (tx, rx) = mpsc::channel();
+        let job1 = ExtractJob {
+            path: zst_path.to_string_lossy().to_string(),
+            limit: total_raw,
+            wanted: vec![1, 3, 6],
+            store_off: 0,
+            content_off: 0,
+            first_line: 1,
+            skip_partial: false,
+        };
+        extract_one_job(0, &job1, 1024, deadline, &stop, &tx);
+        drop(tx);
+        let got1: Vec<(u32, Option<Vec<u8>>)> = rx.into_iter().map(|(_, l, d)| (l, d)).collect();
+        assert_eq!(
+            got1,
+            vec![
+                (1, Some(b"line1-alpha".to_vec())),
+                (3, Some(b"line3-first-half-second-half".to_vec())),
+                (6, Some(b"line6-delta".to_vec())),
+            ]
+        );
+
+        // 2. Seek directly to frame 2 with skip_partial=true, plus line_cap=16 rejecting line 5
+        let (tx2, rx2) = mpsc::channel();
+        let job2 = ExtractJob {
+            path: zst_path.to_string_lossy().to_string(),
+            limit: total_raw,
+            wanted: vec![4, 5, 6],
+            store_off: f1.len() as i64,
+            content_off: part1.len() as i64,
+            first_line: 4,
+            skip_partial: true,
+        };
+        extract_one_job(1, &job2, 16, deadline, &stop, &tx2);
+        drop(tx2);
+        let got2: Vec<(u32, Option<Vec<u8>>)> = rx2.into_iter().map(|(_, l, d)| (l, d)).collect();
+        assert_eq!(
+            got2,
+            vec![
+                (4, Some(b"line4-gamma".to_vec())),
+                (5, None),
+                (6, Some(b"line6-delta".to_vec())),
+            ]
+        );
+
+        // 3. Respect indexed byte limit (stop before line 6)
+        let (tx3, rx3) = mpsc::channel();
+        let job3 = ExtractJob {
+            path: zst_path.to_string_lossy().to_string(),
+            limit: (part1.len() + b"second-half\nline4-gamma\n".len()) as i64,
+            wanted: vec![4, 6],
+            store_off: f1.len() as i64,
+            content_off: part1.len() as i64,
+            first_line: 4,
+            skip_partial: true,
+        };
+        extract_one_job(2, &job3, 1024, deadline, &stop, &tx3);
+        drop(tx3);
+        let got3: Vec<(u32, Option<Vec<u8>>)> = rx3.into_iter().map(|(_, l, d)| (l, d)).collect();
+        assert_eq!(got3, vec![(4, Some(b"line4-gamma".to_vec()))]);
 
         let _ = fs::remove_dir_all(&dir);
     }

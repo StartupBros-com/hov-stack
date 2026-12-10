@@ -439,6 +439,70 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
         hits_bm25 = json.loads(out)["hits"]
         self.assertEqual([h["session"] for h in hits_bm25], [U1, U2])
 
+    @unittest.skipUnless(TANTIVY_BIN.is_file(), "session-index-tantivy release binary not built")
+    def test_native_extract_lines_matches_zstd_on_multiframe_seek_and_cap(self):
+        big = ("alpha " * 300).strip()
+        raw = b"".join(
+            claude_msg(f"line-{i} {big}", ts=f"2026-12-09T12:{i:02d}:00Z")
+            for i in range(1, 25)
+        )
+        self.write_src(f"proj/{U1}.jsonl", raw)
+        with mock.patch.object(A, "FRAME_BYTES", 8192):
+            self.capture()
+        code, _, err = self.run_cli("--backend", "tantivy", "index")
+        self.assertEqual(code, 0, err)
+
+        arch = A.Archive(str(self.store_dir), [], readonly=True)
+        try:
+            row = arch.db.execute(f"SELECT {arch._COLUMNS} FROM streams").fetchone()
+            st = A.Stream(*row)
+            path = arch.stream_path(st)
+            limit = st.content_bytes
+        finally:
+            arch.close()
+
+        idx = S.Index(str(self.index_dir), str(TANTIVY_BIN), readonly=True)
+        try:
+            cp = idx.seek_checkpoint(S.file_name("claude", f"{U1}.jsonl", 1), 18)
+        finally:
+            idx.close()
+        self.assertGreater(cp[0], 0)
+
+        jobs = [
+            (path, limit, [1, 12, 24]),
+            (path, limit, [18, 22, 24], *cp),
+        ]
+        deadline = S.time.monotonic() + 5.0
+        with S.contextlib.closing(S.EVIDENCE.read_lines(jobs, A.ZSTD, deadline)) as r_zstd:
+            want = sorted(list(r_zstd))
+        with S.contextlib.closing(
+            S.EVIDENCE.read_lines(jobs, A.ZSTD, deadline, extractor=str(TANTIVY_BIN))
+        ) as r_native:
+            got = sorted(list(r_native))
+        self.assertEqual(got, want)
+        self.assertEqual(len(got), 6)
+
+        # Fallback test: a nonzero-exiting binary falls back cleanly to zstd.
+        bad_bin = self.root / "bad-extractor"
+        bad_bin.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+        bad_bin.chmod(0o755)
+        with S.contextlib.closing(
+            S.EVIDENCE.read_lines(jobs, A.ZSTD, deadline, extractor=str(bad_bin))
+        ) as r_fb:
+            got_fb = sorted(list(r_fb))
+        self.assertEqual(got_fb, want)
+
+    def test_zero_backtrack_redact_preserves_prefixed_secrets_and_urls(self):
+        samples = [
+            ("PGPASSWORD=supersecret1234", "PGPASSWORD=<redacted>"),
+            ("MY_" + "X" * 80 + "_API_KEY=abcd123456", "MY_" + "X" * 80 + "_API_KEY=<redacted>"),
+            ("postgres+psycopg2://user:hunter2@" + "example.com:5432/app", "postgres+psycopg2://user:<redacted>@" + "example.com:5432/app"),
+            ('\\"github_token\\": \\"secretvalue123\\"', '\\"github_token\\": \\"<redacted>\\"'),
+        ]
+        for raw, expected in samples:
+            self.assertEqual(S.redact(raw), expected)
+
+
 
 
 if __name__ == "__main__":
