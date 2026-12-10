@@ -800,13 +800,9 @@ function writeAtomic(targetPath, content, ctx, { doBackup = true } = {}) {
   }
 }
 
-function probeGuard(guardCmd, env) {
-  const tokens = splitCommand(guardCmd);
-  if (!tokens || !tokens.length) {
-    return { ok: false, reason: `the ${GUARD_GROUP} command cannot be parsed: ${guardCmd}` };
-  }
+function runGuardProbeCase(tokens, env, label, payload, expectedDecision, rejectFallback) {
   const res = spawnSync(tokens[0], tokens.slice(1), {
-    input: '{}',
+    input: JSON.stringify(payload),
     encoding: 'utf8',
     timeout: 10000,
     env,
@@ -816,16 +812,67 @@ function probeGuard(guardCmd, env) {
   const realError = res.error && !(res.error.code === 'EPIPE' && res.status === 0);
   if (realError || res.status !== 0) {
     const detail = res.error ? (res.error.code || res.error.message) : `exit ${res.status}`;
-    return { ok: false, reason: `the ${GUARD_GROUP} hook did not exit cleanly for '{}' (${detail})` };
+    return { ok: false, reason: `the ${GUARD_GROUP} hook did not exit cleanly for ${label} (${detail})` };
   }
+  let parsed;
   try {
-    const parsed = JSON.parse((res.stdout || '').trim());
-    if (!parsed || typeof parsed.decision !== 'string' || !parsed.decision) {
-      return { ok: false, reason: `the ${GUARD_GROUP} hook gave no decision for '{}'` };
-    }
+    parsed = JSON.parse((res.stdout || '').trim());
   } catch (_) {
-    return { ok: false, reason: `the ${GUARD_GROUP} hook gave invalid JSON for '{}'` };
+    return { ok: false, reason: `the ${GUARD_GROUP} hook gave invalid JSON for ${label}` };
   }
+  if (!parsed || typeof parsed.decision !== 'string' || !parsed.decision) {
+    return { ok: false, reason: `the ${GUARD_GROUP} hook gave no decision for ${label}` };
+  }
+  if (rejectFallback && typeof parsed.reason === 'string' && /launcher could not run|could not evaluate/i.test(parsed.reason)) {
+    return { ok: false, reason: `the ${GUARD_GROUP} hook hit its error fallback for ${label} (${parsed.reason})` };
+  }
+  if (expectedDecision && parsed.decision !== expectedDecision) {
+    return {
+      ok: false,
+      reason: `the ${GUARD_GROUP} hook returned '${parsed.decision}' instead of '${expectedDecision}' for ${label}` +
+        (parsed.reason ? ` (${parsed.reason})` : ''),
+    };
+  }
+  return { ok: true };
+}
+
+function probeGuard(guardCmd, env) {
+  const tokens = splitCommand(guardCmd);
+  if (!tokens || !tokens.length) {
+    return { ok: false, reason: `the ${GUARD_GROUP} command cannot be parsed: ${guardCmd}` };
+  }
+  const probeEnv = { ...env, CLAUDE_SEAM_HEARTBEAT: '0', PAPERCUT_STORE: '/dev/null' };
+  const allowProbe = runGuardProbeCase(
+    tokens,
+    probeEnv,
+    'a benign command',
+    {
+      hookEventName: 'PreToolUse',
+      toolCall: { id: 'probe-allow', name: 'run_command', args: { CommandLine: 'ls' } },
+      workspacePaths: ['/tmp'],
+      cwd: '/tmp',
+      conversationId: 'agy-sync-probe',
+    },
+    'allow',
+    true
+  );
+  if (!allowProbe.ok) return allowProbe;
+
+  const denyProbe = runGuardProbeCase(
+    tokens,
+    probeEnv,
+    'a blocked command',
+    {
+      hookEventName: 'PreToolUse',
+      toolCall: { id: 'probe-deny', name: 'run_command', args: { CommandLine: 'git reset --hard' } },
+      workspacePaths: ['/tmp'],
+      cwd: '/tmp',
+      conversationId: 'agy-sync-probe',
+    },
+    'deny',
+    true
+  );
+  if (!denyProbe.ok) return denyProbe;
   return { ok: true };
 }
 
@@ -1008,8 +1055,8 @@ function cmdCheck(ctx) {
     }
   }
 
-  // 9. Guard live probe for '{}' (only if commands resolved cleanly).
-  if (rc === 0) {
+  // 9. Guard live probe (run whenever commands resolved cleanly, even if another file drifted).
+  if (cmdOk) {
     const g = probeGuard(ctx.guardCmd, ctx.env);
     if (!g.ok) {
       console.log(`BROKEN: ${g.reason}`);

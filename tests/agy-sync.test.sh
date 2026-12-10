@@ -62,7 +62,11 @@ SH
 
   cat >"$H/home/.claude/hooks/agy/agy-guard.sh" <<'SH'
 #!/bin/sh
-echo '{"decision":"force_ask","reason":"probe"}'
+body=$(cat)
+case $body in
+  *'git reset --hard'*) echo '{"decision":"deny","reason":"probe blocked"}' ;;
+  *) echo '{"decision":"allow"}' ;;
+esac
 SH
   chmod +x "$H/home/.claude/hooks/agy/agy-guard.sh"
   printf '%s\n' "$H"
@@ -321,13 +325,23 @@ got_dcg=$("$NODE_BIN" -e 'console.log(JSON.parse(require("fs").readFileSync(proc
 assert_eq "$got_dcg" "$H/home/.local/lib/dcg/v0.19.0/dcg" "reconcile-dcg wrote v0.19.0 path"
 grep -qF "drifted rules" "$H/home/.gemini/config/AGENTS.md" && ok || bad "reconcile-dcg unexpectedly touched AGENTS.md"
 
-# 8. Broken guard detected by check.
+# 8. Broken guard detected by check (invalid JSON, real launcher fallback, and alongside unrelated drift).
 H=$(make_env badguard)
 run_sync "$H" install >/dev/null 2>&1 || bad "badguard setup install"
 printf '#!/bin/sh\necho not-json\n' >"$H/home/.claude/hooks/agy/agy-guard.sh"
 out=$(run_sync "$H" check 2>&1); rc=$?
 [ "$rc" -ne 0 ] && ok || bad "broken guard passed check"
 assert_contains "$out" "BROKEN: the hov-stack-guard hook gave invalid JSON" "broken guard error"
+
+# 8b. Real agy-guard.sh launcher hitting fallback (syntax-broken agy-guard.js) is caught as BROKEN even when AGENTS.md also drifted.
+cp "$REPO/hooks/agy/agy-guard.sh" "$H/home/.claude/hooks/agy/agy-guard.sh"
+chmod +x "$H/home/.claude/hooks/agy/agy-guard.sh"
+printf 'syntax error {{{{\n' >"$H/home/.claude/hooks/agy/agy-guard.js"
+printf 'drifted rules\n' >"$H/home/.gemini/config/AGENTS.md"
+out=$(run_sync "$H" check 2>&1); rc=$?
+[ "$rc" -ne 0 ] && ok || bad "fallback guard passed check"
+assert_contains "$out" "BROKEN: the hov-stack-guard hook hit its error fallback" "launcher fallback caught by check"
+assert_contains "$out" "DRIFT:" "unrelated drift still reported alongside broken guard"
 
 # 9. harness-doctor check 10e1 reports ok when synced and WARN on DRIFT.
 H=$(make_env doctor)
