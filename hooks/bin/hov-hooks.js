@@ -34,7 +34,7 @@
 const { beat, setAutoBeatEnabled } = require('../lib/seam-heartbeat');
 if (require.main === module) setAutoBeatEnabled(false);
 
-const { readStdinCapped, DEFAULT_MAX_STDIN_BYTES } = require('../lib/stdin-read');
+const { readStdinCapped, DEFAULT_MAX_STDIN_CHARS } = require('../lib/stdin-read');
 const { writeHookOutput } = require('../lib/hook-output');
 const { isHookEnabled } = require('../lib/hook-flags');
 const { setDenyContext } = require('../lib/pretooluse-decision');
@@ -172,21 +172,19 @@ if (require.main === module) {
   if (subcmd === '--version') {
     const runtime = process.argv[0] === 'scriptc' ? 'scriptc' : 'node';
     process.stdout.write(`hov-hooks 1 (${runtime})\n`);
-    process.exit(0);
-  }
-  if (subcmd === '--list') {
+  } else if (subcmd === '--list') {
     process.stdout.write(`${SUBCOMMANDS.join('\n')}\n`);
-    process.exit(0);
+  } else {
+    const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
+    emitBeatForSubcommand(subcmd);
+    const result = dispatch(subcmd, raw);
+    if (result === null) {
+      process.stderr.write(`hov-hooks: unknown subcommand '${subcmd}'\n`);
+      process.exitCode = 2;
+    } else {
+      writeHookOutput(result, raw);
+    }
   }
-  const raw = readStdinCapped(DEFAULT_MAX_STDIN_BYTES);
-  emitBeatForSubcommand(subcmd);
-  const result = dispatch(subcmd, raw);
-  if (result === null) {
-    process.stderr.write(`hov-hooks: unknown subcommand '${subcmd}'\n`);
-    process.exit(2);
-  }
-  writeHookOutput(result, raw);
-  process.exit(0);
 }
 
 module.exports = {

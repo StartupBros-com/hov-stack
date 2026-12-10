@@ -33,8 +33,11 @@ const { spawnSync } = require('node:child_process');
 const { buildEnv, mkTmp, rmTmp } = require('./lib/harness');
 const manifest = require('../lib/native-hooks-manifest');
 const hovHooks = require('../bin/hov-hooks');
+const { trailingIncompleteUtf8Bytes } = require('../lib/stdin-read');
 
 const HOOKS_DIR = path.resolve(__dirname, '..');
+const REPO_ROOT = path.resolve(HOOKS_DIR, '..');
+const BUILD_SCRIPT = path.join(REPO_ROOT, 'scripts', 'build-native-hooks.mjs');
 const LAUNCHER = path.join(HOOKS_DIR, 'bin', 'node-hook');
 const HOV_HOOKS_JS = path.join(HOOKS_DIR, 'bin', 'hov-hooks.js');
 const REAL_NODE = process.execPath;
@@ -275,14 +278,19 @@ function makeStubWorld() {
     fs.utimesSync(path.join(realHooks, rel), past, past);
   }
 
-  const binPath = path.join(home, '.claude', '.hov-stack', 'bin', 'hov-hooks');
+  const binDir = path.join(home, '.claude', '.hov-stack', 'bin');
+  const binPath = path.join(binDir, 'hov-hooks');
+  const genDir = path.join(binDir, '.hov-hooks.gen-stub-01');
+  fs.mkdirSync(genDir, { recursive: true });
+  const exePath = path.join(genDir, 'hov-hooks');
   fs.writeFileSync(
-    binPath,
+    exePath,
     '#!/bin/sh\nprintf "NATIVE:%s|DIR=%s|NODE=%s|IN=%s" "$1" "$HOV_HOOKS_DIR" "$HOV_NODE_BIN" "$(cat; echo x)"\n',
     { mode: 0o755 },
   );
-  fs.writeFileSync(`${binPath}.root`, `${fs.realpathSync(realHooks)}\n`);
-  fs.writeFileSync(`${binPath}.files`, `${tracked.join('\n')}\n`);
+  fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(realHooks)}\n`);
+  fs.writeFileSync(path.join(genDir, 'files'), `${tracked.join('\n')}\n`);
+  fs.writeFileSync(`${binPath}.current`, `${genDir}\n`);
 
   const env = buildEnv({
     HOME: home,
@@ -290,7 +298,7 @@ function makeStubWorld() {
     SHIM_LOG: path.join(base, 'shim.log'),
     NODE_LOG: path.join(base, 'node.log'),
   });
-  return { base, home, realHooks, otherHooks, realNodeDir, binPath, tracked, env };
+  return { base, home, realHooks, otherHooks, realNodeDir, binPath, genDir, exePath, tracked, env };
 }
 
 test('node-hook native dispatch: all 5 registered Bash guards exec hov-hooks via symlinked ~/.claude/hooks with 0 node/shim calls', () => {
@@ -366,6 +374,8 @@ test('node-hook native fallback: kill switches, mtime staleness, deleted file, w
         _hn_nok: '1',
         _hn_ncnt: '99',
         _hn_nbin: w.binPath,
+        _hn_ngen: w.genDir,
+        _hn_nexe: w.exePath,
       });
       assert.match(hijack.stdout, /^NODE:/, `${label} env leak cannot hijack non-native hook`);
 
@@ -375,7 +385,7 @@ test('node-hook native fallback: kill switches, mtime staleness, deleted file, w
       assert.match(closed.stdout, /^NODE:/, `${label} closed fd 0 falls back to Node`);
     }
 
-    // 6. Touching ANY tracked source file newer than hov-hooks (-nt) forces fallback
+    // 6. Touching ANY tracked source file newer than the generation executable (-nt) forces fallback
     const future = new Date(Date.now() + 60000);
     const libFile = path.join(w.realHooks, 'lib', 'stdin-read.js');
     fs.utimesSync(libFile, future, future);
@@ -395,23 +405,239 @@ test('node-hook native fallback: kill switches, mtime staleness, deleted file, w
     fs.utimesSync(libFile, past, past);
     assert.match(run(SHELLS[0], gcg).stdout, /^NATIVE:grep-cost-guard\|/);
 
-    // 8. Empty .files sidecar forces fallback
-    const savedFiles = fs.readFileSync(`${w.binPath}.files`, 'utf8');
-    fs.writeFileSync(`${w.binPath}.files`, '\n');
-    assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'empty .files must fall back to Node');
-    fs.writeFileSync(`${w.binPath}.files`, savedFiles);
+    // 8. Empty files sidecar forces fallback
+    const savedFiles = fs.readFileSync(path.join(w.genDir, 'files'), 'utf8');
+    fs.writeFileSync(path.join(w.genDir, 'files'), '\n');
+    assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'empty files must fall back to Node');
+    fs.writeFileSync(path.join(w.genDir, 'files'), savedFiles);
 
-    // 9. Missing .root sidecar forces fallback
-    const savedRoot = fs.readFileSync(`${w.binPath}.root`, 'utf8');
-    fs.unlinkSync(`${w.binPath}.root`);
-    assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'missing .root must fall back to Node');
-    fs.writeFileSync(`${w.binPath}.root`, savedRoot);
+    // 9. Missing root sidecar forces fallback
+    const savedRoot = fs.readFileSync(path.join(w.genDir, 'root'), 'utf8');
+    fs.unlinkSync(path.join(w.genDir, 'root'));
+    assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'missing root must fall back to Node');
+    fs.writeFileSync(path.join(w.genDir, 'root'), savedRoot);
 
-    // 10. Non-executable binary forces fallback
-    fs.chmodSync(w.binPath, 0o644);
+    // 10. Missing .current pointer forces fallback
+    const savedPtr = fs.readFileSync(`${w.binPath}.current`, 'utf8');
+    fs.unlinkSync(`${w.binPath}.current`);
+    assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'missing .current pointer must fall back to Node');
+    fs.writeFileSync(`${w.binPath}.current`, savedPtr);
+
+    // 11. Non-executable binary forces fallback
+    fs.chmodSync(w.exePath, 0o644);
     assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'non-executable binary must fall back to Node');
   } finally {
     rmTmp(w.base);
+  }
+});
+
+test('stdin-read: trailingIncompleteUtf8Bytes & multibyte JSON >1 MiB bytes (<1 Mi chars) preserves guard decision', () => {
+  // Unit checks for split multi-byte UTF-8 sequences at chunk boundaries
+  assert.strictEqual(trailingIncompleteUtf8Bytes(Buffer.from('abc'), 3), 0);
+  const cjk = Buffer.from('中', 'utf8'); // 3 bytes: E4 B8 AD
+  assert.strictEqual(trailingIncompleteUtf8Bytes(cjk, 1), 1);
+  assert.strictEqual(trailingIncompleteUtf8Bytes(cjk, 2), 2);
+  assert.strictEqual(trailingIncompleteUtf8Bytes(cjk, 3), 0);
+  const emoji = Buffer.from('😀', 'utf8'); // 4 bytes: F0 9F 98 80
+  assert.strictEqual(trailingIncompleteUtf8Bytes(emoji, 1), 1);
+  assert.strictEqual(trailingIncompleteUtf8Bytes(emoji, 2), 2);
+  assert.strictEqual(trailingIncompleteUtf8Bytes(emoji, 3), 3);
+  assert.strictEqual(trailingIncompleteUtf8Bytes(emoji, 4), 0);
+  // Lone continuation / invalid lead byte must not be held back
+  assert.strictEqual(trailingIncompleteUtf8Bytes(Buffer.from([0x80, 0x80, 0x80]), 3), 0);
+  assert.strictEqual(trailingIncompleteUtf8Bytes(Buffer.from([0x61, 0xff]), 2), 0);
+
+  // Valid multibyte JSON: ~420k CJK + emoji chars (~1.3 MiB UTF-8 bytes, < 1 Mi JS chars)
+  // Straddles 20+ 64 KiB readSync boundaries and puts the dangerous git command AFTER 1 MiB bytes.
+  const payload = JSON.stringify({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Bash',
+    cwd: '/tmp',
+    session_id: 'utf8-budget-01',
+    padding: '中'.repeat(400000) + '😀'.repeat(10000),
+    tool_input: { command: 'git push --force origin main' },
+  });
+  assert.ok(Buffer.byteLength(payload, 'utf8') > 1024 * 1024, 'payload must exceed 1 MiB raw bytes');
+  assert.ok(payload.length < 1024 * 1024, 'payload must stay under 1 Mi UTF-16 code units');
+
+  const env = buildEnv();
+  const rDirect = spawnSync(REAL_NODE, [path.join(HOOKS_DIR, 'PreToolUse', 'git-guard.js')], {
+    env, input: payload, encoding: 'utf8', timeout: 15000,
+  });
+  const rDisp = spawnSync(REAL_NODE, [HOV_HOOKS_JS, 'git-guard-raw'], {
+    env, input: payload, encoding: 'utf8', timeout: 15000,
+  });
+  assert.strictEqual(rDirect.status, 0);
+  assert.strictEqual(rDisp.status, 0);
+  assert.strictEqual(hovHooks.classifyOutput(rDirect.stdout, payload).rank, 4, 'direct guard must deny');
+  assert.strictEqual(rDisp.stdout, rDirect.stdout, 'hov-hooks.js must preserve multibyte char budget');
+});
+
+test('hov-hooks.js: large (>200 KiB) piped rewrite output flushes completely without process.exit truncation', () => {
+  // Exceeds the 64 KiB Linux pipe buffer by >3x so an immediate process.exit(0) truncates stdout.
+  // Uses heavy-job-admission (whose original Node entrypoint drains stdout naturally without process.exit).
+  const bigArg = 'file_'.repeat(42000); // ~210 KiB
+  const payload = JSON.stringify({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Bash',
+    cwd: '/tmp',
+    session_id: 'big-stdout-01',
+    tool_input: { command: `pnpm build -- ${bigArg}` },
+  });
+  const env = buildEnv({ HOV_HOOKS_DIR: HOOKS_DIR, HOV_NODE_BIN: REAL_NODE });
+  const rDirect = spawnSync(REAL_NODE, [path.join(HOOKS_DIR, 'PreToolUse', 'heavy-job-admission.js')], {
+    env, input: payload, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 15000,
+  });
+  const rDisp = spawnSync(REAL_NODE, [HOV_HOOKS_JS, 'heavy-job-admission'], {
+    env, input: payload, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 15000,
+  });
+  assert.strictEqual(rDirect.status, 0, rDirect.stderr);
+  assert.strictEqual(rDisp.status, 0, rDisp.stderr);
+  assert.ok(rDirect.stdout.length > 200000, `expected >200 KiB rewrite, got ${rDirect.stdout.length}`);
+  assert.strictEqual(rDisp.stdout, rDirect.stdout, 'hov-hooks.js must drain complete >200 KiB stdout');
+  assert.doesNotThrow(() => JSON.parse(rDisp.stdout));
+});
+
+test('build-native-hooks.mjs: atomic generations prevent cross-checkout mixup and mid-compile edits abort publication', () => {
+  const base = mkTmp('builder-gen-test-');
+  try {
+    // Create two minimal isolated checkouts (A and B) sharing one output path.
+    const makeCheckout = (name) => {
+      const root = path.join(base, name);
+      fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
+      fs.copyFileSync(BUILD_SCRIPT, path.join(root, 'scripts', 'build-native-hooks.mjs'));
+      fs.mkdirSync(path.join(root, 'hooks', 'lib'), { recursive: true });
+      fs.copyFileSync(
+        path.join(HOOKS_DIR, 'lib', 'native-hooks-manifest.js'),
+        path.join(root, 'hooks', 'lib', 'native-hooks-manifest.js'),
+      );
+      for (const rel of manifest.NATIVE_HOOK_SOURCES) {
+        const dst = path.join(root, 'hooks', rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(path.join(HOOKS_DIR, rel), dst);
+      }
+      return root;
+    };
+
+    const checkoutA = makeCheckout('checkout-a');
+    const checkoutB = makeCheckout('checkout-b');
+    const outDir = path.join(base, 'out');
+    const outPath = path.join(outDir, 'hov-hooks');
+
+    // Fake compiler + fake linker so the real build-native-hooks.mjs publication logic runs in <200ms.
+    const fakeBin = path.join(base, 'fake-tools');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    const fakeRt = path.join(base, 'fake-rt');
+    fs.mkdirSync(fakeRt, { recursive: true });
+    const fakeScriptc = path.join(fakeBin, 'scriptc');
+    fs.writeFileSync(
+      fakeScriptc,
+      `#!${REAL_NODE}\n` +
+      `const fs = require('node:fs');\n` +
+      `const args = process.argv.slice(2);\n` +
+      `if (args[0] === '--version') { console.log(${JSON.stringify(manifest.SCRIPTC_VERSION)}); process.exit(0); }\n` +
+      `if (args[0] === 'coverage') { process.exit(0); }\n` +
+      `if (args[0] === 'build') {\n` +
+      `  const oIdx = args.indexOf('-o');\n` +
+      `  const obj = args[oIdx + 1];\n` +
+      `  fs.writeFileSync(obj, process.env.FAKE_TAG || 'A');\n` +
+      `  if (process.env.FAKE_EDIT_DURING_BUILD) {\n` +
+      `    fs.appendFileSync(process.env.FAKE_EDIT_DURING_BUILD, '\\n// edited mid-compile\\n');\n` +
+      `  }\n` +
+      `  if (process.env.FAKE_FAIL_BUILD === '1') { console.error('simulated build failure'); process.exit(1); }\n` +
+      `  console.log(JSON.stringify({\n` +
+      `    schema: 'scriptc.native-link-info.v1',\n` +
+      `    target: { name: 'x86_64-linux-gnu' },\n` +
+      `    program: { object: obj },\n` +
+      `    runtime_pack: { root: ${JSON.stringify(fakeRt)}, objects: [], archives: [] },\n` +
+      `    link: { driver_flags: [], system_libraries: [], frameworks: [] },\n` +
+      `  }));\n` +
+      `  process.exit(0);\n` +
+      `}\n`,
+      { mode: 0o755 },
+    );
+    const fakeClang = path.join(fakeBin, 'clang');
+    fs.writeFileSync(
+      fakeClang,
+      `#!${REAL_NODE}\n` +
+      `const fs = require('node:fs');\n` +
+      `const args = process.argv.slice(2);\n` +
+      `const oIdx = args.indexOf('-o');\n` +
+      `const out = args[oIdx + 1];\n` +
+      `const tag = process.env.FAKE_TAG || 'A';\n` +
+      `fs.writeFileSync(out, '#!/bin/sh\\nif [ "$1" = "--version" ]; then echo "hov-hooks 1 (scriptc)"; exit 0; fi\\necho "GEN:' + tag + ':$1"\\n', { mode: 0o755 });\n`,
+      { mode: 0o755 },
+    );
+
+    const toolEnv = (extra = {}) => buildEnv({
+      PATH: `${fakeBin}:/usr/bin:/bin`,
+      ...extra,
+    });
+
+    // 1. Clean build from checkout A publishes generation A.
+    const buildA = spawnSync(
+      REAL_NODE,
+      [path.join(checkoutA, 'scripts', 'build-native-hooks.mjs'), '--scriptc', fakeScriptc, '--no-strip', '--out', outPath],
+      { env: toolEnv({ FAKE_TAG: 'A' }), encoding: 'utf8' },
+    );
+    assert.strictEqual(buildA.status, 0, buildA.stderr);
+    const genA = fs.readFileSync(`${outPath}.current`, 'utf8').trim();
+    assert.ok(fs.existsSync(path.join(genA, 'hov-hooks')));
+
+    const checkA = spawnSync(
+      REAL_NODE,
+      [path.join(checkoutA, 'scripts', 'build-native-hooks.mjs'), '--check', '--out', outPath],
+      { env: toolEnv(), encoding: 'utf8' },
+    );
+    assert.strictEqual(checkA.status, 0, checkA.stderr);
+
+    // 2. Mid-compile source edit in checkout B MUST abort publication and leave generation A intact.
+    const targetB = path.join(checkoutB, 'hooks', 'lib', 'stdin-read.js');
+    const buildBAborted = spawnSync(
+      REAL_NODE,
+      [path.join(checkoutB, 'scripts', 'build-native-hooks.mjs'), '--scriptc', fakeScriptc, '--no-strip', '--out', outPath],
+      { env: toolEnv({ FAKE_TAG: 'B', FAKE_EDIT_DURING_BUILD: targetB }), encoding: 'utf8' },
+    );
+    assert.notStrictEqual(buildBAborted.status, 0, 'mid-compile edit must abort build');
+    assert.match(buildBAborted.stderr, /source (changed|file .* modified) during build/i);
+    assert.strictEqual(fs.readFileSync(`${outPath}.current`, 'utf8').trim(), genA, 'aborted build must keep previous .current pointer');
+
+    // Verify launcher for checkout B falls back to Node (NEVER executes checkout A's binary!).
+    const fakeNodeDir = path.join(base, 'fallback-node');
+    fs.mkdirSync(fakeNodeDir, { recursive: true });
+    fs.writeFileSync(path.join(fakeNodeDir, 'node'), '#!/bin/sh\necho "NODE_FALLBACK"\n', { mode: 0o755 });
+    const runB = spawnSync('/bin/sh', [LAUNCHER, path.join(checkoutB, 'hooks', 'PreToolUse', 'grep-cost-guard.js')], {
+      env: buildEnv({ PATH: `${fakeNodeDir}:/usr/bin:/bin`, HOV_NATIVE_BIN: outPath }),
+      input: '{}',
+      encoding: 'utf8',
+    });
+    assert.strictEqual(runB.stdout.trim(), 'NODE_FALLBACK', 'checkout B must never execute checkout A generation');
+
+    // Verify checkout A still dispatches natively to generation A.
+    const runA = spawnSync('/bin/sh', [LAUNCHER, path.join(checkoutA, 'hooks', 'PreToolUse', 'grep-cost-guard.js')], {
+      env: buildEnv({ PATH: `${fakeNodeDir}:/usr/bin:/bin`, HOV_NATIVE_BIN: outPath }),
+      input: '{}',
+      encoding: 'utf8',
+    });
+    assert.strictEqual(runA.stdout.trim(), 'GEN:A:grep-cost-guard', 'checkout A still executes generation A');
+
+    // 3. Clean build from checkout B atomically switches .current to generation B.
+    const buildB = spawnSync(
+      REAL_NODE,
+      [path.join(checkoutB, 'scripts', 'build-native-hooks.mjs'), '--scriptc', fakeScriptc, '--no-strip', '--out', outPath],
+      { env: toolEnv({ FAKE_TAG: 'B' }), encoding: 'utf8' },
+    );
+    assert.strictEqual(buildB.status, 0, buildB.stderr);
+    const genB = fs.readFileSync(`${outPath}.current`, 'utf8').trim();
+    assert.notStrictEqual(genB, genA);
+    const runBAfter = spawnSync('/bin/sh', [LAUNCHER, path.join(checkoutB, 'hooks', 'PreToolUse', 'grep-cost-guard.js')], {
+      env: buildEnv({ PATH: `${fakeNodeDir}:/usr/bin:/bin`, HOV_NATIVE_BIN: outPath }),
+      input: '{}',
+      encoding: 'utf8',
+    });
+    assert.strictEqual(runBAfter.stdout.trim(), 'GEN:B:grep-cost-guard');
+  } finally {
+    rmTmp(base);
   }
 });
 
@@ -667,6 +893,43 @@ test('compiled native binary: byte-identical differential matrix across all 7 gu
     assert.strictEqual(rClosed.status, 0, rClosed.stderr);
     assert.strictEqual(rClosed.stdout, '');
     assert.strictEqual(rClosed.stderr, '');
+
+    // Multibyte UTF-8 (>1 MiB raw bytes, <1 Mi UTF-16 chars) parity on compiled binary
+    const utf8Big = JSON.stringify({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Bash',
+      cwd: fxBase,
+      session_id: 'diff-utf8-01',
+      padding: '中'.repeat(400000) + '😀'.repeat(10000),
+      tool_input: { command: 'git push --force origin main' },
+    });
+    const rUtfNode = spawnSync(REAL_NODE, [path.join(HOOKS_DIR, 'PreToolUse', 'git-guard.js')], {
+      cwd: fxBase, env: buildEnv({ TMPDIR: '/tmp' }), input: utf8Big, encoding: 'utf8', timeout: 15000,
+    });
+    const rUtfNat = spawnSync(NATIVE_BIN, ['git-guard-raw'], {
+      cwd: fxBase, env: buildEnv({ HOV_HOOKS_DIR: HOOKS_DIR, TMPDIR: '/tmp' }), input: utf8Big, encoding: 'utf8', timeout: 15000,
+    });
+    assert.strictEqual(rUtfNat.status, 0, rUtfNat.stderr);
+    assert.strictEqual(rUtfNat.stdout, rUtfNode.stdout, 'compiled binary must match Node on >1 MiB UTF-8 JSON');
+
+    // Large (>200 KiB) piped rewrite output parity on compiled binary (exceeds 64 KiB pipe buffer)
+    const bigRewriteIn = JSON.stringify({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Bash',
+      cwd: fxBase,
+      session_id: 'diff-bigout-01',
+      tool_input: { command: `pnpm build -- ${'file_'.repeat(42000)}` },
+    });
+    const rBigNode = spawnSync(REAL_NODE, [path.join(HOOKS_DIR, 'PreToolUse', 'heavy-job-admission.js')], {
+      cwd: fxBase, env: buildEnv({ TMPDIR: '/tmp' }), input: bigRewriteIn, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 15000,
+    });
+    const rBigNat = spawnSync(NATIVE_BIN, ['heavy-job-admission'], {
+      cwd: fxBase, env: buildEnv({ HOV_HOOKS_DIR: HOOKS_DIR, HOV_NODE_BIN: REAL_NODE, TMPDIR: '/tmp' }), input: bigRewriteIn, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 15000,
+    });
+    assert.strictEqual(rBigNat.status, 0, rBigNat.stderr);
+    assert.ok(rBigNat.stdout.length > 200000, `expected >200 KiB output, got ${rBigNat.stdout.length}`);
+    assert.strictEqual(rBigNat.stdout, rBigNode.stdout, 'compiled binary must flush complete >200 KiB rewrite output');
+    assert.doesNotThrow(() => JSON.parse(rBigNat.stdout));
   } finally {
     rmTmp(fxBase);
     if (wacliFx) rmTmp(wacliFx.wRoot);
@@ -678,17 +941,20 @@ test('compiled native binary: end-to-end node-hook dispatch matches HOV_NATIVE_H
   try {
     const home = path.join(base, 'home');
     const binDir = path.join(home, '.claude', '.hov-stack', 'bin');
-    fs.mkdirSync(binDir, { recursive: true });
+    const genDir = path.join(binDir, '.hov-hooks.gen-e2e-01');
+    fs.mkdirSync(genDir, { recursive: true });
     fs.symlinkSync(HOOKS_DIR, path.join(home, '.claude', 'hooks'));
 
-    // Copy compiled binary into throwaway HOME and stamp fresh .root + .files
-    const binCopy = path.join(binDir, 'hov-hooks');
+    // Copy compiled binary into immutable generation dir and publish .current
+    const binPath = path.join(binDir, 'hov-hooks');
+    const binCopy = path.join(genDir, 'hov-hooks');
     fs.copyFileSync(NATIVE_BIN, binCopy);
     fs.chmodSync(binCopy, 0o755);
     const future = new Date(Date.now() + 5000);
     fs.utimesSync(binCopy, future, future);
-    fs.writeFileSync(`${binCopy}.root`, `${fs.realpathSync(HOOKS_DIR)}\n`);
-    fs.writeFileSync(`${binCopy}.files`, `${manifest.NATIVE_HOOK_SOURCES.join('\n')}\n`);
+    fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(HOOKS_DIR)}\n`);
+    fs.writeFileSync(path.join(genDir, 'files'), `${manifest.NATIVE_HOOK_SOURCES.join('\n')}\n`);
+    fs.writeFileSync(`${binPath}.current`, `${genDir}\n`);
 
     // Wrapped shims + real node so we can prove 0 invocations on native path
     const shimsDir = path.join(base, 'mise', 'shims');

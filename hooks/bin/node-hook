@@ -221,12 +221,14 @@ esac
 #     via run-with-flags with standard,strict and unset CLAUDE_PLUGIN_ROOT,
 #     heavy-job-admission, whatsapp-guard, shape-rewrite). Always runs the guard
 #     (never skips), so seam heartbeats stay intact.
-#   - Freshness: binary must exist, be executable, have readable `.root` and
-#     `.files` sidecars, match the invoked hooks directory by device/inode
-#     (`[ -ef ]`, following symlinks such as ~/.claude/hooks -> checkout/hooks
-#     while rejecting worktrees or temp overlays), and have every listed source
-#     file present and not newer (`! -nt`) than the binary. Any mismatch falls
-#     back silently to the Node path below.
+#   - Freshness & atomic generations: `scripts/build-native-hooks.mjs` publishes
+#     each build into an immutable generation directory (`root`, `files`,
+#     `sha256`, `meta.json`, and the executable stamped with pre-compile mtime)
+#     and swaps `<bin>.current` with one atomic rename. This launcher reads
+#     `<bin>.current` ONCE, then validates (`[ -ef ]` checkout match, every
+#     listed source present and `! -nt` the generation's executable) and execs
+#     exclusively inside that resolved generation directory. Any mismatch or
+#     interrupted build falls back silently to the Node path below.
 #   - Lives in a helper function (4-space indented `case` arms) AFTER the skip-
 #     gate `case` block so tests/test_hook_seam_check.py and
 #     hook-launcher-golden.test.js continue to see only the 5 skippable gates.
@@ -256,20 +258,25 @@ _hn_try_native() {
   esac
   [ -n "$_hn_nsub" ] && [ -n "$_hn_ndir" ] || return
   _hn_nbin=${HOV_NATIVE_BIN:-${HOV_NATIVE_BIN_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.hov-stack/bin}/hov-hooks}
-  [ -f "$_hn_nbin" ] && [ -x "$_hn_nbin" ] && [ -r "$_hn_nbin.root" ] && [ -r "$_hn_nbin.files" ] || return
+  [ -r "$_hn_nbin.current" ] || return
+  _hn_ngen=
+  IFS= read -r _hn_ngen <"$_hn_nbin.current" || [ -n "$_hn_ngen" ] || return
+  [ -n "$_hn_ngen" ] && [ -d "$_hn_ngen" ] || return
+  _hn_nexe=$_hn_ngen/${_hn_nbin##*/}
+  [ -f "$_hn_nexe" ] && [ -x "$_hn_nexe" ] && [ -r "$_hn_ngen/root" ] && [ -r "$_hn_ngen/files" ] || return
   _hn_nroot=
-  IFS= read -r _hn_nroot <"$_hn_nbin.root" || [ -n "$_hn_nroot" ] || return
+  IFS= read -r _hn_nroot <"$_hn_ngen/root" || [ -n "$_hn_nroot" ] || return
   [ -n "$_hn_nroot" ] && [ "$_hn_ndir" -ef "$_hn_nroot" ] || return
   _hn_nok=1
   _hn_ncnt=0
   while IFS= read -r _hn_nf || [ -n "$_hn_nf" ]; do
     [ -n "$_hn_nf" ] || continue
     _hn_ncnt=$((_hn_ncnt + 1))
-    if [ ! -f "$_hn_ndir/$_hn_nf" ] || [ "$_hn_ndir/$_hn_nf" -nt "$_hn_nbin" ]; then
+    if [ ! -f "$_hn_ndir/$_hn_nf" ] || [ "$_hn_ndir/$_hn_nf" -nt "$_hn_nexe" ]; then
       _hn_nok=0
       break
     fi
-  done <"$_hn_nbin.files"
+  done <"$_hn_ngen/files"
   [ "$_hn_nok" = 1 ] && [ "$_hn_ncnt" -gt 0 ] || return
   if [ "$_hn_nsub" = heavy-job-admission ]; then
     _hn_node=
@@ -287,9 +294,9 @@ _hn_try_native() {
     done
     IFS=$_hn_nifs
     set +f
-    HOV_HOOKS_DIR=$_hn_ndir HOV_NODE_BIN=${_hn_node:-node} exec "$_hn_nbin" "$_hn_nsub"
+    HOV_HOOKS_DIR=$_hn_ndir HOV_NODE_BIN=${_hn_node:-node} exec "$_hn_nexe" "$_hn_nsub"
   fi
-  HOV_HOOKS_DIR=$_hn_ndir exec "$_hn_nbin" "$_hn_nsub"
+  HOV_HOOKS_DIR=$_hn_ndir exec "$_hn_nexe" "$_hn_nsub"
 }
 _hn_try_native "$@"
 # `set -f`: the unquoted $PATH split below must not glob-expand an entry holding

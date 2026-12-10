@@ -18,8 +18,11 @@
  *
  * Links via `clang` when present on PATH, else `gcc`/`cc` (using scriptc's
  * `--print=native-link-info` recipe with full runtime-pack SHA-256 verification).
- * Writes the binary and its `.root`, `.files`, `.sha256`, and `.meta.json`
- * sidecars atomically so concurrent hook invocations never observe partial writes.
+ * Stages the executable and all sidecars (`root`, `files`, `sha256`, `meta.json`)
+ * inside an immutable generation directory, revalidates the pre-compile source
+ * snapshot and stamps pre-compile freshness mtime before publishing via a single
+ * atomic `<out>.current` pointer swap so concurrent or interrupted builds can
+ * never pair one checkout's metadata with another checkout's binary.
  */
 
 import crypto from 'node:crypto';
@@ -101,18 +104,65 @@ function sha256File(filePath) {
 
 function atomicWrite(dest, content, mode = 0o644) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  const tmp = `${dest}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, content, { mode });
-  fs.chmodSync(tmp, mode);
-  fs.renameSync(tmp, dest);
+  const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { mode });
+    fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, dest);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* best-effort cleanup */ }
+    throw err;
+  }
 }
 
-function atomicInstallFile(src, dest, mode = 0o755) {
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  const tmp = `${dest}.${process.pid}.tmp`;
-  fs.copyFileSync(src, tmp);
-  fs.chmodSync(tmp, mode);
-  fs.renameSync(tmp, dest);
+function atomicSymlink(target, linkPath) {
+  fs.mkdirSync(path.dirname(linkPath), { recursive: true });
+  const tmp = `${linkPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.symlinkSync(target, tmp);
+    fs.renameSync(tmp, linkPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* best-effort cleanup */ }
+    throw err;
+  }
+}
+
+function snapshotSources(hooksDir) {
+  const preCompileMs = Date.now();
+  const sourceHash = computeSourceHash(hooksDir);
+  let maxMtimeNs = 0n;
+  for (const rel of NATIVE_HOOK_SOURCES) {
+    const st = fs.statSync(path.join(hooksDir, rel), { bigint: true });
+    if (st.mtimeNs > maxMtimeNs) maxMtimeNs = st.mtimeNs;
+  }
+  const maxMtimeMsCeil = Number(maxMtimeNs / 1000000n) + (maxMtimeNs % 1000000n > 0n ? 1 : 0);
+  const freshnessMs = Math.max(maxMtimeMsCeil, preCompileMs);
+  return { sourceHash, freshnessMs, maxMtimeNs };
+}
+
+function pruneOldGenerations(outDir, outBase, activeGenName, keepPrevious = 1) {
+  const prefix = `.${outBase}.gen-`;
+  let entries;
+  try {
+    entries = fs.readdirSync(outDir);
+  } catch {
+    return;
+  }
+  const candidates = [];
+  for (const name of entries) {
+    if (!name.startsWith(prefix) || name === activeGenName) continue;
+    const full = path.join(outDir, name);
+    try {
+      const st = fs.lstatSync(full);
+      if (st.isDirectory()) candidates.push({ full, mtimeMs: st.mtimeMs });
+    } catch { /* ignore concurrent removal */ }
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const stale of candidates.slice(keepPrevious)) {
+    try {
+      fs.rmSync(stale.full, { recursive: true, force: true });
+    } catch { /* best-effort prune */ }
+  }
 }
 
 function ensureScriptc(opts) {
@@ -174,15 +224,33 @@ function ensureScriptc(opts) {
 
 function checkInstalled(outPath) {
   const sourceHash = computeSourceHash(HOOKS_DIR);
+  const outBase = path.basename(outPath);
+  const currentPtr = `${outPath}.current`;
   const reasons = [];
-  if (!fs.existsSync(outPath)) reasons.push(`binary missing: ${outPath}`);
-  for (const suffix of ['.root', '.files', '.sha256', '.meta.json']) {
-    if (!fs.existsSync(`${outPath}${suffix}`)) reasons.push(`sidecar missing: ${outPath}${suffix}`);
+
+  let genDir = '';
+  if (!fs.existsSync(currentPtr)) {
+    reasons.push(`generation pointer missing: ${currentPtr}`);
+  } else {
+    genDir = fs.readFileSync(currentPtr, 'utf8').trim();
+    if (!genDir || !fs.existsSync(genDir) || !fs.statSync(genDir).isDirectory()) {
+      reasons.push(`generation directory missing: ${genDir || '(empty)'}`);
+    }
   }
+
+  const binPath = genDir ? path.join(genDir, outBase) : '';
   if (reasons.length === 0) {
-    const builtRoot = fs.readFileSync(`${outPath}.root`, 'utf8').trim();
-    const builtHash = fs.readFileSync(`${outPath}.sha256`, 'utf8').trim();
-    const meta = JSON.parse(fs.readFileSync(`${outPath}.meta.json`, 'utf8'));
+    if (!fs.existsSync(binPath)) reasons.push(`binary missing: ${binPath}`);
+    for (const name of ['root', 'files', 'sha256', 'meta.json']) {
+      const p = path.join(genDir, name);
+      if (!fs.existsSync(p)) reasons.push(`sidecar missing: ${p}`);
+    }
+  }
+
+  if (reasons.length === 0) {
+    const builtRoot = fs.readFileSync(path.join(genDir, 'root'), 'utf8').trim();
+    const builtHash = fs.readFileSync(path.join(genDir, 'sha256'), 'utf8').trim();
+    const meta = JSON.parse(fs.readFileSync(path.join(genDir, 'meta.json'), 'utf8'));
     if (builtRoot !== HOOKS_DIR) {
       reasons.push(`root mismatch: binary built from ${builtRoot}, checkout is ${HOOKS_DIR}`);
     }
@@ -192,11 +260,22 @@ function checkInstalled(outPath) {
     if (meta.compilerVersion !== SCRIPTC_VERSION) {
       reasons.push(`compiler version mismatch: binary=${meta.compilerVersion}, pinned=${SCRIPTC_VERSION}`);
     }
-    const binSha = sha256File(outPath);
+    const binSha = sha256File(binPath);
     if (meta.binarySha256 !== binSha) {
-      reasons.push('binary SHA-256 does not match .meta.json');
+      reasons.push('binary SHA-256 does not match meta.json');
     }
-    const probe = spawnSync(outPath, ['--version'], {
+    const binMtimeNs = fs.statSync(binPath, { bigint: true }).mtimeNs;
+    for (const rel of NATIVE_HOOK_SOURCES) {
+      const srcMtimeNs = fs.statSync(path.join(HOOKS_DIR, rel), { bigint: true }).mtimeNs;
+      if (srcMtimeNs > binMtimeNs) {
+        reasons.push(`source newer than binary: ${rel}`);
+        break;
+      }
+    }
+    if (!fs.existsSync(outPath) || fs.realpathSync(outPath) !== fs.realpathSync(binPath)) {
+      reasons.push(`entry symlink ${outPath} does not point to active generation ${binPath}`);
+    }
+    const probe = spawnSync(binPath, ['--version'], {
       encoding: 'utf8',
       env: { ...process.env, CLAUDE_SEAM_HEARTBEAT: '0' },
       timeout: 5000,
@@ -247,7 +326,10 @@ function build(opts) {
   }
 
   const entry = path.join(HOOKS_DIR, 'bin', 'hov-hooks.js');
-  const sourceHash = computeSourceHash(HOOKS_DIR);
+  // Snapshot source digest and pre-compile freshness timestamp BEFORE coverage
+  // and compilation so edits made while the compiler runs cannot be masked.
+  const snapshot = snapshotSources(HOOKS_DIR);
+  const { sourceHash, freshnessMs } = snapshot;
 
   // 1. Coverage gate: no blockers, no Node islands.
   const cov = spawnSync(
@@ -347,39 +429,83 @@ function build(opts) {
       throw new Error(`built binary failed --version check: ${probe.stderr}`);
     }
 
-    // 4. Atomically install binary and sidecars.
-    // Sidecars are written first, binary last so the binary's mtime is >= every source file.
+    // 4. Stage executable + all sidecars into an immutable generation directory,
+    //    stamp the binary with the pre-compile freshness timestamp, revalidate
+    //    that no source changed during compilation, then publish atomically via
+    //    one `<out>.current` pointer swap.
     const outPath = path.resolve(opts.out);
-    const binarySha256 = sha256File(linkedPath);
-    const binaryBytes = fs.statSync(linkedPath).size;
-    atomicWrite(`${outPath}.root`, `${HOOKS_DIR}\n`, 0o644);
-    atomicWrite(`${outPath}.files`, `${NATIVE_HOOK_SOURCES.join('\n')}\n`, 0o644);
-    atomicWrite(`${outPath}.sha256`, `${sourceHash}\n`, 0o644);
-    atomicWrite(
-      `${outPath}.meta.json`,
-      `${JSON.stringify({
-        schema: 'hov-hooks.native-meta.v1',
-        compiler: 'scriptc',
-        compilerVersion: SCRIPTC_VERSION,
-        target: info.target.name,
-        optimization: opts.optimization,
-        linker: path.basename(driver),
-        sourceHash,
-        binarySha256,
-        binaryBytes,
-        hooksRoot: HOOKS_DIR,
-        sourceFiles: NATIVE_HOOK_SOURCES,
-        builtAt: new Date().toISOString(),
-      }, null, 2)}\n`,
-      0o644
-    );
-    atomicInstallFile(linkedPath, outPath, 0o755);
+    const outDir = path.dirname(outPath);
+    const outBase = path.basename(outPath);
+    fs.mkdirSync(outDir, { recursive: true });
+    const genName = `.${outBase}.gen-${sourceHash.slice(0, 12)}-${process.pid}-${Date.now()}`;
+    const genDir = path.join(outDir, genName);
+    fs.mkdirSync(genDir, { mode: 0o755 });
 
-    console.log(
-      `built ${outPath} (${(binaryBytes / (1024 * 1024)).toFixed(2)} MiB, `
-      + `compile=${(compileMs / 1000).toFixed(2)}s, link=${(linkMs / 1000).toFixed(2)}s, `
-      + `linker=${path.basename(driver)}, source=${sourceHash.slice(0, 12)})`
-    );
+    let published = false;
+    try {
+      const binarySha256 = sha256File(linkedPath);
+      const binaryBytes = fs.statSync(linkedPath).size;
+      const stagedBin = path.join(genDir, outBase);
+      fs.copyFileSync(linkedPath, stagedBin);
+      fs.chmodSync(stagedBin, 0o755);
+      const freshnessSec = freshnessMs / 1000;
+      fs.utimesSync(stagedBin, freshnessSec, freshnessSec);
+      const stagedMtimeNs = fs.statSync(stagedBin, { bigint: true }).mtimeNs;
+
+      fs.writeFileSync(path.join(genDir, 'root'), `${HOOKS_DIR}\n`, { mode: 0o644 });
+      fs.writeFileSync(path.join(genDir, 'files'), `${NATIVE_HOOK_SOURCES.join('\n')}\n`, { mode: 0o644 });
+      fs.writeFileSync(path.join(genDir, 'sha256'), `${sourceHash}\n`, { mode: 0o644 });
+      fs.writeFileSync(
+        path.join(genDir, 'meta.json'),
+        `${JSON.stringify({
+          schema: 'hov-hooks.native-meta.v1',
+          generation: genName,
+          compiler: 'scriptc',
+          compilerVersion: SCRIPTC_VERSION,
+          target: info.target.name,
+          optimization: opts.optimization,
+          linker: path.basename(driver),
+          sourceHash,
+          binarySha256,
+          binaryBytes,
+          freshnessMs,
+          hooksRoot: HOOKS_DIR,
+          sourceFiles: NATIVE_HOOK_SOURCES,
+          builtAt: new Date().toISOString(),
+        }, null, 2)}\n`,
+        { mode: 0o644 }
+      );
+
+      // Pre-publish revalidation: abort if any source changed during compilation.
+      const postSourceHash = computeSourceHash(HOOKS_DIR);
+      if (postSourceHash !== sourceHash) {
+        throw new Error(
+          `source changed during build (${sourceHash.slice(0, 12)} -> ${postSourceHash.slice(0, 12)}); aborting publication`
+        );
+      }
+      for (const rel of NATIVE_HOOK_SOURCES) {
+        const curMtimeNs = fs.statSync(path.join(HOOKS_DIR, rel), { bigint: true }).mtimeNs;
+        if (curMtimeNs > stagedMtimeNs) {
+          throw new Error(`source file ${rel} was modified during build; aborting publication`);
+        }
+      }
+
+      // Single atomic pointer swap for `node-hook`, plus convenience symlink for direct CLI callers.
+      atomicWrite(`${outPath}.current`, `${genDir}\n`, 0o644);
+      atomicSymlink(path.join(genName, outBase), outPath);
+      published = true;
+      pruneOldGenerations(outDir, outBase, genName, 1);
+
+      console.log(
+        `built ${outPath} (${(binaryBytes / (1024 * 1024)).toFixed(2)} MiB, `
+        + `compile=${(compileMs / 1000).toFixed(2)}s, link=${(linkMs / 1000).toFixed(2)}s, `
+        + `linker=${path.basename(driver)}, source=${sourceHash.slice(0, 12)})`
+      );
+    } finally {
+      if (!published) {
+        fs.rmSync(genDir, { recursive: true, force: true });
+      }
+    }
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
