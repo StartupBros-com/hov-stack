@@ -2121,8 +2121,12 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(ids("salt not pepper", SESSION_OPS_UPPERCASE_ONLY="0"), {4})
 
     def test_default_index_folder(self):
-        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": "/tmp/xdg-data-for-test"}):
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": "/tmp/home-for-test", "XDG_DATA_HOME": "/tmp/xdg-data-for-test"},
+        ):
             os.environ.pop("SESSION_SEARCH_DIR", None)
+            os.environ.pop("SESSION_SEARCH_BACKEND", None)
             got = S.default_index()
             self.assertEqual(got, "/tmp/xdg-data-for-test/session-search-fmt3")
             self.assertTrue(got.endswith("session-search-fmt3"))

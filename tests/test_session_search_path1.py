@@ -398,6 +398,48 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
         ):
             self.assertEqual(S.default_index(), str(fake_xdg / "session-search-fmt3"))
 
+    @unittest.skipUnless(TANTIVY_BIN.is_file(), "session-index-tantivy release binary not built")
+    def test_tantivy_exact_proximity_matches_fmt3_order(self):
+        gap = "noise " * 50
+        # U1: high-TF scattered words (wins pure BM25, E=0)
+        self.write_src(
+            f"proj/{U1}.jsonl",
+            claude_msg(
+                f"adapter adapter adapter {gap} voice voice voice {gap} lora lora lora",
+                ts="2026-12-09T10:00:00Z",
+            ),
+        )
+        # U2: single adjacent in-order match (loses pure BM25, wins prox with E=1.0)
+        self.write_src(
+            f"proj/{U2}.jsonl",
+            claude_msg(
+                f"{gap} lora voice adapter {gap}",
+                ts="2026-12-09T10:05:00Z",
+            ),
+        )
+        self.capture()
+        code, _, err = self.run_cli("--backend", "tantivy", "index")
+        self.assertEqual(code, 0, err)
+
+        # Default (SESSION_RANK=prox): adjacent match U2 must beat high-TF scattered U1.
+        code, out, err = self.run_cli(
+            "--backend", "tantivy", "search", "lora voice adapter", "--group-by", "file", "--json",
+            env_extra={"SESSION_RANK": "prox"},
+        )
+        self.assertEqual(code, 0, err)
+        hits_prox = json.loads(out)["hits"]
+        self.assertEqual([h["session"] for h in hits_prox], [U2, U1])
+
+        # Pure BM25 (SESSION_RANK=bm25): high-TF scattered U1 beats padded U2.
+        code, out, err = self.run_cli(
+            "--backend", "tantivy", "search", "lora voice adapter", "--group-by", "file", "--json",
+            env_extra={"SESSION_RANK": "bm25"},
+        )
+        self.assertEqual(code, 0, err)
+        hits_bm25 = json.loads(out)["hits"]
+        self.assertEqual([h["session"] for h in hits_bm25], [U1, U2])
+
+
 
 if __name__ == "__main__":
     unittest.main()
