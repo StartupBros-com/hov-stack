@@ -38,6 +38,8 @@ const dispatchMap = {
   'PreToolUse/discord-write-guard.js': [binPath, 'discord-write-guard'],
   'PreToolUse/resend-write-guard.js': [binPath, 'resend-write-guard'],
   'PreToolUse/shape-rewrite.js': [binPath, 'shape-rewrite'],
+  'PreToolUse/runner-guard.js': [binPath, 'runner-guard'],
+  'agy/agy-guard.js': [binPath, 'agy-guard'],
 };
 
 const suites = [
@@ -54,6 +56,8 @@ const suites = [
   { file: 'discord-write-guard.test.js' },
   { file: 'resend-write-guard.test.js' },
   { file: 'shape-rewrite.test.js' },
+  { file: 'runner-guard.test.js' },
+  { file: 'agy-guard.test.js' },
 ];
 
 const sandbox = fs.mkdtempSync(path.join('/tmp', 'hov-native-suites-'));
@@ -76,6 +80,8 @@ try {
     HOV_NATIVE_DISPATCH_MAP: JSON.stringify(dispatchMap),
     SCRIPTC_DEFERRED_REPORT: 'all',
   };
+  delete env.HOV_AGY_ADAPTER;
+  delete env.HOV_AGY_BYPASS;
 
   for (const suite of suites) {
     const args = ['--test', ...(suite.extraArgs || []), path.join(TESTS_DIR, suite.file)];

@@ -145,11 +145,27 @@ function isProtected(p, cwd, home) {
 // write guards (the message sends); runner-guard stops CI-runner restarts and process-group kills.
 const BASH_GUARDS = ['git-guard', 'whatsapp-guard', 'runner-guard'];
 
+// Static lazy require map: stays lazy under Node (reads/writes never load Bash guards)
+// while remaining statically traceable by ScriptC and manifest closure checks.
+function loadBashGuard(name) {
+  if (name === 'git-guard') return require('../PreToolUse/git-guard.js');
+  if (name === 'whatsapp-guard') return require('../PreToolUse/whatsapp-guard.js');
+  if (name === 'runner-guard') return require('../PreToolUse/runner-guard.js');
+  return null;
+}
+
 /**
  * The first deny or ask any Bash guard gives, translated for agy. An ask becomes force_ask in
  * the operator's own sessions and deny in adapter runs, where nobody is at agy's prompt.
  */
 function bashGuardVerdict(command, cwd, sessionId) {
+  try {
+    const seam = require('../lib/seam-heartbeat');
+    if (!seam.isAutoBeatEnabled()) seam.beat(undefined, 'agy-guard');
+  } catch (_) {
+    /* enforcement never depends on telemetry */
+  }
+  const { setDenyContext } = require('../lib/pretooluse-decision');
   const raw = JSON.stringify({
     hook_event_name: 'PreToolUse',
     tool_name: 'Bash',
@@ -158,7 +174,10 @@ function bashGuardVerdict(command, cwd, sessionId) {
     session_id: sessionId,
   });
   for (const name of BASH_GUARDS) {
-    const out = require('../PreToolUse/' + name + '.js').run(raw);
+    setDenyContext(null);
+    const mod = loadBashGuard(name);
+    if (!mod || typeof mod.run !== 'function') continue;
+    const out = mod.run(raw);
     if (typeof out !== 'string' || out === raw) continue;
     let parsed;
     try { parsed = JSON.parse(out); } catch (_) { continue; }
@@ -264,43 +283,70 @@ function evaluate(input) {
   return { decision: 'allow' };
 }
 
-const deadlineMs = Number(process.env.HOV_AGY_DEADLINE_MS) > 0 ? Number(process.env.HOV_AGY_DEADLINE_MS) : 10000;
+function getDeadlineMs() {
+  return Number(process.env.HOV_AGY_DEADLINE_MS) > 0 ? Number(process.env.HOV_AGY_DEADLINE_MS) : 10000;
+}
 
-if (process.argv[2] === '--worker') {
+function toChunkBuffer(d) {
+  return typeof d === 'string' ? Buffer.from(d, 'utf8') : Buffer.from(d);
+}
+
+function hasOpenStdin() {
+  try {
+    fs.fstatSync(0);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function runWorker() {
   // Child: evaluate and print. May block on git; the parent enforces the deadline.
-  let wbuf = '';
-  process.stdin.setEncoding('utf8');
-  process.stdin.on('data', (d) => { wbuf += d; });
-  process.stdin.on('end', () => {
-    try { emit(evaluate(JSON.parse(wbuf))); } catch (_) { emit(fallbackDecision()); }
-  });
-} else {
-  // Parent: git-guard blocks its event loop on synchronous git calls, so evaluate in a
-  // child that is killed at the deadline; this process stays free to print the fallback.
-  setTimeout(() => emit(fallbackDecision()), deadlineMs).unref();
-  let buf = '';
-  process.stdin.setEncoding('utf8');
-  process.stdin.on('data', (d) => { buf += d; });
+  if (!hasOpenStdin()) {
+    emit(fallbackDecision());
+    return;
+  }
+  const chunks = [];
+  process.stdin.on('data', (d) => { chunks.push(toChunkBuffer(d)); });
   process.stdin.on('error', () => emit(fallbackDecision()));
   process.stdin.on('end', () => {
+    const wbuf = chunks.length === 0 ? '' : Buffer.concat(chunks).toString('utf8');
+    try { emit(evaluate(JSON.parse(wbuf))); } catch (_) { emit(fallbackDecision()); }
+  });
+}
+
+function runParent(workerExe, workerArgs) {
+  // Parent: git-guard blocks its event loop on synchronous git calls, so evaluate in a
+  // child that is killed at the deadline; this process stays free to print the fallback.
+  if (!hasOpenStdin()) {
+    emit(fallbackDecision());
+    return;
+  }
+  const deadlineMs = getDeadlineMs();
+  setTimeout(() => emit(fallbackDecision()), deadlineMs).unref();
+  const chunks = [];
+  process.stdin.on('data', (d) => { chunks.push(toChunkBuffer(d)); });
+  process.stdin.on('error', () => emit(fallbackDecision()));
+  process.stdin.on('end', () => {
+    const buf = chunks.length === 0 ? '' : Buffer.concat(chunks).toString('utf8');
     // A read-only tool name is decided here from the name alone (no file system, no git), the
-    // same answer evaluate() gives, without paying for a second node process on every read.
+    // same answer evaluate() gives, without paying for a second process on every read.
     try {
       const tc = JSON.parse(buf).toolCall;
       if (tc && typeof tc.name === 'string' && isReadOnlyName(tc.name)) return emit({ decision: 'allow' });
     } catch (_) { /* the worker decides */ }
     try {
-      const child = require('node:child_process').spawn(process.execPath, [__filename, '--worker'], { stdio: ['pipe', 'pipe', 'ignore'] });
-      let out = '';
+      const child = require('node:child_process').spawn(workerExe, workerArgs, { stdio: ['pipe', 'pipe', 'ignore'] });
+      const outChunks = [];
       const kill = setTimeout(() => {
         try { child.kill('SIGKILL'); } catch (_) { /* gone */ }
         emit(fallbackDecision());
       }, Math.max(1, deadlineMs - 200));
-      child.stdout.setEncoding('utf8');
-      child.stdout.on('data', (d) => { out += d; });
+      child.stdout.on('data', (d) => { outChunks.push(toChunkBuffer(d)); });
       child.on('error', () => emit(fallbackDecision()));
       child.on('close', (code) => {
         clearTimeout(kill);
+        const out = outChunks.length === 0 ? '' : Buffer.concat(outChunks).toString('utf8');
         try {
           const parsed = JSON.parse(out);
           if (code === 0 && parsed && typeof parsed.decision === 'string') return emit(parsed);
@@ -314,3 +360,13 @@ if (process.argv[2] === '--worker') {
     }
   });
 }
+
+if (require.main === module) {
+  if (process.argv[2] === '--worker') {
+    runWorker();
+  } else {
+    runParent(process.execPath, [__filename, '--worker']);
+  }
+}
+
+module.exports = { evaluate, runParent, runWorker };

@@ -165,6 +165,10 @@ function setAutoBeatEnabled(enabled) {
   autoBeatEnabled = Boolean(enabled);
 }
 
+function isAutoBeatEnabled() {
+  return autoBeatEnabled;
+}
+
 /**
  * Record that the PreToolUse seam dispatched for this project. Fire-and-forget.
  *
@@ -221,4 +225,4 @@ function beat(cwd, guardOverride) {
   }
 }
 
-module.exports = { beat, beatPath, keyFor, seamDir, setAutoBeatEnabled };
+module.exports = { beat, beatPath, keyFor, seamDir, setAutoBeatEnabled, isAutoBeatEnabled };
