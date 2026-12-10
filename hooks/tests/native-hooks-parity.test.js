@@ -215,6 +215,37 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > rewrite 
   assert.strictEqual(rRaw.status, 0);
   assert.strictEqual(hovHooks.classifyOutput(rRaw.stdout, forcePush).rank, 4, 'git-guard-raw ignores hook-flags');
 
+  // BASH_ALL_SCRIPTS lists all 7 Bash-only guards compiled into hov-hooks
+  assert.strictEqual(hovHooks.BASH_ALL_SCRIPTS.length, 7);
+  for (const rel of hovHooks.BASH_ALL_SCRIPTS) {
+    assert.ok(manifest.NATIVE_HOOK_SOURCES.includes(rel), `BASH_ALL_SCRIPTS member missing from manifest: ${rel}`);
+  }
+
+  // runner-guard & pgrep-self-match-guard are enforced inside 7-in-1 bash-all (incl. JSON unicode escapes)
+  const rgDeny = hovHooks.runBashAll(mkPayload('kill -9 -1226368'));
+  assert.strictEqual(hovHooks.classifyOutput(rgDeny, '').rank, 4, `expected runner-guard deny, got ${rgDeny}`);
+  assert.match(rgDeny, /negative PID/);
+
+  const rgEscDeny = hovHooks.runBashAll('{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"/tmp","session_id":"bash-all-esc","tool_input":{"command":"\\u006bill -9 -1226368"}}');
+  assert.strictEqual(hovHooks.classifyOutput(rgEscDeny, '').rank, 4, `expected escaped runner-guard deny, got ${rgEscDeny}`);
+
+  const rgAllow = hovHooks.runBashAll(mkPayload('ALLOW_RUNNER_CTL=1 sudo systemctl restart actions.runner.org.r1.service'));
+  assert.strictEqual(hovHooks.classifyOutput(rgAllow, '').rank, 1, `expected runner-guard allow, got ${rgAllow}`);
+
+  const denyBeatsRunnerAllow = hovHooks.runBashAll(
+    mkPayload('ALLOW_RUNNER_CTL=1 sudo systemctl restart actions.runner.org.r1.service && git push --force origin main'),
+  );
+  assert.strictEqual(hovHooks.classifyOutput(denyBeatsRunnerAllow, '').rank, 4, `expected deny > allow, got ${denyBeatsRunnerAllow}`);
+
+  if (process.platform === 'linux') {
+    const psgDeny = hovHooks.runBashAll(mkPayload('until ! pgrep -f zzqq-bashall; do sleep 5; done'));
+    assert.strictEqual(hovHooks.classifyOutput(psgDeny, '').rank, 4, `expected pgrep-self-match-guard deny, got ${psgDeny}`);
+    assert.match(psgDeny, /matches the command that runs it/);
+
+    const psgEscDeny = hovHooks.runBashAll('{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"/tmp","session_id":"bash-all-esc","tool_input":{"command":"until ! \\u0070grep -f zzqq-bashall; do sleep 5; done"}}');
+    assert.strictEqual(hovHooks.classifyOutput(psgEscDeny, '').rank, 4, `expected escaped pgrep deny, got ${psgEscDeny}`);
+  }
+
   const minimalEnv = buildEnv({ HOOK_PROFILE: 'minimal' });
   const rMin = spawnSync(REAL_NODE, [HOV_HOOKS_JS, 'git-guard'], { env: minimalEnv, input: forcePush, encoding: 'utf8' });
   assert.strictEqual(rMin.status, 0);
@@ -231,6 +262,7 @@ function makeStubWorld() {
   const otherHooks = path.join(base, 'worktree', 'hooks');
   for (const dir of [realHooks, otherHooks]) {
     fs.mkdirSync(path.join(dir, 'PreToolUse'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'bin'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
     for (const f of [
       'PreToolUse/grep-cost-guard.js',
@@ -239,6 +271,7 @@ function makeStubWorld() {
       'PreToolUse/shape-rewrite.js',
       'PreToolUse/git-guard.js',
       'PreToolUse/other-guard.js',
+      'bin/hov-hooks.js',
       'run-with-flags.js',
       'lib/stdin-read.js',
     ]) {
@@ -307,6 +340,7 @@ test('node-hook native dispatch: all 5 registered Bash guards exec hov-hooks via
   try {
     const linkHooks = path.join(w.home, '.claude', 'hooks');
     const cases = [
+      ['bash-all', [`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], path.join(w.realNodeDir, 'node')],
       ['grep-cost-guard', [`${linkHooks}/PreToolUse/grep-cost-guard.js`], ''],
       ['heavy-job-admission', [`${linkHooks}/PreToolUse/heavy-job-admission.js`], path.join(w.realNodeDir, 'node')],
       ['whatsapp-guard', [`${linkHooks}/PreToolUse/whatsapp-guard.js`], ''],
@@ -324,7 +358,7 @@ test('node-hook native dispatch: all 5 registered Bash guards exec hov-hooks via
         assert.strictEqual(r.status, 0, `${sh.join(' ')} ${sub}: ${r.stderr}`);
         assert.strictEqual(
           r.stdout,
-          `NATIVE:${sub}|DIR=${linkHooks}|NODE=${wantNode}|IN=${input}x`,
+          `NATIVE:${sub}|DIR=${fs.realpathSync(w.realHooks)}|NODE=${wantNode}|IN=${input}x`,
           `${sh.join(' ')} ${sub}`,
         );
       }
@@ -366,6 +400,8 @@ test('node-hook native fallback: kill switches, mtime staleness, deleted file, w
       assert.match(run(sh, rwf, { CLAUDE_PLUGIN_ROOT: '/custom' }).stdout, /^NODE:/, `${label} CLAUDE_PLUGIN_ROOT`);
       assert.match(run(sh, [...rwf.slice(0, 3), 'strict']).stdout, /^NODE:/, `${label} non-standard profiles`);
       assert.match(run(sh, [...gcg, '--extra']).stdout, /^NODE:/, `${label} extra argv`);
+      assert.match(run(sh, [`${linkHooks}/bin/hov-hooks.js`, 'bash-all', '--extra']).stdout, /^NODE:/, `${label} bash-all extra argv`);
+      assert.match(run(sh, [`${linkHooks}/bin/hov-hooks.js`, 'git-guard']).stdout, /^NODE:/, `${label} non-bash-all hov-hooks subcmd`);
       assert.match(run(sh, [`${linkHooks}/PreToolUse/other-guard.js`]).stdout, /^NODE:/, `${label} non-native guard`);
 
       // 4. Inherited _hn_* env vars cannot hijack dispatch or fake freshness
@@ -785,9 +821,20 @@ test('compiled native binary: byte-identical differential matrix across all 7 gu
     { name: 'runner: allow with ALLOW_RUNNER_CTL=1', sub: 'runner-guard', nodeArgs: ['PreToolUse/runner-guard.js'], stdin: bash('ALLOW_RUNNER_CTL=1 sudo systemctl restart actions.runner.org.host.service') },
     { name: 'runner: malformed json', sub: 'runner-guard', nodeArgs: ['PreToolUse/runner-guard.js'], stdin: '{bad' },
 
+    // --- pgrep-self-match-guard ---
+    { name: 'psg: allow ls', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: bash('ls -la') },
+    { name: 'psg: allow -A', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: bash('pgrep -A -f zzqq-diff') },
+    { name: 'psg: deny self-match wait loop', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: bash('until ! pgrep -f zzqq-diff >/dev/null; do sleep 5; done') },
+    { name: 'psg: allow override', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: bash('ALLOW_PGREP_SELF_MATCH=1 pgrep -f zzqq-diff') },
+    { name: 'psg: malformed json', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: '{bad' },
+
     // --- bash-all (Node hov-hooks.js vs compiled hov-hooks) ---
     { name: 'bash-all: allow ls', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('ls -la') },
     { name: 'bash-all: deny force push', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('git push --force origin main') },
+    { name: 'bash-all: deny runner kill-group', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('kill -9 -1226368') },
+    { name: 'bash-all: deny pgrep self-match', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('until ! pgrep -f zzqq-diff >/dev/null; do sleep 5; done') },
+    { name: 'bash-all: rewrite pnpm build (HOV_NODE_BIN)', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('pnpm build') },
+    { name: 'bash-all: rewrite shape cmdsub in worktree', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('echo $(date)', { cwd: wtRoot }) },
     { name: 'bash-all: ask beats rewrite', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('grep -E "$PAT" a.txt && discord-cli send --channel 123456 --text hi') },
     { name: 'bash-all: deny beats ask', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('git push --force origin main && discord-cli send --channel 123456 --text hi') },
   ];
@@ -982,6 +1029,11 @@ test('compiled native binary: end-to-end node-hook dispatch matches HOV_NATIVE_H
 
     const linkHooks = path.join(home, '.claude', 'hooks');
     const e2eCases = [
+      [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'ls -la'],
+      [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'git push --force origin main'],
+      [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'pnpm build'],
+      [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'kill -9 -1226368'],
+      [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'until ! pgrep -f zzqq-e2e >/dev/null; do sleep 5; done'],
       [[`${linkHooks}/PreToolUse/grep-cost-guard.js`], "grep -E '.{0,200}foo.{0,200}' a.txt"],
       [[`${linkHooks}/PreToolUse/grep-cost-guard.js`], 'ls -la'],
       [[`${linkHooks}/run-with-flags.js`, 'pre:git-guard', 'PreToolUse/git-guard.js', 'standard,strict'], 'git push --force origin main'],
@@ -1024,8 +1076,9 @@ test('compiled native binary: end-to-end node-hook dispatch matches HOV_NATIVE_H
         encoding: 'utf8',
       });
       assert.strictEqual(fs.existsSync(nodeLog), true, `HOV_NATIVE_HOOKS=0 must start node (${cmd})`);
+      const normNodePath = (s) => s.split(path.join(realNodeDir, 'node')).join(REAL_NODE);
       assert.strictEqual(rNative.status, rNode.status, `exit mismatch (${cmd})`);
-      assert.strictEqual(rNative.stdout, rNode.stdout, `stdout mismatch (${cmd})`);
+      assert.strictEqual(normNodePath(rNative.stdout), rNode.stdout, `stdout mismatch (${cmd})`);
       assert.strictEqual(rNative.stderr, rNode.stderr, `stderr mismatch (${cmd})`);
     }
   } finally {

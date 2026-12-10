@@ -201,15 +201,17 @@ function collect(text, depth, scan, deadline) {
   const toks = shellTokens(text, { preserveWords: true });
   const ops = toks.ops || [];
   const meta = toks.meta || [];
-  let stream = '';
+  const streamParts = [];
+  let streamLen = 0;
   const starts = [];
   const append = (word, isStart) => {
     if (isStart) {
-      starts.push(stream.length);
+      starts.push(streamLen);
       const slash = Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\'));
-      if (slash >= 0 && slash < word.length - 1) starts.push(stream.length + slash + 1);
+      if (slash >= 0 && slash < word.length - 1) starts.push(streamLen + slash + 1);
     }
-    stream += `${word} `;
+    streamParts.push(word, ' ');
+    streamLen += word.length + 1;
   };
   let atStart = true;
   let wrapped = false;
@@ -250,7 +252,7 @@ function collect(text, depth, scan, deadline) {
     atStart = false;
     if (WRAPPERS.has(basename(word))) wrapped = true;
   }
-  if (starts.length) scan.streams.push({ stream, starts });
+  if (starts.length) scan.streams.push({ stream: streamParts.join(''), starts });
 }
 
 /**

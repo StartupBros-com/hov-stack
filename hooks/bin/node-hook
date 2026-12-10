@@ -212,15 +212,17 @@ case $_hn_arm in
     fi
     ;;
 esac
-# Native hook dispatch (Phase 1, #1218): when a locally built `hov-hooks` binary
-# exists for this exact hooks checkout and is at least as new as every source
-# file compiled into it, exec the compiled binary directly for the 5 always-on
-# PreToolUse/Bash guards instead of starting Node.js.
+# Native hook dispatch (Phase 1 #1218, Phase 2 #1228): when a locally built
+# `hov-hooks` binary exists for this exact hooks checkout and is at least as new
+# as every source file compiled into it, exec the compiled binary directly for
+# `hov-hooks.js bash-all` (the consolidated 7-in-1 PreToolUse/Bash entry) and
+# for the 5 legacy individual Bash guard entries (for unmerged installs) instead
+# of starting Node.js.
 #   - Kill switch: set HOV_NATIVE_HOOKS=0 to force the Node path immediately.
-#   - Scope: strictly the 5 registered Bash guards (grep-cost-guard, git-guard
-#     via run-with-flags with standard,strict and unset CLAUDE_PLUGIN_ROOT,
-#     heavy-job-admission, whatsapp-guard, shape-rewrite). Always runs the guard
-#     (never skips), so seam heartbeats stay intact.
+#   - Scope: `bin/hov-hooks.js bash-all` plus the 5 legacy registered Bash guards
+#     (grep-cost-guard, git-guard via run-with-flags with standard,strict and
+#     unset CLAUDE_PLUGIN_ROOT, heavy-job-admission, whatsapp-guard, shape-rewrite).
+#     Always runs the guard (never skips), so seam heartbeats stay intact.
 #   - Freshness & atomic generations: `scripts/build-native-hooks.mjs` publishes
 #     each build into an immutable generation directory (`root`, `files`,
 #     `sha256`, `meta.json`, and the executable stamped with pre-compile mtime)
@@ -241,6 +243,12 @@ _hn_try_native() {
   _hn_nsub=
   _hn_ndir=
   case $1 in
+    */bin/hov-hooks.js)
+      if [ $# -eq 2 ] && [ "$2" = bash-all ]; then
+        _hn_nsub=bash-all
+        _hn_ndir=${1%/bin/hov-hooks.js}
+      fi
+      ;;
     */PreToolUse/grep-cost-guard.js)
       [ $# -eq 1 ] && _hn_nsub=grep-cost-guard && _hn_ndir=${1%/PreToolUse/grep-cost-guard.js} ;;
     */PreToolUse/heavy-job-admission.js)
@@ -278,7 +286,7 @@ _hn_try_native() {
     fi
   done <"$_hn_ngen/files"
   [ "$_hn_nok" = 1 ] && [ "$_hn_ncnt" -gt 0 ] || return
-  if [ "$_hn_nsub" = heavy-job-admission ]; then
+  if [ "$_hn_nsub" = heavy-job-admission ] || [ "$_hn_nsub" = bash-all ]; then
     _hn_node=
     set -f
     _hn_nifs=$IFS
@@ -294,9 +302,9 @@ _hn_try_native() {
     done
     IFS=$_hn_nifs
     set +f
-    HOV_HOOKS_DIR=$_hn_ndir HOV_NODE_BIN=${_hn_node:-node} exec "$_hn_nexe" "$_hn_nsub"
+    HOV_HOOKS_DIR=$_hn_nroot HOV_NODE_BIN=${_hn_node:-node} exec "$_hn_nexe" "$_hn_nsub"
   fi
-  HOV_HOOKS_DIR=$_hn_ndir exec "$_hn_nexe" "$_hn_nsub"
+  HOV_HOOKS_DIR=$_hn_nroot exec "$_hn_nexe" "$_hn_nsub"
 }
 _hn_try_native "$@"
 # `set -f`: the unquoted $PATH split below must not glob-expand an entry holding

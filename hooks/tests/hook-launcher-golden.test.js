@@ -66,11 +66,41 @@ function oldForm(command) {
   return command.startsWith(LAUNCHER_PREFIX) ? `node ${command.slice(LAUNCHER_PREFIX.length)}` : command;
 }
 
+const BASH_ALL_KEY = 'bin/hov-hooks.js';
+// Bash-only guards multiplexed into `bin/hov-hooks.js bash-all` in settings.json (#1228).
+const BASH_ALL_MEMBERS = new Set([
+  'run-with-flags:pre:git-guard',
+  'PreToolUse/grep-cost-guard.js',
+  'PreToolUse/heavy-job-admission.js',
+  'PreToolUse/whatsapp-guard.js',
+  'PreToolUse/runner-guard.js',
+  'PreToolUse/pgrep-self-match-guard.js',
+  'PreToolUse/shape-rewrite.js',
+]);
+// Legacy direct-invocation skip-gated guards kept in node-hook for unmerged installs.
+const LEGACY_GATED_KEYS = new Set([
+  'PreToolUse/runner-guard.js',
+  'PreToolUse/pgrep-self-match-guard.js',
+]);
+
 /** Find the registered command for a hook key: a script path, or `run-with-flags:<hookId>`. */
 function commandFor(hooks, key) {
-  const hit = hooks.filter((h) => (key.includes(':') ? h.command.includes(`"${key.slice(key.indexOf(":") + 1)}"`) : h.command.includes(`/${key}"`)));
+  const lookup = BASH_ALL_MEMBERS.has(key) ? BASH_ALL_KEY : key;
+  const hit = hooks.filter((h) => (lookup.includes(':') ? h.command.includes(`"${lookup.slice(lookup.indexOf(":") + 1)}"`) : h.command.includes(`/${lookup}"`)));
   assert.strictEqual(hit.length, 1, `exactly one registered command for ${key}, got ${hit.length}`);
   return hit[0];
+}
+
+/** Command for testing node-hook's per-script stdin/env gates (registered or legacy unmerged). */
+function gateCommandFor(hooks, key) {
+  if (LEGACY_GATED_KEYS.has(key)) {
+    return {
+      event: 'PreToolUse',
+      matcher: 'Bash',
+      command: `${LAUNCHER_PREFIX}"$HOME/.claude/hooks/${key}"`,
+    };
+  }
+  return commandFor(hooks, key);
 }
 
 // ---------------------------------------------------------------------------
@@ -501,7 +531,7 @@ function compareAll({ oldWorld, newWorld }) {
 
 test('seed: every first-party node hook is registered through the launcher, and the launcher is executable', () => {
   const hooks = seedHooks();
-  assert.ok(hooks.length >= 15, `expected the first-party hooks, saw ${hooks.length}`);
+  assert.ok(hooks.length >= 12, `expected the first-party hooks, saw ${hooks.length}`);
   for (const h of hooks) {
     assert.ok(h.command.startsWith(LAUNCHER_PREFIX), `not on the launcher: ${h.command}`);
     assert.ok(!/^node /.test(h.command));
@@ -1403,7 +1433,7 @@ const bgEscapeAll = (s, up = false) => s.split('').map(up ? bgUniUp : bgUni).joi
  */
 function bashGateSection({ hook, label, cases }) {
   const full = cases.map((c) => ({ ...c, env: c.env || {}, hook, raw: c.payload, payload: () => c.payload }));
-  const reg = () => commandFor(seedHooks(), hook);
+  const reg = () => gateCommandFor(seedHooks(), hook);
   const one = (world, command, spec) => {
     const fx = plainFx();
     try { return runOne(world, command, spec, fx); } finally { rmTmp(fx.root); }
@@ -1983,7 +2013,7 @@ function foCompare(mode) {
   const out = [];
   try {
     for (const c of FO_CASES) {
-      const reg = commandFor(hooks, c.key);
+      const reg = gateCommandFor(hooks, c.key);
       const spec = { hook: c.key, env: c.env || {}, payload: mode === 'closed' ? () => '' : c.payload };
       const fxOld = plainFx();
       const fxNew = plainFx();
@@ -2004,7 +2034,7 @@ function foCompare(mode) {
 test('fail open: every gated registration has a case here, and nothing else does', () => {
   const gated = [LG, SGG, RG, AF, PLG, PSG];
   assert.deepStrictEqual([...new Set(FO_CASES.map((c) => c.key))].sort(), [...gated].sort());
-  for (const k of gated) commandFor(seedHooks(), k);
+  for (const k of gated) gateCommandFor(seedHooks(), k);
 });
 
 test('fail open: with fd 0 closed every gated registration answers as its OLD form, node starting once in both', (t) => {
