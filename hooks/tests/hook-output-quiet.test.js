@@ -237,6 +237,16 @@ const ALLOWLIST = [
     reason: 'CLI output (--seed by hand), not a hook entry; the SessionStart path calls seed() and prints nothing',
   },
   {
+    file: 'bin/hov-hooks.js',
+    text: 'process.stdout.write(`hov-hooks 1 (${runtime})\\n`)',
+    reason: 'CLI introspection (--version), not a hook execution; hook dispatch routes through writeHookOutput',
+  },
+  {
+    file: 'bin/hov-hooks.js',
+    text: "process.stdout.write(`${SUBCOMMANDS.join('\\n')}\\n`)",
+    reason: 'CLI introspection (--list), not a hook execution; hook dispatch routes through writeHookOutput',
+  },
+  {
     file: 'lib/utils.js',
     text: 'console.log(JSON.stringify(data))',
     reason: "zero callers today; do NOT delete that helper",
