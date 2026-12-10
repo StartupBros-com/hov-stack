@@ -68,13 +68,13 @@ for spelling in tpl home; do
   [ "$(dupes "$live")" = 0 ] && ok || bad "$spelling: duplicate command strings after the apply"
   [ "$(script_dupes "$live")" = 0 ] && ok || bad "$spelling: one script registered twice after the apply"
   [ "$(nodes "$live")" = 0 ] && ok || bad "$spelling: the apply re-introduced a node-form command"
-  # It left the order alone too: the guards stay behind dcg.
+  # It left the order alone too: the Bash guards stay behind dcg.
   check "$spelling: guard order after dcg must hold" \
     jq -e '[.hooks.PreToolUse[] | select(.matcher | test("Bash")) | .hooks[].command] as $c
            | ($c | map(contains("dcg")) | index(true)) as $d
-           | ($c | map(contains("grep-cost-guard")) | index(true)) as $g
-           | ($c | map(contains("heavy-job-admission")) | index(true)) as $h
-           | $d != null and $g > $d and $h > $g' "$live"
+           | ($c | map(contains("hov-hooks.js") and contains("bash-all")) | index(true)) as $b
+           | ($c | map(contains("peer-loop-guard")) | index(true)) as $p
+           | $d != null and $b > $d and $p > $b' "$live"
 done
 
 # The apply skips launcher registrations when their target is absent.
