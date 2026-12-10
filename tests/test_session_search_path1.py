@@ -371,6 +371,33 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
         self.assertEqual(summary["rebuilt"], 1)
         self.assertEqual(summary["indexed"], 2)
 
+    def test_auto_selects_built_tantivy_index_and_honours_python_rollback(self):
+        fake_xdg = self.root / "xdg"
+        t_dir = fake_xdg / "session-search-tantivy"
+        (t_dir / "backend").mkdir(parents=True)
+        (t_dir / "driver.sqlite3").write_bytes(b"")
+        (t_dir / "backend" / "manifest.json").write_text('{"fmt": "tantivy-1"}', encoding="utf-8")
+
+        fake_bin = self.root / "fake-tantivy"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
+        env = {"XDG_DATA_HOME": str(fake_xdg)}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            S, "find_tantivy_bin", return_value=str(fake_bin)
+        ):
+            self.assertEqual(S.default_index(), str(t_dir))
+            self.assertEqual(S.backend_for_index(str(t_dir)), "tantivy")
+            # Explicit python rollback still points to fmt3.
+            self.assertEqual(S.default_index("python"), str(fake_xdg / "session-search-fmt3"))
+            with mock.patch.dict(os.environ, {"SESSION_SEARCH_BACKEND": "python"}):
+                self.assertEqual(S.default_index(), str(fake_xdg / "session-search-fmt3"))
+        # Without a Tantivy binary on host, stays on fmt3 even if dir exists.
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            S, "find_tantivy_bin", return_value=None
+        ):
+            self.assertEqual(S.default_index(), str(fake_xdg / "session-search-fmt3"))
+
 
 if __name__ == "__main__":
     unittest.main()

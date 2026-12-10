@@ -176,14 +176,38 @@ TANTIVY_BIN = os.path.join(
 )
 
 
+def find_tantivy_bin() -> str | None:
+    """Locate the compiled session-index-tantivy binary, if installed on this host."""
+    candidates = [
+        TANTIVY_BIN,
+        shutil.which("session-index-tantivy"),
+        os.path.join(os.path.expanduser("~"), ".local", "bin", "session-index-tantivy"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def backend_for_index(folder: str) -> str | None:
+    """Inspect `<folder>/backend/manifest.json` to detect a built Tantivy index."""
+    manifest = os.path.join(folder, "backend", "manifest.json")
+    try:
+        with open(manifest, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and data.get("fmt") == "tantivy-1":
+        return "tantivy"
+    return None
+
+
 def resolve_backend(spec: str | None) -> str:
     """Resolve a backend selector ('python', 'tantivy', or a path) to an executable or script path."""
     if not spec or spec == "python":
         return BACKEND_SCRIPT
     if spec == "tantivy":
-        if os.path.isfile(TANTIVY_BIN) and os.access(TANTIVY_BIN, os.X_OK):
-            return TANTIVY_BIN
-        found = shutil.which("session-index-tantivy")
+        found = find_tantivy_bin()
         if found:
             return found
         raise SystemExit(
@@ -964,13 +988,24 @@ class Cursor:
     docs: int
 
 
-def default_index() -> str:
+def default_index(backend_spec: str | None = None) -> str:
     explicit = os.environ.get("SESSION_SEARCH_DIR")
     if explicit:
         return explicit
     base = os.environ.get("XDG_DATA_HOME") or os.path.join(
         os.path.expanduser("~"), ".local", "share"
     )
+    spec = backend_spec if backend_spec is not None else os.environ.get("SESSION_SEARCH_BACKEND")
+    if spec == "python":
+        return os.path.join(base, "session-search-fmt3")
+    if spec == "tantivy":
+        return os.path.join(base, "session-search-tantivy")
+    if spec is None:
+        tantivy_dir = os.path.join(base, "session-search-tantivy")
+        if find_tantivy_bin() is not None and os.path.isfile(
+            os.path.join(tantivy_dir, "driver.sqlite3")
+        ):
+            return tantivy_dir
     return os.path.join(base, "session-search-fmt3")
 
 
@@ -4013,8 +4048,11 @@ def main(argv: list | None = None) -> int:
         return 3
     os.umask(0o077)  # the index holds transcript text; it is private to its owner
     store = args.store or archive.default_store()
-    folder = args.index or default_index()
-    backend = resolve_backend(args.backend or os.environ.get("SESSION_SEARCH_BACKEND"))
+    backend_spec = args.backend or os.environ.get("SESSION_SEARCH_BACKEND")
+    folder = args.index or default_index(backend_spec)
+    if backend_spec is None and backend_for_index(folder) == "tantivy" and find_tantivy_bin() is not None:
+        backend_spec = "tantivy"
+    backend = resolve_backend(backend_spec)
     if args.command == "show":
         return show(
             archive,
