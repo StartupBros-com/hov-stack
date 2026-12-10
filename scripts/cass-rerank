@@ -130,8 +130,13 @@ def cass_search(query, n):
 
 
 def session_search_index_dir():
+    if os.environ.get("SESSION_SEARCH_DIR"):
+        return os.environ["SESSION_SEARCH_DIR"]
     xdg = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
-    return os.environ.get("SESSION_SEARCH_DIR") or os.path.join(xdg, "session-search-fmt3")
+    tantivy_dir = os.path.join(xdg, "session-search-tantivy")
+    if os.path.isfile(os.path.join(tantivy_dir, "driver.sqlite3")):
+        return tantivy_dir
+    return os.path.join(xdg, "session-search-fmt3")
 
 
 def resolve_lexical_backend(choice):
