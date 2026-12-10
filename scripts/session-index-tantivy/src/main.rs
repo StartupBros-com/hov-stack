@@ -11,9 +11,9 @@ use query_parser::{explain_query, glob_matches, lex_query, parse_query, Expr};
 use serde::{Deserialize, Serialize};
 use tantivy::collector::{Collector, SegmentCollector, TopDocs};
 use tantivy::directory::MmapDirectory;
+use tantivy::postings::Postings;
 use tantivy::query::{
-    AllQuery, BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, Occur, PhraseQuery, Query,
-    TermQuery,
+    AllQuery, BooleanQuery, DisjunctionMaxQuery, EmptyQuery, Occur, PhraseQuery, Query, TermQuery,
 };
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, FAST, STORED, STRING,
@@ -21,7 +21,7 @@ use tantivy::schema::{
 use tantivy::store::{Compressor, ZstdCompressor};
 use tantivy::tokenizer::{Token as TantivyToken, TokenStream, Tokenizer};
 use tantivy::{
-    DocAddress, DocId, Index, IndexSettings, ReloadPolicy, Score, Searcher, SegmentOrdinal,
+    DocAddress, DocId, DocSet, Index, IndexSettings, ReloadPolicy, Score, Searcher, SegmentOrdinal,
     SegmentReader, TantivyDocument, Term,
 };
 
@@ -369,10 +369,164 @@ fn wild_max() -> usize {
         .unwrap_or(20_000)
 }
 
-fn use_proximity() -> bool {
-    env::var("SESSION_RANK")
-        .map(|v| v != "bm25")
-        .unwrap_or(true)
+fn env_f64(name: &str, default: f64) -> f64 {
+    env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+#[derive(Clone, Copy)]
+struct ProxConfig {
+    enabled: bool,
+    topn: usize,
+    win: u32,
+    decay: f64,
+    wp: f64,
+    wc: f64,
+    first: bool,
+    bonus: f64,
+    batch0: usize,
+    batch_max: usize,
+    stats: bool,
+}
+
+impl ProxConfig {
+    fn from_env() -> Self {
+        let batch0 = env_usize("SESSION_PROX_BATCH0", 64).max(1);
+        let batch_max = env_usize("SESSION_PROX_BATCH_MAX", 512).max(batch0);
+        Self {
+            enabled: env::var("SESSION_RANK").map(|v| v != "bm25").unwrap_or(true),
+            topn: env_usize("SESSION_PROX_TOPN", 20_000),
+            win: env_f64("SESSION_PROX_W", 32.0).max(1.0) as u32,
+            decay: env_f64("SESSION_PROX_DECAY", 0.15),
+            wp: env_f64("SESSION_PROX_PAIR", 1.0),
+            wc: env_f64("SESSION_PROX_CHAIN", 1.0),
+            first: env::var("SESSION_PROX_MODE")
+                .map(|v| v == "first")
+                .unwrap_or(true),
+            bonus: env_f64("SESSION_PROX_BONUS", 1.0),
+            batch0,
+            batch_max,
+            stats: env::var("SESSION_PROX_STATS")
+                .map(|v| v == "1")
+                .unwrap_or(false),
+        }
+    }
+}
+
+/// Exact port of `session-index-backend.py:plain_shape`: returns deduplicated query words
+/// in query order when the expression is a plain AND of terms, phrases, and negated
+/// terms/phrases with > 1 unique words (skipping a standalone single phrase whose matches
+/// already have evidence 1.0).
+fn plain_shape_words(expr: &Expr) -> Option<Vec<String>> {
+    if matches!(expr, Expr::Phrase(_)) {
+        return None;
+    }
+    let items: &[Expr] = match expr {
+        Expr::And(v) => v.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut words: Vec<String> = Vec::new();
+    for item in items {
+        match item {
+            Expr::Term(w) => {
+                if !words.contains(w) {
+                    words.push(w.clone());
+                }
+            }
+            Expr::Phrase(ws) => {
+                for w in ws {
+                    if !words.contains(w) {
+                        words.push(w.clone());
+                    }
+                }
+            }
+            Expr::Not(inner) if matches!(inner.as_ref(), Expr::Term(_) | Expr::Phrase(_)) => {}
+            _ => return None,
+        }
+    }
+    if words.len() > 1 {
+        Some(words)
+    } else {
+        None
+    }
+}
+
+/// Exact port of `session-index-backend.py:evidence()`: word-order proximity in [0.0, 1.0].
+/// Each `oc[k]` must be sorted ascending token positions for query word `k`.
+fn compute_evidence(oc: &[Vec<u32>], win: u32, decay: f64, wp: f64, wc: f64) -> f64 {
+    let n = oc.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let mut pe = 0.0f64;
+    for k in 0..(n - 1) {
+        let a = &oc[k];
+        let nx = &oc[k + 1];
+        let mut best: Option<u32> = None;
+        let mut j = 0usize;
+        for &p in a {
+            while j < nx.len() && nx[j] <= p {
+                j += 1;
+            }
+            if j == nx.len() {
+                break;
+            }
+            let g = nx[j] - p;
+            if g <= win && best.is_none_or(|b| g < b) {
+                best = Some(g);
+                if g == 1 {
+                    break;
+                }
+            }
+        }
+        if let Some(g) = best {
+            pe += 1.0 / (1.0 + decay * f64::from(g - 1));
+        }
+    }
+    let mut ce = 0.0f64;
+    if n > 2 {
+        let min_span = (n - 1) as u32;
+        let mut best: Option<u32> = None;
+        for &p0 in &oc[0] {
+            let mut cur = p0;
+            let mut ok = true;
+            for occ in &oc[1..] {
+                let idx = occ.partition_point(|&pos| pos <= cur);
+                if idx == occ.len() || occ[idx] - cur > win {
+                    ok = false;
+                    break;
+                }
+                cur = occ[idx];
+            }
+            if ok {
+                let span = cur - p0;
+                if best.is_none_or(|b| span < b) {
+                    best = Some(span);
+                    if span == min_span {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(span) = best {
+            ce = 1.0 / (1.0 + decay * f64::from(span - min_span));
+        }
+    }
+    let den = wp * (n - 1) as f64 + if n > 2 { wc } else { 0.0 };
+    if den > 0.0 {
+        (wp * pe + wc * ce) / den
+    } else {
+        0.0
+    }
 }
 
 /// Expand a wildcard pattern across all segment FST term dictionaries, capped at `cap`.
@@ -443,7 +597,6 @@ struct CompileCtx<'a> {
     text_field: Field,
     wild_cap: usize,
     truncated: bool,
-    proximity: bool,
 }
 
 impl<'a> CompileCtx<'a> {
@@ -505,18 +658,10 @@ impl<'a> CompileCtx<'a> {
             Expr::And(children) => {
                 let mut pos = Vec::new();
                 let mut neg = Vec::new();
-                let mut plain_words = Vec::new();
                 for c in children {
                     match c {
                         Expr::Not(inner) => neg.push(inner.as_ref()),
-                        other => {
-                            if let Expr::Term(w) = other {
-                                if !plain_words.contains(w) {
-                                    plain_words.push(w.clone());
-                                }
-                            }
-                            pos.push(other);
-                        }
+                        other => pos.push(other),
                     }
                 }
                 if pos.is_empty() {
@@ -528,31 +673,6 @@ impl<'a> CompileCtx<'a> {
                 }
                 for n in neg {
                     clauses.push((Occur::MustNot, self.compile(n)?));
-                }
-                // Proximity boost for multi-word AND queries using native Tantivy positions
-                // (no forward-store decompression, evaluated lazily only on docs matching Must).
-                if self.proximity && plain_words.len() >= 2 {
-                    let pair_count = (plain_words.len() - 1).min(6);
-                    for i in 0..pair_count {
-                        let mut pq = PhraseQuery::new_with_offset(vec![
-                            (0, Term::from_field_text(self.text_field, &plain_words[i])),
-                            (
-                                1,
-                                Term::from_field_text(self.text_field, &plain_words[i + 1]),
-                            ),
-                        ]);
-                        pq.set_slop(32);
-                        clauses.push((Occur::Should, Box::new(BoostQuery::new(Box::new(pq), 1.5))));
-                    }
-                    if plain_words.len() >= 2 && plain_words.len() <= 6 {
-                        let terms: Vec<Term> = plain_words
-                            .iter()
-                            .map(|w| Term::from_field_text(self.text_field, w))
-                            .collect();
-                        let mut pq = PhraseQuery::new(terms);
-                        pq.set_slop(32);
-                        clauses.push((Occur::Should, Box::new(BoostQuery::new(Box::new(pq), 2.5))));
-                    }
                 }
                 Ok(Box::new(BooleanQuery::new(clauses)))
             }
@@ -777,6 +897,301 @@ struct CountOutput {
     counts: BTreeMap<String, u64>,
 }
 
+/// Re-rank the top `cfg.topn` BM25 candidates by exact word-order proximity (`compute_evidence`)
+/// read directly from Tantivy's native mmap'd position postings, matching `session-index-backend.py`.
+///
+/// In `SESSION_PROX_MODE=first` (default), evaluates candidates in growing BM25 batches
+/// (`BATCH0` -> `2*step` capped at `BATCH_MAX`) and early-stops as soon as `limit` distinct
+/// groups reach `round(E, 3) == 1.000` (since no later candidate can outrank them).
+fn rerank_proximity(
+    searcher: &Searcher,
+    compiled: &dyn Query,
+    text_field: Field,
+    words: &[String],
+    limit: usize,
+    group_by: &str,
+    cfg: ProxConfig,
+) -> tantivy::Result<Vec<DocAddress>> {
+    if limit == 0 || cfg.topn == 0 {
+        return Ok(Vec::new());
+    }
+    let top = searcher.search(compiled, &TopDocs::with_limit(cfg.topn).order_by_score())?;
+    if top.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let segs = searcher.segment_readers();
+    let n_segs = segs.len();
+    let n_words = words.len();
+    let terms: Vec<Term> = words
+        .iter()
+        .map(|w| Term::from_field_text(text_field, w))
+        .collect();
+
+    let mut invs = Vec::with_capacity(n_segs);
+    let mut term_infos = Vec::with_capacity(n_segs);
+    let mut dfs = vec![0u64; n_words];
+    for seg in segs {
+        let inv = seg.inverted_index(text_field)?;
+        let mut tis = Vec::with_capacity(n_words);
+        for (ti_idx, term) in terms.iter().enumerate() {
+            let ti = inv.get_term_info(term)?;
+            if let Some(ref info) = ti {
+                dfs[ti_idx] += u64::from(info.doc_freq);
+            }
+            tis.push(ti);
+        }
+        invs.push(inv);
+        term_infos.push(tis);
+    }
+
+    let group_field: Option<&'static str> = match group_by {
+        "file" => Some("file"),
+        "session" => Some("session"),
+        _ => None,
+    };
+    let mut seg_cols: Vec<Option<tantivy::columnar::StrColumn>> = Vec::with_capacity(n_segs);
+    if let Some(gf) = group_field {
+        for seg in segs {
+            seg_cols.push(seg.fast_fields().str(gf)?);
+        }
+    }
+
+    let unit: f64 = if cfg.first {
+        0.0
+    } else {
+        let total = searcher.num_docs() as f64;
+        dfs.iter()
+            .map(|&d| {
+                let df = d as f64;
+                (1.0 + (total - df + 0.5) / (df + 0.5)).ln()
+            })
+            .sum()
+    };
+
+    let mut ev_raw = vec![0.0f64; top.len()];
+    let mut ev_milli = vec![0i64; top.len()];
+    let mut pos_bufs: Vec<Vec<u32>> = vec![Vec::new(); n_words];
+    let mut by_seg: Vec<Vec<(DocId, usize)>> = vec![Vec::new(); n_segs];
+
+    let stoppable = cfg.first;
+    let mut early_seen: HashSet<String> = HashSet::new();
+    let mut early_winners: Vec<DocAddress> = Vec::with_capacity(limit.min(top.len()));
+    let mut key_buf = String::new();
+
+    let mut pos = 0usize;
+    let mut step = cfg.batch0;
+    let mut batches = 0usize;
+    let mut evaluated = 0usize;
+    let mut stopped = false;
+
+    while pos < top.len() {
+        let stop = (pos + step).min(top.len());
+        batches += 1;
+        for v in &mut by_seg {
+            v.clear();
+        }
+        for (k, &(_score, addr)) in top.iter().enumerate().take(stop).skip(pos) {
+            by_seg[addr.segment_ord as usize].push((addr.doc_id, k));
+        }
+
+        for (seg_ord, docs) in by_seg.iter_mut().enumerate() {
+            if docs.is_empty() {
+                continue;
+            }
+            docs.sort_unstable_by_key(|&(doc_id, _)| doc_id);
+            let inv = &invs[seg_ord];
+            let mut postings = Vec::with_capacity(n_words);
+            for ti_opt in &term_infos[seg_ord] {
+                let p = match ti_opt {
+                    Some(ti) => Some(
+                        inv.read_postings_from_terminfo(
+                            ti,
+                            IndexRecordOption::WithFreqsAndPositions,
+                        )?,
+                    ),
+                    None => None,
+                };
+                postings.push(p);
+            }
+            for &(doc_id, k) in docs.iter() {
+                for (t, p_opt) in postings.iter_mut().enumerate() {
+                    pos_bufs[t].clear();
+                    if let Some(ref mut p) = p_opt {
+                        let cur = p.doc();
+                        if cur == doc_id || (cur < doc_id && p.seek(doc_id) == doc_id) {
+                            p.positions(&mut pos_bufs[t]);
+                        }
+                    }
+                }
+                let e = compute_evidence(&pos_bufs, cfg.win, cfg.decay, cfg.wp, cfg.wc);
+                ev_raw[k] = e;
+                ev_milli[k] = (e * 1000.0).round() as i64;
+                evaluated += 1;
+            }
+        }
+
+        if stoppable {
+            for (k, &(_score, addr)) in top.iter().enumerate().take(stop).skip(pos) {
+                if ev_milli[k] == 1000 {
+                    if group_field.is_some() {
+                        if let Some(ref col) = seg_cols[addr.segment_ord as usize] {
+                            if let Some(ord) = col.term_ords(addr.doc_id).next() {
+                                key_buf.clear();
+                                if col.ord_to_str(ord, &mut key_buf).is_ok()
+                                    && !early_seen.contains(&key_buf)
+                                {
+                                    early_seen.insert(key_buf.clone());
+                                    early_winners.push(addr);
+                                }
+                            }
+                        }
+                    } else {
+                        early_winners.push(addr);
+                    }
+                    if early_winners.len() >= limit {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            if stopped {
+                break;
+            }
+        }
+
+        pos = stop;
+        step = (step * 2).min(cfg.batch_max);
+    }
+
+    if cfg.stats {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "topn": top.len(),
+                "evaluated": evaluated,
+                "batches": batches,
+                "stopped": stopped,
+            })
+        );
+    }
+
+    if stopped {
+        return Ok(early_winners);
+    }
+
+    let mut order: Vec<usize> = (0..top.len()).collect();
+    if cfg.first {
+        order.sort_unstable_by(|&a, &b| {
+            ev_milli[b]
+                .cmp(&ev_milli[a])
+                .then_with(|| score_cmp(top[b].0, top[a].0))
+                .then_with(|| top[a].1.cmp(&top[b].1))
+        });
+    } else {
+        order.sort_unstable_by(|&a, &b| {
+            let sa = f64::from(top[a].0) + cfg.bonus * unit * ev_raw[a];
+            let sb = f64::from(top[b].0) + cfg.bonus * unit * ev_raw[b];
+            sb.total_cmp(&sa).then_with(|| top[a].1.cmp(&top[b].1))
+        });
+    }
+
+    let mut seen_groups: HashSet<String> = HashSet::new();
+    let mut winners: Vec<DocAddress> = Vec::with_capacity(limit.min(top.len()));
+    for k in order {
+        let addr = top[k].1;
+        if group_field.is_some() {
+            if let Some(ref col) = seg_cols[addr.segment_ord as usize] {
+                if let Some(ord) = col.term_ords(addr.doc_id).next() {
+                    key_buf.clear();
+                    if col.ord_to_str(ord, &mut key_buf).is_ok()
+                        && !seen_groups.contains(&key_buf)
+                    {
+                        seen_groups.insert(key_buf.clone());
+                        winners.push(addr);
+                    }
+                }
+            }
+        } else {
+            winners.push(addr);
+        }
+        if winners.len() >= limit {
+            break;
+        }
+    }
+
+    // Tail fallback if `topn` docs belonged to fewer than `limit` distinct groups.
+    if winners.len() < limit && top.len() == cfg.topn {
+        if let Some(gf) = group_field {
+            let rest = searcher.search(
+                compiled,
+                &GroupTopCollector {
+                    field: gf,
+                    limit,
+                },
+            )?;
+            for (_s, addr) in rest {
+                if let Some(ref col) = seg_cols[addr.segment_ord as usize] {
+                    if let Some(ord) = col.term_ords(addr.doc_id).next() {
+                        key_buf.clear();
+                        if col.ord_to_str(ord, &mut key_buf).is_ok()
+                            && !seen_groups.contains(&key_buf)
+                        {
+                            seen_groups.insert(key_buf.clone());
+                            winners.push(addr);
+                            if winners.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if limit > cfg.topn {
+            let mut seen_addrs: HashSet<DocAddress> = winners.iter().copied().collect();
+            let rest = searcher.search(compiled, &TopDocs::with_limit(limit).order_by_score())?;
+            for (_s, addr) in rest {
+                if seen_addrs.insert(addr) {
+                    winners.push(addr);
+                    if winners.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(winners)
+}
+
+fn emit_hits(
+    searcher: &Searcher,
+    fields: Fields,
+    addrs: impl IntoIterator<Item = DocAddress>,
+    dedup_ids: bool,
+    out: &mut impl Write,
+) -> tantivy::Result<()> {
+    let mut seen_ids = HashSet::new();
+    for addr in addrs {
+        let doc: TantivyDocument = searcher.doc(addr)?;
+        let id = doc.get_first(fields.id).and_then(|v| v.as_str()).unwrap_or("");
+        if dedup_ids && !seen_ids.insert(id.to_string()) {
+            continue;
+        }
+        let session = doc
+            .get_first(fields.session)
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let preview = doc
+            .get_first(fields.preview)
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        serde_json::to_writer(&mut *out, &HitRow { session, id, preview })
+            .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?;
+        out.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
 fn cmd_query(index_dir: &Path, limit: usize, q: &str, group_by: &str) -> tantivy::Result<()> {
     let Some((index, fields)) = open_existing_index(index_dir)? else {
         if group_by == "count" {
@@ -806,7 +1221,6 @@ fn cmd_query(index_dir: &Path, limit: usize, q: &str, group_by: &str) -> tantivy
         text_field: fields.text,
         wild_cap: cap,
         truncated: false,
-        proximity: use_proximity(),
     };
     let compiled = ctx.compile(&expr)?;
     if ctx.truncated {
@@ -814,6 +1228,13 @@ fn cmd_query(index_dir: &Path, limit: usize, q: &str, group_by: &str) -> tantivy
             "wildcard_truncated: a wildcard matched more than {cap} terms; the first {cap} in sorted order were used"
         );
     }
+
+    let prox_cfg = ProxConfig::from_env();
+    let prox_words = if prox_cfg.enabled && group_by != "count" {
+        plain_shape_words(&expr)
+    } else {
+        None
+    };
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
@@ -832,53 +1253,59 @@ fn cmd_query(index_dir: &Path, limit: usize, q: &str, group_by: &str) -> tantivy
             if limit == 0 {
                 return Ok(());
             }
-            let top = searcher.search(&compiled, &TopDocs::with_limit(limit).order_by_score())?;
-            let mut seen_ids = HashSet::new();
-            for (_score, addr) in top {
-                let doc: TantivyDocument = searcher.doc(addr)?;
-                let id = doc.get_first(fields.id).and_then(|v| v.as_str()).unwrap_or("");
-                if !seen_ids.insert(id.to_string()) {
-                    continue;
-                }
-                let session = doc
-                    .get_first(fields.session)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let preview = doc
-                    .get_first(fields.preview)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                serde_json::to_writer(&mut out, &HitRow { session, id, preview })
-                    .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?;
-                out.write_all(b"\n")?;
+            if let Some(ref words) = prox_words {
+                let winners = rerank_proximity(
+                    &searcher,
+                    compiled.as_ref(),
+                    fields.text,
+                    words,
+                    limit,
+                    "doc",
+                    prox_cfg,
+                )?;
+                emit_hits(&searcher, fields, winners, true, &mut out)?;
+            } else {
+                let top = searcher.search(&compiled, &TopDocs::with_limit(limit).order_by_score())?;
+                emit_hits(
+                    &searcher,
+                    fields,
+                    top.into_iter().map(|(_, addr)| addr),
+                    true,
+                    &mut out,
+                )?;
             }
         }
         "file" | "session" => {
             if limit == 0 {
                 return Ok(());
             }
-            let field_name = if group_by == "file" { "file" } else { "session" };
-            let winners = searcher.search(
-                &compiled,
-                &GroupTopCollector {
-                    field: field_name,
+            if let Some(ref words) = prox_words {
+                let winners = rerank_proximity(
+                    &searcher,
+                    compiled.as_ref(),
+                    fields.text,
+                    words,
                     limit,
-                },
-            )?;
-            for (_score, addr) in winners {
-                let doc: TantivyDocument = searcher.doc(addr)?;
-                let id = doc.get_first(fields.id).and_then(|v| v.as_str()).unwrap_or("");
-                let session = doc
-                    .get_first(fields.session)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let preview = doc
-                    .get_first(fields.preview)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                serde_json::to_writer(&mut out, &HitRow { session, id, preview })
-                    .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?;
-                out.write_all(b"\n")?;
+                    group_by,
+                    prox_cfg,
+                )?;
+                emit_hits(&searcher, fields, winners, false, &mut out)?;
+            } else {
+                let field_name = if group_by == "file" { "file" } else { "session" };
+                let winners = searcher.search(
+                    &compiled,
+                    &GroupTopCollector {
+                        field: field_name,
+                        limit,
+                    },
+                )?;
+                emit_hits(
+                    &searcher,
+                    fields,
+                    winners.into_iter().map(|(_, addr)| addr),
+                    false,
+                    &mut out,
+                )?;
             }
         }
         other => {
@@ -1047,7 +1474,6 @@ mod tests {
             text_field: fields.text,
             wild_cap: 100,
             truncated: false,
-            proximity: true,
         };
         let q = ctx.compile(&tree.unwrap()).unwrap();
         let hits = searcher
@@ -1078,7 +1504,6 @@ mod tests {
             text_field: fields2.text,
             wild_cap: 100,
             truncated: false,
-            proximity: true,
         };
         let q2 = ctx2.compile(&parse_query(&lex_query("auth*", true).0).0.unwrap()).unwrap();
         let counts2 = searcher2
@@ -1086,6 +1511,163 @@ mod tests {
             .unwrap();
         assert_eq!(counts2.get(f1), Some(&1));
         assert_eq!(counts2.get(f2), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_evidence_matches_fmt3_math() {
+        // Adjacent 2-word exact match -> 1.0
+        let e = compute_evidence(&[vec![5], vec![6]], 32, 0.15, 1.0, 1.0);
+        assert!((e - 1.0).abs() < 1e-12);
+
+        // Reversed order -> 0.0
+        let e_rev = compute_evidence(&[vec![6], vec![5]], 32, 0.15, 1.0, 1.0);
+        assert_eq!(e_rev, 0.0);
+
+        // Gap of 3 (positions 5 and 8, extra distance 2) -> 1 / (1 + 0.15 * 2) = 1 / 1.3
+        let e_gap = compute_evidence(&[vec![5], vec![8]], 32, 0.15, 1.0, 1.0);
+        assert!((e_gap - 1.0 / 1.3).abs() < 1e-12);
+
+        // Gap > win (33 > 32) -> 0.0
+        let e_far = compute_evidence(&[vec![0], vec![33]], 32, 0.15, 1.0, 1.0);
+        assert_eq!(e_far, 0.0);
+
+        // 3-word exact chain -> pe = 2.0, ce = 1.0, den = 3.0 -> 1.0
+        let e3 = compute_evidence(&[vec![10], vec![11], vec![12]], 32, 0.15, 1.0, 1.0);
+        assert!((e3 - 1.0).abs() < 1e-12);
+
+        // 3-word partial pair only (w0->w1 adjacent, w2 precedes both) -> pe = 1.0, ce = 0.0 -> 1/3
+        let e3p = compute_evidence(&[vec![10], vec![11], vec![2]], 32, 0.15, 1.0, 1.0);
+        assert!((e3p - 1.0 / 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn proximity_first_beats_high_tf_scattered_doc() {
+        let dir = tmp_dir("prox");
+        let idx_dir = dir.join("idx");
+        let docs = dir.join("docs.jsonl");
+        let gap50 = "noise ".repeat(50);
+        let f_noisy = "codex/noisy.jsonl";
+        let f_exact = "codex/exact.jsonl";
+        let f_near = "codex/near.jsonl";
+        let lines = [
+            // High BM25 (repeats all words many times) but never in order within 32 tokens
+            serde_json::json!({
+                "id": format!("{f_noisy}:1:0"),
+                "session": "s-noisy",
+                "file": f_noisy,
+                "text": format!("adapter adapter adapter {gap50} voice voice voice {gap50} lora lora lora")
+            }),
+            // Medium BM25, words in order with small gaps (gap=2 each)
+            serde_json::json!({
+                "id": format!("{f_near}:1:0"),
+                "session": "s-near",
+                "file": f_near,
+                "text": format!("{gap50} lora x voice x adapter {gap50}")
+            }),
+            // Lowest BM25 (padded doc, single occurrence) but exact adjacent phrase
+            serde_json::json!({
+                "id": format!("{f_exact}:1:0"),
+                "session": "s-exact",
+                "file": f_exact,
+                "text": format!("{gap50} lora voice adapter {gap50}")
+            }),
+        ];
+        fs::write(
+            &docs,
+            lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+        )
+        .unwrap();
+
+        cmd_ingest(&docs, &idx_dir).unwrap();
+        let (index, fields) = open_existing_index(&idx_dir).unwrap().unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+
+        let (toks, _) = lex_query("lora voice adapter", true);
+        let expr = parse_query(&toks).0.unwrap();
+        let words = plain_shape_words(&expr).unwrap();
+        assert_eq!(words, vec!["lora", "voice", "adapter"]);
+
+        let mut ctx = CompileCtx {
+            searcher: &searcher,
+            text_field: fields.text,
+            wild_cap: 100,
+            truncated: false,
+        };
+        let compiled = ctx.compile(&expr).unwrap();
+
+        // BM25 puts noisy high-TF doc above the padded exact doc
+        let bm25_hits = searcher
+            .search(&compiled, &GroupTopCollector { field: "file", limit: 10 })
+            .unwrap();
+        let bm25_ids: Vec<String> = bm25_hits
+            .iter()
+            .map(|&(_, a)| {
+                let d: TantivyDocument = searcher.doc(a).unwrap();
+                d.get_first(fields.id).unwrap().as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(bm25_ids[0], format!("{f_noisy}:1:0"));
+
+        // Proximity-first puts exact (E=1.0) first, near (0 < E < 1) second, scattered (E=0) last
+        let cfg = ProxConfig {
+            enabled: true,
+            topn: 20_000,
+            win: 32,
+            decay: 0.15,
+            wp: 1.0,
+            wc: 1.0,
+            first: true,
+            bonus: 1.0,
+            batch0: 1,
+            batch_max: 4,
+            stats: false,
+        };
+        let prox_addrs = rerank_proximity(
+            &searcher,
+            compiled.as_ref(),
+            fields.text,
+            &words,
+            10,
+            "file",
+            cfg,
+        )
+        .unwrap();
+        let prox_ids: Vec<String> = prox_addrs
+            .iter()
+            .map(|&a| {
+                let d: TantivyDocument = searcher.doc(a).unwrap();
+                d.get_first(fields.id).unwrap().as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(
+            prox_ids,
+            vec![
+                format!("{f_exact}:1:0"),
+                format!("{f_near}:1:0"),
+                format!("{f_noisy}:1:0"),
+            ]
+        );
+
+        // Early-stop with limit=1 must return the exact same #1 winner
+        let early1 = rerank_proximity(
+            &searcher,
+            compiled.as_ref(),
+            fields.text,
+            &words,
+            1,
+            "file",
+            cfg,
+        )
+        .unwrap();
+        assert_eq!(early1.len(), 1);
+        let d0: TantivyDocument = searcher.doc(early1[0]).unwrap();
+        assert_eq!(
+            d0.get_first(fields.id).unwrap().as_str().unwrap(),
+            format!("{f_exact}:1:0")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
