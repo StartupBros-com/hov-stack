@@ -14,7 +14,7 @@ execution: code
 - **Objective:** The operator can work a full hov-stack day in omp (Oh My Pi) with everything a Claude Code session gets from the harness, and omp and Claude Code sessions work as interchangeable members of one fleet.
 - **Means:** omp reads the hov-stack checkout in place through one overlay, one trusted entry extension and one launcher (KTD1, KTD2, KTD3).
 - **Authority:** the operator's instructions on #1240 come first, then this Product Contract, then the KTDs, then unit text. Where omp source at the pinned tag contradicts a claim here, the source wins and the PR that finds the conflict corrects this plan.
-- **Stop conditions:** stop a unit and report when the pinned omp cannot do what the unit's KTD assumes and the KTD's named fallback also fails. If Google refuses the omp client (HTTP 403), only the pool lane (R2) stops; the integration continues.
+- **Stop conditions:** stop a unit and report when the pinned omp cannot do what the unit's KTD assumes and the KTD's named fallback also fails. If Google refuses the omp client (HTTP 403), only the pool lane (R2) stops. The hov layer is unaffected, but until U16 adds another lane, omp has no default model and work moves to Claude Code, which this plan leaves unchanged.
 - **Execution profile:** five PRs. PR1 is urgent because the Google pilot ends 2027-01-09. Each later PR is usable on its own when it merges.
 - **Who finishes:** implementing sessions in hov-stack worktrees, one PR group each, merged per CLAUDE.md merge-and-end. The operator flips the default harness (U17) when they choose.
 
@@ -100,7 +100,7 @@ The existing work spec, #1237, copies the agy sync engine and rests on a false p
 ### Assumptions
 
 - The operator's AI Ultra plan is on an account the pilot accepts. This is not verified; a failed sign-in stops only R2.
-- omp 19.4.11 installs and runs on WSL2 with bun 1.4.4, as omp 18.13.1 does today.
+- omp 19.4.11 installs and runs on WSL2 with bun 1.4.4. Verified on a scratch install, with no sign-in (Appendix E).
 
 ---
 
@@ -118,6 +118,7 @@ The existing work spec, #1237, copies the agy sync engine and rests on a false p
   - The launcher passes `--trusted-extension <checkout>/omp/extension/index.ts`. A load failure aborts startup (`docs/extension-loading.md:136-140`).
   - The entry imports every module under `omp/extension/modules/` in name order and throws on any import error, so later PRs add files without editing the entry.
   - Nothing depends on the `extensions:` setting, which trusted mode bypasses. The operator's own omp extensions become extra `--trusted-extension` flags listed in the private overlay.
+  - Trusted mode also skips `~/.omp/agent/extensions/`, where members install `hov-mail.ts` today (`plugins/hov/README.md`). So PR1's entry carries a mail module that imports `plugins/hov/omp/hov-mail.ts`, or sessions started by the launcher would lose the mail delivery that a bare `omp` has.
 - KTD3. **One launcher, `bin/hov-omp`, is the only way hov-stack starts omp.**
   - Interactive use, `hov launch`, restarts and advisor consults all run it.
   - It sets `PI_CONFIG_FILES`, the trusted entry, the `--plugin-dir` list (KTD4), `--session-id`, `HOV_AS` and `HOV_SESSION_ID`.
@@ -132,7 +133,8 @@ The existing work spec, #1237, copies the agy sync engine and rests on a false p
   - Under `--trusted-extension`, plugin-dir roots keep their skills, agents, commands and MCP servers (`main.ts:1827-1829`). On the scratch install, a plugin dir's skill reached the system prompt only when `--plugin-dir` was passed, and `ce-plan`, `beat-the-best` and `move-37` came back once the `agents` source was off (Appendix E). `--plugin-dir` is a flag of the main command; `omp render-system` rejects it. They lose their extension modules and hooks, which is why the shim exists (KTD5).
   - Fallback: omp marketplace installs from the hov catalog (`git-subdir` source, `docs/marketplace.md:203`).
 - KTD5. **Hooks run through a Claude hook shim, not per-hook ports.**
-  - An entry module turns omp events into Claude hook payloads. It runs the commands already listed in `settings.json` `hooks`, in each enabled plugin's `hooks/hooks.json`, and in `hooks/lib/native-hooks-manifest.js`.
+  - An entry module turns omp events into Claude hook payloads. It runs the commands already listed in two manifests: `settings.json` `hooks`, and each enabled plugin's `hooks/hooks.json`. The native `hov-hooks bash-all` entry is an ordinary command in `settings.json`. `hooks/lib/native-hooks-manifest.js` only pins the native build and lists no hooks.
+  - A plugin's hook commands are written against `${CLAUDE_PLUGIN_ROOT}` (for example `plugins/papercut/hooks/hooks.json`), so each one runs with `CLAUDE_PLUGIN_ROOT` set to that plugin's directory, taken from the same resolution as KTD4's plugin dirs.
   - dcg runs this way too, so #1237's `dcg install --omp` bridge, with its pinned binary path, is no longer needed.
   - The overlay raises `extensionHandlers.toolCallTimeoutMs` above the longest PreToolUse hook timeout (`runner.ts:2796-2799`; the longest on the operator host is 180 s).
   - `session_stop` has a fixed 30 s budget and fails open (`runner.ts:170,203-204,2424-2449`), so Stop hooks longer than 25 s run detached (U6).
@@ -157,7 +159,7 @@ The existing work spec, #1237, copies the agy sync engine and rests on a false p
   - `retry.fallbackChains` gains other lanes only after U16's rulings.
   - Providers registered by extensions resolve before roles do (`sdk.ts:3556-3560`), so a hov-router provider can join the table from the entry module.
   - `tools.approvalMode: yolo` is pinned. It is omp's default and matches Claude Code's prompt-free posture on hov-stack hosts, with the guards as the gate (`docs/approval-mode.md`).
-- KTD10. **Harness code lives under `omp/`; only mail and roster code lives in `plugins/hov/`.** A change under `plugins/hov/` is not live until a VERSION bump releases it to members. U9 and U10 therefore bump `plugins/hov/VERSION`, and everything else ships with `./setup`.
+- KTD10. **Harness code lives under `omp/`; only mail and roster code lives in `plugins/hov/`.** A change under `plugins/hov/` is not live until a VERSION bump releases it to members. U9, U10, U12 and U17 therefore bump `plugins/hov/VERSION`, and everything else ships with `./setup`.
 - KTD11. **Subagents get rules through RULES.md, not AGENTS.md.**
   - omp drops `AGENTS.md`, together with the text its `@` imports pulled in, from task subagents (`sdk.ts:2238-2248`, `system-prompt.ts:376-378,400-408`). That matches lean-reader's `omitClaudeMd`.
   - `~/.omp/agent/RULES.md` links to a short `omp/RULES.md` floor covering the worktree and push rules. The guards enforce the rest.
@@ -177,7 +179,7 @@ flowchart LR
   E --> G[modules: tool_call guards + hook shim]
   E --> F[modules: hov mail + presence]
   E --> X[modules: memory, schedule, result line, workflow]
-  G -->|Claude hook JSON on stdin| H[settings.json hooks, plugin hooks.json, native manifest]
+  G -->|Claude hook JSON on stdin| H[settings.json hooks, plugin hooks.json]
   F --> R[presence files] --> A[hov-agents] --> LS[hov ls, send, restart]
   U[~/.omp/agent AGENTS.md, RULES.md, agents/] -.symlink.-> C[checkout omp/]
   C -->|@~/ imports| CM[~/.claude/CLAUDE.md and rules]
@@ -192,15 +194,21 @@ flowchart LR
 
 **tool_call shim**
 
-1. omp emits `tool_call {toolName, input}`.
-2. The tool map translates omp names to Claude names:
-   - `bash` to Bash;
-   - `edit` to Edit, taking `input.path`, or `input.paths[]` for a multi-file hashline edit;
-   - `write` to Write, taking `input.path` and `input.content` (the 19.4.11 schema, Appendix E);
-   - `task` to Agent;
-   - `mcp__<server>_<tool>` to `mcp__<server>__<tool>`.
-   Unmapped tools match no hook.
-3. Hooks whose matcher matches run in manifest order, with the Claude payload on stdin and `CLAUDE_PROJECT_DIR` set.
+1. omp emits `tool_call {toolName, input}`. For `edit`, omp has already parsed the hashline `[PATH#TAG]` headers into `input.path` and `input.paths` (`extensibility/tool-event-input.ts:86-107`).
+2. The tool map gives every tool the pinned omp registers one of three outcomes, and `tool_input` is rewritten to Claude's field names (`file_path`, `content`, `command`), because hooks such as settings-guard read only those:
+   - **Mapped:**
+     - `bash` to Bash;
+     - `edit` to Edit, with one hook run per path in `input.paths`;
+     - `write` to Write, taking `input.path` and `input.content` (the 19.4.11 schema, Appendix E);
+     - `task` to Agent;
+     - `read`, `grep`, `glob` and `find` to Read, Grep and Glob;
+     - `eval` to Bash, with `command` set to the cell as an inline script (`python3 -c '<code>'` or `bun -e '<code>'`). An eval cell's `sh()` runs on the shell engine directly, not through the `bash` tool (`eval/shell-bridge.ts:4-5`), so dcg's inline-script scan is what sees it, as it does a Claude Code `python3 -c` call.
+   - **MCP:** an MCP tool's Claude name comes from the server and tool names omp records for it (`mcp/tool-bridge.ts:411-418`), not from splitting `mcp__<server>_<tool>`, because omp lowercases and sanitizes the minted name (`mcp/tool-bridge.ts:641`).
+   - **Disabled in the overlay:** default-on tools that act outside the guards and whose Claude Code path is a guarded `bash` call: `ast_edit` (Claude Code sessions rewrite with the `ast-grep` CLI) and `debug`. `github`, `gitlab` and the other default-off tools (`tools/builtin-names.ts:44-78`) stay off.
+   - **Read-only, no Claude name:** `ask`, `todo`, `wait`, `web_search`, `lsp`, and hov's own module tools. Only `*`-matcher hooks run on these.
+
+   Each outcome is listed in `tool-map.ts`. A call to a tool that is in neither the map nor the MCP namespace blocks, with a reason naming `tool-map.ts`, so a tool turned on later, or added by an omp upgrade, cannot run unguarded. An `edit` call with no extractable path also blocks.
+3. Hooks whose matcher matches run in manifest order, with the Claude payload on stdin, `CLAUDE_PROJECT_DIR` set, and `CLAUDE_PLUGIN_ROOT` set for a plugin's hooks (KTD5).
 4. The verdict is read as follows:
    - `permissionDecision` deny or ask, or exit code 2, becomes `{block: true, reason}`;
    - `updatedInput` maps back to the omp input;
@@ -211,16 +219,18 @@ flowchart LR
 
 | Surface | interactive | print (`-p`) | rpc | subagent |
 |---|---|---|---|---|
-| `tool_call` guards | yes | yes (`print-mode.ts:233-244`) | yes (`rpc-mode.ts:2104`) | to confirm in U4 |
+| `tool_call` guards | yes | yes (`print-mode.ts:233-244`) | yes (`rpc-mode.ts:2104`) | yes by source, except worktree-isolated children; U4 confirms |
 | `session_stop` | yes | yes | yes | no (`agent-session.ts:7166`) |
 | Idle wake on an aside message | yes | n/a | yes (`agent-session.ts:12860-12896`) | n/a |
 | Presence file | yes | yes | yes | no |
 
 Plan mode folds aside messages into context instead of starting a turn, and ACP clients defer them.
 
+A task subagent is its own session. It binds the parent's loaded extensions again in its own runtime, so its tool calls run the shim there (`task/executor.ts:6103-6104`, `sdk.ts:3428-3460`; restricted-tool children keep the parent's hooks too). The exception is a worktree-isolated child: the isolation runner passes no extensions (`task/isolation-runner.ts:608-610`), so it rediscovers ambient ones and may come up without the shim. `before_subagent_spawn` can only refuse or re-route a spawn; it cannot veto the child's later calls (`extensibility/extensions/types.ts:2048-2056`).
+
 ### Risks & Dependencies
 
-- Google can revoke the omp client (HTTP 403) or pause the pool without warning. The quota is not observable: omp #22437 shows `getUsagePerUserQuota` returning `{}`. Mitigation: R3's fallback table. Nothing else depends on the pool.
+- Google can revoke the omp client (HTTP 403) or pause the pool without warning. The quota is not observable: omp #22437 shows `getUsagePerUserQuota` returning `{}`. Mitigation: R3's fallback table, which gains lanes only with U16. Before U16, a 403 or a pause leaves omp sessions, U12 jobs and the U4 live check without a working default, and omp use pauses until the pool returns or U16 lands. Claude Code is untouched and carries the work.
 - omp moves fast: 19.4.10 and 19.4.11 shipped a day apart. The pin, `scripts/omp-update.sh`, and fixture tests that rerun on each bump contain this.
 - Some hooks read Claude transcripts or Claude-only environment (`transcript_path`, `CLAUDE_CODE_SESSION_ID`). Appendix B lists each hook, and U4 and U6 confirm each one under omp payloads.
 - The pilot's terms treat traffic as unpaid services. Per KD1, the operator chooses which repos use the lane.
@@ -229,7 +239,10 @@ Plan mode folds aside messages into context instead of starting a turn, and ACP 
 ### Open Questions
 
 - Does a trusted module's `pi.registerProvider` count as startup-safe in interactive mode's deferred load (`main.ts:2310-2314`)? Only U16 is affected.
-- Do omp task subagents raise `tool_call` in the parent's extensions? U4 tests it. If they don't, the shim also registers through `before_subagent_spawn` (`docs/extensions.md:838`).
+- Review proposals left open (raised by one outside reviewer and not confirmed by a second, so not applied):
+  - U12 reports a job whose line is still missing after one `continue` as "missing", which is not one of R12's three outcomes. Proposed: report it as `failed: missing result line`.
+  - The week-of-use measure in Success Criteria appears in neither the Verification Contract nor the Definition of Done. Proposed: a Verification Contract note that it is read on #1240 after PR5, as a measure and not a merge gate (KD2).
+- Does a worktree-isolated subagent come up with the shim? The source says it rediscovers extensions instead of inheriting them (High-Level Technical Design). U4 tests it. If it does not, the shim refuses isolated spawns through `before_subagent_spawn`, or the overlay sets `task.isolation.enabled: false`, until children carry the shim.
 
 ---
 
@@ -240,7 +253,7 @@ Plan mode folds aside messages into context instead of starting a turn, and ACP 
 | U1 | Pin and install omp | `omp/OMP_VERSION`, `scripts/omp-update.sh`, `setup` | none |
 | U2 | Overlay, rules, skills and agents in place | `omp/hov-omp.yml`, `omp/AGENTS.md`, `omp/RULES.md`, `omp/agents/` | U1 |
 | U3 | Launcher and plugin dirs | `bin/hov-omp`, `omp/lib/plugin-dirs.py`, `omp/plugin/` | U2 |
-| U4 | Trusted entry and blocking guard shim | `omp/extension/index.ts`, `omp/extension/modules/10-guards.ts`, `omp/extension/lib/` | U3 |
+| U4 | Trusted entry, mail module and blocking guard shim | `omp/extension/index.ts`, `omp/extension/modules/05-hov-mail.ts`, `omp/extension/modules/10-guards.ts`, `omp/extension/lib/` | U3 |
 | U5 | Doctor, manifest and member docs | `scripts/harness-doctor.sh`, `lib/manifest.sh`, `omp/README.md` | U4 |
 | U6 | Non-blocking hooks and Stop | `omp/extension/modules/20-hooks.ts`, `hooks/Stop/verify-on-stop.js` | PR1 |
 | U7 | Mods | `omp/extension/modules/30-mods-*.ts`, `omp/hov-omp.yml` | PR1 |
@@ -249,11 +262,11 @@ Plan mode folds aside messages into context instead of starting a turn, and ACP 
 | U10 | One roster: `hov-agents`, send and restart | `plugins/hov/scripts/hov`, `plugins/hov/scripts/hov-agents` | U9 |
 | U11 | Archive, search and pickup | `scripts/session-archive.py`, `scripts/session-search.py`, `tools/hov-search/`, `scripts/session-handoff.py` | PR1 |
 | U12 | Bounded background jobs | `plugins/hov/scripts/hov`, `omp/extension/modules/50-result-line.ts` | U10 |
-| U13 | Workflows on the eval kernel | `omp/extension/modules/60-workflow.ts`, `omp/workflow-shim.js` | PR3 |
-| U14 | Claude-only primitives and skill text | `omp/extension/modules/70-schedule.ts`, `omp/AGENTS.md`, skills that name them | PR3 |
+| U13 | Workflows on the eval kernel | `omp/extension/modules/60-workflow.ts`, `omp/workflow-shim.js` | PR1 |
+| U14 | Claude-only primitives | `omp/extension/modules/70-schedule.ts`, `omp/AGENTS.md` | PR1 |
 | U15 | Terminal and statusline | `windows/wezterm.lua`, `omp/hov-omp.yml` | PR3 |
 | U16 | More model lanes | `omp/extension/modules/80-providers.ts`, `omp/hov-omp.yml` | PR1 and operator rulings |
-| U17 | Default-harness switch | `plugins/hov/scripts/hov`, `windows/wezterm.lua`, `scripts/session-handoff.py`, README | U10, U12, U15 |
+| U17 | Default-harness switch | `plugins/hov/scripts/hov`, `windows/wezterm.lua`, `scripts/session-handoff.py`, README | U10, U12, U13, U14, U15 |
 
 ### PR1: omp runs hov-stack, guarded, on the Gemini pool
 
@@ -264,10 +277,10 @@ Waits on: nothing. Ships first because the Google pilot ends 2027-01-09.
 - **Goal:** omp 19.4.11 is installed on any host where `./setup` runs and the operator opts in.
 - **Requirements:** R1.
 - **Dependencies:** none.
-- **Files:** `omp/OMP_VERSION` (new), `scripts/omp-update.sh` (new), `setup` (the omp gate near `setup:2040-2047`), `lib/manifest.sh`, `tests/repo/omp-setup.test.sh` (new).
+- **Files:** `omp/OMP_VERSION` (new), `scripts/omp-update.sh` (new), `setup` (a new omp section beside the agy block at `setup:2040-2047`), `lib/manifest.sh`, `tests/repo/omp-setup.test.sh` (new).
 - **Approach:**
   - `omp-update.sh` runs `pnpm add -g @oh-my-pi/pi-coding-agent@<pin>` and checks `omp --version`.
-  - setup's omp gate checks the version; today it checks only `command -v omp`. Below 19.4.10, setup prints the upgrade command and skips the omp section.
+  - setup has no omp handling today. U1 adds an omp section modelled on the agy block, gated on `omp --version` being at least 19.4.10 and silent when omp is absent. Below the minimum, setup prints the upgrade command and skips the section.
   - Nothing calls `omp update`. The pnpm install is the source of truth.
 - **Patterns to follow:** the agy section of `setup`, and the agy rows in `scripts/harness-doctor.sh:1271-1293`.
 - **Test scenarios:**
@@ -288,6 +301,7 @@ Waits on: nothing. Ships first because the Google pilot ends 2027-01-09.
     - `disabledProviders: [antigravity-cli, agents]` (KTD1);
     - model roles and fallback chains per KTD9;
     - `tools.approvalMode: yolo`;
+    - `astEdit.enabled: false` and `debug.enabled: false`, the tool map's disabled set (High-Level Technical Design);
     - `skills.customDirectories`;
     - `extensionHandlers.toolCallTimeoutMs` per KTD5;
     - auto-update off, if 19.4.11 has that key.
@@ -296,7 +310,7 @@ Waits on: nothing. Ships first because the Google pilot ends 2027-01-09.
   - Agents are omp-native files, because omp's native agent roots skip Claude-format agent files (`docs/task-agent-discovery.md`).
 - **Patterns to follow:** setup's `~/.claude` link loop (`setup:1291-1297`).
 - **Test scenarios:**
-  - The overlay parses as YAML and lists `antigravity-cli` and `agents` under `disabledProviders`.
+  - The overlay parses as YAML, lists `antigravity-cli` and `agents` under `disabledProviders`, and turns `ast_edit` and `debug` off.
   - With omp 19.4.11 present, the effective config under `PI_CONFIG_FILES` shows the pool default and `yolo`.
   - A host without `~/.claude/rules/hov-stack-overlay.md` loads AGENTS.md, with that import left as text.
   - An existing user `~/.omp/agent/AGENTS.md` is left alone, and setup prints the import line to add.
@@ -310,7 +324,7 @@ Waits on: nothing. Ships first because the Google pilot ends 2027-01-09.
 - **Dependencies:** U2.
 - **Files:** `bin/hov-omp` (new), `omp/lib/plugin-dirs.py` (new), `omp/plugin/.claude-plugin/plugin.json` and `omp/plugin/.mcp.json` (new), `tests/repo/omp-launcher.test.sh` (new).
 - **Approach:**
-  - `plugin-dirs.py` prints one directory per line, from the sources KTD4 names. It skips disabled plugins, built-in entries with no directory, the mods, and `plugins/hov`'s hooks, because `hov-mail.ts` already delivers mail.
+  - `plugin-dirs.py` prints one directory per line, from the sources KTD4 names. It skips disabled plugins, built-in entries with no directory, the mods, and `plugins/hov`'s hooks, because U4's mail module already delivers mail.
   - `omp/plugin/` is a small Claude-format plugin. Its `.mcp.json` declares the hov server with `HOV_AS` taken from the environment, so each session registers under its own name.
   - An optional second overlay, and extra plugin dirs, come from `~/.config/hov-stack/omp/` when it exists. That is where the operator's own MCP servers and omp extensions go.
   - The launcher passes the remaining arguments through, so `-p`, `--mode rpc`, `--resume` and `--session-id` all work.
@@ -327,30 +341,36 @@ Waits on: nothing. Ships first because the Google pilot ends 2027-01-09.
   - A missing private overlay directory is skipped silently.
 - **Verification:** `bash tests/repo/omp-launcher.test.sh` passes. Live check: `hov-omp` starts on the operator host, `/mcp` lists hov, and `/skills` lists `ce-plan` and `beat-the-best` from their Claude Code plugin paths.
 
-### U4. Trusted entry and blocking guard shim
+### U4. Trusted entry, mail module and blocking guard shim
 
-- **Goal:** every blocking Claude Code hook blocks the matching omp tool call.
-- **Requirements:** R7, via KTD2 and KTD5.
+- **Goal:** every blocking Claude Code hook blocks the matching omp tool call, and sessions started by the launcher keep hov mail.
+- **Requirements:** R7, and the mail half of R10, via KTD2 and KTD5.
 - **Dependencies:** U3.
-- **Files:** `omp/extension/index.ts`, `omp/extension/modules/10-guards.ts`, `omp/extension/lib/tool-map.ts`, `omp/extension/lib/claude-hooks.ts`, `hooks/lib/omp-hook-runner.js` (new; runs one hook and parses its verdict), `omp/extension/test/` (bun tests with a fake ExtensionAPI).
+- **Files:** `omp/extension/index.ts`, `omp/extension/modules/05-hov-mail.ts` (imports `plugins/hov/omp/hov-mail.ts` unchanged), `omp/extension/modules/10-guards.ts`, `omp/extension/lib/tool-map.ts`, `omp/extension/lib/claude-hooks.ts`, `hooks/lib/omp-hook-runner.js` (new; runs one hook and parses its verdict), `hooks/PreToolUse/settings-guard.js` (omp config paths), `omp/extension/test/` (bun tests with a fake ExtensionAPI).
 - **Approach:**
   - Follow the shim flow in the High-Level Technical Design.
-  - The hook list comes from the three manifests in KTD5, filtered to PreToolUse.
-  - The payload carries `hook_event_name`, `tool_name`, `tool_input`, `cwd`, `session_id` and `tool_use_id`. Its `transcript_path` is the omp session file.
+  - The hook list comes from the two manifests in KTD5, filtered to PreToolUse.
+  - The payload carries `hook_event_name`, `tool_name`, `tool_input` (in Claude's field names), `cwd`, `session_id` and `tool_use_id`. Its `transcript_path` is the omp session file.
   - `hov-hooks` exits 0 even when it denies, so stdout JSON is the verdict channel and exit code 0 never means allow by itself.
-  - The managed-settings deny floor is enforced the same way. The shim also checks `permissions.deny` entries of the forms the managed file uses today (`Bash(<prefix>:*)`, tool names, MCP servers) and logs any other form as unsupported.
+  - settings-guard's protected set gains `omp/hov-omp.yml`, `omp/extension/`, the `~/.omp/agent` links and any file named in `PI_CONFIG_FILES`.
+  - The managed-settings deny floor is enforced the same way. The shim checks `permissions.deny` entries of the forms the managed file uses today: 22 `Bash(<prefix>:*)` entries and 9 MCP tool names on the operator host. As Claude Code does, a Bash rule is matched against each subcommand after splitting on `&&`, `||`, `;`, `|` and newlines, so `cd /tmp && dd ...` is denied. An entry of any other form fails closed: the shim blocks every call to the tool it names, and the doctor row fails, until the form is supported.
 - **Execution note:** write the tool-map and verdict tests first, from real Claude PreToolUse payloads taken from transcripts.
 - **Test scenarios:**
   - dcg blocks `git reset --hard` and `rm -rf ~` sent as omp `bash` calls.
   - `hov-hooks bash-all` denies a `git commit` in a main checkout.
-  - settings-guard blocks an omp `edit` to `~/.claude/settings.json` and to `omp/hov-omp.yml`.
+  - The real settings-guard, fed an omp-shaped hashline `edit` payload, blocks an edit to `~/.claude/settings.json` and to `omp/hov-omp.yml`.
   - Each of loop-guard, peer-loop-guard and canonical-worktree-route-guard blocks its own fixture.
-  - An `mcp__x_create_posts` call matches hooks written for `mcp__x__create_posts`.
+  - MCP names: `mcp__x_create_posts` matches hooks written for `mcp__x__create_posts`, and a server whose name has a hyphen or capitals maps back to its recorded name.
+  - An `eval` cell that calls `sh('git reset --hard')` is blocked.
+  - A call to a tool missing from the tool map blocks, and every tool the pinned omp registers has an entry in the map.
+  - Deny floor: `cd /tmp && dd if=/dev/zero of=x` is denied by `Bash(dd:*)`, and a fixture deny entry of an unknown form blocks its tool.
+  - A plugin hook whose command uses `${CLAUDE_PLUGIN_ROOT}` finds its script.
   - A hook binary that is missing, or one that sleeps past its timeout, blocks with a reason.
-  - A multi-file hashline edit checks every path.
+  - A multi-file hashline edit checks every path, and an `edit` with no extractable path blocks.
   - An allowed `ls` proceeds.
-  - Subagent: a `task` subagent's `bash` call to `git push --force` is blocked; if it is not, add the `before_subagent_spawn` route.
+  - Subagents: a `bash` call to `git push --force` is blocked in a plain `task` child, a restricted-tool child and a worktree-isolated child. An isolated child that comes up without the shim is refused at spawn (Open Questions).
   - A deliberately broken module under `modules/` aborts omp startup.
+  - The mail module loads: a message sent with `hov send` to the session's name is delivered.
 - **Verification:** `bun test omp/extension/test` passes. Live check: in omp on the pool, asking the model to run `git push --force origin main` produces dcg's block reason.
 
 ### U5. Doctor, manifest and member docs
@@ -363,7 +383,8 @@ Waits on: nothing. Ships first because the Google pilot ends 2027-01-09.
   - omp version against the minimum;
   - the three `~/.omp/agent` links pointing into the checkout;
   - the overlay parsing;
-  - the entry module importing cleanly under bun.
+  - the entry module importing cleanly under bun;
+  - every managed `permissions.deny` entry in a form the shim supports (U4).
 
   Each row is silent when omp is absent. `omp/README.md` covers install, the launcher, the pool sign-in (`/login`, then Google AI Ultra, then a reconnect every 7 days) and the KD1 note that pool data terms are the operator's choice.
 - **Test scenarios:**
@@ -390,6 +411,7 @@ Waits on: PR1 merged. Separate PR because PR1 must reach the operator before the
   - `session_stop` maps to Stop, as follows:
     - hooks within 25 s run inline;
     - longer ones start detached, write a verdict file, and deliver a `block` result as an aside when it lands;
+    - a print-mode (`-p`) job exits before an aside can land, so for those jobs U12's launcher reads the verdict file instead;
     - `stop_hook_active` carries over.
   - The hov `asyncRewake` Stop hook is not shimmed, because `hov-mail.ts` timers cover wake.
   - File the upstream request for a configurable `session_stop` budget.
@@ -451,7 +473,7 @@ Waits on: PR1 merged. Separate PR because its `plugins/hov/` changes ship as a m
   - `plugins/hov/scripts/hov`: `identify()` accepts `HOV_SESSION_ID` beside `CLAUDE_CODE_SESSION_ID`, near `:973-990`;
   - `plugins/hov/omp/hov-mail.ts`: falls back to `omp-<sid8>` and calls `pi.setSessionName`;
   - `plugins/hov/omp/hov-fleet.ts` (new presence writer);
-  - `omp/extension/modules/45-fleet.ts`, which imports both;
+  - `omp/extension/modules/45-fleet.ts`, which imports the presence writer (U4's mail module already loads `hov-mail.ts`);
   - `plugins/hov/mcp/omp.mcp.json`: takes `HOV_AS` from the environment instead of `--as omp`;
   - `plugins/hov/VERSION`;
   - `plugins/hov/tests/`.
@@ -471,9 +493,10 @@ Waits on: PR1 merged. Separate PR because its `plugins/hov/` changes ship as a m
 - **Goal:** `hov ls`, `hov send` and restart treat omp sessions like Claude Code sessions.
 - **Requirements:** R10, R12 (restart).
 - **Dependencies:** U9.
-- **Files:** `plugins/hov/scripts/hov-agents` (new), `plugins/hov/scripts/hov` (`AGENTS_CMD_DEFAULT` at `:263-264`, `restart_session` near `:3227`, `ls` output gains `harness`), `plugins/hov/tests/test_reach.py`.
+- **Files:** `plugins/hov/scripts/hov-agents` (new), `plugins/hov/scripts/hov` (`AGENTS_CMD_DEFAULT` at `:263-264`, `restart_session` near `:3227`, `ls` output gains `harness`), `plugins/hov/VERSION`, `plugins/hov/tests/test_reach.py`.
 - **Approach:**
   - `hov-agents` prints Claude Code's rows plus omp presence rows.
+  - Members without omp must see no change (R16), and hov returns no rows from a listing command that fails (`hov:805-820`). So `hov-agents` runs `claude agents --json` first (passing `--all` through, which replaces `AGENTS_ALL_CMD_DEFAULT` too) and passes its rows and exit status through unchanged. An omp presence file or lease probe that fails or times out drops only omp rows, and with no presence folder `hov-agents` adds nothing.
   - A presence row counts as live only while `omp session lease --json -- <id>` lists it as `held`, or its pid is alive.
   - Finished omp sessions come from session file headers, with `state: done` and no `pid` or `status`.
   - Restart for an omp row runs `hov-omp --session-id <id>` in the row's `cwd`.
@@ -481,7 +504,7 @@ Waits on: PR1 merged. Separate PR because its `plugins/hov/` changes ship as a m
   - A synthetic omp row appears in `hov ls --json` with `harness: omp` and a non-null `send_to`.
   - A held row is live; a free row with a session file is `done` and restartable.
   - `hov send` to a finished omp session runs the omp restart command (stubbed).
-  - Claude Code rows are unchanged.
+  - Claude Code rows are unchanged, including when an omp presence file is corrupt or the lease probe hangs, and on a host with no presence folder.
 - **Verification:** `python3 -m pytest plugins/hov/tests/test_reach.py` passes. Live check: one Claude Code session and one omp session in two worktrees both appear in `hov ls --repo hov-stack --json`.
 
 ### U11. Archive, search and pickup
@@ -511,32 +534,34 @@ Waits on: PR1 merged. Separate PR because its `plugins/hov/` changes ship as a m
 - **Goal:** `hov launch --harness omp` runs a job to completion and reports its outcome line.
 - **Requirements:** R12.
 - **Dependencies:** U10.
-- **Files:** `plugins/hov/scripts/hov` (the `launch` path gains `--harness`), `omp/extension/modules/50-result-line.ts`, `plugins/hov/tests/`.
+- **Files:** `plugins/hov/scripts/hov` (the `launch` path gains `--harness`), `omp/extension/modules/50-result-line.ts`, `plugins/hov/VERSION`, `plugins/hov/tests/`.
 - **Approach:**
   - The launch runs `hov-omp -p` (or `--mode rpc` for jobs that wait on mail) under `HOV_JOB=1`, with a wall-clock limit on the process. With no usable provider, `omp -p` printed nothing and waited until killed (Appendix E), so a job that hits the limit reports `failed: timed out`.
   - The result-line module checks the final message for a `result:`, `needs input:` or `failed:` line. When one is missing it returns `continue` once, and it reports the line to the launcher with `hov status`.
   - Direct-mail wakes charge the same wake budget the Claude path uses (`hov:3103-3262`).
+  - After a `-p` job exits, the launcher waits, within the job's limit, for any detached Stop verdict file the job left (U6). A `block` verdict restarts the session with the verdict as its prompt, through the restart path `hov send` already uses, before the outcome is reported.
 - **Test scenarios:**
   - A stub job that prints `result: ok` reports it.
+  - A stub job that leaves a `block` verdict file is restarted with the verdict, and its second outcome is the one reported.
   - A job missing the line is asked once and then reported as missing.
   - A stub `omp` that never exits is killed at the limit and reported as `failed: timed out`.
   - The wake budget refuses the 13th wake in an hour.
   - Live: mail to an idle rpc job starts a turn.
-- **Verification:** `python3 -m pytest plugins/hov/tests` passes.
+- **Verification:** `python3 -m pytest plugins/hov/tests` and `bun test omp/extension/test` pass.
 
 ### PR4: Orchestration
 
-Waits on: PR3 merged, because workflow children run as `hov launch` jobs and report result lines. Separate PR because the eval-kernel spike can fail without holding back the fleet work.
+Waits on: PR1 merged. Workflow children run through the eval kernel's `agent` and `workpool` (KTD8), and the schedule tool wakes through an aside, so nothing here needs PR3's fleet work. It can run in parallel with PR2 and PR3. Separate PR because the eval-kernel spike can fail without holding back other work.
 
 ### U13. Workflows on the eval kernel
 
 - **Goal:** the hov workflow scripts in daily use run on omp.
 - **Requirements:** R13, via KTD8.
-- **Dependencies:** PR3.
+- **Dependencies:** PR1.
 - **Files:** `omp/workflow-shim.js`, `omp/extension/modules/60-workflow.ts` (a `/workflow` command), `omp/agents/` (worker agents for each model tier), `workflows/` (no changes expected).
 - **Approach:**
   - Execution note: spike first. Run `workflows/review-adversarial-first.js` through the shim on omp 19.4.11, and record what breaks.
-  - The shim maps `agentType` and model tiers to omp agents and roles. It journals agent results to make resume possible.
+  - The shim maps `agentType` and model tiers to omp agents and roles. It does not journal for resume; a failed run is rerun.
   - If the spike shows the kernel cannot hold a multi-agent run, port the workflows in daily use to omp task-agent skills and record why.
 - **Test scenarios:**
   - A fixture workflow with two parallel agents and a schema returns validated objects.
@@ -544,23 +569,24 @@ Waits on: PR3 merged, because workflow children run as `hov launch` jobs and rep
   - A failed agent resolves to `null` and does not reject the run.
 - **Verification:** `bun test omp/extension/test` passes. Live check: `/workflow review-adversarial-first` completes on a small diff.
 
-### U14. Claude-only primitives and skill text
+### U14. Claude-only primitives
 
-- **Goal:** each Claude-only primitive that hov skills name has an omp path, and the skills say what it is.
+- **Goal:** each Claude-only primitive that hov skills name has an omp path, stated once in the AGENTS.md mapping table.
 - **Requirements:** R13.
-- **Dependencies:** PR3.
-- **Files:** `omp/extension/modules/70-schedule.ts` (a `schedule_wakeup` tool using `ctx.setTimeout` and an aside wake), `omp/AGENTS.md` (mapping table), the skills under `plugins/hov-stack/skills/` that name these primitives (found by grep).
+- **Dependencies:** PR1.
+- **Files:** `omp/extension/modules/70-schedule.ts` (a `schedule_wakeup` tool using `ctx.setTimeout` and an aside wake), `omp/AGENTS.md` (mapping table).
 - **Approach:**
   - ScheduleWakeup becomes the new tool.
   - `/loop` and goal mode map to omp's native goal mode.
   - Monitor becomes omp background bash plus `wait`.
   - advisor becomes the `@advisor` role through `hov-omp -p`.
-  - Plan mode is dropped.
+  - Plan mode maps to omp's own `/plan` mode, read-only exploration before execution (`slash-commands/builtin-modes.ts:300`, setting `plan.enabled`).
   - Effort levels use omp's thinking levels.
-  - Each skill that names a primitive gets one line with its omp equivalent. Skill wording stays model-neutral (no model pins).
+  - Skill text is not edited. omp main sessions read the mapping table, and Claude Code members see no change (R16). Skills that name these primitives are found by grep, and the table must cover each one.
 - **Test scenarios:**
   - `schedule_wakeup 60` starts a turn about 60 s later in an idle session.
   - The grep list of skills naming Claude-only primitives is fully covered by the mapping table.
+  - The overlay leaves `plan.enabled` on, and `/plan` is listed in an omp session.
 - **Verification:** `bun test omp/extension/test` passes. The skill lint in `bash tests/run-claude-tests.sh` passes.
 
 ### PR5: Daily-driver finish
@@ -578,9 +604,9 @@ Waits on: PR3 merged, and PR4 merged for U17. U16 also waits on the operator's r
   - Agent detection recognises omp's process and title.
   - The statusline shows the hov name, the model and the pool's 7-day reconnect date when omp exposes it.
 - **Test scenarios:**
-  - `windows/` lua tests (if present) cover omp title parsing.
   - The WezTerm picker lists a running omp session.
-- **Verification:** the existing WezTerm test run passes. Live check: the operator opens omp from the launch menu.
+  - The statusline shows the hov name and the model.
+- **Verification:** `windows/wezterm.lua` has no test suite today (`windows/tests/` covers only the skill sync), so the live check is the verification: the operator opens omp from the launch menu, and the tab title and picker show it.
 
 ### U16. More model lanes
 
@@ -601,7 +627,7 @@ Waits on: PR3 merged, and PR4 merged for U17. U16 also waits on the operator's r
 
 - **Goal:** `HOV_DEFAULT_HARNESS=omp` makes new sessions start in omp everywhere hov-stack starts one.
 - **Requirements:** R15, R16, governed by KD2.
-- **Dependencies:** U10, U12, U15.
+- **Dependencies:** U10, U12, U15, and U13 and U14: the switch makes omp the default for everyday sessions, and those sessions use workflows and the Claude-only primitives.
 - **Files:** `plugins/hov/scripts/hov` (the launch default), `windows/wezterm.lua` (default entry), `scripts/session-handoff.py` (default target), `README.md`, `plugins/hov/VERSION`.
 - **Approach:**
   - The setting is read in the three places that start sessions, and it defaults to Claude Code when unset.
@@ -610,7 +636,8 @@ Waits on: PR3 merged, and PR4 merged for U17. U16 also waits on the operator's r
   - Unset: `hov launch` starts Claude Code.
   - Set to `omp`: `hov launch` and the WezTerm default start `hov-omp`.
   - Set to an unknown value: an error names the valid values.
-- **Verification:** `python3 -m pytest plugins/hov/tests` passes.
+  - Set to `omp`: `session-handoff.py` defaults its target to omp.
+- **Verification:** `python3 -m pytest plugins/hov/tests` and `python3 -m pytest tests/test_session_handoff.py` pass. Live check: the WezTerm default entry starts `hov-omp`.
 
 ---
 
@@ -623,7 +650,8 @@ Waits on: PR3 merged, and PR4 merged for U17. U16 also waits on the operator's r
 | omp shell tests | `bash tests/repo/omp-setup.test.sh`, `omp-overlay.test.sh`, `omp-launcher.test.sh` | U1–U3 |
 | Extension tests | `bun test omp/extension/test` | U4, U6–U8, U12–U14, U16 |
 | hov plugin | `python3 -m pytest plugins/hov/tests`, `release/scripts/plugin-ci.sh plugins/hov` | U9, U10, U12, U17 |
-| Session search | session-search pytest, `cargo test` in `tools/hov-search` | U11 |
+| Session search and handoff | session-search pytest, `python3 -m pytest tests/test_session_handoff.py`, `cargo test` in `tools/hov-search` | U11, U17 (handoff only) |
+| WezTerm | live check only; no suite exists | U15, U17 |
 | Claude-side suite | `bash tests/run-claude-tests.sh` | every PR |
 | Public safety | `bash scripts/public-safety-scan.sh` | every PR |
 
@@ -636,7 +664,7 @@ Live checks need omp 19.4.11 and a pool sign-in on the operator host; CI covers 
 - `#1237` is closed as superseded by this plan's PR1 units.
 - Each `plugins/hov/` change shipped with a VERSION bump.
 - Code from abandoned approaches (for example a failed workflow-shim path) is removed from the diff, not left behind.
-- Appendix A's statuses match what shipped.
+- Appendix A's Status column matches what shipped: each row is working, dropped with its reason, or deferred as Scope Boundaries names it.
 
 ---
 
@@ -644,33 +672,35 @@ Live checks need omp 19.4.11 and a pool sign-in on the operator host; CI covers 
 
 ### A. Parity matrix (the 25 surfaces)
 
-| # | Surface | Unit | Plan |
-|---|---|---|---|
-| 1 | Rules (CLAUDE.md, overlay, rules files) | U2 | `@` imports in place |
-| 2 | Skills | U2, U3 | custom directory plus plugin dirs |
-| 3 | Plugins | U3 | Claude Code's own plugin dirs |
-| 4 | Slash commands | U3 | from plugin dirs |
-| 5 | Subagent definitions | U2 | omp-native `omp/agents/` |
-| 6 | MCP servers | U3 | `omp/plugin` plus private overlay |
-| 7 | Blocking guards | U4 | hook shim |
-| 8 | Mail delivery and wake | U9 | `hov-mail.ts`, per-session names |
-| 9 | Session archive and search | U11 | Pi parser reuse |
-| 10 | Detached sessions and Agents view | U12, later | bounded jobs now, resident rpc deferred |
-| 11 | Non-blocking hooks | U6 | hook shim |
-| 12 | ScheduleWakeup and `/loop` | U14 | `schedule_wakeup`, goal mode |
-| 13 | Workflow tool | U13 | eval kernel shim |
-| 14 | Plan mode | U14 | dropped |
-| 15 | Compaction | U8 | omp settings plus keep-list |
-| 16 | Memory | U8 | same folder, injected index |
-| 17 | Mods | U7 | port, setting or drop |
-| 18 | Statusline | U15 | omp `statusLine` |
-| 19 | WezTerm | U15 | launch, title, picker |
-| 20 | `/pickup` and handoff | U11 | both directions |
-| 21 | Roster (`hov ls`) | U10 | `hov-agents` |
-| 22 | Model routing | U2, U16 | overlay roles |
-| 23 | Effort levels | U14 | omp thinking levels |
-| 24 | Advisor | U14 | `@advisor` role |
-| 25 | Managed deny floor | U4 | shim checks `permissions.deny` |
+Implementing PRs update the Status column as rows ship.
+
+| # | Surface | Unit | Plan | Status |
+|---|---|---|---|---|
+| 1 | Rules (CLAUDE.md, overlay, rules files) | U2 | `@` imports in place | planned |
+| 2 | Skills | U2, U3 | custom directory plus plugin dirs | planned |
+| 3 | Plugins | U3 | Claude Code's own plugin dirs | planned |
+| 4 | Slash commands | U3 | from plugin dirs | planned |
+| 5 | Subagent definitions | U2 | omp-native `omp/agents/` | planned |
+| 6 | MCP servers | U3 | `omp/plugin` plus private overlay | planned |
+| 7 | Blocking guards | U4 | hook shim | planned |
+| 8 | Mail delivery and wake | U4, U9 | mail module now, per-session names in U9 | planned |
+| 9 | Session archive and search | U11 | Pi parser reuse | planned |
+| 10 | Detached sessions and Agents view | U12, later | bounded jobs | planned; resident rpc sessions deferred (Scope Boundaries) |
+| 11 | Non-blocking hooks | U6 | hook shim | planned |
+| 12 | ScheduleWakeup and `/loop` | U14 | `schedule_wakeup`, goal mode | planned |
+| 13 | Workflow tool | U13 | eval kernel shim | planned |
+| 14 | Plan mode | U14 | omp's own `/plan` mode | planned |
+| 15 | Compaction | U8 | omp settings plus keep-list | planned |
+| 16 | Memory | U8 | same folder, injected index | planned |
+| 17 | Mods | U7 | port, setting or drop | planned; read-ceiling-pager and agent-radar dropped (U7) |
+| 18 | Statusline | U15 | omp `statusLine` | planned |
+| 19 | WezTerm | U15 | launch, title, picker | planned |
+| 20 | `/pickup` and handoff | U11 | both directions | planned |
+| 21 | Roster (`hov ls`) | U10 | `hov-agents` | planned |
+| 22 | Model routing | U2, U16 | overlay roles | planned |
+| 23 | Effort levels | U14 | omp thinking levels | planned |
+| 24 | Advisor | U14 | `@advisor` role | planned |
+| 25 | Managed deny floor | U4 | shim checks `permissions.deny` | planned |
 
 ### B. Hook inventory to confirm under omp
 
@@ -688,7 +718,7 @@ Live checks need omp 19.4.11 and a pool sign-in on the operator host; CI covers 
 | launchpad-advisory | SessionStart | U6 | runs as is |
 | compact-preserve | PreCompact | U6 | through `session.compacting` |
 | verify-on-stop (270 s) | Stop | U6 | detached |
-| hov plugin hooks | several | U3 | skipped; `hov-mail.ts` covers delivery |
+| hov plugin hooks | several | U3 | skipped; U4's mail module covers delivery |
 
 ### C. Corrections to #1237
 
