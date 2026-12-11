@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Unified multi-call native hook dispatcher (Phases 1-3, #1218 / #1228 / #1251).
+ * Unified multi-call native hook dispatcher (Phases 1-4, #1218 / #1228 / #1251 / #1264).
  *
  * Runs identically under Node.js (canonical runtime oracle) and when compiled
  * to a single standalone executable via `scripts/build-native.mjs`
  * (pinned `scriptc`, `--node-islands=off`).
  *
  * Usage:
- *   hov-hooks <subcommand>
+ *   hov-hooks <subcommand> [args...]
  *
  * Introspection (no stdin read, no seam beat):
  *   hov-hooks --version
@@ -35,127 +35,43 @@ const heavyJobAdmission = require('../PreToolUse/heavy-job-admission.js');
 const whatsappGuard = require('../PreToolUse/whatsapp-guard.js');
 const shapeRewrite = require('../PreToolUse/shape-rewrite.js');
 
-// Lazy static requires keep ScriptC's static module graph 100% intact while
-// letting Node.js fallback skip parsing guards that the current subcommand or
-// payload cannot trigger.
-let _discordWriteGuard = null;
-let _resendWriteGuard = null;
-let _runnerGuard = null;
-let _pgrepSelfMatchGuard = null;
-let _readCeilingChunk = null;
-let _structuredOutputUnwrap = null;
-let _canonicalWorktreeRouteGuard = null;
-let _settingsGuard = null;
-let _peerLoopGuard = null;
-let _loopGuard = null;
-let _autoFormat = null;
-let _papercutLog = null;
-let _skillMentionResolver = null;
-let _agyGuard = null;
-let _agyPapercutLog = null;
-let _agyAutoFormat = null;
+/**
+ * Memoized lazy loader factory. Static `require('...')` literals inside each
+ * loader keep ScriptC's static module graph 100% intact while letting Node.js
+ * fallback skip parsing modules that the invoked subcommand cannot trigger.
+ */
+function lazy(loader) {
+  let cached = null;
+  return () => {
+    if (!cached) cached = loader();
+    return cached;
+  };
+}
 
-function getDiscordWriteGuard() {
-  if (!_discordWriteGuard) _discordWriteGuard = require('../PreToolUse/discord-write-guard.js');
-  return _discordWriteGuard;
-}
-function getResendWriteGuard() {
-  if (!_resendWriteGuard) _resendWriteGuard = require('../PreToolUse/resend-write-guard.js');
-  return _resendWriteGuard;
-}
-function getRunnerGuard() {
-  if (!_runnerGuard) _runnerGuard = require('../PreToolUse/runner-guard.js');
-  return _runnerGuard;
-}
-function getPgrepSelfMatchGuard() {
-  if (!_pgrepSelfMatchGuard) _pgrepSelfMatchGuard = require('../PreToolUse/pgrep-self-match-guard.js');
-  return _pgrepSelfMatchGuard;
-}
-function getReadCeilingChunk() {
-  if (!_readCeilingChunk) _readCeilingChunk = require('../PreToolUse/read-ceiling-chunk.js');
-  return _readCeilingChunk;
-}
-function getStructuredOutputUnwrap() {
-  if (!_structuredOutputUnwrap) _structuredOutputUnwrap = require('../PreToolUse/structured-output-unwrap.js');
-  return _structuredOutputUnwrap;
-}
-function getCanonicalWorktreeRouteGuard() {
-  if (!_canonicalWorktreeRouteGuard) {
-    _canonicalWorktreeRouteGuard = require('../PreToolUse/canonical-worktree-route-guard.js');
-  }
-  return _canonicalWorktreeRouteGuard;
-}
-function getSettingsGuard() {
-  if (!_settingsGuard) _settingsGuard = require('../PreToolUse/settings-guard.js');
-  return _settingsGuard;
-}
-function getPeerLoopGuard() {
-  if (!_peerLoopGuard) _peerLoopGuard = require('../PreToolUse/peer-loop-guard.js');
-  return _peerLoopGuard;
-}
-function getLoopGuard() {
-  if (!_loopGuard) _loopGuard = require('../PreToolUse/loop-guard.js');
-  return _loopGuard;
-}
-function getAutoFormat() {
-  if (!_autoFormat) _autoFormat = require('../PostToolUse/auto-format.js');
-  return _autoFormat;
-}
-function getPapercutLog() {
-  if (!_papercutLog) _papercutLog = require('../PostToolUseFailure/papercut-log.js');
-  return _papercutLog;
-}
-function getSkillMentionResolver() {
-  if (!_skillMentionResolver) {
-    _skillMentionResolver = require('../UserPromptSubmit/skill-mention-resolver.js');
-  }
-  return _skillMentionResolver;
-}
-function getAgyGuard() {
-  if (!_agyGuard) _agyGuard = require('../agy/agy-guard.js');
-  return _agyGuard;
-}
-function getAgyPapercutLog() {
-  if (!_agyPapercutLog) _agyPapercutLog = require('../agy/agy-papercut-log.js');
-  return _agyPapercutLog;
-}
-function getAgyAutoFormat() {
-  if (!_agyAutoFormat) _agyAutoFormat = require('../agy/agy-auto-format.js');
-  return _agyAutoFormat;
-}
+const getDiscordWriteGuard = lazy(() => require('../PreToolUse/discord-write-guard.js'));
+const getResendWriteGuard = lazy(() => require('../PreToolUse/resend-write-guard.js'));
+const getRunnerGuard = lazy(() => require('../PreToolUse/runner-guard.js'));
+const getPgrepSelfMatchGuard = lazy(() => require('../PreToolUse/pgrep-self-match-guard.js'));
+const getReadCeilingChunk = lazy(() => require('../PreToolUse/read-ceiling-chunk.js'));
+const getStructuredOutputUnwrap = lazy(() => require('../PreToolUse/structured-output-unwrap.js'));
+const getCanonicalWorktreeRouteGuard = lazy(() => require('../PreToolUse/canonical-worktree-route-guard.js'));
+const getSettingsGuard = lazy(() => require('../PreToolUse/settings-guard.js'));
+const getPeerLoopGuard = lazy(() => require('../PreToolUse/peer-loop-guard.js'));
+const getLoopGuard = lazy(() => require('../PreToolUse/loop-guard.js'));
+const getAutoFormat = lazy(() => require('../PostToolUse/auto-format.js'));
+const getPapercutLog = lazy(() => require('../PostToolUseFailure/papercut-log.js'));
+const getSkillMentionResolver = lazy(() => require('../UserPromptSubmit/skill-mention-resolver.js'));
+const getGatewayModelsRefresh = lazy(() => require('../SessionStart/gateway-models-refresh.js'));
+const getCompactPreserve = lazy(() => require('../PreCompact/compact-preserve.js'));
+const getHeavyJobHeadroom = lazy(() => require('../lib/heavy-job-headroom.js'));
+const getAgyGuard = lazy(() => require('../agy/agy-guard.js'));
+const getAgyPapercutLog = lazy(() => require('../agy/agy-papercut-log.js'));
+const getAgyAutoFormat = lazy(() => require('../agy/agy-auto-format.js'));
 
 // Sound necessary conditions (identical to hooks/bin/node-hook's proven gates):
 // every letter of kill/systemctl and pgrep/pkill/pidwait lies in U+0060..U+007F.
 const RUNNER_RAW_HINT = /kill|systemctl|\\u00[67]/;
 const PGREP_RAW_HINT = /pgrep|pkill|pidwait|\\u00[67]/;
-
-const SUBCOMMANDS = [
-  'grep-cost-guard',
-  'git-guard',
-  'git-guard-raw',
-  'heavy-job-admission',
-  'whatsapp-guard',
-  'discord-write-guard',
-  'resend-write-guard',
-  'shape-rewrite',
-  'runner-guard',
-  'pgrep-self-match-guard',
-  'read-ceiling-chunk',
-  'structured-output-unwrap',
-  'canonical-worktree-route-guard',
-  'settings-guard',
-  'peer-loop-guard',
-  'loop-guard',
-  'auto-format',
-  'auto-format-raw',
-  'papercut-log',
-  'skill-mention-resolver',
-  'agy-guard',
-  'agy-guard-worker',
-  'agy-papercut-log',
-  'agy-auto-format',
-  'bash-all',
-];
 
 /**
  * Canonical list of hooks/PreToolUse/*.js guards multiplexed by `bash-all`
@@ -248,92 +164,168 @@ function runBashAll(raw) {
   return best.output;
 }
 
-function dispatch(subcmd, raw) {
-  switch (subcmd) {
-    case 'bash-all':
-      return runBashAll(raw);
-    case 'grep-cost-guard':
-      return grepCostGuard.run(raw);
-    case 'git-guard':
-      return isHookEnabled('pre:git-guard', { profiles: 'standard,strict' })
-        ? gitGuard.run(raw)
-        : raw;
-    case 'git-guard-raw':
-      return gitGuard.run(raw);
-    case 'heavy-job-admission':
-      return heavyJobAdmission.run(raw);
-    case 'whatsapp-guard':
-      return whatsappGuard.run(raw);
-    case 'discord-write-guard':
-      return getDiscordWriteGuard().run(raw);
-    case 'resend-write-guard':
-      return getResendWriteGuard().run(raw);
-    case 'shape-rewrite':
-      return shapeRewrite.run(raw);
-    case 'runner-guard':
-      return getRunnerGuard().run(raw);
-    case 'pgrep-self-match-guard':
-      return getPgrepSelfMatchGuard().run(raw);
-    case 'read-ceiling-chunk':
-      return getReadCeilingChunk().run(raw);
-    case 'structured-output-unwrap':
-      return getStructuredOutputUnwrap().run(raw);
-    case 'canonical-worktree-route-guard':
-      return getCanonicalWorktreeRouteGuard().run(raw);
-    case 'settings-guard':
-      return getSettingsGuard().run(raw);
-    case 'peer-loop-guard':
-      return getPeerLoopGuard().run(raw);
-    case 'loop-guard':
-      return getLoopGuard().run(raw);
-    case 'auto-format':
-      return isHookEnabled('post:edit:format', { profiles: 'standard,strict' })
-        ? getAutoFormat().run(raw)
-        : raw;
-    case 'auto-format-raw':
-      return getAutoFormat().run(raw);
-    case 'papercut-log':
-      return getPapercutLog().run(raw);
-    case 'skill-mention-resolver': {
+/**
+ * Single declarative subcommand table. Order matches `lib/native/targets.json`
+ * (`hooks/tests/native-engine.test.js` enforces exact bijection).
+ *
+ * Route shapes:
+ *   - `{ run(raw), beat? }` — standard stdin -> `writeHookOutput` hook route.
+ *   - `{ exec() }`          — custom CLI/protocol route (no writeHookOutput).
+ */
+const ROUTES = {
+  'grep-cost-guard': {
+    run: (raw) => grepCostGuard.run(raw),
+    beat: 'grep-cost-guard',
+  },
+  'git-guard': {
+    run: (raw) => (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' }) ? gitGuard.run(raw) : raw),
+    beat: () => (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' }) ? 'run-with-flags' : null),
+  },
+  'git-guard-raw': {
+    run: (raw) => gitGuard.run(raw),
+    beat: 'git-guard',
+  },
+  'heavy-job-admission': {
+    run: (raw) => heavyJobAdmission.run(raw),
+    beat: 'heavy-job-admission',
+  },
+  'whatsapp-guard': {
+    run: (raw) => whatsappGuard.run(raw),
+    beat: 'whatsapp-guard',
+  },
+  'discord-write-guard': {
+    run: (raw) => getDiscordWriteGuard().run(raw),
+    beat: 'discord-write-guard',
+  },
+  'resend-write-guard': {
+    run: (raw) => getResendWriteGuard().run(raw),
+    beat: 'resend-write-guard',
+  },
+  'shape-rewrite': {
+    run: (raw) => shapeRewrite.run(raw),
+    beat: 'shape-rewrite',
+  },
+  'runner-guard': {
+    run: (raw) => getRunnerGuard().run(raw),
+    beat: 'runner-guard',
+  },
+  'pgrep-self-match-guard': {
+    run: (raw) => getPgrepSelfMatchGuard().run(raw),
+    beat: 'pgrep-self-match-guard',
+  },
+  'read-ceiling-chunk': {
+    run: (raw) => getReadCeilingChunk().run(raw),
+  },
+  'structured-output-unwrap': {
+    run: (raw) => getStructuredOutputUnwrap().run(raw),
+  },
+  'canonical-worktree-route-guard': {
+    run: (raw) => getCanonicalWorktreeRouteGuard().run(raw),
+    beat: 'canonical-worktree-route-guard',
+  },
+  'settings-guard': {
+    run: (raw) => getSettingsGuard().run(raw),
+    beat: 'settings-guard',
+  },
+  'peer-loop-guard': {
+    run: (raw) => getPeerLoopGuard().run(raw),
+    beat: 'peer-loop-guard',
+  },
+  'loop-guard': {
+    run: (raw) => getLoopGuard().run(raw),
+    beat: 'loop-guard',
+  },
+  'auto-format': {
+    run: (raw) => (isHookEnabled('post:edit:format', { profiles: 'standard,strict' }) ? getAutoFormat().run(raw) : raw),
+  },
+  'auto-format-raw': {
+    run: (raw) => getAutoFormat().run(raw),
+  },
+  'papercut-log': {
+    run: (raw) => getPapercutLog().run(raw),
+  },
+  'skill-mention-resolver': {
+    run: (raw) => {
       try {
         return getSkillMentionResolver().run(raw);
       } catch {
         return '';
       }
-    }
-    default:
-      return null;
-  }
+    },
+  },
+  'gateway-models-refresh': {
+    exec: () => {
+      if (process.argv.slice(3).includes('--fetch')) {
+        getGatewayModelsRefresh().runFetch();
+      } else {
+        const fetchArgs = process.argv[0] === 'scriptc'
+          ? ['gateway-models-refresh-fetch']
+          : [__filename, 'gateway-models-refresh-fetch'];
+        getGatewayModelsRefresh().run('', { execPath: process.execPath, fetchArgs });
+      }
+    },
+  },
+  'gateway-models-refresh-fetch': {
+    exec: () => getGatewayModelsRefresh().runFetch(),
+  },
+  'compact-preserve': {
+    exec: () => {
+      const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
+      try {
+        getCompactPreserve().main(raw);
+      } catch {
+        // PreCompact must never fail or block compaction.
+      }
+    },
+  },
+  'heavy-job-headroom': {
+    exec: () => getHeavyJobHeadroom().main(process.argv.slice(3)),
+  },
+  'agy-guard': {
+    exec: () => {
+      const workerArgs = process.argv[0] === 'scriptc'
+        ? ['agy-guard-worker']
+        : [__filename, 'agy-guard-worker'];
+      getAgyGuard().runParent(process.execPath, workerArgs);
+    },
+  },
+  'agy-guard-worker': {
+    exec: () => getAgyGuard().runWorker(),
+  },
+  'agy-papercut-log': {
+    exec: () => {
+      const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
+      process.stdout.write(`${getAgyPapercutLog().run(raw)}\n`);
+    },
+  },
+  'agy-auto-format': {
+    exec: () => {
+      const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
+      process.stdout.write(`${getAgyAutoFormat().run(raw)}\n`);
+    },
+  },
+  'bash-all': {
+    run: (raw) => runBashAll(raw),
+    beat: 'bash-all',
+  },
+};
+
+const SUBCOMMANDS = Object.keys(ROUTES);
+
+function getRoute(subcmd) {
+  return Object.prototype.hasOwnProperty.call(ROUTES, subcmd) ? ROUTES[subcmd] : null;
 }
 
-function emitBeatForSubcommand(subcmd) {
-  switch (subcmd) {
-    case 'git-guard':
-      if (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' })) {
-        beat(undefined, 'run-with-flags');
-      }
-      return;
-    case 'git-guard-raw':
-      beat(undefined, 'git-guard');
-      return;
-    case 'grep-cost-guard':
-    case 'heavy-job-admission':
-    case 'whatsapp-guard':
-    case 'discord-write-guard':
-    case 'resend-write-guard':
-    case 'shape-rewrite':
-    case 'runner-guard':
-    case 'pgrep-self-match-guard':
-    case 'canonical-worktree-route-guard':
-    case 'settings-guard':
-    case 'peer-loop-guard':
-    case 'loop-guard':
-    case 'bash-all':
-      beat(undefined, subcmd);
-      return;
-    default:
-      return;
-  }
+function dispatch(subcmd, raw) {
+  const route = getRoute(subcmd);
+  if (!route || typeof route.run !== 'function') return null;
+  return route.run(raw);
+}
+
+function emitBeatForRoute(route) {
+  if (!route || !route.beat) return;
+  const label = typeof route.beat === 'function' ? route.beat() : route.beat;
+  if (label) beat(undefined, label);
 }
 
 if (require.main === module) {
@@ -343,28 +335,17 @@ if (require.main === module) {
     process.stdout.write(`hov-hooks 1 (${runtime})\n`);
   } else if (subcmd === '--list') {
     process.stdout.write(`${SUBCOMMANDS.join('\n')}\n`);
-  } else if (subcmd === 'agy-guard') {
-    const workerArgs = process.argv[0] === 'scriptc'
-      ? ['agy-guard-worker']
-      : [__filename, 'agy-guard-worker'];
-    getAgyGuard().runParent(process.execPath, workerArgs);
-  } else if (subcmd === 'agy-guard-worker') {
-    getAgyGuard().runWorker();
-  } else if (subcmd === 'agy-papercut-log') {
-    const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
-    process.stdout.write(`${getAgyPapercutLog().run(raw)}\n`);
-  } else if (subcmd === 'agy-auto-format') {
-    const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
-    process.stdout.write(`${getAgyAutoFormat().run(raw)}\n`);
   } else {
-    const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
-    emitBeatForSubcommand(subcmd);
-    const result = dispatch(subcmd, raw);
-    if (result === null) {
+    const route = getRoute(subcmd);
+    if (!route) {
       process.stderr.write(`hov-hooks: unknown subcommand '${subcmd}'\n`);
       process.exitCode = 2;
+    } else if (typeof route.exec === 'function') {
+      route.exec();
     } else {
-      writeHookOutput(result, raw);
+      const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
+      emitBeatForRoute(route);
+      writeHookOutput(route.run(raw), raw);
     }
   }
 }

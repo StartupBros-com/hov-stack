@@ -212,14 +212,14 @@ case $_hn_arm in
     fi
     ;;
 esac
-# Native hook dispatch (Phases 1-3: #1218, #1228, #1251): when a fresh locally
-# built `hov-hooks` generation exists for this exact hooks checkout (verified
-# via shared `hooks/lib/native-dispatch.sh`), exec the compiled binary directly
-# instead of starting Node.js.
+# Native hook dispatch (Phases 1-4: #1218, #1228, #1251, #1264): when a fresh
+# locally built `hov-hooks` generation exists for this exact hooks checkout
+# (verified via shared `hooks/lib/native-dispatch.sh`), look up the route in
+# the manifest-generated `<gen>/routes` table and exec the compiled binary
+# directly instead of starting Node.js.
 #   - Kill switch: set HOV_NATIVE_HOOKS=0 to force the Node path immediately.
-#   - Scope: `bin/hov-hooks.js bash-all` plus every compiled PreToolUse,
-#     PostToolUse, PostToolUseFailure, and UserPromptSubmit hook (including
-#     stdin-buffered payloads that passed a skip-gate above).
+#   - Single source of truth: adding a compiled route in `lib/native/targets.json`
+#     activates dispatch here automatically without editing `node-hook`.
 #   - Lives in a helper function (4-space indented `case` arms) AFTER the skip-
 #     gate `case` block so tests/test_hook_seam_check.py and
 #     hook-launcher-golden.test.js continue to see only the 5 skippable gates.
@@ -234,76 +234,53 @@ fi
 _hn_try_native() {
   [ "$_hn_have_dispatch" = 1 ] || return
   [ -z "$_hn_arm" ] && return
-  _hn_nsub=
   _hn_ndir=
+  _hn_rkind=
+  _hn_rkey=
   case $1 in
     */bin/hov-hooks.js)
-      if [ $# -eq 2 ] && [ "$2" = bash-all ]; then
-        _hn_nsub=bash-all
+      if [ $# -eq 2 ]; then
         _hn_ndir=${1%/bin/hov-hooks.js}
+        _hn_rkind=entryArgs
+        _hn_rkey="bin/hov-hooks.js|$2"
       fi
       ;;
-    */PreToolUse/grep-cost-guard.js)
-      [ $# -eq 1 ] && _hn_nsub=grep-cost-guard && _hn_ndir=${1%/PreToolUse/grep-cost-guard.js} ;;
-    */PreToolUse/git-guard.js)
-      [ $# -eq 1 ] && _hn_nsub=git-guard-raw && _hn_ndir=${1%/PreToolUse/git-guard.js} ;;
-    */PreToolUse/heavy-job-admission.js)
-      [ $# -eq 1 ] && _hn_nsub=heavy-job-admission && _hn_ndir=${1%/PreToolUse/heavy-job-admission.js} ;;
-    */PreToolUse/whatsapp-guard.js)
-      [ $# -eq 1 ] && _hn_nsub=whatsapp-guard && _hn_ndir=${1%/PreToolUse/whatsapp-guard.js} ;;
-    */PreToolUse/discord-write-guard.js)
-      [ $# -eq 1 ] && _hn_nsub=discord-write-guard && _hn_ndir=${1%/PreToolUse/discord-write-guard.js} ;;
-    */PreToolUse/resend-write-guard.js)
-      [ $# -eq 1 ] && _hn_nsub=resend-write-guard && _hn_ndir=${1%/PreToolUse/resend-write-guard.js} ;;
-    */PreToolUse/shape-rewrite.js)
-      [ $# -eq 1 ] && _hn_nsub=shape-rewrite && _hn_ndir=${1%/PreToolUse/shape-rewrite.js} ;;
-    */PreToolUse/runner-guard.js)
-      [ $# -eq 1 ] && _hn_nsub=runner-guard && _hn_ndir=${1%/PreToolUse/runner-guard.js} ;;
-    */PreToolUse/pgrep-self-match-guard.js)
-      [ $# -eq 1 ] && _hn_nsub=pgrep-self-match-guard && _hn_ndir=${1%/PreToolUse/pgrep-self-match-guard.js} ;;
-    */PreToolUse/read-ceiling-chunk.js)
-      [ $# -eq 1 ] && _hn_nsub=read-ceiling-chunk && _hn_ndir=${1%/PreToolUse/read-ceiling-chunk.js} ;;
-    */PreToolUse/structured-output-unwrap.js)
-      [ $# -eq 1 ] && _hn_nsub=structured-output-unwrap && _hn_ndir=${1%/PreToolUse/structured-output-unwrap.js} ;;
-    */PreToolUse/canonical-worktree-route-guard.js)
-      [ $# -eq 1 ] && _hn_nsub=canonical-worktree-route-guard && _hn_ndir=${1%/PreToolUse/canonical-worktree-route-guard.js} ;;
-    */PreToolUse/settings-guard.js)
-      [ $# -eq 1 ] && _hn_nsub=settings-guard && _hn_ndir=${1%/PreToolUse/settings-guard.js} ;;
-    */PreToolUse/peer-loop-guard.js)
-      [ $# -eq 1 ] && _hn_nsub=peer-loop-guard && _hn_ndir=${1%/PreToolUse/peer-loop-guard.js} ;;
-    */PreToolUse/loop-guard.js)
-      [ $# -eq 1 ] && _hn_nsub=loop-guard && _hn_ndir=${1%/PreToolUse/loop-guard.js} ;;
-    */PostToolUse/auto-format.js)
-      [ $# -eq 1 ] && _hn_nsub=auto-format-raw && _hn_ndir=${1%/PostToolUse/auto-format.js} ;;
-    */PostToolUseFailure/papercut-log.js)
-      [ $# -eq 1 ] && _hn_nsub=papercut-log && _hn_ndir=${1%/PostToolUseFailure/papercut-log.js} ;;
-    */UserPromptSubmit/skill-mention-resolver.js)
-      [ $# -eq 1 ] && _hn_nsub=skill-mention-resolver && _hn_ndir=${1%/UserPromptSubmit/skill-mention-resolver.js} ;;
     */run-with-flags.js)
-      if [ $# -eq 4 ] && [ "$2" = pre:git-guard ] && [ "$3" = PreToolUse/git-guard.js ] && [ "$4" = standard,strict ] && [ -z "$CLAUDE_PLUGIN_ROOT" ]; then
-        _hn_nsub=git-guard
+      if [ $# -eq 4 ] && [ -z "$CLAUDE_PLUGIN_ROOT" ]; then
         _hn_ndir=${1%/run-with-flags.js}
-      elif [ $# -eq 4 ] && [ "$2" = post:edit:format ] && [ "$3" = PostToolUse/auto-format.js ] && [ "$4" = standard,strict ] && [ -z "$CLAUDE_PLUGIN_ROOT" ]; then
-        _hn_nsub=auto-format
-        _hn_ndir=${1%/run-with-flags.js}
+        _hn_rkind=flagWrap
+        _hn_rkey="$2|$3|$4"
+      fi
+      ;;
+    */PreToolUse/*.js | */PostToolUse/*.js | */PostToolUseFailure/*.js | */UserPromptSubmit/*.js | */SessionStart/*.js | */PreCompact/*.js | */Stop/*.js)
+      if [ $# -eq 1 ]; then
+        _hn_file=${1##*/}
+        _hn_parent=${1%/*}
+        _hn_event=${_hn_parent##*/}
+        _hn_ndir=${_hn_parent%/*}
+        _hn_rkind=script
+        _hn_rkey="$_hn_event/$_hn_file"
       fi
       ;;
   esac
-  [ -n "$_hn_nsub" ] && [ -n "$_hn_ndir" ] || return
+  [ -n "$_hn_ndir" ] && [ -n "$_hn_rkind" ] && [ -n "$_hn_rkey" ] || return
   hov_native_resolve hov-hooks "$_hn_ndir" "${HOV_NATIVE_BIN:-}" || return
-  if [ "$_hn_nsub" = heavy-job-admission ] || [ "$_hn_nsub" = bash-all ]; then
-    hov_find_node || true
-    if [ -n "$_hn_stdin" ]; then
-      printf '%s' "$_hn_buf" | HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT HOV_NODE_BIN=${_HOV_NODE_BIN:-node} "$_HOV_NATIVE_EXE" "$_hn_nsub"
-      exit $?
-    fi
-    HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT HOV_NODE_BIN=${_HOV_NODE_BIN:-node} exec "$_HOV_NATIVE_EXE" "$_hn_nsub"
-  fi
+  hov_native_route_lookup "$_HOV_NATIVE_GEN" "$_hn_rkind" "$_hn_rkey" || return
+  case ,$_HOV_NATIVE_FLAGS, in
+    *,node_bin,*)
+      hov_find_node || true
+      if [ -n "$_hn_stdin" ]; then
+        printf '%s' "$_hn_buf" | HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT HOV_NODE_BIN=${_HOV_NODE_BIN:-node} "$_HOV_NATIVE_EXE" "$_HOV_NATIVE_SUBCMD"
+        exit $?
+      fi
+      HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT HOV_NODE_BIN=${_HOV_NODE_BIN:-node} exec "$_HOV_NATIVE_EXE" "$_HOV_NATIVE_SUBCMD"
+      ;;
+  esac
   if [ -n "$_hn_stdin" ]; then
-    printf '%s' "$_hn_buf" | HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT "$_HOV_NATIVE_EXE" "$_hn_nsub"
+    printf '%s' "$_hn_buf" | HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT "$_HOV_NATIVE_EXE" "$_HOV_NATIVE_SUBCMD"
     exit $?
   fi
-  HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT exec "$_HOV_NATIVE_EXE" "$_hn_nsub"
+  HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT exec "$_HOV_NATIVE_EXE" "$_HOV_NATIVE_SUBCMD"
 }
 _hn_try_native "$@"
 _hn_node=

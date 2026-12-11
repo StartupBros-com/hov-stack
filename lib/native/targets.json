@@ -166,6 +166,31 @@
           "testSuite": { "file": "skill-mention-resolver.test.js" }
         },
         {
+          "subcommand": "gateway-models-refresh",
+          "launcher": "node-hook",
+          "script": "SessionStart/gateway-models-refresh.js",
+          "testSuite": { "file": "gateway-models-refresh.test.js" }
+        },
+        {
+          "subcommand": "gateway-models-refresh-fetch",
+          "launcher": "internal"
+        },
+        {
+          "subcommand": "compact-preserve",
+          "launcher": "node-hook",
+          "script": "PreCompact/compact-preserve.js",
+          "needsNodeBin": true,
+          "testSuites": [
+            { "file": "compact-preserve.test.js" },
+            { "file": "outside-read.test.js" }
+          ]
+        },
+        {
+          "subcommand": "heavy-job-headroom",
+          "launcher": "supervisor",
+          "script": "lib/heavy-job-headroom.js"
+        },
+        {
           "subcommand": "agy-guard",
           "launcher": "agy",
           "script": "agy/agy-guard.js",
@@ -224,6 +249,22 @@
         { "subcommand": "structured-output-unwrap", "launcher": "papercut", "script": "hooks/structured-output-unwrap.js" },
         { "subcommand": "papercut-log", "launcher": "papercut", "script": "hooks/papercut-log.js" }
       ]
+    },
+    {
+      "id": "wsl-cdp-drive",
+      "description": "Standalone wsl-cdp browser driver and tab manager (WebSocket/CDP)",
+      "rootRel": "plugins/wsl-cdp",
+      "entryRel": "wsl-cdp-drive.mjs",
+      "binEnvOverride": "WSL_CDP_NATIVE_BIN",
+      "versionArgs": ["--version"],
+      "versionMatch": "wsl-cdp-drive",
+      "defaultOptimization": "release",
+      "rootStrategies": [
+        "dir:${WSL_CDP_DIR:-~/.local/share/wsl-cdp}",
+        "plugin-cache:wsl-cdp@hov",
+        "repo"
+      ],
+      "routes": []
     }
   ]
 }

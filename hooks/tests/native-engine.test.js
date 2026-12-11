@@ -30,6 +30,7 @@ const { spawnSync } = require('node:child_process');
 const { buildEnv, mkTmp, rmTmp } = require('./lib/harness');
 const manifestMod = require('../../lib/native/manifest');
 const lockMod = require('../../lib/native/lock');
+const storeMod = require('../../lib/native/store');
 const compilersMod = require('../../lib/native/compilers');
 const scriptcMod = require('../../lib/native/compilers/scriptc');
 const builderMod = require('../../lib/native/builder');
@@ -42,69 +43,112 @@ const DISPATCH_SH = path.join(HOOKS_DIR, 'lib', 'native-dispatch.sh');
 const PAPERCUT_RUN_HOOK = path.join(REPO_ROOT, 'plugins', 'papercut', 'hooks', 'run-hook.sh');
 const REAL_NODE = process.execPath;
 
+const SHELLS = [['/bin/sh']];
+if (fs.existsSync('/bin/bash')) SHELLS.push(['/bin/bash', '--posix']);
+
 // ---------------------------------------------------------------------------
-// 1. Route bijection & launcher anti-drift guards
+// 1. Route bijection, manifest-driven lookup & launcher anti-drift guards
 // ---------------------------------------------------------------------------
 
-test('bijection: targets.json routes match --list output of all 3 dispatchers', () => {
+test('bijection: targets.json --version and --list match all registered targets', () => {
   const manifest = manifestMod.loadManifest();
+  assert.ok(manifest.listTargetIds().length >= 4, 'expected >=4 native targets');
   for (const id of manifest.listTargetIds()) {
     const target = manifest.getTarget(id);
     const rootDir = manifestMod.resolveTargetRoot(manifest.baseDir, target, { repoOnly: true });
     const entryAbs = path.join(rootDir, target.entryRel);
-    const r = spawnSync(REAL_NODE, [entryAbs, '--list'], {
+
+    const ver = spawnSync(REAL_NODE, [entryAbs, ...target.versionArgs], {
       env: buildEnv(),
       encoding: 'utf8',
     });
-    assert.strictEqual(r.status, 0, `${id} --list failed: ${r.stderr}`);
-    const runtimeSubs = r.stdout.trim().split('\n').filter(Boolean);
-    const manifestSubs = target.routes.map((route) => route.subcommand);
-    assert.deepStrictEqual(
-      runtimeSubs,
-      manifestSubs,
-      `targets.json routes drifted from ${id} --list`
+    assert.strictEqual(ver.status, 0, `${id} ${target.versionArgs.join(' ')} failed: ${ver.stderr}`);
+    assert.ok(
+      ver.stdout.includes(target.versionMatch),
+      `${id} version output '${ver.stdout.trim()}' did not match '${target.versionMatch}'`
     );
+
+    if (target.routes.length > 0) {
+      const r = spawnSync(REAL_NODE, [entryAbs, '--list'], {
+        env: buildEnv(),
+        encoding: 'utf8',
+      });
+      assert.strictEqual(r.status, 0, `${id} --list failed: ${r.stderr}`);
+      const runtimeSubs = r.stdout.trim().split('\n').filter(Boolean);
+      const manifestSubs = target.routes.map((route) => route.subcommand);
+      assert.deepStrictEqual(
+        runtimeSubs,
+        manifestSubs,
+        `targets.json routes drifted from ${id} --list`
+      );
+    }
   }
 });
 
-test('bijection: every node-hook route in targets.json is wired in hooks/bin/node-hook', () => {
+test('manifest-driven routing: serializeTargetRoutes + hov_native_route_lookup resolve every node-hook route in sh & bash', () => {
   const manifest = manifestMod.loadManifest();
   const hovHooks = manifest.getTarget('hov-hooks');
+  const serialized = manifestMod.serializeTargetRoutes(hovHooks);
+
+  // Verify node-hook uses manifest-driven lookup (OCP: no hardcoded per-hook table).
   const launcherSrc = fs.readFileSync(NODE_HOOK, 'utf8');
   const tryIdx = launcherSrc.indexOf('_hn_try_native() {');
   assert.ok(tryIdx > 0, 'node-hook must define _hn_try_native()');
   const tryBlock = launcherSrc.slice(tryIdx);
+  assert.ok(tryBlock.includes('hov_native_route_lookup'), 'node-hook must resolve routes via hov_native_route_lookup');
+  assert.ok(!tryBlock.includes('gateway-models-refresh.js'), 'node-hook must not hardcode per-hook route arms');
+  assert.ok(!tryBlock.includes('compact-preserve.js'), 'node-hook must not hardcode per-hook route arms');
 
-  const directRoutes = hovHooks.routes.filter((r) => r.launcher === 'node-hook' && r.script);
-  assert.ok(directRoutes.length >= 18, `expected >=18 direct node-hook routes, got ${directRoutes.length}`);
-  for (const route of directRoutes) {
-    const armLiteral = `*/${route.script})`;
-    const assignLiteral = `_hn_nsub=${route.subcommand}`;
-    assert.ok(
-      tryBlock.includes(armLiteral),
-      `node-hook _hn_try_native missing case arm '${armLiteral}' for subcommand '${route.subcommand}'`
-    );
-    assert.ok(
-      tryBlock.includes(assignLiteral),
-      `node-hook _hn_try_native missing '${assignLiteral}' for '${route.script}'`
-    );
-  }
+  const tmp = mkTmp('native-route-lookup-');
+  try {
+    fs.writeFileSync(path.join(tmp, 'routes'), serialized);
+    const nodeHookRoutes = hovHooks.routes.filter((r) => r.launcher === 'node-hook');
+    assert.ok(nodeHookRoutes.length >= 23, `expected >=23 node-hook routes, got ${nodeHookRoutes.length}`);
 
-  const flagRoutes = hovHooks.routes.filter((r) => r.launcher === 'node-hook' && r.flagWrap);
-  for (const route of flagRoutes) {
-    const fw = route.flagWrap;
-    assert.ok(
-      tryBlock.includes(`"$2" = ${fw.hookId}`) && tryBlock.includes(`"$3" = ${fw.script}`),
-      `node-hook _hn_try_native missing run-with-flags route for '${route.subcommand}'`
+    const probeSh = path.join(tmp, 'probe.sh');
+    fs.writeFileSync(
+      probeSh,
+      `#!/bin/sh\n. ${JSON.stringify(DISPATCH_SH)}\nif hov_native_route_lookup "$1" "$2" "$3"; then\n  printf 'OK:%s:%s\\n' "$_HOV_NATIVE_SUBCMD" "$_HOV_NATIVE_FLAGS"\nelse\n  printf 'MISS\\n'\n  exit 1\nfi\n`,
+      { mode: 0o755 }
     );
-  }
 
-  const nodeBinRoutes = hovHooks.routes.filter((r) => r.needsNodeBin).map((r) => r.subcommand);
-  for (const sub of nodeBinRoutes) {
-    assert.ok(
-      tryBlock.includes(`"$_hn_nsub" = ${sub}`),
-      `node-hook missing HOV_NODE_BIN propagation for '${sub}'`
-    );
+    for (const sh of SHELLS) {
+      for (const route of nodeHookRoutes) {
+        let kind;
+        let key;
+        if (route.flagWrap) {
+          kind = 'flagWrap';
+          key = `${route.flagWrap.hookId}|${route.flagWrap.script}|${route.flagWrap.profiles}`;
+        } else if (Array.isArray(route.entryArgs) && route.entryArgs.length > 0) {
+          kind = 'entryArgs';
+          key = `${hovHooks.entryRel}|${route.entryArgs.join('|')}`;
+        } else {
+          kind = 'script';
+          key = route.script;
+        }
+        const wantFlags = route.needsNodeBin ? 'node_bin' : '';
+        const res = spawnSync(sh[0], [...sh.slice(1), probeSh, tmp, kind, key], {
+          env: buildEnv(),
+          encoding: 'utf8',
+        });
+        assert.strictEqual(res.status, 0, `${sh.join(' ')} ${route.subcommand}: ${res.stderr}`);
+        assert.strictEqual(
+          res.stdout.trim(),
+          `OK:${route.subcommand}:${wantFlags}`,
+          `${sh.join(' ')} route lookup mismatch for ${route.subcommand}`
+        );
+      }
+
+      // Unknown route must miss cleanly.
+      const miss = spawnSync(sh[0], [...sh.slice(1), probeSh, tmp, 'script', 'PreToolUse/does-not-exist.js'], {
+        env: buildEnv(),
+        encoding: 'utf8',
+      });
+      assert.strictEqual(miss.status, 1);
+      assert.strictEqual(miss.stdout.trim(), 'MISS');
+    }
+  } finally {
+    rmTmp(tmp);
   }
 });
 
@@ -310,12 +354,29 @@ test('DIP: pluggable CompilerBackend builds, caches --if-stale, aborts on mid-bu
     const opts = { binDir, binDirExplicit: true, ifStale: true, optimization: 'release', strip: false, json: true };
     const ctx = { manifest, compiler: mockCompiler, opts, toolState: mockCompiler.ensure(opts) };
 
-    // Initial build succeeds and passes verifyGeneration.
+    // Initial build succeeds, publishes routes + native-dispatch.sh, and passes verifyGeneration.
     const r1 = builderMod.buildTarget(target, ctx);
     assert.strictEqual(r1.status, 'built');
     assert.strictEqual(compileCount, 1);
     const chk1 = builderMod.checkTarget(target, ctx);
     assert.strictEqual(chk1.ok, true, chk1.reasons.join('; '));
+    const genDir1 = fs.readFileSync(`${r1.outPath}.current`, 'utf8').trim();
+    assert.ok(fs.existsSync(path.join(genDir1, 'routes')), 'generation must include routes artifact');
+    assert.ok(fs.existsSync(path.join(binDir, 'native-dispatch.sh')), 'binDir must publish shared native-dispatch.sh');
+
+    // Drifting routes sidecar or removing shared native-dispatch.sh marks target stale and --if-stale repairs it.
+    fs.writeFileSync(path.join(genDir1, 'routes'), 'script\tstale.js\tstale\t-\n');
+    const chkStaleRoutes = builderMod.checkTarget(target, ctx);
+    assert.strictEqual(chkStaleRoutes.ok, false);
+    assert.ok(chkStaleRoutes.reasons.some((msg) => /route table stale/.test(msg)));
+    fs.writeFileSync(path.join(genDir1, 'routes'), manifestMod.serializeTargetRoutes(target));
+
+    fs.unlinkSync(path.join(binDir, 'native-dispatch.sh'));
+    const chkMissingDisp = builderMod.checkTarget(target, ctx);
+    assert.strictEqual(chkMissingDisp.ok, false);
+    assert.ok(chkMissingDisp.reasons.some((msg) => /shared dispatch runtime missing/.test(msg)));
+    storeMod.syncDispatchRuntime(binDir);
+    assert.strictEqual(builderMod.checkTarget(target, ctx).ok, true);
 
     // Idempotent --if-stale skips rebuild completely.
     const r2 = builderMod.buildTarget(target, ctx);
@@ -416,6 +477,83 @@ test('native-dispatch.sh: hov_native_exec dispatches fresh native binary and fal
     });
     assert.strictEqual(rNode.status, 0, rNode.stderr);
     assert.strictEqual(rNode.stdout, 'node:sub1,arg2\n');
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. Ordered rootStrategies chain, env/tilde expansion & pluggable registry
+// ---------------------------------------------------------------------------
+
+test('manifest: rootStrategies ordered fallback (dir -> plugin-cache -> repo), --repo-only, and custom strategy', () => {
+  const tmp = mkTmp('native-root-strategies-');
+  try {
+    const repoDir = path.join(tmp, 'repo');
+    const repoRoot = path.join(repoDir, 'plugins', 'demo');
+    const installedDir = path.join(tmp, 'home', '.local', 'share', 'demo');
+    const customEnvDir = path.join(tmp, 'custom-install');
+    const cacheDir = path.join(tmp, 'claude', 'plugins', 'cache', 'hov', 'demo', '1.0.0');
+    for (const d of [repoRoot, installedDir, customEnvDir, cacheDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    fs.writeFileSync(path.join(repoRoot, 'cli.mjs'), '// repo\n');
+    fs.writeFileSync(path.join(cacheDir, 'cli.mjs'), '// cache\n');
+    fs.mkdirSync(path.join(tmp, 'claude', 'plugins'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'claude', 'plugins', 'installed_plugins.json'),
+      JSON.stringify({ plugins: { 'demo@hov': [{ installPath: cacheDir }] } })
+    );
+
+    const parsed = manifestMod.parseManifestObject({
+      schema: manifestMod.MANIFEST_SCHEMA,
+      compiler: { name: 'scriptc', version: '0.5.2' },
+      targets: [
+        {
+          id: 'demo-cli',
+          rootRel: 'plugins/demo',
+          entryRel: 'cli.mjs',
+          rootStrategies: ['dir:${DEMO_DIR:-~/.local/share/demo}', 'plugin-cache:demo@hov', 'repo'],
+        },
+      ],
+    }, 'test');
+    const target = parsed.targets['demo-cli'];
+    const baseOpts = {
+      env: { HOME: path.join(tmp, 'home') },
+      configDir: path.join(tmp, 'claude'),
+    };
+
+    // 1. dir lacks entryRel -> falls through to plugin-cache
+    assert.strictEqual(manifestMod.resolveTargetRoot(repoDir, target, baseOpts), fs.realpathSync(cacheDir));
+
+    // 2. dir gains entryRel -> dir wins over plugin-cache
+    fs.writeFileSync(path.join(installedDir, 'cli.mjs'), '// installed\n');
+    assert.strictEqual(manifestMod.resolveTargetRoot(repoDir, target, baseOpts), fs.realpathSync(installedDir));
+
+    // 3. Env override DEMO_DIR takes precedence over default ~/.local/share/demo
+    fs.writeFileSync(path.join(customEnvDir, 'cli.mjs'), '// custom\n');
+    assert.strictEqual(
+      manifestMod.resolveTargetRoot(repoDir, target, {
+        ...baseOpts,
+        env: { HOME: path.join(tmp, 'home'), DEMO_DIR: customEnvDir },
+      }),
+      fs.realpathSync(customEnvDir)
+    );
+
+    // 4. --repo-only always forces repo root
+    assert.strictEqual(
+      manifestMod.resolveTargetRoot(repoDir, target, { ...baseOpts, repoOnly: true }),
+      fs.realpathSync(repoRoot)
+    );
+
+    // 5. Custom root strategy plugs cleanly into registry (OCP)
+    manifestMod.registerRootStrategy('fixed-test', ({ arg }) => (fs.existsSync(arg) ? fs.realpathSync(arg) : null));
+    const customTarget = manifestMod.parseManifestObject({
+      schema: manifestMod.MANIFEST_SCHEMA,
+      compiler: { name: 'scriptc', version: '0.5.2' },
+      targets: [{ id: 'x', rootRel: 'plugins/demo', entryRel: 'cli.mjs', rootStrategies: [`fixed-test:${customEnvDir}`] }],
+    }, 'test').targets.x;
+    assert.strictEqual(manifestMod.resolveTargetRoot(repoDir, customTarget, baseOpts), fs.realpathSync(customEnvDir));
   } finally {
     rmTmp(tmp);
   }

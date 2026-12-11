@@ -276,14 +276,18 @@ function outsideReadLine(input) {
   }
 }
 
-let buf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (d) => (buf += d));
-process.stdin.on('end', () => {
-  try {
-    main(buf);
-  } catch {
-    // Never let this hook surface an error into a compaction.
-  }
-  process.exit(0);
-});
+if (require.main === module) {
+  let buf = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (d) => (buf += d));
+  process.stdin.on('end', () => {
+    try {
+      main(buf);
+    } catch {
+      // Never let this hook surface an error into a compaction.
+    }
+    process.exit(0);
+  });
+}
+
+module.exports = { main, PRESERVE_LIST, OWN_DECISIONS_HEADING, IDLE_COMPACT_OPENING };

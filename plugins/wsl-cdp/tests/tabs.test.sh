@@ -88,10 +88,10 @@ assert_eq "tabs --json is still [{id,url}]" "id,url" "$(cli 0 tabs --json | jq -
 long="$(cli 1000 tabs --mine --long)"
 assert_contains "tabs --mine --long shows state and kind" "$long" "$A	sess-sh	mine	driven"
 
-# with no node, open still opens a tab the plain way (no record, no reuse)
+# with no node (and native disabled), open still opens a tab the plain way (no record, no reuse)
 mkdir -p "$t/nonode"
 for b in bash env curl jq cat tr cut dirname readlink; do ln -sf "$(command -v "$b")" "$t/nonode/$b"; done
-out="$(PATH="$t/nonode" cli 2000 open https://site.example/plain 2>/dev/null)"
+out="$(HOV_NATIVE_HOOKS=0 PATH="$t/nonode" cli 2000 open https://site.example/plain 2>/dev/null)"
 P="$(printf '%s' "$out" | cut -f1)"
 assert_eq "no node: open still prints <id>\\t<url>" "$P	https://site.example/plain" "$out"
 if [ -e "$t/state/tabs/$port/$P.json" ]; then _no "no node: a record was written"; else _ok "no node: no record is written"; fi
@@ -103,7 +103,7 @@ for b in bash env curl jq cat tr cut dirname readlink; do ln -sf "$(command -v "
 printf '%s\n' '#!/usr/bin/env bash' '[ "${1:-}" = --version ] && { echo v22.0.0; exit 0; }' 'echo "node: boom" >&2; exit 1' >"$t/badnode/node"
 chmod +x "$t/badnode/node"
 n="$(count)"
-out="$(PATH="$t/badnode" cli 2001 open https://site.example/plain2 2>/dev/null)"; rc=$?
+out="$(HOV_NATIVE_HOOKS=0 PATH="$t/badnode" cli 2001 open https://site.example/plain2 2>/dev/null)"; rc=$?
 assert_eq "a dead driver: open still exits 0" 0 "$rc"
 assert_contains "a dead driver: the plain path answers" "$out" "	https://site.example/plain2"
 assert_eq "a dead driver: exactly one tab was opened" "$((n + 1))" "$(count)"

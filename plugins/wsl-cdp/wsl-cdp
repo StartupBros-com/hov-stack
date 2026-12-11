@@ -797,12 +797,67 @@ cmd_mcp_add() {
 }
 
 need_chain() { e2e >/dev/null || { echo "bridge not up (wsl-cdp up; doctor for detail)" >&2; exit 1; }; }
+# Native fast path (#1264): load the shared POSIX dispatch runtime published
+# alongside compiled binaries (`native-dispatch.sh`, zero copy-pasted protocol
+# logic). When a fresh compiled `wsl-cdp-drive` binary matches `$HERE` (`[ -ef ]`
+# and `! -nt`), skip both `node --version` and `node "$DRIVE"` completely.
+# Set HOV_NATIVE_HOOKS=0 to force the Node.js path immediately.
+_WSL_DRIVE_NATIVE_EXE=""
+_WSL_DRIVE_RESOLVED=0
+_WSL_NODE_BIN=""
+resolve_drive_runtime() {
+  [ "$_WSL_DRIVE_RESOLVED" = 1 ] && return 0
+  _WSL_DRIVE_RESOLVED=1
+  local _bin_dir _disp="" _ov="${WSL_CDP_NATIVE_BIN:-}"
+  _HOV_NATIVE_EXE=""
+  _HOV_NODE_BIN=""
+  _bin_dir="${HOV_NATIVE_BIN_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.hov-stack/bin}"
+  if [ -n "$_ov" ] && [ -r "${_ov%/*}/native-dispatch.sh" ]; then
+    _disp="${_ov%/*}/native-dispatch.sh"
+  elif [ -r "$_bin_dir/native-dispatch.sh" ]; then
+    _disp="$_bin_dir/native-dispatch.sh"
+  elif [ -r "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/lib/native-dispatch.sh" ]; then
+    _disp="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/lib/native-dispatch.sh"
+  elif [ -r "$HERE/../../hooks/lib/native-dispatch.sh" ]; then
+    _disp="$HERE/../../hooks/lib/native-dispatch.sh"
+  fi
+  if [ -n "$_disp" ]; then
+    # shellcheck disable=SC1090
+    . "$_disp"
+    if hov_native_resolve wsl-cdp-drive "$HERE" "$_ov"; then
+      _WSL_DRIVE_NATIVE_EXE="$_HOV_NATIVE_EXE"
+      return 0
+    fi
+    if hov_find_node; then
+      _WSL_NODE_BIN="$_HOV_NODE_BIN"
+    fi
+  fi
+}
 have_node() {
-  local nv; nv="$(node --version 2>/dev/null | tr -dc '0-9.' | cut -d. -f1)"
+  local nb="${_WSL_NODE_BIN:-node}" nv
+  nv="$("$nb" --version 2>/dev/null | tr -dc '0-9.' | cut -d. -f1)"
   [ "${nv:-0}" -ge 22 ] 2>/dev/null
 }
 need_node() {
-  have_node || { echo "wsl-cdp: node >=22 required for eval/text/screenshot/read/gc (found: $(node --version 2>/dev/null || echo none))" >&2; exit 1; }
+  have_node || { echo "wsl-cdp: node >=22 required for eval/text/screenshot/read/gc (found: $("${_WSL_NODE_BIN:-node}" --version 2>/dev/null || echo none))" >&2; exit 1; }
+}
+have_drive() {
+  resolve_drive_runtime
+  [ -n "$_WSL_DRIVE_NATIVE_EXE" ] && return 0
+  have_node
+}
+need_drive() {
+  resolve_drive_runtime
+  [ -n "$_WSL_DRIVE_NATIVE_EXE" ] && return 0
+  need_node
+}
+run_drive() {
+  resolve_drive_runtime
+  if [ -n "$_WSL_DRIVE_NATIVE_EXE" ]; then
+    WSL_CDP_PORT="$PORT" "$_WSL_DRIVE_NATIVE_EXE" "$@"
+  else
+    WSL_CDP_PORT="$PORT" "${_WSL_NODE_BIN:-node}" "$DRIVE" "$@"
+  fi
 }
 valid_tab_id() {
   case "$1" in ''|*[!0-9A-Fa-f-]*) echo "wsl-cdp: invalid tab id '$1' (expected a CDP hex id from wsl-cdp tabs)" >&2; exit 2 ;; esac
@@ -966,7 +1021,7 @@ case "$cmd" in
   upload)        [ $# -ge 2 ] || { echo "usage: wsl-cdp upload FILE SELECTOR [TAB_ID]" >&2; exit 2; }
                  upf="$1"; upsel="$2"; uptab="${3:-}"
                  [ -f "$upf" ] || { echo "wsl-cdp: no such file: $upf" >&2; exit 2; }
-                 need_node; need_chain
+                 need_drive; need_chain
                  # The browser opens the file, so it needs a WINDOWS-readable
                  # path. /mnt/<drive> paths translate via wslpath with NO
                  # resolve_win (no interop, no username detection — the fast
@@ -981,16 +1036,16 @@ case "$cmd" in
                       upwin="$WIN_DOT\\uploads\\$(basename "$upf")"
                       echo "staged: $upf -> $upwin (cleared at next launch or 'wsl-cdp harden')" ;;
                  esac
-                 WSL_CDP_PORT="$PORT" node "$DRIVE" upload "$upwin" "$upsel" "$uptab" ;;
+                 run_drive upload "$upwin" "$upsel" "$uptab" ;;
   tabs)          if [ "$MINE" = 1 ] || [ "$LONG" = 1 ]; then
                    # Owner, state and last use come from the tab records, which
                    # only the node side reads.
-                   need_node; need_chain
+                   need_drive; need_chain
                    targs=()
                    [ "$JSON" = 1 ] && targs+=(--json)
                    [ "$MINE" = 1 ] && targs+=(--mine)
                    [ "$LONG" = 1 ] && targs+=(--long)
-                   WSL_CDP_PORT="$PORT" node "$DRIVE" tabs "${targs[@]}"
+                   run_drive tabs "${targs[@]}"
                    exit $?
                  fi
                  need_chain
@@ -1014,13 +1069,13 @@ case "$cmd" in
                  [ "$have_url" = 1 ] || { echo "usage: wsl-cdp open [--new] URL" >&2; exit 2; }
                  need_chain
                  out="" rc=0
-                 if [ -n "$url" ] && have_node; then
+                 if [ -n "$url" ] && have_drive; then
                    oargs=("$url"); [ "$fresh" = 1 ] && oargs+=(--new)
                    # stdout stays one "<id>\t<url>" line, for a reused tab as for
                    # a new one; whatever else the node side has to say goes to
                    # stderr. A line it printed is the answer even if it then
                    # failed: opening again would make a second tab.
-                   out="$(WSL_CDP_PORT="$PORT" node "$DRIVE" open "${oargs[@]}")" || rc=$?
+                   out="$(run_drive open "${oargs[@]}")" || rc=$?
                  fi
                  # Exit 3 is the node side saying it asked the browser for a tab
                  # and got none (it has printed why). A browser that is only
@@ -1037,9 +1092,9 @@ case "$cmd" in
                       url="$1"; shift ;;
                  esac; done
                  [ -n "$url" ] || { echo "usage: wsl-cdp read URL [--shot FILE]" >&2; exit 2; }
-                 need_node; need_chain
+                 need_drive; need_chain
                  rargs=("$url"); [ -n "$shot" ] && rargs+=("$shot")
-                 WSL_CDP_PORT="$PORT" node "$DRIVE" read "${rargs[@]}" ;;
+                 run_drive read "${rargs[@]}" ;;
   close)         [ $# -ge 1 ] || { echo "usage: wsl-cdp close TAB_ID..." >&2; exit 2; }
                  # The first id must be a real one, as it always had to be. A
                  # later word that is not an id never stops the ids around it
@@ -1069,8 +1124,8 @@ case "$cmd" in
                  [ -z "$bad" ] || { echo "wsl-cdp: not tab ids, skipped:$bad (expected CDP hex ids from wsl-cdp tabs)" >&2; exit 2; } ;;
   hold)          [ $# -ge 1 ] || { echo "usage: wsl-cdp hold TAB_ID..." >&2; exit 2; }
                  for id in "$@"; do valid_tab_id "$id"; done
-                 need_node
-                 WSL_CDP_PORT="$PORT" node "$DRIVE" hold "$@" ;;
+                 need_drive
+                 run_drive hold "$@" ;;
   release)       rargs=() nids=0
                  while [ $# -gt 0 ]; do case "$1" in
                    --after) [ $# -ge 2 ] || { echo "wsl-cdp: release --after takes a number of seconds" >&2; exit 2; }
@@ -1082,24 +1137,24 @@ case "$cmd" in
                    *) valid_tab_id "$1"; rargs+=("$1"); nids=$((nids + 1)); shift ;;
                  esac; done
                  [ "$nids" -ge 1 ] || { echo "usage: wsl-cdp release TAB_ID... [--after SECONDS]" >&2; exit 2; }
-                 need_node
-                 WSL_CDP_PORT="$PORT" node "$DRIVE" release "${rargs[@]}" ;;
+                 need_drive
+                 run_drive release "${rargs[@]}" ;;
   gc)            gargs=(--print)
                  for arg in "$@"; do case "$arg" in
                    --dry-run) gargs+=(--dry-run) ;;
                    -*) echo "wsl-cdp: unknown option '$arg' for 'gc' (supported: --dry-run)" >&2; exit 2 ;;
                    *) echo "wsl-cdp: 'gc' takes no positional arguments (got '$arg')" >&2; exit 2 ;;
                  esac; done
-                 need_node; need_chain
-                 WSL_CDP_PORT="$PORT" node "$DRIVE" sweep "${gargs[@]}" ;;
+                 need_drive; need_chain
+                 run_drive sweep "${gargs[@]}" ;;
   version)       no_args "$@"; cat "$HERE/VERSION" 2>/dev/null || echo unknown ;;
   eval)          [ $# -ge 1 ] || { echo "usage: wsl-cdp eval JS [TAB_ID]" >&2; exit 2; }
-                 js="$1"; need_node; need_chain
-                 WSL_CDP_PORT="$PORT" node "$DRIVE" eval "$js" "${2:-}" ;;
-  text)          need_node; need_chain
-                 WSL_CDP_PORT="$PORT" node "$DRIVE" text "${1:-}" ;;
-  screenshot)    need_node; need_chain
-                 WSL_CDP_PORT="$PORT" node "$DRIVE" screenshot "${1:-/tmp/wsl-cdp-$$.png}" "${2:-}" ;;
+                 js="$1"; need_drive; need_chain
+                 run_drive eval "$js" "${2:-}" ;;
+  text)          need_drive; need_chain
+                 run_drive text "${1:-}" ;;
+  screenshot)    need_drive; need_chain
+                 run_drive screenshot "${1:-/tmp/wsl-cdp-$$.png}" "${2:-}" ;;
   setup-windows) cmd_setup_windows "$@" ;;
   mcp-add)       cmd_mcp_add "$@" ;;
   *)             print_usage >&2; exit 2 ;;

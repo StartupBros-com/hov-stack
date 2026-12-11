@@ -158,12 +158,15 @@ export function config(env = process.env) {
 // it is kept before its address changes. That is decided afresh on every
 // look, not written down (see isHeld).
 const BUILT_IN_HOLD = ["*temporary-chat=true*"];
-const extraGlobs = (raw) =>
-  String(raw || "")
-    .split(/[\s,]+/)
-    .filter(Boolean);
+function appendGlobs(base, raw) {
+  const out = [...base];
+  for (const part of String(raw || "").split(/[\s,]+/)) {
+    if (part) out.push(part);
+  }
+  return out;
+}
 export function holdGlobs(env = process.env) {
-  return [...BUILT_IN_HOLD, ...extraGlobs(env.WSL_CDP_TAB_HOLD)];
+  return appendGlobs(BUILT_IN_HOLD, env.WSL_CDP_TAB_HOLD);
 }
 // Where a held page has something in it that nothing else has: a temporary
 // chat with a conversation. A tab seen on one of these gets the lasting `held`
@@ -173,7 +176,7 @@ export function holdGlobs(env = process.env) {
 // always were.
 const BUILT_IN_LASTING = ["https://chatgpt.com/c/*temporary-chat=true*"];
 export function lastingHoldGlobs(env = process.env) {
-  return [...BUILT_IN_LASTING, ...extraGlobs(env.WSL_CDP_TAB_HOLD)];
+  return appendGlobs(BUILT_IN_LASTING, env.WSL_CDP_TAB_HOLD);
 }
 
 // Recorded tabs showing a page that leaves a lasting hold but without the flag
@@ -194,7 +197,7 @@ export function unmarkedLasting(recs, pages, lasting = BUILT_IN_LASTING) {
 // agent tabs to on 2026-12-05.
 const BUILT_IN_SIGNIN = ["https://chatgpt.com/auth/*"];
 export function signInGlobs(env = process.env) {
-  return [...BUILT_IN_SIGNIN, ...extraGlobs(env.WSL_CDP_TAB_SIGNIN)];
+  return appendGlobs(BUILT_IN_SIGNIN, env.WSL_CDP_TAB_SIGNIN);
 }
 function globToRegExp(glob) {
   const escaped = glob.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"));

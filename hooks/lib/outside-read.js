@@ -300,7 +300,12 @@ function readerEnv(env) {
 /** Start the reader detached, so it outlives the hook process that called it. */
 function start(job, env = process.env) {
   appendLog(env, { at: new Date(job.started).toISOString(), session: job.session, note: job.note, outcome: 'started' });
-  const child = spawn(process.execPath, [__filename, 'run', JSON.stringify(job)], {
+  const isNative = process.argv[0] === 'scriptc';
+  const childExe = isNative ? (env.HOV_NODE_BIN || 'node') : process.execPath;
+  const childScript = isNative
+    ? path.join(env.HOV_HOOKS_DIR || path.resolve(__dirname, '..'), 'lib', 'outside-read.js')
+    : __filename;
+  const child = spawn(childExe, [childScript, 'run', JSON.stringify(job)], {
     detached: true,
     stdio: 'ignore',
     cwd: path.dirname(job.note),
@@ -728,7 +733,7 @@ function states(env = process.env) {
     const printable = (value) => (typeof value === 'string' ? value.replace(/[^\x20-\x7e]/g, '') : '');
     rows.push({ session, raised, at: printable(state.at), cwd: printable(state.cwd) });
   }
-  rows.sort((a, b) => b.raised - a.raised || b.at.localeCompare(a.at));
+  rows.sort((a, b) => b.raised - a.raised || (b.at < a.at ? -1 : b.at > a.at ? 1 : 0));
   const line = (r) => `${(r.raised ? `same gap ${r.raised}x` : 'on course').padEnd(15)}${minute(r.at)} UTC  ${r.session}  ${r.cwd}\n`;
   return rows.map(line).join('') || 'no session has a kept state yet\n';
 }
