@@ -45,7 +45,6 @@ export PATH=$WORK/bin:/usr/bin:/bin OMP_REC=$REC
 unset CLAUDE_CONFIG_DIR XDG_CONFIG_HOME HOV_STACK_OVERLAY PI_CONFIG_FILES PI_CODING_AGENT_DIR \
   HOV_ROUTER_KEY HOV_AS HOV_SESSION_ID HOV_OMP_BIN CLAUDE_CODE_PLUGIN_DIRS
 
-# --- a HOME with Claude Code plugins -------------------------------------------------------------
 H=$WORK/home
 P=$WORK/plug
 mkdir -p "$H/.claude/plugins" "$H/.claude/mods/amod/.claude-plugin" "$H/.claude/skills/skp/.claude-plugin" "$WORK/proj/sub" "$WORK/nomanifest"
@@ -90,13 +89,11 @@ has_env() { grep -q "^$1=" "$REC/env"; }
 # arg_after <flag>: every value that follows <flag> in the recorded arguments, one a line.
 arg_after() { awk -v f="$1" 'prev == f { print } { prev = $0 }' "$REC/argv"; }
 
-# --- no omp ------------------------------------------------------------------------------------------
 rc=0
 out=$(HOME=$H HOV_OMP_BIN=$WORK/none/omp bash "$ROOT/bin/hov-omp" 2>&1) || rc=$?
 [ "$rc" = 1 ] && [[ $out == *"scripts/omp-update.sh"* ]] || fail "no omp: exit $rc, printed: $out"
 ok "no omp: exits 1 naming scripts/omp-update.sh"
 
-# --- a plain run --------------------------------------------------------------------------------------
 ANTHROPIC_BASE_URL=http://127.0.0.1:8788 launch "$WORK" -p "hello world" --model hov-router/x
 [ "$rc" = 0 ] || fail "plain run exited $rc: $out"
 [ -z "$out" ] || fail "hov-omp printed something on a plain run: $out"
@@ -113,7 +110,6 @@ sid=$(arg_after --session-id)
 ! grep -qF "$KEY" "$REC/argv" || fail "the router key is in omp's arguments"
 ok "plain run: extension first, fresh session id, HOV_AS from it, key in the environment only, no ANTHROPIC_BASE_URL"
 
-# --- plugin folders --------------------------------------------------------------------------------------
 dirs=$(arg_after --plugin-dir | paste -sd' ')
 [ "$dirs" = "$P/guarded $P/hov $P/envplug $H/.claude/skills/skp $ROOT/omp/plugin" ] || fail "plugin folders outside the project: $dirs"
 [ "$(envv HOV_OMP_HOOK_DIRS)" = "$P/guarded:$P/envplug:$H/.claude/skills/skp" ] || fail "HOV_OMP_HOOK_DIRS: $(envv HOV_OMP_HOOK_DIRS)"
@@ -122,7 +118,6 @@ dirs=$(arg_after --plugin-dir | paste -sd' ')
 [ "$dirs" = "$P/guarded $P/hov $P/proj $P/envplug $H/.claude/skills/skp $ROOT/omp/plugin" ] || fail "plugin folders inside the project: $dirs"
 ok "plugin folders: user and project installs, the env list minus mods and no-manifest folders, skill-plugins; hov's hooks left to hov-mail"
 
-# --- the private overlay ----------------------------------------------------------------------------------
 O=$H/.config/hov-stack
 mkdir -p "$O/omp" "$P/extra/.claude-plugin"
 printf 'enabledModels: []\n' > "$O/omp/overlay.yml"
@@ -146,7 +141,6 @@ XDG_CONFIG_HOME=relative launch "$WORK"
 rm -rf "${O:?}/omp/extensions" "${O:?}/omp/plugin-dirs" "${O:?}/env"
 ok "overlay: overlay.yml second, PI_CONFIG_FILES third, env exported, extensions and plugin-dirs appended; HOV_STACK_OVERLAY and XDG rules"
 
-# --- hov-stack's own flags ----------------------------------------------------------------------------------
 launch "$WORK" --as alpha -p hi
 { [ "$(envv HOV_AS)" = alpha ] && ! grep -qx -- '--as' "$REC/argv" && ! grep -qx alpha "$REC/argv"; } || fail "--as: HOV_AS=$(envv HOV_AS), argv: $(argv)"
 launch "$WORK" --as=beta
@@ -164,7 +158,6 @@ launch "$WORK" -- --as x
 [ "$(tail -n 3 "$REC/argv" | paste -sd' ')" = "-- --as x" ] && [[ $(envv HOV_AS) == omp-* ]] || fail "after --: $(argv)"
 ok "--as names the session and stays out of omp's arguments; resume flags get no new id; -- passes the rest through"
 
-# --- subcommands --------------------------------------------------------------------------------------
 launch "$WORK" models
 [ "$(argv)" = models ] || fail "hov-omp models passed: $(argv)"
 [ "$(envv PI_CONFIG_FILES)" = "$ROOT/omp/hov-omp.yml:$O/omp/overlay.yml" ] && [ "$(envv HOV_ROUTER_KEY)" = "$KEY" ] || fail "a subcommand did not get the environment"
@@ -174,7 +167,6 @@ launch "$WORK" "fix the bug"
 grep -qx -- --trusted-extension "$REC/argv" && [ "$(tail -n 1 "$REC/argv")" = "fix the bug" ] || fail "a prompt was taken for a subcommand: $(argv)"
 ok "a subcommand gets the environment and no flags; a prompt is not a subcommand"
 
-# --- the router key --------------------------------------------------------------------------------------
 python3 - "$H/.claude/settings.json" <<'PY'
 import json, sys
 p = sys.argv[1]
@@ -192,7 +184,6 @@ HOV_ROUTER_KEY=from-env launch "$WORK"
 [ "$rc" = 0 ] && [ "$(envv HOV_ROUTER_KEY)" = from-env ] || fail "a key in the environment was not kept"
 ok "no key: omp starts unless models.yml names HOV_ROUTER_KEY, which stops it; a key in the environment is kept"
 
-# --- the files hov-omp hands omp ----------------------------------------------------------------------------
 python3 - "$ROOT/omp/plugin/.mcp.json" <<'PY' || fail "omp/plugin/.mcp.json passes omp an argument it would not expand"
 import json, sys
 servers = json.load(open(sys.argv[1]))["mcpServers"]

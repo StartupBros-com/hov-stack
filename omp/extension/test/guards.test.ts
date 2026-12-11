@@ -35,8 +35,6 @@ function needDcg(h) {
   assert.ok(existsSync(path.join(h.home, ".local", "bin", "dcg")), "DCG_BIN is not set: run this suite through tests/omp-extension.test.sh");
 }
 
-// --- the shipped hooks -------------------------------------------------------------------------
-
 test("a harmless bash command runs", async () => {
   const h = scratchHome();
   assert.equal(await decide(h, "bash", { command: "ls -la" }), undefined);
@@ -160,8 +158,6 @@ test("canonical-worktree-route-guard runs for EnterWorktree through the hook run
   assert.match(r.reason, /canonical-worktree-route-guard/);
 });
 
-// --- the tool map ------------------------------------------------------------------------------
-
 test("a tool the map does not know is refused", async () => {
   const h = scratchHome();
   blocked(await decide(h, "frobnicate", {}), /not in hov-stack's tool map/);
@@ -188,8 +184,6 @@ test("an edit whose target cannot be read is refused", async () => {
   const h = scratchHome();
   blocked(await decide(h, "edit", { input: "no header" }), /target file cannot be read/);
 });
-
-// --- the hook runner's contract ----------------------------------------------------------------
 
 test("the payload carries what Claude Code's hooks read, subagents included", async () => {
   const h = custom([{ matcher: "*", hooks: [recorder] }]);
@@ -263,8 +257,6 @@ test("a hook's rewrite applies to a bash call, and is checked against the deny l
   h = custom([{ matcher: "Write", hooks: [rewrite("x")] }]);
   blocked(await decide(h, "write", { path: "a.txt", content: "" }), /applies only to bash/);
 });
-
-// --- the trusted entry -------------------------------------------------------------------------
 
 test("the entry binds hov mail and the guards", () => {
   const events = [];

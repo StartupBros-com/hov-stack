@@ -62,7 +62,6 @@ links_of() {
   find "$1/.omp" "$1/.local/bin/hov-omp" -type l -printf '%p -> %l\n' 2>/dev/null | sort
 }
 
-# --- no omp ------------------------------------------------------------------------------------
 H=$WORK/h-none
 run_setup "$H" "" "$WORK/none.log"
 [ "$rc" = 0 ] || { cat "$WORK/none.log"; fail "setup with no omp exited $rc"; }
@@ -75,7 +74,6 @@ run_setup "$H" "" "$WORK/none-check.log" --check
 if mentions_omp "$WORK/none-check.log"; then cat "$WORK/none-check.log"; fail "--check with no omp mentioned omp"; fi
 ok "no omp on PATH: no omp row, no ~/.omp"
 
-# --- omp below the minimum --------------------------------------------------------------------
 H=$WORK/h-old
 run_setup "$H" "$WORK/omp-old" "$WORK/old.log"
 [ "$rc" = 0 ] || { cat "$WORK/old.log"; fail "setup with an old omp exited $rc"; }
@@ -85,7 +83,6 @@ grep -Eq 'omp[^a-z]+skipped' "$WORK/old.log" || { cat "$WORK/old.log"; fail "old
 [ ! -e "$H/.omp" ] && [ ! -e "$H/.local/bin/hov-omp" ] || fail "old omp: something was linked"
 ok "omp 18.13.1: a skip naming scripts/omp-update.sh, nothing linked, the run goes on"
 
-# --- omp at the pin -----------------------------------------------------------------------------
 H=$WORK/h-pin
 mkdir -p "$H/.config/hov-stack/omp"
 printf 'providers: {}\n' > "$H/.config/hov-stack/omp/models.yml"
@@ -121,7 +118,6 @@ run_setup "$H" "$WORK/omp-pin" "$WORK/pin-check.log" --check
 grep -Eq 'omp[^a-z]+ok' "$WORK/pin-check.log" || { cat "$WORK/pin-check.log"; fail "--check after a run: the omp row is not ok"; }
 ok "--check after a run: omp ok"
 
-# --- a file of the user's own, a link to nothing --------------------------------------------------
 H=$WORK/h-user
 mkdir -p "$H/.omp/agent/agents"
 printf '# my own rules\n' > "$H/.omp/agent/AGENTS.md"
@@ -152,7 +148,6 @@ grep -q "left alone, not hov-stack's: ~/.omp/agent/RULES.md. omp sends RULES.md 
 if grep -qF "@$ROOT/omp/RULES.md" "$WORK/user-rules.log"; then fail "the RULES.md hint offers an @ import omp would not expand"; fi
 ok "an AGENTS.md that imports hov-stack's counts as in place; a user's RULES.md gets a hint omp can follow"
 
-# --- --check on a never-linked HOME --------------------------------------------------------------
 H=$WORK/h-never
 run_setup "$H" "$WORK/omp-pin" "$WORK/never-check.log" --check
 grep -Eq 'omp[^a-z]+missing' "$WORK/never-check.log" || { cat "$WORK/never-check.log"; fail "--check on a never-run HOME: the omp row is not missing"; }
@@ -160,7 +155,6 @@ grep -q 'not linked: ~/.omp/agent/AGENTS.md' "$WORK/never-check.log" || fail "--
 [ ! -e "$H/.omp" ] && [ ! -e "$H/.local/bin/hov-omp" ] || fail "--check wrote under ~/.omp or ~/.local/bin"
 ok "--check on a never-linked HOME names the missing links and writes nothing"
 
-# --- PI_CODING_AGENT_DIR ---------------------------------------------------------------------------
 H=$WORK/h-agentdir
 mkdir -p "$H"
 rc=0

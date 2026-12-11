@@ -86,7 +86,6 @@ for d in /usr/bin /bin; do
   [ ! -x "$d/omp" ] && [ ! -x "$d/bun" ] || { echo "SKIP: $d holds omp or bun, so the PATH cases cannot be hermetic"; exit 0; }
 done
 
-# --- no omp ----------------------------------------------------------------------------------------
 out=$(env HOME="$H" PATH="$NO_OMP" HARNESS_DOCTOR_SKIP_TESTS=1 SYNC_EXAMINED=1 SYNC_STATUS=0 CODEX_OUTPUT="in sync" CODEX_STATUS=0 \
   COLLISION_OUTPUT="" COLLISION_STATUS=0 SWEEP_OUTPUT="" SWEEP_STATUS=0 \
   CLAUDE_MEMORY_LIVE_ROOT="$H/.claude/projects" CLAUDE_MANAGED_SETTINGS_LOCK="$H/.claude/installed-managed-settings.json" \
@@ -95,13 +94,11 @@ omits "$out" "== 10e3." "no omp"
 # The checkout's own path may hold "omp" (a worktree named omp-something).
 if printf '%s\n' "$out" | sed "s|$REPO||g" | grep -Eq '^(WARN|  ok): .*(\bomp\b|hov-omp)'; then bad "no omp: an omp row was printed"; else ok; fi
 
-# --- omp too old ----------------------------------------------------------------------------------
 out=$(section "$FULL" OMP_STUB_VERSION=18.13.1)
 contains "$out" "WARN: omp 18.13.1 is older than" "old omp"
 contains "$out" "scripts/omp-update.sh" "old omp"
 omits "$out" "ok:" "old omp"
 
-# --- links missing, then a broken AGENTS.md link, then all in place ---------------------------------
 out=$(section "$FULL")
 contains "$out" "ok: omp 19.4.11 (minimum" "links missing"
 contains "$out" "not linked: ~/.omp/agent/AGENTS.md" "links missing"
@@ -122,7 +119,6 @@ contains "$out" "ok: hov-stack's omp extension imports under bun (05-hov-mail 10
 contains "$out" "Claude Code deny rules in effect are all in forms the omp guard checks" "deny rules"
 omits "$out" "WARN:" "all in place"
 
-# --- the private overlay and the settings omp cannot read ------------------------------------------
 mkdir -p "$H/.config/hov-stack/omp"
 printf 'models:\n  offline: true\n' >"$H/.config/hov-stack/omp/overlay.yml"
 printf 'providers: {}\n' >"$H/.omp/agent/models.yml.tmp"
@@ -142,7 +138,6 @@ out=$(section "$FULL" OMP_STUB_MODELS=badmodels)
 contains "$out" "WARN: omp cannot read its settings: Failed to load config file models" "bad models.yml"
 omits "$out" "ok: omp reads" "bad models.yml"
 
-# --- a deny rule the guard cannot check, and no bun --------------------------------------------------
 printf '{"permissions":{"deny":["Bash(rm -rf:*)","Read(./.env)"]}}\n' >"$H/.claude/settings.json"
 out=$(section "$FULL")
 contains "$out" "WARN: omp refuses every Read call: Claude Code's deny rule Read(./.env) ($H/.claude/settings.json) is in a form the omp guard cannot check yet" "unchecked rule"
