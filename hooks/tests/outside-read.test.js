@@ -783,3 +783,24 @@ test('hook: a skipped session gets the list alone', async () => {
     rmTmp(tmp);
   }
 });
+
+test('hook: helper compaction gets the list alone even when enabled', async () => {
+  const tmp = mkTmp();
+  try {
+    const transcript = writeTranscript(tmp, RECORDS);
+    const input = payload(transcript, { agent_id: 'a1b2c3d4e5f607182', agent_type: 'general-purpose' });
+    const off = await runHook(HOOK, input, { env: host(tmp, null) });
+    assert.strictEqual(off.code, 0);
+    assert.strictEqual(off.stdout.trimEnd().split('\n').length, LIST_LINES);
+
+    const stub = stubReader(tmp, 'unexpected reader response');
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+    const got = await runHook(HOOK, input, { env });
+    assert.strictEqual(got.code, 0);
+    assert.strictEqual(got.stdout, off.stdout, 'helper adds no outside-read note line');
+    assert.strictEqual(fs.existsSync(env.CLAUDE_OUTSIDE_READ_DIR), false, 'helper leaves no reader state');
+    assert.strictEqual(await waitFor(path.join(stub.dir, 'stdin.txt'), 300), false, 'helper does not call the reader');
+  } finally {
+    rmTmp(tmp);
+  }
+});
