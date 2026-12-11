@@ -111,7 +111,7 @@ The existing work spec, #1237, copies the agy sync engine and rests on a false p
 - KTD1. **omp reads hov-stack in place; nothing is rendered.**
   - A path-free overlay, `omp/hov-omp.yml`, reaches omp through `PI_CONFIG_FILES`. Overlays outrank project and global config (`config/config-overlays.ts:15`).
   - `~/.omp/agent/AGENTS.md` is a symlink to a static `omp/AGENTS.md` made of `@~/...` imports. omp resolves `~/` (`discovery/at-imports.ts:201-202`). A missing import target is logged and left as text (`:192`), so hosts without the private overlay still load.
-  - Skills come from `skills.customDirectories: [~/.claude/skills]` (`extensibility/skills.ts:540-541` expands `~`). That scan finds the flat skill folders, 144 on the operator host, but none of the skills nested inside a skill-plugin folder such as `private-skills/skills/<name>/`. Those come in through KTD4 (Appendix E).
+  - Skills come from `skills.customDirectories: [~/.claude/skills]` (`extensibility/skills.ts:540-541` expands `~`). That scan finds the flat skill folders, 144 on the operator host, but none of the skills nested inside a skill-plugin folder such as `<plugin>/skills/<name>/`. Those come in through KTD4 (Appendix E).
   - The overlay disables omp's `agents` discovery source (`disabledProviders` covers discovery sources as well as model providers, `capability/index.ts:115,343`). Under WSL that source also reads the Windows home's `.agents/skills` (`discovery/agents.ts:9`). On the operator host it supplied 71 skills, including copies of `ce-plan` and `beat-the-best` that may be older than the versions Claude Code runs. A repo's own `AGENTS.md` still loads with the source off (Appendix E).
   - This replaces #1237's `omp/sync.sh` and `render.js`: no copies, no drift, no three-way merge.
 - KTD2. **One trusted entry module loads all hov omp code.**
@@ -128,7 +128,7 @@ The existing work spec, #1237, copies the agy sync engine and rests on a false p
     - `enabledPlugins` in `~/.claude/settings.json`;
     - each of those plugins' `installPath` in `~/.claude/plugins/installed_plugins.json`;
     - `CLAUDE_CODE_PLUGIN_DIRS`, minus the mods (U7);
-    - every `~/.claude/skills/<name>/` folder that holds a `.claude-plugin/` manifest. These are the skill-plugins that `./setup` links from the overlay's `skill-plugins` list, which Claude Code loads as namespaced plugins (`private-skills:*`).
+    - every `~/.claude/skills/<name>/` folder that holds a `.claude-plugin/` manifest. These are the skill-plugins that `./setup` links from the overlay's `skill-plugins` list, which Claude Code loads as namespaced plugins (`<plugin>:*`).
   - omp does not read Claude Code's registry itself (`docs/task-agent-discovery.md`, "Claude Code's own `~/.claude/plugins` registry is not read").
   - Under `--trusted-extension`, plugin-dir roots keep their skills, agents, commands and MCP servers (`main.ts:1827-1829`). On the scratch install, a plugin dir's skill reached the system prompt only when `--plugin-dir` was passed, and `ce-plan`, `beat-the-best` and `move-37` came back once the `agents` source was off (Appendix E). `--plugin-dir` is a flag of the main command; `omp render-system` rejects it. They lose their extension modules and hooks, which is why the shim exists (KTD5).
   - Fallback: omp marketplace installs from the hov catalog (`git-subdir` source, `docs/marketplace.md:203`).
@@ -239,6 +239,7 @@ A task subagent is its own session. It binds the parent's loaded extensions agai
 ### Open Questions
 
 - Does a trusted module's `pi.registerProvider` count as startup-safe in interactive mode's deferred load (`main.ts:2310-2314`)? Only U16 is affected.
+- Contract wording for the operator: Success Criteria says each Appendix A row is "working on omp or deliberately dropped with a reason", but row 10's resident sessions are deferred by Scope Boundaries. The Definition of Done already allows "deferred as Scope Boundaries names it". Proposed: the same three-way wording in Success Criteria. Left unedited because it is contract text.
 - Review proposals left open (raised by one outside reviewer and not confirmed by a second, so not applied):
   - U12 reports a job whose line is still missing after one `continue` as "missing", which is not one of R12's three outcomes. Proposed: report it as `failed: missing result line`.
   - The week-of-use measure in Success Criteria appears in neither the Verification Contract nor the Definition of Done. Proposed: a Verification Contract note that it is read on #1240 after PR5, as a measure and not a merge gate (KD2).
@@ -261,7 +262,7 @@ A task subagent is its own session. It binds the parent's loaded extensions agai
 | U9 | Per-session identity and presence | `plugins/hov/omp/`, `plugins/hov/scripts/hov`, `omp/plugin/.mcp.json` | PR1 |
 | U10 | One roster: `hov-agents`, send and restart | `plugins/hov/scripts/hov`, `plugins/hov/scripts/hov-agents` | U9 |
 | U11 | Archive, search and pickup | `scripts/session-archive.py`, `scripts/session-search.py`, `tools/hov-search/`, `scripts/session-handoff.py` | PR1 |
-| U12 | Bounded background jobs | `plugins/hov/scripts/hov`, `omp/extension/modules/50-result-line.ts` | U10 |
+| U12 | Bounded background jobs | `plugins/hov/scripts/hov`, `omp/extension/modules/50-result-line.ts` | U10, U6 |
 | U13 | Workflows on the eval kernel | `omp/extension/modules/60-workflow.ts`, `omp/workflow-shim.js` | PR1 |
 | U14 | Claude-only primitives | `omp/extension/modules/70-schedule.ts`, `omp/AGENTS.md` | PR1 |
 | U15 | Terminal and statusline | `windows/wezterm.lua`, `omp/hov-omp.yml` | PR3 |
@@ -301,7 +302,7 @@ Waits on: nothing. Ships first because the Google pilot ends 2027-01-09.
     - `disabledProviders: [antigravity-cli, agents]` (KTD1);
     - model roles and fallback chains per KTD9;
     - `tools.approvalMode: yolo`;
-    - `astEdit.enabled: false` and `debug.enabled: false`, the tool map's disabled set (High-Level Technical Design);
+    - `astEdit.enabled: false` and `debug.enabled: false` (`tools/settings.ts:784,912`), the tool map's disabled set (High-Level Technical Design);
     - `skills.customDirectories`;
     - `extensionHandlers.toolCallTimeoutMs` per KTD5;
     - auto-update off, if 19.4.11 has that key.
@@ -402,7 +403,7 @@ Waits on: PR1 merged. Separate PR because PR1 must reach the operator before the
 - **Goal:** PostToolUse, PostToolUseFailure, UserPromptSubmit, SessionStart, PreCompact and Stop hooks run under omp.
 - **Requirements:** R8, via KTD5.
 - **Dependencies:** PR1.
-- **Files:** `omp/extension/modules/20-hooks.ts`, `hooks/lib/omp-hook-runner.js`, `hooks/Stop/verify-on-stop.js` (adds `--detach` and `--status`), `omp/extension/test/`.
+- **Files:** `omp/extension/modules/20-hooks.ts`, `omp/extension/lib/stop-verdict.ts`, `hooks/lib/omp-hook-runner.js`, `hooks/Stop/verify-on-stop.js` (adds `--detach` and `--status`), `omp/extension/test/`.
 - **Approach:** event mapping:
   - `tool_result` maps to PostToolUse or PostToolUseFailure.
   - `input` maps to UserPromptSubmit, and its `additionalContext` reaches the turn as a message.
@@ -411,7 +412,7 @@ Waits on: PR1 merged. Separate PR because PR1 must reach the operator before the
   - `session_stop` maps to Stop, as follows:
     - hooks within 25 s run inline;
     - longer ones start detached, write a verdict file, and deliver a `block` result as an aside when it lands;
-    - a print-mode (`-p`) job exits before an aside can land, so for those jobs U12's launcher reads the verdict file instead;
+    - a print-mode (`-p`) job exits before an aside can land, so for those jobs U12's launcher reads the verdict file instead. U6 owns the file's path and format (`omp/extension/lib/stop-verdict.ts`, keyed by session id), and U12 imports that reader;
     - `stop_hook_active` carries over.
   - The hov `asyncRewake` Stop hook is not shimmed, because `hov-mail.ts` timers cover wake.
   - File the upstream request for a configurable `session_stop` budget.
@@ -462,7 +463,7 @@ Waits on: PR1 merged. Separate PR because PR1 must reach the operator before the
 
 ### PR3: Fleet interchange
 
-Waits on: PR1 merged. Separate PR because its `plugins/hov/` changes ship as a member release with a VERSION bump (KTD10). It can run in parallel with PR2, because entry modules are separate files (KTD2).
+Waits on: PR1 merged. Separate PR because its `plugins/hov/` changes ship as a member release with a VERSION bump (KTD10). It can be built in parallel with PR2, because entry modules are separate files (KTD2). It merges after PR2, because U12 imports U6's Stop-verdict reader.
 
 ### U9. Per-session identity and presence
 
@@ -496,7 +497,7 @@ Waits on: PR1 merged. Separate PR because its `plugins/hov/` changes ship as a m
 - **Files:** `plugins/hov/scripts/hov-agents` (new), `plugins/hov/scripts/hov` (`AGENTS_CMD_DEFAULT` at `:263-264`, `restart_session` near `:3227`, `ls` output gains `harness`), `plugins/hov/VERSION`, `plugins/hov/tests/test_reach.py`.
 - **Approach:**
   - `hov-agents` prints Claude Code's rows plus omp presence rows.
-  - Members without omp must see no change (R16), and hov returns no rows from a listing command that fails (`hov:805-820`). So `hov-agents` runs `claude agents --json` first (passing `--all` through, which replaces `AGENTS_ALL_CMD_DEFAULT` too) and passes its rows and exit status through unchanged. An omp presence file or lease probe that fails or times out drops only omp rows, and with no presence folder `hov-agents` adds nothing.
+  - Members without omp must see no change (R16). hov reads the listing as one JSON list: output that does not parse yields no rows, and a nonzero exit marks the listing as not answered (`hov:818-826`). So `hov-agents` runs `claude agents --json` first (passing `--all` through, which replaces `AGENTS_ALL_CMD_DEFAULT` too) and passes its rows and exit status through unchanged. An omp presence file or lease probe that fails or times out drops only omp rows, and with no presence folder `hov-agents` adds nothing.
   - A presence row counts as live only while `omp session lease --json -- <id>` lists it as `held`, or its pid is alive.
   - Finished omp sessions come from session file headers, with `state: done` and no `pid` or `status`.
   - Restart for an omp row runs `hov-omp --session-id <id>` in the row's `cwd`.
@@ -533,13 +534,13 @@ Waits on: PR1 merged. Separate PR because its `plugins/hov/` changes ship as a m
 
 - **Goal:** `hov launch --harness omp` runs a job to completion and reports its outcome line.
 - **Requirements:** R12.
-- **Dependencies:** U10.
+- **Dependencies:** U10, and U6 for the Stop-verdict reader.
 - **Files:** `plugins/hov/scripts/hov` (the `launch` path gains `--harness`), `omp/extension/modules/50-result-line.ts`, `plugins/hov/VERSION`, `plugins/hov/tests/`.
 - **Approach:**
   - The launch runs `hov-omp -p` (or `--mode rpc` for jobs that wait on mail) under `HOV_JOB=1`, with a wall-clock limit on the process. With no usable provider, `omp -p` printed nothing and waited until killed (Appendix E), so a job that hits the limit reports `failed: timed out`.
   - The result-line module checks the final message for a `result:`, `needs input:` or `failed:` line. When one is missing it returns `continue` once, and it reports the line to the launcher with `hov status`.
   - Direct-mail wakes charge the same wake budget the Claude path uses (`hov:3103-3262`).
-  - After a `-p` job exits, the launcher waits, within the job's limit, for any detached Stop verdict file the job left (U6). A `block` verdict restarts the session with the verdict as its prompt, through the restart path `hov send` already uses, before the outcome is reported.
+  - After a `-p` job exits, the launcher waits, within the job's limit, for any detached Stop verdict file the job left (U6). A `block` verdict restarts the session once with the verdict as its prompt, through the restart path `hov send` already uses, before the outcome is reported. A second `block` is reported as the job's outcome.
 - **Test scenarios:**
   - A stub job that prints `result: ok` reports it.
   - A stub job that leaves a `block` verdict file is restarted with the verdict, and its second outcome is the one reported.
@@ -587,7 +588,7 @@ Waits on: PR1 merged. Workflow children run through the eval kernel's `agent` an
   - `schedule_wakeup 60` starts a turn about 60 s later in an idle session.
   - The grep list of skills naming Claude-only primitives is fully covered by the mapping table.
   - The overlay leaves `plan.enabled` on, and `/plan` is listed in an omp session.
-- **Verification:** `bun test omp/extension/test` passes. The skill lint in `bash tests/run-claude-tests.sh` passes.
+- **Verification:** `bun test omp/extension/test` passes.
 
 ### PR5: Daily-driver finish
 
