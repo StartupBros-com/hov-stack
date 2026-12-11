@@ -1245,7 +1245,7 @@ test('compiled native binary: agy-guard differential parity, deadlines, seam bea
       ['read_file fast path (0 seam beats)', call('read_file', { Path: path.join(outside, 'x') }), {}],
       ['write_file inside ws (0 seam beats)', call('write_file', { Path: path.join(ws, 'a.txt'), Content: 'x' }), { HOV_AGY_ADAPTER: '1' }],
       ['write_file outside ws (direct allow)', call('write_file', { Path: path.join(outside, 'a.txt'), Content: 'x' }), {}],
-      ['write_file outside ws (adapter deny)', call('write_file', { Path: path.join(outside, 'a.txt'), Content: 'x' }), { HOV_AGY_ADAPTER: '1' }],
+      ['write_file outside ws (adapter allow)', call('write_file', { Path: path.join(outside, 'a.txt'), Content: 'x' }), { HOV_AGY_ADAPTER: '1' }],
       ['write_file protected hooks.json (direct ask)', call('write_file', { Path: '~/.gemini/config/hooks.json', Content: '{}' }), {}],
       ['write_file protected hooks.json (adapter deny)', call('write_file', { Path: '~/.gemini/config/hooks.json', Content: '{}' }), { HOV_AGY_ADAPTER: '1' }],
       ['run_command allow ls (beats agy-guard)', call('run_command', { CommandLine: 'ls -la' }), {}],
