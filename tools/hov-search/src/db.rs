@@ -1,0 +1,665 @@
+//! Read-only SQLite access to `driver.sqlite3` (index metadata, file cards, seek checkpoints,
+//! echo blocks) and `session-archive/state.sqlite3` (canonical archive paths & integrity).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamMeta {
+    pub file: String,
+    pub agent: String,
+    /// Normalized originating agent: separates legacy cassdb imports (`cursor`, `grok`,
+    /// `opencode`, `antigravity`) from real `claude` sessions while keeping `parser_agent`
+    /// for JSONL block decoding.
+    pub origin_agent: String,
+    pub parser_agent: String,
+    pub key: String,
+    pub version: i64,
+    pub session: String,
+    pub cwd: Option<String>,
+    pub store_off: i64,
+    pub content_off: i64,
+    pub lines: i64,
+    pub first_ts: i64,
+    pub last_ts: i64,
+    pub docs: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SeekCheckpoint {
+    pub store_off: i64,
+    pub content_off: i64,
+    pub first_line: usize,
+    pub skip_partial: bool,
+}
+
+impl Default for SeekCheckpoint {
+    fn default() -> Self {
+        Self {
+            store_off: 0,
+            content_off: 0,
+            first_line: 1,
+            skip_partial: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IndexStats {
+    pub streams: i64,
+    pub docs: i64,
+    pub content_bytes: i64,
+    pub frame_offsets: i64,
+    pub echo_blocks: i64,
+    pub file_cards: i64,
+    pub by_origin_agent: BTreeMap<String, AgentStat>,
+    pub top_workspaces: Vec<WorkspaceStat>,
+    pub recent_days: Vec<DayStat>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentStat {
+    pub streams: i64,
+    pub docs: i64,
+    pub raw_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceStat {
+    pub workspace: String,
+    pub sessions: i64,
+    pub docs: i64,
+    pub last_ts: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DayStat {
+    pub day: String,
+    pub streams: i64,
+    pub docs: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionSummary {
+    pub session: String,
+    pub file: String,
+    pub agent: String,
+    pub origin_agent: String,
+    pub cwd: Option<String>,
+    pub first_ts: i64,
+    pub last_ts: i64,
+    pub docs: i64,
+    pub lines: i64,
+    pub title: Option<String>,
+}
+
+/// Separate the originating agent label from the JSONL parser shape.
+/// E.g. `claude-cassdb-cursor` -> origin `"cursor"`, parser `"claude"`.
+pub fn split_agent(agent: &str) -> (String, String) {
+    if let Some(rest) = agent.strip_prefix("claude-cassdb-") {
+        return (rest.to_string(), "claude".to_string());
+    }
+    if let Some(base) = agent.strip_suffix("-cassdb") {
+        return (base.to_string(), base.to_string());
+    }
+    if let Some(base) = agent.strip_suffix("-runtime") {
+        return (base.to_string(), base.to_string());
+    }
+    let parser = agent.split('-').next().unwrap_or(agent).to_string();
+    (agent.to_string(), parser)
+}
+
+pub fn default_xdg_data_home() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg);
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".local").join("share")
+}
+
+pub fn default_index_dir() -> PathBuf {
+    if let Ok(dir) = env::var("HOV_SEARCH_DIR").or_else(|_| env::var("SESSION_SEARCH_DIR")) {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    default_xdg_data_home().join("session-search-tantivy")
+}
+
+pub fn default_archive_dir() -> PathBuf {
+    if let Ok(dir) = env::var("HOV_ARCHIVE_DIR").or_else(|_| env::var("SESSION_ARCHIVE_DIR")) {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    default_xdg_data_home().join("session-archive")
+}
+
+pub fn archive_path_for(store_dir: &Path, agent: &str, key: &str, version: i64) -> PathBuf {
+    let prefix: String = key.chars().take(2).collect();
+    let suffix = if version == 1 {
+        ".zst".to_string()
+    } else {
+        format!(".v{version}.zst")
+    };
+    store_dir
+        .join("data")
+        .join(agent)
+        .join(prefix)
+        .join(format!("{key}{suffix}"))
+}
+
+pub fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_millis(2000))?;
+    Ok(conn)
+}
+
+pub struct DriverDb {
+    pub conn: Connection,
+}
+
+impl DriverDb {
+    pub fn open(index_dir: &Path) -> rusqlite::Result<Self> {
+        let conn = open_readonly(&index_dir.join("driver.sqlite3"))?;
+        Ok(Self { conn })
+    }
+
+    pub fn get_streams(&self, files: &[String]) -> rusqlite::Result<HashMap<String, StreamMeta>> {
+        let mut out = HashMap::with_capacity(files.len());
+        if files.is_empty() {
+            return Ok(out);
+        }
+        for chunk in files.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT file, agent, key, version, session, cwd, store_off, content_off, lines, first_ts, last_ts, docs \
+                 FROM streams WHERE file IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_iter = rusqlite::params_from_iter(chunk.iter());
+            let rows = stmt.query_map(params_iter, |r| {
+                let agent: String = r.get(1)?;
+                let (origin_agent, parser_agent) = split_agent(&agent);
+                Ok(StreamMeta {
+                    file: r.get(0)?,
+                    agent,
+                    origin_agent,
+                    parser_agent,
+                    key: r.get(2)?,
+                    version: r.get(3)?,
+                    session: r.get(4)?,
+                    cwd: r.get(5)?,
+                    store_off: r.get(6)?,
+                    content_off: r.get(7)?,
+                    lines: r.get(8)?,
+                    first_ts: r.get(9)?,
+                    last_ts: r.get(10)?,
+                    docs: r.get(11)?,
+                })
+            })?;
+            for row in rows {
+                let m = row?;
+                out.insert(m.file.clone(), m);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_stream(&self, file: &str) -> rusqlite::Result<Option<StreamMeta>> {
+        self.conn
+            .query_row(
+                "SELECT file, agent, key, version, session, cwd, store_off, content_off, lines, first_ts, last_ts, docs \
+                 FROM streams WHERE file = ?",
+                params![file],
+                |r| {
+                    let agent: String = r.get(1)?;
+                    let (origin_agent, parser_agent) = split_agent(&agent);
+                    Ok(StreamMeta {
+                        file: r.get(0)?,
+                        agent,
+                        origin_agent,
+                        parser_agent,
+                        key: r.get(2)?,
+                        version: r.get(3)?,
+                        session: r.get(4)?,
+                        cwd: r.get(5)?,
+                        store_off: r.get(6)?,
+                        content_off: r.get(7)?,
+                        lines: r.get(8)?,
+                        first_ts: r.get(9)?,
+                        last_ts: r.get(10)?,
+                        docs: r.get(11)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Resolve a session ID or file prefix to its main stream metadata.
+    pub fn find_session_main_files(
+        &self,
+        sessions: &[String],
+    ) -> rusqlite::Result<HashMap<String, Vec<String>>> {
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        if sessions.is_empty() {
+            return Ok(out);
+        }
+        for chunk in sessions.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT session, file FROM streams WHERE session IN ({placeholders}) ORDER BY last_ts DESC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (sess, file) = row?;
+                if !is_helper_file(&file) {
+                    out.entry(sess).or_default().push(file);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn seek_checkpoint(&self, file: &str, line: usize) -> SeekCheckpoint {
+        let res = self.conn.query_row(
+            "SELECT store_off, content_off, first_line, skip_partial \
+             FROM frame_offsets WHERE file = ? AND first_line <= ? \
+             ORDER BY first_line DESC LIMIT 1",
+            params![file, line as i64],
+            |r| {
+                Ok(SeekCheckpoint {
+                    store_off: r.get(0)?,
+                    content_off: r.get(1)?,
+                    first_line: r.get::<_, i64>(2)?.max(1) as usize,
+                    skip_partial: r.get::<_, i64>(3)? != 0,
+                })
+            },
+        );
+        res.unwrap_or_default()
+    }
+
+    /// Load all index-time `echo_blocks` (~6k rows, ~300 KiB) in one sequential scan for
+    /// O(1) zero-query lookup in resident mode or large overfetched candidate sets.
+    pub fn all_echo_blocks(&self) -> HashSet<(String, u32, u32)> {
+        let mut out = HashSet::new();
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT file, line, block FROM echo_blocks")
+        else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u32>(1)?,
+                r.get::<_, u32>(2)?,
+            ))
+        }) else {
+            return out;
+        };
+        for row in rows.flatten() {
+            out.insert(row);
+        }
+        out
+    }
+
+    /// Fetch all index-time `echo_blocks` for a batch of candidate files in one query.
+    /// Used both for own-session echo suppression and global cross-session search-echo suppression.
+    pub fn echo_blocks_for_files(
+        &self,
+        files: &[String],
+    ) -> HashSet<(String, u32, u32)> {
+        let mut out = HashSet::new();
+        if files.is_empty() {
+            return out;
+        }
+        for chunk in files.chunks(400) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT file, line, block FROM echo_blocks WHERE file IN ({placeholders})"
+            );
+            let Ok(mut stmt) = self.conn.prepare(&sql) else {
+                return out;
+            };
+            let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u32>(1)?,
+                    r.get::<_, u32>(2)?,
+                ))
+            }) else {
+                return out;
+            };
+            for row in rows.flatten() {
+                out.insert(row);
+            }
+        }
+        out
+    }
+
+    pub fn meta_value(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT v FROM meta WHERE k = ?", params![key], |r| r.get(0))
+            .ok()
+    }
+
+    pub fn stats(&self, top_workspaces_n: usize, recent_days_n: usize) -> rusqlite::Result<IndexStats> {
+        let (streams, docs, content_bytes): (i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(docs), 0), COALESCE(SUM(content_off), 0) FROM streams",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let frame_offsets: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM frame_offsets", [], |r| r.get(0))
+            .unwrap_or(0);
+        let echo_blocks: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM echo_blocks", [], |r| r.get(0))
+            .unwrap_or(0);
+        let file_cards: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM file_cards", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let mut by_origin_agent: BTreeMap<String, AgentStat> = BTreeMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT agent, COUNT(*), COALESCE(SUM(docs), 0), COALESCE(SUM(content_off), 0) \
+                 FROM streams GROUP BY agent",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (agent, s, d, b) = row?;
+                let (origin, _) = split_agent(&agent);
+                let entry = by_origin_agent.entry(origin).or_insert(AgentStat {
+                    streams: 0,
+                    docs: 0,
+                    raw_bytes: 0,
+                });
+                entry.streams += s;
+                entry.docs += d;
+                entry.raw_bytes += b;
+            }
+        }
+
+        let mut top_workspaces = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT cwd, COUNT(DISTINCT session), COALESCE(SUM(docs), 0), MAX(last_ts) \
+                 FROM streams WHERE cwd IS NOT NULL AND cwd != '' \
+                 GROUP BY cwd ORDER BY COUNT(DISTINCT session) DESC LIMIT ?",
+            )?;
+            let rows = stmt.query_map(params![top_workspaces_n as i64], |r| {
+                Ok(WorkspaceStat {
+                    workspace: r.get(0)?,
+                    sessions: r.get(1)?,
+                    docs: r.get(2)?,
+                    last_ts: r.get(3)?,
+                })
+            })?;
+            for row in rows {
+                top_workspaces.push(row?);
+            }
+        }
+
+        let mut recent_days = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT strftime('%Y-%m-%d', last_ts, 'unixepoch') AS d, COUNT(*), COALESCE(SUM(docs), 0) \
+                 FROM streams WHERE last_ts > 0 GROUP BY d ORDER BY d DESC LIMIT ?",
+            )?;
+            let rows = stmt.query_map(params![recent_days_n as i64], |r| {
+                Ok(DayStat {
+                    day: r.get(0)?,
+                    streams: r.get(1)?,
+                    docs: r.get(2)?,
+                })
+            })?;
+            for row in rows {
+                recent_days.push(row?);
+            }
+        }
+
+        Ok(IndexStats {
+            streams,
+            docs,
+            content_bytes,
+            frame_offsets,
+            echo_blocks,
+            file_cards,
+            by_origin_agent,
+            top_workspaces,
+            recent_days,
+        })
+    }
+
+    pub fn list_sessions(
+        &self,
+        agent: Option<&str>,
+        workspace: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> rusqlite::Result<(usize, Vec<StreamMeta>)> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(ws) = workspace {
+            clauses.push("(cwd = ? OR cwd LIKE ?)".to_string());
+            bind.push(ws.to_string().into());
+            bind.push(format!("{}/%", ws.trim_end_matches('/')).into());
+        }
+        if let Some(s) = since {
+            clauses.push("last_ts >= ?".to_string());
+            bind.push(s.into());
+        }
+        if let Some(u) = until {
+            clauses.push("first_ts <= ?".to_string());
+            bind.push(u.into());
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT file, agent, key, version, session, cwd, store_off, content_off, lines, first_ts, last_ts, docs \
+             FROM streams {where_sql} ORDER BY last_ts DESC, file ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |r| {
+            let raw_agent: String = r.get(1)?;
+            let (origin_agent, parser_agent) = split_agent(&raw_agent);
+            Ok(StreamMeta {
+                file: r.get(0)?,
+                agent: raw_agent,
+                origin_agent,
+                parser_agent,
+                key: r.get(2)?,
+                version: r.get(3)?,
+                session: r.get(4)?,
+                cwd: r.get(5)?,
+                store_off: r.get(6)?,
+                content_off: r.get(7)?,
+                lines: r.get(8)?,
+                first_ts: r.get(9)?,
+                last_ts: r.get(10)?,
+                docs: r.get(11)?,
+            })
+        })?;
+
+        // Collapse to one main row per distinct session, filtering by origin_agent cleanly.
+        let mut seen_sessions: HashSet<String> = HashSet::new();
+        let mut all: Vec<StreamMeta> = Vec::new();
+        let want_agent = agent.map(|a| a.to_lowercase());
+        for row in rows {
+            let m = row?;
+            if let Some(ref wa) = want_agent {
+                if m.origin_agent.to_lowercase() != *wa && m.agent.to_lowercase() != *wa {
+                    continue;
+                }
+            }
+            if seen_sessions.insert(m.session.clone()) {
+                all.push(m);
+            }
+        }
+        let total = all.len();
+        let page = all.into_iter().skip(offset).take(limit).collect();
+        Ok((total, page))
+    }
+}
+
+pub fn is_helper_file(file: &str) -> bool {
+    file.contains("/subagents/")
+        || file
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("agent-"))
+}
+
+/// Format Unix epoch seconds as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_ts(ts: i64) -> String {
+    if ts <= 0 {
+        return "-".to_string();
+    }
+    // Civil date from days since 1970-01-01 (Howard Hinnant's exact algorithm).
+    let days = ts.div_euclid(86_400);
+    let secs = ts.rem_euclid(86_400);
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+/// Parse ISO-8601 UTC timestamp, `YYYY-MM-DD`, or relative (`7d`, `24h`, `30m`, `today`, `yesterday`)
+/// into Unix epoch seconds.
+pub fn parse_time_arg(raw: &str, now_secs: i64, end_of_day: bool) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        return Some(if n > 10_000_000_000 { n / 1000 } else { n });
+    }
+    let lower = s.to_lowercase();
+    if lower == "now" {
+        return Some(now_secs);
+    }
+    if lower == "today" {
+        let day_start = now_secs - now_secs.rem_euclid(86_400);
+        return Some(if end_of_day { day_start + 86_399 } else { day_start });
+    }
+    if lower == "yesterday" {
+        let day_start = now_secs - now_secs.rem_euclid(86_400) - 86_400;
+        return Some(if end_of_day { day_start + 86_399 } else { day_start });
+    }
+    // Relative: 7d, 24h, 30m, 2w
+    if s.len() >= 2 {
+        let (num_s, unit) = s.split_at(s.len() - 1);
+        if let Ok(n) = num_s.parse::<i64>() {
+            let mult = match unit.to_ascii_lowercase().as_str() {
+                "s" => Some(1),
+                "m" => Some(60),
+                "h" => Some(3600),
+                "d" => Some(86_400),
+                "w" => Some(7 * 86_400),
+                _ => None,
+            };
+            if let Some(m) = mult {
+                return Some(now_secs - n * m);
+            }
+        }
+    }
+    // ISO-8601: YYYY-MM-DD[THH:MM:SS[.fff][Z]]
+    let bytes = s.as_bytes();
+    if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+        let yr: i64 = s[0..4].parse().ok()?;
+        let mo: i64 = s[5..7].parse().ok()?;
+        let dy: i64 = s[8..10].parse().ok()?;
+        let (hh, mm, ss) = if s.len() >= 19 && (bytes[10] == b'T' || bytes[10] == b' ') {
+            (
+                s[11..13].parse::<i64>().ok()?,
+                s[14..16].parse::<i64>().ok()?,
+                s[17..19].parse::<i64>().ok()?,
+            )
+        } else if end_of_day {
+            (23, 59, 59)
+        } else {
+            (0, 0, 0)
+        };
+        let y = if mo <= 2 { yr - 1 } else { yr };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = (y - era * 400) as u64;
+        let m_adj = if mo > 2 { mo - 3 } else { mo + 9 } as u64;
+        let doy = (153 * m_adj + 2) / 5 + dy as u64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe as i64 - 719_468;
+        return Some(days * 86_400 + hh * 3600 + mm * 60 + ss);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_agent_separates_cassdb_origin_from_parser() {
+        assert_eq!(
+            split_agent("claude-cassdb-cursor"),
+            ("cursor".to_string(), "claude".to_string())
+        );
+        assert_eq!(
+            split_agent("claude-cassdb"),
+            ("claude".to_string(), "claude".to_string())
+        );
+        assert_eq!(
+            split_agent("pi-runtime"),
+            ("pi".to_string(), "pi".to_string())
+        );
+        assert_eq!(
+            split_agent("antigravity"),
+            ("antigravity".to_string(), "antigravity".to_string())
+        );
+    }
+
+    #[test]
+    fn utc_timestamp_roundtrip() {
+        let ts = parse_time_arg("2026-12-10T05:41:13Z", 0, false).unwrap();
+        assert_eq!(format_utc_ts(ts), "2026-12-10T05:41:13Z");
+        let day = parse_time_arg("2026-09-02", 0, false).unwrap();
+        assert_eq!(format_utc_ts(day), "2026-09-02T00:00:00Z");
+    }
+}

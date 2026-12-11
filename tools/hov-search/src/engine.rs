@@ -1,0 +1,1551 @@
+//! High-level `hov-search` engine unifying Tantivy lexical+proximity search, `driver.sqlite3`
+//! metadata & global cross-session echo suppression, `file_cards` BM25F rank fusion, optional
+//! `cards.vec` int8 hybrid RRF search, and in-process parallel `libzstd` evidence extraction.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+use crate::cards::{
+    card_embedding_text, card_status, clean_ending, clean_title, fuse_indices, load_accumulators,
+    score_cards, CardAccumulator,
+};
+use crate::db::{
+    archive_path_for, format_utc_ts, is_helper_file, DriverDb, IndexStats, SessionSummary,
+    StreamMeta,
+};
+use crate::evidence::{
+    excerpt, extract_jobs_inproc, parse_record_blocks, query_words, ExtractJob, LINE_CAP, WIDTH,
+};
+use crate::index::{upper_ops_only, IndexHandle, RawHit};
+use crate::query_parser::{explain_query, ExplainOutput};
+use crate::redact::redact;
+use crate::vectors::{embed_batch, quantize_normalized, rrf_hybrid_fuse, CardVectorIndex, VectorInfo};
+
+const CARD_POOL: usize = 120;
+const OVERFETCH: usize = 10;
+const ECHO_PAD: usize = 16;
+const BIG_ASK: usize = 1 << 20;
+
+#[derive(Debug, Clone)]
+pub struct SearchRequest {
+    pub query: String,
+    pub limit: usize,
+    pub offset: usize,
+    pub group_by: String,      // "session" | "file" | "doc"
+    pub session_order: String, // "best-file" | "baseline"
+    pub agents: Vec<String>,
+    pub workspaces: Vec<String>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    pub exclude_sessions: Vec<String>,
+    pub keep_own_session: bool,
+    pub include_echoes: bool,
+    pub fields: Option<String>,
+    pub no_redact: bool,
+    pub no_cards: bool,
+    pub hybrid: bool,
+    pub semantic_only: bool,
+    pub or_retry: bool,
+    pub embed_endpoint: Option<String>,
+    pub embed_model: Option<String>,
+    pub embed_api_key: Option<String>,
+}
+
+impl Default for SearchRequest {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            limit: 10,
+            offset: 0,
+            group_by: "session".to_string(),
+            session_order: "best-file".to_string(),
+            agents: Vec::new(),
+            workspaces: Vec::new(),
+            since: None,
+            until: None,
+            exclude_sessions: Vec::new(),
+            keep_own_session: false,
+            include_echoes: false,
+            fields: None,
+            no_redact: false,
+            no_cards: false,
+            hybrid: false,
+            semantic_only: false,
+            or_retry: true,
+            embed_endpoint: None,
+            embed_model: None,
+            embed_api_key: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHit {
+    pub rank: usize,
+    pub session: String,
+    pub agent: String,
+    pub raw_agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub file: String,
+    pub stream: String,
+    pub version: i64,
+    pub line: usize,
+    pub block: usize,
+    pub r#ref: String,
+    pub last_active: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub words: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ending: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic_score: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchResponse {
+    pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retried_as: Option<String>,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode_note: Option<String>,
+    pub group_by: String,
+    pub ranking: String,
+    pub count: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub echoes_suppressed: usize,
+    pub wildcard_truncated: bool,
+    pub elapsed_ms: f64,
+    pub hits: Vec<SearchHit>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShowBlock {
+    pub line: usize,
+    pub block: usize,
+    pub role: String,
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionsRequest<'a> {
+    pub agent: Option<&'a str>,
+    pub workspace: Option<&'a str>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    pub limit: usize,
+    pub offset: usize,
+    pub no_redact: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShowResponse {
+    pub file: String,
+    pub session: String,
+    pub agent: String,
+    pub raw_agent: String,
+    pub workspace: Option<String>,
+    pub target_line: usize,
+    pub from_line: usize,
+    pub to_line: usize,
+    pub total_lines: i64,
+    pub last_active: String,
+    pub redacted: bool,
+    pub blocks: Vec<ShowBlock>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusReport {
+    pub index_dir: String,
+    pub archive_dir: String,
+    pub backend_format: String,
+    pub tantivy_docs: u64,
+    pub tantivy_segments: usize,
+    pub driver_streams: i64,
+    pub driver_docs: i64,
+    pub file_cards_usable: bool,
+    pub file_cards_count: i64,
+    pub frame_offsets: i64,
+    pub echo_blocks: i64,
+    pub vectors: VectorInfo,
+    pub index_bytes: u64,
+    pub archive_bytes: u64,
+    pub last_run: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbedReport {
+    pub endpoint: String,
+    pub model: String,
+    pub dim: usize,
+    pub total_cards: usize,
+    pub reused: usize,
+    pub newly_embedded: usize,
+    pub skipped_empty: usize,
+    pub output_path: String,
+    pub output_bytes: u64,
+    pub elapsed_secs: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineDay {
+    pub day: String,
+    pub sessions: usize,
+    pub streams: usize,
+    pub docs: i64,
+    pub agents: BTreeMap<String, usize>,
+    pub top_workspaces: Vec<String>,
+}
+
+pub struct SearchEngine {
+    pub index_dir: PathBuf,
+    pub archive_dir: PathBuf,
+    pub index: Option<IndexHandle>,
+    pub db: DriverDb,
+    vectors: Option<CardVectorIndex>,
+    vectors_mtime: Option<SystemTime>,
+    echo_cache: Option<HashSet<(String, u32, u32)>>,
+}
+
+impl SearchEngine {
+    pub fn open(index_dir: PathBuf, archive_dir: PathBuf) -> Result<Self, String> {
+        let db = DriverDb::open(&index_dir)
+            .map_err(|e| format!("failed to open {}: {e}", index_dir.join("driver.sqlite3").display()))?;
+        let backend_dir = index_dir.join("backend");
+        let index = IndexHandle::open(&backend_dir)
+            .map_err(|e| format!("failed to open Tantivy backend {}: {e}", backend_dir.display()))?;
+        Ok(Self {
+            index_dir,
+            archive_dir,
+            index,
+            db,
+            vectors: None,
+            vectors_mtime: None,
+            echo_cache: None,
+        })
+    }
+
+    /// Preload warm caches for resident `serve` mode (echo blocks + optional `cards.vec`).
+    pub fn warm_for_serve(&mut self) {
+        self.echo_cache = Some(self.db.all_echo_blocks());
+        let _ = self.ensure_vectors_loaded();
+    }
+
+    /// Reload Tantivy reader, echo cache, and `cards.vec` if their underlying files changed on disk.
+    pub fn reload_if_needed(&mut self) {
+        let mut reloaded = false;
+        if let Some(ref mut idx) = self.index {
+            if let Ok(true) = idx.reload_if_needed() {
+                reloaded = true;
+            }
+        }
+        if reloaded && self.echo_cache.is_some() {
+            self.echo_cache = Some(self.db.all_echo_blocks());
+        }
+        let vec_path = self.index_dir.join("cards.vec");
+        let cur_mtime = fs::metadata(&vec_path).and_then(|m| m.modified()).ok();
+        if cur_mtime != self.vectors_mtime {
+            self.vectors = CardVectorIndex::load(&vec_path).ok().flatten();
+            self.vectors_mtime = cur_mtime;
+        }
+    }
+
+    pub fn ensure_vectors_loaded(&mut self) -> Option<&CardVectorIndex> {
+        let vec_path = self.index_dir.join("cards.vec");
+        let cur_mtime = fs::metadata(&vec_path).and_then(|m| m.modified()).ok();
+        if (cur_mtime != self.vectors_mtime || self.vectors.is_none()) && cur_mtime.is_some() {
+            self.vectors = CardVectorIndex::load(&vec_path).ok().flatten();
+            self.vectors_mtime = cur_mtime;
+        }
+        self.vectors.as_ref()
+    }
+
+    pub fn search(&mut self, req: &SearchRequest) -> Result<SearchResponse, String> {
+        let t0 = Instant::now();
+        let own_session = own_session_id(req.keep_own_session, &req.exclude_sessions);
+        let group_by = req.group_by.as_str();
+        let by_session = group_by == "session";
+        let by_doc = group_by == "doc";
+        let need_total = req.offset.saturating_add(req.limit);
+
+        let expl = explain_query(&req.query, upper_ops_only());
+        let status = card_status(&self.db.conn);
+        let pending_exists = self.index_dir.join("pending.json").exists();
+        let cards_usable = !req.no_cards && !pending_exists && status.usable;
+        let best_file = by_session && req.session_order == "best-file" && cards_usable;
+        let rank_files = group_by == "file" || best_file;
+
+        let mut wildcard_truncated = false;
+        let mut echoes_suppressed = 0usize;
+        let mut retried_as: Option<String> = None;
+
+        // Determine how many eligible hits we need before card fusion / session rollup.
+        let files_wanted = if best_file || (rank_files && cards_usable) {
+            CARD_POOL.max(need_total)
+        } else {
+            need_total
+        };
+
+        let mut collected: Vec<CandidateHit> = Vec::new();
+        let mut backend_exhausted = true;
+        let mut card_query = req.query.clone();
+
+        if !req.semantic_only {
+            let query_group = if by_doc {
+                "doc"
+            } else if rank_files {
+                "file"
+            } else {
+                "session"
+            };
+            let (mut cands, trunc, dropped, exhausted) = self.collect_filtered(
+                &req.query,
+                query_group,
+                files_wanted,
+                req,
+                own_session.as_deref(),
+            )?;
+            wildcard_truncated |= trunc;
+            echoes_suppressed += dropped;
+            backend_exhausted = exhausted;
+
+            if cands.is_empty() && req.or_retry {
+                if let Some(or_q) = build_or_query(&expl) {
+                    let (or_cands, or_trunc, or_dropped, or_ex) = self.collect_filtered(
+                        &or_q,
+                        query_group,
+                        files_wanted,
+                        req,
+                        own_session.as_deref(),
+                    )?;
+                    wildcard_truncated |= or_trunc;
+                    echoes_suppressed += or_dropped;
+                    if !or_cands.is_empty() {
+                        cands = or_cands;
+                        backend_exhausted = or_ex;
+                        retried_as = Some(or_q.clone());
+                        card_query = or_q;
+                    }
+                }
+            }
+            collected = cands;
+        }
+
+        // Phase 1: file_cards BM25F rank fusion on top CARD_POOL files.
+        let mut ranking = "lexical".to_string();
+        let mut acc_cache: HashMap<String, CardAccumulator> = HashMap::new();
+        if rank_files && cards_usable && !collected.is_empty() {
+            let pool_len = collected.len().min(CARD_POOL);
+            let pool_files: Vec<String> =
+                collected[..pool_len].iter().map(|c| c.meta.file.clone()).collect();
+            let card_scores = score_cards(&self.db.conn, &status, &pool_files, &card_query);
+            let order = fuse_indices(pool_len, &card_scores);
+            let mut reordered: Vec<CandidateHit> = Vec::with_capacity(collected.len());
+            let mut pool_opts: Vec<Option<CandidateHit>> =
+                collected.drain(..pool_len).map(Some).collect();
+            for idx in order {
+                if let Some(item) = pool_opts[idx].take() {
+                    reordered.push(item);
+                }
+            }
+            reordered.extend(collected);
+            collected = reordered;
+            ranking = "lexical+cards".to_string();
+        }
+
+        // Phase 2: Optional compact int8 card-vector hybrid RRF fusion.
+        let mut mode = "lexical".to_string();
+        let mut mode_note: Option<String> = None;
+        let mut sem_scores: HashMap<String, f32> = HashMap::new();
+        if req.hybrid || req.semantic_only {
+            match self.run_semantic_stage(req, own_session.as_deref()) {
+                Ok(sem_hits) => {
+                    for (f, sc) in &sem_hits {
+                        sem_scores.insert(f.clone(), *sc);
+                    }
+                    if req.semantic_only {
+                        mode = "semantic".to_string();
+                        ranking = "semantic-cards".to_string();
+                        let files: Vec<String> = sem_hits.iter().map(|(f, _)| f.clone()).collect();
+                        let metas = self.db.get_streams(&files).unwrap_or_default();
+                        collected.clear();
+                        for (f, sc) in sem_hits {
+                            if let Some(meta) = metas.get(&f) {
+                                if passes_filters(meta, req) {
+                                    collected.push(CandidateHit {
+                                        raw: RawHit {
+                                            file: meta.file.clone(),
+                                            line: 1,
+                                            block: 0,
+                                            preview: String::new(),
+                                        },
+                                        meta: meta.clone(),
+                                        semantic_only: true,
+                                        semantic_score: Some(sc),
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        mode = "hybrid".to_string();
+                        ranking = format!("{ranking}+rrf-vec");
+                        let lex_files: Vec<String> =
+                            collected.iter().map(|c| c.meta.file.clone()).collect();
+                        let mut by_file: HashMap<String, CandidateHit> = collected
+                            .into_iter()
+                            .map(|c| (c.meta.file.clone(), c))
+                            .collect();
+                        let sem_only_files: Vec<String> = sem_hits
+                            .iter()
+                            .filter(|(f, _)| !by_file.contains_key(f))
+                            .map(|(f, _)| f.clone())
+                            .collect();
+                        let sem_metas = self.db.get_streams(&sem_only_files).unwrap_or_default();
+                        let filtered_sem: Vec<(String, f32)> = sem_hits
+                            .into_iter()
+                            .filter(|(f, _)| {
+                                by_file.contains_key(f)
+                                    || sem_metas.get(f).is_some_and(|m| passes_filters(m, req))
+                            })
+                            .collect();
+                        let fused = rrf_hybrid_fuse(&lex_files, &filtered_sem, 60.0, 1.0);
+                        let mut merged: Vec<CandidateHit> = Vec::with_capacity(fused.len());
+                        for (f, _rrf) in fused {
+                            let s_sc = sem_scores.get(&f).copied();
+                            if let Some(mut existing) = by_file.remove(&f) {
+                                existing.semantic_score = s_sc;
+                                merged.push(existing);
+                            } else if let Some(meta) = sem_metas.get(&f) {
+                                merged.push(CandidateHit {
+                                    raw: RawHit {
+                                        file: meta.file.clone(),
+                                        line: 1,
+                                        block: 0,
+                                        preview: String::new(),
+                                    },
+                                    meta: meta.clone(),
+                                    semantic_only: true,
+                                    semantic_score: s_sc,
+                                });
+                            }
+                        }
+                        collected = merged;
+                    }
+                }
+                Err(reason) => {
+                    if req.semantic_only {
+                        return Err(format!("semantic search unavailable: {reason}"));
+                    }
+                    mode = "lexical".to_string();
+                    mode_note = Some(format!("hybrid fallback to lexical: {reason}"));
+                }
+            }
+        }
+
+        // Phase 3: Session roll-up (best-file order).
+        if best_file || (by_session && (req.hybrid || req.semantic_only)) {
+            let mut seen_sessions: HashSet<String> = HashSet::new();
+            let mut rolled: Vec<CandidateHit> = Vec::with_capacity(need_total);
+            for c in collected {
+                if seen_sessions.insert(c.meta.session.clone()) {
+                    rolled.push(c);
+                }
+            }
+            if !req.semantic_only
+                && !backend_exhausted
+                && rolled.len() < need_total
+                && best_file
+            {
+                let active_q = retried_as.as_deref().unwrap_or(&req.query);
+                let (tail, trunc, dropped, _) = self.collect_filtered(
+                    active_q,
+                    "session",
+                    need_total,
+                    req,
+                    own_session.as_deref(),
+                )?;
+                wildcard_truncated |= trunc;
+                echoes_suppressed += dropped;
+                for c in tail {
+                    if seen_sessions.insert(c.meta.session.clone()) {
+                        rolled.push(c);
+                    }
+                }
+            }
+            collected = rolled;
+        }
+
+        // Slice requested page.
+        let page: Vec<CandidateHit> = collected
+            .into_iter()
+            .skip(req.offset)
+            .take(req.limit)
+            .collect();
+
+        // Phase 4: Decide which evidence fields are requested (skip archive I/O for minimal/summary!).
+        let (want_cards, want_blocks, want_ending) = wanted_evidence(req.fields.as_deref());
+        let do_redact = !req.no_redact;
+
+        // Load missing file cards (including main session file cards for subagent helper hits).
+        let mut helper_mains: HashMap<String, Vec<String>> = HashMap::new();
+        if want_cards && !page.is_empty() {
+            let helper_sessions: Vec<String> = page
+                .iter()
+                .filter(|c| is_helper_file(&c.meta.file))
+                .map(|c| c.meta.session.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            if !helper_sessions.is_empty() {
+                helper_mains = self
+                    .db
+                    .find_session_main_files(&helper_sessions)
+                    .unwrap_or_default();
+            }
+            let mut need_card_files: Vec<String> = Vec::new();
+            for c in &page {
+                if !acc_cache.contains_key(&c.meta.file) {
+                    need_card_files.push(c.meta.file.clone());
+                }
+                if let Some(mains) = helper_mains.get(&c.meta.session) {
+                    for mf in mains {
+                        if !acc_cache.contains_key(mf) {
+                            need_card_files.push(mf.clone());
+                        }
+                    }
+                }
+            }
+            if !need_card_files.is_empty() {
+                let extra = load_accumulators(&self.db.conn, &need_card_files);
+                acc_cache.extend(extra);
+            }
+        }
+
+        // Parallel in-process libzstd + memchr extraction for all lexical page hits.
+        let mut extracted_lines: HashMap<(String, usize), Vec<u8>> = HashMap::new();
+        if want_blocks && !page.is_empty() {
+            let mut by_file_lines: HashMap<String, (StreamMeta, Vec<usize>)> = HashMap::new();
+            for c in &page {
+                if c.semantic_only {
+                    continue;
+                }
+                by_file_lines
+                    .entry(c.meta.file.clone())
+                    .or_insert_with(|| (c.meta.clone(), Vec::new()))
+                    .1
+                    .push(c.raw.line);
+            }
+            let mut job_files: Vec<String> = Vec::with_capacity(by_file_lines.len());
+            let mut jobs: Vec<ExtractJob> = Vec::with_capacity(by_file_lines.len());
+            for (file, (meta, mut lines)) in by_file_lines {
+                lines.sort_unstable();
+                lines.dedup();
+                let min_line = lines[0];
+                let cp = self.db.seek_checkpoint(&file, min_line);
+                let path = archive_path_for(
+                    &self.archive_dir,
+                    &meta.agent,
+                    &meta.key,
+                    meta.version,
+                );
+                job_files.push(file);
+                jobs.push(ExtractJob {
+                    path: path.to_string_lossy().into_owned(),
+                    limit: meta.content_off,
+                    wanted: lines,
+                    store_off: cp.store_off,
+                    content_off: cp.content_off,
+                    first_line: cp.first_line,
+                    skip_partial: cp.skip_partial,
+                });
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let results = extract_jobs_inproc(&jobs, LINE_CAP, deadline, 8);
+            for ((job_idx, ln), opt_bytes) in results {
+                if let (Some(file), Some(bytes)) = (job_files.get(job_idx as usize), opt_bytes) {
+                    extracted_lines.insert((file.clone(), ln as usize), bytes);
+                }
+            }
+        }
+
+        let qwords = query_words(&card_query, upper_ops_only());
+        let mut hits: Vec<SearchHit> = Vec::with_capacity(page.len());
+        for (i, c) in page.into_iter().enumerate() {
+            let title = if want_cards {
+                resolve_card_title(&c.meta, &acc_cache, &helper_mains, do_redact)
+            } else {
+                None
+            };
+            let ending = if want_ending {
+                resolve_card_ending(&c.meta, &acc_cache, &helper_mains, do_redact)
+            } else {
+                None
+            };
+
+            let (snippet, snippet_source, kind, words) = if !want_blocks {
+                (None, None, None, None)
+            } else if c.semantic_only {
+                let text = acc_cache
+                    .get(&c.meta.file)
+                    .and_then(|acc| clean_ending(acc, do_redact).or_else(|| clean_title(acc, do_redact)))
+                    .unwrap_or_default();
+                let (snip, wcnt) = excerpt(&text, &qwords, WIDTH);
+                (
+                    Some(snip),
+                    Some("card".to_string()),
+                    Some("card".to_string()),
+                    Some(wcnt),
+                )
+            } else if let Some(raw_line) = extracted_lines.get(&(c.meta.file.clone(), c.raw.line)) {
+                if let Some(blocks) = parse_record_blocks(&c.meta.parser_agent, raw_line) {
+                    if let Some(blk) = blocks.get(c.raw.block) {
+                        let safe = if do_redact {
+                            redact(&blk.text).into_owned()
+                        } else {
+                            blk.text.clone()
+                        };
+                        let (snip, wcnt) = excerpt(&safe, &qwords, WIDTH);
+                        (
+                            Some(snip),
+                            Some("archive".to_string()),
+                            Some(blk.kind.to_string()),
+                            Some(wcnt),
+                        )
+                    } else {
+                        fallback_preview(&c.raw.preview, &qwords, do_redact)
+                    }
+                } else {
+                    fallback_preview(&c.raw.preview, &qwords, do_redact)
+                }
+            } else {
+                fallback_preview(&c.raw.preview, &qwords, do_redact)
+            };
+
+            hits.push(SearchHit {
+                rank: req.offset + i + 1,
+                session: c.meta.session.clone(),
+                agent: c.meta.origin_agent.clone(),
+                raw_agent: c.meta.agent.clone(),
+                workspace: c.meta.cwd.clone(),
+                file: c.meta.file.clone(),
+                stream: c.meta.key.clone(),
+                version: c.meta.version,
+                line: c.raw.line,
+                block: c.raw.block,
+                r#ref: format!("{}:{}", c.meta.file, c.raw.line),
+                last_active: format_utc_ts(c.meta.last_ts),
+                title,
+                snippet,
+                snippet_source,
+                kind,
+                words,
+                ending,
+                semantic_score: c.semantic_score,
+            });
+        }
+
+        Ok(SearchResponse {
+            query: req.query.clone(),
+            retried_as,
+            mode,
+            mode_note,
+            group_by: req.group_by.clone(),
+            ranking,
+            count: hits.len(),
+            offset: req.offset,
+            limit: req.limit,
+            echoes_suppressed,
+            wildcard_truncated,
+            elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+            hits,
+        })
+    }
+
+    fn collect_filtered(
+        &self,
+        query: &str,
+        group_by: &str,
+        need: usize,
+        req: &SearchRequest,
+        own_session: Option<&str>,
+    ) -> Result<(Vec<CandidateHit>, bool, usize, bool), String> {
+        let Some(ref idx) = self.index else {
+            return Ok((Vec::new(), false, 0, true));
+        };
+        if need == 0 {
+            return Ok((Vec::new(), false, 0, true));
+        }
+
+        let narrows = !req.agents.is_empty()
+            || !req.workspaces.is_empty()
+            || req.since.is_some()
+            || req.until.is_some()
+            || !req.exclude_sessions.is_empty();
+
+        let mut ask = if narrows {
+            need.saturating_mul(OVERFETCH).min(BIG_ASK)
+        } else if !req.include_echoes || own_session.is_some() {
+            need.saturating_add(ECHO_PAD).min(BIG_ASK)
+        } else {
+            need
+        };
+        let mut wildcard_truncated = false;
+
+        loop {
+            let (raw_hits, trunc) = idx
+                .search_raw(query, ask, group_by)
+                .map_err(|e| format!("Tantivy query failed: {e}"))?;
+            wildcard_truncated |= trunc;
+            let raw_count = raw_hits.len();
+            if raw_hits.is_empty() {
+                return Ok((Vec::new(), wildcard_truncated, 0, true));
+            }
+
+            let files: Vec<String> = raw_hits
+                .iter()
+                .map(|h| h.file.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let metas = self
+                .db
+                .get_streams(&files)
+                .map_err(|e| format!("streams lookup failed: {e}"))?;
+            let need_echo_check = !req.include_echoes || own_session.is_some();
+            let batch_echoes = if need_echo_check && self.echo_cache.is_none() {
+                Some(self.db.echo_blocks_for_files(&files))
+            } else {
+                None
+            };
+            let echoes_ref: Option<&HashSet<(String, u32, u32)>> = if need_echo_check {
+                self.echo_cache.as_ref().or(batch_echoes.as_ref())
+            } else {
+                None
+            };
+
+            let mut out = Vec::with_capacity(need.min(raw_count));
+            let mut dropped_echoes = 0usize;
+            for raw in raw_hits {
+                let Some(meta) = metas.get(&raw.file) else {
+                    continue;
+                };
+                if !passes_filters(meta, req) {
+                    continue;
+                }
+                let is_echo = echoes_ref.is_some_and(|e| {
+                    e.contains(&(raw.file.clone(), raw.line as u32, raw.block as u32))
+                });
+                if is_echo
+                    && (!req.include_echoes
+                        || own_session.is_some_and(|own| own == meta.session))
+                {
+                    dropped_echoes += 1;
+                    continue;
+                }
+                out.push(CandidateHit {
+                    raw,
+                    meta: meta.clone(),
+                    semantic_only: false,
+                    semantic_score: None,
+                });
+                if out.len() >= need {
+                    return Ok((out, wildcard_truncated, dropped_echoes, false));
+                }
+            }
+
+            if raw_count < ask || ask >= BIG_ASK {
+                return Ok((out, wildcard_truncated, dropped_echoes, true));
+            }
+            ask = ask.saturating_mul(4).min(BIG_ASK);
+        }
+    }
+
+    fn run_semantic_stage(
+        &mut self,
+        req: &SearchRequest,
+        _own_session: Option<&str>,
+    ) -> Result<Vec<(String, f32)>, String> {
+        let vec_model = {
+            let Some(vidx) = self.ensure_vectors_loaded() else {
+                return Err(format!(
+                    "no vector index at {} (run `hov-search embed` first)",
+                    self.index_dir.join("cards.vec").display()
+                ));
+            };
+            vidx.model.clone()
+        };
+        let endpoint = resolve_embed_endpoint(req.embed_endpoint.as_deref())
+            .ok_or_else(|| "HOV_EMBED_ENDPOINT / CASS_VEC_ENDPOINT not set".to_string())?;
+        let model = req
+            .embed_model
+            .clone()
+            .or_else(|| env::var("HOV_EMBED_MODEL").ok())
+            .unwrap_or(vec_model);
+        let api_key = resolve_embed_api_key(req.embed_api_key.as_deref());
+        let qvecs = embed_batch(
+            &endpoint,
+            &model,
+            api_key.as_deref(),
+            std::slice::from_ref(&req.query),
+            3,
+        )?;
+        let qvec = qvecs
+            .into_iter()
+            .next()
+            .ok_or_else(|| "empty embedding vector returned".to_string())?;
+        let vidx = self
+            .vectors
+            .as_ref()
+            .ok_or_else(|| "vector index unloaded".to_string())?;
+        Ok(vidx.search(&qvec, 200))
+    }
+
+    /// Open a transcript slice cleanly by `<file>:<line>`, `<file>`, or `<session_id>`.
+    pub fn show(
+        &self,
+        target: &str,
+        context: usize,
+        no_redact: bool,
+    ) -> Result<ShowResponse, String> {
+        let (file_or_sess, line_opt) = parse_ref(target);
+        let meta = self.resolve_stream(file_or_sess)?;
+        let total_lines = meta.lines.max(1) as usize;
+        let center = line_opt.unwrap_or(1).clamp(1, total_lines);
+        let from_line = center.saturating_sub(context).max(1);
+        let to_line = center.saturating_add(context).min(total_lines);
+        let lines: Vec<usize> = (from_line..=to_line).collect();
+
+        let cp = self.db.seek_checkpoint(&meta.file, from_line);
+        let path = archive_path_for(&self.archive_dir, &meta.agent, &meta.key, meta.version);
+        let job = ExtractJob {
+            path: path.to_string_lossy().into_owned(),
+            limit: meta.content_off,
+            wanted: lines.clone(),
+            store_off: cp.store_off,
+            content_off: cp.content_off,
+            first_line: cp.first_line,
+            skip_partial: cp.skip_partial,
+        };
+        let extracted = extract_jobs_inproc(&[job], LINE_CAP, Instant::now() + Duration::from_secs(10), 1);
+
+        let mut blocks = Vec::new();
+        for ln in lines {
+            if let Some(Some(raw)) = extracted.get(&(0, ln as u32)) {
+                if let Some(parsed) = parse_record_blocks(&meta.parser_agent, raw) {
+                    for (bidx, blk) in parsed.into_iter().enumerate() {
+                        let text = if no_redact {
+                            blk.text
+                        } else {
+                            redact(&blk.text).into_owned()
+                        };
+                        blocks.push(ShowBlock {
+                            line: ln,
+                            block: bidx,
+                            role: blk.role,
+                            kind: blk.kind,
+                            text,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(ShowResponse {
+            file: meta.file,
+            session: meta.session,
+            agent: meta.origin_agent,
+            raw_agent: meta.agent,
+            workspace: meta.cwd,
+            target_line: center,
+            from_line,
+            to_line,
+            total_lines: meta.lines,
+            last_active: format_utc_ts(meta.last_ts),
+            redacted: !no_redact,
+            blocks,
+        })
+    }
+
+    pub fn sessions(&self, req: &SessionsRequest<'_>) -> Result<(usize, Vec<SessionSummary>), String> {
+        let (total, streams) = self
+            .db
+            .list_sessions(
+                req.agent,
+                req.workspace,
+                req.since,
+                req.until,
+                req.limit,
+                req.offset,
+            )
+            .map_err(|e| format!("failed to list sessions: {e}"))?;
+        let files: Vec<String> = streams.iter().map(|s| s.file.clone()).collect();
+        let accs = load_accumulators(&self.db.conn, &files);
+        let out = streams
+            .into_iter()
+            .map(|m| {
+                let title = accs
+                    .get(&m.file)
+                    .and_then(|a| clean_title(a, !req.no_redact));
+                SessionSummary {
+                    session: m.session,
+                    file: m.file,
+                    agent: m.agent,
+                    origin_agent: m.origin_agent,
+                    cwd: m.cwd,
+                    first_ts: m.first_ts,
+                    last_ts: m.last_ts,
+                    docs: m.docs,
+                    lines: m.lines,
+                    title,
+                }
+            })
+            .collect();
+        Ok((total, out))
+    }
+
+    pub fn timeline(
+        &self,
+        days: usize,
+        agent: Option<&str>,
+        workspace: Option<&str>,
+    ) -> Result<Vec<TimelineDay>, String> {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let since = now_secs - (days as i64) * 86_400;
+        let (_, streams) = self
+            .db
+            .list_sessions(agent, workspace, Some(since), None, 50_000, 0)
+            .map_err(|e| format!("timeline query failed: {e}"))?;
+
+        let mut by_day: BTreeMap<String, Vec<StreamMeta>> = BTreeMap::new();
+        for m in streams {
+            let day = format_utc_ts(m.last_ts).chars().take(10).collect::<String>();
+            if day != "-" {
+                by_day.entry(day).or_default().push(m);
+            }
+        }
+        let mut out: Vec<TimelineDay> = Vec::with_capacity(by_day.len());
+        for (day, items) in by_day.into_iter().rev() {
+            let mut sessions = HashSet::new();
+            let mut agents: BTreeMap<String, usize> = BTreeMap::new();
+            let mut ws_counts: HashMap<String, usize> = HashMap::new();
+            let mut docs = 0i64;
+            for m in &items {
+                sessions.insert(m.session.clone());
+                *agents.entry(m.origin_agent.clone()).or_insert(0) += 1;
+                if let Some(ref ws) = m.cwd {
+                    if !ws.is_empty() {
+                        *ws_counts.entry(ws.clone()).or_insert(0) += 1;
+                    }
+                }
+                docs += m.docs;
+            }
+            let mut ws_sorted: Vec<(String, usize)> = ws_counts.into_iter().collect();
+            ws_sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let top_workspaces = ws_sorted.into_iter().take(3).map(|(w, _)| w).collect();
+            out.push(TimelineDay {
+                day,
+                sessions: sessions.len(),
+                streams: items.len(),
+                docs,
+                agents,
+                top_workspaces,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn stats(&self, top_workspaces: usize, recent_days: usize) -> Result<IndexStats, String> {
+        self.db
+            .stats(top_workspaces, recent_days)
+            .map_err(|e| format!("stats query failed: {e}"))
+    }
+
+    pub fn export(
+        &self,
+        target: &str,
+        no_redact: bool,
+        max_lines: usize,
+    ) -> Result<ShowResponse, String> {
+        let (file_or_sess, _) = parse_ref(target);
+        let meta = self.resolve_stream(file_or_sess)?;
+        let total = (meta.lines.max(1) as usize).min(max_lines);
+        let lines: Vec<usize> = (1..=total).collect();
+        let path = archive_path_for(&self.archive_dir, &meta.agent, &meta.key, meta.version);
+        let job = ExtractJob {
+            path: path.to_string_lossy().into_owned(),
+            limit: meta.content_off,
+            wanted: lines.clone(),
+            store_off: 0,
+            content_off: 0,
+            first_line: 1,
+            skip_partial: false,
+        };
+        let extracted = extract_jobs_inproc(&[job], LINE_CAP, Instant::now() + Duration::from_secs(30), 1);
+        let mut blocks = Vec::new();
+        for ln in lines {
+            if let Some(Some(raw)) = extracted.get(&(0, ln as u32)) {
+                if let Some(parsed) = parse_record_blocks(&meta.parser_agent, raw) {
+                    for (bidx, blk) in parsed.into_iter().enumerate() {
+                        let text = if no_redact {
+                            blk.text
+                        } else {
+                            redact(&blk.text).into_owned()
+                        };
+                        blocks.push(ShowBlock {
+                            line: ln,
+                            block: bidx,
+                            role: blk.role,
+                            kind: blk.kind,
+                            text,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(ShowResponse {
+            file: meta.file,
+            session: meta.session,
+            agent: meta.origin_agent,
+            raw_agent: meta.agent,
+            workspace: meta.cwd,
+            target_line: 1,
+            from_line: 1,
+            to_line: total,
+            total_lines: meta.lines,
+            last_active: format_utc_ts(meta.last_ts),
+            redacted: !no_redact,
+            blocks,
+        })
+    }
+
+    pub fn status(&self) -> Result<StatusReport, String> {
+        let st = self.db.stats(1, 1).map_err(|e| format!("stats failed: {e}"))?;
+        let cs = card_status(&self.db.conn);
+        let (tantivy_docs, tantivy_segments) = self
+            .index
+            .as_ref()
+            .map(|h| {
+                let s = h.summary();
+                (s.num_docs, s.num_segments)
+            })
+            .unwrap_or((0, 0));
+        let vec_info = CardVectorIndex::inspect(&self.index_dir.join("cards.vec"));
+        let last_run = self
+            .db
+            .meta_value("last_run")
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let archive_bytes = crate::db::open_readonly(&self.archive_dir.join("state.sqlite3"))
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT COALESCE(SUM(store_bytes), 0) FROM streams",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .ok()
+            })
+            .map(|v| v.max(0) as u64)
+            .unwrap_or_else(|| dir_size_bytes(&self.archive_dir));
+        Ok(StatusReport {
+            index_dir: self.index_dir.display().to_string(),
+            archive_dir: self.archive_dir.display().to_string(),
+            backend_format: crate::index::FORMAT_TAG.to_string(),
+            tantivy_docs,
+            tantivy_segments,
+            driver_streams: st.streams,
+            driver_docs: st.docs,
+            file_cards_usable: cs.usable,
+            file_cards_count: st.file_cards,
+            frame_offsets: st.frame_offsets,
+            echo_blocks: st.echo_blocks,
+            vectors: vec_info,
+            index_bytes: dir_size_bytes(&self.index_dir),
+            archive_bytes,
+            last_run,
+        })
+    }
+
+    /// Incrementally build or update `<index_dir>/cards.vec` from `file_cards`, reusing any
+    /// unchanged card digest so re-runs only embed newly added or updated sessions.
+    pub fn embed_cards(
+        &mut self,
+        endpoint: &str,
+        model: &str,
+        api_key: Option<&str>,
+        batch_size: usize,
+        max_cards: Option<usize>,
+    ) -> Result<EmbedReport, String> {
+        let t0 = Instant::now();
+        let vec_path = self.index_dir.join("cards.vec");
+        let existing = CardVectorIndex::load(&vec_path).ok().flatten();
+        let mut prev_by_file: HashMap<String, ([u8; 32], f32, Vec<i8>)> = HashMap::new();
+        let mut known_dim: Option<usize> = None;
+        if let Some(prev) = existing {
+            if prev.model == model && prev.dim > 0 {
+                known_dim = Some(prev.dim);
+                for (i, f) in prev.files.into_iter().enumerate() {
+                    let row = prev.matrix[i * prev.dim..(i + 1) * prev.dim].to_vec();
+                    prev_by_file.insert(f, (prev.digests[i], prev.scales[i], row));
+                }
+            }
+        }
+
+        // Read all card rows + stream metadata from driver.sqlite3.
+        let mut stmt = self
+            .db
+            .conn
+            .prepare(
+                "SELECT c.file, c.accumulator, c.digest, s.agent, s.cwd \
+                 FROM file_cards c JOIN streams s ON s.file = c.file \
+                 ORDER BY s.last_ts DESC",
+            )
+            .map_err(|e| format!("failed to query file_cards: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get_ref(1)?.as_bytes().ok().map(|b| b.to_vec()),
+                    r.get_ref(1)?.as_str().ok().map(|s| s.to_string()),
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .map_err(|e| format!("query_map failed: {e}"))?;
+
+        let mut reused = 0usize;
+        let mut skipped_empty = 0usize;
+        let mut out_files: Vec<String> = Vec::new();
+        let mut out_digests: Vec<[u8; 32]> = Vec::new();
+        let mut out_scales: Vec<f32> = Vec::new();
+        let mut out_matrix: Vec<i8> = Vec::new();
+        let mut pending: Vec<(String, [u8; 32], String)> = Vec::new();
+
+        for row in rows.flatten() {
+            if let Some(cap) = max_cards {
+                if out_files.len() + pending.len() >= cap {
+                    break;
+                }
+            }
+            let (file, acc_bytes, acc_str, dig_vec, agent, cwd) = row;
+            if dig_vec.len() != 32 {
+                continue;
+            }
+            let mut dig = [0u8; 32];
+            dig.copy_from_slice(&dig_vec);
+            if let Some((prev_dig, prev_sc, prev_row)) = prev_by_file.get(&file) {
+                if *prev_dig == dig {
+                    out_files.push(file);
+                    out_digests.push(dig);
+                    out_scales.push(*prev_sc);
+                    out_matrix.extend_from_slice(prev_row);
+                    reused += 1;
+                    continue;
+                }
+            }
+            let raw_acc = if let Some(b) = acc_bytes {
+                let mut dec = flate2::read::ZlibDecoder::new(b.as_slice());
+                let mut buf = Vec::new();
+                if std::io::Read::read_to_end(&mut dec, &mut buf).is_err() {
+                    continue;
+                }
+                buf
+            } else if let Some(s) = acc_str {
+                s.into_bytes()
+            } else {
+                continue;
+            };
+            let Ok(acc) = serde_json::from_slice::<CardAccumulator>(&raw_acc) else {
+                continue;
+            };
+            let (origin, _) = crate::db::split_agent(&agent);
+            let text = card_embedding_text(&acc, cwd.as_deref(), &origin);
+            if text.trim().is_empty() {
+                skipped_empty += 1;
+                continue;
+            }
+            pending.push((file, dig, text));
+        }
+
+        let mut newly_embedded = 0usize;
+        let bsz = batch_size.max(1);
+        for chunk in pending.chunks(bsz) {
+            let texts: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
+            let embs = embed_batch(endpoint, model, api_key, &texts, 60)?;
+            for ((file, dig, _), emb) in chunk.iter().zip(embs) {
+                let dim = emb.len();
+                if dim == 0 {
+                    continue;
+                }
+                if let Some(d) = known_dim {
+                    if d != dim {
+                        return Err(format!("embedding dimension mismatch: expected {d}, got {dim}"));
+                    }
+                } else {
+                    known_dim = Some(dim);
+                }
+                let (sc, q) = quantize_normalized(&emb);
+                out_files.push(file.clone());
+                out_digests.push(*dig);
+                out_scales.push(sc);
+                out_matrix.extend_from_slice(&q);
+                newly_embedded += 1;
+            }
+        }
+
+        let dim = known_dim.unwrap_or(0);
+        let idx = CardVectorIndex {
+            model: model.to_string(),
+            dim,
+            files: out_files,
+            digests: out_digests,
+            scales: out_scales,
+            matrix: out_matrix,
+        };
+        idx.save_atomic(&vec_path)
+            .map_err(|e| format!("failed to write {}: {e}", vec_path.display()))?;
+        let output_bytes = fs::metadata(&vec_path).map(|m| m.len()).unwrap_or(0);
+        self.vectors = Some(idx);
+        self.vectors_mtime = fs::metadata(&vec_path).and_then(|m| m.modified()).ok();
+
+        Ok(EmbedReport {
+            endpoint: endpoint.to_string(),
+            model: model.to_string(),
+            dim,
+            total_cards: reused + newly_embedded,
+            reused,
+            newly_embedded,
+            skipped_empty,
+            output_path: vec_path.display().to_string(),
+            output_bytes,
+            elapsed_secs: (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
+        })
+    }
+
+    fn resolve_stream(&self, target: &str) -> Result<StreamMeta, String> {
+        if let Some(m) = self
+            .db
+            .get_stream(target)
+            .map_err(|e| format!("db lookup failed: {e}"))?
+        {
+            return Ok(m);
+        }
+        let mains = self
+            .db
+            .find_session_main_files(&[target.to_string()])
+            .map_err(|e| format!("session lookup failed: {e}"))?;
+        if let Some(files) = mains.get(target) {
+            if let Some(first) = files.first() {
+                if let Some(m) = self
+                    .db
+                    .get_stream(first)
+                    .map_err(|e| format!("db lookup failed: {e}"))?
+                {
+                    return Ok(m);
+                }
+            }
+        }
+        // Fallback: prefix match on session id.
+        let mut stmt = self
+            .db
+            .conn
+            .prepare(
+                "SELECT file FROM streams WHERE session LIKE ? ORDER BY last_ts DESC LIMIT 1",
+            )
+            .map_err(|e| format!("session prefix lookup failed: {e}"))?;
+        let found: Option<String> = stmt
+            .query_row([format!("{target}%")], |r| r.get(0))
+            .ok();
+        if let Some(f) = found {
+            if let Some(m) = self
+                .db
+                .get_stream(&f)
+                .map_err(|e| format!("db lookup failed: {e}"))?
+            {
+                return Ok(m);
+            }
+        }
+        Err(format!("no indexed stream or session matching {target:?}"))
+    }
+}
+
+struct CandidateHit {
+    raw: RawHit,
+    meta: StreamMeta,
+    semantic_only: bool,
+    semantic_score: Option<f32>,
+}
+
+fn own_session_id(keep_own: bool, exclude: &[String]) -> Option<String> {
+    if keep_own {
+        return None;
+    }
+    let own = env::var("CLAUDE_CODE_SESSION_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            env::var("ANTIGRAVITY_CONVERSATION_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })?;
+    let trimmed = own.trim().to_string();
+    if exclude.iter().any(|e| e == &trimmed) {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn passes_filters(meta: &StreamMeta, req: &SearchRequest) -> bool {
+    if !req.agents.is_empty() {
+        let orig = meta.origin_agent.to_lowercase();
+        let raw = meta.agent.to_lowercase();
+        let ok = req.agents.iter().any(|a| {
+            let al = a.to_lowercase();
+            al == orig || al == raw
+        });
+        if !ok {
+            return false;
+        }
+    }
+    if !req.workspaces.is_empty() {
+        let cwd = meta.cwd.as_deref().unwrap_or("");
+        if !req.workspaces.iter().any(|w| cwd.contains(w.as_str())) {
+            return false;
+        }
+    }
+    if let Some(since) = req.since {
+        if meta.last_ts > 0 && meta.last_ts < since {
+            return false;
+        }
+    }
+    if let Some(until) = req.until {
+        if meta.first_ts > 0 && meta.first_ts > until {
+            return false;
+        }
+    }
+    !req.exclude_sessions.iter().any(|ex| ex == &meta.session)
+}
+
+fn build_or_query(expl: &ExplainOutput) -> Option<String> {
+    if expl.parsed.operators.iter().any(|op| *op != "AND") {
+        return None;
+    }
+    let mut parts: Vec<String> = expl
+        .parsed
+        .terms
+        .iter()
+        .map(|t| t.text.clone())
+        .collect();
+    for ph in &expl.parsed.phrases {
+        parts.push(format!("\"{ph}\""));
+    }
+    if parts.len() > 1 {
+        Some(parts.join(" OR "))
+    } else {
+        None
+    }
+}
+
+fn wanted_evidence(fields_opt: Option<&str>) -> (bool, bool, bool) {
+    let Some(raw) = fields_opt else {
+        return (true, true, false);
+    };
+    let expanded = match raw.trim() {
+        "minimal" => "source_path,line_number,agent,source_id,conversation_id",
+        "summary" => "source_path,line_number,agent,title,score,source_id,conversation_id",
+        other => other,
+    };
+    let mut want_cards = false;
+    let mut want_blocks = false;
+    let mut want_ending = false;
+    for part in expanded.split(',') {
+        match part.trim() {
+            "title" => want_cards = true,
+            "ending" => {
+                want_cards = true;
+                want_ending = true;
+            }
+            "snippet" | "snippet_source" | "kind" | "words" | "content" | "preview" => {
+                want_blocks = true;
+            }
+            _ => {}
+        }
+    }
+    (want_cards, want_blocks, want_ending)
+}
+
+fn resolve_card_title(
+    meta: &StreamMeta,
+    accs: &HashMap<String, CardAccumulator>,
+    helper_mains: &HashMap<String, Vec<String>>,
+    do_redact: bool,
+) -> Option<String> {
+    if is_helper_file(&meta.file) {
+        if let Some(mains) = helper_mains.get(&meta.session) {
+            for mf in mains {
+                if let Some(acc) = accs.get(mf) {
+                    if let Some(t) = clean_title(acc, do_redact) {
+                        return Some(t);
+                    }
+                }
+            }
+        }
+    }
+    accs.get(&meta.file)
+        .and_then(|acc| clean_title(acc, do_redact))
+}
+
+fn resolve_card_ending(
+    meta: &StreamMeta,
+    accs: &HashMap<String, CardAccumulator>,
+    helper_mains: &HashMap<String, Vec<String>>,
+    do_redact: bool,
+) -> Option<String> {
+    if is_helper_file(&meta.file) {
+        if let Some(mains) = helper_mains.get(&meta.session) {
+            for mf in mains {
+                if let Some(acc) = accs.get(mf) {
+                    if let Some(e) = clean_ending(acc, do_redact) {
+                        return Some(e);
+                    }
+                }
+            }
+        }
+    }
+    accs.get(&meta.file)
+        .and_then(|acc| clean_ending(acc, do_redact))
+}
+
+fn fallback_preview(
+    preview: &str,
+    qwords: &[String],
+    do_redact: bool,
+) -> (Option<String>, Option<String>, Option<String>, Option<usize>) {
+    let safe = if do_redact {
+        redact(preview).into_owned()
+    } else {
+        preview.to_string()
+    };
+    let (snip, wcnt) = excerpt(&safe, qwords, WIDTH);
+    (
+        Some(snip),
+        Some("preview".to_string()),
+        None,
+        Some(wcnt),
+    )
+}
+
+fn parse_ref(target: &str) -> (&str, Option<usize>) {
+    if let Some((prefix, tail)) = target.rsplit_once(':') {
+        if let Ok(line) = tail.parse::<usize>() {
+            return (prefix, Some(line));
+        }
+    }
+    (target, None)
+}
+
+pub fn resolve_embed_endpoint(explicit: Option<&str>) -> Option<String> {
+    explicit
+        .map(str::to_string)
+        .or_else(|| env::var("HOV_EMBED_ENDPOINT").ok())
+        .or_else(|| env::var("CASS_VEC_ENDPOINT").ok())
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub fn resolve_embed_api_key(explicit: Option<&str>) -> Option<String> {
+    if let Some(k) = explicit {
+        if !k.is_empty() {
+            return Some(k.to_string());
+        }
+    }
+    if let Ok(k) = env::var("HOV_EMBED_API_KEY").or_else(|_| env::var("CASS_RERANK_API_KEY")) {
+        if !k.trim().is_empty() {
+            return Some(k.trim().to_string());
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let key_path = PathBuf::from(home).join(".config/cass-rerank/key");
+        if let Ok(raw) = fs::read_to_string(key_path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    fn walk(p: &Path, acc: &mut u64) {
+        let Ok(rd) = fs::read_dir(p) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let Ok(md) = entry.metadata() else {
+                continue;
+            };
+            if md.is_file() {
+                *acc = acc.saturating_add(md.len());
+            } else if md.is_dir() {
+                walk(&entry.path(), acc);
+            }
+        }
+    }
+    let mut total = 0u64;
+    if path.is_file() {
+        return fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    }
+    walk(path, &mut total);
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wanted_evidence_skips_blocks_for_minimal_and_summary() {
+        assert_eq!(wanted_evidence(None), (true, true, false));
+        assert_eq!(wanted_evidence(Some("minimal")), (false, false, false));
+        assert_eq!(wanted_evidence(Some("summary")), (true, false, false));
+        assert_eq!(wanted_evidence(Some("title,ending")), (true, false, true));
+        assert_eq!(wanted_evidence(Some("snippet")), (false, true, false));
+    }
+
+    #[test]
+    fn parse_ref_splits_trailing_line_only() {
+        assert_eq!(parse_ref("codex/abc.jsonl:42"), ("codex/abc.jsonl", Some(42)));
+        assert_eq!(parse_ref("codex/abc.jsonl"), ("codex/abc.jsonl", None));
+        assert_eq!(parse_ref("sess-1234"), ("sess-1234", None));
+    }
+
+    #[test]
+    fn build_or_query_skips_not_and_single_term() {
+        let e1 = explain_query("alpha beta", true);
+        assert_eq!(build_or_query(&e1).as_deref(), Some("alpha OR beta"));
+        let e2 = explain_query("alpha NOT beta", true);
+        assert_eq!(build_or_query(&e2), None);
+        let e3 = explain_query("alpha", true);
+        assert_eq!(build_or_query(&e3), None);
+    }
+}
