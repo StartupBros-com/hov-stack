@@ -200,13 +200,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/papercut",
-        "sha": "fb383badb8affa7cee120f8d740baa7801d97df2"
+        "sha": "b93838196384705aba68c0e7ed4a3a79b592352a"
       },
       "description": "Friction your agents route around silently, captured automatically and mined into ranked, verified fixes. A PostToolUseFailure hook logs every hard tool failure; a stdlib-only CLI ranks by distinct sessions hit, folds duplicates into causal families, and refuses to call a fix verified on silence alone.",
       "metadata": {
-        "version": "0.1.23",
-        "releaseId": 431966365,
-        "releaseTag": "papercut--v0.1.23"
+        "version": "0.1.24",
+        "releaseId": 478058825,
+        "releaseTag": "papercut--v0.1.24"
       },
       "card": {
         "rows": [
