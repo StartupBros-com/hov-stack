@@ -19,7 +19,7 @@ Built directly on top of the existing compressed zstd archive (`~/.local/share/s
    - Uses `frame_offsets` seek checkpoints for O(1) archive seeks and parallel multi-threaded zstd line extraction in-process.
    - Linear-time Rust `regex` secret redaction (no catastrophic backtracking).
 5. **Compact int8 card-level semantic vectors (`src/vectors.rs`)**
-   - Optional `cards.vec` (`HOVVEC01`, ~1 KiB/card quantized `i8`) for exact multi-threaded cosine scan (<5 ms across 122k cards) + Reciprocal Rank Fusion (`--hybrid`), with automatic offline lexical fallback.
+   - Optional `cards.vec` (`HOVVEC02`, ~1 KiB/card quantized `i8`, storing provider, model, dim, and query instruction prefix) for exact multi-threaded cosine scan (<5 ms across 122k cards) + weighted Reciprocal Rank Fusion (`--hybrid`, default `k=30`, `sem_weight=0.35`), supporting both OpenAI-compatible `/v1/embeddings` and native Google Gemini (`RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY` + Matryoshka `--dim`), with periodic crash-safe checkpointing and automatic offline lexical fallback.
 6. **Resident stdio & MCP server (`src/mcp.rs`)**
    - `hov-search serve --stdio` (JSON-lines RPC) and `hov-search serve --stdio --mcp` (standard MCP JSON-RPC 2.0 exposing `hov_search`, `hov_show`, `hov_sessions`, `hov_timeline`, `hov_stats`, `hov_status`).
 
@@ -47,8 +47,9 @@ hov-search doctor --json
 # Resident MCP server (for Claude Code, Antigravity, Cursor, Codex)
 hov-search serve --stdio --mcp
 
-# Optional: build/update compact int8 card vectors against an OpenAI-compatible /v1/embeddings server
-hov-search embed --endpoint http://127.0.0.1:8080/v1/embeddings --model Qwen/Qwen3-Embedding-4B
+# Optional: build/update compact int8 card vectors (OpenAI-compatible local server OR Google Gemini API)
+hov-search embed --endpoint http://127.0.0.1:8080/v1/embeddings --model local-embed
+GEMINI_API_KEY=... hov-search embed --provider gemini --model gemini-embedding-2 --dim 1024
 ```
 
 ## Build & Install

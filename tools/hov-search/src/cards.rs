@@ -532,8 +532,10 @@ pub fn clean_ending(acc: &CardAccumulator, do_redact: bool) -> Option<String> {
     }
 }
 
-/// Build a compact (~1,200 char) distilled text representation of a file card for card-level
-/// dense semantic embedding (`vectors.rs`). Excludes noisy `tool_output` dumps.
+/// Build a rich (~1,400 char) redacted text representation of a file card for card-level
+/// dense semantic embedding (`vectors.rs`). Captures workspace, clean title, user request,
+/// follow-up turns, key assistant work samples, and final outcome while excluding noisy
+/// raw `tool_output` dumps.
 pub fn card_embedding_text(
     acc: &CardAccumulator,
     workspace: Option<&str>,
@@ -552,36 +554,51 @@ pub fn card_embedding_text(
         let safe = redact(uncut(f, CARD_FIRST));
         let clean: String = meaningful_lines(&safe, true)
             .into_iter()
-            .take(4)
+            .take(8)
             .collect::<Vec<_>>()
             .join(" ");
         if !clean.is_empty() {
-            let trunc: String = clean.chars().take(500).collect();
+            let trunc: String = clean.chars().take(900).collect();
             parts.push(format!("Request: {trunc}"));
         }
     }
     if !acc.users.is_empty() {
         let mut follow = String::new();
-        for u in acc.users.iter().take(3) {
+        for u in acc.users.iter().take(6) {
             let safe = redact(uncut(u, CARD_USER));
             if let Some(line) = meaningful_lines(&safe, true).into_iter().next() {
                 if !follow.is_empty() {
                     follow.push_str(" | ");
                 }
-                follow.extend(line.chars().take(120));
+                follow.extend(line.chars().take(180));
             }
         }
         if !follow.is_empty() {
             parts.push(format!("Followups: {follow}"));
         }
     }
-    if let Some(ending) = clean_ending(acc, true) {
-        parts.push(format!("Outcome: {ending}"));
-    } else if let Some(ref asst) = acc.assistant {
-        if let Some(first_a) = asst.kept.first() {
-            let safe = redact(first_a);
-            let trunc: String = safe.chars().take(240).collect();
-            parts.push(format!("Notes: {trunc}"));
+    if let Some(ref asst) = acc.assistant {
+        let mut notes = String::new();
+        for sample in asst.kept.iter().take(3) {
+            let safe = redact(sample);
+            let joined = meaningful_lines(&safe, false).join(" ");
+            if !joined.is_empty() {
+                if !notes.is_empty() {
+                    notes.push_str(" | ");
+                }
+                notes.extend(joined.chars().take(250));
+            }
+        }
+        if !notes.is_empty() {
+            parts.push(format!("Key work: {notes}"));
+        }
+    }
+    if !acc.last.is_empty() {
+        let safe = redact(uncut(&acc.last, CARD_LAST));
+        let joined = meaningful_lines(&safe, false).join(" ");
+        if !joined.is_empty() {
+            let trunc: String = joined.chars().take(400).collect();
+            parts.push(format!("Outcome: {trunc}"));
         }
     }
     parts.join("\n")

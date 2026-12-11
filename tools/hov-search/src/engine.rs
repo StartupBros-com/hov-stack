@@ -24,12 +24,31 @@ use crate::evidence::{
 use crate::index::{upper_ops_only, IndexHandle, RawHit};
 use crate::query_parser::{explain_query, ExplainOutput};
 use crate::redact::redact;
-use crate::vectors::{embed_batch, quantize_normalized, rrf_hybrid_fuse, CardVectorIndex, VectorInfo};
+use crate::vectors::{
+    embed_batch, quantize_normalized, rrf_hybrid_fuse, CardVectorIndex, EmbedCall, EmbedProvider,
+    EmbedTask, VectorInfo, DEFAULT_QUERY_INSTRUCT, GEMINI_BASE_URL,
+};
 
 const CARD_POOL: usize = 120;
 const OVERFETCH: usize = 10;
 const ECHO_PAD: usize = 16;
 const BIG_ASK: usize = 1 << 20;
+pub const DEFAULT_RRF_K: f64 = 30.0;
+pub const DEFAULT_SEM_WEIGHT: f64 = 0.35;
+const CHECKPOINT_EVERY: usize = 2000;
+
+#[derive(Debug, Clone)]
+pub struct EmbedRequest<'a> {
+    pub provider: Option<&'a str>,
+    pub endpoint: Option<&'a str>,
+    pub model: &'a str,
+    pub api_key: Option<&'a str>,
+    pub output_dim: Option<usize>,
+    pub query_prefix: Option<&'a str>,
+    pub batch_size: usize,
+    pub pace_ms: u64,
+    pub max_cards: Option<usize>,
+}
 
 #[derive(Debug, Clone)]
 pub struct SearchRequest {
@@ -54,6 +73,9 @@ pub struct SearchRequest {
     pub embed_endpoint: Option<String>,
     pub embed_model: Option<String>,
     pub embed_api_key: Option<String>,
+    pub embed_provider: Option<String>,
+    pub rrf_k: Option<f64>,
+    pub sem_weight: Option<f64>,
 }
 
 impl Default for SearchRequest {
@@ -80,6 +102,9 @@ impl Default for SearchRequest {
             embed_endpoint: None,
             embed_model: None,
             embed_api_key: None,
+            embed_provider: None,
+            rrf_k: None,
+            sem_weight: None,
         }
     }
 }
@@ -191,8 +216,10 @@ pub struct StatusReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EmbedReport {
+    pub provider: String,
     pub endpoint: String,
     pub model: String,
+    pub query_prefix: String,
     pub dim: usize,
     pub total_cards: usize,
     pub reused: usize,
@@ -306,6 +333,16 @@ impl SearchEngine {
         let mut backend_exhausted = true;
         let mut card_query = req.query.clone();
 
+        // Overlap the query embedding HTTP round-trip with local Tantivy + file_cards + cold cards.vec load.
+        let mut pending_embed: Option<PendingEmbed> = if req.hybrid || req.semantic_only {
+            Some(self.prepare_query_embed(req).map(|plan| {
+                let top_k = plan.top_k;
+                (top_k, spawn_query_embed(plan))
+            }))
+        } else {
+            None
+        };
+
         if !req.semantic_only {
             let query_group = if by_doc {
                 "doc"
@@ -373,8 +410,26 @@ impl SearchEngine {
         let mut mode = "lexical".to_string();
         let mut mode_note: Option<String> = None;
         let mut sem_scores: HashMap<String, f32> = HashMap::new();
-        if req.hybrid || req.semantic_only {
-            match self.run_semantic_stage(req, own_session.as_deref()) {
+        if let Some(embed_job) = pending_embed.take() {
+            let sem_res = match embed_job {
+                Err(reason) => Err(reason),
+                Ok((top_k, handle)) => {
+                    // Load cards.vec while any remaining HTTP embedding time is still in flight.
+                    let _ = self.ensure_vectors_loaded();
+                    let qvec_res = handle
+                        .join()
+                        .map_err(|_| "query embedding worker panicked".to_string())
+                        .and_then(|r| r);
+                    match qvec_res {
+                        Ok(qvec) => match self.vectors.as_ref() {
+                            Some(vidx) => Ok(vidx.search(&qvec, top_k)),
+                            None => Err("vector index unloaded".to_string()),
+                        },
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match sem_res {
                 Ok(sem_hits) => {
                     for (f, sc) in &sem_hits {
                         sem_scores.insert(f.clone(), *sc);
@@ -423,8 +478,17 @@ impl SearchEngine {
                                 by_file.contains_key(f)
                                     || sem_metas.get(f).is_some_and(|m| passes_filters(m, req))
                             })
+                            .take(200)
                             .collect();
-                        let fused = rrf_hybrid_fuse(&lex_files, &filtered_sem, 60.0, 1.0);
+                        let rrf_k = req
+                            .rrf_k
+                            .or_else(|| env::var("HOV_RRF_K").ok().and_then(|v| v.parse().ok()))
+                            .unwrap_or(DEFAULT_RRF_K);
+                        let sem_w = req
+                            .sem_weight
+                            .or_else(|| env::var("HOV_SEM_WEIGHT").ok().and_then(|v| v.parse().ok()))
+                            .unwrap_or(DEFAULT_SEM_WEIGHT);
+                        let fused = rrf_hybrid_fuse(&lex_files, &filtered_sem, rrf_k, sem_w);
                         let mut merged: Vec<CandidateHit> = Vec::with_capacity(fused.len());
                         for (f, _rrf) in fused {
                             let s_sc = sem_scores.get(&f).copied();
@@ -776,44 +840,69 @@ impl SearchEngine {
         }
     }
 
-    fn run_semantic_stage(
-        &mut self,
-        req: &SearchRequest,
-        _own_session: Option<&str>,
-    ) -> Result<Vec<(String, f32)>, String> {
-        let vec_model = {
-            let Some(vidx) = self.ensure_vectors_loaded() else {
-                return Err(format!(
-                    "no vector index at {} (run `hov-search embed` first)",
-                    self.index_dir.join("cards.vec").display()
-                ));
-            };
-            vidx.model.clone()
+    fn prepare_query_embed(&self, req: &SearchRequest) -> Result<QueryEmbedPlan, String> {
+        let (vec_provider, vec_model, vec_dim, vec_prefix) = if let Some(vidx) = self.vectors.as_ref() {
+            (
+                vidx.provider.clone(),
+                vidx.model.clone(),
+                vidx.dim,
+                vidx.query_prefix.clone(),
+            )
+        } else {
+            let vec_path = self.index_dir.join("cards.vec");
+            let hdr = CardVectorIndex::read_header(&vec_path)
+                .map_err(|e| format!("failed to read {}: {e}", vec_path.display()))?
+                .ok_or_else(|| {
+                    format!(
+                        "no vector index at {} (run `hov-search embed` first)",
+                        vec_path.display()
+                    )
+                })?;
+            (hdr.provider, hdr.model, hdr.dim, hdr.query_prefix)
         };
-        let endpoint = resolve_embed_endpoint(req.embed_endpoint.as_deref())
-            .ok_or_else(|| "HOV_EMBED_ENDPOINT / CASS_VEC_ENDPOINT not set".to_string())?;
         let model = req
             .embed_model
             .clone()
             .or_else(|| env::var("HOV_EMBED_MODEL").ok())
             .unwrap_or(vec_model);
-        let api_key = resolve_embed_api_key(req.embed_api_key.as_deref());
-        let qvecs = embed_batch(
-            &endpoint,
+        let provider = EmbedProvider::detect(
+            req.embed_provider
+                .as_deref()
+                .or(Some(vec_provider.as_str())),
+            req.embed_endpoint.as_deref().unwrap_or(""),
             &model,
-            api_key.as_deref(),
-            std::slice::from_ref(&req.query),
-            3,
-        )?;
-        let qvec = qvecs
-            .into_iter()
-            .next()
-            .ok_or_else(|| "empty embedding vector returned".to_string())?;
-        let vidx = self
-            .vectors
-            .as_ref()
-            .ok_or_else(|| "vector index unloaded".to_string())?;
-        Ok(vidx.search(&qvec, 200))
+        );
+        let endpoint = match provider {
+            EmbedProvider::Gemini => resolve_embed_endpoint(req.embed_endpoint.as_deref())
+                .unwrap_or_else(|| GEMINI_BASE_URL.to_string()),
+            EmbedProvider::OpenAi => resolve_embed_endpoint(req.embed_endpoint.as_deref())
+                .ok_or_else(|| "HOV_EMBED_ENDPOINT / CASS_VEC_ENDPOINT not set".to_string())?,
+        };
+        let api_key = resolve_embed_api_key(provider, req.embed_api_key.as_deref());
+        let query_text = if !vec_prefix.is_empty() && provider == EmbedProvider::OpenAi {
+            format!("{vec_prefix}{}", req.query)
+        } else {
+            req.query.clone()
+        };
+        let has_filters = !req.agents.is_empty()
+            || !req.workspaces.is_empty()
+            || req.since.is_some()
+            || req.until.is_some()
+            || !req.exclude_sessions.is_empty();
+        let top_k = if has_filters { 1000 } else { 200 };
+        Ok(QueryEmbedPlan {
+            provider,
+            endpoint,
+            model,
+            api_key,
+            output_dim: if provider == EmbedProvider::Gemini && vec_dim > 0 {
+                Some(vec_dim)
+            } else {
+                None
+            },
+            query_text,
+            top_k,
+        })
     }
 
     /// Open a transcript slice cleanly by `<file>:<line>`, `<file>`, or `<session_id>`.
@@ -1085,22 +1174,48 @@ impl SearchEngine {
     }
 
     /// Incrementally build or update `<index_dir>/cards.vec` from `file_cards`, reusing any
-    /// unchanged card digest so re-runs only embed newly added or updated sessions.
-    pub fn embed_cards(
-        &mut self,
-        endpoint: &str,
-        model: &str,
-        api_key: Option<&str>,
-        batch_size: usize,
-        max_cards: Option<usize>,
-    ) -> Result<EmbedReport, String> {
+    /// unchanged card digest and saving periodic atomic checkpoints every 2,000 cards so
+    /// large corpus builds are crash-safe and resume cleanly.
+    pub fn embed_cards(&mut self, req: &EmbedRequest<'_>) -> Result<EmbedReport, String> {
         let t0 = Instant::now();
+        let provider = EmbedProvider::detect(
+            req.provider,
+            req.endpoint.unwrap_or(""),
+            req.model,
+        );
+        let endpoint = match provider {
+            EmbedProvider::Gemini => req
+                .endpoint
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(GEMINI_BASE_URL)
+                .to_string(),
+            EmbedProvider::OpenAi => req
+                .endpoint
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "missing embedding endpoint: pass --endpoint or set HOV_EMBED_ENDPOINT"
+                        .to_string()
+                })?
+                .to_string(),
+        };
+        let query_prefix = match req.query_prefix {
+            Some(p) => p.to_string(),
+            None if provider == EmbedProvider::OpenAi => DEFAULT_QUERY_INSTRUCT.to_string(),
+            None => String::new(),
+        };
+        let output_dim = req.output_dim.or(if provider == EmbedProvider::Gemini {
+            Some(1024)
+        } else {
+            None
+        });
+
         let vec_path = self.index_dir.join("cards.vec");
         let existing = CardVectorIndex::load(&vec_path).ok().flatten();
         let mut prev_by_file: HashMap<String, ([u8; 32], f32, Vec<i8>)> = HashMap::new();
         let mut known_dim: Option<usize> = None;
         if let Some(prev) = existing {
-            if prev.model == model && prev.dim > 0 {
+            let dim_ok = output_dim.is_none_or(|want| want == prev.dim);
+            if prev.model == req.model && prev.provider == provider.as_str() && prev.dim > 0 && dim_ok {
                 known_dim = Some(prev.dim);
                 for (i, f) in prev.files.into_iter().enumerate() {
                     let row = prev.matrix[i * prev.dim..(i + 1) * prev.dim].to_vec();
@@ -1109,7 +1224,6 @@ impl SearchEngine {
             }
         }
 
-        // Read all card rows + stream metadata from driver.sqlite3.
         let mut stmt = self
             .db
             .conn
@@ -1141,7 +1255,7 @@ impl SearchEngine {
         let mut pending: Vec<(String, [u8; 32], String)> = Vec::new();
 
         for row in rows.flatten() {
-            if let Some(cap) = max_cards {
+            if let Some(cap) = req.max_cards {
                 if out_files.len() + pending.len() >= cap {
                     break;
                 }
@@ -1186,11 +1300,24 @@ impl SearchEngine {
             pending.push((file, dig, text));
         }
 
+        let call = EmbedCall {
+            provider,
+            endpoint: &endpoint,
+            model: req.model,
+            api_key: req.api_key,
+            task: EmbedTask::Document,
+            output_dim,
+            timeout_secs: 120,
+            max_retries: 6,
+        };
+
         let mut newly_embedded = 0usize;
-        let bsz = batch_size.max(1);
+        let mut since_checkpoint = 0usize;
+        let bsz = req.batch_size.max(1);
+        let total_pending = pending.len();
         for chunk in pending.chunks(bsz) {
             let texts: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
-            let embs = embed_batch(endpoint, model, api_key, &texts, 60)?;
+            let embs = embed_batch(&call, &texts)?;
             for ((file, dig, _), emb) in chunk.iter().zip(embs) {
                 let dim = emb.len();
                 if dim == 0 {
@@ -1198,7 +1325,9 @@ impl SearchEngine {
                 }
                 if let Some(d) = known_dim {
                     if d != dim {
-                        return Err(format!("embedding dimension mismatch: expected {d}, got {dim}"));
+                        return Err(format!(
+                            "embedding dimension mismatch: expected {d}, got {dim}"
+                        ));
                     }
                 } else {
                     known_dim = Some(dim);
@@ -1209,12 +1338,38 @@ impl SearchEngine {
                 out_scales.push(sc);
                 out_matrix.extend_from_slice(&q);
                 newly_embedded += 1;
+                since_checkpoint += 1;
+            }
+            if since_checkpoint >= CHECKPOINT_EVERY && newly_embedded < total_pending {
+                if let Some(dim) = known_dim {
+                    let cp_idx = CardVectorIndex {
+                        provider: provider.as_str().to_string(),
+                        model: req.model.to_string(),
+                        query_prefix: query_prefix.clone(),
+                        dim,
+                        files: out_files.clone(),
+                        digests: out_digests.clone(),
+                        scales: out_scales.clone(),
+                        matrix: out_matrix.clone(),
+                    };
+                    let _ = cp_idx.save_atomic(&vec_path);
+                    let rate = newly_embedded as f64 / t0.elapsed().as_secs_f64().max(0.01);
+                    eprintln!(
+                        "hov-search embed: checkpoint {newly_embedded}/{total_pending} new (+{reused} reused, {rate:.1} cards/s)"
+                    );
+                }
+                since_checkpoint = 0;
+            }
+            if req.pace_ms > 0 && newly_embedded < total_pending {
+                std::thread::sleep(Duration::from_millis(req.pace_ms));
             }
         }
 
         let dim = known_dim.unwrap_or(0);
         let idx = CardVectorIndex {
-            model: model.to_string(),
+            provider: provider.as_str().to_string(),
+            model: req.model.to_string(),
+            query_prefix: query_prefix.clone(),
             dim,
             files: out_files,
             digests: out_digests,
@@ -1228,8 +1383,10 @@ impl SearchEngine {
         self.vectors_mtime = fs::metadata(&vec_path).and_then(|m| m.modified()).ok();
 
         Ok(EmbedReport {
-            endpoint: endpoint.to_string(),
-            model: model.to_string(),
+            provider: provider.as_str().to_string(),
+            endpoint,
+            model: req.model.to_string(),
+            query_prefix,
             dim,
             total_cards: reused + newly_embedded,
             reused,
@@ -1464,6 +1621,38 @@ fn parse_ref(target: &str) -> (&str, Option<usize>) {
     (target, None)
 }
 
+type PendingEmbed = Result<(usize, std::thread::JoinHandle<Result<Vec<f32>, String>>), String>;
+
+struct QueryEmbedPlan {
+    provider: EmbedProvider,
+    endpoint: String,
+    model: String,
+    api_key: Option<String>,
+    output_dim: Option<usize>,
+    query_text: String,
+    top_k: usize,
+}
+
+fn spawn_query_embed(plan: QueryEmbedPlan) -> std::thread::JoinHandle<Result<Vec<f32>, String>> {
+    std::thread::spawn(move || {
+        let call = EmbedCall {
+            provider: plan.provider,
+            endpoint: &plan.endpoint,
+            model: &plan.model,
+            api_key: plan.api_key.as_deref(),
+            task: EmbedTask::Query,
+            output_dim: plan.output_dim,
+            timeout_secs: 4,
+            max_retries: 0,
+        };
+        let qvecs = embed_batch(&call, std::slice::from_ref(&plan.query_text))?;
+        qvecs
+            .into_iter()
+            .next()
+            .ok_or_else(|| "empty embedding vector returned".to_string())
+    })
+}
+
 pub fn resolve_embed_endpoint(explicit: Option<&str>) -> Option<String> {
     explicit
         .map(str::to_string)
@@ -1472,11 +1661,22 @@ pub fn resolve_embed_endpoint(explicit: Option<&str>) -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-pub fn resolve_embed_api_key(explicit: Option<&str>) -> Option<String> {
+pub fn resolve_embed_api_key(provider: EmbedProvider, explicit: Option<&str>) -> Option<String> {
     if let Some(k) = explicit {
         if !k.is_empty() {
             return Some(k.to_string());
         }
+    }
+    if provider == EmbedProvider::Gemini {
+        if let Ok(k) = env::var("GEMINI_API_KEY")
+            .or_else(|_| env::var("GOOGLE_API_KEY"))
+            .or_else(|_| env::var("HOV_EMBED_API_KEY"))
+        {
+            if !k.trim().is_empty() {
+                return Some(k.trim().to_string());
+            }
+        }
+        return None;
     }
     if let Ok(k) = env::var("HOV_EMBED_API_KEY").or_else(|_| env::var("CASS_RERANK_API_KEY")) {
         if !k.trim().is_empty() {
