@@ -4238,6 +4238,87 @@ class SearchTests(Case):
             else:
                 os.environ["ANTIGRAVITY_CONVERSATION_ID"] = old_agy
 
+    AGY_SID = "11111111-2222-3333-4444-555555555555"
+
+    def agy_fixture(self, uris=None, db_bytes=None):
+        """An indexed-able agy transcript plus (optionally) a summaries DB with one row for it."""
+        key = f"{self.AGY_SID}/.system_generated/logs/transcript_full.jsonl"
+        rec = {"type": "USER_INPUT", "created_at": "2026-12-09T07:06:17Z", "content": "<USER_REQUEST>\nfind the wombatquill plan\n</USER_REQUEST>"}
+        self.put(key, (json.dumps(rec) + "\n").encode(), agent="antigravity")
+        self.capture()
+        db = os.path.join(self.tmp, "summaries.db")
+        if os.path.exists(db):
+            os.remove(db)
+        if db_bytes is not None:
+            Path(db).write_bytes(db_bytes)
+        elif uris is not None:
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, workspace_uris text NOT NULL)")
+            con.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (self.AGY_SID, json.dumps(uris)))
+            con.commit()
+            con.close()
+        env = mock.patch.dict(os.environ, {"SESSION_SEARCH_AGY_DB": db})
+        env.start()
+        self.addCleanup(env.stop)
+        S.agy_workspace.__globals__["_agy_workspace"].cache_clear()
+        return db
+
+    def agy_hits(self, *extra):
+        rc, out, _ = self.cli("search", "wombatquill", "--json", "--agent", "antigravity", *extra)
+        self.assertEqual(rc, 0)
+        return json.loads(out)["hits"]
+
+    def test_antigravity_workspace_comes_from_the_summaries_db(self):
+        self.agy_fixture(uris=["file:///x/hov-stack", "file:///x/other"])
+        self.assertEqual(self.cli("index")[0], 0)
+        hits = self.agy_hits("--workspace", "hov-stack")
+        self.assertTrue(hits)
+        self.assertTrue(all(h["workspace"] == "/x/hov-stack" for h in hits))
+        self.assertEqual(self.agy_hits("--workspace", "other-repo"), [])
+
+    def test_antigravity_workspace_percent_decodes_the_uri(self):
+        self.agy_fixture(uris=["file:///x/my%20proj"])
+        self.assertEqual(self.cli("index")[0], 0)
+        self.assertEqual({h["workspace"] for h in self.agy_hits()}, {"/x/my proj"})
+
+    def test_antigravity_workspace_stays_null_without_a_row(self):
+        self.agy_fixture(uris=None)  # no database at all
+        self.assertEqual(self.cli("index")[0], 0)
+        hits = self.agy_hits()
+        self.assertTrue(hits)
+        self.assertTrue(all(h["workspace"] is None for h in hits))
+        self.assertEqual(self.agy_hits("--workspace", "hov-stack"), [])
+
+    def test_antigravity_workspace_stays_null_for_a_corrupt_db(self):
+        self.agy_fixture(db_bytes=b"this is not a sqlite database" * 50)
+        self.assertEqual(self.cli("index")[0], 0)
+        hits = self.agy_hits()
+        self.assertTrue(hits)
+        self.assertTrue(all(h["workspace"] is None for h in hits))
+
+    def test_antigravity_workspace_ignores_empty_and_non_file_uris(self):
+        for uris in ([], ["https://example.com/x"], [""], "nope"):
+            with self.subTest(uris=uris):
+                self.agy_fixture(uris=uris)
+                self.assertIsNone(S.agy_workspace(self.AGY_SID))
+
+    def test_antigravity_streams_indexed_before_the_db_knew_them_are_backfilled(self):
+        db = self.agy_fixture(uris=None)
+        self.assertEqual(self.cli("index")[0], 0)
+        self.assertTrue(all(h["workspace"] is None for h in self.agy_hits()))
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, workspace_uris text NOT NULL)")
+        con.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (self.AGY_SID, '["file:///x/hov-stack"]'))
+        con.commit()
+        con.close()
+        S.agy_workspace.__globals__["_agy_workspace"].cache_clear()
+        self.assertEqual(self.cli("index")[0], 0)  # nothing new to index: the backfill alone fills it
+        hits = self.agy_hits("--workspace", "hov-stack")
+        self.assertTrue(hits)
+        self.assertTrue(all(h["workspace"] == "/x/hov-stack" for h in hits))
+        self.assertEqual(self.cli("index")[0], 0)  # idempotent
+        self.assertEqual({h["workspace"] for h in self.agy_hits()}, {"/x/hov-stack"})
+
     def test_fields_answer_every_requested_name_and_null_what_they_cannot(self):
         self.fill()
         whole = json.loads(self.cli("search", "heron", "--json")[1])["hits"]

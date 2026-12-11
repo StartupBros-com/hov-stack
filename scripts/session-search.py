@@ -146,6 +146,7 @@ import calendar
 import collections
 import contextlib
 import fcntl
+import functools
 import hashlib
 import importlib.util
 import io
@@ -892,6 +893,41 @@ def workdir_of(record: dict) -> str | None:
         ):
             return holder["cwd"]
     return None
+
+
+AGY_DB_DEFAULT = "~/.gemini/antigravity-cli/conversation_summaries.db"
+
+
+@functools.cache
+def _agy_workspace(db_path: str, conversation_id: str) -> str | None:
+    try:
+        con = sqlite3.connect(
+            "file:" + urllib.parse.quote(db_path) + "?mode=ro", uri=True, timeout=1
+        )
+        try:
+            row = con.execute(
+                "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+        finally:
+            con.close()
+        uris = json.loads(row[0]) if row else None
+        if not isinstance(uris, list) or not uris or not isinstance(uris[0], str):
+            return None
+        parsed = urllib.parse.urlparse(uris[0])
+        if parsed.scheme != "file" or not parsed.path:
+            return None
+        return urllib.parse.unquote(parsed.path)
+    except (sqlite3.Error, ValueError, OSError):
+        return None
+
+
+def agy_workspace(conversation_id: str) -> str | None:
+    """The workspace folder Antigravity recorded for a conversation: the first `workspace_uris` entry of its
+    summaries database (`SESSION_SEARCH_AGY_DB` overrides the path), as a path. None on any error or a
+    conversation the database does not know. Cached for the process; the Indexer clears it per run."""
+    path = os.path.expanduser(os.environ.get("SESSION_SEARCH_AGY_DB") or AGY_DB_DEFAULT)
+    return _agy_workspace(path, conversation_id)
 
 
 # ---- the store, from an offset ------------------------------------------------
@@ -1653,6 +1689,8 @@ class Indexer:
             cursor.first_ts = ts
         if cursor.cwd is None:
             cursor.cwd = workdir_of(record)
+        if cursor.cwd is None and base_agent(cursor.agent) == "antigravity":
+            cursor.cwd = agy_workspace(cursor.session)
         blocks = list(PARSERS[base_agent(cursor.agent)](record))
         if any(k in ("tool_input", "tool_output") for _r, k, _t in blocks):
             links = doc_links(cursor.agent, record)
@@ -1965,11 +2003,26 @@ class Indexer:
             log(problem)
         self.n["shrank"] = int(bool(problems))
 
+    def backfill_agy_workspaces(self) -> None:
+        """Give the Antigravity streams indexed before their workspace was known the one the summaries
+        database holds. Idempotent: only streams with no cwd are looked at, and one with no answer stays so."""
+        _agy_workspace.cache_clear()
+        db = self.index.db
+        rows = db.execute("SELECT file, agent, session FROM streams WHERE cwd IS NULL").fetchall()
+        found = [
+            (ws, file)
+            for file, agent, session in rows
+            if base_agent(agent) == "antigravity" and (ws := agy_workspace(session))
+        ]
+        if found:
+            db.executemany("UPDATE streams SET cwd=? WHERE file=?", found)
+
     def run(self) -> dict:
         started = time.monotonic()
         before = self.index.counts()
         self.rebuild_stale()
         self.recover()
+        self.backfill_agy_workspaces()
         known = self.index.offsets()
         todo = []
         for (
