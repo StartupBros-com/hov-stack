@@ -233,8 +233,16 @@ class Case(unittest.TestCase):
         self.store = os.path.join(self.tmp, "store")
         self.index_dir = os.path.join(self.tmp, "index")
         self.clock = 1_700_000_000_000_000_000
-        # The same environment locally as in CI: an agent shell names its own session, which search filters.
-        env = mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "", "ANTIGRAVITY_CONVERSATION_ID": ""})
+        # The same environment locally as in CI: an agent shell names its own session, which search filters, and
+        # this host's Antigravity summaries database would give the test sessions workspaces CI never sees.
+        env = mock.patch.dict(
+            os.environ,
+            {
+                "CLAUDE_CODE_SESSION_ID": "",
+                "ANTIGRAVITY_CONVERSATION_ID": "",
+                "SESSION_SEARCH_AGY_DB": os.path.join(self.tmp, "no-antigravity-summaries.db"),
+            },
+        )
         env.start()
         self.addCleanup(env.stop)
         if self.backend is None:

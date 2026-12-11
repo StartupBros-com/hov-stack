@@ -925,7 +925,8 @@ def _agy_workspace(db_path: str, conversation_id: str) -> str | None:
 def agy_workspace(conversation_id: str) -> str | None:
     """The workspace folder Antigravity recorded for a conversation: the first `workspace_uris` entry of its
     summaries database (`SESSION_SEARCH_AGY_DB` overrides the path), as a path. None on any error or a
-    conversation the database does not know. Cached for the process; the Indexer clears it per run."""
+    conversation the database does not know. Cached for the process; each Indexer run clears it first
+    (backfill_agy_workspaces)."""
     path = os.path.expanduser(os.environ.get("SESSION_SEARCH_AGY_DB") or AGY_DB_DEFAULT)
     return _agy_workspace(path, conversation_id)
 
