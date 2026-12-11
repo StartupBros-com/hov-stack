@@ -94,7 +94,7 @@ The existing work spec, #1237, copies the agy sync engine and rests on a false p
 
 ### Success Criteria
 
-- Each of the 25 rows in Appendix A is either working on omp or deliberately dropped with a reason.
+- Each of the 25 rows in Appendix A is working on omp, deliberately dropped with a reason, or deferred as Scope Boundaries names it.
 - The operator works a full week of hov-stack days in omp. Every time they reach for Claude Code for a harness reason, the miss is listed on #1240. The count of misses is the measure, and the countermeasure is the number of guard blocks that fail to fire under omp, which must be zero.
 
 ### Assumptions
@@ -239,11 +239,7 @@ A task subagent is its own session. It binds the parent's loaded extensions agai
 ### Open Questions
 
 - Does a trusted module's `pi.registerProvider` count as startup-safe in interactive mode's deferred load (`main.ts:2310-2314`)? Only U16 is affected.
-- Contract wording for the operator: Success Criteria says each Appendix A row is "working on omp or deliberately dropped with a reason", but row 10's resident sessions are deferred by Scope Boundaries. The Definition of Done already allows "deferred as Scope Boundaries names it". Proposed: the same three-way wording in Success Criteria. Left unedited because it is contract text.
-- Review proposals left open (raised by one outside reviewer and not confirmed by a second, so not applied):
-  - U12 reports a job whose line is still missing after one `continue` as "missing", which is not one of R12's three outcomes. Proposed: report it as `failed: missing result line`.
-  - The week-of-use measure in Success Criteria appears in neither the Verification Contract nor the Definition of Done. Proposed: a Verification Contract note that it is read on #1240 after PR5, as a measure and not a merge gate (KD2).
-- Does a worktree-isolated subagent come up with the shim? The source says it rediscovers extensions instead of inheriting them (High-Level Technical Design). U4 tests it. If it does not, the shim refuses isolated spawns through `before_subagent_spawn`, or the overlay sets `task.isolation.enabled: false`, until children carry the shim.
+- Does a worktree-isolated subagent come up with the shim? The isolation runner clears the preloaded and prepared extensions (`task/isolation-runner.ts:604-610`), so the child runs full discovery in its worktree. It does forward `extensionRoots` (`task/executor.ts:6101`), which discovery honours. U4 first tries naming the trusted entry through configured extension roots, so an isolated child discovers and loads it again, and tests that. If the child still comes up without the shim, the shim refuses isolated spawns through `before_subagent_spawn`, or the overlay sets `task.isolation.enabled: false`, until children carry it.
 
 ---
 
@@ -544,7 +540,7 @@ Waits on: PR1 merged. Separate PR because its `plugins/hov/` changes ship as a m
 - **Test scenarios:**
   - A stub job that prints `result: ok` reports it.
   - A stub job that leaves a `block` verdict file is restarted with the verdict, and its second outcome is the one reported.
-  - A job missing the line is asked once and then reported as missing.
+  - A job missing the line is asked once and then reported as `failed: missing result line`, so every outcome is one of R12's three.
   - A stub `omp` that never exits is killed at the limit and reported as `failed: timed out`.
   - The wake budget refuses the 13th wake in an hour.
   - Live: mail to an idle rpc job starts a turn.
@@ -657,6 +653,8 @@ Waits on: PR3 merged, and PR4 merged for U17. U16 also waits on the operator's r
 | Public safety | `bash scripts/public-safety-scan.sh` | every PR |
 
 Live checks need omp 19.4.11 and a pool sign-in on the operator host; CI covers everything except them. A PR states which live checks it ran and which it did not.
+
+The week-of-use measure in Success Criteria is read on #1240 after PR5 lands. It is a measure, not a merge gate (KD2).
 
 ## Definition of Done
 
