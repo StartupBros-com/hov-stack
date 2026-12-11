@@ -407,11 +407,18 @@ node -e '
 # What a hook prints when a file it needs is gone: node's own error, a shell's, or
 # hooks/run-with-flags.js's, which exits 0 after it.
 MISSING='Cannot find module|ENOENT|No such file|\[Hook\] Script not found|\[Hook\] Path traversal rejected'
+# Both runs set HOV_UPDATE=off. On this HOME, which has setup's record, settings-apply's
+# SessionStart trigger would otherwise start `./setup --sync` detached
+# (hooks/SessionStart/settings-apply.js). That sync outlives the hook and races forget_base and
+# the second run below: when its settings merge reads the record just before forget_base, it
+# writes a settings-apply-* backup (and can merge into the customized settings.json) after the
+# backup count, and "second run created a backup" fails at random (#753). The trigger has its
+# own test in hooks/tests/settings-apply.test.js; these runs only check that each hook loads.
 n_cmds=0
 while IFS= read -r cmd; do
   n_cmds=$((n_cmds + 1))
   set +e
-  out=$(cd "$HOME" && echo '{}' | bash -c "$cmd" 2>&1)
+  out=$(cd "$HOME" && echo '{}' | HOV_UPDATE=off bash -c "$cmd" 2>&1)
   rc=$?
   set -e
   if grep -q -E "$MISSING" <<<"$out"; then
@@ -444,7 +451,7 @@ while IFS= read -r cmd; do
   n_armed=$((n_armed + 1))
   starts_before=$(wc -l < "$WORK/node-starts")
   set +e
-  out=$(cd "$HOME" && printf '%s' "$armed_payload" | PATH="$WORK/countbin:$PATH" CLAUDE_LOOP_GUARD=1 timeout 120 bash -c "$cmd" 2>&1)
+  out=$(cd "$HOME" && printf '%s' "$armed_payload" | PATH="$WORK/countbin:$PATH" CLAUDE_LOOP_GUARD=1 HOV_UPDATE=off timeout 120 bash -c "$cmd" 2>&1)
   rc=$?
   set -e
   if grep -q -E "$MISSING" <<<"$out"; then
@@ -463,6 +470,11 @@ done < "$WORK/cmds"
   || fail "node hook(s) never started node on the armed payload (a gate the payload does not open hides its module check):$unstarted"
 [ "$n_armed_node" -ge 1 ] || fail "armed run found no node hook command"
 ok "$n_armed_node of $n_armed hook commands are node hooks; each started node on the armed payload with no missing module or file"
+# Only the detached trigger writes sync-started, so its absence shows neither run left a sync
+# behind to race the runs below.
+[ ! -e "$HOME/.claude/.hov-stack/sync-started" ] \
+  || fail "a hook run started a background ./setup --sync, which races the second run below (#753)"
+ok "the hook runs started no background ./setup --sync"
 
 # Second run against a settings.json the user customized: it must survive byte-for-byte,
 # with the seed written beside it, and nothing moved to a backup. Setup has no record of
@@ -470,9 +482,20 @@ ok "$n_armed_node of $n_armed hook commands are node hooks; each started node on
 forget_base "$HOME"
 printf '{\n  "permissions": {"allow": ["Bash(echo theirs)"]},\n  "theirOwnKey": true\n}\n' > "$S"
 theirs_before=$(sha256sum < "$S")
-n_backups=$(ls -d "$HOME"/.hov-stack-backups/*/ | wc -l)
+LC_ALL=C ls -d "$HOME"/.hov-stack-backups/*/ > "$WORK/backup-dirs.before"
+n_backups=$(wc -l < "$WORK/backup-dirs.before")
 bash "$ROOT/setup" > "$WORK/run2.log" 2>&1 || { cat "$WORK/run2.log"; fail "second setup run exited non-zero"; }
-[ "$(ls -d "$HOME"/.hov-stack-backups/*/ | wc -l)" = "$n_backups" ] || fail "second run created a backup"
+LC_ALL=C ls -d "$HOME"/.hov-stack-backups/*/ > "$WORK/backup-dirs.after"
+if [ "$(wc -l < "$WORK/backup-dirs.after")" != "$n_backups" ]; then
+  # Print paths, not backup contents or unrelated setup output.
+  printf '%s\n' 'Second setup backup messages:' >&2
+  grep -F 'backed up ' "$WORK/run2.log" | sed -n '1,40p' >&2 || true
+  while IFS= read -r backup; do
+    printf 'New backup: %s\n' "${backup#"$HOME"/}" >&2
+    (cd "$backup" && find . -mindepth 1 -print) | sed -n '1,40p' >&2 || true
+  done < <(LC_ALL=C comm -13 "$WORK/backup-dirs.before" "$WORK/backup-dirs.after")
+  fail "second run created a backup"
+fi
 grep -q "settings.json already exists" "$WORK/run2.log" || fail "second run did not notice the existing settings.json"
 [ "$(sha256sum < "$S")" = "$theirs_before" ] || fail "customized settings.json was modified"
 W=$HOME/.claude/settings.hov-stack.json
