@@ -33,7 +33,7 @@ const call = (name, args, extra = {}) => ({
 const cmd = (CommandLine, extra = {}) => call('run_command', { CommandLine, ...extra });
 const write = (p) => call('write_file', { Path: p, Content: 'x' });
 
-const BASE = { HOME, TMPDIR: TMP };
+const BASE = { HOME, TMPDIR: TMP, HOV_AGY_ADAPTER: '', HOV_AGY_BYPASS: '' };
 const ADAPTER = { ...BASE, HOV_AGY_ADAPTER: '1' };
 
 async function decide(payload, env = BASE) {
@@ -92,27 +92,25 @@ test('an ordinary project settings.json or workspace AGENTS.md is not protected'
   }
 });
 
-test('a broad TMPDIR does not widen adapter confinement', async () => {
-  for (const tmp of ['/', '/etc', path.dirname(HOME)]) {
-    const out = await decide(write('/etc/agy-guard-x'), { ...ADAPTER, TMPDIR: tmp });
-    assert.strictEqual(out.decision, 'deny', 'TMPDIR=' + tmp);
-  }
-});
-
 test('file:// and ~ paths are normalised', async () => {
   const hooks = path.join(HOME, '.gemini', 'config', 'hooks.json');
+  const encodedHooks = hooks.replace('/.gemini/', '/%2egemini/');
   assert.strictEqual((await decide(write('file://' + hooks), BASE)).decision, 'force_ask');
+  assert.strictEqual((await decide(write('file://' + hooks), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(write('file://' + encodedHooks), ADAPTER)).decision, 'deny');
   assert.strictEqual((await decide(write('~/.gemini/config/hooks.json'), BASE)).decision, 'force_ask');
   assert.strictEqual((await decide(write('~/.gemini/config/hooks.json'), ADAPTER)).decision, 'deny');
-  assert.strictEqual((await decide(write('file:///etc/passwd'), ADAPTER)).decision, 'deny');
   assert.strictEqual((await decide(write('https://example.com/x'), ADAPTER)).decision, 'deny');
   assert.strictEqual((await decide(write('/tmp/a\u0000b'), ADAPTER)).decision, 'deny');
 });
 
 test('write tools without a usable path fail closed in adapter runs', async () => {
-  assert.strictEqual((await decide(call('write_file', { FileName: '/etc/x' }), ADAPTER)).decision, 'deny');
+  const protectedPath = path.join(HOME, '.gemini', 'config', 'hooks.json');
+  assert.strictEqual((await decide(call('write_file', { FileName: protectedPath }), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(call('write_file', { FileName: 'relative.txt' }), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(call('write_file', { Content: 'x' }), ADAPTER)).decision, 'deny');
   assert.strictEqual((await decide(call('write_file', { Path: ['/etc/x'] }), ADAPTER)).decision, 'deny');
-  assert.strictEqual((await decide(call('find_and_replace_file', { Path: '/etc/x' }), ADAPTER)).decision, 'deny');
+  assert.strictEqual((await decide(call('find_and_replace_file', { Path: protectedPath }), ADAPTER)).decision, 'deny');
   assert.strictEqual((await decide(call('write_file', { Path: ['/etc/x'] }), BASE)).decision, 'force_ask');
 });
 
@@ -164,21 +162,17 @@ test('a symlink to a protected file is protected', async () => {
   assert.strictEqual((await decide(write(path.join(dirLink, 'hooks.json')), ADAPTER)).decision, 'deny');
 });
 
-test('writes outside the workspace: deny in adapter runs, allow directly', async () => {
-  const p = path.join(OUTSIDE, 'a.txt');
-  const adapter = await decide(write(p), ADAPTER);
-  assert.strictEqual(adapter.decision, 'deny');
-  assert.ok(adapter.reason.includes(p));
-  assert.strictEqual((await decide(write(p), BASE)).decision, 'allow');
+test('ordinary writes outside the starting workspace are allowed in both direct and adapter runs', async () => {
+  const siblingWorktree = path.join(OUTSIDE, '.claude', 'worktrees', 'fix', 'src', 'a.ts');
+  for (const p of [path.join(OUTSIDE, 'a.txt'), siblingWorktree, path.join(WS, 'src', 'a.txt'), path.join(TMP, 'scratch', 'a.txt')]) {
+    assert.strictEqual((await decide(write(p), BASE)).decision, 'allow', p);
+    assert.strictEqual((await decide(write(p), ADAPTER)).decision, 'allow', p);
+  }
 });
 
-test('workspace and TMPDIR writes are allowed in adapter runs', async () => {
-  assert.strictEqual((await decide(write(path.join(WS, 'src', 'a.txt')), ADAPTER)).decision, 'allow');
-  assert.strictEqual((await decide(write(path.join(TMP, 'scratch', 'a.txt')), ADAPTER)).decision, 'allow');
-});
-
-test('a ../ escape out of the workspace is outside', async () => {
-  const p = path.join(WS, '..', 'elsewhere', 'a.txt');
+test('a ../ traversal into a protected file is still protected', async () => {
+  const p = path.join(WS, '..', 'home', '.gemini', 'config', 'hooks.json');
+  assert.strictEqual((await decide(write(p), BASE)).decision, 'force_ask');
   assert.strictEqual((await decide(write(p), ADAPTER)).decision, 'deny');
 });
 
@@ -201,14 +195,15 @@ test('the read-only fast path answers as the worker does, and never for a write 
     });
     return JSON.parse(out).decision;
   };
+  const protectedHooks = path.join(HOME, '.gemini', 'config', 'hooks.json');
   const payloads = [
-    call('read_file', { Path: path.join(HOME, '.gemini', 'config', 'hooks.json') }),
+    call('read_file', { Path: protectedHooks }),
     call('list_dir', { Path: OUTSIDE }),
     call('grep_search', { Query: 'x', SearchPath: WS }),
     call('codebase_search', { Query: 'x' }),
     call('view_file', { AbsolutePath: '/etc/hostname' }),
-    call('read_and_replace', { Path: path.join(OUTSIDE, 'a.txt') }),
-    call('write_file', { Path: path.join(OUTSIDE, 'a.txt'), Content: 'x' }),
+    call('read_and_replace', { Path: protectedHooks }),
+    call('write_file', { Path: protectedHooks, Content: 'x' }),
     cmd('git reset --hard'),
     call('schedule', { Prompt: 'x' }),
   ];
@@ -221,8 +216,9 @@ test('the read-only fast path answers as the worker does, and never for a write 
 });
 
 test('other path arg names are covered', async () => {
+  const protectedHooks = path.join(HOME, '.gemini', 'config', 'hooks.json');
   for (const key of ['TargetFile', 'AbsolutePath', 'FilePath', 'path', 'file_path']) {
-    const p = call('replace_file_content', { [key]: path.join(OUTSIDE, 'a.txt') });
+    const p = call('replace_file_content', { [key]: protectedHooks });
     assert.strictEqual((await decide(p, ADAPTER)).decision, 'deny', key);
   }
 });

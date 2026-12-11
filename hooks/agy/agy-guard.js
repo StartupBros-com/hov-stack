@@ -13,8 +13,8 @@
  * rather than locking them out).
  *
  * Env switches:
- *   HOV_AGY_ADAPTER=1      adapter run: deny instead of ask, confine writes, refuse the
- *                          background-work tools (BACKGROUND_TOOLS)
+ *   HOV_AGY_ADAPTER=1      adapter run: deny instead of ask, refuse the
+ *                          background-work tools (BACKGROUND_TOOLS) and hov MCP tools
  *   HOV_AGY_BYPASS=allow   adapter run: let BypassSandbox:true commands run after
  *                          dcg and git-guard judged them (default: deny)
  *   HOV_AGY_DEADLINE_MS    internal deadline, default 10000 (well below the hook's
@@ -100,18 +100,6 @@ function resolveReal(p, cwd) {
 }
 
 const within = (child, parent) => child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
-
-/** The scratch root writes may use: $TMPDIR only when it sits under a conventional temp area or strictly inside home, else /tmp. */
-function tmpRoot(home) {
-  const fixed = resolveReal('/tmp');
-  let t;
-  try { t = resolveReal(os.tmpdir()); } catch (_) { return fixed; }
-  const areas = ['/tmp', '/var/tmp', '/private/tmp', '/var/folders', '/private/var/folders'].map((a) => resolveReal(a));
-  const inArea = areas.some((a) => t !== a && within(t, a)) || t === fixed;
-  const h = home ? resolveReal(home) : null;
-  const inHome = h && t !== h && within(t, h);
-  return inArea || inHome ? t : fixed;
-}
 
 function isProtected(p, cwd, home) {
   if (!home) return true;
@@ -254,13 +242,6 @@ function evaluate(input) {
   }
   if (!raw.length) return { decision: 'allow' };
 
-  const workspaces = (Array.isArray(input.workspacePaths) ? input.workspacePaths : [])
-    .filter((w) => typeof w === 'string' && w)
-    .map((w) => resolveReal(w, cwd));
-  if (typeof input.artifactDirectoryPath === 'string' && path.isAbsolute(input.artifactDirectoryPath)) {
-    workspaces.push(resolveReal(input.artifactDirectoryPath));
-  }
-  const tmp = tmpRoot(home);
   for (const t of raw) {
     const n = normalisePath(t, home);
     if (n === null) {
@@ -272,12 +253,6 @@ function evaluate(input) {
         decision: inAdapter ? 'deny' : 'force_ask',
         reason: 'Protected file (permission or hook surface): ' + t,
       };
-    }
-    if (inAdapter) {
-      const real = resolveReal(n, cwd);
-      if (!workspaces.some((w) => within(real, w)) && !within(real, tmp)) {
-        return { decision: 'deny', reason: 'Write outside the workspace and TMPDIR refused in adapter runs: ' + t };
-      }
     }
   }
   return { decision: 'allow' };
