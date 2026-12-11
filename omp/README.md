@@ -62,9 +62,23 @@ omp runs on exactly two lanes.
      [`models.example.yml`](models.example.yml). Lane ids come from the router's route profiles
      (its dashboard's Route lanes page). Each entry needs `thinking.mode: anthropic-adaptive`, or
      every omp thinking level runs at the router's default effort.
-   - `overlay.yml`: `enabledModels` for the two lanes, `disabledProviders: [anthropic]`,
-     `models.offline: true`, and `retry.fallbackChains` from the pool to the router lanes, so a
-     session with the pool signed out or failing runs on the router.
+   - `overlay.yml`: `enabledModels: [google-ai-ultra/*, hov-router/*]`; `disabledProviders`
+     listing `antigravity-cli`, `agents` and `anthropic`; `models.noJudge` and
+     `models.noSpotlight`; and `retry.fallbackChains`, keyed `google-ai-ultra/*`, from the pool to
+     the router lanes, plus a `smol` chain to a router lane for omp's side requests. A session
+     that starts with the pool signed out, or whose pool turn fails, then runs on the router, and
+     with both lanes dry omp refuses to start rather than pick another provider.
+
+   Two omp rules shape that file. A list in it replaces `hov-omp.yml`'s list instead of adding to
+   it, so `disabledProviders` repeats `antigravity-cli` and `agents`; harness-doctor warns when the
+   merged list drops either. And `models.offline` is left off: besides keeping side requests on
+   the session's provider, it stops the fallback chain from leaving the pool.
+
+   `omp models` lists every provider omp finds a key for, including keys your shell exports for
+   other tools (OpenRouter, OpenAI, Hugging Face). A session's model and its fallbacks still come
+   only from `enabledModels`. omp's side requests pick a model by role instead: `smol` uses the
+   pool, then the router, while a role neither overlay sets falls back to omp's built-in defaults,
+   which can pick a provider holding one of those keys.
 
 ## Which repos use the pool
 

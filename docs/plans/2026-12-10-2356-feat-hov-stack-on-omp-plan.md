@@ -126,7 +126,7 @@ The existing work spec, #1237, copies the agy sync engine and rests on a false p
   - Trusted mode also skips `~/.omp/agent/extensions/`, where members install `hov-mail.ts` today (`plugins/hov/README.md`). So PR1's entry carries a mail module that imports `plugins/hov/omp/hov-mail.ts`, or sessions started by the launcher would lose the mail delivery that a bare `omp` has.
 - KTD3. **One launcher, `bin/hov-omp`, is the only way hov-stack starts omp.**
   - Interactive use, `hov launch`, restarts and advisor consults all run it.
-  - It sets `PI_CONFIG_FILES`, the trusted entry, the `--plugin-dir` list (KTD4), `--session-id`, `HOV_AS` and `HOV_SESSION_ID`. `PI_CONFIG_FILES` names `omp/hov-omp.yml` and then, when it exists, the private overlay `~/.config/hov-stack/omp/overlay.yml`. Overlays deep-merge in that order and combine lists (`config/settings.ts:3063-3080`, `arrays: "combine"`), so the private file adds entries without repeating the public ones.
+  - It sets `PI_CONFIG_FILES`, the trusted entry, the `--plugin-dir` list (KTD4), `--session-id`, `HOV_AS` and `HOV_SESSION_ID`. `PI_CONFIG_FILES` names `omp/hov-omp.yml` and then, when it exists, the private overlay `~/.config/hov-stack/omp/overlay.yml`. Overlays deep-merge in that order. A later overlay's list replaces an earlier one's unless the setting declares a merge rule (`config/settings.ts:4582-4625`), and `disabledProviders`, `enabledModels` and `skills.customDirectories` declare none (`config/model-settings.ts:137-148`), so the private file repeats the public `disabledProviders` entries (Appendix F).
   - It unsets `ANTHROPIC_BASE_URL`. Claude Code's settings env points that variable at hov-router, and only omp's built-in `anthropic` provider reads it (`ai/src/providers/anthropic-http-options.ts:47-52`). The custom router provider takes its URL from `models.yml` (KTD9).
   - It exports `HOV_ROUTER_KEY`, the router key Claude Code already uses: the `x-api-key` value in `env.ANTHROPIC_CUSTOM_HEADERS` of the live `~/.claude/settings.json`, written by hov-router's key installer. It never prints the key. When `~/.omp/agent/models.yml` names `HOV_ROUTER_KEY` and no key is found, the launcher stops and names the installer. omp would otherwise send the variable's name as the token (`docs/models.md:888-898`).
 - KTD4. **omp loads Claude Code's own plugin directories.**
@@ -173,10 +173,10 @@ The existing work spec, #1237, copies the agy sync engine and rests on a false p
     - provider `headers` set `x-hov-router-exclude-providers: anthropic,anthropic-oauth`. A wrong or stale lane name then fails at the router instead of being served by a Claude account (router `account-selector.ts:2397-2428`). The router does not tell omp apart from Claude Code (`proxy.ts:1289-1291`), so this header is the only router-side check;
     - models listed by hand, each a `claude-bccf-route-<lane>` id for a non-Anthropic lane, with `contextWindow`, `maxTokens` and a `thinking` block, because discovered ids default to 128k context and 8192 output tokens (`docs/models.md:836-850`). An unknown lane id fails closed at the router with 503 (router `proxy.ts:1405-1430`).
   - Private overlay, `~/.config/hov-stack/omp/overlay.yml`:
-    - `retry.fallbackChains.default` runs from the pool to the router's Codex lane, then its Grok lane. The operator orders the lanes there;
+    - `retry.fallbackChains`, keyed `google-ai-ultra/*`, runs from the pool to the router's Codex lane, then its Grok lane. The operator orders the lanes there. A `smol` role chain to a router lane keeps omp's side requests on that role off the built-in role defaults (Appendix F);
     - `enabledModels: [google-ai-ultra/*, hov-router/*]` limits chat models, startup and the startup fallback to the two lanes (`docs/models.md:966-969`), so a dry chain cannot start a session on a paid key such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY` that a shell exports for other tools;
-    - `models.offline: true` keeps judge and Spotlight calls on the session's provider (`config/auxiliary-model-policy.ts`);
-    - `disabledProviders: [anthropic]` removes the Claude Pro/Max sign-in from `/login` (`ui/overlays/pickers/oauth-selector.tsx:126-133`) and does not touch `hov-router`.
+    - `models.noJudge: true` and `models.noSpotlight: true` keep judge and Spotlight calls on the session's provider (`config/auxiliary-model-policy.ts`). Not `models.offline`, which also keeps the fallback chain from leaving the pool (Appendix F);
+    - `disabledProviders: [antigravity-cli, agents, anthropic]` repeats the public list, which it replaces. `anthropic` removes the Claude Pro/Max sign-in from `/login` (`ui/overlays/pickers/oauth-selector.tsx:126-133`) and does not touch `hov-router`.
     The lane names are in this file, and `enabledModels` and the `anthropic` disable would lock out a member who runs omp on their own provider, so it stays private.
   - When the pilot ends, the private overlay's `modelRoles.default` names a router lane: one line.
   - Known router limits, none blocking (router source, read and not run):
@@ -217,6 +217,8 @@ flowchart LR
 4. Entry modules register their handlers, the presence file appears, and hov-mail starts polling.
 
 **tool_call shim**
+
+As built, the shim differs from this sketch in where `eval` cells, hook order and omp's own settings are handled: Appendix F items 1, 3 and 6.
 
 1. omp emits `tool_call {toolName, input}`. For `edit`, omp has already parsed the hashline `[PATH#TAG]` headers into `input.path` and `input.paths` (`extensibility/tool-event-input.ts:86-107`).
 2. The tool map gives every tool the pinned omp registers one of three outcomes, and `tool_input` is rewritten to Claude's field names (`file_path`, `content`, `command`), because hooks such as settings-guard read only those:
@@ -267,6 +269,8 @@ A task subagent is its own session. It binds the parent's loaded extensions agai
 - The pilot ends 2027-01-09, so PR1 has to land well before that.
 
 ### Open Questions
+
+PR1 settled both questions below; Appendix F items 9 and 4 give the answers.
 
 - Which `thinking` mode in `models.yml` does the router's Codex translation map to reasoning effort: `budget`, `anthropic-budget-effort` or adaptive (omp `ai/src/providers/anthropic.ts:3990-4050`)? U2 sets it per lane from one live turn per mode. The earlier question about `pi.registerProvider` is settled: it loads at startup under `--trusted-extension` (`main.ts:2310-2320`), but it cannot set `auth` (KTD9), so the router is not registered that way.
 - Does a worktree-isolated subagent come up with the shim? The isolation runner clears the preloaded and prepared extensions (`task/isolation-runner.ts:604-610`), so the child runs full discovery in its worktree. It does forward `extensionRoots` (`task/executor.ts:6101`), which discovery honours. U4 first tries naming the trusted entry through configured extension roots, so an isolated child discovers and loads it again, and tests that. If the child still comes up without the shim, the shim refuses isolated spawns through `before_subagent_spawn`, or the overlay sets `task.isolation.enabled: false`, until children carry it.
@@ -346,7 +350,7 @@ Waits on: nothing. Ships first because the Google pilot ends 2027-01-09. A compa
   - `omp skill list --json` under the overlay shows only `custom:user` skills from `~/.claude/skills`, and none from a `/mnt/c/` path.
   - `omp/models.example.yml` parses, uses provider id `hov-router` with `auth: apiKey` and `apiKey: HOV_ROUTER_KEY`, and sets the exclude header.
   - With a fixture private `models.yml`, setup links `~/.omp/agent/models.yml` to it. An existing real `~/.omp/agent/models.yml` is left alone, with the fix printed. With no private file, setup creates no link.
-  - With both overlays under `PI_CONFIG_FILES`, the effective `disabledProviders` holds `antigravity-cli`, `agents` and `anthropic`, which shows the lists combine.
+  - With both overlays under `PI_CONFIG_FILES`, the effective `disabledProviders` is the private overlay's list, so it holds `antigravity-cli`, `agents` and `anthropic` only because that list repeats the first two (Appendix F).
   - Through the symlink, an omp `/model` hub action that writes `providerIcons` changes the private file in place and leaves the link intact. The resulting uncommitted change in the dotfiles checkout is noted in `omp/README.md`.
 - **Verification:** `bash tests/repo/omp-overlay.test.sh` passes. Live checks:
   - In omp, ask which file sets the package-manager rule; the answer cites CLAUDE.md.
@@ -710,14 +714,14 @@ Implementing PRs update the Status column as rows ship.
 
 | # | Surface | Unit | Plan | Status |
 |---|---|---|---|---|
-| 1 | Rules (CLAUDE.md, overlay, rules files) | U2 | `@` imports in place | planned |
-| 2 | Skills | U2, U3 | custom directory plus plugin dirs | planned |
-| 3 | Plugins | U3 | Claude Code's own plugin dirs | planned |
-| 4 | Slash commands | U3 | from plugin dirs | planned |
-| 5 | Subagent definitions | U2 | omp-native `omp/agents/` | planned |
-| 6 | MCP servers | U3 | `omp/plugin` plus private overlay | planned |
-| 7 | Blocking guards | U4 | hook shim | planned |
-| 8 | Mail delivery and wake | U4, U9 | mail module now, per-session names in U9 | planned |
+| 1 | Rules (CLAUDE.md, overlay, rules files) | U2 | `@` imports in place | PR1: shipped; the three imports inlined in a live session's prompt |
+| 2 | Skills | U2, U3 | custom directory plus plugin dirs | PR1: shipped; 144 `custom:user`, no `agents:user`, plugin skills in a live session's prompt |
+| 3 | Plugins | U3 | Claude Code's own plugin dirs | PR1: shipped; their hooks run through the shim (Appendix F item 2) |
+| 4 | Slash commands | U3 | from plugin dirs | PR1: loaded with the plugin dirs; not checked live |
+| 5 | Subagent definitions | U2 | omp-native `omp/agents/` | PR1: shipped |
+| 6 | MCP servers | U3 | `omp/plugin` plus private overlay | PR1: shipped; the hov server registers under `HOV_AS` |
+| 7 | Blocking guards | U4 | hook shim | PR1: shipped; live blocks on the Codex lane, pool check waits on sign-in |
+| 8 | Mail delivery and wake | U4, U9 | mail module now, per-session names in U9 | PR1: mail module shipped, `hov send` delivered live; names in U9 |
 | 9 | Session archive and search | U11 | Pi parser reuse | planned |
 | 10 | Detached sessions and Agents view | U12, later | bounded jobs | planned; resident rpc sessions deferred (Scope Boundaries) |
 | 11 | Non-blocking hooks | U6 | hook shim | planned |
@@ -731,10 +735,10 @@ Implementing PRs update the Status column as rows ship.
 | 19 | WezTerm | U15 | launch, title, picker | planned |
 | 20 | `/pickup` and handoff | U11 | both directions | planned |
 | 21 | Roster (`hov ls`) | U10 | `hov-agents` | planned |
-| 22 | Model routing | U2, U3 | two lanes (KD3): pool default, router fallback | planned |
+| 22 | Model routing | U2, U3 | two lanes (KD3): pool default, router fallback | PR1: shipped; router lanes live, pool waits on sign-in |
 | 23 | Effort levels | U14 | omp thinking levels | planned |
 | 24 | Advisor | U14 | `@advisor` role | planned |
-| 25 | Managed deny floor | U4 | shim checks `permissions.deny` | planned |
+| 25 | Managed deny floor | U4 | shim checks `permissions.deny` | PR1: shipped, from every settings file |
 
 ### B. Hook inventory to confirm under omp
 
@@ -789,3 +793,22 @@ Implementing PRs update the Status column as rows ship.
 | `omp -p` with no signed-in provider | no output; killed by the 60 s timeout. Bounded jobs (U12) need their own timeout. |
 
 Not checked here: the pool itself (sign-in, quota, model quality), subagent `tool_call` routing, and any hook running through the shim. Those need a sign-in on the operator host and are U1–U4 live checks.
+
+### F. Corrections from PR1 (2026-12-11)
+
+PR1 (#1243) found these against omp v19.4.11's source and in live runs. Per the Authority line, they replace the text above where the two disagree. "Live" means run on the operator host on the router's Codex lane or with a local stand-in. Pool checks wait on the operator's sign-in.
+
+1. **eval cells.** A cell's `sh()` runs through the kernel's `__shell__` bridge and fires no `tool_call` (`eval/js/shared/prelude.txt`, `eval/py/prelude.py`). dcg's inline-script scan does not read it either: the pinned dcg allows `python3 -c "sh('git reset --hard')"` and the `bun -e` form. So `lib/eval-sh.ts` reads every `sh` call from the cell's source and runs the Bash hooks on each command. A call whose argument is not one plain string literal, any other use of `sh`, and any mention of the bridge names all block. The whole cell also runs through the Bash hooks as an inline script. `%load <file>` is judged as that file, and `%bun add` as the install command (`lib/tool-map.ts`). Bridge tool calls from a cell (`tool.bash`, `await tool.bash`) fire `tool_call` through `ExtensionToolWrapper` and are checked like direct calls (live).
+2. **Plugin dirs and hooks.** A `--plugin-dir` root keeps its skills, commands, agents (`task/discovery.ts:172-185`) and MCP servers. It does not run `hooks/hooks.json`; omp reads only its own `hooks/pre|post/<tool>.sh` there (`discovery/claude-plugins.ts:394-410`), and omp has no Claude hook runner. `lib/claude-hooks.ts` is that runner, so `hooks/lib/omp-hook-runner.js` was not added. A plugin's `.mcp.json` arguments are not env-expanded, so the hov server takes its name from `HOV_AS` in its own environment.
+3. **Hook order.** As in Claude Code, every matching hook runs at once rather than in manifest order. The strictest verdict wins, deny before error before ask before allow. Unlike Claude Code, a hook that cannot give a verdict (a non-zero exit other than 2, non-JSON output, a timeout, a spawn error or a hook type other than command) blocks. An ask opens omp's confirm dialog, or blocks with no screen. `updatedInput` is honoured only for a bash call with one distinct rewrite, which is checked again.
+4. **Isolated subagents.** `omp/hov-omp.yml` pins `task.isolation.enabled: false` and `worktree.clone: false`, and the tool map refuses a `task` call with `isolated: true`. This settles the second Open Question. A plain `task` child re-binds the extension, and its bash call was blocked (live). Restricted-tool children keep the parent's hooks by source (`sdk.ts:3428-3460`) and were not run.
+5. **Deny floor.** `lib/deny-floor.ts` applies `permissions.deny` from every Claude Code settings file through `hooks/lib/permission-rule-overlap.js`, not only the managed file, splitting subcommands and unwrapping wrappers. A rule in a form it cannot check refuses every call to its tool, including a Bash rule with no pattern such as `Bash (rm:*)`. harness-doctor 10e3 names each such rule. Ask rules are not enforced.
+6. **omp's own settings.** settings-guard was not changed. The extension asks before an edit to any file in `PI_CONFIG_FILES` or to `config.yml` or `models.yml` in omp's agent dir, by path and through links (`lib/omp-surface.ts`). `omp/extension/` and the `~/.omp/agent` rule links are not on that list.
+7. **Tool map details.** An `lsp` write action maps to Edit and `lsp request` is refused. Hashline edit headers are parsed for every path, and an edit with no path blocks. A plugin MCP tool's server name maps `plugin:server` to `plugin_<plugin>_<server>`. `canonical-worktree-route-guard` gates `EnterWorktree`, which omp lacks, so it never fires under omp; the runner still honours it (test). `peer-loop-guard`'s 24-hour ceiling holds, but its per-partner hop rules read Claude transcripts and degrade.
+8. **Overlay lists replace.** omp combines overlay lists only for settings that declare a merge rule (`config/settings.ts:4582-4625`). `disabledProviders`, `enabledModels` and `skills.customDirectories` declare none (`config/model-settings.ts:137-148`), so a private overlay's list replaces `hov-omp.yml`'s (`omp config get`, live). A private `disabledProviders: [anthropic]` would have turned `antigravity-cli` and `agents` back on. The private overlay therefore repeats both, and the doctor warns when the merged list drops either.
+9. **Thinking and effort.** By default omp sends budget thinking, and the router's Codex translation then runs its default effort. `thinking.mode: anthropic-adaptive` sends omp's level as `output_config.effort` (captured request), and the router passes that on as reasoning effort; that last step is read from router source, not observed. Every router lane in `models.yml` sets it. This settles the first Open Question. omp declares `web_search` as its own client tool and no hosted tool (captured request).
+10. **`models.offline` blocks the fallback chain.** Besides restricting side requests, it drops every fallback candidate on another provider (`session/turn-recovery.ts:2209-2211,2349,2450,2584,2874`). Live with a stand-in pool that answers 403: with offline on, the turn ends on the 403 (exit 1); with it off, the `stand-in-pool/*` chain moves the turn to the Codex lane, which answers. A selector-keyed chain such as `google-ai-ultra/*` works mid-turn. The private overlay uses `models.noJudge` and `models.noSpotlight` instead, plus a `smol` role chain to a router lane. Side requests take a role's configured chain, else omp's built-in role defaults (`config/model-resolver.ts:1828-1869`), and `enabledModels` does not scope them, so a role neither overlay sets can still reach a provider holding a key the shell exports.
+11. **`omp models` is not the lane check.** It lists every provider with a credential (`cli/models-cli.ts:156`), so on a host whose shell exports OpenRouter, OpenAI or Hugging Face keys it shows those beside `hov-router`. `enabledModels` is what limits sessions. With both lanes dry, `hov-omp -p` exits at once: "No model available matching enabledModels (google-ai-ultra/*, hov-router/*) with usable credentials" (live). With the pool unsigned, startup picks the chain's first router entry (live). The doctor uses `omp models` only to see that omp can read its settings; it exits 0 on a `models.yml` it cannot parse and names the error on its own line.
+12. **Lanes.** The router lanes for omp are `codex-pool-astra`, `pro-primary-sol` and `grok-primary`, read from the router's route profiles. `gemini-neon`, `cvp-opus` and `cvp-mythos` are Anthropic-type and excluded, and `ai-gateway-chat` is unused.
+13. **Setup.** setup's omp section is gated on the version. `omp/link.sh` follows setup's leave-alone rules. A user's own `~/.omp/agent/AGENTS.md` that holds the import line `@<checkout>/omp/AGENTS.md` counts as in place. `RULES.md` gets no `@` expansion (`discovery/builtin.ts:425-454`), so the hint for a user's own file is to copy the text.
+14. **Test files.** The suites are `tests/omp-setup.test.sh`, `tests/omp-launcher.test.sh`, `tests/test_omp_overlay.py`, `tests/harness-doctor-omp.test.sh` and `tests/omp-extension.test.sh`, which runs `omp/extension/test/*.test.ts` under node and bun. The plan's `tests/repo/omp-*.test.sh` names were not used.

@@ -7,7 +7,9 @@
 #
 # What it adds:
 #   PI_CONFIG_FILES       <checkout>/omp/hov-omp.yml, then <overlay>/omp/overlay.yml when present,
-#                         then any PI_CONFIG_FILES already set. Lists combine across overlays.
+#                         then any PI_CONFIG_FILES already set. A later file's value or list
+#                         replaces an earlier one's (omp combines only lists that declare a
+#                         merge rule).
 #   --trusted-extension   <checkout>/omp/extension/index.ts (hov mail and the guard shim), then
 #                         each file listed in <overlay>/omp/extensions (one absolute path a line).
 #   --plugin-dir          each Claude Code plugin folder omp/lib/plugin-dirs.py names,
