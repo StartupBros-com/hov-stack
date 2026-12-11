@@ -297,6 +297,10 @@ fn dispatch_op(engine: &mut SearchEngine, op: &str, args: &Value) -> Result<Valu
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 hybrid: args.get("hybrid").and_then(|v| v.as_bool()).unwrap_or(false),
+                lexical_only: args
+                    .get("lexical_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 semantic_only: args
                     .get("semantic_only")
                     .and_then(|v| v.as_bool())
@@ -424,7 +428,8 @@ fn mcp_tool_definitions() -> Value {
                     "until": { "type": "string", "description": "Upper time bound" },
                     "days": { "type": "integer", "description": "Shorthand for last N days" },
                     "fields": { "type": "string", "description": "Optional field preset ('minimal', 'summary') or comma-separated list" },
-                    "hybrid": { "type": "boolean", "default": false, "description": "Enable card-vector RRF hybrid search when cards.vec and embed endpoint are configured" },
+                    "hybrid": { "type": "boolean", "default": false, "description": "Explicitly request card-vector RRF hybrid search (auto-enabled when cards.vec covers >=80% and endpoint is configured)" },
+                    "lexical_only": { "type": "boolean", "default": false, "description": "Force pure lexical+cards search without vector fusion" },
                     "include_echoes": { "type": "boolean", "default": false, "description": "Include prior session-search / cass command echoes (suppressed by default)" }
                 },
                 "required": ["query"]
