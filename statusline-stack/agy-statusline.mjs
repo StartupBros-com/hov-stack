@@ -8,10 +8,9 @@
  * HUD. Silent exit 0 on any failure so agy's 30-failure circuit breaker never
  * trips.
  */
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { renderStatusline } from './local-statusline.mjs';
 
 const MAX_STDIN = 1024 * 1024;
 const SHORT_BUCKET_RE = /5h|hour|short|burst|session|daily/i;
@@ -117,37 +116,26 @@ export function translate(agy, nowMs = Date.now()) {
   return out;
 }
 
-function render(raw) {
+export function renderAgyStatusline(raw) {
   let parsed;
   try { parsed = JSON.parse(raw); } catch { return ''; }
   const translated = translate(parsed);
   if (!translated) return '';
 
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const renderer = path.join(here, 'local-statusline.mjs');
-  const env = {
-    ...process.env,
-    // Non-HTTP scheme tells local-statusline.mjs servingAccount() to return null
-    // immediately without spawning curl against localhost:8788.
-    ANTHROPIC_BASE_URL: 'disabled',
-  };
+  const opts = { disableProvenance: true };
   if (Number.isInteger(parsed.terminal_width) && parsed.terminal_width >= 40) {
-    env.COLUMNS = String(parsed.terminal_width);
+    opts.columns = parsed.terminal_width;
   }
 
-  const res = spawnSync(process.execPath, [renderer], {
-    input: JSON.stringify(translated),
-    encoding: 'utf8',
-    timeout: 3500,
-    env,
-    stdio: ['pipe', 'pipe', 'ignore'],
-  });
-  if (res.error || res.status !== 0) return '';
-  return res.stdout || '';
+  try {
+    return renderStatusline(JSON.stringify(translated), opts) || '';
+  } catch {
+    return '';
+  }
 }
 
 function isMain() {
-  if (!process.argv[1]) return false;
+  if (process.argv[0] === 'scriptc' || !process.argv[1]) return false;
   try {
     return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
   } catch {
@@ -163,7 +151,7 @@ if (isMain()) {
   });
   process.stdin.on('end', () => {
     try {
-      const out = render(buf);
+      const out = renderAgyStatusline(buf);
       if (out) process.stdout.write(out);
     } catch { /* silent */ }
     process.exit(0);

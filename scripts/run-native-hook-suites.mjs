@@ -1,20 +1,19 @@
 #!/usr/bin/env node
 /**
- * Run all 10 existing hook test suites against a compiled native
- * `hov-hooks` binary (with `SCRIPTC_DEFERRED_REPORT=all`).
+ * Run all existing hook test suites against a compiled native `hov-hooks`
+ * binary (with `SCRIPTC_DEFERRED_REPORT=all`).
  *
  * Usage:
  *   node scripts/run-native-hook-suites.mjs <path-to-hov-hooks-binary>
  *
  * Redirects `hooks/tests/lib/harness.js`'s `spawnNode()` via `HOV_NATIVE_DISPATCH_MAP`
- * so every black-box subprocess test in all 10 suites exercises the native binary.
+ * so every black-box subprocess test in every covered suite exercises the native binary.
  * Excludes only `whatsapp-guard.test.js`'s Node-internals preload probe
  * (`NODE_OPTIONS=--require` inspecting `process.moduleLoadList`), which is
  * inapplicable to a compiled native binary and is explicitly reported.
  */
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -40,7 +39,18 @@ const dispatchMap = {
   'PreToolUse/shape-rewrite.js': [binPath, 'shape-rewrite'],
   'PreToolUse/runner-guard.js': [binPath, 'runner-guard'],
   'PreToolUse/pgrep-self-match-guard.js': [binPath, 'pgrep-self-match-guard'],
+  'PreToolUse/read-ceiling-chunk.js': [binPath, 'read-ceiling-chunk'],
+  'PreToolUse/structured-output-unwrap.js': [binPath, 'structured-output-unwrap'],
+  'PreToolUse/canonical-worktree-route-guard.js': [binPath, 'canonical-worktree-route-guard'],
+  'PreToolUse/settings-guard.js': [binPath, 'settings-guard'],
+  'PreToolUse/peer-loop-guard.js': [binPath, 'peer-loop-guard'],
+  'PreToolUse/loop-guard.js': [binPath, 'loop-guard'],
+  'PostToolUse/auto-format.js': [binPath, 'auto-format-raw'],
+  'PostToolUseFailure/papercut-log.js': [binPath, 'papercut-log'],
+  'UserPromptSubmit/skill-mention-resolver.js': [binPath, 'skill-mention-resolver'],
   'agy/agy-guard.js': [binPath, 'agy-guard'],
+  'agy/agy-papercut-log.js': [binPath, 'agy-papercut-log'],
+  'agy/agy-auto-format.js': [binPath, 'agy-auto-format'],
 };
 
 const suites = [
@@ -59,6 +69,15 @@ const suites = [
   { file: 'shape-rewrite.test.js' },
   { file: 'runner-guard.test.js' },
   { file: 'pgrep-self-match-guard.test.js' },
+  { file: 'read-ceiling-chunk.test.js' },
+  { file: 'structured-output-unwrap.test.js' },
+  { file: 'canonical-worktree-route-guard.test.js' },
+  { file: 'settings-guard.test.js' },
+  { file: 'peer-loop-guard.test.js' },
+  { file: 'loop-guard.test.js' },
+  { file: 'auto-format.test.js' },
+  { file: 'papercut-log.test.js' },
+  { file: 'skill-mention-resolver.test.js' },
   { file: 'agy-guard.test.js' },
 ];
 
@@ -99,7 +118,7 @@ try {
       .join(' | ');
     const note = suite.note ? ` (${suite.note})` : '';
     const status = res.status === 0 ? 'PASS' : 'FAIL';
-    console.log(`${status}  ${suite.file.padEnd(28)} ${summary}${note}`);
+    console.log(`${status}  ${suite.file.padEnd(36)} ${summary}${note}`);
     if (res.status !== 0) {
       failed = true;
       console.error(res.stdout);

@@ -15,17 +15,29 @@ here=${0%/*}
 [ "$here" = "$0" ] && here=.
 hook="$here/agy-auto-format.js"
 
-node=$(command -v node 2>/dev/null)
-if [ -z "$node" ]; then
+_af_lib=$here/../lib/native-dispatch.sh
+_af_have_lib=0
+if [ -r "$_af_lib" ]; then
+  # shellcheck source=SCRIPTDIR/../lib/native-dispatch.sh
+  . "$_af_lib" && _af_have_lib=1
+fi
+
+if [ "$_af_have_lib" = 1 ] && [ -z "${HOV_AGY_NODE_CANDIDATES:-}" ] \
+  && hov_native_resolve hov-hooks "$here/.." "${HOV_NATIVE_BIN:-}"; then
+  HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT "$_HOV_NATIVE_EXE" agy-auto-format >/dev/null 2>&1 || true
+  noop
+fi
+
+node=
+if [ "$_af_have_lib" = 1 ]; then
   if [ -n "${HOV_AGY_NODE_CANDIDATES:-}" ]; then
-    for c in $HOV_AGY_NODE_CANDIDATES; do
-      if [ -x "$c" ]; then node=$c; break; fi
-    done
+    hov_find_node "$HOV_AGY_NODE_CANDIDATES" && node=$_HOV_NODE_BIN
   else
-    for c in /usr/bin/node /usr/local/bin/node /opt/homebrew/bin/node "$HOME/.local/share/mise/shims/node"; do
-      if [ -x "$c" ]; then node=$c; break; fi
-    done
+    hov_find_node "/usr/bin/node /usr/local/bin/node /opt/homebrew/bin/node $HOME/.local/share/mise/shims/node" && node=$_HOV_NODE_BIN
   fi
+fi
+if [ -z "$node" ] && [ -z "${HOV_AGY_NODE_CANDIDATES:-}" ]; then
+  node=$(command -v node 2>/dev/null)
 fi
 [ -n "$node" ] || noop
 [ -f "$hook" ] || noop

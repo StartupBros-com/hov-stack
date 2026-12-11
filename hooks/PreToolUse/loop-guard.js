@@ -298,7 +298,8 @@ function fenceGitVerb(segment) {
 function isOwnerScriptRun(segment, cmd) {
   if (!FENCE_RE_OWNER_SCRIPT.test(segment)) return false;
   if (FENCE_OWNER_SCRIPT_READERS.has(cmd)) return false;
-  return !(cmd === 'git' && FENCE_OWNER_SCRIPT_GIT_VERBS.has(fenceGitVerb(segment)));
+  const verb = fenceGitVerb(segment);
+  return !(cmd === 'git' && verb !== null && FENCE_OWNER_SCRIPT_GIT_VERBS.has(verb));
 }
 
 // 1. MERGE surface: `gh pr merge`/`gh pr ready` in any flag order (including
@@ -452,7 +453,7 @@ function isInstalledScriptsMutation(segment, cwd, argv, redirects) {
   if (redirects.some((target) => fenceUnderInstalledScripts(fenceResolve(cwd, target)))) return true;
   if (cmd === 'git') {
     const { dir, verb } = fenceGitTarget(argv, cwd);
-    if (FENCE_GIT_READ_VERBS.has(verb)) return false;
+    if (verb !== null && FENCE_GIT_READ_VERBS.has(verb)) return false;
     if (fenceInInstalledCheckout(dir)) return true;
     return words.some((w) => fenceUnderInstalledScripts(fenceResolve(dir, w)));
   }

@@ -85,14 +85,12 @@ function readStdinCapped(maxChars = DEFAULT_MAX_STDIN_CHARS) {
       const ready = total - hold;
       if (ready > 0) {
         const text = buf.toString('utf8', 0, ready);
-        const remaining = limit - charCount;
-        if (text.length <= remaining) {
-          parts.push(text);
-          charCount += text.length;
-        } else {
-          parts.push(text.slice(0, remaining));
-          charCount = limit;
-        }
+        // Match Node's `if (data.length < 1024 * 1024) data += chunk;` semantics:
+        // include the full crossing chunk (at most +READ_CHUNK_BYTES) so a 1 MiB
+        // command wrapped in a small JSON envelope parses intact instead of
+        // truncating the closing brace and failing open.
+        parts.push(text);
+        charCount += text.length;
       }
       if (charCount < limit && hold > 0) {
         for (let i = 0; i < hold; i += 1) {

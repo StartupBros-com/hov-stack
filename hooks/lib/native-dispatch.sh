@@ -1,0 +1,94 @@
+# shellcheck shell=sh
+# hooks/lib/native-dispatch.sh — shared POSIX sh primitives for native-first
+# hook and statusline launchers (issue #1251).
+#
+# Source with `. "<path>/native-dispatch.sh"` from any POSIX `/bin/sh` launcher.
+# Pure shell builtins + `read` only: ZERO forks, ZERO subshells, safe under
+# both `dash` and `bash --posix`.
+#
+# Functions:
+#   hov_native_resolve <target> <root-dir> [bin-override]
+#     Checks HOV_NATIVE_HOOKS kill switch and validates an atomic build
+#     generation (`<bin>.current` -> immutable gen dir with `<target>`, `root`,
+#     `files`): `[ -ef ]` checkout/root match and every listed source file
+#     present and `! -nt` the executable.
+#     Sets `_HOV_NATIVE_EXE` and `_HOV_NATIVE_ROOT` on success (returns 0);
+#     clears both on miss/stale/disabled (returns 1).
+#
+#   hov_find_node [fallback-candidates]
+#     Finds the first executable `node` on PATH outside version-manager shim
+#     directories (`*/mise/shims`, `*/.asdf/shims`, `*/asdf/shims`) and `/mnt/*`
+#     (WSL drvfs). If none is on PATH, tries optional whitespace-separated
+#     candidate paths. Sets `_HOV_NODE_BIN` on success (returns 0), else clears
+#     it (returns 1).
+#
+# Variables prefixed `_hnd_*` and `_HOV_NATIVE_*` / `_HOV_NODE_BIN` are owned
+# by this library and reset before use so inherited env cannot steer dispatch.
+
+hov_native_resolve() {
+  _HOV_NATIVE_EXE=
+  _HOV_NATIVE_ROOT=
+  case ${HOV_NATIVE_HOOKS:-1} in
+    0 | false | FALSE | off | OFF | no | NO) return 1 ;;
+  esac
+  _hnd_target=$1
+  _hnd_dir=$2
+  _hnd_override=${3:-}
+  [ -n "$_hnd_target" ] && [ -n "$_hnd_dir" ] || return 1
+  if [ -n "$_hnd_override" ]; then
+    _hnd_bin=$_hnd_override
+  else
+    _hnd_bin=${HOV_NATIVE_BIN_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.hov-stack/bin}/$_hnd_target
+  fi
+  [ -r "$_hnd_bin.current" ] || return 1
+  _hnd_gen=
+  IFS= read -r _hnd_gen <"$_hnd_bin.current" || [ -n "$_hnd_gen" ] || return 1
+  [ -n "$_hnd_gen" ] && [ -d "$_hnd_gen" ] || return 1
+  _hnd_exe=$_hnd_gen/${_hnd_bin##*/}
+  [ -f "$_hnd_exe" ] && [ -x "$_hnd_exe" ] && [ -r "$_hnd_gen/root" ] && [ -r "$_hnd_gen/files" ] || return 1
+  _hnd_root=
+  IFS= read -r _hnd_root <"$_hnd_gen/root" || [ -n "$_hnd_root" ] || return 1
+  [ -n "$_hnd_root" ] && [ "$_hnd_dir" -ef "$_hnd_root" ] || return 1
+  _hnd_ok=1
+  _hnd_cnt=0
+  while IFS= read -r _hnd_f || [ -n "$_hnd_f" ]; do
+    [ -n "$_hnd_f" ] || continue
+    _hnd_cnt=$((_hnd_cnt + 1))
+    if [ ! -f "$_hnd_dir/$_hnd_f" ] || [ "$_hnd_dir/$_hnd_f" -nt "$_hnd_exe" ]; then
+      _hnd_ok=0
+      break
+    fi
+  done <"$_hnd_gen/files"
+  [ "$_hnd_ok" = 1 ] && [ "$_hnd_cnt" -gt 0 ] || return 1
+  _HOV_NATIVE_EXE=$_hnd_exe
+  _HOV_NATIVE_ROOT=$_hnd_root
+  return 0
+}
+
+hov_find_node() {
+  _HOV_NODE_BIN=
+  _hnd_cands=${1:-}
+  _hnd_ifs=$IFS
+  set -f
+  IFS=:
+  for _hnd_d in $PATH; do
+    case $_hnd_d in
+      '' | /mnt/* | */mise/shims | */mise/shims/ | */.asdf/shims | */.asdf/shims/ | */asdf/shims | */asdf/shims/) continue ;;
+    esac
+    if [ -f "$_hnd_d/node" ] && [ -x "$_hnd_d/node" ]; then
+      _HOV_NODE_BIN=$_hnd_d/node
+      break
+    fi
+  done
+  IFS=$_hnd_ifs
+  if [ -z "$_HOV_NODE_BIN" ] && [ -n "$_hnd_cands" ]; then
+    for _hnd_c in $_hnd_cands; do
+      if [ -f "$_hnd_c" ] && [ -x "$_hnd_c" ]; then
+        _HOV_NODE_BIN=$_hnd_c
+        break
+      fi
+    done
+  fi
+  set +f
+  [ -n "$_HOV_NODE_BIN" ]
+}
