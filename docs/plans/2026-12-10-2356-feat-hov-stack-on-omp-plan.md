@@ -111,7 +111,8 @@ The existing work spec, #1237, copies the agy sync engine and rests on a false p
 - KTD1. **omp reads hov-stack in place; nothing is rendered.**
   - A path-free overlay, `omp/hov-omp.yml`, reaches omp through `PI_CONFIG_FILES`. Overlays outrank project and global config (`config/config-overlays.ts:15`).
   - `~/.omp/agent/AGENTS.md` is a symlink to a static `omp/AGENTS.md` made of `@~/...` imports. omp resolves `~/` (`discovery/at-imports.ts:201-202`). A missing import target is logged and left as text (`:192`), so hosts without the private overlay still load.
-  - Skills come from `skills.customDirectories: [~/.claude/skills]` (`extensibility/skills.ts:540-541` expands `~`).
+  - Skills come from `skills.customDirectories: [~/.claude/skills]` (`extensibility/skills.ts:540-541` expands `~`). That scan finds the flat skill folders, 144 on the operator host, but none of the skills nested inside a skill-plugin folder such as `private-skills/skills/<name>/`. Those come in through KTD4 (Appendix E).
+  - The overlay disables omp's `agents` discovery source (`disabledProviders` covers discovery sources as well as model providers, `capability/index.ts:115,343`). Under WSL that source also reads the Windows home's `.agents/skills` (`discovery/agents.ts:9`). On the operator host it supplied 71 skills, including copies of `ce-plan` and `beat-the-best` that may be older than the versions Claude Code runs. A repo's own `AGENTS.md` still loads with the source off (Appendix E).
   - This replaces #1237's `omp/sync.sh` and `render.js`: no copies, no drift, no three-way merge.
 - KTD2. **One trusted entry module loads all hov omp code.**
   - The launcher passes `--trusted-extension <checkout>/omp/extension/index.ts`. A load failure aborts startup (`docs/extension-loading.md:136-140`).
@@ -122,12 +123,13 @@ The existing work spec, #1237, copies the agy sync engine and rests on a false p
   - It sets `PI_CONFIG_FILES`, the trusted entry, the `--plugin-dir` list (KTD4), `--session-id`, `HOV_AS` and `HOV_SESSION_ID`.
   - It unsets `ANTHROPIC_BASE_URL`. Claude Code's settings env points that variable at hov-router, and omp's Anthropic provider reads it (`ai/src/providers/anthropic-state.ts:29`).
 - KTD4. **omp loads Claude Code's own plugin directories.**
-  - The launcher builds the `--plugin-dir` list (repeatable, `docs/cli-reference.md:170`) from three sources:
+  - The launcher builds the `--plugin-dir` list (repeatable, `docs/cli-reference.md:170`) from four sources:
     - `enabledPlugins` in `~/.claude/settings.json`;
     - each of those plugins' `installPath` in `~/.claude/plugins/installed_plugins.json`;
-    - `CLAUDE_CODE_PLUGIN_DIRS`, minus the mods (U7).
+    - `CLAUDE_CODE_PLUGIN_DIRS`, minus the mods (U7);
+    - every `~/.claude/skills/<name>/` folder that holds a `.claude-plugin/` manifest. These are the skill-plugins that `./setup` links from the overlay's `skill-plugins` list, which Claude Code loads as namespaced plugins (`private-skills:*`).
   - omp does not read Claude Code's registry itself (`docs/task-agent-discovery.md`, "Claude Code's own `~/.claude/plugins` registry is not read").
-  - Under `--trusted-extension`, plugin-dir roots keep their skills, agents, commands and MCP servers (`main.ts:1827-1829`). They lose their extension modules and hooks, which is why the shim exists (KTD5).
+  - Under `--trusted-extension`, plugin-dir roots keep their skills, agents, commands and MCP servers (`main.ts:1827-1829`). On the scratch install, a plugin dir's skill reached the system prompt only when `--plugin-dir` was passed, and `ce-plan`, `beat-the-best` and `move-37` came back once the `agents` source was off (Appendix E). `--plugin-dir` is a flag of the main command; `omp render-system` rejects it. They lose their extension modules and hooks, which is why the shim exists (KTD5).
   - Fallback: omp marketplace installs from the hov catalog (`git-subdir` source, `docs/marketplace.md:203`).
 - KTD5. **Hooks run through a Claude hook shim, not per-hook ports.**
   - An entry module turns omp events into Claude hook payloads. It runs the commands already listed in `settings.json` `hooks`, in each enabled plugin's `hooks/hooks.json`, and in `hooks/lib/native-hooks-manifest.js`.
@@ -194,7 +196,7 @@ flowchart LR
 2. The tool map translates omp names to Claude names:
    - `bash` to Bash;
    - `edit` to Edit, taking `input.path`, or `input.paths[]` for a multi-file hashline edit;
-   - `write` to Write;
+   - `write` to Write, taking `input.path` and `input.content` (the 19.4.11 schema, Appendix E);
    - `task` to Agent;
    - `mcp__<server>_<tool>` to `mcp__<server>__<tool>`.
    Unmapped tools match no hook.
@@ -227,8 +229,6 @@ Plan mode folds aside messages into context instead of starting a turn, and ACP 
 ### Open Questions
 
 - Does a trusted module's `pi.registerProvider` count as startup-safe in interactive mode's deferred load (`main.ts:2310-2314`)? Only U16 is affected.
-- What is omp's `write` tool parameter name? It is probably `path`; U4 confirms it against the tool source.
-- Does omp's custom-directory scan find the nested `~/.claude/skills/private-skills/skills/<name>/SKILL.md` layout that Claude Code namespaces as `private-skills:*`? U2 confirms it, and adds that root as an extra `--plugin-dir` if not.
 - Do omp task subagents raise `tool_call` in the parent's extensions? U4 tests it. If they don't, the shim also registers through `before_subagent_spawn` (`docs/extensions.md:838`).
 
 ---
@@ -285,7 +285,7 @@ Waits on: nothing. Ships first because the Google pilot ends 2027-01-09.
 - **Files:** `omp/hov-omp.yml`, `omp/AGENTS.md`, `omp/RULES.md`, `omp/agents/hov-reader.md`, `omp/agents/hov-collector.md`, `setup` (links), `tests/repo/omp-overlay.test.sh`.
 - **Approach:**
   - Overlay keys:
-    - `disabledProviders: [antigravity-cli]`;
+    - `disabledProviders: [antigravity-cli, agents]` (KTD1);
     - model roles and fallback chains per KTD9;
     - `tools.approvalMode: yolo`;
     - `skills.customDirectories`;
@@ -296,11 +296,11 @@ Waits on: nothing. Ships first because the Google pilot ends 2027-01-09.
   - Agents are omp-native files, because omp's native agent roots skip Claude-format agent files (`docs/task-agent-discovery.md`).
 - **Patterns to follow:** setup's `~/.claude` link loop (`setup:1291-1297`).
 - **Test scenarios:**
-  - The overlay parses as YAML and lists `antigravity-cli` under `disabledProviders`.
+  - The overlay parses as YAML and lists `antigravity-cli` and `agents` under `disabledProviders`.
   - With omp 19.4.11 present, the effective config under `PI_CONFIG_FILES` shows the pool default and `yolo`.
   - A host without `~/.claude/rules/hov-stack-overlay.md` loads AGENTS.md, with that import left as text.
   - An existing user `~/.omp/agent/AGENTS.md` is left alone, and setup prints the import line to add.
-  - omp lists a hov-stack skill from `~/.claude/skills` and a private namespaced skill (Open Questions).
+  - `omp skill list --json` under the overlay shows only `custom:user` skills from `~/.claude/skills`, and none from a `/mnt/c/` path.
 - **Verification:** `bash tests/repo/omp-overlay.test.sh` passes. Live check: in omp, ask which file sets the package-manager rule; the answer cites CLAUDE.md.
 
 ### U3. Launcher and plugin dirs
@@ -320,11 +320,12 @@ Waits on: nothing. Ships first because the Google pilot ends 2027-01-09.
     - the trusted entry path is absolute;
     - `PI_CONFIG_FILES` names the overlay;
     - the plugin dirs match a fixture `settings.json` (a disabled plugin is absent);
+    - a fixture `skills/<name>/.claude-plugin/` folder is listed, and a plain skill folder is not;
     - `ANTHROPIC_BASE_URL` is unset.
   - Two launches without `--as` get two different `HOV_AS` values.
   - `--session-id <uuid>` passes through unchanged.
   - A missing private overlay directory is skipped silently.
-- **Verification:** `bash tests/repo/omp-launcher.test.sh` passes. Live check: `hov-omp` starts on the operator host, `/mcp` lists hov, and `/skills` lists a compound-engineering skill.
+- **Verification:** `bash tests/repo/omp-launcher.test.sh` passes. Live check: `hov-omp` starts on the operator host, `/mcp` lists hov, and `/skills` lists `ce-plan` and `beat-the-best` from their Claude Code plugin paths.
 
 ### U4. Trusted entry and blocking guard shim
 
@@ -512,12 +513,13 @@ Waits on: PR1 merged. Separate PR because its `plugins/hov/` changes ship as a m
 - **Dependencies:** U10.
 - **Files:** `plugins/hov/scripts/hov` (the `launch` path gains `--harness`), `omp/extension/modules/50-result-line.ts`, `plugins/hov/tests/`.
 - **Approach:**
-  - The launch runs `hov-omp -p` (or `--mode rpc` for jobs that wait on mail) under `HOV_JOB=1`.
+  - The launch runs `hov-omp -p` (or `--mode rpc` for jobs that wait on mail) under `HOV_JOB=1`, with a wall-clock limit on the process. With no usable provider, `omp -p` printed nothing and waited until killed (Appendix E), so a job that hits the limit reports `failed: timed out`.
   - The result-line module checks the final message for a `result:`, `needs input:` or `failed:` line. When one is missing it returns `continue` once, and it reports the line to the launcher with `hov status`.
   - Direct-mail wakes charge the same wake budget the Claude path uses (`hov:3103-3262`).
 - **Test scenarios:**
   - A stub job that prints `result: ok` reports it.
   - A job missing the line is asked once and then reported as missing.
+  - A stub `omp` that never exits is killed at the limit and reported as `failed: timed out`.
   - The wake budget refuses the 13th wake in an hour.
   - Live: mail to an idle rpc job starts a turn.
 - **Verification:** `python3 -m pytest plugins/hov/tests` passes.
@@ -695,6 +697,7 @@ Live checks need omp 19.4.11 and a pool sign-in on the operator host; CI covers 
 - No YAML merge engine is needed. The overlay is read in place (KTD1).
 - setup must gate on the omp version, not on presence (U1).
 - The session archive needs the title-slot mask and the Rust indexer alias (U11), and session-handoff needs omp in both directions.
+- `disabledProviders` must also list omp's `agents` discovery source. Without it, on a WSL host omp loads skill copies from the Windows home ahead of hov-stack's skill-plugins (KTD1, Appendix E).
 
 ### D. Sources
 
@@ -702,3 +705,23 @@ Live checks need omp 19.4.11 and a pool sign-in on the operator host; CI covers 
 - The Google AI Ultra provider definition in the same tree, `packages/catalog/src/compat/rules/providers/google-ai-ultra.kdl`, added in 19.4.10 (`packages/catalog/CHANGELOG.md`).
 - omp issues #22437 (working sign-in, unobservable quota) and #19343, #19526, #21048 (Antigravity-route suspensions).
 - hov-stack issues #1237 (Slice 1 spec this plan corrects) and #1240 (umbrella).
+
+### E. Scratch install check (2026-12-11)
+
+`@oh-my-pi/pi-coding-agent@19.4.11` installed into a scratch folder and run with a scratch `HOME` whose `.claude` links to the operator's real `~/.claude`. There was no sign-in and no model call; each probe was a trusted extension that read the system prompt in `before_agent_start` and exited. The installed 18.13.1 was not touched.
+
+| Check | Result |
+|---|---|
+| Overlay through `PI_CONFIG_FILES` | `omp config get` returned the overlay's `disabledProviders`, `skills.customDirectories`, `tools.approvalMode` and `extensionHandlers.toolCallTimeoutMs` values |
+| `@~/` imports in `~/.omp/agent/AGENTS.md` | CLAUDE.md and the tools rules file were inlined; a missing import stayed as literal text |
+| `RULES.md` | present in the print-mode system prompt (subagents not checked) |
+| Flat skills in `~/.claude/skills` | 144 found as `custom:user` |
+| Skills nested in a skill-plugin folder | 0 found by the custom scan; all found with `--plugin-dir` on that folder |
+| `agents` source under WSL | 71 skills from the Windows home's `.agents/skills`; 0 once `agents` is in `disabledProviders`; a repo `AGENTS.md` still loaded |
+| `--plugin-dir` under `--trusted-extension` | a uniquely named plugin skill reached the system prompt only with the flag |
+| Trusted entry that throws | startup aborted, exit 1, `Trusted extension failed to load` |
+| `write` tool schema | `{path, content}`, both required |
+| `google-ai-ultra` models before sign-in | none listed |
+| `omp -p` with no signed-in provider | no output; killed by the 60 s timeout. Bounded jobs (U12) need their own timeout. |
+
+Not checked here: the pool itself (sign-in, quota, model quality), subagent `tool_call` routing, and any hook running through the shim. Those need a sign-in on the operator host and are U1–U4 live checks.
