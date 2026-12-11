@@ -1,0 +1,61 @@
+# hov-stack's omp overlay (plan docs/plans/2026-12-10-2356-feat-hov-stack-on-omp-plan.md, KTD1, KTD9).
+# bin/hov-omp names this file first in PI_CONFIG_FILES and the private overlay
+# (<overlay>/omp/overlay.yml) second. Overlays outrank omp's project and global config. A later
+# overlay's value overrides this file's, and its list replaces this file's list: omp combines
+# overlay lists only for settings that declare a merge rule, and disabledProviders,
+# enabledModels and skills.customDirectories declare none. A private overlay that sets
+# disabledProviders repeats the two entries below (harness-doctor 10e3 checks the merged list).
+# Path-free: the same file on every host.
+
+# antigravity-cli stays off: Google's pilot covers the google-ai-ultra provider only.
+# agents is omp's ~/.agents discovery source; under WSL it also reads the Windows home's
+# .agents/skills, which holds older copies of skills Claude Code loads from their plugins.
+disabledProviders:
+  - antigravity-cli
+  - agents
+
+# Lane 1 of 2 (KD3): the Google AI Ultra pool, signed in with /login. Lane 2, hov-router, is
+# declared in ~/.omp/agent/models.yml and ordered into retry.fallbackChains by the private overlay.
+modelRoles:
+  default: google-ai-ultra/gemini-4-neon
+  smol: google-ai-ultra/gemini-3.5-flash-lite
+
+# No approval prompts, as in Claude Code on hov-stack hosts: the guards in
+# omp/extension/modules/10-guards.ts are the gate.
+tools:
+  approvalMode: yolo
+
+# Tools that change files or processes without a guarded call. Claude Code sessions do this work
+# through a guarded bash call (the ast-grep CLI, a debugger), and so does omp here.
+astEdit:
+  enabled: false
+debug:
+  enabled: false
+
+# A worktree-isolated subagent is started without the parent's extensions, so it would run
+# unguarded (task/isolation-runner.ts). Off is omp's default; this pins it.
+task:
+  isolation:
+    enabled: false
+
+# omp runs a bash `git worktree add` as its own `omp worktree add`, a copy-on-write clone of the
+# checkout (tools/bash.ts). hov-stack's worktrees come from wt-new.sh, and the hooks judge the
+# command as written, so the command runs as written.
+worktree:
+  clone: false
+
+# The flat skill folders Claude Code loads. Skills inside plugins come in through --plugin-dir.
+skills:
+  customDirectories:
+    - ~/.claude/skills
+
+# The guard shim runs every matching PreToolUse hook at once; the longest hook timeout on the
+# operator host is 180 s. omp blocks a call whose handler outlives this.
+extensionHandlers:
+  toolCallTimeoutMs: 200000
+
+# scripts/omp-update.sh owns the omp release; omp never updates or nags itself.
+startup:
+  checkUpdate: false
+update:
+  auto: false

@@ -344,4 +344,5 @@ if (require.main === module) {
   }
 }
 
-module.exports = { evaluate, runParent, runWorker };
+// resolveReal is shared with omp/extension/lib/omp-surface.ts, the same check for omp.
+module.exports = { evaluate, runParent, runWorker, resolveReal };

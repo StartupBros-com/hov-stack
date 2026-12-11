@@ -1,0 +1,5 @@
+# The omp (Oh My Pi, @oh-my-pi/pi-coding-agent) release hov-stack is tested against, and the
+# oldest release ./setup wires hov-stack into. scripts/omp-update.sh installs the pin; below the
+# minimum, setup prints that command and leaves omp alone.
+pin 19.4.11
+min 19.4.10

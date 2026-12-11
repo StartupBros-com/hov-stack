@@ -1357,6 +1357,92 @@ PY
   [ "$WARNS" -eq "$w0" ] && ok "agy hooks run dcg and agy-guard.sh and every command resolves"
 fi
 
+# 10e3: omp (Oh My Pi), docs/plans/2026-12-10-2356-feat-hov-stack-on-omp-plan.md U5. Silent where
+# omp is not on PATH: a host without omp gets no omp row. The rows: the omp release against
+# omp/OMP_VERSION; the ~/.omp/agent links (omp/link.sh check); omp reading hov-omp.yml, the
+# private overlay.yml and models.yml as bin/hov-omp hands them over; the trusted extension
+# importing under bun, which omp runs on; and each Claude Code deny rule in effect in a form the
+# guard shim checks (one it cannot check refuses every call to its tool under omp).
+_omp_root=$HD_ROOT
+[ -f "$_omp_root/omp/link.sh" ] || _omp_root=$_agy_script_root
+if command -v omp >/dev/null 2>&1 && [ -f "$_omp_root/omp/link.sh" ]; then
+  echo "== 10e3. omp (Oh My Pi): release, links, settings, extension and deny rules =="
+  w0=$WARNS
+  _omp_min=$(awk '$1 == "min" { print $2 }' "$_omp_root/omp/OMP_VERSION")
+  _omp_pin=$(awk '$1 == "pin" { print $2 }' "$_omp_root/omp/OMP_VERSION")
+  _omp_links=$(bash "$_omp_root/omp/link.sh" check 2>&1); _omp_status=$?
+  _omp_last=$(printf '%s\n' "$_omp_links" | tail -n 1)
+  if [ "$_omp_status" -eq 3 ]; then
+    warn "$_omp_last"
+  else
+    _omp_have=$(omp --version 2>/dev/null | sed -n 's#^omp/##p' | head -n 1)
+    ok "omp $_omp_have (minimum $_omp_min, pinned $_omp_pin)"
+    _omp_w=$WARNS
+    case $_omp_status in
+      0) while IFS= read -r line; do
+           case "$line" in "left alone, not hov-stack's:"*) warn "omp $line" ;; esac
+         done <<< "$_omp_links" ;;
+      1) warn "$_omp_last" ;;
+      *) warn "omp/link.sh check failed (exit $_omp_status): $_omp_last" ;;
+    esac
+    [ "$WARNS" -eq "$_omp_w" ] && ok "$_omp_last"
+
+    # The settings omp reads, as bin/hov-omp sets them. omp stops on an overlay it cannot parse,
+    # and reports a models.yml it cannot parse on a line of its own while still exiting 0.
+    _omp_overlay=${XDG_CONFIG_HOME:-}
+    case $_omp_overlay in /*) ;; *) _omp_overlay=$HOME/.config ;; esac
+    _omp_overlay=${HOV_STACK_OVERLAY:-$_omp_overlay/hov-stack}/omp/overlay.yml
+    _omp_files=$_omp_root/omp/hov-omp.yml
+    _omp_read="hov-omp.yml"
+    if [ -f "$_omp_overlay" ]; then _omp_files="$_omp_files:$_omp_overlay"; _omp_read="$_omp_read, overlay.yml"; fi
+    [ -f "${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/models.yml" ] && _omp_read="$_omp_read, models.yml"
+    _omp_models=$(env -u ANTHROPIC_BASE_URL PI_CONFIG_FILES="$_omp_files" timeout 120 omp models 2>&1); _omp_mstatus=$?
+    _omp_bad=$(printf '%s\n' "$_omp_models" | sed -n 's/^ *//; /^error: /p; /^Failed to load config file/p' | head -n 3)
+    if [ -n "$_omp_bad" ]; then
+      while IFS= read -r line; do warn "omp cannot read its settings: $line"; done <<< "$_omp_bad"
+    elif [ "$_omp_mstatus" -ne 0 ]; then
+      warn "omp models failed (exit $_omp_mstatus): $(printf '%s\n' "$_omp_models" | tail -n 1)"
+    else
+      _omp_providers=$(printf '%s\n' "$_omp_models" | grep -E '^[A-Za-z0-9._-]+ \([0-9]+\)$' | paste -sd ',' - | sed 's/,/, /g')
+      ok "omp reads $_omp_read; models from ${_omp_providers:-no provider}"
+      # A later overlay's disabledProviders replaces hov-omp.yml's list (omp combines only lists
+      # that declare a merge rule), so a private overlay that sets it must repeat both entries.
+      _omp_off=$(env -u ANTHROPIC_BASE_URL PI_CONFIG_FILES="$_omp_files" timeout 60 omp config get disabledProviders 2>&1)
+      for _omp_p in antigravity-cli agents; do
+        case "$_omp_off" in
+          *"\"$_omp_p\""*) ;;
+          *) warn "omp's settings leave the $_omp_p provider on: overlay.yml's disabledProviders replaces hov-omp.yml's list, so list $_omp_p there too (omp says: $(printf '%s' "$_omp_off" | tail -n 1))" ;;
+        esac
+      done
+    fi
+
+    # The extension entry and the deny rules, read by the shim's own code under bun.
+    if ! command -v bun >/dev/null 2>&1; then
+      warn "bun is not on PATH, so the omp extension check cannot run (omp itself runs on bun)"
+    else
+      _omp_ext=$(cd "$HOME" && bun "$_omp_root/omp/extension/doctor.ts" "$HOME" 2>&1); _omp_estatus=$?
+      _omp_entry=$(printf '%s\n' "$_omp_ext" | sed -n 's/^entry //p' | head -n 1)
+      case "$_omp_entry" in
+        "ok "*) ok "hov-stack's omp extension imports under bun (${_omp_entry#ok })" ;;
+        "failed "*) warn "hov-stack's omp extension does not import under bun, so hov-omp cannot start: ${_omp_entry#failed }" ;;
+        *) warn "omp extension check failed (exit $_omp_estatus): $(printf '%s\n' "$_omp_ext" | tail -n 1)" ;;
+      esac
+      _omp_deny=$(printf '%s\n' "$_omp_ext" | sed -n 's/^deny //p' | head -n 1)
+      _omp_w=$WARNS
+      while IFS= read -r line; do
+        case "$line" in
+          "unchecked "*) IFS=$'\t' read -r _omp_tool _omp_rule _omp_file <<< "${line#unchecked }"
+            warn "omp refuses every $_omp_tool call: Claude Code's deny rule $_omp_rule ($_omp_file) is in a form the omp guard cannot check yet" ;;
+          "unreadable "*) warn "omp refuses every tool call: the deny list in ${line#unreadable } cannot be read" ;;
+        esac
+      done <<< "$_omp_ext"
+      if [ -n "$_omp_deny" ] && [ "$WARNS" -eq "$_omp_w" ]; then
+        ok "the $_omp_deny Claude Code deny rules in effect are all in forms the omp guard checks"
+      fi
+    fi
+  fi
+fi
+
 echo "== 10f. fx skill bridge + settings in sync with repo =="
 w0=$WARNS
 # Same bridge shape as check 10d's codex/sync.sh: fx/sync.sh check emits DRIFT
