@@ -26,10 +26,23 @@ related_components:
   - "scripts/build-native-hooks.mjs"
   - "scripts/run-native-hook-suites.mjs"
   - "hooks/tests/native-hooks-parity.test.js"
+  - "hooks/tests/native-engine.test.js"
+  - "lib/native/targets.json"
+  - "lib/native/manifest.js"
+  - "lib/native/lock.js"
+  - "lib/native/store.js"
+  - "lib/native/compilers/scriptc.js"
+  - "lib/native/compilers/index.js"
+  - "lib/native/builder.js"
+  - "lib/native-targets.js"
+  - "scripts/build-native.mjs"
+  - "hooks/lib/native-dispatch.sh"
   - "settings.json"
   - "PR #1221 (#1218)"
   - "PR #1227 (#1225)"
   - "PR #1230 (#1228)"
+  - "PR #1252 (#1251)"
+  - "issue #1256"
 tags:
   - scriptc
   - native-compilation
@@ -88,7 +101,8 @@ Every item below compiled cleanly with `--node-islands=off` and zero compile err
 | 4 | `scriptc build ... -o exe` on Linux without `clang` | `SC3004: spawnSync clang ENOENT` even when `gcc`/`cc` is installed | `--emit=obj --print=native-link-info` + SHA-256 verified runtime-pack link with `gcc`/`cc` in `scripts/build-native-hooks.mjs` | [scriptc#5202](https://github.com/vercel-labs/scriptc/issues/5202) |
 | 5 | `new Map([...Object.values(mixed).map(...), ...Object.entries(narrow)])` | `%collection.dynSeed.*` infers only the narrow value shape (`{ value: bool }`) and throws `TypeError: expected boolean at $.value, got undefined`; adding JSDoc `@type` hits `SC1090` | Construct `new Map()` with union/optional JSDoc `@type` and populate with `for ... of` `.set()` loops (`pgrep-self-match-guard.js`) | [scriptc#5233](https://github.com/vercel-labs/scriptc/issues/5233) |
 | 6 | `arr.filter(...).map(({ tool, pattern }) => ...)` on `[]`-initialized object property | `.map` destructuring lowers every binding with `js.toF64` instead of `js.toDyn`, throwing `TypeError: expected number at $, got string` | Replace chained `.filter().map(({...}) => ...)` with an explicit `for (const hit of scan.hits)` loop (`pgrep-self-match-guard.js`) | [scriptc#5234](https://github.com/vercel-labs/scriptc/issues/5234) |
-| 7 | Char-by-char `str += ch` on large (>150 KiB) strings | ScriptC uses flat strings rather than V8 ConsString ropes, turning `shellTokens()` into `O(N^2)` (~44 GB copied on a 210 KiB word) and blowing `permission-rule-overlap.js`'s 300 ms deadline when real `settings.json` / managed rules exist | Linear slice + array-join accumulation in `hooks/lib/shell-words.js` and `hooks/lib/permission-rule-overlap.js` (also fixes `O(N^2)` `command.slice(wordStart)` assignment test) | N/A (algorithmic fix; benefits Node too) |
+| 7 | `Set<string>.has(null)` / `Map.has(null)` / `Map.get(null)` / `Set.delete(null)` | Throws `TypeError` at runtime instead of returning `false`/`undefined` | Guard key with `typeof key === 'string'` before `Set`/`Map` lookups when values can be nullish | [scriptc#5316](https://github.com/vercel-labs/scriptc/issues/5316) |
+| 8 | Char-by-char `str += ch` on large (>150 KiB) strings | ScriptC uses flat strings rather than V8 ConsString ropes, turning `shellTokens()` into `O(N^2)` (~44 GB copied on a 210 KiB word) and blowing `permission-rule-overlap.js`'s 300 ms deadline when real `settings.json` / managed rules exist | Linear slice + array-join accumulation in `hooks/lib/shell-words.js` and `hooks/lib/permission-rule-overlap.js` (also fixes `O(N^2)` `command.slice(wordStart)` assignment test) | N/A (algorithmic fix; benefits Node too) |
 
 ### Two Additional Non-Compiler Traps Caught During Review/Testing
 - **Truncated >64 KiB stdout on `process.exit(0)`:** calling `process.exit(0)` immediately after `process.stdout.write(largePayload)` truncates piped output past the OS pipe buffer; `hov-hooks.js` lets the process exit naturally via `process.exitCode` so stdout drains completely.
@@ -118,32 +132,47 @@ Every item below compiled cleanly with `--node-islands=off` and zero compile err
 
 ## Operational Runbook
 
-### Build or Rebuild Locally
+### Modular Architecture (`lib/native/`, #1251 / #1256)
+- `lib/native/targets.json`: declarative `hov-native.manifest.v1` registry for all targets (`hov-hooks`, `hov-statusline`, `papercut-hooks`), pinned compiler archives, and multi-call routes (single source of truth consumed by `scripts/build-native.mjs`, `scripts/run-native-hook-suites.mjs`, and `hooks/tests/native-engine.test.js`).
+- `lib/native/manifest.js`: manifest validation, plugin-cache root resolution, automatic static CJS/ESM/TS transitive dependency-graph tracing (`traceTargetSources`), and deterministic SHA-256 source hashing.
+- `lib/native/lock.js`: atomic directory locking with stale-PID/TTL recovery and owner-token release safety.
+- `lib/native/store.js`: compiler-agnostic immutable generation publication (`<bin>.current`, `.gen-*`, pre-publish TOCTOU revalidation, pruning) and freshness verification.
+- `lib/native/compilers/`: `CompilerBackend` registry (`index.js`) and `scriptc` adapter (`scriptc.js`), decoupling the store and CLI from any one compiler version or backend.
+- `lib/native/builder.js` + `scripts/build-native.mjs`: idempotent multi-target builder supporting `--manifest <path>` (cross-repo adoption) and `--eval <entry>` (repeatable coverage + dual-run parity + wall-time benchmark).
+- `hooks/lib/native-dispatch.sh`: shared zero-fork POSIX sh primitives (`hov_native_resolve`, `hov_find_node`, `hov_native_exec`).
+
+### Build, Rebuild, or Evaluate Locally
 ```sh
-# First time on a host (downloads SHA-256-verified pinned scriptc v0.5.2 into ~/.claude/.hov-stack/tools/):
-node scripts/build-native-hooks.mjs --install-scriptc
+# First time on a host (downloads SHA-256-verified pinned scriptc into ~/.claude/.hov-stack/tools/):
+node scripts/build-native.mjs --install-scriptc
 
-# Subsequent rebuilds after pulling hook changes:
-node scripts/build-native-hooks.mjs
+# Idempotent refresh of all stale targets (also run automatically by wt-done.sh native_activation):
+node scripts/build-native.mjs --if-stale --best-effort
 
-# Verify freshness & integrity:
-node scripts/build-native-hooks.mjs --check
+# Verify freshness & integrity across all targets:
+node scripts/build-native.mjs --check
+
+# Evaluate any standalone JS/TS candidate (coverage + dual-run parity + latency benchmark):
+node scripts/build-native.mjs --eval path/to/entry.js --runs 15
+
+# Build/check an external repository's declarative hov-native.manifest.v1:
+node scripts/build-native.mjs --manifest /path/to/repo/.hov-native.json --if-stale
 ```
 
 ### Switch-Back / Kill Switch
-- **Instant per-process or session switch-back:** set `HOV_NATIVE_HOOKS=0` (also accepts `false`, `off`, `no`). Both `node-hook` (`bash-all` and legacy individual entries) and `agy-guard.sh` immediately route to Node.js.
-- **Automatic staleness fallback:** editing or pulling any file in `hooks/lib/native-hooks-manifest.js` (`NATIVE_HOOK_SOURCES`) automatically makes `-nt` fail in `node-hook` / `agy-guard.sh`, safely falling back to Node.js until `node scripts/build-native-hooks.mjs` is re-run. Note: `wt-done.sh` and `sync.sh` do not automatically rebuild `hov-hooks`; run `node scripts/build-native-hooks.mjs` after hook merges to stay on the native fast path.
+- **Instant per-process or session switch-back:** set `HOV_NATIVE_HOOKS=0` (also accepts `false`, `off`, `no`). `node-hook`, `agy-*.sh`, `local-statusline.sh`, and `plugins/papercut/hooks/run-hook.sh` immediately route to Node.js.
+- **Automatic staleness fallback & refresh:** editing or pulling any transitively imported file automatically makes `-nt` fail in the launcher, safely falling back to Node.js until the target is rebuilt. `scripts/wt-done.sh` (`native_activation` in `deploy_activation`) automatically runs `node scripts/build-native.mjs --if-stale --best-effort` on the live checkout after merges, and `scripts/harness-doctor.sh` section 35 flags stale targets.
 
-### Checklist When Adding or Editing a Compiled Hook
+### Checklist When Adding or Editing a Compiled Target or Hook
 1. Keep all explicit input validation and failure policies in JS source — never rely on compiler-injected type checks as validation.
-2. Avoid the 7 ScriptC `v0.5.2` gotchas above (especially `Object.assign([], {...})`, mixed `new Map([...a, ...b])`, destructuring `.map()` on `[]`-initialized arrays, and char-by-char `+=` loops on command text).
-3. Update `hooks/lib/native-hooks-manifest.js` (`NATIVE_HOOK_SOURCES`, sorted lexicographically) whenever the local `require()` graph changes — `native-hooks-parity.test.js` enforces exact require-graph closure.
+2. Avoid the ScriptC `v0.5.2` gotchas above (especially `Object.assign([], {...})`, mixed `new Map([...a, ...b])`, destructuring `.map()` on `[]`-initialized arrays, `Set`/`Map` lookup on `null`/`undefined`, and char-by-char `+=` loops on large strings).
+3. Declare new targets or subcommand routes in `lib/native/targets.json` — transitive source files are discovered automatically by `traceTargetSources`, and `hooks/tests/native-engine.test.js` enforces exact bijection against `--list`, `hooks/bin/node-hook`, and `plugins/papercut/hooks/run-hook.sh`.
 4. If adding a guard to `bash-all`, update `BASH_ALL_SCRIPTS` in `hooks/bin/hov-hooks.js` (read by `scripts/check-readme-counts.py` and `tests/hook-registrations.test.py`).
-5. Add the guard's test suite to `scripts/run-native-hook-suites.mjs` and differential cases to `hooks/tests/native-hooks-parity.test.js`.
+5. Add differential cases to `hooks/tests/native-hooks-parity.test.js`.
 6. Verify locally before pushing:
    ```sh
-   node scripts/build-native-hooks.mjs --out /tmp/hov-hooks-test/hov-hooks
+   node scripts/build-native.mjs --target hov-hooks --out /tmp/hov-hooks-test/hov-hooks
    HOV_NATIVE_TEST_BIN=/tmp/hov-hooks-test/hov-hooks node --test hooks/tests/native-hooks-parity.test.js
    node scripts/run-native-hook-suites.mjs /tmp/hov-hooks-test/hov-hooks
+   node --test hooks/tests/native-engine.test.js
    ```
-7. After merge and `wt-done.sh`, rebuild `~/.claude/.hov-stack/bin/hov-hooks` via `node scripts/build-native-hooks.mjs && node scripts/build-native-hooks.mjs --check`.

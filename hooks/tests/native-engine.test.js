@@ -1,0 +1,422 @@
+'use strict';
+/**
+ * Unit, architectural-invariant, and drift-prevention tests for the modular
+ * `lib/native/` engine (issue #1256).
+ *
+ * Covers:
+ *   1. Declarative manifest (`lib/native/targets.json`) route bijection against
+ *      all 3 runtime dispatchers (`--list`) and `hooks/bin/node-hook`'s POSIX
+ *      dispatch table (eliminates silent route drift such as missing direct
+ *      `PreToolUse/git-guard.js` routing).
+ *   2. Standalone launcher parity guard (`plugins/papercut/hooks/run-hook.sh`
+ *      vs `hooks/lib/native-dispatch.sh`).
+ *   3. External `--manifest` loading, schema validation, and TypeScript
+ *      `.js` -> `.ts` transitive dependency tracing.
+ *   4. Concurrency lock (`lib/native/lock.js`): acquire/release, dead-PID
+ *      recovery, and owner-token protection.
+ *   5. Dependency-inversion proof (`lib/native/compilers/`, `store.js`,
+ *      `builder.js`): end-to-end build, `--if-stale`, mid-build TOCTOU
+ *      source-change abort, generation pruning, and `--eval` via a pluggable
+ *      custom `CompilerBackend` (and live ScriptC `--eval` when cached).
+ *   6. `hov_native_exec` zero-fork POSIX helper (native hit + Node fallback).
+ */
+
+const { test } = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const { buildEnv, mkTmp, rmTmp } = require('./lib/harness');
+const manifestMod = require('../../lib/native/manifest');
+const lockMod = require('../../lib/native/lock');
+const compilersMod = require('../../lib/native/compilers');
+const scriptcMod = require('../../lib/native/compilers/scriptc');
+const builderMod = require('../../lib/native/builder');
+
+const HOOKS_DIR = path.resolve(__dirname, '..');
+const REPO_ROOT = path.resolve(HOOKS_DIR, '..');
+const BUILD_CLI = path.join(REPO_ROOT, 'scripts', 'build-native.mjs');
+const NODE_HOOK = path.join(HOOKS_DIR, 'bin', 'node-hook');
+const DISPATCH_SH = path.join(HOOKS_DIR, 'lib', 'native-dispatch.sh');
+const PAPERCUT_RUN_HOOK = path.join(REPO_ROOT, 'plugins', 'papercut', 'hooks', 'run-hook.sh');
+const REAL_NODE = process.execPath;
+
+// ---------------------------------------------------------------------------
+// 1. Route bijection & launcher anti-drift guards
+// ---------------------------------------------------------------------------
+
+test('bijection: targets.json routes match --list output of all 3 dispatchers', () => {
+  const manifest = manifestMod.loadManifest();
+  for (const id of manifest.listTargetIds()) {
+    const target = manifest.getTarget(id);
+    const rootDir = manifestMod.resolveTargetRoot(manifest.baseDir, target, { repoOnly: true });
+    const entryAbs = path.join(rootDir, target.entryRel);
+    const r = spawnSync(REAL_NODE, [entryAbs, '--list'], {
+      env: buildEnv(),
+      encoding: 'utf8',
+    });
+    assert.strictEqual(r.status, 0, `${id} --list failed: ${r.stderr}`);
+    const runtimeSubs = r.stdout.trim().split('\n').filter(Boolean);
+    const manifestSubs = target.routes.map((route) => route.subcommand);
+    assert.deepStrictEqual(
+      runtimeSubs,
+      manifestSubs,
+      `targets.json routes drifted from ${id} --list`
+    );
+  }
+});
+
+test('bijection: every node-hook route in targets.json is wired in hooks/bin/node-hook', () => {
+  const manifest = manifestMod.loadManifest();
+  const hovHooks = manifest.getTarget('hov-hooks');
+  const launcherSrc = fs.readFileSync(NODE_HOOK, 'utf8');
+  const tryIdx = launcherSrc.indexOf('_hn_try_native() {');
+  assert.ok(tryIdx > 0, 'node-hook must define _hn_try_native()');
+  const tryBlock = launcherSrc.slice(tryIdx);
+
+  const directRoutes = hovHooks.routes.filter((r) => r.launcher === 'node-hook' && r.script);
+  assert.ok(directRoutes.length >= 18, `expected >=18 direct node-hook routes, got ${directRoutes.length}`);
+  for (const route of directRoutes) {
+    const armLiteral = `*/${route.script})`;
+    const assignLiteral = `_hn_nsub=${route.subcommand}`;
+    assert.ok(
+      tryBlock.includes(armLiteral),
+      `node-hook _hn_try_native missing case arm '${armLiteral}' for subcommand '${route.subcommand}'`
+    );
+    assert.ok(
+      tryBlock.includes(assignLiteral),
+      `node-hook _hn_try_native missing '${assignLiteral}' for '${route.script}'`
+    );
+  }
+
+  const flagRoutes = hovHooks.routes.filter((r) => r.launcher === 'node-hook' && r.flagWrap);
+  for (const route of flagRoutes) {
+    const fw = route.flagWrap;
+    assert.ok(
+      tryBlock.includes(`"$2" = ${fw.hookId}`) && tryBlock.includes(`"$3" = ${fw.script}`),
+      `node-hook _hn_try_native missing run-with-flags route for '${route.subcommand}'`
+    );
+  }
+
+  const nodeBinRoutes = hovHooks.routes.filter((r) => r.needsNodeBin).map((r) => r.subcommand);
+  for (const sub of nodeBinRoutes) {
+    assert.ok(
+      tryBlock.includes(`"$_hn_nsub" = ${sub}`),
+      `node-hook missing HOV_NODE_BIN propagation for '${sub}'`
+    );
+  }
+});
+
+test('bijection: every papercut-hooks route in targets.json is wired in plugins/papercut/hooks/run-hook.sh', () => {
+  const manifest = manifestMod.loadManifest();
+  const papercut = manifest.getTarget('papercut-hooks');
+  const launcherSrc = fs.readFileSync(PAPERCUT_RUN_HOOK, 'utf8');
+  for (const route of papercut.routes) {
+    assert.ok(
+      launcherSrc.includes(`*/${route.script})`),
+      `papercut run-hook.sh missing case arm for ${route.script}`
+    );
+    assert.ok(
+      launcherSrc.includes(`_pc_sub=${route.subcommand}`),
+      `papercut run-hook.sh missing subcommand assignment for ${route.subcommand}`
+    );
+  }
+});
+
+test('standalone launcher parity: papercut run-hook.sh stays aligned with hooks/lib/native-dispatch.sh', () => {
+  const shared = fs.readFileSync(DISPATCH_SH, 'utf8');
+  const standalone = fs.readFileSync(PAPERCUT_RUN_HOOK, 'utf8');
+
+  const requiredSharedTokens = [
+    '0 | false | FALSE | off | OFF | no | NO',
+    '*/mise/shims | */mise/shims/ | */.asdf/shims | */.asdf/shims/ | */asdf/shims | */asdf/shims/',
+    '/mnt/*',
+    '-ef',
+    '-nt',
+    '.current',
+  ];
+  for (const token of requiredSharedTokens) {
+    assert.ok(shared.includes(token), `native-dispatch.sh missing invariant token: ${token}`);
+    assert.ok(standalone.includes(token), `papercut run-hook.sh drifted from native-dispatch.sh (missing: ${token})`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. External --manifest & TypeScript dependency tracing
+// ---------------------------------------------------------------------------
+
+test('manifest: supports external hov-native.manifest.v1 and TypeScript .js -> .ts tracing', () => {
+  const tmp = mkTmp('native-ext-manifest-');
+  try {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'src', 'math.ts'),
+      'export function add(a: number, b: number): number { return a + b; }\n'
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src', 'entry.ts'),
+      "import { add } from './math.js';\n// import { fake } from './commented.js';\nconsole.log(add(1, 2));\n"
+    );
+    const manifestFile = path.join(tmp, 'native.manifest.json');
+    fs.writeFileSync(
+      manifestFile,
+      JSON.stringify({
+        schema: manifestMod.MANIFEST_SCHEMA,
+        compiler: { name: 'scriptc', version: '0.5.2', archives: {} },
+        targets: [
+          {
+            id: 'mini-ts',
+            description: 'External TS test target',
+            rootRel: 'src',
+            entryRel: 'entry.ts',
+          },
+        ],
+      }, null, 2)
+    );
+
+    const m = manifestMod.loadManifest(manifestFile);
+    assert.strictEqual(m.baseDir, fs.realpathSync(tmp));
+    assert.deepStrictEqual(m.listTargetIds(), ['mini-ts']);
+    const rootDir = manifestMod.resolveTargetRoot(m.baseDir, m.getTarget('mini-ts'));
+    const traced = manifestMod.traceTargetSources(rootDir, 'entry.ts');
+    assert.deepStrictEqual(traced, ['entry.ts', 'math.ts']);
+
+    const listRes = spawnSync(REAL_NODE, [BUILD_CLI, '--manifest', manifestFile, '--list', '--json'], {
+      env: buildEnv(),
+      encoding: 'utf8',
+    });
+    assert.strictEqual(listRes.status, 0, listRes.stderr);
+    const listed = JSON.parse(listRes.stdout);
+    assert.strictEqual(listed.targets.length, 1);
+    assert.strictEqual(listed.targets[0].id, 'mini-ts');
+    assert.strictEqual(listed.targets[0].sourceFiles, 2);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('manifest: rejects invalid schema, missing fields, and duplicate target ids', () => {
+  assert.throws(
+    () => manifestMod.parseManifestObject({ schema: 'wrong.v0' }, 'test'),
+    /unsupported native manifest schema/
+  );
+  assert.throws(
+    () => manifestMod.parseManifestObject({
+      schema: manifestMod.MANIFEST_SCHEMA,
+      compiler: { name: 'scriptc', version: '0.5.2' },
+      targets: [
+        { id: 'dup', rootRel: 'a', entryRel: 'a.js' },
+        { id: 'dup', rootRel: 'b', entryRel: 'b.js' },
+      ],
+    }, 'test'),
+    /duplicate target id/
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 3. Concurrency lock (dead-PID recovery + owner-token safety)
+// ---------------------------------------------------------------------------
+
+test('lock: acquires, recovers dead-PID stale locks, and prevents stale token release', () => {
+  const tmp = mkTmp('native-lock-');
+  try {
+    const lockDir = path.join(tmp, 'target.build.lock');
+    // Plant a dead-PID stale lock older than deadPidGraceMs.
+    fs.mkdirSync(lockDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(lockDir, 'owner.json'),
+      JSON.stringify({ token: 'dead-token', pid: 99999999, host: require('node:os').hostname(), at: Date.now() - 5000 })
+    );
+    const oldTime = new Date(Date.now() - 5000);
+    fs.utimesSync(lockDir, oldTime, oldTime);
+
+    const acquired = lockMod.acquireBuildLock(lockDir, { waitMs: 2000, deadPidGraceMs: 100 });
+    assert.ok(acquired.token && acquired.token !== 'dead-token');
+    assert.ok(fs.existsSync(lockDir));
+
+    // Releasing with a wrong token must NOT remove the live lock.
+    lockMod.releaseBuildLock({ lockDir, token: 'wrong-token' });
+    assert.ok(fs.existsSync(lockDir), 'mismatched token must not release live lock');
+
+    // Releasing with the real token removes it cleanly.
+    lockMod.releaseBuildLock(acquired);
+    assert.strictEqual(fs.existsSync(lockDir), false);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. DIP proof: pluggable custom CompilerBackend + atomic store + TOCTOU + --eval
+// ---------------------------------------------------------------------------
+
+test('DIP: pluggable CompilerBackend builds, caches --if-stale, aborts on mid-build edit, prunes, and runs evalCandidate', () => {
+  const tmp = mkTmp('native-dip-');
+  try {
+    const srcDir = path.join(tmp, 'src');
+    const binDir = path.join(tmp, 'bin');
+    fs.mkdirSync(srcDir, { recursive: true });
+    const entryFile = path.join(srcDir, 'hello.js');
+    fs.writeFileSync(
+      entryFile,
+      "if (process.argv[2] === '--version') console.log('demo-target 1'); else console.log('hi:' + (process.argv[2] || ''));\n"
+    );
+
+    let compileCount = 0;
+    let mutateDuringCompile = false;
+    const mockCompiler = Object.freeze({
+      name: 'mock-aot',
+      version: '1.0.0',
+      fingerprint: () => 'mock-aot:1.0.0',
+      ensure: () => ({ compilerBin: 'mock' }),
+      preflight: () => ({ ok: true, status: 0, stdout: '', stderr: '', staticPct: 100, deferredSites: 0 }),
+      compile: ({ entryPath, outBinPath }) => {
+        compileCount += 1;
+        if (mutateDuringCompile) {
+          fs.appendFileSync(entryPath, '// mid-build edit\n');
+        }
+        // Emit a tiny executable shell wrapper invoking real node so behavior matches oracle.
+        fs.writeFileSync(
+          outBinPath,
+          `#!/bin/sh\nexec ${JSON.stringify(REAL_NODE)} ${JSON.stringify(entryPath)} "$@"\n`,
+          { mode: 0o755 }
+        );
+        return {
+          compileMs: 1,
+          linkMs: 1,
+          linker: 'mock-ld',
+          targetTriple: 'test-host',
+          binaryBytes: fs.statSync(outBinPath).size,
+        };
+      },
+    });
+
+    compilersMod.registerCompiler('mock-aot', () => mockCompiler);
+    const created = compilersMod.createCompiler({ name: 'mock-aot', version: '1.0.0' });
+    assert.strictEqual(created.name, 'mock-aot');
+
+    const manifestFile = path.join(tmp, 'manifest.json');
+    fs.writeFileSync(
+      manifestFile,
+      JSON.stringify({
+        schema: manifestMod.MANIFEST_SCHEMA,
+        compiler: { name: 'mock-aot', version: '1.0.0' },
+        targets: [{ id: 'demo-target', rootRel: 'src', entryRel: 'hello.js', versionMatch: 'demo-target' }],
+      })
+    );
+    const manifest = manifestMod.loadManifest(manifestFile);
+    const target = manifest.getTarget('demo-target');
+    const opts = { binDir, binDirExplicit: true, ifStale: true, optimization: 'release', strip: false, json: true };
+    const ctx = { manifest, compiler: mockCompiler, opts, toolState: mockCompiler.ensure(opts) };
+
+    // Initial build succeeds and passes verifyGeneration.
+    const r1 = builderMod.buildTarget(target, ctx);
+    assert.strictEqual(r1.status, 'built');
+    assert.strictEqual(compileCount, 1);
+    const chk1 = builderMod.checkTarget(target, ctx);
+    assert.strictEqual(chk1.ok, true, chk1.reasons.join('; '));
+
+    // Idempotent --if-stale skips rebuild completely.
+    const r2 = builderMod.buildTarget(target, ctx);
+    assert.strictEqual(r2.status, 'up-to-date');
+    assert.strictEqual(compileCount, 1);
+
+    // Mid-build source mutation must abort publication and leave previous generation intact.
+    const prevPtr = fs.readFileSync(`${r1.outPath}.current`, 'utf8').trim();
+    mutateDuringCompile = true;
+    assert.throws(
+      () => builderMod.buildTarget(target, { ...ctx, opts: { ...opts, ifStale: false } }),
+      /source changed during build/
+    );
+    mutateDuringCompile = false;
+    assert.strictEqual(fs.readFileSync(`${r1.outPath}.current`, 'utf8').trim(), prevPtr);
+
+    // Subsequent clean rebuild publishes new generation and prunes older ones (keeps <= 2 gens).
+    const r3 = builderMod.buildTarget(target, ctx);
+    assert.strictEqual(r3.status, 'built');
+    const r4 = builderMod.buildTarget(target, { ...ctx, opts: { ...opts, ifStale: false } });
+    assert.strictEqual(r4.status, 'built');
+    const gens = fs.readdirSync(binDir).filter((n) => n.startsWith('.demo-target.gen-'));
+    assert.ok(gens.length <= 2, `expected <=2 kept generations, found ${gens.length}`);
+
+    // evalCandidate runs differential parity + wall-time summary cleanly.
+    const ev = builderMod.evalCandidate({
+      entryPath: entryFile,
+      compiler: mockCompiler,
+      toolState: ctx.toolState,
+      opts: { evalRuns: 3, evalArgs: ['world'], optimization: 'release', strip: false, json: true },
+    });
+    assert.strictEqual(ev.ok, true);
+    assert.strictEqual(ev.parity.ok, true);
+    assert.strictEqual(ev.benchmark.baseline.runs, 3);
+    assert.strictEqual(ev.benchmark.native.runs, 3);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('scriptc adapter: filterDriverFlags strips clang-only -target for gcc and parses coverage output', () => {
+  assert.deepStrictEqual(
+    scriptcMod.filterDriverFlags(['-target', 'x86_64-linux-gnu', '-O2', '-lm'], false),
+    ['-O2', '-lm']
+  );
+  assert.deepStrictEqual(
+    scriptcMod.filterDriverFlags(['-target', 'x86_64-linux-gnu', '-O2'], true),
+    ['-target', 'x86_64-linux-gnu', '-O2']
+  );
+  const parsed = scriptcMod.parseCoverageOutput(
+    'statements analyzed   862\ncompile statically    862  (100%)\ndeferred to runtime   2 sites\n'
+  );
+  assert.strictEqual(parsed.statementsAnalyzed, 862);
+  assert.strictEqual(parsed.staticStatements, 862);
+  assert.strictEqual(parsed.staticPct, 100);
+  assert.strictEqual(parsed.deferredSites, 2);
+  assert.strictEqual(parsed.hasBlockers, false);
+});
+
+// ---------------------------------------------------------------------------
+// 5. hov_native_exec POSIX helper (zero-fork native hit + Node fallback)
+// ---------------------------------------------------------------------------
+
+test('native-dispatch.sh: hov_native_exec dispatches fresh native binary and falls back on HOV_NATIVE_HOOKS=0', () => {
+  const tmp = mkTmp('native-exec-sh-');
+  try {
+    const rootDir = path.join(tmp, 'root');
+    const binDir = path.join(tmp, 'bin');
+    const genDir = path.join(binDir, '.sample.gen-1');
+    fs.mkdirSync(rootDir, { recursive: true });
+    fs.mkdirSync(genDir, { recursive: true });
+
+    const scriptFile = path.join(rootDir, 'entry.js');
+    fs.writeFileSync(scriptFile, "console.log('node:' + process.argv.slice(2).join(','));\n");
+    const natBin = path.join(genDir, 'sample');
+    fs.writeFileSync(natBin, '#!/bin/sh\necho "native:$*"\n', { mode: 0o755 });
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(natBin, future, future);
+    fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(rootDir)}\n`);
+    fs.writeFileSync(path.join(genDir, 'files'), 'entry.js\n');
+    fs.writeFileSync(path.join(binDir, 'sample.current'), `${genDir}\n`);
+
+    const caller = path.join(tmp, 'launch.sh');
+    fs.writeFileSync(
+      caller,
+      `#!/bin/sh\n. ${JSON.stringify(DISPATCH_SH)}\nhov_native_exec sample ${JSON.stringify(rootDir)} "" ${JSON.stringify(scriptFile)} "$@"\n`,
+      { mode: 0o755 }
+    );
+
+    const env = buildEnv({ HOV_NATIVE_BIN_DIR: binDir, PATH: `${path.dirname(REAL_NODE)}:/usr/bin:/bin` });
+    const rNat = spawnSync('/bin/sh', [caller, 'sub1', 'arg2'], { env, encoding: 'utf8' });
+    assert.strictEqual(rNat.status, 0, rNat.stderr);
+    assert.strictEqual(rNat.stdout, 'native:sub1 arg2\n');
+
+    const rNode = spawnSync('/bin/sh', [caller, 'sub1', 'arg2'], {
+      env: { ...env, HOV_NATIVE_HOOKS: '0' },
+      encoding: 'utf8',
+    });
+    assert.strictEqual(rNode.status, 0, rNode.stderr);
+    assert.strictEqual(rNode.stdout, 'node:sub1,arg2\n');
+  } finally {
+    rmTmp(tmp);
+  }
+});

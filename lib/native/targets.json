@@ -1,0 +1,229 @@
+{
+  "schema": "hov-native.manifest.v1",
+  "compiler": {
+    "name": "scriptc",
+    "version": "0.5.2",
+    "archives": {
+      "darwin-arm64": {
+        "asset": "scriptc-0.5.2-darwin-arm64.tar.gz",
+        "sha256": "f43f68038ea10c735f2a18f801cb0e06c2bdf07068819607e7a7eb717ffae2a2"
+      },
+      "darwin-x64": {
+        "asset": "scriptc-0.5.2-darwin-x64.tar.gz",
+        "sha256": "4908e8d31c36381c7212d107d922bd785507fa3e9361d0bb13e4b23438777347"
+      },
+      "linux-arm64-gnu": {
+        "asset": "scriptc-0.5.2-linux-arm64-gnu.tar.gz",
+        "sha256": "6adabe43ced38b5ba0e59756eb52229930a1e994c924de7ca50950bb5ea55cdf"
+      },
+      "linux-x64-gnu": {
+        "asset": "scriptc-0.5.2-linux-x64-gnu.tar.gz",
+        "sha256": "649b35f3f9213b9249847832678d87b2e61ad9925668b9a7fe73c84fb3cda637"
+      }
+    }
+  },
+  "targets": [
+    {
+      "id": "hov-hooks",
+      "description": "Unified Claude Code & Antigravity CLI hook dispatcher",
+      "rootRel": "hooks",
+      "entryRel": "bin/hov-hooks.js",
+      "binEnvOverride": "HOV_NATIVE_BIN",
+      "versionArgs": ["--version"],
+      "versionMatch": "hov-hooks",
+      "defaultOptimization": "release",
+      "rootStrategy": "repo",
+      "routes": [
+        {
+          "subcommand": "grep-cost-guard",
+          "launcher": "node-hook",
+          "script": "PreToolUse/grep-cost-guard.js",
+          "testSuite": { "file": "grep-cost-guard.test.js" }
+        },
+        {
+          "subcommand": "git-guard",
+          "launcher": "node-hook",
+          "flagWrap": {
+            "hookId": "pre:git-guard",
+            "script": "PreToolUse/git-guard.js",
+            "profiles": "standard,strict"
+          }
+        },
+        {
+          "subcommand": "git-guard-raw",
+          "launcher": "node-hook",
+          "script": "PreToolUse/git-guard.js",
+          "testSuite": { "file": "git-guard.test.js" }
+        },
+        {
+          "subcommand": "heavy-job-admission",
+          "launcher": "node-hook",
+          "script": "PreToolUse/heavy-job-admission.js",
+          "needsNodeBin": true,
+          "testSuite": { "file": "heavy-job-admission.test.js" }
+        },
+        {
+          "subcommand": "whatsapp-guard",
+          "launcher": "node-hook",
+          "script": "PreToolUse/whatsapp-guard.js",
+          "testSuite": {
+            "file": "whatsapp-guard.test.js",
+            "extraArgs": ["--test-skip-pattern=^node:crypto loads only when the wacli executable is hashed$"],
+            "note": "excluded 1 Node-internals NODE_OPTIONS=--require preload probe"
+          }
+        },
+        {
+          "subcommand": "discord-write-guard",
+          "launcher": "node-hook",
+          "script": "PreToolUse/discord-write-guard.js",
+          "testSuite": { "file": "discord-write-guard.test.js" }
+        },
+        {
+          "subcommand": "resend-write-guard",
+          "launcher": "node-hook",
+          "script": "PreToolUse/resend-write-guard.js",
+          "testSuite": { "file": "resend-write-guard.test.js" }
+        },
+        {
+          "subcommand": "shape-rewrite",
+          "launcher": "node-hook",
+          "script": "PreToolUse/shape-rewrite.js",
+          "testSuite": { "file": "shape-rewrite.test.js" }
+        },
+        {
+          "subcommand": "runner-guard",
+          "launcher": "node-hook",
+          "script": "PreToolUse/runner-guard.js",
+          "testSuite": { "file": "runner-guard.test.js" }
+        },
+        {
+          "subcommand": "pgrep-self-match-guard",
+          "launcher": "node-hook",
+          "script": "PreToolUse/pgrep-self-match-guard.js",
+          "testSuite": { "file": "pgrep-self-match-guard.test.js" }
+        },
+        {
+          "subcommand": "read-ceiling-chunk",
+          "launcher": "node-hook",
+          "script": "PreToolUse/read-ceiling-chunk.js",
+          "testSuite": { "file": "read-ceiling-chunk.test.js" }
+        },
+        {
+          "subcommand": "structured-output-unwrap",
+          "launcher": "node-hook",
+          "script": "PreToolUse/structured-output-unwrap.js",
+          "testSuite": { "file": "structured-output-unwrap.test.js" }
+        },
+        {
+          "subcommand": "canonical-worktree-route-guard",
+          "launcher": "node-hook",
+          "script": "PreToolUse/canonical-worktree-route-guard.js",
+          "testSuite": { "file": "canonical-worktree-route-guard.test.js" }
+        },
+        {
+          "subcommand": "settings-guard",
+          "launcher": "node-hook",
+          "script": "PreToolUse/settings-guard.js",
+          "testSuite": { "file": "settings-guard.test.js" }
+        },
+        {
+          "subcommand": "peer-loop-guard",
+          "launcher": "node-hook",
+          "script": "PreToolUse/peer-loop-guard.js",
+          "testSuite": { "file": "peer-loop-guard.test.js" }
+        },
+        {
+          "subcommand": "loop-guard",
+          "launcher": "node-hook",
+          "script": "PreToolUse/loop-guard.js",
+          "testSuite": { "file": "loop-guard.test.js" }
+        },
+        {
+          "subcommand": "auto-format",
+          "launcher": "node-hook",
+          "flagWrap": {
+            "hookId": "post:edit:format",
+            "script": "PostToolUse/auto-format.js",
+            "profiles": "standard,strict"
+          }
+        },
+        {
+          "subcommand": "auto-format-raw",
+          "launcher": "node-hook",
+          "script": "PostToolUse/auto-format.js",
+          "testSuite": { "file": "auto-format.test.js" }
+        },
+        {
+          "subcommand": "papercut-log",
+          "launcher": "node-hook",
+          "script": "PostToolUseFailure/papercut-log.js",
+          "testSuite": { "file": "papercut-log.test.js" }
+        },
+        {
+          "subcommand": "skill-mention-resolver",
+          "launcher": "node-hook",
+          "script": "UserPromptSubmit/skill-mention-resolver.js",
+          "testSuite": { "file": "skill-mention-resolver.test.js" }
+        },
+        {
+          "subcommand": "agy-guard",
+          "launcher": "agy",
+          "script": "agy/agy-guard.js",
+          "testSuite": { "file": "agy-guard.test.js" }
+        },
+        {
+          "subcommand": "agy-guard-worker",
+          "launcher": "internal"
+        },
+        {
+          "subcommand": "agy-papercut-log",
+          "launcher": "agy",
+          "script": "agy/agy-papercut-log.js"
+        },
+        {
+          "subcommand": "agy-auto-format",
+          "launcher": "agy",
+          "script": "agy/agy-auto-format.js"
+        },
+        {
+          "subcommand": "bash-all",
+          "launcher": "node-hook",
+          "entryArgs": ["bash-all"],
+          "needsNodeBin": true
+        }
+      ]
+    },
+    {
+      "id": "hov-statusline",
+      "description": "Unified Claude Code & Antigravity CLI statusline and title renderer",
+      "rootRel": "statusline-stack",
+      "entryRel": "hov-statusline.mjs",
+      "binEnvOverride": "HOV_STATUSLINE_NATIVE_BIN",
+      "versionArgs": ["--version"],
+      "versionMatch": "hov-statusline",
+      "defaultOptimization": "release",
+      "rootStrategy": "repo",
+      "routes": [
+        { "subcommand": "local-statusline", "launcher": "statusline", "script": "local-statusline.mjs" },
+        { "subcommand": "agy-statusline", "launcher": "statusline", "script": "agy-statusline.mjs" },
+        { "subcommand": "agy-title", "launcher": "statusline", "script": "agy-title.mjs" }
+      ]
+    },
+    {
+      "id": "papercut-hooks",
+      "description": "Standalone papercut plugin hook dispatcher (Read ceiling, StructuredOutput unwrap, failure capture)",
+      "rootRel": "plugins/papercut",
+      "entryRel": "hooks/papercut-hooks.js",
+      "binEnvOverride": "PAPERCUT_NATIVE_BIN",
+      "versionArgs": ["--version"],
+      "versionMatch": "papercut-hooks",
+      "defaultOptimization": "release",
+      "rootStrategy": "plugin-cache:papercut@hov",
+      "routes": [
+        { "subcommand": "read-ceiling-chunk", "launcher": "papercut", "script": "hooks/read-ceiling-chunk.js" },
+        { "subcommand": "structured-output-unwrap", "launcher": "papercut", "script": "hooks/structured-output-unwrap.js" },
+        { "subcommand": "papercut-log", "launcher": "papercut", "script": "hooks/papercut-log.js" }
+      ]
+    }
+  ]
+}

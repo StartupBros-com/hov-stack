@@ -22,6 +22,13 @@
 #     candidate paths. Sets `_HOV_NODE_BIN` on success (returns 0), else clears
 #     it (returns 1).
 #
+#   hov_native_exec <target> <root-dir> <bin-override> <fallback-script> [subcmd-and-args...]
+#     One-line zero-fork dispatch primitive for simple single- or multi-call
+#     POSIX launchers: resolves a fresh native generation via hov_native_resolve
+#     and execs it with [subcmd-and-args...]; on miss/stale/kill-switch, execs
+#     the first non-shim Node on PATH (via hov_find_node) on <fallback-script>
+#     passing through any remaining args.
+#
 # Variables prefixed `_hnd_*` and `_HOV_NATIVE_*` / `_HOV_NODE_BIN` are owned
 # by this library and reset before use so inherited env cannot steer dispatch.
 
@@ -91,4 +98,19 @@ hov_find_node() {
   fi
   set +f
   [ -n "$_HOV_NODE_BIN" ]
+}
+
+hov_native_exec() {
+  _hnd_exec_target=$1
+  _hnd_exec_root=$2
+  _hnd_exec_override=$3
+  _hnd_exec_script=$4
+  shift 4
+  if hov_native_resolve "$_hnd_exec_target" "$_hnd_exec_root" "$_hnd_exec_override"; then
+    exec "$_HOV_NATIVE_EXE" "$@"
+  fi
+  if hov_find_node; then
+    exec "$_HOV_NODE_BIN" "$_hnd_exec_script" "$@"
+  fi
+  exec node "$_hnd_exec_script" "$@"
 }

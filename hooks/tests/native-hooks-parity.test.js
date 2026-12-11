@@ -523,6 +523,7 @@ test('build-native-hooks.mjs: atomic generations prevent cross-checkout mixup an
       fs.copyFileSync(MULTI_BUILD_SCRIPT, path.join(root, 'scripts', 'build-native.mjs'));
       fs.mkdirSync(path.join(root, 'lib'), { recursive: true });
       fs.copyFileSync(TARGETS_LIB, path.join(root, 'lib', 'native-targets.js'));
+      fs.cpSync(path.join(REPO_ROOT, 'lib', 'native'), path.join(root, 'lib', 'native'), { recursive: true });
       fs.mkdirSync(path.join(root, 'hooks', 'lib'), { recursive: true });
       fs.copyFileSync(
         path.join(HOOKS_DIR, 'lib', 'native-hooks-manifest.js'),
@@ -1885,6 +1886,74 @@ test('compiled papercut-hooks: byte-for-byte parity across Read ceiling, Structu
     assert.strictEqual(fs.existsSync(nodeLog), true, 'run-hook.sh HOV_NATIVE_HOOKS=0 must start node');
     assert.strictEqual(e2eNat.status, e2eNode.status);
     assert.strictEqual(e2eNat.stdout, e2eNode.stdout);
+  } finally {
+    rmTmp(base);
+  }
+});
+
+test('node-hook direct PreToolUse/git-guard.js (Codex path) hits native git-guard-raw with 0 Node starts and exact parity', {
+  skip: !NATIVE_BIN ? 'set HOV_NATIVE_TEST_BIN to run compiled parity tests' : false,
+}, () => {
+  const base = mkTmp('node-hook-direct-git-guard-');
+  try {
+    const binDir = path.join(base, 'bin');
+    const genDir = path.join(binDir, '.hov-hooks.gen-codex');
+    fs.mkdirSync(genDir, { recursive: true });
+    const binCopy = path.join(genDir, 'hov-hooks');
+    fs.copyFileSync(NATIVE_BIN, binCopy);
+    fs.chmodSync(binCopy, 0o755);
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(binCopy, future, future);
+    fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(HOOKS_DIR)}\n`);
+    fs.writeFileSync(path.join(genDir, 'files'), `${manifest.NATIVE_HOOK_SOURCES.join('\n')}\n`);
+    fs.writeFileSync(path.join(binDir, 'hov-hooks.current'), `${genDir}\n`);
+
+    const wrapNodeDir = path.join(base, 'wrap-node');
+    fs.mkdirSync(wrapNodeDir, { recursive: true });
+    const nodeLog = path.join(base, 'node-hits.log');
+    fs.writeFileSync(
+      path.join(wrapNodeDir, 'node'),
+      `#!/bin/sh\necho hit >> ${JSON.stringify(nodeLog)}\nexec ${JSON.stringify(REAL_NODE)} "$@"\n`,
+      { mode: 0o755 },
+    );
+
+    const gitGuardJs = path.join(HOOKS_DIR, 'PreToolUse', 'git-guard.js');
+    const envBase = buildEnv({
+      HOME: base,
+      HOV_NATIVE_BIN_DIR: binDir,
+      PATH: `${wrapNodeDir}:/usr/bin:/bin`,
+      SCRIPTC_DEFERRED_REPORT: 'all',
+    });
+
+    const cases = [
+      ['allow', JSON.stringify({ tool_name: 'Bash', cwd: base, tool_input: { command: 'git status' } })],
+      ['deny-add-all', JSON.stringify({ tool_name: 'Bash', cwd: base, tool_input: { command: 'git add -A' } })],
+      ['deny-force-push', JSON.stringify({ tool_name: 'Bash', cwd: base, tool_input: { command: 'git push --force origin feat' } })],
+    ];
+
+    for (const [label, payload] of cases) {
+      try { fs.unlinkSync(nodeLog); } catch { /* absent */ }
+      const rNat = spawnSync('/bin/sh', [LAUNCHER, gitGuardJs], { env: envBase, input: payload, encoding: 'utf8' });
+      assert.strictEqual(fs.existsSync(nodeLog), false, `${label}: native path must not start node`);
+
+      const rNode = spawnSync('/bin/sh', [LAUNCHER, gitGuardJs], {
+        env: { ...envBase, HOV_NATIVE_HOOKS: '0' },
+        input: payload,
+        encoding: 'utf8',
+      });
+      assert.strictEqual(fs.existsSync(nodeLog), true, `${label}: fallback path must start node`);
+      assert.strictEqual(rNat.status, rNode.status, `${label}: status mismatch`);
+      assert.strictEqual(rNat.stdout, rNode.stdout, `${label}: stdout mismatch`);
+      assert.strictEqual(rNat.stderr, rNode.stderr, `${label}: stderr mismatch`);
+      if (label.startsWith('deny')) {
+        assert.match(rNat.stdout, /"permissionDecision":"deny"/, `${label}: expected deny decision`);
+      }
+    }
+
+    // Closed fd 0 must fail open cleanly.
+    const rClosed = runClosedFd0(['/bin/sh', LAUNCHER, gitGuardJs], envBase);
+    assert.strictEqual(rClosed.status, 0, rClosed.stderr);
+    assert.strictEqual(rClosed.stdout, '');
   } finally {
     rmTmp(base);
   }
