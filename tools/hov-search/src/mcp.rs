@@ -302,6 +302,20 @@ fn dispatch_op(engine: &mut SearchEngine, op: &str, args: &Value) -> Result<Valu
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 or_retry: args.get("or_retry").and_then(|v| v.as_bool()).unwrap_or(true),
+                embed_endpoint: args
+                    .get("embed_endpoint")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                embed_model: args
+                    .get("embed_model")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                embed_provider: args
+                    .get("embed_provider")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                rrf_k: args.get("rrf_k").and_then(|v| v.as_f64()),
+                sem_weight: args.get("sem_weight").and_then(|v| v.as_f64()),
                 ..SearchRequest::default()
             };
             if let Some(days) = args.get("days").and_then(|v| v.as_i64()) {

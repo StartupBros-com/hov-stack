@@ -228,10 +228,12 @@ pub fn run_doctor(index_dir: &Path, archive_dir: &Path) -> DoctorReport {
             name: "card_vectors".to_string(),
             status: if coverage < 90.0 { "warn" } else { "ok" }.to_string(),
             detail: format!(
-                "present: {} vectors (dim={}, model={}, {mb:.1} MiB, {coverage:.1}% of file_cards); embed_endpoint={}",
+                "present: {} vectors (provider={}, model={}, dim={}, instructed={}, {mb:.1} MiB, {coverage:.1}% of file_cards); embed_endpoint={}",
                 vinfo.count,
-                vinfo.dim,
+                vinfo.provider.as_deref().unwrap_or("?"),
                 vinfo.model.as_deref().unwrap_or("?"),
+                vinfo.dim,
+                vinfo.has_query_prefix,
                 if endpoint.is_some() { "configured" } else { "unset" }
             ),
             remediation: if coverage < 90.0 {

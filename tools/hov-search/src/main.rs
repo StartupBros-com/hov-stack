@@ -18,11 +18,12 @@ use clap::{Parser, Subcommand};
 
 use crate::db::{default_archive_dir, default_index_dir, format_utc_ts, parse_time_arg};
 use crate::engine::{
-    resolve_embed_api_key, resolve_embed_endpoint, SearchEngine, SearchRequest, SessionsRequest,
-    ShowResponse,
+    resolve_embed_api_key, resolve_embed_endpoint, EmbedRequest, SearchEngine, SearchRequest,
+    SessionsRequest, ShowResponse,
 };
 use crate::index::upper_ops_only;
 use crate::query_parser::explain_query;
+use crate::vectors::EmbedProvider;
 
 #[derive(Parser)]
 #[command(
@@ -43,103 +44,118 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(clap::Args)]
+struct SearchArgs {
+    /// Search query (supports phrases "...", AND/OR/NOT, prefix wildcards auth*)
+    #[arg(required = true, num_args = 1..)]
+    query: Vec<String>,
+
+    #[arg(short = 'n', long, default_value_t = 10)]
+    limit: usize,
+
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+
+    #[arg(long, default_value = "session", value_parser = ["session", "file", "doc"])]
+    group_by: String,
+
+    #[arg(long, default_value = "best-file", value_parser = ["best-file", "baseline"])]
+    session_order: String,
+
+    /// Filter by originating agent (repeatable: claude, codex, antigravity, cursor, pi, factory, grok, opencode)
+    #[arg(short = 'a', long = "agent")]
+    agents: Vec<String>,
+
+    /// Filter by workspace path substring (repeatable)
+    #[arg(short = 'w', long = "workspace")]
+    workspaces: Vec<String>,
+
+    /// Lower time bound (YYYY-MM-DD, ISO-8601, 7d, 24h, today, yesterday)
+    #[arg(long)]
+    since: Option<String>,
+
+    /// Upper time bound (YYYY-MM-DD, ISO-8601, now, today, yesterday)
+    #[arg(long)]
+    until: Option<String>,
+
+    /// Restrict to last N days
+    #[arg(long)]
+    days: Option<i64>,
+
+    #[arg(long)]
+    today: bool,
+
+    #[arg(long)]
+    yesterday: bool,
+
+    #[arg(long)]
+    week: bool,
+
+    /// Exclude a specific session id (repeatable)
+    #[arg(long = "exclude-session")]
+    exclude_sessions: Vec<String>,
+
+    /// Keep own session search echoes (suppressed by default)
+    #[arg(long)]
+    keep_own_session: bool,
+
+    /// Include cross-session search echoes (suppressed globally by default)
+    #[arg(long)]
+    include_echoes: bool,
+
+    /// Field preset ('minimal', 'summary') or comma-separated list
+    #[arg(long)]
+    fields: Option<String>,
+
+    /// Enable card-vector hybrid RRF search when cards.vec + embed endpoint are available
+    #[arg(long)]
+    hybrid: bool,
+
+    /// Run semantic card-vector search only (requires cards.vec + embed endpoint)
+    #[arg(long)]
+    semantic: bool,
+
+    /// Disable file_cards BM25F fusion
+    #[arg(long)]
+    no_cards: bool,
+
+    /// Disable automatic OR-retry when an AND query returns 0 hits
+    #[arg(long)]
+    no_or_retry: bool,
+
+    /// Disable secret redaction (NOT recommended for agent prompts)
+    #[arg(long)]
+    no_redact: bool,
+
+    /// Override embedding endpoint URL
+    #[arg(long)]
+    embed_endpoint: Option<String>,
+
+    /// Override embedding model name
+    #[arg(long)]
+    embed_model: Option<String>,
+
+    /// Override embedding provider ('openai' or 'gemini'; auto-detected from cards.vec)
+    #[arg(long, value_parser = ["openai", "gemini"])]
+    embed_provider: Option<String>,
+
+    /// Override RRF fusion k constant (default: 30.0 or $HOV_RRF_K)
+    #[arg(long)]
+    rrf_k: Option<f64>,
+
+    /// Override semantic RRF weight relative to lexical 1.0 (default: 0.35 or $HOV_SEM_WEIGHT)
+    #[arg(long)]
+    sem_weight: Option<f64>,
+
+    /// Emit structured JSON output
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Search past coding-agent sessions (Tantivy proximity + file cards + optional hybrid vectors)
-    Search {
-        /// Search query (supports phrases "...", AND/OR/NOT, prefix wildcards auth*)
-        #[arg(required = true, num_args = 1..)]
-        query: Vec<String>,
-
-        #[arg(short = 'n', long, default_value_t = 10)]
-        limit: usize,
-
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-
-        #[arg(long, default_value = "session", value_parser = ["session", "file", "doc"])]
-        group_by: String,
-
-        #[arg(long, default_value = "best-file", value_parser = ["best-file", "baseline"])]
-        session_order: String,
-
-        /// Filter by originating agent (repeatable: claude, codex, antigravity, cursor, pi, factory, grok, opencode)
-        #[arg(short = 'a', long = "agent")]
-        agents: Vec<String>,
-
-        /// Filter by workspace path substring (repeatable)
-        #[arg(short = 'w', long = "workspace")]
-        workspaces: Vec<String>,
-
-        /// Lower time bound (YYYY-MM-DD, ISO-8601, 7d, 24h, today, yesterday)
-        #[arg(long)]
-        since: Option<String>,
-
-        /// Upper time bound (YYYY-MM-DD, ISO-8601, now, today, yesterday)
-        #[arg(long)]
-        until: Option<String>,
-
-        /// Restrict to last N days
-        #[arg(long)]
-        days: Option<i64>,
-
-        #[arg(long)]
-        today: bool,
-
-        #[arg(long)]
-        yesterday: bool,
-
-        #[arg(long)]
-        week: bool,
-
-        /// Exclude a specific session id (repeatable)
-        #[arg(long = "exclude-session")]
-        exclude_sessions: Vec<String>,
-
-        /// Keep own session search echoes (suppressed by default)
-        #[arg(long)]
-        keep_own_session: bool,
-
-        /// Include cross-session search echoes (suppressed globally by default)
-        #[arg(long)]
-        include_echoes: bool,
-
-        /// Field preset ('minimal', 'summary') or comma-separated list
-        #[arg(long)]
-        fields: Option<String>,
-
-        /// Enable card-vector hybrid RRF search when cards.vec + embed endpoint are available
-        #[arg(long)]
-        hybrid: bool,
-
-        /// Run semantic card-vector search only (requires cards.vec + embed endpoint)
-        #[arg(long)]
-        semantic: bool,
-
-        /// Disable file_cards BM25F fusion
-        #[arg(long)]
-        no_cards: bool,
-
-        /// Disable automatic OR-retry when an AND query returns 0 hits
-        #[arg(long)]
-        no_or_retry: bool,
-
-        /// Disable secret redaction (NOT recommended for agent prompts)
-        #[arg(long)]
-        no_redact: bool,
-
-        /// Override OpenAI-compatible embedding endpoint URL
-        #[arg(long)]
-        embed_endpoint: Option<String>,
-
-        /// Override embedding model name
-        #[arg(long)]
-        embed_model: Option<String>,
-
-        /// Emit structured JSON output
-        #[arg(long)]
-        json: bool,
-    },
+    Search(Box<SearchArgs>),
 
     /// Inspect transcript lines around a hit reference (<file>:<line>, <file>, or <session_id>)
     Show {
@@ -253,16 +269,36 @@ enum Commands {
 
     /// Incrementally build or update compact int8 card vectors (`cards.vec`)
     Embed {
-        /// OpenAI-compatible `/v1/embeddings` endpoint (or $HOV_EMBED_ENDPOINT / $CASS_VEC_ENDPOINT)
+        /// Provider ('openai' or 'gemini'; auto-detected from endpoint/model)
+        #[arg(long, value_parser = ["openai", "gemini"])]
+        provider: Option<String>,
+
+        /// Embedding endpoint URL (for OpenAI-compatible servers, or $HOV_EMBED_ENDPOINT; optional for Gemini)
         #[arg(long)]
         endpoint: Option<String>,
 
-        /// Embedding model name (or $HOV_EMBED_MODEL)
+        /// Embedding model name (or $HOV_EMBED_MODEL; e.g. local-embed, gemini-embedding-2)
         #[arg(long)]
         model: Option<String>,
 
+        /// Output vector dimension (Matryoshka truncation for Gemini; defaults to 1024 on Gemini)
+        #[arg(long)]
+        dim: Option<usize>,
+
+        /// Custom query instruction prefix stored in cards.vec (OpenAI models default to coding-agent retrieval instruction)
+        #[arg(long)]
+        query_prefix: Option<String>,
+
+        /// Store empty query prefix (disable automatic Instruct: prefix for OpenAI-compatible models)
+        #[arg(long)]
+        no_query_prefix: bool,
+
         #[arg(long, default_value_t = 64)]
         batch_size: usize,
+
+        /// Delay in milliseconds between API batches to respect provider rate limits (default: 0 for OpenAI, 1100 for Gemini)
+        #[arg(long)]
+        pace_ms: Option<u64>,
 
         /// Optional cap on total cards to process (useful for smoke tests)
         #[arg(long)]
@@ -530,33 +566,37 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
             }
             Ok(if report.overall == "error" { 1 } else { 0 })
         }
-        Commands::Search {
-            query,
-            limit,
-            offset,
-            group_by,
-            session_order,
-            agents,
-            workspaces,
-            since,
-            until,
-            days,
-            today,
-            yesterday,
-            week,
-            exclude_sessions,
-            keep_own_session,
-            include_echoes,
-            fields,
-            hybrid,
-            semantic,
-            no_cards,
-            no_or_retry,
-            no_redact,
-            embed_endpoint,
-            embed_model,
-            json,
-        } => {
+        Commands::Search(args) => {
+            let SearchArgs {
+                query,
+                limit,
+                offset,
+                group_by,
+                session_order,
+                agents,
+                workspaces,
+                since,
+                until,
+                days,
+                today,
+                yesterday,
+                week,
+                exclude_sessions,
+                keep_own_session,
+                include_echoes,
+                fields,
+                hybrid,
+                semantic,
+                no_cards,
+                no_or_retry,
+                no_redact,
+                embed_endpoint,
+                embed_model,
+                embed_provider,
+                rrf_k,
+                sem_weight,
+                json,
+            } = *args;
             let (since_ts, until_ts) =
                 resolve_bounds(since.as_deref(), until.as_deref(), days, today, yesterday, week)?;
             let mut engine = SearchEngine::open(index_dir, archive_dir)?;
@@ -582,6 +622,9 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
                 embed_endpoint,
                 embed_model,
                 embed_api_key: None,
+                embed_provider,
+                rrf_k,
+                sem_weight,
             };
             let resp = engine.search(&req)?;
             if json {
@@ -817,10 +860,12 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
                 );
                 if rep.vectors.present {
                     println!(
-                        "  vectors: {} cards (dim={}, model={}, {})",
+                        "  vectors: {} cards (provider={}, model={}, dim={}, instructed={}, {})",
                         rep.vectors.count,
-                        rep.vectors.dim,
+                        rep.vectors.provider.as_deref().unwrap_or("?"),
                         rep.vectors.model.as_deref().unwrap_or("?"),
+                        rep.vectors.dim,
+                        rep.vectors.has_query_prefix,
                         format_bytes(rep.vectors.bytes_on_disk)
                     );
                 } else {
@@ -840,22 +885,51 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
             Ok(0)
         }
         Commands::Embed {
+            provider,
             endpoint,
             model,
+            dim,
+            query_prefix,
+            no_query_prefix,
             batch_size,
+            pace_ms,
             max_cards,
             json,
         } => {
-            let ep = resolve_embed_endpoint(endpoint.as_deref()).ok_or_else(|| {
-                "missing embedding endpoint: pass --endpoint or set HOV_EMBED_ENDPOINT / CASS_VEC_ENDPOINT"
-                    .to_string()
-            })?;
+            let resolved_ep = resolve_embed_endpoint(endpoint.as_deref());
             let mdl = model
                 .or_else(|| env::var("HOV_EMBED_MODEL").ok())
-                .unwrap_or_else(|| "Qwen/Qwen3-Embedding-4B".to_string());
-            let api_key = resolve_embed_api_key(None);
+                .unwrap_or_else(|| {
+                    if provider.as_deref() == Some("gemini") {
+                        "gemini-embedding-2".to_string()
+                    } else {
+                        "local-embed".to_string()
+                    }
+                });
+            let prov = EmbedProvider::detect(
+                provider.as_deref(),
+                resolved_ep.as_deref().unwrap_or(""),
+                &mdl,
+            );
+            let api_key = resolve_embed_api_key(prov, None);
+            let qpref = if no_query_prefix {
+                Some("")
+            } else {
+                query_prefix.as_deref()
+            };
+            let pace = pace_ms.unwrap_or(if prov == EmbedProvider::Gemini { 1100 } else { 0 });
             let mut engine = SearchEngine::open(index_dir, archive_dir)?;
-            let rep = engine.embed_cards(&ep, &mdl, api_key.as_deref(), batch_size, max_cards)?;
+            let rep = engine.embed_cards(&EmbedRequest {
+                provider: Some(prov.as_str()),
+                endpoint: resolved_ep.as_deref(),
+                model: &mdl,
+                api_key: api_key.as_deref(),
+                output_dim: dim,
+                query_prefix: qpref,
+                batch_size,
+                pace_ms: pace,
+                max_cards,
+            })?;
             if json {
                 println!(
                     "{}",
@@ -863,8 +937,11 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
                 );
             } else {
                 println!(
-                    "Embedded {} cards (reused {}, new {}, skipped empty {}) -> {} ({}, {:.1}s)",
+                    "Embedded {} cards [provider={}, model={}, dim={}] (reused {}, new {}, skipped empty {}) -> {} ({}, {:.1}s)",
                     rep.total_cards,
+                    rep.provider,
+                    rep.model,
+                    rep.dim,
                     rep.reused,
                     rep.newly_embedded,
                     rep.skipped_empty,
