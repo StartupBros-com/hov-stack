@@ -11,7 +11,7 @@ It is off unless a host turns it on. Code: `hooks/lib/outside-read.js`, started 
    - every message the operator typed, word for word;
    - the most recent 60,000 characters of what the session wrote and ran, with tool output and the session's own summaries left out;
    - its own newest six notes on the session, so each note adds something. Every read starts blank, and without them one session was asked about the same gap in six notes in ninety minutes.
-3. In one request on the host's default model, it writes at most 150 words in the operator's first person: the outcome the operator wants (quoted), what the session spent the stretch on, the gap between the two or "on course", and one question. The question looks past the task list to the problem (something the work takes as settled, or never mentions, that could matter more than everything it is adjusting) and is worded so the session answers it by going to look or by a few minutes' try.
+3. In one request on the configured `model` (or the host's default model when `model` is unset), it writes at most 150 words in the operator's first person: the outcome the operator wants (quoted), what the session spent the stretch on, the gap between the two or "on course", and one question. The question looks past the task list to the problem (something the work takes as settled, or never mentions, that could matter more than everything it is adjusting) and is worded so the session answers it by going to look or by a few minutes' try.
 4. The hook also adds one line to the compaction instructions, so the summary opens by naming the note. The next window opens the note before it resumes. The note's last line tells it the question is its next step: go and look, or make a few minutes' try, then say what it looked at, what it found, and what that changes in the step it was about to take.
 5. The reader ends its answer with one line for the script, not for the session: `State: on course`, `State: new gap` or `State: same gap, N earlier notes`. The script takes the line off before it writes the note and keeps it as the session's state, which the status line draws.
 
@@ -42,6 +42,7 @@ Put `outside-read.json` in the host overlay (`$HOV_STACK_OVERLAY`, else `${XDG_C
 | Key | Meaning |
 | --- | --- |
 | `enabled` | `true` turns reads on. Anything else, or no file, leaves the hook exactly as it was. |
+| `model` | Optional. Model alias, model ID, or router profile ID passed to `claude -p --bare` via `--model` (e.g. `sonnet`, `opus`, or a cross-family router lane). Trimmed, non-empty, at most 128 characters, with no leading `-`, whitespace, or control characters; absent or invalid values omit `--model` and keep the host default. |
 | `skip_path_contains` | A session is never read when its working folder or its transcript path contains one of these strings. |
 | `drop_agent_lines_matching` | Case-insensitive patterns. A matching line of the session's own text never reaches the reader. |
 | `drop_operator_messages_matching` | Case-insensitive patterns. A matching operator message never reaches the reader. Default: `password`, `passphrase`. |
@@ -69,7 +70,7 @@ The hook fires more often than the session compacts. A session's helpers compact
 ## Limits
 
 - Email addresses are replaced with `[address]`. Nothing else is redacted beyond the host's own patterns.
-- The read goes to whatever model the host's default route serves. That can be a different provider from the one the session itself runs on, so the operator's messages, the session's recent record and the reader's earlier notes go there too.
+- When `model` is unset, the read goes to whatever model the host's default route serves; setting `model` pins an explicit reviewer (for example, a fast cross-family frontier model so adapter-only or slow local defaults never receive tool-less reads). That can be a different provider from the one the session itself runs on, so the operator's messages, the session's recent record and the reader's earlier notes go there too.
 - A read takes one to three minutes and an automatic compaction can finish in under a second. The summary line tells the session to look again over its next few steps; a note that arrives after that is not opened. `reads.log` shows when each read started and ended, to compare with when the session resumed.
 - A helper's compaction and a session nobody typed to get no read.
 - The note catches drift a session would agree with once asked. It does not out-argue a session that has already heard the question from its operator and said no.
