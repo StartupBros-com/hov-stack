@@ -6,21 +6,23 @@
  * Usage:
  *   node scripts/run-native-hook-suites.mjs <path-to-hov-hooks-binary>
  *
- * Redirects `hooks/tests/lib/harness.js`'s `spawnNode()` via `HOV_NATIVE_DISPATCH_MAP`
- * so every black-box subprocess test in every covered suite exercises the native binary.
- * Excludes only `whatsapp-guard.test.js`'s Node-internals preload probe
- * (`NODE_OPTIONS=--require` inspecting `process.moduleLoadList`), which is
- * inapplicable to a compiled native binary and is explicitly reported.
+ * Derives both the `HOV_NATIVE_DISPATCH_MAP` and the covered test-suite list
+ * directly from `lib/native/targets.json` (single source of truth, #1256), so
+ * adding a compiled hook route updates the native test matrix automatically.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const TESTS_DIR = path.join(REPO_ROOT, 'hooks', 'tests');
+
+const require = createRequire(import.meta.url);
+const { loadManifest } = require(path.join(REPO_ROOT, 'lib', 'native', 'manifest.js'));
 
 const binArg = process.argv[2] || process.env.HOV_NATIVE_TEST_BIN || '';
 if (!binArg || !fs.existsSync(binArg)) {
@@ -29,57 +31,19 @@ if (!binArg || !fs.existsSync(binArg)) {
 }
 const binPath = path.resolve(binArg);
 
-const dispatchMap = {
-  'PreToolUse/grep-cost-guard.js': [binPath, 'grep-cost-guard'],
-  'PreToolUse/git-guard.js': [binPath, 'git-guard-raw'],
-  'PreToolUse/heavy-job-admission.js': [binPath, 'heavy-job-admission'],
-  'PreToolUse/whatsapp-guard.js': [binPath, 'whatsapp-guard'],
-  'PreToolUse/discord-write-guard.js': [binPath, 'discord-write-guard'],
-  'PreToolUse/resend-write-guard.js': [binPath, 'resend-write-guard'],
-  'PreToolUse/shape-rewrite.js': [binPath, 'shape-rewrite'],
-  'PreToolUse/runner-guard.js': [binPath, 'runner-guard'],
-  'PreToolUse/pgrep-self-match-guard.js': [binPath, 'pgrep-self-match-guard'],
-  'PreToolUse/read-ceiling-chunk.js': [binPath, 'read-ceiling-chunk'],
-  'PreToolUse/structured-output-unwrap.js': [binPath, 'structured-output-unwrap'],
-  'PreToolUse/canonical-worktree-route-guard.js': [binPath, 'canonical-worktree-route-guard'],
-  'PreToolUse/settings-guard.js': [binPath, 'settings-guard'],
-  'PreToolUse/peer-loop-guard.js': [binPath, 'peer-loop-guard'],
-  'PreToolUse/loop-guard.js': [binPath, 'loop-guard'],
-  'PostToolUse/auto-format.js': [binPath, 'auto-format-raw'],
-  'PostToolUseFailure/papercut-log.js': [binPath, 'papercut-log'],
-  'UserPromptSubmit/skill-mention-resolver.js': [binPath, 'skill-mention-resolver'],
-  'agy/agy-guard.js': [binPath, 'agy-guard'],
-  'agy/agy-papercut-log.js': [binPath, 'agy-papercut-log'],
-  'agy/agy-auto-format.js': [binPath, 'agy-auto-format'],
-};
+const manifest = loadManifest();
+const hovHooksTarget = manifest.getTarget('hov-hooks');
 
-const suites = [
-  { file: 'grep-cost-guard.test.js' },
-  { file: 'git-guard.test.js' },
-  { file: 'heavy-job-admission.test.js' },
-  {
-    file: 'whatsapp-guard.test.js',
-    // Explicitly skip only the Node-internals `--require` preload probe; every
-    // behavioral whatsapp-guard test (21/21) still runs against the native binary.
-    extraArgs: ['--test-skip-pattern=^node:crypto loads only when the wacli executable is hashed$'],
-    note: 'excluded 1 Node-internals NODE_OPTIONS=--require preload probe',
-  },
-  { file: 'discord-write-guard.test.js' },
-  { file: 'resend-write-guard.test.js' },
-  { file: 'shape-rewrite.test.js' },
-  { file: 'runner-guard.test.js' },
-  { file: 'pgrep-self-match-guard.test.js' },
-  { file: 'read-ceiling-chunk.test.js' },
-  { file: 'structured-output-unwrap.test.js' },
-  { file: 'canonical-worktree-route-guard.test.js' },
-  { file: 'settings-guard.test.js' },
-  { file: 'peer-loop-guard.test.js' },
-  { file: 'loop-guard.test.js' },
-  { file: 'auto-format.test.js' },
-  { file: 'papercut-log.test.js' },
-  { file: 'skill-mention-resolver.test.js' },
-  { file: 'agy-guard.test.js' },
-];
+const dispatchMap = {};
+const suites = [];
+for (const route of hovHooksTarget.routes) {
+  if (route.script) {
+    dispatchMap[route.script] = [binPath, route.subcommand];
+  }
+  if (route.testSuite && route.testSuite.file) {
+    suites.push(route.testSuite);
+  }
+}
 
 const sandbox = fs.mkdtempSync(path.join('/tmp', 'hov-native-suites-'));
 const seamDir = path.join(sandbox, 'seam');

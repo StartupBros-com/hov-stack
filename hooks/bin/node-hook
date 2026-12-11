@@ -245,10 +245,16 @@ _hn_try_native() {
       ;;
     */PreToolUse/grep-cost-guard.js)
       [ $# -eq 1 ] && _hn_nsub=grep-cost-guard && _hn_ndir=${1%/PreToolUse/grep-cost-guard.js} ;;
+    */PreToolUse/git-guard.js)
+      [ $# -eq 1 ] && _hn_nsub=git-guard-raw && _hn_ndir=${1%/PreToolUse/git-guard.js} ;;
     */PreToolUse/heavy-job-admission.js)
       [ $# -eq 1 ] && _hn_nsub=heavy-job-admission && _hn_ndir=${1%/PreToolUse/heavy-job-admission.js} ;;
     */PreToolUse/whatsapp-guard.js)
       [ $# -eq 1 ] && _hn_nsub=whatsapp-guard && _hn_ndir=${1%/PreToolUse/whatsapp-guard.js} ;;
+    */PreToolUse/discord-write-guard.js)
+      [ $# -eq 1 ] && _hn_nsub=discord-write-guard && _hn_ndir=${1%/PreToolUse/discord-write-guard.js} ;;
+    */PreToolUse/resend-write-guard.js)
+      [ $# -eq 1 ] && _hn_nsub=resend-write-guard && _hn_ndir=${1%/PreToolUse/resend-write-guard.js} ;;
     */PreToolUse/shape-rewrite.js)
       [ $# -eq 1 ] && _hn_nsub=shape-rewrite && _hn_ndir=${1%/PreToolUse/shape-rewrite.js} ;;
     */PreToolUse/runner-guard.js)
@@ -267,6 +273,8 @@ _hn_try_native() {
       [ $# -eq 1 ] && _hn_nsub=peer-loop-guard && _hn_ndir=${1%/PreToolUse/peer-loop-guard.js} ;;
     */PreToolUse/loop-guard.js)
       [ $# -eq 1 ] && _hn_nsub=loop-guard && _hn_ndir=${1%/PreToolUse/loop-guard.js} ;;
+    */PostToolUse/auto-format.js)
+      [ $# -eq 1 ] && _hn_nsub=auto-format-raw && _hn_ndir=${1%/PostToolUse/auto-format.js} ;;
     */PostToolUseFailure/papercut-log.js)
       [ $# -eq 1 ] && _hn_nsub=papercut-log && _hn_ndir=${1%/PostToolUseFailure/papercut-log.js} ;;
     */UserPromptSubmit/skill-mention-resolver.js)
