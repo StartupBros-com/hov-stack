@@ -175,6 +175,8 @@
 #                       and names taken by pack/default/retired skills, synced, plugins,
 #                       mods or an earlier accepted entry. --check names a missing link,
 #                       a shared bare name, a turned-off plugin and one Claude Code does not list.
+#        omp/models.yml linked as ~/.omp/agent/models.yml (omp's HoV Router lane) when omp
+#                       is set up; omp/overlay.yml and the rest of omp/ are read by bin/hov-omp.
 #   5. With Claude Code 2.1.76 or later on PATH (older releases refuse the hov manifest),
 #      adds the hov marketplace and installs the plugins lib/default-plugins.txt names.
 #      Then it turns on auto-update for the hov marketplace when settings.json is setup's
@@ -190,7 +192,8 @@
 #   6. Never reads or writes memory, projects/, credentials, or anything outside the config
 #      dir, ~/.hov-stack-backups, ~/.local (dcg and the data commands' links in ~/.local/bin;
 #      with --update or agy also records under ~/.local/state/hov-stack and gh, uv,
-#      cass and jsm in ~/.local/bin), ~/.gemini (only when agy is on PATH) and this
+#      cass and jsm in ~/.local/bin), ~/.gemini (only when agy is on PATH), links in
+#      ~/.omp/agent and ~/.local/bin/hov-omp (only when omp 19.4.10 or later is on PATH) and this
 #      checkout (its git state, with --update, and with --adopt in a shallow checkout),
 #      apart from reading the overlay. No sudo.
 #      Only dcg's download and the claude plugin commands use the network; with --update
@@ -1403,6 +1406,37 @@ agy_row() {  # agy_row run|check
   row agy "$state" "$agy_text"
 }
 
+# omp (Oh My Pi) setup: silent unless omp is on PATH; below omp/OMP_VERSION's minimum it prints the
+# update command and skips (exit 3 from omp/link.sh). Links only, never copies (omp/link.sh).
+omp_run() {  # omp_run check|install
+  local output rc=0
+  omp_text=
+  command -v omp >/dev/null 2>&1 && [ -f "$HOV_STACK/omp/link.sh" ] || return 0
+  if overlay_usable; then
+    output=$(OMP_OVERLAY_DIR="$OVERLAY/omp" bash "$HOV_STACK/omp/link.sh" "$1" 2>&1) || rc=$?
+  else
+    output=$(bash "$HOV_STACK/omp/link.sh" "$1" 2>&1) || rc=$?
+  fi
+  if [ "$1" = install ] && [ -n "$output" ]; then
+    printf '%s\n' "$output" | sed '$d' | sed 's/^/  omp: /'
+  fi
+  omp_text=$(printf '%s\n' "$output" | tail -n 1)
+  [ -n "$omp_text" ] || omp_text="omp/link.sh $1 printed nothing (exit $rc)"
+  return "$rc"
+}
+
+omp_row() {  # omp_row run|check
+  local mode=install rc=0
+  [ "$1" = check ] && mode=check
+  command -v omp >/dev/null 2>&1 && [ -f "$HOV_STACK/omp/link.sh" ] || return 0
+  omp_run "$mode" || rc=$?
+  case "$rc" in
+    0) row omp ok "$omp_text" ;;
+    3) urow omp skipped "$omp_text" ;;
+    *) if [ "$mode" = check ]; then row omp missing "$omp_text"; else row omp failed "$omp_text"; fi ;;
+  esac
+}
+
 # --adopt (#650): give a settings.json setup has no record of creating the record it would have
 # had, on its owner's yes, so later runs merge into it. That record is the seed setup most likely
 # wrote: the nearest of those this checkout's history gives. Each
@@ -2046,6 +2080,13 @@ sync_main() {
       text="$text; agy config updated"
     fi
   fi
+  omp_refresh_failed=0 omp_rc=0
+  omp_run install || omp_rc=$?
+  case "$omp_rc" in
+    0) case "$omp_text" in *"linked now:"*) text="$text; omp links updated" ;; esac ;;
+    3) ;;
+    *) omp_refresh_failed=1; text="$text; omp link warning: $omp_text" ;;
+  esac
   [ "$sync_kept" = 0 ] || text="$text; $sync_kept path(s) left alone"
   if [ "$moved" = 1 ]; then
     n=$(git_in rev-list --count "$from..$to" 2>/dev/null) || n="?"
@@ -2062,7 +2103,7 @@ sync_main() {
   [ -z "$sync_merge_warn" ] || text="$text; the merge left something for you: $sync_merge_warn"
   # 6. Result.
   if [ "$moved" = 1 ]; then
-    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ] || [ "$agy_refresh_failed" = 1 ]; then sync_finish warning "$mv_text; $text"
+    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ] || [ "$agy_refresh_failed" = 1 ] || [ "$omp_refresh_failed" = 1 ]; then sync_finish warning "$mv_text; $text"
     else sync_finish moved "$mv_text; $text"
     fi
   else
@@ -2070,7 +2111,7 @@ sync_main() {
     if [ "$pulled" = 1 ]; then text="hov-stack is up to date at ${head:0:7}; $text"
     else text="hov-stack is at ${head:0:7} (no pull); $text"
     fi
-    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ] || [ "$agy_refresh_failed" = 1 ]; then sync_finish warning "$text"
+    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ] || [ "$agy_refresh_failed" = 1 ] || [ "$omp_refresh_failed" = 1 ]; then sync_finish warning "$text"
     else sync_finish current "$text"
     fi
   fi
@@ -2169,6 +2210,7 @@ if [ "$check" = 1 ]; then
 
   instructions_row --check
   agy_row check
+  omp_row check
   printf '%s\n' "${rows[@]}"
   if [ "$not_ok" -eq 0 ]; then
     echo "hov-stack --check: every step is in place."
@@ -2501,6 +2543,7 @@ fi
 
 instructions_row
 agy_row run
+omp_row run
 role_row refresh
 echo "hov-stack: status"
 printf '%s\n' "${rows[@]}"
@@ -2526,6 +2569,10 @@ if [ "$st_dcg" = ok ]; then
 fi
 if [ "${st_agy:-}" = ok ]; then
   echo "  - Antigravity CLI (agy) rules, guards, skills and settings synced under ~/.gemini/."
+  have_any=1
+fi
+if [ "${st_omp:-}" = ok ]; then
+  echo "  - omp (Oh My Pi) reads these rules, skills and plugins in place; start it with hov-omp."
   have_any=1
 fi
 if [ "$st_plugins" = ok ]; then

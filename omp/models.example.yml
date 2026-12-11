@@ -1,0 +1,34 @@
+# Template for omp's second model lane: HoV Router (plan KTD9). Copy it to
+# <overlay>/omp/models.yml (the overlay is $HOV_STACK_OVERLAY, else ~/.config/hov-stack) and fill
+# in this host's router address and lanes. ./setup links ~/.omp/agent/models.yml to that copy,
+# the only file omp reads providers from.
+#
+# Lanes are the router's route profiles: GET /api/route-profiles on the router, or its dashboard's
+# Route lanes page. List only lanes whose provider is not Anthropic. A Claude account serves
+# Claude Code traffic only (hov-router AGENTS.md), and the exclude header below refuses one anyway.
+providers:
+  hov-router:                      # never "anthropic": that id gets omp's first-party Claude handling
+    baseUrl: http://127.0.0.1:8080 # this host's router root; omp appends /v1/messages
+    api: anthropic-messages
+    auth: apiKey                   # plain API-key requests, no Claude Code OAuth headers
+    authHeader: true               # Authorization: Bearer <key>, which the router accepts
+    apiKey: HOV_ROUTER_KEY         # read from the environment; bin/hov-omp exports it
+    headers:
+      # The router refuses a request it would serve from a Claude account, so a wrong or stale
+      # lane name fails instead of reaching one.
+      x-hov-router-exclude-providers: anthropic,anthropic-oauth
+    models:
+      # One entry per lane: id claude-bccf-route-<lane id>. Context and output sizes are set by
+      # hand, because a discovered id defaults to 128k context and 8192 output tokens.
+      - id: claude-bccf-route-example-codex-lane
+        name: Example Codex lane (hov-router)
+        reasoning: true
+        input: [text, image]
+        contextWindow: 400000
+        maxTokens: 32000
+      - id: claude-bccf-route-example-grok-lane
+        name: Example Grok lane (hov-router)
+        reasoning: true
+        input: [text, image]
+        contextWindow: 200000
+        maxTokens: 32000

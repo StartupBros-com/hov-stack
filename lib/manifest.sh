@@ -220,12 +220,13 @@ DOTFILES_HARNESS=(
 )
 
 # Top-level directories that own their own installer: agy/ has agy/sync.sh, dcg/ has
-# dcg/install.sh, and harnesses/ holds codex/skills (installed by scripts/skills-localize.sh).
-# Named here only so manifest_check can count them as covered.
+# dcg/install.sh, omp/ has omp/link.sh, and harnesses/ holds codex/skills (installed by
+# scripts/skills-localize.sh). Named here only so manifest_check can count them as covered.
 DOTFILES_TOPICS=(
   agy
   dcg
   harnesses
+  omp
   windows
 )
 
