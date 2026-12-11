@@ -32,12 +32,18 @@ const { spawn, spawnSync } = require('node:child_process');
 
 const { buildEnv, mkTmp, rmTmp } = require('./lib/harness');
 const manifest = require('../lib/native-hooks-manifest');
+const nativeTargets = require('../../lib/native-targets');
 const hovHooks = require('../bin/hov-hooks');
 const { trailingIncompleteUtf8Bytes } = require('../lib/stdin-read');
 
 const HOOKS_DIR = path.resolve(__dirname, '..');
 const REPO_ROOT = path.resolve(HOOKS_DIR, '..');
 const BUILD_SCRIPT = path.join(REPO_ROOT, 'scripts', 'build-native-hooks.mjs');
+const MULTI_BUILD_SCRIPT = path.join(REPO_ROOT, 'scripts', 'build-native.mjs');
+const TARGETS_LIB = path.join(REPO_ROOT, 'lib', 'native-targets.js');
+const DISPATCH_LIB = path.join(HOOKS_DIR, 'lib', 'native-dispatch.sh');
+const STATUSLINE_DIR = path.join(REPO_ROOT, 'statusline-stack');
+const PAPERCUT_PLUGIN_DIR = path.join(REPO_ROOT, 'plugins', 'papercut');
 const LAUNCHER = path.join(HOOKS_DIR, 'bin', 'node-hook');
 const AGY_LAUNCHER = path.join(HOOKS_DIR, 'agy', 'agy-guard.sh');
 const HOV_HOOKS_JS = path.join(HOOKS_DIR, 'bin', 'hov-hooks.js');
@@ -58,40 +64,11 @@ function runClosedFd0(argv, env) {
 // 1. Manifest closure & digest pinning
 // ---------------------------------------------------------------------------
 
-function traceLocalRequires(entryAbs) {
-  const seen = new Set();
-  const stack = [fs.realpathSync(entryAbs)];
-  const re = /\brequire\(\s*['"](\.[^'"]+)['"]\s*\)/g;
-  while (stack.length > 0) {
-    const file = stack.pop();
-    if (seen.has(file)) continue;
-    seen.add(file);
-    const src = fs.readFileSync(file, 'utf8');
-    let m;
-    while ((m = re.exec(src)) !== null) {
-      const target = m[1];
-      let resolved = path.resolve(path.dirname(file), target);
-      if (!fs.existsSync(resolved) && fs.existsSync(`${resolved}.js`)) {
-        resolved = `${resolved}.js`;
-      }
-      assert.ok(fs.existsSync(resolved), `Unresolved local require('${target}') from ${file}`);
-      stack.push(fs.realpathSync(resolved));
-    }
-  }
-  const hooksReal = fs.realpathSync(HOOKS_DIR);
-  return [...seen]
-    .map((abs) => {
-      const rel = path.relative(hooksReal, abs).split(path.sep).join('/');
-      assert.ok(!rel.startsWith('..'), `Compiled source escapes hooks/: ${abs}`);
-      return rel;
-    })
-    .sort();
-}
-
 test('manifest: NATIVE_HOOK_SOURCES matches the exact transitive local require() graph of hov-hooks.js', () => {
-  const traced = traceLocalRequires(HOV_HOOKS_JS);
+  const traced = nativeTargets.traceTargetSources(HOOKS_DIR, 'bin/hov-hooks.js');
   assert.deepStrictEqual(manifest.NATIVE_HOOK_SOURCES, traced);
   assert.deepStrictEqual([...manifest.NATIVE_HOOK_SOURCES].sort(), manifest.NATIVE_HOOK_SOURCES);
+  assert.ok(!manifest.NATIVE_HOOK_SOURCES.includes('lib/utils.js'), 'commented-out retired require(./utils) must not be traced');
 });
 
 test('manifest: SCRIPTC_ARCHIVES pins 64-hex SHA-256 digests for all 4 supported targets', () => {
@@ -543,11 +520,15 @@ test('build-native-hooks.mjs: atomic generations prevent cross-checkout mixup an
       const root = path.join(base, name);
       fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
       fs.copyFileSync(BUILD_SCRIPT, path.join(root, 'scripts', 'build-native-hooks.mjs'));
+      fs.copyFileSync(MULTI_BUILD_SCRIPT, path.join(root, 'scripts', 'build-native.mjs'));
+      fs.mkdirSync(path.join(root, 'lib'), { recursive: true });
+      fs.copyFileSync(TARGETS_LIB, path.join(root, 'lib', 'native-targets.js'));
       fs.mkdirSync(path.join(root, 'hooks', 'lib'), { recursive: true });
       fs.copyFileSync(
         path.join(HOOKS_DIR, 'lib', 'native-hooks-manifest.js'),
         path.join(root, 'hooks', 'lib', 'native-hooks-manifest.js'),
       );
+      fs.copyFileSync(DISPATCH_LIB, path.join(root, 'hooks', 'lib', 'native-dispatch.sh'));
       for (const rel of manifest.NATIVE_HOOK_SOURCES) {
         const dst = path.join(root, 'hooks', rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -673,6 +654,28 @@ test('build-native-hooks.mjs: atomic generations prevent cross-checkout mixup an
       encoding: 'utf8',
     });
     assert.strictEqual(runBAfter.stdout.trim(), 'GEN:B:grep-cost-guard');
+
+    // 4. Idempotent --if-stale skips compilation completely when already fresh
+    //    (proves compiler is not even invoked: FAKE_FAIL_BUILD=1 stays exit 0).
+    const idempB = spawnSync(
+      REAL_NODE,
+      [path.join(checkoutB, 'scripts', 'build-native.mjs'), '--target', 'hov-hooks', '--if-stale', '--scriptc', fakeScriptc, '--no-strip', '--out', outPath, '--json'],
+      { env: toolEnv({ FAKE_TAG: 'B2', FAKE_FAIL_BUILD: '1' }), encoding: 'utf8' },
+    );
+    assert.strictEqual(idempB.status, 0, idempB.stderr);
+    const idempJson = JSON.parse(idempB.stdout);
+    assert.strictEqual(idempJson.ok, true);
+    assert.strictEqual(idempJson.results[0].status, 'up-to-date');
+    assert.strictEqual(fs.readFileSync(`${outPath}.current`, 'utf8').trim(), genB);
+
+    // 5. --best-effort exits 0 cleanly when compiler is absent and target is missing.
+    const bestEffort = spawnSync(
+      REAL_NODE,
+      [path.join(checkoutB, 'scripts', 'build-native.mjs'), '--target', 'hov-hooks', '--best-effort', '--tools-dir', path.join(base, 'empty-tools'), '--out', path.join(base, 'unbuilt', 'hov-hooks'), '--json'],
+      { env: buildEnv({ PATH: '/usr/bin:/bin' }), encoding: 'utf8' },
+    );
+    assert.strictEqual(bestEffort.status, 0, bestEffort.stderr);
+    assert.strictEqual(JSON.parse(bestEffort.stdout).skipped, true);
   } finally {
     rmTmp(base);
   }
@@ -1097,9 +1100,11 @@ test('agy-guard.sh native dispatch & fallback: symlink, kill switches, mtime sta
     const otherHooks = path.join(base, 'worktree', 'hooks');
     for (const dir of [realHooks, otherHooks]) {
       fs.mkdirSync(path.join(dir, 'agy'), { recursive: true });
+      fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
       fs.mkdirSync(path.join(dir, 'PreToolUse'), { recursive: true });
       fs.copyFileSync(AGY_LAUNCHER, path.join(dir, 'agy', 'agy-guard.sh'));
       fs.chmodSync(path.join(dir, 'agy', 'agy-guard.sh'), 0o755);
+      fs.copyFileSync(DISPATCH_LIB, path.join(dir, 'lib', 'native-dispatch.sh'));
       fs.writeFileSync(path.join(dir, 'agy', 'agy-guard.js'), '// stub\n');
       fs.writeFileSync(path.join(dir, 'PreToolUse', 'runner-guard.js'), '// stub\n');
     }
@@ -1402,6 +1407,484 @@ test('compiled native binary: agy-guard differential parity, deadlines, seam bea
       assert.strictEqual(rNat.stdout, rNode.stdout);
       assert.strictEqual(rNat.stderr, rNode.stderr);
     }
+  } finally {
+    rmTmp(base);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. Multi-target registry, shared POSIX native-dispatch.sh, statusline &
+//    papercut-hooks (Node oracle + optional compiled native binaries)
+// ---------------------------------------------------------------------------
+
+test('native-targets: all 3 declared targets trace cleanly with deterministic hashes and ignore commented imports', () => {
+  assert.deepStrictEqual(nativeTargets.listTargetIds(), ['hov-hooks', 'hov-statusline', 'papercut-hooks']);
+  for (const id of nativeTargets.listTargetIds()) {
+    const target = nativeTargets.getTarget(id);
+    const rootDir = nativeTargets.resolveTargetRoot(REPO_ROOT, target, { repoOnly: true });
+    const files = nativeTargets.traceTargetSources(rootDir, target.entryRel);
+    assert.ok(files.length >= 3, `${id}: expected >=3 traced sources, got ${files.length}`);
+    assert.deepStrictEqual([...files].sort(), files, `${id}: sources must be sorted`);
+    const h1 = nativeTargets.computeTargetSourceHash(rootDir, files);
+    const h2 = nativeTargets.computeTargetSourceHash(rootDir, files);
+    assert.match(h1, /^[0-9a-f]{64}$/);
+    assert.strictEqual(h1, h2);
+  }
+
+  // Commented-out require/import must not be traced as a real dependency.
+  const tmp = mkTmp('trace-comments-');
+  try {
+    fs.writeFileSync(
+      path.join(tmp, 'entry.mjs'),
+      [
+        "// import './ghost-line-comment.mjs';",
+        "/* require('./ghost-block-comment.js') */",
+        "const url = 'https://example.com'; // require('./ghost-after-url.js')",
+        "import { ok } from './real-dep.mjs';",
+        'console.log(url, ok);',
+      ].join('\n'),
+    );
+    fs.writeFileSync(path.join(tmp, 'real-dep.mjs'), 'export const ok = 1;\n');
+    const traced = nativeTargets.traceTargetSources(tmp, 'entry.mjs');
+    assert.deepStrictEqual(traced, ['entry.mjs', 'real-dep.mjs']);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('native-dispatch.sh: hov_find_node skips shims and /mnt/* across /bin/sh and bash --posix', () => {
+  const tmp = mkTmp('dispatch-sh-');
+  try {
+    const miseShim = path.join(tmp, 'mise', 'shims');
+    const asdfShim = path.join(tmp, '.asdf', 'shims');
+    const realDir = path.join(tmp, 'real-bin');
+    for (const d of [miseShim, asdfShim, realDir]) {
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, 'node'), '#!/bin/sh\necho ok\n', { mode: 0o755 });
+    }
+    const probe = `. ${JSON.stringify(DISPATCH_LIB)} && hov_find_node && printf '%s' "$_HOV_NODE_BIN"`;
+    for (const sh of SHELLS) {
+      const r = spawnSync(sh[0], [...sh.slice(1), '-c', probe], {
+        env: { PATH: `${miseShim}:${asdfShim}:/mnt/c/Program Files/nodejs:${realDir}:/usr/bin:/bin` },
+        encoding: 'utf8',
+      });
+      assert.strictEqual(r.status, 0, `${sh.join(' ')}: ${r.stderr}`);
+      assert.strictEqual(r.stdout, path.join(realDir, 'node'));
+    }
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('hov-statusline.mjs + papercut-hooks.js: CLI --version, --list, unknown subcommand, and closed fd 0 under Node', () => {
+  const slEntry = path.join(STATUSLINE_DIR, 'hov-statusline.mjs');
+  const pcEntry = path.join(PAPERCUT_PLUGIN_DIR, 'hooks', 'papercut-hooks.js');
+
+  const slVer = spawnSync(REAL_NODE, [slEntry, '--version'], { env: buildEnv(), encoding: 'utf8' });
+  assert.strictEqual(slVer.status, 0, slVer.stderr);
+  assert.strictEqual(slVer.stdout, 'hov-statusline 1 (node)\n');
+
+  const slList = spawnSync(REAL_NODE, [slEntry, '--list'], { env: buildEnv(), encoding: 'utf8' });
+  assert.strictEqual(slList.status, 0);
+  assert.deepStrictEqual(slList.stdout.trim().split('\n'), ['local-statusline', 'agy-statusline', 'agy-title']);
+
+  const slBad = spawnSync(REAL_NODE, [slEntry, 'nope'], { env: buildEnv(), input: '{}', encoding: 'utf8' });
+  assert.strictEqual(slBad.status, 2);
+
+  const slClosed = runClosedFd0([REAL_NODE, slEntry, 'agy-title'], buildEnv());
+  assert.strictEqual(slClosed.status, 0, slClosed.stderr);
+  assert.strictEqual(slClosed.stdout, '');
+
+  const pcVer = spawnSync(REAL_NODE, [pcEntry, '--version'], { env: buildEnv(), encoding: 'utf8' });
+  assert.strictEqual(pcVer.status, 0, pcVer.stderr);
+  assert.strictEqual(pcVer.stdout, 'papercut-hooks 1 (node)\n');
+
+  const pcList = spawnSync(REAL_NODE, [pcEntry, '--list'], { env: buildEnv(), encoding: 'utf8' });
+  assert.strictEqual(pcList.status, 0);
+  assert.deepStrictEqual(pcList.stdout.trim().split('\n'), [
+    'read-ceiling-chunk',
+    'structured-output-unwrap',
+    'papercut-log',
+  ]);
+
+  const pcBad = spawnSync(REAL_NODE, [pcEntry, 'nope'], { env: buildEnv(), input: '{}', encoding: 'utf8' });
+  assert.strictEqual(pcBad.status, 2);
+
+  const pcClosed = runClosedFd0([REAL_NODE, pcEntry, 'read-ceiling-chunk'], buildEnv());
+  assert.strictEqual(pcClosed.status, 0, pcClosed.stderr);
+  assert.strictEqual(pcClosed.stdout, '');
+});
+
+test('compiled hov-hooks: differential parity for expanded PreToolUse/PostToolUse/UserPromptSubmit/agy subcommands + post-gate node-hook', { skip: !NATIVE_BIN }, () => {
+  const base = mkTmp('expanded-hov-hooks-parity-');
+  try {
+    const sampleFile = path.join(base, 'sample.txt');
+    fs.writeFileSync(sampleFile, 'line1\nline2\n');
+    const cases = [
+      {
+        name: 'settings-guard: ask on settings.json',
+        sub: 'settings-guard',
+        script: 'PreToolUse/settings-guard.js',
+        stdin: JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: '/tmp/foo/settings.json' } }),
+      },
+      {
+        name: 'settings-guard: pass on normal file',
+        sub: 'settings-guard',
+        script: 'PreToolUse/settings-guard.js',
+        stdin: JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: '/tmp/foo/app.ts' } }),
+      },
+      {
+        name: 'read-ceiling-chunk: pass without prior ceiling failure',
+        sub: 'read-ceiling-chunk',
+        script: 'PreToolUse/read-ceiling-chunk.js',
+        stdin: JSON.stringify({ tool_name: 'Read', session_id: '12345678-aaaa-bbbb-cccc-1234567890ab', cwd: base, tool_input: { file_path: sampleFile } }),
+      },
+      {
+        name: 'structured-output-unwrap: pass normal input',
+        sub: 'structured-output-unwrap',
+        script: 'PreToolUse/structured-output-unwrap.js',
+        stdin: JSON.stringify({ tool_name: 'StructuredOutput', tool_input: { ok: true } }),
+      },
+      {
+        name: 'loop-guard: pass when CLAUDE_LOOP_GUARD unset',
+        sub: 'loop-guard',
+        script: 'PreToolUse/loop-guard.js',
+        stdin: JSON.stringify({ tool_name: 'Bash', session_id: 'lg-01', tool_input: { command: 'ls' } }),
+      },
+      {
+        name: 'peer-loop-guard: pass on non-send bash',
+        sub: 'peer-loop-guard',
+        script: 'PreToolUse/peer-loop-guard.js',
+        stdin: JSON.stringify({ tool_name: 'Bash', session_id: 'plg-01', tool_input: { command: 'echo hi' } }),
+      },
+      {
+        name: 'skill-mention-resolver: pass on prompt without slash skill',
+        sub: 'skill-mention-resolver',
+        script: 'UserPromptSubmit/skill-mention-resolver.js',
+        stdin: JSON.stringify({ prompt: 'just a normal question about code' }),
+      },
+      {
+        name: 'agy-papercut-log: emit {} on non-error payload',
+        sub: 'agy-papercut-log',
+        script: 'agy/agy-papercut-log.js',
+        stdin: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'ls' } } }),
+      },
+      {
+        name: 'agy-auto-format: emit {} on non-formattable file',
+        sub: 'agy-auto-format',
+        script: 'agy/agy-auto-format.js',
+        stdin: JSON.stringify({ cwd: base, toolCall: { name: 'write_file', args: { Path: sampleFile } } }),
+      },
+    ];
+
+    for (const c of cases) {
+      const hNode = mkTmp('exp-node-');
+      const hNat = mkTmp('exp-nat-');
+      try {
+        const mkEnv = (h) => buildEnv({
+          HOME: h,
+          USERPROFILE: h,
+          CLAUDE_CONFIG_DIR: path.join(h, '.claude'),
+          CLAUDE_SEAM_DIR: path.join(h, 'seam'),
+          PAPERCUT_STORE: path.join(h, 'papercuts'),
+          HOV_HOOKS_DIR: HOOKS_DIR,
+          SCRIPTC_DEFERRED_REPORT: 'all',
+        });
+        const rNode = spawnSync(REAL_NODE, [path.join(HOOKS_DIR, c.script)], { env: mkEnv(hNode), input: c.stdin, encoding: 'utf8' });
+        const rNat = spawnSync(NATIVE_BIN, [c.sub], { env: mkEnv(hNat), input: c.stdin, encoding: 'utf8' });
+        assert.strictEqual(rNat.status, rNode.status, `${c.name}: status mismatch`);
+        assert.strictEqual(rNat.stdout, rNode.stdout, `${c.name}: stdout mismatch`);
+        assert.strictEqual(rNat.stderr, rNode.stderr, `${c.name}: stderr mismatch`);
+      } finally {
+        rmTmp(hNode);
+        rmTmp(hNat);
+      }
+    }
+
+    // End-to-end post-skip-gate native dispatch through `node-hook` (settings-guard matching `settings.json`)
+    const home = path.join(base, 'postgate-home');
+    const binDir = path.join(home, '.claude', '.hov-stack', 'bin');
+    const genDir = path.join(binDir, '.hov-hooks.gen-postgate');
+    fs.mkdirSync(genDir, { recursive: true });
+    fs.symlinkSync(HOOKS_DIR, path.join(home, '.claude', 'hooks'));
+    const binCopy = path.join(genDir, 'hov-hooks');
+    fs.copyFileSync(NATIVE_BIN, binCopy);
+    fs.chmodSync(binCopy, 0o755);
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(binCopy, future, future);
+    fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(HOOKS_DIR)}\n`);
+    fs.writeFileSync(path.join(genDir, 'files'), `${manifest.NATIVE_HOOK_SOURCES.join('\n')}\n`);
+    fs.writeFileSync(path.join(binDir, 'hov-hooks.current'), `${genDir}\n`);
+
+    const wrapNodeDir = path.join(base, 'wrap-node');
+    fs.mkdirSync(wrapNodeDir, { recursive: true });
+    const nodeLog = path.join(base, 'postgate-node.log');
+    fs.writeFileSync(
+      path.join(wrapNodeDir, 'node'),
+      `#!/bin/sh\necho hit >> ${JSON.stringify(nodeLog)}\nexec ${JSON.stringify(REAL_NODE)} "$@"\n`,
+      { mode: 0o755 },
+    );
+
+    const payload = JSON.stringify({ tool_name: 'Edit', tool_input: { file_path: '/tmp/x/settings.json' } });
+    const linkLauncher = path.join(home, '.claude', 'hooks', 'bin', 'node-hook');
+    const linkGuard = path.join(home, '.claude', 'hooks', 'PreToolUse', 'settings-guard.js');
+    const e2eEnv = buildEnv({
+      HOME: home,
+      USERPROFILE: home,
+      CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
+      CLAUDE_SEAM_DIR: path.join(home, 'seam'),
+      PATH: `${wrapNodeDir}:/usr/bin:/bin`,
+      SCRIPTC_DEFERRED_REPORT: 'all',
+    });
+    const rNat = spawnSync('/bin/sh', [linkLauncher, linkGuard], { env: e2eEnv, input: payload, encoding: 'utf8' });
+    assert.strictEqual(fs.existsSync(nodeLog), false, 'post-gate settings-guard native path must not start node');
+    const rNode = spawnSync('/bin/sh', [linkLauncher, linkGuard], { env: { ...e2eEnv, HOV_NATIVE_HOOKS: '0' }, input: payload, encoding: 'utf8' });
+    assert.strictEqual(fs.existsSync(nodeLog), true, 'HOV_NATIVE_HOOKS=0 must start node');
+    assert.strictEqual(rNat.status, rNode.status);
+    assert.strictEqual(rNat.stdout, rNode.stdout);
+    assert.strictEqual(rNat.stderr, rNode.stderr);
+  } finally {
+    rmTmp(base);
+  }
+});
+
+const STATUSLINE_NATIVE_BIN = process.env.HOV_STATUSLINE_NATIVE_TEST_BIN || '';
+test('compiled hov-statusline: byte-for-byte parity across local-statusline, agy-statusline, agy-title and 0-Node launcher e2e', { skip: !STATUSLINE_NATIVE_BIN }, () => {
+  const base = mkTmp('statusline-native-parity-');
+  try {
+    const ver = spawnSync(STATUSLINE_NATIVE_BIN, ['--version'], { env: buildEnv(), encoding: 'utf8' });
+    assert.strictEqual(ver.status, 0, ver.stderr);
+    assert.strictEqual(ver.stdout, 'hov-statusline 1 (scriptc)\n');
+
+    const futureReset = new Date(Date.now() + 7200 * 1000).toISOString();
+    const cases = [
+      {
+        name: 'local-statusline: standard 3-row HUD',
+        sub: 'local-statusline',
+        nodeScript: path.join(STATUSLINE_DIR, 'local-statusline.mjs'),
+        stdin: JSON.stringify({
+          cwd: base,
+          session_id: '12345678-abcd-ef01-2345-6789abcdef01',
+          session_name: 'Native statusline parity',
+          model: { id: 'claude-opus-5', display_name: 'Opus 5' },
+          effort: { level: 'xhigh' },
+          context_window: { total_input_tokens: 76837, context_window_size: 1000000, used_percentage: 24.5 },
+          cost: { total_cost_usd: 1.25 },
+          rate_limits: {
+            five_hour: { used_percentage: 35, resets_at: Math.floor(Date.now() / 1000) + 3600 },
+            seven_day: { used_percentage: 68, resets_at: Math.floor(Date.now() / 1000) + 86400 * 3 },
+          },
+        }),
+      },
+      {
+        name: 'agy-statusline: translated agy payload with quota + terminal_width',
+        sub: 'agy-statusline',
+        nodeScript: path.join(STATUSLINE_DIR, 'agy-statusline.mjs'),
+        stdin: JSON.stringify({
+          cwd: base,
+          conversation_id: '12345678-abcd-ef01-2345-6789abcdef01',
+          conversation_title: 'Unify native engine',
+          model: { id: 'Gemini 4 Neon (XHigh)', display_name: 'Gemini 4 Neon (XHigh)', effort: 'xhigh' },
+          workspace: { current_dir: base, project_dir: base },
+          context_window: { total_input_tokens: 88244, context_window_size: 1048576, used_percentage: 14.24 },
+          quota: {
+            'gemini-5h': { remaining_fraction: 0.72, reset_time: futureReset, reset_in_seconds: 7200 },
+            'gemini-weekly': { remaining_fraction: 0.90, reset_in_seconds: 500000 },
+          },
+          terminal_width: 112,
+          cost: { total_usd: 0.42 },
+        }),
+      },
+      {
+        name: 'agy-title: structured WezTerm title with truncation and plan mode',
+        sub: 'agy-title',
+        nodeScript: path.join(STATUSLINE_DIR, 'agy-title.mjs'),
+        stdin: JSON.stringify({
+          cwd: '/tmp/work/hov-stack',
+          workspace: { current_dir: '/tmp/work/hov-stack', project_dir: '/tmp/work/hov-stack' },
+          agent_state: 'tool_use',
+          model: { id: 'Gemini 4 Neon (XHigh)', display_name: 'Gemini 4 Neon (XHigh)', effort: 'xhigh' },
+          conversation_title: 'Wire WezTerm · native\nstatusline with a very long conversation title',
+          cycle_mode: 'plan',
+        }),
+      },
+      {
+        name: 'agy-title: malformed JSON exits 0 silently',
+        sub: 'agy-title',
+        nodeScript: path.join(STATUSLINE_DIR, 'agy-title.mjs'),
+        stdin: '{broken-json',
+      },
+    ];
+
+    for (const c of cases) {
+      const env = buildEnv({
+        HOME: base,
+        TMPDIR: base,
+        COLUMNS: '120',
+        COLORTERM: 'truecolor',
+        ANTHROPIC_BASE_URL: 'disabled',
+        STATUSLINE_PR_CACHE_DIR: path.join(base, 'pr-cache'),
+        STATUSLINE_PR_REFRESH: '0',
+        HOV_STATUSLINE_DIR: STATUSLINE_DIR,
+        SCRIPTC_DEFERRED_REPORT: 'all',
+      });
+      const rNode = spawnSync(REAL_NODE, [c.nodeScript], { env, input: c.stdin, encoding: 'utf8' });
+      const rNat = spawnSync(STATUSLINE_NATIVE_BIN, [c.sub], { env, input: c.stdin, encoding: 'utf8' });
+      assert.strictEqual(rNat.status, rNode.status, `${c.name}: status mismatch`);
+      assert.strictEqual(rNat.stdout, rNode.stdout, `${c.name}: stdout mismatch`);
+      assert.strictEqual(rNat.stderr, rNode.stderr, `${c.name}: stderr mismatch`);
+    }
+
+    // End-to-end launcher tests (`agy-statusline.sh`, `agy-title.sh`, `local-statusline.sh`): 0 Node invocations
+    const binDir = path.join(base, 'bin');
+    const genDir = path.join(binDir, '.hov-statusline.gen-e2e');
+    fs.mkdirSync(genDir, { recursive: true });
+    const binCopy = path.join(genDir, 'hov-statusline');
+    fs.copyFileSync(STATUSLINE_NATIVE_BIN, binCopy);
+    fs.chmodSync(binCopy, 0o755);
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(binCopy, future, future);
+    const slSources = nativeTargets.traceTargetSources(STATUSLINE_DIR, 'hov-statusline.mjs');
+    fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(STATUSLINE_DIR)}\n`);
+    fs.writeFileSync(path.join(genDir, 'files'), `${slSources.join('\n')}\n`);
+    fs.writeFileSync(path.join(binDir, 'hov-statusline.current'), `${genDir}\n`);
+
+    const wrapNodeDir = path.join(base, 'wrap-node');
+    fs.mkdirSync(wrapNodeDir, { recursive: true });
+    for (const [shName, payload] of [
+      ['agy-title.sh', cases[2].stdin],
+      ['agy-statusline.sh', cases[1].stdin],
+      ['local-statusline.sh', cases[0].stdin],
+    ]) {
+      const nodeLog = path.join(base, `node-${shName}.log`);
+      fs.writeFileSync(
+        path.join(wrapNodeDir, 'node'),
+        `#!/bin/sh\necho hit >> ${JSON.stringify(nodeLog)}\nexec ${JSON.stringify(REAL_NODE)} "$@"\n`,
+        { mode: 0o755 },
+      );
+      const e2eEnv = buildEnv({
+        HOME: base,
+        TMPDIR: base,
+        COLUMNS: '120',
+        COLORTERM: 'truecolor',
+        ANTHROPIC_BASE_URL: 'disabled',
+        STATUSLINE_PR_CACHE_DIR: path.join(base, 'pr-cache'),
+        STATUSLINE_PR_REFRESH: '0',
+        HOV_NATIVE_BIN_DIR: binDir,
+        PATH: `${wrapNodeDir}:/usr/bin:/bin`,
+        SCRIPTC_DEFERRED_REPORT: 'all',
+      });
+      const shPath = path.join(STATUSLINE_DIR, shName);
+      const rNat = spawnSync('/bin/sh', [shPath], { env: e2eEnv, input: payload, encoding: 'utf8' });
+      assert.strictEqual(fs.existsSync(nodeLog), false, `${shName} native path must not start node`);
+      const rNode = spawnSync('/bin/sh', [shPath], { env: { ...e2eEnv, HOV_NATIVE_HOOKS: '0' }, input: payload, encoding: 'utf8' });
+      assert.strictEqual(fs.existsSync(nodeLog), true, `${shName} HOV_NATIVE_HOOKS=0 must start node`);
+      assert.strictEqual(rNat.status, rNode.status, `${shName}: status mismatch`);
+      assert.strictEqual(rNat.stdout, rNode.stdout, `${shName}: stdout mismatch`);
+      assert.strictEqual(rNat.stderr, rNode.stderr, `${shName}: stderr mismatch`);
+    }
+  } finally {
+    rmTmp(base);
+  }
+});
+
+const PAPERCUT_NATIVE_BIN = process.env.PAPERCUT_NATIVE_TEST_BIN || '';
+test('compiled papercut-hooks: byte-for-byte parity across Read ceiling, StructuredOutput unwrap, papercut-log and 0-Node run-hook.sh e2e', { skip: !PAPERCUT_NATIVE_BIN }, () => {
+  const base = mkTmp('papercut-native-parity-');
+  try {
+    const ver = spawnSync(PAPERCUT_NATIVE_BIN, ['--version'], { env: buildEnv(), encoding: 'utf8' });
+    assert.strictEqual(ver.status, 0, ver.stderr);
+    assert.strictEqual(ver.stdout, 'papercut-hooks 1 (scriptc)\n');
+
+    const bigFile = path.join(base, 'big.log');
+    fs.writeFileSync(bigFile, Array.from({ length: 3000 }, (_, i) => `line ${i + 1}`).join('\n') + '\n');
+    const sid = '12345678-1111-2222-3333-444455556666';
+    const failPayload = JSON.stringify({
+      hook_event_name: 'PostToolUseFailure',
+      session_id: sid,
+      cwd: base,
+      tool_name: 'Read',
+      tool_input: { file_path: bigFile, offset: 1, limit: 2000 },
+      error: 'File content (85675 tokens) exceeds maximum allowed tokens (25000). Use offset and limit parameters.',
+    });
+    const readRetryPayload = JSON.stringify({
+      hook_event_name: 'PreToolUse',
+      session_id: sid,
+      cwd: base,
+      tool_name: 'Read',
+      tool_input: { file_path: bigFile, offset: 1, limit: 2000 },
+    });
+    const readSmallPayload = JSON.stringify({
+      hook_event_name: 'PreToolUse',
+      session_id: sid,
+      cwd: base,
+      tool_name: 'Read',
+      tool_input: { file_path: bigFile, offset: 1, limit: 100 },
+    });
+
+    // Step 1: papercut-log captures the ceiling failure identically
+    const storeNode = path.join(base, 'store-node');
+    const storeNat = path.join(base, 'store-nat');
+    const envFor = (store) => buildEnv({ HOME: base, PAPERCUT_STORE: store, SCRIPTC_DEFERRED_REPORT: 'all' });
+
+    const logNode = spawnSync(REAL_NODE, [path.join(PAPERCUT_PLUGIN_DIR, 'hooks', 'papercut-log.js')], { env: envFor(storeNode), input: failPayload, encoding: 'utf8' });
+    const logNat = spawnSync(PAPERCUT_NATIVE_BIN, ['papercut-log'], { env: envFor(storeNat), input: failPayload, encoding: 'utf8' });
+    assert.strictEqual(logNat.status, logNode.status);
+    assert.strictEqual(logNat.stdout, logNode.stdout);
+    assert.strictEqual(logNat.stderr, logNode.stderr);
+
+    // Step 2: read-ceiling-chunk denies the oversize retry and passes the small window identically
+    for (const [label, payload] of [['oversize retry deny', readRetryPayload], ['small window pass', readSmallPayload]]) {
+      const rNode = spawnSync(REAL_NODE, [path.join(PAPERCUT_PLUGIN_DIR, 'hooks', 'read-ceiling-chunk.js')], { env: envFor(storeNode), input: payload, encoding: 'utf8' });
+      const rNat = spawnSync(PAPERCUT_NATIVE_BIN, ['read-ceiling-chunk'], { env: envFor(storeNat), input: payload, encoding: 'utf8' });
+      assert.strictEqual(rNat.status, rNode.status, `${label}: status mismatch`);
+      assert.strictEqual(rNat.stdout, rNode.stdout, `${label}: stdout mismatch`);
+      assert.strictEqual(rNat.stderr, rNode.stderr, `${label}: stderr mismatch`);
+    }
+
+    // Step 3: End-to-end `plugins/papercut/hooks/run-hook.sh` -> compiled binary with 0 Node starts
+    const binDir = path.join(base, 'bin');
+    const genDir = path.join(binDir, '.papercut-hooks.gen-e2e');
+    fs.mkdirSync(genDir, { recursive: true });
+    const binCopy = path.join(genDir, 'papercut-hooks');
+    fs.copyFileSync(PAPERCUT_NATIVE_BIN, binCopy);
+    fs.chmodSync(binCopy, 0o755);
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(binCopy, future, future);
+    const pcSources = nativeTargets.traceTargetSources(PAPERCUT_PLUGIN_DIR, 'hooks/papercut-hooks.js');
+    fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(PAPERCUT_PLUGIN_DIR)}\n`);
+    fs.writeFileSync(path.join(genDir, 'files'), `${pcSources.join('\n')}\n`);
+    fs.writeFileSync(path.join(binDir, 'papercut-hooks.current'), `${genDir}\n`);
+
+    const wrapNodeDir = path.join(base, 'wrap-node');
+    fs.mkdirSync(wrapNodeDir, { recursive: true });
+    const nodeLog = path.join(base, 'papercut-node.log');
+    fs.writeFileSync(
+      path.join(wrapNodeDir, 'node'),
+      `#!/bin/sh\necho hit >> ${JSON.stringify(nodeLog)}\nexec ${JSON.stringify(REAL_NODE)} "$@"\n`,
+      { mode: 0o755 },
+    );
+    const runHook = path.join(PAPERCUT_PLUGIN_DIR, 'hooks', 'run-hook.sh');
+    const readHook = path.join(PAPERCUT_PLUGIN_DIR, 'hooks', 'read-ceiling-chunk.js');
+    const storeE2eNat = path.join(base, 'store-e2e-nat');
+    const storeE2eNode = path.join(base, 'store-e2e-node');
+    fs.cpSync(storeNat, storeE2eNat, { recursive: true });
+    fs.cpSync(storeNat, storeE2eNode, { recursive: true });
+    const e2eEnv = buildEnv({
+      HOME: base,
+      PAPERCUT_STORE: storeE2eNat,
+      HOV_NATIVE_BIN_DIR: binDir,
+      PATH: `${wrapNodeDir}:/usr/bin:/bin`,
+      SCRIPTC_DEFERRED_REPORT: 'all',
+    });
+    const e2eNat = spawnSync('/bin/sh', [runHook, readHook], { env: e2eEnv, input: readRetryPayload, encoding: 'utf8' });
+    assert.strictEqual(fs.existsSync(nodeLog), false, 'run-hook.sh native path must not start node');
+    assert.match(e2eNat.stdout, /permissionDecision.*deny/);
+
+    const e2eNode = spawnSync('/bin/sh', [runHook, readHook], { env: { ...e2eEnv, PAPERCUT_STORE: storeE2eNode, HOV_NATIVE_HOOKS: '0' }, input: readRetryPayload, encoding: 'utf8' });
+    assert.strictEqual(fs.existsSync(nodeLog), true, 'run-hook.sh HOV_NATIVE_HOOKS=0 must start node');
+    assert.strictEqual(e2eNat.status, e2eNode.status);
+    assert.strictEqual(e2eNat.stdout, e2eNode.stdout);
   } finally {
     rmTmp(base);
   }

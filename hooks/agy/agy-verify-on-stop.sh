@@ -16,17 +16,23 @@ here=${0%/*}
 [ "$here" = "$0" ] && here=.
 hook="$here/agy-verify-on-stop.js"
 
-node=$(command -v node 2>/dev/null)
-if [ -z "$node" ]; then
+_av_lib=$here/../lib/native-dispatch.sh
+_av_have_lib=0
+if [ -r "$_av_lib" ]; then
+  # shellcheck source=SCRIPTDIR/../lib/native-dispatch.sh
+  . "$_av_lib" && _av_have_lib=1
+fi
+
+node=
+if [ "$_av_have_lib" = 1 ]; then
   if [ -n "${HOV_AGY_NODE_CANDIDATES:-}" ]; then
-    for c in $HOV_AGY_NODE_CANDIDATES; do
-      if [ -x "$c" ]; then node=$c; break; fi
-    done
+    hov_find_node "$HOV_AGY_NODE_CANDIDATES" && node=$_HOV_NODE_BIN
   else
-    for c in /usr/bin/node /usr/local/bin/node /opt/homebrew/bin/node "$HOME/.local/share/mise/shims/node"; do
-      if [ -x "$c" ]; then node=$c; break; fi
-    done
+    hov_find_node "/usr/bin/node /usr/local/bin/node /opt/homebrew/bin/node $HOME/.local/share/mise/shims/node" && node=$_HOV_NODE_BIN
   fi
+fi
+if [ -z "$node" ] && [ -z "${HOV_AGY_NODE_CANDIDATES:-}" ]; then
+  node=$(command -v node 2>/dev/null)
 fi
 [ -n "$node" ] || noop
 [ -f "$hook" ] || noop

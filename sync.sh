@@ -150,6 +150,8 @@ SYS=$HOME/.config/systemd/user
 STATUSLINE_DIR=${CLAUDE_SYNC_STATUSLINE_DIR:-$HOME/.config/statusline-stack}
 STATUSLINE_RENDERER=$STATUSLINE_DIR/local-statusline.mjs
 STATUSLINE_REF=$HERE/statusline-stack/local-statusline.mjs
+STATUSLINE_LAUNCHER=$STATUSLINE_DIR/local-statusline.sh
+STATUSLINE_LAUNCHER_REF=$HERE/statusline-stack/local-statusline.sh
 # Overridable for hermetic CI/test runs only (tests/sync-install-smoke.test.sh);
 # the real box never sets this, so install()/check() behavior there is unchanged.
 SYSTEM_SYS=${CLAUDE_SYNC_SYSTEM_SYS_DIR:-/etc/systemd/system}
@@ -2006,6 +2008,17 @@ install_statusline() {
       return 1
     fi
   fi
+  if [ -f "$STATUSLINE_LAUNCHER_REF" ]; then
+    mkdir -p "$STATUSLINE_DIR"
+    if ln -sfn "$STATUSLINE_LAUNCHER_REF" "$STATUSLINE_LAUNCHER.tmp.$$" \
+       && mv -Tf "$STATUSLINE_LAUNCHER.tmp.$$" "$STATUSLINE_LAUNCHER"; then
+      echo "  linked statusline-stack/local-statusline.sh"
+    else
+      rm -f "$STATUSLINE_LAUNCHER.tmp.$$"
+      echo "  WARN failed to link statusline-stack/local-statusline.sh"
+      return 1
+    fi
+  fi
 }
 
 install_hooks() {
@@ -3201,6 +3214,13 @@ check() {
     [ -L "$STATUSLINE_RENDERER" ] \
       && [ "$(readlink -f "$STATUSLINE_RENDERER")" = "$(readlink -f "$STATUSLINE_REF")" ] || {
         echo "DRIFT: statusline-stack/local-statusline.mjs is not linked to the versioned renderer"; drift=1;
+      }
+  fi
+  if [ -f "$STATUSLINE_LAUNCHER_REF" ]; then
+    examined=$((examined + 1))
+    [ -L "$STATUSLINE_LAUNCHER" ] \
+      && [ "$(readlink -f "$STATUSLINE_LAUNCHER")" = "$(readlink -f "$STATUSLINE_LAUNCHER_REF")" ] || {
+        echo "DRIFT: statusline-stack/local-statusline.sh is not linked to the versioned launcher"; drift=1;
       }
   fi
   if memory_mirror_opted_in; then

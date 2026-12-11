@@ -703,11 +703,46 @@ skills_activation() {
   return 0
 }
 
+# Native ScriptC binaries (issue #1251): when this checkout is the live
+# hov-stack checkout and native binaries (or cached scriptc) are already
+# installed on this host, refresh any stale target idempotently (`--if-stale
+# --best-effort`) right after freshening so merged hook/statusline edits never
+# silently rot back onto Node.js fallback. Never fails closeout and never makes
+# network calls unless scriptc is already cached.
+native_activation() {
+  local repo=$1 cfg bin_dir tools_dir has_native=0 out rc summary
+  [ "${WT_DONE_SKIP_NATIVE:-0}" = 1 ] && return 0
+  cfg=${CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
+  [ -f "$repo/scripts/build-native.mjs" ] && [ -f "$repo/lib/native-targets.js" ] || return 0
+  [ "$(readlink -f "$cfg/hooks" 2>/dev/null)" = "$(readlink -f "$repo/hooks" 2>/dev/null)" ] || return 0
+  command -v node >/dev/null 2>&1 || return 0
+  bin_dir=${HOV_NATIVE_BIN_DIR:-$cfg/.hov-stack/bin}
+  tools_dir=$cfg/.hov-stack/tools
+  if compgen -G "$bin_dir/*.current" >/dev/null 2>&1 || compgen -G "$tools_dir/scriptc-*/bin/scriptc" >/dev/null 2>&1; then
+    has_native=1
+  fi
+  [ "$has_native" = 1 ] || return 0
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "      would: node '$repo/scripts/build-native.mjs' --if-stale --best-effort"
+    return 0
+  fi
+  out=$(CLAUDE_CONFIG_DIR="$cfg" timeout --kill-after=5 "${WT_DONE_NATIVE_TIMEOUT:-180}" \
+    node "$repo/scripts/build-native.mjs" --if-stale --best-effort 2>&1 < /dev/null); rc=$?
+  summary=$(printf '%s\n' "$out" | tr '\n' '; ' | sed 's/; $//')
+  if [ "$rc" = 0 ]; then
+    echo "      activation: native (${summary:-ok})"
+  else
+    echo "      !! activation: native rebuild failed (rc=$rc; 124 means timeout): ${summary:-see build-native.mjs}"
+  fi
+  return 0
+}
+
 # What a current checkout deploys beyond its own files, in this order. Each step
 # prints its own activation line and never fails the closeout.
 deploy_activation() {
   settings_activation "$1"
   skills_activation "$1"
+  native_activation "$1"
 }
 
 activate_checkout() {

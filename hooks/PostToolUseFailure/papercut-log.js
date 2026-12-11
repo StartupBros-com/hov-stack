@@ -649,7 +649,7 @@ function appendRecord(cwd, line, { keepMtime = false } = {}) {
  * Record a PreToolUse denial. Called by our own guards from their deny paths.
  * Wrapped so any failure here is invisible to the guard's decision.
  */
-function logDenial({ guard, cwd, sessionId, agentId, tool, command, reason }) {
+function logDenial({ guard, cwd = undefined, sessionId = undefined, agentId = undefined, tool = undefined, command = undefined, reason = undefined }) {
   try {
     // Truncate BEFORE the regex work — this runs inside a guard's synchronous
     // deny path, where an unbounded input would stall enforcement. See MAX_INPUT_CHARS.

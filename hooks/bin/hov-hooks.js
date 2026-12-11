@@ -1,28 +1,13 @@
 #!/usr/bin/env node
 /**
- * Unified multi-call native hook dispatcher (Phase 1, #1218).
+ * Unified multi-call native hook dispatcher (Phases 1-3, #1218 / #1228 / #1251).
  *
  * Runs identically under Node.js (canonical runtime oracle) and when compiled
- * to a single standalone executable via `scripts/build-native-hooks.mjs`
+ * to a single standalone executable via `scripts/build-native.mjs`
  * (pinned `scriptc`, `--node-islands=off`).
  *
  * Usage:
  *   hov-hooks <subcommand>
- *
- * Subcommands:
- *   grep-cost-guard      PreToolUse/grep-cost-guard.js
- *   git-guard            PreToolUse/git-guard.js with run-with-flags (pre:git-guard, standard,strict)
- *   git-guard-raw        PreToolUse/git-guard.js without hook-flags gating (for direct unit tests)
- *   heavy-job-admission  PreToolUse/heavy-job-admission.js
- *   whatsapp-guard       PreToolUse/whatsapp-guard.js (includes discord + resend delegation)
- *   discord-write-guard  PreToolUse/discord-write-guard.js
- *   resend-write-guard   PreToolUse/resend-write-guard.js
- *   shape-rewrite        PreToolUse/shape-rewrite.js
- *   runner-guard         PreToolUse/runner-guard.js
- *   pgrep-self-match-guard PreToolUse/pgrep-self-match-guard.js
- *   agy-guard            agy/agy-guard.js (Antigravity CLI PreToolUse guard supervisor)
- *   agy-guard-worker     agy/agy-guard.js --worker (deadline-isolated evaluator)
- *   bash-all             Unified 7-in-1 Bash guard multiplexer (hardStop > deny > ask > rewrite > allow > pass)
  *
  * Introspection (no stdin read, no seam beat):
  *   hov-hooks --version
@@ -43,6 +28,7 @@ const { writeHookOutput } = require('../lib/hook-output');
 const { isHookEnabled } = require('../lib/hook-flags');
 const { setDenyContext } = require('../lib/pretooluse-decision');
 
+// Always-loaded hot-path guards for `bash-all`.
 const gitGuard = require('../PreToolUse/git-guard.js');
 const grepCostGuard = require('../PreToolUse/grep-cost-guard.js');
 const heavyJobAdmission = require('../PreToolUse/heavy-job-admission.js');
@@ -56,7 +42,19 @@ let _discordWriteGuard = null;
 let _resendWriteGuard = null;
 let _runnerGuard = null;
 let _pgrepSelfMatchGuard = null;
+let _readCeilingChunk = null;
+let _structuredOutputUnwrap = null;
+let _canonicalWorktreeRouteGuard = null;
+let _settingsGuard = null;
+let _peerLoopGuard = null;
+let _loopGuard = null;
+let _autoFormat = null;
+let _papercutLog = null;
+let _skillMentionResolver = null;
 let _agyGuard = null;
+let _agyPapercutLog = null;
+let _agyAutoFormat = null;
+
 function getDiscordWriteGuard() {
   if (!_discordWriteGuard) _discordWriteGuard = require('../PreToolUse/discord-write-guard.js');
   return _discordWriteGuard;
@@ -73,10 +71,59 @@ function getPgrepSelfMatchGuard() {
   if (!_pgrepSelfMatchGuard) _pgrepSelfMatchGuard = require('../PreToolUse/pgrep-self-match-guard.js');
   return _pgrepSelfMatchGuard;
 }
+function getReadCeilingChunk() {
+  if (!_readCeilingChunk) _readCeilingChunk = require('../PreToolUse/read-ceiling-chunk.js');
+  return _readCeilingChunk;
+}
+function getStructuredOutputUnwrap() {
+  if (!_structuredOutputUnwrap) _structuredOutputUnwrap = require('../PreToolUse/structured-output-unwrap.js');
+  return _structuredOutputUnwrap;
+}
+function getCanonicalWorktreeRouteGuard() {
+  if (!_canonicalWorktreeRouteGuard) {
+    _canonicalWorktreeRouteGuard = require('../PreToolUse/canonical-worktree-route-guard.js');
+  }
+  return _canonicalWorktreeRouteGuard;
+}
+function getSettingsGuard() {
+  if (!_settingsGuard) _settingsGuard = require('../PreToolUse/settings-guard.js');
+  return _settingsGuard;
+}
+function getPeerLoopGuard() {
+  if (!_peerLoopGuard) _peerLoopGuard = require('../PreToolUse/peer-loop-guard.js');
+  return _peerLoopGuard;
+}
+function getLoopGuard() {
+  if (!_loopGuard) _loopGuard = require('../PreToolUse/loop-guard.js');
+  return _loopGuard;
+}
+function getAutoFormat() {
+  if (!_autoFormat) _autoFormat = require('../PostToolUse/auto-format.js');
+  return _autoFormat;
+}
+function getPapercutLog() {
+  if (!_papercutLog) _papercutLog = require('../PostToolUseFailure/papercut-log.js');
+  return _papercutLog;
+}
+function getSkillMentionResolver() {
+  if (!_skillMentionResolver) {
+    _skillMentionResolver = require('../UserPromptSubmit/skill-mention-resolver.js');
+  }
+  return _skillMentionResolver;
+}
 function getAgyGuard() {
   if (!_agyGuard) _agyGuard = require('../agy/agy-guard.js');
   return _agyGuard;
 }
+function getAgyPapercutLog() {
+  if (!_agyPapercutLog) _agyPapercutLog = require('../agy/agy-papercut-log.js');
+  return _agyPapercutLog;
+}
+function getAgyAutoFormat() {
+  if (!_agyAutoFormat) _agyAutoFormat = require('../agy/agy-auto-format.js');
+  return _agyAutoFormat;
+}
+
 // Sound necessary conditions (identical to hooks/bin/node-hook's proven gates):
 // every letter of kill/systemctl and pgrep/pkill/pidwait lies in U+0060..U+007F.
 const RUNNER_RAW_HINT = /kill|systemctl|\\u00[67]/;
@@ -93,8 +140,20 @@ const SUBCOMMANDS = [
   'shape-rewrite',
   'runner-guard',
   'pgrep-self-match-guard',
+  'read-ceiling-chunk',
+  'structured-output-unwrap',
+  'canonical-worktree-route-guard',
+  'settings-guard',
+  'peer-loop-guard',
+  'loop-guard',
+  'auto-format',
+  'auto-format-raw',
+  'papercut-log',
+  'skill-mention-resolver',
   'agy-guard',
   'agy-guard-worker',
+  'agy-papercut-log',
+  'agy-auto-format',
   'bash-all',
 ];
 
@@ -190,47 +249,90 @@ function runBashAll(raw) {
 }
 
 function dispatch(subcmd, raw) {
-  if (subcmd === 'bash-all') return runBashAll(raw);
-  if (subcmd === 'grep-cost-guard') return grepCostGuard.run(raw);
-  if (subcmd === 'git-guard') {
-    return isHookEnabled('pre:git-guard', { profiles: 'standard,strict' })
-      ? gitGuard.run(raw)
-      : raw;
+  switch (subcmd) {
+    case 'bash-all':
+      return runBashAll(raw);
+    case 'grep-cost-guard':
+      return grepCostGuard.run(raw);
+    case 'git-guard':
+      return isHookEnabled('pre:git-guard', { profiles: 'standard,strict' })
+        ? gitGuard.run(raw)
+        : raw;
+    case 'git-guard-raw':
+      return gitGuard.run(raw);
+    case 'heavy-job-admission':
+      return heavyJobAdmission.run(raw);
+    case 'whatsapp-guard':
+      return whatsappGuard.run(raw);
+    case 'discord-write-guard':
+      return getDiscordWriteGuard().run(raw);
+    case 'resend-write-guard':
+      return getResendWriteGuard().run(raw);
+    case 'shape-rewrite':
+      return shapeRewrite.run(raw);
+    case 'runner-guard':
+      return getRunnerGuard().run(raw);
+    case 'pgrep-self-match-guard':
+      return getPgrepSelfMatchGuard().run(raw);
+    case 'read-ceiling-chunk':
+      return getReadCeilingChunk().run(raw);
+    case 'structured-output-unwrap':
+      return getStructuredOutputUnwrap().run(raw);
+    case 'canonical-worktree-route-guard':
+      return getCanonicalWorktreeRouteGuard().run(raw);
+    case 'settings-guard':
+      return getSettingsGuard().run(raw);
+    case 'peer-loop-guard':
+      return getPeerLoopGuard().run(raw);
+    case 'loop-guard':
+      return getLoopGuard().run(raw);
+    case 'auto-format':
+      return isHookEnabled('post:edit:format', { profiles: 'standard,strict' })
+        ? getAutoFormat().run(raw)
+        : raw;
+    case 'auto-format-raw':
+      return getAutoFormat().run(raw);
+    case 'papercut-log':
+      return getPapercutLog().run(raw);
+    case 'skill-mention-resolver': {
+      try {
+        return getSkillMentionResolver().run(raw);
+      } catch {
+        return '';
+      }
+    }
+    default:
+      return null;
   }
-  if (subcmd === 'git-guard-raw') return gitGuard.run(raw);
-  if (subcmd === 'heavy-job-admission') return heavyJobAdmission.run(raw);
-  if (subcmd === 'whatsapp-guard') return whatsappGuard.run(raw);
-  if (subcmd === 'discord-write-guard') return getDiscordWriteGuard().run(raw);
-  if (subcmd === 'resend-write-guard') return getResendWriteGuard().run(raw);
-  if (subcmd === 'shape-rewrite') return shapeRewrite.run(raw);
-  if (subcmd === 'runner-guard') return getRunnerGuard().run(raw);
-  if (subcmd === 'pgrep-self-match-guard') return getPgrepSelfMatchGuard().run(raw);
-  return null;
 }
 
 function emitBeatForSubcommand(subcmd) {
-  if (subcmd === 'git-guard') {
-    if (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' })) {
-      beat(undefined, 'run-with-flags');
-    }
-    return;
-  }
-  if (subcmd === 'git-guard-raw') {
-    beat(undefined, 'git-guard');
-    return;
-  }
-  if (
-    subcmd === 'grep-cost-guard' ||
-    subcmd === 'heavy-job-admission' ||
-    subcmd === 'whatsapp-guard' ||
-    subcmd === 'discord-write-guard' ||
-    subcmd === 'resend-write-guard' ||
-    subcmd === 'shape-rewrite' ||
-    subcmd === 'runner-guard' ||
-    subcmd === 'pgrep-self-match-guard' ||
-    subcmd === 'bash-all'
-  ) {
-    beat(undefined, subcmd);
+  switch (subcmd) {
+    case 'git-guard':
+      if (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' })) {
+        beat(undefined, 'run-with-flags');
+      }
+      return;
+    case 'git-guard-raw':
+      beat(undefined, 'git-guard');
+      return;
+    case 'grep-cost-guard':
+    case 'heavy-job-admission':
+    case 'whatsapp-guard':
+    case 'discord-write-guard':
+    case 'resend-write-guard':
+    case 'shape-rewrite':
+    case 'runner-guard':
+    case 'pgrep-self-match-guard':
+    case 'canonical-worktree-route-guard':
+    case 'settings-guard':
+    case 'peer-loop-guard':
+    case 'loop-guard':
+    case 'bash-all':
+      beat(undefined, subcmd);
+      return;
+    default:
+      return;
   }
 }
 
@@ -248,6 +350,12 @@ if (require.main === module) {
     getAgyGuard().runParent(process.execPath, workerArgs);
   } else if (subcmd === 'agy-guard-worker') {
     getAgyGuard().runWorker();
+  } else if (subcmd === 'agy-papercut-log') {
+    const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
+    process.stdout.write(`${getAgyPapercutLog().run(raw)}\n`);
+  } else if (subcmd === 'agy-auto-format') {
+    const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
+    process.stdout.write(`${getAgyAutoFormat().run(raw)}\n`);
   } else {
     const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
     emitBeatForSubcommand(subcmd);

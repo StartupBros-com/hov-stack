@@ -212,34 +212,28 @@ case $_hn_arm in
     fi
     ;;
 esac
-# Native hook dispatch (Phase 1 #1218, Phase 2 #1228): when a locally built
-# `hov-hooks` binary exists for this exact hooks checkout and is at least as new
-# as every source file compiled into it, exec the compiled binary directly for
-# `hov-hooks.js bash-all` (the consolidated 7-in-1 PreToolUse/Bash entry) and
-# for the 5 legacy individual Bash guard entries (for unmerged installs) instead
-# of starting Node.js.
+# Native hook dispatch (Phases 1-3: #1218, #1228, #1251): when a fresh locally
+# built `hov-hooks` generation exists for this exact hooks checkout (verified
+# via shared `hooks/lib/native-dispatch.sh`), exec the compiled binary directly
+# instead of starting Node.js.
 #   - Kill switch: set HOV_NATIVE_HOOKS=0 to force the Node path immediately.
-#   - Scope: `bin/hov-hooks.js bash-all` plus the 5 legacy registered Bash guards
-#     (grep-cost-guard, git-guard via run-with-flags with standard,strict and
-#     unset CLAUDE_PLUGIN_ROOT, heavy-job-admission, whatsapp-guard, shape-rewrite).
-#     Always runs the guard (never skips), so seam heartbeats stay intact.
-#   - Freshness & atomic generations: `scripts/build-native-hooks.mjs` publishes
-#     each build into an immutable generation directory (`root`, `files`,
-#     `sha256`, `meta.json`, and the executable stamped with pre-compile mtime)
-#     and swaps `<bin>.current` with one atomic rename. This launcher reads
-#     `<bin>.current` ONCE, then validates (`[ -ef ]` checkout match, every
-#     listed source present and `! -nt` the generation's executable) and execs
-#     exclusively inside that resolved generation directory. Any mismatch or
-#     interrupted build falls back silently to the Node path below.
+#   - Scope: `bin/hov-hooks.js bash-all` plus every compiled PreToolUse,
+#     PostToolUse, PostToolUseFailure, and UserPromptSubmit hook (including
+#     stdin-buffered payloads that passed a skip-gate above).
 #   - Lives in a helper function (4-space indented `case` arms) AFTER the skip-
 #     gate `case` block so tests/test_hook_seam_check.py and
 #     hook-launcher-golden.test.js continue to see only the 5 skippable gates.
+_hn_here=${0%/*}
+[ "$_hn_here" = "$0" ] && _hn_here=.
+_hn_dispatch_lib=$_hn_here/../lib/native-dispatch.sh
+_hn_have_dispatch=0
+if [ -r "$_hn_dispatch_lib" ]; then
+  # shellcheck source=SCRIPTDIR/../lib/native-dispatch.sh
+  . "$_hn_dispatch_lib" && _hn_have_dispatch=1
+fi
 _hn_try_native() {
-  case ${HOV_NATIVE_HOOKS:-1} in
-    0 | false | FALSE | off | OFF | no | NO) return ;;
-  esac
+  [ "$_hn_have_dispatch" = 1 ] || return
   [ -z "$_hn_arm" ] && return
-  [ -n "$_hn_stdin" ] && return
   _hn_nsub=
   _hn_ndir=
   case $1 in
@@ -257,72 +251,76 @@ _hn_try_native() {
       [ $# -eq 1 ] && _hn_nsub=whatsapp-guard && _hn_ndir=${1%/PreToolUse/whatsapp-guard.js} ;;
     */PreToolUse/shape-rewrite.js)
       [ $# -eq 1 ] && _hn_nsub=shape-rewrite && _hn_ndir=${1%/PreToolUse/shape-rewrite.js} ;;
+    */PreToolUse/runner-guard.js)
+      [ $# -eq 1 ] && _hn_nsub=runner-guard && _hn_ndir=${1%/PreToolUse/runner-guard.js} ;;
+    */PreToolUse/pgrep-self-match-guard.js)
+      [ $# -eq 1 ] && _hn_nsub=pgrep-self-match-guard && _hn_ndir=${1%/PreToolUse/pgrep-self-match-guard.js} ;;
+    */PreToolUse/read-ceiling-chunk.js)
+      [ $# -eq 1 ] && _hn_nsub=read-ceiling-chunk && _hn_ndir=${1%/PreToolUse/read-ceiling-chunk.js} ;;
+    */PreToolUse/structured-output-unwrap.js)
+      [ $# -eq 1 ] && _hn_nsub=structured-output-unwrap && _hn_ndir=${1%/PreToolUse/structured-output-unwrap.js} ;;
+    */PreToolUse/canonical-worktree-route-guard.js)
+      [ $# -eq 1 ] && _hn_nsub=canonical-worktree-route-guard && _hn_ndir=${1%/PreToolUse/canonical-worktree-route-guard.js} ;;
+    */PreToolUse/settings-guard.js)
+      [ $# -eq 1 ] && _hn_nsub=settings-guard && _hn_ndir=${1%/PreToolUse/settings-guard.js} ;;
+    */PreToolUse/peer-loop-guard.js)
+      [ $# -eq 1 ] && _hn_nsub=peer-loop-guard && _hn_ndir=${1%/PreToolUse/peer-loop-guard.js} ;;
+    */PreToolUse/loop-guard.js)
+      [ $# -eq 1 ] && _hn_nsub=loop-guard && _hn_ndir=${1%/PreToolUse/loop-guard.js} ;;
+    */PostToolUseFailure/papercut-log.js)
+      [ $# -eq 1 ] && _hn_nsub=papercut-log && _hn_ndir=${1%/PostToolUseFailure/papercut-log.js} ;;
+    */UserPromptSubmit/skill-mention-resolver.js)
+      [ $# -eq 1 ] && _hn_nsub=skill-mention-resolver && _hn_ndir=${1%/UserPromptSubmit/skill-mention-resolver.js} ;;
     */run-with-flags.js)
       if [ $# -eq 4 ] && [ "$2" = pre:git-guard ] && [ "$3" = PreToolUse/git-guard.js ] && [ "$4" = standard,strict ] && [ -z "$CLAUDE_PLUGIN_ROOT" ]; then
         _hn_nsub=git-guard
+        _hn_ndir=${1%/run-with-flags.js}
+      elif [ $# -eq 4 ] && [ "$2" = post:edit:format ] && [ "$3" = PostToolUse/auto-format.js ] && [ "$4" = standard,strict ] && [ -z "$CLAUDE_PLUGIN_ROOT" ]; then
+        _hn_nsub=auto-format
         _hn_ndir=${1%/run-with-flags.js}
       fi
       ;;
   esac
   [ -n "$_hn_nsub" ] && [ -n "$_hn_ndir" ] || return
-  _hn_nbin=${HOV_NATIVE_BIN:-${HOV_NATIVE_BIN_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.hov-stack/bin}/hov-hooks}
-  [ -r "$_hn_nbin.current" ] || return
-  _hn_ngen=
-  IFS= read -r _hn_ngen <"$_hn_nbin.current" || [ -n "$_hn_ngen" ] || return
-  [ -n "$_hn_ngen" ] && [ -d "$_hn_ngen" ] || return
-  _hn_nexe=$_hn_ngen/${_hn_nbin##*/}
-  [ -f "$_hn_nexe" ] && [ -x "$_hn_nexe" ] && [ -r "$_hn_ngen/root" ] && [ -r "$_hn_ngen/files" ] || return
-  _hn_nroot=
-  IFS= read -r _hn_nroot <"$_hn_ngen/root" || [ -n "$_hn_nroot" ] || return
-  [ -n "$_hn_nroot" ] && [ "$_hn_ndir" -ef "$_hn_nroot" ] || return
-  _hn_nok=1
-  _hn_ncnt=0
-  while IFS= read -r _hn_nf || [ -n "$_hn_nf" ]; do
-    [ -n "$_hn_nf" ] || continue
-    _hn_ncnt=$((_hn_ncnt + 1))
-    if [ ! -f "$_hn_ndir/$_hn_nf" ] || [ "$_hn_ndir/$_hn_nf" -nt "$_hn_nexe" ]; then
-      _hn_nok=0
-      break
-    fi
-  done <"$_hn_ngen/files"
-  [ "$_hn_nok" = 1 ] && [ "$_hn_ncnt" -gt 0 ] || return
+  hov_native_resolve hov-hooks "$_hn_ndir" "${HOV_NATIVE_BIN:-}" || return
   if [ "$_hn_nsub" = heavy-job-admission ] || [ "$_hn_nsub" = bash-all ]; then
-    _hn_node=
-    set -f
-    _hn_nifs=$IFS
-    IFS=:
-    for _hn_nd in $PATH; do
-      case $_hn_nd in
-        '' | /mnt/* | */mise/shims | */mise/shims/ | */.asdf/shims | */.asdf/shims/ | */asdf/shims | */asdf/shims/) continue ;;
-      esac
-      if [ -f "$_hn_nd/node" ] && [ -x "$_hn_nd/node" ]; then
-        _hn_node=$_hn_nd/node
-        break
-      fi
-    done
-    IFS=$_hn_nifs
-    set +f
-    HOV_HOOKS_DIR=$_hn_nroot HOV_NODE_BIN=${_hn_node:-node} exec "$_hn_nexe" "$_hn_nsub"
+    hov_find_node || true
+    if [ -n "$_hn_stdin" ]; then
+      printf '%s' "$_hn_buf" | HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT HOV_NODE_BIN=${_HOV_NODE_BIN:-node} "$_HOV_NATIVE_EXE" "$_hn_nsub"
+      exit $?
+    fi
+    HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT HOV_NODE_BIN=${_HOV_NODE_BIN:-node} exec "$_HOV_NATIVE_EXE" "$_hn_nsub"
   fi
-  HOV_HOOKS_DIR=$_hn_nroot exec "$_hn_nexe" "$_hn_nsub"
+  if [ -n "$_hn_stdin" ]; then
+    printf '%s' "$_hn_buf" | HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT "$_HOV_NATIVE_EXE" "$_hn_nsub"
+    exit $?
+  fi
+  HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT exec "$_HOV_NATIVE_EXE" "$_hn_nsub"
 }
 _hn_try_native "$@"
-# `set -f`: the unquoted $PATH split below must not glob-expand an entry holding
-# `*`, `?` or `[` into other directories, which the shell's own command lookup
-# never does. Nothing after it relies on globbing ("$@" is quoted).
-set -f
-_hn_ifs=$IFS
-IFS=:
-for _hn_d in $PATH; do
-  case $_hn_d in
-    '' | /mnt/* | */mise/shims | */mise/shims/ | */.asdf/shims | */.asdf/shims/ | */asdf/shims | */asdf/shims/) continue ;;
-  esac
-  if [ -f "$_hn_d/node" ] && [ -x "$_hn_d/node" ]; then
-    IFS=$_hn_ifs
-    [ -z "$_hn_stdin" ] || { printf '%s' "$_hn_buf" | "$_hn_d/node" "$@"; exit $?; }
-    exec "$_hn_d/node" "$@"
-  fi
-done
-IFS=$_hn_ifs
+_hn_node=
+if [ "$_hn_have_dispatch" = 1 ]; then
+  hov_find_node && _hn_node=$_HOV_NODE_BIN
+else
+  # Fallback inline PATH walk if native-dispatch.sh was absent (e.g. standalone copy).
+  set -f
+  _hn_ifs=$IFS
+  IFS=:
+  for _hn_d in $PATH; do
+    case $_hn_d in
+      '' | /mnt/* | */mise/shims | */mise/shims/ | */.asdf/shims | */.asdf/shims/ | */asdf/shims | */asdf/shims/) continue ;;
+    esac
+    if [ -f "$_hn_d/node" ] && [ -x "$_hn_d/node" ]; then
+      _hn_node=$_hn_d/node
+      break
+    fi
+  done
+  IFS=$_hn_ifs
+  set +f
+fi
+if [ -n "$_hn_node" ]; then
+  [ -z "$_hn_stdin" ] || { printf '%s' "$_hn_buf" | "$_hn_node" "$@"; exit $?; }
+  exec "$_hn_node" "$@"
+fi
 [ -z "$_hn_stdin" ] || { printf '%s' "$_hn_buf" | node "$@"; exit $?; }
 exec node "$@"

@@ -247,6 +247,16 @@ const ALLOWLIST = [
     reason: 'CLI introspection (--list), not a hook execution; hook dispatch routes through writeHookOutput',
   },
   {
+    file: 'bin/hov-hooks.js',
+    text: 'process.stdout.write(`${getAgyPapercutLog().run(raw)}\\n`)',
+    reason: 'agy PostToolUse protojson protocol (mirrors agy/agy-papercut-log.js): emits only literal "{}" (never raw input)',
+  },
+  {
+    file: 'bin/hov-hooks.js',
+    text: 'process.stdout.write(`${getAgyAutoFormat().run(raw)}\\n`)',
+    reason: 'agy PostToolUse protojson protocol (mirrors agy/agy-auto-format.js): emits only literal "{}" (never raw input)',
+  },
+  {
     file: 'lib/utils.js',
     text: 'console.log(JSON.stringify(data))',
     reason: "zero callers today; do NOT delete that helper",

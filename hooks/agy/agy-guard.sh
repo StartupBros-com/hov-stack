@@ -30,52 +30,32 @@ guard="$here/agy-guard.js"
 # fd 0 closed: fail closed immediately before any command substitution $(...).
 { true 3<&0; } 2>/dev/null || fallback
 
-_ag_try_native() {
-  case ${HOV_NATIVE_HOOKS:-1} in
-    0 | false | FALSE | off | OFF | no | NO) return 1 ;;
-  esac
-  [ -z "${HOV_AGY_NODE_CANDIDATES:-}" ] || return 1
-  _ag_ndir=$here/..
-  _ag_nbin=${HOV_NATIVE_BIN:-${HOV_NATIVE_BIN_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.hov-stack/bin}/hov-hooks}
-  [ -r "$_ag_nbin.current" ] || return 1
-  _ag_ngen=
-  IFS= read -r _ag_ngen <"$_ag_nbin.current" || [ -n "$_ag_ngen" ] || return 1
-  [ -n "$_ag_ngen" ] && [ -d "$_ag_ngen" ] || return 1
-  _ag_nexe=$_ag_ngen/${_ag_nbin##*/}
-  [ -f "$_ag_nexe" ] && [ -x "$_ag_nexe" ] && [ -r "$_ag_ngen/root" ] && [ -r "$_ag_ngen/files" ] || return 1
-  _ag_nroot=
-  IFS= read -r _ag_nroot <"$_ag_ngen/root" || [ -n "$_ag_nroot" ] || return 1
-  [ -n "$_ag_nroot" ] && [ "$_ag_ndir" -ef "$_ag_nroot" ] || return 1
-  _ag_nok=1
-  _ag_ncnt=0
-  while IFS= read -r _ag_nf || [ -n "$_ag_nf" ]; do
-    [ -n "$_ag_nf" ] || continue
-    _ag_ncnt=$((_ag_ncnt + 1))
-    if [ ! -f "$_ag_ndir/$_ag_nf" ] || [ "$_ag_ndir/$_ag_nf" -nt "$_ag_nexe" ]; then
-      _ag_nok=0
-      break
-    fi
-  done <"$_ag_ngen/files"
-  [ "$_ag_nok" = 1 ] && [ "$_ag_ncnt" -gt 0 ] || return 1
-  out=$("$_ag_nexe" agy-guard) || fallback
+_ag_lib=$here/../lib/native-dispatch.sh
+_ag_have_lib=0
+if [ -r "$_ag_lib" ]; then
+  # shellcheck source=SCRIPTDIR/../lib/native-dispatch.sh
+  . "$_ag_lib" && _ag_have_lib=1
+fi
+
+if [ "$_ag_have_lib" = 1 ] && [ -z "${HOV_AGY_NODE_CANDIDATES:-}" ] \
+  && hov_native_resolve hov-hooks "$here/.." "${HOV_NATIVE_BIN:-}"; then
+  out=$(HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT "$_HOV_NATIVE_EXE" agy-guard) || fallback
   case $out in
     '{'*'"decision"'*) printf '%s\n' "$out"; exit 0 ;;
     *) fallback ;;
   esac
-}
-_ag_try_native
+fi
 
-node=$(command -v node 2>/dev/null)
-if [ -z "$node" ]; then
+node=
+if [ "$_ag_have_lib" = 1 ]; then
   if [ -n "${HOV_AGY_NODE_CANDIDATES:-}" ]; then
-    for c in $HOV_AGY_NODE_CANDIDATES; do
-      if [ -x "$c" ]; then node=$c; break; fi
-    done
+    hov_find_node "$HOV_AGY_NODE_CANDIDATES" && node=$_HOV_NODE_BIN
   else
-    for c in /usr/bin/node /usr/local/bin/node /opt/homebrew/bin/node "$HOME/.local/share/mise/shims/node"; do
-      if [ -x "$c" ]; then node=$c; break; fi
-    done
+    hov_find_node "/usr/bin/node /usr/local/bin/node /opt/homebrew/bin/node $HOME/.local/share/mise/shims/node" && node=$_HOV_NODE_BIN
   fi
+fi
+if [ -z "$node" ] && [ -z "${HOV_AGY_NODE_CANDIDATES:-}" ]; then
+  node=$(command -v node 2>/dev/null)
 fi
 [ -n "$node" ] || fallback
 [ -f "$guard" ] || fallback

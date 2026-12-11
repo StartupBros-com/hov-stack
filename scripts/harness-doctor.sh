@@ -2688,6 +2688,37 @@ fi
 [ "$WARNS" -eq "$w0" ] && ok "no .git on /, /tmp, the cc-daemon dirs, \$HOME or its parent"
 
 echo
+echo "== 35. native ScriptC hook/statusline binaries (#1251) =="
+w0=$WARNS
+_nat_hooks=$(readlink -f "$HOME/.claude/hooks" 2>/dev/null || true)
+_nat_repo=${_nat_hooks:+$(dirname "$_nat_hooks")}
+_nat_builder=${_nat_repo:+$_nat_repo/scripts/build-native.mjs}
+_nat_bin_dir=${HOV_NATIVE_BIN_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.hov-stack/bin}
+if [ -z "$_nat_builder" ] || [ ! -f "$_nat_builder" ]; then
+  note "native binaries: build-native.mjs not found under checkout"
+elif ! compgen -G "$_nat_bin_dir/*.current" >/dev/null 2>&1; then
+  note "native binaries: none installed (optional; build with: node $_nat_builder --install-scriptc)"
+elif ! command -v node >/dev/null 2>&1; then
+  warn "native binaries: node missing, cannot check freshness"
+else
+  _nat_out=$(node "$_nat_builder" --check 2>&1)
+  _nat_rc=$?
+  if [ "$_nat_rc" -eq 0 ]; then
+    _nat_cnt=$(printf '%s\n' "$_nat_out" | grep -c ': OK ' || true)
+    ok "native binaries fresh ($_nat_cnt target(s))"
+  else
+    while IFS= read -r _nat_line; do
+      case "$_nat_line" in
+        *': STALE '* | *': MISSING '*)
+          warn "native binary $_nat_line (rebuild: node $_nat_builder --if-stale)"
+          ;;
+      esac
+    done <<<"$_nat_out"
+    [ "$WARNS" -eq "$w0" ] && warn "native binaries check exited $_nat_rc: $(printf '%s' "$_nat_out" | head -n 3 | tr '\n' ' ')"
+  fi
+fi
+
+echo
 if [ "$WARNS" -eq 0 ]; then
   echo "harness-doctor: CLEAN ($NOTES note(s))"
 else

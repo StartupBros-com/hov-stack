@@ -116,7 +116,7 @@ export function formatTitle(payload, env = process.env) {
   return parts.join(SEP);
 }
 
-function render(raw) {
+export function renderTitle(raw) {
   let parsed;
   try {
     parsed = JSON.parse(raw);
@@ -127,7 +127,7 @@ function render(raw) {
 }
 
 function isMain() {
-  if (!process.argv[1]) return false;
+  if (process.argv[0] === 'scriptc' || !process.argv[1]) return false;
   try {
     return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
   } catch {
@@ -143,7 +143,7 @@ if (isMain()) {
   });
   process.stdin.on('end', () => {
     try {
-      const out = render(buf);
+      const out = renderTitle(buf);
       if (out) process.stdout.write(`${out}\n`);
     } catch { /* silent */ }
     process.exit(0);

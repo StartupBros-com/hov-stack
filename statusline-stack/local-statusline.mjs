@@ -26,7 +26,8 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { sessionPrs, prStates, parsePr, sessionCompactions } from './pr-links.mjs';
+import { fileURLToPath } from 'node:url';
+import { sessionPrs, prStates, parsePr, sessionCompactions, resetTranscriptScanCache } from './pr-links-core.mjs';
 
 // ---- ANSI helpers (256-color fg; no powerline bg so no Nerd-Font dependency) ----
 const e = (n, s) => `\x1b[38;5;${n}m${s}\x1b[0m`;
@@ -42,11 +43,12 @@ const QUIET = 245;                       // a meter fill that is not under press
 // Truecolor only when the terminal says so; every truecolor path has a 256 twin.
 const TRUE = /^(truecolor|24bit)$/i.test(process.env.COLORTERM || '');
 // Usable width: Claude Code cuts each line at COLUMNS - 4. Unknown width = 108.
-const WIDTH = (() => {
-  const c = process.env.COLUMNS;
+function resolveWidth(columnsOverride) {
+  const c = columnsOverride !== undefined && columnsOverride !== null ? String(columnsOverride) : process.env.COLUMNS;
   const n = /^\d{1,5}$/.test(c ?? '') ? Number(c) : NaN;
   return n >= 40 ? n - 4 : 108;
-})();
+}
+let WIDTH = resolveWidth(undefined);
 // Compaction count levels. A conversation that has been compacted this many
 // times draws its count in orange (WARN), then in red beside the words
 // "start fresh" (FRESH). Both are a judgment about how many times a
@@ -111,18 +113,25 @@ function provenanceTimeoutMs() {
 // below: green at 0, orange at 60, red at 85, a deeper red at 100. The
 // 256-colour twin has no blend, so it steps through five fixed colours, changing
 // at 45, 60, 75 and 85.
-const STOPS = [[0, [52, 199, 120]], [60, [240, 180, 40]], [85, [255, 110, 90]], [100, [255, 70, 90]]];
+const STOPS = [
+  { p: 0, c: [52, 199, 120] },
+  { p: 60, c: [240, 180, 40] },
+  { p: 85, c: [255, 110, 90] },
+  { p: 100, c: [255, 70, 90] },
+];
 function rgbAt(p) {
   const x = Math.max(0, Math.min(100, p));
   for (let i = 1; i < STOPS.length; i++) {
-    const [p1, c1] = STOPS[i];
+    const p1 = STOPS[i].p;
+    const c1 = STOPS[i].c;
     if (x <= p1) {
-      const [p0, c0] = STOPS[i - 1];
+      const p0 = STOPS[i - 1].p;
+      const c0 = STOPS[i - 1].c;
       const t = (x - p0) / (p1 - p0);
       return c0.map((v, k) => Math.round(v + (c1[k] - v) * t));
     }
   }
-  return STOPS[STOPS.length - 1][1];
+  return STOPS[STOPS.length - 1].c;
 }
 const ramp256 = (p) => (p >= 85 ? RED : p >= 75 ? 208 : p >= 60 ? ORANGE : p >= 45 ? 148 : GREEN);
 const pressure = (p, s) => (TRUE ? `\x1b[38;2;${rgbAt(p).join(';')}m${s}\x1b[0m` : e(ramp256(p), s));
@@ -616,7 +625,10 @@ function quota(label, w, pad, st) {
   return `${head}${st.meter ? `${meter(u, u < 60)} ` : ''}${pctText(u)}${when ? dim(`→${when}`) : ''}`;
 }
 
-function main(raw) {
+function main(raw, opts = undefined) {
+  WIDTH = resolveWidth(opts && opts.columns !== undefined ? opts.columns : undefined);
+  const disableProvenance = !!(opts && opts.disableProvenance);
+  resetTranscriptScanCache();
   let d;
   try { d = JSON.parse(raw); } catch { return ''; }
   if (!d || typeof d !== 'object') return '';
@@ -743,7 +755,9 @@ function main(raw) {
     const g = git(cwd || process.cwd());
     let account = null;
     // HoV Router serving-account badge; never let it break the render.
-    try { account = servingAccount(d.session_id); } catch { /* no badge */ }
+    if (!disableProvenance) {
+      try { account = servingAccount(d.session_id); } catch { /* no badge */ }
+    }
     const route = (s) => { try { return s.route ? accountBadge(account, s, priv) : null; } catch { return null; } };
     // The session's own title leads the line (accent, bold). It is free text the
     // operator typed and can name a client, so privacy mode hides it entirely.
@@ -880,9 +894,24 @@ function main(raw) {
   return lines.join('\n');
 }
 
-let buf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (c) => (buf += c));
-process.stdin.on('end', () => {
-  try { const out = main(buf); if (out) process.stdout.write(out); } catch { /* silent */ }
-});
+export function renderStatusline(raw, opts = undefined) {
+  return main(raw, opts);
+}
+
+function isMain() {
+  if (process.argv[0] === 'scriptc' || !process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
+  let buf = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (c) => (buf += c));
+  process.stdin.on('end', () => {
+    try { const out = main(buf); if (out) process.stdout.write(out); } catch { /* silent */ }
+  });
+}

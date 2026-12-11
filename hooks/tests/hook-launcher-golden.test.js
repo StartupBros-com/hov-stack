@@ -772,8 +772,11 @@ function gateComparison() {
 
 test('gate: the reference launcher really is the real one minus the gate block', () => {
   assert.notStrictEqual(UNGATED_LAUNCHER, LAUNCHER_SRC);
-  assert.ok(!UNGATED_LAUNCHER.includes('loop-guard.js)'), 'gate removal left the case arm');
-  assert.ok(UNGATED_LAUNCHER.includes('exec "$_hn_d/node" "$@"') && UNGATED_LAUNCHER.includes('exec node "$@"'));
+  assert.ok(
+    !UNGATED_LAUNCHER.includes('CLAUDE_LOOP_GUARD') && !/^  \*\/PreToolUse\/loop-guard\.js\)/m.test(UNGATED_LAUNCHER),
+    'gate removal left the loop-guard gate arm',
+  );
+  assert.ok(UNGATED_LAUNCHER.includes('exec "$_hn_node" "$@"') && UNGATED_LAUNCHER.includes('exec node "$@"'));
 });
 
 test('gate: pinned kinds (armed cases still deny, every unarmed case is quiet), corpus is not decayed', () => {
