@@ -28,6 +28,10 @@ contains() { case "$1" in *"$2"*) ok ;; *) bad "$3: missing '$2'"; printf '%s\n'
 eq() { if [ "$1" = "$2" ]; then ok; else bad "$3: got '$1'"; fi; }
 omits() { case "$1" in *"$2"*) bad "$3: unexpectedly contained '$2'"; printf '%s\n' "$1" >&2 ;; *) ok ;; esac; }
 
+# The doctor finds the overlay and omp's agent dir through these; GitHub's runners export
+# XDG_CONFIG_HOME, which would point it away from the scratch HOME.
+unset XDG_CONFIG_HOME HOV_STACK_OVERLAY PI_CONFIG_FILES PI_CODING_AGENT_DIR
+
 H=$TMP/home
 BASE=$TMP/base     # systemctl, cass
 OMPBIN=$TMP/omp    # the omp stub
