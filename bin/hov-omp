@@ -110,7 +110,7 @@ if [ "$session_flag" = 0 ]; then
 fi
 short=${session_id:0:8}
 [ -n "$short" ] || short=$(python3 -I -c 'import uuid; print(uuid.uuid4().hex[:8])')
-export HOV_AS=${as_name:-${HOV_AS_OMP:-omp-$short}}
+export HOV_AS=${as_name:-omp-$short}
 [ -n "$session_id" ] && export HOV_SESSION_ID=$session_id
 
 # --- extension and plugin folders -------------------------------------------------------------

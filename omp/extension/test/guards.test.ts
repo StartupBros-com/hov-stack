@@ -100,6 +100,16 @@ test("a deny rule on a plugin's MCP server reaches omp's name for it", async () 
   blocked(await decide(h, "mcp__hov_omp_hov_inbox", { keep: true }, { tools }), /mcp__plugin_hov-omp_hov/);
 });
 
+test("a deny rule in a form the shim cannot check refuses every call to its tool", async () => {
+  // A spelling bashPattern does not read, a Read path rule and an MCP rule with a spec.
+  const h = custom([], ["Bash (rm:*)", "Read(./.env)", "mcp__x(anything)"]);
+  blocked(await decide(h, "bash", { command: "ls" }), /Bash \(rm:\*\).*cannot check yet, so every Bash call is refused/);
+  blocked(await decide(h, "read", { path: path.join(h.cwd, "notes.md") }), /Read\(\.\/\.env\).*every Read call is refused/);
+  const tools = [{ name: "mcp__x_get_users_me", mcpServerName: "x", mcpToolName: "get_users_me" }];
+  blocked(await decide(h, "mcp__x_get_users_me", {}, { tools }), /mcp__x\(anything\).*every mcp__x call is refused/);
+  assert.equal(await decide(h, "glob", { pattern: "*.md" }), undefined);
+});
+
 test("settings-guard asks before an edit to Claude Code's settings, and omp asks the screen", async () => {
   const h = scratchHome();
   const target = path.join(h.home, ".claude", "settings.json");

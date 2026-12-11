@@ -1,0 +1,81 @@
+# hov-stack on omp (Oh My Pi)
+
+[omp](https://github.com/can1357/oh-my-pi) is an open-source coding agent (MIT). hov-stack runs on
+it beside Claude Code: the same rules, skills, plugins, guards and hov mail, read in place from
+this checkout. Nothing is copied into `~/.omp`. The plan behind it is
+[`docs/plans/2026-12-10-2356-feat-hov-stack-on-omp-plan.md`](../docs/plans/2026-12-10-2356-feat-hov-stack-on-omp-plan.md).
+
+## Install
+
+1. Install the omp release hov-stack is tested against: `bash scripts/omp-update.sh`. It installs
+   the version `omp/OMP_VERSION` pins, globally with pnpm. omp's own self-update stays off.
+2. Run `./setup`. With omp on PATH it links:
+   - `~/.omp/agent/AGENTS.md` to `omp/AGENTS.md`, which imports the rules Claude Code loads;
+   - `~/.omp/agent/RULES.md` to `omp/RULES.md`, the short floor omp sends to subagents too;
+   - `~/.omp/agent/agents/` to the read-only `hov-reader` and `hov-collector` agents;
+   - `~/.omp/agent/models.yml` to the private overlay's `omp/models.yml`, when that file exists;
+   - `~/.local/bin/hov-omp` to `bin/hov-omp`.
+
+   A file of your own at one of those paths is left alone, and setup says what to add to it. An
+   omp older than the minimum in `omp/OMP_VERSION` is skipped with the update command. Without omp,
+   setup says nothing about it.
+3. `scripts/harness-doctor.sh` checks the result (check 10e3): the omp release, the links, that omp
+   can read its settings, that the extension imports under bun, and that every Claude Code deny
+   rule in effect is in a form the omp guard checks.
+
+## Starting it
+
+Start omp with `hov-omp`, never bare `omp`. The launcher adds hov-stack's layer, and every
+argument after its own goes to omp:
+
+- `hov-omp`: an interactive session. `hov-omp -p "..."` prints one answer and exits.
+- `hov-omp --as NAME`: the session's hov mail name (default `omp-` and the first 8 characters of
+  the session id).
+- `hov-omp models`, `hov-omp skill list`, `hov-omp config get <key>`: omp subcommands, with the
+  same settings and no session flags.
+
+What the launcher adds:
+
+- `omp/hov-omp.yml`, then the private overlay's `omp/overlay.yml`, as omp config overlays
+  (`PI_CONFIG_FILES`).
+- `omp/extension/index.ts` as the one trusted extension. It delivers hov mail and runs Claude
+  Code's PreToolUse hooks and deny list on every omp tool call, including calls made from the eval
+  tool, bash-mounted MCP commands and subagents. A hook that blocks gives omp its reason.
+- Each Claude Code plugin folder (`omp/lib/plugin-dirs.py`) and `omp/plugin` (the hov MCP
+  server), so omp loads their skills, commands, rules, agents and MCP servers. omp skips their
+  `hooks/hooks.json`; the extension runs those hooks instead.
+- The HoV Router key, read from Claude Code's `settings.json` into `HOV_ROUTER_KEY`. It is never
+  printed.
+
+## The two model lanes
+
+omp runs on exactly two lanes.
+
+1. **The Google AI Ultra pool** (`google-ai-ultra`), the default model. Sign in once inside omp:
+   run `/login`, then choose Google AI Ultra. The sign-in lasts 7 days, after which omp asks you to
+   sign in again. This lane talks to Google directly, never through HoV Router or any other proxy,
+   and Antigravity CLI's provider stays off (`omp/hov-omp.yml`).
+2. **HoV Router** (`hov-router`), on its non-Claude lanes: Codex and Grok. Claude accounts on the
+   router serve Claude Code only, so omp never gets Claude models. The lane lives in two private
+   files in the overlay (`~/.config/hov-stack/omp/`):
+   - `models.yml`: the router's address and one entry per lane. Start from
+     [`models.example.yml`](models.example.yml). Lane ids come from the router's route profiles
+     (its dashboard's Route lanes page). Each entry needs `thinking.mode: anthropic-adaptive`, or
+     every omp thinking level runs at the router's default effort.
+   - `overlay.yml`: `enabledModels` for the two lanes, `disabledProviders: [anthropic]`,
+     `models.offline: true`, and `retry.fallbackChains` from the pool to the router lanes, so a
+     session with the pool signed out or failing runs on the router.
+
+## Which repos use the pool
+
+Google's pilot treats pool traffic under its terms for unpaid services. Which repos run on the
+pool is a habit, not a setting: public repos, and anything you would publish anyway, use the pool.
+Private business and client repos stay on Claude Code, Codex or a router lane
+(`hov-omp --model hov-router/<lane id>`).
+
+## Tests
+
+- `bash tests/omp-extension.test.sh`: the guard shim against the real hooks and dcg, the tool map
+  against omp's tool list, and the eval extractor.
+- `bash tests/omp-setup.test.sh`, `bash tests/omp-launcher.test.sh`,
+  `bash tests/harness-doctor-omp.test.sh`: setup's omp links, the launcher, and the doctor rows.

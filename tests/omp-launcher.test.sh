@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# tests/omp-launcher.test.sh: bin/hov-omp and omp/lib/plugin-dirs.py (plan KTD3, KTD4, U3), with a
+# fake omp that records its arguments and environment.
+#
+#   - no omp: exits 1 naming scripts/omp-update.sh
+#   - a plain run: the trusted extension first, every plugin folder, omp/plugin, then a fresh
+#     --session-id; HOV_AS is omp-<first 8 of it>; PI_CONFIG_FILES is omp/hov-omp.yml alone;
+#     ANTHROPIC_BASE_URL is unset; the router key reaches omp in HOV_ROUTER_KEY only, never in
+#     its arguments or in anything hov-omp prints
+#   - plugin folders: user-scope installs, a project-scope install only under its project, the
+#     CLAUDE_CODE_PLUGIN_DIRS list minus mods, skill-plugins; a folder with no manifest, a
+#     disabled plugin and a built-in are left out; the hov plugin's hooks are not run by the shim
+#   - the private overlay: overlay.yml second and an existing PI_CONFIG_FILES third; its env file
+#     exported; its extensions and plugin-dirs lists appended, comments and blanks skipped;
+#     HOV_STACK_OVERLAY moves it and a relative XDG_CONFIG_HOME is ignored
+#   - --as and --as= name the session and are not passed on; a resume, continue or session flag
+#     gets no new --session-id; everything after -- passes through untouched
+#   - a subcommand gets the environment and no flags
+#   - no router key with a models.yml that names HOV_ROUTER_KEY stops before omp starts; with no
+#     such models.yml omp starts without one; a key already in the environment is kept
+#   - omp/plugin/.mcp.json passes omp no ${VAR} argument, which omp would not expand
+#   - omp/hov-omp.yml keeps antigravity-cli disabled
+set -euo pipefail
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+WORK=$(mktemp -d) || exit 1
+trap 'rm -rf "$WORK"' EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+pass=0
+ok() { pass=$((pass + 1)); echo "ok $pass - $*"; }
+
+KEY=sk-test-ROUTERKEY-0123456789
+REC=$WORK/rec
+mkdir -p "$WORK/bin" "$REC"
+command -v python3 >/dev/null || fail "python3 is needed"
+ln -s "$(command -v python3)" "$WORK/bin/python3"
+cat > "$WORK/bin/omp" <<'EOF'
+#!/bin/sh
+# The fake omp: arguments one a line, then the environment; prints nothing.
+: > "$OMP_REC/argv"
+for a in "$@"; do printf '%s\n' "$a" >> "$OMP_REC/argv"; done
+env > "$OMP_REC/env"
+EOF
+chmod +x "$WORK/bin/omp"
+export PATH=$WORK/bin:/usr/bin:/bin OMP_REC=$REC
+unset CLAUDE_CONFIG_DIR XDG_CONFIG_HOME HOV_STACK_OVERLAY PI_CONFIG_FILES PI_CODING_AGENT_DIR \
+  HOV_ROUTER_KEY HOV_AS HOV_SESSION_ID HOV_OMP_BIN CLAUDE_CODE_PLUGIN_DIRS
+
+# --- a HOME with Claude Code plugins -------------------------------------------------------------
+H=$WORK/home
+P=$WORK/plug
+mkdir -p "$H/.claude/plugins" "$H/.claude/mods/amod/.claude-plugin" "$H/.claude/skills/skp/.claude-plugin" "$WORK/proj/sub" "$WORK/nomanifest"
+for name in guarded hov off proj envplug; do
+  mkdir -p "$P/$name/.claude-plugin"
+  printf '{"name":"%s"}\n' "$name" > "$P/$name/.claude-plugin/plugin.json"
+done
+printf '{"name":"amod"}\n' > "$H/.claude/mods/amod/.claude-plugin/plugin.json"
+printf '{"name":"skp"}\n' > "$H/.claude/skills/skp/.claude-plugin/plugin.json"
+python3 - "$H" "$P" "$WORK" "$KEY" <<'PY'
+import json, sys
+home, plug, work, key = sys.argv[1:]
+settings = {
+    "env": {
+        "ANTHROPIC_CUSTOM_HEADERS": f"x-other: 1\nx-api-key: {key}",
+        "CLAUDE_CODE_PLUGIN_DIRS": f"{plug}/envplug:{home}/.claude/mods/amod:{work}/nomanifest",
+    },
+    "enabledPlugins": {"guarded@mk": True, "hov@mk": True, "off@mk": False, "builtin@mk": True, "proj@mk": True},
+}
+installed = {"plugins": {
+    "guarded@mk": [{"scope": "user", "installPath": f"{plug}/guarded"}],
+    "hov@mk": [{"scope": "user", "installPath": f"{plug}/hov"}],
+    "off@mk": [{"scope": "user", "installPath": f"{plug}/off"}],
+    "builtin@mk": [{"scope": "user"}],
+    "proj@mk": [{"scope": "project", "projectPath": f"{work}/proj", "installPath": f"{plug}/proj"}],
+}}
+json.dump(settings, open(f"{home}/.claude/settings.json", "w"))
+json.dump(installed, open(f"{home}/.claude/plugins/installed_plugins.json", "w"))
+PY
+
+# launch <cwd> [args...]: run hov-omp under HOME=$H from <cwd>; sets rc and out (what it printed).
+launch() {
+  local dir=$1
+  shift
+  rm -f "$REC/argv" "$REC/env"
+  rc=0
+  out=$(cd "$dir" && HOME=$H bash "$ROOT/bin/hov-omp" "$@" 2>&1) || rc=$?
+}
+argv() { cat "$REC/argv"; }
+envv() { sed -n "s/^$1=//p" "$REC/env"; }
+has_env() { grep -q "^$1=" "$REC/env"; }
+# arg_after <flag>: every value that follows <flag> in the recorded arguments, one a line.
+arg_after() { awk -v f="$1" 'prev == f { print } { prev = $0 }' "$REC/argv"; }
+
+# --- no omp ------------------------------------------------------------------------------------------
+rc=0
+out=$(HOME=$H HOV_OMP_BIN=$WORK/none/omp bash "$ROOT/bin/hov-omp" 2>&1) || rc=$?
+[ "$rc" = 1 ] && [[ $out == *"scripts/omp-update.sh"* ]] || fail "no omp: exit $rc, printed: $out"
+ok "no omp: exits 1 naming scripts/omp-update.sh"
+
+# --- a plain run --------------------------------------------------------------------------------------
+ANTHROPIC_BASE_URL=http://127.0.0.1:8788 launch "$WORK" -p "hello world" --model hov-router/x
+[ "$rc" = 0 ] || fail "plain run exited $rc: $out"
+[ -z "$out" ] || fail "hov-omp printed something on a plain run: $out"
+[ "$(sed -n 1,2p "$REC/argv" | paste -sd' ')" = "--trusted-extension $ROOT/omp/extension/index.ts" ] \
+  || fail "the trusted extension is not first: $(argv | head -3)"
+sid=$(arg_after --session-id)
+[[ $sid =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] || fail "no fresh --session-id: $(argv)"
+[ "$(tail -n 4 "$REC/argv" | paste -sd'|')" = "-p|hello world|--model|hov-router/x" ] || fail "the user's arguments are not last and in order: $(argv)"
+[ "$(envv HOV_SESSION_ID)" = "$sid" ] && [ "$(envv HOV_AS)" = "omp-${sid:0:8}" ] || fail "HOV_AS/HOV_SESSION_ID: $(envv HOV_AS) $(envv HOV_SESSION_ID) for $sid"
+[ "$(envv PI_CONFIG_FILES)" = "$ROOT/omp/hov-omp.yml" ] || fail "PI_CONFIG_FILES with no overlay: $(envv PI_CONFIG_FILES)"
+[ "$(envv HOV_OMP_STACK)" = "$ROOT" ] || fail "HOV_OMP_STACK: $(envv HOV_OMP_STACK)"
+! has_env ANTHROPIC_BASE_URL || fail "ANTHROPIC_BASE_URL reached omp"
+[ "$(envv HOV_ROUTER_KEY)" = "$KEY" ] || fail "the router key did not reach omp in HOV_ROUTER_KEY"
+! grep -qF "$KEY" "$REC/argv" || fail "the router key is in omp's arguments"
+ok "plain run: extension first, fresh session id, HOV_AS from it, key in the environment only, no ANTHROPIC_BASE_URL"
+
+# --- plugin folders --------------------------------------------------------------------------------------
+dirs=$(arg_after --plugin-dir | paste -sd' ')
+[ "$dirs" = "$P/guarded $P/hov $P/envplug $H/.claude/skills/skp $ROOT/omp/plugin" ] || fail "plugin folders outside the project: $dirs"
+[ "$(envv HOV_OMP_HOOK_DIRS)" = "$P/guarded:$P/envplug:$H/.claude/skills/skp" ] || fail "HOV_OMP_HOOK_DIRS: $(envv HOV_OMP_HOOK_DIRS)"
+launch "$WORK/proj/sub"
+dirs=$(arg_after --plugin-dir | paste -sd' ')
+[ "$dirs" = "$P/guarded $P/hov $P/proj $P/envplug $H/.claude/skills/skp $ROOT/omp/plugin" ] || fail "plugin folders inside the project: $dirs"
+ok "plugin folders: user and project installs, the env list minus mods and no-manifest folders, skill-plugins; hov's hooks left to hov-mail"
+
+# --- the private overlay ----------------------------------------------------------------------------------
+O=$H/.config/hov-stack
+mkdir -p "$O/omp" "$P/extra/.claude-plugin"
+printf 'enabledModels: []\n' > "$O/omp/overlay.yml"
+# Shell syntax, sourced with set -a as claude-env.sh sources it.
+printf "OVERLAY_SAYS='hi there'\n" > "$O/env"
+printf '# mine\n\n/x/ext.ts\n' > "$O/omp/extensions"
+printf '%s\n' "# extra" "$P/extra" > "$O/omp/plugin-dirs"
+PI_CONFIG_FILES=/x/extra.yml launch "$WORK"
+[ "$rc" = 0 ] || fail "overlay run exited $rc: $out"
+[ "$(envv PI_CONFIG_FILES)" = "$ROOT/omp/hov-omp.yml:$O/omp/overlay.yml:/x/extra.yml" ] || fail "PI_CONFIG_FILES order: $(envv PI_CONFIG_FILES)"
+[ "$(envv OVERLAY_SAYS)" = "hi there" ] || fail "the overlay env file was not exported"
+[ "$(arg_after --trusted-extension | paste -sd' ')" = "$ROOT/omp/extension/index.ts /x/ext.ts" ] || fail "extensions: $(arg_after --trusted-extension)"
+[ "$(arg_after --plugin-dir | tail -n 2 | paste -sd' ')" = "$ROOT/omp/plugin $P/extra" ] || fail "overlay plugin-dirs not last: $(arg_after --plugin-dir)"
+[[ $(envv HOV_OMP_HOOK_DIRS) == *":$P/extra" ]] || fail "an overlay plugin folder's hooks are not run: $(envv HOV_OMP_HOOK_DIRS)"
+mkdir -p "$WORK/ov2/omp"
+printf 'x: 1\n' > "$WORK/ov2/omp/overlay.yml"
+HOV_STACK_OVERLAY=$WORK/ov2 launch "$WORK"
+[ "$(envv PI_CONFIG_FILES)" = "$ROOT/omp/hov-omp.yml:$WORK/ov2/omp/overlay.yml" ] || fail "HOV_STACK_OVERLAY: $(envv PI_CONFIG_FILES)"
+XDG_CONFIG_HOME=relative launch "$WORK"
+[ "$(envv PI_CONFIG_FILES)" = "$ROOT/omp/hov-omp.yml:$O/omp/overlay.yml" ] || fail "a relative XDG_CONFIG_HOME was used: $(envv PI_CONFIG_FILES)"
+rm -rf "${O:?}/omp/extensions" "${O:?}/omp/plugin-dirs" "${O:?}/env"
+ok "overlay: overlay.yml second, PI_CONFIG_FILES third, env exported, extensions and plugin-dirs appended; HOV_STACK_OVERLAY and XDG rules"
+
+# --- hov-stack's own flags ----------------------------------------------------------------------------------
+launch "$WORK" --as alpha -p hi
+{ [ "$(envv HOV_AS)" = alpha ] && ! grep -qx -- '--as' "$REC/argv" && ! grep -qx alpha "$REC/argv"; } || fail "--as: HOV_AS=$(envv HOV_AS), argv: $(argv)"
+launch "$WORK" --as=beta
+{ [ "$(envv HOV_AS)" = beta ] && ! grep -q -- '--as' "$REC/argv"; } || fail "--as=: HOV_AS=$(envv HOV_AS)"
+launch "$WORK" --as
+[ "$rc" = 1 ] && [[ $out == *"--as needs a name"* ]] && [ ! -f "$REC/argv" ] || fail "--as with no name: exit $rc, $out"
+for flag in "--resume abc" "-c" "--session=s1" "--no-session" "--fork abc"; do
+  # shellcheck disable=SC2086 # the flag and its value are two words on purpose
+  launch "$WORK" $flag
+  [ -z "$(arg_after --session-id)" ] || fail "$flag got a new --session-id"
+  ! has_env HOV_SESSION_ID || fail "$flag set HOV_SESSION_ID"
+  [[ $(envv HOV_AS) =~ ^omp-[0-9a-f]{8}$ ]] || fail "$flag: HOV_AS=$(envv HOV_AS)"
+done
+launch "$WORK" -- --as x
+[ "$(tail -n 3 "$REC/argv" | paste -sd' ')" = "-- --as x" ] && [[ $(envv HOV_AS) == omp-* ]] || fail "after --: $(argv)"
+ok "--as names the session and stays out of omp's arguments; resume flags get no new id; -- passes the rest through"
+
+# --- subcommands --------------------------------------------------------------------------------------
+launch "$WORK" models
+[ "$(argv)" = models ] || fail "hov-omp models passed: $(argv)"
+[ "$(envv PI_CONFIG_FILES)" = "$ROOT/omp/hov-omp.yml:$O/omp/overlay.yml" ] && [ "$(envv HOV_ROUTER_KEY)" = "$KEY" ] || fail "a subcommand did not get the environment"
+launch "$WORK" skill list
+[ "$(argv | paste -sd' ')" = "skill list" ] || fail "hov-omp skill list passed: $(argv)"
+launch "$WORK" "fix the bug"
+grep -qx -- --trusted-extension "$REC/argv" && [ "$(tail -n 1 "$REC/argv")" = "fix the bug" ] || fail "a prompt was taken for a subcommand: $(argv)"
+ok "a subcommand gets the environment and no flags; a prompt is not a subcommand"
+
+# --- the router key --------------------------------------------------------------------------------------
+python3 - "$H/.claude/settings.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+s = json.load(open(p))
+s["env"]["ANTHROPIC_CUSTOM_HEADERS"] = "x-other: 1"
+json.dump(s, open(p, "w"))
+PY
+launch "$WORK"
+{ [ "$rc" = 0 ] && ! has_env HOV_ROUTER_KEY; } || fail "no key and no models.yml: exit $rc, key set: $(has_env HOV_ROUTER_KEY && echo yes)"
+mkdir -p "$H/.omp/agent"
+printf 'providers:\n  hov-router:\n    apiKey: HOV_ROUTER_KEY\n' > "$H/.omp/agent/models.yml"
+launch "$WORK"
+[ "$rc" = 1 ] && [[ $out == *"hov-router-key-install"* ]] && [ ! -f "$REC/argv" ] || fail "no key with a models.yml naming it: exit $rc, $out"
+HOV_ROUTER_KEY=from-env launch "$WORK"
+[ "$rc" = 0 ] && [ "$(envv HOV_ROUTER_KEY)" = from-env ] || fail "a key in the environment was not kept"
+ok "no key: omp starts unless models.yml names HOV_ROUTER_KEY, which stops it; a key in the environment is kept"
+
+# --- the files hov-omp hands omp ----------------------------------------------------------------------------
+python3 - "$ROOT/omp/plugin/.mcp.json" <<'PY' || fail "omp/plugin/.mcp.json passes omp an argument it would not expand"
+import json, sys
+servers = json.load(open(sys.argv[1]))["mcpServers"]
+bad = [a for s in servers.values() for a in s.get("args", []) if "${" in a and "${CLAUDE_PLUGIN_ROOT}" not in a]
+sys.exit(1 if bad or "--as" in servers["hov"].get("args", []) else 0)
+PY
+awk '/^disabledProviders:/ { on = 1; next } on && /^[^ #-]/ { on = 0 } on && /- antigravity-cli$/ { found = 1 } END { exit !found }' "$ROOT/omp/hov-omp.yml" \
+  || fail "omp/hov-omp.yml no longer disables antigravity-cli"
+ok "omp/plugin/.mcp.json has no \${VAR} argument; omp/hov-omp.yml disables antigravity-cli"
+
+echo "PASS: omp launcher ($pass checks)"

@@ -130,6 +130,10 @@ Most of these are not part of this repository: `gsc`, `ga4` and `vastai` are its
 - `cass` (Jeffrey Emanuel): searches past agent sessions on this machine; the `cass-rerank-local` skill builds on it. Its MIT licence carries a rider barring OpenAI, Anthropic and anyone acting for them.
 - `jeffreys-skills` (Jeffrey Emanuel): a paid skill library ($20 a month or $216 a year, no trial) and its manager, `jsm`. This repository never redistributes those skills: `/hov-setup` installs `jsm`, the login runs in the browser through `jsm login --remote`, and you choose which skills to install.
 
+## Optional: hov-stack on omp
+
+[omp](https://github.com/can1357/oh-my-pi) (Oh My Pi, MIT) is an open-source coding agent. With omp installed, `./setup` lets it read the same rules, skills, plugins and guards as Claude Code, and `hov-omp` starts it on two model lanes: the Google AI Ultra pool and HoV Router's non-Claude lanes. Install, sign-in and lane setup are in [omp/README.md](omp/README.md).
+
 ## Optional first-push comment check
 
 `./setup` installs the checker but leaves it off by default. To preview what it would send, run `python3 scripts/comment-check.py --extract-only -C . --base origin/main` from this checkout (replace `.` with the repository to check and choose its base ref). This reads the committed branch diff and makes no model call.

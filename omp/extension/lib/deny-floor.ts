@@ -47,6 +47,20 @@ function mcpRuleMatches(rule, toolName) {
 }
 
 /**
+ * Whether the shim checks rule `r` (a loadDenyFloor() rule) in its own form. A rule it cannot
+ * check refuses every call to its tool; scripts/harness-doctor.sh lists such rules.
+ */
+export function denyRuleChecked(r) {
+  if (r.tool === "Bash") return r.pattern !== null && r.pattern !== undefined;
+  if (r.tool.startsWith("mcp__")) return r.spec === null;
+  return r.spec === null || r.spec.trim() === "" || r.spec.trim() === "*";
+}
+
+function unchecked(r) {
+  return `Claude Code's deny rule ${r.rule} (${r.file}) has a form hov-stack's omp guard cannot check yet, so every ${r.tool} call is refused`;
+}
+
+/**
  * The deny verdict for one mapped call ({ tool_name, command? }), or null.
  * `floor` is loadDenyFloor()'s result.
  */
@@ -56,24 +70,18 @@ export function denyFloorVerdict(call, floor) {
   }
   const bashRules = [];
   for (const r of floor.rules) {
+    const checked = denyRuleChecked(r);
     if (r.tool === "Bash") {
-      if (r.pattern !== null && r.pattern !== undefined) bashRules.push(r);
+      if (checked) bashRules.push(r);
+      else if (call.tool_name === "Bash") return unchecked(r);
       continue;
     }
     if (r.tool.startsWith("mcp__")) {
-      if (r.spec === null && mcpRuleMatches(r.tool, call.tool_name)) {
-        return `Claude Code's deny rule ${r.rule} (${r.file}) refuses ${call.tool_name}`;
-      }
-      if (r.spec !== null && call.tool_name.startsWith("mcp__") && mcpRuleMatches(r.tool, call.tool_name)) {
-        return `Claude Code's deny rule ${r.rule} (${r.file}) has a form hov-stack's omp guard cannot check yet, so every ${r.tool} call is refused`;
-      }
-      continue;
+      if (!call.tool_name.startsWith("mcp__") || !mcpRuleMatches(r.tool, call.tool_name)) continue;
+      return checked ? `Claude Code's deny rule ${r.rule} (${r.file}) refuses ${call.tool_name}` : unchecked(r);
     }
     if (r.tool !== call.tool_name) continue;
-    if (r.spec === null || r.spec.trim() === "" || r.spec.trim() === "*") {
-      return `Claude Code's deny rule ${r.rule} (${r.file}) refuses every ${r.tool} call`;
-    }
-    return `Claude Code's deny rule ${r.rule} (${r.file}) has a form hov-stack's omp guard cannot check yet, so every ${r.tool} call is refused`;
+    return checked ? `Claude Code's deny rule ${r.rule} (${r.file}) refuses every ${r.tool} call` : unchecked(r);
   }
   if (call.tool_name === "Bash" && typeof call.command === "string") {
     const hit = overlap.bashRulesMayApply(call.command, bashRules);

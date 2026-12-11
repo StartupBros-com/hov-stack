@@ -2083,7 +2083,7 @@ sync_main() {
   omp_refresh_failed=0 omp_rc=0
   omp_run install || omp_rc=$?
   case "$omp_rc" in
-    0) case "$omp_text" in *"linked now:"*) text="$text; omp links updated" ;; esac ;;
+    0) case "$omp_text" in *" linked now"*) text="$text; omp links updated" ;; esac ;;
     3) ;;
     *) omp_refresh_failed=1; text="$text; omp link warning: $omp_text" ;;
   esac

@@ -12,7 +12,8 @@
 #   ~/.omp/agent/agents/<name> -> <checkout>/omp/agents/<name>, one link per agent file
 #   ~/.omp/agent/models.yml    -> <overlay>/omp/models.yml, when that private file exists
 #   ~/.local/bin/hov-omp       -> <checkout>/bin/hov-omp
-# A path that holds anything else is the user's: it is left alone and the line to add is printed.
+# A path that holds anything else is the user's: it is left alone and what to do is printed. An
+# AGENTS.md of the user's own that imports @<checkout>/omp/AGENTS.md counts as in place.
 # Nothing is ever copied or rendered: omp reads the checkout in place.
 #
 # The agent dir is $PI_CODING_AGENT_DIR when set (omp's own override), else ~/.omp/agent. The
@@ -75,11 +76,15 @@ CLI_DIR=$HOME/.local/bin
 
 have_n=0 total=0 made=0 absent="" kept="" broken=""
 
-# link_one <src> <dst> <what to do when the path is the user's>
+# link_one <src> <dst> <what to do when the path is the user's> [<import line>]
+# With an import line, a file of the user's own that holds that line counts as in place: omp
+# expands @ imports in AGENTS.md as Claude Code does (discovery/at-imports.ts).
 link_one() {
-  local src=$1 dst=$2 hint=$3 old
+  local src=$1 dst=$2 hint=$3 import=${4:-} old
   total=$((total + 1))
   if [ -e "$dst" ] && [ "$dst" -ef "$src" ]; then
+    have_n=$((have_n + 1))
+  elif [ -n "$import" ] && [ -f "$dst" ] && grep -qxF -- "$import" "$dst"; then
     have_n=$((have_n + 1))
   elif [ -e "$dst" ]; then
     kept="$kept, $(display "$dst")"
@@ -105,9 +110,11 @@ link_one() {
 }
 
 link_one "$STACK/omp/AGENTS.md" "$AGENT_DIR/AGENTS.md" \
-  "To load hov-stack's rules in omp, add this line to it: @$STACK/omp/AGENTS.md"
+  "To load hov-stack's rules in omp, add this line to it: @$STACK/omp/AGENTS.md" \
+  "@$STACK/omp/AGENTS.md"
+# omp reads RULES.md as an always-apply rule and expands no @ import in it (discovery/builtin.ts).
 link_one "$STACK/omp/RULES.md" "$AGENT_DIR/RULES.md" \
-  "To give subagents hov-stack's floor, add this line to it: @$STACK/omp/RULES.md"
+  "omp sends RULES.md to subagents as written and expands no @ line in it: add the text of $STACK/omp/RULES.md to yours, or move yours aside."
 for agent in "$STACK"/omp/agents/*.md; do
   [ -f "$agent" ] || continue
   link_one "$agent" "$AGENT_DIR/agents/$(basename "$agent")" \
