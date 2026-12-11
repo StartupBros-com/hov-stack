@@ -20,15 +20,26 @@ providers:
     models:
       # One entry per lane: id claude-bccf-route-<lane id>. Context and output sizes are set by
       # hand, because a discovered id defaults to 128k context and 8192 output tokens.
+      #
+      # thinking.mode anthropic-adaptive makes omp send its thinking level as output_config.effort,
+      # which the router passes to Codex and xAI as their reasoning effort. Without it omp sends
+      # only a thinking.budget_tokens, which those lanes ignore: every omp level would run at the
+      # router's default effort.
       - id: claude-bccf-route-example-codex-lane
         name: Example Codex lane (hov-router)
         reasoning: true
+        thinking:
+          mode: anthropic-adaptive
+          efforts: [low, medium, high, xhigh]
         input: [text, image]
         contextWindow: 400000
         maxTokens: 32000
       - id: claude-bccf-route-example-grok-lane
         name: Example Grok lane (hov-router)
         reasoning: true
+        thinking:
+          mode: anthropic-adaptive
+          efforts: [low, medium, high, xhigh]
         input: [text, image]
         contextWindow: 200000
         maxTokens: 32000

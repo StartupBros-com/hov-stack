@@ -3,7 +3,7 @@
     "hov": {
       "type": "stdio",
       "command": "hov",
-      "args": ["mcp", "--as", "${HOV_AS}"]
+      "args": ["mcp"]
     }
   }
 }

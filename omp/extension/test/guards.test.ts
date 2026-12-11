@@ -92,6 +92,14 @@ test("an MCP tool maps to its Claude Code name for the deny list", async () => {
   assert.equal(await decide(h, "mcp__x_get_users_me", {}, { tools: readTools }), undefined);
 });
 
+test("a deny rule on a plugin's MCP server reaches omp's name for it", async () => {
+  // omp runs a bash-mounted MCP command (`mcp__hov_omp_hov_inbox --keep`) as a tool_call under
+  // this same name, so the rule covers both routes.
+  const h = custom([], ["mcp__plugin_hov-omp_hov"]);
+  const tools = [{ name: "mcp__hov_omp_hov_inbox", mcpServerName: "hov-omp:hov", mcpToolName: "inbox" }];
+  blocked(await decide(h, "mcp__hov_omp_hov_inbox", { keep: true }, { tools }), /mcp__plugin_hov-omp_hov/);
+});
+
 test("settings-guard asks before an edit to Claude Code's settings, and omp asks the screen", async () => {
   const h = scratchHome();
   const target = path.join(h.home, ".claude", "settings.json");

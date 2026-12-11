@@ -54,11 +54,27 @@ test("a hashline header, ~ and file:// all name the real file", () => {
   assert.equal(targetPath("", "/work", "/home/u"), null);
 });
 
+test("an edit is judged on every file its fields or patch headers name", () => {
+  const files = r => r.calls.map(c => c.tool_input.file_path);
+  assert.deepEqual(files(mapToolCall("edit", { input: "[src/a.ts#1A2B]\n+x\n[\"b c.ts\"]\n¶d.ts#FFFF\n" }, { cwd: "/w" })), [
+    "/w/src/a.ts",
+    "/w/b c.ts",
+    "/w/d.ts",
+  ]);
+  // omp skips the headers when path is set; the guard does not.
+  assert.deepEqual(files(mapToolCall("edit", { path: "a.ts", input: "[b.ts#0000]\n" }, { cwd: "/w" })), ["/w/a.ts", "/w/b.ts"]);
+  assert.deepEqual(files(mapToolCall("edit", { path: "a.ts", paths: ["a.ts"] }, { cwd: "/w" })), ["/w/a.ts"]);
+  assert.ok(mapToolCall("edit", { input: "no header here" }, { cwd: "/w" }).block);
+});
+
 test("an MCP tool takes its Claude Code name from omp's record of it", () => {
   const tools = [{ name: "mcp__hov_send", mcpServerName: "hov", mcpToolName: "send" }];
   assert.equal(mapToolCall("mcp__hov_send", { to: "x" }, { tools }).calls[0].tool_name, "mcp__hov__send");
   assert.equal(mapToolCall("mcp__hov_send", {}, { tools: () => tools }).calls[0].tool_name, "mcp__hov__send");
   blocked(mapToolCall("mcp__hov_send", {}, { tools: [] }));
+  // omp 19.4.11 records a plugin's server as <plugin>:<server> (seen live: "hov-omp:hov").
+  const plugin = [{ name: "mcp__hov_omp_hov_inbox", mcpServerName: "hov-omp:hov", mcpToolName: "inbox" }];
+  assert.equal(mapToolCall("mcp__hov_omp_hov_inbox", { keep: true }, { tools: plugin }).calls[0].tool_name, "mcp__plugin_hov-omp_hov__inbox");
 });
 
 test("claude names for the read-only tools that have one", () => {

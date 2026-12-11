@@ -85,15 +85,48 @@ export function targetPath(raw, cwd, home = os.homedir()) {
   return path.resolve(cwd, p);
 }
 
-/** The Claude Code name of an MCP tool: mcp__<server>__<tool>, from what omp recorded about it. */
+/**
+ * The Claude Code name of an MCP tool, from what omp recorded about it: mcp__<server>__<tool>.
+ * omp names a plugin's server <plugin>:<server> (discovery/claude-plugins.ts); Claude Code names
+ * the same server plugin_<plugin>_<server>, as in mcp__plugin_playwright_playwright__browser_click.
+ * The omp-side tool name (mcp__hov_omp_hov_inbox) is the same whether the model calls the tool
+ * directly or runs it as a bash-mounted command: both fire tool_call under that name.
+ */
 export function mcpClaudeName(name, tools) {
   const list = typeof tools === "function" ? tools() : tools;
   const info = (list || []).find(t => t && t.name === name);
-  if (info && info.mcpServerName && info.mcpToolName) return `mcp__${info.mcpServerName}__${info.mcpToolName}`;
-  return null;
+  if (!info || !info.mcpServerName || !info.mcpToolName) return null;
+  const server = String(info.mcpServerName);
+  const colon = server.indexOf(":");
+  const claudeServer = colon > 0 ? `plugin_${server.slice(0, colon)}_${server.slice(colon + 1)}` : server;
+  return `mcp__${claudeServer}__${info.mcpToolName}`;
 }
 
-const EVAL_MAGIC = /^%(load|pip|bun|environment)(?:[ \t]+([\s\S]*))?$/;
+/**
+ * The file headers of a hashline patch: lines `[PATH#TAG]` or `[PATH]`, or the legacy `¶PATH#TAG`,
+ * read as omp 19.4.11 reads them (extensibility/tool-event-input.ts extractHashlinePaths).
+ */
+export function hashlinePaths(input) {
+  if (typeof input !== "string" || !input) return [];
+  const text = input.startsWith("﻿") ? input.slice(1) : input;
+  const out = [];
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.replace(/\p{White_Space}+$/u, "");
+    let body;
+    if (line.startsWith("[") && line.endsWith("]")) body = line.slice(1, -1);
+    else if (line.trimStart().startsWith("¶")) body = line.trimStart().replace(/^¶+/, "");
+    else continue;
+    const trimmed = body.trim();
+    if (!trimmed) continue;
+    const tag = /#[0-9a-fA-F]{4}$/u.exec(trimmed);
+    let p = tag ? trimmed.slice(0, tag.index) : trimmed;
+    if (p.length >= 2 && (p[0] === '"' || p[0] === "'") && p[0] === p[p.length - 1]) p = p.slice(1, -1);
+    if (p) out.push(p);
+  }
+  return out;
+}
+
+const EVAL_MAGIC =/^%(load|pip|bun|environment)(?:[ \t]+([\s\S]*))?$/;
 
 function magicArgs(raw) {
   const text = raw.trim();
@@ -172,7 +205,11 @@ export function mapToolCall(name, input, { tools, cwd, home } = {}) {
       return { calls: [{ tool_name: "Write", tool_input: { file_path: file, content: args.content }, path: p }] };
     }
     case "edit": {
-      const raw = Array.isArray(args.paths) && args.paths.length ? args.paths : [args.path];
+      // Every file any field names: path, paths, and each [PATH#TAG] header in a hashline patch
+      // (omp skips the headers when path is set, extensibility/tool-event-input.ts).
+      const raw = [...new Set([args.path, ...(Array.isArray(args.paths) ? args.paths : []), ...hashlinePaths(args.input), ...hashlinePaths(args._input)])].filter(
+        r => r !== undefined,
+      );
       const paths = raw.map(r => targetPath(r, where, home));
       if (!paths.length || paths.some(p => p === null)) {
         return { block: "edit call whose target file cannot be read from its input, so its hooks cannot judge it" };
