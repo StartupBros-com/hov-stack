@@ -265,4 +265,5 @@ DOTFILES_UNLINKED=(
                    # and sync.sh check reports a live tree with neither.
   lib
   setup            # the public installer: links the harness tree into ~/.claude; run by hand
+  tools            # standalone compiled tools built on demand (e.g. tools/hov-search); read in place
 )

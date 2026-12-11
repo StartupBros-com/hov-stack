@@ -58,6 +58,7 @@ install nowhere under `~/.claude` and `./setup` never touches them:
 | `agy/` | Antigravity CLI (`agy`) global rules (`AGENTS.md`), renderer (`lib/render.js`), and installer (`sync.sh`), invoked by `./setup` when `agy` is on `PATH` (`DOTFILES_TOPICS`) |
 | `hosts.tsv`                                                             | the host-to-role table `lib/profile.sh` reads in place; absent from this copy, so each host keeps a copy of the fleet table in the private overlay (`<overlay>/hosts.tsv`), and `sync.sh check` reports a host whose live tree has neither |
 | `tests/repo/`                                                           | suites about the repository itself (`setup`, the suite runner, this layout), run by CI directly            |
+| `tools/`                                                                | standalone compiled Rust tools built on demand (e.g. `tools/hov-search`), read in place (`DOTFILES_UNLINKED`) |
 | `docs/`, `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `STRATEGY.md`, `LICENSE`, `NOTICE.md`, `.github/`, `.gitleaks.toml`, `.public-safety-allow`, `.public-safety-repos`, `.compound-engineering/`, `renovate.json` | repository docs and CI config, read in place (`DOTFILES_UNLINKED`)                                         |
 
 `tests/run-claude-tests.sh` discovers the harness suites directly under `tests/` and
