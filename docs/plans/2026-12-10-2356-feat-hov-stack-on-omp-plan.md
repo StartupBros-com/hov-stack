@@ -724,13 +724,13 @@ Implementing PRs update the Status column as rows ship.
 | 8 | Mail delivery and wake | U4, U9 | mail module now, per-session names in U9 | PR1: mail module shipped, `hov send` delivered live; names in U9 |
 | 9 | Session archive and search | U11 | Pi parser reuse | planned |
 | 10 | Detached sessions and Agents view | U12, later | bounded jobs | planned; resident rpc sessions deferred (Scope Boundaries) |
-| 11 | Non-blocking hooks | U6 | hook shim | planned |
+| 11 | Non-blocking hooks | U6 | hook shim | PR2: shipped (`20-hooks.ts`, detached worker via `stop-detached-worker.ts` + `stop-verdict.ts`) |
 | 12 | ScheduleWakeup and `/loop` | U14 | `schedule_wakeup`, goal mode | planned |
 | 13 | Workflow tool | U13 | eval kernel shim | planned |
 | 14 | Plan mode | U14 | omp's own `/plan` mode | planned |
-| 15 | Compaction | U8 | omp settings plus keep-list | planned |
-| 16 | Memory | U8 | same folder, injected index | planned |
-| 17 | Mods | U7 | port, setting or drop | planned; read-ceiling-pager and agent-radar dropped (U7) |
+| 15 | Compaction | U8 | omp settings plus keep-list | PR2: shipped (`compaction.idleEnabled`, `idleThresholdTokens: 100000`, `PreCompact` via `session.compacting`) |
+| 16 | Memory | U8 | same folder, injected index | PR2: shipped (`40-memory.ts`, `memory.backend: off`, worktree-aware `~/.claude/projects/<slug>/memory/MEMORY.md`) |
+| 17 | Mods | U7 | port, setting or drop | PR2: shipped (`30-mods-loop-breaker.ts`, `31-mods-x-mcp-budget.ts`, `idle-compact` setting; `read-ceiling-pager` and `agent-radar` dropped) |
 | 18 | Statusline | U15 | omp `statusLine` | planned |
 | 19 | WezTerm | U15 | launch, title, picker | planned |
 | 20 | `/pickup` and handoff | U11 | both directions | planned |

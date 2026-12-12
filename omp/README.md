@@ -48,8 +48,9 @@ What the launcher adds:
   enforces Claude Code's PreToolUse hooks and deny list on every omp tool call (`10-guards`,
   including `eval`, bash-mounted MCP commands and subagents), runs Claude Code's non-blocking
   lifecycle hooks (`20-hooks`: PostToolUse, PostToolUseFailure, UserPromptSubmit, SessionStart,
-  PreCompact, and inline/detached Stop), and loads Claude Code's shared per-project `MEMORY.md`
-  index (`40-memory`).
+  PreCompact, and inline/detached Stop), runs the ported `loop-breaker` (`30-mods-loop-breaker`)
+  and `x-mcp-budget` (`31-mods-x-mcp-budget`, sharing Claude Code's UTC-day ledger) mods, and loads
+  Claude Code's shared per-project `MEMORY.md` index (`40-memory`).
 - Each Claude Code plugin folder (`omp/lib/plugin-dirs.py`) and `omp/plugin` (the hov MCP
   server plus `/hov-omp:sitrep`, a `side: true` `/btw` status command), so omp loads their skills,
   commands, rules, agents and MCP servers. omp skips their `hooks/hooks.json`; the extension runs
@@ -57,6 +58,14 @@ What the launcher adds:
 - The HoV Router key, read from Claude Code's `settings.json` into `HOV_ROUTER_KEY`. It is never
   printed.
 - The newest bun the host has, first on PATH (`omp/lib/bun.sh`), for omp and every tool it runs.
+
+## Claude Code mods under omp
+
+- `loop-breaker`: ported as `30-mods-loop-breaker.ts` (reads `pluginConfigs["loop-breaker"].options`).
+- `x-mcp-budget`: ported as `31-mods-x-mcp-budget.ts` (caps `max_results`, shares `$XDG_STATE_HOME/x-mcp-budget/<YYYY-MM-DD>/` with Claude Code).
+- `idle-compact`: native omp overlay settings (`compaction.idleEnabled: true`, `compaction.idleThresholdTokens: 100000` in `omp/hov-omp.yml`).
+- `read-ceiling-pager`: dropped — omp's `read` tool caps output natively; revisit if sessions flood.
+- `agent-radar`: dropped — its band and pane are Claude Code UI; U9/U10's hov roster and U15's statusline cover the need.
 
 ## The two model lanes
 

@@ -263,12 +263,57 @@ test("Stop runs short hooks inline and long hooks (>25 s timeout) detached with 
     onDetachedBlock: reason => asides.push(reason),
   });
   assert.equal(detachedOut.result, undefined);
-  await detachedOut.detached;
+  // Keep event loop ref'd while awaiting the intentionally unref'd detached worker in node --test.
+  const keepAlive = setInterval(() => {}, 50);
+  try {
+    await detachedOut.detached;
+  } finally {
+    clearInterval(keepAlive);
+  }
   assert.deepEqual(asides, ["typecheck failed in foo.ts"]);
   const saved = readStopVerdict("omp-test-session", testEnv, home);
   assert.equal(saved.decision, "block");
   assert.equal(saved.mode, "detached");
   assert.equal(saved.reason, "typecheck failed in foo.ts");
+});
+
+test("Detached Stop worker survives parent process exit and writes block verdict file", async () => {
+  const { home, cwd, env } = scratchHome({ hooks: {} });
+  const verdictDir = path.join(home, "verdicts-parent-exit");
+  const delayedStop = makeScript(
+    home,
+    "delayed-stop.js",
+    `setTimeout(() => { process.stdout.write(JSON.stringify({ decision: "block", reason: "survived parent exit" })); }, 250);`,
+  );
+  writeFileSync(
+    path.join(home, ".claude", "settings.json"),
+    JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: `node ${delayedStop}`, timeout: 270 }] }] } }),
+  );
+  const parentScript = makeScript(
+    home,
+    "parent-exit.mjs",
+    `import { handleSessionStop } from ${JSON.stringify(path.resolve(import.meta.dirname, "../modules/20-hooks.ts"))};
+await handleSessionStop({ cwd: ${JSON.stringify(cwd)}, sessionManager: { getSessionId: () => "parent-exit-sid", getSessionFile: () => "/tmp/t.jsonl" } }, { env: process.env, home: ${JSON.stringify(home)} });
+process.exit(0);`,
+  );
+  const parentArgs = process.execArgv.includes("--experimental-strip-types")
+    ? ["--experimental-strip-types", "--no-warnings", parentScript]
+    : [parentScript];
+  execFileSync(process.execPath, parentArgs, {
+    env: { ...process.env, ...env, HOV_OMP_STOP_VERDICT_DIR: verdictDir },
+    stdio: "ignore",
+  });
+  // Parent has already exited; poll briefly for the detached worker to finish writing the verdict.
+  let saved = null;
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    saved = readStopVerdict("parent-exit-sid", { ...env, HOV_OMP_STOP_VERDICT_DIR: verdictDir }, home);
+    if (saved && saved.decision === "block") break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  assert.ok(saved && saved.decision === "block", `expected detached block verdict after parent exit, got ${JSON.stringify(saved)}`);
+  assert.equal(saved.reason, "survived parent exit");
+  assert.equal(saved.mode, "detached");
 });
 
 test("Stop fails open when a Stop hook crashes", async () => {
