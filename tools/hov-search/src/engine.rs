@@ -1353,13 +1353,18 @@ impl SearchEngine {
             pending.push((file, dig, text));
         }
 
+        // Length-sort pending cards so transformer batches have near-uniform sequence length
+        // (eliminates GPU padding waste on local servers without changing card contents).
+        pending.sort_by_key(|(_, _, t)| t.len());
+
+        let effective_dim = output_dim.or(known_dim);
         let call = EmbedCall {
             provider,
             endpoint: &endpoint,
             model: req.model,
             api_key: req.api_key,
             task: EmbedTask::Document,
-            output_dim,
+            output_dim: effective_dim,
             timeout_secs: 120,
             max_retries: 6,
         };
@@ -1372,7 +1377,18 @@ impl SearchEngine {
             let texts: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
             let embs = embed_batch(&call, &texts)?;
             for ((file, dig, _), emb) in chunk.iter().zip(embs) {
-                let dim = emb.len();
+                let emb_slice = if let Some(target_dim) = effective_dim {
+                    if emb.len() < target_dim {
+                        return Err(format!(
+                            "embedding dimension {} smaller than target dim {target_dim}",
+                            emb.len()
+                        ));
+                    }
+                    &emb[..target_dim]
+                } else {
+                    emb.as_slice()
+                };
+                let dim = emb_slice.len();
                 if dim == 0 {
                     continue;
                 }
@@ -1385,7 +1401,7 @@ impl SearchEngine {
                 } else {
                     known_dim = Some(dim);
                 }
-                let (sc, q) = quantize_normalized(&emb);
+                let (sc, q) = quantize_normalized(emb_slice);
                 out_files.push(file.clone());
                 out_digests.push(*dig);
                 out_scales.push(sc);
