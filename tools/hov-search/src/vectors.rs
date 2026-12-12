@@ -26,9 +26,16 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+static SHARED_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+fn shared_http_agent() -> &'static ureq::Agent {
+    SHARED_HTTP_AGENT.get_or_init(|| ureq::AgentBuilder::new().build())
+}
 
 const MAGIC_V1: &[u8; 8] = b"HOVVEC01";
 const MAGIC_V2: &[u8; 8] = b"HOVVEC02";
@@ -306,7 +313,18 @@ impl CardVectorIndex {
         }))
     }
 
-    pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_parts_atomic(
+        path: &Path,
+        provider: &str,
+        model: &str,
+        query_prefix: &str,
+        dim: usize,
+        files: &[String],
+        digests: &[[u8; 32]],
+        scales: &[f32],
+        matrix: &[i8],
+    ) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -317,24 +335,24 @@ impl CardVectorIndex {
             let mut hdr = [0u8; HEADER_LEN];
             hdr[0..8].copy_from_slice(MAGIC_V2);
             hdr[8..12].copy_from_slice(&VERSION_V2.to_le_bytes());
-            hdr[12..16].copy_from_slice(&(self.dim as u32).to_le_bytes());
-            hdr[16..20].copy_from_slice(&(self.files.len() as u32).to_le_bytes());
-            hdr[20..24].copy_from_slice(&(self.model.len() as u32).to_le_bytes());
-            hdr[24..28].copy_from_slice(&(self.provider.len() as u32).to_le_bytes());
-            hdr[28..32].copy_from_slice(&(self.query_prefix.len() as u32).to_le_bytes());
+            hdr[12..16].copy_from_slice(&(dim as u32).to_le_bytes());
+            hdr[16..20].copy_from_slice(&(files.len() as u32).to_le_bytes());
+            hdr[20..24].copy_from_slice(&(model.len() as u32).to_le_bytes());
+            hdr[24..28].copy_from_slice(&(provider.len() as u32).to_le_bytes());
+            hdr[28..32].copy_from_slice(&(query_prefix.len() as u32).to_le_bytes());
             w.write_all(&hdr)?;
-            w.write_all(self.model.as_bytes())?;
-            w.write_all(self.provider.as_bytes())?;
-            w.write_all(self.query_prefix.as_bytes())?;
-            for i in 0..self.files.len() {
-                let fb = self.files[i].as_bytes();
+            w.write_all(model.as_bytes())?;
+            w.write_all(provider.as_bytes())?;
+            w.write_all(query_prefix.as_bytes())?;
+            for i in 0..files.len() {
+                let fb = files[i].as_bytes();
                 w.write_all(&(fb.len() as u32).to_le_bytes())?;
                 w.write_all(fb)?;
-                w.write_all(&self.digests[i])?;
-                w.write_all(&self.scales[i].to_le_bytes())?;
+                w.write_all(&digests[i])?;
+                w.write_all(&scales[i].to_le_bytes())?;
             }
-            let mut buf = Vec::with_capacity((1 << 20).min(self.matrix.len().max(1)));
-            for piece in self.matrix.chunks(1 << 20) {
+            let mut buf = Vec::with_capacity((1 << 20).min(matrix.len().max(1)));
+            for piece in matrix.chunks(1 << 20) {
                 buf.clear();
                 buf.extend(piece.iter().map(|&v| v as u8));
                 w.write_all(&buf)?;
@@ -344,6 +362,20 @@ impl CardVectorIndex {
         }
         fs::rename(&tmp, path)?;
         Ok(())
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
+        Self::save_parts_atomic(
+            path,
+            &self.provider,
+            &self.model,
+            &self.query_prefix,
+            self.dim,
+            &self.files,
+            &self.digests,
+            &self.scales,
+            &self.matrix,
+        )
     }
 
     pub fn inspect(path: &Path) -> VectorInfo {
@@ -510,9 +542,8 @@ pub fn embed_batch(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f3
 }
 
 fn embed_openai(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(call.timeout_secs))
-        .build();
+    let agent = shared_http_agent();
+    let timeout = Duration::from_secs(call.timeout_secs);
     let body = serde_json::json!({
         "model": call.model,
         "input": inputs,
@@ -522,6 +553,7 @@ fn embed_openai(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>
     for attempt in 0..=call.max_retries {
         let mut req = agent
             .post(call.endpoint)
+            .timeout(timeout)
             .set("Content-Type", "application/json");
         if let Some(key) = call.api_key {
             if !key.is_empty() {
@@ -579,9 +611,8 @@ fn embed_gemini(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>
         EmbedTask::Document => "RETRIEVAL_DOCUMENT",
         EmbedTask::Query => "RETRIEVAL_QUERY",
     };
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(call.timeout_secs))
-        .build();
+    let agent = shared_http_agent();
+    let timeout = Duration::from_secs(call.timeout_secs);
 
     let is_single = inputs.len() == 1;
     let url = if is_single {
@@ -621,6 +652,7 @@ fn embed_gemini(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>
     for attempt in 0..=call.max_retries {
         let req = agent
             .post(&url)
+            .timeout(timeout)
             .set("Content-Type", "application/json")
             .set("x-goog-api-key", api_key);
         match req.send_json(body.clone()) {

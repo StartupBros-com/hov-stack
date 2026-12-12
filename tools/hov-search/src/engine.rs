@@ -35,6 +35,7 @@ const ECHO_PAD: usize = 16;
 const BIG_ASK: usize = 1 << 20;
 pub const DEFAULT_RRF_K: f64 = 30.0;
 pub const DEFAULT_SEM_WEIGHT: f64 = 0.35;
+pub const AUTO_HYBRID_MIN_COVERAGE_PCT: usize = 80;
 const CHECKPOINT_EVERY: usize = 2000;
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,7 @@ pub struct EmbedRequest<'a> {
     pub batch_size: usize,
     pub pace_ms: u64,
     pub max_cards: Option<usize>,
+    pub max_new: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +70,7 @@ pub struct SearchRequest {
     pub no_redact: bool,
     pub no_cards: bool,
     pub hybrid: bool,
+    pub lexical_only: bool,
     pub semantic_only: bool,
     pub or_retry: bool,
     pub embed_endpoint: Option<String>,
@@ -97,6 +100,7 @@ impl Default for SearchRequest {
             no_redact: false,
             no_cards: false,
             hybrid: false,
+            lexical_only: false,
             semantic_only: false,
             or_retry: true,
             embed_endpoint: None,
@@ -333,8 +337,17 @@ impl SearchEngine {
         let mut backend_exhausted = true;
         let mut card_query = req.query.clone();
 
+        // Auto-enable hybrid retrieval when cards.vec covers >= 80% of file_cards and an embed
+        // provider is configured (unless --lexical or HOV_SEARCH_NO_HYBRID=1 is set).
+        let auto_hybrid = !req.semantic_only
+            && !req.hybrid
+            && !req.lexical_only
+            && env::var("HOV_SEARCH_NO_HYBRID").ok().as_deref() != Some("1")
+            && self.can_auto_hybrid(req, status.n);
+        let want_hybrid = req.hybrid || auto_hybrid;
+
         // Overlap the query embedding HTTP round-trip with local Tantivy + file_cards + cold cards.vec load.
-        let mut pending_embed: Option<PendingEmbed> = if req.hybrid || req.semantic_only {
+        let mut pending_embed: Option<PendingEmbed> = if want_hybrid || req.semantic_only {
             Some(self.prepare_query_embed(req).map(|plan| {
                 let top_k = plan.top_k;
                 (top_k, spawn_query_embed(plan))
@@ -517,13 +530,15 @@ impl SearchEngine {
                         return Err(format!("semantic search unavailable: {reason}"));
                     }
                     mode = "lexical".to_string();
-                    mode_note = Some(format!("hybrid fallback to lexical: {reason}"));
+                    if req.hybrid {
+                        mode_note = Some(format!("hybrid fallback to lexical: {reason}"));
+                    }
                 }
             }
         }
 
         // Phase 3: Session roll-up (best-file order).
-        if best_file || (by_session && (req.hybrid || req.semantic_only)) {
+        if best_file || (by_session && (want_hybrid || req.semantic_only)) {
             let mut seen_sessions: HashSet<String> = HashSet::new();
             let mut rolled: Vec<CandidateHit> = Vec::with_capacity(need_total);
             for c in collected {
@@ -837,6 +852,34 @@ impl SearchEngine {
                 return Ok((out, wildcard_truncated, dropped_echoes, true));
             }
             ask = ask.saturating_mul(4).min(BIG_ASK);
+        }
+    }
+
+    fn can_auto_hybrid(&self, req: &SearchRequest, file_cards_n: i64) -> bool {
+        let (count, provider, model) = if let Some(vidx) = self.vectors.as_ref() {
+            (vidx.files.len(), vidx.provider.clone(), vidx.model.clone())
+        } else {
+            let vec_path = self.index_dir.join("cards.vec");
+            let Ok(Some(hdr)) = CardVectorIndex::read_header(&vec_path) else {
+                return false;
+            };
+            (hdr.count, hdr.provider, hdr.model)
+        };
+        if !auto_hybrid_coverage_ok(count, file_cards_n) {
+            return false;
+        }
+        let eff_model = req
+            .embed_model
+            .as_deref()
+            .unwrap_or(model.as_str());
+        let prov = EmbedProvider::detect(
+            req.embed_provider.as_deref().or(Some(provider.as_str())),
+            req.embed_endpoint.as_deref().unwrap_or(""),
+            eff_model,
+        );
+        match prov {
+            EmbedProvider::Gemini => resolve_embed_api_key(prov, req.embed_api_key.as_deref()).is_some(),
+            EmbedProvider::OpenAi => resolve_embed_endpoint(req.embed_endpoint.as_deref()).is_some(),
         }
     }
 
@@ -1210,12 +1253,17 @@ impl SearchEngine {
         });
 
         let vec_path = self.index_dir.join("cards.vec");
+        let _embed_lock = EmbedLock::acquire(&self.index_dir.join("cards.vec.lock"))?;
         let existing = CardVectorIndex::load(&vec_path).ok().flatten();
+        let existing_matches = existing.as_ref().is_some_and(|prev| {
+            let dim_ok = output_dim.is_none_or(|want| want == prev.dim);
+            prev.model == req.model && prev.provider == provider.as_str() && prev.dim > 0 && dim_ok
+        });
+        let existing_count = existing.as_ref().map_or(0, |p| p.files.len());
         let mut prev_by_file: HashMap<String, ([u8; 32], f32, Vec<i8>)> = HashMap::new();
         let mut known_dim: Option<usize> = None;
-        if let Some(prev) = existing {
-            let dim_ok = output_dim.is_none_or(|want| want == prev.dim);
-            if prev.model == req.model && prev.provider == provider.as_str() && prev.dim > 0 && dim_ok {
+        if existing_matches {
+            if let Some(prev) = existing {
                 known_dim = Some(prev.dim);
                 for (i, f) in prev.files.into_iter().enumerate() {
                     let row = prev.matrix[i * prev.dim..(i + 1) * prev.dim].to_vec();
@@ -1273,6 +1321,11 @@ impl SearchEngine {
                     out_scales.push(*prev_sc);
                     out_matrix.extend_from_slice(prev_row);
                     reused += 1;
+                    continue;
+                }
+            }
+            if let Some(cap_new) = req.max_new {
+                if pending.len() >= cap_new {
                     continue;
                 }
             }
@@ -1342,17 +1395,17 @@ impl SearchEngine {
             }
             if since_checkpoint >= CHECKPOINT_EVERY && newly_embedded < total_pending {
                 if let Some(dim) = known_dim {
-                    let cp_idx = CardVectorIndex {
-                        provider: provider.as_str().to_string(),
-                        model: req.model.to_string(),
-                        query_prefix: query_prefix.clone(),
+                    let _ = CardVectorIndex::save_parts_atomic(
+                        &vec_path,
+                        provider.as_str(),
+                        req.model,
+                        &query_prefix,
                         dim,
-                        files: out_files.clone(),
-                        digests: out_digests.clone(),
-                        scales: out_scales.clone(),
-                        matrix: out_matrix.clone(),
-                    };
-                    let _ = cp_idx.save_atomic(&vec_path);
+                        &out_files,
+                        &out_digests,
+                        &out_scales,
+                        &out_matrix,
+                    );
                     let rate = newly_embedded as f64 / t0.elapsed().as_secs_f64().max(0.01);
                     eprintln!(
                         "hov-search embed: checkpoint {newly_embedded}/{total_pending} new (+{reused} reused, {rate:.1} cards/s)"
@@ -1366,21 +1419,24 @@ impl SearchEngine {
         }
 
         let dim = known_dim.unwrap_or(0);
-        let idx = CardVectorIndex {
-            provider: provider.as_str().to_string(),
-            model: req.model.to_string(),
-            query_prefix: query_prefix.clone(),
-            dim,
-            files: out_files,
-            digests: out_digests,
-            scales: out_scales,
-            matrix: out_matrix,
-        };
-        idx.save_atomic(&vec_path)
-            .map_err(|e| format!("failed to write {}: {e}", vec_path.display()))?;
+        let unchanged = existing_matches && newly_embedded == 0 && reused == existing_count && vec_path.exists();
+        if !unchanged {
+            let idx = CardVectorIndex {
+                provider: provider.as_str().to_string(),
+                model: req.model.to_string(),
+                query_prefix: query_prefix.clone(),
+                dim,
+                files: out_files,
+                digests: out_digests,
+                scales: out_scales,
+                matrix: out_matrix,
+            };
+            idx.save_atomic(&vec_path)
+                .map_err(|e| format!("failed to write {}: {e}", vec_path.display()))?;
+            self.vectors = Some(idx);
+            self.vectors_mtime = fs::metadata(&vec_path).and_then(|m| m.modified()).ok();
+        }
         let output_bytes = fs::metadata(&vec_path).map(|m| m.len()).unwrap_or(0);
-        self.vectors = Some(idx);
-        self.vectors_mtime = fs::metadata(&vec_path).and_then(|m| m.modified()).ok();
 
         Ok(EmbedReport {
             provider: provider.as_str().to_string(),
@@ -1653,12 +1709,92 @@ fn spawn_query_embed(plan: QueryEmbedPlan) -> std::thread::JoinHandle<Result<Vec
     })
 }
 
+pub fn auto_hybrid_coverage_ok(vec_count: usize, file_cards_n: i64) -> bool {
+    if vec_count == 0 {
+        return false;
+    }
+    if file_cards_n <= 0 {
+        return true;
+    }
+    vec_count.saturating_mul(100) >= (file_cards_n as usize).saturating_mul(AUTO_HYBRID_MIN_COVERAGE_PCT)
+}
+
+struct EmbedLock(PathBuf);
+
+impl EmbedLock {
+    fn acquire(path: &Path) -> Result<Self, String> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        for attempt in 0..2 {
+            match fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(Self(path.to_path_buf()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let existing_pid = fs::read_to_string(path)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok());
+                    let stale = match existing_pid {
+                        Some(pid) if cfg!(target_os = "linux") => !Path::new(&format!("/proc/{pid}")).exists(),
+                        _ => fs::metadata(path)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+                            .is_some_and(|age| age > Duration::from_secs(7200)),
+                    };
+                    if stale && attempt == 0 {
+                        let _ = fs::remove_file(path);
+                        continue;
+                    }
+                    let who = existing_pid.map_or_else(|| "unknown pid".to_string(), |p| format!("pid {p}"));
+                    return Err(format!(
+                        "another hov-search embed is already running ({who}, lock {})",
+                        path.display()
+                    ));
+                }
+                Err(e) => return Err(format!("failed to acquire embed lock {}: {e}", path.display())),
+            }
+        }
+        Err(format!("failed to acquire embed lock {}", path.display()))
+    }
+}
+
+impl Drop for EmbedLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn first_config_line(raw: &str) -> Option<String> {
+    raw.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+}
+
 pub fn resolve_embed_endpoint(explicit: Option<&str>) -> Option<String> {
-    explicit
+    if let Some(ep) = explicit
         .map(str::to_string)
         .or_else(|| env::var("HOV_EMBED_ENDPOINT").ok())
         .or_else(|| env::var("CASS_VEC_ENDPOINT").ok())
         .filter(|s| !s.trim().is_empty())
+    {
+        return Some(ep.trim().to_string());
+    }
+    if let Ok(home) = env::var("HOME") {
+        let h = PathBuf::from(home);
+        for rel in [".config/hov-search/endpoint", ".config/hov-stack/hov-search-endpoint"] {
+            if let Ok(raw) = fs::read_to_string(h.join(rel)) {
+                if let Some(ep) = first_config_line(&raw) {
+                    return Some(ep);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn resolve_embed_api_key(provider: EmbedProvider, explicit: Option<&str>) -> Option<String> {
@@ -1747,5 +1883,43 @@ mod tests {
         assert_eq!(build_or_query(&e2), None);
         let e3 = explain_query("alpha", true);
         assert_eq!(build_or_query(&e3), None);
+    }
+
+    #[test]
+    fn auto_hybrid_requires_80_pct_vector_coverage() {
+        assert!(!auto_hybrid_coverage_ok(0, 1000));
+        assert!(!auto_hybrid_coverage_ok(799, 1000));
+        assert!(auto_hybrid_coverage_ok(800, 1000));
+        assert!(auto_hybrid_coverage_ok(1000, 1000));
+        assert!(auto_hybrid_coverage_ok(5, 0));
+    }
+
+    #[test]
+    fn first_config_line_skips_comments_and_blanks() {
+        let raw = "\n  # comment\n  http://127.0.0.1:8080/v1/embeddings  \nhttp://ignored\n";
+        assert_eq!(
+            first_config_line(raw).as_deref(),
+            Some("http://127.0.0.1:8080/v1/embeddings")
+        );
+        assert_eq!(first_config_line("# only comment\n  \n"), None);
+    }
+
+    #[test]
+    fn embed_lock_blocks_concurrent_and_recovers_stale() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let lp = std::env::temp_dir().join(format!("hov-embed-lock-test-{nanos}.lock"));
+        {
+            let _guard = EmbedLock::acquire(&lp).unwrap();
+            assert!(EmbedLock::acquire(&lp).is_err());
+        }
+        assert!(!lp.exists());
+        // Write a dead PID (u32::MAX / 2) and confirm stale lock recovery on Linux.
+        fs::write(&lp, "999999999\n").unwrap();
+        let _guard2 = EmbedLock::acquire(&lp).unwrap();
+        drop(_guard2);
+        assert!(!lp.exists());
     }
 }

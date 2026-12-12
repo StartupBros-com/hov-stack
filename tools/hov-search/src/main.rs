@@ -107,9 +107,13 @@ struct SearchArgs {
     #[arg(long)]
     fields: Option<String>,
 
-    /// Enable card-vector hybrid RRF search when cards.vec + embed endpoint are available
+    /// Enable card-vector hybrid RRF search explicitly (auto-enabled when cards.vec covers >=80% and endpoint is configured)
     #[arg(long)]
     hybrid: bool,
+
+    /// Force pure lexical+cards search (bypass auto-hybrid vector fusion)
+    #[arg(long)]
+    lexical: bool,
 
     /// Run semantic card-vector search only (requires cards.vec + embed endpoint)
     #[arg(long)]
@@ -303,6 +307,10 @@ enum Commands {
         /// Optional cap on total cards to process (useful for smoke tests)
         #[arg(long)]
         max_cards: Option<usize>,
+
+        /// Optional cap on newly embedded cards per run while preserving all reused cards (ideal for bounded incremental timers)
+        #[arg(long)]
+        max_new: Option<usize>,
 
         #[arg(long)]
         json: bool,
@@ -586,6 +594,7 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
                 include_echoes,
                 fields,
                 hybrid,
+                lexical,
                 semantic,
                 no_cards,
                 no_or_retry,
@@ -617,6 +626,7 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
                 no_redact,
                 no_cards,
                 hybrid,
+                lexical_only: lexical,
                 semantic_only: semantic,
                 or_retry: !no_or_retry,
                 embed_endpoint,
@@ -894,6 +904,7 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
             batch_size,
             pace_ms,
             max_cards,
+            max_new,
             json,
         } => {
             let resolved_ep = resolve_embed_endpoint(endpoint.as_deref());
@@ -929,6 +940,7 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
                 batch_size,
                 pace_ms: pace,
                 max_cards,
+                max_new,
             })?;
             if json {
                 println!(
