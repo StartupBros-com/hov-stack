@@ -1,0 +1,273 @@
+// Tests for 20-hooks.ts (non-blocking Claude Code lifecycle hooks), stop-verdict.ts,
+// and 40-memory.ts (shared Claude Code project MEMORY.md loader).
+// Runs under both `node --experimental-strip-types --test` (CI) and `bun test` (omp's runtime).
+
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { ctxFor, scratchHome, test } from "./harness.ts";
+import { readStopVerdict } from "../lib/stop-verdict.ts";
+import {
+  handleCompacting,
+  handleSessionStart,
+  handleSessionStop,
+  handleToolResult,
+  handleUserPromptSubmit,
+} from "../modules/20-hooks.ts";
+import memoryModule, { buildMemoryBlock, findProjectMemory, projectSlug } from "../modules/40-memory.ts";
+
+function makeScript(dir, name, code) {
+  const file = path.join(dir, name);
+  writeFileSync(file, `#!/usr/bin/env node\n${code}\n`, { mode: 0o755 });
+  return file;
+}
+
+test("PostToolUse runs on successful Edit with Claude file_path and returns additionalContext", async () => {
+  const { home, cwd, env } = scratchHome({ hooks: {} });
+  const rec = path.join(home, "post.json");
+  const script = makeScript(
+    home,
+    "post-edit.js",
+    `const fs = require("fs");
+     let raw = ""; process.stdin.on("data", d => raw += d);
+     process.stdin.on("end", () => {
+       fs.writeFileSync(${JSON.stringify(rec)}, raw);
+       process.stdout.write(JSON.stringify({ hookSpecificOutput: { additionalContext: "formatted ok" } }));
+     });`,
+  );
+  writeFileSync(
+    path.join(home, ".claude", "settings.json"),
+    JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: `node ${script}` }] }] } }),
+  );
+  const target = path.join(cwd, "src", "app.ts");
+  const out = await handleToolResult(
+    {
+      toolName: "edit",
+      toolCallId: "tc-1",
+      input: { input: `[${target}#ABCD]\nPUT 1.=1:\n+const x = 1;` },
+      content: [{ type: "text", text: "ok" }],
+      isError: false,
+    },
+    ctxFor(cwd),
+    { env, home },
+  );
+  assert.deepEqual(out, { additionalContext: "formatted ok" });
+  const payload = JSON.parse(readFileSync(rec, "utf8"));
+  assert.equal(payload.hook_event_name, "PostToolUse");
+  assert.equal(payload.tool_name, "Edit");
+  assert.equal(payload.tool_input.file_path, target);
+});
+
+test("PostToolUseFailure runs on errored bash tool_result and passes error text", async () => {
+  const { home, cwd, env } = scratchHome({ hooks: {} });
+  const rec = path.join(home, "fail.json");
+  const script = makeScript(
+    home,
+    "post-fail.js",
+    `const fs = require("fs");
+     let raw = ""; process.stdin.on("data", d => raw += d);
+     process.stdin.on("end", () => {
+       fs.writeFileSync(${JSON.stringify(rec)}, raw);
+     });`,
+  );
+  writeFileSync(
+    path.join(home, ".claude", "settings.json"),
+    JSON.stringify({ hooks: { PostToolUseFailure: [{ matcher: "Bash", hooks: [{ type: "command", command: `node ${script}` }] }] } }),
+  );
+  await handleToolResult(
+    {
+      toolName: "bash",
+      toolCallId: "tc-2",
+      input: { command: "false" },
+      content: [{ type: "text", text: "exit status 1" }],
+      isError: true,
+    },
+    ctxFor(cwd),
+    { env, home },
+  );
+  const payload = JSON.parse(readFileSync(rec, "utf8"));
+  assert.equal(payload.hook_event_name, "PostToolUseFailure");
+  assert.equal(payload.tool_name, "Bash");
+  assert.equal(payload.tool_input.command, "false");
+  assert.equal(payload.error, "exit status 1");
+});
+
+test("UserPromptSubmit delivers additionalContext and skips subagents", async () => {
+  const { home, cwd, env } = scratchHome({ hooks: {} });
+  const script = makeScript(
+    home,
+    "prompt-hook.js",
+    `let raw = ""; process.stdin.on("data", d => raw += d);
+     process.stdin.on("end", () => {
+       const p = JSON.parse(raw);
+       if (p.prompt.includes("/eli5")) {
+         process.stdout.write(JSON.stringify({ hookSpecificOutput: { additionalContext: "Skill /eli5 is installed" } }));
+       }
+     });`,
+  );
+  writeFileSync(
+    path.join(home, ".claude", "settings.json"),
+    JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: `node ${script}` }] }] } }),
+  );
+  const note = await handleUserPromptSubmit("please explain /eli5", ctxFor(cwd), { env });
+  assert.equal(note, "Skill /eli5 is installed");
+  const subNote = await handleUserPromptSubmit("please explain /eli5", ctxFor(cwd, { agent: { kind: "sub", id: "1-sub", name: "task", depth: 1 } }), { env });
+  assert.equal(subNote, "");
+});
+
+test("SessionStart runs non-Claude-only hooks and skips settings-apply / gateway-models-refresh", async () => {
+  const { home, cwd, env } = scratchHome({ hooks: {} });
+  const marker = path.join(home, "ran-claude-only");
+  const claudeOnly = makeScript(home, "settings-apply.js", `require("fs").writeFileSync(${JSON.stringify(marker)}, "bad");`);
+  const advisory = makeScript(home, "launchpad-advisory.js", `process.stdout.write(JSON.stringify({ additionalContext: "checkout is behind main" }));`);
+  writeFileSync(
+    path.join(home, ".claude", "settings.json"),
+    JSON.stringify({
+      hooks: {
+        SessionStart: [
+          {
+            hooks: [
+              { type: "command", command: `node ${claudeOnly}` },
+              { type: "command", command: `node ${advisory}` },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  const note = await handleSessionStart(ctxFor(cwd), { env });
+  assert.equal(note, "checkout is behind main");
+  assert.throws(() => readFileSync(marker));
+});
+
+test("PreCompact passes plain-text stdout (compact-preserve contract) into session.compacting context[]", async () => {
+  const { home, cwd, env } = scratchHome({ hooks: {} });
+  const script = makeScript(
+    home,
+    "compact-preserve.js",
+    `process.stdout.write("Preserve exact file:line references and verification ledger.\\n");`,
+  );
+  writeFileSync(
+    path.join(home, ".claude", "settings.json"),
+    JSON.stringify({ hooks: { PreCompact: [{ hooks: [{ type: "command", command: `node ${script}` }] }] } }),
+  );
+  const out = await handleCompacting({ sessionId: "s-1", messages: [] }, ctxFor(cwd), { env });
+  assert.deepEqual(out, { context: ["Preserve exact file:line references and verification ledger."] });
+});
+
+test("Stop runs short hooks inline and long hooks (>25 s timeout) detached with stop-verdict persistence and aside callback", async () => {
+  const { home, cwd, env } = scratchHome({ hooks: {} });
+  const verdictDir = path.join(home, "verdicts");
+  const testEnv = { ...env, HOV_OMP_STOP_VERDICT_DIR: verdictDir };
+
+  // Inline stop hook (timeout <= 25 s) blocks immediately.
+  const inlineStop = makeScript(
+    home,
+    "inline-stop.js",
+    `process.stdout.write(JSON.stringify({ decision: "block", reason: "tests failed" }));`,
+  );
+  writeFileSync(
+    path.join(home, ".claude", "settings.json"),
+    JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: `node ${inlineStop}`, timeout: 10 }] }] } }),
+  );
+  const inlineOut = await handleSessionStop(ctxFor(cwd), { env: testEnv, home });
+  assert.deepEqual(inlineOut.result, { decision: "block", reason: "tests failed" });
+  assert.equal(readStopVerdict("omp-test-session", testEnv, home).decision, "block");
+
+  // Detached stop hook (timeout > 25 s, e.g. verify-on-stop at 270 s) returns undefined immediately,
+  // persists its verdict, and triggers onDetachedBlock when it settles.
+  const detachedStop = makeScript(
+    home,
+    "detached-stop.js",
+    `process.stdout.write(JSON.stringify({ decision: "block", reason: "typecheck failed in foo.ts" }));`,
+  );
+  writeFileSync(
+    path.join(home, ".claude", "settings.json"),
+    JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: `node ${detachedStop}`, timeout: 270 }] }] } }),
+  );
+  const asides = [];
+  const detachedOut = await handleSessionStop(ctxFor(cwd), {
+    env: testEnv,
+    home,
+    onDetachedBlock: reason => asides.push(reason),
+  });
+  assert.equal(detachedOut.result, undefined);
+  await detachedOut.detached;
+  assert.deepEqual(asides, ["typecheck failed in foo.ts"]);
+  const saved = readStopVerdict("omp-test-session", testEnv, home);
+  assert.equal(saved.decision, "block");
+  assert.equal(saved.mode, "detached");
+  assert.equal(saved.reason, "typecheck failed in foo.ts");
+});
+
+test("Stop fails open when a Stop hook crashes", async () => {
+  const { home, cwd, env } = scratchHome({ hooks: {} });
+  const crashing = makeScript(home, "crash-stop.js", `process.exit(1);`);
+  writeFileSync(
+    path.join(home, ".claude", "settings.json"),
+    JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: `node ${crashing}`, timeout: 10 }] }] } }),
+  );
+  const out = await handleSessionStop(ctxFor(cwd), { env, home });
+  assert.equal(out.result, undefined);
+});
+
+test("40-memory loads Claude Code MEMORY.md for cwd and resolves linked git worktrees to the owning repo", () => {
+  const base = realpathSync(mkdtempSync(path.join(process.env.OMP_TEST_TMP || os.tmpdir(), "omp-mem-")));
+  const home = path.join(base, "home");
+  const repo = path.join(base, "repo");
+  const wt = path.join(base, "repo-wt");
+  mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init", "-b", "main"], { cwd: repo, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: repo, stdio: "ignore" });
+  writeFileSync(path.join(repo, "README.md"), "# hi\n");
+  execFileSync("git", ["add", "README.md"], { cwd: repo, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repo, stdio: "ignore" });
+  execFileSync("git", ["worktree", "add", "-b", "wt-branch", wt], { cwd: repo, stdio: "ignore" });
+
+  const memDir = path.join(home, ".claude", "projects", projectSlug(repo), "memory");
+  mkdirSync(memDir, { recursive: true });
+  writeFileSync(path.join(memDir, "MEMORY.md"), "# Project Memory\n- [deploy.md](deploy.md) — release checklist\n");
+
+  const env = { CLAUDE_CONFIG_DIR: path.join(home, ".claude") };
+  const fromRepo = findProjectMemory(repo, { env, home });
+  assert.ok(fromRepo);
+  assert.match(fromRepo.content, /release checklist/);
+
+  const fromWorktree = findProjectMemory(wt, { env, home });
+  assert.ok(fromWorktree);
+  assert.equal(fromWorktree.indexPath, fromRepo.indexPath);
+
+  // Missing memory folder returns null cleanly.
+  const emptyDir = path.join(base, "other");
+  mkdirSync(emptyDir, { recursive: true });
+  assert.equal(findProjectMemory(emptyDir, { env, home }), null);
+
+  // 200-line cap truncates safely.
+  const bigLines = Array.from({ length: 250 }, (_, i) => `- item ${i + 1}`).join("\n");
+  writeFileSync(path.join(memDir, "MEMORY.md"), bigLines);
+  const capped = findProjectMemory(repo, { env, home });
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.content.split("\n").length, 200);
+  assert.match(buildMemoryBlock(capped), /Truncated at 200 lines/);
+
+  // Extension handler appends to systemPrompt on main sessions and skips subagents/revive.
+  let handler;
+  memoryModule({ on: (ev, fn) => { if (ev === "before_agent_start") handler = fn; } });
+  const prevCfg = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = path.join(home, ".claude");
+  try {
+    const mainRes = handler({ systemPrompt: "BASE", reason: "prompt" }, ctxFor(wt));
+    assert.ok(mainRes.systemPrompt.startsWith("BASE\n\n<project-memory"));
+    assert.equal(handler({ systemPrompt: "BASE", reason: "revive" }, ctxFor(wt)), undefined);
+    assert.equal(
+      handler({ systemPrompt: "BASE", reason: "prompt" }, ctxFor(wt, { agent: { kind: "sub", id: "1-sub", name: "task", depth: 1 } })),
+      undefined,
+    );
+  } finally {
+    if (prevCfg === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevCfg;
+  }
+});

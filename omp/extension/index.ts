@@ -3,16 +3,22 @@
 // adds to an omp session is a module listed here, bound in this order:
 //   05-hov-mail   hov mail delivery (plugins/hov/omp/hov-mail.ts)
 //   10-guards     Claude Code's PreToolUse hooks and deny list on every tool call
+//   20-hooks      Claude Code's non-blocking lifecycle hooks (PostToolUse, UserPromptSubmit, SessionStart, PreCompact, Stop)
+//   40-memory     Claude Code's per-project MEMORY.md index loader
 // A module that fails to load or bind stops omp at startup (omp treats a trusted extension's
 // failure as fatal), so a session never runs with a guard missing.
 // Plain JavaScript in a .ts file: node and bun load it.
 
 import hovMail from "./modules/05-hov-mail.ts";
 import guards from "./modules/10-guards.ts";
+import hooks from "./modules/20-hooks.ts";
+import memory from "./modules/40-memory.ts";
 
 export const MODULES = [
   ["05-hov-mail", hovMail],
   ["10-guards", guards],
+  ["20-hooks", hooks],
+  ["40-memory", memory],
 ];
 
 export default function hovStack(pi) {

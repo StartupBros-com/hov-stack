@@ -130,7 +130,7 @@ contains "$out" "ok: omp 19.4.11: hov-stack's rules, agents and launcher linked"
 contains "$out" "ok: omp reads hov-omp.yml; models from google-ai-ultra (2), hov-router (3)" "settings, no overlay"
 eq "$(cat "$TMP/pi-config-files")" "$REPO/omp/hov-omp.yml" "PI_CONFIG_FILES without an overlay"
 eq "$(cat "$TMP/base-url")" unset "ANTHROPIC_BASE_URL as omp models saw it"
-contains "$out" "ok: hov-stack's omp extension imports under bun (05-hov-mail 10-guards)" "extension"
+contains "$out" "ok: hov-stack's omp extension imports under bun (05-hov-mail 10-guards 20-hooks 40-memory)" "extension"
 contains "$out" "Claude Code deny rules in effect are all in forms the omp guard checks" "deny rules"
 omits "$out" "WARN:" "all in place"
 
