@@ -722,17 +722,21 @@ native_activation() {
     has_native=1
   fi
   [ "$has_native" = 1 ] || return 0
+  # Budget for a competing builder and a full refresh (hooks alone took 218s).
+  local budget=${WT_DONE_NATIVE_TIMEOUT:-600}
   if [ "$DRY_RUN" = 1 ]; then
-    echo "      would: node '$repo/scripts/build-native.mjs' --if-stale --best-effort"
+    echo "      would: timeout --kill-after=5 $budget node '$repo/scripts/build-native.mjs' --if-stale --best-effort"
     return 0
   fi
-  out=$(CLAUDE_CONFIG_DIR="$cfg" timeout --kill-after=5 "${WT_DONE_NATIVE_TIMEOUT:-180}" \
+  out=$(CLAUDE_CONFIG_DIR="$cfg" timeout --kill-after=5 "$budget" \
     node "$repo/scripts/build-native.mjs" --if-stale --best-effort 2>&1 < /dev/null); rc=$?
-  summary=$(printf '%s\n' "$out" | tr '\n' '; ' | sed 's/; $//')
-  if [ "$rc" = 0 ]; then
-    echo "      activation: native (${summary:-ok})"
-  else
+  summary=${out//$'\n'/; }
+  if [ "$rc" != 0 ]; then
     echo "      !! activation: native rebuild failed (rc=$rc; 124 means timeout): ${summary:-see build-native.mjs}"
+  elif [[ $out == *'native: skipped ('* ]]; then
+    echo "      !! activation: $summary"
+  else
+    echo "      activation: native (${summary:-ok})"
   fi
   return 0
 }
