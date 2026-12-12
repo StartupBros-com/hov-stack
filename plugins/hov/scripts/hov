@@ -3194,19 +3194,41 @@ def omp_stop_verdict_path(session_id: str) -> Path:
     return base / f"{safe}.json"
 
 
-def wait_omp_stop_verdict(session_id: str, deadline: float) -> dict | None:
-    """Read an omp session's Stop verdict file, waiting while `decision == 'pending'` and workerPid is alive."""
+def wait_omp_stop_verdict(session_id: str, deadline: float, null_pid_grace_s: float = 10.0) -> dict | None:
+    """Read an omp session's Stop verdict file, waiting while `decision == 'pending'` across PID handoff and worker lifetime."""
     vpath = omp_stop_verdict_path(session_id)
+    null_since: float | None = None
+    parse_retries = 0
     while True:
         try:
-            data = json.loads(vpath.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            raw = vpath.read_text(encoding="utf-8")
+        except OSError:
             return None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            parse_retries += 1
+            if parse_retries >= 3 or time.monotonic() >= deadline:
+                return None
+            time.sleep(0.02)
+            continue
+        parse_retries = 0
         if not isinstance(data, dict):
             return None
         if data.get("decision") != "pending":
             return data
+        now = time.monotonic()
+        if now >= deadline:
+            return {"decision": "timeout", "reason": "Stop verification timed out"}
         wpid = data.get("workerPid")
+        if wpid is None:
+            if null_since is None:
+                null_since = now
+            if now - null_since >= null_pid_grace_s:
+                return None
+            time.sleep(min(0.05, max(0.01, deadline - now)))
+            continue
+        null_since = None
         alive = False
         if isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0:
             try:
@@ -3216,9 +3238,18 @@ def wait_omp_stop_verdict(session_id: str, deadline: float) -> dict | None:
                 alive = True
             except OSError:
                 alive = False
-        if not alive or time.monotonic() >= deadline:
+        if not alive:
+            # Worker may have written its final verdict and exited between read and os.kill.
+            try:
+                final = json.loads(vpath.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            if isinstance(final, dict) and final.get("decision") != "pending":
+                return final
             return None
         time.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
+
+
 def installed_claude() -> tuple[int, ...] | None:
     """The version `claude --version` prints, or None."""
     cmd = claude_cmd()
@@ -5001,60 +5032,55 @@ def cmd_launch(a: argparse.Namespace) -> int:
                         return got
                 return extract_outcome_line(stdout)
 
-            rc, out, err, timed_out = _run_bounded(build_omp_cmd(a.prompt), cwd, env, deadline - time.monotonic())
             restarted = False
             outcome: str | None = None
+            prompt_text = a.prompt
+            rc = 0
+            vpath = omp_stop_verdict_path(sid)
 
-            if timed_out:
-                outcome = "failed: timed out"
-            else:
-                verdict = wait_omp_stop_verdict(sid, deadline)
-                if verdict and verdict.get("decision") == "block":
-                    reason = str(verdict.get("reason") or "Stop hook blocked completion").strip()
+            for attempt in range(2):
+                if attempt > 0:
                     if time.monotonic() >= deadline:
                         outcome = "failed: timed out"
-                    else:
-                        restarted = True
-                        try:
-                            outcome_file.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        vpath = omp_stop_verdict_path(sid)
-                        try:
-                            vpath.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        rc, out, err, timed_out = _run_bounded(
-                            build_omp_cmd(f"A Stop verification check blocked completion: {reason}\nFix the issue and end with a literal `result:`, `needs input:`, or `failed:` line."),
-                            cwd,
-                            env,
-                            deadline - time.monotonic(),
-                        )
-                        if timed_out:
-                            outcome = "failed: timed out"
-                        else:
-                            second_verdict = wait_omp_stop_verdict(sid, deadline)
-                            if second_verdict and second_verdict.get("decision") == "block":
-                                second_reason = str(second_verdict.get("reason") or "Stop hook blocked completion").strip()
-                                outcome = f"failed: {second_reason}"
-                            else:
-                                outcome = read_outcome(out)
-                else:
-                    outcome = read_outcome(out)
-
-            if outcome is None and not timed_out:
-                if time.monotonic() >= deadline:
+                        break
+                    try:
+                        outcome_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    try:
+                        vpath.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                rc, out, _err, timed_out = _run_bounded(
+                    build_omp_cmd(prompt_text),
+                    cwd,
+                    env,
+                    deadline - time.monotonic(),
+                )
+                if timed_out:
                     outcome = "failed: timed out"
-                else:
-                    rc2, out2, _err2, timed_out2 = _run_bounded(
-                        build_omp_cmd("Your previous reply had no literal `result:`, `needs input:`, or `failed:` line. Emit one now."),
-                        cwd,
-                        env,
-                        deadline - time.monotonic(),
-                    )
-                    rc = rc2
-                    outcome = "failed: timed out" if timed_out2 else (read_outcome(out2) or "failed: missing result line")
-
+                    break
+                verdict = wait_omp_stop_verdict(sid, deadline)
+                if verdict and verdict.get("decision") == "timeout":
+                    outcome = "failed: timed out"
+                    break
+                if verdict and verdict.get("decision") == "block":
+                    reason = str(verdict.get("reason") or "Stop hook blocked completion").strip()
+                    if attempt == 0:
+                        restarted = True
+                        prompt_text = f"A Stop verification check blocked completion: {reason}\nFix the issue and end with a literal `result:`, `needs input:`, or `failed:` line."
+                        continue
+                    outcome = f"failed: {reason}"
+                    break
+                got = read_outcome(out)
+                if got is not None:
+                    outcome = got
+                    break
+                if attempt == 0:
+                    prompt_text = "Your previous reply had no literal `result:`, `needs input:`, or `failed:` line. Emit one now."
+                    continue
+                outcome = "failed: missing result line"
+                break
             assert outcome is not None
             if a.json:
                 print(json.dumps({"outcome": outcome, "harness": "omp", "session_id": sid, "model": a.model, "restarted": restarted, "rc": rc}))

@@ -78,6 +78,39 @@ elif mode == "double-block":
         Path(vdir).mkdir(parents=True, exist_ok=True)
         (Path(vdir) / f"{sid}.json").write_text(json.dumps({"decision": "block", "reason": f"still failing #{call_num}", "mode": "detached"}))
     print("result: tried anyway")
+elif mode == "null-handoff-then-ok":
+    if call_num == 1 and vdir:
+        import subprocess
+        Path(vdir).mkdir(parents=True, exist_ok=True)
+        vp = Path(vdir) / f"{sid}.json"
+        vp.write_text(json.dumps({"decision": "pending", "reason": "", "mode": "detached", "workerPid": None}))
+        helper = (
+            "import json, os, sys, time\n"
+            "vp = sys.argv[1]\n"
+            "time.sleep(0.15)\n"
+            "with open(vp, 'w') as f: json.dump({'decision': 'pending', 'reason': '', 'mode': 'detached', 'workerPid': os.getpid()}, f)\n"
+            "time.sleep(0.15)\n"
+            "with open(vp, 'w') as f: json.dump({'decision': 'block', 'reason': 'delayed detached lint failure', 'mode': 'detached'}, f)\n"
+        )
+        subprocess.Popen([sys.executable, "-c", helper, str(vp)], start_new_session=True)
+        print("result: premature ok")
+    else:
+        print("result: clean after delayed block")
+elif mode == "missing-then-block":
+    if call_num == 1:
+        print("Forgot the prefix on attempt 1.")
+    else:
+        if vdir:
+            Path(vdir).mkdir(parents=True, exist_ok=True)
+            (Path(vdir) / f"{sid}.json").write_text(json.dumps({"decision": "block", "reason": "stop failed on retry", "mode": "detached"}))
+        print("result: retry emitted line but stop blocked")
+elif mode == "block-then-missing":
+    if call_num == 1 and vdir:
+        Path(vdir).mkdir(parents=True, exist_ok=True)
+        (Path(vdir) / f"{sid}.json").write_text(json.dumps({"decision": "block", "reason": "lint failed", "mode": "detached"}))
+        print("result: first try")
+    else:
+        print("Fixed lint but forgot outcome prefix.")
 elif mode == "refuse":
     sys.stderr.write("cannot open session\n")
     sys.exit(1)
@@ -371,6 +404,46 @@ process.stdout.write(JSON.stringify({ msg }));
         self.assertEqual(res.returncode, 1)
         data = json.loads(res.stdout)
         self.assertEqual(data["outcome"], "failed: timed out")
+
+    def test_u12_launch_omp_waits_through_null_worker_pid_handoff_to_block(self):
+        res = self.hov(
+            "launch", "--harness", "omp", "--cwd", str(self.work), "--session-id", OMP_JOB_SID,
+            "--timeout", "10", "--json", "ship it",
+            env_extra={"FAKE_OMP_MODE": "null-handoff-then-ok"},
+        )
+        data = json.loads(res.stdout)
+        self.assertEqual(data["outcome"], "result: clean after delayed block")
+        self.assertTrue(data["restarted"])
+        calls = [json.loads(line) for line in self.omp_log.read_text().splitlines()]
+        self.assertEqual(len(calls), 2)
+        self.assertIn("delayed detached lint failure", calls[1]["argv"][-1])
+
+    def test_u12_launch_omp_missing_result_retry_checks_stop_verdict(self):
+        res = self.hov(
+            "launch", "--harness", "omp", "--cwd", str(self.work), "--session-id", OMP_JOB_SID,
+            "--json", "do work",
+            env_extra={"FAKE_OMP_MODE": "missing-then-block"},
+            check=False,
+        )
+        self.assertEqual(res.returncode, 1)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["outcome"], "failed: stop failed on retry")
+        calls = [json.loads(line) for line in self.omp_log.read_text().splitlines()]
+        self.assertEqual(len(calls), 2)
+
+    def test_u12_launch_omp_block_then_missing_never_launches_third_time(self):
+        res = self.hov(
+            "launch", "--harness", "omp", "--cwd", str(self.work), "--session-id", OMP_JOB_SID,
+            "--json", "ship it",
+            env_extra={"FAKE_OMP_MODE": "block-then-missing"},
+            check=False,
+        )
+        self.assertEqual(res.returncode, 1)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["outcome"], "failed: missing result line")
+        self.assertTrue(data["restarted"])
+        calls = [json.loads(line) for line in self.omp_log.read_text().splitlines()]
+        self.assertEqual(len(calls), 2)
 
 
 if __name__ == "__main__":
