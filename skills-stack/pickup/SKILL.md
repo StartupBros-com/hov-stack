@@ -14,7 +14,7 @@ Continue work from a recent Claude Code, Antigravity (`agy`), or Codex session w
 1. **Choose the source session.**
    - If `$ARGUMENTS` names a session ID or 8+ char prefix, run `pack` directly on it:
      ```bash
-     python3 ~/.claude/scripts/session-handoff.py pack <session-id> --cwd "$PWD"
+    python3 ~/.claude/scripts/session-handoff.py pack <session-id> --pack-only --cwd "$PWD"
      ```
    - If `$ARGUMENTS` names an agent (`claude`, `codex`, `agy`, `antigravity`, `neon`), filter with `--agent`:
      ```bash
@@ -28,7 +28,7 @@ Continue work from a recent Claude Code, Antigravity (`agy`), or Codex session w
 
 2. **Generate and read the handoff pack.**
    ```bash
-   python3 ~/.claude/scripts/session-handoff.py pack --latest --cwd "$PWD"
+  python3 ~/.claude/scripts/session-handoff.py pack --latest --pack-only --cwd "$PWD"
    ```
    Useful flags:
    - `--repo` to widen across sibling worktrees of the current git repository.

@@ -913,5 +913,19 @@ class SessionHandoffTests(unittest.TestCase):
         self.assertNotIn("imported", data_exp)
         self.assertIn("markdown", data_exp)
 
+        # /pickup SKILL.md pins pack commands to --pack-only so they always receive redacted Markdown under an omp overlay.
+        skill_md = (REPO / "skills-stack" / "pickup" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("session-handoff.py pack <session-id> --pack-only", skill_md)
+        self.assertIn("session-handoff.py pack --latest --pack-only", skill_md)
+        res_pack_only = run_cli(
+            ["--home", str(self.home), "pack", sid, "--pack-only", "--cwd", str(self.wt), "--no-git", "--json"],
+            env={"HOV_STACK_OVERLAY": str(overlay), "HOV_OMP_BIN": str(ok_bin)},
+        )
+        self.assertEqual(res_pack_only.returncode, 0, res_pack_only.stderr)
+        data_po = json.loads(res_pack_only.stdout)
+        self.assertNotIn("imported", data_po)
+        self.assertIn("markdown", data_po)
+        self.assertIn("Fix the division guard in app.py", data_po["markdown"])
+
 if __name__ == "__main__":
     unittest.main()

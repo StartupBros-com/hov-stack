@@ -2036,7 +2036,9 @@ def resolve_default_harness(home: Path | None = None) -> str:
 
 def cmd_pack(args: argparse.Namespace) -> int:
     home = Path(os.path.expanduser(args.home))
-    if getattr(args, "to_omp", False):
+    if getattr(args, "pack_only", False):
+        target_harness = "claude"
+    elif getattr(args, "to_omp", False):
         target_harness = "omp"
     elif getattr(args, "target_harness", None):
         target_harness = args.target_harness
@@ -2310,6 +2312,7 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--archive-dir", default="", help="override session-archive store path for pruned lookups")
     pp.add_argument("--to-omp", action="store_true", help="import a Claude session into omp via `omp session import-claude`, falling back to a handoff pack")
     pp.add_argument("--target-harness", choices=("claude", "omp"), default=None, help="override HOV_DEFAULT_HARNESS target for handoff (claude or omp)")
+    pp.add_argument("--pack-only", action="store_true", help="always render the redacted Markdown handoff pack on stdout (skip omp import even when HOV_DEFAULT_HARNESS=omp)")
     pp.set_defaults(func=cmd_pack)
 
     ip = sub.add_parser("import-omp", help="import a Claude session into omp, falling back to a handoff pack")
