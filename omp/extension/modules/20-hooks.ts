@@ -11,10 +11,14 @@
 //
 // Every lifecycle hook fails open: a broken advisory hook never blocks or wedges a session.
 
+import { spawn } from "node:child_process";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
 import { extractHookOutput, loadEventHooks, matcherMatches, runRawHook } from "../lib/claude-hooks.ts";
-import { clearStopVerdict, writeStopVerdict } from "../lib/stop-verdict.ts";
+import { readStopVerdict, writeStopVerdict } from "../lib/stop-verdict.ts";
 import { mapToolCall } from "../lib/tool-map.ts";
+
+const DETACHED_STOP_WORKER = fileURLToPath(new URL("../lib/stop-detached-worker.ts", import.meta.url));
 
 // Claude-only SessionStart hooks that manage ~/.claude/settings.json or Claude Code's gateway
 // model cache; running them under omp is redundant or counterproductive (plan Appendix B).
@@ -259,21 +263,46 @@ export async function handleSessionStop(
 
   let detached = Promise.resolve();
   if (!inlineBlock && detachedEntries.length > 0) {
-    clearStopVerdict(sessionId, env, home);
-    detached = Promise.all(detachedEntries.map(entry => runRawHook(entry, payload, { cwd, env })))
-      .then(results => {
-        const blocked = results.map(extractHookOutput).find(p => p.blocked);
-        if (blocked) {
-          const reason = blocked.reason || "Stop hook blocked completion";
-          writeStopVerdict(sessionId, { decision: "block", reason, mode: "detached" }, env, home);
-          if (typeof onDetachedBlock === "function") onDetachedBlock(reason);
-        } else {
-          writeStopVerdict(sessionId, { decision: "allow", reason: "", mode: "detached" }, env, home);
-        }
-      })
-      .catch(() => {
-        /* fail open */
+    const workerJob = JSON.stringify({
+      entries: detachedEntries,
+      payload,
+      cwd,
+      sessionId,
+      home,
+    });
+    let child;
+    try {
+      child = spawn(process.execPath, [DETACHED_STOP_WORKER], {
+        cwd,
+        env: { ...env, HOV_OMP_STOP_JOB_JSON: workerJob },
+        detached: true,
+        stdio: "ignore",
       });
+    } catch {
+      child = null;
+    }
+    if (child) {
+      writeStopVerdict(
+        sessionId,
+        { decision: "pending", reason: "", mode: "detached", workerPid: child.pid || null },
+        env,
+        home,
+      );
+      child.unref();
+      detached = new Promise(resolve => {
+        child.once("error", () => {
+          writeStopVerdict(sessionId, { decision: "allow", reason: "", mode: "detached" }, env, home);
+          resolve();
+        });
+        child.once("exit", () => {
+          const saved = readStopVerdict(sessionId, env, home);
+          if (saved && saved.decision === "block" && typeof onDetachedBlock === "function") {
+            onDetachedBlock(saved.reason || "Stop hook blocked completion");
+          }
+          resolve();
+        });
+      });
+    }
   }
 
   return { result: inlineBlock, detached };
