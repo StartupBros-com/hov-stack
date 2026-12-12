@@ -1,19 +1,21 @@
 ---
 title: "Compiling PreToolUse hooks into a single ScriptC native binary without sacrificing Node parity or authority boundaries"
 date: "2026-12-10"
+last_updated: "2026-12-12"
 category: integration-issues
 module: native-hooks
 problem_type: integration_issue
 component: development_workflow
 symptoms:
-  - "Every Claude Code Bash call spawned 10 parallel hook processes (~34–36 ms wall, ~80–110 ms CPU, ~263–310 MiB sum RSS) and every Antigravity CLI (`agy`) command cold-started two sequential Node processes (~51 ms wall)"
-  - "Compiling real-world JavaScript hooks with `scriptc v0.5.2 --node-islands=off` surfaced six compiler/runtime divergences (`#5199`–`#5202`, `#5233`, `#5234`) that compiled with zero errors yet silently downgraded or threw inside fail-open `catch` blocks"
+  - "Every Claude Code Bash call spawned 10 parallel hook processes (~34–36 ms wall, ~80–110 ms CPU, ~263–310 MiB sum RSS) and Antigravity CLI (`agy`) commands requiring a worker cold-started two sequential Node processes (~51 ms wall)"
+  - "ScriptC 0.5.2 exposed a Linux link failure and runtime differences that could silently change guard decisions even with Node islands disabled"
+  - "A fully static CLI returned exit 0 without entering main: process.argv[1] named the binary, import.meta.url the source"
   - "Char-by-char string concatenation (`current += ch`) in `shell-words.js` hit an `O(N^2)` flat-string cliff under ScriptC on 200+ KiB commands, tripping `permission-rule-overlap.js`'s 300 ms deadline whenever real `settings.json` / managed settings rules existed"
   - "Passing a symlinked `HOV_HOOKS_DIR` (`~/.claude/hooks`) instead of its canonical realpath diverged from Node's `__dirname` resolution inside `heavy-job-admission.js`"
 root_cause: integration_mismatch
-resolution_type: architecture_improvement
+resolution_type: code_fix
 severity: medium
-framework_version: "vercel-labs/scriptc 0.5.2; Node.js 24.x; hov-stack main 28bb518 (2026-12-10)"
+framework_version: "vercel-labs/scriptc 0.5.2; Node.js 24.x"
 related_components:
   - "hooks/bin/hov-hooks.js"
   - "hooks/bin/node-hook"
@@ -56,57 +58,78 @@ tags:
 
 # Compiling PreToolUse hooks into a single ScriptC native binary without sacrificing Node parity or authority boundaries
 
-**Permanent principle:** preserve explicit behavior and authority boundaries; change execution technology only when measured benefits and dual-run parity justify it. Keep compiler choice replaceable behind `hooks/bin/hov-hooks.js` and `scripts/build-native-hooks.mjs`.
+**Measure the registered command, including its launcher.** First count how often it runs and try removing the startup cost entirely. For example, `hooks/agy/agy-verify-on-stop.sh` drains stdin and replies without starting Node when the adapter already owns verification (PRs #1276 and #1290). Batch repeated lookups or poll in one bounded process before compiling a loop. For a long-running daemon or network-bound job, profile steady-state work first.
+
+If startup still matters, compare the installed fast path with forced Node on both common inputs and inputs that must produce a decision. Keep validation and authority in the JavaScript source. Reject any behavioral mismatch, regardless of speedup.
 
 ## Problem
 
 On every Bash tool call, Claude Code spawned 10 parallel `PreToolUse` hook processes (five always-on Node.js guards, three stdin/env-gated Node.js guards, `dcg`, and `loop-guard`), paying ~34–36 ms wall latency, ~80–110 ms summed CPU, and ~263–310 MiB summed peak RSS per call. On Antigravity CLI (`agy`) runs, `hooks/agy/agy-guard.sh` cold-started Node twice per non-read tool call (parent supervisor + deadline-isolated `--worker`), costing ~39–51 ms per call.
 
 Replacing Node with a compiled JavaScript binary (`vercel-labs/scriptc`) is dangerous if done naively:
-- Every hook fails open (or closed on `agy`) via defensive `try { ... } catch` blocks, so a runtime `TypeError` introduced by a compiler miscompilation can silently turn a **DENY** into a pass-through or downgrade.
+- In `runBashAll`, a guard that throws contributes the original input instead of a verdict. A new runtime exception can silently drop a **DENY**.
 - Rewriting hooks to depend on compiler-only semantics or dropping the tested Node execution path creates lock-in to a pre-1.0 experimental compiler.
 - Replacing a live executable in place causes cross-checkout mixups (worktree edits hitting a main binary) and torn reads during rebuilds.
 
 ## Architecture
 
-Shipped across three incremental PRs — Phase 1 (`#1218` / PR `#1221`), native `agy-guard` + `runner-guard` (`#1225` / PR `#1227`), and Phase 2 7-in-1 `bash-all` + `pgrep-self-match-guard` (`#1228` / PR `#1230`):
+The original Phase 1 and 2 rollout (PRs #1221, #1227 and #1230) established the following design. The phase benchmarks below describe that rollout. For current targets and routes use `lib/native/targets.json`.
 
 1. **Single multi-call dispatcher (`hooks/bin/hov-hooks.js`)**
-   - Runs identically under Node.js (the canonical behavioral oracle) and when compiled with pinned `scriptc v0.5.2` (`--node-islands=off`).
-   - Exposes every individual guard subcommand (`grep-cost-guard`, `git-guard`, `git-guard-raw`, `heavy-job-admission`, `whatsapp-guard`, `discord-write-guard`, `resend-write-guard`, `shape-rewrite`, `runner-guard`, `pgrep-self-match-guard`, `agy-guard`, `agy-guard-worker`) plus `bash-all`.
-   - `bash-all` consolidates all 7 `Bash`-only guards (`BASH_ALL_SCRIPTS`) into one process under deterministic precedence (`hardStop > deny > ask > rewrite > allow > pass`), clearing `pretooluse-decision`'s process-level `denyContext` between guards so denial attribution never leaks.
-   - Lazy static `require()` getters for `agy-guard`, `discord-write-guard`, `resend-write-guard`, `runner-guard`, and `pgrep-self-match-guard` (with the same sound literal/unicode-escape pre-checks as `node-hook`) keep ScriptC's static module graph 100% intact while cutting Node fallback startup overhead.
-2. **Atomic immutable generation publication (`scripts/build-native-hooks.mjs`)**
-   - Pins `scriptc v0.5.2` archive SHA-256 digests for all 4 supported targets (`darwin-arm64`, `darwin-x64`, `linux-arm64-gnu`, `linux-x64-gnu`) in `hooks/lib/native-hooks-manifest.js`.
-   - Snapshots the pre-compile `computeSourceHash(hooksDir)` and newest source mtime before compiling, aborts publication if any compiled source changed mid-build, stamps the linked executable with the pre-compile mtime, and writes an immutable generation directory (`root`, `files`, `sha256`, `meta.json`, `hov-hooks`) before atomically swapping `<bin>.current`.
-   - On Linux without `clang`, compiles via `--emit=obj --print=native-link-info`, verifies every runtime-pack object/archive SHA-256, strips clang-only driver flags (`-target <triple>`, `-fuse-ld=lld`), and links with `gcc`/`cc`.
-3. **Zero-subprocess POSIX sh dispatch & automatic fallback (`hooks/bin/node-hook`, `hooks/agy/agy-guard.sh`)**
-   - Reads `<bin>.current` once, verifies `[ "$_hn_ndir" -ef "$_hn_nroot" ]` (exact checkout match via inode identity so worktrees never run a primary checkout's binary), and checks every listed file in `files` is present and `! -nt` the generation executable.
-   - Passes canonical realpath `HOV_HOOKS_DIR=$_hn_nroot` (matching Node's `__dirname` through symlinked `~/.claude/hooks`) and resolves non-shim `HOV_NODE_BIN` for `heavy-job-admission` / `bash-all`.
-   - Any mismatch, staleness, missing sidecar, closed `fd 0`, or kill switch (`HOV_NATIVE_HOOKS=0|false|off|no`) falls back transparently to Node.js.
+   - The differential suite checks the compiled dispatcher against Node on the covered inputs. Test the registered route: a direct call to `git-guard-raw` does not exercise the combined Bash policy.
+   - `runBashAll` combines seven guards (`BASH_ALL_SCRIPTS`) in one process. It clears `denyContext` between guards and returns on the first deny or hard stop. Otherwise it keeps the highest-ranked result (`ask > rewrite > allow > pass`).
+   - Lazy getters keep `require()` paths literal for tracing. Within `bash-all`, `RUNNER_RAW_HINT` and `PGREP_RAW_HINT` screen inputs before calling the runner and pgrep guards.
+2. **Atomic immutable generation publication (`scripts/build-native.mjs`)**
+   - `lib/native/targets.json` pins the compiler archive digests. `scripts/build-native-hooks.mjs` is the compatibility entry for `--target hov-hooks`.
+   - `lib/native/store.js` snapshots the source hash and freshness timestamp before compilation. `publishGeneration` rechecks the hash before switching `<bin>.current`. Each generation carries the executable and its own `root`, `files`, `routes`, `sha256` and `meta.json`.
+   - `lib/native/compilers/scriptc.js` requests `--print=native-link-info` with an object output path and verifies runtime-pack objects and archives by size and SHA-256. Without `clang` it removes `-target <triple>` from the driver flags and uses `gcc` or `cc`.
+3. **POSIX sh selection and fallback (`hooks/bin/node-hook`, `hooks/agy/agy-guard.sh`)**
+   - `hov_native_resolve` reads `<bin>.current` and checks the recorded root with `-ef` (same directory, even through a symlink). A different worktree, missing source or source newer than the executable selects Node.
+   - `node-hook` looks up the subcommand in the generation's `routes`, passes the canonical root as `HOV_HOOKS_DIR` and resolves `HOV_NODE_BIN` for routes that need Node.
+   - `node-hook` uses `exec` or pipes buffered input to the native route. It cannot retry a silent success. `agy-guard.sh` also checks the result: on native failure or output missing the expected decision shape it emits `deny` for adapter runs or `force_ask` for direct sessions, without retrying Node.
    - Legacy individual routes and stdin skip-gates remain in `node-hook` so unmerged installs keep working untouched.
 4. **Dual-run CI gate (`.github/workflows/ci.yml`, `scripts/run-native-hook-suites.mjs`, `hooks/tests/native-hooks-parity.test.js`)**
-   - CI builds `hov-hooks` with pinned `scriptc` and `--node-islands=off`, runs the 16-test differential parity and fallback suite (Node vs native byte-for-byte stdout, stderr, exit code, seam beats, papercut records, >200 KiB piped rewrites, multibyte >1 MiB UTF-8 stdin, closed `fd 0`, deadline `SIGKILL`), and re-runs all **10 existing hook test suites (434/434 applicable tests)** against the compiled binary via `HOV_NATIVE_DISPATCH_MAP`.
+   - CI builds `hov-hooks` with pinned `scriptc` and `--node-islands=off`, sets `HOV_NATIVE_TEST_BIN` for the differential suite, then re-runs the suites selected by manifest routes via `HOV_NATIVE_DISPATCH_MAP`. Check the actual cases run: tests for other targets need their own binaries.
+   - The guard matrix compares status, normalized output streams and side effects. The rewrite cases give Node and native separate `CLAUDE_JOB_DIR` directories and assert both the returned command and the generated script contents. Two empty results are not proof that a rewrite works.
    - Manifest require-graph closure test asserts `NATIVE_HOOK_SOURCES` equals the exact transitive local `require()` graph of `hov-hooks.js`.
 
 ## Verified ScriptC `v0.5.2` Gotchas & Workarounds
 
-Every item below compiled cleanly with `--node-islands=off` and zero compile errors, and was caught only by differential testing against Node.js:
+### A CLI can exit 0 without ever calling `main()`
+
+A test wrapper compiled 49/49 statements statically but matched Node on **0/4** initial probes. A failed child, a missing executable and invalid arguments should have produced exits 1, 127 and 2 respectively. The binary returned 0 with empty streams. This reduction reproduced it **without a child process**:
+
+```js
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  process.stderr.write('entered main\n');
+  process.exit(23);
+}
+```
+
+Run as an `.mjs` entry with Node 24.22.3: marker and exit 23. Built with ScriptC 0.5.2 (`--node-islands=off`): no marker, exit 0. The [native argument contract](https://github.com/vercel-labs/scriptc/blob/v0.5.2/docs/content/limitations/process-arguments-and-errors.mdx) puts the **binary** path in `process.argv[1]`, while [the compiler](https://github.com/vercel-labs/scriptc/blob/v0.5.2/packages/compiler/src/frontend/lowering/import-meta.ts#L42-L64) derives `import.meta.url` from the **source** file. The comparison skipped the entire body. This was not lost child status.
+
+Changing only that condition to `if (import.meta.main)` in a disposable copy matched Node on **5/5** follow-up cases: a child that printed a marker, a failing child, a missing command, no arguments and a missing required flag. The original binary matched **0/5**, even though the successful case had the right exit code. The wrapper stayed on Node. Before adopting that guard, verify [runtime support](https://nodejs.org/docs/latest-v24.x/api/esm.html#importmetamain) and test imports as well as direct execution. A dedicated entry module that calls `main()` explicitly avoids the path comparison entirely.
+
+### Build and runtime differences
+
+The linker failure in row 4 occurs at build time. A clean build does not rule out the other failure modes.
 
 | # | Pattern that breaks under ScriptC `v0.5.2` | Failure mode (silent or runtime) | Workaround used in `hov-stack` | Upstream issue |
 |---|---|---|---|---|
 | 1 | `Object.assign([], { meta: [] })` | `dyn.assign(dynArrLit, dynObjLit)` silently drops `.meta`; caught by `try/catch`, downgrading a `grep-cost-guard` **DENY** to **REWRITE** | Assign expando properties directly after array creation (`const seg = []; seg.meta = [];`) | [scriptc#5199](https://github.com/vercel-labs/scriptc/issues/5199) |
 | 2 | `process.stdin.setEncoding('utf8')` + `on('data', ...)` | Runtime crash: `TypeError: expected Uint8Array at $, got string` | Synchronous `fs.readSync(0, ...)` UTF-16 char-capped reader (`hooks/lib/stdin-read.js`), or raw `Buffer.concat` chunks in async `agy-guard.js` | [scriptc#5200](https://github.com/vercel-labs/scriptc/issues/5200) |
 | 3 | `process.stdin.on('data', ...)` with closed `fd 0` (`<&-`) | 100% CPU `POLLNVAL` busy-spin until killed | `fs.readSync(0, ...)` catching `EBADF` as EOF (`stdin-read.js`), plus `fs.fstatSync(0)` pre-check in `agy-guard.js` and `{ true 3<&0; }` guard in launchers | [scriptc#5201](https://github.com/vercel-labs/scriptc/issues/5201) |
-| 4 | `scriptc build ... -o exe` on Linux without `clang` | `SC3004: spawnSync clang ENOENT` even when `gcc`/`cc` is installed | `--emit=obj --print=native-link-info` + SHA-256 verified runtime-pack link with `gcc`/`cc` in `scripts/build-native-hooks.mjs` | [scriptc#5202](https://github.com/vercel-labs/scriptc/issues/5202) |
+| 4 | `scriptc build ... -o exe` on Linux without `clang` | `SC3004: spawnSync clang ENOENT` even when `gcc`/`cc` is installed | Object output with `--print=native-link-info` + SHA-256 verified runtime-pack link with `gcc`/`cc` in `lib/native/compilers/scriptc.js` | [scriptc#5202](https://github.com/vercel-labs/scriptc/issues/5202) |
 | 5 | `new Map([...Object.values(mixed).map(...), ...Object.entries(narrow)])` | `%collection.dynSeed.*` infers only the narrow value shape (`{ value: bool }`) and throws `TypeError: expected boolean at $.value, got undefined`; adding JSDoc `@type` hits `SC1090` | Construct `new Map()` with union/optional JSDoc `@type` and populate with `for ... of` `.set()` loops (`pgrep-self-match-guard.js`) | [scriptc#5233](https://github.com/vercel-labs/scriptc/issues/5233) |
 | 6 | `arr.filter(...).map(({ tool, pattern }) => ...)` on `[]`-initialized object property | `.map` destructuring lowers every binding with `js.toF64` instead of `js.toDyn`, throwing `TypeError: expected number at $, got string` | Replace chained `.filter().map(({...}) => ...)` with an explicit `for (const hit of scan.hits)` loop (`pgrep-self-match-guard.js`) | [scriptc#5234](https://github.com/vercel-labs/scriptc/issues/5234) |
 | 7 | `Set<string>.has(null)` / `Map.has(null)` / `Map.get(null)` / `Set.delete(null)` | Throws `TypeError` at runtime instead of returning `false`/`undefined` | Guard key with `typeof key === 'string'` before `Set`/`Map` lookups when values can be nullish | [scriptc#5316](https://github.com/vercel-labs/scriptc/issues/5316) |
-| 8 | Char-by-char `str += ch` on large (>150 KiB) strings | ScriptC uses flat strings rather than V8 ConsString ropes, turning `shellTokens()` into `O(N^2)` (~44 GB copied on a 210 KiB word) and blowing `permission-rule-overlap.js`'s 300 ms deadline when real `settings.json` / managed rules exist | Linear slice + array-join accumulation in `hooks/lib/shell-words.js` and `hooks/lib/permission-rule-overlap.js` (also fixes `O(N^2)` `command.slice(wordStart)` assignment test) | N/A (algorithmic fix; benefits Node too) |
+| 8 | Char-by-char `str += ch` on large (>150 KiB) strings | The original pilot saw quadratic growth in `shellTokens()` and missed the 300 ms `permission-rule-overlap.js` deadline on a 210 KiB word with real rules loaded. The input size is an observation, not a fixed cutoff. | Linear slice + array-join accumulation in `hooks/lib/shell-words.js` and `hooks/lib/permission-rule-overlap.js` (also fixes `O(N^2)` `command.slice(wordStart)` assignment test) | N/A (algorithmic fix; benefits Node too) |
 
 ### Two Additional Non-Compiler Traps Caught During Review/Testing
-- **Truncated >64 KiB stdout on `process.exit(0)`:** calling `process.exit(0)` immediately after `process.stdout.write(largePayload)` truncates piped output past the OS pipe buffer; `hov-hooks.js` lets the process exit naturally via `process.exitCode` so stdout drains completely.
-- **Symlinked `HOV_HOOKS_DIR`:** `node-hook` originally passed `HOV_HOOKS_DIR=$_hn_ndir` (`~/.claude/hooks`), causing `heavy-job-admission.js` to resolve `../scripts/heavy-job-headroom.js` relative to `~/.claude` rather than the repo realpath. Passing `HOV_HOOKS_DIR=$_hn_nroot` matches Node's `__dirname` realpath.
+- **Truncated piped output:** calling `process.exit(0)` immediately after `process.stdout.write(largePayload)` can discard buffered output. `hov-hooks.js` uses `process.exitCode` so stdout can drain.
+- **Symlinked `HOV_HOOKS_DIR`:** passing the symlink path made `heavy-job-admission.js` look for `scripts/heavy-job-headroom.js` under the config directory instead of the repo. Passing the canonical hooks root matches Node's `__dirname` realpath.
 
 ## Measured Results (Linux x86_64 workstation, 25 runs each)
 
@@ -126,14 +149,14 @@ Every item below compiled cleanly with `--node-islands=off` and zero compile err
 | `run_command` (`ls -la`, `--worker` + 3 guards) | 51.3 / 55.9 ms | **6.7 / 7.1 ms** | **7.7x** |
 | `run_command` (`git push --force`, deny) | 44.2 / 47.5 ms | **6.7 / 7.3 ms** | **6.6x** |
 
-### Out-of-Scope Decisions
-- **`hov-router` stays on Bun:** a long-lived daemon does not benefit from cold-start elimination. Experimental Bun native AOT remains a separate conditional experiment only if steady-state CPU/memory profiling justifies it.
-- **`loop-guard`, `peer-loop-guard`, `settings-guard`, `auto-format`:** already skipped in pure POSIX sh by `node-hook` on >90–99% of invocations; compiling them adds build surface without moving the needle.
+### Scope after Phase 2
+- **Daemon decision:** the external `hov-router` evaluation kept Bun. A startup benchmark alone does not justify a migration. Consider AOT separately only if steady-state CPU or memory profiles justify it.
+- **Shell skips and native routes coexist.** Phase 2 deferred `loop-guard`, `peer-loop-guard`, `settings-guard` and `auto-format`. All four now have routes under `hov-hooks` in `lib/native/targets.json`. Measure calls that reach the program separately from those the shell skips.
 
 ## Operational Runbook
 
 ### Modular Architecture (`lib/native/`, #1251 / #1256)
-- `lib/native/targets.json`: declarative `hov-native.manifest.v1` registry for all targets (`hov-hooks`, `hov-statusline`, `papercut-hooks`), pinned compiler archives, and multi-call routes (single source of truth consumed by `scripts/build-native.mjs`, `scripts/run-native-hook-suites.mjs`, and `hooks/tests/native-engine.test.js`).
+- `lib/native/targets.json`: `hov-native.manifest.v1` registry of built-in targets (`hov-hooks`, `hov-statusline`, `papercut-hooks`, `wsl-cdp-drive`), compiler archives and multi-call routes. Run `node scripts/build-native.mjs --list` for the current inventory. External manifests are separate.
 - `lib/native/manifest.js`: manifest validation, plugin-cache root resolution, automatic static CJS/ESM/TS transitive dependency-graph tracing (`traceTargetSources`), and deterministic SHA-256 source hashing.
 - `lib/native/lock.js`: atomic directory locking with stale-PID/TTL recovery and owner-token release safety.
 - `lib/native/store.js`: compiler-agnostic immutable generation publication (`<bin>.current`, `.gen-*`, pre-publish TOCTOU revalidation, pruning) and freshness verification.
@@ -152,21 +175,35 @@ node scripts/build-native.mjs --if-stale --best-effort
 # Verify freshness & integrity across all targets:
 node scripts/build-native.mjs --check
 
-# Evaluate any standalone JS/TS candidate (coverage + dual-run parity + latency benchmark):
+# Evaluate one safe, repeatable input. Both programs actually run.
 node scripts/build-native.mjs --eval path/to/entry.js --runs 15
-
-# Build/check an external repository's declarative hov-native.manifest.v1:
-node scripts/build-native.mjs --manifest /path/to/repo/.hov-native.json --if-stale
 ```
 
+`evalCandidate` in `lib/native/builder.js` compares status, signal and byte-for-byte stdout/stderr on the **first pair**. More `--runs` time the same input. Use separate invocations with repeated `--arg` flags or `--stdin-file` for distinct cases. A wrapper needs a visible success, a failing child, a missing command and invalid arguments. Assert expected effects independently in disposable fixtures. See [Verify parity by exercising both sides](../best-practices/verify-parity-claims-by-exercising-both-sides.md).
+
+### External project: optional file-size advisory
+
+Use a project-local manifest and a separate binary directory. For a manifest next to the entry file, set `rootRel` to `.` and `entryRel` to the filename (`loadManifest` in `lib/native/manifest.js`). By default the entry's `--version` must exit 0 and print the target ID on stdout. From the consuming project, with `manifest` set to its manifest path and `bin` to the directory its launcher uses:
+
+```sh
+cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+node "$cfg/scripts/build-native.mjs" --manifest "$manifest" --bin-dir "$bin" --if-stale
+node "$cfg/scripts/build-native.mjs" --manifest "$manifest" --bin-dir "$bin" --check
+```
+
+Build outside the edit path. In the external pilot, the launcher sourced the published `native-dispatch.sh` when present and called `hov_native_resolve` with the project target, source root and binary path. If the helper was absent or resolution failed, it ran the same entry under Node. Compare the **binary directly** first, then prove the installed launcher selects it. Check forced Node, missing and stale binaries, and a different worktree. A launcher-only comparison can accidentally test Node twice.
+
+In the file-size pilot, 30 alternating pairs per input matched on status, signal and both streams. Installed launcher medians fell from 49.51 to 5.39 ms on a short edit (9.2×) and 77.74 to 27.80 ms on a 3,363-line file that emitted a real warning (2.8×). These are per-invocation measurements, not editor latency or aggregate savings.
+
 ### Switch-Back / Kill Switch
-- **Instant per-process or session switch-back:** set `HOV_NATIVE_HOOKS=0` (also accepts `false`, `off`, `no`). `node-hook`, `agy-*.sh`, `local-statusline.sh`, and `plugins/papercut/hooks/run-hook.sh` immediately route to Node.js.
-- **Automatic staleness fallback & refresh:** editing or pulling any transitively imported file automatically makes `-nt` fail in the launcher, safely falling back to Node.js until the target is rebuilt. `scripts/wt-done.sh` (`native_activation` in `deploy_activation`) automatically runs `node scripts/build-native.mjs --if-stale --best-effort` on the live checkout after merges, and `scripts/harness-doctor.sh` section 35 flags stale targets. Activation allows 600 seconds for the whole batch (`WT_DONE_NATIVE_TIMEOUT` overrides it). Two local hooks compiles took 185 and 218 seconds, exceeding the former 180-second limit. A contending build waits up to 300 seconds and checks freshness again; the two-minute stale-lock threshold alone cannot displace a live local builder. A skipped compiler, timeout or build failure warns without failing closeout. Check `node scripts/build-native.mjs --check` from the live checkout before assuming the fast path is active.
+- **Disable native selection:** set `HOV_NATIVE_HOOKS=0` (also accepts `false`, `off`, `no`). This selects the Node path for eligible routes, not for calls that the shell skips or an adapter handles itself.
+- **Freshness:** in `hooks/lib/native-dispatch.sh`, `source -nt executable` is **true** when the source is newer, so the launcher rejects the generation. This timestamp check cannot detect changed bytes with preserved timestamps. Use `--check` with the same manifest and binary directory to compare source hashes and routes.
+- **Managed refresh:** `scripts/wt-done.sh` (`native_activation`) runs `node scripts/build-native.mjs --if-stale --best-effort` on qualifying live checkouts after merges. It does not rebuild separate external manifests. `scripts/harness-doctor.sh` section 35 flags stale managed targets. Activation allows 600 seconds for the whole batch (`WT_DONE_NATIVE_TIMEOUT` overrides it). Two local hooks compiles took 185 and 218 seconds, exceeding the former 180-second limit. A contending build waits up to 300 seconds and checks freshness again; the two-minute stale-lock threshold alone cannot displace a live local builder. A skipped compiler, timeout or build failure warns without failing closeout. Check `node scripts/build-native.mjs --check` from the live checkout before assuming the fast path is active.
 
 ### Checklist When Adding or Editing a Compiled Target or Hook
 1. Keep all explicit input validation and failure policies in JS source — never rely on compiler-injected type checks as validation.
 2. Avoid the ScriptC `v0.5.2` gotchas above (especially `Object.assign([], {...})`, mixed `new Map([...a, ...b])`, destructuring `.map()` on `[]`-initialized arrays, `Set`/`Map` lookup on `null`/`undefined`, and char-by-char `+=` loops on large strings).
-3. Declare new targets or subcommand routes in `lib/native/targets.json` — transitive source files are discovered automatically by `traceTargetSources`, and `hooks/tests/native-engine.test.js` enforces exact bijection against `--list`, `hooks/bin/node-hook`, and `plugins/papercut/hooks/run-hook.sh`.
+3. Declare built-in targets and routes in `lib/native/targets.json`. Implement the subcommand in the dispatcher. `node-hook` reads the generated route table, so don't maintain a second list there. `hooks/tests/native-engine.test.js` checks the inventory, shell lookup and standalone plugin routes.
 4. If adding a guard to `bash-all`, update `BASH_ALL_SCRIPTS` in `hooks/bin/hov-hooks.js` (read by `scripts/check-readme-counts.py` and `tests/hook-registrations.test.py`).
 5. Add differential cases to `hooks/tests/native-hooks-parity.test.js`.
 6. Verify locally before pushing:
