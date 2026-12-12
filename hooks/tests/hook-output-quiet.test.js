@@ -193,6 +193,11 @@ const ALLOWLIST = [
   },
   {
     file: 'PreCompact/compact-preserve.js',
+    text: "process.stdout.write(anchorsBlock + '\\n')",
+    reason: 'deliberate injected text: sanitized, secret-filtered, bounded mechanical anchors and verbatim human directives from lib/compact-anchors.js; never raw stdin',
+  },
+  {
+    file: 'PreCompact/compact-preserve.js',
     text: "process.stdout.write(readLine + '\\n')",
     reason: 'deliberate injected text: a fixed sentence around a note path built from the state folder and a '
       + 'session id that lib/outside-read.js accepts only as [A-Za-z0-9_-]; never raw input',
