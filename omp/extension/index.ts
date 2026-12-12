@@ -9,6 +9,8 @@
 //   40-memory              Claude Code's per-project MEMORY.md index loader
 //   45-fleet               live omp fleet presence publisher (plugins/hov/omp/hov-fleet.ts)
 //   50-result-line         HOV_JOB=1 result-line enforcement on session_stop
+//   60-workflow            /workflow slash command backed by omp/workflow-shim.js
+//   70-schedule            schedule_wakeup tool (omp equivalent of Claude Code's ScheduleWakeup)
 // A module that fails to load or bind stops omp at startup (omp treats a trusted extension's
 // failure as fatal), so a session never runs with a guard missing.
 // Plain JavaScript in a .ts file: node and bun load it.
@@ -21,6 +23,8 @@ import xMcpBudgetMod from "./modules/31-mods-x-mcp-budget.ts";
 import memory from "./modules/40-memory.ts";
 import fleet from "./modules/45-fleet.ts";
 import resultLine from "./modules/50-result-line.ts";
+import workflowCommand from "./modules/60-workflow.ts";
+import scheduleMod from "./modules/70-schedule.ts";
 
 export const MODULES = [
   ["05-hov-mail", hovMail],
@@ -31,6 +35,8 @@ export const MODULES = [
   ["40-memory", memory],
   ["45-fleet", fleet],
   ["50-result-line", resultLine],
+  ["60-workflow", workflowCommand],
+  ["70-schedule", scheduleMod],
 ];
 
 export default function hovStack(pi) {

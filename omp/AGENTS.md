@@ -26,9 +26,13 @@ The rules name Claude Code tools. In omp they mean these:
 | Skill | the skill list in the system prompt; read the skill's `SKILL.md` |
 | SendMessage, ListAgents | the hov MCP server (`send`, `inbox`, `ls`), or the `hov` command |
 | EnterWorktree | `~/.claude/scripts/wt-new.sh <repo> <slug>`, then work in that folder |
-| Workflow | not in omp yet; run the stages as `task` subagents |
-| ScheduleWakeup, CronCreate | not in omp yet; say what you would schedule and when |
-
+| Workflow | `/workflow <name> [target] [key=value ...]` or JS `eval` with `omp/workflow-shim.js` (`agent()`, `parallel()`, `phase()`, `log()`) |
+| ScheduleWakeup | `schedule_wakeup` tool (managed `ctx.setTimeout` waking an idle main session via aside) |
+| CronCreate | not in omp; use `schedule_wakeup` for one-shot session wakes or systemd user timers |
+| `/loop` | omp native goal mode (`/goal` or `--goal`) |
+| EnterPlanMode, ExitPlanMode | omp native `/plan` mode (`plan.enabled: true` in `omp/hov-omp.yml`) |
+| advisor | live watchdog (`/advisor on` / `WATCHDOG.md`) for continuous watching; on-demand consult via `hov-omp -p --no-session --model @advisor "<question>"` |
+| effort (`low`/`medium`/`high`/`xhigh`) | omp thinking levels (`/thinking`, `--thinking`, or `task` `effort: "lo" \| "med" \| "hi"`) |
 Every Claude Code PreToolUse hook on this host also runs on omp's matching tool calls
 (omp/extension/modules/10-guards.ts). A block reason that names a Claude Code tool means the omp
 tool in this table.

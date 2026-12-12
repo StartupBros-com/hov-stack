@@ -70,3 +70,7 @@ compaction:
   idleEnabled: true
   idleThresholdTokens: 100000
   idleTimeoutSeconds: 300
+
+# Plan mode (/plan) maps Claude Code's EnterPlanMode/ExitPlanMode (plan U14).
+plan:
+  enabled: true
