@@ -568,5 +568,67 @@ process.stdout.write(JSON.stringify({ idleSentCount, totalSent: sent.length, bus
         self.assertNotIn("wait for mail then report", calls[0]["argv"], "RPC prompt must travel via stdin JSONL, not argv")
 
 
+    def test_u17_launch_respects_hov_default_harness_and_rejects_unknown(self):
+        """U17: HOV_DEFAULT_HARNESS=omp selects omp without --harness; unset selects claude; unknown errors."""
+        res_omp = self.hov(
+            "launch", "--cwd", str(self.work), "--session-id", OMP_JOB_SID, "--json", "do work",
+            env_extra={"HOV_DEFAULT_HARNESS": "omp", "FAKE_OMP_MODE": "ok"},
+        )
+        data_omp = json.loads(res_omp.stdout)
+        self.assertEqual(data_omp["harness"], "omp")
+        self.assertEqual(data_omp["outcome"], "result: ok")
+
+        fake_claude = Path(self.tmp.name) / "fake_claude.py"
+        fake_claude.write_text("#!/usr/bin/env python3\nprint('result: claude-default')\n")
+        fake_claude.chmod(0o755)
+        res_claude = self.hov(
+            "launch", "--cwd", str(self.work), "--session-id", OMP_JOB_SID, "--json", "do work",
+            env_extra={"HOV_DEFAULT_HARNESS": "", "HOV_CLAUDE_CMD": str(fake_claude)},
+        )
+        data_claude = json.loads(res_claude.stdout)
+        self.assertEqual(data_claude["harness"], "claude")
+        self.assertEqual(data_claude["outcome"], "result: claude-default")
+
+        res_bad = self.hov(
+            "launch", "--cwd", str(self.work), "--json", "do work",
+            env_extra={"HOV_DEFAULT_HARNESS": "bogus"},
+            check=False,
+        )
+        self.assertEqual(res_bad.returncode, 2)
+        self.assertIn("claude", res_bad.stderr)
+        self.assertIn("omp", res_bad.stderr)
+
+    def test_u17_launch_reads_overlay_env_file_and_explicit_flag_wins(self):
+        """U17: HOV_DEFAULT_HARNESS absent from env is read from HOV_STACK_OVERLAY/env; --harness overrides it."""
+        overlay = Path(self.tmp.name) / "overlay"
+        overlay.mkdir()
+        (overlay / "env").write_text("# comment\nexport HOV_DEFAULT_HARNESS='omp'\n", encoding="utf-8")
+
+        # Ensure HOV_DEFAULT_HARNESS is absent from the child process env.
+        clean_env = dict(self.env)
+        clean_env.pop("HOV_DEFAULT_HARNESS", None)
+        clean_env["HOV_STACK_OVERLAY"] = str(overlay)
+        clean_env["FAKE_OMP_MODE"] = "ok"
+        res_overlay = subprocess.run(
+            [sys.executable, "-I", str(HOV), "launch", "--cwd", str(self.work), "--session-id", OMP_JOB_SID, "--json", "do work"],
+            capture_output=True, text=True, env=clean_env, timeout=30, check=False,
+        )
+        self.assertEqual(res_overlay.returncode, 0, res_overlay.stderr)
+        self.assertEqual(json.loads(res_overlay.stdout)["harness"], "omp")
+
+        # Explicit --harness claude overrides HOV_DEFAULT_HARNESS=omp in overlay/env.
+        fake_claude = Path(self.tmp.name) / "fake_claude_override.py"
+        fake_claude.write_text("#!/usr/bin/env python3\nprint('result: explicit-claude')\n")
+        fake_claude.chmod(0o755)
+        clean_env["HOV_CLAUDE_CMD"] = str(fake_claude)
+        res_explicit = subprocess.run(
+            [sys.executable, "-I", str(HOV), "launch", "--harness", "claude", "--cwd", str(self.work), "--session-id", OMP_JOB_SID, "--json", "do work"],
+            capture_output=True, text=True, env=clean_env, timeout=30, check=False,
+        )
+        self.assertEqual(res_explicit.returncode, 0, res_explicit.stderr)
+        data_exp = json.loads(res_explicit.stdout)
+        self.assertEqual(data_exp["harness"], "claude")
+        self.assertEqual(data_exp["outcome"], "result: explicit-claude")
+
 if __name__ == "__main__":
     unittest.main()

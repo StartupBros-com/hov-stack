@@ -45,6 +45,28 @@ local function agent_cmd(_name_prefix, cmd_args)
   return { 'bash', '-lc', sh }
 end
 
+-- Launch the operator's default harness governed by HOV_DEFAULT_HARNESS (plan U17).
+-- Reads the WSL shell env and falls back to ~/.config/hov-stack/env when unset;
+-- unset/empty defaults to Claude Code, `omp` starts `hov-omp`, and any other value errors.
+local function default_harness_cmd(mode)
+  local claude_tail = mode == 'continue' and ' --continue' or (mode == 'resume' and ' --resume' or '')
+  local omp_tail = mode == 'continue' and ' --continue' or (mode == 'resume' and ' --resume' or '')
+  local sh = table.concat({
+    'p=${PWD//%/%25}; p=${p// /%20};',
+    'printf \'\\033]7;file://%s%s\\033\\\\\' "${HOSTNAME:-localhost}" "$p";',
+    'case " ${GOFLAGS:-} " in *" -modcacherw "*) ;; *) export GOFLAGS="${GOFLAGS:+${GOFLAGS} }-modcacherw" ;; esac;',
+    'export DESIGN_RAILS_OPENER="${DESIGN_RAILS_OPENER:-open-deliverable}" CASS_AUTO_REFRESH="${CASS_AUTO_REFRESH:-0}";',
+    'if [ -z "${HOV_DEFAULT_HARNESS:-}" ]; then _ov=${XDG_CONFIG_HOME:-}; case "$_ov" in /*) ;; *) _ov=$HOME/.config ;; esac; _ov=${HOV_STACK_OVERLAY:-$_ov/hov-stack}; case "$_ov" in /*) [ -f "$_ov/env" ] && { set -a; . "$_ov/env"; set +a; } ;; esac; fi;',
+    'h=$(printf "%s" "${HOV_DEFAULT_HARNESS:-claude}" | tr "[:upper:]" "[:lower:]");',
+    'case "$h" in',
+    '  ""|claude) exec claude' .. claude_tail .. ' ;;',
+    '  omp) exec hov-omp' .. omp_tail .. ' ;;',
+    '  *) printf "wezterm: unknown HOV_DEFAULT_HARNESS=%s (valid values: claude, omp)\\n" "$h" >&2; exit 2 ;;',
+    'esac',
+  }, ' ')
+  return { 'bash', '-lc', sh }
+end
+
 -- Default interactive shell.
 local function login_shell()
   return { 'bash', '-l' }
@@ -86,6 +108,21 @@ config.launch_menu = {
   {
     label = 'WSL Ubuntu',
     domain = { DomainName = wsl_domain_name },
+  },
+  {
+    label = 'Default Agent (HOV_DEFAULT_HARNESS)',
+    domain = { DomainName = wsl_domain_name },
+    args = default_harness_cmd('start'),
+  },
+  {
+    label = 'Oh My Pi (omp)',
+    domain = { DomainName = wsl_domain_name },
+    args = agent_cmd('omp', { 'hov-omp' }),
+  },
+  {
+    label = 'Oh My Pi (continue last)',
+    domain = { DomainName = wsl_domain_name },
+    args = agent_cmd('omp-continue', { 'hov-omp', '--continue' }),
   },
   {
     label = 'Antigravity (agy)',
@@ -733,6 +770,9 @@ if workspace_switcher then
 end
 
 local agent_profiles = {
+  { id = 'default', label = 'Default Agent (HOV_DEFAULT_HARNESS)', args = default_harness_cmd('start') },
+  { id = 'omp', label = 'Oh My Pi (omp)', args = agent_cmd('omp', { 'hov-omp' }) },
+  { id = 'omp-continue', label = 'Oh My Pi · continue', args = agent_cmd('omp-continue', { 'hov-omp', '--continue' }) },
   { id = 'agy', label = 'Antigravity (agy)', args = agent_cmd('agy', { 'agy' }) },
   { id = 'agy-continue', label = 'Antigravity · continue', args = agent_cmd('agy-continue', { 'agy', '--continue' }) },
   { id = 'agy-plan', label = 'Antigravity · plan', args = agent_cmd('agy-plan', { 'agy', '--mode', 'plan' }) },
@@ -996,6 +1036,8 @@ local process_icons = {
   ['gh'] = '',
   ['ssh'] = '',
   ['lua'] = '',
+  ['omp'] = 'π',
+  ['hov-omp'] = 'π',
 }
 
 local subscript_digits = {
@@ -1018,6 +1060,7 @@ local agent_status_icons = {
 
 local agent_detection_patterns = {
   agy = { '✦ agy', 'antigravity', '^agy$', '^agy ', ' agy ', '/agy$' },
+  omp = { '^π ', 'π ', 'hov%-omp', '^omp$', '^omp ', ' omp ', '/omp$' },
   claude = { 'claude', 'claude%-code', '@anthropic%-ai/claude%-code' },
   codex = { 'codex' },
   aider = { 'aider' },
@@ -1271,7 +1314,9 @@ local function detect_agent_type(title, proc)
   if proc_base == 'agy' then
     return 'agy'
   end
-
+  if proc_base == 'omp' or proc_base == 'hov-omp' then
+    return 'omp'
+  end
   local haystacks = {
     clean_pane_title(title):lower(),
     proc_base,
