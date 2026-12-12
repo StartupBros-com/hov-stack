@@ -372,6 +372,26 @@ test('PreCompact dispatch keeps the withdrawal and tool provenance without impor
   }
 });
 
+test('equal scores preserve anchors and use deterministic ordering in compiled dispatch', async () => {
+  const tmp = mkTmp();
+  try {
+    const transcript = writeTranscript(tmp, [
+      human('01', 'Keep #2222 and #1111 separate.'),
+      agent('02', ['src/z.js', 'src/a.js'].map((file) => ({
+        type: 'tool_use', id: file, name: 'Read', input: { file_path: file },
+      }))),
+    ]);
+    const res = await runHook(HOOK, { hook_event_name: 'PreCompact', trigger: 'auto', transcript_path: transcript },
+      { env: { HOME: tmp, HOV_STACK_OVERLAY: path.join(tmp, 'none') } });
+    assert.strictEqual(res.code, 0);
+    assert.match(res.stdout, /- refs: #1111, #2222/);
+    assert.match(res.stdout, /- active_files: src\/a\.js, src\/z\.js/);
+    assert.match(res.stdout, /typed quote "Keep #2222 and #1111 separate\."/);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
 test('PreCompact hook integrates anchors between PRESERVE_LIST and silence on user focus', async () => {
   const tmp = mkTmp();
   try {

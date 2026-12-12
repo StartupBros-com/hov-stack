@@ -348,6 +348,14 @@ function selectPinnedDirectives(userMessages) {
   });
 }
 
+// ScriptC 0.5.2 has no String.localeCompare; a tie would drop the entire block.
+function compareScores(a, b) {
+  const diff = b[1] - a[1];
+  if (diff) return diff;
+  if (a[0] === b[0]) return 0;
+  return a[0] < b[0] ? -1 : 1;
+}
+
 function extractTailWindowAnchors(fd, fileSize, cwd, refScores, secretPatterns) {
   const tailStart = Math.max(0, fileSize - TAIL_SLICE_BYTES);
   const tailLen = fileSize - tailStart;
@@ -466,7 +474,7 @@ function extractTailWindowAnchors(fd, fileSize, cwd, refScores, secretPatterns) 
     .slice(-MAX_CHECKS);
 
   const activeFiles = Array.from(primary.fileScores.entries())
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .sort(compareScores)
     .slice(0, MAX_ACTIVE_FILES)
     .map(([p]) => p);
 
@@ -564,7 +572,7 @@ function extractTranscriptAnchors(transcriptPath, cwd, env = process.env) {
     const userMessages = selectUserEvidence(ops, secretPatterns, refScores);
     const directives = selectPinnedDirectives(userMessages);
     const refs = Array.from(refScores.entries())
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .sort(compareScores)
       .slice(0, MAX_REFS)
       .map(([ref]) => ref);
 
