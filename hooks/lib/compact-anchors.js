@@ -89,22 +89,53 @@ const BUILTIN_SECRET_PATTERNS = [
 const CONSTRAINT_CUE_RE =
   /\b(never|don't|do not|must|always|only|avoid|keep|make sure|do NOT|ensure|require|approve|approved|proceed|go ahead|do not touch|don't touch|stay on|pin|verbatim|without)\b/i;
 
-// Match actual test/lint/typecheck/build command invocations (never file-read or
-// copy commands that merely mention "pytest.ini" or "test" in a path argument).
+// Linear, non-backtracking check-command matcher (no nested quantifiers).
+// Rejects read/copy verbs that merely mention "pytest.ini" or "test" in a path.
 const NON_CHECK_LEAD_RE =
   /^\s*(?:sed|cat|head|tail|rg|grep|ag|awk|ls|find|stat|wc|file|scp|rsync|cp|mv|rm|mkdir|chmod|chown|touch|echo|printf|jq|git\s+(?:status|diff|log|show|branch|fetch|checkout|switch|add|commit|push|pull))\b/;
 
-const CHECK_CMD_RE =
-  /(?:^|&&|\|\||;)\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:cd\s+\S+\s+&&\s+)?)*(?:(?:npx|bunx|uv\s+run|mise\s+exec\s+--)\s+)?(?:pytest|vitest|jest|tsc|biome|eslint|ruff|mypy|flake8|phpunit|rspec|ctest|bun\s+(?:test|run\s+(?:test|lint|typecheck|check|build|format))|pnpm\s+(?:test|lint|typecheck|check|build|exec\s+(?:vitest|jest|tsc|biome|eslint|playwright))|npm\s+(?:test|run\s+(?:test|lint|typecheck|check|build))|node\s+--test|cargo\s+(?:test|check|clippy|build)|go\s+(?:test|vet|build)|python3?\s+-m\s+(?:pytest|unittest)|make\s+(?:test|check|lint|build)|gh\s+pr\s+checks|[^\s]*\/(?:pr-land\.sh|run\.sh|harness-doctor\.sh))\b/i;
+const ENV_ASSIGN_LEAD_RE = /^[A-Za-z_][A-Za-z0-9_]*=\S+\s+/;
+const WRAPPER_LEAD_RE = /^(?:npx|bunx|uv\s+run|mise\s+exec\s+--)\s+/i;
+const CHECK_VERB_RE =
+  /^(?:pytest|vitest|jest|tsc|biome|eslint|ruff|mypy|flake8|phpunit|rspec|ctest|bun\s+(?:test|run\s+(?:test|lint|typecheck|check|build|format))|pnpm\s+(?:test|lint|typecheck|check|build|exec\s+(?:vitest|jest|tsc|biome|eslint|playwright))|npm\s+(?:test|run\s+(?:test|lint|typecheck|check|build))|node\s+--test|cargo\s+(?:test|check|clippy|build)|go\s+(?:test|vet|build)|python3?\s+-m\s+(?:pytest|unittest)|make\s+(?:test|check|lint|build)|gh\s+pr\s+checks|(?:~\/|\.\.?\/|\/)[^\s]*\/(?:pr-land\.sh|run\.sh|harness-doctor\.sh))\b/i;
 
 const REF_RE = /(?<![A-Za-z0-9_/#])#[1-9][0-9]{1,5}\b/g;
 const EMAIL_RE = /[\w.+-]+@[\w-]+\.[\w.]+/g;
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const CONTROL_AND_BIDI_RE = /[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-const SYSTEM_REMINDER_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
 
 const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'edit_file', 'write_file']);
 const READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'read_file']);
+
+function stripSystemReminders(text) {
+  if (typeof text !== 'string' || !text.includes('<system-reminder>')) return text || '';
+  let out = text;
+  for (;;) {
+    const start = out.indexOf('<system-reminder>');
+    if (start < 0) return out;
+    const end = out.indexOf('</system-reminder>', start);
+    if (end < 0) return out.slice(0, start);
+    out = out.slice(0, start) + ' ' + out.slice(end + '</system-reminder>'.length);
+  }
+}
+
+function isVerificationCommand(firstLine) {
+  if (typeof firstLine !== 'string' || !firstLine.trim()) return false;
+  if (NON_CHECK_LEAD_RE.test(firstLine)) return false;
+  const segments = firstLine.split(/&&|\|\||;/);
+  for (const rawSeg of segments) {
+    let seg = rawSeg.trim();
+    if (!seg || seg.startsWith('cd ')) continue;
+    let guard = 0;
+    while (ENV_ASSIGN_LEAD_RE.test(seg) && guard < 8) {
+      seg = seg.replace(ENV_ASSIGN_LEAD_RE, '');
+      guard += 1;
+    }
+    seg = seg.replace(WRAPPER_LEAD_RE, '');
+    if (CHECK_VERB_RE.test(seg)) return true;
+  }
+  return false;
+}
 
 function homeOf(env) {
   return env.HOME || os.homedir();
@@ -116,8 +147,7 @@ function overlayDir(env) {
 
 function sanitizeInline(text, maxLen = 0) {
   if (typeof text !== 'string') return '';
-  let clean = text
-    .replace(SYSTEM_REMINDER_RE, ' ')
+  let clean = stripSystemReminders(text)
     .replace(ANSI_RE, '')
     .replace(CONTROL_AND_BIDI_RE, ' ')
     .replace(EMAIL_RE, '[address]')
@@ -266,7 +296,7 @@ function parseUserLineBuffer(lineBuf, ops, secretPatterns, refScores) {
   } catch {
     return;
   }
-  const raw = typedHumanText(r).replace(SYSTEM_REMINDER_RE, '').trim();
+  const raw = stripSystemReminders(typedHumanText(r)).trim();
   if (!raw || NOT_TYPED.some((p) => raw.startsWith(p))) return;
   if (containsSecret(raw, secretPatterns)) return;
   const ts = typeof r.timestamp === 'string' ? r.timestamp : '';
@@ -397,7 +427,7 @@ function extractTailWindowAnchors(fd, fileSize, cwd, refScores) {
             if (cmdRaw) {
               collectRefs(cmdRaw, refScores, 2 * windowFactor);
               const firstLine = cmdRaw.split('\n')[0];
-              if (!NON_CHECK_LEAD_RE.test(firstLine) && CHECK_CMD_RE.test(firstLine) && typeof b.id === 'string') {
+              if (isVerificationCommand(firstLine) && typeof b.id === 'string') {
                 const cmdClean = sanitizeInline(firstLine, MAX_CHECK_CMD_CHARS);
                 if (cmdClean && !BUILTIN_SECRET_PATTERNS.some((re) => re.test(cmdClean))) {
                   pendingBash.set(b.id, { cmd: cmdClean, order: seq });
