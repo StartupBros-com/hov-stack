@@ -115,6 +115,37 @@ function makeVerifyProject(exitCode) {
   return { dir, canary };
 }
 
+test('agy-verify-on-stop drains adapter input without starting Node; only exact 1 skips', () => {
+  const { dir, canary } = makeVerifyProject(1);
+  try {
+    const launches = path.join(dir, 'launches');
+    fs.writeFileSync(path.join(dir, 'node'),
+      '#!/bin/sh\nprintf x >> "$LAUNCHES"\nexec "$REAL_NODE" "$@"\n', { mode: 0o755 });
+    const env = {
+      PATH: `${dir}:${process.env.PATH}`, LAUNCHES: launches, REAL_NODE: process.execPath,
+      CLAUDE_VERIFY_ON_STOP: '1', HOV_AGY_ADAPTER: '1',
+    };
+    const payload = { cwd: dir, terminationReason: 'NO_TOOL_CALL', fullyIdle: true };
+    const result = spawnSync('/bin/sh', [VERIFY_STOP_SH], {
+      input: JSON.stringify({ ...payload, padding: 'x'.repeat(512 * 1024) }),
+      env: { ...process.env, ...env }, encoding: 'utf8', timeout: 15000,
+    });
+    assert.ifError(result.error);
+    assert.strictEqual(result.status, 0);
+    assert.strictEqual(result.stderr, '');
+    assert.strictEqual(result.stdout, '{}\n');
+    assert.ok(!fs.existsSync(canary));
+    assert.ok(!fs.existsSync(launches), 'adapter Stop must not start Node');
+
+    const direct = runSh(VERIFY_STOP_SH, payload, { env: { ...env, HOV_AGY_ADAPTER: '0' } });
+    assert.strictEqual(direct.decision, 'continue');
+    assert.ok(fs.existsSync(canary));
+    assert.strictEqual(fs.readFileSync(launches, 'utf8'), 'x');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('agy-verify-on-stop translates block -> continue on NO_TOOL_CALL failure', () => {
   const { dir, canary } = makeVerifyProject(1);
   try {
