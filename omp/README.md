@@ -48,7 +48,7 @@ What the launcher adds:
   enforces Claude Code's PreToolUse hooks and deny list on every omp tool call (`10-guards`,
   including `eval`, bash-mounted MCP commands and subagents), runs Claude Code's non-blocking
   lifecycle hooks (`20-hooks`: PostToolUse, PostToolUseFailure, UserPromptSubmit, SessionStart,
-  PreCompact, and inline/detached Stop), runs the ported `loop-breaker` (`30-mods-loop-breaker`)
+  PreCompact, and inline/detached Stop), runs the `loop-breaker` (`30-mods-loop-breaker`)
   and `x-mcp-budget` (`31-mods-x-mcp-budget`, sharing Claude Code's UTC-day ledger) mods, and loads
   Claude Code's shared per-project `MEMORY.md` index (`40-memory`).
 - Each Claude Code plugin folder (`omp/lib/plugin-dirs.py`) and `omp/plugin` (the hov MCP
@@ -61,8 +61,8 @@ What the launcher adds:
 
 ## Claude Code mods under omp
 
-- `loop-breaker`: ported as `30-mods-loop-breaker.ts` (reads `pluginConfigs["loop-breaker"].options`).
-- `x-mcp-budget`: ported as `31-mods-x-mcp-budget.ts` (caps `max_results`, shares `$XDG_STATE_HOME/x-mcp-budget/<YYYY-MM-DD>/` with Claude Code).
+- `loop-breaker`: `30-mods-loop-breaker.ts` wires omp's events to the mod's own `mods/loop-breaker/hooks/core.ts` (call keys, option parsing, wording), which `register.tsx` imports too, and reads `pluginConfigs["loop-breaker"].options`.
+- `x-mcp-budget`: `31-mods-x-mcp-budget.ts` imports prices, the paged-tool list, option parsing and the refusal from the mod's own `register.ts`, caps `max_results`, and shares `$XDG_STATE_HOME/x-mcp-budget/<YYYY-MM-DD>/` with Claude Code.
 - `idle-compact`: native omp overlay settings (`compaction.idleEnabled: true`, `compaction.idleThresholdTokens: 100000` in `omp/hov-omp.yml`).
 - `read-ceiling-pager`: dropped — omp's `read` tool caps output natively; revisit if sessions flood.
 - `agent-radar`: dropped — its band and pane are Claude Code UI; U9/U10's hov roster and U15's statusline cover the need.

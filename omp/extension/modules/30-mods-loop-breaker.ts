@@ -1,5 +1,7 @@
-// loop-breaker mod ported to omp (plan U7, parity with mods/loop-breaker/hooks/register.tsx).
-// Plain JavaScript in a .ts file: node and bun load it.
+// loop-breaker mod on omp (plan U7). The keying, option parsing and wording come from
+// mods/loop-breaker/hooks/core.ts, which Claude Code's mod (register.tsx) imports too, so both
+// harnesses count and word loops the same way. This file holds only omp's event plumbing.
+// Plain JavaScript in a .ts file (the core uses type annotations only): node and bun load it.
 //
 // Tracks identical failing tool calls per agent within one user prompt (reset on agent_start,
 // session_clear and session_switch):
@@ -14,45 +16,23 @@ import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const MAX_KEY = 8_000;
-const MAX_KEYS = 500;
-export const DEFAULT_THRESHOLD = 3;
-export const DEFAULT_RETRY_LATER =
-  "deferred|try again later|retry after|rate limit|too many requests|\\b429\\b|\\b503\\b|ECONNRESET|ETIMEDOUT|EAGAIN|temporarily unavailable|already running";
-export const RETRY_LATER_HEAD = 400;
+import {
+  MAX_KEYS,
+  RETRY_LATER_HEAD,
+  allowOf,
+  brokenToast,
+  callKey,
+  hintText,
+  refusedText,
+  retryLaterOf,
+  thresholdOf,
+} from "../../../mods/loop-breaker/hooks/core.ts";
 
-/** JSON with sorted keys and trimmed strings, so whitespace is not "different arguments". */
-export function stable(value) {
-  if (typeof value === "string") return JSON.stringify(value.trim());
-  if (value === null || typeof value !== "object") return String(JSON.stringify(value));
-  if (Array.isArray(value)) return "[" + value.map(stable).join(",") + "]";
-  return (
-    "{" +
-    Object.keys(value)
-      .sort()
-      .map(key => JSON.stringify(key) + ":" + stable(value[key]))
-      .join(",") +
-    "}"
-  );
-}
+export { DEFAULT_RETRY_LATER, DEFAULT_THRESHOLD, RETRY_LATER_HEAD, fnv1a, stable } from "../../../mods/loop-breaker/hooks/core.ts";
 
-/** FNV-1a over the whole string as two 32-bit lanes, so long calls never collide by truncation. */
-export function fnv1a(text) {
-  let a = 0x811c9dc5;
-  let b = 0x01000193;
-  for (let i = 0; i < text.length; i += 1) {
-    const c = text.charCodeAt(i);
-    a = Math.imul(a ^ c, 0x01000193) >>> 0;
-    b = Math.imul(b ^ c, 0x811c9dc5) >>> 0;
-  }
-  return a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
-}
-
-/** Identity of a call: agent id, tool name, and canonicalized arguments (hashed if > MAX_KEY). */
+/** Identity of a call: agent id, omp tool name, and canonicalized arguments. */
 export function keyOf(toolName, input, agentId = "main") {
-  const canonical = stable(input && typeof input === "object" ? input : {});
-  const body = canonical.length <= MAX_KEY ? canonical : `${canonical.length}:${fnv1a(canonical)}`;
-  return `${agentId || "main"}\u0000${toolName}\u0000${body}`;
+  return callKey(agentId || "main", toolName, input && typeof input === "object" ? input : {});
 }
 
 /** Read pluginConfigs["loop-breaker"].options from Claude Code's user settings files. */
@@ -102,22 +82,10 @@ const OMP_TO_CLAUDE_TOOL = {
 
 /** Build stateful loop-breaker handlers; exported for unit tests and bound by default export. */
 export function createLoopBreaker(options = {}) {
-  const rawThreshold = Math.floor(Number(options.threshold));
-  const threshold = Number.isFinite(rawThreshold) && rawThreshold >= 2 && rawThreshold <= 20
-    ? rawThreshold
-    : DEFAULT_THRESHOLD;
-  const allowList = Array.isArray(options.allow) ? options.allow : String(options.allow ?? "").split(",");
-  const allow = new Set(allowList.map(s => String(s).trim()).filter(Boolean));
+  const threshold = thresholdOf(options.threshold);
+  const allow = allowOf(options.allow);
   const isAllowed = name => allow.has(name) || (OMP_TO_CLAUDE_TOOL[name] !== undefined && allow.has(OMP_TO_CLAUDE_TOOL[name]));
-  const rawRetry = options.retryLater === undefined ? DEFAULT_RETRY_LATER : options.retryLater;
-  let retryLater = null;
-  if (typeof rawRetry === "string" && rawRetry.trim() !== "") {
-    try {
-      retryLater = new RegExp(rawRetry.trim(), "i");
-    } catch {
-      retryLater = new RegExp(DEFAULT_RETRY_LATER, "i");
-    }
-  }
+  const retryLater = retryLaterOf(options.retryLater);
 
   const fails = new Map();
   const inFlight = new Map();
@@ -136,19 +104,12 @@ export function createLoopBreaker(options = {}) {
     if (seen >= threshold) {
       if (ctx && ctx.ui && typeof ctx.ui.notify === "function") {
         try {
-          ctx.ui.notify(`loop broken: ${toolName} failed ${seen}x with identical arguments`, "warning");
+          ctx.ui.notify(brokenToast(toolName, seen), "warning");
         } catch {
           /* headless or shutting down */
         }
       }
-      return {
-        block: true,
-        reason:
-          `loop-breaker refused this ${toolName} call: it has failed ${seen} times in a row ` +
-          `with identical arguments. Do not retry it unchanged. State what you tried and what ` +
-          `the error said, then take a different approach: different arguments, a different ` +
-          `tool, or ask the user.`,
-      };
+      return { block: true, reason: refusedText(toolName, seen) };
     }
     if (event.toolCallId) {
       if (inFlight.size >= MAX_KEYS) {
@@ -185,12 +146,7 @@ export function createLoopBreaker(options = {}) {
     fails.set(key, count);
 
     if (count === threshold - 1) {
-      return {
-        additionalContext:
-          `loop-breaker: this exact ${toolName} call has now failed ${count} times with identical ` +
-          `arguments. Do not retry it unchanged. Read the error and change the arguments or ` +
-          `the approach. The next identical attempt after ${threshold} failures will be refused.`,
-      };
+      return { additionalContext: hintText(toolName, count, threshold) };
     }
     return undefined;
   }

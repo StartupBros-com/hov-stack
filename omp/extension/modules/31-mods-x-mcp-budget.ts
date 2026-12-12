@@ -1,4 +1,7 @@
-// x-mcp-budget mod ported to omp (plan U7, parity with mods/x-mcp-budget/hooks/register.ts).
+// x-mcp-budget mod on omp (plan U7). Prices, the paged-tool list, option parsing and the refusal
+// come from mods/x-mcp-budget/hooks/register.ts, Claude Code's own mod, imported as it is (its
+// claude-code import is type-only), so both harnesses price and refuse the same way. This file
+// holds omp's event plumbing and the node-fs side of the shared ledger.
 // Plain JavaScript in a .ts file: node and bun load it.
 //
 // Shares the exact same UTC-day ledger directory and JSON schema as Claude Code's x-mcp-budget mod:
@@ -18,49 +21,34 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 
 import os from "node:os";
 import path from "node:path";
 
-export const DEFAULT_DAILY_USD = 1;
-export const DEFAULT_MAX_RESULTS = 10;
-export const MIN_MAX_RESULTS = 10;
-export const POST_USD = 0.005;
-export const USER_USD = 0.01;
-export const WARN_SHARE = 0.75;
+import {
+  PAGED,
+  POST_USD,
+  USER_USD,
+  WARN_SHARE,
+  budgetOf,
+  dayOf,
+  denyText as sharedDenyText,
+  maxResultsOf,
+  pricedIn,
+  untilReset,
+} from "../../../mods/x-mcp-budget/hooks/register.ts";
 
-export const PAGED = new Set([
-  "get_lists_followers",
-  "get_lists_members",
-  "get_lists_posts",
-  "get_posts_liking_users",
-  "get_posts_quoted_posts",
-  "get_posts_reposted_by",
-  "get_spaces_posts",
-  "get_users_blocking",
-  "get_users_bookmarks",
-  "get_users_bookmarks_by_folder_id",
-  "get_users_liked_posts",
-  "get_users_me_followers",
-  "get_users_me_following",
-  "get_users_mentions",
-  "get_users_posts",
-  "get_users_timeline",
-  "search_posts_all",
-  "search_users",
-]);
+export {
+  DEFAULT_DAILY_USD,
+  DEFAULT_MAX_RESULTS,
+  MIN_MAX_RESULTS,
+  PAGED,
+  POST_USD,
+  USER_USD,
+  WARN_SHARE,
+  dayOf,
+  pricedIn,
+  untilReset,
+} from "../../../mods/x-mcp-budget/hooks/register.ts";
 
 function formatUsd(n) {
   return `$${n.toFixed(2)}`;
-}
-
-/** UTC day YYYY-MM-DD for a millisecond timestamp. */
-export function dayOf(ms) {
-  return new Date(ms).toISOString().slice(0, 10);
-}
-
-/** Time remaining until next 00:00 UTC, as `5h 30m`. */
-export function untilReset(ms) {
-  const t = new Date(ms);
-  const next = Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate() + 1);
-  const minutes = Math.max(1, Math.ceil((next - ms) / 60_000));
-  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
 /** Extract the bare X MCP tool name when `toolName` targets server `x`, else null. */
@@ -74,39 +62,6 @@ export function extractXToolName(toolName, tools) {
   if (toolName.startsWith("mcp__x__")) return toolName.slice("mcp__x__".length) || null;
   if (toolName.startsWith("mcp__x_")) return toolName.slice("mcp__x_".length) || null;
   return null;
-}
-
-function priceOf(item) {
-  if (typeof item !== "object" || item === null) return null;
-  if (typeof item.id !== "string" || item.id === "") return null;
-  if (typeof item.username === "string" && typeof item.text !== "string") {
-    return { key: `user:${item.id}`, usd: USER_USD };
-  }
-  if (typeof item.text === "string") return { key: `post:${item.id}`, usd: POST_USD };
-  return { key: `item:${item.id}`, usd: POST_USD };
-}
-
-/** Billed resources in an X MCP JSON response (`data` + `includes.tweets`), or null if not JSON object. */
-export function pricedIn(text) {
-  let body;
-  try {
-    body = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
-  const data = Array.isArray(body.data) ? body.data : body.data === undefined ? [] : [body.data];
-  const tweets = body.includes && Array.isArray(body.includes.tweets) ? body.includes.tweets : [];
-  const out = [];
-  for (const item of data) {
-    const p = priceOf(item);
-    if (p) out.push(p);
-  }
-  for (const item of tweets) {
-    const p = priceOf(item);
-    if (p) out.push({ key: p.key, usd: POST_USD });
-  }
-  return out;
 }
 
 /** Text content from an omp tool_result event. */
@@ -184,16 +139,9 @@ function recordSpend(dir, sessionId, priced) {
   return spentIn(dir);
 }
 
+/** The shared refusal, naming omp's free route for one post (omp has no WebFetch). */
 export function denyText(spent, budget, day, now) {
-  const why = budget === 0
-    ? "the X MCP daily budget is $0, so this X MCP call was not sent"
-    : `today's X MCP reads come to about ${formatUsd(spent)}, the ${formatUsd(budget)} daily budget (UTC day ${day}), so this X MCP call was not sent`;
-  return (
-    `x-mcp-budget: ${why}. The budget resets at 00:00 UTC, in ${untilReset(now)}. ` +
-    `Without the X MCP, one post's text and author are free from reading ` +
-    `https://publish.x.com/oembed?url=<the post's x.com URL>. Raising the budget is the operator's call: ` +
-    `pluginConfigs["x-mcp-budget"].options.dailyUsd in ~/.claude/settings.json.`
-  );
+  return sharedDenyText(spent, budget, day, now, "reading");
 }
 
 /** Read pluginConfigs["x-mcp-budget"].options from Claude Code's user settings files. */
@@ -214,14 +162,8 @@ export function loadXMcpBudgetOptions({ env = process.env, home = os.homedir() }
 
 /** Build stateful x-mcp-budget handlers; exported for unit tests and bound by default export. */
 export function createXMcpBudget(options = {}, { env = process.env, home = os.homedir(), clock = () => Date.now() } = {}) {
-  const rawBudget = Number(options.dailyUsd);
-  const budget = options.dailyUsd !== undefined && options.dailyUsd !== "" && Number.isFinite(rawBudget) && rawBudget >= 0
-    ? rawBudget
-    : DEFAULT_DAILY_USD;
-  const rawCap = Math.floor(Number(options.maxResults));
-  const cap = options.maxResults !== undefined && options.maxResults !== "" && Number.isFinite(rawCap)
-    ? Math.max(MIN_MAX_RESULTS, rawCap)
-    : DEFAULT_MAX_RESULTS;
+  const budget = budgetOf(options.dailyUsd);
+  const cap = maxResultsOf(options.maxResults);
 
   const pendingPaged = new Map();
 
