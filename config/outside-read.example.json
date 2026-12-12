@@ -1,5 +1,6 @@
 {
   "enabled": true,
+  "model": "sonnet",
   "skip_path_contains": ["client-work", "/projects/-home-me-scratch/"],
   "drop_agent_lines_matching": ["\\bcodename\\b"],
   "drop_operator_messages_matching": ["password", "passphrase"]

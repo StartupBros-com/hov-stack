@@ -203,6 +203,9 @@ function spawnNode(scriptRel, { argv = [], stdin = '', env = {}, cwd } = {}) {
     child.stderr.on('data', (d) => { stderr += d; });
     child.on('close', (code) => resolve({ code, stdout, stderr }));
     child.on('error', (e) => resolve({ code: -1, stdout, stderr: String((e && e.stack) || e) }));
+    // A fast native child (or a hook that intentionally never reads stdin, such as
+    // gateway-models-refresh) can exit before the parent finishes closing the stdin pipe.
+    child.stdin.on('error', () => {});
     child.stdin.end(stdin);
   });
 }

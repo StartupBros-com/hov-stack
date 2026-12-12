@@ -447,7 +447,8 @@ function startSweep({ onlyIfStore = false } = {}) {
   book(() => {
     if (onlyIfStore && !existsSync(STORE.dir)) return;
     if (!STORE.sweepDue(NOW, CFG.sweepEvery)) return;
-    spawn(process.execPath, [fileURLToPath(import.meta.url), "sweep"], { detached: true, stdio: "ignore" }).unref();
+    const sweepArgs = process.argv[0] === "scriptc" ? ["sweep"] : [fileURLToPath(import.meta.url), "sweep"];
+    spawn(process.execPath, sweepArgs, { detached: true, stdio: "ignore" }).unref();
   });
 }
 
@@ -715,7 +716,12 @@ async function reloadForReuse(page) {
 }
 
 const argv = process.argv.slice(2);
-const cmd = argv[0];
+const cmd = argv[0] || "";
+if (cmd === "--version") {
+  const runtime = process.argv[0] === "scriptc" ? "scriptc" : "node";
+  console.log(`wsl-cdp-drive 1 (${runtime})`);
+  process.exit(0);
+}
 // eval and upload take page text as arguments, which may itself start with
 // "--": only the tab verbs have flags.
 const TAB_VERBS = new Set(["open", "read", "tabs", "hold", "release", "sweep"]);

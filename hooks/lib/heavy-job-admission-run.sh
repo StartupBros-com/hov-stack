@@ -25,6 +25,32 @@ __claude_heavy_node=$1
 __claude_heavy_headroom=$2
 __claude_heavy_cmd=$3
 
+# Native fast path (#1264): when the caller passed this checkout's own
+# scripts/heavy-job-headroom.js (verified via `[ -ef ]`, so fake test headroom
+# fixtures always run through $__claude_heavy_node untouched) and a fresh
+# `hov-hooks` native generation exists for this checkout, execute all three
+# headroom calls through the compiled binary with 0 Node.js starts.
+__claude_heavy_self=${BASH_SOURCE[0]}
+__claude_heavy_lib_dir=${__claude_heavy_self%/*}
+[ "$__claude_heavy_lib_dir" = "$__claude_heavy_self" ] && __claude_heavy_lib_dir=.
+__claude_heavy_hooks_dir=${__claude_heavy_lib_dir%/lib}
+__claude_heavy_native_exe=
+if [ -r "$__claude_heavy_lib_dir/native-dispatch.sh" ] \
+  && [ "$__claude_heavy_headroom" -ef "$__claude_heavy_hooks_dir/../scripts/heavy-job-headroom.js" ]; then
+  # shellcheck source=SCRIPTDIR/native-dispatch.sh
+  . "$__claude_heavy_lib_dir/native-dispatch.sh"
+  if hov_native_resolve hov-hooks "$__claude_heavy_hooks_dir" "${HOV_NATIVE_BIN:-}"; then
+    __claude_heavy_native_exe=$_HOV_NATIVE_EXE
+  fi
+fi
+__claude_heavy_run_headroom() {
+  if [ -n "$__claude_heavy_native_exe" ]; then
+    "$__claude_heavy_native_exe" heavy-job-headroom "$@"
+  else
+    "$__claude_heavy_node" "$__claude_heavy_headroom" "$@"
+  fi
+}
+
 __claude_heavy_flock="$(type -P flock)"
 __claude_heavy_bash="$(type -P bash)"
 __claude_heavy_setsid="$(type -P setsid)"
@@ -90,12 +116,12 @@ if [ "$__claude_heavy_lock_status" -eq 200 ]; then
 fi
 [ "$__claude_heavy_lock_status" -eq 0 ] || __claude_heavy_fail "lock acquisition failed"
 
-"$__claude_heavy_node" "$__claude_heavy_headroom"
+__claude_heavy_run_headroom
 __claude_heavy_headroom_status=$?
 [ "$__claude_heavy_cancel_pending" -eq 0 ] || exit "$__claude_heavy_cancel_status"
 [ "$__claude_heavy_headroom_status" -eq 0 ] || exit 75
 export TURBO_CONCURRENCY=1
-__claude_heavy_limit="$("$__claude_heavy_node" "$__claude_heavy_headroom" --normalize-memory-limit "${CLAUDE_CODE_TOOL_MEMORY_LIMIT-}")"
+__claude_heavy_limit="$(__claude_heavy_run_headroom --normalize-memory-limit "${CLAUDE_CODE_TOOL_MEMORY_LIMIT-}")"
 __claude_heavy_limit_status=$?
 [ "$__claude_heavy_cancel_pending" -eq 0 ] || exit "$__claude_heavy_cancel_status"
 [ "$__claude_heavy_limit_status" -eq 0 ] || exit 75
@@ -103,7 +129,7 @@ __claude_heavy_limit_status=$?
 # off word there leaves swap unbounded (harness/wsl-memory-bounds.md, "Agent tool commands").
 __claude_heavy_swap_property=
 if [ -n "$__claude_heavy_limit" ]; then
-  __claude_heavy_swap="$("$__claude_heavy_node" "$__claude_heavy_headroom" --normalize-swap-limit "${HOV_STACK_TOOL_SWAP_LIMIT-}" "$__claude_heavy_limit")"
+  __claude_heavy_swap="$(__claude_heavy_run_headroom --normalize-swap-limit "${HOV_STACK_TOOL_SWAP_LIMIT-}" "$__claude_heavy_limit")"
   __claude_heavy_swap_status=$?
   [ "$__claude_heavy_cancel_pending" -eq 0 ] || exit "$__claude_heavy_cancel_status"
   [ "$__claude_heavy_swap_status" -eq 0 ] || exit 75

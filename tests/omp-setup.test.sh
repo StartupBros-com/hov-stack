@@ -4,6 +4,10 @@
 #   - no omp on PATH: setup and --check print no omp row and make no ~/.omp
 #   - omp below omp/OMP_VERSION's minimum: the row is a skip naming scripts/omp-update.sh, the run
 #     goes on, and nothing is linked
+#   - omp that will not start on the only bun there (too old): setup's skip and
+#     scripts/omp-update.sh (--check, and after an install) carry omp's own reason and the newest
+#     bun found, and nothing is linked; with a newer ~/.bun/bin/bun beside the stale one first on
+#     PATH, setup runs omp on the newer one and links, and --check passes
 #   - omp at the pin: AGENTS.md, RULES.md, each omp/agents file and ~/.local/bin/hov-omp are links
 #     into this checkout (never copies), the summary names hov-omp, and --check is ok
 #   - a second run moves nothing
@@ -47,7 +51,7 @@ EOF
 stub_omp "$WORK/omp-old" 18.13.1
 stub_omp "$WORK/omp-pin" "$pin"
 BASE_PATH=$WORK/bin:/usr/bin:/bin
-unset CLAUDE_CONFIG_DIR XDG_CONFIG_HOME HOV_STACK_OVERLAY PI_CODING_AGENT_DIR OMP_OVERLAY_DIR
+unset CLAUDE_CONFIG_DIR XDG_CONFIG_HOME HOV_STACK_OVERLAY PI_CODING_AGENT_DIR OMP_OVERLAY_DIR BUN_INSTALL
 
 # run_setup <home> <path-prefix or ""> <log> [setup args...]; sets rc.
 run_setup() {
@@ -82,6 +86,52 @@ grep -q 'scripts/omp-update.sh' "$WORK/old.log" || fail "old omp: the skip does 
 grep -Eq 'omp[^a-z]+skipped' "$WORK/old.log" || { cat "$WORK/old.log"; fail "old omp: the row is not a skip"; }
 [ ! -e "$H/.omp" ] && [ ! -e "$H/.local/bin/hov-omp" ] || fail "old omp: something was linked"
 ok "omp 18.13.1: a skip naming scripts/omp-update.sh, nothing linked, the run goes on"
+
+# An omp that, as omp's cli.ts does before anything else, refuses a bun on PATH older than 1.4.4.
+mkdir -p "$WORK/omp-bun" "$WORK/oldbun"
+cat > "$WORK/omp-bun/omp" <<EOF
+#!/bin/sh
+v=\$(bun --version 2>/dev/null)
+case "\$v" in
+  1.4.[0-3] | 1.[0-3].* | 0.* | "") echo "error: Bun runtime must be >= 1.4.4 (found v\$v). Please upgrade: bun upgrade" >&2; exit 1 ;;
+esac
+if [ "\$1" = --version ]; then echo "omp/$pin"; exit 0; fi
+echo "stub omp: unexpected call: \$*" >&2
+exit 9
+EOF
+chmod +x "$WORK/omp-bun/omp"
+printf '#!/bin/sh\n[ "$1" = --version ] && { echo 1.4.2; exit 0; }\nexit 9\n' > "$WORK/oldbun/bun"
+chmod +x "$WORK/oldbun/bun"
+H=$WORK/h-oldbun
+run_setup "$H" "$WORK/omp-bun:$WORK/oldbun" "$WORK/oldbun.log"
+[ "$rc" = 0 ] || { cat "$WORK/oldbun.log"; fail "setup with omp on a bun too old exited $rc"; }
+grep -qF "omp does not start (error: Bun runtime must be >= 1.4.4 (found v1.4.2)" "$WORK/oldbun.log" || { cat "$WORK/oldbun.log"; fail "bun too old: the skip does not carry omp's own reason"; }
+grep -qF "the newest bun found is 1.4.2 ($WORK/oldbun/bun)" "$WORK/oldbun.log" || { cat "$WORK/oldbun.log"; fail "bun too old: the skip does not name the newest bun found"; }
+if grep -qF 'of unknown version' "$WORK/oldbun.log"; then fail "bun too old: still reported as an omp of unknown version"; fi
+grep -Eq 'omp[^a-z]+skipped' "$WORK/oldbun.log" || { cat "$WORK/oldbun.log"; fail "bun too old: the row is not a skip"; }
+[ ! -e "$H/.omp" ] && [ ! -e "$H/.local/bin/hov-omp" ] || fail "bun too old: something was linked"
+# scripts/omp-update.sh on the same host: --check, and an install (a pnpm that does nothing).
+printf '#!/bin/sh\necho "pnpm $*"\n' > "$WORK/bin/pnpm"
+chmod +x "$WORK/bin/pnpm"
+upd() { rc=0; HOME=$H PATH=$WORK/omp-bun:$WORK/oldbun:$BASE_PATH bash "$ROOT/scripts/omp-update.sh" "$@" > "$WORK/upd.log" 2>&1 || rc=$?; }
+upd --check
+[ "$rc" = 1 ] && grep -qF "omp does not start (error: Bun runtime must be >= 1.4.4 (found v1.4.2)" "$WORK/upd.log" \
+  && grep -qF "the newest bun found is 1.4.2" "$WORK/upd.log" || { cat "$WORK/upd.log"; fail "omp-update.sh --check on a bun too old: exit $rc"; }
+upd
+[ "$rc" = 1 ] && grep -qF "omp-update: omp does not start: error: Bun runtime must be >= 1.4.4" "$WORK/upd.log" \
+  && grep -qF "the newest bun found is 1.4.2" "$WORK/upd.log" || { cat "$WORK/upd.log"; fail "omp-update.sh on a bun too old: exit $rc"; }
+if grep -qF 'pnpm add' "$WORK/upd.log"; then cat "$WORK/upd.log"; fail "omp-update.sh reinstalled omp for a bun too old"; fi
+if grep -qF 'may shadow' "$WORK/upd.log"; then cat "$WORK/upd.log"; fail "omp-update.sh blamed another install for a bun too old"; fi
+mkdir -p "$H/.bun/bin"
+printf '#!/bin/sh\n[ "$1" = --version ] && { echo 1.4.5; exit 0; }\nexit 9\n' > "$H/.bun/bin/bun"
+chmod +x "$H/.bun/bin/bun"
+run_setup "$H" "$WORK/omp-bun:$WORK/oldbun" "$WORK/newbun.log"
+[ "$rc" = 0 ] || { cat "$WORK/newbun.log"; fail "setup with a newer ~/.bun/bin/bun exited $rc"; }
+[ "$(readlink "$H/.local/bin/hov-omp")" = "$ROOT/bin/hov-omp" ] || { cat "$WORK/newbun.log"; fail "a newer ~/.bun/bin/bun beside the stale one: hov-omp was not linked"; }
+upd --check
+[ "$rc" = 0 ] && grep -qF "omp $pin is the pinned release" "$WORK/upd.log" || { cat "$WORK/upd.log"; fail "omp-update.sh --check with a newer ~/.bun/bin/bun: exit $rc"; }
+rm -f "$WORK/bin/pnpm"
+ok "omp on a bun too old: setup's skip and omp-update.sh carry omp's reason and the newest bun found; a newer ~/.bun/bin/bun is used, setup links and --check passes"
 
 H=$WORK/h-pin
 mkdir -p "$H/.config/hov-stack/omp"

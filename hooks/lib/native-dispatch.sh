@@ -12,8 +12,14 @@
 #     generation (`<bin>.current` -> immutable gen dir with `<target>`, `root`,
 #     `files`): `[ -ef ]` checkout/root match and every listed source file
 #     present and `! -nt` the executable.
-#     Sets `_HOV_NATIVE_EXE` and `_HOV_NATIVE_ROOT` on success (returns 0);
-#     clears both on miss/stale/disabled (returns 1).
+#     Sets `_HOV_NATIVE_EXE`, `_HOV_NATIVE_ROOT`, and `_HOV_NATIVE_GEN` on
+#     success (returns 0); clears all three on miss/stale/disabled (returns 1).
+#
+#   hov_native_route_lookup <gen-dir> <kind> <key>
+#     Manifest-driven zero-fork route resolver over `<gen-dir>/routes`
+#     (4-column TSV: `<kind>\t<key>\t<subcommand>\t<flags-or-dash>`).
+#     Sets `_HOV_NATIVE_SUBCMD` and `_HOV_NATIVE_FLAGS` on match (returns 0);
+#     clears both on miss or missing/unreadable routes file (returns 1).
 #
 #   hov_find_node [fallback-candidates]
 #     Finds the first executable `node` on PATH outside version-manager shim
@@ -35,6 +41,7 @@
 hov_native_resolve() {
   _HOV_NATIVE_EXE=
   _HOV_NATIVE_ROOT=
+  _HOV_NATIVE_GEN=
   case ${HOV_NATIVE_HOOKS:-1} in
     0 | false | FALSE | off | OFF | no | NO) return 1 ;;
   esac
@@ -69,7 +76,29 @@ hov_native_resolve() {
   [ "$_hnd_ok" = 1 ] && [ "$_hnd_cnt" -gt 0 ] || return 1
   _HOV_NATIVE_EXE=$_hnd_exe
   _HOV_NATIVE_ROOT=$_hnd_root
+  _HOV_NATIVE_GEN=$_hnd_gen
   return 0
+}
+
+hov_native_route_lookup() {
+  _HOV_NATIVE_SUBCMD=
+  _HOV_NATIVE_FLAGS=
+  _hnd_rgen=$1
+  _hnd_want_kind=$2
+  _hnd_want_key=$3
+  [ -n "$_hnd_rgen" ] && [ -n "$_hnd_want_kind" ] && [ -n "$_hnd_want_key" ] || return 1
+  [ -r "$_hnd_rgen/routes" ] || return 1
+  _hnd_tab='	'
+  while IFS=$_hnd_tab read -r _hnd_rk _hnd_rkey _hnd_rsub _hnd_rflags || [ -n "$_hnd_rk" ]; do
+    if [ "$_hnd_rk" = "$_hnd_want_kind" ] && [ "$_hnd_rkey" = "$_hnd_want_key" ] && [ -n "$_hnd_rsub" ]; then
+      _HOV_NATIVE_SUBCMD=$_hnd_rsub
+      if [ "$_hnd_rflags" != "-" ]; then
+        _HOV_NATIVE_FLAGS=$_hnd_rflags
+      fi
+      return 0
+    fi
+  done <"$_hnd_rgen/routes"
+  return 1
 }
 
 hov_find_node() {

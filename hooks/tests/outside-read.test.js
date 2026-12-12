@@ -321,7 +321,7 @@ test('run: writes a labelled note, logs the read, and frees the lock', async () 
 
     const argv = fs.readFileSync(path.join(stub.dir, 'argv.txt'), 'utf8').split('\n');
     assert.deepStrictEqual(argv.slice(0, 7), ['-p', '--bare', '--no-session-persistence', '--tools', '', '--output-format', 'json']);
-    assert.ok(!argv.includes('--model'), 'the reader never pins a model');
+    assert.ok(!argv.includes('--model'), 'the reader omits --model when config.model is unset');
     const stdin = fs.readFileSync(path.join(stub.dir, 'stdin.txt'), 'utf8');
     // This host file names no line patterns, so the record is whole; the typed password is dropped by default.
     const whole = EXPECTED.replace('Reading the export code.\n', 'Reading the export code.\nthe codename line goes\n');
@@ -785,5 +785,70 @@ test('hook: a skipped session gets no outside-read line and leaves no state', as
     assert.strictEqual(fs.existsSync(env.CLAUDE_OUTSIDE_READ_DIR), false);
   } finally {
     rmTmp(tmp);
+  }
+});
+
+test('loadConfig: parses valid optional model and ignores malformed values', () => {
+  const tmp = mkTmp();
+  try {
+    for (const [raw, expected] of [
+      ['sonnet', 'sonnet'],
+      ['  claude-opus-5-5  ', 'claude-opus-5-5'],
+      ['claude-bccf-route-codex-pool-astra[1m]', 'claude-bccf-route-codex-pool-astra[1m]'],
+      ['a'.repeat(128), 'a'.repeat(128)],
+    ]) {
+      const env = host(tmp, { enabled: true, model: raw });
+      assert.strictEqual(outsideRead.loadConfig(env).model, expected, `valid model: ${raw}`);
+    }
+    for (const bad of [
+      undefined,
+      null,
+      '',
+      '   ',
+      42,
+      true,
+      ['sonnet'],
+      { model: 'sonnet' },
+      '-sonnet',
+      '--dangerously-skip-permissions',
+      'sonnet opus',
+      'sonnet\topus',
+      'sonnet\nopus',
+      'sonnet\x00opus',
+      'sonnet\x1b[31m',
+      'a'.repeat(129),
+    ]) {
+      const cfg = bad === undefined ? { enabled: true } : { enabled: true, model: bad };
+      const env = host(tmp, cfg);
+      assert.strictEqual(outsideRead.loadConfig(env).model, null, `invalid model ignored: ${JSON.stringify(bad)}`);
+    }
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('run: passes --model when configured and omits it when invalid or absent', async () => {
+  const tmp1 = mkTmp();
+  const tmp2 = mkTmp();
+  try {
+    const stub1 = stubReader(tmp1, 'on course\n\nState: on course');
+    const configured = { ...host(tmp1, { enabled: true, model: '  claude-bccf-route-codex-pool-astra[1m]  ' }), CLAUDE_BIN: stub1.bin };
+    await planAndRun(tmp1, configured);
+    const argvSet = fs.readFileSync(path.join(stub1.dir, 'argv.txt'), 'utf8').trimEnd().split('\n');
+    assert.deepStrictEqual(argvSet, [
+      '-p', '--bare', '--no-session-persistence', '--tools', '', '--output-format', 'json',
+      '--model', 'claude-bccf-route-codex-pool-astra[1m]',
+    ]);
+
+    const stub2 = stubReader(tmp2, 'on course\n\nState: on course');
+    const invalid = { ...host(tmp2, { enabled: true, model: '--bad flag' }), CLAUDE_BIN: stub2.bin };
+    await planAndRun(tmp2, invalid);
+    const argvBad = fs.readFileSync(path.join(stub2.dir, 'argv.txt'), 'utf8').trimEnd().split('\n');
+    assert.deepStrictEqual(argvBad, [
+      '-p', '--bare', '--no-session-persistence', '--tools', '', '--output-format', 'json',
+    ]);
+  } finally {
+    rmTmp(tmp1);
+    rmTmp(tmp2);
   }
 });

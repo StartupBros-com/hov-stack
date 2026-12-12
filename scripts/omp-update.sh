@@ -14,17 +14,28 @@ if [ -z "$pin" ]; then
   exit 2
 fi
 
-omp_version() {  # the version the omp on PATH reports, or nothing
+# omp runs on the newest bun the host has, as bin/hov-omp starts it (omp/lib/bun.sh).
+# shellcheck source=../omp/lib/bun.sh
+. "$ROOT/omp/lib/bun.sh"
+omp_bun_first
+
+omp_version() {  # sets have to the version the omp on PATH reports; empty when absent or broken
+  have="" OMP_START_ERROR=""
   command -v omp >/dev/null 2>&1 || return 0
-  omp --version 2>/dev/null | sed -n 's#^omp/##p' | head -n 1
+  omp_read_version
+  have=$OMP_HAVE
 }
 
-have=$(omp_version)
+omp_version
 case "${1:-}" in
   --check)
     if [ "$have" = "$pin" ]; then
       echo "omp $have is the pinned release"
       exit 0
+    fi
+    if [ -n "$OMP_START_ERROR" ]; then
+      echo "omp does not start ($OMP_START_ERROR); $(omp_start_hint "$ROOT")"
+      exit 1
     fi
     echo "omp is ${have:-not on PATH}; the pinned release is $pin: run bash $ROOT/scripts/omp-update.sh"
     exit 1
@@ -40,12 +51,25 @@ if [ "$have" = "$pin" ]; then
   echo "omp $pin is already installed"
   exit 0
 fi
+# An omp that refuses every bun here is fixed by a newer bun, not by installing omp again.
+case $OMP_START_ERROR in
+  *"Bun runtime must be"*)
+    echo "omp-update: omp does not start: $OMP_START_ERROR" >&2
+    echo "omp-update: $(omp_start_hint "$ROOT"), then run this again" >&2
+    exit 1 ;;
+esac
 command -v pnpm >/dev/null 2>&1 || { echo "omp-update: pnpm is not on PATH" >&2; exit 1; }
 command -v bun >/dev/null 2>&1 || { echo "omp-update: omp runs on bun, and bun is not on PATH" >&2; exit 1; }
 
 pnpm add -g "@oh-my-pi/pi-coding-agent@$pin"
 hash -r
-now=$(omp_version)
+omp_version
+now=$have
+if [ -z "$now" ] && [ -n "$OMP_START_ERROR" ] && command -v omp >/dev/null 2>&1; then
+  echo "omp-update: omp $pin is installed but does not start: $OMP_START_ERROR" >&2
+  echo "omp-update: $(omp_start_hint "$ROOT")" >&2
+  exit 1
+fi
 if [ "$now" != "$pin" ]; then
   echo "omp-update: after the install, omp --version reports '${now:-nothing}', not $pin." >&2
   echo "omp-update: the omp first on PATH is $(command -v omp || echo 'missing'); another install may shadow pnpm's." >&2

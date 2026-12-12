@@ -4,8 +4,10 @@
 #
 #   omp/link.sh check|install
 #
-# Silent, exit 0, when omp is not on PATH. When the omp on PATH is older than omp/OMP_VERSION's
-# minimum, prints one line naming scripts/omp-update.sh and exits 3 without touching anything.
+# Silent, exit 0, when omp is not on PATH. omp runs on the newest bun the host has (lib/bun.sh).
+# When the omp on PATH is older than omp/OMP_VERSION's minimum, prints one line naming
+# scripts/omp-update.sh and exits 3 without touching anything; when it does not start, the line
+# carries omp's own reason (a bun too old, say) and what to do, and it exits 3 the same way.
 # Otherwise it links, each only when the path is free or a link to nothing:
 #   ~/.omp/agent/AGENTS.md     -> <checkout>/omp/AGENTS.md
 #   ~/.omp/agent/RULES.md      -> <checkout>/omp/RULES.md
@@ -35,24 +37,20 @@ STACK=$(cd "$HERE/.." && pwd -P)
 
 command -v omp >/dev/null 2>&1 || exit 0
 
-version_ge() {  # version_ge A B: dotted version A is B or later
-  local IFS=. i x y
-  local -a a b
-  read -r -a a <<<"$1"
-  read -r -a b <<<"$2"
-  for i in 0 1 2; do
-    x=${a[i]:-0} y=${b[i]:-0}
-    x=${x%%[!0-9]*} y=${y%%[!0-9]*}
-    [ "${x:-0}" -gt "${y:-0}" ] && return 0
-    [ "${x:-0}" -lt "${y:-0}" ] && return 1
-  done
-  return 0
-}
+# omp runs on the newest bun the host has, as bin/hov-omp starts it.
+# shellcheck source=lib/bun.sh
+. "$HERE/lib/bun.sh"
+omp_bun_first
 
 min=$(awk '$1 == "min" { print $2 }' "$HERE/OMP_VERSION")
-have=$(omp --version 2>/dev/null | sed -n 's#^omp/##p' | head -n 1)
-if [ -z "$have" ] || ! version_ge "$have" "$min"; then
-  echo "omp ${have:-of unknown version} is older than $min, so hov-stack left omp alone; update it: bash $STACK/scripts/omp-update.sh"
+omp_read_version
+if [ -z "$OMP_HAVE" ]; then
+  echo "omp does not start ($OMP_START_ERROR), so hov-stack left omp alone; $(omp_start_hint "$STACK")"
+  exit 3
+fi
+have=$OMP_HAVE
+if ! omp_version_ge "$have" "$min"; then
+  echo "omp $have is older than $min, so hov-stack left omp alone; update it: bash $STACK/scripts/omp-update.sh"
   exit 3
 fi
 

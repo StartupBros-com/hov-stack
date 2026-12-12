@@ -232,6 +232,16 @@ const ALLOWLIST = [
       + 'the SessionStart path returns its text through launchpad-advisory.js',
   },
   {
+    file: 'lib/heavy-job-headroom.js',
+    text: 'process.stdout.write(`${limit}\\n`)',
+    reason: 'CLI output (--normalize-memory-limit), not a hook entry; invoked by hooks/lib/heavy-job-admission-run.sh and scripts/heavy-job-headroom.js',
+  },
+  {
+    file: 'lib/heavy-job-headroom.js',
+    text: 'process.stdout.write(`${swap}\\n`)',
+    reason: 'CLI output (--normalize-swap-limit), not a hook entry; invoked by hooks/lib/heavy-job-admission-run.sh and scripts/heavy-job-headroom.js',
+  },
+  {
     file: 'lib/workspace-trust.js',
     text: 'process.stdout.write(`untrusted: ${key}\\n`)',
     reason: 'CLI output (--check by hand), not a hook entry; the SessionStart path calls seed() and prints nothing',
