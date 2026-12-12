@@ -1,5 +1,7 @@
-// The tool map against omp 19.4.11 (omp/OMP_VERSION): every tool that release can register has
-// a decision, and each decision has the Claude Code shape the hooks read.
+// The tool map against omp 19.4.11: every tool that release can register has a decision, and each
+// decision has the Claude Code shape the hooks read. The pin (omp/OMP_VERSION) is 19.5.1, which
+// registers the same set: tools/builtin-names.ts is unchanged between the two tags (#1294). Rebuild
+// the list below from the pinned release's source when that file changes.
 
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";

@@ -9,6 +9,9 @@
 //
 // Every tool omp 19.4.11 registers is mapped below or sits in one of the lists
 // (omp/extension/test/tool-map.test.ts checks a list of them copied from that release's source).
+// 19.5.1 registers the same set: tools/builtin-names.ts and extensibility/tool-event-input.ts are
+// unchanged between the v19.4.11 and v19.5.1 tags, and its one new file under tools/ (git-rev.ts)
+// is a helper, not a tool (#1294).
 // A tool in none of them, such as one a later omp release, an extension or a plugin adds, is
 // refused with a reason naming this file.
 
