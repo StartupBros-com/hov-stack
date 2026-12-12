@@ -28,6 +28,7 @@ const sessionId = job.sessionId || "unknown";
 const home = job.home;
 
 try {
+  writeStopVerdict(sessionId, { decision: "pending", reason: "", mode: "detached", workerPid: process.pid }, childEnv, home);
   const results = await Promise.all(entries.map(entry => runRawHook(entry, payload, { cwd, env: childEnv })));
   const blocked = results.map(extractHookOutput).find(p => p.blocked);
   if (blocked) {

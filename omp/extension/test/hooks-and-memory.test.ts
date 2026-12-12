@@ -263,7 +263,13 @@ test("Stop runs short hooks inline and long hooks (>25 s timeout) detached with 
     onDetachedBlock: reason => asides.push(reason),
   });
   assert.equal(detachedOut.result, undefined);
-  await detachedOut.detached;
+  // Keep event loop ref'd while awaiting the intentionally unref'd detached worker in node --test.
+  const keepAlive = setInterval(() => {}, 50);
+  try {
+    await detachedOut.detached;
+  } finally {
+    clearInterval(keepAlive);
+  }
   assert.deepEqual(asides, ["typecheck failed in foo.ts"]);
   const saved = readStopVerdict("omp-test-session", testEnv, home);
   assert.equal(saved.decision, "block");
@@ -290,7 +296,10 @@ test("Detached Stop worker survives parent process exit and writes block verdict
 await handleSessionStop({ cwd: ${JSON.stringify(cwd)}, sessionManager: { getSessionId: () => "parent-exit-sid", getSessionFile: () => "/tmp/t.jsonl" } }, { env: process.env, home: ${JSON.stringify(home)} });
 process.exit(0);`,
   );
-  execFileSync(process.execPath, [parentScript], {
+  const parentArgs = process.execArgv.includes("--experimental-strip-types")
+    ? ["--experimental-strip-types", "--no-warnings", parentScript]
+    : [parentScript];
+  execFileSync(process.execPath, parentArgs, {
     env: { ...process.env, ...env, HOV_OMP_STOP_VERDICT_DIR: verdictDir },
     stdio: "ignore",
   });

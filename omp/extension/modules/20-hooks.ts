@@ -270,9 +270,13 @@ export async function handleSessionStop(
       sessionId,
       home,
     });
+    writeStopVerdict(sessionId, { decision: "pending", reason: "", mode: "detached", workerPid: null }, env, home);
+    const workerArgs = process.execArgv.includes("--experimental-strip-types")
+      ? ["--experimental-strip-types", "--no-warnings", DETACHED_STOP_WORKER]
+      : [DETACHED_STOP_WORKER];
     let child;
     try {
-      child = spawn(process.execPath, [DETACHED_STOP_WORKER], {
+      child = spawn(process.execPath, workerArgs, {
         cwd,
         env: { ...env, HOV_OMP_STOP_JOB_JSON: workerJob },
         detached: true,
@@ -282,12 +286,6 @@ export async function handleSessionStop(
       child = null;
     }
     if (child) {
-      writeStopVerdict(
-        sessionId,
-        { decision: "pending", reason: "", mode: "detached", workerPid: child.pid || null },
-        env,
-        home,
-      );
       child.unref();
       detached = new Promise(resolve => {
         child.once("error", () => {
@@ -302,6 +300,8 @@ export async function handleSessionStop(
           resolve();
         });
       });
+    } else {
+      writeStopVerdict(sessionId, { decision: "allow", reason: "", mode: "detached" }, env, home);
     }
   }
 

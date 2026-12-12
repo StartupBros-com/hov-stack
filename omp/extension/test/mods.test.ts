@@ -85,26 +85,28 @@ test("30-mods-loop-breaker reads pluginConfigs options from ~/.claude/settings.j
   mkdirSync(claudeDir, { recursive: true });
   writeFileSync(
     path.join(claudeDir, "settings.json"),
-    JSON.stringify({ pluginConfigs: { "loop-breaker": { options: { threshold: 2, allow: "read,grep" } } } }),
+    JSON.stringify({ pluginConfigs: { "loop-breaker": { options: { threshold: 2, allow: "Bash,Read" } } } }),
   );
   const opts = loadLoopBreakerOptions({ env: { CLAUDE_CONFIG_DIR: claudeDir }, home });
   const breaker = createLoopBreaker(opts);
   const ctx = { agent: { kind: "main", id: "main" } };
 
-  // Allowed tool never hints or blocks.
-  for (let i = 0; i < 4; i += 1) {
-    assert.equal(breaker.onToolCall({ toolName: "read", toolCallId: `r${i}`, input: { path: "x" } }, ctx), undefined);
-    assert.equal(
-      breaker.onToolResult({ toolName: "read", toolCallId: `r${i}`, input: { path: "x" }, isError: true, content: "err" }, ctx),
-      undefined,
-    );
+  // Claude Code allowlist names ("Bash,Read") match omp's lowercase tool names ("bash", "read").
+  for (const toolName of ["read", "bash"]) {
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal(breaker.onToolCall({ toolName, toolCallId: `${toolName}${i}`, input: { path: "x" } }, ctx), undefined);
+      assert.equal(
+        breaker.onToolResult({ toolName, toolCallId: `${toolName}${i}`, input: { path: "x" }, isError: true, content: "err" }, ctx),
+        undefined,
+      );
+    }
   }
 
   // Non-allowed tool with threshold=2 hints on 1st failure and blocks 3rd call.
-  const h1 = breaker.onToolResult({ toolName: "bash", toolCallId: "b1", input: { command: "x" }, isError: true, content: "err" }, ctx);
+  const h1 = breaker.onToolResult({ toolName: "write", toolCallId: "w1", input: { path: "x", content: "y" }, isError: true, content: "err" }, ctx);
   assert.match(h1.additionalContext, /failed 1 times/);
-  breaker.onToolResult({ toolName: "bash", toolCallId: "b2", input: { command: "x" }, isError: true, content: "err" }, ctx);
-  const blocked = breaker.onToolCall({ toolName: "bash", toolCallId: "b3", input: { command: "x" } }, ctx);
+  breaker.onToolResult({ toolName: "write", toolCallId: "w2", input: { path: "x", content: "y" }, isError: true, content: "err" }, ctx);
+  const blocked = breaker.onToolCall({ toolName: "write", toolCallId: "w3", input: { path: "x", content: "y" } }, ctx);
   assert.equal(blocked.block, true);
 });
 

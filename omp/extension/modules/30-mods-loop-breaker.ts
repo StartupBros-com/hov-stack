@@ -86,6 +86,19 @@ function failureTextOf(event) {
     return "";
   }
 }
+const OMP_TO_CLAUDE_TOOL = {
+  bash: "Bash",
+  read: "Read",
+  write: "Write",
+  edit: "Edit",
+  grep: "Grep",
+  glob: "Glob",
+  find: "Glob",
+  web_search: "WebSearch",
+  task: "Agent",
+  ask: "AskUserQuestion",
+  todo: "TodoWrite",
+};
 
 /** Build stateful loop-breaker handlers; exported for unit tests and bound by default export. */
 export function createLoopBreaker(options = {}) {
@@ -95,6 +108,7 @@ export function createLoopBreaker(options = {}) {
     : DEFAULT_THRESHOLD;
   const allowList = Array.isArray(options.allow) ? options.allow : String(options.allow ?? "").split(",");
   const allow = new Set(allowList.map(s => String(s).trim()).filter(Boolean));
+  const isAllowed = name => allow.has(name) || (OMP_TO_CLAUDE_TOOL[name] !== undefined && allow.has(OMP_TO_CLAUDE_TOOL[name]));
   const rawRetry = options.retryLater === undefined ? DEFAULT_RETRY_LATER : options.retryLater;
   let retryLater = null;
   if (typeof rawRetry === "string" && rawRetry.trim() !== "") {
@@ -115,7 +129,7 @@ export function createLoopBreaker(options = {}) {
 
   function onToolCall(event, ctx) {
     const toolName = event && event.toolName;
-    if (!toolName || allow.has(toolName)) return undefined;
+    if (!toolName || isAllowed(toolName)) return undefined;
     const agentId = (ctx && ctx.agent && ctx.agent.id) || "main";
     const key = keyOf(toolName, event.input, agentId);
     const seen = fails.get(key) || 0;
@@ -150,7 +164,7 @@ export function createLoopBreaker(options = {}) {
     const toolName = event && event.toolName;
     const recordedKey = event && event.toolCallId ? inFlight.get(event.toolCallId) : undefined;
     if (event && event.toolCallId) inFlight.delete(event.toolCallId);
-    if (!toolName || allow.has(toolName)) return undefined;
+    if (!toolName || isAllowed(toolName)) return undefined;
 
     const agentId = (ctx && ctx.agent && ctx.agent.id) || "main";
     const key = recordedKey || keyOf(toolName, event.input, agentId);
