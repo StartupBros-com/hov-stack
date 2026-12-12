@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::cards::card_status;
 use crate::db::{open_readonly, DriverDb};
-use crate::engine::{dir_size_bytes, resolve_embed_endpoint};
+use crate::engine::{auto_hybrid_coverage_ok, dir_size_bytes, resolve_embed_endpoint};
 use crate::index::{inspect_format, FormatCheck, IndexHandle};
 use crate::vectors::CardVectorIndex;
 
@@ -224,17 +224,20 @@ pub fn run_doctor(index_dir: &Path, archive_dir: &Path) -> DoctorReport {
         } else {
             100.0
         };
+        let auto_active = auto_hybrid_coverage_ok(vinfo.count, file_cards_count)
+            && (vinfo.provider.as_deref() == Some("gemini") || endpoint.is_some());
         checks.push(CheckItem {
             name: "card_vectors".to_string(),
             status: if coverage < 90.0 { "warn" } else { "ok" }.to_string(),
             detail: format!(
-                "present: {} vectors (provider={}, model={}, dim={}, instructed={}, {mb:.1} MiB, {coverage:.1}% of file_cards); embed_endpoint={}",
+                "present: {} vectors (provider={}, model={}, dim={}, instructed={}, {mb:.1} MiB, {coverage:.1}% of file_cards); embed_endpoint={}; auto_hybrid={}",
                 vinfo.count,
                 vinfo.provider.as_deref().unwrap_or("?"),
                 vinfo.model.as_deref().unwrap_or("?"),
                 vinfo.dim,
                 vinfo.has_query_prefix,
-                if endpoint.is_some() { "configured" } else { "unset" }
+                if endpoint.is_some() { "configured" } else { "unset" },
+                if auto_active { "active" } else { "inactive" }
             ),
             remediation: if coverage < 90.0 {
                 Some("Run `hov-search embed` to bring cards.vec up to date".to_string())

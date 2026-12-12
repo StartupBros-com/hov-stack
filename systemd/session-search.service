@@ -24,6 +24,11 @@ TimeoutStartSec=45m
 # zstd reads the archive; the script exits 3 when it is not on this PATH.
 Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/bin/python3 %h/.claude/scripts/session-search.py index
+# Best-effort incremental card-vector update when a host configures an embedding endpoint
+# (via a drop-in HOV_EMBED_ENDPOINT or ~/.config/hov-search/endpoint) and hov-search is
+# installed. Leading '-' ensures an unreachable embed server never fails lexical indexing
+# or triggers an alert; --max-new caps each 10-minute tick and cards.vec.lock avoids races.
+ExecStartPost=-/bin/sh -c 'if [ -x "$HOME/.local/bin/hov-search" ] && { [ -n "${HOV_EMBED_ENDPOINT:-}" ] || [ -f "$HOME/.config/hov-search/endpoint" ] || [ -f "$HOME/.config/hov-stack/hov-search-endpoint" ]; }; then exec "$HOME/.local/bin/hov-search" embed --batch-size 64 --max-new 500; fi'
 # A host whose other services suffer under heavy reads sets SESSION_SEARCH_BUSY_CHECK
 # in a drop-in. A run asks that command before its first transcript and every
 # 30 s, and any answer but exit 0 leaves the rest for a later run (exit 0, no page).
