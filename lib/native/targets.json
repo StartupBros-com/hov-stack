@@ -182,6 +182,7 @@
           "needsNodeBin": true,
           "testSuites": [
             { "file": "compact-preserve.test.js" },
+            { "file": "compact-anchors.test.js" },
             { "file": "outside-read.test.js" }
           ]
         },

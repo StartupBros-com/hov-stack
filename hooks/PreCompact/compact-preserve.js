@@ -115,8 +115,14 @@
  *               the ledger shows no category losses without steering; or CC
  *               ships documented compaction-instruction config (upstream
  *               anthropics/claude-code#55905).
- * verified-at — 2.1.332 (re-run the marker test and bump this stamp when
- *               doctor check 24 flags a version change). 2.1.332 (2026-11-30):
+ * verified-at — 2.1.346 (re-run the marker test and bump this stamp when
+ *               doctor check 24 flags a version change). 2.1.346 (2026-12-11):
+ *               live in a scratch git repo with this hook + lib/compact-anchors.js
+ *               registered through the launcher, a `claude -p` turn then `/compact`;
+ *               the real compact-summary record carried forward all 7 checks
+ *               (git branch anchor, dirty file, marker, user constraint, issue ref,
+ *               transcript recovery pointer, and Item 6 heading). Both contract
+ *               and deny strings remain in the binary. 2.1.332 (2026-11-30):
  *               live in a scratch project with this hook registered through
  *               the launcher, a `claude -p` turn then `/compact`; the last
  *               line this hook printed (the outside-read line as it stood
@@ -223,6 +229,14 @@
  * summary, and a measured limit dropped. This count shares its window with the
  * reword above, whose restarted count has not been read.
  *
+ * MECHANICAL ANCHORS & CONSTRAINT PINNING: whenever the list is emitted for
+ * a main-session compaction (never subagents), lib/compact-anchors.js extracts
+ * a bounded, secret-filtered block directly from the live git workspace and
+ * ground-truth session JSONL (branch/HEAD/dirty files, transcript byte pointer,
+ * PR/issue refs, active edited/read files, recent verification checks, and
+ * verbatim human user directives) and inserts it after PRESERVE_LIST so literal
+ * state and user constraints do not decay across repeated compactions.
+ *
  * OUTSIDE READ, OFF UNLESS A HOST TURNS IT ON: whenever the list is emitted,
  * lib/outside-read.js may also start one detached reader and add one line
  * telling the summary to open with a pointer to that reader's note. It does
@@ -262,8 +276,21 @@ function main(raw) {
   const usersFocus = custom !== '' && !custom.startsWith(IDLE_COMPACT_OPENING);
   if (input.trigger === 'manual' && usersFocus) return; // user's focus wins
   process.stdout.write(PRESERVE_LIST + '\n');
+  const anchorsBlock = compactAnchorsBlock(input);
+  if (anchorsBlock) process.stdout.write(anchorsBlock + '\n');
   const readLine = outsideReadLine(input);
   if (readLine) process.stdout.write(readLine + '\n');
+}
+
+// Mechanical anchors + verbatim user directives (lib/compact-anchors.js).
+// Read-only, bounded, secret-filtered; skipped on subagent compactions. Any
+// failure is silence, like every other failure in this hook.
+function compactAnchorsBlock(input) {
+  try {
+    return require('../lib/compact-anchors').buildAnchorBlock(input, process.env);
+  } catch {
+    return '';
+  }
 }
 
 // Empty unless the host turned outside reads on (lib/outside-read.js). Any

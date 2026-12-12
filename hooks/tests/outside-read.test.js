@@ -722,9 +722,10 @@ test('hook: on, it adds the line after the list and the reader outlives the hook
     assert.strictEqual(res.code, 0);
     const lines = res.stdout.trimEnd().split('\n');
     assert.strictEqual(lines[0], PRESERVE_FIRST);
-    assert.strictEqual(lines.length, LIST_LINES + 1, 'the list and one line for the read');
-    const note = lines[LIST_LINES].match(/open the file (\S+\.md) and answer the question in it/);
-    assert.ok(note, `the last line names the note: ${lines[LIST_LINES]}`);
+    assert.ok(lines.length > LIST_LINES, 'the list, mechanical anchors, and one trailing line for the read');
+    const lastLine = lines[lines.length - 1];
+    const note = lastLine.match(/open the file (\S+\.md) and answer the question in it/);
+    assert.ok(note, `the last line names the note: ${lastLine}`);
     assert.ok(note[1].startsWith(env.CLAUDE_OUTSIDE_READ_DIR));
     // The hook has already exited; the note arrives from the detached reader.
     assert.ok(await waitFor(note[1], 15_000), 'the reader wrote its note after the hook returned');
@@ -736,7 +737,7 @@ test('hook: on, it adds the line after the list and the reader outlives the hook
   }
 });
 
-test('hook: off, stdout is the list alone and HOME stays untouched', async () => {
+test('hook: off, no outside-read line is emitted and HOME stays untouched', async () => {
   const tmp = mkTmp();
   try {
     const env = host(tmp, null);
@@ -744,8 +745,10 @@ test('hook: off, stdout is the list alone and HOME stays untouched', async () =>
     const transcript = writeTranscript(tmp, RECORDS);
     const withSession = await runHook(HOOK, payload(transcript), { env });
     const without = await runHook(HOOK, { hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' }, { env });
-    assert.strictEqual(withSession.stdout, without.stdout);
-    assert.strictEqual(withSession.stdout.trimEnd().split('\n').length, LIST_LINES);
+    assert.strictEqual(withSession.code, 0);
+    assert.doesNotMatch(withSession.stdout, /FIRST ACTION AFTER THIS SUMMARY/);
+    assert.ok(withSession.stdout.startsWith(without.stdout));
+    assert.strictEqual(without.stdout.trimEnd().split('\n').length, LIST_LINES);
     assert.deepStrictEqual(fs.readdirSync(env.HOME), []);
     assert.strictEqual(fs.existsSync(env.CLAUDE_OUTSIDE_READ_DIR), false);
   } finally {
@@ -771,13 +774,14 @@ test('hook: a compaction the user focused, or one it cannot parse, starts no rea
   }
 });
 
-test('hook: a skipped session gets the list alone', async () => {
+test('hook: a skipped session gets no outside-read line and leaves no state', async () => {
   const tmp = mkTmp();
   try {
     const env = host(tmp, { enabled: true, skip_path_contains: ['client-work'] });
     const transcript = writeTranscript(tmp, RECORDS);
     const res = await runHook(HOOK, payload(transcript, { cwd: '/work/client-work/app' }), { env });
-    assert.strictEqual(res.stdout.trimEnd().split('\n').length, LIST_LINES);
+    assert.strictEqual(res.code, 0);
+    assert.doesNotMatch(res.stdout, /FIRST ACTION AFTER THIS SUMMARY/);
     assert.strictEqual(fs.existsSync(env.CLAUDE_OUTSIDE_READ_DIR), false);
   } finally {
     rmTmp(tmp);
