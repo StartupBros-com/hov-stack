@@ -10,6 +10,10 @@
 #   - the extension entry imports and the deny rules in effect are all checkable: ok; a deny rule
 #     the guard cannot check in its form is a warning naming the tool omp then refuses
 #   - no bun on PATH: a warning that the extension check cannot run
+#   - omp refusing the only bun there (too old): one warning with omp's own reason and the newest
+#     bun found, never "of unknown version"; a newer bun in BUN_INSTALL: every row runs on it and
+#     names it, plus one warning that omp started outside hov-omp fails in that shell, which is
+#     absent when omp still starts on the older bun
 #
 # Hermetic: omp, systemctl and cass are PATH stubs and every file is under one temp dir. bun is
 # the real one when on PATH, else node standing in for it (doctor.ts is plain JavaScript; CI has
@@ -30,7 +34,7 @@ omits() { case "$1" in *"$2"*) bad "$3: unexpectedly contained '$2'"; printf '%s
 
 # The doctor finds the overlay and omp's agent dir through these; GitHub's runners export
 # XDG_CONFIG_HOME, which would point it away from the scratch HOME.
-unset XDG_CONFIG_HOME HOV_STACK_OVERLAY PI_CONFIG_FILES PI_CODING_AGENT_DIR
+unset XDG_CONFIG_HOME HOV_STACK_OVERLAY PI_CONFIG_FILES PI_CODING_AGENT_DIR BUN_INSTALL
 
 H=$TMP/home
 BASE=$TMP/base     # systemctl, cass
@@ -48,6 +52,13 @@ fi
 # OMP_STUB_OFF (default: hov-omp.yml's own list).
 cat >"$OMPBIN/omp" <<'EOF'
 #!/bin/sh
+# With OMP_STUB_BUN_GATE set, it refuses a bun older than 1.4.4 as omp's cli.ts does.
+if [ -n "${OMP_STUB_BUN_GATE:-}" ]; then
+  v=$(bun --version 2>/dev/null)
+  case "$v" in
+    1.4.[0-3] | 1.[0-3].* | 0.* | "") echo "error: Bun runtime must be >= 1.4.4 (found v$v). Please upgrade: bun upgrade" >&2; exit 1 ;;
+  esac
+fi
 case "$1" in
   --version) echo "omp/${OMP_STUB_VERSION:-19.4.11}"; exit 0 ;;
   models)
@@ -149,6 +160,30 @@ omits "$out" "Bash(rm -rf:*)" "a checked Bash rule"
 omits "$out" "all in forms the omp guard checks" "unchecked rule"
 out=$(section "$NO_BUN")
 contains "$out" "WARN: bun is not on PATH, so the omp extension check cannot run" "no bun"
+
+# A stale bun first on PATH (1.4.2) and a newer one in BUN_INSTALL (1.4.5, which hands every other
+# call to the real bun, or node, so the extension check still runs).
+OLDBUN=$TMP/oldbun
+mkdir -p "$OLDBUN" "$TMP/newbun/bin"
+printf '#!/bin/sh\n[ "$1" = --version ] && { echo 1.4.2; exit 0; }\nexec %s "$@"\n' "$BUNBIN/bun" >"$OLDBUN/bun"
+printf '#!/bin/sh\n[ "$1" = --version ] && { echo 1.4.5; exit 0; }\nexec %s "$@"\n' "$BUNBIN/bun" >"$TMP/newbun/bin/bun"
+chmod +x "$OLDBUN/bun" "$TMP/newbun/bin/bun"
+STALE=$OMPBIN:$OLDBUN:$BASE:$JQ_DIR:$NODE_DIR:$PY_DIR:/usr/bin:/bin
+rm -f "$H/.claude/settings.json"
+out=$(section "$STALE" OMP_STUB_BUN_GATE=1)
+contains "$out" "WARN: omp does not start (error: Bun runtime must be >= 1.4.4 (found v1.4.2)" "stale bun only"
+contains "$out" "the newest bun found is 1.4.2 ($OLDBUN/bun)" "stale bun only"
+omits "$out" "of unknown version" "stale bun only"
+omits "$out" "ok:" "stale bun only"
+out=$(section "$STALE" OMP_STUB_BUN_GATE=1 BUN_INSTALL="$TMP/newbun")
+contains "$out" "ok: omp 19.4.11 (minimum" "a newer bun in BUN_INSTALL"
+contains "$out" "on bun 1.4.5 ($TMP/newbun/bin/bun)" "a newer bun in BUN_INSTALL"
+contains "$out" "WARN: omp started outside hov-omp fails in this shell: the bun first on PATH is 1.4.2 ($OLDBUN/bun) and omp says: error: Bun runtime must be >= 1.4.4" "a newer bun in BUN_INSTALL"
+contains "$out" "ok: omp reads hov-omp.yml, overlay.yml, models.yml;" "a newer bun in BUN_INSTALL"
+contains "$out" "ok: hov-stack's omp extension imports under bun" "a newer bun in BUN_INSTALL"
+eq "$(printf '%s\n' "$out" | grep -c '^WARN: ')" 1 "a newer bun in BUN_INSTALL: the number of warnings"
+out=$(section "$STALE" BUN_INSTALL="$TMP/newbun")
+omits "$out" "omp started outside hov-omp" "an older bun omp still starts on"
 
 if [ "$fail" -ne 0 ]; then
   echo "FAILED — harness-doctor omp rows: $pass passed, $fail failed" >&2

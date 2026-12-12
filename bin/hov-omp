@@ -25,6 +25,8 @@
 #   <overlay>/env         its NAME=value lines are exported, as claude-env.sh does for Claude Code.
 #   ANTHROPIC_BASE_URL    unset: Claude Code's settings point it at hov-router, and only omp's
 #                         built-in anthropic provider reads it. The router lane is models.yml's.
+#   PATH                  the newest bun the host has goes first (omp/lib/bun.sh): omp refuses a
+#                         bun older than its engines.bun, and a stale ~/.bun/bin can come first.
 #
 # A subcommand (omp models, omp config, omp skill ...) gets the environment only, no flags.
 # The overlay is $HOV_STACK_OVERLAY, else $XDG_CONFIG_HOME/hov-stack, else ~/.config/hov-stack.
@@ -53,6 +55,11 @@ if [ -n "$overlay" ] && [ -f "$overlay/env" ]; then
   . "$overlay/env"
   set +a
 fi
+
+# omp runs on the bun first on PATH; put the newest one the host has there.
+# shellcheck source=../omp/lib/bun.sh
+. "$STACK/omp/lib/bun.sh"
+omp_bun_first
 
 # --- overlays -------------------------------------------------------------------------------
 config_files=$STACK/omp/hov-omp.yml

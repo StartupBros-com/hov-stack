@@ -18,6 +18,9 @@
 #   - a subcommand gets the environment and no flags
 #   - no router key with a models.yml that names HOV_ROUTER_KEY stops before omp starts; with no
 #     such models.yml omp starts without one; a key already in the environment is kept
+#   - the bun omp runs on: the newest of PATH's first, mise's, and $BUN_INSTALL's (else ~/.bun's)
+#     goes first on PATH, for a subcommand too; PATH is untouched when that one is already first,
+#     when no bun answers with a version, and when there is no bun at all
 #   - omp/plugin/.mcp.json passes omp no ${VAR} argument, which omp would not expand
 #   - omp/hov-omp.yml keeps antigravity-cli disabled
 set -euo pipefail
@@ -43,7 +46,7 @@ EOF
 chmod +x "$WORK/bin/omp"
 export PATH=$WORK/bin:/usr/bin:/bin OMP_REC=$REC
 unset CLAUDE_CONFIG_DIR XDG_CONFIG_HOME HOV_STACK_OVERLAY PI_CONFIG_FILES PI_CODING_AGENT_DIR \
-  HOV_ROUTER_KEY HOV_AS HOV_SESSION_ID HOV_OMP_BIN CLAUDE_CODE_PLUGIN_DIRS
+  HOV_ROUTER_KEY HOV_AS HOV_SESSION_ID HOV_OMP_BIN CLAUDE_CODE_PLUGIN_DIRS BUN_INSTALL
 
 H=$WORK/home
 P=$WORK/plug
@@ -183,6 +186,43 @@ launch "$WORK"
 HOV_ROUTER_KEY=from-env launch "$WORK"
 [ "$rc" = 0 ] && [ "$(envv HOV_ROUTER_KEY)" = from-env ] || fail "a key in the environment was not kept"
 ok "no key: omp starts unless models.yml names HOV_ROUTER_KEY, which stops it; a key in the environment is kept"
+
+# stub_bun <file> <what --version prints>
+stub_bun() {
+  mkdir -p "${1%/*}"
+  printf '#!/bin/sh\n[ "$1" = --version ] && { echo "%s"; exit 0; }\nexit 9\n' "$2" > "$1"
+  chmod +x "$1"
+}
+for d in /usr/bin /bin; do
+  [ ! -x "$d/bun" ] && [ ! -x "$d/mise" ] || fail "$d holds bun or mise, so the bun cases cannot be hermetic"
+done
+TEST_PATH=$PATH
+rm -f "$H/.omp/agent/models.yml"
+launch "$WORK"
+[ "$(envv PATH)" = "$TEST_PATH" ] || fail "no bun anywhere, yet PATH changed: $(envv PATH)"
+stub_bun "$WORK/oldbun/bun" 1.4.2
+stub_bun "$H/.bun/bin/bun" 1.4.5
+PATH=$WORK/oldbun:$TEST_PATH launch "$WORK"
+[ "$(envv PATH)" = "$H/.bun/bin:$WORK/oldbun:$TEST_PATH" ] || fail "a newer ~/.bun/bin/bun did not go first: $(envv PATH)"
+PATH=$WORK/oldbun:$TEST_PATH launch "$WORK" models
+[ "$(argv)" = models ] && [ "$(envv PATH)" = "$H/.bun/bin:$WORK/oldbun:$TEST_PATH" ] || fail "a subcommand did not get the newer bun: $(envv PATH)"
+stub_bun "$WORK/alt/bin/bun" 1.4.3
+PATH=$WORK/oldbun:$TEST_PATH BUN_INSTALL=$WORK/alt launch "$WORK"
+[ "$(envv PATH)" = "$WORK/alt/bin:$WORK/oldbun:$TEST_PATH" ] || fail "BUN_INSTALL's bun was not used in place of ~/.bun: $(envv PATH)"
+stub_bun "$WORK/misebun/bin/bun" 1.4.6
+mkdir -p "$WORK/misebin"
+printf '#!/bin/sh\n[ "$*" = "which bun" ] && { echo "%s"; exit 0; }\nexit 1\n' "$WORK/misebun/bin/bun" > "$WORK/misebin/mise"
+chmod +x "$WORK/misebin/mise"
+PATH=$WORK/oldbun:$WORK/misebin:$TEST_PATH launch "$WORK"
+[ "$(envv PATH)" = "$WORK/misebun/bin:$WORK/oldbun:$WORK/misebin:$TEST_PATH" ] || fail "mise's newer bun did not go first: $(envv PATH)"
+stub_bun "$WORK/topbun/bun" 1.5.0
+PATH=$WORK/topbun:$WORK/misebin:$TEST_PATH launch "$WORK"
+[ "$(envv PATH)" = "$WORK/topbun:$WORK/misebin:$TEST_PATH" ] || fail "the newest bun was already first, yet PATH changed: $(envv PATH)"
+stub_bun "$WORK/badbun/bun" "mise ERROR Config files in /x are not trusted."
+PATH=$WORK/badbun:$TEST_PATH launch "$WORK"
+[ "$(envv PATH)" = "$H/.bun/bin:$WORK/badbun:$TEST_PATH" ] || fail "a bun printing no version was kept first: $(envv PATH)"
+rm -rf "$H/.bun"
+ok "omp gets the newest bun first on PATH (PATH's, mise's, BUN_INSTALL's or ~/.bun's), subcommands too; PATH is left alone when that one is already first or none answers"
 
 python3 - "$ROOT/omp/plugin/.mcp.json" <<'PY' || fail "omp/plugin/.mcp.json passes omp an argument it would not expand"
 import json, sys
