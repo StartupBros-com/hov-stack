@@ -403,12 +403,13 @@ impl CardVectorIndex {
     }
 
     /// Exact parallel cosine top-K search over all quantized cards (~2-4 ms for 122k x 1024).
+    /// Supports Matryoshka query truncation when `query_vec.len() > self.dim`.
     pub fn search(&self, query_vec: &[f32], top_k: usize) -> Vec<(String, f32)> {
         let n = self.files.len();
-        if n == 0 || top_k == 0 || query_vec.len() != self.dim {
+        if n == 0 || top_k == 0 || self.dim == 0 || query_vec.len() < self.dim {
             return Vec::new();
         }
-        let (q_scale, q_i8) = quantize_normalized(query_vec);
+        let (q_scale, q_i8) = quantize_normalized(&query_vec[..self.dim]);
         if q_scale == 0.0 {
             return Vec::new();
         }
@@ -740,6 +741,10 @@ mod tests {
         assert_eq!(hits[0].0, "codex/a.jsonl");
         assert_eq!(hits[1].0, "codex/c.jsonl");
         assert!(hits[0].1 > 0.98);
+        // Matryoshka query truncation: wider query vector cleanly slices to index dim (4).
+        let wide_hits = loaded.search(&[0.95, 0.1, 0.0, 0.0, 9.0, -9.0, 5.0, 3.0], 2);
+        assert_eq!(wide_hits[0].0, "codex/a.jsonl");
+        assert!(wide_hits[0].1 > 0.98);
         let _ = fs::remove_file(&path);
     }
 
