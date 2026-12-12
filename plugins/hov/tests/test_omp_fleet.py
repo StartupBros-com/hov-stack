@@ -111,6 +111,39 @@ elif mode == "block-then-missing":
         print("result: first try")
     else:
         print("Fixed lint but forgot outcome prefix.")
+elif mode == "rpc-wait-mail":
+    # Speak omp's JSONL RPC protocol: emit ready, read prompt from stdin, stay idle until
+    # direct mail arrives in hov, then emit a second turn with a terminal `result:` line
+    # and exit cleanly only once stdin closes (EOF).
+    import subprocess
+    assert "--mode" in argv and "rpc" in argv, f"missing --mode rpc: {argv}"
+    print(json.dumps({"type": "ready", "protocolVersion": 1, "supportedProtocolVersions": [1, 2]}), flush=True)
+    first = sys.stdin.readline()
+    req = json.loads(first)
+    assert req.get("type") == "prompt" and req.get("message"), f"bad rpc prompt frame: {req}"
+    print(json.dumps({"type": "response", "id": req.get("id"), "command": "prompt", "success": True}), flush=True)
+    print(json.dumps({"type": "agent_end", "messages": [{"role": "assistant", "content": [{"type": "text", "text": "Idle, waiting for mail."}]}]}), flush=True)
+    print(json.dumps({"type": "session_settled"}), flush=True)
+    # Poll hov notify --wake while idle (simulating hov-mail.ts) until mail arrives.
+    hov_bin = os.environ["HOV_BIN"]
+    as_name = os.environ.get("HOV_AS", "rpc-box")
+    woken_text = None
+    for _ in range(100):
+        r = subprocess.run([hov_bin, "notify", "--as", as_name, "--session", sid, "--event", "poll", "--wake", "--json"],
+                           capture_output=True, text=True, env=os.environ)
+        if r.returncode == 0 and r.stdout.strip():
+            payload = json.loads(r.stdout)
+            if payload.get("text"):
+                woken_text = payload["text"]
+                break
+        time.sleep(0.05)
+    assert woken_text, "timed out waiting for mail wake in rpc-wait-mail"
+    print(json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Received wake.\nresult: woke on mail"}]}}), flush=True)
+    print(json.dumps({"type": "agent_end", "messages": [{"role": "assistant", "content": [{"type": "text", "text": "Received wake.\nresult: woke on mail"}]}]}), flush=True)
+    print(json.dumps({"type": "session_settled"}), flush=True)
+    # Stay alive until launcher closes stdin (EOF), per omp://rpc.md.
+    while sys.stdin.readline() != "":
+        pass
 elif mode == "refuse":
     sys.stderr.write("cannot open session\n")
     sys.exit(1)
@@ -502,6 +535,37 @@ process.stdout.write(JSON.stringify({ idleSentCount, totalSent: sent.length, bus
         self.assertIsNotNone(got["busyTurn"], "13th message must remain pending and deliver on next active turn")
         self.assertIn('to="wake-box"', got["busyTurn"]["message"]["content"])
         self.assertEqual(got["totalSent"], 13, "busy-turn poll must still deliver 14th message despite spent wake budget")
+
+    def test_u12_launch_omp_rpc_keeps_stdin_open_and_wakes_on_mail(self):
+        """U12: `--mode rpc` sends the prompt over JSONL stdin, stays idle after turn 1,
+        wakes when mail arrives, and closes stdin cleanly once the woken turn emits `result:`."""
+        import threading, time
+        env = dict(self.env)
+        env["FAKE_OMP_MODE"] = "rpc-wait-mail"
+        env["HOV_BIN"] = str(HOV)
+        env["HOV_WAKE_COOLDOWN_S"] = "0"
+        proc = subprocess.Popen(
+            [sys.executable, "-I", str(HOV), "launch", "--harness", "omp", "--mode", "rpc",
+             "--as", "rpc-box", "--cwd", str(self.work), "--session-id", OMP_JOB_SID,
+             "--timeout", "10", "--json", "wait for mail then report"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        def send_later():
+            time.sleep(0.35)
+            self.hov("send", "--as", "coach", "--to", "rpc-box", "wake up rpc job")
+        t = threading.Thread(target=send_later, daemon=True)
+        t.start()
+        out, err = proc.communicate(timeout=15)
+        t.join(timeout=5)
+        self.assertEqual(proc.returncode, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["outcome"], "result: woke on mail")
+        self.assertFalse(data["restarted"])
+        calls = [json.loads(line) for line in self.omp_log.read_text().splitlines()]
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--mode", calls[0]["argv"])
+        self.assertIn("rpc", calls[0]["argv"])
+        self.assertNotIn("wait for mail then report", calls[0]["argv"], "RPC prompt must travel via stdin JSONL, not argv")
 
 
 if __name__ == "__main__":

@@ -89,6 +89,10 @@ export function createResultLineGuard({ env = process.env } = {}) {
       return undefined;
     }
 
+    // In RPC mode, a turn ending without an outcome line means the session stays idle
+    // waiting for mail wakes; do not force a premature retry or write a failure outcome.
+    if (ctx && ctx.mode === "rpc") return undefined;
+
     if (!retried) {
       retried = true;
       return {
