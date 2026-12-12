@@ -108,6 +108,13 @@ pool is a habit, not a setting: public repos, and anything you would publish any
 Private business and client repos stay on Claude Code, Codex or a router lane
 (`hov-omp --model hov-router/<lane id>`).
 
+
+## Terminal, statusline, and default-harness switch
+
+- **Statusline:** `omp/hov-omp.yml` configures `statusLine` to display the active model lane on the left and the session's hov mail name (`session_name`, set via `pi.setSessionName`) plus tokens/cost/context on the right.
+- **WezTerm (`windows/wezterm.lua`):** includes `Default Agent (HOV_DEFAULT_HARNESS)`, `Oh My Pi (omp)`, and `Oh My Pi (continue last)` in both the launch menu and the agent picker (`<leader>a` / `<leader>p` / `Ctrl+Shift+A` / `Ctrl+Alt+A`), and recognizes omp tabs (`π ` titles and `omp`/`hov-omp` processes).
+- **Default-harness switch (`HOV_DEFAULT_HARNESS`):** unset (or `claude`), `hov launch`, WezTerm's default agent entry, and `scripts/session-handoff.py pack` target Claude Code. Set `HOV_DEFAULT_HARNESS=omp` in `~/.config/hov-stack/env` to default all three to omp; any other value exits `2` naming the valid values (`claude`, `omp`).
+
 ## Tests
 
 - `bash tests/omp-extension.test.sh`: the guard shim against the real hooks and dcg, the tool map

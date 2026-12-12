@@ -515,7 +515,7 @@ pub fn parse_record_blocks(parser_agent: &str, raw_line: &[u8]) -> Option<Vec<Tr
                 }
             }
         }
-        "pi" => {
+        "pi" | "omp" => {
             if rec.get("type").and_then(|v| v.as_str()) == Some("message") {
                 if let Some(msg) = rec.get("message").and_then(|v| v.as_object()) {
                     let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -841,5 +841,57 @@ mod tests {
         assert_eq!(blocks[0].kind, "thinking");
         assert_eq!(blocks[1].kind, "assistant_text");
         assert_eq!(blocks[2].kind, "tool_input");
+    }
+
+    #[test]
+    fn parse_omp_record_extracts_user_assistant_tool_call_and_tool_result() {
+        let user_line = serde_json::json!({
+            "type": "message",
+            "message": {
+                "role": "user",
+                "content": "fix the continuity check"
+            }
+        })
+        .to_string();
+        let user_blocks = parse_record_blocks("omp", user_line.as_bytes()).unwrap();
+        assert_eq!(user_blocks.len(), 1);
+        assert_eq!(user_blocks[0].role, "user");
+        assert_eq!(user_blocks[0].kind, "user_prompt");
+        assert_eq!(user_blocks[0].text, "fix the continuity check");
+
+        let assistant_line = serde_json::json!({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "inspecting title slot"},
+                    {"type": "text", "text": "masking first 256 bytes"},
+                    {"type": "toolCall", "id": "call_1", "name": "bash", "arguments": {"command": "pytest"}}
+                ]
+            }
+        })
+        .to_string();
+        let assistant_blocks = parse_record_blocks("omp", assistant_line.as_bytes()).unwrap();
+        assert_eq!(assistant_blocks.len(), 3);
+        assert_eq!(assistant_blocks[0].kind, "thinking");
+        assert_eq!(assistant_blocks[1].kind, "assistant_text");
+        assert_eq!(assistant_blocks[2].kind, "tool_input");
+        assert!(assistant_blocks[2].text.contains("bash"));
+        assert!(assistant_blocks[2].text.contains("pytest"));
+
+        let result_line = serde_json::json!({
+            "type": "message",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "call_1",
+                "content": [{"type": "text", "text": "3 passed"}]
+            }
+        })
+        .to_string();
+        let result_blocks = parse_record_blocks("omp", result_line.as_bytes()).unwrap();
+        assert_eq!(result_blocks.len(), 1);
+        assert_eq!(result_blocks[0].role, "tool");
+        assert_eq!(result_blocks[0].kind, "tool_output");
+        assert_eq!(result_blocks[0].text, "3 passed");
     }
 }

@@ -721,23 +721,23 @@ Implementing PRs update the Status column as rows ship.
 | 5 | Subagent definitions | U2 | omp-native `omp/agents/` | PR1: shipped |
 | 6 | MCP servers | U3 | `omp/plugin` plus private overlay | PR1: shipped; the hov server registers under `HOV_AS` |
 | 7 | Blocking guards | U4 | hook shim | PR1: shipped; live blocks on the Codex lane, pool check waits on sign-in |
-| 8 | Mail delivery and wake | U4, U9 | mail module now, per-session names in U9 | PR1: mail module shipped, `hov send` delivered live; names in U9 |
-| 9 | Session archive and search | U11 | Pi parser reuse | planned |
-| 10 | Detached sessions and Agents view | U12, later | bounded jobs | planned; resident rpc sessions deferred (Scope Boundaries) |
+| 8 | Mail delivery and wake | U4, U9 | mail module now, per-session names in U9 | PR3: shipped (`hov-mail.ts` per-session names + `pi.setSessionName`, `HOV_SESSION_ID` in `hov`, `HOV_AS_GENERATED` launcher handoff, env-driven `omp.mcp.json`) |
+| 9 | Session archive and search | U11 | Pi parser reuse | PR3: shipped (`session-archive.py` 256-byte title-slot mask, `session-search.py` `omp` parser, `tools/hov-search` Rust `omp` alias) |
+| 10 | Detached sessions and Agents view | U12, later | bounded jobs | PR3: shipped (`hov launch --harness omp [--model <id>]`, `50-result-line.ts`, detached Stop verdict wait/restart; resident rpc sessions deferred) |
 | 11 | Non-blocking hooks | U6 | hook shim | PR2: shipped (`20-hooks.ts`, detached worker via `stop-detached-worker.ts` + `stop-verdict.ts`) |
-| 12 | ScheduleWakeup and `/loop` | U14 | `schedule_wakeup`, goal mode | planned |
-| 13 | Workflow tool | U13 | eval kernel shim | planned |
-| 14 | Plan mode | U14 | omp's own `/plan` mode | planned |
+| 12 | ScheduleWakeup and `/loop` | U14 | `schedule_wakeup`, goal mode | PR4: shipped (`70-schedule.ts` `schedule_wakeup` tool with `ctx.setTimeout` aside wake, mapped alongside `/goal` in `omp/AGENTS.md`) |
+| 13 | Workflow tool | U13 | eval kernel shim | PR4: shipped (`omp/workflow-shim.js` + `60-workflow.ts` `/workflow` command locked to trusted stack `workflows/` root; `review-adversarial-first.js` verified) |
+| 14 | Plan mode | U14 | omp's own `/plan` mode | PR4: shipped (`plan.enabled: true` pinned in `omp/hov-omp.yml`, mapped in `omp/AGENTS.md`) |
 | 15 | Compaction | U8 | omp settings plus keep-list | PR2: shipped (`compaction.idleEnabled`, `idleThresholdTokens: 100000`, `PreCompact` via `session.compacting`) |
 | 16 | Memory | U8 | same folder, injected index | PR2: shipped (`40-memory.ts`, `memory.backend: off`, worktree-aware `~/.claude/projects/<slug>/memory/MEMORY.md`) |
 | 17 | Mods | U7 | port, setting or drop | PR2: shipped (`30-mods-loop-breaker.ts`, `31-mods-x-mcp-budget.ts`, `idle-compact` setting; `read-ceiling-pager` and `agent-radar` dropped) |
-| 18 | Statusline | U15 | omp `statusLine` | planned |
-| 19 | WezTerm | U15 | launch, title, picker | planned |
-| 20 | `/pickup` and handoff | U11 | both directions | planned |
-| 21 | Roster (`hov ls`) | U10 | `hov-agents` | planned |
+| 18 | Statusline | U15 | omp `statusLine` | PR5: shipped (`omp/hov-omp.yml` `statusLine` showing model lane + hov `session_name` + tokens/cost/context) |
+| 19 | WezTerm | U15 | launch, title, picker | PR5: shipped (`windows/wezterm.lua` launch menu, picker, `π` icon/process detection, and `HOV_DEFAULT_HARNESS` default entry) |
+| 20 | `/pickup` and handoff | U11 | both directions | PR3: shipped (`session-handoff.py` omp discovery/pack + `import-omp` / `--to-omp` via `omp session import-claude`) |
+| 21 | Roster (`hov ls`) | U10 | `hov-agents` | PR3: shipped (`plugins/hov/scripts/hov-agents`, `45-fleet.ts` presence rows, `harness: omp` in `hov ls`, `hov send` omp restart) |
 | 22 | Model routing | U2, U3 | two lanes (KD3): pool default, router fallback | PR1: shipped; router lanes live, pool waits on sign-in |
-| 23 | Effort levels | U14 | omp thinking levels | planned |
-| 24 | Advisor | U14 | `@advisor` role | planned |
+| 23 | Effort levels | U14 | omp thinking levels | PR4: shipped (mapped to `/thinking`, `--thinking`, and `task` `effort` in `omp/AGENTS.md`) |
+| 24 | Advisor | U14 | `@advisor` role | PR4: shipped (live watchdog + verified `hov-omp -p --no-session --model @advisor` consult documented in `omp/AGENTS.md`) |
 | 25 | Managed deny floor | U4 | shim checks `permissions.deny` | PR1: shipped, from every settings file |
 
 ### B. Hook inventory to confirm under omp

@@ -19,7 +19,8 @@ Built directly on top of the existing compressed zstd archive (`~/.local/share/s
    - Uses `frame_offsets` seek checkpoints for O(1) archive seeks and parallel multi-threaded zstd line extraction in-process.
    - Linear-time Rust `regex` secret redaction (no catastrophic backtracking).
 5. **Compact int8 card-level semantic vectors (`src/vectors.rs`)**
-   - Optional `cards.vec` (`HOVVEC02`, ~1 KiB/card quantized `i8`, storing provider, model, dim, and query instruction prefix) for exact multi-threaded cosine scan (<5 ms across 122k cards) + weighted Reciprocal Rank Fusion (`--hybrid`, default `k=30`, `sem_weight=0.35`), supporting both OpenAI-compatible `/v1/embeddings` and native Google Gemini (`RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY` + Matryoshka `--dim`), with periodic crash-safe checkpointing and automatic offline lexical fallback.
+   - Optional `cards.vec` (`HOVVEC02`, ~1 KiB/card quantized `i8`, storing provider, model, dim, and query instruction prefix) for exact multi-threaded cosine scan (<5 ms across 122k cards) + weighted Reciprocal Rank Fusion (default `k=30`, `sem_weight=0.35`), supporting both OpenAI-compatible `/v1/embeddings` (with persistent HTTP/TLS keep-alive pooling) and native Google Gemini (`RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY` + Matryoshka `--dim`).
+   - Auto-enables hybrid retrieval once `cards.vec` covers >= 80% of `file_cards` and an embedding endpoint (`HOV_EMBED_ENDPOINT` or `~/.config/hov-search/endpoint`) is configured, with overlapped query embedding, `--lexical` opt-out, crash-safe zero-clone checkpointing, PID lockfile, and automatic 4s fail-open lexical fallback.
 6. **Resident stdio & MCP server (`src/mcp.rs`)**
    - `hov-search serve --stdio` (JSON-lines RPC) and `hov-search serve --stdio --mcp` (standard MCP JSON-RPC 2.0 exposing `hov_search`, `hov_show`, `hov_sessions`, `hov_timeline`, `hov_stats`, `hov_status`).
 
@@ -30,8 +31,9 @@ Built directly on top of the existing compressed zstd archive (`~/.local/share/s
 hov-search search "deadlock audit sqlite" --limit 5
 hov-search search --agent claude --workspace hov-stack --days 7 "tantivy proximity" --json
 
-# Hybrid lexical + card-vector RRF search (falls back cleanly to lexical+cards if offline)
+# Hybrid lexical + card-vector RRF search (auto-enabled once cards.vec >= 80%; --lexical forces lexical-only)
 hov-search search --hybrid "why did we switch away from cass"
+hov-search search --lexical "HOVVEC02"
 
 # Inspect context around a hit (O(1) seek via frame_offsets)
 hov-search show <file>:<line> -C 3

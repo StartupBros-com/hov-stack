@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Unified agents roster for hov (plan U10): merges Claude Code rows with omp presence/session rows.
+
+Runs `claude agents --json` (passing `--all` through) first and preserves its rows and exit status
+unchanged. Any error reading an omp presence file, scanning omp sessions, or probing `omp session
+lease` drops only omp rows — never Claude Code rows. With no omp presence folder (and no omp
+sessions on `--all`), adds nothing. Stdlib only.
+"""
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+LEASE_TIMEOUT_S = float(os.environ.get("HOV_OMP_LEASE_TIMEOUT_S", "2.5"))
+CLAUDE_TIMEOUT_S = float(os.environ.get("HOV_CLAUDE_AGENTS_TIMEOUT_S", "5"))
+
+
+def state_dir() -> Path:
+    if os.environ.get("HOV_STATE_DIR"):
+        return Path(os.environ["HOV_STATE_DIR"])
+    xdg = os.environ.get("XDG_STATE_HOME", "")
+    base = Path(xdg) if xdg.startswith("/") else Path.home() / ".local" / "state"
+    return base / "hov"
+
+
+def omp_agent_dir() -> Path:
+    if os.environ.get("PI_CODING_AGENT_DIR"):
+        return Path(os.environ["PI_CODING_AGENT_DIR"])
+    return Path.home() / ".omp" / "agent"
+
+
+def pid_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def probe_leases(session_ids: list[str]) -> set[str] | None:
+    """Return set of session ids reported `held` by `omp session lease --json -- ...`, or None on probe failure."""
+    if not session_ids:
+        return set()
+    raw_cmd = os.environ.get("HOV_OMP_LEASE_CMD")
+    if raw_cmd is not None:
+        if not raw_cmd.strip():
+            return None
+        try:
+            cmd = shlex.split(raw_cmd)
+        except ValueError:
+            return None
+    else:
+        omp_bin = shutil.which("hov-omp") or shutil.which("omp")
+        if not omp_bin:
+            return None
+        cmd = [omp_bin, "session", "lease", "--json", "--"]
+    try:
+        res = subprocess.run(
+            [*cmd, *session_ids],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=LEASE_TIMEOUT_S,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        parsed = json.loads(res.stdout)
+        held = parsed.get("held") if isinstance(parsed, dict) else None
+        if isinstance(held, list):
+            return {str(x) for x in held if isinstance(x, str)}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def read_omp_live_rows() -> list[dict]:
+    pdir = state_dir() / "omp"
+    if not pdir.is_dir():
+        return []
+    candidates: list[dict] = []
+    try:
+        entries = list(os.scandir(pdir))
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+            continue
+        try:
+            data = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        sid = data.get("sessionId")
+        if not isinstance(sid, str) or not sid.strip():
+            continue
+        candidates.append(data)
+    if not candidates:
+        return []
+
+    held = probe_leases([c["sessionId"] for c in candidates])
+    live: list[dict] = []
+    for c in candidates:
+        sid = c["sessionId"]
+        is_held = held is not None and sid in held
+        if not is_held and not pid_alive(c.get("pid")):
+            continue
+        live.append(
+            {
+                "sessionId": sid,
+                "name": c.get("name") or f"omp-{sid[:8]}",
+                "state": c.get("state") or "done",
+                "status": c.get("status") or "idle",
+                "pid": c.get("pid"),
+                "cwd": c.get("cwd"),
+                "harness": "omp",
+            }
+        )
+    return live
+
+
+def read_omp_session_header(path: Path) -> dict | None:
+    """Read lines 1-2 of an omp JSONL session file for sessionId, title, and cwd."""
+    sid = None
+    title = None
+    cwd = None
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for _ in range(4):
+                line = fh.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                rtype = rec.get("type")
+                if rtype == "title" and isinstance(rec.get("title"), str) and rec["title"].strip():
+                    title = rec["title"].strip()
+                elif rtype == "session":
+                    if isinstance(rec.get("id"), str) and rec["id"].strip():
+                        sid = rec["id"].strip()
+                    if isinstance(rec.get("cwd"), str) and rec["cwd"].strip():
+                        cwd = rec["cwd"].strip()
+                    if not title and isinstance(rec.get("title"), str) and rec["title"].strip():
+                        title = rec["title"].strip()
+    except OSError:
+        return None
+    if not sid:
+        return None
+    return {
+        "sessionId": sid,
+        "name": title or f"omp-{sid[:8]}",
+        "cwd": cwd,
+        "state": "done",
+        "harness": "omp",
+    }
+
+
+def read_omp_finished_rows(live_sids: set[str]) -> list[dict]:
+    sdir = omp_agent_dir() / "sessions"
+    if not sdir.is_dir():
+        return []
+    out: list[dict] = []
+    seen = set(live_sids)
+    try:
+        project_dirs = list(os.scandir(sdir))
+    except OSError:
+        return []
+    for proj in project_dirs:
+        if not proj.is_dir(follow_symlinks=False):
+            continue
+        try:
+            files = list(os.scandir(proj.path))
+        except OSError:
+            continue
+        for entry in files:
+            if not entry.name.endswith(".jsonl") or not entry.is_file(follow_symlinks=False):
+                continue
+            row = read_omp_session_header(Path(entry.path))
+            if row and row["sessionId"] not in seen:
+                seen.add(row["sessionId"])
+                out.append(row)
+    return out
+
+
+def run_claude_agents(extra_args: list[str]) -> tuple[int, str, str, list[dict] | None]:
+    raw_cmd = os.environ.get("HOV_CLAUDE_AGENTS_CMD")
+    if raw_cmd is not None:
+        if not raw_cmd.strip():
+            return 0, "[]", "", []
+        try:
+            cmd = shlex.split(raw_cmd)
+        except ValueError:
+            return 1, "", "invalid HOV_CLAUDE_AGENTS_CMD", None
+    else:
+        cmd = ["claude", "agents", "--json"]
+    try:
+        res = subprocess.run(
+            [*cmd, *extra_args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=CLAUDE_TIMEOUT_S,
+            check=False,
+        )
+    except FileNotFoundError:
+        return 127, "", "", None
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "", str(exc), None
+    if res.returncode != 0:
+        return res.returncode, res.stdout, res.stderr, None
+    try:
+        parsed = json.loads(res.stdout or "[]")
+    except ValueError:
+        return res.returncode, res.stdout, res.stderr, None
+    if not isinstance(parsed, list):
+        return res.returncode, res.stdout, res.stderr, None
+    return 0, res.stdout, res.stderr, parsed
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    include_all = "--all" in args
+    rc, claude_out, claude_err, claude_rows = run_claude_agents(args)
+
+    omp_live: list[dict] = []
+    omp_finished: list[dict] = []
+    try:
+        if (state_dir() / "omp").is_dir():
+            omp_live = read_omp_live_rows()
+            if include_all:
+                omp_finished = read_omp_finished_rows({r["sessionId"] for r in omp_live})
+    except Exception:
+        omp_live, omp_finished = [], []
+    omp_rows = omp_live + omp_finished
+
+    if claude_rows is None:
+        if rc == 127 and omp_rows:
+            print(json.dumps(omp_rows))
+            return 0
+        if claude_out:
+            sys.stdout.write(claude_out)
+        if claude_err:
+            sys.stderr.write(claude_err)
+        return rc
+
+    if not omp_rows:
+        # Preserve Claude Code's exact output when no omp rows exist.
+        if claude_out:
+            sys.stdout.write(claude_out)
+        else:
+            print("[]")
+        return 0
+
+    existing = {r.get("sessionId") for r in claude_rows if isinstance(r, dict)}
+    merged = list(claude_rows) + [r for r in omp_rows if r["sessionId"] not in existing]
+    print(json.dumps(merged))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
