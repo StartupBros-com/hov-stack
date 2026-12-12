@@ -210,10 +210,12 @@ async function refresh() {
 }
 
 // The hook proper: decide cheaply, start the detached child, print nothing.
-function run(rawInput) {
+function run(rawInput, opts = {}) {
   try {
     if (!plan()) return rawInput;
-    const child = spawn(process.execPath, [__filename, '--fetch'], {
+    const execPath = opts.execPath || process.execPath;
+    const fetchArgs = Array.isArray(opts.fetchArgs) ? opts.fetchArgs : [__filename, '--fetch'];
+    const child = spawn(execPath, fetchArgs, {
       detached: true,
       stdio: 'ignore',
       env: process.env,
@@ -226,14 +228,18 @@ function run(rawInput) {
   return rawInput;
 }
 
-module.exports = { run, refresh, plan, parseHeaders, filterModels, normalizeBase };
+function runFetch() {
+  // Hard stop a little past the request timeout so the child can never linger.
+  const killer = setTimeout(() => process.exit(0), 15000);
+  killer.unref();
+  refresh().then(() => process.exit(0), () => process.exit(0));
+}
+
+module.exports = { run, runFetch, refresh, plan, parseHeaders, filterModels, normalizeBase };
 
 if (require.main === module) {
   if (process.argv.includes('--fetch')) {
-    // Hard stop a little past the request timeout so the child can never linger.
-    const killer = setTimeout(() => process.exit(0), 15000);
-    killer.unref();
-    refresh().then(() => process.exit(0), () => process.exit(0));
+    runFetch();
   } else {
     // SessionStart output becomes session context: stay silent, return at once.
     // Stdin (the event payload) is not needed, so it is never waited on.

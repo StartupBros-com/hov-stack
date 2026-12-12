@@ -43,6 +43,11 @@ for (const route of hovHooksTarget.routes) {
   if (route.testSuite && route.testSuite.file) {
     suites.push(route.testSuite);
   }
+  if (Array.isArray(route.testSuites)) {
+    for (const s of route.testSuites) {
+      if (s && s.file) suites.push(s);
+    }
+  }
 }
 
 const sandbox = fs.mkdtempSync(path.join('/tmp', 'hov-native-suites-'));

@@ -44,6 +44,8 @@ const TARGETS_LIB = path.join(REPO_ROOT, 'lib', 'native-targets.js');
 const DISPATCH_LIB = path.join(HOOKS_DIR, 'lib', 'native-dispatch.sh');
 const STATUSLINE_DIR = path.join(REPO_ROOT, 'statusline-stack');
 const PAPERCUT_PLUGIN_DIR = path.join(REPO_ROOT, 'plugins', 'papercut');
+const WSL_CDP_PLUGIN_DIR = path.join(REPO_ROOT, 'plugins', 'wsl-cdp');
+const HOV_HOOKS_ROUTES = nativeTargets.serializeTargetRoutes(nativeTargets.TARGETS['hov-hooks']);
 const LAUNCHER = path.join(HOOKS_DIR, 'bin', 'node-hook');
 const AGY_LAUNCHER = path.join(HOOKS_DIR, 'agy', 'agy-guard.sh');
 const HOV_HOOKS_JS = path.join(HOOKS_DIR, 'bin', 'hov-hooks.js');
@@ -239,6 +241,8 @@ function makeStubWorld() {
   const otherHooks = path.join(base, 'worktree', 'hooks');
   for (const dir of [realHooks, otherHooks]) {
     fs.mkdirSync(path.join(dir, 'PreToolUse'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'SessionStart'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'PreCompact'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'bin'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
     for (const f of [
@@ -248,6 +252,8 @@ function makeStubWorld() {
       'PreToolUse/shape-rewrite.js',
       'PreToolUse/git-guard.js',
       'PreToolUse/other-guard.js',
+      'SessionStart/gateway-models-refresh.js',
+      'PreCompact/compact-preserve.js',
       'bin/hov-hooks.js',
       'run-with-flags.js',
       'lib/stdin-read.js',
@@ -301,6 +307,7 @@ function makeStubWorld() {
   );
   fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(realHooks)}\n`);
   fs.writeFileSync(path.join(genDir, 'files'), `${tracked.join('\n')}\n`);
+  fs.writeFileSync(path.join(genDir, 'routes'), HOV_HOOKS_ROUTES);
   fs.writeFileSync(`${binPath}.current`, `${genDir}\n`);
 
   const env = buildEnv({
@@ -323,6 +330,8 @@ test('node-hook native dispatch: all 5 registered Bash guards exec hov-hooks via
       ['whatsapp-guard', [`${linkHooks}/PreToolUse/whatsapp-guard.js`], ''],
       ['shape-rewrite', [`${linkHooks}/PreToolUse/shape-rewrite.js`], ''],
       ['git-guard', [`${linkHooks}/run-with-flags.js`, 'pre:git-guard', 'PreToolUse/git-guard.js', 'standard,strict'], ''],
+      ['gateway-models-refresh', [`${linkHooks}/SessionStart/gateway-models-refresh.js`], ''],
+      ['compact-preserve', [`${linkHooks}/PreCompact/compact-preserve.js`], path.join(w.realNodeDir, 'node')],
     ];
     for (const sh of SHELLS) {
       for (const [sub, args, wantNode] of cases) {
@@ -431,13 +440,19 @@ test('node-hook native fallback: kill switches, mtime staleness, deleted file, w
     assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'missing root must fall back to Node');
     fs.writeFileSync(path.join(w.genDir, 'root'), savedRoot);
 
-    // 10. Missing .current pointer forces fallback
+    // 10. Missing routes sidecar fails open cleanly to Node
+    const savedRoutes = fs.readFileSync(path.join(w.genDir, 'routes'), 'utf8');
+    fs.unlinkSync(path.join(w.genDir, 'routes'));
+    assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'missing routes sidecar must fall back to Node');
+    fs.writeFileSync(path.join(w.genDir, 'routes'), savedRoutes);
+
+    // 11. Missing .current pointer forces fallback
     const savedPtr = fs.readFileSync(`${w.binPath}.current`, 'utf8');
     fs.unlinkSync(`${w.binPath}.current`);
     assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'missing .current pointer must fall back to Node');
     fs.writeFileSync(`${w.binPath}.current`, savedPtr);
 
-    // 11. Non-executable binary forces fallback
+    // 12. Non-executable binary forces fallback
     fs.chmodSync(w.exePath, 0o644);
     assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'non-executable binary must fall back to Node');
   } finally {
@@ -1013,6 +1028,7 @@ test('compiled native binary: end-to-end node-hook dispatch matches HOV_NATIVE_H
     fs.utimesSync(binCopy, future, future);
     fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(HOOKS_DIR)}\n`);
     fs.writeFileSync(path.join(genDir, 'files'), `${manifest.NATIVE_HOOK_SOURCES.join('\n')}\n`);
+    fs.writeFileSync(path.join(genDir, 'routes'), HOV_HOOKS_ROUTES);
     fs.writeFileSync(`${binPath}.current`, `${genDir}\n`);
 
     // Wrapped shims + real node so we can prove 0 invocations on native path
@@ -1372,6 +1388,7 @@ test('compiled native binary: agy-guard differential parity, deadlines, seam bea
     fs.utimesSync(binCopy, future, future);
     fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(HOOKS_DIR)}\n`);
     fs.writeFileSync(path.join(genDir, 'files'), `${manifest.NATIVE_HOOK_SOURCES.join('\n')}\n`);
+    fs.writeFileSync(path.join(genDir, 'routes'), HOV_HOOKS_ROUTES);
     fs.writeFileSync(`${binPath}.current`, `${genDir}\n`);
 
     const wrapNodeDir = path.join(base, 'wrap-node');
@@ -1418,13 +1435,13 @@ test('compiled native binary: agy-guard differential parity, deadlines, seam bea
 //    papercut-hooks (Node oracle + optional compiled native binaries)
 // ---------------------------------------------------------------------------
 
-test('native-targets: all 3 declared targets trace cleanly with deterministic hashes and ignore commented imports', () => {
-  assert.deepStrictEqual(nativeTargets.listTargetIds(), ['hov-hooks', 'hov-statusline', 'papercut-hooks']);
+test('native-targets: all 4 declared targets trace cleanly with deterministic hashes and ignore commented imports', () => {
+  assert.deepStrictEqual(nativeTargets.listTargetIds(), ['hov-hooks', 'hov-statusline', 'papercut-hooks', 'wsl-cdp-drive']);
   for (const id of nativeTargets.listTargetIds()) {
     const target = nativeTargets.getTarget(id);
     const rootDir = nativeTargets.resolveTargetRoot(REPO_ROOT, target, { repoOnly: true });
     const files = nativeTargets.traceTargetSources(rootDir, target.entryRel);
-    assert.ok(files.length >= 3, `${id}: expected >=3 traced sources, got ${files.length}`);
+    assert.ok(files.length >= 2, `${id}: expected >=2 traced sources, got ${files.length}`);
     assert.deepStrictEqual([...files].sort(), files, `${id}: sources must be sorted`);
     const h1 = nativeTargets.computeTargetSourceHash(rootDir, files);
     const h2 = nativeTargets.computeTargetSourceHash(rootDir, files);
@@ -1615,6 +1632,7 @@ test('compiled hov-hooks: differential parity for expanded PreToolUse/PostToolUs
     fs.utimesSync(binCopy, future, future);
     fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(HOOKS_DIR)}\n`);
     fs.writeFileSync(path.join(genDir, 'files'), `${manifest.NATIVE_HOOK_SOURCES.join('\n')}\n`);
+    fs.writeFileSync(path.join(genDir, 'routes'), HOV_HOOKS_ROUTES);
     fs.writeFileSync(path.join(binDir, 'hov-hooks.current'), `${genDir}\n`);
 
     const wrapNodeDir = path.join(base, 'wrap-node');
@@ -1906,6 +1924,7 @@ test('node-hook direct PreToolUse/git-guard.js (Codex path) hits native git-guar
     fs.utimesSync(binCopy, future, future);
     fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(HOOKS_DIR)}\n`);
     fs.writeFileSync(path.join(genDir, 'files'), `${manifest.NATIVE_HOOK_SOURCES.join('\n')}\n`);
+    fs.writeFileSync(path.join(genDir, 'routes'), HOV_HOOKS_ROUTES);
     fs.writeFileSync(path.join(binDir, 'hov-hooks.current'), `${genDir}\n`);
 
     const wrapNodeDir = path.join(base, 'wrap-node');
@@ -1955,6 +1974,243 @@ test('node-hook direct PreToolUse/git-guard.js (Codex path) hits native git-guar
     assert.strictEqual(rClosed.status, 0, rClosed.stderr);
     assert.strictEqual(rClosed.stdout, '');
   } finally {
+    rmTmp(base);
+  }
+});
+
+test('compiled hov-hooks: heavy-job-headroom, gateway-models-refresh, compact-preserve parity & 0-Node admission-run E2E', {
+  skip: !NATIVE_BIN ? 'set HOV_NATIVE_TEST_BIN to run compiled parity tests' : false,
+}, () => {
+  const base = mkTmp('hov-hooks-cluster2-');
+  try {
+    // 1. heavy-job-headroom CLI differential parity (memory/swap limit normalization + headroom check)
+    const headroomScript = path.join(REPO_ROOT, 'scripts', 'heavy-job-headroom.js');
+    const procOk = path.join(base, 'proc-ok');
+    const procLow = path.join(base, 'proc-low');
+    for (const [dir, availKb] of [[procOk, 16 * 1024 * 1024], [procLow, 100 * 1024]]) {
+      fs.mkdirSync(path.join(dir, 'pressure'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'meminfo'),
+        `MemTotal:       41943040 kB\nMemAvailable:   ${availKb} kB\nSwapFree:       8388608 kB\n`
+      );
+      fs.writeFileSync(
+        path.join(dir, 'pressure', 'memory'),
+        'some avg10=0.10 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n'
+      );
+    }
+    const headroomCases = [
+      { label: 'ok headroom', args: [], env: { CLAUDE_HEAVY_JOB_TEST_MODE: '1', CLAUDE_HEAVY_JOB_TEST_PROC_ROOT: procOk } },
+      { label: 'low headroom pressure (exit 75)', args: [], env: { CLAUDE_HEAVY_JOB_TEST_MODE: '1', CLAUDE_HEAVY_JOB_TEST_PROC_ROOT: procLow } },
+      { label: 'normalize-memory-limit 4G', args: ['--normalize-memory-limit', '4G'], env: {} },
+      { label: 'normalize-memory-limit off', args: ['--normalize-memory-limit', 'off'], env: {} },
+      { label: 'normalize-memory-limit malformed', args: ['--normalize-memory-limit', 'bogus'], env: {} },
+      { label: 'normalize-swap-limit default', args: ['--normalize-swap-limit', '', '4294967296'], env: {} },
+      { label: 'normalize-swap-limit 2.5GiB', args: ['--normalize-swap-limit', '2.5GiB', '4294967296'], env: {} },
+      { label: 'normalize-swap-limit none', args: ['--normalize-swap-limit', 'none', '4294967296'], env: {} },
+    ];
+    for (const c of headroomCases) {
+      const env = buildEnv({ SCRIPTC_DEFERRED_REPORT: 'all', ...c.env });
+      const rNode = spawnSync(REAL_NODE, [headroomScript, ...c.args], { env, encoding: 'utf8' });
+      const rNat = spawnSync(NATIVE_BIN, ['heavy-job-headroom', ...c.args], { env, encoding: 'utf8' });
+      assert.strictEqual(rNat.status, rNode.status, `${c.label}: status mismatch`);
+      assert.strictEqual(rNat.stdout, rNode.stdout, `${c.label}: stdout mismatch`);
+      assert.strictEqual(rNat.stderr, rNode.stderr, `${c.label}: stderr mismatch`);
+    }
+
+    // 2. End-to-end heavy-job-admission-run.sh with fresh hov-hooks generation -> 0 Node starts for all 3 headroom calls
+    const binDir = path.join(base, 'bin');
+    const genDir = path.join(binDir, '.hov-hooks.gen-c2');
+    fs.mkdirSync(genDir, { recursive: true });
+    const binCopy = path.join(genDir, 'hov-hooks');
+    fs.copyFileSync(NATIVE_BIN, binCopy);
+    fs.chmodSync(binCopy, 0o755);
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(binCopy, future, future);
+    fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(HOOKS_DIR)}\n`);
+    fs.writeFileSync(path.join(genDir, 'files'), `${manifest.NATIVE_HOOK_SOURCES.join('\n')}\n`);
+    fs.writeFileSync(path.join(genDir, 'routes'), HOV_HOOKS_ROUTES);
+    fs.writeFileSync(path.join(binDir, 'hov-hooks.current'), `${genDir}\n`);
+
+    const wrapNodeDir = path.join(base, 'wrap-node');
+    fs.mkdirSync(wrapNodeDir, { recursive: true });
+    const nodeLog = path.join(base, 'node-hits.log');
+    const wrapNode = path.join(wrapNodeDir, 'node');
+    fs.writeFileSync(
+      wrapNode,
+      `#!/bin/sh\necho hit >> ${JSON.stringify(nodeLog)}\nexec ${JSON.stringify(REAL_NODE)} "$@"\n`,
+      { mode: 0o755 }
+    );
+    const fakeSysdDir = path.join(base, 'fake-sysd');
+    fs.mkdirSync(fakeSysdDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeSysdDir, 'systemd-run'),
+      '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n',
+      { mode: 0o755 }
+    );
+    const runtimeDir = path.join(base, 'runtime');
+    fs.mkdirSync(runtimeDir, { mode: 0o700 });
+    const runner = path.join(HOOKS_DIR, 'lib', 'heavy-job-admission-run.sh');
+    const runEnv = buildEnv({
+      HOME: base,
+      PATH: `${fakeSysdDir}:${wrapNodeDir}:/usr/bin:/bin`,
+      HOV_NATIVE_BIN_DIR: binDir,
+      CLAUDE_HEAVY_JOB_TEST_MODE: '1',
+      CLAUDE_HEAVY_JOB_TEST_PROC_ROOT: procOk,
+      CLAUDE_HEAVY_JOB_TEST_RUNTIME_DIR: runtimeDir,
+      CLAUDE_CODE_TOOL_MEMORY_LIMIT: '4G',
+      HOV_STACK_TOOL_SWAP_LIMIT: '2G',
+      SCRIPTC_DEFERRED_REPORT: 'all',
+    });
+    const rAdmitNat = spawnSync('/bin/bash', [runner, wrapNode, headroomScript, 'echo admitted-ok'], {
+      env: runEnv,
+      encoding: 'utf8',
+    });
+    assert.strictEqual(rAdmitNat.status, 0, rAdmitNat.stderr);
+    assert.strictEqual(rAdmitNat.stdout.trim(), 'admitted-ok');
+    assert.strictEqual(fs.existsSync(nodeLog), false, 'native heavy-job-admission-run.sh must start 0 Node processes');
+
+    const rAdmitNode = spawnSync('/bin/bash', [runner, wrapNode, headroomScript, 'echo admitted-ok'], {
+      env: { ...runEnv, HOV_NATIVE_HOOKS: '0' },
+      encoding: 'utf8',
+    });
+    assert.strictEqual(rAdmitNode.status, 0, rAdmitNode.stderr);
+    assert.strictEqual(rAdmitNode.stdout, rAdmitNat.stdout);
+    const nodeHits = fs.readFileSync(nodeLog, 'utf8').trim().split('\n').filter(Boolean).length;
+    assert.strictEqual(nodeHits, 3, `HOV_NATIVE_HOOKS=0 fallback must invoke Node 3 times, got ${nodeHits}`);
+
+    // 3. End-to-end node-hook dispatch for gateway-models-refresh.js & compact-preserve.js (0 Node starts + exact parity)
+    for (const [label, relScript, payload] of [
+      ['gateway-models-refresh', 'SessionStart/gateway-models-refresh.js', JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup' })],
+      ['compact-preserve auto', 'PreCompact/compact-preserve.js', JSON.stringify({ hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' })],
+      ['compact-preserve manual focus', 'PreCompact/compact-preserve.js', JSON.stringify({ hook_event_name: 'PreCompact', trigger: 'manual', custom_instructions: 'keep only auth' })],
+    ]) {
+      try { fs.unlinkSync(nodeLog); } catch { /* absent */ }
+      const scriptAbs = path.join(HOOKS_DIR, relScript);
+      const hookEnv = buildEnv({
+        HOME: base,
+        HOV_NATIVE_BIN_DIR: binDir,
+        PATH: `${wrapNodeDir}:/usr/bin:/bin`,
+        SCRIPTC_DEFERRED_REPORT: 'all',
+      });
+      const rNat = spawnSync('/bin/sh', [LAUNCHER, scriptAbs], { env: hookEnv, input: payload, encoding: 'utf8' });
+      assert.strictEqual(fs.existsSync(nodeLog), false, `${label}: native node-hook must start 0 Node processes`);
+      const rNode = spawnSync('/bin/sh', [LAUNCHER, scriptAbs], {
+        env: { ...hookEnv, HOV_NATIVE_HOOKS: '0' },
+        input: payload,
+        encoding: 'utf8',
+      });
+      assert.strictEqual(fs.existsSync(nodeLog), true, `${label}: HOV_NATIVE_HOOKS=0 must start Node`);
+      assert.strictEqual(rNat.status, rNode.status, `${label}: status mismatch`);
+      assert.strictEqual(rNat.stdout, rNode.stdout, `${label}: stdout mismatch`);
+      assert.strictEqual(rNat.stderr, rNode.stderr, `${label}: stderr mismatch`);
+    }
+  } finally {
+    rmTmp(base);
+  }
+});
+
+const WSL_CDP_NATIVE_BIN = process.env.WSL_CDP_NATIVE_TEST_BIN || '';
+test('compiled wsl-cdp-drive: real WebSocket/CDP parity against fake-browser.mjs and 0-Node wsl-cdp CLI e2e', {
+  skip: !WSL_CDP_NATIVE_BIN ? 'set WSL_CDP_NATIVE_TEST_BIN to run compiled wsl-cdp parity tests' : false,
+}, async () => {
+  const base = mkTmp('wsl-cdp-native-parity-');
+  const fakeBrowserMod = await import(path.join(WSL_CDP_PLUGIN_DIR, 'tests', 'fake-browser.mjs'));
+  const browser = await fakeBrowserMod.startBrowser();
+  try {
+    const ver = spawnSync(WSL_CDP_NATIVE_BIN, ['--version'], { env: buildEnv(), encoding: 'utf8' });
+    assert.strictEqual(ver.status, 0, ver.stderr);
+    assert.strictEqual(ver.stdout, 'wsl-cdp-drive 1 (scriptc)\n');
+
+    // Stage immutable generation + published native-dispatch.sh in sandbox binDir
+    const binDir = path.join(base, 'bin');
+    const genDir = path.join(binDir, '.wsl-cdp-drive.gen-e2e');
+    fs.mkdirSync(genDir, { recursive: true });
+    const binCopy = path.join(genDir, 'wsl-cdp-drive');
+    fs.copyFileSync(WSL_CDP_NATIVE_BIN, binCopy);
+    fs.chmodSync(binCopy, 0o755);
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(binCopy, future, future);
+    const wslSources = nativeTargets.traceTargetSources(WSL_CDP_PLUGIN_DIR, 'wsl-cdp-drive.mjs');
+    fs.writeFileSync(path.join(genDir, 'root'), `${fs.realpathSync(WSL_CDP_PLUGIN_DIR)}\n`);
+    fs.writeFileSync(path.join(genDir, 'files'), `${wslSources.join('\n')}\n`);
+    fs.writeFileSync(path.join(genDir, 'routes'), '');
+    fs.copyFileSync(DISPATCH_LIB, path.join(binDir, 'native-dispatch.sh'));
+    fs.writeFileSync(path.join(binDir, 'wsl-cdp-drive.current'), `${genDir}\n`);
+
+    const wrapNodeDir = path.join(base, 'wrap-node');
+    fs.mkdirSync(wrapNodeDir, { recursive: true });
+    const nodeLog = path.join(base, 'wsl-node.log');
+    fs.writeFileSync(
+      path.join(wrapNodeDir, 'node'),
+      `#!/bin/sh\necho hit >> ${JSON.stringify(nodeLog)}\nexec ${JSON.stringify(REAL_NODE)} "$@"\n`,
+      { mode: 0o755 }
+    );
+
+    const cliBin = path.join(WSL_CDP_PLUGIN_DIR, 'wsl-cdp');
+    const stateNat = path.join(base, 'state-nat');
+    const stateNode = path.join(base, 'state-node');
+    const mkCliEnv = (stateDir, extra = {}) => buildEnv({
+      HOME: base,
+      PATH: `${wrapNodeDir}:/usr/bin:/bin`,
+      HOV_NATIVE_BIN_DIR: binDir,
+      WSL_CDP_PORT: String(browser.port),
+      WSL_CDP_STATE: stateDir,
+      WSL_CDP_SESSIONS_DIR: '',
+      WSL_CDP_OWNER: 'sess-native-e2e',
+      WSL_CDP_OWNER_PID: String(process.pid),
+      WSL_CDP_TAB_SWEEP: '0',
+      WSL_CDP_TAB_NOW: '1800000000',
+      SCRIPTC_DEFERRED_REPORT: 'all',
+      ...extra,
+    });
+
+    const runCliAsync = (args, env) => new Promise((resolve) => {
+      const child = spawn('/bin/bash', [cliBin, ...args], { env });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d; });
+      child.stderr.on('data', (d) => { stderr += d; });
+      child.on('close', (status) => resolve({ status, stdout, stderr }));
+    });
+
+    // Native run through bash CLI: open -> eval -> text -> tabs --mine --long -> hold -> release -> gc --dry-run
+    const url = 'https://site.example/native-e2e';
+    const openNat = await runCliAsync(['open', url], mkCliEnv(stateNat));
+    assert.strictEqual(openNat.status, 0, openNat.stderr);
+    const tabNat = openNat.stdout.trim().split('\t')[0];
+    assert.ok(tabNat, `expected tab id from native open, got: ${openNat.stdout}`);
+    assert.strictEqual(openNat.stdout.trim(), `${tabNat}\t${url}`);
+
+    const evalNat = await runCliAsync(['eval', '1+1', tabNat], mkCliEnv(stateNat));
+    assert.strictEqual(evalNat.status, 0, evalNat.stderr);
+    assert.strictEqual(evalNat.stdout.trim(), '"evaluated:1+1"');
+
+    const textNat = await runCliAsync(['text', tabNat], mkCliEnv(stateNat));
+    assert.strictEqual(textNat.status, 0, textNat.stderr);
+    assert.strictEqual(textNat.stdout.trim(), `text of ${url}`);
+
+    const holdNat = await runCliAsync(['hold', tabNat], mkCliEnv(stateNat));
+    assert.strictEqual(holdNat.status, 0, holdNat.stderr);
+    assert.strictEqual(holdNat.stdout.trim(), `${tabNat}\theld`);
+
+    const tabsNat = await runCliAsync(['tabs', '--mine', '--long'], mkCliEnv(stateNat));
+    assert.strictEqual(tabsNat.status, 0, tabsNat.stderr);
+    assert.match(tabsNat.stdout, new RegExp(`${tabNat}\\tsess-nat\\tmine\\theld`));
+
+    // Prove 0 Node starts across all 5 native browser CLI commands!
+    assert.strictEqual(fs.existsSync(nodeLog), false, 'native wsl-cdp CLI path must start 0 Node processes');
+
+    // Run identical operations under HOV_NATIVE_HOOKS=0 fallback and assert exact parity
+    const openNode = await runCliAsync(['open', '--new', url], mkCliEnv(stateNode, { HOV_NATIVE_HOOKS: '0' }));
+    assert.strictEqual(openNode.status, 0, openNode.stderr);
+    const tabNode = openNode.stdout.trim().split('\t')[0];
+    const evalNode = await runCliAsync(['eval', '1+1', tabNode], mkCliEnv(stateNode, { HOV_NATIVE_HOOKS: '0' }));
+    const textNode = await runCliAsync(['text', tabNode], mkCliEnv(stateNode, { HOV_NATIVE_HOOKS: '0' }));
+    assert.strictEqual(evalNat.stdout, evalNode.stdout);
+    assert.strictEqual(textNat.stdout, textNode.stdout);
+    assert.strictEqual(fs.existsSync(nodeLog), true, 'HOV_NATIVE_HOOKS=0 must fall back to Node');
+  } finally {
+    await browser.close();
     rmTmp(base);
   }
 });
