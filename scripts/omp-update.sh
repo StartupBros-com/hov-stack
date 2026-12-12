@@ -1,78 +1,128 @@
 #!/usr/bin/env bash
-# Install the omp release that omp/OMP_VERSION pins, globally with pnpm, and check that the omp
-# on PATH now reports it. omp's own `omp update` is never used: this pnpm install is the source
-# of truth, so every host runs the release hov-stack was tested against.
+# Install the omp release omp/OMP_VERSION pins: the maker's release binary for this platform,
+# checked against the sha256 pinned there, into hov-stack's own folder (omp/lib/binary.sh), where
+# omp/bin/omp and bin/hov-omp run it (#1297). omp's own `omp update` is never used, and nothing
+# here touches PATH: every host runs the release hov-stack was tested against.
 #
 #   bash scripts/omp-update.sh           install the pin (nothing to do when it is already there)
-#   bash scripts/omp-update.sh --check   exit 0 when the omp on PATH is the pin, else 1
+#   bash scripts/omp-update.sh --check   exit 0 when the pinned binary is installed and intact, else 1
+#
+# Ceremony Test (HARNESS.md § Doctrine):
+#   consumer    — ./setup's omp row and harness-doctor 10e3 name this command; omp/bin/omp and
+#                 bin/hov-omp run what it installs.
+#   gate        — the sha256 omp/OMP_VERSION pins for this platform, fail-closed (no line, no
+#                 install); then `--version` on the staged copy must report the pin before it is
+#                 renamed into place, so a failed check leaves the installed copy untouched.
+#   defect      — omp installed as a mise `latest` tool moved with every `omarchy update`
+#                 (`mise up`), and the pnpm install this replaced needed pnpm, which the XPS has
+#                 not got (#1297).
+#   delete-when — omp ships an installer that verifies, pins, and installs off PATH.
+#
+# Env: OMP_RELEASE_BASE_URL, the folder the omp-<platform> assets are under (default
+# https://github.com/can1357/oh-my-pi/releases/download/v<pin>); tests point it at a file:// one.
+# The release installed before the pin is kept, for going back by hand; older ones are removed.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
-pin=$(awk '$1 == "pin" { print $2 }' "$ROOT/omp/OMP_VERSION")
-if [ -z "$pin" ]; then
-  echo "omp-update: no pin line in $ROOT/omp/OMP_VERSION" >&2
-  exit 2
-fi
+# shellcheck source=../omp/lib/binary.sh
+. "$ROOT/omp/lib/binary.sh"
 
-# omp runs on the newest bun the host has, as bin/hov-omp starts it (omp/lib/bun.sh).
-# shellcheck source=../omp/lib/bun.sh
-. "$ROOT/omp/lib/bun.sh"
-omp_bun_first
+die() { echo "omp-update: $*" >&2; exit 1; }
 
-omp_version() {  # sets have to the version the omp on PATH reports; empty when absent or broken
-  have="" OMP_START_ERROR=""
-  command -v omp >/dev/null 2>&1 || return 0
-  omp_read_version
-  have=$OMP_HAVE
+mode=install
+case "${1:-}" in
+  --check) mode=check ;;
+  "") ;;
+  *) echo "usage: omp-update.sh [--check]" >&2; exit 2 ;;
+esac
+
+pin=$(omp_pin_field pin)
+[ -n "$pin" ] || { echo "omp-update: no pin line in $(omp_version_file)" >&2; exit 2; }
+platform=$(omp_platform)
+[ -n "$platform" ] || die "omp ships no release binary for $(uname -s) $(uname -m)"
+want=$(omp_pin_sha256 "$platform")
+[ -n "$want" ] || die "omp/OMP_VERSION pins no sha256 for $platform; add one with the pin (see the comment there)"
+root=$(omp_binary_root)
+dest=$root/$pin/omp
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{ print $1 }'
+  else
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  fi
 }
 
-omp_version
-case "${1:-}" in
-  --check)
-    if [ "$have" = "$pin" ]; then
-      echo "omp $have is the pinned release"
-      exit 0
-    fi
-    if [ -n "$OMP_START_ERROR" ]; then
-      echo "omp does not start ($OMP_START_ERROR); $(omp_start_hint "$ROOT")"
-      exit 1
-    fi
-    echo "omp is ${have:-not on PATH}; the pinned release is $pin: run bash $ROOT/scripts/omp-update.sh"
-    exit 1
-    ;;
-  "") ;;
-  *)
-    echo "usage: omp-update.sh [--check]" >&2
-    exit 2
-    ;;
-esac
+# version_of FILE: the release FILE --version reports, or nothing. Bounded: a wedged binary must
+# not hang the install.
+version_of() {
+  local out
+  if command -v timeout >/dev/null 2>&1; then
+    out=$(timeout 60 "$1" --version 2>&1) || true
+  else
+    out=$(perl -e 'alarm shift; exec @ARGV' 60 "$1" --version 2>&1) || true
+  fi
+  printf '%s\n' "$out" | sed -n 's#^omp/##p' | head -n 1
+}
 
-if [ "$have" = "$pin" ]; then
-  echo "omp $pin is already installed"
+# intact: the pinned binary is there, has the pinned bytes, and says it is the pin.
+intact() {
+  [ -x "$dest" ] && [ "$(sha256_of "$dest")" = "$want" ] && [ "$(version_of "$dest")" = "$pin" ]
+}
+
+if [ "$mode" = check ]; then
+  if intact; then
+    echo "omp $pin is the pinned release ($dest)"
+    exit 0
+  fi
+  if [ -e "$dest" ]; then
+    echo "omp $pin at $dest does not match its pinned sha256 or version: run bash $ROOT/scripts/omp-update.sh"
+  else
+    omp_resolve
+    echo "omp $pin is not installed (${OMP_BIN:+running $OMP_BIN, }pinned release missing): run bash $ROOT/scripts/omp-update.sh"
+  fi
+  exit 1
+fi
+
+if intact; then
+  echo "omp $pin is already installed ($dest)"
   exit 0
 fi
-# An omp that refuses every bun here is fixed by a newer bun, not by installing omp again.
-case $OMP_START_ERROR in
-  *"Bun runtime must be"*)
-    echo "omp-update: omp does not start: $OMP_START_ERROR" >&2
-    echo "omp-update: $(omp_start_hint "$ROOT"), then run this again" >&2
-    exit 1 ;;
-esac
-command -v pnpm >/dev/null 2>&1 || { echo "omp-update: pnpm is not on PATH" >&2; exit 1; }
-command -v bun >/dev/null 2>&1 || { echo "omp-update: omp runs on bun, and bun is not on PATH" >&2; exit 1; }
 
-pnpm add -g "@oh-my-pi/pi-coding-agent@$pin"
-hash -r
-omp_version
-now=$have
-if [ -z "$now" ] && [ -n "$OMP_START_ERROR" ] && command -v omp >/dev/null 2>&1; then
-  echo "omp-update: omp $pin is installed but does not start: $OMP_START_ERROR" >&2
-  echo "omp-update: $(omp_start_hint "$ROOT")" >&2
-  exit 1
-fi
-if [ "$now" != "$pin" ]; then
-  echo "omp-update: after the install, omp --version reports '${now:-nothing}', not $pin." >&2
-  echo "omp-update: the omp first on PATH is $(command -v omp || echo 'missing'); another install may shadow pnpm's." >&2
-  exit 1
-fi
-echo "omp $pin installed"
+command -v curl >/dev/null 2>&1 || die "curl is not on PATH"
+base=${OMP_RELEASE_BASE_URL:-https://github.com/can1357/oh-my-pi/releases/download/v$pin}
+url=$base/omp-$platform
+
+mkdir -p "$root/$pin"
+stage=$(mktemp "$root/$pin/.omp.XXXXXX")
+trap 'rm -f "$stage"' EXIT
+echo "omp-update: downloading $url"
+curl -fsSL --retry 2 -o "$stage" "$url" || die "download failed: $url"
+got=$(sha256_of "$stage")
+[ "$got" = "$want" ] || die "sha256 mismatch for omp-$platform $pin: got $got, pinned $want; nothing installed"
+chmod 755 "$stage"
+staged_v=$(version_of "$stage")
+[ "$staged_v" = "$pin" ] || die "the downloaded omp reports '${staged_v:-nothing}', not $pin; nothing installed"
+mv -f "$stage" "$dest"
+trap - EXIT
+
+# Keep the newest release older than the pin, for going back by hand; remove the rest of
+# hov-stack's own copies. Nothing outside omp_binary_root is touched.
+prev="" prev_v=""
+for cand in "$root"/*/omp; do
+  [ -x "$cand" ] || continue
+  v=${cand%/omp}
+  v=${v##*/}
+  [ "$v" = "$pin" ] && continue
+  case $v in [0-9]*.[0-9]*) ;; *) continue ;; esac
+  omp_version_ge "$v" "$pin" && continue
+  if [ -z "$prev_v" ] || ! omp_version_ge "$prev_v" "$v"; then prev=$cand prev_v=$v; fi
+done
+for cand in "$root"/*/omp; do
+  [ -e "$cand" ] || continue
+  v=${cand%/omp}
+  v=${v##*/}
+  [ "$v" = "$pin" ] || [ "$v" = "$prev_v" ] && continue
+  case $v in [0-9]*.[0-9]*) rm -f "$cand" && rmdir "${cand%/omp}" 2>/dev/null || true ;; esac
+done
+echo "omp $pin installed ($dest)${prev:+; kept $prev_v for going back}"

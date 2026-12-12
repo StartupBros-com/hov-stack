@@ -92,14 +92,15 @@ omp_bun_first() {
   return 0
 }
 
-# omp_read_version: runs `omp --version` and sets OMP_HAVE to the release it reports. When it
+# omp_read_version: runs `$OMP_BIN --version` (omp/lib/binary.sh's omp_resolve sets OMP_BIN; plain
+# `omp` on PATH when it is unset) and sets OMP_HAVE to the release it reports. When it
 # reports none, OMP_HAVE is empty and OMP_START_ERROR holds the first line omp printed (its own
 # reason, such as "error: Bun runtime must be >= 1.4.4 (found v1.4.2). ..."), else a note that it
 # printed nothing. Call omp_bun_first first. Returns 0.
 omp_read_version() {
   local out
   OMP_HAVE="" OMP_START_ERROR=""
-  out=$(omp --version 2>&1) || true
+  out=$("${OMP_BIN:-omp}" --version 2>&1) || true
   OMP_HAVE=$(printf '%s\n' "$out" | sed -n 's#^omp/##p' | head -n 1)
   if [ -z "$OMP_HAVE" ]; then
     OMP_START_ERROR=$(printf '%s\n' "$out" | sed -n '/[^[:space:]]/{s/^[[:space:]]*//;p;q;}')

@@ -7,31 +7,50 @@ this checkout. Nothing is copied into `~/.omp`. The plan behind it is
 
 ## Install
 
-1. Install the omp release hov-stack is tested against: `bash scripts/omp-update.sh`. It installs
-   the version `omp/OMP_VERSION` pins, globally with pnpm. omp's own self-update stays off. omp
-   runs on bun and will not start on one older than it needs (19.5.1 needs 1.4.4, as 19.4.11 did). hov-stack runs
-   it on the newest bun your host has: the first on PATH, mise's, or `$BUN_INSTALL/bin` (else
-   `~/.bun/bin`). An old copy that bun's installer put first on PATH does not stop `hov-omp`.
-2. Run `./setup`. With omp on PATH it links:
+1. Install the omp release hov-stack is tested against: `bash scripts/omp-update.sh`. It downloads
+   the maker's release binary for this platform at the version `omp/OMP_VERSION` pins, checks it
+   against the sha256 pinned there (no match, no install), and puts it at
+   `~/.local/share/hov-stack/omp/<version>/omp` (`$XDG_DATA_HOME` moves it). It needs curl, not
+   pnpm, and the release binary carries its own runtime. omp's own self-update stays off.
+   `--check` exits 0 when the pinned binary is there and intact.
+2. Run `./setup`. With an omp installed it links:
    - `~/.omp/agent/AGENTS.md` to `omp/AGENTS.md`, which imports the rules Claude Code loads;
    - `~/.omp/agent/RULES.md` to `omp/RULES.md`, the short floor omp sends to subagents too;
    - `~/.omp/agent/WATCHDOG.md` to `omp/WATCHDOG.md`, the reviewer-only rubric for omp's live advisor;
    - `~/.omp/agent/agents/` to the read-only `hov-reader` and `hov-collector` agents;
    - `~/.omp/agent/models.yml` to the private overlay's `omp/models.yml`, when that file exists;
-   - `~/.local/bin/hov-omp` to `bin/hov-omp`.
+   - `~/.local/bin/hov-omp` to `bin/hov-omp`;
+   - `~/.local/bin/omp` to `omp/bin/omp`, once step 1 has installed hov-stack's binary. The wrapper
+     runs `hov-omp` on that binary, so omp started by name gets hov-stack's layer: Omarchy's agents
+     panel runs `omp --auto-approve`, and so does anything else that looks omp up on PATH.
 
    A file of your own at one of those paths is left alone, and setup says what to add to it. An
    omp older than the minimum in `omp/OMP_VERSION` is skipped with the update command. An omp that
    will not start is skipped with omp's own reason; for a bun too old, it names the newest bun
    found. Without omp, setup says nothing about it.
-3. `scripts/harness-doctor.sh` checks the result (check 10e3): the omp release and the bun it runs
-   on, the links, that omp can read its settings, that the extension imports under bun, and that
-   every Claude Code deny rule in effect is in a form the omp guard checks. When omp started
-   without `hov-omp` would fail in your shell (an older bun first on PATH), it warns.
+
+   **Take any other omp off PATH**, or it can come before the wrapper. For a mise tool (the way
+   Omarchy's agent installer set omp up on the XPS): delete the `github:can1357/oh-my-pi` line from
+   mise's config (on the XPS, `~/.config/mise/conf.d/local.toml`), then `mise reshim`. Otherwise
+   `omarchy update` runs `mise up` and moves it to the newest release. For Omarchy's `oh-my-pi`
+   package, remove the package, because `/usr/bin` comes before `~/.local/bin` on the desktop
+   session's PATH. A host with an older pnpm install (wm) keeps working without the wrapper,
+   because `hov-omp` falls back to the omp on PATH, but omp started by name there skips hov-stack's
+   layer. Run step 1 there too.
+3. `scripts/harness-doctor.sh` checks the result (check 10e3): the omp release, whether hov-stack's
+   own binary runs and is intact, whether `omp` on this shell's PATH and on the desktop session's
+   PATH (`systemctl --user show-environment`) is the wrapper, the links, that omp can read its
+   settings, that the extension imports under bun, and that every Claude Code deny rule in effect
+   is in a form the omp guard checks.
+
+hov-stack still runs omp's tools on the newest bun the host has (the first on PATH, mise's, or
+`$BUN_INSTALL/bin`, else `~/.bun/bin`), as it did when omp came from pnpm and ran on that bun
+(19.5.1 needs 1.4.4, as 19.4.11 did).
 
 ## Starting it
 
-Start omp with `hov-omp`, never bare `omp`. The launcher adds hov-stack's layer, and every
+Start omp with `hov-omp`. Where step 1 and setup have run, plain `omp` is the wrapper and does the
+same; elsewhere never run bare `omp`. The launcher adds hov-stack's layer, and every
 argument after its own goes to omp:
 
 - `hov-omp`: an interactive session. `hov-omp -p "..."` prints one answer and exits.

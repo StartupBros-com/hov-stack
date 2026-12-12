@@ -14,6 +14,10 @@
 #     bun found, never "of unknown version"; a newer bun in BUN_INSTALL: every row runs on it and
 #     names it, plus one warning that omp started outside hov-omp fails in that shell, which is
 #     absent when omp still starts on the older bun
+#   - hov-stack's own release binary (#1297): an omp found only on PATH is one warning that it is
+#     not hov-stack's binary; with the binary installed and the wrapper linked, the release check
+#     and "omp on the shell/desktop PATH is hov-stack's wrapper" are ok; another omp ahead of the
+#     wrapper on either PATH, or binary bytes that do not match the pin, are warnings
 #
 # Hermetic: omp, systemctl and cass are PATH stubs and every file is under one temp dir. bun is
 # the real one when on PATH, else node standing in for it (doctor.ts is plain JavaScript; CI has
@@ -34,7 +38,7 @@ omits() { case "$1" in *"$2"*) bad "$3: unexpectedly contained '$2'"; printf '%s
 
 # The doctor finds the overlay and omp's agent dir through these; GitHub's runners export
 # XDG_CONFIG_HOME, which would point it away from the scratch HOME.
-unset XDG_CONFIG_HOME HOV_STACK_OVERLAY PI_CONFIG_FILES PI_CODING_AGENT_DIR BUN_INSTALL
+unset XDG_CONFIG_HOME XDG_DATA_HOME HOV_OMP_VERSION_FILE HOV_STACK_OVERLAY PI_CONFIG_FILES PI_CODING_AGENT_DIR BUN_INSTALL
 
 H=$TMP/home
 BASE=$TMP/base     # systemctl, cass
@@ -42,6 +46,12 @@ OMPBIN=$TMP/omp    # the omp stub
 BUNBIN=$TMP/bun    # bun, or node as bun
 mkdir -p "$BASE" "$OMPBIN" "$BUNBIN" "$H/.claude"
 for n in systemctl cass; do printf '#!/usr/bin/env bash\nexit 0\n' >"$BASE/$n"; chmod +x "$BASE/$n"; done
+# systemctl --user show-environment prints the desktop session's PATH when DESK_PATH names one.
+printf '#!/usr/bin/env bash\n[ "$1 $2" = "--user show-environment" ] && [ -n "${DESK_PATH:-}" ] && echo "PATH=$DESK_PATH"\nexit 0\n' >"$BASE/systemctl"
+# The warning every stub-on-PATH case gets since #1297: omp is not hov-stack's own release binary.
+PATH_WARN="not hov-stack's own release binary"
+# other_warns <out>: the number of WARN lines besides that one.
+other_warns() { printf '%s\n' "$1" | grep '^WARN: ' | grep -vcF "$PATH_WARN"; }
 if command -v bun >/dev/null 2>&1; then
   ln -s "$(command -v bun)" "$BUNBIN/bun"
 else
@@ -122,7 +132,7 @@ HOME=$H PATH=$FULL bash "$REPO/omp/link.sh" install >/dev/null 2>&1 || bad "omp/
 rm "$H/.omp/agent/AGENTS.md"
 ln -s "$TMP/gone/AGENTS.md" "$H/.omp/agent/AGENTS.md"
 out=$(section "$FULL")
-eq "$(printf '%s\n' "$out" | grep -c '^WARN: ')" 1 "a broken AGENTS.md link: the number of warnings"
+eq "$(other_warns "$out")" 1 "a broken AGENTS.md link: the number of warnings"
 contains "$out" "not linked: ~/.omp/agent/AGENTS.md; run ./setup" "broken AGENTS.md link"
 HOME=$H PATH=$FULL bash "$REPO/omp/link.sh" install >/dev/null 2>&1
 out=$(section "$FULL")
@@ -132,7 +142,9 @@ eq "$(cat "$TMP/pi-config-files")" "$REPO/omp/hov-omp.yml" "PI_CONFIG_FILES with
 eq "$(cat "$TMP/base-url")" unset "ANTHROPIC_BASE_URL as omp models saw it"
 contains "$out" "ok: hov-stack's omp extension imports under bun (05-hov-mail 10-guards 20-hooks 30-mods-loop-breaker 31-mods-x-mcp-budget 40-memory)" "extension"
 contains "$out" "Claude Code deny rules in effect are all in forms the omp guard checks" "deny rules"
-omits "$out" "WARN:" "all in place"
+eq "$(other_warns "$out")" 0 "all in place"
+contains "$out" "WARN: omp is $OMPBIN/omp, $PATH_WARN, so omp started by name" "an omp on PATH, no hov-stack binary"
+omits "$out" "hov-stack's wrapper" "an omp on PATH, no hov-stack binary: no PATH rows"
 
 mkdir -p "$H/.config/hov-stack/omp"
 printf 'models:\n  offline: true\n' >"$H/.config/hov-stack/omp/overlay.yml"
@@ -145,7 +157,7 @@ out=$(section "$FULL" OMP_STUB_OFF='["anthropic"]')
 contains "$out" "WARN: omp's settings leave the antigravity-cli provider on: overlay.yml's disabledProviders replaces hov-omp.yml's list, so list antigravity-cli there too (omp says: [\"anthropic\"])" "overlay drops antigravity-cli"
 contains "$out" "WARN: omp's settings leave the agents provider on" "overlay drops agents"
 out=$(section "$FULL" OMP_STUB_OFF='["antigravity-cli","agents","anthropic"]')
-omits "$out" "WARN:" "overlay repeats both"
+eq "$(other_warns "$out")" 0 "overlay repeats both"
 out=$(section "$FULL" OMP_STUB_MODELS=badoverlay)
 contains "$out" "WARN: omp cannot read its settings: error: Failed to parse config overlay /x/overlay.yml" "bad overlay"
 omits "$out" "minified source" "bad overlay"
@@ -181,9 +193,37 @@ contains "$out" "on bun 1.4.5 ($TMP/newbun/bin/bun)" "a newer bun in BUN_INSTALL
 contains "$out" "WARN: omp started outside hov-omp fails in this shell: the bun first on PATH is 1.4.2 ($OLDBUN/bun) and omp says: error: Bun runtime must be >= 1.4.4" "a newer bun in BUN_INSTALL"
 contains "$out" "ok: omp reads hov-omp.yml, overlay.yml, models.yml;" "a newer bun in BUN_INSTALL"
 contains "$out" "ok: hov-stack's omp extension imports under bun" "a newer bun in BUN_INSTALL"
-eq "$(printf '%s\n' "$out" | grep -c '^WARN: ')" 1 "a newer bun in BUN_INSTALL: the number of warnings"
+eq "$(other_warns "$out")" 1 "a newer bun in BUN_INSTALL: the number of warnings"
 out=$(section "$STALE" BUN_INSTALL="$TMP/newbun")
 omits "$out" "omp started outside hov-omp" "an older bun omp still starts on"
+
+# --- hov-stack's own release binary (#1297) ---------------------------------------------------
+# The stub installed where scripts/omp-update.sh puts the pin, with an OMP_VERSION pinning its
+# bytes for this platform, and the wrapper linked as ~/.local/bin/omp by omp/link.sh.
+. "$REPO/omp/lib/binary.sh"
+PLAT=$(omp_platform)
+mkdir -p "$H/.local/share/hov-stack/omp/19.4.11"
+cp "$OMPBIN/omp" "$H/.local/share/hov-stack/omp/19.4.11/omp"
+SUM=$(sha256sum "$OMPBIN/omp" | awk '{ print $1 }')
+printf 'pin 19.4.11\nmin 19.4.10\nsha256 %s %s\n' "$PLAT" "$SUM" >"$TMP/OMP_VERSION"
+OWNED=$BUNBIN:$BASE:$JQ_DIR:$NODE_DIR:$PY_DIR:/usr/bin:/bin
+HOME=$H PATH=$OWNED HOV_OMP_VERSION_FILE=$TMP/OMP_VERSION bash "$REPO/omp/link.sh" install >/dev/null 2>&1 \
+  || bad "omp/link.sh install with hov-stack's binary failed"
+[ "$(readlink "$H/.local/bin/omp")" = "$REPO/omp/bin/omp" ] || bad "omp/link.sh did not link ~/.local/bin/omp to the wrapper"
+out=$(section "$H/.local/bin:$OWNED" HOV_OMP_VERSION_FILE="$TMP/OMP_VERSION" DESK_PATH="$OWNED:$H/.local/bin")
+contains "$out" "ok: omp 19.4.11 is the pinned release ($H/.local/share/hov-stack/omp/19.4.11/omp)" "owned binary"
+contains "$out" "ok: omp on the shell PATH is hov-stack's wrapper ($H/.local/bin/omp)" "owned binary, shell PATH"
+contains "$out" "ok: omp on the desktop PATH is hov-stack's wrapper ($H/.local/bin/omp)" "owned binary, desktop PATH"
+contains "$out" "ok: omp reads hov-omp.yml, overlay.yml, models.yml;" "owned binary: omp models runs on it"
+omits "$out" "WARN:" "owned binary, wrapper first on both PATHs"
+# Planted negatives: another omp ahead of the wrapper on either PATH; bytes that do not match.
+out=$(section "$OMPBIN:$H/.local/bin:$OWNED" HOV_OMP_VERSION_FILE="$TMP/OMP_VERSION" DESK_PATH="$OMPBIN:$OWNED:$H/.local/bin")
+contains "$out" "WARN: omp on the shell PATH is $OMPBIN/omp, not hov-stack's wrapper" "another omp first on the shell PATH"
+contains "$out" "WARN: omp on the desktop PATH is $OMPBIN/omp, not hov-stack's wrapper" "another omp first on the desktop PATH"
+contains "$out" "ok: omp 19.4.11 is the pinned release" "another omp on PATH: the binary still runs"
+printf 'pin 19.4.11\nmin 19.4.10\nsha256 %s %s\n' "$PLAT" "$(printf '0%.0s' $(seq 64))" >"$TMP/OMP_VERSION.bad"
+out=$(section "$H/.local/bin:$OWNED" HOV_OMP_VERSION_FILE="$TMP/OMP_VERSION.bad")
+contains "$out" "WARN: omp 19.4.11 at $H/.local/share/hov-stack/omp/19.4.11/omp does not match its pinned sha256 or version" "tampered binary"
 
 if [ "$fail" -ne 0 ]; then
   echo "FAILED — harness-doctor omp rows: $pass passed, $fail failed" >&2

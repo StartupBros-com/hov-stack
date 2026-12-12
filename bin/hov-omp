@@ -30,12 +30,21 @@
 #
 # A subcommand (omp models, omp config, omp skill ...) gets the environment only, no flags.
 # The overlay is $HOV_STACK_OVERLAY, else $XDG_CONFIG_HOME/hov-stack, else ~/.config/hov-stack.
-# HOV_OMP_BIN names the omp program (default: omp on PATH).
+# HOV_OMP_BIN names the omp program. Default (omp/lib/binary.sh): the pinned release
+# scripts/omp-update.sh installed, else the newest installed one at or above the minimum, else the
+# first omp on PATH that is not omp/bin/omp, the wrapper that runs this script.
 set -euo pipefail
 
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 STACK=$(cd "$(dirname "$SELF")/.." && pwd -P)
-OMP_BIN=${HOV_OMP_BIN:-omp}
+# shellcheck source=../omp/lib/binary.sh
+. "$STACK/omp/lib/binary.sh"
+if [ -n "${HOV_OMP_BIN:-}" ]; then
+  OMP_BIN=$HOV_OMP_BIN
+else
+  omp_resolve
+  OMP_BIN=${OMP_BIN:-omp}
+fi
 CFG=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
 AGENT_DIR=${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}
 
@@ -46,7 +55,14 @@ case $overlay in /*) OVERLAY_OMP=$overlay/omp ;; *) overlay="" OVERLAY_OMP="" ;;
 
 die() { echo "hov-omp: $*" >&2; exit 1; }
 
-command -v "$OMP_BIN" >/dev/null 2>&1 || die "omp is not on PATH; install it with: bash $STACK/scripts/omp-update.sh"
+command -v "$OMP_BIN" >/dev/null 2>&1 || die "omp is not installed; install it with: bash $STACK/scripts/omp-update.sh"
+# The wrapper runs this script; running it back would loop forever.
+_omp_self=$(command -v "$OMP_BIN")
+_omp_wrap=$(omp_wrapper)
+if [ -e "$_omp_wrap" ] && [ "$_omp_self" -ef "$_omp_wrap" ]; then
+  die "HOV_OMP_BIN is hov-stack's omp wrapper ($_omp_wrap), which runs hov-omp; point it at an omp binary"
+fi
+unset _omp_self _omp_wrap
 
 # The private overlay's env file, exported as claude-env.sh exports it to Claude Code's commands.
 if [ -n "$overlay" ] && [ -f "$overlay/env" ]; then

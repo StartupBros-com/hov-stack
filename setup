@@ -1406,13 +1406,21 @@ agy_row() {  # agy_row run|check
   row agy "$state" "$agy_text"
 }
 
-# omp (Oh My Pi) setup: silent unless omp is on PATH; when omp does not start (on the newest bun
+# omp (Oh My Pi) setup: silent unless there is an omp (on PATH, or hov-stack's own release binary,
+# omp/lib/binary.sh); when omp does not start (on the newest bun
 # found, omp/lib/bun.sh) or is below omp/OMP_VERSION's minimum, it prints why and what to do and
 # skips (exit 3 from omp/link.sh). Links only, never copies (omp/link.sh).
+omp_present() {  # an omp on PATH, or the release binary scripts/omp-update.sh installed (#1297)
+  command -v omp >/dev/null 2>&1 && return 0
+  [ -f "$HOV_STACK/omp/lib/binary.sh" ] || return 1
+  # shellcheck source=omp/lib/binary.sh
+  (. "$HOV_STACK/omp/lib/binary.sh" && omp_resolve && [ "$OMP_BIN_KIND" != none ])
+}
+
 omp_run() {  # omp_run check|install
   local output rc=0
   omp_text=
-  command -v omp >/dev/null 2>&1 && [ -f "$HOV_STACK/omp/link.sh" ] || return 0
+  omp_present && [ -f "$HOV_STACK/omp/link.sh" ] || return 0
   if overlay_usable; then
     output=$(OMP_OVERLAY_DIR="$OVERLAY/omp" bash "$HOV_STACK/omp/link.sh" "$1" 2>&1) || rc=$?
   else
@@ -1429,7 +1437,7 @@ omp_run() {  # omp_run check|install
 omp_row() {  # omp_row run|check
   local mode=install rc=0
   [ "$1" = check ] && mode=check
-  command -v omp >/dev/null 2>&1 && [ -f "$HOV_STACK/omp/link.sh" ] || return 0
+  omp_present && [ -f "$HOV_STACK/omp/link.sh" ] || return 0
   omp_run "$mode" || rc=$?
   case "$rc" in
     0) row omp ok "$omp_text" ;;

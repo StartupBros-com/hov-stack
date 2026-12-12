@@ -4,7 +4,8 @@
 #
 #   omp/link.sh check|install
 #
-# Silent, exit 0, when omp is not on PATH. omp runs on the newest bun the host has (lib/bun.sh).
+# Silent, exit 0, when there is no omp: neither hov-stack's installed release binary
+# (lib/binary.sh) nor an omp on PATH. omp runs on the newest bun the host has (lib/bun.sh).
 # When the omp on PATH is older than omp/OMP_VERSION's minimum, prints one line naming
 # scripts/omp-update.sh and exits 3 without touching anything; when it does not start, the line
 # carries omp's own reason (a bun too old, say) and what to do, and it exits 3 the same way.
@@ -15,6 +16,8 @@
 #   ~/.omp/agent/agents/<name> -> <checkout>/omp/agents/<name>, one link per agent file
 #   ~/.omp/agent/models.yml    -> <overlay>/omp/models.yml, when that private file exists
 #   ~/.local/bin/hov-omp       -> <checkout>/bin/hov-omp
+#   ~/.local/bin/omp           -> <checkout>/omp/bin/omp, once scripts/omp-update.sh installed
+#                                 hov-stack's own omp binary (#1297)
 # A path that holds anything else is the user's: it is left alone and what to do is printed. An
 # AGENTS.md of the user's own that imports @<checkout>/omp/AGENTS.md counts as in place.
 # Nothing is ever copied or rendered: omp reads the checkout in place.
@@ -36,14 +39,18 @@ esac
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 STACK=$(cd "$HERE/.." && pwd -P)
 
-command -v omp >/dev/null 2>&1 || exit 0
-
 # omp runs on the newest bun the host has, as bin/hov-omp starts it.
 # shellcheck source=lib/bun.sh
 . "$HERE/lib/bun.sh"
+# Which omp: hov-stack's installed release binary, else the omp on PATH (lib/binary.sh). Silent
+# when there is neither.
+# shellcheck source=lib/binary.sh
+. "$HERE/lib/binary.sh"
+omp_resolve
+[ "$OMP_BIN_KIND" != none ] || exit 0
 omp_bun_first
 
-min=$(awk '$1 == "min" { print $2 }' "$HERE/OMP_VERSION")
+min=$(omp_pin_field min)
 omp_read_version
 if [ -z "$OMP_HAVE" ]; then
   echo "omp does not start ($OMP_START_ERROR), so hov-stack left omp alone; $(omp_start_hint "$STACK")"
@@ -129,9 +136,17 @@ if [ -f "$OVERLAY_OMP/models.yml" ]; then
 fi
 link_one "$STACK/bin/hov-omp" "$CLI_DIR/hov-omp" \
   "hov-stack's launcher still runs as $STACK/bin/hov-omp."
+# With hov-stack's own omp binary installed, omp on PATH becomes the wrapper that runs hov-omp on
+# it (#1297), so omp started by name (Omarchy's agents panel) gets hov-stack's layer too.
+wrapped=""
+if [ "$OMP_BIN_KIND" = pinned ] || [ "$OMP_BIN_KIND" = installed ]; then
+  wrapped=", $(display "$CLI_DIR")/omp"
+  link_one "$STACK/omp/bin/omp" "$CLI_DIR/omp" \
+    "omp started by name runs without hov-stack's layer: move yours aside so this path can run hov-omp."
+fi
 
-summary="omp $have: $have_n of $total links in place ($(display "$AGENT_DIR"), $(display "$CLI_DIR")/hov-omp)"
-[ "$have_n" -ne "$total" ] || summary="omp $have: hov-stack's rules, agents and launcher linked ($(display "$AGENT_DIR"), $(display "$CLI_DIR")/hov-omp)"
+summary="omp $have: $have_n of $total links in place ($(display "$AGENT_DIR"), $(display "$CLI_DIR")/hov-omp$wrapped)"
+[ "$have_n" -ne "$total" ] || summary="omp $have: hov-stack's rules, agents and launcher linked ($(display "$AGENT_DIR"), $(display "$CLI_DIR")/hov-omp$wrapped)"
 [ "$made" -eq 0 ] || summary="$summary; $made linked now"
 [ -z "$absent" ] || summary="$summary; not linked:$absent; run ./setup"
 [ -z "$broken" ] || summary="$summary; could not link:$broken"
