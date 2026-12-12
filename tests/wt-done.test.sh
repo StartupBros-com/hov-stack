@@ -1420,6 +1420,33 @@ chk 'non-harness repo does not apply' '' "$(cat "$SETTINGS_CALLS")"
 hasnot 'non-harness repo has no settings activation line' "$out" 'activation: settings'
 unset CLAUDE_HOME SETTINGS_CALLS
 
+# Native refresh is optional, but a skipped compiler or timeout is not success.
+settingsfix native-refresh
+mkdir -p "$C/scripts" "$C/lib" "$CLAUDE_HOME/.hov-stack/bin"
+: >"$C/lib/native-targets.js"
+: >"$CLAUDE_HOME/.hov-stack/bin/hov-hooks.current"
+cat >"$C/scripts/build-native.mjs" <<'NATIVE_FIXTURE'
+import assert from 'node:assert/strict';
+assert.deepEqual(process.argv.slice(2), ['--if-stale', '--best-effort']);
+if (process.env.NATIVE_TEST === 'slow') setTimeout(() => {}, 5000);
+else if (process.env.NATIVE_TEST === 'skip') console.log('native: skipped (no compiler)');
+else console.log('hov-hooks: up-to-date');
+NATIVE_FIXTURE
+unset WT_DONE_SKIP_NATIVE WT_DONE_NATIVE_TIMEOUT HOV_NATIVE_BIN_DIR
+out=$(runordinary)
+has 'native activation reports success' "$out" 'activation: native (hov-hooks: up-to-date)'
+out=$(NATIVE_TEST=skip runordinary); rc=$?
+chk 'missing compiler never fails closeout' 0 "$rc"
+has 'missing compiler warns instead of claiming success' "$out" '!! activation: native: skipped (no compiler)'
+out=$(WT_DONE_NATIVE_TIMEOUT=0.2 NATIVE_TEST=slow runordinary); rc=$?
+chk 'native timeout never fails closeout' 0 "$rc"
+has 'native timeout honors the override' "$out" '!! activation: native rebuild failed (rc=124;'
+out=$(cd "$W" && DRY_RUN=1 bash "$ORDINARY_SCRIPT" 2>&1)
+has 'native preview reports the full rebuild budget' "$out" 'timeout --kill-after=5 600 node'
+out=$(WT_DONE_SKIP_NATIVE=1 runordinary)
+hasnot 'native opt-out skips the build' "$out" 'activation: native'
+unset CLAUDE_HOME SETTINGS_CALLS
+
 # --- 53b. skills activation: once the merge is current in a checkout that holds a
 #          skills-localize input, the installed copy's `apply` runs; any other
 #          checkout gets nothing. Until 2026-11-14 nothing on the merge path ran it,

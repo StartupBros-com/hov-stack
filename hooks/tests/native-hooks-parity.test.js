@@ -830,7 +830,7 @@ test('compiled native binary: byte-identical differential matrix across all 7 gu
 
     // --- shape-rewrite ---
     { name: 'shape: allow ls in worktree', sub: 'shape-rewrite', nodeArgs: ['PreToolUse/shape-rewrite.js'], stdin: bash('ls -la', { cwd: wtRoot }) },
-    { name: 'shape: rewrite cmdsub in worktree', sub: 'shape-rewrite', nodeArgs: ['PreToolUse/shape-rewrite.js'], stdin: bash('echo $(date)', { cwd: wtRoot }) },
+    { name: 'shape: rewrite cmdsub in worktree', sub: 'shape-rewrite', nodeArgs: ['PreToolUse/shape-rewrite.js'], stdin: bash('echo $(date)', { cwd: wtRoot }), expectScript: true },
     { name: 'shape: malformed json', sub: 'shape-rewrite', nodeArgs: ['PreToolUse/shape-rewrite.js'], stdin: '{bad' },
 
     // --- runner-guard ---
@@ -853,7 +853,7 @@ test('compiled native binary: byte-identical differential matrix across all 7 gu
     { name: 'bash-all: deny runner kill-group', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('kill -9 -1226368') },
     { name: 'bash-all: deny pgrep self-match', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('until ! pgrep -f zzqq-diff >/dev/null; do sleep 5; done') },
     { name: 'bash-all: rewrite pnpm build (HOV_NODE_BIN)', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('pnpm build') },
-    { name: 'bash-all: rewrite shape cmdsub in worktree', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('echo $(date)', { cwd: wtRoot }) },
+    { name: 'bash-all: rewrite shape cmdsub in worktree', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('echo $(date)', { cwd: wtRoot }), expectScript: true },
     { name: 'bash-all: ask beats rewrite', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('grep -E "$PAT" a.txt && discord-cli send --channel 123456 --text hi') },
     { name: 'bash-all: deny beats ask', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('git push --force origin main && discord-cli send --channel 123456 --text hi') },
   ];
@@ -893,6 +893,8 @@ test('compiled native binary: byte-identical differential matrix across all 7 gu
         const extraNodeEnv = {
           HOME: homeNode,
           USERPROFILE: homeNode,
+          // Each runtime must create its own exclusive rewrite script, even outside jobs.
+          CLAUDE_JOB_DIR: homeNode,
           CLAUDE_SEAM_DIR: path.join(homeNode, 'seam'),
           PAPERCUT_STORE: path.join(homeNode, 'papercuts.jsonl'),
           TMPDIR: '/tmp',
@@ -901,6 +903,7 @@ test('compiled native binary: byte-identical differential matrix across all 7 gu
         const extraNativeEnv = {
           HOME: homeNative,
           USERPROFILE: homeNative,
+          CLAUDE_JOB_DIR: homeNative,
           CLAUDE_SEAM_DIR: path.join(homeNative, 'seam'),
           PAPERCUT_STORE: path.join(homeNative, 'papercuts.jsonl'),
           HOV_HOOKS_DIR: HOOKS_DIR,
@@ -938,6 +941,11 @@ test('compiled native binary: byte-identical differential matrix across all 7 gu
         // Compare seam heartbeat guard name & papercut records written under HOME
         const nodeFiles = readTreeRaw(homeNode);
         const natFiles = readTreeRaw(homeNative);
+        if (c.expectScript) {
+          const script = 'tmp/shape-rewrite-cmdsub-toolu_diff01.sh';
+          assert.strictEqual(JSON.parse(rNode.stdout).hookSpecificOutput.updatedInput.command, `bash ${path.join(homeNode, script)}`);
+          assert.ok(nodeFiles[script]?.endsWith('echo $(date)\n'), `${c.name}: missing rewrite body`);
+        }
         assert.deepStrictEqual(
           Object.keys(natFiles).sort(),
           Object.keys(nodeFiles).sort(),

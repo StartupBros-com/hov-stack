@@ -279,6 +279,11 @@ test('lock: acquires, recovers dead-PID stale locks, and prevents stale token re
     assert.ok(acquired.token && acquired.token !== 'dead-token');
     assert.ok(fs.existsSync(lockDir));
 
+    // A local compiler can outlive the TTL. A second build must not take its lock.
+    const beforeTTL = new Date(Date.now() - lockMod.DEFAULT_LOCK_STALE_MS - 1000);
+    fs.utimesSync(lockDir, beforeTTL, beforeTTL);
+    assert.throws(() => lockMod.acquireBuildLock(lockDir, { waitMs: 0 }), /timed out waiting/);
+
     // Releasing with a wrong token must NOT remove the live lock.
     lockMod.releaseBuildLock({ lockDir, token: 'wrong-token' });
     assert.ok(fs.existsSync(lockDir), 'mismatched token must not release live lock');
