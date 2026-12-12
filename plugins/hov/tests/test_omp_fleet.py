@@ -445,6 +445,64 @@ process.stdout.write(JSON.stringify({ msg }));
         calls = [json.loads(line) for line in self.omp_log.read_text().splitlines()]
         self.assertEqual(len(calls), 2)
 
+    @unittest.skipUnless(NODE, "node required")
+    def test_u12_idle_omp_wake_budget_refuses_13th_wake_and_leaves_mail_pending(self):
+        """U12: idle OMP polls charge the shared wake budget, refuse the 13th wake in an hour,
+        leave the 13th message undelivered/pending, and still deliver it during an active turn."""
+        tmp = Path(self.tmp.name)
+        (tmp / "hov-mail-wake.mjs").write_text(HOV_MAIL_EXT.read_text())
+        driver = tmp / "wake-driver.mjs"
+        driver.write_text("""
+import { spawnSync } from "node:child_process";
+import ext from "./hov-mail-wake.mjs";
+const handlers = new Map(), timers = [];
+let idle = true;
+const sent = [];
+const pi = {
+  on(e, fn) { handlers.set(e, fn); },
+  sendMessage(message, options) { sent.push({ message, options }); },
+  getSessionName() { return "wake-box"; },
+  setSessionName() {},
+  async exec(cmd, args, opts) {
+    const r = spawnSync(cmd, args, { encoding: "utf8", timeout: opts && opts.timeout, env: process.env });
+    return { stdout: r.stdout, stderr: r.stderr, code: r.status, killed: r.signal != null };
+  },
+};
+ext(pi);
+const ctx = {
+  sessionManager: { getSessionId: () => "omp-wake-sid-1" },
+  isIdle: () => idle,
+  setInterval: (fn) => { timers.push(fn); return timers.length; },
+  clearTimer: () => {},
+};
+handlers.get("session_start")({}, ctx);
+for (let i = 1; i <= 13; i++) {
+  const s = spawnSync(process.env.HOV_BIN, ["send", "--as", "coach", "--to", "wake-box", `ping ${i}`], { encoding: "utf8", env: process.env });
+  if (s.status !== 0) throw new Error(s.stderr);
+  await timers[0]();
+}
+const idleSentCount = sent.length;
+// Busy turn must still receive the pending 13th message even though idle wake budget is spent.
+idle = false;
+const busyTurn = await handlers.get("before_agent_start")({}, ctx);
+// Busy poll must also deliver new mail without charging the wake budget.
+const s14 = spawnSync(process.env.HOV_BIN, ["send", "--as", "coach", "--to", "wake-box", "ping 14 busy"], { encoding: "utf8", env: process.env });
+if (s14.status !== 0) throw new Error(s14.stderr);
+await timers[0]();
+process.stdout.write(JSON.stringify({ idleSentCount, totalSent: sent.length, busyTurn }));
+""")
+        env = dict(self.env)
+        env["HOV_BIN"] = str(HOV)
+        env["HOV_AS"] = "wake-box"
+        env["HOV_WAKE_COOLDOWN_S"] = "0"
+        res = subprocess.run([NODE, str(driver)], capture_output=True, text=True, env=env, timeout=60, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        got = json.loads(res.stdout)
+        self.assertEqual(got["idleSentCount"], 12, "wake budget must allow 12 wakes/hour and refuse the 13th")
+        self.assertIsNotNone(got["busyTurn"], "13th message must remain pending and deliver on next active turn")
+        self.assertIn('to="wake-box"', got["busyTurn"]["message"]["content"])
+        self.assertEqual(got["totalSent"], 13, "busy-turn poll must still deliver 14th message despite spent wake budget")
+
 
 if __name__ == "__main__":
     unittest.main()

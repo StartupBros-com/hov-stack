@@ -53,11 +53,11 @@ export default function (pi) {
   let inFlight = false;
   let generation = 0;
   let stopped = false;
+  let busy = false;
   let cancelTimer;
   let dbPath; // the mailbox file, as the last clean poll named it
   let seen; // { sid, sig }: the mailbox as it stood just before this session's last clean poll
   let skipped = 0;
-
   function sessionId(ctx) {
     try {
       return String(ctx?.sessionManager?.getSessionId?.() || FALLBACK_SESSION);
@@ -80,8 +80,9 @@ export default function (pi) {
 
   const message = text => ({ customType: "hov-mail", content: text, display: true, attribution: "agent" });
 
-  async function notify(ctx, event) {
+  async function notify(ctx, event, opts = {}) {
     if (stopped || inFlight || ctx?.agent?.kind === "sub") return;
+    const wake = Boolean(opts?.wake);
     const sid = sessionId(ctx);
     const name = mailName(sid);
     const sig = dbPath && signature(dbPath);
@@ -90,20 +91,21 @@ export default function (pi) {
     inFlight = true;
     const started = generation;
     try {
-      const out = await pi.exec(
-        HOV,
-        ["notify", "--as", name, "--session", sid, "--event", event, "--json"],
-        { timeout: 5000 },
-      );
+      const args = ["notify", "--as", name, "--session", sid, "--event", event, "--json"];
+      if (wake) args.push("--wake");
+      const out = await pi.exec(HOV, args, { timeout: 5000 });
       // A timer's pending exec can outlive a switch or shutdown. Never hand its result to a different run.
       if (stopped || started !== generation || sid !== sessionId(ctx)) return;
       if (!out || out.code !== 0 || out.killed || !out.stdout) return;
       const r = JSON.parse(out.stdout);
       // A clean poll handed this session everything written before `sig` was taken. A path that is new, moved
-      // or missing (an older hov) gates nothing until the next clean poll records it.
+      // or missing (an older hov) gates nothing until the next clean poll records it. Never cache `seen` when
+      // an idle wake was refused or left unread mail pending, so the next turn or post-cooldown poll delivers it.
       const db = typeof r?.db === "string" && r.db ? r.db : undefined;
+      const leftPending = Boolean(r?.wake_blocked) || (wake && !r?.text && Number(r?.count || 0) > 0);
       if (db !== dbPath) [dbPath, seen] = [db, undefined];
-      else if (sig) seen = { sid, sig };
+      else if (sig && !leftPending) seen = { sid, sig };
+      else if (leftPending) seen = undefined;
       if (r && typeof r.text === "string" && r.text) return r.text;
     } catch {
       return; // mail is never worth failing a turn over
@@ -114,6 +116,7 @@ export default function (pi) {
 
   function stop() {
     stopped = true;
+    busy = false;
     generation++;
     seen = undefined; // a new run starts with a real poll
     skipped = 0;
@@ -137,7 +140,8 @@ export default function (pi) {
     if (typeof ctx.setInterval !== "function") return;
     const started = generation;
     const timer = ctx.setInterval(async () => {
-      const text = await notify(ctx, "poll");
+      const idle = typeof ctx?.isIdle === "function" ? Boolean(ctx.isIdle()) : !busy;
+      const text = await notify(ctx, "poll", { wake: idle });
       if (!text || stopped || started !== generation) return;
       try {
         // Aside reaches a busy agent at a step boundary and wakes an idle one. OMP itself preserves
@@ -153,6 +157,8 @@ export default function (pi) {
   pi.on("session_start", start);
   pi.on("session_switch", start);
   pi.on("session_shutdown", stop);
+  pi.on("agent_start", () => { busy = true; });
+  pi.on("agent_end", () => { busy = false; });
   pi.on("before_agent_start", async (_event, ctx) => {
     const text = await notify(ctx, "before_agent_start");
     if (text) return { message: message(text) };

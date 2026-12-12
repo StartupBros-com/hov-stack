@@ -3668,21 +3668,38 @@ def cmd_notify(a: argparse.Namespace) -> int:
     con = db_hook()  # the extension's exec budget is 5 s; a locked database is one stderr line, exit 1
     me = Me(local_host(), name, sid, "--as" if a.as_name else "HOV_AS")
     note_name(con, me)
-    rows = pending_for(con, me, sid)
     text = None
-    if rows:
-        # The printed command names the mailbox: a shell with no Claude Code session id resolves a bare `inbox`
-        # to `shell` and shows nothing. `name` passed ident_error, so it carries no control character or tag.
-        why = f"Bodies are not injected; read them with the hov `inbox` tool or `{hov_cmd()} inbox --as {shlex.quote(name)}`."
-        text, rows = deliver(con, me, sid, a.event, rows, "count", why)
-        text = text or None  # every row claimed by a concurrent notify of this session: nothing new here
+    wake_blocked = False
+    if getattr(a, "wake", False):
+        candidates = wake_candidates(con, me, sid)
+        if candidates:
+            claimed = claim_wake(sid, candidates)
+            if claimed:
+                why = f"Bodies are not injected; read them with the hov `inbox` tool or `{hov_cmd()} inbox --as {shlex.quote(name)}`."
+                text, rows = deliver(con, me, sid, a.event, claimed, "count", why)
+                text = text or None
+            else:
+                wake_blocked = True
+                rows = []
+        else:
+            rows = []
+    else:
+        rows = pending_for(con, me, sid)
+        if rows:
+            # The printed command names the mailbox: a shell with no Claude Code session id resolves a bare `inbox`
+            # to `shell` and shows nothing. `name` passed ident_error, so it carries no control character or tag.
+            why = f"Bodies are not injected; read them with the hov `inbox` tool or `{hov_cmd()} inbox --as {shlex.quote(name)}`."
+            text, rows = deliver(con, me, sid, a.event, rows, "count", why)
+            text = text or None  # every row claimed by a concurrent notify of this session: nothing new here
     if a.json:
-        print(json.dumps({"me": me.addr, "session": sid, "new": len(rows), "count": len(unread_for(con, me)), "text": text,
-                          "db": str(db_path())}))
+        payload = {"me": me.addr, "session": sid, "new": len(rows), "count": len(unread_for(con, me)), "text": text,
+                   "db": str(db_path())}
+        if wake_blocked:
+            payload["wake_blocked"] = True
+        print(json.dumps(payload))
     elif text:
         print(text)
     return 0
-
 
 CODEX_HOOK_EVENT = "codex-prompt"
 CODEX_HOOK_STDIN_CAP = 1_000_000
@@ -4917,6 +4934,8 @@ def build_parser() -> argparse.ArgumentParser:
     n.add_argument("--session", default=os.environ.get("HOV_SESSION_ID") or None, help="the agent's own session id; each message is handed to a session once (default: $HOV_SESSION_ID)")
     n.add_argument("--event", default="notify", help="recorded with the delivery (default: notify)")
     n.add_argument("--json", action="store_true")
+    n.add_argument("--wake", action="store_true",
+                   help="gate delivery through the session's wake budget (used by idle OMP polls); leaves mail pending when refused")
     n.add_argument("--codex-hook", action="store_true",
                    help="run as a Codex UserPromptSubmit hook: the session id comes from the hook's JSON on stdin, the count block or nothing is printed, and the exit is 0 on every failure (see the README)")
     n.add_argument("--agy-hook", action="store_true",
