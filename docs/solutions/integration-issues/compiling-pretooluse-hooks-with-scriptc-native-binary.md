@@ -25,6 +25,7 @@ related_components:
   - "hooks/lib/stdin-read.js"
   - "hooks/lib/shell-words.js"
   - "hooks/lib/permission-rule-overlap.js"
+  - "hooks/lib/heavy-job-headroom.js"
   - "scripts/build-native-hooks.mjs"
   - "scripts/run-native-hook-suites.mjs"
   - "hooks/tests/native-hooks-parity.test.js"
@@ -39,12 +40,17 @@ related_components:
   - "lib/native-targets.js"
   - "scripts/build-native.mjs"
   - "hooks/lib/native-dispatch.sh"
+  - "plugins/wsl-cdp/wsl-cdp"
+  - "plugins/wsl-cdp/wsl-cdp-drive.mjs"
   - "settings.json"
   - "PR #1221 (#1218)"
   - "PR #1227 (#1225)"
   - "PR #1230 (#1228)"
   - "PR #1252 (#1251)"
-  - "issue #1256"
+  - "PR #1258 (#1256)"
+  - "PR #1266 (#1264)"
+  - "PR #1275"
+  - "PR #1293"
 tags:
   - scriptc
   - native-compilation
@@ -127,9 +133,10 @@ The linker failure in row 4 occurs at build time. A clean build does not rule ou
 | 7 | `Set<string>.has(null)` / `Map.has(null)` / `Map.get(null)` / `Set.delete(null)` | Throws `TypeError` at runtime instead of returning `false`/`undefined` | Guard key with `typeof key === 'string'` before `Set`/`Map` lookups when values can be nullish | [scriptc#5316](https://github.com/vercel-labs/scriptc/issues/5316) |
 | 8 | Char-by-char `str += ch` on large (>150 KiB) strings | The original pilot saw quadratic growth in `shellTokens()` and missed the 300 ms `permission-rule-overlap.js` deadline on a 210 KiB word with real rules loaded. The input size is an observation, not a fixed cutoff. | Linear slice + array-join accumulation in `hooks/lib/shell-words.js` and `hooks/lib/permission-rule-overlap.js` (also fixes `O(N^2)` `command.slice(wordStart)` assignment test) | N/A (algorithmic fix; benefits Node too) |
 
-### Two Additional Non-Compiler Traps Caught During Review/Testing
+### Three Additional Non-Compiler Traps Caught During Review/Testing
 - **Truncated piped output:** calling `process.exit(0)` immediately after `process.stdout.write(largePayload)` can discard buffered output. `hov-hooks.js` uses `process.exitCode` so stdout can drain.
 - **Symlinked `HOV_HOOKS_DIR`:** passing the symlink path made `heavy-job-admission.js` look for `scripts/heavy-job-headroom.js` under the config directory instead of the repo. Passing the canonical hooks root matches Node's `__dirname` realpath.
+- **Fast-exit `EPIPE` in test harnesses:** a compiled CLI that exits in ~1–2 ms without reading stdin (for example `hov-hooks gateway-models-refresh --fetch`) can close its read end before Node's `child.stdin.end(stdin)` finishes writing, raising an unhandled `write EPIPE` on the test process. Attach `child.stdin.on('error', () => {})` before writing (`hooks/tests/lib/harness.js`).
 
 ## Measured Results (Linux x86_64 workstation, 25 runs each)
 
@@ -152,17 +159,18 @@ The linker failure in row 4 occurs at build time. A clean build does not rule ou
 ### Scope after Phase 2
 - **Daemon decision:** the external `hov-router` evaluation kept Bun. A startup benchmark alone does not justify a migration. Consider AOT separately only if steady-state CPU or memory profiles justify it.
 - **Shell skips and native routes coexist.** Phase 2 deferred `loop-guard`, `peer-loop-guard`, `settings-guard` and `auto-format`. All four now have routes under `hov-hooks` in `lib/native/targets.json`. Measure calls that reach the program separately from those the shell skips.
+- **Additional folded routes and fourth target (PR #1266):** `heavy-job-headroom`, `gateway-models-refresh`, and `compact-preserve` moved into `hov-hooks`, and `wsl-cdp-drive` joined `lib/native/targets.json` as the fourth managed target. Live deployed measurements on Linux x86_64 (15–20 runs each vs. forced Node, verified via `strace` for 0 Node starts): `heavy-job-admission-run.sh` 82.0 → 39.2 ms (2.1×, 3 → 0 Node starts), `gateway-models-refresh` 19.5 → 2.8 ms (6.9×), `compact-preserve` 20.6 → 2.8 ms (7.3×), and `wsl-cdp text` against `fake-browser.mjs` 75.2 → 14.9 ms (5.1×, 2 → 0 Node starts).
 
 ## Operational Runbook
 
-### Modular Architecture (`lib/native/`, #1251 / #1256)
+### Modular Architecture (`lib/native/`, #1251 / #1256 / #1264)
 - `lib/native/targets.json`: `hov-native.manifest.v1` registry of built-in targets (`hov-hooks`, `hov-statusline`, `papercut-hooks`, `wsl-cdp-drive`), compiler archives and multi-call routes. Run `node scripts/build-native.mjs --list` for the current inventory. External manifests are separate.
-- `lib/native/manifest.js`: manifest validation, plugin-cache root resolution, automatic static CJS/ESM/TS transitive dependency-graph tracing (`traceTargetSources`), and deterministic SHA-256 source hashing.
+- `lib/native/manifest.js`: manifest validation, ordered pluggable `rootStrategies` (`dir:`, `plugin-cache:`, `repo`, extensible via `registerRootStrategy`), deterministic 4-column TSV route serialization (`serializeTargetRoutes`), automatic static CJS/ESM/TS transitive dependency-graph tracing (`traceTargetSources`), and deterministic SHA-256 source hashing.
 - `lib/native/lock.js`: atomic directory locking with stale-PID/TTL recovery and owner-token release safety.
-- `lib/native/store.js`: compiler-agnostic immutable generation publication (`<bin>.current`, `.gen-*`, pre-publish TOCTOU revalidation, pruning) and freshness verification.
+- `lib/native/store.js`: compiler-agnostic immutable generation publication (`<bin>.current`, `.gen-*`, `<genDir>/routes`, atomic `<binDir>/native-dispatch.sh` sync, pre-publish TOCTOU revalidation, pruning) and freshness verification.
 - `lib/native/compilers/`: `CompilerBackend` registry (`index.js`) and `scriptc` adapter (`scriptc.js`), decoupling the store and CLI from any one compiler version or backend.
 - `lib/native/builder.js` + `scripts/build-native.mjs`: idempotent multi-target builder supporting `--manifest <path>` (cross-repo adoption) and `--eval <entry>` (repeatable coverage + dual-run parity + wall-time benchmark).
-- `hooks/lib/native-dispatch.sh`: shared zero-fork POSIX sh primitives (`hov_native_resolve`, `hov_find_node`, `hov_native_exec`).
+- `hooks/lib/native-dispatch.sh`: shared zero-fork POSIX sh primitives (`hov_native_resolve`, `hov_native_route_lookup`, `hov_find_node`, `hov_native_exec`).
 
 ### Build, Rebuild, or Evaluate Locally
 ```sh
