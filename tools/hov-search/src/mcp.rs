@@ -414,7 +414,7 @@ fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "hov_search",
-            "description": "Search past coding-agent sessions (Claude, Codex, Antigravity, Cursor, Pi, Factory, Grok, OpenCode) with Tantivy proximity ranking, file-card BM25F fusion, global search-echo suppression, and optional card-vector hybrid RRF.",
+            "description": "Search past coding-agent sessions (Claude, Codex, Antigravity, Cursor, Pi, OMP, Factory, Grok, OpenCode) with Tantivy proximity ranking, file-card BM25F fusion, global search-echo suppression, and optional card-vector hybrid RRF.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -422,7 +422,7 @@ fn mcp_tool_definitions() -> Value {
                     "limit": { "type": "integer", "default": 10, "description": "Maximum results to return" },
                     "offset": { "type": "integer", "default": 0 },
                     "group_by": { "type": "string", "enum": ["session", "file", "doc"], "default": "session" },
-                    "agent": { "type": "string", "description": "Filter by originating agent (claude, codex, antigravity, cursor, pi, factory, grok, opencode)" },
+                    "agent": { "type": "string", "description": "Filter by originating agent (claude, codex, antigravity, cursor, pi, omp, factory, grok, opencode)" },
                     "workspace": { "type": "string", "description": "Substring filter on session working directory" },
                     "since": { "type": "string", "description": "Lower time bound (YYYY-MM-DD, ISO-8601, 7d, 24h, today, yesterday)" },
                     "until": { "type": "string", "description": "Upper time bound" },

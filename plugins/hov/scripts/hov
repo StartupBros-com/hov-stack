@@ -37,8 +37,10 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TypedDict, TypeVar
@@ -260,8 +262,13 @@ REFUSAL_TEXT = {
     ID_TAKEN: "the receiving host already holds a different message under this message's ID",
 }
 BODY_CAP = 4000
-AGENTS_CMD_DEFAULT = "claude agents --json"
-AGENTS_ALL_CMD_DEFAULT = "claude agents --json --all"
+_HOV_AGENTS_BIN = Path(__file__).resolve().parent / "hov-agents"
+AGENTS_CMD_DEFAULT = (
+    f"{shlex.quote(sys.executable or 'python3')} -I {shlex.quote(str(_HOV_AGENTS_BIN))}"
+    if _HOV_AGENTS_BIN.is_file()
+    else "claude agents --json"
+)
+AGENTS_ALL_CMD_DEFAULT = f"{AGENTS_CMD_DEFAULT} --all"
 LOOKUP_INTERVAL_MS = 30_000
 TAG = "hov-mail"
 
@@ -978,7 +985,7 @@ def identify(con: sqlite3.Connection, as_name: str | None, session_id: str | Non
     env_as = os.environ.get("HOV_AS")
     if env_as:
         return Me(host, env_as, session_id, "HOV_AS")
-    sid = session_id or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    sid = session_id or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("HOV_SESSION_ID")
     if sid:
         name = resolve_session(con, sid, cwd, force, lazy)
         if name and ident_error(name, "name") is None:
@@ -2077,6 +2084,7 @@ def finished_rows(listing: list[dict], live_ids: set, repo: str | None) -> list[
         links = prs.get(sid, [])
         row = {"kind": "finished", "addr": None, "name": title if title and ident_error(title, "name") is None else None,
                "session_id": sid, "send_to": None, "state": "done", "status": None,
+               "harness": r.get("harness") or "claude",
                "cwd": r.get("cwd") if isinstance(r.get("cwd"), str) else None, **finished_location(cwd, branch, r.get("cwd"), seen),
                "last_active": ts, "transcript": str(path) if path else None,
                "pr_links": links[:FINISHED_SHOWN], "pr_links_total": len(links), "deliverables_written": None, "deliverables_read": None, "unread": None}
@@ -2142,6 +2150,7 @@ def ls_rows(con: sqlite3.Connection, repo: str | None = None, finished: bool = F
         # those a `status`, and Claude Code's peer list shows no others. None otherwise (not running, or a title the
         # identity rules refuse); `hov send` to the row's addr still leaves mail for it.
         row = {"kind": "session", "session_id": r.get("sessionId"), "send_to": title if titled and r.get("status") else None,
+               "harness": r.get("harness") or "claude",
                "state": r.get("state"), "status": r.get("status"), "cwd": r.get("cwd"), **session_location(r.get("cwd"), sid)}
         if repo is not None and not in_repo(row, repo):
             continue
@@ -3145,6 +3154,102 @@ def claude_cmd() -> list[str]:
         return []
 
 
+
+def hov_omp_cmd() -> list[str]:
+    """The `hov-omp` command line for omp restarts and bounded launches, or [] when unavailable."""
+    raw = os.environ.get("HOV_OMP_CMD")
+    if raw is not None:
+        try:
+            return shlex.split(raw)
+        except ValueError:
+            return []
+    local_bin = Path.home() / ".local" / "bin" / "hov-omp"
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return [str(local_bin)]
+    found = shutil.which("hov-omp")
+    return [found] if found else []
+
+
+OUTCOME_LINE_RE = re.compile(r"^\s*(result|needs input|failed):\s*(.+?)\s*$", re.IGNORECASE)
+
+
+def extract_outcome_line(text: str) -> str | None:
+    found = None
+    for line in (text or "").splitlines():
+        m = OUTCOME_LINE_RE.match(line)
+        if m:
+            found = f"{m.group(1).lower()}: {m.group(2).strip()}"
+    return found
+
+
+def omp_stop_verdict_path(session_id: str) -> Path:
+    override = os.environ.get("HOV_OMP_STOP_VERDICT_DIR")
+    if override:
+        base = Path(override)
+    else:
+        xdg = os.environ.get("XDG_STATE_HOME", "")
+        root = Path(xdg) if xdg.startswith("/") else Path.home() / ".local" / "state"
+        base = root / "hov" / "omp-stop-verdicts"
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(session_id or "unknown"))
+    return base / f"{safe}.json"
+
+
+def wait_omp_stop_verdict(session_id: str, deadline: float, null_pid_grace_s: float = 10.0) -> dict | None:
+    """Read an omp session's Stop verdict file, waiting while `decision == 'pending'` across PID handoff and worker lifetime."""
+    vpath = omp_stop_verdict_path(session_id)
+    null_since: float | None = None
+    parse_retries = 0
+    while True:
+        try:
+            raw = vpath.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            parse_retries += 1
+            if parse_retries >= 3 or time.monotonic() >= deadline:
+                return None
+            time.sleep(0.02)
+            continue
+        parse_retries = 0
+        if not isinstance(data, dict):
+            return None
+        if data.get("decision") != "pending":
+            return data
+        now = time.monotonic()
+        if now >= deadline:
+            return {"decision": "timeout", "reason": "Stop verification timed out"}
+        wpid = data.get("workerPid")
+        if wpid is None:
+            if null_since is None:
+                null_since = now
+            if now - null_since >= null_pid_grace_s:
+                return None
+            time.sleep(min(0.05, max(0.01, deadline - now)))
+            continue
+        null_since = None
+        alive = False
+        if isinstance(wpid, int) and not isinstance(wpid, bool) and wpid > 0:
+            try:
+                os.kill(wpid, 0)
+                alive = True
+            except PermissionError:
+                alive = True
+            except OSError:
+                alive = False
+        if not alive:
+            # Worker may have written its final verdict and exited between read and os.kill.
+            try:
+                final = json.loads(vpath.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            if isinstance(final, dict) and final.get("decision") != "pending":
+                return final
+            return None
+        time.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
+
+
 def installed_claude() -> tuple[int, ...] | None:
     """The version `claude --version` prints, or None."""
     cmd = claude_cmd()
@@ -3225,13 +3330,19 @@ def restart_prompt() -> str:
 def restart_session(r: dict, mids: list[str]) -> tuple[bool, str]:
     """Restart finished session `r` to read messages `mids`: (restarted, what happened, as a clause for a note)."""
     sid, cwd = r["sessionId"], r["cwd"]
-    cmd = claude_cmd()
-    if not cmd:
-        return False, "no Claude Code command to restart it with"
-    version = installed_claude()
-    if version is None or version < RESTART_MIN_CLAUDE:
-        have = ".".join(map(str, version)) if version else "of an unknown version"
-        return False, f"Claude Code {have} is not known to continue a session in place (needs {'.'.join(map(str, RESTART_MIN_CLAUDE))})"
+    is_omp = (r.get("harness") or "claude") == "omp"
+    if is_omp:
+        cmd = hov_omp_cmd()
+        if not cmd:
+            return False, "no hov-omp command to restart it with"
+    else:
+        cmd = claude_cmd()
+        if not cmd:
+            return False, "no Claude Code command to restart it with"
+        version = installed_claude()
+        if version is None or version < RESTART_MIN_CLAUDE:
+            have = ".".join(map(str, version)) if version else "of an unknown version"
+            return False, f"Claude Code {have} is not known to continue a session in place (needs {'.'.join(map(str, RESTART_MIN_CLAUDE))})"
     con = db_hook()
     try:
         verdict, ms = wake_budget(con, sid, now_ms())
@@ -3241,10 +3352,36 @@ def restart_session(r: dict, mids: list[str]) -> tuple[bool, str]:
         return False, f"it was woken or restarted a moment ago (the next is allowed in {max(1, round(ms / 1000))} s)"
     if verdict == "spent":
         return False, "its hourly or daily wake limit is used up"
-    # SAFETY: the budget is charged, and these messages recorded as woken for, before Claude Code is run. A restart
+    # SAFETY: the budget is charged, and these messages recorded as woken for, before the harness is run. A restart
     # that then fails has still spent one, so a sender in a loop cannot retry its way past the caps.
     if not claim_wake(sid, [{"id": m} for m in mids]):
         return False, "another sender is restarting it"
+    if is_omp:
+        omp_args = [*cmd]
+        title = r.get("name")
+        if isinstance(title, str) and title and ident_error(title, "name") is None:
+            omp_args += ["--as", title]
+        omp_args += ["--session-id", sid, "-p", restart_prompt()]
+        try:
+            res = subprocess.run(
+                omp_args,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=RESTART_TIMEOUT_S,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"restart-omp-failed session={sid} error={type(e).__name__}")
+            return False, f"the omp restart did not run ({type(e).__name__})"
+        if res.returncode == 0:
+            log(f"restart-omp session={sid} n={len(mids)} ids={','.join(mids)}")
+            return True, ""
+        said = shown(((res.stderr or res.stdout or "").strip().splitlines() or [""])[0], 200)
+        log(f"restart-omp-failed session={sid} rc={res.returncode}")
+        return False, f"omp refused (exit {res.returncode}: {said})"
     try:
         res = subprocess.run([*cmd, "--bg", "--resume", sid, restart_prompt()], cwd=cwd, stdin=subprocess.DEVNULL,
                              capture_output=True, text=True, errors="replace", timeout=RESTART_TIMEOUT_S, check=False)
@@ -3531,21 +3668,38 @@ def cmd_notify(a: argparse.Namespace) -> int:
     con = db_hook()  # the extension's exec budget is 5 s; a locked database is one stderr line, exit 1
     me = Me(local_host(), name, sid, "--as" if a.as_name else "HOV_AS")
     note_name(con, me)
-    rows = pending_for(con, me, sid)
     text = None
-    if rows:
-        # The printed command names the mailbox: a shell with no Claude Code session id resolves a bare `inbox`
-        # to `shell` and shows nothing. `name` passed ident_error, so it carries no control character or tag.
-        why = f"Bodies are not injected; read them with the hov `inbox` tool or `{hov_cmd()} inbox --as {shlex.quote(name)}`."
-        text, rows = deliver(con, me, sid, a.event, rows, "count", why)
-        text = text or None  # every row claimed by a concurrent notify of this session: nothing new here
+    wake_blocked = False
+    if getattr(a, "wake", False):
+        candidates = wake_candidates(con, me, sid)
+        if candidates:
+            claimed = claim_wake(sid, candidates)
+            if claimed:
+                why = f"Bodies are not injected; read them with the hov `inbox` tool or `{hov_cmd()} inbox --as {shlex.quote(name)}`."
+                text, rows = deliver(con, me, sid, a.event, claimed, "count", why)
+                text = text or None
+            else:
+                wake_blocked = True
+                rows = []
+        else:
+            rows = []
+    else:
+        rows = pending_for(con, me, sid)
+        if rows:
+            # The printed command names the mailbox: a shell with no Claude Code session id resolves a bare `inbox`
+            # to `shell` and shows nothing. `name` passed ident_error, so it carries no control character or tag.
+            why = f"Bodies are not injected; read them with the hov `inbox` tool or `{hov_cmd()} inbox --as {shlex.quote(name)}`."
+            text, rows = deliver(con, me, sid, a.event, rows, "count", why)
+            text = text or None  # every row claimed by a concurrent notify of this session: nothing new here
     if a.json:
-        print(json.dumps({"me": me.addr, "session": sid, "new": len(rows), "count": len(unread_for(con, me)), "text": text,
-                          "db": str(db_path())}))
+        payload = {"me": me.addr, "session": sid, "new": len(rows), "count": len(unread_for(con, me)), "text": text,
+                   "db": str(db_path())}
+        if wake_blocked:
+            payload["wake_blocked"] = True
+        print(json.dumps(payload))
     elif text:
         print(text)
     return 0
-
 
 CODEX_HOOK_EVENT = "codex-prompt"
 CODEX_HOOK_STDIN_CAP = 1_000_000
@@ -4780,6 +4934,8 @@ def build_parser() -> argparse.ArgumentParser:
     n.add_argument("--session", default=os.environ.get("HOV_SESSION_ID") or None, help="the agent's own session id; each message is handed to a session once (default: $HOV_SESSION_ID)")
     n.add_argument("--event", default="notify", help="recorded with the delivery (default: notify)")
     n.add_argument("--json", action="store_true")
+    n.add_argument("--wake", action="store_true",
+                   help="gate delivery through the session's wake budget (used by idle OMP polls); leaves mail pending when refused")
     n.add_argument("--codex-hook", action="store_true",
                    help="run as a Codex UserPromptSubmit hook: the session id comes from the hook's JSON on stdin, the count block or nothing is printed, and the exit is 0 on every failure (see the README)")
     n.add_argument("--agy-hook", action="store_true",
@@ -4795,6 +4951,17 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--json", action="store_true")
     w.set_defaults(fn=cmd_whoami)
 
+    ln = sub.add_parser("launch", help="run a bounded background job on Claude Code or OMP and report its outcome line")
+    ln.add_argument("--harness", choices=("claude", "omp"), default="claude", help="harness to run the job on (default: claude)")
+    ln.add_argument("--model", default=None, help="model or lane id to pass to the harness (e.g. google-ai-ultra/gemini-4-neon)")
+    ln.add_argument("--as", dest="as_name", default=None, help="mail name for the launched session")
+    ln.add_argument("--cwd", default=None, help="working directory for the launched job (default: current directory)")
+    ln.add_argument("--timeout", type=float, default=600.0, help="wall-clock limit in seconds (default: 600)")
+    ln.add_argument("--mode", choices=("print", "rpc"), default="print", help="omp launch mode: print (-p) or rpc (--mode rpc)")
+    ln.add_argument("--session-id", dest="session_id", default=None, help="explicit lowercase UUID session id")
+    ln.add_argument("--json", action="store_true", help="print structured JSON result")
+    ln.add_argument("prompt", help="task prompt for the bounded job")
+    ln.set_defaults(fn=cmd_launch)
     h = sub.add_parser("hook", help="Claude Code hook entry point (reads hook JSON on stdin)")
     h.add_argument("event", choices=("SessionStart", "UserPromptSubmit", "PostToolUse"))
     h.set_defaults(fn=cmd_hook)
@@ -4802,6 +4969,373 @@ def build_parser() -> argparse.ArgumentParser:
     k = sub.add_parser("wake", help="Claude Code Stop hook: wait while the session is idle and wake it for direct mail")
     k.set_defaults(fn=cmd_wake)
     return p
+
+
+def _run_bounded(cmd: list[str], cwd: str, env: dict[str, str], timeout_s: float) -> tuple[int, str, str, bool]:
+    """Run `cmd` with a hard wall-clock timeout, killing its process group on timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=max(0.1, timeout_s))
+        return proc.returncode, out or "", err or "", False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            proc.terminate()
+        try:
+            out, err = proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            out, err = proc.communicate()
+        return 124, out or "", err or "", True
+
+
+def _extract_rpc_assistant_text(frame: dict) -> str:
+    """Extract assistant text from an omp RPC `message_end` or `agent_end` frame."""
+    def msg_text(msg: object) -> str:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            return ""
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: list[str] = []
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+            return "\n".join(parts)
+        return ""
+
+    ftype = frame.get("type")
+    if ftype == "message_end":
+        return msg_text(frame.get("message"))
+    if ftype == "agent_end":
+        msgs = frame.get("messages")
+        if isinstance(msgs, list):
+            for msg in reversed(msgs):
+                text = msg_text(msg)
+                if text.strip():
+                    return text
+    return ""
+
+
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate and if needed SIGKILL a process started in its own session."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _run_bounded_rpc(
+    cmd: list[str],
+    prompt_text: str,
+    cwd: str,
+    env: dict[str, str],
+    deadline: float,
+    outcome_file: Path,
+) -> tuple[int, str, str, bool]:
+    """Run `omp --mode rpc` keeping stdin open across idle mail wakes until a terminal outcome or deadline."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    err_chunks: list[bytes] = []
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        try:
+            err_chunks.append(proc.stderr.read())
+        except OSError:
+            pass
+
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_err.start()
+
+    prompt_sent = False
+    closing = False
+    timed_out = False
+    last_assistant = ""
+    terminal_outcome: str | None = None
+    stdout_fd = proc.stdout.fileno()
+    buf = bytearray()
+
+    def close_stdin() -> None:
+        nonlocal closing
+        if closing:
+            return
+        closing = True
+        try:
+            assert proc.stdin is not None
+            proc.stdin.close()
+        except OSError:
+            pass
+
+    def send_prompt() -> None:
+        nonlocal prompt_sent
+        if prompt_sent or closing:
+            return
+        prompt_sent = True
+        try:
+            assert proc.stdin is not None
+            payload = (json.dumps({"id": "hov-launch-1", "type": "prompt", "message": prompt_text}) + "\n").encode("utf-8")
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+        except OSError:
+            pass
+
+    def check_outcome_file() -> str | None:
+        if outcome_file.is_file():
+            try:
+                return extract_outcome_line(outcome_file.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                return None
+        return None
+
+    def handle_line(raw_line: bytes) -> None:
+        nonlocal last_assistant, terminal_outcome
+        line_s = raw_line.decode("utf-8", errors="replace").strip()
+        if not line_s:
+            return
+        try:
+            frame = json.loads(line_s)
+        except ValueError:
+            return
+        if not isinstance(frame, dict):
+            return
+        ftype = frame.get("type")
+        if ftype == "ready":
+            send_prompt()
+            return
+        text = _extract_rpc_assistant_text(frame)
+        if text.strip():
+            last_assistant = text
+        if ftype in ("agent_end", "session_settled", "prompt_result"):
+            found = check_outcome_file() or extract_outcome_line(last_assistant)
+            if found:
+                terminal_outcome = found
+                close_stdin()
+
+    try:
+        eof = False
+        while not eof:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                break
+            ready_r, _, _ = select.select([stdout_fd], [], [], min(0.2, rem))
+            if not ready_r:
+                if not closing:
+                    file_outcome = check_outcome_file()
+                    if file_outcome:
+                        terminal_outcome = file_outcome
+                        close_stdin()
+                if proc.poll() is not None:
+                    break
+                continue
+            chunk = os.read(stdout_fd, 65536)
+            if not chunk:
+                eof = True
+                if buf:
+                    handle_line(bytes(buf))
+                    buf.clear()
+                break
+            buf.extend(chunk)
+            while True:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    break
+                raw_line = bytes(buf[:nl])
+                del buf[:nl + 1]
+                handle_line(raw_line)
+        stderr_text = b"".join(err_chunks).decode("utf-8", errors="replace")
+        if timed_out:
+            close_stdin()
+            _kill_process_group(proc)
+            t_err.join(timeout=1)
+            stderr_text = b"".join(err_chunks).decode("utf-8", errors="replace")
+            return 124, terminal_outcome or last_assistant, stderr_text, True
+        rem = max(0.2, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=rem)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            t_err.join(timeout=1)
+            stderr_text = b"".join(err_chunks).decode("utf-8", errors="replace")
+            return 124, terminal_outcome or last_assistant, stderr_text, True
+        t_err.join(timeout=1)
+        stderr_text = b"".join(err_chunks).decode("utf-8", errors="replace")
+        return proc.returncode or 0, terminal_outcome or last_assistant, stderr_text, False
+    finally:
+        close_stdin()
+        if proc.poll() is None:
+            _kill_process_group(proc)
+
+def cmd_launch(a: argparse.Namespace) -> int:
+    """Run a bounded job on `claude` or `omp` under HOV_JOB=1 and report its outcome line (plan U12)."""
+    cwd = a.cwd or os.getcwd()
+    if not os.path.isdir(cwd):
+        print(f"hov launch: directory does not exist: {cwd}", file=sys.stderr)
+        return 2
+    timeout_s = max(0.5, float(a.timeout))
+    deadline = time.monotonic() + timeout_s
+    sid = a.session_id or str(uuid.uuid4())
+    env = dict(os.environ)
+    env["HOV_JOB"] = "1"
+    env["HOV_SESSION_ID"] = sid
+    if a.as_name:
+        env["HOV_AS"] = a.as_name
+
+    if a.harness == "omp":
+        base_cmd = hov_omp_cmd()
+        if not base_cmd:
+            outcome = "failed: hov-omp not found"
+            if a.json:
+                print(json.dumps({"outcome": outcome, "harness": "omp", "session_id": sid, "restarted": False, "rc": 127}))
+            else:
+                print(outcome)
+            return 1
+        def build_omp_cmd(prompt_text: str) -> list[str]:
+            c = [*base_cmd]
+            if a.as_name:
+                c += ["--as", a.as_name]
+            if a.model:
+                c += ["--model", a.model]
+            c += ["--session-id", sid]
+            if a.mode == "rpc":
+                c += ["--mode", "rpc", "--no-ui"]
+            else:
+                c += ["-p", prompt_text]
+            return c
+
+        with tempfile.TemporaryDirectory(prefix="hov-launch-") as tdir:
+            outcome_file = Path(tdir) / "outcome.txt"
+            env["HOV_JOB_OUTCOME_FILE"] = str(outcome_file)
+
+            def read_outcome(stdout: str) -> str | None:
+                if outcome_file.is_file():
+                    got = extract_outcome_line(outcome_file.read_text(encoding="utf-8", errors="replace"))
+                    if got:
+                        return got
+                return extract_outcome_line(stdout)
+
+            restarted = False
+            outcome: str | None = None
+            prompt_text = a.prompt
+            rc = 0
+            vpath = omp_stop_verdict_path(sid)
+
+            for attempt in range(2):
+                if attempt > 0:
+                    if time.monotonic() >= deadline:
+                        outcome = "failed: timed out"
+                        break
+                    try:
+                        outcome_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    try:
+                        vpath.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if a.mode == "rpc":
+                    rc, out, _err, timed_out = _run_bounded_rpc(
+                        build_omp_cmd(prompt_text),
+                        prompt_text,
+                        cwd,
+                        env,
+                        deadline,
+                        outcome_file,
+                    )
+                else:
+                    rc, out, _err, timed_out = _run_bounded(
+                        build_omp_cmd(prompt_text),
+                        cwd,
+                        env,
+                        deadline - time.monotonic(),
+                    )
+                if timed_out:
+                    outcome = "failed: timed out"
+                    break
+                verdict = wait_omp_stop_verdict(sid, deadline)
+                if verdict and verdict.get("decision") == "timeout":
+                    outcome = "failed: timed out"
+                    break
+                if verdict and verdict.get("decision") == "block":
+                    reason = str(verdict.get("reason") or "Stop hook blocked completion").strip()
+                    if attempt == 0:
+                        restarted = True
+                        prompt_text = f"A Stop verification check blocked completion: {reason}\nFix the issue and end with a literal `result:`, `needs input:`, or `failed:` line."
+                        continue
+                    outcome = f"failed: {reason}"
+                    break
+                got = read_outcome(out)
+                if got is not None:
+                    outcome = got
+                    break
+                if attempt == 0:
+                    prompt_text = "Your previous reply had no literal `result:`, `needs input:`, or `failed:` line. Emit one now."
+                    continue
+                outcome = "failed: missing result line"
+                break
+            assert outcome is not None
+            if a.json:
+                print(json.dumps({"outcome": outcome, "harness": "omp", "session_id": sid, "model": a.model, "restarted": restarted, "rc": rc}))
+            else:
+                print(outcome)
+            return 0 if outcome.startswith(("result:", "needs input:")) else 1
+
+    # Claude Code bounded launch
+    base_cmd = claude_cmd() or [CLAUDE_CMD_DEFAULT]
+    c = [*base_cmd, "-p", a.prompt]
+    if a.model:
+        c += ["--model", a.model]
+    rc, out, err, timed_out = _run_bounded(c, cwd, env, deadline - time.monotonic())
+    if timed_out:
+        outcome = "failed: timed out"
+    else:
+        outcome = extract_outcome_line(out) or (f"failed: exit {rc}" if rc != 0 else "failed: missing result line")
+    if a.json:
+        print(json.dumps({"outcome": outcome, "harness": "claude", "session_id": sid, "model": a.model, "restarted": False, "rc": rc}))
+    else:
+        print(outcome)
+    return 0 if outcome.startswith(("result:", "needs input:")) else 1
 
 
 MIN_PYTHON = (3, 9)

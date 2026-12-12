@@ -608,6 +608,8 @@ class HovCase(HovFixture):
         spec = importlib.util.spec_from_loader(name, SourceFileLoader(name, str(HOV)))
         mod = importlib.util.module_from_spec(spec)
         saved = dict(os.environ)
+        for key in ("HOV_AS", "HOV_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+            os.environ.pop(key, None)
         os.environ.update(self.env)
         try:
             spec.loader.exec_module(mod)
