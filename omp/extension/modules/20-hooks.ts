@@ -54,7 +54,7 @@ function dedupeHooks(entries, matchValue) {
 
 function safeLoad(eventName, opts) {
   try {
-    return loadEventHooks(eventName, opts);
+    return loadEventHooks(eventName, { ...opts, requireProjectTrust: true });
   } catch {
     return [];
   }
@@ -146,12 +146,12 @@ export async function handleUserPromptSubmit(promptText, ctx, { env = process.en
 }
 
 /** Run SessionStart hooks (skipping Claude-only hooks); returns combined advisory text or "". */
-export async function handleSessionStart(ctx, { env = process.env } = {}) {
+export async function handleSessionStart(ctx, { env = process.env, source = "startup" } = {}) {
   const cwd = (ctx && ctx.cwd) || process.cwd();
   const { sessionId, transcriptPath, sub } = sessionInfo(ctx, env);
   if (sub) return "";
 
-  const entries = dedupeHooks(safeLoad("SessionStart", { cwd, env })).filter(entry => {
+  const entries = dedupeHooks(safeLoad("SessionStart", { cwd, env }), source).filter(entry => {
     const cmd = typeof entry.hook.command === "string" ? entry.hook.command : "";
     return !CLAUDE_ONLY_SESSION_START.test(cmd);
   });
@@ -159,7 +159,7 @@ export async function handleSessionStart(ctx, { env = process.env } = {}) {
 
   const payload = {
     hook_event_name: "SessionStart",
-    source: "startup",
+    source,
     cwd,
     session_id: sessionId,
     transcript_path: transcriptPath,
@@ -178,12 +178,13 @@ export async function handleSessionStart(ctx, { env = process.env } = {}) {
 export async function handleCompacting(event, ctx, { env = process.env } = {}) {
   const cwd = (ctx && ctx.cwd) || process.cwd();
   const { sessionId, transcriptPath } = sessionInfo(ctx, env);
-  const entries = dedupeHooks(safeLoad("PreCompact", { cwd, env }));
+  const trigger = (event && event.trigger) || "auto";
+  const entries = dedupeHooks(safeLoad("PreCompact", { cwd, env }), trigger);
   if (entries.length === 0) return undefined;
 
   const payload = {
     hook_event_name: "PreCompact",
-    trigger: (event && event.trigger) || "auto",
+    trigger,
     custom_instructions: (event && event.customInstructions) || "",
     cwd,
     session_id: (event && event.sessionId) || sessionId,

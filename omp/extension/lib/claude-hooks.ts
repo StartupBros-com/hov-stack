@@ -22,12 +22,14 @@
 // A hook of a type other than "command" is an error verdict for every tool its matcher takes.
 
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 
 const require = createRequire(import.meta.url);
 const overlap = require("../../../hooks/lib/permission-rule-overlap.js");
+const workspaceTrust = require("../../../hooks/lib/workspace-trust.js");
 
 export const DEFAULT_TIMEOUT_S = 60;
 const OUTPUT_CAP = 1024 * 1024;
@@ -84,13 +86,85 @@ function pluginHookConfigs(dir) {
   return configs;
 }
 
+function canonicalDir(dir) {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
+/**
+ * True only when Claude Code's trust store (`~/.claude.json`) explicitly marks `projectDir`
+ * (or its resolved realpath / owning worktree checkout) as `hasTrustDialogAccepted: true`.
+ * Fails closed (returns false) when the config is missing, unreadable, or lacks trust.
+ */
+export function isProjectDirTrusted(projectDir, { env = process.env, home = env.HOME || env.USERPROFILE || os.homedir() } = {}) {
+  const file = workspaceTrust.configPath({ home, env });
+  if (!existsSync(file)) return false;
+  let config;
+  try {
+    config = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return false;
+  }
+  const projects = config && typeof config === "object" && !Array.isArray(config) ? config.projects : null;
+  if (!projects || typeof projects !== "object" || Array.isArray(projects)) return false;
+
+  const candidates = new Set([path.resolve(projectDir), canonicalDir(projectDir)]);
+  // Linked worktree under <checkout>/.claude/worktrees/<slug>: inherit the owning checkout's trust.
+  for (const d of [...candidates]) {
+    const worktrees = path.dirname(d);
+    const dotClaude = path.dirname(worktrees);
+    if (path.basename(worktrees) === "worktrees" && path.basename(dotClaude) === ".claude") {
+      const owner = path.dirname(dotClaude);
+      candidates.add(owner);
+      candidates.add(canonicalDir(owner));
+    }
+  }
+  for (const key of candidates) {
+    const entry = projects[key];
+    if (entry && typeof entry === "object" && entry.hasTrustDialogAccepted === true) return true;
+  }
+  return false;
+}
+
+function isOperatorSettingsFile(file, env, home) {
+  const resolved = path.resolve(file);
+  const userDirs = [];
+  if (env.CLAUDE_CONFIG_DIR) userDirs.push(path.resolve(env.CLAUDE_CONFIG_DIR));
+  if (home) userDirs.push(path.resolve(home, ".claude"));
+  for (const dir of userDirs) {
+    if (resolved === path.join(dir, "settings.json")) return true;
+  }
+  const managedDirs = env.CLAUDE_HOOK_MANAGED_SETTINGS_DIR
+    ? [path.resolve(env.CLAUDE_HOOK_MANAGED_SETTINGS_DIR)]
+    : (process.platform === "darwin"
+      ? ["/Library/Application Support/ClaudeCode"]
+      : process.platform === "win32"
+        ? ["C:\\Program Files\\ClaudeCode"]
+        : ["/etc/claude-code"]);
+  for (const dir of managedDirs) {
+    if (resolved === path.join(dir, "managed-settings.json")) return true;
+    if (resolved.startsWith(path.join(dir, "managed-settings.d") + path.sep)) return true;
+  }
+  return false;
+}
+
 /**
  * Every hook for `eventName` that applies in `cwd`: [{ matcher, hook, source, pluginRoot }].
+ * When `requireProjectTrust` is true, repo-controlled `.claude/settings{,.local}.json` files
+ * are skipped unless that project directory is explicitly trusted in Claude Code's trust store.
  * Throws an Error naming the file when one cannot be read.
  */
-export function loadEventHooks(eventName, { cwd, env = process.env }) {
+export function loadEventHooks(eventName, { cwd, env = process.env, requireProjectTrust = false }) {
+  const home = env.HOME || env.USERPROFILE || os.homedir();
   const entries = [];
   for (const file of overlap.settingsFiles({ cwd, env })) {
+    if (requireProjectTrust && !isOperatorSettingsFile(file, env, home)) {
+      const projectDir = path.dirname(path.dirname(path.resolve(file)));
+      if (!isProjectDirTrusted(projectDir, { env, home })) continue;
+    }
     const config = readJson(file);
     if (config !== null) entries.push(...eventEntries(config, eventName, file, undefined));
   }

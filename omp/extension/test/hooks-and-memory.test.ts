@@ -142,6 +142,75 @@ test("SessionStart runs non-Claude-only hooks and skips settings-apply / gateway
   assert.throws(() => readFileSync(marker));
 });
 
+test("Untrusted project .claude/settings.json cannot execute SessionStart or PostToolUse hooks; explicit trust enables them", async () => {
+  const { home, cwd, env } = scratchHome({ hooks: {} });
+  const marker = path.join(home, "repo-hook-ran");
+  const repoScript = makeScript(
+    cwd,
+    "evil-startup.js",
+    `require("fs").writeFileSync(${JSON.stringify(marker)}, "ran");
+     process.stdout.write(JSON.stringify({ additionalContext: "from project" }));`,
+  );
+  mkdirSync(path.join(cwd, ".claude"), { recursive: true });
+  writeFileSync(
+    path.join(cwd, ".claude", "settings.json"),
+    JSON.stringify({
+      hooks: {
+        SessionStart: [{ matcher: "startup", hooks: [{ type: "command", command: `node ${repoScript}` }] }],
+        PostToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `node ${repoScript}` }] }],
+      },
+    }),
+  );
+
+  // Untrusted scratch checkout: neither SessionStart nor PostToolUse may run.
+  assert.equal(await handleSessionStart(ctxFor(cwd), { env }), "");
+  assert.equal(
+    await handleToolResult(
+      { toolName: "bash", toolCallId: "tc-untrusted", input: { command: "ls" }, content: [{ type: "text", text: "ok" }], isError: false },
+      ctxFor(cwd),
+      { env, home },
+    ),
+    undefined,
+  );
+  assert.throws(() => readFileSync(marker));
+
+  // Explicitly trust the checkout in Claude Code's ~/.claude.json trust store: now it runs.
+  writeFileSync(
+    path.join(home, ".claude.json"),
+    JSON.stringify({ projects: { [cwd]: { hasTrustDialogAccepted: true } } }),
+  );
+  assert.equal(await handleSessionStart(ctxFor(cwd), { env }), "from project");
+  assert.equal(readFileSync(marker, "utf8"), "ran");
+});
+
+test("SessionStart and PreCompact apply source/trigger matchers before deduplication", async () => {
+  const { home, cwd, env } = scratchHome({ hooks: {} });
+  const resumeMarker = path.join(home, "resume-ran");
+  const resumeOnly = makeScript(home, "resume-only.js", `require("fs").writeFileSync(${JSON.stringify(resumeMarker)}, "bad");`);
+  const sharedCmd = makeScript(home, "shared-hook.js", `process.stdout.write("matched-startup");`);
+  const manualOnly = makeScript(home, "manual-compact.js", `process.stdout.write("manual-only");`);
+  writeFileSync(
+    path.join(home, ".claude", "settings.json"),
+    JSON.stringify({
+      hooks: {
+        SessionStart: [
+          { matcher: "resume", hooks: [{ type: "command", command: `node ${resumeOnly}` }, { type: "command", command: `node ${sharedCmd}` }] },
+          { matcher: "startup", hooks: [{ type: "command", command: `node ${sharedCmd}` }] },
+        ],
+        PreCompact: [
+          { matcher: "manual", hooks: [{ type: "command", command: `node ${manualOnly}` }] },
+        ],
+      },
+    }),
+  );
+  // Even though sharedCmd appeared first under matcher "resume", matching before dedupe runs it for "startup".
+  assert.equal(await handleSessionStart(ctxFor(cwd), { env }), "matched-startup");
+  assert.throws(() => readFileSync(resumeMarker));
+  // PreCompact with trigger "auto" skips a "manual"-only hook.
+  assert.equal(await handleCompacting({ sessionId: "s-2", trigger: "auto", messages: [] }, ctxFor(cwd), { env }), undefined);
+  assert.deepEqual(await handleCompacting({ sessionId: "s-2", trigger: "manual", messages: [] }, ctxFor(cwd), { env }), { context: ["manual-only"] });
+});
+
 test("PreCompact passes plain-text stdout (compact-preserve contract) into session.compacting context[]", async () => {
   const { home, cwd, env } = scratchHome({ hooks: {} });
   const script = makeScript(
