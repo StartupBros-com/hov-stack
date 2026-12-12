@@ -15,7 +15,7 @@ noop() {
 # Claude Code owns verification in adapter runs. Drain even a large Stop payload
 # before replying so the caller doesn't get a broken pipe while writing it.
 if [ "${HOV_AGY_ADAPTER:-}" = 1 ]; then
-  cat >/dev/null
+  command -p cat >/dev/null
   noop
 fi
 
