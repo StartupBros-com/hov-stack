@@ -126,14 +126,17 @@ test('agy-verify-on-stop drains adapter input without starting Node; only exact 
       CLAUDE_VERIFY_ON_STOP: '1', HOV_AGY_ADAPTER: '1',
     };
     const payload = { cwd: dir, terminationReason: 'NO_TOOL_CALL', fullyIdle: true };
-    const result = spawnSync('/bin/sh', [VERIFY_STOP_SH], {
-      input: JSON.stringify({ ...payload, padding: 'x'.repeat(512 * 1024) }),
-      env: { ...process.env, ...env }, encoding: 'utf8', timeout: 15000,
-    });
-    assert.ifError(result.error);
-    assert.strictEqual(result.status, 0);
-    assert.strictEqual(result.stderr, '');
-    assert.strictEqual(result.stdout, '{}\n');
+    const input = JSON.stringify({ ...payload, padding: 'x'.repeat(512 * 1024) });
+    // The adapter can supply a minimal PATH containing Node but no utilities.
+    for (const PATH of [env.PATH, dir]) {
+      const result = spawnSync('/bin/sh', [VERIFY_STOP_SH], {
+        input, env: { ...process.env, ...env, PATH }, encoding: 'utf8', timeout: 15000,
+      });
+      assert.ifError(result.error);
+      assert.strictEqual(result.status, 0);
+      assert.strictEqual(result.stderr, '');
+      assert.strictEqual(result.stdout, '{}\n');
+    }
     assert.ok(!fs.existsSync(canary));
     assert.ok(!fs.existsSync(launches), 'adapter Stop must not start Node');
 
