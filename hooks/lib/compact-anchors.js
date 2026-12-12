@@ -208,7 +208,6 @@ function normalizePath(rawPath, cwd) {
   const cleaned = sanitizeInline(rawPath);
   if (!cleaned || cleaned.length > 512) return { path: '', inCwd: false };
   if (!cleaned.includes('/') && !cleaned.includes('\\')) return { path: '', inCwd: false };
-  if (cleaned.startsWith('/tmp/') || cleaned.startsWith('/var/tmp/')) return { path: '', inCwd: false };
   if (/\/\.claude\/jobs\/[^/]+\/tmp\//.test(cleaned)) return { path: '', inCwd: false };
   if (/\/\.claude\/plugins\/cache\//.test(cleaned)) return { path: '', inCwd: false };
   let rel = cleaned;
@@ -216,6 +215,8 @@ function normalizePath(rawPath, cwd) {
   if (cwd && (cleaned === cwd || cleaned.startsWith(cwd + path.sep))) {
     rel = cleaned.slice(cwd.length + 1);
     inCwd = true;
+  } else if (cleaned.startsWith('/tmp/') || cleaned.startsWith('/var/tmp/')) {
+    return { path: '', inCwd: false };
   }
   if (!rel || rel.length > MAX_PATH_CHARS) return { path: '', inCwd: false };
   return { path: rel, inCwd };
