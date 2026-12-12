@@ -5140,5 +5140,116 @@ class HitEvidenceTests(Case):
         )
 
 
+class OmpSearchTests(Case):
+    backend = str(BACKEND)
+
+    def setUp(self):
+        super().setUp()
+        self.sources["omp"] = os.path.join(self.tmp, "omp")
+        os.makedirs(self.sources["omp"])
+        self.roots.append(A.Root("omp", self.sources["omp"], 1))
+
+    def test_omp_indexing_search_aliases_cwd_title_and_echo_links(self):
+        title_rec = {
+            "type": "title",
+            "v": 1,
+            "title": "Fix omp continuity check",
+            "source": "auto",
+            "updatedAt": "2026-12-10T10:00:00Z",
+            "pad": "   ",
+        }
+        session_rec = {
+            "type": "session",
+            "version": 3,
+            "id": U1,
+            "timestamp": "2026-12-10T10:00:00Z",
+            "cwd": "/work/omp-repo",
+            "title": "Fallback session title",
+            "titleSource": "auto",
+        }
+        user_rec = {
+            "type": "message",
+            "timestamp": "2026-12-10T10:00:05Z",
+            "message": {"role": "user", "content": "Investigate pelican zstd frame continuity"},
+        }
+        tool_call_rec = {
+            "type": "message",
+            "timestamp": "2026-12-10T10:00:10Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Checking session search"},
+                    {
+                        "type": "toolCall",
+                        "id": "tc_1",
+                        "name": "bash",
+                        "arguments": {"command": "session-search search pelican"},
+                    },
+                ],
+            },
+        }
+        tool_result_rec = {
+            "type": "message",
+            "timestamp": "2026-12-10T10:00:12Z",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "tc_1",
+                "content": [{"type": "text", "text": "pelican echo output"}],
+            },
+        }
+
+        # Verify doc_links links omp toolCall arguments + toolResult toolCallId and flags search echo.
+        call_links = S.doc_links("omp", tool_call_rec)
+        self.assertEqual(call_links, [("assistant_text", None, None, False), ("tool_input", "tc_1", None, True)])
+        res_links = S.doc_links("omp", tool_result_rec)
+        self.assertEqual(res_links, [("tool_output", None, "tc_1", False)])
+
+        self.put(
+            f"proj/2026-12-10T10-00-00Z_{U1}.jsonl",
+            jsonl(title_rec, session_rec, user_rec, tool_call_rec, tool_result_rec),
+            agent="omp",
+        )
+        # Second session with empty title slot falls back to session.title.
+        self.put(
+            f"proj/2026-12-10T11-00-00Z_{U2}.jsonl",
+            jsonl(
+                {"type": "title", "v": 1, "title": "", "source": "auto", "pad": "   "},
+                {
+                    "type": "session",
+                    "version": 3,
+                    "id": U2,
+                    "timestamp": "2026-12-10T11:00:00Z",
+                    "cwd": "/work/omp-two",
+                    "title": "Session header title",
+                },
+                {
+                    "type": "message",
+                    "timestamp": "2026-12-10T11:00:05Z",
+                    "message": {"role": "user", "content": "Check albatross parser"},
+                },
+            ),
+            agent="omp",
+        )
+        self.capture()
+        self.run_index()
+
+        for alias in ("omp", "oh-my-pi", "oh_my_pi"):
+            with self.subTest(alias=alias):
+                code, out, err = self.cli("search", "pelican", "--agent", alias, "--json")
+                self.assertEqual(code, 0, err)
+                data = json.loads(out)
+                self.assertEqual(len(data["hits"]), 1)
+                hit = data["hits"][0]
+                self.assertEqual(hit["agent"], "omp")
+                self.assertEqual(hit["workspace"], "/work/omp-repo")
+                self.assertEqual(hit["title"], "Fix omp continuity check")
+
+        code, out, err = self.cli("search", "albatross", "--agent", "omp", "--json")
+        self.assertEqual(code, 0, err)
+        hit2 = json.loads(out)["hits"][0]
+        self.assertEqual(hit2["workspace"], "/work/omp-two")
+        self.assertEqual(hit2["title"], "Session header title")
+
+
 if __name__ == "__main__":
     unittest.main()

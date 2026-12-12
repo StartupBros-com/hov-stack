@@ -119,6 +119,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, Iterator, Optional
 
 TAIL = 4096                    # bytes before the cursor that a growing source must still match
+OMP_TITLE_SLOT = 256           # omp rewrites bytes [0, 256) in place when the session title updates
 CHUNK = 1 << 20
 FRAME_BYTES = 1 << 20          # max uncompressed bytes per zstd frame (keeps random-access seeks O(1) and decoder RSS tiny)
 LONG_MIN = 8 << 20             # appends this large in one frame get zstd's long-distance window
@@ -144,6 +145,7 @@ DEFAULT_ROOTS = (
     ("claude", ".claude/projects", 1),
     ("codex", ".codex/sessions", 0),
     ("pi", ".pi/agent/sessions", 1),
+    ("omp", ".omp/agent/sessions", 1),
     ("factory", ".factory/sessions", 1),
     ("antigravity", ".gemini/antigravity-cli/brain", 0),
 )
@@ -214,6 +216,18 @@ def log(message: str) -> None:
 def tail_hash(data: bytes) -> bytes:
     return hashlib.blake2b(data[-TAIL:], digest_size=16).digest()
 
+
+def mutable_prefix(agent: str) -> int:
+    """Leading bytes an agent may rewrite in place without starting a new stream version."""
+    return OMP_TITLE_SLOT if agent == "omp" or agent.startswith("omp-") else 0
+
+
+def mask_prefix(data: bytes, offset: int, mask: int) -> bytes:
+    """Zero bytes of `data` (starting at stream byte `offset`) that fall inside [0, `mask`)."""
+    if mask <= 0 or offset >= mask or not data:
+        return data
+    zero = min(len(data), mask - offset)
+    return b"\x00" * zero + data[zero:]
 
 def followed(agent: str, parts: tuple) -> bool:
     """Is this file part of a session's record? `parts` is its path below the root."""
@@ -416,13 +430,14 @@ def decode(path: str, upto: Optional[int] = None) -> Iterator[bytes]:
         raise StoreError(f"zstd cannot decode {path}: {detail or 'exit %d' % code}")
 
 
-def measure(path: str, upto: Optional[int] = None) -> tuple:
+def measure(path: str, upto: Optional[int] = None, mask: int = 0) -> tuple:
     """(decoded length, tail hash) of a store file."""
     length = 0
     tail = b""
     for chunk in decode(path, upto):
+        masked = mask_prefix(chunk, length, mask)
         length += len(chunk)
-        tail = (tail + chunk)[-TAIL:]
+        tail = (tail + masked)[-TAIL:]
     return length, tail_hash(tail)
 
 
@@ -434,7 +449,7 @@ def fsync_dir(path: str) -> None:
         os.close(fd)
 
 
-def range_hash(fd: int, start: int, end: int) -> Optional[bytes]:
+def range_hash(fd: int, start: int, end: int, mask: int = 0) -> Optional[bytes]:
     """Hash of the source bytes [start, end), or None when they cannot all be read."""
     hasher = hashlib.blake2b(digest_size=16)
     offset = start
@@ -445,7 +460,7 @@ def range_hash(fd: int, start: int, end: int) -> Optional[bytes]:
             return None
         if not chunk:
             return None
-        hasher.update(chunk)
+        hasher.update(mask_prefix(chunk, offset, mask))
         offset += len(chunk)
     return hasher.digest()
 
@@ -599,8 +614,9 @@ class Archive:
                 f"its cursor moves back: {path}")
         if actual == 0:
             return self.save(stream, 0, 0, tail_hash(b""))
+        mask = mutable_prefix(stream.agent)
         try:
-            length, tail = measure(path)
+            length, tail = measure(path, mask=mask)
             self.spent += length
             return self.save(stream, length, actual, tail)
         except StoreError:
@@ -612,7 +628,7 @@ class Archive:
         good = frame_scan(path, actual)
         if 0 < good < actual:
             try:
-                length, tail = measure(path, good)
+                length, tail = measure(path, good, mask=mask)
             except StoreError:
                 return self.mark_broken(stream)
             self.set_aside(path, good)
@@ -644,17 +660,21 @@ class Archive:
         if stream.broken or size < stream.content_bytes:
             return None
         span = min(TAIL, stream.content_bytes)
-        window = os.pread(fd, span, stream.content_bytes - span) if span else b""
-        return window if tail_hash(window) == stream.tail else None
+        start = stream.content_bytes - span
+        window = os.pread(fd, span, start) if span else b""
+        masked = mask_prefix(window, start, mutable_prefix(stream.agent))
+        return masked if tail_hash(masked) == stream.tail else None
 
     def same_bytes(self, fd: int, stream: Stream, length: int) -> bool:
         """Full comparison: are the first `length` stored bytes the first `length` source bytes?"""
         if length == 0:
             return True
+        mask = mutable_prefix(stream.agent)
         offset = 0
         for chunk in decode(self.stream_path(stream)):
             chunk = chunk[:length - offset]
-            if os.pread(fd, len(chunk), offset) != chunk:
+            source = os.pread(fd, len(chunk), offset)
+            if mask_prefix(source, offset, mask) != mask_prefix(chunk, offset, mask):
                 self.spent += offset
                 return False
             offset += len(chunk)
@@ -691,6 +711,7 @@ class Archive:
         """Compress source bytes [cursor, snap.st_size) onto the stream's store file in capped zstd frames."""
         path = self.stream_path(stream)
         start, end = stream.content_bytes, snap.st_size
+        mask = mutable_prefix(stream.agent)
         cap = frame_bytes()
         try:
             os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
@@ -727,8 +748,9 @@ class Archive:
                             failure = Skipped("the source shrank while it was read")
                             break
                         proc.stdin.write(chunk)
-                        hasher.update(chunk)
-                        tail = (tail + chunk)[-TAIL:]
+                        masked_chunk = mask_prefix(chunk, offset, mask)
+                        hasher.update(masked_chunk)
+                        tail = (tail + masked_chunk)[-TAIL:]
                         offset += len(chunk)
                 except OSError:
                     pass                     # zstd went away; its exit code and stderr say why
@@ -750,8 +772,10 @@ class Archive:
                 if (now.st_size, now.st_mtime_ns) != (snap.st_size, snap.st_mtime_ns):
                     span = len(window)
                     try:
-                        still = now.st_size >= end and range_hash(fd, start, end) == hasher.digest() and (
-                            tail_hash(os.pread(fd, span, start - span) if span else b"") == stream.tail)
+                        tail_start = start - span
+                        still = now.st_size >= end and range_hash(fd, start, end, mask) == hasher.digest() and (
+                            tail_hash(mask_prefix(os.pread(fd, span, tail_start), tail_start, mask) if span else b"")
+                            == stream.tail)
                     except OSError:
                         still = False
                     if not still:
@@ -1324,9 +1348,11 @@ class Archive:
                     continue
                 offset = 0
                 same = stream is not None
+                mask = mutable_prefix(stream.agent) if stream is not None else 0
                 try:
                     for chunk in self.read(stream, size) if same else ():
-                        if os.pread(fd, len(chunk), offset) != chunk:
+                        source = os.pread(fd, len(chunk), offset)
+                        if mask_prefix(source, offset, mask) != mask_prefix(chunk, offset, mask):
                             same = False
                             break
                         offset += len(chunk)

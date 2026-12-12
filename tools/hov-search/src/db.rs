@@ -650,6 +650,14 @@ mod tests {
             ("pi".to_string(), "pi".to_string())
         );
         assert_eq!(
+            split_agent("omp"),
+            ("omp".to_string(), "omp".to_string())
+        );
+        assert_eq!(
+            split_agent("omp-runtime"),
+            ("omp".to_string(), "omp".to_string())
+        );
+        assert_eq!(
             split_agent("antigravity"),
             ("antigravity".to_string(), "antigravity".to_string())
         );

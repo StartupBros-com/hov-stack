@@ -721,9 +721,9 @@ Implementing PRs update the Status column as rows ship.
 | 5 | Subagent definitions | U2 | omp-native `omp/agents/` | PR1: shipped |
 | 6 | MCP servers | U3 | `omp/plugin` plus private overlay | PR1: shipped; the hov server registers under `HOV_AS` |
 | 7 | Blocking guards | U4 | hook shim | PR1: shipped; live blocks on the Codex lane, pool check waits on sign-in |
-| 8 | Mail delivery and wake | U4, U9 | mail module now, per-session names in U9 | PR1: mail module shipped, `hov send` delivered live; names in U9 |
-| 9 | Session archive and search | U11 | Pi parser reuse | planned |
-| 10 | Detached sessions and Agents view | U12, later | bounded jobs | planned; resident rpc sessions deferred (Scope Boundaries) |
+| 8 | Mail delivery and wake | U4, U9 | mail module now, per-session names in U9 | PR3: shipped (`hov-mail.ts` per-session names + `pi.setSessionName`, `HOV_SESSION_ID` in `hov`, `HOV_AS_GENERATED` launcher handoff, env-driven `omp.mcp.json`) |
+| 9 | Session archive and search | U11 | Pi parser reuse | PR3: shipped (`session-archive.py` 256-byte title-slot mask, `session-search.py` `omp` parser, `tools/hov-search` Rust `omp` alias) |
+| 10 | Detached sessions and Agents view | U12, later | bounded jobs | PR3: shipped (`hov launch --harness omp [--model <id>]`, `50-result-line.ts`, detached Stop verdict wait/restart; resident rpc sessions deferred) |
 | 11 | Non-blocking hooks | U6 | hook shim | PR2: shipped (`20-hooks.ts`, detached worker via `stop-detached-worker.ts` + `stop-verdict.ts`) |
 | 12 | ScheduleWakeup and `/loop` | U14 | `schedule_wakeup`, goal mode | planned |
 | 13 | Workflow tool | U13 | eval kernel shim | planned |
@@ -733,8 +733,8 @@ Implementing PRs update the Status column as rows ship.
 | 17 | Mods | U7 | port, setting or drop | PR2: shipped (`30-mods-loop-breaker.ts`, `31-mods-x-mcp-budget.ts`, `idle-compact` setting; `read-ceiling-pager` and `agent-radar` dropped) |
 | 18 | Statusline | U15 | omp `statusLine` | planned |
 | 19 | WezTerm | U15 | launch, title, picker | planned |
-| 20 | `/pickup` and handoff | U11 | both directions | planned |
-| 21 | Roster (`hov ls`) | U10 | `hov-agents` | planned |
+| 20 | `/pickup` and handoff | U11 | both directions | PR3: shipped (`session-handoff.py` omp discovery/pack + `import-omp` / `--to-omp` via `omp session import-claude`) |
+| 21 | Roster (`hov ls`) | U10 | `hov-agents` | PR3: shipped (`plugins/hov/scripts/hov-agents`, `45-fleet.ts` presence rows, `harness: omp` in `hov ls`, `hov send` omp restart) |
 | 22 | Model routing | U2, U3 | two lanes (KD3): pool default, router fallback | PR1: shipped; router lanes live, pool waits on sign-in |
 | 23 | Effort levels | U14 | omp thinking levels | planned |
 | 24 | Advisor | U14 | `@advisor` role | planned |

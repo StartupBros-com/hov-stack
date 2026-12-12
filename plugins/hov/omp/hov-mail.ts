@@ -27,7 +27,7 @@ import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const NAME = process.env.HOV_AS || "omp";
+const EXPLICIT_NAME = process.env.HOV_AS_GENERATED === "1" ? "" : (process.env.HOV_AS || "");
 const LOCAL_HOV = join(homedir(), ".local", "bin", "hov");
 const HOV = process.env.HOV_BIN || (existsSync(LOCAL_HOV) ? LOCAL_HOV : "hov");
 // When the host gives no session id, every turn of this process still counts as one session.
@@ -66,11 +66,24 @@ export default function (pi) {
     }
   }
 
+  function mailName(sid) {
+    if (EXPLICIT_NAME) return EXPLICIT_NAME;
+    try {
+      const titled = typeof pi.getSessionName === "function" ? pi.getSessionName() : "";
+      if (typeof titled === "string" && titled.trim()) return titled.trim();
+    } catch {
+      /* ignore */
+    }
+    const short = sid.startsWith("omp-") ? sid.slice(4, 12) : sid.slice(0, 8);
+    return `omp-${short || "session"}`;
+  }
+
   const message = text => ({ customType: "hov-mail", content: text, display: true, attribution: "agent" });
 
   async function notify(ctx, event) {
     if (stopped || inFlight || ctx?.agent?.kind === "sub") return;
     const sid = sessionId(ctx);
+    const name = mailName(sid);
     const sig = dbPath && signature(dbPath);
     if (sig && seen?.sid === sid && seen.sig === sig && ++skipped < BACKSTOP) return;
     skipped = 0;
@@ -79,7 +92,7 @@ export default function (pi) {
     try {
       const out = await pi.exec(
         HOV,
-        ["notify", "--as", NAME, "--session", sid, "--event", event, "--json"],
+        ["notify", "--as", name, "--session", sid, "--event", event, "--json"],
         { timeout: 5000 },
       );
       // A timer's pending exec can outlive a switch or shutdown. Never hand its result to a different run.
@@ -112,6 +125,14 @@ export default function (pi) {
     stop();
     if (ctx?.agent?.kind === "sub") return;
     stopped = false;
+    if (typeof pi.setSessionName === "function") {
+      try {
+        const existing = typeof pi.getSessionName === "function" ? pi.getSessionName() : "";
+        if (!existing) pi.setSessionName(mailName(sessionId(ctx)));
+      } catch {
+        /* best effort */
+      }
+    }
     // Older OMP hosts can keep using the turn/tool handlers without managed timers.
     if (typeof ctx.setInterval !== "function") return;
     const started = generation;

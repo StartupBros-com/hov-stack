@@ -62,7 +62,7 @@ struct SearchArgs {
     #[arg(long, default_value = "best-file", value_parser = ["best-file", "baseline"])]
     session_order: String,
 
-    /// Filter by originating agent (repeatable: claude, codex, antigravity, cursor, pi, factory, grok, opencode)
+    /// Filter by originating agent (repeatable: claude, codex, antigravity, cursor, pi, omp, factory, grok, opencode)
     #[arg(short = 'a', long = "agent")]
     agents: Vec<String>,
 

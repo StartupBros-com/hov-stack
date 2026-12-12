@@ -2183,7 +2183,8 @@ class CommandLineTests(Case):
                          [A.Root("extra", os.path.join(home, "some/where"), 2), A.Root("flat", "/srv/logs", 0)])
         self.assertEqual([(root.agent, os.path.relpath(root.path, home), root.depth) for root in A.parse_roots(None)],
                          [("claude", ".claude/projects", 1), ("codex", ".codex/sessions", 0),
-                          ("pi", ".pi/agent/sessions", 1), ("factory", ".factory/sessions", 1),
+                          ("pi", ".pi/agent/sessions", 1), ("omp", ".omp/agent/sessions", 1),
+                          ("factory", ".factory/sessions", 1),
                           ("antigravity", ".gemini/antigravity-cli/brain", 0)])
 
     def test_missing_zstd_is_exit_3_with_the_reason(self):
@@ -2553,6 +2554,121 @@ class DeviceFillTests(Case):
             self.assertEqual(reader.status()["last_pass"]["device_filled"], 0)
         finally:
             reader.close()
+
+
+class OmpTitleSlotTests(Case):
+    """omp rewrites bytes [0, 256) in place when a session title updates; the archive masks only that slot."""
+
+    def setUp(self):
+        super().setUp()
+        self.omp = os.path.join(self.tmp, "omp-sessions")
+        os.makedirs(self.omp)
+        self.roots.append(A.Root("omp", self.omp, 1))
+
+    @staticmethod
+    def title_slot(title: str, updated: str = "2026-12-10T10:00:00Z") -> bytes:
+        base = json.dumps(
+            {"type": "title", "v": 1, "title": title, "source": "auto", "updatedAt": updated, "pad": ""},
+            separators=(",", ":"),
+        )
+        # Pad inside the "pad" string so total UTF-8 length + "\n" is exactly 256 bytes.
+        pad_len = A.OMP_TITLE_SLOT - len(base.encode("utf-8")) - 1
+        assert pad_len >= 0
+        rec = json.dumps(
+            {"type": "title", "v": 1, "title": title, "source": "auto", "updatedAt": updated, "pad": " " * pad_len},
+            separators=(",", ":"),
+        ).encode("utf-8") + b"\n"
+        assert len(rec) == A.OMP_TITLE_SLOT
+        return rec
+
+    def test_default_roots_includes_omp(self):
+        self.assertIn(("omp", ".omp/agent/sessions", 1), A.DEFAULT_ROOTS)
+
+    def test_title_slot_rewrite_and_append_continues_version_one(self):
+        line1_v1 = self.title_slot("Initial title")
+        line2 = (
+            json.dumps(
+                {
+                    "type": "session",
+                    "version": 3,
+                    "id": "11111111-2222-4333-8444-555555555555",
+                    "timestamp": "2026-12-10T10:00:00Z",
+                    "cwd": "/work/repo",
+                    "title": "Initial title",
+                }
+            ).encode("utf-8")
+            + b"\n"
+        )
+        rel = "--work-repo--/2026-12-10T10-00-00Z_11111111-2222-4333-8444-555555555555.jsonl"
+        key = rel.split("/", 1)[1]
+        path = self.put(rel, line1_v1 + line2, root=self.omp)
+
+        first = self.run_pass()
+        self.assertEqual((first["streams"], first["versions"], first["appended"]), (1, 0, 1))
+
+        # Rewrite line 1 (exact 256 bytes) in place and append line 3.
+        line1_v2 = self.title_slot("Updated omp title", updated="2026-12-10T10:05:00Z")
+        line3 = (
+            json.dumps(
+                {
+                    "type": "message",
+                    "timestamp": "2026-12-10T10:05:01Z",
+                    "message": {"role": "user", "content": "hello omp"},
+                }
+            ).encode("utf-8")
+            + b"\n"
+        )
+        with open(path, "r+b") as fh:
+            fh.seek(0)
+            fh.write(line1_v2)
+            fh.seek(0, os.SEEK_END)
+            fh.write(line3)
+        self.stamp(path)
+
+        second = self.run_pass()
+        self.assertEqual((second["streams"], second["versions"], second["appended"]), (0, 0, 1))
+
+        # Only version 1 exists, raw bytes (original line 1 + line 2 + line 3) are stored on disk,
+        # and verify() agrees with the live file despite the updated 256-byte title slot.
+        store_file = self.archive().path_for("omp", key, 1)
+        self.assertFalse(os.path.exists(self.archive().path_for("omp", key, 2)))
+        self.assertEqual(zstd_decode(store_file), line1_v1 + line2 + line3)
+
+        reader = A.Archive(self.store, [], readonly=True)
+        try:
+            report = reader.verify([], 10 << 20)
+        finally:
+            reader.close()
+        self.assertEqual((report["same"], report["different"]), (1, 0))
+
+    def test_title_slot_rewrite_without_append_stays_on_version_one(self):
+        line1_v1 = self.title_slot("First title")
+        line2 = b'{"type":"session","version":3,"id":"22222222-2222-4222-8222-222222222222","cwd":"/work"}\n'
+        rel = "--work--/2026-12-10T10-00-00Z_22222222-2222-4222-8222-222222222222.jsonl"
+        path = self.put(rel, line1_v1 + line2, root=self.omp)
+        self.run_pass()
+
+        line1_v2 = self.title_slot("Renamed in place only")
+        with open(path, "r+b") as fh:
+            fh.seek(0)
+            fh.write(line1_v2)
+        self.stamp(path)
+
+        second = self.run_pass()
+        self.assertEqual((second["versions"], second["appended"], second["proved"]), (0, 0, 1))
+
+    def test_rewrite_after_title_slot_creates_version_two(self):
+        line1 = self.title_slot("Title")
+        line2 = b'{"type":"session","version":3,"id":"33333333-3333-4333-8333-333333333333","cwd":"/work/a"}\n'
+        rel = "--work--/2026-12-10T10-00-00Z_33333333-3333-4333-8333-333333333333.jsonl"
+        path = self.put(rel, line1 + line2, root=self.omp)
+        self.run_pass()
+
+        # Mutate bytes past offset 256.
+        mutated = line2.replace(b"/work/a", b"/work/b")
+        self.put(rel, line1 + mutated, root=self.omp)
+        second = self.run_pass()
+        self.assertEqual(second["versions"], 1)
 
 
 if __name__ == "__main__":

@@ -54,6 +54,9 @@ AGENT_ALIASES = {
     "neon": "antigravity",
     "antigravity-cli": "antigravity",
     "antigravity_cli": "antigravity",
+    "omp": "omp",
+    "oh-my-pi": "omp",
+    "oh_my_pi": "omp",
 }
 
 UUID_RE = re.compile(
@@ -87,10 +90,15 @@ CODEX_SCAFFOLD_PREFIXES = (
 
 READ_TOOLS = {
     "Read",
+    "read",
     "read_file",
     "Glob",
+    "glob",
     "Grep",
+    "grep",
+    "find",
     "LS",
+    "ls",
     "ToolSearch",
     "find_by_name",
     "grep_search",
@@ -101,7 +109,9 @@ READ_TOOLS = {
 }
 WRITE_TOOLS = {
     "Edit",
+    "edit",
     "Write",
+    "write",
     "MultiEdit",
     "NotebookEdit",
     "edit_file",
@@ -113,6 +123,7 @@ WRITE_TOOLS = {
 }
 SHELL_TOOLS = {
     "Bash",
+    "bash",
     "run_command",
     "shell_command",
     "local_shell_call",
@@ -674,6 +685,61 @@ def _probe_agy_file(
     )
 
 
+def _probe_omp_file(path: str, st: os.stat_result) -> SessionCandidate | None:
+    head, tail = _read_head_and_tail_lines(path)
+    if not head and not tail:
+        return None
+    stem = Path(path).stem
+    m = UUID_RE.search(stem)
+    sid = m.group(0) if m else stem
+    cwd = ""
+    branch = ""
+    title = ""
+    first_user = ""
+    for line in head + tail:
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rtype = rec.get("type")
+        if rtype == "title":
+            t = rec.get("title")
+            if isinstance(t, str) and t.strip():
+                title = t.strip()
+        elif rtype == "session":
+            if isinstance(rec.get("id"), str) and rec["id"].strip():
+                sid = rec["id"].strip()
+            if isinstance(rec.get("cwd"), str) and rec["cwd"].strip():
+                cwd = rec["cwd"].strip()
+            if isinstance(rec.get("gitBranch"), str) and rec["gitBranch"].strip():
+                branch = rec["gitBranch"].strip()
+            if not title and isinstance(rec.get("title"), str) and rec["title"].strip():
+                title = rec["title"].strip()
+        elif rtype == "message" and not first_user:
+            msg = rec.get("message")
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                txt = _extract_anthropic_text(msg.get("content"))
+                cleaned = clean_human_text(txt)
+                if cleaned:
+                    first_user = cleaned
+    if not title and first_user:
+        title = first_title_line(first_user)
+    return SessionCandidate(
+        agent="omp",
+        session_id=sid,
+        path=path,
+        mtime=st.st_mtime,
+        size=st.st_size,
+        cwd=cwd,
+        branch=branch,
+        title=title or "(untitled)",
+    )
+
+
 def discover_live_sessions(
     home: Path,
     *,
@@ -684,7 +750,7 @@ def discover_live_sessions(
     exclude_ids: set[str] | None = None,
 ) -> list[SessionCandidate]:
     """Stat-first discovery sorted newest-first; probes only as many files as needed."""
-    want = agents or {"claude", "codex", "antigravity"}
+    want = agents or {"claude", "codex", "antigravity", "omp"}
     prefix_lc = session_prefix.lower()
     excluded = {x.lower() for x in (exclude_ids or set())}
     raw_files: list[tuple[float, str, str, os.stat_result, Any]] = []
@@ -762,6 +828,31 @@ def discover_live_sessions(
                     continue
                 raw_files.append((st.st_mtime, "antigravity", str(tpath), st, (sid, meta)))
 
+    if "omp" in want:
+        root = home / ".omp" / "agent" / "sessions"
+        if root.is_dir():
+            for proj in _safe_scandir(root):
+                if not proj.is_dir(follow_symlinks=False):
+                    continue
+                for entry in _safe_scandir(Path(proj.path)):
+                    if not entry.name.endswith(".jsonl") or entry.name == "journal.jsonl":
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    if prefix_lc and prefix_lc not in entry.name.lower():
+                        continue
+                    m = UUID_RE.search(entry.name)
+                    stem_id = (m.group(0) if m else entry.name[:-6]).lower()
+                    if stem_id in excluded or entry.name[:-6].lower() in excluded:
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if cutoff_ts and st.st_mtime < cutoff_ts and not prefix_lc:
+                        continue
+                    raw_files.append((st.st_mtime, "omp", entry.path, st, None))
+
     raw_files.sort(key=lambda item: item[0], reverse=True)
     found: list[SessionCandidate] = []
     for _mtime, kind, path, st, extra in raw_files:
@@ -773,6 +864,8 @@ def discover_live_sessions(
         elif kind == "antigravity":
             sid, meta = extra
             cand = _probe_agy_file(sid, path, st, meta)
+        elif kind == "omp":
+            cand = _probe_omp_file(path, st)
         if cand is None or cand.session_id.lower() in excluded:
             continue
         found.append(cand)
@@ -821,7 +914,7 @@ def lookup_in_archive(
                 pass
     for agent, key, version, content_bytes in rows:
         base = agent.split("-", 1)[0]
-        if base not in ("claude", "codex", "antigravity"):
+        if base not in ("claude", "codex", "antigravity", "omp"):
             continue
         if agent_filter and base != agent_filter:
             continue
@@ -989,6 +1082,10 @@ def _extract_write_paths(tool_name: str, args: Any) -> list[str]:
         paths = re.findall(
             r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", args["input"], re.MULTILINE
         )
+        if not paths:
+            paths = re.findall(
+                r"^\[([^\]#\n]+)#[0-9A-Fa-f]{4}\]", args["input"], re.MULTILINE
+            )
         return [p.strip() for p in paths if p.strip()]
     return []
 
@@ -1367,6 +1464,131 @@ def parse_agy_session(cand: SessionCandidate) -> ParsedSession:
     return ps
 
 
+def parse_omp_session(cand: SessionCandidate) -> ParsedSession:
+    ps = ParsedSession(
+        agent="omp",
+        session_id=cand.session_id,
+        path=cand.path,
+        source=cand.source,
+        cwd=cand.cwd,
+        branch=cand.branch,
+        title=cand.title,
+    )
+    tool_calls: dict[str, tuple[str, Any]] = {}  # id -> (name, arguments)
+    last_interrupt = False
+    last_error = ""
+
+    for rec in iter_jsonl_records(cand):
+        ts = parse_ts(rec.get("timestamp") or rec.get("updatedAt"))
+        if ts:
+            if not ps.first_ts:
+                ps.first_ts = ts
+            ps.last_ts = max(ps.last_ts, ts)
+        rtype = rec.get("type")
+        if rtype == "title":
+            t = rec.get("title")
+            if isinstance(t, str) and t.strip():
+                ps.title = t.strip()
+            continue
+        if rtype == "session":
+            if isinstance(rec.get("id"), str) and rec["id"].strip():
+                ps.session_id = rec["id"].strip()
+            if isinstance(rec.get("cwd"), str) and rec["cwd"].strip():
+                ps.cwd = rec["cwd"].strip()
+            if isinstance(rec.get("gitBranch"), str) and rec["gitBranch"].strip():
+                ps.branch = rec["gitBranch"].strip()
+            if (not ps.title or ps.title == "(untitled)") and isinstance(rec.get("title"), str) and rec["title"].strip():
+                ps.title = rec["title"].strip()
+            continue
+        if rtype != "message":
+            continue
+
+        msg = rec.get("message")
+        if not isinstance(msg, dict):
+            continue
+        if isinstance(msg.get("model"), str) and msg["model"]:
+            ps.model = msg["model"]
+        role = msg.get("role")
+        content = msg.get("content")
+
+        if role == "user":
+            raw_text = _extract_anthropic_text(content)
+            cleaned = clean_human_text(raw_text)
+            if cleaned:
+                last_interrupt = False
+                last_error = ""
+                if not ps.goal:
+                    ps.goal = cleaned
+                ps.last_user_prompt = cleaned
+                ps.turns.append(Turn(role="user", text=cleaned, ts=ts))
+        elif role == "assistant":
+            blocks = (
+                [{"type": "text", "text": content}]
+                if isinstance(content, str)
+                else content
+                if isinstance(content, list)
+                else []
+            )
+            texts: list[str] = []
+            notes: list[str] = []
+            for b in blocks:
+                if not isinstance(b, dict):
+                    continue
+                btype = b.get("type")
+                if btype == "text":
+                    t = SYSTEM_REMINDER_RE.sub("", str(b.get("text") or "")).strip()
+                    if t:
+                        texts.append(t)
+                        if (
+                            "API Error:" in t
+                            or "usage limit" in t.lower()
+                            or "rate limit" in t.lower()
+                        ) and len(t) < 400:
+                            last_error = t
+                elif btype == "toolCall":
+                    tname = str(b.get("name") or "tool")
+                    tid = str(b.get("id") or "")
+                    targs = b.get("arguments")
+                    if tid:
+                        tool_calls[tid] = (tname, targs)
+                    for wp in _extract_write_paths(tname, targs):
+                        _record_unique(ps.files_touched, wp)
+                    if tname not in READ_TOOLS:
+                        target = _tool_target(targs)
+                        notes.append(f"{tname}({target})" if target else f"{tname}()")
+            _merge_assistant_turn(ps.turns, "\n\n".join(texts), ts, notes)
+        elif role == "toolResult":
+            tid = str(msg.get("toolCallId") or "")
+            tname, targs = tool_calls.get(tid, (str(msg.get("toolName") or "tool"), {}))
+            is_err = bool(msg.get("isError") or msg.get("is_error"))
+            out_text = SYSTEM_REMINDER_RE.sub("", _flat_text(content)).strip()
+            if tname in SHELL_TOOLS:
+                cmd = _extract_shell_command(tname, targs)
+                if cmd:
+                    ps.commands_run.append(
+                        CommandRecord(
+                            tool=tname,
+                            command=cmd,
+                            output=out_text,
+                            is_error=is_err or bool(ERROR_SIGNAL_RE.search(out_text[:500])),
+                        )
+                    )
+            elif is_err and out_text:
+                ps.commands_run.append(
+                    CommandRecord(
+                        tool=tname,
+                        command=_tool_target(targs) or tname,
+                        output=out_text,
+                        is_error=True,
+                    )
+                )
+
+    _finalize_stop_state(ps, last_interrupt=last_interrupt, last_error=last_error)
+    if (not ps.title or ps.title == "(untitled)") and ps.goal:
+        ps.title = first_title_line(ps.goal)
+    return ps
+
+
 def _finalize_stop_state(
     ps: ParsedSession,
     *,
@@ -1401,6 +1623,8 @@ def parse_session(cand: SessionCandidate) -> ParsedSession:
         return parse_codex_session(cand)
     if cand.agent == "antigravity":
         return parse_agy_session(cand)
+    if cand.agent == "omp":
+        return parse_omp_session(cand)
     raise SystemExit(f"session-handoff: unsupported agent {cand.agent!r}")
 
 
@@ -1627,6 +1851,7 @@ def current_own_session_ids(explicit: list[str] | None = None) -> set[str]:
         "CLAUDE_CODE_SESSION_ID",
         "ANTIGRAVITY_CONVERSATION_ID",
         "CODEX_THREAD_ID",
+        "OMP_SESSION_ID",
     ):
         val = os.environ.get(env_key, "").strip()
         if val:
@@ -1807,6 +2032,38 @@ def cmd_pack(args: argparse.Namespace) -> int:
         print(f"session-handoff: {hint}", file=sys.stderr)
         return 1
 
+
+    if getattr(args, "to_omp", False) and chosen.agent == "claude":
+        if chosen.source == "live":
+            target_cwd = canon_path(args.cwd)
+            ok, stdout, stderr = import_claude_to_omp(chosen.path, target_cwd)
+            if ok:
+                if args.json:
+                    print(
+                        json.dumps(
+                            {
+                                "imported": True,
+                                "source": chosen.path,
+                                "session_id": chosen.session_id,
+                                "cwd": target_cwd,
+                                "stdout": stdout.strip(),
+                                "stderr": stderr.strip(),
+                            },
+                            indent=2,
+                        )
+                    )
+                else:
+                    sys.stdout.write(stdout if stdout else f"Imported {chosen.path} into omp\n")
+                return 0
+            print(
+                f"session-handoff: omp import failed ({stderr}); falling back to handoff pack",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "session-handoff: archived session cannot be imported directly into omp; falling back to handoff pack",
+                file=sys.stderr,
+            )
     ps = parse_session(chosen)
     result = render_pack(
         ps,
@@ -1822,10 +2079,149 @@ def cmd_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+def resolve_omp_bin() -> str | None:
+    override = os.environ.get("HOV_OMP_BIN", "").strip()
+    if override:
+        return shutil.which(override) or (
+            override if os.path.isfile(override) and os.access(override, os.X_OK) else None
+        )
+    return shutil.which("hov-omp") or shutil.which("omp")
+
+
+def import_claude_to_omp(jsonl_path: str, cwd: str) -> tuple[bool, str, str]:
+    omp_bin = resolve_omp_bin()
+    if not omp_bin:
+        return False, "", "omp binary not found (checked HOV_OMP_BIN, hov-omp, omp)"
+    try:
+        res = subprocess.run(
+            [omp_bin, "session", "import-claude", jsonl_path, "--cwd", cwd],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, "", str(exc)
+    if res.returncode == 0:
+        return True, res.stdout, res.stderr
+    return False, res.stdout, (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+
+
+def cmd_import_omp(args: argparse.Namespace) -> int:
+    home = Path(os.path.expanduser(args.home))
+    repo = inspect_repo(args.cwd)
+    target = args.target
+    chosen: SessionCandidate | None = None
+    expanded = os.path.expanduser(target)
+    if target and os.path.isfile(expanded):
+        try:
+            st = os.stat(expanded)
+        except OSError as exc:
+            print(f"session-handoff: cannot stat {expanded}: {exc}", file=sys.stderr)
+            return 1
+        chosen = _probe_claude_file(os.path.abspath(expanded), st) or SessionCandidate(
+            agent="claude",
+            session_id=Path(expanded).stem,
+            path=os.path.abspath(expanded),
+            mtime=st.st_mtime,
+            size=st.st_size,
+        )
+    else:
+        exclude = set() if (args.include_self or target) else current_own_session_ids(
+            args.exclude_session
+        )
+        cands, scope_used = select_candidates(
+            home,
+            repo,
+            agent="claude",
+            hours=args.hours,
+            include_repo=args.repo,
+            include_all=args.all,
+            exclude_ids=exclude,
+            session_prefix=target or "",
+            max_all_results=1 if (args.all and not target) else 0,
+        )
+        if cands:
+            if target and len(cands) > 1:
+                exact_id = [c for c in cands if c.session_id.lower() == target.lower()]
+                if len(exact_id) == 1:
+                    chosen = exact_id[0]
+                else:
+                    matches = ", ".join(f"{c.agent}:{c.session_id[:12]}" for c in cands[:5])
+                    print(
+                        f"session-handoff: ambiguous session prefix {target!r} ({matches}); "
+                        "pass more characters.",
+                        file=sys.stderr,
+                    )
+                    return 2
+            else:
+                chosen = cands[0]
+        elif target:
+            archive_dir = (
+                Path(os.path.expanduser(args.archive_dir))
+                if args.archive_dir
+                else default_archive_dir(home)
+            )
+            chosen = lookup_in_archive(archive_dir, target, agent_filter="claude")
+        if chosen is None:
+            hint = (
+                f"claude session {target!r} not found in live transcripts or archive"
+                if target
+                else f"no matching claude session found (scope={scope_used}, hours={args.hours:g}); try --repo or --all"
+            )
+            print(f"session-handoff: {hint}", file=sys.stderr)
+            return 1
+
+    target_cwd = canon_path(args.cwd)
+    import_err = ""
+    if chosen.source == "live":
+        ok, stdout, stderr = import_claude_to_omp(chosen.path, target_cwd)
+        if ok:
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "imported": True,
+                            "source": chosen.path,
+                            "session_id": chosen.session_id,
+                            "cwd": target_cwd,
+                            "stdout": stdout.strip(),
+                            "stderr": stderr.strip(),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                sys.stdout.write(stdout if stdout else f"Imported {chosen.path} into omp\n")
+            return 0
+        import_err = stderr
+    else:
+        import_err = "archived session cannot be imported directly into omp"
+
+    print(
+        f"session-handoff: omp import failed ({import_err}); falling back to handoff pack",
+        file=sys.stderr,
+    )
+    ps = parse_session(chosen)
+    result = render_pack(
+        ps,
+        repo,
+        max_chars=args.max_chars,
+        include_git=not args.no_git,
+        raw=args.raw,
+    )
+    if args.json:
+        result["imported"] = False
+        result["import_error"] = import_err
+        print(json.dumps(result, indent=2))
+    else:
+        sys.stdout.write(result["markdown"])
+    return 0
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="session-handoff.py",
-        description="Live-tail cross-harness handoff packs across Claude Code, Codex, and Antigravity.",
+        description="Live-tail cross-harness handoff packs across Claude Code, Codex, Antigravity, and OMP.",
     )
     p.add_argument("--home", default=str(Path.home()), help=argparse.SUPPRESS)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1834,7 +2230,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--cwd", default=os.getcwd(), help="target directory (default: current directory)")
         sp.add_argument("--repo", action="store_true", help="include sibling worktrees of the same git repo")
         sp.add_argument("--all", action="store_true", help="search across all workspaces on this machine")
-        sp.add_argument("--agent", help="filter by harness: claude, codex, antigravity (alias: agy, neon)")
+        sp.add_argument("--agent", help="filter by harness: claude, codex, antigravity, omp (aliases: agy, neon, oh-my-pi)")
         sp.add_argument("--hours", type=float, default=DEFAULT_HOURS, help="lookback window in hours (0 = no cutoff)")
         sp.add_argument("--exclude-session", action="append", default=[], help="session id to exclude")
         sp.add_argument("--include-self", action="store_true", help="do not exclude the calling session id")
@@ -1853,7 +2249,16 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS, help="character budget for the pack")
     pp.add_argument("--no-git", action="store_true", help="omit live git status/log snapshot")
     pp.add_argument("--archive-dir", default="", help="override session-archive store path for pruned lookups")
+    pp.add_argument("--to-omp", action="store_true", help="import a Claude session into omp via `omp session import-claude`, falling back to a handoff pack")
     pp.set_defaults(func=cmd_pack)
+
+    ip = sub.add_parser("import-omp", help="import a Claude session into omp, falling back to a handoff pack")
+    ip.add_argument("target", nargs="?", default="", help="Claude session id/prefix or path to a .jsonl transcript")
+    add_common(ip)
+    ip.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS, help="character budget for fallback pack")
+    ip.add_argument("--no-git", action="store_true", help="omit live git status/log snapshot on fallback")
+    ip.add_argument("--archive-dir", default="", help="override session-archive store path for pruned lookups")
+    ip.set_defaults(func=cmd_import_omp)
     return p
 
 
