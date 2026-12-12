@@ -7,12 +7,18 @@ this checkout. Nothing is copied into `~/.omp`. The plan behind it is
 
 ## Install
 
-1. Install the omp release hov-stack is tested against: `bash scripts/omp-update.sh`. It downloads
-   the maker's release binary for this platform at the version `omp/OMP_VERSION` pins, checks it
-   against the sha256 pinned there (no match, no install), and puts it at
+1. Get omp. **Where the OS keeps agent CLIs current, let it.** On Omarchy, omp is an Omarchy
+   package or a mise tool that `omarchy update` updates; hov-stack uses that omp and does not
+   pin it. `omp/OMP_VERSION` names the release hov-stack was tested on (`pin`) and the oldest it
+   wires into (`min`). If omp breaks under a new release, it breaks closed: the guard refuses a
+   tool it has no decision for, an extension that fails to load stops `hov-omp`, and the doctor
+   reports both. hov-stack then moves the pin.
+
+   **Optional, for a machine with no such updater:** `bash scripts/omp-update.sh` installs the
+   pinned release itself. It downloads the maker's binary for this platform, checks it against
+   the sha256 pinned in `omp/OMP_VERSION` (no match, no install), and puts it at
    `~/.local/share/hov-stack/omp/<version>/omp` (`$XDG_DATA_HOME` moves it). It needs curl, not
-   pnpm, and the release binary carries its own runtime. omp's own self-update stays off.
-   `--check` exits 0 when the pinned binary is there and intact.
+   pnpm or bun. `--check` exits 0 when that binary is there and intact.
 2. Run `./setup`. With an omp installed it links:
    - `~/.omp/agent/AGENTS.md` to `omp/AGENTS.md`, which imports the rules Claude Code loads;
    - `~/.omp/agent/RULES.md` to `omp/RULES.md`, the short floor omp sends to subagents too;
@@ -20,37 +26,32 @@ this checkout. Nothing is copied into `~/.omp`. The plan behind it is
    - `~/.omp/agent/agents/` to the read-only `hov-reader` and `hov-collector` agents;
    - `~/.omp/agent/models.yml` to the private overlay's `omp/models.yml`, when that file exists;
    - `~/.local/bin/hov-omp` to `bin/hov-omp`;
-   - `~/.local/bin/omp` to `omp/bin/omp`, once step 1 has installed hov-stack's binary. The wrapper
-     runs `hov-omp` on that binary, so omp started by name gets hov-stack's layer: Omarchy's agents
-     panel runs `omp --auto-approve`, and so does anything else that looks omp up on PATH.
+   - `~/.local/bin/omp` to `omp/bin/omp`, only where step 1's optional install ran. The wrapper
+     runs `hov-omp` on that binary, so omp started by name gets hov-stack's layer.
 
    A file of your own at one of those paths is left alone, and setup says what to add to it. An
    omp older than the minimum in `omp/OMP_VERSION` is skipped with the update command. An omp that
    will not start is skipped with omp's own reason; for a bun too old, it names the newest bun
    found. Without omp, setup says nothing about it.
 
-   **Take any other omp off PATH**, or it can come before the wrapper. For a mise tool (the way
-   Omarchy's agent installer set omp up on the XPS): delete the `github:can1357/oh-my-pi` line from
-   mise's config (on the XPS, `~/.config/mise/conf.d/local.toml`), then `mise reshim`. Otherwise
-   `omarchy update` runs `mise up` and moves it to the newest release. For Omarchy's `oh-my-pi`
-   package, remove the package, because `/usr/bin` comes before `~/.local/bin` on the desktop
-   session's PATH. A host with an older pnpm install (wm) keeps working without the wrapper,
-   because `hov-omp` falls back to the omp on PATH, but omp started by name there skips hov-stack's
-   layer. Run step 1 there too.
-3. `scripts/harness-doctor.sh` checks the result (check 10e3): the omp release, whether hov-stack's
-   own binary runs and is intact, whether `omp` on this shell's PATH and on the desktop session's
-   PATH (`systemctl --user show-environment`) is the wrapper, the links, that omp can read its
-   settings, that the extension imports under bun, and that every Claude Code deny rule in effect
-   is in a form the omp guard checks.
+   **Omp started by name skips hov-stack's layer** unless the wrapper is first on PATH. On
+   Omarchy it is not, by design: the session puts its agent dispatchers and mise shims ahead of
+   everything (`default/uwsm/env.d/10-omarchy`), so Omarchy's agents panel, which runs
+   `omp --auto-approve`, starts bare omp. There, start omp with `hov-omp`.
+3. `scripts/harness-doctor.sh` checks the result (check 10e3): the omp release and where it comes
+   from; with the optional install, whether that binary is intact and whether `omp` on this
+   shell's PATH and on the desktop session's PATH (`systemctl --user show-environment`) is the
+   wrapper; the links; that omp can read its settings; that the extension imports under bun; and
+   that every Claude Code deny rule in effect is in a form the omp guard checks.
 
-hov-stack still runs omp's tools on the newest bun the host has (the first on PATH, mise's, or
-`$BUN_INSTALL/bin`, else `~/.bun/bin`), as it did when omp came from pnpm and ran on that bun
-(19.5.1 needs 1.4.4, as 19.4.11 did).
+hov-stack runs omp's tools on the newest bun the host has (the first on PATH, mise's, or
+`$BUN_INSTALL/bin`, else `~/.bun/bin`). A pnpm install of omp runs on that bun too (19.5.1 needs
+1.4.4, as 19.4.11 did); the release binary carries its own runtime.
 
 ## Starting it
 
-Start omp with `hov-omp`. Where step 1 and setup have run, plain `omp` is the wrapper and does the
-same; elsewhere never run bare `omp`. The launcher adds hov-stack's layer, and every
+Start omp with `hov-omp`. Plain `omp` does the same only where the optional install put the
+wrapper first on PATH; elsewhere never run bare `omp`. The launcher adds hov-stack's layer, and every
 argument after its own goes to omp:
 
 - `hov-omp`: an interactive session. `hov-omp -p "..."` prints one answer and exits.

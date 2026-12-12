@@ -1360,8 +1360,8 @@ fi
 # 10e3: omp (Oh My Pi), docs/plans/2026-12-10-2356-feat-hov-stack-on-omp-plan.md U5. Silent where
 # there is no omp (neither on PATH nor hov-stack's own release binary, omp/lib/binary.sh): a host
 # without omp gets no omp row. The rows: the omp release against
-# omp/OMP_VERSION; whether hov-stack's own release binary runs and omp on the shell's and the
-# desktop session's PATH is its wrapper (#1297); the ~/.omp/agent links (omp/link.sh check); omp reading hov-omp.yml, the
+# omp/OMP_VERSION; where omp comes from, and with hov-stack's opt-in release binary whether it is
+# intact and omp on the shell's and the desktop session's PATH is its wrapper (#1297); the ~/.omp/agent links (omp/link.sh check); omp reading hov-omp.yml, the
 # private overlay.yml and models.yml as bin/hov-omp hands them over; the trusted extension
 # importing under bun, which omp runs on; and each Claude Code deny rule in effect in a form the
 # guard shim checks (one it cannot check refuses every call to its tool under omp).
@@ -1399,14 +1399,16 @@ if { [ "$OMP_BIN_KIND" != none ] || command -v omp >/dev/null 2>&1; } && [ -f "$
     [ -n "$OMP_BUN" ] && _omp_on=" on bun $OMP_BUN_VERSION ($OMP_BUN)"
     ok "omp $OMP_HAVE (minimum $_omp_min, pinned $_omp_pin)$_omp_on"
     # Who owns the omp binary, and which omp a caller that looks omp up on PATH gets (#1297).
-    # Omarchy's agents panel runs `omp --auto-approve` with the desktop session's PATH.
+    # By default omp is the host's own (Omarchy's package or mise tool, kept current by
+    # `omarchy update`): a fact, not a fault. hov-stack's own pinned binary is opt-in.
     case $OMP_BIN_KIND in
       pinned)
         if _omp_upd=$(bash "$_omp_root/scripts/omp-update.sh" --check 2>&1); then ok "$_omp_upd"; else warn "$_omp_upd"; fi ;;
       installed)
         warn "hov-stack's omp $OMP_BIN_VERSION runs; the pinned release $_omp_pin is not installed: bash $_omp_root/scripts/omp-update.sh" ;;
       *)
-        warn "omp is ${OMP_BIN:-omp on PATH}, not hov-stack's own release binary, so omp started by name (Omarchy's agents panel, anything that looks omp up on PATH) skips hov-omp's layer: bash $_omp_root/scripts/omp-update.sh, then ./setup" ;;
+        if [ "$OMP_HAVE" = "$_omp_pin" ]; then _omp_t="the release hov-stack was tested on"; else _omp_t="hov-stack was tested on $_omp_pin"; fi
+        ok "omp comes from ${OMP_BIN:-PATH}, which this machine updates, not hov-stack ($_omp_t); omp started by name skips hov-stack's layer, so start it with hov-omp" ;;
     esac
     if [ "$OMP_BIN_KIND" = pinned ] || [ "$OMP_BIN_KIND" = installed ]; then
       _omp_wrap=$(omp_wrapper)

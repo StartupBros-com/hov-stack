@@ -1,21 +1,22 @@
 #!/usr/bin/env bash
 # Install the omp release omp/OMP_VERSION pins: the maker's release binary for this platform,
 # checked against the sha256 pinned there, into hov-stack's own folder (omp/lib/binary.sh), where
-# omp/bin/omp and bin/hov-omp run it (#1297). omp's own `omp update` is never used, and nothing
-# here touches PATH: every host runs the release hov-stack was tested against.
+# omp/bin/omp and bin/hov-omp run it (#1297). Opt-in, for a machine whose OS does not keep omp
+# current: where it does (Omarchy's package or mise tool, updated by `omarchy update`), hov-stack
+# uses that omp and this script is not needed. Nothing here touches PATH.
 #
 #   bash scripts/omp-update.sh           install the pin (nothing to do when it is already there)
 #   bash scripts/omp-update.sh --check   exit 0 when the pinned binary is installed and intact, else 1
 #
 # Ceremony Test (HARNESS.md § Doctrine):
-#   consumer    — ./setup's omp row and harness-doctor 10e3 name this command; omp/bin/omp and
+#   consumer    — an operator on a host with no OS updater for omp (omp/README.md, Install step
+#                 1); harness-doctor 10e3 runs --check where it installed; omp/bin/omp and
 #                 bin/hov-omp run what it installs.
 #   gate        — the sha256 omp/OMP_VERSION pins for this platform, fail-closed (no line, no
 #                 install); then `--version` on the staged copy must report the pin before it is
 #                 renamed into place, so a failed check leaves the installed copy untouched.
-#   defect      — omp installed as a mise `latest` tool moved with every `omarchy update`
-#                 (`mise up`), and the pnpm install this replaced needed pnpm, which the XPS has
-#                 not got (#1297).
+#   defect      — the pnpm install this replaced needed pnpm and a matching bun, and ran a copy
+#                 nothing verified; where no package manager updates omp, nothing pinned it.
 #   delete-when — omp ships an installer that verifies, pins, and installs off PATH.
 #
 # Env: OMP_RELEASE_BASE_URL, the folder the omp-<platform> assets are under (default

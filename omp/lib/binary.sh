@@ -4,11 +4,11 @@
 # runs (#1297). Sourced by bin/hov-omp, omp/bin/omp, omp/link.sh, scripts/omp-update.sh,
 # setup and scripts/harness-doctor.sh.
 #
-# scripts/omp-update.sh installs the release omp/OMP_VERSION pins, sha256-checked, as
+# scripts/omp-update.sh can install the release omp/OMP_VERSION pins, sha256-checked, as
 # <root>/<version>/omp, where <root> is $XDG_DATA_HOME/hov-stack/omp (else
-# ~/.local/share/hov-stack/omp). omp/bin/omp, linked as ~/.local/bin/omp, runs bin/hov-omp on it,
-# so omp started by name (Omarchy's agents panel runs `omp --auto-approve`) still gets hov-stack's
-# layer. A host with no such binary keeps using the omp on PATH, as before.
+# ~/.local/share/hov-stack/omp). That is opt-in, for a machine whose OS does not keep omp current;
+# omp/bin/omp, linked as ~/.local/bin/omp only then, runs bin/hov-omp on it. Everywhere else
+# (Omarchy keeps omp current with `omarchy update`) the omp on PATH is used, as before.
 
 _omp_bin_here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 command -v omp_version_ge >/dev/null 2>&1 || . "$_omp_bin_here/bun.sh"
