@@ -95,7 +95,7 @@ base=${OMP_RELEASE_BASE_URL:-https://github.com/can1357/oh-my-pi/releases/downlo
 url=$base/omp-$platform
 
 mkdir -p "$root/$pin"
-stage=$(mktemp "$root/$pin/.omp.XXXXXX")
+stage=$(mktemp "$root/$pin/.omp.XXXXXX") || die "cannot create a staging file in $root/$pin"
 trap 'rm -f "$stage"' EXIT
 echo "omp-update: downloading $url"
 curl -fsSL --retry 2 -o "$stage" "$url" || die "download failed: $url"

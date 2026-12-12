@@ -1368,19 +1368,21 @@ fi
 _omp_root=$HD_ROOT
 [ -f "$_omp_root/omp/link.sh" ] || _omp_root=$_agy_script_root
 OMP_BIN="" OMP_BIN_KIND=none
-if [ -f "$_omp_root/omp/lib/binary.sh" ]; then
+_omp_binlib=$_omp_root/omp/lib/binary.sh
+if [ ! -f "$_omp_binlib" ]; then
+  # A checkout from before omp/lib/binary.sh: find omp with this script's copy, pin from that checkout.
+  _omp_binlib=$_agy_script_root/omp/lib/binary.sh
+  HOV_OMP_VERSION_FILE=${HOV_OMP_VERSION_FILE:-$_omp_root/omp/OMP_VERSION}
+fi
+if [ -f "$_omp_binlib" ]; then
   # shellcheck source=../omp/lib/binary.sh
-  . "$_omp_root/omp/lib/binary.sh"
+  . "$_omp_binlib"
   omp_resolve
 fi
-if { [ "$OMP_BIN_KIND" != none ] || command -v omp >/dev/null 2>&1; } && [ -f "$_omp_root/omp/link.sh" ]; then
+if [ "$OMP_BIN_KIND" != none ] && [ -f "$_omp_root/omp/link.sh" ]; then
   echo "== 10e3. omp (Oh My Pi): release, links, settings, extension and deny rules =="
   w0=$WARNS
-  _omp_min=$(awk '$1 == "min" { print $2 }' "$_omp_root/omp/OMP_VERSION")
-  _omp_pin=$(awk '$1 == "pin" { print $2 }' "$_omp_root/omp/OMP_VERSION")
-  if command -v omp_pin_field >/dev/null 2>&1; then
-    _omp_min=$(omp_pin_field min) _omp_pin=$(omp_pin_field pin)
-  fi
+  _omp_min=$(omp_pin_field min) _omp_pin=$(omp_pin_field pin)
   # Every omp and bun call below runs on the bun bin/hov-omp starts omp on: the newest the host
   # has (omp/lib/bun.sh). PATH goes back to what it was at the end of this section.
   _omp_path0=$PATH
