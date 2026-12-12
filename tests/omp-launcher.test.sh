@@ -19,8 +19,10 @@
 #   - no router key with a models.yml that names HOV_ROUTER_KEY stops before omp starts; with no
 #     such models.yml omp starts without one; a key already in the environment is kept
 #   - the bun omp runs on: the newest of PATH's first, mise's, and $BUN_INSTALL's (else ~/.bun's)
-#     goes first on PATH, for a subcommand too; PATH is untouched when that one is already first,
-#     when no bun answers with a version, and when there is no bun at all
+#     goes first on PATH, for a subcommand too; PATH is untouched when that one is already first
+#     (on a relative PATH entry too), when no bun answers with a version, and when there is no
+#     bun at all; a bun in a folder with a colon is passed over; a bun that never answers is
+#     given 5 s; mise is asked with auto-install off
 #   - omp/plugin/.mcp.json passes omp no ${VAR} argument, which omp would not expand
 #   - omp/hov-omp.yml keeps antigravity-cli disabled
 set -euo pipefail
@@ -211,7 +213,7 @@ PATH=$WORK/oldbun:$TEST_PATH BUN_INSTALL=$WORK/alt launch "$WORK"
 [ "$(envv PATH)" = "$WORK/alt/bin:$WORK/oldbun:$TEST_PATH" ] || fail "BUN_INSTALL's bun was not used in place of ~/.bun: $(envv PATH)"
 stub_bun "$WORK/misebun/bin/bun" 1.4.6
 mkdir -p "$WORK/misebin"
-printf '#!/bin/sh\n[ "$*" = "which bun" ] && { echo "%s"; exit 0; }\nexit 1\n' "$WORK/misebun/bin/bun" > "$WORK/misebin/mise"
+printf '#!/bin/sh\necho "$MISE_AUTO_INSTALL" > "%s"\n[ "$*" = "which bun" ] && { echo "%s"; exit 0; }\nexit 1\n' "$WORK/mise-auto" "$WORK/misebun/bin/bun" > "$WORK/misebin/mise"
 chmod +x "$WORK/misebin/mise"
 PATH=$WORK/oldbun:$WORK/misebin:$TEST_PATH launch "$WORK"
 [ "$(envv PATH)" = "$WORK/misebun/bin:$WORK/oldbun:$WORK/misebin:$TEST_PATH" ] || fail "mise's newer bun did not go first: $(envv PATH)"
@@ -221,8 +223,21 @@ PATH=$WORK/topbun:$WORK/misebin:$TEST_PATH launch "$WORK"
 stub_bun "$WORK/badbun/bun" "mise ERROR Config files in /x are not trusted."
 PATH=$WORK/badbun:$TEST_PATH launch "$WORK"
 [ "$(envv PATH)" = "$H/.bun/bin:$WORK/badbun:$TEST_PATH" ] || fail "a bun printing no version was kept first: $(envv PATH)"
+[ "$(cat "$WORK/mise-auto")" = 0 ] || fail "mise was asked for its bun with auto-install on: $(cat "$WORK/mise-auto")"
+mkdir -p "$WORK/hangbun"
+printf '#!/bin/sh\nsleep 30\necho 9.9.9\n' > "$WORK/hangbun/bun"
+chmod +x "$WORK/hangbun/bun"
+t0=$SECONDS
+PATH=$WORK/hangbun:$TEST_PATH launch "$WORK"
+[ $((SECONDS - t0)) -lt 15 ] && [ "$(envv PATH)" = "$H/.bun/bin:$WORK/hangbun:$TEST_PATH" ] \
+  || fail "a bun that never answers held the launch $((SECONDS - t0)) s or kept its place: $(envv PATH)"
+PATH=topbun:$TEST_PATH launch "$WORK"
+[ "$(envv PATH)" = "topbun:$TEST_PATH" ] || fail "a newer bun on a relative PATH entry was passed over for an older one: $(envv PATH)"
+stub_bun "$WORK/co:lon/bin/bun" 1.9.0
+PATH=$WORK/oldbun:$TEST_PATH BUN_INSTALL=$WORK/co:lon launch "$WORK"
+[ "$(envv PATH)" = "$WORK/oldbun:$TEST_PATH" ] || fail "a bun in a folder with a colon went on PATH: $(envv PATH)"
 rm -rf "$H/.bun"
-ok "omp gets the newest bun first on PATH (PATH's, mise's, BUN_INSTALL's or ~/.bun's), subcommands too; PATH is left alone when that one is already first or none answers"
+ok "omp gets the newest bun first on PATH (PATH's, mise's, BUN_INSTALL's or ~/.bun's), subcommands too; PATH is left alone when that one is already first or none answers; a bun that never answers holds the launch at most 5 s; mise installs nothing"
 
 python3 - "$ROOT/omp/plugin/.mcp.json" <<'PY' || fail "omp/plugin/.mcp.json passes omp an argument it would not expand"
 import json, sys

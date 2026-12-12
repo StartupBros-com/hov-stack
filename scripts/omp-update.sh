@@ -51,6 +51,13 @@ if [ "$have" = "$pin" ]; then
   echo "omp $pin is already installed"
   exit 0
 fi
+# An omp that refuses every bun here is fixed by a newer bun, not by installing omp again.
+case $OMP_START_ERROR in
+  *"Bun runtime must be"*)
+    echo "omp-update: omp does not start: $OMP_START_ERROR" >&2
+    echo "omp-update: $(omp_start_hint "$ROOT"), then run this again" >&2
+    exit 1 ;;
+esac
 command -v pnpm >/dev/null 2>&1 || { echo "omp-update: pnpm is not on PATH" >&2; exit 1; }
 command -v bun >/dev/null 2>&1 || { echo "omp-update: omp runs on bun, and bun is not on PATH" >&2; exit 1; }
 

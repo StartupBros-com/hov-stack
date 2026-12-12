@@ -118,7 +118,9 @@ upd --check
 [ "$rc" = 1 ] && grep -qF "omp does not start (error: Bun runtime must be >= 1.4.4 (found v1.4.2)" "$WORK/upd.log" \
   && grep -qF "the newest bun found is 1.4.2" "$WORK/upd.log" || { cat "$WORK/upd.log"; fail "omp-update.sh --check on a bun too old: exit $rc"; }
 upd
-[ "$rc" = 1 ] && grep -qF "omp-update: omp $pin is installed but does not start: error: Bun runtime must be >= 1.4.4" "$WORK/upd.log" || { cat "$WORK/upd.log"; fail "omp-update.sh on a bun too old: exit $rc"; }
+[ "$rc" = 1 ] && grep -qF "omp-update: omp does not start: error: Bun runtime must be >= 1.4.4" "$WORK/upd.log" \
+  && grep -qF "the newest bun found is 1.4.2" "$WORK/upd.log" || { cat "$WORK/upd.log"; fail "omp-update.sh on a bun too old: exit $rc"; }
+if grep -qF 'pnpm add' "$WORK/upd.log"; then cat "$WORK/upd.log"; fail "omp-update.sh reinstalled omp for a bun too old"; fi
 if grep -qF 'may shadow' "$WORK/upd.log"; then cat "$WORK/upd.log"; fail "omp-update.sh blamed another install for a bun too old"; fi
 mkdir -p "$H/.bun/bin"
 printf '#!/bin/sh\n[ "$1" = --version ] && { echo 1.4.5; exit 0; }\nexit 9\n' > "$H/.bun/bin/bun"

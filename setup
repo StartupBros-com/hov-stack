@@ -1406,8 +1406,9 @@ agy_row() {  # agy_row run|check
   row agy "$state" "$agy_text"
 }
 
-# omp (Oh My Pi) setup: silent unless omp is on PATH; below omp/OMP_VERSION's minimum it prints the
-# update command and skips (exit 3 from omp/link.sh). Links only, never copies (omp/link.sh).
+# omp (Oh My Pi) setup: silent unless omp is on PATH; when omp does not start (on the newest bun
+# found, omp/lib/bun.sh) or is below omp/OMP_VERSION's minimum, it prints why and what to do and
+# skips (exit 3 from omp/link.sh). Links only, never copies (omp/link.sh).
 omp_run() {  # omp_run check|install
   local output rc=0
   omp_text=

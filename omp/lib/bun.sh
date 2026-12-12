@@ -18,10 +18,24 @@ omp_version_ge() {
   for i in 0 1 2; do
     x=${a[i]:-0} y=${b[i]:-0}
     x=${x%%[!0-9]*} y=${y%%[!0-9]*}
+    x=${x:0:9} y=${y:0:9}  # keeps [ -gt ] inside the shell's integers
     [ "${x:-0}" -gt "${y:-0}" ] && return 0
     [ "${x:-0}" -lt "${y:-0}" ] && return 1
   done
   return 0
+}
+
+# _omp_probe CMD...: CMD with a 5-second limit (timeout, else perl's alarm, as on macOS; unbounded
+# only where neither exists), so a wedged bun cannot hold up the launch, and with mise's
+# auto-install off, so a mise shim for a version not installed fails instead of downloading it.
+_omp_probe() {
+  if command -v timeout >/dev/null 2>&1; then
+    MISE_AUTO_INSTALL=0 timeout 5 "$@"
+  elif command -v perl >/dev/null 2>&1; then
+    MISE_AUTO_INSTALL=0 perl -e 'alarm shift; exec @ARGV' 5 "$@"
+  else
+    MISE_AUTO_INSTALL=0 "$@"
+  fi
 }
 
 # _omp_bun_version PATH: the version that bun prints, or nothing when what it prints is not one
@@ -29,7 +43,7 @@ omp_version_ge() {
 _omp_bun_version() {
   local v
   [ -x "$1" ] || return 0
-  v=$("$1" --version 2>/dev/null | head -n 1) || true
+  v=$(_omp_probe "$1" --version 2>/dev/null | head -n 1) || true
   v=${v%%[[:space:]]*}
   case $v in [0-9]*.[0-9]*) printf '%s' "$v" ;; esac
 }
@@ -45,10 +59,11 @@ omp_bun_first() {
   local first="" first_v="" best="" best_v="" cand v
   local -a cands=()
   OMP_BUN="" OMP_BUN_VERSION="" OMP_BUN_FIRST="" OMP_BUN_FIRST_VERSION="" OMP_BUN_MOVED=0
-  first=$(command -v bun 2>/dev/null) || first=""
-  case $first in /*) first_v=$(_omp_bun_version "$first") ;; *) first="" ;; esac
+  first=$(type -P bun 2>/dev/null) || first=""  # the file on PATH, never an alias or function
+  case $first in /* | "") ;; *) first=$PWD/$first ;; esac  # from a relative PATH entry
+  [ -z "$first" ] || first_v=$(_omp_bun_version "$first")
   if command -v mise >/dev/null 2>&1; then
-    cand=$(mise which bun 2>/dev/null) || cand=""
+    cand=$(_omp_probe mise which bun 2>/dev/null) || cand=""
     case $cand in /*) cands+=("$cand") ;; esac
   fi
   cand=${BUN_INSTALL:-}
@@ -57,6 +72,7 @@ omp_bun_first() {
   best=$first best_v=$first_v
   for cand in "${cands[@]}"; do
     [ "$cand" = "$first" ] && continue
+    case ${cand%/*} in *:*) continue ;; esac  # a folder PATH cannot hold
     v=$(_omp_bun_version "$cand")
     [ -n "$v" ] || continue
     if [ -z "$best_v" ] || ! omp_version_ge "$best_v" "$v"; then
