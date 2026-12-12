@@ -731,8 +731,8 @@ Implementing PRs update the Status column as rows ship.
 | 15 | Compaction | U8 | omp settings plus keep-list | PR2: shipped (`compaction.idleEnabled`, `idleThresholdTokens: 100000`, `PreCompact` via `session.compacting`) |
 | 16 | Memory | U8 | same folder, injected index | PR2: shipped (`40-memory.ts`, `memory.backend: off`, worktree-aware `~/.claude/projects/<slug>/memory/MEMORY.md`) |
 | 17 | Mods | U7 | port, setting or drop | PR2: shipped (`30-mods-loop-breaker.ts`, `31-mods-x-mcp-budget.ts`, `idle-compact` setting; `read-ceiling-pager` and `agent-radar` dropped) |
-| 18 | Statusline | U15 | omp `statusLine` | planned |
-| 19 | WezTerm | U15 | launch, title, picker | planned |
+| 18 | Statusline | U15 | omp `statusLine` | PR5: shipped (`omp/hov-omp.yml` `statusLine` showing model lane + hov `session_name` + tokens/cost/context) |
+| 19 | WezTerm | U15 | launch, title, picker | PR5: shipped (`windows/wezterm.lua` launch menu, picker, `π` icon/process detection, and `HOV_DEFAULT_HARNESS` default entry) |
 | 20 | `/pickup` and handoff | U11 | both directions | PR3: shipped (`session-handoff.py` omp discovery/pack + `import-omp` / `--to-omp` via `omp session import-claude`) |
 | 21 | Roster (`hov ls`) | U10 | `hov-agents` | PR3: shipped (`plugins/hov/scripts/hov-agents`, `45-fleet.ts` presence rows, `harness: omp` in `hov ls`, `hov send` omp restart) |
 | 22 | Model routing | U2, U3 | two lanes (KD3): pool default, router fallback | PR1: shipped; router lanes live, pool waits on sign-in |

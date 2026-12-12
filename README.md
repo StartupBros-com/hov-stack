@@ -132,7 +132,7 @@ Most of these are not part of this repository: `gsc`, `ga4` and `vastai` are its
 
 ## Optional: hov-stack on omp
 
-[omp](https://github.com/can1357/oh-my-pi) (Oh My Pi, MIT) is an open-source coding agent. With omp installed, `./setup` lets it read the same rules, skills, plugins and guards as Claude Code, and `hov-omp` starts it on two model lanes: the Google AI Ultra pool and HoV Router's non-Claude lanes. Install, sign-in and lane setup are in [omp/README.md](omp/README.md).
+[omp](https://github.com/can1357/oh-my-pi) (Oh My Pi, MIT) is an open-source coding agent. With omp installed, `./setup` lets it read the same rules, skills, plugins and guards as Claude Code, and `hov-omp` starts it on two model lanes: the Google AI Ultra pool and HoV Router's non-Claude lanes. Set `HOV_DEFAULT_HARNESS=omp` in your private overlay env file (`~/.config/hov-stack/env`) to make `hov launch`, WezTerm's default agent entry, and `session-handoff.py` start omp by default (unset restores Claude Code). Install, sign-in and lane setup are in [omp/README.md](omp/README.md).
 
 ## Optional first-push comment check
 

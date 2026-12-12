@@ -1985,8 +1985,69 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+VALID_DEFAULT_HARNESSES = ("claude", "omp")
+
+
+def _overlay_env_var(var_name: str, home: Path) -> str:
+    """Read `var_name` from `<overlay>/env` following bin/hov-omp's HOV_STACK_OVERLAY/XDG rules."""
+    xdg = os.environ.get("XDG_CONFIG_HOME") or ""
+    base = xdg if os.path.isabs(xdg) else os.path.join(str(home), ".config")
+    overlay = os.environ.get("HOV_STACK_OVERLAY") or os.path.join(base, "hov-stack")
+    if not os.path.isabs(overlay):
+        return ""
+    env_file = Path(overlay) / "env"
+    try:
+        lines = env_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    found = ""
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("export "):
+            s = s[7:].strip()
+        key, sep, val = s.partition("=")
+        if sep and key.strip() == var_name:
+            v = val.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            else:
+                v = v.split("#", 1)[0].strip()
+            found = v
+    return found
+
+
+def resolve_default_harness(home: Path | None = None) -> str:
+    """Resolve default target harness from HOV_DEFAULT_HARNESS env or `<overlay>/env` (plan U17); defaults to claude."""
+    if "HOV_DEFAULT_HARNESS" in os.environ:
+        raw = os.environ["HOV_DEFAULT_HARNESS"].strip().lower()
+    else:
+        raw = _overlay_env_var("HOV_DEFAULT_HARNESS", home or Path.home()).strip().lower()
+    if not raw:
+        return "claude"
+    if raw in VALID_DEFAULT_HARNESSES:
+        return raw
+    raise ValueError(
+        f"session-handoff: unknown HOV_DEFAULT_HARNESS={raw!r}; "
+        f"valid values are: {', '.join(VALID_DEFAULT_HARNESSES)}"
+    )
+
+
 def cmd_pack(args: argparse.Namespace) -> int:
     home = Path(os.path.expanduser(args.home))
+    if getattr(args, "pack_only", False):
+        target_harness = "claude"
+    elif getattr(args, "to_omp", False):
+        target_harness = "omp"
+    elif getattr(args, "target_harness", None):
+        target_harness = args.target_harness
+    else:
+        try:
+            target_harness = resolve_default_harness(home)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     repo = inspect_repo(args.cwd)
     agent = normalize_agent(args.agent)
     exclude = set() if (args.include_self or args.session_id) else current_own_session_ids(
@@ -2033,7 +2094,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
         return 1
 
 
-    if getattr(args, "to_omp", False) and chosen.agent == "claude":
+    if target_harness == "omp" and chosen.agent == "claude":
         if chosen.source == "live":
             target_cwd = canon_path(args.cwd)
             ok, stdout, stderr = import_claude_to_omp(chosen.path, target_cwd)
@@ -2250,6 +2311,8 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--no-git", action="store_true", help="omit live git status/log snapshot")
     pp.add_argument("--archive-dir", default="", help="override session-archive store path for pruned lookups")
     pp.add_argument("--to-omp", action="store_true", help="import a Claude session into omp via `omp session import-claude`, falling back to a handoff pack")
+    pp.add_argument("--target-harness", choices=("claude", "omp"), default=None, help="override HOV_DEFAULT_HARNESS target for handoff (claude or omp)")
+    pp.add_argument("--pack-only", action="store_true", help="always render the redacted Markdown handoff pack on stdout (skip omp import even when HOV_DEFAULT_HARNESS=omp)")
     pp.set_defaults(func=cmd_pack)
 
     ip = sub.add_parser("import-omp", help="import a Claude session into omp, falling back to a handoff pack")

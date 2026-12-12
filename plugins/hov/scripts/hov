@@ -4952,7 +4952,7 @@ def build_parser() -> argparse.ArgumentParser:
     w.set_defaults(fn=cmd_whoami)
 
     ln = sub.add_parser("launch", help="run a bounded background job on Claude Code or OMP and report its outcome line")
-    ln.add_argument("--harness", choices=("claude", "omp"), default="claude", help="harness to run the job on (default: claude)")
+    ln.add_argument("--harness", choices=("claude", "omp"), default=None, help="harness to run the job on (default: $HOV_DEFAULT_HARNESS or claude)")
     ln.add_argument("--model", default=None, help="model or lane id to pass to the harness (e.g. google-ai-ultra/gemini-4-neon)")
     ln.add_argument("--as", dest="as_name", default=None, help="mail name for the launched session")
     ln.add_argument("--cwd", default=None, help="working directory for the launched job (default: current directory)")
@@ -5207,8 +5207,60 @@ def _run_bounded_rpc(
         if proc.poll() is None:
             _kill_process_group(proc)
 
+VALID_DEFAULT_HARNESSES = ("claude", "omp")
+
+
+def _overlay_env_var(var_name: str, env: dict[str, str] | None = None) -> str:
+    """Read `var_name` from `<overlay>/env` following bin/hov-omp's HOV_STACK_OVERLAY/XDG rules."""
+    e = os.environ if env is None else env
+    xdg = e.get("XDG_CONFIG_HOME") or ""
+    base = xdg if os.path.isabs(xdg) else os.path.join(str(Path.home()), ".config")
+    overlay = e.get("HOV_STACK_OVERLAY") or os.path.join(base, "hov-stack")
+    if not os.path.isabs(overlay):
+        return ""
+    env_file = Path(overlay) / "env"
+    try:
+        lines = env_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    found = ""
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("export "):
+            s = s[7:].strip()
+        key, sep, val = s.partition("=")
+        if sep and key.strip() == var_name:
+            v = val.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            else:
+                v = v.split("#", 1)[0].strip()
+            found = v
+    return found
+
+
+def resolve_launch_harness(explicit: str | None) -> tuple[str | None, str | None]:
+    """Resolve target harness from explicit --harness, HOV_DEFAULT_HARNESS env, or `<overlay>/env` (plan U17)."""
+    if explicit:
+        return explicit, None
+    if "HOV_DEFAULT_HARNESS" in os.environ:
+        raw = os.environ["HOV_DEFAULT_HARNESS"].strip().lower()
+    else:
+        raw = _overlay_env_var("HOV_DEFAULT_HARNESS").strip().lower()
+    if not raw:
+        return "claude", None
+    if raw in VALID_DEFAULT_HARNESSES:
+        return raw, None
+    return None, f"hov launch: unknown HOV_DEFAULT_HARNESS={raw!r}; valid values are: {', '.join(VALID_DEFAULT_HARNESSES)}"
+
 def cmd_launch(a: argparse.Namespace) -> int:
-    """Run a bounded job on `claude` or `omp` under HOV_JOB=1 and report its outcome line (plan U12)."""
+    """Run a bounded job on `claude` or `omp` under HOV_JOB=1 and report its outcome line (plan U12, U17)."""
+    harness, harness_err = resolve_launch_harness(a.harness)
+    if harness_err or not harness:
+        print(harness_err, file=sys.stderr)
+        return 2
     cwd = a.cwd or os.getcwd()
     if not os.path.isdir(cwd):
         print(f"hov launch: directory does not exist: {cwd}", file=sys.stderr)
@@ -5222,7 +5274,7 @@ def cmd_launch(a: argparse.Namespace) -> int:
     if a.as_name:
         env["HOV_AS"] = a.as_name
 
-    if a.harness == "omp":
+    if harness == "omp":
         base_cmd = hov_omp_cmd()
         if not base_cmd:
             outcome = "failed: hov-omp not found"
