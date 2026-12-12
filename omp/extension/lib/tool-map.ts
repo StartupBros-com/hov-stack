@@ -42,6 +42,7 @@ export const PASS_THROUGH = new Map([
   ["reject", "reject"],
   ["propose", "propose"],
   ["report_issue", "report_issue"],
+  ["schedule_wakeup", "ScheduleWakeup"],
 ]);
 
 /**
