@@ -8,7 +8,10 @@ this checkout. Nothing is copied into `~/.omp`. The plan behind it is
 ## Install
 
 1. Install the omp release hov-stack is tested against: `bash scripts/omp-update.sh`. It installs
-   the version `omp/OMP_VERSION` pins, globally with pnpm. omp's own self-update stays off.
+   the version `omp/OMP_VERSION` pins, globally with pnpm. omp's own self-update stays off. omp
+   runs on bun and will not start on one older than it needs (19.4.11 needs 1.4.4). hov-stack runs
+   it on the newest bun your host has: the first on PATH, mise's, or `$BUN_INSTALL/bin` (else
+   `~/.bun/bin`). An old copy that bun's installer put first on PATH does not stop `hov-omp`.
 2. Run `./setup`. With omp on PATH it links:
    - `~/.omp/agent/AGENTS.md` to `omp/AGENTS.md`, which imports the rules Claude Code loads;
    - `~/.omp/agent/RULES.md` to `omp/RULES.md`, the short floor omp sends to subagents too;
@@ -17,11 +20,13 @@ this checkout. Nothing is copied into `~/.omp`. The plan behind it is
    - `~/.local/bin/hov-omp` to `bin/hov-omp`.
 
    A file of your own at one of those paths is left alone, and setup says what to add to it. An
-   omp older than the minimum in `omp/OMP_VERSION` is skipped with the update command. Without omp,
-   setup says nothing about it.
-3. `scripts/harness-doctor.sh` checks the result (check 10e3): the omp release, the links, that omp
-   can read its settings, that the extension imports under bun, and that every Claude Code deny
-   rule in effect is in a form the omp guard checks.
+   omp older than the minimum in `omp/OMP_VERSION` is skipped with the update command. An omp that
+   will not start is skipped with omp's own reason; for a bun too old, it names the newest bun
+   found. Without omp, setup says nothing about it.
+3. `scripts/harness-doctor.sh` checks the result (check 10e3): the omp release and the bun it runs
+   on, the links, that omp can read its settings, that the extension imports under bun, and that
+   every Claude Code deny rule in effect is in a form the omp guard checks. When omp started
+   without `hov-omp` would fail in your shell (an older bun first on PATH), it warns.
 
 ## Starting it
 
@@ -46,6 +51,7 @@ What the launcher adds:
   `hooks/hooks.json`; the extension runs those hooks instead.
 - The HoV Router key, read from Claude Code's `settings.json` into `HOV_ROUTER_KEY`. It is never
   printed.
+- The newest bun the host has, first on PATH (`omp/lib/bun.sh`), for omp and every tool it runs.
 
 ## The two model lanes
 

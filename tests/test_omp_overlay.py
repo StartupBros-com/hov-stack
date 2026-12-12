@@ -5,7 +5,7 @@ models.example.yml is the template for the private router lane. A key lost in an
 silently: omp keeps its own default, so the session still starts, but without the guard or lane
 setting this file pins. Each test names the defect it catches.
 
-The last test runs only where omp is on PATH: it asks omp itself for the merged settings of the
+The last test runs only where omp is on PATH: it asks omp itself, started by bin/hov-omp, for the merged settings of the
 two overlays, which shows that omp reads the file and combines lists across overlays.
 """
 
@@ -131,16 +131,25 @@ class OmpReadsTheOverlays(unittest.TestCase):
     """omp's own reading of the overlays, as bin/hov-omp hands them over (PI_CONFIG_FILES)."""
 
     def get(self, key, *overlays):
+        # Through bin/hov-omp, which puts omp/hov-omp.yml first and runs omp on the bun it picks
+        # (omp/lib/bun.sh). An empty overlay folder and Claude config dir keep this host's private
+        # overlay and router key out; the test's own overlays follow hov-omp.yml in PI_CONFIG_FILES.
         with tempfile.TemporaryDirectory(prefix="omp-overlay-") as tmp:
-            files = [str(OVERLAY)]
+            files = []
             for i, text in enumerate(overlays):
                 f = Path(tmp) / f"overlay{i}.yml"
                 f.write_text(text, encoding="utf-8")
                 files.append(str(f))
-            env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_BASE_URL"}
-            env["PI_CONFIG_FILES"] = ":".join(files)
+            env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_BASE_URL", "PI_CONFIG_FILES", "HOV_ROUTER_KEY")}
+            if files:
+                env["PI_CONFIG_FILES"] = ":".join(files)
             env["PI_CODING_AGENT_DIR"] = str(Path(tmp) / "agent")
-            out = subprocess.run(["omp", "config", "get", key], env=env, capture_output=True, text=True, timeout=120)
+            env["HOV_STACK_OVERLAY"] = str(Path(tmp) / "no-overlay")
+            env["CLAUDE_CONFIG_DIR"] = str(Path(tmp) / "claude")
+            launcher = ROOT / "bin" / "hov-omp"
+            out = subprocess.run(
+                ["bash", str(launcher), "config", "get", key], env=env, capture_output=True, text=True, timeout=120, check=False
+            )
             self.assertEqual(out.returncode, 0, out.stderr)
             text = out.stdout.strip()
             # omp prints lists and records as JSON and a scalar as its bare value.

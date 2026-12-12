@@ -1370,13 +1370,32 @@ if command -v omp >/dev/null 2>&1 && [ -f "$_omp_root/omp/link.sh" ]; then
   w0=$WARNS
   _omp_min=$(awk '$1 == "min" { print $2 }' "$_omp_root/omp/OMP_VERSION")
   _omp_pin=$(awk '$1 == "pin" { print $2 }' "$_omp_root/omp/OMP_VERSION")
+  # Every omp and bun call below runs on the bun bin/hov-omp starts omp on: the newest the host
+  # has (omp/lib/bun.sh). PATH goes back to what it was at the end of this section.
+  _omp_path0=$PATH
+  _omp_lib=$_omp_root/omp/lib/bun.sh
+  [ -f "$_omp_lib" ] || _omp_lib=$_agy_script_root/omp/lib/bun.sh
+  # shellcheck source=../omp/lib/bun.sh
+  . "$_omp_lib"
+  omp_bun_first
   _omp_links=$(bash "$_omp_root/omp/link.sh" check 2>&1); _omp_status=$?
   _omp_last=$(printf '%s\n' "$_omp_links" | tail -n 1)
   if [ "$_omp_status" -eq 3 ]; then
     warn "$_omp_last"
   else
-    _omp_have=$(omp --version 2>/dev/null | sed -n 's#^omp/##p' | head -n 1)
-    ok "omp $_omp_have (minimum $_omp_min, pinned $_omp_pin)"
+    omp_read_version
+    _omp_on=""
+    [ -n "$OMP_BUN" ] && _omp_on=" on bun $OMP_BUN_VERSION ($OMP_BUN)"
+    ok "omp $OMP_HAVE (minimum $_omp_min, pinned $_omp_pin)$_omp_on"
+    # omp started some other way runs on the bun first on PATH. When that is an older one than
+    # hov-stack picked, say whether omp still starts on it.
+    if [ "$OMP_BUN_MOVED" = 1 ]; then
+      _omp_plain=$(PATH=$_omp_path0 omp --version 2>&1 | head -n 1)
+      case "$_omp_plain" in
+        omp/*) ;;
+        *) warn "omp started outside hov-omp fails in this shell: the bun first on PATH is ${OMP_BUN_FIRST_VERSION:-of no version} ($OMP_BUN_FIRST) and omp says: ${_omp_plain:-nothing}. hov-omp puts $OMP_BUN first, so it starts; update the other bun or take it off PATH for plain omp too" ;;
+      esac
+    fi
     _omp_w=$WARNS
     case $_omp_status in
       0) while IFS= read -r line; do
@@ -1441,6 +1460,8 @@ if command -v omp >/dev/null 2>&1 && [ -f "$_omp_root/omp/link.sh" ]; then
       fi
     fi
   fi
+  PATH=$_omp_path0
+  hash -r
 fi
 
 echo "== 10f. fx skill bridge + settings in sync with repo =="
