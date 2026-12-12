@@ -9,7 +9,7 @@ this checkout. Nothing is copied into `~/.omp`. The plan behind it is
 
 1. Install the omp release hov-stack is tested against: `bash scripts/omp-update.sh`. It installs
    the version `omp/OMP_VERSION` pins, globally with pnpm. omp's own self-update stays off. omp
-   runs on bun and will not start on one older than it needs (19.4.11 needs 1.4.4). hov-stack runs
+   runs on bun and will not start on one older than it needs (19.5.1 needs 1.4.4, as 19.4.11 did). hov-stack runs
    it on the newest bun your host has: the first on PATH, mise's, or `$BUN_INSTALL/bin` (else
    `~/.bun/bin`). An old copy that bun's installer put first on PATH does not stop `hov-omp`.
 2. Run `./setup`. With omp on PATH it links:

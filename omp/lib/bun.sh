@@ -3,7 +3,7 @@
 # omp/lib/bun.sh: which bun omp runs on, and what omp says when it will not start. Sourced by
 # bin/hov-omp, omp/link.sh, scripts/omp-update.sh and scripts/harness-doctor.sh.
 #
-# omp refuses to start on a bun older than its package.json's engines.bun (19.4.11 needs 1.4.4;
+# omp refuses to start on a bun older than its package.json's engines.bun (19.4.11 and 19.5.1 need 1.4.4;
 # packages/coding-agent/src/cli.ts checks it before anything else), and pnpm's omp launcher runs
 # whichever bun is first on PATH. A host can hold more than one bun: bun's own installer puts
 # ~/.bun/bin first on PATH in ~/.bashrc, and that copy goes stale beside mise's or a package
