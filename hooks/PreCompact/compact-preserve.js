@@ -233,9 +233,9 @@
  * a main-session compaction (never subagents), lib/compact-anchors.js extracts
  * a bounded, secret-filtered block directly from the live git workspace and
  * ground-truth session JSONL (branch/HEAD/dirty files, transcript byte pointer,
- * PR/issue refs, active edited/read files, recent verification checks, and
- * verbatim human user directives) and inserts it after PRESERVE_LIST so literal
- * state and user constraints do not decay across repeated compactions.
+ * PR/issue refs, active files, tool outcomes and historical message evidence).
+ * The block after PRESERVE_LIST helps recover details, not proof of current
+ * authorization, successful tests or lossless preservation.
  *
  * OUTSIDE READ, OFF UNLESS A HOST TURNS IT ON: whenever the list is emitted,
  * lib/outside-read.js may also start one detached reader and add one line
@@ -282,7 +282,7 @@ function main(raw) {
   if (readLine) process.stdout.write(readLine + '\n');
 }
 
-// Mechanical anchors + verbatim user directives (lib/compact-anchors.js).
+// Mechanical anchors + attributed historical excerpts (lib/compact-anchors.js).
 // Read-only, bounded, secret-filtered; skipped on subagent compactions. Any
 // failure is silence, like every other failure in this hook.
 function compactAnchorsBlock(input) {

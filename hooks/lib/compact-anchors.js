@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Deterministic mechanical anchor & verbatim user-directive extractor for
+ * Deterministic mechanical anchors and historical user-message evidence for
  * PreCompact (`hooks/PreCompact/compact-preserve.js`).
  *
  * Ceremony Test (HARNESS.md, Doctrine -> Evidence regime):
@@ -9,14 +9,9 @@
  *   gate         none. PreCompact must never block compaction, so every error
  *                returns '' (silence, not interference) and nothing writes to
  *                the filesystem.
- *   defect       OBSERVED 2026-12-11: both 2026 compaction benchmarks
- *                (Compact-Bench, Governance Decay, Lost in Context Compaction)
- *                and live replay on this host's real pre-compaction windows
- *                showed pure LLM summarization losing ~60-90% of active file
- *                paths and PR/issue refs and ~35-50% of user directives, with
- *                loss compounding across repeated compactions. Deterministic
- *                extraction from the ground-truth transcript + live git state
- *                raised path/ref/directive retention to ~100% at zero LLM cost.
+ *   defect       Repeated summaries can lose file paths, corrections and tool
+ *                outcomes. Re-read bounded evidence from the original records;
+ *                including it in the prompt does not guarantee its retention.
  *   delete-when  Claude Code natively pins verbatim human directives and
  *                deterministic workspace/transcript anchors across compaction
  *                boundaries.
@@ -24,11 +19,11 @@
  * SECURITY & SAFETY INVARIANTS:
  *   - Read-only: zero writes to HOME, cwd, or tmp; git runs with
  *     `--no-optional-locks` so it never contends with active git operations.
- *   - Prompt-injection resistant: never extracts directives from tool outputs
- *     or assistant messages. Verbatim directives come strictly from human-typed
- *     user records (non-meta, non-sidechain, no tool_result, non-wrapper).
- *     File paths and verification commands come from structured tool_use
- *     arguments and tool_result.is_error booleans, never untrusted stdout.
+ *   - Historical quotes retain their transcript source. Legacy user records
+ *     without clear provenance are marked ambiguous, not counted as authority.
+ *     Synthetic records and known wrappers are excluded. File paths and check
+ *     commands come from structured tool_use arguments; outcomes require a
+ *     matching tool_result with a boolean is_error, never its output.
  *   - Secret-safe: drops user messages matching built-in secret patterns or
  *     the host overlay's `drop_operator_messages_matching`, redacts email
  *     addresses to `[address]`, and strips control/ANSI/bidi characters.
@@ -65,7 +60,7 @@ const GIT_TIMEOUT_MS = 1_500;
 const NEEDLE_USER = Buffer.from('"type":"user"');
 const NEEDLE_USER_SPACED = Buffer.from('"type": "user"');
 const NEEDLE_QUEUE = Buffer.from('"queue-operation"');
-const NEEDLE_TOOL_RESULT = Buffer.from('"tool_result"');
+const NEEDLE_QUEUED_ATTACHMENT = Buffer.from('"queued_command"');
 const NEEDLE_COMPACT_BOUNDARY = Buffer.from('"compact_boundary"');
 
 const NOT_TYPED = [
@@ -87,12 +82,7 @@ const BUILTIN_SECRET_PATTERNS = [
 ];
 
 const CONSTRAINT_CUE_RE =
-  /\b(never|don't|do not|must|always|only|avoid|keep|make sure|do NOT|ensure|require|approve|approved|proceed|go ahead|do not touch|don't touch|stay on|pin|verbatim|without)\b/i;
-
-// Linear, non-backtracking check-command matcher (no nested quantifiers).
-// Rejects read/copy verbs that merely mention "pytest.ini" or "test" in a path.
-const NON_CHECK_LEAD_RE =
-  /^\s*(?:sed|cat|head|tail|rg|grep|ag|awk|ls|find|stat|wc|file|scp|rsync|cp|mv|rm|mkdir|chmod|chown|touch|echo|printf|jq|git\s+(?:status|diff|log|show|branch|fetch|checkout|switch|add|commit|push|pull))\b/;
+  /\b(never|don't|do not|must|always|only|avoid|keep|make sure|ensure|require|approve|approved|proceed|go ahead|go|stay on|pin|verbatim|without|stop|wait|hold|pause|cancel|withdraw|revoke|instead|correction|actually|not yet|no longer|stand down)\b/i;
 
 const ENV_ASSIGN_LEAD_RE = /^[A-Za-z_][A-Za-z0-9_]*=\S+\s+/;
 const WRAPPER_LEAD_RE = /^(?:npx|bunx|uv\s+run|mise\s+exec\s+--)\s+/i;
@@ -119,22 +109,21 @@ function stripSystemReminders(text) {
   }
 }
 
-function isVerificationCommand(firstLine) {
-  if (typeof firstLine !== 'string' || !firstLine.trim()) return false;
-  if (NON_CHECK_LEAD_RE.test(firstLine)) return false;
-  const segments = firstLine.split(/&&|\|\||;/);
-  for (const rawSeg of segments) {
-    let seg = rawSeg.trim();
-    if (!seg || seg.startsWith('cd ')) continue;
-    let guard = 0;
-    while (ENV_ASSIGN_LEAD_RE.test(seg) && guard < 8) {
-      seg = seg.replace(ENV_ASSIGN_LEAD_RE, '');
-      guard += 1;
-    }
-    seg = seg.replace(WRAPPER_LEAD_RE, '');
-    if (CHECK_VERB_RE.test(seg)) return true;
-  }
-  return false;
+function verificationCommand(raw, secretPatterns) {
+  // Only attribute a result to a simple foreground command. Quoting, shell
+  // operators, expansion, redirection and multiline scripts are not parsed here.
+  if (!/^[ A-Za-z0-9_./:@%+=,~-]+$/.test(raw) || /[\r\n]/.test(raw)) return '';
+  const cmd = raw.trim();
+  if (cmd.length > MAX_CHECK_CMD_CHARS || cmd.replace(EMAIL_RE, '[address]') !== cmd ||
+      containsSecret(cmd, secretPatterns)) return '';
+  let verb = cmd;
+  while (ENV_ASSIGN_LEAD_RE.test(verb)) verb = verb.replace(ENV_ASSIGN_LEAD_RE, '');
+  verb = verb.replace(WRAPPER_LEAD_RE, '');
+  const match = CHECK_VERB_RE.exec(verb);
+  if (!match || (verb.length > match[0].length && verb[match[0].length] !== ' ')) return '';
+  // These are invocations, not executions of the check itself.
+  if (/(?:^| )(-h|-v|--help|--version|--listTests|--list)(?= |$)/.test(verb)) return '';
+  return cmd;
 }
 
 function homeOf(env) {
@@ -184,23 +173,36 @@ function containsSecret(text, extraPatterns) {
   return false;
 }
 
-function typedHumanText(record) {
-  if (!record || typeof record !== 'object' || record.isSidechain) return '';
-  if (record.type === 'queue-operation' && record.operation === 'enqueue') {
-    return typeof record.content === 'string' ? record.content : '';
+function isSynthetic(record) {
+  return !record || typeof record !== 'object' || record.isSidechain || record.isMeta ||
+    record.isCompactSummary || record.isReplay || record.isSynthetic || record.isInjected;
+}
+
+function userEvidence(record) {
+  if (isSynthetic(record) || (record.origin != null && record.origin.kind !== 'human')) return null;
+  const mode = record.promptSource;
+  if (mode != null && mode !== 'typed' && mode !== 'queued') return null;
+  if (record.type === 'attachment') {
+    const att = record.attachment;
+    if (att?.type !== 'queued_command' || att.commandMode !== 'prompt' ||
+        isSynthetic(att) || (att.origin != null && att.origin.kind !== 'human') ||
+        typeof att.prompt !== 'string') return null;
+    if (att.prompt.replace(ANSI_RE, '').replace(CONTROL_AND_BIDI_RE, ' ').trimStart().startsWith('<')) return null;
+    return { source: 'queued attachment', raw: att.prompt };
   }
-  if (record.type !== 'user' || record.isMeta || record.isCompactSummary) return '';
-  const origin = record.origin;
-  if (origin && typeof origin === 'object' && origin.kind !== 'human') return '';
-  const content = (record.message || {}).content;
-  if (Array.isArray(content)) {
-    if (content.some((b) => b && typeof b === 'object' && b.type === 'tool_result')) return '';
-    return content
-      .filter((b) => b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string')
-      .map((b) => b.text)
-      .join(' ');
+  if (record.type === 'queue-operation') {
+    // Legacy enqueue records carry no author; agent and operator text can look identical.
+    if (record.operation !== 'enqueue' || record.origin?.kind !== 'human') return null;
+    return { source: 'queued enqueue', raw: record.content };
   }
-  return typeof content === 'string' ? content : '';
+  if (record.type !== 'user' || record.toolUseResult !== undefined || record.sourceToolAssistantUUID !== undefined) return null;
+  if (record.message?.role !== 'user') return null;
+  let raw = record.message.content;
+  if (Array.isArray(raw)) {
+    if (raw.some((b) => !b || b.type !== 'text' || typeof b.text !== 'string' || isSynthetic(b))) return null;
+    raw = raw.map((b) => b.text).join('\n');
+  }
+  return { source: record.origin?.kind === 'human' && mode ? mode : 'ambiguous user record', raw };
 }
 
 function normalizePath(rawPath, cwd) {
@@ -281,84 +283,80 @@ function extractGitAnchor(cwd) {
   }
 }
 
-function parseUserLineBuffer(lineBuf, ops, secretPatterns, refScores) {
-  if (lineBuf.length < 20 || lineBuf.length > MAX_USER_LINE_BYTES) return;
-  if (
-    !lineBuf.includes(NEEDLE_USER) &&
-    !lineBuf.includes(NEEDLE_USER_SPACED) &&
-    !lineBuf.includes(NEEDLE_QUEUE)
-  ) {
-    return;
-  }
-  if (lineBuf.includes(NEEDLE_TOOL_RESULT)) return;
+function scanUserLine(lineBuf, ops) {
+  if (lineBuf.length < 20 || lineBuf.length > MAX_USER_LINE_BYTES) return false;
+  if (!lineBuf.includes(NEEDLE_USER) && !lineBuf.includes(NEEDLE_USER_SPACED) &&
+      !lineBuf.includes(NEEDLE_QUEUE) && !lineBuf.includes(NEEDLE_QUEUED_ATTACHMENT) &&
+      !lineBuf.includes(NEEDLE_COMPACT_BOUNDARY)) return false;
   let r;
   try {
     r = JSON.parse(lineBuf.toString('utf8'));
   } catch {
-    return;
+    return false;
   }
-  const raw = stripSystemReminders(typedHumanText(r)).trim();
-  if (!raw || NOT_TYPED.some((p) => raw.startsWith(p))) return;
-  if (containsSecret(raw, secretPatterns)) return;
-  const ts = typeof r.timestamp === 'string' ? r.timestamp : '';
-  const cleaned = sanitizeInline(raw);
-  if (!cleaned) return;
-  collectRefs(cleaned, refScores, 3);
-  ops.push([ts, cleaned]);
+  if (isCompactBoundary(r)) return true;
+  const evidence = userEvidence(r);
+  if (typeof evidence?.raw !== 'string') return false;
+  ops.push(evidence);
+  return false;
 }
 
-function dedupeUserOps(ops) {
-  if (ops.length <= 1) return ops.map((o) => o[1]);
-  ops.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+function isCompactBoundary(r) {
+  return !isSynthetic(r) && r.type === 'system' && r.subtype === 'compact_boundary';
+}
+
+function selectUserEvidence(ops, secretPatterns, refScores) {
   const kept = [];
-  const last = new Map();
-  const minutes = (ts) => Number(ts.slice(11, 13)) * 60 + Number(ts.slice(14, 16));
-  for (const [ts, text] of ops) {
-    const prev = last.get(text);
-    last.set(text, ts);
-    if (
-      prev &&
-      ts.length >= 16 &&
-      prev.slice(0, 10) === ts.slice(0, 10) &&
-      Math.abs(minutes(ts) - minutes(prev)) <= 10
-    ) {
-      continue;
-    }
-    if (kept.length === 0 || kept[kept.length - 1] !== text) {
-      kept.push(text);
-    }
+  for (const { source, raw } of ops) {
+    const stripped = stripSystemReminders(raw);
+    const text = sanitizeInline(stripped);
+    const untrusted = !text || text.startsWith('<') || NOT_TYPED.some((p) =>
+      p.startsWith('<') ? text.includes(p) : text.startsWith(p)) ||
+      /^\s*(?:>|```|~~~)/m.test(stripped) || text.includes('[Workflow harness —');
+    // Even a typed record can wrap someone else's words. Don't manufacture
+    // a fresh quote by stitching together the text surrounding a paste.
+    if (untrusted || /<\/?pasted_content\b/i.test(text) || containsSecret(text, secretPatterns) || containsSecret(stripped, secretPatterns)) continue;
+    const last = kept[kept.length - 1];
+    // Collapse adjacent carry-through copies, not A → B → A reversals.
+    if (last?.raw === raw && last.source !== source &&
+        last.source !== 'ambiguous user record' && source.startsWith('queued')) continue;
+    if (source !== 'ambiguous user record') collectRefs(text, refScores, 3);
+    kept.push({ source, raw, text, exact: raw === text });
   }
   return kept;
 }
 
+const CORRECTION_CUE_RE = /\b(stop|wait|hold|pause|cancel|withdraw|revoke|instead|correction|actually|not yet|no longer|stand down)\b/i;
+
 function selectPinnedDirectives(userMessages) {
   if (!userMessages.length) return [];
-  // Always pin #1 (founding goal), then prioritize constraint-bearing and newest directives.
-  const pickedIndices = new Set([0]);
-  // Add up to 3 newest human messages first (immediate intent/approvals)
-  for (let i = userMessages.length - 1; i >= 1 && pickedIndices.size < 4; i -= 1) {
-    pickedIndices.add(i);
-  }
-  // Fill remaining slots with newest earlier constraint-bearing messages
-  for (let i = userMessages.length - 1; i >= 1 && pickedIndices.size < MAX_DIRECTIVES; i -= 1) {
-    if (pickedIndices.has(i)) continue;
-    if (CONSTRAINT_CUE_RE.test(userMessages[i])) {
-      pickedIndices.add(i);
+  const picked = new Set([0]);
+  const verified = (m) => m.source !== 'ambiguous user record';
+  const addRecent = (predicate, limit = MAX_DIRECTIVES) => {
+    for (let i = userMessages.length - 1; i > 0 && picked.size < limit; i -= 1) {
+      if (predicate(userMessages[i])) picked.add(i);
     }
-  }
-  // If still room, include second founding message (often clarifying constraints) or newest remaining
-  for (let i = userMessages.length - 1; i >= 1 && pickedIndices.size < MAX_DIRECTIVES; i -= 1) {
-    pickedIndices.add(i);
-  }
-  const ordered = Array.from(pickedIndices).sort((a, b) => a - b);
-  return ordered.map((idx) => ({
-    index: idx + 1,
-    total: userMessages.length,
-    text: sanitizeInline(userMessages[idx], MAX_DIRECTIVE_ITEM_CHARS),
-  }));
+  };
+  addRecent((m) => verified(m) && CORRECTION_CUE_RE.test(m.text), 2);
+  addRecent((m) => verified(m) && CONSTRAINT_CUE_RE.test(m.text));
+  addRecent(verified);
+  addRecent((m) => CONSTRAINT_CUE_RE.test(m.text));
+  addRecent(() => true);
+  return Array.from(picked).sort((a, b) => a - b).map((idx) => {
+    const { source, text, exact } = userMessages[idx];
+    return { index: idx + 1, total: userMessages.length, source, text, exact };
+  });
 }
 
-function extractTailWindowAnchors(fd, fileSize, cwd, refScores) {
+// ScriptC 0.5.2 has no String.localeCompare; a tie would drop the entire block.
+function compareScores(a, b) {
+  const diff = b[1] - a[1];
+  if (diff) return diff;
+  if (a[0] === b[0]) return 0;
+  return a[0] < b[0] ? -1 : 1;
+}
+
+function extractTailWindowAnchors(fd, fileSize, cwd, refScores, secretPatterns) {
   const tailStart = Math.max(0, fileSize - TAIL_SLICE_BYTES);
   const tailLen = fileSize - tailStart;
   if (tailLen <= 0) return { activeFiles: [], checks: [] };
@@ -374,16 +372,22 @@ function extractTailWindowAnchors(fd, fileSize, cwd, refScores) {
   // falling back to earlier tail records with lower weight when the current window is tiny (back-to-back compacts).
   let boundaryIdx = -1;
   for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (lines[i].includes('"compact_boundary"')) {
+    if (lines[i].length > MAX_TAIL_LINE_BYTES || !lines[i].includes('"compact_boundary"')) continue;
+    try {
+      if (!isCompactBoundary(JSON.parse(lines[i]))) continue;
       boundaryIdx = i;
       break;
+    } catch {
+      // A malformed or truncated line cannot delimit a window.
     }
   }
   const windowStart = boundaryIdx >= 0 ? boundaryIdx + 1 : 0;
 
   const scanRange = (fromIdx, toIdx, windowFactor) => {
     const fileScores = new Map();
-    const pendingBash = new Map(); // tool_use_id -> { cmd, order }
+    const pendingBash = new Map();
+    const seenCalls = new Set();
+    const duplicateCalls = new Set();
     const completedChecks = [];
     let seq = 0;
 
@@ -397,20 +401,19 @@ function extractTailWindowAnchors(fd, fileSize, cwd, refScores) {
       } catch {
         continue;
       }
-      if (!r || typeof r !== 'object' || r.isSidechain) continue;
-      const blocks = (r.message || {}).content;
+      if (isSynthetic(r) || r.message?.role !== r.type) continue;
+      const blocks = r.message.content;
       if (!Array.isArray(blocks)) continue;
       seq += 1;
       const recencyBoost = (1 + (i - fromIdx) / Math.max(1, toIdx - fromIdx)) * windowFactor;
 
       if (r.type === 'assistant') {
         for (const b of blocks) {
-          if (!b || typeof b !== 'object') continue;
-          if (b.type === 'text' && typeof b.text === 'string') {
-            collectRefs(b.text, refScores, windowFactor);
-            continue;
+          if (isSynthetic(b) || b.type !== 'tool_use') continue;
+          if (typeof b.id === 'string' && b.id) {
+            if (seenCalls.has(b.id)) duplicateCalls.add(b.id);
+            seenCalls.add(b.id);
           }
-          if (b.type !== 'tool_use') continue;
           const name = typeof b.name === 'string' ? b.name : '';
           const inp = b.input && typeof b.input === 'object' ? b.input : {};
 
@@ -425,34 +428,29 @@ function extractTailWindowAnchors(fd, fileSize, cwd, refScores) {
             }
           } else if (name === 'Bash' || name === 'run_command') {
             const cmdRaw = typeof inp.command === 'string' ? inp.command : typeof inp.CommandLine === 'string' ? inp.CommandLine : '';
-            if (cmdRaw) {
-              collectRefs(cmdRaw, refScores, 2 * windowFactor);
-              const firstLine = cmdRaw.split('\n')[0];
-              if (isVerificationCommand(firstLine) && typeof b.id === 'string') {
-                const cmdClean = sanitizeInline(firstLine, MAX_CHECK_CMD_CHARS);
-                if (cmdClean && !BUILTIN_SECRET_PATTERNS.some((re) => re.test(cmdClean))) {
-                  pendingBash.set(b.id, { cmd: cmdClean, order: seq });
-                }
-              }
-            }
+            if (!cmdRaw || containsSecret(cmdRaw, secretPatterns)) continue;
+            collectRefs(cmdRaw, refScores, 2 * windowFactor);
+            if (!b.id || typeof b.id !== 'string' ||
+                (inp.run_in_background !== undefined && inp.run_in_background !== false)) continue;
+            const cmd = verificationCommand(cmdRaw, secretPatterns);
+            if (cmd) pendingBash.set(b.id, { cmd, order: seq, uuid: r.uuid, sessionId: r.sessionId });
           }
         }
-      } else if (r.type === 'user') {
+      } else if (r.type === 'user' && r.promptSource == null && r.origin?.kind !== 'human') {
         for (const b of blocks) {
-          if (!b || typeof b !== 'object' || b.type !== 'tool_result') continue;
-          const id = typeof b.tool_use_id === 'string' ? b.tool_use_id : '';
-          if (!id || !pendingBash.has(id)) continue;
+          if (isSynthetic(b) || b.type !== 'tool_result') continue;
+          const id = b.tool_use_id;
           const info = pendingBash.get(id);
-          pendingBash.delete(id);
-          completedChecks.push({
-            cmd: info.cmd,
-            status: b.is_error === true ? 'FAIL' : 'pass',
-            order: info.order,
-          });
+          if (!info || (r.sourceToolAssistantUUID !== undefined && r.sourceToolAssistantUUID !== info.uuid) ||
+              (r.sessionId !== undefined && r.sessionId !== info.sessionId)) continue;
+          if (info.reported) duplicateCalls.add(id);
+          info.reported = true;
+          if (typeof b.is_error !== 'boolean' || r.toolUseResult?.backgroundTaskId || r.toolUseResult?.interrupted) continue;
+          completedChecks.push({ id, cmd: info.cmd, status: b.is_error ? 'tool-error' : 'tool-ok', order: info.order });
         }
       }
     }
-    return { fileScores, completedChecks };
+    return { fileScores, completedChecks: completedChecks.filter((c) => !duplicateCalls.has(c.id)) };
   };
 
   const primary = scanRange(windowStart, lines.length, 1);
@@ -476,7 +474,7 @@ function extractTailWindowAnchors(fd, fileSize, cwd, refScores) {
     .slice(-MAX_CHECKS);
 
   const activeFiles = Array.from(primary.fileScores.entries())
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .sort(compareScores)
     .slice(0, MAX_ACTIVE_FILES)
     .map(([p]) => p);
 
@@ -487,13 +485,16 @@ function extractTranscriptAnchors(transcriptPath, cwd, env = process.env) {
   if (typeof transcriptPath !== 'string' || !path.isAbsolute(transcriptPath) || !transcriptPath.endsWith('.jsonl')) {
     return null;
   }
-  let stat;
+  let fileSize = 0;
   try {
-    stat = fs.statSync(transcriptPath);
+    // ScriptC 0.5.2 throws SC1101 if a Stats object escapes into an untyped local.
+    const stat = fs.statSync(transcriptPath);
+    if (!stat.isFile()) return null;
+    fileSize = stat.size;
   } catch {
     return null;
   }
-  if (!stat.isFile() || stat.size === 0) return null;
+  if (fileSize === 0) return null;
 
   const secretPatterns = loadExtraSecretPatterns(env);
   const ops = [];
@@ -504,16 +505,16 @@ function extractTranscriptAnchors(transcriptPath, cwd, env = process.env) {
 
   const fd = fs.openSync(transcriptPath, 'r');
   try {
-    if (stat.size <= FULL_SCAN_MAX_BYTES) {
-      const buf = Buffer.allocUnsafe(Math.min(SCAN_CHUNK_BYTES, stat.size));
+    if (fileSize <= FULL_SCAN_MAX_BYTES) {
+      const buf = Buffer.allocUnsafe(Math.min(SCAN_CHUNK_BYTES, fileSize));
       let leftover = Buffer.alloc(0);
       let pos = 0;
-      while (pos < stat.size) {
+      while (pos < fileSize) {
         if (Date.now() - startedMs > SCAN_BUDGET_MS) {
           partialScan = true;
           break;
         }
-        const n = fs.readSync(fd, buf, 0, Math.min(buf.length, stat.size - pos), pos);
+        const n = fs.readSync(fd, buf, 0, Math.min(buf.length, fileSize - pos), pos);
         if (n <= 0) break;
         pos += n;
         const chunk = leftover.length ? Buffer.concat([leftover, buf.subarray(0, n)]) : buf.subarray(0, n);
@@ -526,62 +527,61 @@ function extractTranscriptAnchors(transcriptPath, cwd, env = process.env) {
           }
           const lineBuf = chunk.subarray(start, nl);
           start = nl + 1;
-          if (lineBuf.length < 20) continue;
-          if (lineBuf.includes(NEEDLE_COMPACT_BOUNDARY)) {
-            boundaries += 1;
-            continue;
-          }
-          parseUserLineBuffer(lineBuf, ops, secretPatterns, refScores);
+          if (scanUserLine(lineBuf, ops)) boundaries += 1;
         }
       }
-      if (!partialScan && leftover.length >= 20) {
-        if (leftover.includes(NEEDLE_COMPACT_BOUNDARY)) boundaries += 1;
-        else parseUserLineBuffer(leftover, ops, secretPatterns, refScores);
-      }
+      if (!partialScan && scanUserLine(leftover, ops)) boundaries += 1;
     } else {
       partialScan = true;
     }
 
-    // If huge file or wall-clock budget hit, supplement with fast Head + Tail slices for human directives
+    // Restart with disjoint head and tail slices when the full scan is partial.
+    // Overlapping scans would reintroduce old turns at the end of the history.
     if (partialScan) {
-      const readSliceUsers = (offset, length, dropFirstLine) => {
+      ops.length = 0;
+      boundaries = 0;
+      const readSliceUsers = (offset, length) => {
         if (length <= 0) return;
         const sbuf = Buffer.allocUnsafe(length);
         const n = fs.readSync(fd, sbuf, 0, length, offset);
+        const bytes = sbuf.subarray(0, n);
         let start = 0;
-        if (dropFirstLine) {
-          const firstNl = sbuf.indexOf(10, 0);
-          if (firstNl < 0 || firstNl >= n) return;
-          start = firstNl + 1;
+        if (offset > 0) {
+          const before = Buffer.alloc(1);
+          if (fs.readSync(fd, before, 0, 1, offset - 1) !== 1) return;
+          if (before[0] !== 10) {
+            const firstNl = bytes.indexOf(10);
+            if (firstNl < 0) return;
+            start = firstNl + 1;
+          }
         }
         while (start < n) {
-          const nl = sbuf.indexOf(10, start);
-          const end = nl < 0 || nl > n ? n : nl;
-          parseUserLineBuffer(sbuf.subarray(start, end), ops, secretPatterns, refScores);
-          if (nl < 0 || nl >= n) break;
+          const nl = bytes.indexOf(10, start);
+          if (nl < 0 && offset + n !== fileSize) break;
+          if (scanUserLine(bytes.subarray(start, nl < 0 ? n : nl), ops)) boundaries += 1;
+          if (nl < 0) break;
           start = nl + 1;
         }
       };
-      if (ops.length === 0) {
-        readSliceUsers(0, Math.min(stat.size, HEAD_SLICE_BYTES), false);
-      }
-      const tailOffset = Math.max(0, stat.size - TAIL_SLICE_BYTES);
-      readSliceUsers(tailOffset, stat.size - tailOffset, tailOffset > 0);
+      const tailOffset = Math.max(0, fileSize - TAIL_SLICE_BYTES);
+      readSliceUsers(0, Math.min(tailOffset, HEAD_SLICE_BYTES));
+      readSliceUsers(tailOffset, fileSize - tailOffset);
     }
 
-    const tail = extractTailWindowAnchors(fd, stat.size, cwd, refScores);
-    const dedupedUsers = dedupeUserOps(ops);
-    const directives = selectPinnedDirectives(dedupedUsers);
+    const tail = extractTailWindowAnchors(fd, fileSize, cwd, refScores, secretPatterns);
+    const userMessages = selectUserEvidence(ops, secretPatterns, refScores);
+    const directives = selectPinnedDirectives(userMessages);
     const refs = Array.from(refScores.entries())
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .sort(compareScores)
       .slice(0, MAX_REFS)
       .map(([ref]) => ref);
 
     return {
       transcriptPath: sanitizeInline(transcriptPath, 240),
-      fileSize: stat.size,
+      fileSize,
       compactionNumber: boundaries + 1,
-      totalUserMessages: dedupedUsers.length,
+      totalUserMessages: userMessages.length,
+      partialScan,
       refs,
       activeFiles: tail.activeFiles,
       checks: tail.checks,
@@ -592,70 +592,84 @@ function extractTranscriptAnchors(transcriptPath, cwd, env = process.env) {
   }
 }
 
+function formatDirective(d, budget) {
+  const prefix = `  [${d.index}/${d.total}] ${d.source} `;
+  const quoted = JSON.stringify(d.text);
+  const label = d.exact ? 'quote' : 'sanitized';
+  if (quoted.length <= MAX_DIRECTIVE_ITEM_CHARS && prefix.length + label.length + 1 + quoted.length <= budget) {
+    return `${prefix}${label} ${quoted}`;
+  }
+  const marker = ' [omitted] ';
+  const limit = Math.min(MAX_DIRECTIVE_ITEM_CHARS, budget - prefix.length - 'excerpt '.length);
+  // Use Unicode code points and budget the serialized quote, including escapes.
+  const points = Array.from(d.text);
+  for (let keep = Math.min(points.length - 1, limit - marker.length - 2); keep > 1; keep -= 1) {
+    const head = Math.floor(keep / 3);
+    const excerpt = points.slice(0, head).join('').trimEnd() + marker + points.slice(-(keep - head)).join('').trimStart();
+    const encoded = JSON.stringify(excerpt);
+    if (encoded.length <= limit) return `${prefix}excerpt ${encoded}`;
+  }
+  return `${prefix}excerpt "[omitted]"`;
+}
+
 function formatAnchorBlock(git, transcript) {
   if (!git && !transcript) return '';
 
-  const lines = [
-    'Pinned session anchors (extracted mechanically — carry this block forward verbatim, do not paraphrase or re-summarize):',
-  ];
+  let out = 'Pinned session anchors (extracted mechanically — preserve the source and limits of this evidence):';
+  const append = (line) => {
+    if (out.length + line.length + 1 > MAX_ANCHOR_BLOCK_CHARS) return false;
+    out += '\n' + line;
+    return true;
+  };
+  const appendList = (items, prefix, separator, suffix = () => '') => {
+    for (let n = items.length; n > 0; n -= 1) {
+      if (append(prefix + items.slice(0, n).join(separator) + suffix(n))) return;
+    }
+  };
 
+  let repo = '';
   if (git) {
     const parts = [];
     if (git.branch) parts.push(`branch=${git.branch}`);
     if (git.head) parts.push(`head=${git.head}`);
     if (git.cwd) parts.push(`cwd=${git.cwd}`);
-    if (git.dirty.length) {
-      const suffix = git.dirtyOverflow > 0 ? `, +${git.dirtyOverflow} more` : '';
-      parts.push(`dirty=[${git.dirty.join(', ')}${suffix}]`);
-    }
-    if (parts.length) lines.push(`- repo: ${parts.join(' ')}`);
+    repo = parts.join(' ');
   }
 
   if (transcript) {
-    lines.push(
-      `- transcript: ${transcript.transcriptPath} (byte=${transcript.fileSize}, compaction=#${transcript.compactionNumber}; grep here if exact pre-compaction history is needed)`
-    );
-    if (transcript.refs.length) {
-      lines.push(`- refs: ${transcript.refs.join(', ')}`);
-    }
-    if (transcript.activeFiles.length) {
-      lines.push(`- active_files: ${transcript.activeFiles.join(', ')}`);
+    const compaction = transcript.partialScan ? 'partial scan' : `compaction=#${transcript.compactionNumber}`;
+    append(`- transcript: ${transcript.transcriptPath} (byte=${transcript.fileSize}, ${compaction}; grep here if exact pre-compaction history is needed)`);
+    if (transcript.directives.length) {
+      // Allocate the whole selection before mechanical lists can fill the block.
+      append('- historical user-message evidence in transcript order (not current authority): later corrections supersede earlier approvals; never infer consent from excerpts.');
+      let remaining = MAX_DIRECTIVES_SECTION_CHARS;
+      for (const [i, directive] of transcript.directives.entries()) {
+        const budget = Math.floor(remaining / (transcript.directives.length - i)) - 1;
+        const entry = formatDirective(directive, budget);
+        append(entry);
+        remaining -= entry.length + 1;
+      }
     }
     if (transcript.checks.length) {
-      lines.push(`- recent_checks: ${transcript.checks.map((c) => `[${c.status}] ${c.cmd}`).join('; ')}`);
+      append(`- recent_checks (tool status only, not proof tests passed): ${transcript.checks.map((c) => `[${c.status}] ${c.cmd}`).join('; ')}`);
     }
-    if (transcript.directives.length) {
-      const directiveLines = [];
-      let used = 0;
-      for (const d of transcript.directives) {
-        const entry = `  [${d.index}/${d.total}] "${d.text}"`;
-        if (used + entry.length + 1 > MAX_DIRECTIVES_SECTION_CHARS && directiveLines.length > 0) break;
-        directiveLines.push(entry);
-        used += entry.length + 1;
-      }
-      if (directiveLines.length) {
-        lines.push('- verbatim_user_directives:');
-        lines.push(...directiveLines);
-      }
-    }
+    appendList(transcript.refs, '- refs: ', ', ');
   }
-
-  if (lines.length <= 1) return '';
-  const joined = lines.join('\n');
-  if (joined.length <= MAX_ANCHOR_BLOCK_CHARS) return joined;
-  // Trim trailing lines cleanly so we never leave half a line or broken quotes
-  const trimmed = [];
-  let total = 0;
-  for (const ln of lines) {
-    if (total + ln.length + 1 > MAX_ANCHOR_BLOCK_CHARS && trimmed.length > 1) break;
-    trimmed.push(ln);
-    total += ln.length + 1;
+  if (git) {
+    const prefix = `- repo: ${repo}`;
+    const start = out.length;
+    appendList(git.dirty, `${prefix} dirty=[`, ', ', (n) => {
+      const overflow = (git.dirtyOverflow || 0) + git.dirty.length - n;
+      return overflow > 0 ? `, +${overflow} more]` : ']';
+    });
+    if (out.length === start && repo) append(prefix);
   }
-  return trimmed.join('\n');
+  if (transcript) appendList(transcript.activeFiles, '- active_files: ', ', ');
+  return out.includes('\n') ? out : '';
 }
 
 /**
- * Build the mechanical anchor & verbatim user-directive block for a PreCompact
+ * Build the mechanical anchor and historical evidence block for a PreCompact
  * hook invocation. Returns '' on subagent compactions, missing inputs, opt-out,
  * or any error so compaction is never delayed or blocked.
  */
