@@ -15,6 +15,7 @@ this checkout. Nothing is copied into `~/.omp`. The plan behind it is
 2. Run `./setup`. With omp on PATH it links:
    - `~/.omp/agent/AGENTS.md` to `omp/AGENTS.md`, which imports the rules Claude Code loads;
    - `~/.omp/agent/RULES.md` to `omp/RULES.md`, the short floor omp sends to subagents too;
+   - `~/.omp/agent/WATCHDOG.md` to `omp/WATCHDOG.md`, the reviewer-only rubric for omp's live advisor;
    - `~/.omp/agent/agents/` to the read-only `hov-reader` and `hov-collector` agents;
    - `~/.omp/agent/models.yml` to the private overlay's `omp/models.yml`, when that file exists;
    - `~/.local/bin/hov-omp` to `bin/hov-omp`.
@@ -43,12 +44,16 @@ What the launcher adds:
 
 - `omp/hov-omp.yml`, then the private overlay's `omp/overlay.yml`, as omp config overlays
   (`PI_CONFIG_FILES`).
-- `omp/extension/index.ts` as the one trusted extension. It delivers hov mail and runs Claude
-  Code's PreToolUse hooks and deny list on every omp tool call, including calls made from the eval
-  tool, bash-mounted MCP commands and subagents. A hook that blocks gives omp its reason.
+- `omp/extension/index.ts` as the one trusted extension. It delivers hov mail (`05-hov-mail`),
+  enforces Claude Code's PreToolUse hooks and deny list on every omp tool call (`10-guards`,
+  including `eval`, bash-mounted MCP commands and subagents), runs Claude Code's non-blocking
+  lifecycle hooks (`20-hooks`: PostToolUse, PostToolUseFailure, UserPromptSubmit, SessionStart,
+  PreCompact, and inline/detached Stop), and loads Claude Code's shared per-project `MEMORY.md`
+  index (`40-memory`).
 - Each Claude Code plugin folder (`omp/lib/plugin-dirs.py`) and `omp/plugin` (the hov MCP
-  server), so omp loads their skills, commands, rules, agents and MCP servers. omp skips their
-  `hooks/hooks.json`; the extension runs those hooks instead.
+  server plus `/hov-omp:sitrep`, a `side: true` `/btw` status command), so omp loads their skills,
+  commands, rules, agents and MCP servers. omp skips their `hooks/hooks.json`; the extension runs
+  those hooks instead.
 - The HoV Router key, read from Claude Code's `settings.json` into `HOV_ROUTER_KEY`. It is never
   printed.
 - The newest bun the host has, first on PATH (`omp/lib/bun.sh`), for omp and every tool it runs.

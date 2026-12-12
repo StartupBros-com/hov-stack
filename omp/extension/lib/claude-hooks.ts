@@ -22,12 +22,14 @@
 // A hook of a type other than "command" is an error verdict for every tool its matcher takes.
 
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 
 const require = createRequire(import.meta.url);
 const overlap = require("../../../hooks/lib/permission-rule-overlap.js");
+const workspaceTrust = require("../../../hooks/lib/workspace-trust.js");
 
 export const DEFAULT_TIMEOUT_S = 60;
 const OUTPUT_CAP = 1024 * 1024;
@@ -49,15 +51,15 @@ function readJson(file) {
   }
 }
 
-function preToolUse(config, source, pluginRoot) {
+function eventEntries(config, eventName, source, pluginRoot) {
   const hooks = config && typeof config === "object" ? (config.hooks ?? config) : null;
-  const groups = hooks && typeof hooks === "object" ? hooks.PreToolUse : undefined;
+  const groups = hooks && typeof hooks === "object" ? hooks[eventName] : undefined;
   if (groups === undefined) return [];
-  if (!Array.isArray(groups)) throw new ConfigError(`${source}: hooks.PreToolUse is not a list`);
+  if (!Array.isArray(groups)) throw new ConfigError(`${source}: hooks.${eventName} is not a list`);
   const out = [];
   for (const group of groups) {
     if (!group || typeof group !== "object" || !Array.isArray(group.hooks)) {
-      throw new ConfigError(`${source}: a PreToolUse entry has no hooks list`);
+      throw new ConfigError(`${source}: a ${eventName} entry has no hooks list`);
     }
     for (const hook of group.hooks) {
       out.push({ matcher: group.matcher, hook, source, pluginRoot });
@@ -84,21 +86,101 @@ function pluginHookConfigs(dir) {
   return configs;
 }
 
+function canonicalDir(dir) {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
+/**
+ * True only when Claude Code's trust store (`~/.claude.json`) explicitly marks `projectDir`
+ * (or its resolved realpath / owning worktree checkout) as `hasTrustDialogAccepted: true`.
+ * Fails closed (returns false) when the config is missing, unreadable, or lacks trust.
+ */
+export function isProjectDirTrusted(projectDir, { env = process.env, home = env.HOME || env.USERPROFILE || os.homedir() } = {}) {
+  const file = workspaceTrust.configPath({ home, env });
+  if (!existsSync(file)) return false;
+  let config;
+  try {
+    config = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return false;
+  }
+  const projects = config && typeof config === "object" && !Array.isArray(config) ? config.projects : null;
+  if (!projects || typeof projects !== "object" || Array.isArray(projects)) return false;
+
+  const candidates = new Set([path.resolve(projectDir), canonicalDir(projectDir)]);
+  // Linked worktree under <checkout>/.claude/worktrees/<slug>: inherit the owning checkout's trust.
+  for (const d of [...candidates]) {
+    const worktrees = path.dirname(d);
+    const dotClaude = path.dirname(worktrees);
+    if (path.basename(worktrees) === "worktrees" && path.basename(dotClaude) === ".claude") {
+      const owner = path.dirname(dotClaude);
+      candidates.add(owner);
+      candidates.add(canonicalDir(owner));
+    }
+  }
+  for (const key of candidates) {
+    const entry = projects[key];
+    if (entry && typeof entry === "object" && entry.hasTrustDialogAccepted === true) return true;
+  }
+  return false;
+}
+
+function isOperatorSettingsFile(file, env, home) {
+  const resolved = path.resolve(file);
+  const userDirs = [];
+  if (env.CLAUDE_CONFIG_DIR) userDirs.push(path.resolve(env.CLAUDE_CONFIG_DIR));
+  if (home) userDirs.push(path.resolve(home, ".claude"));
+  for (const dir of userDirs) {
+    if (resolved === path.join(dir, "settings.json")) return true;
+  }
+  const managedDirs = env.CLAUDE_HOOK_MANAGED_SETTINGS_DIR
+    ? [path.resolve(env.CLAUDE_HOOK_MANAGED_SETTINGS_DIR)]
+    : (process.platform === "darwin"
+      ? ["/Library/Application Support/ClaudeCode"]
+      : process.platform === "win32"
+        ? ["C:\\Program Files\\ClaudeCode"]
+        : ["/etc/claude-code"]);
+  for (const dir of managedDirs) {
+    if (resolved === path.join(dir, "managed-settings.json")) return true;
+    if (resolved.startsWith(path.join(dir, "managed-settings.d") + path.sep)) return true;
+  }
+  return false;
+}
+
+/**
+ * Every hook for `eventName` that applies in `cwd`: [{ matcher, hook, source, pluginRoot }].
+ * When `requireProjectTrust` is true, repo-controlled `.claude/settings{,.local}.json` files
+ * are skipped unless that project directory is explicitly trusted in Claude Code's trust store.
+ * Throws an Error naming the file when one cannot be read.
+ */
+export function loadEventHooks(eventName, { cwd, env = process.env, requireProjectTrust = false }) {
+  const home = env.HOME || env.USERPROFILE || os.homedir();
+  const entries = [];
+  for (const file of overlap.settingsFiles({ cwd, env })) {
+    if (requireProjectTrust && !isOperatorSettingsFile(file, env, home)) {
+      const projectDir = path.dirname(path.dirname(path.resolve(file)));
+      if (!isProjectDirTrusted(projectDir, { env, home })) continue;
+    }
+    const config = readJson(file);
+    if (config !== null) entries.push(...eventEntries(config, eventName, file, undefined));
+  }
+  for (const dir of String(env.HOV_OMP_HOOK_DIRS || "").split(path.delimiter)) {
+    if (!dir) continue;
+    for (const { config, source } of pluginHookConfigs(dir)) entries.push(...eventEntries(config, eventName, source, dir));
+  }
+  return entries;
+}
+
 /**
  * Every PreToolUse hook that applies in `cwd`: [{ matcher, hook, source, pluginRoot }].
  * Throws an Error naming the file when one cannot be read.
  */
-export function loadHooks({ cwd, env = process.env }) {
-  const entries = [];
-  for (const file of overlap.settingsFiles({ cwd, env })) {
-    const config = readJson(file);
-    if (config !== null) entries.push(...preToolUse(config, file, undefined));
-  }
-  for (const dir of String(env.HOV_OMP_HOOK_DIRS || "").split(path.delimiter)) {
-    if (!dir) continue;
-    for (const { config, source } of pluginHookConfigs(dir)) entries.push(...preToolUse(config, source, dir));
-  }
-  return entries;
+export function loadHooks(opts) {
+  return loadEventHooks("PreToolUse", opts);
 }
 
 /** Claude Code's matcher test: empty or "*" takes every tool, a plain list is exact names, anything else a regex. */
@@ -149,62 +231,108 @@ export function interpret({ code, signal, stdout, stderr, timedOut, spawnError, 
   return updatedInput ? { verdict: "allow", updatedInput } : { verdict: "allow" };
 }
 
-/** Run one command hook with `payload` on stdin. */
-export function runHook(entry, payload, { cwd, env = process.env }) {
-  const name = label(entry);
+/**
+ * Run one command hook with `payload` on stdin and return its raw process result.
+ * Used directly by non-blocking lifecycle hooks (20-hooks.ts) and wrapped by runHook() for guards.
+ */
+export function runRawHook(entry, payload, { cwd, env = process.env, timeoutOverrideS } = {}) {
   const { hook } = entry;
+  const configuredS = Number(hook.timeout) > 0 ? Number(hook.timeout) : DEFAULT_TIMEOUT_S;
+  const timeoutS = Number(timeoutOverrideS) > 0 ? Number(timeoutOverrideS) : configuredS;
   if (hook.type !== undefined && hook.type !== "command") {
-    return Promise.resolve({ verdict: "error", reason: `${name} is a ${hook.type} hook, which hov-stack's omp guard cannot run` });
+    return Promise.resolve({ unsupportedType: hook.type, timeoutS });
   }
   if (typeof hook.command !== "string" || !hook.command.trim()) {
-    return Promise.resolve({ verdict: "error", reason: `${name} has no command` });
+    return Promise.resolve({ missingCommand: true, timeoutS });
   }
-  const timeoutS = Number(hook.timeout) > 0 ? Number(hook.timeout) : DEFAULT_TIMEOUT_S;
   const childEnv = { ...env, CLAUDE_PROJECT_DIR: env.CLAUDE_PROJECT_DIR || cwd };
   if (entry.pluginRoot) childEnv.CLAUDE_PLUGIN_ROOT = entry.pluginRoot;
-  return new Promise(resolve => {
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let settled = false;
-    let timer;
-    const finish = result => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(interpret({ ...result, stdout, stderr, timedOut, timeoutS }, name));
-    };
-    let child;
+  const { promise, resolve } = Promise.withResolvers();
+  let stdout = "";
+  let stderr = "";
+  let timedOut = false;
+  let settled = false;
+  let timer;
+  const finish = result => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    resolve({ ...result, stdout, stderr, timedOut, timeoutS });
+  };
+  let child;
+  try {
+    child = spawn("sh", ["-c", hook.command], { cwd, env: childEnv, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+  } catch (err) {
+    finish({ spawnError: err && err.message });
+    return promise;
+  }
+  timer = setTimeout(() => {
+    timedOut = true;
     try {
-      child = spawn("sh", ["-c", hook.command], { cwd, env: childEnv, detached: true, stdio: ["pipe", "pipe", "pipe"] });
-    } catch (err) {
-      finish({ spawnError: err && err.message });
-      return;
-    }
-    timer = setTimeout(() => {
-      timedOut = true;
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
       try {
-        process.kill(-child.pid, "SIGKILL");
+        child.kill("SIGKILL");
       } catch {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          /* already gone */
-        }
+        /* already gone */
       }
-      finish({ code: null, signal: "SIGKILL" });
-    }, timeoutS * 1000);
-    child.stdout.on("data", d => {
-      if (stdout.length < OUTPUT_CAP) stdout += d;
-    });
-    child.stderr.on("data", d => {
-      if (stderr.length < OUTPUT_CAP) stderr += d;
-    });
-    child.on("error", err => finish({ spawnError: err && err.message }));
-    child.on("close", (code, signal) => finish({ code, signal }));
-    child.stdin.on("error", () => {});
-    child.stdin.end(JSON.stringify(payload));
+    }
+    finish({ code: null, signal: "SIGKILL" });
+  }, timeoutS * 1000);
+  child.stdout.on("data", d => {
+    if (stdout.length < OUTPUT_CAP) stdout += d;
   });
+  child.stderr.on("data", d => {
+    if (stderr.length < OUTPUT_CAP) stderr += d;
+  });
+  child.on("error", err => finish({ spawnError: err && err.message }));
+  child.on("close", (code, signal) => finish({ code, signal }));
+  child.stdin.on("error", () => {});
+  child.stdin.end(JSON.stringify(payload));
+  return promise;
+}
+
+/** Parse raw hook output for non-blocking Claude Code lifecycle hooks. */
+export function extractHookOutput(raw) {
+  if (!raw || raw.spawnError || raw.timedOut || raw.unsupportedType || raw.missingCommand) {
+    return { ok: false, blocked: false, reason: "", additionalContext: "", plainText: "" };
+  }
+  const stderrText = String(raw.stderr || "").trim();
+  if (raw.code === 2) {
+    return { ok: true, blocked: true, reason: stderrText || "Hook exited 2", additionalContext: "", plainText: "" };
+  }
+  if (raw.code !== 0) {
+    return { ok: false, blocked: false, reason: "", additionalContext: "", plainText: "" };
+  }
+  const out = String(raw.stdout || "").trim();
+  if (!out) return { ok: true, blocked: false, reason: "", additionalContext: "", plainText: "" };
+  try {
+    const json = JSON.parse(out);
+    if (json && typeof json === "object" && !Array.isArray(json)) {
+      const h = json.hookSpecificOutput && typeof json.hookSpecificOutput === "object" ? json.hookSpecificOutput : {};
+      const decision = h.decision ?? json.decision;
+      const blocked = decision === "block" || decision === "deny" || json.continue === false;
+      const reason = String(h.reason ?? json.reason ?? json.stopReason ?? "").trim();
+      const ctxParts = [h.additionalContext, json.additionalContext, json.systemMessage]
+        .filter(v => typeof v === "string" && v.trim())
+        .map(v => v.trim());
+      return { ok: true, blocked, reason, additionalContext: [...new Set(ctxParts)].join("\n\n"), plainText: "" };
+    }
+  } catch {
+    // Plain-text stdout (e.g. PreCompact/compact-preserve.js) is valid in Claude Code lifecycle hooks.
+  }
+  return { ok: true, blocked: false, reason: "", additionalContext: "", plainText: out };
+}
+
+/** Run one command hook with `payload` on stdin (PreToolUse guard contract). */
+export async function runHook(entry, payload, opts) {
+  const name = label(entry);
+  const raw = await runRawHook(entry, payload, opts);
+  if (raw.unsupportedType) {
+    return { verdict: "error", reason: `${name} is a ${raw.unsupportedType} hook, which hov-stack's omp guard cannot run` };
+  }
+  if (raw.missingCommand) return { verdict: "error", reason: `${name} has no command` };
+  return interpret(raw, name);
 }
 
 /**

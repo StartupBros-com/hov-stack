@@ -32,3 +32,14 @@ The rules name Claude Code tools. In omp they mean these:
 Every Claude Code PreToolUse hook on this host also runs on omp's matching tool calls
 (omp/extension/modules/10-guards.ts). A block reason that names a Claude Code tool means the omp
 tool in this table.
+
+Non-blocking Claude Code hooks (PostToolUse, PostToolUseFailure, UserPromptSubmit, SessionStart,
+PreCompact, Stop) run through `omp/extension/modules/20-hooks.ts`.
+
+## Shared project memory
+
+Main sessions load Claude Code's per-project `MEMORY.md` index from
+`~/.claude/projects/<project-slug>/memory/` (resolving git worktrees to the owning checkout) via
+`omp/extension/modules/40-memory.ts`. When persisting a durable project memory from omp, write a
+Markdown note with YAML frontmatter (`name`, `description`, `type`) in that same `memory/` folder
+and add a one-line link in `MEMORY.md` so both Claude Code and omp sessions see it.

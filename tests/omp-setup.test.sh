@@ -141,11 +141,12 @@ run_setup "$H" "$WORK/omp-pin" "$WORK/pin.log"
 expect=(
   "$H/.omp/agent/AGENTS.md|$ROOT/omp/AGENTS.md"
   "$H/.omp/agent/RULES.md|$ROOT/omp/RULES.md"
+  "$H/.omp/agent/WATCHDOG.md|$ROOT/omp/WATCHDOG.md"
   "$H/.omp/agent/models.yml|$H/.config/hov-stack/omp/models.yml"
   "$H/.local/bin/hov-omp|$ROOT/bin/hov-omp"
 )
 for a in "$ROOT"/omp/agents/*.md; do expect+=("$H/.omp/agent/agents/$(basename "$a")|$a"); done
-[ "${#expect[@]}" -ge 6 ] || fail "omp/agents holds fewer agents than the plan's two"
+[ "${#expect[@]}" -ge 7 ] || fail "omp/agents holds fewer agents than the plan's two"
 for e in "${expect[@]}"; do
   dst=${e%%|*} src=${e#*|}
   [ -L "$dst" ] || { cat "$WORK/pin.log"; fail "omp $pin: $dst is not a link"; }

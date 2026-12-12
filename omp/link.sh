@@ -11,6 +11,7 @@
 # Otherwise it links, each only when the path is free or a link to nothing:
 #   ~/.omp/agent/AGENTS.md     -> <checkout>/omp/AGENTS.md
 #   ~/.omp/agent/RULES.md      -> <checkout>/omp/RULES.md
+#   ~/.omp/agent/WATCHDOG.md   -> <checkout>/omp/WATCHDOG.md
 #   ~/.omp/agent/agents/<name> -> <checkout>/omp/agents/<name>, one link per agent file
 #   ~/.omp/agent/models.yml    -> <overlay>/omp/models.yml, when that private file exists
 #   ~/.local/bin/hov-omp       -> <checkout>/bin/hov-omp
@@ -113,6 +114,10 @@ link_one "$STACK/omp/AGENTS.md" "$AGENT_DIR/AGENTS.md" \
 # omp reads RULES.md as an always-apply rule and expands no @ import in it (discovery/builtin.ts).
 link_one "$STACK/omp/RULES.md" "$AGENT_DIR/RULES.md" \
   "omp sends RULES.md to subagents as written and expands no @ line in it: add the text of $STACK/omp/RULES.md to yours, or move yours aside."
+# omp expands @ imports in WATCHDOG.md too (advisor-watchdog.md).
+link_one "$STACK/omp/WATCHDOG.md" "$AGENT_DIR/WATCHDOG.md" \
+  "To load hov-stack's advisor rubric in omp, add this line to it: @$STACK/omp/WATCHDOG.md" \
+  "@$STACK/omp/WATCHDOG.md"
 for agent in "$STACK"/omp/agents/*.md; do
   [ -f "$agent" ] || continue
   link_one "$agent" "$AGENT_DIR/agents/$(basename "$agent")" \

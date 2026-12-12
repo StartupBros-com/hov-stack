@@ -59,3 +59,14 @@ startup:
   checkUpdate: false
 update:
   auto: false
+
+# Share Claude Code's per-project MEMORY.md via omp/extension/modules/40-memory.ts instead of
+# running a second independent memory store (plan U8).
+memory:
+  backend: "off"
+
+# Idle compaction parity with Claude Code's idle-compact mod (plan U7).
+compaction:
+  idleEnabled: true
+  idleThresholdTokens: 100000
+  idleTimeoutSeconds: 300

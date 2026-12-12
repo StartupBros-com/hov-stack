@@ -36,6 +36,7 @@ suites=(
     "$REPO/omp/extension/test/eval-sh.test.ts"
     "$REPO/omp/extension/test/tool-map.test.ts"
     "$REPO/omp/extension/test/guards.test.ts"
+    "$REPO/omp/extension/test/hooks-and-memory.test.ts"
 )
 
 echo "== node $(node --version)"
