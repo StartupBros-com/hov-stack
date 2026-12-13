@@ -1,4 +1,8 @@
-# hov-guard: offline evidence replay
+# hov-guard: offline experiments
+
+None of these experiments installs a hook, grants permission or changes DCG. Only the [batch trial](#transactional-batch-trial-linux) runs producers, using fixed fixtures in a disposable directory.
+
+## Evidence replay
 
 This experiment asks whether a **particular** single-use file confirmation still matches a proposed operation. It never runs an operation or changes permissions. A match is a research finding, **not permission**. Do not install it as a hook: a successful exit means the trace was readable, even when a decision was blocked.
 
@@ -48,3 +52,23 @@ The program reads **one JSON string per line**, not shell input. It does not run
 - `shape: single` means a foreground simple command with no other statement nodes, not a single effect. `heredoc: true` means a here-document occurs. `shells` lists recognized direct `sh` and `bash` calls. One level of literal `-c` input or a sole `<<` redirection with a quoted delimiter gets a separate `body` report, with offsets relative to that body. Unresolved or deeper inputs have `body: null`.
 
 Count a request as unresolved if **any** output is dynamic or ambiguous, any recognized shell input is unresolved, or parsing fails. Even a completely literal inventory is not an allow decision. It misses effects in programs, wrappers, generated code and unrecognized interpreters. It cannot establish which branches run, how often an open occurs, or which inode it reaches. Never use exit status or absence of a finding as permission.
+
+## Transactional batch trial (Linux)
+
+Can a reader see exactly one complete batch under a **new** directory name, even if a producer fails or several writers compete? Run from the repository root with Go 1.26+, Python 3.10+, Bash, GNU coreutils (`mv -nT --no-copy`), DCG 0.18.1 and a local filesystem supporting `RENAME_NOREPLACE`:
+
+```sh
+go -C tools/hov-guard/batch test -race ./...
+go -C tools/hov-guard/batch build -o ../target/batch-trial .
+python3 -I tools/hov-guard/batch/compare.py --rounds 31 --races 100
+```
+
+Run the comparison, not the fixture binary by itself. The binary creates a private stage in its **current directory** and attempts to publish it as `result`. The comparison owns disposable directories and reclaims them, including any failed or losing stages. Neither the Go binary nor the comparison accepts arbitrary producer commands or output paths.
+
+- `direct` streams each producer into `dcg create-new` under `result`. `staged` does that inside a new private directory instead. `literal` stages with Bash noclobber and literal filenames. Both staged shell variants check all pipeline statuses, then use one no-clobber directory move and check that the source disappeared. `script` times the same `literal` body as a prepared script.
+- `native` collects bounded stdout from each successful producer and exclusively creates files in its stage. It publishes using one `renameat2(RENAME_NOREPLACE)` with no fallback. Workers run in waves of up to four in every arm. All produce the same NUL-terminated bytes using GNU `printf`. An invalid conversion emits bytes but exits nonzero.
+- The receipt contains a SHA-256 digest of `SHA256SUMS` and device/inode pairs for the directory, ordered jobs and manifest. The Python reader independently reconstructs expected bytes and checks the final names, types, lengths, contents, manifest and identities. In each race it first checks on observing `result`, then checks the winning receipt. A missing receipt does **not** mean no publication. Check the destination before retrying.
+
+Each timing includes command construction, a fresh `dcg test --dialect posix`, startup, execution and verification. `run-median` starts after the policy check. Runs are interleaved in seeded order; p95 is nearest rank. Fixture setup, compilation, checking and writing the prepared script's source, and teardown are excluded. The script invocation is itself checked. The compact loop probes are **only** submitted to `dcg test`; no denied recipe is executed. These are local command checks, not hook or agent-interruption measurements.
+
+The unit of publication is one name on a trusted private filesystem. This does not atomically update unrelated paths, handle untrusted producers or same-user stage tampering, or ensure persistence across power loss. Receipts are observations, not authentication or replay grants. No receipt enters the Rust replay tool.

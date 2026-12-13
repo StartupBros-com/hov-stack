@@ -1,0 +1,72 @@
+// Offline fixture only. The benchmark owns a fresh working directory, including
+// any abandoned stages. Neither commands nor output paths come from callers.
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strconv"
+	"time"
+)
+
+func run(args []string) error {
+	if len(args) != 3 && (len(args) != 4 || args[3] != "gate") {
+		return fmt.Errorf("expected COUNT ok|large|fail WRITER [gate]")
+	}
+	count, err := strconv.Atoi(args[0])
+	if err != nil || count < 1 || count > 20 {
+		return fmt.Errorf("expected 1..20 jobs")
+	}
+	writer, err := strconv.Atoi(args[2])
+	if err != nil || writer < 1 || writer > 8 {
+		return fmt.Errorf("expected writer 1..8")
+	}
+	size := 4096
+	switch args[1] {
+	case "large":
+		size = 256 << 10
+	case "ok", "fail":
+	default:
+		return fmt.Errorf("unknown workload")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	produce := func(i int) ([]byte, error) {
+		number := strconv.Itoa(writer*100 + i)
+		if i == count-1 && args[1] == "fail" {
+			// GNU printf emits bytes AND exits nonzero on this conversion.
+			number = "bad"
+		}
+		cmd := exec.CommandContext(ctx, "/usr/bin/printf", fmt.Sprintf("%%0%dd\\0", size-1), number)
+		cmd.Env = []string{"LC_ALL=C"}
+		cmd.Stderr = os.Stderr
+		cmd.WaitDelay = time.Second
+		return cmd.Output()
+	}
+	staged, err := prepare(count, produce)
+	if err != nil {
+		return err
+	}
+	if len(args) == 4 {
+		// Test barrier: stop after the last writer closes, before publication.
+		if _, err := fmt.Println("ready"); err != nil {
+			return err
+		}
+		var token [1]byte
+		if _, err := io.ReadFull(os.Stdin, token[:]); err != nil || token[0] != '!' {
+			return fmt.Errorf("publication cancelled")
+		}
+	}
+	return staged.commit(os.Stdout)
+}
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
