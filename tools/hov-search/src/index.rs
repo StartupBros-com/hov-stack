@@ -2284,15 +2284,15 @@ mod tests {
         let docs = dir.join("docs.jsonl");
         let lines = [
             serde_json::json!({
-                "id": "claude/s1.jsonl:1:0",
+                "id": "codex/s1.jsonl:1:0",
                 "session": "s1",
-                "file": "claude/s1.jsonl",
+                "file": "codex/s1.jsonl",
                 "text": "alpha beta tantivyguard search engine"
             }),
             serde_json::json!({
-                "id": "claude/s1.jsonl:2:0",
+                "id": "codex/s1.jsonl:2:0",
                 "session": "s1",
-                "file": "claude/s1.jsonl",
+                "file": "codex/s1.jsonl",
                 "text": "alpha noise noise beta"
             }),
             serde_json::json!({
@@ -2341,21 +2341,21 @@ mod tests {
         assert!(ehits.is_empty());
 
         // Deny filter (SegmentOrdFilter bitset path) across file/session/doc + proximity
-        let deny_claude = FileFilter::Deny(["claude/s1.jsonl".to_string()].into_iter().collect());
+        let deny_codex = FileFilter::Deny(["codex/s1.jsonl".to_string()].into_iter().collect());
         let (dhits, _) = handle
-            .search_raw_filtered("alpha", 10, "file", Some(&deny_claude))
+            .search_raw_filtered("alpha", 10, "file", Some(&deny_codex))
             .unwrap();
         let dfiles: HashSet<&str> = dhits.iter().map(|h| h.file.as_str()).collect();
         assert_eq!(dfiles, ["omp/s2.jsonl", "grok/s3.jsonl"].into_iter().collect());
 
         let (doc_dhits, _) = handle
-            .search_raw_filtered("alpha", 10, "doc", Some(&deny_claude))
+            .search_raw_filtered("alpha", 10, "doc", Some(&deny_codex))
             .unwrap();
         assert_eq!(doc_dhits.len(), 2);
-        assert!(doc_dhits.iter().all(|h| h.file != "claude/s1.jsonl"));
+        assert!(doc_dhits.iter().all(|h| h.file != "codex/s1.jsonl"));
 
         let (prox_dhits, _) = handle
-            .search_raw_filtered("alpha beta", 10, "session", Some(&deny_claude))
+            .search_raw_filtered("alpha beta", 10, "session", Some(&deny_codex))
             .unwrap();
         assert_eq!(prox_dhits.len(), 1);
         assert_eq!(prox_dhits[0].file, "omp/s2.jsonl");
@@ -2363,19 +2363,19 @@ mod tests {
         // Wildcard patterns: prefix, prefix+suffix, suffix, substring
         let (w_pref, _) = handle.search_raw("tant*", 10, "file").unwrap();
         assert_eq!(w_pref.len(), 1);
-        assert_eq!(w_pref[0].file, "claude/s1.jsonl");
+        assert_eq!(w_pref[0].file, "codex/s1.jsonl");
 
         let (w_mid, _) = handle.search_raw("tant*guard", 10, "file").unwrap();
         assert_eq!(w_mid.len(), 1);
-        assert_eq!(w_mid[0].file, "claude/s1.jsonl");
+        assert_eq!(w_mid[0].file, "codex/s1.jsonl");
 
         let (w_suf, _) = handle.search_raw("*guard", 10, "file").unwrap();
         let suf_files: HashSet<&str> = w_suf.iter().map(|h| h.file.as_str()).collect();
-        assert_eq!(suf_files, ["claude/s1.jsonl", "grok/s3.jsonl"].into_iter().collect());
+        assert_eq!(suf_files, ["codex/s1.jsonl", "grok/s3.jsonl"].into_iter().collect());
 
         let (w_sub, _) = handle.search_raw("*tantivy*", 10, "file").unwrap();
         let sub_files: HashSet<&str> = w_sub.iter().map(|h| h.file.as_str()).collect();
-        assert_eq!(sub_files, ["claude/s1.jsonl", "omp/s2.jsonl"].into_iter().collect());
+        assert_eq!(sub_files, ["codex/s1.jsonl", "omp/s2.jsonl"].into_iter().collect());
 
         let _ = fs::remove_dir_all(&dir);
     }
