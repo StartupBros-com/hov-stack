@@ -218,6 +218,14 @@ out=$(section "$OMPBIN:$H/.local/bin:$OWNED" HOV_OMP_VERSION_FILE="$TMP/OMP_VERS
 contains "$out" "WARN: omp on the shell PATH is $OMPBIN/omp, not hov-stack's wrapper" "another omp first on the shell PATH"
 contains "$out" "WARN: omp on the desktop PATH is $OMPBIN/omp, not hov-stack's wrapper" "another omp first on the desktop PATH"
 contains "$out" "ok: omp 19.4.11 is the pinned release" "another omp on PATH: the binary still runs"
+# No omp on a PATH at all: on the desktop nothing can start a bare omp (WSL's user manager), so ok;
+# in the shell, omp typed by name does not start, a warning that says so rather than "take it off".
+out=$(section "$H/.local/bin:$OWNED" HOV_OMP_VERSION_FILE="$TMP/OMP_VERSION" DESK_PATH="$OWNED")
+contains "$out" "ok: no omp on the desktop PATH, so nothing started from the desktop runs omp without hov-omp" "no omp on the desktop PATH"
+omits "$out" "WARN:" "no omp on the desktop PATH, wrapper first in the shell"
+out=$(section "$OWNED" HOV_OMP_VERSION_FILE="$TMP/OMP_VERSION" DESK_PATH="$OWNED:$H/.local/bin")
+contains "$out" "WARN: omp is not on the shell PATH, so omp typed by name does not start" "no omp on the shell PATH"
+omits "$out" "missing, not hov-stack's wrapper" "no omp on the shell PATH: no take-it-off advice"
 printf 'pin 19.4.11\nmin 19.4.10\nsha256 %s %s\n' "$PLAT" "$(printf '0%.0s' $(seq 64))" >"$TMP/OMP_VERSION.bad"
 out=$(section "$H/.local/bin:$OWNED" HOV_OMP_VERSION_FILE="$TMP/OMP_VERSION.bad")
 contains "$out" "WARN: omp 19.4.11 at $H/.local/share/hov-stack/omp/19.4.11/omp does not match its pinned sha256 or version" "tampered binary"

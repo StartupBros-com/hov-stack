@@ -1425,6 +1425,12 @@ if [ "$OMP_BIN_KIND" != none ] && [ -f "$_omp_root/omp/link.sh" ]; then
         _omp_first=$(env PATH="$_omp_p" bash -c 'type -P omp' 2>/dev/null) || _omp_first=""
         if [ -n "$_omp_first" ] && [ "$_omp_first" -ef "$_omp_wrap" ]; then
           ok "omp on the $_omp_where PATH is hov-stack's wrapper ($_omp_first)"
+        elif [ -z "$_omp_first" ] && [ "$_omp_where" = desktop ]; then
+          # Nothing there can start omp at all, so nothing there skips hov-omp (WSL's user
+          # manager, for one, never has ~/.local/bin on its PATH).
+          ok "no omp on the desktop PATH, so nothing started from the desktop runs omp without hov-omp"
+        elif [ -z "$_omp_first" ]; then
+          warn "omp is not on the shell PATH, so omp typed by name does not start: put ~/.local/bin, where ./setup links hov-stack's wrapper, on PATH"
         else
           warn "omp on the $_omp_where PATH is ${_omp_first:-missing}, not hov-stack's wrapper ($_omp_wrap), so omp started by name there skips hov-omp: take that omp off PATH (a mise tool: remove it from mise's config, then mise reshim) and run ./setup"
         fi
