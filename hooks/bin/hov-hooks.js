@@ -27,6 +27,7 @@ const { readStdinCapped, DEFAULT_MAX_STDIN_CHARS } = require('../lib/stdin-read'
 const { writeHookOutput } = require('../lib/hook-output');
 const { isHookEnabled } = require('../lib/hook-flags');
 const { setDenyContext } = require('../lib/pretooluse-decision');
+const { executedPieces } = require('../lib/heredoc-scan');
 
 // Always-loaded hot-path guards for `bash-all`.
 const gitGuard = require('../PreToolUse/git-guard.js');
@@ -124,7 +125,49 @@ function classifyOutput(output, raw) {
  * cross-guard denial attribution cannot leak.
  */
 function runBashAll(raw) {
+  let parsedInput;
+  try {
+    parsedInput = JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+  if (!parsedInput || typeof parsedInput !== 'object') return raw;
+  const command = parsedInput.tool_input && typeof parsedInput.tool_input.command === 'string'
+    ? parsedInput.tool_input.command
+    : null;
+
+  let piecesReady = false;
+  let piecesValue = null;
+  let piecesErr = null;
+  const getExecutedPieces = () => {
+    if (!piecesReady) {
+      piecesReady = true;
+      try {
+        piecesValue = executedPieces(command);
+      } catch (err) {
+        piecesErr = err;
+      }
+    }
+    if (piecesErr !== null) throw piecesErr;
+    return piecesValue;
+  };
+  const ctx = { input: parsedInput, command, getExecutedPieces };
+
   let best = { rank: 0, output: raw };
+  const record = (out) => {
+    const c = classifyOutput(out, raw);
+    if (c.rank > best.rank) best = c;
+  };
+  const considerCtx = (fn) => {
+    setDenyContext(null);
+    let out = raw;
+    try {
+      out = fn(raw, ctx);
+    } catch {
+      out = raw;
+    }
+    record(out);
+  };
   const consider = (fn) => {
     setDenyContext(null);
     let out = raw;
@@ -133,21 +176,20 @@ function runBashAll(raw) {
     } catch {
       out = raw;
     }
-    const c = classifyOutput(out, raw);
-    if (c.rank > best.rank) best = c;
+    record(out);
   };
 
   if (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' })) {
-    consider(gitGuard.run);
+    considerCtx(gitGuard.run);
     if (best.rank >= 4) return best.output;
   }
-  consider(grepCostGuard.run);
+  considerCtx(grepCostGuard.run);
   if (best.rank >= 4) return best.output;
 
-  consider(heavyJobAdmission.run);
+  considerCtx(heavyJobAdmission.run);
   if (best.rank >= 4) return best.output;
 
-  consider(whatsappGuard.run);
+  considerCtx(whatsappGuard.run);
   if (best.rank >= 4) return best.output;
 
   if (RUNNER_RAW_HINT.test(raw)) {
@@ -160,7 +202,7 @@ function runBashAll(raw) {
     if (best.rank >= 4) return best.output;
   }
 
-  consider(shapeRewrite.run);
+  considerCtx(shapeRewrite.run);
   return best.output;
 }
 

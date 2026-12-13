@@ -563,3 +563,95 @@ test('manifest: rootStrategies ordered fallback (dir -> plugin-cache -> repo), -
     rmTmp(tmp);
   }
 });
+
+// ---------------------------------------------------------------------------
+// 7. Buffered generation sidecar (`dispatch.sh`) parity & staleness (#1320)
+// ---------------------------------------------------------------------------
+
+test('dispatch.sh sidecar: resolves root/files/routes identically in /bin/sh & bash --posix and detects drift', () => {
+  const tmp = mkTmp('native-dispatch-sidecar-');
+  try {
+    const manifest = manifestMod.loadManifest();
+    const hovHooks = manifest.getTarget('hov-hooks');
+    const rootDir = path.join(tmp, "root with 'quote'");
+    const binDir = path.join(tmp, 'bin');
+    const genDir = path.join(binDir, '.hov-hooks.gen-test');
+    fs.mkdirSync(path.join(rootDir, 'bin'), { recursive: true });
+    fs.mkdirSync(genDir, { recursive: true });
+
+    const srcFile = path.join(rootDir, 'bin', 'hov-hooks.js');
+    fs.writeFileSync(srcFile, '// entry\n');
+    const exeFile = path.join(genDir, 'hov-hooks');
+    fs.writeFileSync(exeFile, '#!/bin/sh\necho ok\n', { mode: 0o755 });
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(exeFile, future, future);
+
+    const files = ['bin/hov-hooks.js'];
+    fs.writeFileSync(path.join(genDir, 'root'), `${rootDir}\n`);
+    fs.writeFileSync(path.join(genDir, 'files'), `${files.join('\n')}\n`);
+    fs.writeFileSync(path.join(genDir, 'routes'), manifestMod.serializeTargetRoutes(hovHooks));
+    fs.writeFileSync(path.join(genDir, 'dispatch.sh'), manifestMod.serializeTargetDispatch(hovHooks, rootDir, files));
+    fs.writeFileSync(path.join(binDir, 'hov-hooks.current'), `${genDir}\n`);
+
+    const probe = path.join(tmp, 'probe.sh');
+    fs.writeFileSync(
+      probe,
+      [
+        '#!/bin/sh',
+        `. ${JSON.stringify(DISPATCH_SH)}`,
+        'if hov_native_resolve hov-hooks "$1" "$2" && hov_native_route_lookup "$_HOV_NATIVE_GEN" "$3" "$4"; then',
+        '  printf "OK:%s:%s:%s\\n" "$_HOV_NATIVE_SUBCMD" "$_HOV_NATIVE_FLAGS" "$_HOV_NATIVE_DISPATCH_GEN"',
+        'else',
+        '  printf "MISS\\n"',
+        '  exit 1',
+        'fi',
+        '',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+
+    const shells = ['/bin/sh'];
+    if (spawnSync('bash', ['--posix', '-c', 'true']).status === 0) shells.push('bash');
+
+    for (const sh of shells) {
+      const shArgs = sh === 'bash' ? ['--posix', probe] : [probe];
+      const hit = spawnSync(
+        sh,
+        [...shArgs, rootDir, path.join(binDir, 'hov-hooks'), 'entryArgs', 'bin/hov-hooks.js|bash-all'],
+        { encoding: 'utf8', env: buildEnv() }
+      );
+      assert.strictEqual(hit.status, 0, `${sh} hit failed: ${hit.stderr}`);
+      assert.strictEqual(hit.stdout, `OK:bash-all:node_bin:${genDir}\n`);
+
+      const miss = spawnSync(
+        sh,
+        [...shArgs, rootDir, path.join(binDir, 'hov-hooks'), 'script', 'PreToolUse/unknown.js'],
+        { encoding: 'utf8', env: buildEnv() }
+      );
+      assert.strictEqual(miss.status, 1, `${sh} unknown route must miss`);
+    }
+
+    // Touching source newer than binary must fail freshness even via dispatch.sh.
+    const newer = new Date(Date.now() + 15000);
+    fs.utimesSync(srcFile, newer, newer);
+    const stale = spawnSync(
+      '/bin/sh',
+      [probe, rootDir, path.join(binDir, 'hov-hooks'), 'entryArgs', 'bin/hov-hooks.js|bash-all'],
+      { encoding: 'utf8', env: buildEnv() }
+    );
+    assert.strictEqual(stale.status, 1, 'newer source must invalidate dispatch.sh resolve');
+
+    // Restoring source mtime and removing routes must still fail route lookup.
+    const older = new Date(Date.now() - 5000);
+    fs.utimesSync(srcFile, older, older);
+    fs.unlinkSync(path.join(genDir, 'routes'));
+    const noRoutes = spawnSync(
+      '/bin/sh',
+      [probe, rootDir, path.join(binDir, 'hov-hooks'), 'entryArgs', 'bin/hov-hooks.js|bash-all'],
+      { encoding: 'utf8', env: buildEnv() }
+    );
+    assert.strictEqual(noRoutes.status, 1, 'missing routes sidecar must still force fallback');
+  } finally {
+    rmTmp(tmp);
+  }
+});

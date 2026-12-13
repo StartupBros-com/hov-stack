@@ -116,7 +116,7 @@
 const path = require('node:path');
 const { deny, setDenyContext } = require('../lib/pretooluse-decision');
 const { writeHookOutput } = require('../lib/hook-output');
-const { executedPieces, NestingTooDeep, MAX_NESTING } = require('../lib/heredoc-scan');
+const { executedPieces, NestingTooDeep, MAX_NESTING, hasTokenSpan } = require('../lib/heredoc-scan');
 const { logDenial } = require('../PostToolUseFailure/papercut-log.js');
 // heavy-job-admission's own classifier, so this hook never rewrites a call
 // that hook also rewrites (shape-rewrite defers the same way).
@@ -135,6 +135,7 @@ const GREP_FAMILY = new Set([
 ]);
 
 const SIMPLE_COMMAND_WRAPPERS = new Set(['builtin', 'nohup']);
+const EMPTY_OPTION_SPEC = { shortWithValue: new Set(), longWithValue: new Set() };
 const SHELL_FAMILY = new Set(['sh', 'bash', 'dash', 'ksh', 'mksh', 'zsh']);
 const COMMAND_PREFIX_KEYWORDS = new Set(['!', '{', 'do', 'then', 'else', 'elif', 'if', 'while', 'until']);
 const MAX_NESTED_COMMAND_DEPTH = 16;
@@ -215,19 +216,30 @@ function shellTokens(command) {
   // escaped or quoted `;`, `&`, `(` or `)` (find's `\;` and `\( \)`) is a
   // word and never ends a statement.
   const ops = [];
-  let current = '';
+  const parts = [];
+  let runStart = -1;
   let currentLive = false;
   let quote = null;
   let tokenStarted = false;
 
+  const flushRun = (end) => {
+    if (runStart >= 0) {
+      if (end > runStart) parts.push(command.slice(runStart, end));
+      runStart = -1;
+    }
+  };
   const emit = (token, isLive, isOp = false) => {
     tokens.push(token);
     live.push(isLive);
     ops.push(isOp);
   };
-  const flush = () => {
-    if (tokenStarted) emit(current, currentLive);
-    current = '';
+  const flush = (end) => {
+    flushRun(end);
+    if (tokenStarted) {
+      const val = parts.length === 0 ? '' : parts.length === 1 ? parts[0] : parts.join('');
+      emit(val, currentLive);
+    }
+    parts.length = 0;
     currentLive = false;
     tokenStarted = false;
   };
@@ -243,49 +255,63 @@ function shellTokens(command) {
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
     if (quote === "'") {
-      if (ch === "'") quote = null;
-      else current += ch === '$' || ch === '`' ? `\\${ch}` : ch;
+      if (ch === "'") {
+        flushRun(i);
+        quote = null;
+      } else if (ch === '$' || ch === '`') {
+        flushRun(i);
+        parts.push(`\\${ch}`);
+      } else if (runStart < 0) {
+        runStart = i;
+      }
       continue;
     }
     if (quote === '"') {
       if (ch === '"') {
+        flushRun(i);
         quote = null;
       } else if (ch === '\\' && i + 1 < command.length && '"$`\\\n'.includes(command[i + 1])) {
+        flushRun(i);
         i += 1;
-        if (command[i] !== '\n') current += command[i] === '$' || command[i] === '`' ? `\\${command[i]}` : command[i];
+        if (command[i] !== '\n') {
+          parts.push(command[i] === '$' || command[i] === '`' ? `\\${command[i]}` : command[i]);
+        }
       } else {
         if (expands(i)) currentLive = true;
-        current += ch;
+        if (runStart < 0) runStart = i;
       }
       continue;
     }
     if (ch === '$' && command[afterContinuations(i + 1)] === "'") {
+      flushRun(i);
       const quoted = ansiCQuoted(command, afterContinuations(i + 1) + 1);
-      current += quoted.text;
+      if (quoted.text.length > 0) parts.push(quoted.text);
       tokenStarted = true;
       i = quoted.end;
       continue;
     }
     if (ch === "'" || ch === '"') {
+      flushRun(i);
       quote = ch;
       tokenStarted = true;
       continue;
     }
     if (ch === '\\' && i + 1 < command.length) {
+      flushRun(i);
       i += 1;
       if (command[i] !== '\n') {
-        current += command[i] === '$' || command[i] === '`' ? `\\${command[i]}` : command[i];
+        parts.push(command[i] === '$' || command[i] === '`' ? `\\${command[i]}` : command[i]);
         tokenStarted = true;
       }
       continue;
     }
     if (/\s/.test(ch)) {
-      flush();
+      flush(i);
       if (ch === '\n') emit('\n', false, true);
       continue;
     }
     if (ch === '<' || ch === '>') {
-      flush();
+      flush(i);
       let redirection = ch;
       if (command[i + 1] === ch) redirection += command[++i];
       if (command[i + 1] === '&') redirection += command[++i];
@@ -293,13 +319,13 @@ function shellTokens(command) {
       continue;
     }
     if (ch === '&' && command[i + 1] === '>') {
-      flush();
+      flush(i);
       emit('&>', false, true);
       i += 1;
       continue;
     }
     if ('|;&()'.includes(ch)) {
-      flush();
+      flush(i);
       if ((ch === '|' || ch === '&') && command[i + 1] === ch) {
         emit(ch + ch, false, true);
         i += 1;
@@ -309,10 +335,24 @@ function shellTokens(command) {
       continue;
     }
     if (expands(i)) currentLive = true;
-    current += ch;
+    if (runStart < 0) runStart = i;
     tokenStarted = true;
+    // Fast-skip plain ASCII word bytes without per-char string allocations or regex tests.
+    let end = i + 1;
+    while (end < command.length) {
+      const c = command.charCodeAt(end);
+      if (
+        (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) ||
+        c === 95 || c === 45 || c === 46 || c === 47 || c === 61 || c === 58 || c === 44
+      ) {
+        end += 1;
+      } else {
+        break;
+      }
+    }
+    i = end - 1;
   }
-  flush();
+  flush(command.length);
   tokens.live = live;
   tokens.ops = ops;
   return tokens;
@@ -337,9 +377,21 @@ const ANSI_C_SIMPLE_ESCAPES = {
  * the quote is unterminated.
  */
 function ansiCQuoted(command, start) {
-  let text = '';
+  const parts = [];
+  let runStart = -1;
+  const flushRun = (end) => {
+    if (runStart >= 0) {
+      if (end > runStart) parts.push(command.slice(runStart, end));
+      runStart = -1;
+    }
+  };
   const add = (ch) => {
-    text += ch === '$' || ch === '`' ? `\\${ch}` : ch;
+    parts.push(ch === '$' || ch === '`' ? `\\${ch}` : ch);
+  };
+  const finish = (end) => {
+    flushRun(end);
+    const text = parts.length === 0 ? '' : parts.length === 1 ? parts[0] : parts.join('');
+    return { text, end };
   };
   const digitsEnd = (from, max, digit) => {
     let j = from;
@@ -349,11 +401,17 @@ function ansiCQuoted(command, start) {
 
   for (let i = start; i < command.length; i += 1) {
     const ch = command[i];
-    if (ch === "'") return { text, end: i };
+    if (ch === "'") return finish(i);
     if (ch !== '\\' || i + 1 >= command.length) {
-      add(ch);
+      if (ch === '$' || ch === '`') {
+        flushRun(i);
+        parts.push(`\\${ch}`);
+      } else if (runStart < 0) {
+        runStart = i;
+      }
       continue;
     }
+    flushRun(i);
     const escape = command[i + 1];
     if (Object.hasOwn(ANSI_C_SIMPLE_ESCAPES, escape)) {
       add(ANSI_C_SIMPLE_ESCAPES[escape]);
@@ -383,7 +441,7 @@ function ansiCQuoted(command, start) {
     }
     add('\\');
   }
-  return { text, end: command.length - 1 };
+  return { text: finish(command.length).text, end: command.length - 1 };
 }
 
 /** Each statement carries its tokens' `live` flags, index for index. */
@@ -492,6 +550,7 @@ function commandSubstitutionEnd(command, start) {
 
 /** Extract executable `$()` and backtick bodies, including inside double quotes. */
 function embeddedCommandPayloads(command) {
+  if (!command.includes('$(') && !command.includes('`')) return [];
   const payloads = [];
   let quote = null;
 
@@ -540,31 +599,36 @@ function embeddedCommandPayloads(command) {
 // executedPieces, which reads the kept `<<EOF` opener of a body the first
 // scan removed as an unterminated body swallowing the rest of the script.
 function withoutEmbeddedCommands(command) {
-  let out = '';
+  const parts = [];
+  let copyFrom = 0;
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
     if (ch === '\\' && i + 1 < command.length) {
-      out += ch + command[i + 1];
       i += 1;
       continue;
     }
     if (ch === '$' && command[i + 1] === '(') {
       const end = commandSubstitutionEnd(command, i + 2);
-      if (end < 0) return out + command.slice(i);
-      out += '$()';
+      if (end < 0) break;
+      if (i > copyFrom) parts.push(command.slice(copyFrom, i));
+      parts.push('$()');
+      copyFrom = end + 1;
       i = end;
       continue;
     }
     if (ch === '`') {
       const end = backtickEnd(command, i + 1);
-      if (end < 0) return out + command.slice(i);
-      out += '``';
+      if (end < 0) break;
+      if (i > copyFrom) parts.push(command.slice(copyFrom, i));
+      parts.push('``');
+      copyFrom = end + 1;
       i = end;
       continue;
     }
-    out += ch;
   }
-  return out;
+  if (parts.length === 0) return command;
+  if (copyFrom < command.length) parts.push(command.slice(copyFrom));
+  return parts.join('');
 }
 
 function skipWrapperOptions(tokens, start, end, spec) {
@@ -837,7 +901,7 @@ function inspectCommandRange(tokens, start, end, depth, payloads) {
     }
 
     if (SIMPLE_COMMAND_WRAPPERS.has(name)) {
-      i = skipWrapperOptions(tokens, i + 1, end, { shortWithValue: new Set(), longWithValue: new Set() });
+      i = skipWrapperOptions(tokens, i + 1, end, EMPTY_OPTION_SPEC);
       i = skipCommandPreamble(tokens, i, end);
       continue;
     }
@@ -1010,7 +1074,7 @@ function expensiveSpanPair(pattern, syntax = 'both') {
 
 // Every dangerous grep invocation in the command, in scan order (statements
 // of the outer command first, then nested payloads).
-function findDangerousInvocations(command) {
+function findDangerousInvocations(command, getInitialPieces) {
   const pending = [{ command, depth: 0 }];
   const hits = [];
   let cursor = 0;
@@ -1033,8 +1097,19 @@ function findDangerousInvocations(command) {
     // did not read, so it is scanned, with the substitutions the outer shell
     // expands taken out of it first (shellCommandPayload), since those were
     // part of the scanned piece and queued from it below.
-    const texts = item.scanned ? [item.command] : executedPieces(item.command).map((piece) => piece.text);
+    const pieces = item.scanned
+      ? null
+      : (item.depth === 0 && getInitialPieces ? getInitialPieces() : executedPieces(item.command));
+    const texts = item.scanned ? [item.command] : pieces.map((piece) => piece.text);
     for (const text of texts) {
+      // Sound necessary condition: grep-family (grep/egrep/ugrep/ug/pcregrep),
+      // ANSI-C $'...' escapes (which can decode \x67rep), or nested shell `-c`
+      // that could throw NestingTooDeep inside an unparsed quoted script.
+      const mayTrigger = hasTokenSpan(text, 'grep')
+        || hasTokenSpan(text, 'ug')
+        || hasTokenSpan(text, "$'")
+        || (hasTokenSpan(text, 'sh') && (text.includes('(') || text.includes('{') || text.includes('`') || text.includes('[')));
+      if (!mayTrigger) continue;
       for (const payload of embeddedCommandPayloads(text)) {
         pending.push({ command: payload, depth: item.depth + 1, scanned: true });
       }
@@ -1050,8 +1125,8 @@ function findDangerousInvocations(command) {
 // The hit that decides the call. A denial outranks the bounded rewrite: an
 // opaque operand earlier in the command must not mask a paired-span or
 // pattern-file grep later in it, which was denied before the rewrite existed.
-function findDangerousInvocation(command) {
-  const hits = findDangerousInvocations(command);
+function findDangerousInvocation(command, getInitialPieces) {
+  const hits = findDangerousInvocations(command, getInitialPieces);
   return hits.find((hit) => hit.kind !== 'opaque-pattern') || hits[0] || null;
 }
 
@@ -1206,18 +1281,18 @@ function boundedRewrite(input, command, engine) {
   });
 }
 
-function heavyJobInSameCall(command) {
+function heavyJobInSameCall(command, getInitialPieces) {
   try {
-    return Boolean(analyzeHeavyJob(command).heavy);
+    return Boolean(analyzeHeavyJob(command, 0, getInitialPieces).heavy);
   } catch {
     return false;
   }
 }
 
-function run(rawInput) {
+function run(rawInput, ctx) {
   try {
-    const input = JSON.parse(rawInput);
-    if (input.tool_name !== 'Bash') return rawInput;
+    const input = ctx ? ctx.input : JSON.parse(rawInput);
+    if (!input || input.tool_name !== 'Bash') return rawInput;
     const command = input.tool_input?.command;
     if (typeof command !== 'string') return rawInput;
 
@@ -1230,7 +1305,8 @@ function run(rawInput) {
       command,
     });
 
-    const hit = findDangerousInvocation(command);
+    const getInitialPieces = ctx && ctx.getExecutedPieces ? ctx.getExecutedPieces : null;
+    const hit = findDangerousInvocation(command, getInitialPieces);
     if (!hit) return rawInput;
     if (hit.kind === 'pattern-file') {
       return deny(
@@ -1241,7 +1317,7 @@ function run(rawInput) {
       );
     }
     if (hit.kind === 'opaque-pattern') {
-      if (heavyJobInSameCall(command)) {
+      if (heavyJobInSameCall(command, getInitialPieces)) {
         return deny(
           `Blocked: ${hit.engine} uses an opaque expanded regex operand that this ` +
             'hook would run under a bound, but the same call carries a heavy build ' +

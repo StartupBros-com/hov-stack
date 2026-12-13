@@ -154,38 +154,53 @@ function checkBudget(deadline) {
  * the ORIGINAL string at the same offsets for the real text.
  */
 function maskQuotes(command) {
-  let out = '';
+  const parts = [];
+  let copyFrom = 0;
   let quote = null;
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
     if (quote === "'") {
-      out += ch === "'" ? "'" : '\u0000';
-      if (ch === "'") quote = null;
+      const close = command.indexOf("'", i);
+      if (close === -1) {
+        if (i > copyFrom) parts.push(command.slice(copyFrom, i));
+        parts.push('\u0000'.repeat(command.length - i));
+        copyFrom = command.length;
+        break;
+      }
+      if (close > i) {
+        if (i > copyFrom) parts.push(command.slice(copyFrom, i));
+        parts.push('\u0000'.repeat(close - i));
+        copyFrom = close;
+      }
+      quote = null;
+      i = close;
       continue;
     }
     if (quote === '"') {
       if (ch === '\\' && i + 1 < command.length) {
-        out += '\u0000\u0000';
+        if (i > copyFrom) parts.push(command.slice(copyFrom, i));
+        parts.push('\u0000\u0000');
         i += 1;
+        copyFrom = i + 1;
         continue;
       }
-      out += ch === '"' ? '"' : ch;
       if (ch === '"') quote = null;
       continue;
     }
     if (ch === '\\' && i + 1 < command.length) {
-      out += '\u0000\u0000';
+      if (i > copyFrom) parts.push(command.slice(copyFrom, i));
+      parts.push('\u0000\u0000');
       i += 1;
+      copyFrom = i + 1;
       continue;
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
-      out += ch;
-      continue;
     }
-    out += ch;
   }
-  return out;
+  if (parts.length === 0) return command;
+  if (copyFrom < command.length) parts.push(command.slice(copyFrom));
+  return parts.join('');
 }
 
 /**
@@ -412,15 +427,15 @@ function hasListRedirectHeredoc(entries) {
  */
 function excludeHeredocBodies(command, heredocs) {
   if (!heredocs.length) return command;
-  let out = '';
+  const parts = [];
   let last = 0;
   for (const h of heredocs) {
     const cut = h.sameLineEnd === undefined ? h.delimEnd : h.sameLineEnd + 1;
-    out += command.slice(last, cut);
+    parts.push(command.slice(last, cut));
     last = h.skipTo;
   }
-  out += command.slice(last);
-  return out;
+  parts.push(command.slice(last));
+  return parts.join('');
 }
 
 // ---------------------------------------------------------------------------
@@ -1088,7 +1103,9 @@ function reachWords(command, options) {
   const heredocBody = Boolean(options && options.heredocBody);
   const out = [];
   let parts = [];
-  let curText = '';
+  let textParts = [];
+  let runStart = -1;
+  let hasText = false;
   let quote = null;
   // Finding #4 (adversarial review of PR #1295 round 3): a word is only
   // bash's reserved-word `do`/`then`/`else`/`elif` when EVERY character of it
@@ -1099,9 +1116,26 @@ function reachWords(command, options) {
   // rule at all", not which character did it -- a word split across a quote
   // boundary (`d"o"`) is just as disqualified as one entirely quoted.
   let wordQuoted = false;
-  const flushText = () => { if (curText !== '') { parts.push({ type: 'text', value: curText }); curText = ''; } };
-  const flushWord = () => {
-    flushText();
+  const flushRun = (end) => {
+    if (runStart >= 0) {
+      textParts.push(command.slice(runStart, end));
+      runStart = -1;
+    }
+  };
+  const pushChar = (c) => {
+    textParts.push(c);
+    hasText = true;
+  };
+  const flushText = (end) => {
+    if (end !== undefined) flushRun(end);
+    if (hasText) {
+      parts.push({ type: 'text', value: textParts.length === 1 ? textParts[0] : textParts.join('') });
+      textParts = [];
+      hasText = false;
+    }
+  };
+  const flushWord = (end) => {
+    flushText(end);
     if (parts.length) out.push({ type: 'word', parts, quoted: wordQuoted });
     parts = [];
     wordQuoted = false;
@@ -1109,47 +1143,62 @@ function reachWords(command, options) {
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
     if (quote === "'") {
-      if (ch === "'") quote = null; else curText += ch;
+      const close = command.indexOf("'", i);
+      if (close === -1) {
+        if (i < command.length) {
+          textParts.push(command.slice(i));
+          hasText = true;
+        }
+        break;
+      }
+      if (close > i) {
+        textParts.push(command.slice(i, close));
+        hasText = true;
+      }
+      quote = null;
+      i = close;
       continue;
     }
     if (quote === '"') {
-      if (ch === '"') { quote = null; continue; }
+      if (ch === '"') { flushRun(i); quote = null; continue; }
       if (ch === '\\' && i + 1 < command.length && '"$`\\\n'.includes(command[i + 1])) {
+        flushRun(i);
         i += 1;
-        if (command[i] !== '\n') curText += command[i];
+        if (command[i] !== '\n') pushChar(command[i]);
         continue;
       }
       if (ch === '$' && command[i + 1] === '(') {
         const nested = readParenPayload(command, i + 2);
-        if (nested) { flushText(); parts.push({ type: 'sub', payload: nested.payload }); i = nested.end; continue; }
+        if (nested) { flushText(i); parts.push({ type: 'sub', payload: nested.payload }); i = nested.end; continue; }
       }
       if (ch === '`') {
         const nested = readBacktickPayload(command, i + 1);
-        if (nested) { flushText(); parts.push({ type: 'sub', payload: nested.payload }); i = nested.end; continue; }
+        if (nested) { flushText(i); parts.push({ type: 'sub', payload: nested.payload }); i = nested.end; continue; }
       }
-      curText += ch;
+      if (runStart < 0) runStart = i;
+      hasText = true;
       continue;
     }
-    if (ch === '\\' && i + 1 < command.length) { i += 1; wordQuoted = true; if (command[i] !== '\n') curText += command[i]; continue; }
-    if (ch === "'" || ch === '"') { quote = ch; wordQuoted = true; continue; }
+    if (ch === '\\' && i + 1 < command.length) { flushRun(i); i += 1; wordQuoted = true; if (command[i] !== '\n') pushChar(command[i]); continue; }
+    if (ch === "'" || ch === '"') { flushRun(i); quote = ch; wordQuoted = true; continue; }
     if (ch === '$' && command[i + 1] === '(') {
       const nested = readParenPayload(command, i + 2);
-      if (nested) { flushText(); parts.push({ type: 'sub', payload: nested.payload }); i = nested.end; continue; }
+      if (nested) { flushText(i); parts.push({ type: 'sub', payload: nested.payload }); i = nested.end; continue; }
     }
     if (ch === '`') {
       const nested = readBacktickPayload(command, i + 1);
-      if (nested) { flushText(); parts.push({ type: 'sub', payload: nested.payload }); i = nested.end; continue; }
+      if (nested) { flushText(i); parts.push({ type: 'sub', payload: nested.payload }); i = nested.end; continue; }
     }
     if (ch === '<' && command[i + 1] === '(') {
       const nested = readParenPayload(command, i + 2);
-      if (nested) { flushText(); parts.push({ type: 'procin', payload: nested.payload }); i = nested.end; continue; }
+      if (nested) { flushText(i); parts.push({ type: 'procin', payload: nested.payload }); i = nested.end; continue; }
     }
     if (ch === '>' && command[i + 1] === '(') {
       const nested = readParenPayload(command, i + 2);
-      if (nested) { flushText(); parts.push({ type: 'procout', payload: nested.payload }); i = nested.end; continue; }
+      if (nested) { flushText(i); parts.push({ type: 'procout', payload: nested.payload }); i = nested.end; continue; }
     }
     if (ch === '\n') {
-      flushWord();
+      flushWord(i);
       // An unquoted newline ends a command exactly like `;` -- SHELL_CHAIN_OPS
       // and segment() already expect a '\n' op, and this is the only place
       // that can emit one (#1317). Reading it as plain whitespace glued every
@@ -1165,9 +1214,9 @@ function reachWords(command, options) {
       }
       continue;
     }
-    if (/\s/.test(ch)) { flushWord(); continue; }
+    if (/\s/.test(ch)) { flushWord(i); continue; }
     if (ch === '<' || ch === '>') {
-      flushWord();
+      flushWord(i);
       let op = ch;
       if (command[i + 1] === ch) {
         op += command[++i];
@@ -1198,7 +1247,7 @@ function reachWords(command, options) {
       continue;
     }
     if (ch === '&' && command[i + 1] === '>') {
-      flushWord();
+      flushWord(i);
       let op = '&>';
       i += 1;
       if (command[i + 1] === '>') { op += '>'; i += 1; }
@@ -1206,7 +1255,7 @@ function reachWords(command, options) {
       continue;
     }
     if ('|;&()'.includes(ch)) {
-      flushWord();
+      flushWord(i);
       if ((ch === '|' || ch === '&') && command[i + 1] === ch) out.push({ type: 'op', value: ch + command[++i] });
       else out.push({ type: 'op', value: ch });
       continue;
@@ -1219,12 +1268,13 @@ function reachWords(command, options) {
     // piped stdin) or open a quote (`# don't`). So reachesWithin() refuses
     // any marked command outright (#1317 review). Measured: 0 of the 404
     // rewritable commands in the 30-day refused set carry one.
-    if (ch === '#' && !heredocBody && curText === '' && !parts.length && !wordQuoted) {
+    if (ch === '#' && !heredocBody && !hasText && !parts.length && !wordQuoted) {
       out.hashWord = true;
     }
-    curText += ch;
+    if (runStart < 0) runStart = i;
+    hasText = true;
   }
-  flushWord();
+  flushWord(command.length);
   return out;
 }
 
@@ -2034,12 +2084,12 @@ function worktreeRootOf(cwd) {
  * @param {string} rawInput - JSON string from Claude Code stdin
  * @returns {string} the rewrite JSON, or the raw input unchanged (pass-through)
  */
-function run(rawInput) {
+function run(rawInput, ctx) {
   try {
     if (String(process.env.SHAPE_REWRITE_DISABLE || '') === '1') return rawInput;
 
-    const input = JSON.parse(rawInput);
-    if (input.tool_name !== 'Bash') return rawInput;
+    const input = ctx ? ctx.input : JSON.parse(rawInput);
+    if (!input || input.tool_name !== 'Bash') return rawInput;
     const ti = input.tool_input;
     if (!ti || typeof ti !== 'object' || Array.isArray(ti)) return rawInput;
     const command = ti.command;

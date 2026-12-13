@@ -42,6 +42,7 @@ hov_native_resolve() {
   _HOV_NATIVE_EXE=
   _HOV_NATIVE_ROOT=
   _HOV_NATIVE_GEN=
+  _HOV_NATIVE_DISPATCH_GEN=
   case ${HOV_NATIVE_HOOKS:-1} in
     0 | false | FALSE | off | OFF | no | NO) return 1 ;;
   esac
@@ -60,6 +61,21 @@ hov_native_resolve() {
   [ -n "$_hnd_gen" ] && [ -d "$_hnd_gen" ] || return 1
   _hnd_exe=$_hnd_gen/${_hnd_bin##*/}
   [ -f "$_hnd_exe" ] && [ -x "$_hnd_exe" ] && [ -r "$_hnd_gen/root" ] && [ -r "$_hnd_gen/files" ] || return 1
+  if [ -r "$_hnd_gen/dispatch.sh" ]; then
+    _hnd_d_root=
+    # Buffered `.` read (~1 syscall in dash) replaces ~2,700 1-byte `read -r`
+    # syscalls over `root`, `files`, and `routes`.
+    # shellcheck disable=SC1091
+    . "$_hnd_gen/dispatch.sh" 2>/dev/null || return 1
+    _hnd_root=$_hnd_d_root
+    [ -n "$_hnd_root" ] && [ "$_hnd_dir" -ef "$_hnd_root" ] || return 1
+    _hnd_d_check_files || return 1
+    _HOV_NATIVE_EXE=$_hnd_exe
+    _HOV_NATIVE_ROOT=$_hnd_root
+    _HOV_NATIVE_GEN=$_hnd_gen
+    _HOV_NATIVE_DISPATCH_GEN=$_hnd_gen
+    return 0
+  fi
   _hnd_root=
   IFS= read -r _hnd_root <"$_hnd_gen/root" || [ -n "$_hnd_root" ] || return 1
   [ -n "$_hnd_root" ] && [ "$_hnd_dir" -ef "$_hnd_root" ] || return 1
@@ -88,6 +104,17 @@ hov_native_route_lookup() {
   _hnd_want_key=$3
   [ -n "$_hnd_rgen" ] && [ -n "$_hnd_want_kind" ] && [ -n "$_hnd_want_key" ] || return 1
   [ -r "$_hnd_rgen/routes" ] || return 1
+  if [ "$_HOV_NATIVE_DISPATCH_GEN" = "$_hnd_rgen" ]; then
+    _hnd_d_route_lookup "$_hnd_want_kind" "$_hnd_want_key"
+    return $?
+  fi
+  if [ -r "$_hnd_rgen/dispatch.sh" ]; then
+    # shellcheck disable=SC1091
+    . "$_hnd_rgen/dispatch.sh" 2>/dev/null || return 1
+    _HOV_NATIVE_DISPATCH_GEN=$_hnd_rgen
+    _hnd_d_route_lookup "$_hnd_want_kind" "$_hnd_want_key"
+    return $?
+  fi
   _hnd_tab='	'
   while IFS=$_hnd_tab read -r _hnd_rk _hnd_rkey _hnd_rsub _hnd_rflags || [ -n "$_hnd_rk" ]; do
     if [ "$_hnd_rk" = "$_hnd_want_kind" ] && [ "$_hnd_rkey" = "$_hnd_want_key" ] && [ -n "$_hnd_rsub" ]; then

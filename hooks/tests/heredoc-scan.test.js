@@ -29,7 +29,7 @@ const { test } = require('node:test');
 const { mkTmp, rmTmp } = require('./lib/harness');
 const { measureCpu } = require('./lib/timing');
 const { assertPerfScaling } = require('./lib/perf-guard');
-const { executedPieces, scanHeredocs, NestingTooDeep, MAX_NESTING } = require('../lib/heredoc-scan.js');
+const { executedPieces, scanHeredocs, NestingTooDeep, MAX_NESTING, hasTokenSpan } = require('../lib/heredoc-scan.js');
 const { findHeredocs } = require('../PreToolUse/shape-rewrite.js');
 
 const HAS_BASH = spawnSync('bash', ['-c', 'true']).status === 0;
@@ -848,5 +848,37 @@ test('#1853 scanHeredocs agrees with shape-rewrite findHeredocs on their shared 
     const ours = scanHeredocs(command).heredocs.map(({ delimiter, quoted, body }) => ({ delimiter, quoted, body }));
     const theirs = findHeredocs(command).map(({ delimiter, quoted, body }) => ({ delimiter, quoted, body }));
     assert.deepStrictEqual(ours, theirs, JSON.stringify(command));
+  }
+});
+
+test('#1320 hasTokenSpan matches quote/escape/continuation splits and rejects cross-line scatter', () => {
+  // Exact & obfuscated spellings that shell quote/escape removal can fuse:
+  for (const [input, needle] of [
+    ['discord-cli send', 'discord'],
+    ["d'i'scord-cli send", 'discord'],
+    ['d""i\'\'s\\cord-cli', 'discord'],
+    ["r$''esend-cli emails send", 'resend'],
+    ['r\\\nesend-cli emails send', 'resend'],
+    ['bash -c "w\\"a\\"cli send"', 'wacli'],
+    ["e'n'v -''S 'foo'", 'env'],
+    ["e'n'v -''S 'foo'", '-S'],
+    ['env --split"-"string=foo', '--split-string'],
+    ['ddiscord', 'discord'],
+    ['---split-string', '--split-string'],
+    ["echo $'\\x67rep'", "$'"],
+    ['echo $\\\n\'\\x67rep\'', "$'"],
+  ]) {
+    assert.strictEqual(hasTokenSpan(input, needle), true, `expected match for ${needle} in ${JSON.stringify(input)}`);
+  }
+
+  // Cross-line or non-glue scatter must NOT match:
+  for (const [input, needle] of [
+    ['def f():\n  if s:\n    class Open:\n      return data', 'discord'],
+    ['return\necho\nset\nend', 'resend'],
+    ['while a: call it', 'wacli'],
+    ["d'x'iscord", 'discord'],
+    ['#!/usr/bin/env python3\nprint("hello")', '-S'],
+  ]) {
+    assert.strictEqual(hasTokenSpan(input, needle), false, `unexpected match for ${needle} in ${JSON.stringify(input)}`);
   }
 });

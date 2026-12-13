@@ -40,6 +40,8 @@
 
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const { execFileSync } = require('child_process');
 const { deny, allow, setDenyContext } = require('../lib/pretooluse-decision');
 const { writeHookOutput } = require('../lib/hook-output');
@@ -59,7 +61,17 @@ const PROTECTED_BRANCHES = new Set(['main', 'master']);
 // vet of #832). Only `-C` carries a cwd for the branch checks (extractCwd).
 const GIT_OPT = String.raw`(?:-[Cc]\s+(?:"[^"]+"|'[^']+'|\S+)|-c\S+|--(?:git-dir|work-tree|namespace|exec-path|config-env|super-prefix)(?:=\S+|\s+(?:"[^"]+"|'[^']+'|\S+))|--(?:no-pager|paginate|no-optional-locks|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-replace-objects|no-lazy-fetch|bare)|-p)`;
 const GIT = String.raw`git\s+(?:` + GIT_OPT + String.raw`\s+)*`;
-const reGit = (body) => new RegExp('^' + GIT + body);
+const RE_GIT_CACHE = new Map();
+const reGit = (body) => {
+  let re = RE_GIT_CACHE.get(body);
+  if (!re) {
+    re = new RegExp('^' + GIT + body);
+    RE_GIT_CACHE.set(body, re);
+  }
+  return re;
+};
+const INLINE_CONFIG_EXEC_RE = /(?:^|\s)-c\s+(core\.hooksPath|core\.fsmonitor)\s*=/i;
+const EXTRACT_CWD_RE = new RegExp('^git\\s+(?:' + GIT_OPT + '\\s+)*?-C\\s+("[^"]*"|\'[^\']*\'|\\S+)');
 
 // Stages everything indiscriminately. Confirms it is a `git [-C dir] add` (reGit),
 // then flags the stage-all forms: a whole-cwd pathspec (`.` or `./`, bare or after
@@ -78,7 +90,7 @@ const reGit = (body) => new RegExp('^' + GIT + body);
 const PLAIN_PATHSPEC = /^[A-Za-z0-9_@%+=,./-]+$/;
 const isPlainPathspec = (p) => {
   if (!PLAIN_PATHSPEC.test(p) || p.startsWith('/') || p.startsWith('-')) return false;
-  const n = require('path').posix.normalize(p);
+  const n = path.posix.normalize(p);
   return n !== '.' && n !== './' && n !== '..' && !n.startsWith('../');
 };
 // The pathspecs of a `git add` segment, or null when they can't be known.
@@ -260,12 +272,18 @@ const SEG_START = String.raw`(?:^|&&|\|\||;|\||\n)\s*`;
 // Rule 5 shipped this shape first; every legitimate spelling found in 60 days
 // of transcripts (leading, after `;` / `&&`, on its own line, `export`ed) still
 // matches.
-function escapeLeads(command, name) {
+const ESCAPE_RE_CACHE = new Map();
+function escapeLeads(command, name, scrubbedTrimmed) {
   if (process.env[name] === '1') return true;
-  const re = new RegExp(
-    SEG_START + String.raw`(?:export\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*` + name + String.raw`=1(?:\s|$)`
-  );
-  return re.test(scrubTextSpans(command.trim()));
+  let re = ESCAPE_RE_CACHE.get(name);
+  if (!re) {
+    re = new RegExp(
+      SEG_START + String.raw`(?:export\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*` + name + String.raw`=1(?:\s|$)`
+    );
+    ESCAPE_RE_CACHE.set(name, re);
+  }
+  const text = scrubbedTrimmed !== undefined ? scrubbedTrimmed : scrubTextSpans(command.trim());
+  return re.test(text);
 }
 
 // gh segments that carry PR or issue text: rule 5's attribution check covers
@@ -283,12 +301,20 @@ const GH_BODY_RE = new RegExp(
 // are an arbitrary-exec vector, not a normal config write. Returns {key,why} or
 // null. Reads (--get/--list/--get-regexp, or a bare key with no value) pass.
 const CONFIG_EXEC_KEYS = [
-  { key: 'core.hooksPath', why: 'points git at a hooks dir whose scripts run on the next git operation' },
-  { key: 'core.fsmonitor', why: 'runs an arbitrary program on git status/index reads' },
+  {
+    key: 'core.hooksPath',
+    re: /(?:^|\s)core\.hooksPath(?:=|\s+(?!-)\S)/i,
+    why: 'points git at a hooks dir whose scripts run on the next git operation',
+  },
+  {
+    key: 'core.fsmonitor',
+    re: /(?:^|\s)core\.fsmonitor(?:=|\s+(?!-)\S)/i,
+    why: 'runs an arbitrary program on git status/index reads',
+  },
 ];
 function gitConfigExec(cmd) {
   // Inline one-shot form: `git -c core.hooksPath=... <subcmd>` (any subcommand).
-  const inline = /(?:^|\s)-c\s+(core\.hooksPath|core\.fsmonitor)\s*=/i.exec(cmd);
+  const inline = INLINE_CONFIG_EXEC_RE.exec(cmd);
   if (inline) {
     const k = inline[1].toLowerCase() === 'core.hookspath' ? 'core.hooksPath' : 'core.fsmonitor';
     return { key: k, why: 'inline `-c ' + k + '=` runs arbitrary code for this git invocation' };
@@ -296,9 +322,8 @@ function gitConfigExec(cmd) {
   // Persistent form: `git [-C dir] config [scope flags] KEY VALUE`.
   if (!reGit(String.raw`config\b`).test(cmd)) return null;
   if (/(?:^|\s)(?:--get(?:-all|-regexp|-urlmatch)?|--list|-l|--name-only)\b/.test(cmd)) return null; // read
-  for (const { key, why } of CONFIG_EXEC_KEYS) {
+  for (const { key, re, why } of CONFIG_EXEC_KEYS) {
     // key followed by a value (=val, or a token that isn't another flag)
-    const re = new RegExp('(?:^|\\s)' + key.replace('.', '\\.') + '(?:=|\\s+(?!-)\\S)', 'i');
     if (re.test(cmd)) return { key, why };
   }
   // Shell alias: `git config alias.x '!cmd'` — only the `!`-exec form is dangerous.
@@ -345,7 +370,6 @@ function unquote(value) {
 // an unexpandable `$VAR` resolves to null = "repo unknowable", and branch
 // checks stay silent exactly like the existing not-a-git-repo posture.
 function gitCommands(command, baseCwd = process.cwd()) {
-  const path = require('path');
   const quoted = [];
   const scrub = command
     // <<DELIM ... \nDELIM  (quoted or bare delimiter)
@@ -404,9 +428,8 @@ function gitCommands(command, baseCwd = process.cwd()) {
 // path, or a relative -C under an already-unknown segment cwd) — callers must
 // treat null as "cannot attribute", not as the session cwd.
 function extractCwd(command, fallbackCwd = process.cwd(), expand = (s) => s) {
-  const path = require('path');
   // `-C` may sit after other global options (`git -c x=y -C dir commit`).
-  const m = new RegExp('^git\\s+(?:' + GIT_OPT + '\\s+)*?-C\\s+("[^"]*"|\'[^\']*\'|\\S+)').exec(command);
+  const m = EXTRACT_CWD_RE.exec(command);
   if (!m) return fallbackCwd;
   const target = expand(unquote(m[1]));
   if (!target || target.includes('$')) return null;
@@ -419,8 +442,6 @@ function extractCwd(command, fallbackCwd = process.cwd(), expand = (s) => s) {
 function rebaseInProgress(cwd) {
   if (!cwd) return false;
   try {
-    const fs = require('fs');
-    const path = require('path');
     const gitDir = execFileSync('git', ['rev-parse', '--git-dir'], {
       encoding: 'utf8',
       timeout: 3000,
@@ -441,12 +462,18 @@ function rebaseInProgress(cwd) {
  * @param {string} rawInput - JSON string from Claude Code stdin
  * @returns {string} JSON response or pass-through
  */
-function run(rawInput) {
+function run(rawInput, ctx) {
   try {
-    const input = JSON.parse(rawInput);
-    const command = input.tool_input?.command;
+    const input = ctx ? ctx.input : JSON.parse(rawInput);
+    const command = input && input.tool_input?.command;
 
     if (typeof command !== 'string') return rawInput;
+
+    const hasGit = command.includes('git');
+    const hasGh = command.includes('gh');
+    if (!hasGit && !hasGh && !(command.includes('=') && INLINE_CONFIG_EXEC_RE.test(command))) {
+      return rawInput;
+    }
 
     // Attribute any deny below to a papercut record. A PreToolUse denial reaches
     // no post-hook, so this is the only place a guard block can be counted.
@@ -460,24 +487,28 @@ function run(rawInput) {
       command,
     });
 
+    const trimmed = command.trim();
+    let scrubbed = null;
+    const getScrubbed = () => {
+      if (scrubbed === null) scrubbed = scrubTextSpans(trimmed);
+      return scrubbed;
+    };
+
     // 2b. Block: `git config` exec/persistence vectors (hooksPath, fsmonitor,
     //     `!`-alias, inline `-c`). Runs on the RAW command, not the scrubbed
     //     split: a `!`-alias VALUE is legitimately quoted, so scrubbing quotes
     //     would blind this check. Escape: ALLOW_GIT_CONFIG_EXEC=1.
-    const escapedConfigExec = escapeLeads(command, 'ALLOW_GIT_CONFIG_EXEC');
-    if (!escapedConfigExec) {
-      const hit = gitConfigExec(stripEnv(command.trim()));
-      if (hit) {
-        return deny(
-          'Blocked: `git config ' + hit.key + '`, ' + hit.why +
-            '. This is an arbitrary-code-execution / persistence vector, not a normal config write. ' +
-            'If genuinely intended, prefix the command with ALLOW_GIT_CONFIG_EXEC=1.'
-        );
-      }
+    const configHit = gitConfigExec(stripEnv(trimmed));
+    if (configHit && !escapeLeads(command, 'ALLOW_GIT_CONFIG_EXEC', getScrubbed())) {
+      return deny(
+        'Blocked: `git config ' + configHit.key + '`, ' + configHit.why +
+          '. This is an arbitrary-code-execution / persistence vector, not a normal config write. ' +
+          'If genuinely intended, prefix the command with ALLOW_GIT_CONFIG_EXEC=1.'
+      );
     }
 
     const inputCwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
-    const hits = gitCommands(command.trim(), inputCwd);
+    const hits = hasGit ? gitCommands(trimmed, inputCwd) : [];
 
     // 5. Block: an AI attribution trailer written INTO the commit message. Runs
     //    on the RAW command like 2b, because heredoc bodies — where the trailer
@@ -489,13 +520,12 @@ function run(rawInput) {
     //    it. Precedence: this deny fires before the per-segment rules, so a
     //    trailer commit on main reports the trailer first and the main-branch
     //    doctrine once the trailer is gone — lossy by design, never permissive.
-    const escapedTrailer = escapeLeads(command, 'ALLOW_AI_TRAILER');
     const carriesMessage =
       hits.some((h) => reGit(String.raw`(?:commit|merge)\b`).test(h.command)) ||
-      GH_BODY_RE.test(scrubTextSpans(command.trim()));
-    if (!escapedTrailer && carriesMessage) {
+      (hasGh && GH_BODY_RE.test(getScrubbed()));
+    if (carriesMessage) {
       const trailer = aiAttributionTrailer(command);
-      if (trailer) {
+      if (trailer && !escapeLeads(command, 'ALLOW_AI_TRAILER', getScrubbed())) {
         return deny(
           'Blocked: commit or PR text carries an AI attribution trailer (`' + trailer + '`). ' +
             'Harness policy keeps attribution off (settings attribution.commit and attribution.pr are ""), so this ' +
