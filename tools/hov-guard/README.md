@@ -30,4 +30,21 @@ A stream identifies a single session and workspace. Sequence numbers start at 1.
 - `{"text":"..."}` is inert. A reported tool error is not proof of no effect.
 - A query with policy `blocked` returns `"blocked"` regardless of matching evidence. `unknown` withholds. `clear` still requires the exact grant. Queries are observations, not attempts.
 
-The caller supplies the trusted inputs **in the experiment**: event provenance, action identity, observed effects, clock, latest stream position, checkpoint integrity and policy. Sequence checks detect gaps relative to that position, not rollback of the position itself. Anyone who can manufacture those inputs can manufacture a match. The tool does not parse shell commands, authenticate events, protect against concurrent writers or prove that any real operation is safe.
+The caller supplies the trusted inputs **in the experiment**: event provenance, action identity, observed effects, clock, latest stream position, checkpoint integrity and policy. Sequence checks detect gaps relative to that position, not rollback of the position itself. Anyone who can manufacture those inputs can manufacture a match. The Rust tool does not parse shell commands, authenticate events, protect against concurrent writers or prove that any real operation is safe.
+
+## Separate experiment: inventory Bash output redirects
+
+`redirects/` uses the [mvdan/sh syntax parser](https://github.com/mvdan/sh/tree/v3.15.0/syntax) in a standalone Go module (Go 1.26+). It has no connection to replay, a hook, or a policy. From the repository root:
+
+```sh
+go -C tools/hov-guard/redirects test ./...
+printf '%s\n' '"printf hi > output 2>&1"' | go -C tools/hov-guard/redirects run .
+```
+
+The program reads **one JSON string per line**, not shell input. It does not run commands, check paths or echo source text. Keep encoded lines under 1 MiB. Discard the batch on nonzero exit. Linux tests separately run a fixed Bash fixture inside a fresh test directory.
+
+- `outputs` lists potential file opens in source order. Each `offset` is a zero-based byte position including any descriptor. `mode` is `truncate`, `clobber` (`>|`), `append`, `read_write` (`<>`) or `ambiguous` (possible descriptor operation). Known descriptor duplication and close operations are omitted. `null` as the entire output list means parsing failed or the source contained NUL. An empty list means no such syntax was identified **at this level**.
+- `target` describes the word, not a file: `relative`, `absolute`, `tmp_spelling` (literal `/tmp/` prefix without a `..` component), `null` (literal `/dev/null`), or `dynamic` (includes unsupported quoting). A `loop_leaf` or `tmp_loop_leaf` hint marks a plain loop variable in the final component of a redirect on the first simple call in a `for` body with literal items. It stays dynamic. A spelling cannot prove containment, freshness or ownership.
+- `shape: single` means a foreground simple command with no other statement nodes, not a single effect. `heredoc: true` means a here-document occurs. `shells` lists recognized direct `sh` and `bash` calls. One level of literal `-c` input or a sole `<<` redirection with a quoted delimiter gets a separate `body` report, with offsets relative to that body. Unresolved or deeper inputs have `body: null`.
+
+Count a request as unresolved if **any** output is dynamic or ambiguous, any recognized shell input is unresolved, or parsing fails. Even a completely literal inventory is not an allow decision. It misses effects in programs, wrappers, generated code and unrecognized interpreters. It cannot establish which branches run, how often an open occurs, or which inode it reaches. Never use exit status or absence of a finding as permission.
