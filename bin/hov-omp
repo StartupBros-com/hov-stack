@@ -83,9 +83,18 @@ config_files=$STACK/omp/hov-omp.yml
 [ -n "${PI_CONFIG_FILES:-}" ] && config_files="$config_files:$PI_CONFIG_FILES"
 export PI_CONFIG_FILES=$config_files
 
-# --- router key -----------------------------------------------------------------------------
-if [ -z "${HOV_ROUTER_KEY:-}" ]; then
-  key=$(python3 -I - "$CFG/settings.json" <<'PY' || true
+# --- subcommands get the environment only -----------------------------------------------------
+SUBCOMMANDS=" launch acp auth auth-broker auth-gateway agents anonymize bench browser-relay cleanse collab commit completions compress config debug dry-balance find gc grep gallery git grievances images img if-bench wm-bench size-bench install join login models mv plugin plugins predict ps say clip play share secrets session setup shell zsh bash sh read render render-system skill skills spot spotlight ssh stats stream update usage tiny-models token toks ttsr worktree wt search "
+is_subcommand=0
+if [ "$#" -gt 0 ] && [ "${1#-}" = "$1" ] && [ "${SUBCOMMANDS#* "$1" }" != "$SUBCOMMANDS" ]; then
+  is_subcommand=1
+fi
+
+unset ANTHROPIC_BASE_URL
+
+if [ "$is_subcommand" = 1 ]; then
+  if [ -z "${HOV_ROUTER_KEY:-}" ]; then
+    key=$(python3 -I - "$CFG/settings.json" <<'PY' || true
 import json, sys
 try:
     with open(sys.argv[1], encoding="utf-8") as fh:
@@ -99,19 +108,14 @@ for line in str(env.get("ANTHROPIC_CUSTOM_HEADERS") or "").splitlines():
         break
 PY
 )
-  if [ -n "$key" ]; then
-    export HOV_ROUTER_KEY=$key
+    if [ -n "$key" ]; then
+      export HOV_ROUTER_KEY=$key
+    fi
+    unset key
   fi
-  unset key
-fi
-if [ -z "${HOV_ROUTER_KEY:-}" ] && [ -f "$AGENT_DIR/models.yml" ] && grep -q 'HOV_ROUTER_KEY' "$AGENT_DIR/models.yml"; then
-  die "$AGENT_DIR/models.yml uses HOV_ROUTER_KEY, but no router key is in $CFG/settings.json (env.ANTHROPIC_CUSTOM_HEADERS). Install one with: $STACK/bin/hov-router-key-install"
-fi
-unset ANTHROPIC_BASE_URL
-
-# --- subcommands get the environment only -----------------------------------------------------
-SUBCOMMANDS=" launch acp auth auth-broker auth-gateway agents anonymize bench browser-relay cleanse collab commit completions compress config debug dry-balance find gc grep gallery git grievances images img if-bench wm-bench size-bench install join login models mv plugin plugins predict ps say clip play share secrets session setup shell zsh bash sh read render render-system skill skills spot spotlight ssh stats stream update usage tiny-models token toks ttsr worktree wt search "
-if [ "$#" -gt 0 ] && [ "${1#-}" = "$1" ] && [ "${SUBCOMMANDS#* "$1" }" != "$SUBCOMMANDS" ]; then
+  if [ -z "${HOV_ROUTER_KEY:-}" ] && [ -f "$AGENT_DIR/models.yml" ] && grep -q 'HOV_ROUTER_KEY' "$AGENT_DIR/models.yml"; then
+    die "$AGENT_DIR/models.yml uses HOV_ROUTER_KEY, but no router key is in $CFG/settings.json (env.ANTHROPIC_CUSTOM_HEADERS). Install one with: $STACK/bin/hov-router-key-install"
+  fi
   exec "$OMP_BIN" "$@"
 fi
 
@@ -134,13 +138,37 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+_omp_new_uuid() {
+  local u=""
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    IFS= read -r u </proc/sys/kernel/random/uuid || u=""
+  fi
+  if [ -n "$u" ]; then
+    printf '%s' "$u"
+  elif command -v uuidgen >/dev/null 2>&1; then
+    uuidgen | tr '[:upper:]' '[:lower:]'
+  else
+    python3 -I -c 'import uuid; print(uuid.uuid4())'
+  fi
+}
+
 session_id=""
 if [ "$session_flag" = 0 ]; then
-  session_id=$(python3 -I -c 'import uuid; print(uuid.uuid4())')
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    IFS= read -r session_id </proc/sys/kernel/random/uuid || session_id=""
+  fi
+  [ -n "$session_id" ] || session_id=$(_omp_new_uuid)
 fi
 eff_sid=${session_id:-$explicit_sid}
 short=${eff_sid:0:8}
-[ -n "$short" ] || short=$(python3 -I -c 'import uuid; print(uuid.uuid4().hex[:8])')
+if [ -z "$short" ]; then
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    IFS= read -r _u </proc/sys/kernel/random/uuid || _u=""
+    short=${_u:0:8}
+    unset _u
+  fi
+  [ -n "$short" ] || short=$(_omp_new_uuid | cut -c1-8)
+fi
 if [ -n "$as_name" ]; then
   export HOV_AS=$as_name
   unset HOV_AS_GENERATED
@@ -149,7 +177,7 @@ else
   export HOV_AS_GENERATED=1
 fi
 [ -n "$eff_sid" ] && export HOV_SESSION_ID=$eff_sid
-# --- extension and plugin folders -------------------------------------------------------------
+# --- extension, plugin folders, and router key (single Python invocation) ---------------------
 args=(--trusted-extension "$STACK/omp/extension/index.ts")
 if [ -n "$OVERLAY_OMP" ] && [ -f "$OVERLAY_OMP/extensions" ]; then
   while IFS= read -r line || [ -n "$line" ]; do
@@ -158,16 +186,27 @@ if [ -n "$OVERLAY_OMP" ] && [ -f "$OVERLAY_OMP/extensions" ]; then
   done <"$OVERLAY_OMP/extensions"
 fi
 
-plugin_json=$(CLAUDE_CONFIG_DIR="$CFG" python3 -I "$STACK/omp/lib/plugin-dirs.py" --json) \
+launch_tsv=$(CLAUDE_CONFIG_DIR="$CFG" python3 -I "$STACK/omp/lib/plugin-dirs.py" --launch-tsv) \
   || die "omp/lib/plugin-dirs.py failed; no plugin folder list"
 hook_dirs=""
-while IFS=$'\t' read -r dir hooks; do
-  [ -n "$dir" ] || continue
-  args+=(--plugin-dir "$dir")
-  if [ "$hooks" = 1 ]; then hook_dirs="${hook_dirs:+$hook_dirs:}$dir"; fi
-done < <(printf '%s' "$plugin_json" | python3 -I -c 'import json, sys
-for row in json.load(sys.stdin):
-    print(row["dir"] + "\t" + ("1" if row["hooks"] else "0"))')
+while IFS=$'\t' read -r kind col1 col2; do
+  case "$kind" in
+    K)
+      if [ -z "${HOV_ROUTER_KEY:-}" ] && [ -n "$col1" ]; then
+        export HOV_ROUTER_KEY=$col1
+      fi
+      ;;
+    D)
+      [ -n "$col1" ] || continue
+      args+=(--plugin-dir "$col1")
+      if [ "$col2" = 1 ]; then hook_dirs="${hook_dirs:+$hook_dirs:}$col1"; fi
+      ;;
+  esac
+done <<< "$launch_tsv"
+unset launch_tsv
+if [ -z "${HOV_ROUTER_KEY:-}" ] && [ -f "$AGENT_DIR/models.yml" ] && grep -q 'HOV_ROUTER_KEY' "$AGENT_DIR/models.yml"; then
+  die "$AGENT_DIR/models.yml uses HOV_ROUTER_KEY, but no router key is in $CFG/settings.json (env.ANTHROPIC_CUSTOM_HEADERS). Install one with: $STACK/bin/hov-router-key-install"
+fi
 args+=(--plugin-dir "$STACK/omp/plugin")
 if [ -n "$OVERLAY_OMP" ] && [ -f "$OVERLAY_OMP/plugin-dirs" ]; then
   while IFS= read -r line || [ -n "$line" ]; do
