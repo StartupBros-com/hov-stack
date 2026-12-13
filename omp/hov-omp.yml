@@ -70,3 +70,24 @@ compaction:
   idleEnabled: true
   idleThresholdTokens: 100000
   idleTimeoutSeconds: 300
+
+# Plan mode (/plan) maps Claude Code's EnterPlanMode/ExitPlanMode (plan U14).
+plan:
+  enabled: true
+
+# Statusline shows hov session name (set via pi.setSessionName) and active model lane (plan U15).
+statusLine:
+  leftSegments:
+    - vim
+    - model
+    - mode
+    - path
+    - git
+    - pr
+  rightSegments:
+    - session_name
+    - token_total
+    - cost
+    - context_pct
+  sessionAccent: true
+  showHookStatus: true

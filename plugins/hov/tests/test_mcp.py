@@ -980,13 +980,15 @@ class McpCase(HovFixture):
 import { spawnSync } from "node:child_process";
 import ext from "./hov-mail.mjs";
 const scenarios = JSON.parse(process.argv[2]);
-const events = [], calls = [], sent = [], schedules = [];
+const events = [], calls = [], sent = [], schedules = [], namesSet = [];
 const handlers = new Map(), timers = new Map();
-let next = null, deferred = null, release = null, pending = null, sid = "";
+let next = null, deferred = null, release = null, pending = null, sid = "", currentName = "";
 let timerId = 0, active = 0, maxActive = 0;
 const pi = {
   on(event, fn) { events.push(event); handlers.set(event, fn); },
   sendMessage(message, options) { sent.push({ message, options, sid }); },
+  getSessionName() { return currentName; },
+  setSessionName(name) { currentName = name; namesSet.push(name); },
   async exec(cmd, args, opts) {
     calls.push({ cmd, args, timeout: opts && opts.timeout });
     active++; maxActive = Math.max(maxActive, active);
@@ -1028,15 +1030,17 @@ for (const s of scenarios) {
   else r = await invoke();
   out.push(r === undefined ? null : r);
 }
-process.stdout.write(JSON.stringify({ events, calls, out, sent, schedules, timerCount: timers.size, maxActive }));
+process.stdout.write(JSON.stringify({ events, calls, out, sent, schedules, namesSet, timerCount: timers.size, maxActive }));
 """
 
-    def run_extension(self, scenarios, env_extra=None):
+    def run_extension(self, scenarios, env_extra=None, default_as="omp"):
         d = Path(tempfile.mkdtemp(prefix="hov-ext-", dir=self.tmp.name))
         (d / "hov-mail.mjs").write_text(EXT.read_text())
         (d / "driver.mjs").write_text(self.DRIVER)
         env = dict(self.env)
         env["HOV_BIN"] = str(HOV)
+        if default_as is not None:
+            env["HOV_AS"] = default_as
         if env_extra:
             env.update(env_extra)
         res = subprocess.run([NODE, str(d / "driver.mjs"), json.dumps(scenarios)], check=False, capture_output=True, text=True, env=env, timeout=60)

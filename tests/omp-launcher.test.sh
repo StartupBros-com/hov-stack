@@ -158,10 +158,17 @@ for flag in "--resume abc" "-c" "--session=s1" "--no-session" "--fork abc"; do
   [ -z "$(arg_after --session-id)" ] || fail "$flag got a new --session-id"
   ! has_env HOV_SESSION_ID || fail "$flag set HOV_SESSION_ID"
   [[ $(envv HOV_AS) =~ ^omp-[0-9a-f]{8}$ ]] || fail "$flag: HOV_AS=$(envv HOV_AS)"
+  [ "$(envv HOV_AS_GENERATED)" = 1 ] || fail "$flag did not mark HOV_AS_GENERATED=1"
 done
+launch "$WORK" --session-id 12345678-1111-4222-8333-444444444444 -p hi
+[ "$(envv HOV_SESSION_ID)" = 12345678-1111-4222-8333-444444444444 ] || fail "--session-id did not export HOV_SESSION_ID"
+[ "$(envv HOV_AS)" = omp-12345678 ] || fail "--session-id HOV_AS=$(envv HOV_AS)"
+[ "$(envv HOV_AS_GENERATED)" = 1 ] || fail "--session-id did not mark HOV_AS_GENERATED=1"
+launch "$WORK" --as explicit-box --session-id 12345678-1111-4222-8333-444444444444 -p hi
+[ "$(envv HOV_AS)" = explicit-box ] && ! has_env HOV_AS_GENERATED || fail "--as with --session-id: HOV_AS=$(envv HOV_AS)"
 launch "$WORK" -- --as x
 [ "$(tail -n 3 "$REC/argv" | paste -sd' ')" = "-- --as x" ] && [[ $(envv HOV_AS) == omp-* ]] || fail "after --: $(argv)"
-ok "--as names the session and stays out of omp's arguments; resume flags get no new id; -- passes the rest through"
+ok "--as names the session and stays out of omp's arguments; resume flags get no new id; --session-id exports its own id; -- passes the rest through"
 
 launch "$WORK" models
 [ "$(argv)" = models ] || fail "hov-omp models passed: $(argv)"

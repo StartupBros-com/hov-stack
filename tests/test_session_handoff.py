@@ -718,5 +718,214 @@ class SessionHandoffTests(unittest.TestCase):
             self.assertNotIn("DRIFT:", r_check.stdout)
 
 
+    def _add_omp_session(
+        self,
+        sid: str,
+        cwd: Path,
+        *,
+        title: str = "Fix omp handoff",
+        records: list[dict] | None = None,
+        mtime: float | None = None,
+    ) -> Path:
+        slug = str(cwd).replace("/", "-")
+        path = self.home / ".omp" / "agent" / "sessions" / slug / f"2026-12-10T10-00-00-000Z_{sid}.jsonl"
+        if records is None:
+            records = [
+                {
+                    "type": "title",
+                    "v": 1,
+                    "title": title,
+                    "source": "auto",
+                    "updatedAt": "2026-12-10T10:00:00Z",
+                    "pad": "   ",
+                },
+                {
+                    "type": "session",
+                    "version": 3,
+                    "id": sid,
+                    "timestamp": "2026-12-10T10:00:00Z",
+                    "cwd": str(cwd),
+                    "title": title,
+                    "titleSource": "auto",
+                },
+                {
+                    "type": "message",
+                    "timestamp": "2026-12-10T10:00:05Z",
+                    "message": {"role": "user", "content": "Patch app.py and run pytest"},
+                },
+                {
+                    "type": "message",
+                    "timestamp": "2026-12-10T10:00:10Z",
+                    "message": {
+                        "role": "assistant",
+                        "model": "gemini-4-neon",
+                        "content": [
+                            {"type": "text", "text": "Updating app.py and running tests."},
+                            {"type": "toolCall", "id": "tc_read", "name": "read", "arguments": {"path": "app.py"}},
+                            {"type": "toolCall", "id": "tc_edit", "name": "edit", "arguments": {"path": "app.py"}},
+                            {"type": "toolCall", "id": "tc_write", "name": "write", "arguments": {"path": "notes.txt"}},
+                            {"type": "toolCall", "id": "tc_bash", "name": "bash", "arguments": {"command": "pytest -q"}},
+                        ],
+                    },
+                },
+                {
+                    "type": "message",
+                    "timestamp": "2026-12-10T10:00:15Z",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "tc_bash",
+                        "content": [{"type": "text", "text": "2 passed in 0.1s"}],
+                    },
+                },
+            ]
+        write_jsonl(path, records)
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def test_omp_discovery_and_pack(self):
+        sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        self._add_omp_session(sid, self.wt, title="OMP live session")
+
+        res_list = run_cli(["--home", str(self.home), "list", "--cwd", str(self.wt), "--agent", "oh-my-pi", "--json"])
+        self.assertEqual(res_list.returncode, 0, res_list.stderr)
+        listed = json.loads(res_list.stdout)
+        self.assertEqual(len(listed["sessions"]), 1)
+        self.assertEqual(listed["sessions"][0]["agent"], "omp")
+        self.assertEqual(listed["sessions"][0]["session_id"], sid)
+        self.assertEqual(listed["sessions"][0]["title"], "OMP live session")
+
+        res_pack = run_cli(["--home", str(self.home), "pack", sid[:8], "--cwd", str(self.wt), "--no-git", "--json"])
+        self.assertEqual(res_pack.returncode, 0, res_pack.stderr)
+        pack = json.loads(res_pack.stdout)
+        self.assertEqual(pack["agent"], "omp")
+        self.assertEqual(pack["title"], "OMP live session")
+        self.assertEqual(pack["files_touched"], 2)
+        self.assertIn("app.py", pack["markdown"])
+        self.assertIn("notes.txt", pack["markdown"])
+        self.assertIn("pytest -q", pack["markdown"])
+        self.assertIn("Patch app.py and run pytest", pack["markdown"])
+
+    def test_import_omp_invokes_omp_cli_and_falls_back_on_failure(self):
+        sid = "99999999-8888-4777-8666-555555555555"
+        claude_path = self._add_claude_session(sid, self.wt)
+
+        # 1. Success path via HOV_OMP_BIN stub
+        ok_bin = self.tmp / "fake-omp-ok.sh"
+        ok_bin.write_text("#!/bin/sh\necho \"IMPORTED:$*\"\nexit 0\n", encoding="utf-8")
+        ok_bin.chmod(0o755)
+        res_ok = run_cli(
+            ["--home", str(self.home), "import-omp", sid, "--cwd", str(self.wt), "--json"],
+            env={"HOV_OMP_BIN": str(ok_bin)},
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        data_ok = json.loads(res_ok.stdout)
+        self.assertTrue(data_ok["imported"])
+        self.assertIn(f"session import-claude {claude_path} --cwd {self.wt.resolve()}", data_ok["stdout"])
+
+        # 2. pack --to-omp also invokes import-claude
+        res_to_omp = run_cli(
+            ["--home", str(self.home), "pack", sid, "--cwd", str(self.wt), "--to-omp", "--json"],
+            env={"HOV_OMP_BIN": str(ok_bin)},
+        )
+        self.assertEqual(res_to_omp.returncode, 0, res_to_omp.stderr)
+        self.assertTrue(json.loads(res_to_omp.stdout)["imported"])
+
+        # 3. Failure path falls back cleanly to rendering the handoff pack
+        fail_bin = self.tmp / "fake-omp-fail.sh"
+        fail_bin.write_text("#!/bin/sh\necho 'boom' >&2\nexit 1\n", encoding="utf-8")
+        fail_bin.chmod(0o755)
+        res_fb = run_cli(
+            ["--home", str(self.home), "import-omp", str(claude_path), "--cwd", str(self.wt), "--no-git", "--json"],
+            env={"HOV_OMP_BIN": str(fail_bin)},
+        )
+        self.assertEqual(res_fb.returncode, 0, res_fb.stderr)
+        data_fb = json.loads(res_fb.stdout)
+        self.assertFalse(data_fb["imported"])
+        self.assertIn("boom", data_fb["import_error"])
+        self.assertIn("Fix the division guard in app.py", data_fb["markdown"])
+
+
+    def test_u17_default_harness_switch(self):
+        """U17: HOV_DEFAULT_HARNESS=omp defaults `pack` target to omp; unset keeps claude pack; unknown errors."""
+        sid = "88888888-7777-4666-8555-444444444444"
+        claude_path = self._add_claude_session(sid, self.wt)
+
+        ok_bin = self.tmp / "fake-omp-default.sh"
+        ok_bin.write_text("#!/bin/sh\necho \"DEFAULT_IMPORT:$*\"\nexit 0\n", encoding="utf-8")
+        ok_bin.chmod(0o755)
+
+        res_omp = run_cli(
+            ["--home", str(self.home), "pack", sid, "--cwd", str(self.wt), "--json"],
+            env={"HOV_DEFAULT_HARNESS": "omp", "HOV_OMP_BIN": str(ok_bin)},
+        )
+        self.assertEqual(res_omp.returncode, 0, res_omp.stderr)
+        data_omp = json.loads(res_omp.stdout)
+        self.assertTrue(data_omp["imported"])
+        self.assertIn(f"session import-claude {claude_path}", data_omp["stdout"])
+
+        res_claude = run_cli(
+            ["--home", str(self.home), "pack", sid, "--cwd", str(self.wt), "--no-git", "--json"],
+            env={"HOV_DEFAULT_HARNESS": "", "HOV_OMP_BIN": str(ok_bin)},
+        )
+        self.assertEqual(res_claude.returncode, 0, res_claude.stderr)
+        data_claude = json.loads(res_claude.stdout)
+        self.assertNotIn("imported", data_claude)
+        self.assertIn("markdown", data_claude)
+
+        res_bad = run_cli(
+            ["--home", str(self.home), "pack", sid, "--cwd", str(self.wt), "--json"],
+            env={"HOV_DEFAULT_HARNESS": "invalid-harness"},
+        )
+        self.assertEqual(res_bad.returncode, 2)
+        self.assertIn("claude", res_bad.stderr)
+        self.assertIn("omp", res_bad.stderr)
+
+    def test_u17_reads_overlay_env_file_and_explicit_target_harness_wins(self):
+        """U17: HOV_DEFAULT_HARNESS absent from process env is read from HOV_STACK_OVERLAY/env; --target-harness wins."""
+        sid = "77777777-6666-4555-8444-333333333333"
+        claude_path = self._add_claude_session(sid, self.wt)
+        overlay = self.tmp / "hov-overlay"
+        overlay.mkdir()
+        (overlay / "env").write_text("export HOV_DEFAULT_HARNESS=omp\n", encoding="utf-8")
+
+        ok_bin = self.tmp / "fake-omp-ov.sh"
+        ok_bin.write_text("#!/bin/sh\necho \"OVERLAY_IMPORT:$*\"\nexit 0\n", encoding="utf-8")
+        ok_bin.chmod(0o755)
+
+        # Overlay env switches pack target to omp even when HOV_DEFAULT_HARNESS is absent from os.environ.
+        res_ov = run_cli(
+            ["--home", str(self.home), "pack", sid, "--cwd", str(self.wt), "--json"],
+            env={"HOV_STACK_OVERLAY": str(overlay), "HOV_OMP_BIN": str(ok_bin)},
+        )
+        self.assertEqual(res_ov.returncode, 0, res_ov.stderr)
+        data_ov = json.loads(res_ov.stdout)
+        self.assertTrue(data_ov["imported"])
+        self.assertIn(f"session import-claude {claude_path}", data_ov["stdout"])
+
+        # Explicit --target-harness claude overrides overlay/env HOV_DEFAULT_HARNESS=omp.
+        res_exp = run_cli(
+            ["--home", str(self.home), "pack", sid, "--cwd", str(self.wt), "--target-harness", "claude", "--no-git", "--json"],
+            env={"HOV_STACK_OVERLAY": str(overlay), "HOV_OMP_BIN": str(ok_bin)},
+        )
+        self.assertEqual(res_exp.returncode, 0, res_exp.stderr)
+        data_exp = json.loads(res_exp.stdout)
+        self.assertNotIn("imported", data_exp)
+        self.assertIn("markdown", data_exp)
+
+        # /pickup SKILL.md pins pack commands to --pack-only so they always receive redacted Markdown under an omp overlay.
+        skill_md = (REPO / "skills-stack" / "pickup" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("session-handoff.py pack <session-id> --pack-only", skill_md)
+        self.assertIn("session-handoff.py pack --latest --pack-only", skill_md)
+        res_pack_only = run_cli(
+            ["--home", str(self.home), "pack", sid, "--pack-only", "--cwd", str(self.wt), "--no-git", "--json"],
+            env={"HOV_STACK_OVERLAY": str(overlay), "HOV_OMP_BIN": str(ok_bin)},
+        )
+        self.assertEqual(res_pack_only.returncode, 0, res_pack_only.stderr)
+        data_po = json.loads(res_pack_only.stdout)
+        self.assertNotIn("imported", data_po)
+        self.assertIn("markdown", data_po)
+        self.assertIn("Fix the division guard in app.py", data_po["markdown"])
+
 if __name__ == "__main__":
     unittest.main()

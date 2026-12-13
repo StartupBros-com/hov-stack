@@ -651,6 +651,7 @@ PARSERS = {
     "claude": claude_docs,
     "codex": codex_docs,
     "pi": pi_docs,
+    "omp": pi_docs,
     "factory": factory_docs,
     "antigravity": antigravity_docs,
 }
@@ -804,17 +805,17 @@ def doc_links(agent: str, record: dict) -> list[tuple]:
         return out
     message = record.get("message")
     content = message.get("content") if isinstance(message, dict) else None
-    if not isinstance(content, list) or (base == "pi" and message.get("role") == "toolResult"):
+    if not isinstance(content, list) or (base in ("pi", "omp") and message.get("role") == "toolResult"):
         out = []
         for _role, kind, _text in parse(record):
-            answers = message.get("toolCallId") if kind == "tool_output" and base == "pi" else None
+            answers = message.get("toolCallId") if kind == "tool_output" and base in ("pi", "omp") else None
             out.append((kind, None, answers, False))
         return out
     out = []
     for block in content:
         for _role, kind, _text in parse(dict(record, message=dict(message, content=[block]))):
             if kind == "tool_input":
-                command = call_command(block.get("arguments" if base == "pi" else "input"))
+                command = call_command(block.get("arguments" if base in ("pi", "omp") else "input"))
                 out.append((kind, block.get("id"), None, bool(command and runs_search(command))))
             elif kind == "tool_output":
                 out.append((kind, None, block.get("tool_use_id"), False))
@@ -823,19 +824,33 @@ def doc_links(agent: str, record: dict) -> list[tuple]:
     return out
 
 
+def omp_title_of(record: dict) -> str | None:
+    """Explicit session title from an omp `title` slot or `session` header record."""
+    if record.get("type") not in ("title", "session"):
+        return None
+    title = record.get("title")
+    if isinstance(title, str) and title.strip():
+        return title.strip()
+    return None
+
+
 def card_line(accumulator, agent: str, line: bytes) -> None:
     """Use the lexical readers for both committed lines and the EOF projection."""
     try:
         record = json.loads(line)
     except ValueError:
         return
+    base = base_agent(agent)
     if not isinstance(record, dict) or (
-        base_agent(agent) == "claude" and record.get("type") == "api-request"
+        base == "claude" and record.get("type") == "api-request"
     ):
         return
-    for role, kind, text in PARSERS[base_agent(agent)](record):
-        accumulator.add(role, kind, text, base_agent(agent))
-
+    if base == "omp" and accumulator.first is None:
+        title = omp_title_of(record)
+        if title:
+            accumulator.add("user", "user_prompt", title, base)
+    for role, kind, text in PARSERS[base](record):
+        accumulator.add(role, kind, text, base)
 
 def projected_card(accumulator, cursor):
     projected = CARDS.Accumulator.loads(accumulator.dumps())
@@ -1688,11 +1703,16 @@ class Indexer:
         cursor.last_ts = ts or cursor.last_ts
         if ts and not cursor.first_ts:
             cursor.first_ts = ts
+        base = base_agent(cursor.agent)
         if cursor.cwd is None:
             cursor.cwd = workdir_of(record)
-        if cursor.cwd is None and base_agent(cursor.agent) == "antigravity":
+        if cursor.cwd is None and base == "antigravity":
             cursor.cwd = agy_workspace(cursor.session)
-        blocks = list(PARSERS[base_agent(cursor.agent)](record))
+        if self.active_card is not None and base == "omp" and self.active_card.first is None:
+            title = omp_title_of(record)
+            if title:
+                self.active_card.add("user", "user_prompt", title, base)
+        blocks = list(PARSERS[base](record))
         if any(k in ("tool_input", "tool_output") for _r, k, _t in blocks):
             links = doc_links(cursor.agent, record)
             if len(links) == len(blocks):
@@ -4028,6 +4048,9 @@ AGENT_ALIASES = {
     "claude-code": "claude",
     "pi_agent": "pi",
     "pi-agent": "pi",
+    "omp": "omp",
+    "oh-my-pi": "omp",
+    "oh_my_pi": "omp",
     "droid": "factory",
     "agy": "antigravity",
     "antigravity-cli": "antigravity",

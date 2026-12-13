@@ -297,6 +297,10 @@ fn dispatch_op(engine: &mut SearchEngine, op: &str, args: &Value) -> Result<Valu
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 hybrid: args.get("hybrid").and_then(|v| v.as_bool()).unwrap_or(false),
+                lexical_only: args
+                    .get("lexical_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 semantic_only: args
                     .get("semantic_only")
                     .and_then(|v| v.as_bool())
@@ -410,7 +414,7 @@ fn mcp_tool_definitions() -> Value {
     json!([
         {
             "name": "hov_search",
-            "description": "Search past coding-agent sessions (Claude, Codex, Antigravity, Cursor, Pi, Factory, Grok, OpenCode) with Tantivy proximity ranking, file-card BM25F fusion, global search-echo suppression, and optional card-vector hybrid RRF.",
+            "description": "Search past coding-agent sessions (Claude, Codex, Antigravity, Cursor, Pi, OMP, Factory, Grok, OpenCode) with Tantivy proximity ranking, file-card BM25F fusion, global search-echo suppression, and optional card-vector hybrid RRF.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -418,13 +422,14 @@ fn mcp_tool_definitions() -> Value {
                     "limit": { "type": "integer", "default": 10, "description": "Maximum results to return" },
                     "offset": { "type": "integer", "default": 0 },
                     "group_by": { "type": "string", "enum": ["session", "file", "doc"], "default": "session" },
-                    "agent": { "type": "string", "description": "Filter by originating agent (claude, codex, antigravity, cursor, pi, factory, grok, opencode)" },
+                    "agent": { "type": "string", "description": "Filter by originating agent (claude, codex, antigravity, cursor, pi, omp, factory, grok, opencode)" },
                     "workspace": { "type": "string", "description": "Substring filter on session working directory" },
                     "since": { "type": "string", "description": "Lower time bound (YYYY-MM-DD, ISO-8601, 7d, 24h, today, yesterday)" },
                     "until": { "type": "string", "description": "Upper time bound" },
                     "days": { "type": "integer", "description": "Shorthand for last N days" },
                     "fields": { "type": "string", "description": "Optional field preset ('minimal', 'summary') or comma-separated list" },
-                    "hybrid": { "type": "boolean", "default": false, "description": "Enable card-vector RRF hybrid search when cards.vec and embed endpoint are configured" },
+                    "hybrid": { "type": "boolean", "default": false, "description": "Explicitly request card-vector RRF hybrid search (auto-enabled when cards.vec covers >=80% and endpoint is configured)" },
+                    "lexical_only": { "type": "boolean", "default": false, "description": "Force pure lexical+cards search without vector fusion" },
                     "include_echoes": { "type": "boolean", "default": false, "description": "Include prior session-search / cass command echoes (suppressed by default)" }
                 },
                 "required": ["query"]
