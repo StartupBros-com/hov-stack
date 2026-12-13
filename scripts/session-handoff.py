@@ -2034,6 +2034,113 @@ def resolve_default_harness(home: Path | None = None) -> str:
     )
 
 
+def _pick_session(
+    home: Path,
+    repo: RepoContext,
+    args: argparse.Namespace,
+    *,
+    agent: str | None,
+    prefix: str,
+    label: str,
+    ambiguous_hint: str,
+) -> tuple[SessionCandidate | None, int]:
+    """The session `prefix` names, else the newest in scope, with 0. Else None and the exit status after
+    saying why on stderr: 2 for a prefix several sessions share, 1 for no match. Used by pack and import-omp."""
+    exclude = set() if (args.include_self or prefix) else current_own_session_ids(args.exclude_session)
+    cands, scope_used = select_candidates(
+        home,
+        repo,
+        agent=agent,
+        hours=args.hours,
+        include_repo=args.repo,
+        include_all=args.all,
+        exclude_ids=exclude,
+        session_prefix=prefix,
+        max_all_results=1 if (args.all and not prefix) else 0,
+    )
+    if cands:
+        if prefix and len(cands) > 1:
+            exact_id = [c for c in cands if c.session_id.lower() == prefix.lower()]
+            if len(exact_id) == 1:
+                return exact_id[0], 0
+            matches = ", ".join(f"{c.agent}:{c.session_id[:12]}" for c in cands[:5])
+            print(
+                f"session-handoff: ambiguous session prefix {prefix!r} ({matches}); {ambiguous_hint}",
+                file=sys.stderr,
+            )
+            return None, 2
+        return cands[0], 0
+    chosen: SessionCandidate | None = None
+    if prefix:
+        archive_dir = Path(os.path.expanduser(args.archive_dir)) if args.archive_dir else default_archive_dir(home)
+        chosen = lookup_in_archive(archive_dir, prefix, agent_filter=agent)
+    if chosen is None:
+        hint = (
+            f"{label} {prefix!r} not found in live transcripts or archive"
+            if prefix
+            else f"no matching {label} found (scope={scope_used}, hours={args.hours:g}); try --repo or --all"
+        )
+        print(f"session-handoff: {hint}", file=sys.stderr)
+        return None, 1
+    return chosen, 0
+
+
+def _import_into_omp(chosen: SessionCandidate, cwd: str, as_json: bool) -> str | None:
+    """Import a live Claude Code session into omp and print the result; None when it was imported, else why not."""
+    if chosen.source != "live":
+        return "archived session cannot be imported directly into omp"
+    ok, stdout, stderr = import_claude_to_omp(chosen.path, cwd)
+    if not ok:
+        return stderr
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "imported": True,
+                    "source": chosen.path,
+                    "session_id": chosen.session_id,
+                    "cwd": cwd,
+                    "stdout": stdout.strip(),
+                    "stderr": stderr.strip(),
+                },
+                indent=2,
+            )
+        )
+    else:
+        sys.stdout.write(stdout if stdout else f"Imported {chosen.path} into omp\n")
+    return None
+
+
+def _write_pack(
+    chosen: SessionCandidate, repo: RepoContext, args: argparse.Namespace, import_error: str | None = None
+) -> int:
+    """Print the handoff pack for `chosen`. After a failed omp import, its JSON says so (imported false)."""
+    result = render_pack(
+        parse_session(chosen),
+        repo,
+        max_chars=args.max_chars,
+        include_git=not args.no_git,
+        raw=args.raw,
+    )
+    if args.json:
+        if import_error is not None:
+            result["imported"] = False
+            result["import_error"] = import_error
+        print(json.dumps(result, indent=2))
+    else:
+        sys.stdout.write(result["markdown"])
+    return 0
+
+
+def _import_or_pack(chosen: SessionCandidate, repo: RepoContext, args: argparse.Namespace) -> int:
+    """Import `chosen` into omp; when that cannot be done, say why and print a handoff pack instead."""
+    import_error = _import_into_omp(chosen, canon_path(args.cwd), args.json)
+    if import_error is None:
+        return 0
+    print(f"session-handoff: omp import failed ({import_error}); falling back to handoff pack", file=sys.stderr)
+    return _write_pack(chosen, repo, args, import_error)
+
+
 def cmd_pack(args: argparse.Namespace) -> int:
     home = Path(os.path.expanduser(args.home))
     if getattr(args, "pack_only", False):
@@ -2049,95 +2156,20 @@ def cmd_pack(args: argparse.Namespace) -> int:
             print(str(exc), file=sys.stderr)
             return 2
     repo = inspect_repo(args.cwd)
-    agent = normalize_agent(args.agent)
-    exclude = set() if (args.include_self or args.session_id) else current_own_session_ids(
-        args.exclude_session
-    )
-    cands, scope_used = select_candidates(
+    chosen, rc = _pick_session(
         home,
         repo,
-        agent=agent,
-        hours=args.hours,
-        include_repo=args.repo,
-        include_all=args.all,
-        exclude_ids=exclude,
-        session_prefix=args.session_id or "",
-        max_all_results=1 if (args.all and not args.session_id) else 0,
+        args,
+        agent=normalize_agent(args.agent),
+        prefix=args.session_id or "",
+        label="session",
+        ambiguous_hint="pass more characters or --agent.",
     )
-    chosen: SessionCandidate | None = None
-    if cands:
-        if args.session_id and len(cands) > 1:
-            exact_id = [c for c in cands if c.session_id.lower() == args.session_id.lower()]
-            if len(exact_id) == 1:
-                chosen = exact_id[0]
-            else:
-                matches = ", ".join(f"{c.agent}:{c.session_id[:12]}" for c in cands[:5])
-                print(
-                    f"session-handoff: ambiguous session prefix {args.session_id!r} ({matches}); "
-                    "pass more characters or --agent.",
-                    file=sys.stderr,
-                )
-                return 2
-        else:
-            chosen = cands[0]
-    elif args.session_id:
-        archive_dir = Path(os.path.expanduser(args.archive_dir)) if args.archive_dir else default_archive_dir(home)
-        chosen = lookup_in_archive(archive_dir, args.session_id, agent_filter=agent)
-
     if chosen is None:
-        hint = (
-            f"session {args.session_id!r} not found in live transcripts or archive"
-            if args.session_id
-            else f"no matching session found (scope={scope_used}, hours={args.hours:g}); try --repo or --all"
-        )
-        print(f"session-handoff: {hint}", file=sys.stderr)
-        return 1
-
-
+        return rc
     if target_harness == "omp" and chosen.agent == "claude":
-        if chosen.source == "live":
-            target_cwd = canon_path(args.cwd)
-            ok, stdout, stderr = import_claude_to_omp(chosen.path, target_cwd)
-            if ok:
-                if args.json:
-                    print(
-                        json.dumps(
-                            {
-                                "imported": True,
-                                "source": chosen.path,
-                                "session_id": chosen.session_id,
-                                "cwd": target_cwd,
-                                "stdout": stdout.strip(),
-                                "stderr": stderr.strip(),
-                            },
-                            indent=2,
-                        )
-                    )
-                else:
-                    sys.stdout.write(stdout if stdout else f"Imported {chosen.path} into omp\n")
-                return 0
-            print(
-                f"session-handoff: omp import failed ({stderr}); falling back to handoff pack",
-                file=sys.stderr,
-            )
-        else:
-            print(
-                "session-handoff: archived session cannot be imported directly into omp; falling back to handoff pack",
-                file=sys.stderr,
-            )
-    ps = parse_session(chosen)
-    result = render_pack(
-        ps,
-        repo,
-        max_chars=args.max_chars,
-        include_git=not args.no_git,
-        raw=args.raw,
-    )
-    if args.json:
-        print(json.dumps(result, indent=2))
-    else:
-        sys.stdout.write(result["markdown"])
-    return 0
+        return _import_or_pack(chosen, repo, args)
+    return _write_pack(chosen, repo, args)
 
 
 def resolve_omp_bin() -> str | None:
@@ -2172,7 +2204,6 @@ def cmd_import_omp(args: argparse.Namespace) -> int:
     home = Path(os.path.expanduser(args.home))
     repo = inspect_repo(args.cwd)
     target = args.target
-    chosen: SessionCandidate | None = None
     expanded = os.path.expanduser(target)
     if target and os.path.isfile(expanded):
         try:
@@ -2180,7 +2211,7 @@ def cmd_import_omp(args: argparse.Namespace) -> int:
         except OSError as exc:
             print(f"session-handoff: cannot stat {expanded}: {exc}", file=sys.stderr)
             return 1
-        chosen = _probe_claude_file(os.path.abspath(expanded), st) or SessionCandidate(
+        chosen: SessionCandidate | None = _probe_claude_file(os.path.abspath(expanded), st) or SessionCandidate(
             agent="claude",
             session_id=Path(expanded).stem,
             path=os.path.abspath(expanded),
@@ -2188,96 +2219,18 @@ def cmd_import_omp(args: argparse.Namespace) -> int:
             size=st.st_size,
         )
     else:
-        exclude = set() if (args.include_self or target) else current_own_session_ids(
-            args.exclude_session
-        )
-        cands, scope_used = select_candidates(
+        chosen, rc = _pick_session(
             home,
             repo,
+            args,
             agent="claude",
-            hours=args.hours,
-            include_repo=args.repo,
-            include_all=args.all,
-            exclude_ids=exclude,
-            session_prefix=target or "",
-            max_all_results=1 if (args.all and not target) else 0,
+            prefix=target or "",
+            label="claude session",
+            ambiguous_hint="pass more characters.",
         )
-        if cands:
-            if target and len(cands) > 1:
-                exact_id = [c for c in cands if c.session_id.lower() == target.lower()]
-                if len(exact_id) == 1:
-                    chosen = exact_id[0]
-                else:
-                    matches = ", ".join(f"{c.agent}:{c.session_id[:12]}" for c in cands[:5])
-                    print(
-                        f"session-handoff: ambiguous session prefix {target!r} ({matches}); "
-                        "pass more characters.",
-                        file=sys.stderr,
-                    )
-                    return 2
-            else:
-                chosen = cands[0]
-        elif target:
-            archive_dir = (
-                Path(os.path.expanduser(args.archive_dir))
-                if args.archive_dir
-                else default_archive_dir(home)
-            )
-            chosen = lookup_in_archive(archive_dir, target, agent_filter="claude")
         if chosen is None:
-            hint = (
-                f"claude session {target!r} not found in live transcripts or archive"
-                if target
-                else f"no matching claude session found (scope={scope_used}, hours={args.hours:g}); try --repo or --all"
-            )
-            print(f"session-handoff: {hint}", file=sys.stderr)
-            return 1
-
-    target_cwd = canon_path(args.cwd)
-    import_err = ""
-    if chosen.source == "live":
-        ok, stdout, stderr = import_claude_to_omp(chosen.path, target_cwd)
-        if ok:
-            if args.json:
-                print(
-                    json.dumps(
-                        {
-                            "imported": True,
-                            "source": chosen.path,
-                            "session_id": chosen.session_id,
-                            "cwd": target_cwd,
-                            "stdout": stdout.strip(),
-                            "stderr": stderr.strip(),
-                        },
-                        indent=2,
-                    )
-                )
-            else:
-                sys.stdout.write(stdout if stdout else f"Imported {chosen.path} into omp\n")
-            return 0
-        import_err = stderr
-    else:
-        import_err = "archived session cannot be imported directly into omp"
-
-    print(
-        f"session-handoff: omp import failed ({import_err}); falling back to handoff pack",
-        file=sys.stderr,
-    )
-    ps = parse_session(chosen)
-    result = render_pack(
-        ps,
-        repo,
-        max_chars=args.max_chars,
-        include_git=not args.no_git,
-        raw=args.raw,
-    )
-    if args.json:
-        result["imported"] = False
-        result["import_error"] = import_err
-        print(json.dumps(result, indent=2))
-    else:
-        sys.stdout.write(result["markdown"])
-    return 0
+            return rc
+    return _import_or_pack(chosen, repo, args)
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(

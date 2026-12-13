@@ -19,7 +19,11 @@ annotation). With it, this server's tools are pre-approved, `send` included, and
 approvals changes, so pre-approving a server whose `send` tool posts mail is the operator's call. Only `inbox`
 has been run under it.
 
-OMP: put `mcp/omp.mcp.json` from this plugin at `~/.omp/agent/mcp.json` (merge it if that file exists), and
+OMP started through hov-stack's `hov-omp` needs neither step below: it loads this plugin's `omp.mcp.json`
+and `omp/hov-mail.ts` itself, and names the mailbox per session. Leave `hov-mail.ts` out of
+`~/.omp/agent/extensions/` there; OMP loads that folder too, so a copy would run the notices twice.
+
+OMP started any other way: put `mcp/omp.mcp.json` from this plugin at `~/.omp/agent/mcp.json` (merge it if that file exists), and
 copy `omp/hov-mail.ts` into `~/.omp/agent/extensions/` for the count notices. Both take effect when OMP
 next starts. A running session is not changed by either file: OMP loads extensions at startup only, and reconnects
 servers only on its own `/mcp reload` (or `/mcp add`, `remove`, `unauth`, `reauth`) and `/reload-plugins`; nothing

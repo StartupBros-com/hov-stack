@@ -683,8 +683,8 @@ The operator's 2026-12-11 ruling (KD3) moved the router lane into PR1: `models.y
 |---|---|---|
 | Repo setup and layout | `bash tests/repo/setup.test.sh`, `bash tests/repo/layout.test.sh` | every PR |
 | Hook tests | `bash hooks/tests/run.sh` | U4, U6 |
-| omp shell tests | `bash tests/repo/omp-setup.test.sh`, `omp-overlay.test.sh`, `omp-launcher.test.sh` | U1–U3 |
-| Extension tests | `bun test omp/extension/test` | U4, U6–U8, U12–U14 |
+| omp shell tests | `bash tests/omp-setup.test.sh`, `bash tests/omp-launcher.test.sh`, `python3 -m unittest tests.test_omp_overlay` | U1–U3 |
+| Extension tests | `bash tests/omp-extension.test.sh` (node, and `bun test omp/extension/test` when bun is present) | U4, U6–U8, U12–U14 |
 | hov plugin | `python3 -m pytest plugins/hov/tests`, `release/scripts/plugin-ci.sh plugins/hov` | U9, U10, U12, U17 |
 | Session search and handoff | session-search pytest, `python3 -m pytest tests/test_session_handoff.py`, `cargo test` in `tools/hov-search` | U11, U17 (handoff only) |
 | WezTerm | live check only; no suite exists | U15, U17 |
@@ -720,22 +720,22 @@ Implementing PRs update the Status column as rows ship.
 | 4 | Slash commands | U3 | from plugin dirs | PR1: loaded with the plugin dirs; not checked live |
 | 5 | Subagent definitions | U2 | omp-native `omp/agents/` | PR1: shipped |
 | 6 | MCP servers | U3 | `omp/plugin` plus private overlay | PR1: shipped; the hov server registers under `HOV_AS` |
-| 7 | Blocking guards | U4 | hook shim | PR1: shipped; live blocks on the Codex lane, pool check waits on sign-in |
-| 8 | Mail delivery and wake | U4, U9 | mail module now, per-session names in U9 | PR3: shipped (`hov-mail.ts` per-session names + `pi.setSessionName`, `HOV_SESSION_ID` in `hov`, `HOV_AS_GENERATED` launcher handoff, env-driven `omp.mcp.json`) |
-| 9 | Session archive and search | U11 | Pi parser reuse | PR3: shipped (`session-archive.py` 256-byte title-slot mask, `session-search.py` `omp` parser, `tools/hov-search` Rust `omp` alias) |
-| 10 | Detached sessions and Agents view | U12, later | bounded jobs | PR3: shipped (`hov launch --harness omp [--model <id>]`, `50-result-line.ts`, detached Stop verdict wait/restart; resident rpc sessions deferred) |
+| 7 | Blocking guards | U4 | hook shim | PR1: shipped. Live on the pool lane (2026-12-12): dcg blocked `git reset --hard` run from bash, from the eval kernel's tool bridge and from a `task` subagent, and the uncommitted file survived each. With one project hook rewriting a command and a second logging it, omp and Claude Code both handed the second hook the original command and ran the rewrite |
+| 8 | Mail delivery and wake | U4, U9 | mail module now, per-session names in U9 | PR3: shipped (`hov-mail.ts` per-session names + `pi.setSessionName`, `HOV_SESSION_ID` in `hov`, `HOV_AS_GENERATED` launcher handoff, env-driven `omp.mcp.json`). Live (2026-12-12): mail both ways between an omp session and a shell identity |
+| 9 | Session archive and search | U11 | Pi parser reuse | PR3: shipped (`session-archive.py` 256-byte title-slot mask, `session-search.py` `omp` parser, `tools/hov-search` Rust `omp` alias). Live (2026-12-12): a marker from an omp turn was captured, indexed and found with agent `omp` |
+| 10 | Detached sessions and Agents view | U12, later | bounded jobs | PR3: shipped (`hov launch --harness omp [--model <id>]`, `50-result-line.ts`, detached Stop verdict wait/restart; resident rpc sessions deferred). Live (2026-12-12): `HOV_DEFAULT_HARNESS=omp hov launch` ran an omp job to its `result:` line, unset ran Claude Code, and a bogus value was refused naming `claude, omp` (U17) |
 | 11 | Non-blocking hooks | U6 | hook shim | PR2: shipped (`20-hooks.ts`, detached worker via `stop-detached-worker.ts` + `stop-verdict.ts`) |
 | 12 | ScheduleWakeup and `/loop` | U14 | `schedule_wakeup`, goal mode | PR4: shipped (`70-schedule.ts` `schedule_wakeup` tool with `ctx.setTimeout` aside wake, mapped alongside `/goal` in `omp/AGENTS.md`) |
 | 13 | Workflow tool | U13 | eval kernel shim | PR4: shipped (`omp/workflow-shim.js` + `60-workflow.ts` `/workflow` command locked to trusted stack `workflows/` root; `review-adversarial-first.js` verified) |
 | 14 | Plan mode | U14 | omp's own `/plan` mode | PR4: shipped (`plan.enabled: true` pinned in `omp/hov-omp.yml`, mapped in `omp/AGENTS.md`) |
 | 15 | Compaction | U8 | omp settings plus keep-list | PR2: shipped (`compaction.idleEnabled`, `idleThresholdTokens: 100000`, `PreCompact` via `session.compacting`) |
 | 16 | Memory | U8 | same folder, injected index | PR2: shipped (`40-memory.ts`, `memory.backend: off`, worktree-aware `~/.claude/projects/<slug>/memory/MEMORY.md`) |
-| 17 | Mods | U7 | port, setting or drop | PR2: shipped (`30-mods-loop-breaker.ts`, `31-mods-x-mcp-budget.ts`, `idle-compact` setting; `read-ceiling-pager` and `agent-radar` dropped) |
+| 17 | Mods | U7 | port, setting or drop | PR2: shipped (`30-mods-loop-breaker.ts`, `31-mods-x-mcp-budget.ts`, `idle-compact` setting; `read-ceiling-pager` and `agent-radar` dropped). Since #1306 the two modules import the mods' own code (`mods/loop-breaker/hooks/core.ts`, `mods/x-mcp-budget/hooks/register.ts`) instead of copies |
 | 18 | Statusline | U15 | omp `statusLine` | PR5: shipped (`omp/hov-omp.yml` `statusLine` showing model lane + hov `session_name` + tokens/cost/context) |
 | 19 | WezTerm | U15 | launch, title, picker | PR5: shipped (`windows/wezterm.lua` launch menu, picker, `π` icon/process detection, and `HOV_DEFAULT_HARNESS` default entry) |
-| 20 | `/pickup` and handoff | U11 | both directions | PR3: shipped (`session-handoff.py` omp discovery/pack + `import-omp` / `--to-omp` via `omp session import-claude`) |
-| 21 | Roster (`hov ls`) | U10 | `hov-agents` | PR3: shipped (`plugins/hov/scripts/hov-agents`, `45-fleet.ts` presence rows, `harness: omp` in `hov ls`, `hov send` omp restart) |
-| 22 | Model routing | U2, U3 | two lanes (KD3): pool default, router fallback | PR1: shipped; router lanes live, pool waits on sign-in |
+| 20 | `/pickup` and handoff | U11 | both directions | PR3: shipped (`session-handoff.py` omp discovery/pack + `import-omp` / `--to-omp` via `omp session import-claude`; the two share one session pick and one import-or-pack path) |
+| 21 | Roster (`hov ls`) | U10 | `hov-agents` | PR3: shipped (`plugins/hov/scripts/hov-agents`, `45-fleet.ts` presence rows, `harness: omp` in `hov ls`, `hov send` omp restart). Live (2026-12-12): a running omp session listed with `harness: omp` |
+| 22 | Model routing | U2, U3 | two lanes (KD3): pool default, router fallback | PR1: shipped. Live (2026-12-12): the default model is `google-ai-ultra/gemini-4-neon` and a pool turn answered; the router's Codex lane answered; its Grok lane was refused for 12 hours after xAI answered its one account with HTTP 402, and omp replayed that terminal 503 instead of moving down the fallback chain (session retry ignores `x-should-retry: false`, still so in 19.5.1: can1357/oh-my-pi#22735) |
 | 23 | Effort levels | U14 | omp thinking levels | PR4: shipped (mapped to `/thinking`, `--thinking`, and `task` `effort` in `omp/AGENTS.md`) |
 | 24 | Advisor | U14 | `@advisor` role | PR4: shipped (live watchdog + verified `hov-omp -p --no-session --model @advisor` consult documented in `omp/AGENTS.md`) |
 | 25 | Managed deny floor | U4 | shim checks `permissions.deny` | PR1: shipped, from every settings file |
