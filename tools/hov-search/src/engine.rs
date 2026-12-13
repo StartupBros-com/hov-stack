@@ -881,7 +881,7 @@ impl SearchEngine {
 
     fn can_auto_hybrid(&self, req: &SearchRequest, file_cards_n: i64) -> bool {
         let (count, provider, model) = if let Some(vidx) = self.vectors.as_ref() {
-            (vidx.files.len(), vidx.provider.clone(), vidx.model.clone())
+            (vidx.len(), vidx.provider.clone(), vidx.model.clone())
         } else {
             let vec_path = self.index_dir.join("cards.vec");
             let Ok(Some(hdr)) = CardVectorIndex::read_header(&vec_path) else {
@@ -1283,16 +1283,19 @@ impl SearchEngine {
             let dim_ok = output_dim.is_none_or(|want| want == prev.dim);
             prev.model == req.model && prev.provider == provider.as_str() && prev.dim > 0 && dim_ok
         });
-        let existing_count = existing.as_ref().map_or(0, |p| p.files.len());
-        let mut prev_by_file: HashMap<String, ([u8; 32], f32, Vec<i8>)> = HashMap::new();
+        let existing_count = existing.as_ref().map_or(0, |p| p.len());
+        let mut prev_by_file: HashMap<&str, usize> = HashMap::new();
         let mut known_dim: Option<usize> = None;
-        if existing_matches {
-            if let Some(prev) = existing {
-                known_dim = Some(prev.dim);
-                for (i, f) in prev.files.into_iter().enumerate() {
-                    let row = prev.matrix[i * prev.dim..(i + 1) * prev.dim].to_vec();
-                    prev_by_file.insert(f, (prev.digests[i], prev.scales[i], row));
-                }
+        let prev_ref = if existing_matches {
+            existing.as_ref()
+        } else {
+            None
+        };
+        if let Some(prev) = prev_ref {
+            known_dim = Some(prev.dim);
+            prev_by_file.reserve(prev.len());
+            for i in 0..prev.len() {
+                prev_by_file.insert(prev.file_str(i), i);
             }
         }
 
@@ -1338,12 +1341,12 @@ impl SearchEngine {
             }
             let mut dig = [0u8; 32];
             dig.copy_from_slice(&dig_vec);
-            if let Some((prev_dig, prev_sc, prev_row)) = prev_by_file.get(&file) {
-                if *prev_dig == dig {
+            if let (Some(prev), Some(&prev_idx)) = (prev_ref, prev_by_file.get(file.as_str())) {
+                if prev.digest(prev_idx) == dig {
                     out_files.push(file);
                     out_digests.push(dig);
-                    out_scales.push(*prev_sc);
-                    out_matrix.extend_from_slice(prev_row);
+                    out_scales.push(prev.scale(prev_idx));
+                    out_matrix.extend_from_slice(prev.row(prev_idx));
                     reused += 1;
                     continue;
                 }
@@ -1461,16 +1464,16 @@ impl SearchEngine {
         let dim = known_dim.unwrap_or(0);
         let unchanged = existing_matches && newly_embedded == 0 && reused == existing_count && vec_path.exists();
         if !unchanged {
-            let idx = CardVectorIndex {
-                provider: provider.as_str().to_string(),
-                model: req.model.to_string(),
-                query_prefix: query_prefix.clone(),
+            let idx = CardVectorIndex::from_owned(
+                provider.as_str().to_string(),
+                req.model.to_string(),
+                query_prefix.clone(),
                 dim,
-                files: out_files,
-                digests: out_digests,
-                scales: out_scales,
-                matrix: out_matrix,
-            };
+                out_files,
+                out_digests,
+                out_scales,
+                out_matrix,
+            );
             idx.save_atomic(&vec_path)
                 .map_err(|e| format!("failed to write {}: {e}", vec_path.display()))?;
             self.vectors = Some(idx);
