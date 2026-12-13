@@ -34,9 +34,9 @@ const OVERFETCH: usize = 10;
 const ECHO_PAD: usize = 16;
 const BIG_ASK: usize = 1 << 20;
 pub const DEFAULT_RRF_K: f64 = 30.0;
-pub const DEFAULT_SEM_WEIGHT: f64 = 0.35;
+pub const DEFAULT_SEM_WEIGHT: f64 = 0.50;
 pub const AUTO_HYBRID_MIN_COVERAGE_PCT: usize = 80;
-const CHECKPOINT_EVERY: usize = 2000;
+const CHECKPOINT_EVERY: usize = 1000;
 
 #[derive(Debug, Clone)]
 pub struct EmbedRequest<'a> {
