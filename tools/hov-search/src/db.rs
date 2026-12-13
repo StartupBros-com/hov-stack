@@ -162,7 +162,16 @@ pub fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::from_millis(2000))?;
+    let _ = conn.pragma_update(None, "mmap_size", 268_435_456i64);
     Ok(conn)
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolvedFileFilter {
+    /// Exclude-only filter: all files EXCEPT these are eligible.
+    Deny(HashSet<String>),
+    /// Positive allow-list of files matching the requested filters.
+    Allow(HashSet<String>),
 }
 
 pub struct DriverDb {
@@ -173,6 +182,127 @@ impl DriverDb {
     pub fn open(index_dir: &Path) -> rusqlite::Result<Self> {
         let conn = open_readonly(&index_dir.join("driver.sqlite3"))?;
         Ok(Self { conn })
+    }
+
+    /// Resolve a narrowed search request's stream-level filters (`agents`, `workspaces`,
+    /// `since`, `until`, `exclude_sessions`) into a file-level Allow/Deny set so Tantivy
+    /// can evaluate filters inside its fast-field segment collectors instead of
+    /// exponentially overfetching and decompressing unfiltered docstore hits.
+    pub fn resolve_file_filter(
+        &self,
+        agents: &[String],
+        workspaces: &[String],
+        since: Option<i64>,
+        until: Option<i64>,
+        exclude_sessions: &[String],
+    ) -> rusqlite::Result<Option<ResolvedFileFilter>> {
+        let has_positive = !agents.is_empty()
+            || !workspaces.is_empty()
+            || since.is_some()
+            || until.is_some();
+        if !has_positive {
+            if exclude_sessions.is_empty() {
+                return Ok(None);
+            }
+            let mut denied = HashSet::new();
+            for chunk in exclude_sessions.chunks(400) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!("SELECT file FROM streams WHERE session IN ({placeholders})");
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    r.get::<_, String>(0)
+                })?;
+                for row in rows {
+                    denied.insert(row?);
+                }
+            }
+            return Ok(if denied.is_empty() {
+                None
+            } else {
+                Some(ResolvedFileFilter::Deny(denied))
+            });
+        }
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+
+        let wanted_agents_lower: Vec<String> = agents.iter().map(|a| a.to_lowercase()).collect();
+        if !wanted_agents_lower.is_empty() {
+            let mut raw_cands: Vec<String> = Vec::with_capacity(wanted_agents_lower.len() * 4);
+            let mut seen_cands: HashSet<String> = HashSet::new();
+            for al in &wanted_agents_lower {
+                for cand in [
+                    al.clone(),
+                    format!("claude-cassdb-{al}"),
+                    format!("{al}-cassdb"),
+                    format!("{al}-runtime"),
+                ] {
+                    if seen_cands.insert(cand.clone()) {
+                        raw_cands.push(cand);
+                    }
+                }
+            }
+            let ph = vec!["?"; raw_cands.len()].join(",");
+            clauses.push(format!("lower(agent) IN ({ph})"));
+            for c in raw_cands {
+                params_vec.push(rusqlite::types::Value::Text(c));
+            }
+        }
+
+        if !workspaces.is_empty() {
+            let ws_conds: Vec<&str> = workspaces
+                .iter()
+                .map(|_| "instr(COALESCE(cwd, ''), ?) > 0")
+                .collect();
+            clauses.push(format!("({})", ws_conds.join(" OR ")));
+            for w in workspaces {
+                params_vec.push(rusqlite::types::Value::Text(w.clone()));
+            }
+        }
+
+        if let Some(s) = since {
+            clauses.push("(last_ts <= 0 OR last_ts >= ?)".to_string());
+            params_vec.push(rusqlite::types::Value::Integer(s));
+        }
+
+        if let Some(u) = until {
+            clauses.push("(first_ts <= 0 OR first_ts <= ?)".to_string());
+            params_vec.push(rusqlite::types::Value::Integer(u));
+        }
+
+        let sql = format!(
+            "SELECT file, agent, session FROM streams WHERE {}",
+            clauses.join(" AND ")
+        );
+        let exclude_set: HashSet<&str> = exclude_sessions.iter().map(String::as_str).collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut allowed = HashSet::new();
+        for row in rows {
+            let (file, agent, session) = row?;
+            if !exclude_set.is_empty() && exclude_set.contains(session.as_str()) {
+                continue;
+            }
+            if !wanted_agents_lower.is_empty() {
+                let (orig, _) = split_agent(&agent);
+                let orig_l = orig.to_lowercase();
+                let raw_l = agent.to_lowercase();
+                if !wanted_agents_lower
+                    .iter()
+                    .any(|al| *al == orig_l || *al == raw_l)
+                {
+                    continue;
+                }
+            }
+            allowed.insert(file);
+        }
+        Ok(Some(ResolvedFileFilter::Allow(allowed)))
     }
 
     pub fn get_streams(&self, files: &[String]) -> rusqlite::Result<HashMap<String, StreamMeta>> {
@@ -669,5 +799,106 @@ mod tests {
         assert_eq!(format_utc_ts(ts), "2026-12-10T05:41:13Z");
         let day = parse_time_arg("2026-09-02", 0, false).unwrap();
         assert_eq!(format_utc_ts(day), "2026-09-02T00:00:00Z");
+    }
+
+    #[test]
+    fn resolve_file_filter_matches_stream_filter_semantics() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE streams (
+                file TEXT PRIMARY KEY,
+                agent TEXT NOT NULL,
+                key TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                session TEXT NOT NULL,
+                cwd TEXT,
+                store_off INTEGER NOT NULL,
+                content_off INTEGER NOT NULL,
+                lines INTEGER NOT NULL,
+                first_ts INTEGER NOT NULL,
+                last_ts INTEGER NOT NULL,
+                docs INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        let rows = [
+            ("f_claude", "claude", "s_claude", Some("/work/hov-stack"), 1000, 2000),
+            ("f_grok", "claude-cassdb-grok", "s_grok", Some("/work/Hov-Stack"), 1500, 2500),
+            ("f_omp", "omp", "s_omp", Some("/work/hov-stack"), 0, 0),
+            ("f_pi_rt", "pi-runtime", "s_pi", None, 3000, 4000),
+            ("f_old", "codex", "s_old", Some("/work/hov-stack"), 100, 200),
+        ];
+        for (file, agent, sess, cwd, first_ts, last_ts) in rows {
+            conn.execute(
+                "INSERT INTO streams (file, agent, key, version, session, cwd, store_off, content_off, lines, first_ts, last_ts, docs)
+                 VALUES (?1, ?2, 'k', 1, ?3, ?4, 0, 0, 1, ?5, ?6, 1)",
+                params![file, agent, sess, cwd, first_ts, last_ts],
+            )
+            .unwrap();
+        }
+        let db = DriverDb { conn };
+
+        // No filters -> None
+        assert!(db.resolve_file_filter(&[], &[], None, None, &[]).unwrap().is_none());
+
+        // Exclude-only -> Deny
+        match db
+            .resolve_file_filter(&[], &[], None, None, &["s_claude".to_string()])
+            .unwrap()
+        {
+            Some(ResolvedFileFilter::Deny(denied)) => {
+                assert_eq!(denied, HashSet::from(["f_claude".to_string()]));
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
+
+        // Agent filter matches origin_agent (`claude-cassdb-grok` -> `grok`, `pi-runtime` -> `pi`) and raw agent
+        match db
+            .resolve_file_filter(&["GROK".to_string(), "pi".to_string()], &[], None, None, &[])
+            .unwrap()
+        {
+            Some(ResolvedFileFilter::Allow(allowed)) => {
+                assert_eq!(
+                    allowed,
+                    HashSet::from(["f_grok".to_string(), "f_pi_rt".to_string()])
+                );
+            }
+            other => panic!("expected Allow, got {other:?}"),
+        }
+
+        // Workspace filter is case-sensitive substring (`instr`), NOT case-insensitive `LIKE`
+        match db
+            .resolve_file_filter(&[], &["hov-stack".to_string()], None, None, &[])
+            .unwrap()
+        {
+            Some(ResolvedFileFilter::Allow(allowed)) => {
+                assert_eq!(
+                    allowed,
+                    HashSet::from([
+                        "f_claude".to_string(),
+                        "f_omp".to_string(),
+                        "f_old".to_string()
+                    ])
+                );
+            }
+            other => panic!("expected Allow, got {other:?}"),
+        }
+
+        // since/until keep zero timestamps (`first_ts == 0` / `last_ts == 0`), and apply exclude_sessions
+        match db
+            .resolve_file_filter(
+                &[],
+                &["hov-stack".to_string()],
+                Some(500),
+                Some(2200),
+                &["s_claude".to_string()],
+            )
+            .unwrap()
+        {
+            Some(ResolvedFileFilter::Allow(allowed)) => {
+                assert_eq!(allowed, HashSet::from(["f_omp".to_string()]));
+            }
+            other => panic!("expected Allow, got {other:?}"),
+        }
     }
 }

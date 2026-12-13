@@ -445,34 +445,94 @@ pub fn explain_query(q: &str, upper_ops_only: bool) -> ExplainOutput {
 
 /// Match a lowercase wildcard pattern (where `*` matches zero or more chars) against `text`.
 pub fn glob_matches(pattern: &str, text: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return text == pattern;
-    }
-    let mut rest = text;
-    if !parts[0].is_empty() {
-        match rest.strip_prefix(parts[0]) {
-            Some(r) => rest = r,
-            None => return false,
+    CompiledGlob::new(pattern).matches_bytes(text.as_bytes())
+}
+
+/// Pre-compiled byte-level wildcard matcher (`*` matches zero or more UTF-8 bytes)
+/// using SIMD `memchr::memmem::Finder` with zero per-key heap allocations.
+pub struct CompiledGlob<'a> {
+    exact: Option<&'a [u8]>,
+    prefix: &'a [u8],
+    suffix: &'a [u8],
+    mids: Vec<memchr::memmem::Finder<'a>>,
+    min_len: usize,
+}
+
+impl<'a> CompiledGlob<'a> {
+    pub fn new(pattern: &'a str) -> Self {
+        if !pattern.contains('*') {
+            let b = pattern.as_bytes();
+            return Self {
+                exact: Some(b),
+                prefix: b,
+                suffix: &[],
+                mids: Vec::new(),
+                min_len: b.len(),
+            };
+        }
+        let parts: Vec<&'a str> = pattern.split('*').collect();
+        let prefix = parts[0].as_bytes();
+        let suffix = parts[parts.len() - 1].as_bytes();
+        let mut mids = Vec::new();
+        let mut min_len = prefix.len() + suffix.len();
+        for &mid in &parts[1..parts.len() - 1] {
+            if !mid.is_empty() {
+                let mb = mid.as_bytes();
+                min_len += mb.len();
+                mids.push(memchr::memmem::Finder::new(mb));
+            }
+        }
+        Self {
+            exact: None,
+            prefix,
+            suffix,
+            mids,
+            min_len,
         }
     }
-    let last = *parts.last().unwrap();
-    if !last.is_empty() {
-        match rest.strip_suffix(last) {
-            Some(r) => rest = r,
-            None => return false,
-        }
+
+    #[inline]
+    pub fn prefix(&self) -> &'a [u8] {
+        self.prefix
     }
-    for mid in &parts[1..parts.len() - 1] {
-        if mid.is_empty() {
-            continue;
-        }
-        match rest.find(mid) {
-            Some(pos) => rest = &rest[pos + mid.len()..],
-            None => return false,
-        }
+
+    #[inline]
+    pub fn is_pure_prefix(&self) -> bool {
+        self.exact.is_none()
+            && !self.prefix.is_empty()
+            && self.suffix.is_empty()
+            && self.mids.is_empty()
     }
-    true
+
+    #[inline]
+    pub fn matches_bytes(&self, text: &[u8]) -> bool {
+        if let Some(ex) = self.exact {
+            return text == ex;
+        }
+        if text.len() < self.min_len {
+            return false;
+        }
+        let mut rest = text;
+        if !self.prefix.is_empty() {
+            match rest.strip_prefix(self.prefix) {
+                Some(r) => rest = r,
+                None => return false,
+            }
+        }
+        if !self.suffix.is_empty() {
+            match rest.strip_suffix(self.suffix) {
+                Some(r) => rest = r,
+                None => return false,
+            }
+        }
+        for finder in &self.mids {
+            match finder.find(rest) {
+                Some(pos) => rest = &rest[pos + finder.needle().len()..],
+                None => return false,
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -521,5 +581,13 @@ mod tests {
         assert!(glob_matches("*mid*", "xmidy"));
         assert!(glob_matches("a*b*c", "axxxbyyyc"));
         assert!(!glob_matches("a*b*c", "axxxbyyyd"));
+        let cg = CompiledGlob::new("tant*vy");
+        assert_eq!(cg.prefix(), b"tant");
+        assert!(!cg.is_pure_prefix());
+        assert!(cg.matches_bytes(b"tantivy"));
+        assert!(cg.matches_bytes(b"tant_mid_vy"));
+        assert!(!cg.matches_bytes(b"tantiv"));
+        assert!(CompiledGlob::new("tant*").is_pure_prefix());
+        assert!(CompiledGlob::new("*café*").matches_bytes("mycafébar".as_bytes()));
     }
 }

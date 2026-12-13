@@ -2,12 +2,14 @@
 //! over native `WithFreqsAndPositions` postings, fast-field session/file grouping collectors,
 //! retained `IndexHandle` for sub-20ms resident search, and drop-in backend CLI compatibility.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +17,8 @@ use tantivy::collector::{Collector, SegmentCollector, TopDocs};
 use tantivy::directory::MmapDirectory;
 use tantivy::postings::Postings;
 use tantivy::query::{
-    AllQuery, BooleanQuery, DisjunctionMaxQuery, EmptyQuery, Occur, PhraseQuery, Query, TermQuery,
+    AllQuery, BooleanQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery, Occur, PhraseQuery,
+    Query, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, FAST, STORED, STRING,
@@ -27,7 +30,7 @@ use tantivy::{
     SegmentOrdinal, SegmentReader, TantivyDocument, Term,
 };
 
-use crate::query_parser::{glob_matches, lex_query, parse_query, Expr};
+use crate::query_parser::{lex_query, parse_query, CompiledGlob, Expr};
 
 pub const FORMAT_TAG: &str = "tantivy-1";
 pub const STALE_EXIT: i32 = 4;
@@ -283,6 +286,12 @@ pub fn open_existing_index(dir: &Path) -> tantivy::Result<Option<(Index, Fields)
 }
 
 #[derive(Debug, Clone)]
+pub enum FileFilter {
+    Allow(HashSet<String>),
+    Deny(HashSet<String>),
+}
+
+#[derive(Debug, Clone)]
 pub struct RawHit {
     pub file: String,
     pub line: usize,
@@ -316,8 +325,20 @@ impl IndexHandle {
             FormatCheck::Valid => {}
         }
         let mdir = MmapDirectory::open(backend_dir)?;
-        let index = Index::open(mdir)?;
+        let mut index = Index::open(mdir)?;
         register_tokenizers(&index);
+        let search_threads = env::var("HOV_SEARCH_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    .min(8)
+            });
+        if search_threads > 1 {
+            let _ = index.set_multithread_executor(search_threads);
+        }
         let fields = fields_from_schema(&index.schema())?;
         let reader = index
             .reader_builder()
@@ -358,14 +379,35 @@ impl IndexHandle {
 
     /// Execute a lexical (+ proximity-first) query directly in-process, returning `RawHit`s
     /// and a boolean indicating whether any wildcard expansion hit `SESSION_WILD_MAX`.
+    #[allow(dead_code)]
     pub fn search_raw(
         &self,
         query: &str,
         limit: usize,
         group_by: &str,
     ) -> tantivy::Result<(Vec<RawHit>, bool)> {
+        self.search_raw_filtered(query, limit, group_by, None)
+    }
+
+    /// Execute a lexical (+ proximity-first) query with an optional fast-field `file`
+    /// allow/deny filter pushed directly into Tantivy (via inverted-index `TermSetQuery`
+    /// intersection for selective allow-lists `<= 512` files, or per-segment fast-field
+    /// ordinal bitsets for broad allow-lists and deny-lists).
+    pub fn search_raw_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        group_by: &str,
+        file_filter: Option<&FileFilter>,
+    ) -> tantivy::Result<(Vec<RawHit>, bool)> {
+        const TERM_SET_FILTER_MAX: usize = 512;
         if limit == 0 {
             return Ok((Vec::new(), false));
+        }
+        if let Some(FileFilter::Allow(allowed)) = file_filter {
+            if allowed.is_empty() {
+                return Ok((Vec::new(), false));
+            }
         }
         let (toks, _syntax) = lex_query(query, upper_ops_only());
         let (tree, _info) = parse_query(&toks);
@@ -384,6 +426,28 @@ impl IndexHandle {
         let compiled = ctx.compile(&expr)?;
         let truncated = ctx.truncated;
 
+        let (effective, collector_filter): (Box<dyn Query>, Option<&FileFilter>) = match file_filter
+        {
+            Some(FileFilter::Allow(allowed)) if allowed.len() <= TERM_SET_FILTER_MAX => {
+                let file_terms: Vec<Term> = allowed
+                    .iter()
+                    .map(|f| Term::from_field_text(self.fields.file, f))
+                    .collect();
+                let filter_q: Box<dyn Query> = Box::new(ConstScoreQuery::new(
+                    Box::new(TermSetQuery::new(file_terms)),
+                    0.0,
+                ));
+                (
+                    Box::new(BooleanQuery::new(vec![
+                        (Occur::Must, compiled),
+                        (Occur::Must, filter_q),
+                    ])),
+                    None,
+                )
+            }
+            other => (compiled, other),
+        };
+
         let prox_cfg = ProxConfig::from_env();
         let prox_words = if prox_cfg.enabled {
             plain_shape_words(&expr)
@@ -397,18 +461,30 @@ impl IndexHandle {
                     (
                         rerank_proximity(
                             &searcher,
-                            compiled.as_ref(),
-                            self.fields.text,
-                            words,
-                            limit,
-                            "doc",
-                            prox_cfg,
+                            ProxRequest {
+                                compiled: effective.as_ref(),
+                                text_field: self.fields.text,
+                                words,
+                                limit,
+                                group_by: "doc",
+                                cfg: prox_cfg,
+                                file_filter: collector_filter,
+                            },
                         )?,
                         true,
                     )
+                } else if let Some(ff) = collector_filter {
+                    let top = searcher.search(
+                        &effective,
+                        &FilteredTopDocsCollector {
+                            limit,
+                            file_filter: ff,
+                        },
+                    )?;
+                    (top.into_iter().map(|(_, a)| a).collect(), true)
                 } else {
                     let top = searcher
-                        .search(&compiled, &TopDocs::with_limit(limit).order_by_score())?;
+                        .search(&effective, &TopDocs::with_limit(limit).order_by_score())?;
                     (top.into_iter().map(|(_, a)| a).collect(), true)
                 }
             }
@@ -417,22 +493,26 @@ impl IndexHandle {
                     (
                         rerank_proximity(
                             &searcher,
-                            compiled.as_ref(),
-                            self.fields.text,
-                            words,
-                            limit,
-                            group_by,
-                            prox_cfg,
+                            ProxRequest {
+                                compiled: effective.as_ref(),
+                                text_field: self.fields.text,
+                                words,
+                                limit,
+                                group_by,
+                                cfg: prox_cfg,
+                                file_filter: collector_filter,
+                            },
                         )?,
                         false,
                     )
                 } else {
                     let field_name = if group_by == "file" { "file" } else { "session" };
                     let winners = searcher.search(
-                        &compiled,
+                        &effective,
                         &GroupTopCollector {
                             field: field_name,
                             limit,
+                            file_filter: collector_filter,
                         },
                     )?;
                     (winners.into_iter().map(|(_, a)| a).collect(), false)
@@ -767,56 +847,299 @@ pub fn compute_evidence(oc: &[Vec<u32>], win: u32, decay: f64, wp: f64, wc: f64)
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShardBound {
+    buf: [u8; 2],
+    len: u8,
+}
+
+impl ShardBound {
+    const fn one(b: u8) -> Self {
+        Self {
+            buf: [b, 0],
+            len: 1,
+        }
+    }
+
+    const fn two(b0: u8, b1: u8) -> Self {
+        Self {
+            buf: [b0, b1],
+            len: 2,
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DictShard {
+    lo: Option<ShardBound>,
+    hi: Option<ShardBound>,
+}
+
+/// Strictly sorted byte boundaries partitioning the entire UTF-8 term space into
+/// balanced disjoint sub-ranges (finer splits on `0-9`/`a-f` hex-heavy buckets) so
+/// large Tantivy segments scan cleanly across all CPU cores without straggler buckets.
+fn build_dict_bounds() -> Vec<ShardBound> {
+    let mut bounds = Vec::with_capacity(200);
+    for c in b'0'..=b'9' {
+        bounds.push(ShardBound::one(c));
+        for s in *b"48adg" {
+            bounds.push(ShardBound::two(c, s));
+        }
+    }
+    bounds.push(ShardBound::one(b':'));
+    for c in b'a'..=b'f' {
+        bounds.push(ShardBound::one(c));
+        for s in *b"48adgms" {
+            bounds.push(ShardBound::two(c, s));
+        }
+    }
+    for c in b'g'..=b'z' {
+        bounds.push(ShardBound::one(c));
+        for s in *b"ems" {
+            bounds.push(ShardBound::two(c, s));
+        }
+    }
+    bounds.push(ShardBound::one(b'{'));
+    for b in [0xC2u8, 0xE0, 0xE4, 0xE8] {
+        bounds.push(ShardBound::one(b));
+    }
+    bounds
+}
+
+fn build_dict_shards() -> Vec<DictShard> {
+    let bounds = build_dict_bounds();
+    let mut shards = Vec::with_capacity(bounds.len() + 1);
+    let mut prev: Option<ShardBound> = None;
+    for b in bounds {
+        shards.push(DictShard {
+            lo: prev,
+            hi: Some(b),
+        });
+        prev = Some(b);
+    }
+    shards.push(DictShard { lo: prev, hi: None });
+    shards
+}
+
+const SHARD_SEGMENT_THRESHOLD: usize = 50_000;
+
+fn scan_segment_wildcard(
+    seg: &SegmentReader,
+    text_field: Field,
+    glob: &CompiledGlob<'_>,
+    cap: usize,
+    shard: Option<DictShard>,
+    per_seg_found: Option<&AtomicUsize>,
+    any_exceeded: Option<&AtomicBool>,
+) -> tantivy::Result<(Vec<String>, bool)> {
+    if any_exceeded.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Ok((Vec::new(), true));
+    }
+    let inv = seg.inverted_index(text_field)?;
+    let dict = inv.terms();
+    let pref = glob.prefix();
+    let mut local = Vec::new();
+    let mut truncated = false;
+    if !pref.is_empty() {
+        let pure_prefix = glob.is_pure_prefix();
+        let mut stream = dict.range().ge(pref).into_stream()?;
+        while stream.advance() {
+            let k = stream.key();
+            if !k.starts_with(pref) {
+                break;
+            }
+            if pure_prefix || glob.matches_bytes(k) {
+                if let Ok(s) = std::str::from_utf8(k) {
+                    local.push(s.to_string());
+                    if local.len() > cap {
+                        truncated = true;
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        let mut stream = if let Some(sh) = shard {
+            let mut range = dict.range();
+            if let Some(lo_b) = sh.lo.as_ref() {
+                range = range.ge(lo_b.as_slice());
+            }
+            if let Some(hi_b) = sh.hi.as_ref() {
+                range = range.lt(hi_b.as_slice());
+            }
+            range.into_stream()?
+        } else {
+            dict.stream()?
+        };
+        let flush_step = 64usize.min(cap.saturating_add(1).max(1));
+        let mut pending_found = 0usize;
+        let mut scanned = 0usize;
+        while stream.advance() {
+            scanned += 1;
+            if (scanned & 63) == 0 && any_exceeded.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                truncated = true;
+                break;
+            }
+            let k = stream.key();
+            if glob.matches_bytes(k) {
+                if let Ok(s) = std::str::from_utf8(k) {
+                    local.push(s.to_string());
+                    pending_found += 1;
+                    if let Some(seg_cnt) = per_seg_found {
+                        if pending_found >= flush_step {
+                            let delta = pending_found;
+                            pending_found = 0;
+                            let prev = seg_cnt.fetch_add(delta, Ordering::Relaxed);
+                            if prev + delta > cap {
+                                if let Some(flag) = any_exceeded {
+                                    flag.store(true, Ordering::Relaxed);
+                                }
+                                truncated = true;
+                                break;
+                            }
+                        }
+                    } else if local.len() > cap {
+                        truncated = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if pending_found > 0 {
+            if let Some(seg_cnt) = per_seg_found {
+                let prev = seg_cnt.fetch_add(pending_found, Ordering::Relaxed);
+                if prev + pending_found > cap {
+                    if let Some(flag) = any_exceeded {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    truncated = true;
+                }
+            }
+        }
+    }
+    Ok((local, truncated))
+}
+
 fn expand_wildcard(
     searcher: &Searcher,
     text_field: Field,
     pattern: &str,
     cap: usize,
 ) -> tantivy::Result<(Vec<String>, bool)> {
+    let glob = CompiledGlob::new(pattern);
+    let segs = searcher.segment_readers();
     let mut terms = BTreeSet::new();
     let mut truncated = false;
-    let is_pure_prefix = !pattern.starts_with('*')
-        && pattern.ends_with('*')
-        && !pattern.trim_end_matches('*').contains('*');
-    let prefix = if is_pure_prefix {
-        Some(pattern.trim_end_matches('*'))
-    } else {
-        None
-    };
 
-    for seg in searcher.segment_readers() {
-        let inv = seg.inverted_index(text_field)?;
-        let dict = inv.terms();
-        if let Some(pref) = prefix {
-            let mut stream = dict.range().ge(pref.as_bytes()).into_stream()?;
-            while stream.advance() {
-                let k = match std::str::from_utf8(stream.key()) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-                if !k.starts_with(pref) {
-                    break;
+    if glob.prefix().is_empty() && !segs.is_empty() {
+        let mut seg_sizes: Vec<(usize, usize)> = Vec::with_capacity(segs.len());
+        for (seg_idx, seg) in segs.iter().enumerate() {
+            let num_terms = seg.inverted_index(text_field)?.terms().num_terms();
+            if num_terms > 0 {
+                seg_sizes.push((seg_idx, num_terms));
+            }
+        }
+        // Largest segments first so any truncated wildcard (`> cap`) trips early stop immediately.
+        seg_sizes.sort_by_key(|a| Reverse(a.1));
+
+        let shards = build_dict_shards();
+        let mut tasks: Vec<(usize, Option<DictShard>)> = Vec::new();
+        for (seg_idx, num_terms) in seg_sizes {
+            if num_terms >= SHARD_SEGMENT_THRESHOLD {
+                for &shard in &shards {
+                    tasks.push((seg_idx, Some(shard)));
                 }
-                terms.insert(k.to_string());
-                if terms.len() > cap {
-                    truncated = true;
-                    break;
+            } else {
+                tasks.push((seg_idx, None));
+            }
+        }
+        if tasks.len() > 1 {
+            let max_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(tasks.len());
+            let next_task = AtomicUsize::new(0);
+            let per_seg_found: Vec<AtomicUsize> =
+                (0..segs.len()).map(|_| AtomicUsize::new(0)).collect();
+            let any_exceeded = AtomicBool::new(false);
+            let tasks_ref = &tasks;
+            let glob_ref = &glob;
+            let next_ref = &next_task;
+            let per_seg_ref = &per_seg_found;
+            let exceeded_ref = &any_exceeded;
+            let worker_results: Vec<tantivy::Result<(Vec<String>, bool)>> =
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(max_workers);
+                    for _ in 0..max_workers {
+                        handles.push(s.spawn(move || -> tantivy::Result<(Vec<String>, bool)> {
+                            let mut combined = Vec::new();
+                            let mut local_trunc = false;
+                            loop {
+                                if exceeded_ref.load(Ordering::Relaxed) {
+                                    local_trunc = true;
+                                    break;
+                                }
+                                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if idx >= tasks_ref.len() {
+                                    break;
+                                }
+                                let (seg_idx, shard) = tasks_ref[idx];
+                                let (v, t) = scan_segment_wildcard(
+                                    &segs[seg_idx],
+                                    text_field,
+                                    glob_ref,
+                                    cap,
+                                    shard,
+                                    Some(&per_seg_ref[seg_idx]),
+                                    Some(exceeded_ref),
+                                )?;
+                                combined.extend(v);
+                                local_trunc |= t;
+                            }
+                            Ok((combined, local_trunc))
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                Err(tantivy::TantivyError::InvalidArgument(
+                                    "wildcard worker panicked".to_string(),
+                                ))
+                            })
+                        })
+                        .collect()
+                });
+            for res in worker_results {
+                let (local, t) = res?;
+                truncated |= t;
+                for term in local {
+                    terms.insert(term);
                 }
             }
-        } else {
-            let mut stream = dict.stream()?;
-            while stream.advance() {
-                let k = match std::str::from_utf8(stream.key()) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-                if glob_matches(pattern, k) {
-                    terms.insert(k.to_string());
-                    if terms.len() > cap {
-                        truncated = true;
-                        break;
-                    }
-                }
+        } else if let Some(&(seg_idx, shard)) = tasks.first() {
+            let (local, t) =
+                scan_segment_wildcard(&segs[seg_idx], text_field, &glob, cap, shard, None, None)?;
+            truncated |= t;
+            for term in local {
+                terms.insert(term);
+            }
+        }
+    } else {
+        for seg in segs {
+            let (local, t) = scan_segment_wildcard(seg, text_field, &glob, cap, None, None, None)?;
+            truncated |= t;
+            for term in local {
+                terms.insert(term);
+            }
+            if terms.len() > cap {
+                truncated = true;
+                break;
             }
         }
     }
@@ -924,15 +1247,234 @@ impl<'a> CompileCtx<'a> {
     }
 }
 
-struct GroupTopCollector {
+struct SegmentOrdFilter {
+    bits: Vec<u64>,
+    invert: bool,
+    empty_match: bool,
+    all_match: bool,
+}
+
+impl SegmentOrdFilter {
+    fn build(
+        file_col: Option<&tantivy::columnar::StrColumn>,
+        filter: &FileFilter,
+    ) -> tantivy::Result<Self> {
+        let (set, invert) = match filter {
+            FileFilter::Allow(s) => (s, false),
+            FileFilter::Deny(s) => (s, true),
+        };
+        let Some(col) = file_col else {
+            return Ok(Self {
+                bits: Vec::new(),
+                invert,
+                empty_match: !invert,
+                all_match: invert,
+            });
+        };
+        let num_terms = col.num_terms();
+        if num_terms == 0 {
+            return Ok(Self {
+                bits: Vec::new(),
+                invert,
+                empty_match: true,
+                all_match: false,
+            });
+        }
+        if set.is_empty() {
+            return Ok(Self {
+                bits: Vec::new(),
+                invert,
+                empty_match: !invert,
+                all_match: invert,
+            });
+        }
+
+        let words = num_terms.div_ceil(64);
+        let mut bits = vec![0u64; words];
+        let mut matched = 0usize;
+        let dict = col.dictionary();
+
+        if set.len().saturating_mul(8) < num_terms {
+            for file in set {
+                if let Some(ord) = dict.term_ord(file.as_bytes())? {
+                    let idx = ord as usize;
+                    if idx < num_terms {
+                        let w = &mut bits[idx >> 6];
+                        let mask = 1u64 << (idx & 63);
+                        if (*w & mask) == 0 {
+                            *w |= mask;
+                            matched += 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut stream = dict.stream()?;
+            let mut ord = 0usize;
+            while stream.advance() {
+                if let Ok(s) = std::str::from_utf8(stream.key()) {
+                    if set.contains(s) {
+                        bits[ord >> 6] |= 1u64 << (ord & 63);
+                        matched += 1;
+                    }
+                }
+                ord += 1;
+            }
+        }
+
+        let empty_match = (!invert && matched == 0) || (invert && matched == num_terms);
+        let all_match = (invert && matched == 0) || (!invert && matched == num_terms);
+        Ok(Self {
+            bits: if empty_match || all_match {
+                Vec::new()
+            } else {
+                bits
+            },
+            invert,
+            empty_match,
+            all_match,
+        })
+    }
+
+    #[inline(always)]
+    fn allows(&self, ord: u64) -> bool {
+        if self.all_match {
+            return true;
+        }
+        let idx = ord as usize;
+        let hit = ((self.bits[idx >> 6] >> (idx & 63)) & 1) != 0;
+        hit ^ self.invert
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TopEntry {
+    score: Score,
+    addr: DocAddress,
+}
+
+impl PartialEq for TopEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits() && self.addr == other.addr
+    }
+}
+
+impl Eq for TopEntry {}
+
+impl Ord for TopEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        score_cmp(self.score, other.score).then_with(|| other.addr.cmp(&self.addr))
+    }
+}
+
+impl PartialOrd for TopEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct FilteredTopDocsCollector<'a> {
+    limit: usize,
+    file_filter: &'a FileFilter,
+}
+
+struct FilteredTopDocsSegmentCollector {
+    seg_ord: SegmentOrdinal,
+    file_col: Option<tantivy::columnar::StrColumn>,
+    ord_filter: SegmentOrdFilter,
+    limit: usize,
+    heap: BinaryHeap<Reverse<TopEntry>>,
+}
+
+impl SegmentCollector for FilteredTopDocsSegmentCollector {
+    type Fruit = Vec<TopEntry>;
+
+    fn collect(&mut self, doc: DocId, score: Score) {
+        if self.ord_filter.empty_match || self.limit == 0 {
+            return;
+        }
+        if !self.ord_filter.all_match {
+            let Some(ref col) = self.file_col else {
+                return;
+            };
+            let Some(ord) = col.term_ords(doc).next() else {
+                return;
+            };
+            if !self.ord_filter.allows(ord) {
+                return;
+            }
+        }
+        let entry = TopEntry {
+            score,
+            addr: DocAddress::new(self.seg_ord, doc),
+        };
+        if self.heap.len() < self.limit {
+            self.heap.push(Reverse(entry));
+        } else if let Some(worst) = self.heap.peek() {
+            if entry > worst.0 {
+                self.heap.pop();
+                self.heap.push(Reverse(entry));
+            }
+        }
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        self.heap.into_iter().map(|r| r.0).collect()
+    }
+}
+
+impl<'a> Collector for FilteredTopDocsCollector<'a> {
+    type Fruit = Vec<(Score, DocAddress)>;
+    type Child = FilteredTopDocsSegmentCollector;
+
+    fn for_segment(
+        &self,
+        segment_local_id: SegmentOrdinal,
+        segment: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        let file_col = segment.fast_fields().str("file")?;
+        let ord_filter = SegmentOrdFilter::build(file_col.as_ref(), self.file_filter)?;
+        let cap = if ord_filter.empty_match {
+            0
+        } else {
+            self.limit.min(1024)
+        };
+        Ok(FilteredTopDocsSegmentCollector {
+            seg_ord: segment_local_id,
+            file_col,
+            ord_filter,
+            limit: self.limit,
+            heap: BinaryHeap::with_capacity(cap),
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        true
+    }
+
+    fn merge_fruits(&self, segment_fruits: Vec<Vec<TopEntry>>) -> tantivy::Result<Self::Fruit> {
+        let mut all: Vec<TopEntry> = segment_fruits.into_iter().flatten().collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        all.truncate(self.limit);
+        Ok(all.into_iter().map(|e| (e.score, e.addr)).collect())
+    }
+}
+
+struct GroupTopCollector<'a> {
     field: &'static str,
     limit: usize,
+    file_filter: Option<&'a FileFilter>,
 }
 
 struct GroupTopSegmentCollector {
     seg_ord: SegmentOrdinal,
-    col: Option<tantivy::columnar::StrColumn>,
-    best_by_ord: HashMap<u64, (Score, DocId)>,
+    group_col: Option<tantivy::columnar::StrColumn>,
+    file_col: Option<tantivy::columnar::StrColumn>,
+    same_col: bool,
+    ord_filter: Option<SegmentOrdFilter>,
+    skip_segment: bool,
+    best_by_ord: Vec<(Score, DocId)>,
+    touched: Vec<u32>,
     limit: usize,
 }
 
@@ -944,36 +1486,63 @@ impl SegmentCollector for GroupTopSegmentCollector {
     type Fruit = Vec<(String, Score, DocAddress)>;
 
     fn collect(&mut self, doc: DocId, score: Score) {
-        let Some(ref col) = self.col else {
+        if self.skip_segment {
+            return;
+        }
+        let Some(ref group_col) = self.group_col else {
             return;
         };
-        let Some(ord) = col.term_ords(doc).next() else {
-            return;
-        };
-        match self.best_by_ord.get_mut(&ord) {
-            Some(entry) => {
-                if score > entry.0 || (score == entry.0 && doc < entry.1) {
-                    *entry = (score, doc);
+        let group_ord = if let Some(ref f_filter) = self.ord_filter {
+            if self.same_col {
+                let Some(ord) = group_col.term_ords(doc).next() else {
+                    return;
+                };
+                if !f_filter.allows(ord) {
+                    return;
                 }
+                ord as usize
+            } else {
+                let Some(ref file_col) = self.file_col else {
+                    return;
+                };
+                let Some(f_ord) = file_col.term_ords(doc).next() else {
+                    return;
+                };
+                if !f_filter.allows(f_ord) {
+                    return;
+                }
+                let Some(g_ord) = group_col.term_ords(doc).next() else {
+                    return;
+                };
+                g_ord as usize
             }
-            None => {
-                self.best_by_ord.insert(ord, (score, doc));
-            }
+        } else {
+            let Some(ord) = group_col.term_ords(doc).next() else {
+                return;
+            };
+            ord as usize
+        };
+        let entry = &mut self.best_by_ord[group_ord];
+        if entry.1 == u32::MAX {
+            self.touched.push(group_ord as u32);
+            *entry = (score, doc);
+        } else if score > entry.0 || (score == entry.0 && doc < entry.1) {
+            *entry = (score, doc);
         }
     }
 
     fn harvest(self) -> Self::Fruit {
-        let Some(col) = self.col else {
+        let Some(col) = self.group_col else {
             return Vec::new();
         };
-        if self.best_by_ord.is_empty() || self.limit == 0 {
+        if self.touched.is_empty() || self.limit == 0 {
             return Vec::new();
         }
-        let mut items: Vec<(u64, Score, DocId)> = self
-            .best_by_ord
-            .into_iter()
-            .map(|(ord, (s, d))| (ord, s, d))
-            .collect();
+        let mut items: Vec<(u64, Score, DocId)> = Vec::with_capacity(self.touched.len());
+        for ord in self.touched {
+            let (s, d) = self.best_by_ord[ord as usize];
+            items.push((u64::from(ord), s, d));
+        }
         items.sort_unstable_by(|a, b| score_cmp(b.1, a.1).then_with(|| a.2.cmp(&b.2)));
         if items.len() > self.limit {
             let cutoff = items[self.limit - 1].1;
@@ -995,7 +1564,7 @@ impl SegmentCollector for GroupTopSegmentCollector {
     }
 }
 
-impl Collector for GroupTopCollector {
+impl<'a> Collector for GroupTopCollector<'a> {
     type Fruit = Vec<(Score, DocAddress)>;
     type Child = GroupTopSegmentCollector;
 
@@ -1004,11 +1573,39 @@ impl Collector for GroupTopCollector {
         segment_local_id: SegmentOrdinal,
         segment: &SegmentReader,
     ) -> tantivy::Result<Self::Child> {
-        let col = segment.fast_fields().str(self.field)?;
+        let group_col = segment.fast_fields().str(self.field)?;
+        let same_col = self.field == "file";
+        let (file_col, ord_filter) = if let Some(ff) = self.file_filter {
+            if same_col {
+                let filt = SegmentOrdFilter::build(group_col.as_ref(), ff)?;
+                (None, Some(filt))
+            } else {
+                let fc = segment.fast_fields().str("file")?;
+                let filt = SegmentOrdFilter::build(fc.as_ref(), ff)?;
+                (fc, Some(filt))
+            }
+        } else {
+            (None, None)
+        };
+        let num_terms = group_col.as_ref().map_or(0, |c| c.num_terms());
+        let skip_segment = num_terms == 0
+            || self.limit == 0
+            || ord_filter.as_ref().is_some_and(|f| f.empty_match);
+        let ord_filter = ord_filter.filter(|f| !f.all_match);
+        let best_by_ord = if skip_segment {
+            Vec::new()
+        } else {
+            vec![(f32::NEG_INFINITY, u32::MAX); num_terms]
+        };
         Ok(GroupTopSegmentCollector {
             seg_ord: segment_local_id,
-            col,
-            best_by_ord: HashMap::new(),
+            group_col,
+            file_col,
+            same_col,
+            ord_filter,
+            skip_segment,
+            best_by_ord,
+            touched: Vec::new(),
             limit: self.limit,
         })
     }
@@ -1129,19 +1726,43 @@ struct CountOutput {
     counts: BTreeMap<String, u64>,
 }
 
+struct ProxRequest<'a> {
+    compiled: &'a dyn Query,
+    text_field: Field,
+    words: &'a [String],
+    limit: usize,
+    group_by: &'a str,
+    cfg: ProxConfig,
+    file_filter: Option<&'a FileFilter>,
+}
+
 fn rerank_proximity(
     searcher: &Searcher,
-    compiled: &dyn Query,
-    text_field: Field,
-    words: &[String],
-    limit: usize,
-    group_by: &str,
-    cfg: ProxConfig,
+    req: ProxRequest<'_>,
 ) -> tantivy::Result<Vec<DocAddress>> {
+    let ProxRequest {
+        compiled,
+        text_field,
+        words,
+        limit,
+        group_by,
+        cfg,
+        file_filter,
+    } = req;
     if limit == 0 || cfg.topn == 0 {
         return Ok(Vec::new());
     }
-    let top = searcher.search(compiled, &TopDocs::with_limit(cfg.topn).order_by_score())?;
+    let top = if let Some(ff) = file_filter {
+        searcher.search(
+            compiled,
+            &FilteredTopDocsCollector {
+                limit: cfg.topn,
+                file_filter: ff,
+            },
+        )?
+    } else {
+        searcher.search(compiled, &TopDocs::with_limit(cfg.topn).order_by_score())?
+    };
     if top.is_empty() {
         return Ok(Vec::new());
     }
@@ -1349,6 +1970,7 @@ fn rerank_proximity(
                 &GroupTopCollector {
                     field: gf,
                     limit,
+                    file_filter,
                 },
             )?;
             for (_s, addr) in rest {
@@ -1369,7 +1991,17 @@ fn rerank_proximity(
             }
         } else if limit > cfg.topn {
             let mut seen_addrs: HashSet<DocAddress> = winners.iter().copied().collect();
-            let rest = searcher.search(compiled, &TopDocs::with_limit(limit).order_by_score())?;
+            let rest = if let Some(ff) = file_filter {
+                searcher.search(
+                    compiled,
+                    &FilteredTopDocsCollector {
+                        limit,
+                        file_filter: ff,
+                    },
+                )?
+            } else {
+                searcher.search(compiled, &TopDocs::with_limit(limit).order_by_score())?
+            };
             for (_s, addr) in rest {
                 if seen_addrs.insert(addr) {
                     winners.push(addr);
@@ -1490,12 +2122,15 @@ pub fn cmd_query(index_dir: &Path, limit: usize, q: &str, group_by: &str) -> tan
             if let Some(ref words) = prox_words {
                 let winners = rerank_proximity(
                     &searcher,
-                    compiled.as_ref(),
-                    fields.text,
-                    words,
-                    limit,
-                    "doc",
-                    prox_cfg,
+                    ProxRequest {
+                        compiled: compiled.as_ref(),
+                        text_field: fields.text,
+                        words,
+                        limit,
+                        group_by: "doc",
+                        cfg: prox_cfg,
+                        file_filter: None,
+                    },
                 )?;
                 emit_hits(&searcher, fields, winners, true, &mut out)?;
             } else {
@@ -1517,12 +2152,15 @@ pub fn cmd_query(index_dir: &Path, limit: usize, q: &str, group_by: &str) -> tan
             if let Some(ref words) = prox_words {
                 let winners = rerank_proximity(
                     &searcher,
-                    compiled.as_ref(),
-                    fields.text,
-                    words,
-                    limit,
-                    group_by,
-                    prox_cfg,
+                    ProxRequest {
+                        compiled: compiled.as_ref(),
+                        text_field: fields.text,
+                        words,
+                        limit,
+                        group_by,
+                        cfg: prox_cfg,
+                        file_filter: None,
+                    },
                 )?;
                 emit_hits(&searcher, fields, winners, false, &mut out)?;
             } else {
@@ -1532,6 +2170,7 @@ pub fn cmd_query(index_dir: &Path, limit: usize, q: &str, group_by: &str) -> tan
                     &GroupTopCollector {
                         field: field_name,
                         limit,
+                        file_filter: None,
                     },
                 )?;
                 emit_hits(
@@ -1636,5 +2275,129 @@ mod tests {
         assert_eq!(counts.get(f_noisy), Some(&1));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filtered_search_and_wildcards_preserve_exact_parity() {
+        let dir = tmp_dir("filtered-wild");
+        let idx_dir = dir.join("idx");
+        let docs = dir.join("docs.jsonl");
+        let lines = [
+            serde_json::json!({
+                "id": "claude/s1.jsonl:1:0",
+                "session": "s1",
+                "file": "claude/s1.jsonl",
+                "text": "alpha beta tantivyguard search engine"
+            }),
+            serde_json::json!({
+                "id": "claude/s1.jsonl:2:0",
+                "session": "s1",
+                "file": "claude/s1.jsonl",
+                "text": "alpha noise noise beta"
+            }),
+            serde_json::json!({
+                "id": "omp/s2.jsonl:1:0",
+                "session": "s2",
+                "file": "omp/s2.jsonl",
+                "text": "alpha beta mytantivyhelper"
+            }),
+            serde_json::json!({
+                "id": "grok/s3.jsonl:1:0",
+                "session": "s3",
+                "file": "grok/s3.jsonl",
+                "text": "alpha gamma superguard"
+            }),
+        ];
+        fs::write(
+            &docs,
+            lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+        )
+        .unwrap();
+
+        cmd_ingest(&docs, &idx_dir).unwrap();
+        let handle = IndexHandle::open(&idx_dir).unwrap().unwrap();
+
+        // Selective allow filter (TermSetQuery path) across file/session/doc + proximity
+        let allow_omp = FileFilter::Allow(["omp/s2.jsonl".to_string()].into_iter().collect());
+        for gb in ["file", "session", "doc"] {
+            let (hits, _) = handle
+                .search_raw_filtered("alpha", 10, gb, Some(&allow_omp))
+                .unwrap();
+            assert_eq!(hits.len(), 1, "group_by={gb}");
+            assert_eq!(hits[0].file, "omp/s2.jsonl");
+
+            let (phits, _) = handle
+                .search_raw_filtered("alpha beta", 10, gb, Some(&allow_omp))
+                .unwrap();
+            assert_eq!(phits.len(), 1, "prox group_by={gb}");
+            assert_eq!(phits[0].file, "omp/s2.jsonl");
+        }
+
+        // Empty allow set short-circuits cleanly
+        let empty = FileFilter::Allow(HashSet::new());
+        let (ehits, _) = handle
+            .search_raw_filtered("alpha", 10, "file", Some(&empty))
+            .unwrap();
+        assert!(ehits.is_empty());
+
+        // Deny filter (SegmentOrdFilter bitset path) across file/session/doc + proximity
+        let deny_claude = FileFilter::Deny(["claude/s1.jsonl".to_string()].into_iter().collect());
+        let (dhits, _) = handle
+            .search_raw_filtered("alpha", 10, "file", Some(&deny_claude))
+            .unwrap();
+        let dfiles: HashSet<&str> = dhits.iter().map(|h| h.file.as_str()).collect();
+        assert_eq!(dfiles, ["omp/s2.jsonl", "grok/s3.jsonl"].into_iter().collect());
+
+        let (doc_dhits, _) = handle
+            .search_raw_filtered("alpha", 10, "doc", Some(&deny_claude))
+            .unwrap();
+        assert_eq!(doc_dhits.len(), 2);
+        assert!(doc_dhits.iter().all(|h| h.file != "claude/s1.jsonl"));
+
+        let (prox_dhits, _) = handle
+            .search_raw_filtered("alpha beta", 10, "session", Some(&deny_claude))
+            .unwrap();
+        assert_eq!(prox_dhits.len(), 1);
+        assert_eq!(prox_dhits[0].file, "omp/s2.jsonl");
+
+        // Wildcard patterns: prefix, prefix+suffix, suffix, substring
+        let (w_pref, _) = handle.search_raw("tant*", 10, "file").unwrap();
+        assert_eq!(w_pref.len(), 1);
+        assert_eq!(w_pref[0].file, "claude/s1.jsonl");
+
+        let (w_mid, _) = handle.search_raw("tant*guard", 10, "file").unwrap();
+        assert_eq!(w_mid.len(), 1);
+        assert_eq!(w_mid[0].file, "claude/s1.jsonl");
+
+        let (w_suf, _) = handle.search_raw("*guard", 10, "file").unwrap();
+        let suf_files: HashSet<&str> = w_suf.iter().map(|h| h.file.as_str()).collect();
+        assert_eq!(suf_files, ["claude/s1.jsonl", "grok/s3.jsonl"].into_iter().collect());
+
+        let (w_sub, _) = handle.search_raw("*tantivy*", 10, "file").unwrap();
+        let sub_files: HashSet<&str> = w_sub.iter().map(|h| h.file.as_str()).collect();
+        assert_eq!(sub_files, ["claude/s1.jsonl", "omp/s2.jsonl"].into_iter().collect());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dict_shards_strictly_partition_byte_space() {
+        let bounds = build_dict_bounds();
+        assert!(bounds.len() > 150);
+        for w in bounds.windows(2) {
+            assert!(
+                w[0].as_slice() < w[1].as_slice(),
+                "non-monotonic shard bounds: {:?} >= {:?}",
+                w[0].as_slice(),
+                w[1].as_slice()
+            );
+        }
+        let shards = build_dict_shards();
+        assert_eq!(shards.len(), bounds.len() + 1);
+        assert!(shards.first().unwrap().lo.is_none());
+        assert!(shards.last().unwrap().hi.is_none());
+        for w in shards.windows(2) {
+            assert_eq!(w[0].hi, w[1].lo);
+        }
     }
 }
