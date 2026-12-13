@@ -845,6 +845,18 @@ class SessionHandoffTests(unittest.TestCase):
         self.assertIn("boom", data_fb["import_error"])
         self.assertIn("Fix the division guard in app.py", data_fb["markdown"])
 
+        # 4. pack --to-omp falls back the same way, and its JSON says the import failed and why
+        res_pack_fb = run_cli(
+            ["--home", str(self.home), "pack", sid, "--cwd", str(self.wt), "--to-omp", "--no-git", "--json"],
+            env={"HOV_OMP_BIN": str(fail_bin)},
+        )
+        self.assertEqual(res_pack_fb.returncode, 0, res_pack_fb.stderr)
+        data_pack_fb = json.loads(res_pack_fb.stdout)
+        self.assertFalse(data_pack_fb["imported"])
+        self.assertIn("boom", data_pack_fb["import_error"])
+        self.assertIn("Fix the division guard in app.py", data_pack_fb["markdown"])
+        self.assertIn("falling back to handoff pack", res_pack_fb.stderr)
+
 
     def test_u17_default_harness_switch(self):
         """U17: HOV_DEFAULT_HARNESS=omp defaults `pack` target to omp; unset keeps claude pack; unknown errors."""
