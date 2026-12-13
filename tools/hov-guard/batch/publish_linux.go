@@ -64,8 +64,11 @@ func prepare(count int, produce func(int) ([]byte, error)) (batch, error) {
 		return batch{}, err
 	}
 
-	// Bind the receipt to THIS stage, never to a competing publisher's result.
-	// The consumer checks identities and bytes again under the final name.
+	// Capture identities before publication, never from a competing winner.
+	return inventory(dir, names, manifest)
+}
+
+func inventory(dir string, names []string, manifest []byte) (batch, error) {
 	var receipt strings.Builder
 	fmt.Fprintf(&receipt, "%x  SHA256SUMS\n", sha256.Sum256(manifest))
 	for _, name := range names {
@@ -79,9 +82,13 @@ func prepare(count int, produce func(int) ([]byte, error)) (batch, error) {
 	return batch{dir, receipt.String()}, nil
 }
 
-func (b batch) commit(out io.Writer) error {
+func (b batch) publish() error {
 	// Never fall back to a check followed by an overwriting rename.
-	if err := unix.Renameat2(unix.AT_FDCWD, b.dir, unix.AT_FDCWD, "result", unix.RENAME_NOREPLACE); err != nil {
+	return unix.Renameat2(unix.AT_FDCWD, b.dir, unix.AT_FDCWD, "result", unix.RENAME_NOREPLACE)
+}
+
+func (b batch) commit(out io.Writer) error {
+	if err := b.publish(); err != nil {
 		return err
 	}
 	// Receipt delivery can fail AFTER publication. Never roll the result back.

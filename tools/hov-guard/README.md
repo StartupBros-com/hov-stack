@@ -72,3 +72,13 @@ Run the comparison, not the fixture binary by itself. The binary creates a priva
 Each timing includes command construction, a fresh `dcg test --dialect posix`, startup, execution and verification. `run-median` starts after the policy check. Runs are interleaved in seeded order; p95 is nearest rank. Fixture setup, compilation, checking and writing the prepared script's source, and teardown are excluded. The script invocation is itself checked. The compact loop probes are **only** submitted to `dcg test`; no denied recipe is executed. These are local command checks, not hook or agent-interruption measurements.
 
 The unit of publication is one name on a trusted private filesystem. This does not atomically update unrelated paths, handle untrusted producers or same-user stage tampering, or ensure persistence across power loss. Receipts are observations, not authentication or replay grants. No receipt enters the Rust replay tool.
+
+### Restart after a lost reply
+
+Build the same binary as above, then run `python3 -I tools/hov-guard/batch/recovery.py --rounds 31`. The driver uses temporary directories and kills only its own waiting fixture process. Each observation starts a new process.
+
+The additional `attempt` mode reserves a caller-retained operation ID with an exclusive directory **before** starting any producer. After staging, it records the ID, request and receipt in the claim and hard-links that record into the stage as `ORIGIN`. One no-replace rename publishes data and evidence together. The original untracked command and output format are unchanged.
+
+`observe` is read-only. `applied` means the original publication is still present and matches the request, pinned proof, exact inventory, object identities and checksums. Everything else is `unknown`, including an empty destination. A result can be moved after publication. Neither status permits a retry. A repeated attempt with the same ID fails before running producers, even after a pre-publication interruption. This trades progress for duplicate suppression. The caller must retain both the ID and the private claim directory; losing or rolling back this state invalidates the guarantee.
+
+The driver compares a content-only Bash reader, an identity-aware Bash reader and the native reader on **the same published files**. It interrupts after reservation, staging, sealing and publication, then tests moved, copied and separately published byte-identical results. A lost reply alone gives no ownership evidence. Timings cover fresh reader startup through exit, not publication, DCG, or agent latency. The fixture assumes a quiescent, trusted local workspace with hard links. It tests process death, not power loss, concurrent tampering, or arbitrary side effects.
