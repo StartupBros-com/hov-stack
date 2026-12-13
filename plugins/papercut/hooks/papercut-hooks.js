@@ -65,7 +65,8 @@ function trailingIncompleteUtf8Bytes(buf, len) {
 function readStdinCapped(maxChars = MAX_STDIN_CHARS) {
   const buf = Buffer.allocUnsafe(CHUNK_BYTES);
   let carry = Buffer.alloc(0);
-  let out = '';
+  const parts = [];
+  let outLen = 0;
   let capped = false;
 
   while (true) {
@@ -92,19 +93,21 @@ function readStdinCapped(maxChars = MAX_STDIN_CHARS) {
     }
     if (decodeLen > 0) {
       const piece = combined.subarray(0, decodeLen).toString('utf8');
-      if (out.length + piece.length >= maxChars) {
-        out += piece.slice(0, maxChars - out.length);
+      if (outLen + piece.length >= maxChars) {
+        parts.push(piece.slice(0, maxChars - outLen));
+        outLen = maxChars;
         capped = true;
       } else {
-        out += piece;
+        parts.push(piece);
+        outLen += piece.length;
       }
     }
   }
   if (!capped && carry.length > 0) {
     const piece = carry.toString('utf8');
-    out += piece.slice(0, maxChars - out.length);
+    parts.push(piece.slice(0, maxChars - outLen));
   }
-  return out;
+  return parts.length === 0 ? '' : (parts.length === 1 ? parts[0] : parts.join(''));
 }
 
 function dispatch(subcmd, raw) {
