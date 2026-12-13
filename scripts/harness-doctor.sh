@@ -1358,18 +1358,31 @@ PY
 fi
 
 # 10e3: omp (Oh My Pi), docs/plans/2026-12-10-2356-feat-hov-stack-on-omp-plan.md U5. Silent where
-# omp is not on PATH: a host without omp gets no omp row. The rows: the omp release against
-# omp/OMP_VERSION; the ~/.omp/agent links (omp/link.sh check); omp reading hov-omp.yml, the
+# there is no omp (neither on PATH nor hov-stack's own release binary, omp/lib/binary.sh): a host
+# without omp gets no omp row. The rows: the omp release against
+# omp/OMP_VERSION; where omp comes from, and with hov-stack's opt-in release binary whether it is
+# intact and omp on the shell's and the desktop session's PATH is its wrapper (#1297); the ~/.omp/agent links (omp/link.sh check); omp reading hov-omp.yml, the
 # private overlay.yml and models.yml as bin/hov-omp hands them over; the trusted extension
 # importing under bun, which omp runs on; and each Claude Code deny rule in effect in a form the
 # guard shim checks (one it cannot check refuses every call to its tool under omp).
 _omp_root=$HD_ROOT
 [ -f "$_omp_root/omp/link.sh" ] || _omp_root=$_agy_script_root
-if command -v omp >/dev/null 2>&1 && [ -f "$_omp_root/omp/link.sh" ]; then
+OMP_BIN="" OMP_BIN_KIND=none
+_omp_binlib=$_omp_root/omp/lib/binary.sh
+if [ ! -f "$_omp_binlib" ]; then
+  # A checkout from before omp/lib/binary.sh: find omp with this script's copy, pin from that checkout.
+  _omp_binlib=$_agy_script_root/omp/lib/binary.sh
+  HOV_OMP_VERSION_FILE=${HOV_OMP_VERSION_FILE:-$_omp_root/omp/OMP_VERSION}
+fi
+if [ -f "$_omp_binlib" ]; then
+  # shellcheck source=../omp/lib/binary.sh
+  . "$_omp_binlib"
+  omp_resolve
+fi
+if [ "$OMP_BIN_KIND" != none ] && [ -f "$_omp_root/omp/link.sh" ]; then
   echo "== 10e3. omp (Oh My Pi): release, links, settings, extension and deny rules =="
   w0=$WARNS
-  _omp_min=$(awk '$1 == "min" { print $2 }' "$_omp_root/omp/OMP_VERSION")
-  _omp_pin=$(awk '$1 == "pin" { print $2 }' "$_omp_root/omp/OMP_VERSION")
+  _omp_min=$(omp_pin_field min) _omp_pin=$(omp_pin_field pin)
   # Every omp and bun call below runs on the bun bin/hov-omp starts omp on: the newest the host
   # has (omp/lib/bun.sh). PATH goes back to what it was at the end of this section.
   _omp_path0=$PATH
@@ -1387,6 +1400,36 @@ if command -v omp >/dev/null 2>&1 && [ -f "$_omp_root/omp/link.sh" ]; then
     _omp_on=""
     [ -n "$OMP_BUN" ] && _omp_on=" on bun $OMP_BUN_VERSION ($OMP_BUN)"
     ok "omp $OMP_HAVE (minimum $_omp_min, pinned $_omp_pin)$_omp_on"
+    # Who owns the omp binary, and which omp a caller that looks omp up on PATH gets (#1297).
+    # By default omp is the host's own (Omarchy's package or mise tool, kept current by
+    # `omarchy update`): a fact, not a fault. hov-stack's own pinned binary is opt-in.
+    case $OMP_BIN_KIND in
+      pinned)
+        if _omp_upd=$(bash "$_omp_root/scripts/omp-update.sh" --check 2>&1); then ok "$_omp_upd"; else warn "$_omp_upd"; fi ;;
+      installed)
+        warn "hov-stack's omp $OMP_BIN_VERSION runs; the pinned release $_omp_pin is not installed: bash $_omp_root/scripts/omp-update.sh" ;;
+      *)
+        if [ "$OMP_HAVE" = "$_omp_pin" ]; then _omp_t="the release hov-stack was tested on"; else _omp_t="hov-stack was tested on $_omp_pin"; fi
+        ok "omp comes from ${OMP_BIN:-PATH}, which this machine updates, not hov-stack ($_omp_t); omp started by name skips hov-stack's layer, so start it with hov-omp" ;;
+    esac
+    if [ "$OMP_BIN_KIND" = pinned ] || [ "$OMP_BIN_KIND" = installed ]; then
+      _omp_wrap=$(omp_wrapper)
+      _omp_desk=""
+      if command -v systemctl >/dev/null 2>&1; then
+        _omp_desk=$(systemctl --user show-environment 2>/dev/null | sed -n 's/^PATH=//p')
+      fi
+      for _omp_where in shell desktop; do
+        if [ "$_omp_where" = shell ]; then _omp_p=$_omp_path0; else _omp_p=$_omp_desk; fi
+        [ -n "$_omp_p" ] || continue
+        # A fresh shell: this one's command hash may hold an omp from another PATH.
+        _omp_first=$(env PATH="$_omp_p" bash -c 'type -P omp' 2>/dev/null) || _omp_first=""
+        if [ -n "$_omp_first" ] && [ "$_omp_first" -ef "$_omp_wrap" ]; then
+          ok "omp on the $_omp_where PATH is hov-stack's wrapper ($_omp_first)"
+        else
+          warn "omp on the $_omp_where PATH is ${_omp_first:-missing}, not hov-stack's wrapper ($_omp_wrap), so omp started by name there skips hov-omp: take that omp off PATH (a mise tool: remove it from mise's config, then mise reshim) and run ./setup"
+        fi
+      done
+    fi
     # omp started some other way runs on the bun first on PATH. When that is an older one than
     # hov-stack picked, say whether omp still starts on it.
     if [ "$OMP_BUN_MOVED" = 1 ]; then
@@ -1415,7 +1458,7 @@ if command -v omp >/dev/null 2>&1 && [ -f "$_omp_root/omp/link.sh" ]; then
     _omp_read="hov-omp.yml"
     if [ -f "$_omp_overlay" ]; then _omp_files="$_omp_files:$_omp_overlay"; _omp_read="$_omp_read, overlay.yml"; fi
     [ -f "${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/models.yml" ] && _omp_read="$_omp_read, models.yml"
-    _omp_models=$(env -u ANTHROPIC_BASE_URL PI_CONFIG_FILES="$_omp_files" timeout 120 omp models 2>&1); _omp_mstatus=$?
+    _omp_models=$(env -u ANTHROPIC_BASE_URL PI_CONFIG_FILES="$_omp_files" timeout 120 "${OMP_BIN:-omp}" models 2>&1); _omp_mstatus=$?
     _omp_bad=$(printf '%s\n' "$_omp_models" | sed -n 's/^ *//; /^error: /p; /^Failed to load config file/p' | head -n 3)
     if [ -n "$_omp_bad" ]; then
       while IFS= read -r line; do warn "omp cannot read its settings: $line"; done <<< "$_omp_bad"
@@ -1426,7 +1469,7 @@ if command -v omp >/dev/null 2>&1 && [ -f "$_omp_root/omp/link.sh" ]; then
       ok "omp reads $_omp_read; models from ${_omp_providers:-no provider}"
       # A later overlay's disabledProviders replaces hov-omp.yml's list (omp combines only lists
       # that declare a merge rule), so a private overlay that sets it must repeat both entries.
-      _omp_off=$(env -u ANTHROPIC_BASE_URL PI_CONFIG_FILES="$_omp_files" timeout 60 omp config get disabledProviders 2>&1)
+      _omp_off=$(env -u ANTHROPIC_BASE_URL PI_CONFIG_FILES="$_omp_files" timeout 60 "${OMP_BIN:-omp}" config get disabledProviders 2>&1)
       for _omp_p in antigravity-cli agents; do
         case "$_omp_off" in
           *"\"$_omp_p\""*) ;;

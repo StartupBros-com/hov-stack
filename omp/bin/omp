@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# omp: hov-stack's omp wrapper (#1297). omp/link.sh links it as ~/.local/bin/omp only where
+# scripts/omp-update.sh (opt-in) installed hov-stack's pinned release binary. It runs bin/hov-omp
+# on that binary, so omp started by name gets hov-stack's layer wherever this file comes first on
+# PATH. A subcommand (omp models, omp --version...) still reaches omp as bin/hov-omp passes it on.
+#
+# When the pinned release is not installed yet (the checkout's pin moved), it runs the newest
+# hov-stack-installed release at or above the minimum and says so; with none at all it stops and
+# names the install command, rather than run some other omp without hov-stack's layer.
+set -euo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+STACK=$(cd "$(dirname "$SELF")/../.." && pwd -P)
+# shellcheck source=../lib/binary.sh
+. "$STACK/omp/lib/binary.sh"
+
+omp_resolve
+case $OMP_BIN_KIND in
+  pinned) ;;
+  installed)
+    echo "omp: running hov-stack's omp $OMP_BIN_VERSION; the pinned release $(omp_pin_field pin) is not installed: bash $STACK/scripts/omp-update.sh" >&2 ;;
+  *)
+    echo "omp: hov-stack's omp is not installed: bash $STACK/scripts/omp-update.sh" >&2
+    exit 127 ;;
+esac
+HOV_OMP_BIN=$OMP_BIN exec "$STACK/bin/hov-omp" "$@"
