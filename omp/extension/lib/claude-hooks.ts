@@ -22,7 +22,7 @@
 // A hook of a type other than "command" is an error verdict for every tool its matcher takes.
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -33,22 +33,69 @@ const workspaceTrust = require("../../../hooks/lib/workspace-trust.js");
 
 export const DEFAULT_TIMEOUT_S = 60;
 const OUTPUT_CAP = 1024 * 1024;
+const MAX_JSON_CACHE = 256;
+const MAX_TRUST_CACHE = 32;
+// Racy-mtime guard (mirrors git's racy-clean rule): bypass the stat cache for files modified
+// within the last 50 ms so back-to-back writes on coarse-jiffy filesystems never read stale data.
+const RACY_MTIME_MS = 50;
+
+const jsonCache = new Map();
+const trustCache = new Map();
 
 class ConfigError extends Error {}
 
+function statInfo(file) {
+  try {
+    const st = statSync(file, { bigint: true });
+    return {
+      sig: `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`,
+      mtimeMs: Number(st.mtimeNs / 1_000_000n),
+    };
+  } catch (err) {
+    if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) return null;
+    return undefined;
+  }
+}
+
+function setBounded(map, key, val, limit) {
+  if (map.size >= limit && !map.has(key)) {
+    const first = map.keys().next().value;
+    if (first !== undefined) map.delete(first);
+  }
+  map.set(key, val);
+}
+
 function readJson(file) {
+  const st = statInfo(file);
+  if (st === null) {
+    jsonCache.delete(file);
+    return null;
+  }
+  if (st !== undefined) {
+    const hit = jsonCache.get(file);
+    if (hit && hit.sig === st.sig && Date.now() - st.mtimeMs >= RACY_MTIME_MS) {
+      return hit.value;
+    }
+  }
   let text;
   try {
     text = readFileSync(file, "utf8");
   } catch (err) {
+    jsonCache.delete(file);
     if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) return null;
     throw new ConfigError(`cannot read ${file}: ${err && err.message}`);
   }
+  let parsed;
   try {
-    return JSON.parse(text);
+    parsed = JSON.parse(text);
   } catch (err) {
+    jsonCache.delete(file);
     throw new ConfigError(`${file} is not valid JSON: ${err && err.message}`);
   }
+  if (st !== undefined) {
+    setBounded(jsonCache, file, { sig: st.sig, value: parsed }, MAX_JSON_CACHE);
+  }
+  return parsed;
 }
 
 function eventEntries(config, eventName, source, pluginRoot) {
@@ -94,24 +141,43 @@ function canonicalDir(dir) {
   }
 }
 
-/**
- * True only when Claude Code's trust store (`~/.claude.json`) explicitly marks `projectDir`
- * (or its resolved realpath / owning worktree checkout) as `hasTrustDialogAccepted: true`.
- * Fails closed (returns false) when the config is missing, unreadable, or lacks trust.
- */
-export function isProjectDirTrusted(projectDir, { env = process.env, home = env.HOME || env.USERPROFILE || os.homedir() } = {}) {
-  const file = workspaceTrust.configPath({ home, env });
-  if (!existsSync(file)) return false;
+function loadTrustedProjects(file) {
+  const st = statInfo(file);
+  if (!st) {
+    trustCache.delete(file);
+    return null;
+  }
+  const hit = trustCache.get(file);
+  if (hit && hit.sig === st.sig && Date.now() - st.mtimeMs >= RACY_MTIME_MS) {
+    return hit.trusted;
+  }
   let config;
   try {
     config = JSON.parse(readFileSync(file, "utf8"));
   } catch {
-    return false;
+    trustCache.delete(file);
+    return null;
   }
   const projects = config && typeof config === "object" && !Array.isArray(config) ? config.projects : null;
-  if (!projects || typeof projects !== "object" || Array.isArray(projects)) return false;
+  if (!projects || typeof projects !== "object" || Array.isArray(projects)) {
+    trustCache.delete(file);
+    return null;
+  }
+  const trusted = new Set();
+  for (const [key, entry] of Object.entries(projects)) {
+    if (entry && typeof entry === "object" && entry.hasTrustDialogAccepted === true) {
+      trusted.add(key);
+    }
+  }
+  setBounded(trustCache, file, { sig: st.sig, trusted }, MAX_TRUST_CACHE);
+  return trusted;
+}
 
-  const candidates = new Set([path.resolve(projectDir), canonicalDir(projectDir)]);
+function isProjectDirInTrustedSet(projectDir, trusted) {
+  if (!trusted || trusted.size === 0) return false;
+  const resolved = path.resolve(projectDir);
+  if (trusted.has(resolved)) return true;
+  const candidates = new Set([resolved, canonicalDir(projectDir)]);
   // Linked worktree under <checkout>/.claude/worktrees/<slug>: inherit the owning checkout's trust.
   for (const d of [...candidates]) {
     const worktrees = path.dirname(d);
@@ -123,10 +189,20 @@ export function isProjectDirTrusted(projectDir, { env = process.env, home = env.
     }
   }
   for (const key of candidates) {
-    const entry = projects[key];
-    if (entry && typeof entry === "object" && entry.hasTrustDialogAccepted === true) return true;
+    if (trusted.has(key)) return true;
   }
   return false;
+}
+
+/**
+ * True only when Claude Code's trust store (`~/.claude.json`) explicitly marks `projectDir`
+ * (or its resolved realpath / owning worktree checkout) as `hasTrustDialogAccepted: true`.
+ * Fails closed (returns false) when the config is missing, unreadable, or lacks trust.
+ */
+export function isProjectDirTrusted(projectDir, { env = process.env, home = env.HOME || env.USERPROFILE || os.homedir() } = {}) {
+  const file = workspaceTrust.configPath({ home, env });
+  const trusted = loadTrustedProjects(file);
+  return isProjectDirInTrustedSet(projectDir, trusted);
 }
 
 function isOperatorSettingsFile(file, env, home) {
@@ -160,10 +236,16 @@ function isOperatorSettingsFile(file, env, home) {
 export function loadEventHooks(eventName, { cwd, env = process.env, requireProjectTrust = false }) {
   const home = env.HOME || env.USERPROFILE || os.homedir();
   const entries = [];
+  let trustedProjects;
   for (const file of overlap.settingsFiles({ cwd, env })) {
     if (requireProjectTrust && !isOperatorSettingsFile(file, env, home)) {
+      // Skip non-existent candidate settings files before consulting the ~900 KB trust store.
+      if (statInfo(file) === null) continue;
+      if (trustedProjects === undefined) {
+        trustedProjects = loadTrustedProjects(workspaceTrust.configPath({ home, env }));
+      }
       const projectDir = path.dirname(path.dirname(path.resolve(file)));
-      if (!isProjectDirTrusted(projectDir, { env, home })) continue;
+      if (!isProjectDirInTrustedSet(projectDir, trustedProjects)) continue;
     }
     const config = readJson(file);
     if (config !== null) entries.push(...eventEntries(config, eventName, file, undefined));

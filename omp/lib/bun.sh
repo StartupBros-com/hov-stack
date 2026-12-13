@@ -43,7 +43,8 @@ _omp_probe() {
 _omp_bun_version() {
   local v
   [ -x "$1" ] || return 0
-  v=$(_omp_probe "$1" --version 2>/dev/null | head -n 1) || true
+  v=$(_omp_probe "$1" --version 2>/dev/null) || true
+  v=${v%%$'\n'*}
   v=${v%%[[:space:]]*}
   case $v in [0-9]*.[0-9]*) printf '%s' "$v" ;; esac
 }
@@ -72,6 +73,7 @@ omp_bun_first() {
   best=$first best_v=$first_v
   for cand in "${cands[@]}"; do
     [ "$cand" = "$first" ] && continue
+    [ -n "$first" ] && [ "$cand" -ef "$first" ] && continue
     case ${cand%/*} in *:*) continue ;; esac  # a folder PATH cannot hold
     v=$(_omp_bun_version "$cand")
     [ -n "$v" ] || continue

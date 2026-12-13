@@ -3,11 +3,12 @@
 // Runs under both `node --experimental-strip-types --test` (CI) and `bun test` (omp's runtime).
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { ctxFor, scratchHome, test } from "./harness.ts";
+import { ConfigError, isProjectDirTrusted, loadEventHooks, loadHooks } from "../lib/claude-hooks.ts";
 import { readStopVerdict } from "../lib/stop-verdict.ts";
 import {
   handleCompacting,
@@ -384,4 +385,52 @@ test("40-memory loads Claude Code MEMORY.md for cwd and resolves linked git work
     if (prevCfg === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prevCfg;
   }
+});
+
+test("claude-hooks stat cache reflects edits, trust flips, corrupt JSON, and deletions immediately", () => {
+  const { home, cwd, env } = scratchHome({ hooks: {} });
+  const settingsFile = path.join(home, ".claude", "settings.json");
+  const trustFile = path.join(home, ".claude.json");
+  const projectSettings = path.join(cwd, ".claude", "settings.json");
+  const past = new Date(Date.now() - 5000);
+
+  // Backdated settings file enters cache, then same-length edit + corrupt JSON + delete all invalidate.
+  writeFileSync(settingsFile, JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "echo AAA" }] }] } }));
+  utimesSync(settingsFile, past, past);
+  assert.equal(loadHooks({ cwd, env })[0].hook.command, "echo AAA");
+  assert.equal(loadHooks({ cwd, env })[0].hook.command, "echo AAA"); // cache hit
+
+  // Same-byte-length edit back-to-back must be observed immediately (racy-mtime guard).
+  writeFileSync(settingsFile, JSON.stringify({ hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "echo BBB" }] }] } }));
+  assert.equal(loadHooks({ cwd, env })[0].hook.command, "echo BBB");
+
+  // Corrupt JSON must fail closed with ConfigError and never return stale cached entries.
+  writeFileSync(settingsFile, "{broken");
+  assert.throws(() => loadHooks({ cwd, env }), ConfigError);
+
+  // Deleted settings file returns empty list cleanly.
+  unlinkSync(settingsFile);
+  assert.deepEqual(loadHooks({ cwd, env }), []);
+
+  // Trust cache: backdated trust store -> trusted -> revoked -> deleted.
+  mkdirSync(path.dirname(projectSettings), { recursive: true });
+  writeFileSync(
+    projectSettings,
+    JSON.stringify({ hooks: { PostToolUse: [{ hooks: [{ type: "command", command: "echo proj" }] }] } }),
+  );
+  utimesSync(projectSettings, past, past);
+
+  writeFileSync(trustFile, JSON.stringify({ projects: { [cwd]: { hasTrustDialogAccepted: true } } }));
+  utimesSync(trustFile, past, past);
+  assert.equal(isProjectDirTrusted(cwd, { env, home }), true);
+  assert.equal(loadEventHooks("PostToolUse", { cwd, env, requireProjectTrust: true }).length, 1);
+
+  // Revoke trust -> must immediately block project hooks.
+  writeFileSync(trustFile, JSON.stringify({ projects: { [cwd]: { hasTrustDialogAccepted: false } } }));
+  assert.equal(isProjectDirTrusted(cwd, { env, home }), false);
+  assert.equal(loadEventHooks("PostToolUse", { cwd, env, requireProjectTrust: true }).length, 0);
+
+  // Delete trust store -> fails closed.
+  unlinkSync(trustFile);
+  assert.equal(isProjectDirTrusted(cwd, { env, home }), false);
 });

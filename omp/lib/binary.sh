@@ -20,12 +20,22 @@ omp_version_file() {
 
 # omp_pin_field pin|min: that line's value from omp_version_file.
 omp_pin_field() {
-  awk -v k="$1" '$1 == k { print $2; exit }' "$(omp_version_file)" 2>/dev/null
+  local f k v _rest
+  f=${HOV_OMP_VERSION_FILE:-$_omp_bin_here/../OMP_VERSION}
+  [ -r "$f" ] || return 0
+  while read -r k v _rest; do
+    if [ "$k" = "$1" ]; then printf '%s\n' "$v"; return 0; fi
+  done <"$f"
 }
 
 # omp_pin_sha256 PLATFORM: the pinned release binary's sha256 for PLATFORM, or nothing.
 omp_pin_sha256() {
-  awk -v p="$1" '$1 == "sha256" && $2 == p { print $3; exit }' "$(omp_version_file)" 2>/dev/null
+  local f k p s _rest
+  f=${HOV_OMP_VERSION_FILE:-$_omp_bin_here/../OMP_VERSION}
+  [ -r "$f" ] || return 0
+  while read -r k p s _rest; do
+    if [ "$k" = "sha256" ] && [ "$p" = "$1" ]; then printf '%s\n' "$s"; return 0; fi
+  done <"$f"
 }
 
 # omp_binary_root: the folder holding one <version>/omp per installed release.
@@ -52,6 +62,11 @@ omp_platform() {
 
 # omp_wrapper: the path of hov-stack's omp wrapper in this checkout.
 omp_wrapper() {
+  local base=${_omp_bin_here%/lib}
+  if [ "$base" != "$_omp_bin_here" ] && [ -d "$base/bin" ]; then
+    printf '%s/bin/omp' "$base"
+    return 0
+  fi
   printf '%s' "$(cd "$_omp_bin_here/../bin" 2>/dev/null && pwd -P)/omp"
 }
 
@@ -61,11 +76,21 @@ omp_wrapper() {
 # is not hov-stack's wrapper) or "none" (OMP_BIN empty). Never picks the wrapper: it runs
 # bin/hov-omp, which runs OMP_BIN. Returns 0.
 omp_resolve() {
-  local root pin min v best="" best_v="" wrapper cand
+  local root pin="" min="" vf k fval _rest v best="" best_v="" wrapper cand
   OMP_BIN="" OMP_BIN_KIND=none OMP_BIN_VERSION=""
-  root=$(omp_binary_root)
-  pin=$(omp_pin_field pin)
-  min=$(omp_pin_field min)
+  root=${XDG_DATA_HOME:-}
+  case $root in /*) ;; *) root=$HOME/.local/share ;; esac
+  root=$root/hov-stack/omp
+  vf=${HOV_OMP_VERSION_FILE:-$_omp_bin_here/../OMP_VERSION}
+  if [ -r "$vf" ]; then
+    while read -r k fval _rest; do
+      case $k in
+        pin) [ -z "$pin" ] && pin=$fval ;;
+        min) [ -z "$min" ] && min=$fval ;;
+      esac
+      [ -n "$pin" ] && [ -n "$min" ] && break
+    done <"$vf"
+  fi
   if [ -n "$pin" ] && [ -x "$root/$pin/omp" ]; then
     OMP_BIN=$root/$pin/omp OMP_BIN_KIND=pinned OMP_BIN_VERSION=$pin
     return 0
