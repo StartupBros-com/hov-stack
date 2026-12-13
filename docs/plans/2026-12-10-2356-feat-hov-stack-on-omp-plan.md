@@ -9,12 +9,21 @@ execution: code
 
 # hov-stack on omp: native integration and the Gemini pool lane - Plan
 
+**Status, 2026-12-13: shipped and closed.**
+- **Merged:** PR1 to PR5 (#1257, #1270, #1271, #1277, #1296, #1302, #1304), then the follow-ups #1295, #1299, #1306, #1309 and #1312.
+- **Closed:** umbrella #1240, with live evidence on omp 19.5.1.
+- **Daily driver:** the operator keeps Claude Code CLI for now, so `HOV_DEFAULT_HARNESS` stays unset. KD2 leaves that switch to them, with no gate.
+- **Still open, as the plan names them:**
+  - the three items under "Deferred to Follow-Up Work" (the `session_stop` budget request is can1357/oh-my-pi#22769);
+  - the STRATEGY.md paragraph under Scope Boundaries, which did not ship;
+  - Appendix A row 4, which loaded but was not checked live.
+
 ## Goal Capsule
 
 - **Objective:** The operator can work a full hov-stack day in omp (Oh My Pi) with everything a Claude Code session gets from the harness, and omp and Claude Code sessions work as interchangeable members of one fleet.
 - **Means:** omp reads the hov-stack checkout in place through one overlay, one trusted entry extension and one launcher (KTD1, KTD2, KTD3).
 - **Authority:** the operator's instructions on #1240 come first, then this Product Contract, then the KTDs, then unit text. Where omp source at the pinned tag contradicts a claim here, the source wins and the PR that finds the conflict corrects this plan.
-- **Stop conditions:** stop a unit and report when the pinned omp cannot do what the unit's KTD assumes and the KTD's named fallback also fails. If Google refuses the omp client (HTTP 403) or pauses the pool, only the pool lane (R2) stops: omp's fallback chain moves the session to the hov-router lane (KD3), and the hov layer is unaffected. Only when both lanes fail does omp work pause and move to Claude Code, which this plan leaves unchanged.
+- **Stop conditions:** stop a unit and report when the pinned omp cannot do what the unit's KTD assumes and the KTD's named fallback also fails. If Google refuses the omp client (HTTP 403) or pauses the pool, only the pool lane (R2) stops: omp's fallback chain moves the session to the hov-router lane (KD3), and the hov layer is unaffected. Only when both lanes fail does omp work pause and move to Claude Code, which this plan leaves unchanged. The fallback was read in the omp v19.5.1 source but not yet seen live. A hard provider error on a model that a configured chain covers walks that chain within the same session (`session/agent-session.ts:6461`, `session/turn-recovery.ts:2755`). This holds with `retry.modelFallback` and `retry.fallbackOn: any` at their defaults. The walk skips a chain model whose context window cannot hold the session, so a pool session larger than every router lane's window ends its turn instead.
 - **Execution profile:** five PRs. PR1 is urgent because the Google pilot ends 2027-01-09. Each later PR is usable on its own when it merges.
 - **Who finishes:** implementing sessions in hov-stack worktrees, one PR group each, merged per CLAUDE.md merge-and-end. The operator flips the default harness (U17) when they choose.
 
