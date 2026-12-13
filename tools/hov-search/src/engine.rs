@@ -15,13 +15,13 @@ use crate::cards::{
     score_cards, CardAccumulator,
 };
 use crate::db::{
-    archive_path_for, format_utc_ts, is_helper_file, DriverDb, IndexStats, SessionSummary,
-    StreamMeta,
+    archive_path_for, format_utc_ts, is_helper_file, DriverDb, IndexStats, ResolvedFileFilter,
+    SessionSummary, StreamMeta,
 };
 use crate::evidence::{
     excerpt, extract_jobs_inproc, parse_record_blocks, query_words, ExtractJob, LINE_CAP, WIDTH,
 };
-use crate::index::{upper_ops_only, IndexHandle, RawHit};
+use crate::index::{upper_ops_only, FileFilter, IndexHandle, RawHit};
 use crate::query_parser::{explain_query, ExplainOutput};
 use crate::redact::redact;
 use crate::vectors::{
@@ -30,7 +30,6 @@ use crate::vectors::{
 };
 
 const CARD_POOL: usize = 120;
-const OVERFETCH: usize = 10;
 const ECHO_PAD: usize = 16;
 const BIG_ASK: usize = 1 << 20;
 pub const DEFAULT_RRF_K: f64 = 30.0;
@@ -777,9 +776,34 @@ impl SearchEngine {
             || req.until.is_some()
             || !req.exclude_sessions.is_empty();
 
-        let mut ask = if narrows {
-            need.saturating_mul(OVERFETCH).min(BIG_ASK)
-        } else if !req.include_echoes || own_session.is_some() {
+        let file_filter: Option<FileFilter> = if narrows {
+            match self
+                .db
+                .resolve_file_filter(
+                    &req.agents,
+                    &req.workspaces,
+                    req.since,
+                    req.until,
+                    &req.exclude_sessions,
+                )
+                .map_err(|e| format!("filter resolution failed: {e}"))?
+            {
+                Some(ResolvedFileFilter::Allow(allowed)) => {
+                    if allowed.is_empty() {
+                        return Ok((Vec::new(), false, 0, true));
+                    }
+                    Some(FileFilter::Allow(allowed))
+                }
+                Some(ResolvedFileFilter::Deny(denied)) => Some(FileFilter::Deny(denied)),
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        // Filters are pushed straight into Tantivy's fast-field segment collectors,
+        // so only echo padding is needed on the initial fetch (no 10x..1024x overfetch).
+        let mut ask = if !req.include_echoes || own_session.is_some() {
             need.saturating_add(ECHO_PAD).min(BIG_ASK)
         } else {
             need
@@ -788,7 +812,7 @@ impl SearchEngine {
 
         loop {
             let (raw_hits, trunc) = idx
-                .search_raw(query, ask, group_by)
+                .search_raw_filtered(query, ask, group_by, file_filter.as_ref())
                 .map_err(|e| format!("Tantivy query failed: {e}"))?;
             wildcard_truncated |= trunc;
             let raw_count = raw_hits.len();
