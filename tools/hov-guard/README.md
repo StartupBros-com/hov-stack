@@ -1,0 +1,33 @@
+# hov-guard: offline evidence replay
+
+This experiment asks whether a **particular** single-use file confirmation still matches a proposed operation. It never runs an operation or changes permissions. A match is a research finding, **not permission**. Do not install it as a hook: a successful exit means the trace was readable, even when a decision was blocked.
+
+From the repository root, with Rust and Python 3.10+:
+
+```sh
+cargo test --locked --manifest-path tools/hov-guard/Cargo.toml
+cargo build --release --locked --manifest-path tools/hov-guard/Cargo.toml
+python3 -I tools/hov-guard/bench.py tools/hov-guard/target/release/hov-guard
+python3 -I tools/hov-guard/stress.py tools/hov-guard/target/release/hov-guard
+```
+
+`bench.py` holds the query fixed within each pair. A pair scores only when the positive cites the right grant and the negative withholds. It compares dropping the prefix, retaining confirmations alone, replaying all events, and restarting from a checkpoint. It checks every cut, not just cuts between completed operations. Two pairs observe real files in a fresh temporary directory. Other evidence is synthetic.
+
+`stress.py` interleaves two independently labeled histories for identical actions and queries each by its own grant ID. It also measures 101 fresh processes per arm and size, alternating in seeded random order. The cost includes Python JSON encoding, start, pipes, decoding and exit. Resume **excludes** making the checkpoint, timed separately. The workload has one open grant, no transcript padding and no disk persistence. Neither test estimates rates on live traffic.
+
+## Trace format
+
+One independent JSON object per input line. For example, `hov-guard replay` reads this line from stdin and returns `{"matched":1}`:
+
+```json
+{"stream":"example","through":1,"events":[{"seq":1,"event":{"confirm":{"action":{"actor":"writer","op":"replace","target":"report","version":"v1","payload":"draft-1"},"until":11}}}],"query":{"grant":1,"action":{"actor":"writer","op":"replace","target":"report","version":"v1","payload":"draft-1"},"now":10,"policy":"clear"}}
+```
+
+A stream identifies a single session and workspace. Sequence numbers start at 1. `through` is the expected last sequence, including the prefix. For `checkpoint`, omit `query`; feed the resulting object as `checkpoint` on the next line in a new run with the same stream and only subsequent events. No state carries over implicitly. The process stops on an invalid line; discard partial batches on failure.
+
+- `confirm` binds its sequence number to an actor, `replace` or `append`, target identity, observed version and proposed payload identity. All identities are opaque. `now` must be strictly before `until` in the same clock units.
+- `{"begin":{"grant":1}}` reserves grant 1; its sequence is the attempt ID. Only a matching `{"receipt":{"grant":1,"attempt":2,"effect":"unchanged"}}` makes it reusable. `applied` and `unknown` retire it. A missing receipt leaves it pending. `{"revoke":{"grant":1}}` retires it even during an attempt. Late receipts cannot bring it back.
+- `{"text":"..."}` is inert. A reported tool error is not proof of no effect.
+- A query with policy `blocked` returns `"blocked"` regardless of matching evidence. `unknown` withholds. `clear` still requires the exact grant. Queries are observations, not attempts.
+
+The caller supplies the trusted inputs **in the experiment**: event provenance, action identity, observed effects, clock, latest stream position, checkpoint integrity and policy. Sequence checks detect gaps relative to that position, not rollback of the position itself. Anyone who can manufacture those inputs can manufacture a match. The tool does not parse shell commands, authenticate events, protect against concurrent writers or prove that any real operation is safe.
