@@ -416,6 +416,12 @@ The check that stops a launcher-run session once its context size reaches the la
 
 It runs only in launcher-dispatched sessions, never in interactive ones. Context size is one request's input as the session's own transcript records it: fresh, cache-written and cache-read tokens together. For a response whose main model ran several passes around a server-side tool, it is the last main-model pass, never the sum across passes. When a reading is incomplete the fence counts more rather than less, and when the transcript cannot be read at all it lets the session continue. A trip first tells the session to write its handoff and stop. A session that keeps calling tools is stopped, and the handoff is written for it.
 
+### Pinned session anchor
+
+A bounded piece of evidence drawn from the workspace or transcript and supplied to the summarizer, unlike a **Pinned anchor** used by a structural test.
+
+Pinning describes the input, not guaranteed retention in the summary. An earlier approval may have been withdrawn, and a tool reporting success does not establish that a test passed.
+
 ### Compaction floor
 
 The context size a session comes back to on its first request after an automatic compaction. It holds the compaction summary, the cached system and tool prefix, and a remainder that has not yet been broken down, so it sits well above the summary's own size.
