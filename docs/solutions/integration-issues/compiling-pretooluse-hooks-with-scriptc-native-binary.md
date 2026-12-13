@@ -22,6 +22,8 @@ related_components:
   - "hooks/agy/agy-guard.sh"
   - "hooks/agy/agy-guard.js"
   - "hooks/lib/native-hooks-manifest.js"
+  - "hooks/lib/compact-anchors.js"
+  - "hooks/tests/compact-anchors.test.js"
   - "hooks/lib/stdin-read.js"
   - "hooks/lib/shell-words.js"
   - "hooks/lib/permission-rule-overlap.js"
@@ -132,6 +134,15 @@ The linker failure in row 4 occurs at build time. A clean build does not rule ou
 | 6 | `arr.filter(...).map(({ tool, pattern }) => ...)` on `[]`-initialized object property | `.map` destructuring lowers every binding with `js.toF64` instead of `js.toDyn`, throwing `TypeError: expected number at $, got string` | Replace chained `.filter().map(({...}) => ...)` with an explicit `for (const hit of scan.hits)` loop (`pgrep-self-match-guard.js`) | [scriptc#5234](https://github.com/vercel-labs/scriptc/issues/5234) |
 | 7 | `Set<string>.has(null)` / `Map.has(null)` / `Map.get(null)` / `Set.delete(null)` | Throws `TypeError` at runtime instead of returning `false`/`undefined` | Guard key with `typeof key === 'string'` before `Set`/`Map` lookups when values can be nullish | [scriptc#5316](https://github.com/vercel-labs/scriptc/issues/5316) |
 | 8 | Char-by-char `str += ch` on large (>150 KiB) strings | The original pilot saw quadratic growth in `shellTokens()` and missed the 300 ms `permission-rule-overlap.js` deadline on a 210 KiB word with real rules loaded. The input size is an observation, not a fixed cutoff. | Linear slice + array-join accumulation in `hooks/lib/shell-words.js` and `hooks/lib/permission-rule-overlap.js` (also fixes `O(N^2)` `command.slice(wordStart)` assignment test) | N/A (algorithmic fix; benefits Node too) |
+
+### A hook can exit 0 and print only part of its answer
+
+`hooks/PreCompact/compact-preserve.js` prints the preserve list **before** it calls `compactAnchorsBlock`. An extraction failure intentionally leaves the session usable. That made both exit status and nonempty stdout pass while the compiled hook lost the transcript evidence. A fixture without tied scores would miss the second failure ([#1291](https://github.com/StartupBros-com/hov-stack/pull/1291)):
+
+- In `hooks/lib/compact-anchors.js`, `extractTranscriptAnchors` hit `SC1101` when the result of `fs.statSync` escaped into an untyped outer variable. Keep `const stat` inside the `try`, check `stat.isFile()` there and carry out only the numeric `fileSize`.
+- Distinct scores never reached the tie-breaker. Equal scores triggered a call to `String.localeCompare`, missing in this runtime. `compareScores` now compares the strings directly for both files and references. The catch in `buildAnchorBlock` would otherwise drop even the unrelated user quote.
+
+Run `node scripts/run-native-hook-suites.mjs <compiled-binary>` against the binary, not a launcher that may fall back to Node. The [equal-score regression](../../../hooks/tests/compact-anchors.test.js) gives two references and two files equal scores in reverse order. Check all three outputs: `#1111, #2222`, `src/a.js, src/z.js`, and the original typed quote. Use synthetic input; don't print a real transcript to diagnose a missing block.
 
 ### Three Additional Non-Compiler Traps Caught During Review/Testing
 - **Truncated piped output:** calling `process.exit(0)` immediately after `process.stdout.write(largePayload)` can discard buffered output. `hov-hooks.js` uses `process.exitCode` so stdout can drain.
