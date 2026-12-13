@@ -13,6 +13,15 @@ import (
 )
 
 func run(args []string) error {
+	var op *operation
+	if len(args) > 0 && (args[0] == "attempt" || args[0] == "observe") {
+		var err error
+		op, err = parseOperation(args)
+		if err != nil {
+			return err
+		}
+		args = args[2:5]
+	}
 	if len(args) != 3 && (len(args) != 4 || args[3] != "gate") {
 		return fmt.Errorf("expected COUNT ok|large|fail WRITER [gate]")
 	}
@@ -47,21 +56,42 @@ func run(args []string) error {
 		cmd.WaitDelay = time.Second
 		return cmd.Output()
 	}
+	if op != nil {
+		if args[0] != strconv.Itoa(count) || args[2] != strconv.Itoa(writer) {
+			return fmt.Errorf("expected canonical count and writer")
+		}
+		if op.observe {
+			status := "unknown"
+			if op.matches(count, size) {
+				status = "applied"
+			}
+			_, err := fmt.Println(status)
+			return err
+		}
+		return op.attempt(count, produce, os.Stdout)
+	}
 	staged, err := prepare(count, produce)
 	if err != nil {
 		return err
 	}
 	if len(args) == 4 {
-		// Test barrier: stop after the last writer closes, before publication.
-		if _, err := fmt.Println("ready"); err != nil {
+		if err := barrier(); err != nil {
 			return err
-		}
-		var token [1]byte
-		if _, err := io.ReadFull(os.Stdin, token[:]); err != nil || token[0] != '!' {
-			return fmt.Errorf("publication cancelled")
 		}
 	}
 	return staged.commit(os.Stdout)
+}
+
+// Test barrier: the driver can interrupt the child or release it with '!'.
+func barrier() error {
+	if _, err := fmt.Println("ready"); err != nil {
+		return err
+	}
+	var token [1]byte
+	if _, err := io.ReadFull(os.Stdin, token[:]); err != nil || token[0] != '!' {
+		return fmt.Errorf("publication cancelled")
+	}
+	return nil
 }
 
 func main() {
