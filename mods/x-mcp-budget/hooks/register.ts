@@ -204,14 +204,15 @@ async function record($: EngineInterface, dir: string, priced: readonly Priced[]
 
 const usd = (n: number) => `$${n.toFixed(2)}`
 
-export function denyText(spent: number, budget: number, day: string, now: number): string {
+/** The refusal. `freeVia` names how the harness reads one post for free (omp has no WebFetch). */
+export function denyText(spent: number, budget: number, day: string, now: number, freeVia = 'WebFetch of'): string {
   const why =
     budget === 0
       ? 'the X MCP daily budget is $0, so this X MCP call was not sent'
       : `today's X MCP reads come to about ${usd(spent)}, the ${usd(budget)} daily budget (UTC day ${day}), so this X MCP call was not sent`
   return (
     `x-mcp-budget: ${why}. The budget resets at 00:00 UTC, in ${untilReset(now)}. ` +
-    `Without the X MCP, one post's text and author are free from WebFetch of ` +
+    `Without the X MCP, one post's text and author are free from ${freeVia} ` +
     `https://publish.x.com/oembed?url=<the post's x.com URL>. Raising the budget is the operator's call: ` +
     `pluginConfigs["x-mcp-budget"].options.dailyUsd in ~/.claude/settings.json.`
   )
