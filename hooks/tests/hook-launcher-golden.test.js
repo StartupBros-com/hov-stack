@@ -31,8 +31,28 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync, execFileSync } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const { buildEnv, mkTmp, rmTmp } = require('./lib/harness');
+
+const GOLDEN_JOBS = Math.max(
+  1,
+  Number(process.env.HOV_GOLDEN_JOBS) || Math.min(typeof os.availableParallelism === 'function' ? os.availableParallelism() : 4, 6),
+);
+
+async function mapPool(items, concurrency, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const workers = Math.min(concurrency, Math.max(1, items.length));
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (true) {
+      const i = next;
+      next += 1;
+      if (i >= items.length) return;
+      out[i] = await fn(items[i], i);
+    }
+  }));
+  return out;
+}
 
 const REPO = path.resolve(__dirname, '..', '..');
 const HOOKS = path.join(REPO, 'hooks');
@@ -415,52 +435,88 @@ function listFiles(dir, rel = '') {
   return out;
 }
 
-function runOne(world, command, spec, fx, expectFlags = {}) {
-  const home = mkTmp('golden-home-');
-  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
-  fs.symlinkSync(world.overlay || HOOKS, path.join(home, '.claude', 'hooks'));
-  fs.mkdirSync(path.join(home, 'fs-root'), { recursive: true });
-  if (spec.home) spec.home(home, fx);
-  const caseEnv = typeof spec.env === 'function' ? spec.env(fx, home) : (spec.env || {});
-  const env = buildEnv({
-    HOME: home,
-    USERPROFILE: home,
-    PATH: world.path,
-    SHIM_LOG: path.join(home, 'shim.log'),
-    NODE_LOG: path.join(home, 'node.log'),
-    CLAUDE_SEAM_DIR: path.join(home, 'seam'),
-    STRAY_DOT_GIT_FS_ROOT: path.join(home, 'fs-root'),
-    ...caseEnv,
+function runOne(world, command, spec, fx) {
+  return new Promise((resolve) => {
+    const home = mkTmp('golden-home-');
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.symlinkSync(world.overlay || HOOKS, path.join(home, '.claude', 'hooks'));
+    fs.mkdirSync(path.join(home, 'fs-root'), { recursive: true });
+    if (spec.home) spec.home(home, fx);
+    const caseEnv = typeof spec.env === 'function' ? spec.env(fx, home) : (spec.env || {});
+    const env = buildEnv({
+      HOME: home,
+      USERPROFILE: home,
+      PATH: world.path,
+      SHIM_LOG: path.join(home, 'shim.log'),
+      NODE_LOG: path.join(home, 'node.log'),
+      CLAUDE_SEAM_DIR: path.join(home, 'seam'),
+      STRAY_DOT_GIT_FS_ROOT: path.join(home, 'fs-root'),
+      ...caseEnv,
+    });
+    const payload = spec.payload(fx, home);
+    const stdin = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    const child = spawn('/bin/sh', ['-c', command], {
+      cwd: fx.cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const outChunks = [];
+    const errChunks = [];
+    let procError = null;
+    let settled = false;
+    let killTimer = null;
+    const timer = setTimeout(() => {
+      if (!procError) procError = new Error('ETIMEDOUT');
+      child.kill('SIGTERM');
+      killTimer = setTimeout(() => child.kill('SIGKILL'), 5000);
+    }, 60000);
+
+    child.stdout.on('data', (c) => outChunks.push(c));
+    child.stderr.on('data', (c) => errChunks.push(c));
+    child.on('error', (err) => { if (!procError) procError = err; });
+    child.stdin.on('error', (err) => {
+      // Match spawnSync({ input: '' }): closing an empty pipe against `exec <&-`
+      // is not a write failure, while non-empty payloads (e.g. 2 MiB nodrain) keep EPIPE.
+      if (stdin.length > 0 && !procError) procError = err;
+    });
+    if (stdin.length > 0) child.stdin.end(stdin);
+    else child.stdin.end();
+
+    child.on('close', (status, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      const rawOut = Buffer.concat(outChunks).toString('utf8');
+      const rawErr = Buffer.concat(errChunks).toString('utf8');
+      // Everything a run legitimately varies on: the throwaway HOME and fixture paths (and the
+      // fixture's random basename, which papercut file names slug), timestamps, the seam
+      // heartbeat's hashed file name and ppid.
+      const norm = (s) => String(s || '')
+        .split(home).join('<HOME>')
+        .split(fx.root).join('<FX>')
+        .split(path.basename(fx.root)).join('<FXB>')
+        .replace(TS_RE, '<TS>')
+        .replace(EPOCH_RE, '<EPOCH>');
+      const normFile = (s) => norm(s).replace(/"ppid":\d+/g, '"ppid":<PID>').replace(/ppid-\d+/g, 'ppid-<PID>').replace(/unknown-\d+/g, 'unknown-<PID>').replace(/\b[0-9a-f]{16,}\b/g, '<HASH>');
+      const files = {};
+      for (const rel of listFiles(home)) {
+        if (rel === 'shim.log' || rel === 'node.log') continue;
+        let body = '';
+        try {
+          const buf = fs.readFileSync(path.join(home, rel));
+          body = buf.length > 65536 ? `<${buf.length} bytes>` : normFile(buf.toString('utf8'));
+        } catch { body = '<unreadable>'; }
+        files[normFile(rel)] = body;
+      }
+      let shimHits = 0;
+      try { shimHits = fs.readFileSync(path.join(home, 'shim.log'), 'utf8').split('\n').filter(Boolean).length; } catch { /* none */ }
+      let nodeHits = 0;
+      try { nodeHits = fs.readFileSync(path.join(home, 'node.log'), 'utf8').split('\n').filter(Boolean).length; } catch { /* none */ }
+      rmTmp(home);
+      resolve({ nodeHits, status, signal, error: procError ? String(procError) : null, stdout: norm(rawOut), stderr: norm(rawErr), files, shimHits });
+    });
   });
-  const payload = spec.payload(fx, home);
-  const stdin = typeof payload === 'string' ? payload : JSON.stringify(payload);
-  const res = spawnSync('/bin/sh', ['-c', command], { cwd: fx.cwd, env, input: stdin, encoding: 'utf8', timeout: 60000 });
-  // Everything a run legitimately varies on: the throwaway HOME and fixture paths (and the
-  // fixture's random basename, which papercut file names slug), timestamps, the seam
-  // heartbeat's hashed file name and ppid.
-  const norm = (s) => String(s || '')
-    .split(home).join('<HOME>')
-    .split(fx.root).join('<FX>')
-    .split(path.basename(fx.root)).join('<FXB>')
-    .replace(TS_RE, '<TS>')
-    .replace(EPOCH_RE, "<EPOCH>");
-  const normFile = (s) => norm(s).replace(/"ppid":\d+/g, "\"ppid\":<PID>").replace(/ppid-\d+/g, "ppid-<PID>").replace(/unknown-\d+/g, "unknown-<PID>").replace(/\b[0-9a-f]{16,}\b/g, "<HASH>");
-  const files = {};
-  for (const rel of listFiles(home)) {
-    if (rel === 'shim.log' || rel === 'node.log') continue;
-    let body = '';
-    try {
-      const buf = fs.readFileSync(path.join(home, rel));
-      body = buf.length > 65536 ? `<${buf.length} bytes>` : normFile(buf.toString("utf8"));
-    } catch { body = '<unreadable>'; }
-    files[normFile(rel)] = body;
-  }
-  let shimHits = 0;
-  try { shimHits = fs.readFileSync(path.join(home, 'shim.log'), 'utf8').split('\n').filter(Boolean).length; } catch { /* none */ }
-  let nodeHits = 0;
-  try { nodeHits = fs.readFileSync(path.join(home, 'node.log'), 'utf8').split('\n').filter(Boolean).length; } catch { /* none */ }
-  rmTmp(home);
-  return { nodeHits, status: res.status, signal: res.signal, error: res.error ? String(res.error) : null, stdout: norm(res.stdout), stderr: norm(res.stderr), files, shimHits };
 }
 
 function kindOf(r) {
@@ -498,17 +554,16 @@ const gateSkips = (spec) => {
 const withoutSeam = (files) => Object.fromEntries(Object.entries(files).filter(([k]) => !SEAM_RE.test(k)));
 const seamCount = (files) => Object.keys(files).filter((k) => SEAM_RE.test(k)).length;
 
-function compareAll({ oldWorld, newWorld }) {
+async function compareAll({ oldWorld, newWorld }) {
   const hooks = seedHooks();
-  const records = [];
-  for (const spec of CASES) {
+  return mapPool(CASES, GOLDEN_JOBS, async (spec) => {
     const reg = commandFor(hooks, spec.hook);
     // A fresh fixture per run: stateful hooks (a launchpad heal, a verify) must start from the same state.
     const fxOld = (spec.fx || plainFx)();
     const fxNew = (spec.fx || plainFx)();
     try {
-      const oldR = runOne(oldWorld, oldForm(reg.command), spec, fxOld);
-      const newR = runOne(newWorld, reg.command, spec, fxNew);
+      const oldR = await runOne(oldWorld, oldForm(reg.command), spec, fxOld);
+      const newR = await runOne(newWorld, reg.command, spec, fxNew);
       const diffs = [];
       if (oldR.stdout !== newR.stdout) diffs.push('stdout');
       if (oldR.status !== newR.status || oldR.signal !== newR.signal) diffs.push(`exit ${oldR.status}/${oldR.signal} vs ${newR.status}/${newR.signal}`);
@@ -516,13 +571,12 @@ function compareAll({ oldWorld, newWorld }) {
         if (JSON.stringify(withoutSeam(oldR.files)) !== JSON.stringify(withoutSeam(newR.files))) diffs.push('files');
         if (seamCount(oldR.files) !== 1 || seamCount(newR.files) !== 0) diffs.push(`gate: seam beats old=${seamCount(oldR.files)} new=${seamCount(newR.files)} (want 1/0)`);
       } else if (JSON.stringify(oldR.files) !== JSON.stringify(newR.files)) diffs.push('files');
-      records.push({ spec, reg, oldR, newR, diffs, kind: kindOf(oldR), stderrDiffers: oldR.stderr !== newR.stderr });
+      return { spec, reg, oldR, newR, diffs, kind: kindOf(oldR), stderrDiffers: oldR.stderr !== newR.stderr };
     } finally {
       rmTmp(fxOld.root);
       rmTmp(fxNew.root);
     }
-  }
-  return records;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -560,10 +614,10 @@ test('corpus covers every registered hook (or names why not) and pins a decisive
 
 // One shared comparison for the OLD==OLD, OLD-vs-NEW and shim-engagement tests.
 let cache = null;
-function realComparison() {
+async function realComparison() {
   if (!cache) {
     const w = makeWorld();
-    cache = { world: w, records: compareAll({ oldWorld: w, newWorld: w }) };
+    cache = { world: w, records: await compareAll({ oldWorld: w, newWorld: w }) };
     process.on('exit', () => rmTmp(w.base));
   }
   return cache;
@@ -580,37 +634,38 @@ function summarize(records) {
   return byHook;
 }
 
-test('pinned kinds: every case still gets the answer its author expected from the OLD form', () => {
-  const { records } = realComparison();
+test('pinned kinds: every case still gets the answer its author expected from the OLD form', async () => {
+  const { records } = await realComparison();
   const bad = records.filter((r) => r.kind !== r.spec.expect).map((r) => `${r.spec.name}: expected ${r.spec.expect}, OLD gave ${r.kind} (${r.oldR.stdout.slice(0, 160)} | ${r.oldR.stderr.slice(0, 160)})`);
   assert.deepStrictEqual(bad, []);
 });
 
-test('OLD == OLD (the harness is trivially green before the lever is applied)', () => {
+test('OLD == OLD (the harness is trivially green before the lever is applied)', async () => {
   // Compare the old spelling with itself: a second run of the identical command in a fresh world.
   const hooks = seedHooks();
   const w = makeWorld();
   try {
-    const bad = [];
-    for (const spec of CASES) {
+    const checked = await mapPool(CASES, GOLDEN_JOBS, async (spec) => {
       const old = oldForm(commandFor(hooks, spec.hook).command);
       const a = (spec.fx || plainFx)();
       const b = (spec.fx || plainFx)();
       try {
-        const ra = runOne(w, old, spec, a);
-        const rb = runOne(w, old, spec, b);
+        const ra = await runOne(w, old, spec, a);
+        const rb = await runOne(w, old, spec, b);
         if (ra.stdout !== rb.stdout || ra.status !== rb.status || JSON.stringify(ra.files) !== JSON.stringify(rb.files)) {
-          bad.push(spec.name);
           if (process.env.GOLDEN_DEBUG) console.error(spec.name, JSON.stringify([ra.stdout.slice(0, 200), rb.stdout.slice(0, 200), ra.status, rb.status, ra.files, rb.files]).slice(0, 1500));
+          return spec.name;
         }
+        return null;
       } finally { rmTmp(a.root); rmTmp(b.root); }
-    }
+    });
+    const bad = checked.filter(Boolean);
     assert.deepStrictEqual(bad, [], 'a case differs between two runs of the SAME command: the harness is nondeterministic, fix its normalisation');
   } finally { rmTmp(w.base); }
 });
 
-test('OLD vs NEW: identical stdout, exit code and files left under HOME for every case', (t) => {
-  const { records } = realComparison();
+test('OLD vs NEW: identical stdout, exit code and files left under HOME for every case', async (t) => {
+  const { records } = await realComparison();
   const diffs = records.filter((r) => r.diffs.length);
   const stderrOnly = records.filter((r) => r.stderrDiffers);
   const summary = summarize(records);
@@ -623,8 +678,8 @@ test('OLD vs NEW: identical stdout, exit code and files left under HOME for ever
   assert.ok((kinds.deny || 0) >= 10 && (kinds.ask || 0) >= 4 && (kinds.rewrite || 0) >= 3, `corpus has decayed: ${JSON.stringify(kinds)}`);
 });
 
-test('the lever engaged: OLD goes through the mise shim on every case, NEW never does for its own launch', () => {
-  const { records } = realComparison();
+test('the lever engaged: OLD goes through the mise shim on every case, NEW never does for its own launch', async () => {
+  const { records } = await realComparison();
   const stuck = records.filter((r) => !(r.oldR.shimHits >= 1 && r.newR.shimHits < r.oldR.shimHits));
   assert.deepStrictEqual(stuck.map((r) => `${r.spec.name}: old=${r.oldR.shimHits} new=${r.newR.shimHits}`), []);
   const newHits = records.reduce((n, r) => n + r.newR.shimHits, 0);
@@ -633,11 +688,11 @@ test('the lever engaged: OLD goes through the mise shim on every case, NEW never
   assert.strictEqual(newHits, 0, `NEW form still reached the shim ${newHits} time(s) (OLD ${oldHits})`);
 });
 
-test('PLANTED NEGATIVE: a launcher that exits 0 without exec-ing node turns the comparison red', (t) => {
+test('PLANTED NEGATIVE: a launcher that exits 0 without exec-ing node turns the comparison red', async (t) => {
   const real = makeWorld();
   const stub = makeWorld({ stubLauncher: '#!/bin/sh\nexit 0\n' });
   try {
-    const records = compareAll({ oldWorld: real, newWorld: stub });
+    const records = await compareAll({ oldWorld: real, newWorld: stub });
     const red = records.filter((r) => r.diffs.length);
     // Every case whose OLD answer carried a decision must be caught: the planted launcher loses it.
     const decisive = records.filter((r) => !['quiet'].includes(r.kind));
@@ -653,11 +708,11 @@ test('PLANTED NEGATIVE: a launcher that exits 0 without exec-ing node turns the 
   }
 });
 
-test('PLANTED NEGATIVE 2: a launcher that execs node but drops stdin is caught', () => {
+test('PLANTED NEGATIVE 2: a launcher that execs node but drops stdin is caught', async () => {
   const real = makeWorld();
   const stub = makeWorld({ stubLauncher: '#!/bin/sh\nexec node "$@" </dev/null\n' });
   try {
-    const records = compareAll({ oldWorld: real, newWorld: stub });
+    const records = await compareAll({ oldWorld: real, newWorld: stub });
     const lost = records.filter((r) => r.diffs.length && ['deny', 'ask', 'rewrite', 'block'].includes(r.kind));
     assert.ok(lost.length >= 15, `dropping stdin should lose most decisions, saw ${lost.length}`);
   } finally {
@@ -732,15 +787,14 @@ for (const [ename, evalue, armed] of [['0', '0', false], ['1', '1', true]]) {
 }
 
 /** Run every gate case: ref world (ungated launcher) vs new world; same registered command. */
-function compareGate(refWorld, newWorld) {
+async function compareGate(refWorld, newWorld) {
   const reg = commandFor(seedHooks(), 'PreToolUse/loop-guard.js');
-  const out = [];
-  for (const spec of GATE_CASES) {
+  return mapPool(GATE_CASES, GOLDEN_JOBS, async (spec) => {
     const fxA = plainFx();
     const fxB = plainFx();
     try {
-      const refR = runOne(refWorld, reg.command, spec, fxA);
-      const newR = runOne(newWorld, reg.command, spec, fxB);
+      const refR = await runOne(refWorld, reg.command, spec, fxA);
+      const newR = await runOne(newWorld, reg.command, spec, fxB);
       const diffs = [];
       if (refR.stdout !== newR.stdout) diffs.push('stdout');
       if (refR.status !== newR.status || refR.signal !== newR.signal) diffs.push(`exit ${refR.status}/${refR.signal} vs ${newR.status}/${newR.signal}`);
@@ -753,18 +807,17 @@ function compareGate(refWorld, newWorld) {
         // The skip path starts no node at all: no beat. The ungated reference still beats once.
         if (seamCount(refR.files) !== 1 || seamCount(newR.files) !== 0) diffs.push(`seam beats ref=${seamCount(refR.files)} new=${seamCount(newR.files)} (want 1/0)`);
       }
-      out.push({ spec, refR, newR, diffs, kind: kindOf(refR) });
+      return { spec, refR, newR, diffs, kind: kindOf(refR) };
     } finally { rmTmp(fxA.root); rmTmp(fxB.root); }
-  }
-  return out;
+  });
 }
 
 let gateCache = null;
-function gateComparison() {
+async function gateComparison() {
   if (!gateCache) {
     const ref = makeWorld({ stubLauncher: UNGATED_LAUNCHER });
     const cur = makeWorld();
-    gateCache = { ref, cur, records: compareGate(ref, cur) };
+    gateCache = { ref, cur, records: await compareGate(ref, cur) };
     process.on('exit', () => { rmTmp(ref.base); rmTmp(cur.base); });
   }
   return gateCache;
@@ -779,8 +832,8 @@ test('gate: the reference launcher really is the real one minus the gate block',
   assert.ok(UNGATED_LAUNCHER.includes('exec "$_hn_node" "$@"') && UNGATED_LAUNCHER.includes('exec node "$@"'));
 });
 
-test('gate: pinned kinds (armed cases still deny, every unarmed case is quiet), corpus is not decayed', () => {
-  const { records } = gateComparison();
+test('gate: pinned kinds (armed cases still deny, every unarmed case is quiet), corpus is not decayed', async () => {
+  const { records } = await gateComparison();
   const bad = records.filter((r) => r.kind !== r.spec.expect).map((r) => `${r.spec.name}: expected ${r.spec.expect}, ungated gave ${r.kind}`);
   assert.deepStrictEqual(bad, []);
   const denies = records.filter((r) => r.kind === 'deny').length;
@@ -788,16 +841,16 @@ test('gate: pinned kinds (armed cases still deny, every unarmed case is quiet), 
   assert.ok(records.length >= 150, `gate corpus shrank: ${records.length}`);
 });
 
-test('gate: ungated vs gated launcher agree on stdout, exit, stderr and files for every env x payload; only the skipped seam beat differs', (t) => {
-  const { records } = gateComparison();
+test('gate: ungated vs gated launcher agree on stdout, exit, stderr and files for every env x payload; only the skipped seam beat differs', async (t) => {
+  const { records } = await gateComparison();
   const bad = records.filter((r) => r.diffs.length).map((r) => `${r.spec.name}: ${r.diffs.join(', ')}`);
   const skipped = records.filter((r) => !r.spec.armed).length;
   t.diagnostic(`gate cases=${records.length} skipped(unarmed)=${skipped} armed=${records.length - skipped}`);
   assert.deepStrictEqual(bad, []);
 });
 
-test('gate: the skip path completes on a 2 MiB payload with no EPIPE and drains stdin', () => {
-  const { records } = gateComparison();
+test('gate: the skip path completes on a 2 MiB payload with no EPIPE and drains stdin', async () => {
+  const { records } = await gateComparison();
   const big = records.filter((r) => /2 MiB/.test(r.spec.name) && !r.spec.armed);
   assert.ok(big.length >= 5);
   for (const r of big) {
@@ -806,13 +859,13 @@ test('gate: the skip path completes on a 2 MiB payload with no EPIPE and drains 
   }
 });
 
-test('PLANTED NEGATIVE 3: a gate that skips when CLAUDE_LOOP_GUARD=1 (inverted predicate) turns the gate comparison red', (t) => {
+test('PLANTED NEGATIVE 3: a gate that skips when CLAUDE_LOOP_GUARD=1 (inverted predicate) turns the gate comparison red', async (t) => {
   const inverted = LAUNCHER_SRC.replace('[ "$CLAUDE_LOOP_GUARD" != 1 ]', '[ "$CLAUDE_LOOP_GUARD" = 1 ]');
   assert.notStrictEqual(inverted, LAUNCHER_SRC);
   const ref = makeWorld({ stubLauncher: UNGATED_LAUNCHER });
   const stub = makeWorld({ stubLauncher: inverted });
   try {
-    const records = compareGate(ref, stub);
+    const records = await compareGate(ref, stub);
     const red = records.filter((r) => r.diffs.length);
     const armedDeny = records.filter((r) => r.spec.armed && r.kind === 'deny');
     const armedDenyLost = armedDeny.filter((r) => r.diffs.length);
@@ -822,13 +875,13 @@ test('PLANTED NEGATIVE 3: a gate that skips when CLAUDE_LOOP_GUARD=1 (inverted p
   } finally { rmTmp(ref.base); rmTmp(stub.base); }
 });
 
-test('PLANTED NEGATIVE 4: a gate with a looser predicate (skips only when the var is empty/unset) is caught by the beat contract', (t) => {
+test('PLANTED NEGATIVE 4: a gate with a looser predicate (skips only when the var is empty/unset) is caught by the beat contract', async (t) => {
   const loose = LAUNCHER_SRC.replace('[ "$CLAUDE_LOOP_GUARD" != 1 ]', '[ -z "$CLAUDE_LOOP_GUARD" ]');
   assert.notStrictEqual(loose, LAUNCHER_SRC);
   const ref = makeWorld({ stubLauncher: UNGATED_LAUNCHER });
   const stub = makeWorld({ stubLauncher: loose });
   try {
-    const records = compareGate(ref, stub);
+    const records = await compareGate(ref, stub);
     const red = records.filter((r) => r.diffs.length);
     const mustBeRed = records.filter((r) => !r.spec.armed && /\[(0|true|space-1|1-space|01|yes|newline-1)\]/.test(r.spec.name));
     const missed = mustBeRed.filter((r) => !r.diffs.length).map((r) => r.spec.name);
@@ -837,13 +890,13 @@ test('PLANTED NEGATIVE 4: a gate with a looser predicate (skips only when the va
   } finally { rmTmp(ref.base); rmTmp(stub.base); }
 });
 
-test('PLANTED NEGATIVE 5: a gate that skips without draining stdin (reported, see diagnostic)', (t) => {
+test('PLANTED NEGATIVE 5: a gate that skips without draining stdin (reported, see diagnostic)', async (t) => {
   const nodrain = LAUNCHER_SRC.replace('      command exec cat >/dev/null 2>&1\n', '');
   assert.notStrictEqual(nodrain, LAUNCHER_SRC);
   const ref = makeWorld({ stubLauncher: UNGATED_LAUNCHER });
   const stub = makeWorld({ stubLauncher: nodrain });
   try {
-    const records = compareGate(ref, stub);
+    const records = await compareGate(ref, stub);
     const red = records.filter((r) => r.diffs.length && !r.spec.armed && /2 MiB/.test(r.spec.name));
     t.diagnostic(`no-drain gate: ${red.length} unarmed 2 MiB cases red; EPIPE seen by the writer in ${red.filter((r) => r.diffs.some((d) => d.startsWith('spawn error'))).length}`);
   } finally { rmTmp(ref.base); rmTmp(stub.base); }
@@ -976,20 +1029,20 @@ addSg('2 MiB, literal only in the tail, plain path: quiet', 'quiet', false, `{"t
 addSg('complete guarded object then 1.5 MiB of whitespace (valid JSON inside the cap) asks', 'ask', false, `${sgRaw('Edit', '/a/settings.json', SG_BODY.Edit)}${' '.repeat(SG_CAP + SG_CAP / 2)}`);
 
 let sgOldCache = null;
-function sgRun(world, command, spec) {
+async function sgRun(world, command, spec) {
   const fx = plainFx();
-  try { return runOne(world, command, spec, fx); } finally { rmTmp(fx.root); }
+  try { return await runOne(world, command, spec, fx); } finally { rmTmp(fx.root); }
 }
-function sgCompare(newWorld) {
+async function sgCompare(newWorld) {
   const reg = commandFor(seedHooks(), SGG);
   if (!sgOldCache) {
     const oldWorld = makeWorld();
-    sgOldCache = SG_CASES.map((spec) => sgRun(oldWorld, oldForm(reg.command), spec));
+    sgOldCache = await mapPool(SG_CASES, GOLDEN_JOBS, (spec) => sgRun(oldWorld, oldForm(reg.command), spec));
     process.on('exit', () => rmTmp(oldWorld.base));
   }
-  return SG_CASES.map((spec, i) => {
+  return mapPool(SG_CASES, GOLDEN_JOBS, async (spec, i) => {
     const oldR = sgOldCache[i];
-    const newR = sgRun(newWorld, reg.command, spec);
+    const newR = await sgRun(newWorld, reg.command, spec);
     const diffs = [];
     if (oldR.stdout !== newR.stdout) diffs.push('stdout');
     if (oldR.status !== newR.status || oldR.signal !== newR.signal) diffs.push(`exit ${oldR.status}/${oldR.signal} vs ${newR.status}/${newR.signal}`);
@@ -1004,17 +1057,17 @@ function sgCompare(newWorld) {
 }
 
 let sgCur = null;
-const sgCurrent = () => {
+const sgCurrent = async () => {
   if (!sgCur) {
     const w = makeWorld();
-    sgCur = { w, records: sgCompare(w) };
+    sgCur = { w, records: await sgCompare(w) };
     process.on('exit', () => rmTmp(w.base));
   }
   return sgCur;
 };
 
-test('settings-guard gate: the OLD form pins the corpus (kind per case, one seam beat per run, exit 0, empty stderr)', () => {
-  sgCurrent();
+test('settings-guard gate: the OLD form pins the corpus (kind per case, one seam beat per run, exit 0, empty stderr)', async () => {
+  await sgCurrent();
   const bad = [];
   SG_CASES.forEach((spec, i) => {
     const r = sgOldCache[i];
@@ -1031,16 +1084,16 @@ test('settings-guard gate: the OLD form pins the corpus (kind per case, one seam
   for (const n of SG_NAMES) for (const tool of SG_TOOLS) assert.ok(SG_CASES.some((c) => c.expect === 'ask' && c.name === `${tool} of ${n} asks`));
 });
 
-test('settings-guard gate: OLD vs NEW identical stdout, exit, stderr and files; only the skipped path\'s seam beat differs', (t) => {
-  const { records } = sgCurrent();
+test('settings-guard gate: OLD vs NEW identical stdout, exit, stderr and files; only the skipped path\'s seam beat differs', async (t) => {
+  const { records } = await sgCurrent();
   const bad = records.filter((r) => r.diffs.length).map((r) => `${r.spec.name}: ${r.diffs.join(', ')}`);
   const skipped = records.filter((r) => r.spec.skips).length;
   t.diagnostic(`settings-guard cases=${records.length} ask=${records.filter((r) => r.kind === 'ask').length} quiet=${records.filter((r) => r.kind === 'quiet').length} skipped(no node)=${skipped} node-run=${records.length - skipped}`);
   assert.deepStrictEqual(bad, []);
 });
 
-test('settings-guard gate: a skipped case starts no node at all (NEW never touches the shim, OLD does); node-run cases keep node', () => {
-  const { records } = sgCurrent();
+test('settings-guard gate: a skipped case starts no node at all (NEW never touches the shim, OLD does); node-run cases keep node', async () => {
+  const { records } = await sgCurrent();
   const r = records.find((x) => x.spec.name === 'trivial Edit of an unrelated file: quiet');
   assert.ok(r.oldR.shimHits >= 1);
   assert.strictEqual(r.newR.shimHits, 0);
@@ -1049,8 +1102,8 @@ test('settings-guard gate: a skipped case starts no node at all (NEW never touch
   for (const x of records.filter((y) => y.spec.expect === 'ask')) assert.strictEqual(x.newR.stdout, x.oldR.stdout, x.spec.name);
 });
 
-test('settings-guard gate: the skip path completes on a 2 MiB payload with no EPIPE', () => {
-  const { records } = sgCurrent();
+test('settings-guard gate: the skip path completes on a 2 MiB payload with no EPIPE', async () => {
+  const { records } = await sgCurrent();
   const big = records.filter((r) => /^2 MiB Write content, unrelated/.test(r.spec.name));
   assert.strictEqual(big.length, 1);
   assert.strictEqual(big[0].newR.error, null);
@@ -1059,12 +1112,12 @@ test('settings-guard gate: the skip path completes on a 2 MiB payload with no EP
 
 const SG_LITERALS_RE = /\*'settings\.'\* \| \*'\\u002'\* \| \*'\\u006'\* \| \*'\\u007'\*\) _hn_stdin=1/;
 const sgRawText = (spec) => spec.payload();
-function sgPlanted(t, label, mutate, mustBeRed) {
+async function sgPlanted(t, label, mutate, mustBeRed) {
   const src = mutate(LAUNCHER_SRC);
   assert.notStrictEqual(src, LAUNCHER_SRC, `${label}: mutation did not apply`);
   const stub = makeWorld({ stubLauncher: src });
   try {
-    const records = sgCompare(stub);
+    const records = await sgCompare(stub);
     const red = records.filter((r) => r.diffs.length);
     const must = records.filter((r) => mustBeRed(r.spec));
     const missed = must.filter((r) => !r.diffs.length).map((r) => r.spec.name);
@@ -1074,32 +1127,32 @@ function sgPlanted(t, label, mutate, mustBeRed) {
   } finally { rmTmp(stub.base); }
 }
 
-test('PLANTED NEGATIVE 10: a plain-literal-only gate (no \\u escapes) is red on every escaped-spelling case', (t) => {
-  sgPlanted(t, 'plain-literal-only gate',
+test('PLANTED NEGATIVE 10: a plain-literal-only gate (no \\u escapes) is red on every escaped-spelling case', async (t) => {
+  await sgPlanted(t, 'plain-literal-only gate',
     (s) => s.replace(SG_LITERALS_RE, "*'settings.'*) _hn_stdin=1"),
     (spec) => spec.expect === 'ask' && !sgRawText(spec).includes('settings.'));
 });
 
-test('PLANTED NEGATIVE 11: a gate that drops stdin before node is red on every ask case', (t) => {
-  sgPlanted(t, 'dropping gate',
+test('PLANTED NEGATIVE 11: a gate that drops stdin before node is red on every ask case', async (t) => {
+  await sgPlanted(t, 'dropping gate',
     (s) => s.split('printf \'%s\' "$_hn_buf" |').join('printf \'\' |'),
     (spec) => spec.expect === 'ask');
 });
 
-test('PLANTED NEGATIVE 12: a gate keyed to `.json` is red on every ask case whose bytes lack the plain `.json`', (t) => {
-  sgPlanted(t, '.json-keyed gate',
+test('PLANTED NEGATIVE 12: a gate keyed to `.json` is red on every ask case whose bytes lack the plain `.json`', async (t) => {
+  await sgPlanted(t, '.json-keyed gate',
     (s) => s.replace(SG_LITERALS_RE, "*'.json'*) _hn_stdin=1"),
     (spec) => spec.expect === 'ask' && !sgRawText(spec).includes('.json'));
 });
 
-test('PLANTED NEGATIVE 13: a gate keyed to the single name settings.json is red on settings.local.json asks', (t) => {
-  sgPlanted(t, 'settings.json-keyed gate',
+test('PLANTED NEGATIVE 13: a gate keyed to the single name settings.json is red on settings.local.json asks', async (t) => {
+  await sgPlanted(t, 'settings.json-keyed gate',
     (s) => s.replace(SG_LITERALS_RE, "*'settings.json'* | *'\\u002'* | *'\\u006'* | *'\\u007'*) _hn_stdin=1"),
     (spec) => /settings\.local\.json asks$/.test(spec.name) && sgRawText(spec).includes('settings.local.json'));
 });
 
-test('PLANTED NEGATIVE 14: a gate that never skips cannot hide behind the seam exclusion (skip cases must see 0 beats)', (t) => {
-  sgPlanted(t, 'never-skipping gate',
+test('PLANTED NEGATIVE 14: a gate that never skips cannot hide behind the seam exclusion (skip cases must see 0 beats)', async (t) => {
+  await sgPlanted(t, 'never-skipping gate',
     (s) => s.replace(SG_LITERALS_RE, "*) _hn_stdin=1"),
     (spec) => spec.skips);
 });
@@ -1260,20 +1313,20 @@ addAf('complete x.md object then 1.5 MiB of whitespace is skipped', { runs: 0, s
 
 let afOldCache = null;
 const afRuns = (r) => (r.files[AF_LOG] || '').split('\n').filter(Boolean).length;
-function afRun(world, command, spec) {
+async function afRun(world, command, spec) {
   const fx = spec.fx();
-  try { return runOne(world, command, spec, fx); } finally { rmTmp(fx.root); }
+  try { return await runOne(world, command, spec, fx); } finally { rmTmp(fx.root); }
 }
-function afCompare(newWorld) {
+async function afCompare(newWorld) {
   const reg = commandFor(seedHooks(), AFG);
   if (!afOldCache) {
     const oldWorld = makeWorld();
-    afOldCache = AF_CASES.map((spec) => afRun(oldWorld, oldForm(reg.command), spec));
+    afOldCache = await mapPool(AF_CASES, GOLDEN_JOBS, (spec) => afRun(oldWorld, oldForm(reg.command), spec));
     process.on('exit', () => rmTmp(oldWorld.base));
   }
-  return AF_CASES.map((spec, i) => {
+  return mapPool(AF_CASES, GOLDEN_JOBS, async (spec, i) => {
     const oldR = afOldCache[i];
-    const newR = afRun(newWorld, reg.command, spec);
+    const newR = await afRun(newWorld, reg.command, spec);
     const diffs = [];
     if (oldR.stdout !== newR.stdout) diffs.push('stdout');
     if (oldR.status !== newR.status || oldR.signal !== newR.signal) diffs.push(`exit ${oldR.status}/${oldR.signal} vs ${newR.status}/${newR.signal}`);
@@ -1285,17 +1338,17 @@ function afCompare(newWorld) {
 }
 
 let afCur = null;
-const afCurrent = () => {
+const afCurrent = async () => {
   if (!afCur) {
     const w = makeWorld({ countNode: true });
-    afCur = { w, records: afCompare(w) };
+    afCur = { w, records: await afCompare(w) };
     process.on('exit', () => rmTmp(w.base));
   }
   return afCur;
 };
 
-test('auto-format gate: the OLD form pins the corpus (formatter runs per case, quiet, exit 0, stderr only where declared)', () => {
-  afCurrent();
+test('auto-format gate: the OLD form pins the corpus (formatter runs per case, quiet, exit 0, stderr only where declared)', async () => {
+  await afCurrent();
   const bad = [];
   AF_CASES.forEach((spec, i) => {
     const r = afOldCache[i];
@@ -1318,16 +1371,16 @@ test('auto-format gate: the OLD form pins the corpus (formatter runs per case, q
   assert.strictEqual(alt.files['alt-ran'], 'ran');
 });
 
-test('auto-format gate: OLD vs NEW identical stdout, exit, stderr and files (formatter calls included) for every case', (t) => {
-  const { records } = afCurrent();
+test('auto-format gate: OLD vs NEW identical stdout, exit, stderr and files (formatter calls included) for every case', async (t) => {
+  const { records } = await afCurrent();
   const bad = records.filter((r) => r.diffs.length).map((r) => `${r.spec.name}: ${r.diffs.join(', ')}`);
   const skipped = records.filter((r) => r.skipped).length;
   t.diagnostic(`auto-format cases=${records.length} formatter-runs=${records.filter((r) => r.spec.runs).length} skipped(no node)=${skipped} node-run=${records.length - skipped}`);
   assert.deepStrictEqual(bad, []);
 });
 
-test('auto-format gate: a declared-skip case starts no node (OLD does, through the shim); every other case starts exactly one, direct', () => {
-  const { records } = afCurrent();
+test('auto-format gate: a declared-skip case starts no node (OLD does, through the shim); every other case starts exactly one, direct', async () => {
+  const { records } = await afCurrent();
   const bad = [];
   for (const r of records) {
     if (!(r.oldR.shimHits >= 1)) bad.push(`${r.spec.name}: OLD shimHits ${r.oldR.shimHits}`);
@@ -1338,20 +1391,20 @@ test('auto-format gate: a declared-skip case starts no node (OLD does, through t
   assert.deepStrictEqual(bad, []);
 });
 
-test('auto-format gate: the skip path completes on 2 MiB and 1.5 MiB-of-whitespace payloads with no EPIPE', () => {
-  const { records } = afCurrent();
+test('auto-format gate: the skip path completes on 2 MiB and 1.5 MiB-of-whitespace payloads with no EPIPE', async () => {
+  const { records } = await afCurrent();
   const big = records.filter((r) => r.spec.skips && /^(2 MiB Write of x\.md|complete x\.md object then 1\.5 MiB)/.test(r.spec.name));
   assert.strictEqual(big.length, 2);
   for (const r of big) { assert.strictEqual(r.newR.error, null); assert.strictEqual(r.newR.status, 0); assert.strictEqual(r.newR.nodeHits, 0); }
 });
 
 const AF_PATS_RE = /\*'\.js"'\* \| \*'\.jsx"'\* \| \*'\.ts"'\* \| \*'\.tsx"'\* \| \*'\\u002'\* \| \*'\\u006'\* \| \*'\\u007'\*\) _hn_stdin=1/;
-function afPlanted(t, label, mutate, mustBeRed) {
+async function afPlanted(t, label, mutate, mustBeRed) {
   const src = mutate(LAUNCHER_SRC);
   assert.notStrictEqual(src, LAUNCHER_SRC, `${label}: mutation did not apply`);
   const stub = makeWorld({ stubLauncher: src, countNode: true });
   try {
-    const records = afCompare(stub);
+    const records = await afCompare(stub);
     const red = records.filter((r) => r.diffs.length);
     const must = records.filter((r) => mustBeRed(r.spec));
     const missed = must.filter((r) => !r.diffs.length).map((r) => r.spec.name);
@@ -1362,8 +1415,8 @@ function afPlanted(t, label, mutate, mustBeRed) {
   } finally { rmTmp(stub.base); }
 }
 
-test('PLANTED NEGATIVE 15: a gate keyed to `.js` without the quote never skips (transcript_path holds .js): it is green, and its skip rate is 0', (t) => {
-  const { records, red, skipsDeclared } = afPlanted(t, 'bare-.js gate',
+test('PLANTED NEGATIVE 15: a gate keyed to `.js` without the quote never skips (transcript_path holds .js): it is green, and its skip rate is 0', async (t) => {
+  const { records, red, skipsDeclared } = await afPlanted(t, 'bare-.js gate',
     (s) => s.replace(AF_PATS_RE, "*'.js'* | *'.ts'*) _hn_stdin=1"), () => false);
   assert.deepStrictEqual(red.map((r) => r.spec.name), [], 'a never-skipping gate cannot differ from OLD on output');
   // Payloads of the real shape (transcript_path .jsonl present) never skip under it; only the hand-made bare ones do.
@@ -1373,40 +1426,41 @@ test('PLANTED NEGATIVE 15: a gate keyed to `.js` without the quote never skips (
   assert.strictEqual(realShape.filter((r) => r.skipped).length, 0);
   t.diagnostic(`bare-.js gate skip rate on real-shape declared-skip payloads: 0/${realShape.length}`);
   // The real gate, for contrast: every declared-skip case skips.
-  assert.strictEqual(afCurrent().records.filter((r) => r.spec.skips && r.skipped).length, afCurrent().records.filter((r) => r.spec.skips).length);
+  const curRecs = (await afCurrent()).records;
+  assert.strictEqual(curRecs.filter((r) => r.spec.skips && r.skipped).length, curRecs.filter((r) => r.spec.skips).length);
   assert.ok(records.length > 150);
 });
 
-test('PLANTED NEGATIVE 16: a gate keyed to the quoted endings without the escape prefixes is red on every escaped-spelling formatter case', (t) => {
-  const { must } = afPlanted(t, 'no-escape-prefix gate',
+test('PLANTED NEGATIVE 16: a gate keyed to the quoted endings without the escape prefixes is red on every escaped-spelling formatter case', async (t) => {
+  const { must } = await afPlanted(t, 'no-escape-prefix gate',
     (s) => s.replace(AF_PATS_RE, "*'.js\"'* | *'.jsx\"'* | *'.ts\"'* | *'.tsx\"'*) _hn_stdin=1"),
     (spec) => spec.escaped && spec.runs > 0);
   assert.ok(must.length >= 28);
 });
 
-test('PLANTED NEGATIVE 17: a gate that drops stdin before node is red on every formatter case', (t) => {
-  const { must } = afPlanted(t, 'dropping gate',
+test('PLANTED NEGATIVE 17: a gate that drops stdin before node is red on every formatter case', async (t) => {
+  const { must } = await afPlanted(t, 'dropping gate',
     (s) => s.split('printf \'%s\' "$_hn_buf" |').join('printf \'\' |'),
     (spec) => spec.runs > 0 && !spec.gateOff);
   assert.ok(must.length >= 60);
 });
 
-test('PLANTED NEGATIVE 18: a gate that truncates stdin before node is red on every formatter case', (t) => {
-  afPlanted(t, 'truncating gate',
+test('PLANTED NEGATIVE 18: a gate that truncates stdin before node is red on every formatter case', async (t) => {
+  await afPlanted(t, 'truncating gate',
     (s) => s.split('printf \'%s\' "$_hn_buf" |').join('printf \'%.40s\' "$_hn_buf" |'),
     (spec) => spec.runs > 0 && !spec.gateOff);
 });
 
-test('PLANTED NEGATIVE 19: a gate that ignores CLAUDE_PLUGIN_ROOT is red where a different script, or no script, sits behind the root', (t) => {
-  const { must } = afPlanted(t, 'plugin-root-blind gate',
+test('PLANTED NEGATIVE 19: a gate that ignores CLAUDE_PLUGIN_ROOT is red where a different script, or no script, sits behind the root', async (t) => {
+  const { must } = await afPlanted(t, 'plugin-root-blind gate',
     (s) => s.replace(' && [ -z "$CLAUDE_PLUGIN_ROOT" ]', ''),
     (spec) => /^plugin root set to a dir (without the script: x\.md|with a different script: x\.md)/.test(spec.name));
   assert.strictEqual(must.length, 2);
 });
 
-test('PLANTED NEGATIVE 20: dropping the script-exists check is red nowhere in the registered configuration (the script always exists there; reported)', (t) => {
+test('PLANTED NEGATIVE 20: dropping the script-exists check is red nowhere in the registered configuration (the script always exists there; reported)', async (t) => {
   // The -f/-r guard only matters when run-with-flags.js has no sibling script: outside the registered configuration.
-  const { red } = afPlanted(t, 'no-script-check gate',
+  const { red } = await afPlanted(t, 'no-script-check gate',
     (s) => s.replace(' && [ -f "${1%/*}/PostToolUse/auto-format.js" ] && [ -r "${1%/*}/PostToolUse/auto-format.js" ]', ''), () => false);
   assert.deepStrictEqual(red.map((r) => r.spec.name), []);
 });
@@ -1437,20 +1491,20 @@ const bgEscapeAll = (s, up = false) => s.split('').map(up ? bgUniUp : bgUni).joi
 function bashGateSection({ hook, label, cases }) {
   const full = cases.map((c) => ({ ...c, env: c.env || {}, hook, raw: c.payload, payload: () => c.payload }));
   const reg = () => gateCommandFor(seedHooks(), hook);
-  const one = (world, command, spec) => {
+  const one = async (world, command, spec) => {
     const fx = plainFx();
-    try { return runOne(world, command, spec, fx); } finally { rmTmp(fx.root); }
+    try { return await runOne(world, command, spec, fx); } finally { rmTmp(fx.root); }
   };
   let oldCache = null;
-  function compare(newWorld) {
+  async function compare(newWorld) {
     if (!oldCache) {
       const oldWorld = makeWorld();
-      oldCache = full.map((spec) => one(oldWorld, oldForm(reg().command), spec));
+      oldCache = await mapPool(full, GOLDEN_JOBS, (spec) => one(oldWorld, oldForm(reg().command), spec));
       process.on('exit', () => rmTmp(oldWorld.base));
     }
-    return full.map((spec, i) => {
+    return mapPool(full, GOLDEN_JOBS, async (spec, i) => {
       const oldR = oldCache[i];
-      const newR = one(newWorld, reg().command, spec);
+      const newR = await one(newWorld, reg().command, spec);
       const diffs = [];
       if (oldR.stdout !== newR.stdout) diffs.push('stdout');
       if (oldR.status !== newR.status || oldR.signal !== newR.signal) diffs.push(`exit ${oldR.status}/${oldR.signal} vs ${newR.status}/${newR.signal}`);
@@ -1464,21 +1518,21 @@ function bashGateSection({ hook, label, cases }) {
     });
   }
   let cur = null;
-  const current = () => {
+  const current = async () => {
     if (!cur) {
       const w = makeWorld();
-      cur = { w, records: compare(w) };
+      cur = { w, records: await compare(w) };
       process.on('exit', () => rmTmp(w.base));
     }
     return cur;
   };
   /** Mutate the launcher, rerun the whole corpus against it, and require every case in `mustBeRed` to differ. */
-  function planted(t, name, mutate, mustBeRed, minMust = 1) {
+  async function planted(t, name, mutate, mustBeRed, minMust = 1) {
     const src = mutate(LAUNCHER_SRC);
     assert.notStrictEqual(src, LAUNCHER_SRC, `${name}: mutation did not apply`);
     const stub = makeWorld({ stubLauncher: src });
     try {
-      const records = compare(stub);
+      const records = await compare(stub);
       const red = records.filter((r) => r.diffs.length);
       const must = records.filter((r) => mustBeRed(r.spec));
       const missed = must.filter((r) => !r.diffs.length).map((r) => r.spec.name);
@@ -1488,15 +1542,15 @@ function bashGateSection({ hook, label, cases }) {
       return { red, must };
     } finally { rmTmp(stub.base); }
   }
-  return { label, cases: full, compare, current, planted, oldRuns: () => { current(); return oldCache; } };
+  return { label, cases: full, compare, current, planted, oldRuns: async () => { await current(); return oldCache; } };
 }
 
 /** Assertions every gate section shares. */
 function bashGateTests(sec, { minCases, minDecisive, minSkips, decisive }) {
   const L = sec.label;
-  test(`${L} gate: the OLD form pins the corpus (kind per case, one seam beat per run, exit 0, empty stderr)`, () => {
-    sec.current();
-    const runs = sec.oldRuns();
+  test(`${L} gate: the OLD form pins the corpus (kind per case, one seam beat per run, exit 0, empty stderr)`, async () => {
+    await sec.current();
+    const runs = await sec.oldRuns();
     const bad = [];
     sec.cases.forEach((spec, i) => {
       const r = runs[i];
@@ -1512,8 +1566,8 @@ function bashGateTests(sec, { minCases, minDecisive, minSkips, decisive }) {
     assert.strictEqual(new Set(names).size, names.length, `${L} case names are unique`);
   });
 
-  test(`${L} gate: OLD vs NEW identical stdout, exit, stderr and files; only the skipped path's seam beat differs`, (t) => {
-    const { records } = sec.current();
+  test(`${L} gate: OLD vs NEW identical stdout, exit, stderr and files; only the skipped path's seam beat differs`, async (t) => {
+    const { records } = await sec.current();
     const bad = records.filter((r) => r.diffs.length).map((r) => `${r.spec.name}: ${r.diffs.join(', ')}`);
     const kinds = {};
     for (const r of records) kinds[r.kind] = (kinds[r.kind] || 0) + 1;
@@ -1522,8 +1576,8 @@ function bashGateTests(sec, { minCases, minDecisive, minSkips, decisive }) {
     assert.deepStrictEqual(bad, []);
   });
 
-  test(`${L} gate: a skipped case starts no node at all (NEW never touches the shim, OLD does); decisive cases keep their answer`, () => {
-    const { records } = sec.current();
+  test(`${L} gate: a skipped case starts no node at all (NEW never touches the shim, OLD does); decisive cases keep their answer`, async () => {
+    const { records } = await sec.current();
     for (const x of records.filter((y) => y.spec.skips)) {
       assert.ok(x.oldR.shimHits >= 1, x.spec.name);
       assert.strictEqual(x.newR.shimHits, 0, x.spec.name);
@@ -1531,8 +1585,8 @@ function bashGateTests(sec, { minCases, minDecisive, minSkips, decisive }) {
     for (const x of records.filter((y) => decisive.has(y.spec.expect))) assert.strictEqual(x.newR.stdout, x.oldR.stdout, x.spec.name);
   });
 
-  test(`${L} gate: the skip path completes on a 2 MiB payload with no EPIPE`, () => {
-    const { records } = sec.current();
+  test(`${L} gate: the skip path completes on a 2 MiB payload with no EPIPE`, async () => {
+    const { records } = await sec.current();
     const big = records.filter((r) => /^2 MiB command, no trigger/.test(r.spec.name));
     assert.strictEqual(big.length, 1);
     assert.strictEqual(big[0].newR.error, null);
@@ -1684,38 +1738,38 @@ test('runner-guard gate: the launcher carries exactly the four expected patterns
 });
 
 RG_PATS.forEach((pat, idx) => {
-  test(`PLANTED NEGATIVE RG-${idx + 1}: dropping the pattern ${pat} is red on every case that only that pattern lets through`, (t) => {
+  test(`PLANTED NEGATIVE RG-${idx + 1}: dropping the pattern ${pat} is red on every case that only that pattern lets through`, async (t) => {
     const rest = RG_PATS.filter((p) => p !== pat);
-    rgSec.planted(t, `without ${pat}`, rgMutate(rest),
+    await rgSec.planted(t, `without ${pat}`, rgMutate(rest),
       (spec) => spec.expect !== 'quiet' && rgPatHit(pat, spec.raw) && !rest.some((p) => rgPatHit(p, spec.raw)), 1);
   });
 });
 
-test('PLANTED NEGATIVE RG-5: a gate with the plain literals only (no \\u escape prefixes) is red on every escaped-spelling case', (t) => {
-  rgSec.planted(t, 'no escape prefixes', rgMutate(RG_PATS.slice(0, 2)),
+test('PLANTED NEGATIVE RG-5: a gate with the plain literals only (no \\u escape prefixes) is red on every escaped-spelling case', async (t) => {
+  await rgSec.planted(t, 'no escape prefixes', rgMutate(RG_PATS.slice(0, 2)),
     (spec) => spec.expect !== 'quiet' && !rgPatHit(RG_PATS[0], spec.raw) && !rgPatHit(RG_PATS[1], spec.raw), 15);
 });
 
-test('PLANTED NEGATIVE RG-6: a gate that drops stdin before node is red on every decisive case', (t) => {
-  rgSec.planted(t, 'dropping gate', (s) => s.split('printf \'%s\' "$_hn_buf" |').join('printf \'\' |'),
+test('PLANTED NEGATIVE RG-6: a gate that drops stdin before node is red on every decisive case', async (t) => {
+  await rgSec.planted(t, 'dropping gate', (s) => s.split('printf \'%s\' "$_hn_buf" |').join('printf \'\' |'),
     (spec) => BG_DECISIVE.has(spec.expect) && !spec.skips, 70);
 });
 
-test('PLANTED NEGATIVE RG-10: a gate that truncates stdin to 40 bytes before node is red on every decisive case', (t) => {
-  rgSec.planted(t, 'truncating gate', (s) => s.split('printf \'%s\' "$_hn_buf" |').join('printf \'%.40s\' "$_hn_buf" |'),
+test('PLANTED NEGATIVE RG-10: a gate that truncates stdin to 40 bytes before node is red on every decisive case', async (t) => {
+  await rgSec.planted(t, 'truncating gate', (s) => s.split('printf \'%s\' "$_hn_buf" |').join('printf \'%.40s\' "$_hn_buf" |'),
     (spec) => BG_DECISIVE.has(spec.expect) && !spec.skips, 70);
 });
 
-test('PLANTED NEGATIVE RG-7: a gate that never skips cannot hide behind the seam exclusion (skip cases must see 0 beats)', (t) => {
-  rgSec.planted(t, 'never-skipping gate', rgMutate(['*']), (spec) => spec.skips, 25);
+test('PLANTED NEGATIVE RG-7: a gate that never skips cannot hide behind the seam exclusion (skip cases must see 0 beats)', async (t) => {
+  await rgSec.planted(t, 'never-skipping gate', rgMutate(['*']), (spec) => spec.skips, 25);
 });
 
-test('PLANTED NEGATIVE RG-8: a gate that skips everything is red on every decisive case', (t) => {
-  rgSec.planted(t, 'always-skipping gate', rgMutate(["*'__never__'*"]), (spec) => BG_DECISIVE.has(spec.expect), 70);
+test('PLANTED NEGATIVE RG-8: a gate that skips everything is red on every decisive case', async (t) => {
+  await rgSec.planted(t, 'always-skipping gate', rgMutate(["*'__never__'*"]), (spec) => BG_DECISIVE.has(spec.expect), 70);
 });
 
-test('PLANTED NEGATIVE RG-9: a gate that tests only `systemctl` and `kill` after a space is red on `/usr/bin/kill` and `;kill` spellings', (t) => {
-  rgSec.planted(t, 'space-prefixed gate', rgMutate(["*' kill'*", "*' systemctl'*", ...RG_PATS.slice(2)]),
+test('PLANTED NEGATIVE RG-9: a gate that tests only `systemctl` and `kill` after a space is red on `/usr/bin/kill` and `;kill` spellings', async (t) => {
+  await rgSec.planted(t, 'space-prefixed gate', rgMutate(["*' kill'*", "*' systemctl'*", ...RG_PATS.slice(2)]),
     (spec) => spec.expect !== 'quiet' && (spec.raw.includes('kill') || spec.raw.includes('systemctl')) && !spec.raw.includes(' kill') && !spec.raw.includes(' systemctl') && !RG_PATS.slice(2).some((p) => rgPatHit(p, spec.raw)), 1);
 });
 
@@ -1823,33 +1877,33 @@ test('peer-loop-guard gate: the launcher carries exactly the six expected patter
 });
 
 PLG_PATS.forEach((pat, idx) => {
-  test(`PLANTED NEGATIVE PLG-${idx + 1}: dropping the pattern ${pat} is red on every case that only that pattern lets through`, (t) => {
+  test(`PLANTED NEGATIVE PLG-${idx + 1}: dropping the pattern ${pat} is red on every case that only that pattern lets through`, async (t) => {
     const rest = PLG_PATS.filter((p) => p !== pat);
-    plgSec.planted(t, `without ${pat}`, plgMutate(rest),
+    await plgSec.planted(t, `without ${pat}`, plgMutate(rest),
       (spec) => spec.expect !== 'quiet' && plgPatHit(pat, spec.raw) && !rest.some((p) => plgPatHit(p, spec.raw)), 1);
   });
 });
 
-test('PLANTED NEGATIVE PLG-7: a gate with the plain literals only (no \\u escape prefixes) is red on every escaped-spelling case', (t) => {
-  plgSec.planted(t, 'no escape prefixes', plgMutate(PLG_PATS.slice(0, 2)),
+test('PLANTED NEGATIVE PLG-7: a gate with the plain literals only (no \\u escape prefixes) is red on every escaped-spelling case', async (t) => {
+  await plgSec.planted(t, 'no escape prefixes', plgMutate(PLG_PATS.slice(0, 2)),
     (spec) => spec.expect !== 'quiet' && !plgPatHit(PLG_PATS[0], spec.raw) && !plgPatHit(PLG_PATS[1], spec.raw), 10);
 });
 
-test('PLANTED NEGATIVE PLG-8: a gate that drops stdin before node is red on every decisive case', (t) => {
-  plgSec.planted(t, 'dropping gate', (s) => s.split('printf \'%s\' "$_hn_buf" |').join('printf \'\' |'),
+test('PLANTED NEGATIVE PLG-8: a gate that drops stdin before node is red on every decisive case', async (t) => {
+  await plgSec.planted(t, 'dropping gate', (s) => s.split('printf \'%s\' "$_hn_buf" |').join('printf \'\' |'),
     (spec) => BG_DECISIVE.has(spec.expect) && !spec.skips, 40);
 });
 
-test('PLANTED NEGATIVE PLG-9: a gate that never skips cannot hide behind the seam exclusion (skip cases must see 0 beats)', (t) => {
-  plgSec.planted(t, 'never-skipping gate', plgMutate(['*']), (spec) => spec.skips, 30);
+test('PLANTED NEGATIVE PLG-9: a gate that never skips cannot hide behind the seam exclusion (skip cases must see 0 beats)', async (t) => {
+  await plgSec.planted(t, 'never-skipping gate', plgMutate(['*']), (spec) => spec.skips, 30);
 });
 
-test('PLANTED NEGATIVE PLG-10: a gate that skips everything is red on every decisive case', (t) => {
-  plgSec.planted(t, 'always-skipping gate', plgMutate(["*'__never__'*"]), (spec) => BG_DECISIVE.has(spec.expect), 40);
+test('PLANTED NEGATIVE PLG-10: a gate that skips everything is red on every decisive case', async (t) => {
+  await plgSec.planted(t, 'always-skipping gate', plgMutate(["*'__never__'*"]), (spec) => BG_DECISIVE.has(spec.expect), 40);
 });
 
-test('PLANTED NEGATIVE PLG-11: a gate that tests `hov send` (one space) instead of `send` is red on the quoted, tab and double-space spellings', (t) => {
-  plgSec.planted(t, 'hov-space gate', plgMutate(["*'hov send'*", ...PLG_PATS.slice(1)]),
+test('PLANTED NEGATIVE PLG-11: a gate that tests `hov send` (one space) instead of `send` is red on the quoted, tab and double-space spellings', async (t) => {
+  await plgSec.planted(t, 'hov-space gate', plgMutate(["*'hov send'*", ...PLG_PATS.slice(1)]),
     (spec) => spec.expect !== 'quiet' && spec.raw.includes('send') && !spec.raw.includes('hov send') && !PLG_PATS.slice(1).some((p) => plgPatHit(p, spec.raw)), 3);
 });
 
@@ -1952,33 +2006,33 @@ test('pgrep-self-match-guard gate: the launcher carries exactly the five expecte
 });
 
 PSG_PATS.forEach((pat, idx) => {
-  test(`PLANTED NEGATIVE PSG-${idx + 1}: dropping the pattern ${pat} is red on every case that only that pattern lets through`, (t) => {
+  test(`PLANTED NEGATIVE PSG-${idx + 1}: dropping the pattern ${pat} is red on every case that only that pattern lets through`, async (t) => {
     const rest = PSG_PATS.filter((p) => p !== pat);
-    psgSec.planted(t, `without ${pat}`, psgMutate(rest),
+    await psgSec.planted(t, `without ${pat}`, psgMutate(rest),
       (spec) => spec.expect !== 'quiet' && psgPatHit(pat, spec.raw) && !rest.some((p) => psgPatHit(p, spec.raw)), 1);
   });
 });
 
-test('PLANTED NEGATIVE PSG-6: a gate with the plain literals only (no \\u escape prefixes) is red on every escaped-spelling case', (t) => {
-  psgSec.planted(t, 'no escape prefixes', psgMutate(PSG_PATS.slice(0, 3)),
+test('PLANTED NEGATIVE PSG-6: a gate with the plain literals only (no \\u escape prefixes) is red on every escaped-spelling case', async (t) => {
+  await psgSec.planted(t, 'no escape prefixes', psgMutate(PSG_PATS.slice(0, 3)),
     (spec) => spec.expect !== 'quiet' && !PSG_PATS.slice(0, 3).some((p) => psgPatHit(p, spec.raw)), 15);
 });
 
-test('PLANTED NEGATIVE PSG-7: a gate that drops stdin before node is red on every decisive case', (t) => {
-  psgSec.planted(t, 'dropping gate', (s) => s.split('printf \'%s\' "$_hn_buf" |').join('printf \'\' |'),
+test('PLANTED NEGATIVE PSG-7: a gate that drops stdin before node is red on every decisive case', async (t) => {
+  await psgSec.planted(t, 'dropping gate', (s) => s.split('printf \'%s\' "$_hn_buf" |').join('printf \'\' |'),
     (spec) => BG_DECISIVE.has(spec.expect) && !spec.skips, 60);
 });
 
-test('PLANTED NEGATIVE PSG-8: a gate that never skips cannot hide behind the seam exclusion (skip cases must see 0 beats)', (t) => {
-  psgSec.planted(t, 'never-skipping gate', psgMutate(['*']), (spec) => spec.skips, 30);
+test('PLANTED NEGATIVE PSG-8: a gate that never skips cannot hide behind the seam exclusion (skip cases must see 0 beats)', async (t) => {
+  await psgSec.planted(t, 'never-skipping gate', psgMutate(['*']), (spec) => spec.skips, 30);
 });
 
-test('PLANTED NEGATIVE PSG-9: a gate that skips everything is red on every decisive case', (t) => {
-  psgSec.planted(t, 'always-skipping gate', psgMutate(["*'__never__'*"]), (spec) => BG_DECISIVE.has(spec.expect), 60);
+test('PLANTED NEGATIVE PSG-9: a gate that skips everything is red on every decisive case', async (t) => {
+  await psgSec.planted(t, 'always-skipping gate', psgMutate(["*'__never__'*"]), (spec) => BG_DECISIVE.has(spec.expect), 60);
 });
 
-test('PLANTED NEGATIVE PSG-10: a gate that tests `pgrep -f` instead of `pgrep` is red on the -i/-a/-c/-x spellings', (t) => {
-  psgSec.planted(t, 'pgrep-dash-f gate', psgMutate(["*'pgrep -f'*", ...PSG_PATS.slice(1)]),
+test('PLANTED NEGATIVE PSG-10: a gate that tests `pgrep -f` instead of `pgrep` is red on the -i/-a/-c/-x spellings', async (t) => {
+  await psgSec.planted(t, 'pgrep-dash-f gate', psgMutate(["*'pgrep -f'*", ...PSG_PATS.slice(1)]),
     (spec) => spec.expect !== 'quiet' && spec.raw.includes('pgrep') && !spec.raw.includes('pgrep -f') && !PSG_PATS.slice(1).some((p) => psgPatHit(p, spec.raw)), 4);
 });
 
@@ -2007,31 +2061,29 @@ const FO_CASES = [
 ];
 
 /** mode 'closed': fd 0 closed, full PATH minus the shim. mode 'node-only': PATH is the counting node's dir alone. */
-function foCompare(mode) {
+async function foCompare(mode) {
   const hooks = seedHooks();
   const w = makeWorld({ countNode: true });
   // No shim dir on PATH in either mode, so OLD and NEW both start the counting wrapper.
   const world = { ...w, path: mode === 'node-only' ? w.real : `${w.real}:${process.env.PATH || ''}` };
   const wrap = (cmd) => (mode === 'closed' ? `exec <&-; ${cmd}` : cmd);
-  const out = [];
   try {
-    for (const c of FO_CASES) {
+    return await mapPool(FO_CASES, GOLDEN_JOBS, async (c) => {
       const reg = gateCommandFor(hooks, c.key);
       const spec = { hook: c.key, env: c.env || {}, payload: mode === 'closed' ? () => '' : c.payload };
       const fxOld = plainFx();
       const fxNew = plainFx();
       try {
-        const oldR = runOne(world, wrap(oldForm(reg.command)), spec, fxOld);
-        const newR = runOne(world, wrap(reg.command), spec, fxNew);
+        const oldR = await runOne(world, wrap(oldForm(reg.command)), spec, fxOld);
+        const newR = await runOne(world, wrap(reg.command), spec, fxNew);
         const diffs = [];
         for (const k of ['stdout', 'status', 'signal', 'error', 'stderr']) if (oldR[k] !== newR[k]) diffs.push(`${k}: ${JSON.stringify(oldR[k])} vs ${JSON.stringify(newR[k])}`);
         if (JSON.stringify(oldR.files) !== JSON.stringify(newR.files)) diffs.push(`files: ${JSON.stringify(Object.keys(oldR.files))} vs ${JSON.stringify(Object.keys(newR.files))}`);
         if (oldR.nodeHits !== 1 || newR.nodeHits !== 1) diffs.push(`node starts old=${oldR.nodeHits} new=${newR.nodeHits} (want 1/1)`);
-        out.push({ c, oldR, newR, diffs, kind: kindOf(oldR) });
+        return { c, oldR, newR, diffs, kind: kindOf(oldR) };
       } finally { rmTmp(fxOld.root); rmTmp(fxNew.root); }
-    }
+    });
   } finally { rmTmp(w.base); }
-  return out;
 }
 
 test('fail open: every gated registration has a case here, and nothing else does', () => {
@@ -2040,14 +2092,14 @@ test('fail open: every gated registration has a case here, and nothing else does
   for (const k of gated) gateCommandFor(seedHooks(), k);
 });
 
-test('fail open: with fd 0 closed every gated registration answers as its OLD form, node starting once in both', (t) => {
-  const records = foCompare('closed');
+test('fail open: with fd 0 closed every gated registration answers as its OLD form, node starting once in both', async (t) => {
+  const records = await foCompare('closed');
   assert.deepStrictEqual(records.filter((r) => r.diffs.length).map((r) => `${r.c.name}: ${r.diffs.join('; ')}`), []);
   t.diagnostic(`closed stdin: ${records.length} cases, kinds ${JSON.stringify(records.map((r) => r.kind))}`);
 });
 
-test('fail open: with node but no tr or cat on PATH every gated registration answers as its OLD form, decisions kept', (t) => {
-  const records = foCompare('node-only');
+test('fail open: with node but no tr or cat on PATH every gated registration answers as its OLD form, decisions kept', async (t) => {
+  const records = await foCompare('node-only');
   assert.deepStrictEqual(records.filter((r) => r.diffs.length).map((r) => `${r.c.name}: ${r.diffs.join('; ')}`), []);
   const pinned = records.filter((r) => r.c.nodeOnly && r.kind !== r.c.nodeOnly).map((r) => `${r.c.name}: expected ${r.c.nodeOnly}, OLD gave ${r.kind} (${r.oldR.stdout.slice(0, 120)} | ${r.oldR.stderr.slice(0, 120)})`);
   assert.deepStrictEqual(pinned, []);
