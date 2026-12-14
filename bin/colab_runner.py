@@ -24,6 +24,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -40,6 +41,18 @@ from pathlib import Path
 from typing import Any
 
 UTC = timezone.utc  # noqa: UP017  # Python 3.9 compatibility
+
+
+def _load_colab_storage():
+    mod_path = Path(__file__).resolve().parent / "colab_storage.py"
+    spec = importlib.util.spec_from_file_location("compute_pool_colab_storage", mod_path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["compute_pool_colab_storage"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+colab_storage = _load_colab_storage()
 
 DEFAULT_ADC_PATH = Path.home() / ".config/gcloud-colab/application_default_credentials.json"
 DEFAULT_LOG_BYTES = 64 * 1024
@@ -824,7 +837,12 @@ def stage_inputs_tar(input_paths: list[str], transfer_limit: int) -> tuple[bytes
     return data, hashes
 
 
-def submit_job(venue: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+def submit_job(
+    venue: dict[str, Any],
+    spec: dict[str, Any],
+    *,
+    storage: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Bind a bounded Colab job idempotently by `--key`, then run inline or detached."""
     key = spec.get("key") or uuid.uuid4().hex
     if not JOB_ID_RE.fullmatch(key):
@@ -850,6 +868,67 @@ def submit_job(venue: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
     if len({b.casefold() for b in both}) != len(both):
         raise ColabRefused("input and output names must be distinct, including case")
 
+    # Resolve streaming datasets & checkpoint metadata (no signed URLs persisted in bindings).
+    dataset_specs = list(spec.get("datasets") or [])
+    checkpoint_id = spec.get("checkpoint_id")
+    checkpoint_gen = spec.get("checkpoint_gen")
+    if checkpoint_gen and not checkpoint_id:
+        raise ColabRefused("--checkpoint-gen requires --checkpoint-id")
+    if (dataset_specs or checkpoint_id) and not storage:
+        raise ColabRefused(
+            "streaming --dataset / --checkpoint-id requires top-level 'storage' config in compute-pool.json"
+        )
+
+    resolved_datasets: list[dict[str, Any]] = []
+    seen_ds: dict[str, str] = {}
+    for raw_ds in dataset_specs:
+        try:
+            mf = colab_storage.resolve_dataset_spec(storage, str(raw_ds))
+        except colab_storage.StorageRefused as exc:
+            raise ColabRefused(str(exc)) from exc
+        except colab_storage.StorageError as exc:
+            raise ColabError(str(exc)) from exc
+        dname = mf["name"]
+        if dname in seen_ds:
+            if seen_ds[dname] != mf["digest"]:
+                raise ColabRefused(f"conflicting duplicate --dataset {dname!r}")
+            continue
+        seen_ds[dname] = mf["digest"]
+        resolved_datasets.append({
+            "name": dname,
+            "digest": mf["digest"],
+            "size_bytes": int(mf["size_bytes"]),
+            "format": mf.get("format") or "tar",
+            "object_path": mf["object_path"],
+        })
+
+    checkpoint_meta: dict[str, Any] | None = None
+    if checkpoint_id:
+        try:
+            clean_cid = colab_storage.validate_name(str(checkpoint_id), "checkpoint id")
+            if checkpoint_gen is not None and not colab_storage.GEN_RE.fullmatch(str(checkpoint_gen)):
+                raise colab_storage.StorageRefused(f"invalid --checkpoint-gen {checkpoint_gen!r}")
+            existing_mf = colab_storage.checkpoint_show(storage, clean_cid)
+            restore_entry = None
+            if existing_mf is not None:
+                restore_entry = colab_storage._select_generation(existing_mf, checkpoint_gen)
+            elif checkpoint_gen is not None:
+                raise colab_storage.StorageRefused(
+                    f"checkpoint {clean_cid!r} does not exist yet; cannot pin --checkpoint-gen {checkpoint_gen!r}"
+                )
+        except colab_storage.StorageRefused as exc:
+            raise ColabRefused(str(exc)) from exc
+        except colab_storage.StorageError as exc:
+            raise ColabError(str(exc)) from exc
+        checkpoint_meta = {
+            "checkpoint_id": clean_cid,
+            "requested_gen": str(checkpoint_gen) if checkpoint_gen is not None else None,
+            "restore_generation": restore_entry["generation"] if restore_entry else None,
+            "restore_sha256": restore_entry["sha256"] if restore_entry else None,
+            "restore_size_bytes": int(restore_entry["size_bytes"]) if restore_entry else None,
+            "restore_object_path": restore_entry["object_path"] if restore_entry else None,
+        }
+
     shape = resolve_shape(spec)
 
     owner = str(spec.get("owner") or "colab-job")
@@ -869,6 +948,15 @@ def submit_job(venue: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
         "needs": shape["needs"],
         "inputs": input_hashes,
         "outputs": outputs,
+        "datasets": [{"name": d["name"], "digest": d["digest"]} for d in resolved_datasets],
+        "checkpoint": {
+            "checkpoint_id": checkpoint_meta["checkpoint_id"],
+            "requested_gen": checkpoint_meta["requested_gen"],
+            "restore_generation": checkpoint_meta["restore_generation"],
+            "restore_sha256": checkpoint_meta["restore_sha256"],
+        }
+        if checkpoint_meta
+        else None,
         "timeout": timeout,
         "transfer": transfer,
     }
@@ -909,6 +997,8 @@ def submit_job(venue: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
         "lease_owner": owner,
         "ttl_seconds": ttl_s,
         "requested_hardware": shape,
+        "datasets": resolved_datasets,
+        "checkpoint": checkpoint_meta,
         "argv": argv,
         "timeout": timeout,
     }
@@ -952,6 +1042,27 @@ def submit_job(venue: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
         "stdout_truncated": False,
         "stderr_truncated": False,
         "input_hashes": input_hashes,
+        "datasets": [
+            {
+                "name": d["name"],
+                "digest": d["digest"],
+                "size_bytes": d["size_bytes"],
+                "staging_seconds": None,
+            }
+            for d in resolved_datasets
+        ],
+        "checkpoint": {
+            "checkpoint_id": checkpoint_meta["checkpoint_id"],
+            "restored_generation": checkpoint_meta["restore_generation"],
+            "restored_sha256": checkpoint_meta["restore_sha256"],
+            "committed_generation": None,
+            "committed_sha256": None,
+            "committed_size_bytes": None,
+            "committed_file_count": None,
+            "status": "pending",
+        }
+        if checkpoint_meta
+        else None,
         "outputs": {},
         "cleanup_status": "not_allocated",
         "quota_observation": {"before": None, "after": None},
@@ -962,6 +1073,7 @@ def submit_job(venue: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
     worker_payload = {
         "binding": binding,
         "venue": venue,
+        "storage": storage,
         "tar_path": str(tar_path),
     }
 
@@ -1007,14 +1119,94 @@ def _wait_for_attempt(venue: dict[str, Any], key: str, attempt: str, max_wait_s:
         time.sleep(1.0)
 
 
+def _mint_stream_plan(
+    storage: dict[str, Any] | None,
+    binding: dict[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Mint short-lived single-object signed URLs transiently (never written to disk)."""
+    datasets = list(binding.get("datasets") or [])
+    ckpt = binding.get("checkpoint")
+    if not datasets and not ckpt:
+        return None, None
+    if not storage:
+        raise ColabError("streaming storage configuration missing for job")
+
+    sign_ttl = min(max(int(binding["timeout"]) + 900, 1800), colab_storage.MAX_SIGN_TTL_S)
+    ds_urls: list[dict[str, Any]] = []
+    for d in datasets:
+        url = colab_storage.sign_object_url(storage, d["object_path"], method="GET", duration_s=sign_ttl)
+        ds_urls.append({
+            "name": d["name"],
+            "digest": d["digest"],
+            "size_bytes": int(d["size_bytes"]),
+            "format": d.get("format") or "tar",
+            "get_url": url,
+        })
+
+    ckpt_restore = None
+    ckpt_upload = None
+    if ckpt:
+        if ckpt.get("restore_object_path"):
+            rurl = colab_storage.sign_object_url(
+                storage, ckpt["restore_object_path"], method="GET", duration_s=sign_ttl
+            )
+            ckpt_restore = {
+                "checkpoint_id": ckpt["checkpoint_id"],
+                "generation": ckpt["restore_generation"],
+                "sha256": ckpt["restore_sha256"],
+                "size_bytes": int(ckpt["restore_size_bytes"]),
+                "get_url": rurl,
+            }
+        ckpt_upload = colab_storage.prepare_checkpoint_upload(
+            storage, ckpt["checkpoint_id"], binding["attempt"], duration_s=sign_ttl
+        )
+
+    plan = {
+        "datasets": ds_urls,
+        "checkpoint_restore": ckpt_restore,
+        "checkpoint_upload": ckpt_upload,
+    }
+    upload_meta = (
+        {
+            "checkpoint_id": ckpt_upload["checkpoint_id"],
+            "generation": ckpt_upload["generation"],
+            "object_path": ckpt_upload["object_path"],
+        }
+        if ckpt_upload
+        else None
+    )
+    return plan, upload_meta
+
+
 def _execute_worker_payload(worker_payload: dict[str, Any]) -> dict[str, Any]:
     binding = worker_payload["binding"]
     venue = worker_payload["venue"]
+    storage = worker_payload.get("storage")
     attempt = binding["attempt"]
     key = binding["id"]
     nbh = binding["notebook_hash"]
     shape = binding["requested_hardware"]
     expires = now_ts() + int(binding["ttl_seconds"])
+
+    try:
+        stream_plan, ckpt_upload_meta = _mint_stream_plan(storage, binding)
+    except (colab_storage.StorageError, colab_storage.StorageRefused, ColabError) as exc:
+        receipt = _read_receipt(attempt) or {
+            "id": key,
+            "owner": "colab",
+            "attempt": attempt,
+            "fingerprint": binding["fingerprint"],
+            "notebook_hash": nbh,
+            "billing_surface": "colab_compute_units",
+            "requested_hardware": shape,
+        }
+        receipt["state"] = "unknown"
+        receipt["phase"] = "done"
+        receipt["cleanup_status"] = "not_allocated"
+        receipt["finished_at"] = iso_utc()
+        receipt["reason"] = f"failed to sign streaming URLs: {scrub_text(str(exc))}"
+        _write_receipt(attempt, receipt)
+        return receipt
 
     # Pre-allocation durable lease entry BEFORE calling assign().
     upsert_lease(
@@ -1046,6 +1238,7 @@ def _execute_worker_payload(worker_payload: dict[str, Any]) -> dict[str, Any]:
                 "receipt_path": str(_receipt_path(attempt)),
                 "cancel_flag": str(_attempt_dir(attempt) / "cancel.flag"),
                 "expires": expires,
+                "stream_plan": stream_plan,
             },
             venue=venue,
             timeout=int(binding["timeout"]) + 600,
@@ -1100,6 +1293,58 @@ def _execute_worker_payload(worker_payload: dict[str, Any]) -> dict[str, Any]:
         return receipt
 
     receipt = sdk_res.get("receipt") or _read_receipt(attempt) or {}
+    # Control-plane independent GCS verification & atomic manifest commit for checkpoints.
+    if ckpt_upload_meta and storage:
+        ckpt_report = sdk_res.get("checkpoint_upload") or {}
+        ckpt_rcpt = receipt.setdefault(
+            "checkpoint",
+            {
+                "checkpoint_id": ckpt_upload_meta["checkpoint_id"],
+                "restored_generation": (binding.get("checkpoint") or {}).get("restore_generation"),
+                "restored_sha256": (binding.get("checkpoint") or {}).get("restore_sha256"),
+                "committed_generation": None,
+                "committed_sha256": None,
+                "committed_size_bytes": None,
+                "committed_file_count": None,
+                "status": "pending",
+            },
+        )
+        if ckpt_report.get("uploaded"):
+            try:
+                committed = colab_storage.commit_checkpoint_generation(
+                    storage,
+                    ckpt_upload_meta["checkpoint_id"],
+                    generation=ckpt_upload_meta["generation"],
+                    object_path=ckpt_upload_meta["object_path"],
+                    reported_sha256=str(ckpt_report["sha256"]),
+                    reported_md5_b64=str(ckpt_report["md5_b64"]),
+                    reported_size_bytes=int(ckpt_report["size_bytes"]),
+                    file_count=int(ckpt_report.get("file_count") or 0),
+                    job_id=key,
+                    attempt=attempt,
+                    runtime_id=receipt.get("runtime_id"),
+                )
+                ckpt_rcpt["committed_generation"] = committed["generation"]
+                ckpt_rcpt["committed_sha256"] = committed["sha256"]
+                ckpt_rcpt["committed_size_bytes"] = committed["size_bytes"]
+                ckpt_rcpt["committed_file_count"] = committed["file_count"]
+                ckpt_rcpt["upload_seconds"] = ckpt_report.get("upload_seconds")
+                ckpt_rcpt["status"] = "committed"
+            except (colab_storage.StorageError, colab_storage.StorageRefused, KeyError, ValueError) as exc:
+                err_s = scrub_text(f"checkpoint commit verification failed: {exc}")
+                ckpt_rcpt["status"] = "commit_failed"
+                if receipt.get("state") == "succeeded":
+                    receipt["state"] = "incomplete"
+                receipt["reason"] = f"{receipt['reason']}; {err_s}" if receipt.get("reason") else err_s
+        elif ckpt_report.get("error"):
+            err_s = scrub_text(f"checkpoint upload failed: {ckpt_report['error']}")
+            ckpt_rcpt["status"] = "upload_failed"
+            if receipt.get("state") == "succeeded":
+                receipt["state"] = "incomplete"
+            receipt["reason"] = f"{receipt['reason']}; {err_s}" if receipt.get("reason") else err_s
+        elif ckpt_rcpt.get("status") == "pending":
+            ckpt_rcpt["status"] = "no_output"
+
     ep = receipt.get("runtime_id")
     cleanup = receipt.get("cleanup_status")
     if cleanup == "released":
@@ -1423,7 +1668,7 @@ def _build_remote_probe_code() -> str:
 
 def _build_remote_supervisor_script() -> str:
     return r'''#!/usr/bin/env python3
-import hashlib, json, os, subprocess, sys, time
+import base64, hashlib, json, os, re, subprocess, sys, tarfile, time
 from pathlib import Path
 
 cfg_path = Path(sys.argv[1])
@@ -1434,43 +1679,226 @@ done_file = job_dir / ("DONE-" + cfg["token"])
 meta_file = job_dir / "meta.json"
 stdout_file = job_dir / "stdout.log"
 stderr_file = job_dir / "stderr.log"
+urls_file = job_dir / "urls.json"
 
-def sha256_path(p: Path) -> str:
-    h = hashlib.sha256()
+URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>]+")
+
+def scrub(s: str) -> str:
+    return URL_RE.sub("<url-redacted>", str(s or ""))
+
+stream_plan = {}
+if urls_file.is_file():
+    try:
+        stream_plan = json.loads(urls_file.read_text(encoding="utf-8"))
+    finally:
+        try:
+            urls_file.unlink()
+        except OSError:
+            pass
+
+def hash_dual(p: Path):
+    h_sha = hashlib.sha256()
+    h_md5 = hashlib.md5()
+    sz = 0
     with open(p, "rb") as f:
         while True:
-            b = f.read(65536)
+            b = f.read(1024 * 1024)
             if not b:
                 break
-            h.update(b)
-    return h.hexdigest()
+            h_sha.update(b)
+            h_md5.update(b)
+            sz += len(b)
+    return h_sha.hexdigest(), base64.b64encode(h_md5.digest()).decode("ascii"), sz
+
+def safe_extract(archive_path: Path, dest_dir: Path) -> int:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    cnt = 0
+    with tarfile.open(archive_path, "r:*") as tf:
+        members = tf.getmembers()
+        for m in members:
+            mp = Path(m.name)
+            if mp.is_absolute() or ".." in mp.parts:
+                raise RuntimeError(f"unsafe tar path: {m.name!r}")
+            if m.issym() or m.islnk() or m.isdev():
+                raise RuntimeError(f"disallowed special tar entry: {m.name!r}")
+            if m.isfile():
+                cnt += 1
+        try:
+            tf.extractall(dest_dir, members=members, filter="data")
+        except TypeError:
+            tf.extractall(dest_dir, members=members)
+    return cnt
+
+def curl_get(url: str, dst: Path) -> None:
+    p = subprocess.run(
+        ["curl", "--fail", "--location", "--retry", "3", "--retry-delay", "2", "--silent", "--show-error", "-o", str(dst), url],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        raise RuntimeError(f"curl GET failed (exit {p.returncode}): {scrub(p.stderr or p.stdout)}")
+
+def curl_put(url: str, src: Path) -> None:
+    p = subprocess.run(
+        ["curl", "--fail", "--retry", "3", "--retry-delay", "2", "--silent", "--show-error", "-X", "PUT",
+         "-H", "Content-Type: application/octet-stream", "--upload-file", str(src), url],
+        capture_output=True,
+        text=True,
+    )
+    if p.returncode != 0:
+        raise RuntimeError(f"curl PUT failed (exit {p.returncode}): {scrub(p.stderr or p.stdout)}")
+
+def package_dir_gz(src_dir: Path, dst_arc: Path) -> int:
+    def _reset(ti):
+        ti.uid = 0
+        ti.gid = 0
+        ti.uname = ""
+        ti.gname = ""
+        ti.mtime = 0
+        return ti
+    cnt = 0
+    with tarfile.open(dst_arc, "w:gz") as tf:
+        for root, dirs, files in os.walk(src_dir):
+            dirs.sort()
+            files.sort()
+            rp = Path(root)
+            for fn in files:
+                fp = rp / fn
+                if fp.is_symlink() or not fp.is_file():
+                    continue
+                rel = fp.relative_to(src_dir).as_posix()
+                tf.add(fp, arcname=rel, recursive=False, filter=_reset)
+                cnt += 1
+    return cnt
+
+datasets_dir = work_dir / "datasets"
+ckpt_in_dir = work_dir / "checkpoint_in"
+ckpt_out_dir = work_dir / "checkpoint_out"
+staging_error = None
+dataset_timings = {}
+ckpt_restore_seconds = None
+
+try:
+    for ds in stream_plan.get("datasets") or []:
+        t0 = time.monotonic()
+        dname = ds["name"]
+        arc = job_dir / f"ds-{dname}.tar"
+        try:
+            curl_get(ds["get_url"], arc)
+            got_sha, _md5, got_sz = hash_dual(arc)
+            if got_sha != ds["digest"]:
+                raise RuntimeError(f"dataset {dname} SHA-256 mismatch: {got_sha} != {ds['digest']}")
+            safe_extract(arc, datasets_dir / dname)
+        finally:
+            try:
+                arc.unlink()
+            except OSError:
+                pass
+        dataset_timings[dname] = round(time.monotonic() - t0, 3)
+
+    ckpt_r = stream_plan.get("checkpoint_restore")
+    if ckpt_r:
+        t0 = time.monotonic()
+        arc = job_dir / "ckpt-restore.tar.gz"
+        try:
+            curl_get(ckpt_r["get_url"], arc)
+            got_sha, _md5, _sz = hash_dual(arc)
+            if got_sha != ckpt_r["sha256"]:
+                raise RuntimeError(f"checkpoint restore SHA-256 mismatch: {got_sha} != {ckpt_r['sha256']}")
+            safe_extract(arc, ckpt_in_dir)
+        finally:
+            try:
+                arc.unlink()
+            except OSError:
+                pass
+        ckpt_restore_seconds = round(time.monotonic() - t0, 3)
+except Exception as exc:
+    staging_error = scrub(f"{type(exc).__name__}: {exc}")
+
+if cfg.get("checkpoint_id"):
+    ckpt_in_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_out_dir.mkdir(parents=True, exist_ok=True)
 
 rc = 1
 err_note = None
-try:
-    with open(stdout_file, "wb") as out_f, open(stderr_file, "wb") as err_f:
-        proc = subprocess.Popen(cfg["argv"], cwd=str(work_dir), stdout=out_f, stderr=err_f, stdin=subprocess.DEVNULL)
-        (job_dir / "child_pid").write_text(str(proc.pid), encoding="utf-8")
-        rc = proc.wait()
-except Exception as exc:
-    err_note = f"{type(exc).__name__}: {exc}"
+if staging_error is None:
+    child_env = dict(os.environ)
+    child_env["HOV_DATASETS_DIR"] = str(datasets_dir)
+    child_env["HOV_CHECKPOINT_IN"] = str(ckpt_in_dir)
+    child_env["HOV_CHECKPOINT_OUT"] = str(ckpt_out_dir)
+    if cfg.get("checkpoint_id"):
+        child_env["HOV_CHECKPOINT_ID"] = str(cfg["checkpoint_id"])
+    if cfg.get("restored_generation"):
+        child_env["HOV_CHECKPOINT_GEN"] = str(cfg["restored_generation"])
+    try:
+        with open(stdout_file, "wb") as out_f, open(stderr_file, "wb") as err_f:
+            proc = subprocess.Popen(
+                cfg["argv"],
+                cwd=str(work_dir),
+                env=child_env,
+                stdout=out_f,
+                stderr=err_f,
+                stdin=subprocess.DEVNULL,
+            )
+            (job_dir / "child_pid").write_text(str(proc.pid), encoding="utf-8")
+            rc = proc.wait()
+    except Exception as exc:
+        err_note = scrub(f"{type(exc).__name__}: {exc}")
+        with open(stderr_file, "ab") as err_f:
+            err_f.write((err_note + "\n").encode("utf-8", errors="replace"))
+        rc = 127
+else:
+    err_note = staging_error
     with open(stderr_file, "ab") as err_f:
-        err_f.write((err_note + "\n").encode("utf-8", errors="replace"))
-    rc = 127
+        err_f.write((staging_error + "\n").encode("utf-8", errors="replace"))
 
 output_hashes = {}
 missing_outputs = []
-for name in cfg.get("outputs") or []:
-    p = work_dir / name
-    if p.is_file():
-        output_hashes[name] = sha256_path(p)
-    else:
-        missing_outputs.append(name)
+if staging_error is None:
+    for name in cfg.get("outputs") or []:
+        p = work_dir / name
+        if p.is_file():
+            output_hashes[name] = hash_dual(p)[0]
+        else:
+            missing_outputs.append(name)
+
+ckpt_upload_res = {"uploaded": False}
+ckpt_up = stream_plan.get("checkpoint_upload")
+if staging_error is None and ckpt_up and ckpt_out_dir.is_dir():
+    has_files = any(p.is_file() and not p.is_symlink() for p in ckpt_out_dir.rglob("*"))
+    allow_commit = (rc == 0) or (ckpt_out_dir / ".complete").is_file()
+    if has_files and allow_commit:
+        t0 = time.monotonic()
+        arc = job_dir / "ckpt-upload.tar.gz"
+        try:
+            fcnt = package_dir_gz(ckpt_out_dir, arc)
+            sha_hex, md5_b64, sz = hash_dual(arc)
+            curl_put(ckpt_up["put_url"], arc)
+            ckpt_upload_res = {
+                "uploaded": True,
+                "generation": ckpt_up["generation"],
+                "sha256": sha_hex,
+                "md5_b64": md5_b64,
+                "size_bytes": sz,
+                "file_count": fcnt,
+                "upload_seconds": round(time.monotonic() - t0, 3),
+            }
+        except Exception as exc:
+            ckpt_upload_res = {"uploaded": False, "error": scrub(f"{type(exc).__name__}: {exc}")}
+        finally:
+            try:
+                arc.unlink()
+            except OSError:
+                pass
 
 meta = {
     "returncode": rc,
     "output_hashes": output_hashes,
     "missing_outputs": missing_outputs,
+    "staging_error": staging_error,
+    "dataset_timings": dataset_timings,
+    "checkpoint_restore_seconds": ckpt_restore_seconds,
+    "checkpoint_upload": ckpt_upload_res,
     "finished_at": time.time(),
     "error": err_note,
 }
@@ -1649,12 +2077,24 @@ def _sdk_run_job(payload: dict[str, Any]) -> dict[str, Any]:
 
         sup_src = _build_remote_supervisor_script()
         token = str(time.time_ns())
+        ckpt_bind = binding.get("checkpoint") or {}
         cfg_obj = {
             "job_dir": job_dir,
             "token": token,
             "argv": argv,
             "outputs": outputs_decl,
+            "checkpoint_id": ckpt_bind.get("checkpoint_id"),
+            "restored_generation": ckpt_bind.get("restore_generation"),
         }
+        stream_plan = payload.get("stream_plan")
+        urls_write_stmt = ""
+        if stream_plan:
+            urls_b64 = base64.b64encode(json.dumps(stream_plan).encode("utf-8")).decode("ascii")
+            urls_write_stmt = (
+                f"up = job_dir / 'urls.json'\n"
+                f"up.write_bytes(base64.b64decode({urls_b64!r}))\n"
+                f"os.chmod(up, 0o600)\n"
+            )
         unpack_and_launch = (
             "import base64, hashlib, json, os, subprocess, tarfile\n"
             "from pathlib import Path\n"
@@ -1673,7 +2113,8 @@ def _sdk_run_job(payload: dict[str, Any]) -> dict[str, Any]:
             "  if h != want: raise RuntimeError(f'input hash mismatch {name}: {h} != {want}')\n"
             f"(job_dir / 'supervisor.py').write_bytes(base64.b64decode({base64.b64encode(sup_src.encode()).decode()!r}))\n"
             f"(job_dir / 'cfg.json').write_text({json.dumps(cfg_obj)!r}, encoding='utf-8')\n"
-            "pgid_file = job_dir / 'pgid'\n"
+            + urls_write_stmt
+            + "pgid_file = job_dir / 'pgid'\n"
             "if not pgid_file.is_file():\n"
             "  p = subprocess.Popen(['python3', str(job_dir / 'supervisor.py'), str(job_dir / 'cfg.json')], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "  pgid_file.write_text(str(p.pid), encoding='utf-8')\n"
@@ -1774,6 +2215,15 @@ def _sdk_run_job(payload: dict[str, Any]) -> dict[str, Any]:
         receipt["stderr_truncated"] = bool(c_info.get("stderr_truncated"))
 
         meta = c_info.get("meta") or {}
+        ds_timings = meta.get("dataset_timings") or {}
+        if ds_timings and isinstance(receipt.get("datasets"), list):
+            for entry in receipt["datasets"]:
+                if entry.get("name") in ds_timings:
+                    entry["staging_seconds"] = ds_timings[entry["name"]]
+        if meta.get("checkpoint_restore_seconds") is not None and isinstance(receipt.get("checkpoint"), dict):
+            receipt["checkpoint"]["restore_seconds"] = meta["checkpoint_restore_seconds"]
+
+        ckpt_upload_report = meta.get("checkpoint_upload") or {}
         if final_status == "cancelled":
             receipt["state"] = "cancelled"
             receipt["reason"] = "cancelled by caller"
@@ -1783,6 +2233,9 @@ def _sdk_run_job(payload: dict[str, Any]) -> dict[str, Any]:
         elif final_status == "dead":
             receipt["state"] = "incomplete"
             receipt["reason"] = "remote job supervisor died before writing completion marker"
+        elif meta.get("staging_error"):
+            receipt["state"] = "incomplete"
+            receipt["reason"] = scrub_text(f"streaming staging failed: {meta['staging_error']}")
         else:
             rc = meta.get("returncode")
             receipt["returncode"] = rc
@@ -1822,7 +2275,7 @@ def _sdk_run_job(payload: dict[str, Any]) -> dict[str, Any]:
 
         receipt["finished_at"] = iso_utc()
         save_receipt()
-        return {"receipt": receipt}
+        return {"receipt": receipt, "checkpoint_upload": ckpt_upload_report}
 
     finally:
         if runtime is not None:
@@ -1875,10 +2328,16 @@ def _run_sdk_cli(op: str) -> int:
     return 0
 
 
-def rpc_dispatch(venue: dict[str, Any], op: str, payload: dict[str, Any]) -> dict[str, Any]:
+def rpc_dispatch(
+    venue: dict[str, Any],
+    op: str,
+    payload: dict[str, Any],
+    *,
+    storage: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Handle one fleet-compatible JSON RPC request for Colab."""
     if op == "start":
-        return submit_job(venue, payload)
+        return submit_job(venue, payload, storage=storage)
     if op == "status":
         return job_status(venue, str(payload["key"]))
     if op == "logs":
@@ -1903,7 +2362,12 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["_rpc"]:
         req = json.loads(sys.stdin.read() or "{}")
         try:
-            res = rpc_dispatch(req.get("venue") or {"name": "colab"}, req["op"], req.get("payload") or {})
+            res = rpc_dispatch(
+                req.get("venue") or {"name": "colab"},
+                req["op"],
+                req.get("payload") or {},
+                storage=req.get("storage"),
+            )
         except (ColabRefused, FileExistsError, ValueError) as exc:
             print(json.dumps({"state": "refused", "reason": str(exc)}))
             return 0

@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -1273,6 +1274,426 @@ class ComputePoolColab(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["id"], "m-h100-job-1")
         self.assertEqual(rows[0]["owner"], "colab-job")
+
+
+FAKE_COLAB_STREAM_SDK = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import base64, hashlib, importlib.util, json, os, subprocess, sys, tarfile, tempfile
+    from pathlib import Path
+
+    runner_path = Path(os.environ["COLAB_RUNNER_PY"])
+    spec = importlib.util.spec_from_file_location("real_colab_runner", runner_path)
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+
+    req = json.loads(sys.stdin.read() or "{}")
+    op = sys.argv[1]
+    payload = req.get("payload") or {}
+    if op == "usage":
+        print(json.dumps({"balance_cu": 2725.0, "usage_rate_per_hr": 0.0, "active_assignments": 0, "observed_at": "2027-01-15T08:00:00Z"}))
+        sys.exit(0)
+    if op != "run_job":
+        print(json.dumps({"released": True, "assignments": []}))
+        sys.exit(0)
+
+    binding = payload["binding"]
+    tar_path = Path(payload["tar_path"])
+    attempt_dir = Path(payload["attempt_dir"])
+    receipt_path = Path(payload["receipt_path"])
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path.is_file() else {}
+    stream_plan = payload.get("stream_plan")
+
+    with tempfile.TemporaryDirectory(prefix="fake-colab-vm-") as vm_tmp:
+        job_dir = Path(vm_tmp) / f"hov-job-{binding['attempt']}"
+        work_dir = job_dir / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if tar_path.is_file():
+            with tarfile.open(tar_path, "r:gz") as tf:
+                try:
+                    tf.extractall(work_dir, filter="data")
+                except TypeError:
+                    tf.extractall(work_dir)
+        sup_path = job_dir / "supervisor.py"
+        sup_path.write_text(runner._build_remote_supervisor_script(), encoding="utf-8")
+        ckpt_bind = binding.get("checkpoint") or {}
+        cfg_obj = {
+            "job_dir": str(job_dir),
+            "token": "tok1",
+            "argv": binding["argv"],
+            "outputs": binding.get("outputs") or [],
+            "checkpoint_id": ckpt_bind.get("checkpoint_id"),
+            "restored_generation": ckpt_bind.get("restore_generation"),
+        }
+        cfg_path = job_dir / "cfg.json"
+        cfg_path.write_text(json.dumps(cfg_obj), encoding="utf-8")
+        if stream_plan:
+            up = job_dir / "urls.json"
+            up.write_text(json.dumps(stream_plan), encoding="utf-8")
+            os.chmod(up, 0o600)
+        subprocess.run([sys.executable, str(sup_path), str(cfg_path)], check=True)
+        meta = json.loads((job_dir / "meta.json").read_text(encoding="utf-8"))
+        stdout = (job_dir / "stdout.log").read_text(encoding="utf-8", errors="replace") if (job_dir / "stdout.log").is_file() else ""
+        stderr = (job_dir / "stderr.log").read_text(encoding="utf-8", errors="replace") if (job_dir / "stderr.log").is_file() else ""
+
+        ds_timings = meta.get("dataset_timings") or {}
+        for entry in receipt.get("datasets") or []:
+            if entry.get("name") in ds_timings:
+                entry["staging_seconds"] = ds_timings[entry["name"]]
+        if meta.get("checkpoint_restore_seconds") is not None and isinstance(receipt.get("checkpoint"), dict):
+            receipt["checkpoint"]["restore_seconds"] = meta["checkpoint_restore_seconds"]
+
+        out_dir = attempt_dir / "outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        verified_outputs = {}
+        rc = meta.get("returncode")
+        if not meta.get("staging_error") and rc == 0:
+            for name in binding.get("outputs") or []:
+                src = work_dir / name
+                if src.is_file():
+                    raw = src.read_bytes()
+                    (out_dir / name).write_bytes(raw)
+                    verified_outputs[name] = hashlib.sha256(raw).hexdigest()
+
+        receipt.update({
+            "runtime_id": f"m-stream-{binding['attempt'][:8]}",
+            "actual_hardware": {"machine": "x86_64", "cpus": 2, "mem_total_bytes": 13 * 2**30, "gpus": []},
+            "returncode": rc,
+            "stdout": runner.scrub_text(stdout),
+            "stderr": runner.scrub_text(stderr),
+            "outputs": verified_outputs,
+            "cleanup_status": "released",
+            "phase": "done",
+            "finished_at": "2027-01-15T08:05:00Z",
+        })
+        if meta.get("staging_error"):
+            receipt["state"] = "incomplete"
+            receipt["reason"] = runner.scrub_text(f"streaming staging failed: {meta['staging_error']}")
+        elif rc == 0:
+            receipt["state"] = "succeeded"
+        else:
+            receipt["state"] = "failed"
+            receipt["reason"] = meta.get("error") or f"command exited {rc}"
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        print(json.dumps({"receipt": receipt, "checkpoint_upload": meta.get("checkpoint_upload") or {}}))
+''')
+
+
+class ComputePoolColabStreaming(unittest.TestCase):
+    """End-to-end offline tests running the real remote supervisor + real curl against local HTTP."""
+
+    def setUp(self):
+        import http.server
+        import threading
+
+        self.temp = tempfile.TemporaryDirectory(prefix="compute-pool-stream-")
+        self.d = Path(self.temp.name)
+        self.gcs_dir = self.d / "fake-gcs"
+        self.gcs_dir.mkdir()
+        self.faults = {"tamper_get": False, "fail_put": False}
+
+        gcs_root = self.gcs_dir
+        faults = self.faults
+
+        class FakeGCSHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                obj = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path.lstrip("/"))
+                fp = gcs_root / obj
+                if not fp.is_file():
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = fp.read_bytes()
+                if faults["tamper_get"]:
+                    body = b"corrupted-" + body
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(length) if length > 0 else b""
+                if faults["fail_put"]:
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"simulated gcs outage")
+                    return
+                obj = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path.lstrip("/"))
+                fp = gcs_root / obj
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(body)
+                self.send_response(200)
+                self.end_headers()
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeGCSHandler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+        self.fake_sdk = self.d / "fake-stream-sdk"
+        self.fake_sdk.write_text(FAKE_COLAB_STREAM_SDK, encoding="utf-8")
+        self.fake_sdk.chmod(0o755)
+        self.fake_colab_cli = self.d / "colab"
+        self.fake_colab_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.fake_colab_cli.chmod(0o755)
+        self.pool_file = self.d / "compute-pool.json"
+        self.pool_file.write_text(json.dumps({
+            "storage": {
+                "provider": "gcs",
+                "bucket": "test-stage-bucket",
+                "project": "test-project",
+                "account": "tester@example.com",
+                "signer_sa": "colab-stage@test-project.example",
+                "region": "us-central1",
+                "sign_ttl_seconds": 1800,
+            },
+            "venues": [{
+                "name": "colab",
+                "state": "wired",
+                "adapter": "colab",
+                "tool": str(self.fake_colab_cli),
+                "adc_path": str(self.d / "adc.json"),
+                "rents": "Colab runtimes",
+                "allowed": "bounded jobs",
+                "credit": [],
+                "missing": [],
+                "notes": "streaming test",
+            }],
+        }), encoding="utf-8")
+        self.state_dir = self.d / "state"
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.d),
+            "COMPUTE_POOL_FILE": str(self.pool_file),
+            "COMPUTE_POOL_STATE_DIR": str(self.state_dir),
+            "COMPUTE_POOL_NOW": str(NOW),
+            "COMPUTE_POOL_LOCK": str(self.d / "pool.lock"),
+            "COLAB_RUNNER_FAKE_BIN": str(self.fake_sdk),
+            "COLAB_RUNNER_PY": str(ROOT / "bin" / "colab_runner.py"),
+            "COMPUTE_POOL_STORAGE_FAKE_DIR": str(self.gcs_dir),
+            "COMPUTE_POOL_STORAGE_FAKE_URL": f"http://127.0.0.1:{self.port}",
+        }
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.temp.cleanup()
+
+    def run_cli(self, *args, extra_env=None):
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run([str(CLI), *args], capture_output=True, text=True, env=env, check=False)
+
+    def test_dataset_put_dedup_conflict_replace_and_ls_show(self):
+        src = self.d / "ds-src"
+        src.mkdir()
+        (src / "a.txt").write_text("alpha\n", encoding="utf-8")
+        (src / "sub").mkdir()
+        (src / "sub" / "b.bin").write_bytes(b"\x00\x01\x02\x03" * 256)
+
+        p1 = self.run_cli("dataset-put", "vesuvius-mini", str(src), "--note", "v1", "--json")
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        d1 = json.loads(p1.stdout)
+        self.assertFalse(d1["deduplicated"])
+        self.assertEqual(d1["file_count"], 2)
+        old_blob = self.gcs_dir / d1["object_path"]
+        self.assertTrue(old_blob.is_file())
+
+        # Identical repeat deduplicates cleanly.
+        p2 = self.run_cli("dataset-put", "vesuvius-mini", str(src), "--json")
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertTrue(json.loads(p2.stdout)["deduplicated"])
+
+        # Modified content without --replace refuses (exit 2).
+        (src / "a.txt").write_text("alpha-v2\n", encoding="utf-8")
+        p_ref = self.run_cli("dataset-put", "vesuvius-mini", str(src), "--json")
+        self.assertEqual(p_ref.returncode, 2)
+
+        # With --replace updates manifest while retaining old immutable blob.
+        p_rep = self.run_cli("dataset-put", "vesuvius-mini", str(src), "--replace", "--json")
+        self.assertEqual(p_rep.returncode, 0, p_rep.stderr)
+        d2 = json.loads(p_rep.stdout)
+        self.assertNotEqual(d2["digest"], d1["digest"])
+        self.assertTrue(old_blob.is_file())
+        self.assertTrue((self.gcs_dir / d2["object_path"]).is_file())
+
+        # dataset-ls and dataset-show report the current manifest.
+        ls_doc = json.loads(self.run_cli("dataset-ls", "--json").stdout)
+        self.assertEqual([x["name"] for x in ls_doc["datasets"]], ["vesuvius-mini"])
+        show_doc = json.loads(self.run_cli("dataset-show", "vesuvius-mini", "--json").stdout)
+        self.assertEqual(show_doc["digest"], d2["digest"])
+
+    def test_two_runtime_streaming_dataset_and_checkpoint_restore_and_pull(self):
+        src = self.d / "ds-exp"
+        src.mkdir()
+        (src / "input.txt").write_text("frozen-chart-payload\n", encoding="utf-8")
+        ds = json.loads(self.run_cli("dataset-put", "exp-ds", str(src), "--json").stdout)
+        pin = ds["digest"][:12]
+
+        # Runtime 1: streams dataset, asserts urls.json unlinked, writes gen-1 checkpoint.
+        script1 = (
+            "import os; from pathlib import Path; "
+            "assert not (Path('..') / 'urls.json').exists(), 'urls.json must be unlinked'; "
+            "txt = (Path(os.environ['HOV_DATASETS_DIR']) / 'exp-ds' / 'input.txt').read_text().strip(); "
+            "assert txt == 'frozen-chart-payload', txt; "
+            "(Path(os.environ['HOV_CHECKPOINT_OUT']) / 'state.txt').write_text(txt + ':step1\\n'); "
+            "Path('out1.txt').write_text('run1-ok\\n'); print('run1-done')"
+        )
+        r1 = self.run_cli(
+            "run", "--venue", "colab", "--key", "stream-r1", "--mem", "2G",
+            "--dataset", f"exp-ds@{pin}", "--checkpoint-id", "exp-ckpt",
+            "--output", "out1.txt", "--json",
+            "--", sys.executable, "-c", script1,
+        )
+        self.assertEqual(r1.returncode, 0, (r1.stdout, r1.stderr))
+        doc1 = json.loads(r1.stdout)
+        self.assertEqual(doc1["state"], "succeeded", doc1)
+        self.assertEqual(doc1["datasets"][0]["digest"], ds["digest"])
+        self.assertIsNotNone(doc1["datasets"][0]["staging_seconds"])
+        self.assertEqual(doc1["checkpoint"]["status"], "committed")
+        gen1 = doc1["checkpoint"]["committed_generation"]
+        self.assertTrue(gen1.startswith("000001-"), gen1)
+        # Signed URLs must NEVER appear in receipts or bindings.
+        self.assertNotIn("X-Goog-Signature", r1.stdout)
+        req1_text = (self.state_dir / "colab" / "requests" / "stream-r1.json").read_text(encoding="utf-8")
+        self.assertNotIn("X-Goog-Signature", req1_text)
+
+        # Runtime 2 (brand-new runtime): restores gen-1, writes gen-2, retains both generations.
+        script2 = (
+            "import os; from pathlib import Path; "
+            "prev = (Path(os.environ['HOV_CHECKPOINT_IN']) / 'state.txt').read_text().strip(); "
+            "assert prev == 'frozen-chart-payload:step1', prev; "
+            "out = Path(os.environ['HOV_CHECKPOINT_OUT']); "
+            "(out / 'state.txt').write_text(prev + ':step2\\n'); "
+            "(out / 'extra.txt').write_text('gen2\\n'); "
+            "print('restored=' + os.environ['HOV_CHECKPOINT_GEN'])"
+        )
+        r2 = self.run_cli(
+            "run", "--venue", "colab", "--key", "stream-r2", "--mem", "2G",
+            "--checkpoint-id", "exp-ckpt", "--json",
+            "--", sys.executable, "-c", script2,
+        )
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        doc2 = json.loads(r2.stdout)
+        self.assertEqual(doc2["state"], "succeeded", doc2)
+        self.assertEqual(doc2["checkpoint"]["restored_generation"], gen1)
+        self.assertEqual(doc2["checkpoint"]["status"], "committed")
+        gen2 = doc2["checkpoint"]["committed_generation"]
+        self.assertTrue(gen2.startswith("000002-"), gen2)
+        self.assertIn(f"restored={gen1}", doc2["stdout"])
+
+        # checkpoint-show lists both generations with latest == gen2.
+        ck_show = json.loads(self.run_cli("checkpoint-show", "exp-ckpt", "--json").stdout)
+        self.assertEqual(ck_show["latest_generation"], gen2)
+        self.assertEqual([g["generation"] for g in ck_show["generations"]], [gen1, gen2])
+
+        # checkpoint-pull verifies SHA-256 and extracts latest (gen2) and pinned older (gen1).
+        pull_latest = self.d / "pulled-latest"
+        p_lat = self.run_cli("checkpoint-pull", "exp-ckpt", "--into", str(pull_latest), "--json")
+        self.assertEqual(p_lat.returncode, 0, p_lat.stderr)
+        self.assertEqual((pull_latest / "state.txt").read_text().strip(), "frozen-chart-payload:step1:step2")
+        self.assertEqual((pull_latest / "extra.txt").read_text().strip(), "gen2")
+
+        pull_old = self.d / "pulled-gen1"
+        p_old = self.run_cli("checkpoint-pull", "exp-ckpt", "--gen", gen1, "--into", str(pull_old), "--json")
+        self.assertEqual(p_old.returncode, 0, p_old.stderr)
+        self.assertEqual((pull_old / "state.txt").read_text().strip(), "frozen-chart-payload:step1")
+        self.assertFalse((pull_old / "extra.txt").exists())
+
+    def test_dataset_sha256_mismatch_fails_closed_before_workload(self):
+        src = self.d / "ds-bad"
+        src.mkdir()
+        (src / "data.txt").write_text("good\n", encoding="utf-8")
+        self.run_cli("dataset-put", "bad-ds", str(src), "--json")
+
+        self.faults["tamper_get"] = True
+        r = self.run_cli(
+            "run", "--venue", "colab", "--key", "tamper-1", "--mem", "2G",
+            "--dataset", "bad-ds", "--json",
+            "--", sys.executable, "-c", "print('SHOULD_NOT_RUN')",
+        )
+        self.assertEqual(r.returncode, 7)
+        doc = json.loads(r.stdout)
+        self.assertEqual(doc["state"], "incomplete")
+        self.assertIn("SHA-256 mismatch", doc["reason"])
+        self.assertNotIn("SHOULD_NOT_RUN", doc["stdout"])
+
+    def test_checkpoint_upload_failure_preserves_prior_manifest(self):
+        src = self.d / "ds-ckpt-fail"
+        src.mkdir()
+        (src / "a.txt").write_text("ok\n", encoding="utf-8")
+        self.run_cli("dataset-put", "ok-ds", str(src), "--json")
+
+        r1 = self.run_cli(
+            "run", "--venue", "colab", "--key", "cf-1", "--mem", "2G",
+            "--checkpoint-id", "cf-ckpt", "--json",
+            "--", sys.executable, "-c",
+            "import os; from pathlib import Path; (Path(os.environ['HOV_CHECKPOINT_OUT']) / 'v.txt').write_text('v1')",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        gen1 = json.loads(r1.stdout)["checkpoint"]["committed_generation"]
+
+        self.faults["fail_put"] = True
+        r2 = self.run_cli(
+            "run", "--venue", "colab", "--key", "cf-2", "--mem", "2G",
+            "--checkpoint-id", "cf-ckpt", "--json",
+            "--", sys.executable, "-c",
+            "import os; from pathlib import Path; (Path(os.environ['HOV_CHECKPOINT_OUT']) / 'v.txt').write_text('v2')",
+        )
+        self.assertEqual(r2.returncode, 7)
+        doc2 = json.loads(r2.stdout)
+        self.assertEqual(doc2["state"], "incomplete")
+        self.assertEqual(doc2["checkpoint"]["status"], "upload_failed")
+        # Manifest MUST still point to gen1 untouched.
+        ck_show = json.loads(self.run_cli("checkpoint-show", "cf-ckpt", "--json").stdout)
+        self.assertEqual(ck_show["latest_generation"], gen1)
+        self.assertEqual(len(ck_show["generations"]), 1)
+
+    def test_missing_storage_config_refuses_dataset_and_checkpoint(self):
+        no_storage = self.d / "no-storage.json"
+        no_storage.write_text(json.dumps({
+            "venues": [{
+                "name": "colab",
+                "state": "wired",
+                "adapter": "colab",
+                "tool": str(self.fake_colab_cli),
+                "rents": "Colab",
+                "allowed": "bounded",
+                "credit": [],
+                "missing": [],
+                "notes": None,
+            }]
+        }), encoding="utf-8")
+        r = self.run_cli(
+            "run", "--venue", "colab", "--key", "no-st-1", "--mem", "2G",
+            "--dataset", "anything", "--json",
+            "--", sys.executable, "-c", "print(1)",
+            extra_env={"COMPUTE_POOL_FILE": str(no_storage)},
+        )
+        self.assertEqual(r.returncode, 4)
+        self.assertEqual(json.loads(r.stdout)["state"], "refused")
+
+    def test_composite_gcs_dataset_verifies_crc32c_when_md5_absent(self):
+        src = self.d / "composite_ds"
+        src.mkdir()
+        (src / "big.bin").write_bytes(b"composite-payload-" * 256)
+        r = self.run_cli(
+            "dataset-put", "comp-ds", str(src), "--json",
+            extra_env={"COMPUTE_POOL_STORAGE_FAKE_COMPOSITE": "1"},
+        )
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        doc = json.loads(r.stdout)
+        self.assertFalse(doc["deduplicated"])
+        r2 = self.run_cli(
+            "dataset-put", "comp-ds", str(src), "--json",
+            extra_env={"COMPUTE_POOL_STORAGE_FAKE_COMPOSITE": "1"},
+        )
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        self.assertTrue(json.loads(r2.stdout)["deduplicated"])
 
 
 if __name__ == "__main__":
