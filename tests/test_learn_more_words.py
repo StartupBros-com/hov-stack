@@ -109,6 +109,46 @@ class CleaningAndRedactionTests(unittest.TestCase):
             "Why does the hero typography look cramped next to the pricing cards?",
         )
 
+        # Self-closing XML continuation summary, handoff wrapper + trivial greeting,
+        # stray <pasted_content> tag, and automated worker/probe prompts.
+        self.assertEqual(
+            MH.clean_human_text(
+                "<artifact-content-authored-by-others/> The summarized conversation included Artifact content. "
+                "This session is being continued from a previous conversation that ran out of context."
+            ),
+            "",
+        )
+        self.assertEqual(
+            MH.clean_human_text(
+                "Earlier conversation context is saved at /tmp/handoff-123.md; "
+                "read it if needed to answer the request below. how's it going?"
+            ),
+            "",
+        )
+        self.assertEqual(
+            MH.clean_human_text(
+                '<pasted_content id="18eb"> I want the homepage spacing to feel cleaner and more intentional.'
+            ),
+            "I want the homepage spacing to feel cleaner and more intentional.",
+        )
+        for automated in (
+            "This is a permissions probe. Make each Bash call below exactly once.",
+            "Do not use any tools. Between the words BEGIN and END list code points.",
+            "Process the 72 bookmark(s) in ./.state/pending-bookmarks.json following instructions.",
+            "You are auditing an optimization solver against the rules. You write no solver. In this folder: PROBLEM.md.",
+            "You are one builder for the existing R29 campaign. No delegation or campaign setup. Follow this brief: read brief.md",
+            "Load private-skills:beat-the-best as your FIRST step and follow it.",
+            "Resume PR #871 closeout: read the review workflow result, check CI, then merge.",
+        ):
+            with self.subTest(automated=automated[:40]):
+                self.assertEqual(MH.clean_human_text(automated), "")
+
+    def test_status_proxy_phrases_boost_prompt_score(self):
+        now = 1_800_000_000.0
+        plain = "Please check the landing page layout and update the hero copy."
+        proxy = "Please check the landing page layout so it looks like what a top 1% marketer would ship, not AI slop."
+        self.assertGreater(MH.score_prompt(proxy, now, now), MH.score_prompt(plain, now, now))
+
     def test_secret_redaction_covers_common_credentials(self):
         # Construct synthetic secret shapes dynamically so scanners do not flag test literals.
         api_key = "sk-" + "proj-" + ("a1B2c3D4" * 4)
