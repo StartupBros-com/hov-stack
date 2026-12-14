@@ -456,6 +456,95 @@ class Extract(Base):
         self.assertEqual(cc.trailing_comment("x = 1  # one-based", "hash"), "# one-based")
         self.assertEqual(cc.trailing_comment("n++;  // skip the header", "c"), "// skip the header")
 
+    def test_added_triple_plus_inside_hunk_stays_in_current_file(self):
+        cc = load_module()
+        diff = textwrap.dedent("""\
+            diff --git a/real.py b/real.py
+            --- a/real.py
+            +++ b/real.py
+            @@ -1,2 +1,6 @@
+             x = 1
+            +doc = '''
+            +++ b/fake.py
+            +'''
+            +# belongs to real.py
+             y = 2
+            diff --git a/deleted.py b/deleted.py
+            deleted file mode 100644
+            --- a/deleted.py
+            +++ /dev/null
+            @@ -1,2 +0,0 @@
+            -# old line 1
+            -# old line 2
+            diff --git a/app.ts b/app.ts
+            --- a/app.ts
+            +++ b/app.ts
+            @@ -1 +1,2 @@
+            -counter;
+            +++ counter;
+            +// belongs to app.ts
+            diff --git a/one.py b/one.py
+            --- a/one.py
+            +++ b/one.py
+            @@ -1 +1 @@
+            -old = 1
+            +++ b/fake2.py
+            +++ b/next.py
+            @@ -0,0 +1 @@
+            +# belongs to next.py
+            """)
+        units = cc.units_from_diff(diff)
+        self.assertEqual([(u["file"], u["line"], u["text"]) for u in units], [
+            ("real.py", 5, "# belongs to real.py"),
+            ("app.ts", 2, "// belongs to app.ts"),
+            ("next.py", 1, "# belongs to next.py"),
+        ])
+
+    def test_real_git_diff_with_added_triple_plus_line(self):
+        git(self.repo, "checkout", "-q", "-b", "triple-plus", "main")
+        (self.repo / "fixture.py").write_text('DIFF = """\n++ b/fake.py\n"""\n# real fixture comment\n')
+        (self.repo / "second.py").write_text("# second file comment\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "triple plus fixture")
+        p = self.cli("--extract-only")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        units = json.loads(p.stdout)["units_list"]
+        self.assertEqual([(u["file"], u["line"], u["text"]) for u in units], [
+            ("fixture.py", 4, "# real fixture comment"),
+            ("second.py", 1, "# second file comment"),
+        ])
+
+    def test_trailing_comment_linear_on_adversarial_long_lines_and_exact_on_edges(self):
+        cc = load_module()
+        # Exact edge-case parity with the original trailing-comment rules.
+        self.assertEqual(cc.trailing_comment("x = 1 #nospace", "hash"), "#nospace")
+        self.assertIsNone(cc.trailing_comment("x = 1 #  two spaces", "hash"))
+        self.assertIsNone(cc.trailing_comment("   # full comment line", "hash"))
+        self.assertIsNone(cc.trailing_comment("x = 'a'  # after quote", "hash"))
+        self.assertEqual(cc.trailing_comment("n++; //nospace", "c"), "//nospace")
+        self.assertIsNone(cc.trailing_comment("n++; //  two spaces", "c"))
+        self.assertIsNone(cc.trailing_comment("n++; // ://url", "c"))
+        self.assertEqual(cc.trailing_comment("n++; //   skip // keep", "c"), "// keep")
+        self.assertIsNone(cc.trailing_comment("const s = `a`  // after backtick", "c"))
+        self.assertEqual(cc.trailing_comment("x = 1  // trailing nl\n", "c"), "// trailing nl")
+        self.assertIsNone(cc.trailing_comment("x = 1  // a\nb", "c"))
+        # Adversarial 60k-char lines that triggered O(N^2) regex backtracking must finish in milliseconds.
+        cases = [
+            ("a" * 60000, "c", None),
+            ("a" * 60000 + " //   ", "c", None),
+            ("a //  " * 10000, "c", None),
+            ("a" * 60000 + " // end", "c", "// end"),
+            ("a" * 60000, "hash", None),
+            ("a" * 60000 + " #   ", "hash", None),
+            ("a " * 30000 + " #   ", "hash", None),
+            ("a" * 60000 + " # end", "hash", "# end"),
+        ]
+        started = time.monotonic()
+        for line, lang, want in cases:
+            self.assertEqual(cc.trailing_comment(line, lang), want, (lang, len(line), want))
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0, f"trailing_comment took {elapsed:.2f}s on 60k adversarial lines (expected linear)")
+
 
 class Label(Base):
     def test_flags_follow_the_clutter_rule(self):
