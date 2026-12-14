@@ -948,8 +948,10 @@ if command -v cass >/dev/null 2>&1; then
     ck=$(printf '%s' "$cass_health" | jq -r '.index.checkpoint.completed // "unknown"' 2>/dev/null)
     warn "cass lexical index rotting (partial=$p hollow=$h checkpoint.completed=$ck) despite healthy=true — search is silently omitting conversations; repair with a detached \`scripts/cass-index-rebuild.sh\`"
   fi
+elif command -v hov-search >/dev/null 2>&1; then
+  cass_ok="cass retired (hov-search active)"
 else
-  warn "cass binary missing; /cass and /cass-rerank-local cannot mine session history"
+  warn "cass binary missing and hov-search not found; session history search unavailable"
 fi
 # jsm auto-update runs through the tracked wrapper (one `jsm upgrade --list`,
 # then each pending skill by name; jsm's own `auto-update run` deadlocks). The wrapper preserves

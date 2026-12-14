@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -249,7 +250,7 @@ class ControllerFixture:
     def environment(
         self, *, writer: Path | None = None, timeout: str = "2"
     ) -> dict[str, str]:
-        return {
+        env = {
             **os.environ,
             "PATH": f"{self.bin}:{os.environ.get('PATH', '')}",
             "HOME": str(self.home),
@@ -262,6 +263,9 @@ class ControllerFixture:
             "MEMORY_MINE_NOW": self.now.isoformat(),
             "SECRET_SENTINEL": "must-not-reach-child",
         }
+        for key in ("HOV_ARCHIVE_DIR", "SESSION_ARCHIVE_DIR", "XDG_DATA_HOME"):
+            env.pop(key, None)
+        return env
 
     def run(
         self,
@@ -736,6 +740,66 @@ class ControllerIntegrationTests(unittest.TestCase):
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("invalid_workspace", refused.stderr)
             self.assertEqual(other.call_log(), [])
+
+    def test_explicit_workspace_accepts_hov_search_sessions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fixture = ControllerFixture(Path(temp))
+            fixture.add_project("alpha", 2)
+            workspace = fixture.root / "workspace"
+            workspace.mkdir()
+
+            first = fixture.root / "hov-session-a.jsonl"
+            second = fixture.root / "hov-session-b.jsonl"
+            for idx, path in enumerate((first, second)):
+                path.write_text((json.dumps({"fixture": path.name}) + "\n") * 900)
+                when = time.time() - 10800 - idx * 60
+                os.utime(path, (when, when))
+
+            archive_dir = fixture.home / ".local" / "share" / "session-archive"
+            archive_dir.mkdir(parents=True)
+            conn = sqlite3.connect(archive_dir / "state.sqlite3")
+            conn.executescript(
+                """
+                CREATE TABLE streams(id INTEGER PRIMARY KEY, agent TEXT, key TEXT, version INTEGER);
+                CREATE TABLE sources(path TEXT PRIMARY KEY, stream INTEGER, mtime_ns INTEGER);
+                """
+            )
+            for sid, path in ((1, first), (2, second)):
+                conn.execute(
+                    "INSERT INTO streams(id, agent, key, version) VALUES (?, 'codex', ?, 1)",
+                    (sid, path.name),
+                )
+                conn.execute(
+                    "INSERT INTO sources(path, stream, mtime_ns) VALUES (?, ?, ?)",
+                    (str(path), sid, 1000 + sid),
+                )
+            conn.commit()
+            conn.close()
+
+            fake_hs = fixture.bin / "hov-search"
+            payload = {
+                "sessions": [
+                    {"agent": "codex", "file": f"codex/{first.name}"},
+                    {"agent": "codex", "file": f"codex/{second.name}"},
+                ]
+            }
+            fake_hs.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                '[ "${1:-}" = sessions ]\n'
+                f"cat <<'JSON'\n{json.dumps(payload)}\nJSON\n"
+            )
+            fake_hs.chmod(0o755)
+            # Remove cass stub to prove hov-search alone satisfies workspace discovery.
+            (fixture.bin / "cass").unlink()
+
+            result = fixture.run("--project", "alpha", "--workspace", str(workspace))
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            prompt = fixture.call_log()[0]["prompt"]
+            self.assertIn(first.name, prompt)
+            self.assertIn(second.name, prompt)
+            self.assertNotIn("alpha-session", prompt)
 
     def test_fourth_iso_week_attempt_does_not_launch(self):
         with tempfile.TemporaryDirectory() as temp:

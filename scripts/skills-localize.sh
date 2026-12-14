@@ -43,9 +43,9 @@
 #                                 SKILLS_HOST_PATCHES_DIR names another dir, or none when
 #                                 empty; SKILLS_PATCHES_DIR alone means no host patches
 #   local-tooling-note.md        one-line note put after the frontmatter of every jsm skill
-#   local-tooling-note.codex.md  whose pristine text names beads/br/bv, NTM, Agent Mail or
-#                                 idea-wizard (none installed here); the Codex trees get the
-#                                 .codex one
+#   local-tooling-note.codex.md  whose pristine text names beads/br/bv, NTM, Agent Mail,
+#                                 idea-wizard or retired cass commands (none installed here);
+#                                 the Codex trees get the .codex one
 #   codex-skills.txt             pack forks and harnesses/codex/skills/ names that deploy to ~/.codex/skills/
 #   <overlay>/codex-skills.txt   extra Codex names, from local forks or listed plugin skills;
 #                                 CODEX_SKILLS_HOST_LIST overrides it (empty means none)
@@ -202,7 +202,7 @@ MARKER='> **Local tooling on this machine.**'
 # *.md text with the note line itself excluded.
 # Covers every command skills-beads-sweep-check.py flags, so a skill it would call CRITICAL
 # always earns the note.
-VOCAB='\bbr (create|list|close|update|ready|show|sync|dep)\b|\bbv (--|robot|prioritize\b)|\bbd (onboard|ready|show|update|close|sync)\b|\bbeads\b|\bbeads-|\bntm\b|agent mail|agent-mail|mcp_agent_mail|file_reservation|idea-wizard'
+VOCAB='\bbr (create|list|close|update|ready|show|sync|dep)\b|\bbv (--|robot|prioritize\b)|\bbd (onboard|ready|show|update|close|sync)\b|\bbeads\b|\bbeads-|\bntm\b|agent mail|agent-mail|mcp_agent_mail|file_reservation|idea-wizard|\bcass (search|index|health|stats|status|view|expand|timeline|export|doctor|capabilities|introspect|context|diag)\b|\bcass-rerank\b|\bcass-vec\b|/cass\b|\bcass-mine\b|\bcass-juncture-mine\b'
 
 usage() { echo "usage: skills-localize.sh [apply|--dry-run|check|audit|sources|unapply <skill>...|forget <skill>...|rebase <skill> <version>]" >&2; }
 

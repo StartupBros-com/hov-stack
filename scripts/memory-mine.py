@@ -29,12 +29,16 @@ import importlib.util
 import json
 import os
 import re
+import shutil
+import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 
 def load_sibling(filename: str, module_name: str) -> Any:
@@ -381,9 +385,94 @@ def known_session_files(store: Path) -> set[str]:
     }
 
 
+def _session_archive_state_db() -> Path:
+    raw = os.environ.get("HOV_ARCHIVE_DIR") or os.environ.get("SESSION_ARCHIVE_DIR")
+    if raw:
+        return Path(raw) / "state.sqlite3"
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
+    return base / "session-archive" / "state.sqlite3"
+
+
+def _resolve_hov_search_sessions(workspace: str, days: int) -> list[str] | None:
+    """Resolve live local *.jsonl paths for workspace sessions via hov-search +
+    session-archive/state.sqlite3. Returns None when hov-search or the archive
+    index is unavailable so callers may fall back to legacy cass."""
+    if not shutil.which("hov-search"):
+        return None
+    state_db = _session_archive_state_db()
+    if not state_db.is_file():
+        return None
+    try:
+        r = subprocess.run(
+            [
+                "hov-search",
+                "sessions",
+                "--workspace",
+                workspace,
+                "--days",
+                str(max(1, int(days))),
+                "--limit",
+                "200",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if r.returncode != 0:
+            detail = (r.stderr or r.stdout or f"exit {r.returncode}").strip()
+            print(f"WARN: hov-search workspace sweep skipped: {detail}", file=sys.stderr)
+            return None
+        payload = json.loads(r.stdout or "{}")
+        sessions = payload.get("sessions")
+        if not isinstance(sessions, list):
+            print(
+                "WARN: hov-search workspace sweep skipped: invalid JSON payload",
+                file=sys.stderr,
+            )
+            return None
+        uri = f"file:{quote(str(state_db), safe='/')}?mode=ro"
+        paths: list[str] = []
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+            for item in sessions:
+                if not isinstance(item, dict):
+                    continue
+                file_key = item.get("file")
+                if not isinstance(file_key, str) or "/" not in file_key:
+                    continue
+                stream_agent, stream_key = file_key.split("/", 1)
+                rows = conn.execute(
+                    "SELECT so.path FROM sources so "
+                    "JOIN streams st ON st.id = so.stream "
+                    "WHERE st.agent = ? AND st.key = ? "
+                    "ORDER BY so.mtime_ns DESC, so.path ASC",
+                    (stream_agent, stream_key),
+                ).fetchall()
+                for (raw_path,) in rows:
+                    if not isinstance(raw_path, str):
+                        continue
+                    candidate = Path(raw_path)
+                    if not candidate.is_absolute() or not candidate.name.endswith(".jsonl"):
+                        continue
+                    try:
+                        entry = os.lstat(candidate)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(entry.st_mode) or not stat.S_ISREG(entry.st_mode):
+                        continue
+                    paths.append(raw_path)
+                    break
+        return paths
+    except Exception as e:  # optional cross-agent sweep degrades, never fails
+        print(f"WARN: hov-search workspace sweep skipped: {e}", file=sys.stderr)
+        return None
+
+
 def cmd_inventory(args: argparse.Namespace) -> None:
     """Candidate sessions for a project: claude_code jsonl files (incl. worktree
-    project dirs) plus, with --workspace, cross-agent sessions via cass."""
+    project dirs) plus, with --workspace, cross-agent sessions via hov-search
+    (falling back to legacy cass if hov-search is unavailable)."""
     now = time.time()
     cutoff = now - args.days * 86400
     settled_seconds = getattr(args, "settled_seconds", 0)
@@ -403,46 +492,64 @@ def cmd_inventory(args: argparse.Namespace) -> None:
             "agent": "claude_code",
         }
     if args.workspace:
-        import subprocess
-
-        try:
-            r = subprocess.run(
-                [
-                    "cass",
-                    "search",
-                    "",
-                    "--workspace",
-                    args.workspace,
-                    "--robot-format",
-                    "sessions",
-                    "--limit",
-                    "200",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            for line in r.stdout.splitlines():
-                line = line.strip()
-                if not line or line in seen:
-                    continue
-                p = Path(line)
-                if p.exists():
-                    st = p.stat()
-                    if (
-                        st.st_mtime >= cutoff
-                        and st.st_size > args.min_bytes
-                        and (max_bytes is None or st.st_size <= max_bytes)
-                        and (not settled_seconds or st.st_mtime <= settled_before)
-                    ):
-                        seen[line] = {
-                            "path": line,
-                            "mtime": int(st.st_mtime),
-                            "bytes": st.st_size,
-                            "agent": "cass",
-                        }
-        except Exception as e:  # cass optional: inventory degrades, never fails
-            print(f"WARN: cass sweep skipped: {e}", file=sys.stderr)
+        seen_names = {Path(k).name for k in seen}
+        cross_agent = ""
+        cross_paths: list[str] = []
+        hov_paths = _resolve_hov_search_sessions(args.workspace, args.days)
+        if hov_paths is not None:
+            cross_agent = "hov_search"
+            cross_paths = hov_paths
+        elif shutil.which("cass"):
+            try:
+                r = subprocess.run(
+                    [
+                        "cass",
+                        "search",
+                        "",
+                        "--workspace",
+                        args.workspace,
+                        "--robot-format",
+                        "sessions",
+                        "--limit",
+                        "200",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                cross_agent = "cass"
+                cross_paths = [
+                    line.strip() for line in r.stdout.splitlines() if line.strip()
+                ]
+            except Exception as e:  # cass optional: inventory degrades, never fails
+                print(f"WARN: cass sweep skipped: {e}", file=sys.stderr)
+        for line in cross_paths:
+            if not line or line in seen:
+                continue
+            p = Path(line)
+            if not p.is_absolute() or not p.name.endswith(".jsonl"):
+                continue
+            if p.name in seen_names:
+                continue
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            if (
+                st.st_mtime >= cutoff
+                and st.st_size > args.min_bytes
+                and (max_bytes is None or st.st_size <= max_bytes)
+                and (not settled_seconds or st.st_mtime <= settled_before)
+            ):
+                seen[line] = {
+                    "path": line,
+                    "mtime": int(st.st_mtime),
+                    "bytes": st.st_size,
+                    "agent": cross_agent,
+                }
+                seen_names.add(p.name)
     exclude = mined_state(Path(args.store)) if args.store else set()
     out = [
         v
