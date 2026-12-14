@@ -2875,6 +2875,35 @@ else
 fi
 
 echo
+echo "== 36. hov-search session search health =="
+w0=$WARNS
+if ! command -v hov-search >/dev/null 2>&1; then
+  note "hov-search not on PATH (optional Rust engine; build from tools/hov-search)"
+elif ! command -v jq >/dev/null 2>&1; then
+  warn "hov-search: jq missing, cannot parse hov-search doctor --json"
+else
+  _hs_json=$(timeout 15 hov-search doctor --json 2>/dev/null || true)
+  if [ -z "$_hs_json" ] || ! printf '%s' "$_hs_json" | jq -e '.overall' >/dev/null 2>&1; then
+    warn "hov-search doctor --json timed out or returned invalid JSON"
+  else
+    while IFS=$'\t' read -r _hs_name _hs_status _hs_detail; do
+      [ -z "$_hs_name" ] && continue
+      if [ "$_hs_status" = "error" ]; then
+        warn "hov-search ${_hs_name}: ${_hs_detail}"
+      elif [ "$_hs_status" = "warn" ] && [ "$_hs_name" = "card_vectors" ]; then
+        note "hov-search card_vectors: ${_hs_detail}"
+      elif [ "$_hs_status" = "warn" ]; then
+        warn "hov-search ${_hs_name}: ${_hs_detail}"
+      fi
+    done < <(printf '%s' "$_hs_json" | jq -r '.checks[]? | [.name, .status, .detail] | @tsv')
+    if [ "$WARNS" -eq "$w0" ]; then
+      _hs_summary=$(printf '%s' "$_hs_json" | jq -r '[.checks[]? | select(.name == "tantivy_backend" or .name == "card_vectors") | "\(.name)=\(.status)"] | join(", ")')
+      ok "hov-search healthy (${_hs_summary})"
+    fi
+  fi
+fi
+
+echo
 if [ "$WARNS" -eq 0 ]; then
   echo "harness-doctor: CLEAN ($NOTES note(s))"
 else
