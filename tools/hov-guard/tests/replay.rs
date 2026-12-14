@@ -135,4 +135,28 @@ fn replay_rejects_missing_reordered_and_ambiguous_evidence() {
         assert!(!out.status.success() && out.stdout.is_empty());
         assert!(!String::from_utf8_lossy(&out.stderr).contains("secret-example"));
     }
+    // Event::Text must still reject non-string values despite zero-alloc deserialization.
+    refused(&trace(&[confirm(), json!({"text": 123})]));
+    refused(&trace(&[confirm(), json!({"text": {"nested": "x"}})]));
+}
+
+#[test]
+fn btreemap_open_grants_preserve_sorted_checkpoint_order_at_scale() {
+    let n = 1000u64;
+    let mut events = Vec::with_capacity((n + n / 2) as usize);
+    for _ in 0..n {
+        events.push(confirm());
+    }
+    // Revoke every odd grant ID (1, 3, 5, ..., 999).
+    for g in (1..=n).step_by(2) {
+        events.push(json!({"revoke": {"grant": g}}));
+    }
+    let mut cp_trace = trace(&events);
+    cp_trace.as_object_mut().unwrap().remove("query");
+    let cp = run("checkpoint", &cp_trace);
+    let open = cp["open"].as_array().unwrap();
+    assert_eq!(open.len(), (n / 2) as usize);
+    let ids: Vec<u64> = open.iter().map(|g| g["id"].as_u64().unwrap()).collect();
+    let expected: Vec<u64> = (2..=n).step_by(2).collect();
+    assert_eq!(ids, expected);
 }

@@ -36,6 +36,8 @@ pub const DEFAULT_RRF_K: f64 = 30.0;
 pub const DEFAULT_SEM_WEIGHT: f64 = 0.50;
 pub const AUTO_HYBRID_MIN_COVERAGE_PCT: usize = 80;
 const CHECKPOINT_EVERY: usize = 1000;
+const MIRROR_OVERLAP_SLACK_SECS: i64 = 300;
+const MIRROR_MIN_TITLE_LEN: usize = 24;
 
 #[derive(Debug, Clone)]
 pub struct EmbedRequest<'a> {
@@ -65,6 +67,7 @@ pub struct SearchRequest {
     pub exclude_sessions: Vec<String>,
     pub keep_own_session: bool,
     pub include_echoes: bool,
+    pub include_mirrors: bool,
     pub fields: Option<String>,
     pub no_redact: bool,
     pub no_cards: bool,
@@ -95,6 +98,7 @@ impl Default for SearchRequest {
             exclude_sessions: Vec::new(),
             keep_own_session: false,
             include_echoes: false,
+            include_mirrors: false,
             fields: None,
             no_redact: false,
             no_cards: false,
@@ -157,6 +161,7 @@ pub struct SearchResponse {
     pub offset: usize,
     pub limit: usize,
     pub echoes_suppressed: usize,
+    pub mirrors_collapsed: usize,
     pub wildcard_truncated: bool,
     pub elapsed_ms: f64,
     pub hits: Vec<SearchHit>,
@@ -247,23 +252,52 @@ pub struct SearchEngine {
     pub index_dir: PathBuf,
     pub archive_dir: PathBuf,
     pub index: Option<IndexHandle>,
+    index_loaded: bool,
     pub db: DriverDb,
     vectors: Option<CardVectorIndex>,
     vectors_mtime: Option<SystemTime>,
     echo_cache: Option<HashSet<(String, u32, u32)>>,
 }
 
+/// Fast read-only Tantivy `(num_docs, num_segments)` summary directly from `backend/meta.json`
+/// without opening and mmapping every segment file.
+fn read_tantivy_meta_summary(backend_dir: &Path) -> Option<(u64, usize)> {
+    #[derive(serde::Deserialize)]
+    struct SegDeletes {
+        #[serde(default)]
+        num_deleted_docs: u32,
+    }
+    #[derive(serde::Deserialize)]
+    struct SegMeta {
+        max_doc: u32,
+        deletes: Option<SegDeletes>,
+    }
+    #[derive(serde::Deserialize)]
+    struct MetaJson {
+        segments: Vec<SegMeta>,
+    }
+    let raw = fs::read(backend_dir.join("meta.json")).ok()?;
+    let meta: MetaJson = serde_json::from_slice(&raw).ok()?;
+    let num_docs: u64 = meta
+        .segments
+        .iter()
+        .map(|s| {
+            let del = s.deletes.as_ref().map_or(0, |d| d.num_deleted_docs);
+            u64::from(s.max_doc.saturating_sub(del))
+        })
+        .sum();
+    Some((num_docs, meta.segments.len()))
+}
+
 impl SearchEngine {
     pub fn open(index_dir: PathBuf, archive_dir: PathBuf) -> Result<Self, String> {
         let db = DriverDb::open(&index_dir)
             .map_err(|e| format!("failed to open {}: {e}", index_dir.join("driver.sqlite3").display()))?;
-        let backend_dir = index_dir.join("backend");
-        let index = IndexHandle::open(&backend_dir)
-            .map_err(|e| format!("failed to open Tantivy backend {}: {e}", backend_dir.display()))?;
         Ok(Self {
             index_dir,
             archive_dir,
-            index,
+            index: None,
+            index_loaded: false,
             db,
             vectors: None,
             vectors_mtime: None,
@@ -271,8 +305,19 @@ impl SearchEngine {
         })
     }
 
-    /// Preload warm caches for resident `serve` mode (echo blocks + optional `cards.vec`).
+    pub fn ensure_index(&mut self) -> Result<Option<&IndexHandle>, String> {
+        if !self.index_loaded {
+            let backend_dir = self.index_dir.join("backend");
+            self.index = IndexHandle::open(&backend_dir)
+                .map_err(|e| format!("failed to open Tantivy backend {}: {e}", backend_dir.display()))?;
+            self.index_loaded = true;
+        }
+        Ok(self.index.as_ref())
+    }
+
+    /// Preload warm caches for resident `serve` mode (Tantivy index + echo blocks + optional `cards.vec`).
     pub fn warm_for_serve(&mut self) {
+        let _ = self.ensure_index();
         self.echo_cache = Some(self.db.all_echo_blocks());
         let _ = self.ensure_vectors_loaded();
     }
@@ -328,6 +373,8 @@ impl SearchEngine {
         // Determine how many eligible hits we need before card fusion / session rollup.
         let files_wanted = if best_file || (rank_files && cards_usable) {
             CARD_POOL.max(need_total)
+        } else if by_session && !req.include_mirrors {
+            need_total.saturating_mul(2).max(need_total)
         } else {
             need_total
         };
@@ -356,6 +403,7 @@ impl SearchEngine {
         };
 
         if !req.semantic_only {
+            let _ = self.ensure_index()?;
             let query_group = if by_doc {
                 "doc"
             } else if rank_files {
@@ -569,6 +617,31 @@ impl SearchEngine {
             collected = rolled;
         }
 
+        // Phase 3b: Collapse cross-agent router mirror sessions (e.g. Claude <-> Antigravity
+        // sessions sharing the same workspace, normalized clean title, and overlapping lifetimes).
+        // Only active in session-grouped mode unless `--include-mirrors` is set; leaves
+        // `group_by=file|doc` completely untouched for evaluation parity.
+        // Prefilter in memory by (cwd, different origin_agent, overlapping lifetime) so queries
+        // with no overlapping cross-agent candidates pay zero SQLite card-loading overhead.
+        let mut helper_mains: HashMap<String, Vec<String>> = HashMap::new();
+        let mut mirrors_collapsed = 0usize;
+        if by_session && !req.include_mirrors && collected.len() > 1 {
+            let inspect_n = need_total
+                .saturating_mul(2)
+                .saturating_add(16)
+                .min(collected.len());
+            let pair_idxs = mirror_candidate_indices(&collected[..inspect_n]);
+            if !pair_idxs.is_empty() {
+                let pair_refs: Vec<&CandidateHit> =
+                    pair_idxs.iter().map(|&idx| &collected[idx]).collect();
+                self.preload_cards_for_refs(&pair_refs, &mut acc_cache, &mut helper_mains);
+                let (deduped, collapsed) =
+                    collapse_cross_agent_mirrors(collected, &acc_cache, &helper_mains);
+                collected = deduped;
+                mirrors_collapsed = collapsed;
+            }
+        }
+
         // Slice requested page.
         let page: Vec<CandidateHit> = collected
             .into_iter()
@@ -580,39 +653,10 @@ impl SearchEngine {
         let (want_cards, want_blocks, want_ending) = wanted_evidence(req.fields.as_deref());
         let do_redact = !req.no_redact;
 
-        // Load missing file cards (including main session file cards for subagent helper hits).
-        let mut helper_mains: HashMap<String, Vec<String>> = HashMap::new();
+        // Load any remaining file cards (including main session file cards for subagent helper hits).
         if want_cards && !page.is_empty() {
-            let helper_sessions: Vec<String> = page
-                .iter()
-                .filter(|c| is_helper_file(&c.meta.file))
-                .map(|c| c.meta.session.clone())
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            if !helper_sessions.is_empty() {
-                helper_mains = self
-                    .db
-                    .find_session_main_files(&helper_sessions)
-                    .unwrap_or_default();
-            }
-            let mut need_card_files: Vec<String> = Vec::new();
-            for c in &page {
-                if !acc_cache.contains_key(&c.meta.file) {
-                    need_card_files.push(c.meta.file.clone());
-                }
-                if let Some(mains) = helper_mains.get(&c.meta.session) {
-                    for mf in mains {
-                        if !acc_cache.contains_key(mf) {
-                            need_card_files.push(mf.clone());
-                        }
-                    }
-                }
-            }
-            if !need_card_files.is_empty() {
-                let extra = load_accumulators(&self.db.conn, &need_card_files);
-                acc_cache.extend(extra);
-            }
+            let page_refs: Vec<&CandidateHit> = page.iter().collect();
+            self.preload_cards_for_refs(&page_refs, &mut acc_cache, &mut helper_mains);
         }
 
         // Parallel in-process libzstd + memchr extraction for all lexical page hits.
@@ -749,10 +793,50 @@ impl SearchEngine {
             offset: req.offset,
             limit: req.limit,
             echoes_suppressed,
+            mirrors_collapsed,
             wildcard_truncated,
             elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
             hits,
         })
+    }
+
+    fn preload_cards_for_refs(
+        &self,
+        candidates: &[&CandidateHit],
+        acc_cache: &mut HashMap<String, CardAccumulator>,
+        helper_mains: &mut HashMap<String, Vec<String>>,
+    ) {
+        let missing_helper_sessions: Vec<String> = candidates
+            .iter()
+            .filter(|c| {
+                is_helper_file(&c.meta.file) && !helper_mains.contains_key(&c.meta.session)
+            })
+            .map(|c| c.meta.session.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !missing_helper_sessions.is_empty() {
+            if let Ok(found) = self.db.find_session_main_files(&missing_helper_sessions) {
+                helper_mains.extend(found);
+            }
+        }
+        let mut need_card_files: Vec<String> = Vec::new();
+        for c in candidates {
+            if !acc_cache.contains_key(&c.meta.file) {
+                need_card_files.push(c.meta.file.clone());
+            }
+            if let Some(mains) = helper_mains.get(&c.meta.session) {
+                for mf in mains {
+                    if !acc_cache.contains_key(mf) {
+                        need_card_files.push(mf.clone());
+                    }
+                }
+            }
+        }
+        if !need_card_files.is_empty() {
+            let extra = load_accumulators(&self.db.conn, &need_card_files);
+            acc_cache.extend(extra);
+        }
     }
 
     fn collect_filtered(
@@ -1194,33 +1278,68 @@ impl SearchEngine {
     }
 
     pub fn status(&self) -> Result<StatusReport, String> {
-        let st = self.db.stats(1, 1).map_err(|e| format!("stats failed: {e}"))?;
-        let cs = card_status(&self.db.conn);
-        let (tantivy_docs, tantivy_segments) = self
-            .index
-            .as_ref()
-            .map(|h| {
-                let s = h.summary();
-                (s.num_docs, s.num_segments)
-            })
-            .unwrap_or((0, 0));
-        let vec_info = CardVectorIndex::inspect(&self.index_dir.join("cards.vec"));
-        let last_run = self
-            .db
-            .meta_value("last_run")
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        let archive_bytes = crate::db::open_readonly(&self.archive_dir.join("state.sqlite3"))
-            .ok()
-            .and_then(|c| {
-                c.query_row(
-                    "SELECT COALESCE(SUM(store_bytes), 0) FROM streams",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .ok()
-            })
-            .map(|v| v.max(0) as u64)
-            .unwrap_or_else(|| dir_size_bytes(&self.archive_dir));
+        let index_dir = &self.index_dir;
+        let archive_dir = &self.archive_dir;
+        let index_ref = self.index.as_ref();
+
+        // Overlap the independent archive SQLite scan, directory size walk,
+        // cards.vec header read, and meta.json read with driver.sqlite3 counts.
+        let ((tantivy_docs, tantivy_segments), vec_info, index_bytes, archive_bytes, st, cs, last_run) =
+            std::thread::scope(|s| -> Result<_, String> {
+                let arch_handle = s.spawn(move || {
+                    crate::db::open_readonly(&archive_dir.join("state.sqlite3"))
+                        .ok()
+                        .and_then(|c| {
+                            c.query_row(
+                                "SELECT COALESCE(SUM(store_bytes), 0) FROM streams",
+                                [],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .ok()
+                        })
+                        .map(|v| v.max(0) as u64)
+                        .unwrap_or_else(|| dir_size_bytes(archive_dir))
+                });
+                let fs_handle = s.spawn(move || {
+                    let tantivy = if let Some(h) = index_ref {
+                        let sum = h.summary();
+                        (sum.num_docs, sum.num_segments)
+                    } else {
+                        let backend_dir = index_dir.join("backend");
+                        read_tantivy_meta_summary(&backend_dir).unwrap_or_else(|| {
+                            IndexHandle::open(&backend_dir)
+                                .ok()
+                                .flatten()
+                                .map(|h| {
+                                    let sum = h.summary();
+                                    (sum.num_docs, sum.num_segments)
+                                })
+                                .unwrap_or((0, 0))
+                        })
+                    };
+                    let vinfo = CardVectorIndex::inspect(&index_dir.join("cards.vec"));
+                    let ibytes = dir_size_bytes(index_dir);
+                    (tantivy, vinfo, ibytes)
+                });
+
+                let st = self
+                    .db
+                    .status_counts()
+                    .map_err(|e| format!("stats failed: {e}"))?;
+                let cs = card_status(&self.db.conn);
+                let last_run = self
+                    .db
+                    .meta_value("last_run")
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+
+                let (tantivy, vec_info, index_bytes) = fs_handle
+                    .join()
+                    .map_err(|_| "status fs worker panicked".to_string())?;
+                let archive_bytes = arch_handle
+                    .join()
+                    .map_err(|_| "status archive worker panicked".to_string())?;
+                Ok((tantivy, vec_info, index_bytes, archive_bytes, st, cs, last_run))
+            })?;
         Ok(StatusReport {
             index_dir: self.index_dir.display().to_string(),
             archive_dir: self.archive_dir.display().to_string(),
@@ -1234,7 +1353,7 @@ impl SearchEngine {
             frame_offsets: st.frame_offsets,
             echo_blocks: st.echo_blocks,
             vectors: vec_info,
-            index_bytes: dir_size_bytes(&self.index_dir),
+            index_bytes,
             archive_bytes,
             last_run,
         })
@@ -1299,86 +1418,21 @@ impl SearchEngine {
             }
         }
 
-        let mut stmt = self
-            .db
-            .conn
-            .prepare(
-                "SELECT c.file, c.accumulator, c.digest, s.agent, s.cwd \
-                 FROM file_cards c JOIN streams s ON s.file = c.file \
-                 ORDER BY s.last_ts DESC",
-            )
-            .map_err(|e| format!("failed to query file_cards: {e}"))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get_ref(1)?.as_bytes().ok().map(|b| b.to_vec()),
-                    r.get_ref(1)?.as_str().ok().map(|s| s.to_string()),
-                    r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            })
-            .map_err(|e| format!("query_map failed: {e}"))?;
-
-        let mut reused = 0usize;
-        let mut skipped_empty = 0usize;
-        let mut out_files: Vec<String> = Vec::new();
-        let mut out_digests: Vec<[u8; 32]> = Vec::new();
-        let mut out_scales: Vec<f32> = Vec::new();
-        let mut out_matrix: Vec<i8> = Vec::new();
-        let mut pending: Vec<(String, [u8; 32], String)> = Vec::new();
-
-        for row in rows.flatten() {
-            if let Some(cap) = req.max_cards {
-                if out_files.len() + pending.len() >= cap {
-                    break;
-                }
-            }
-            let (file, acc_bytes, acc_str, dig_vec, agent, cwd) = row;
-            if dig_vec.len() != 32 {
-                continue;
-            }
-            let mut dig = [0u8; 32];
-            dig.copy_from_slice(&dig_vec);
-            if let (Some(prev), Some(&prev_idx)) = (prev_ref, prev_by_file.get(file.as_str())) {
-                if prev.digest(prev_idx) == dig {
-                    out_files.push(file);
-                    out_digests.push(dig);
-                    out_scales.push(prev.scale(prev_idx));
-                    out_matrix.extend_from_slice(prev.row(prev_idx));
-                    reused += 1;
-                    continue;
-                }
-            }
-            if let Some(cap_new) = req.max_new {
-                if pending.len() >= cap_new {
-                    continue;
-                }
-            }
-            let raw_acc = if let Some(b) = acc_bytes {
-                let mut dec = flate2::read::ZlibDecoder::new(b.as_slice());
-                let mut buf = Vec::new();
-                if std::io::Read::read_to_end(&mut dec, &mut buf).is_err() {
-                    continue;
-                }
-                buf
-            } else if let Some(s) = acc_str {
-                s.into_bytes()
-            } else {
-                continue;
-            };
-            let Ok(acc) = serde_json::from_slice::<CardAccumulator>(&raw_acc) else {
-                continue;
-            };
-            let (origin, _) = crate::db::split_agent(&agent);
-            let text = card_embedding_text(&acc, cwd.as_deref(), &origin);
-            if text.trim().is_empty() {
-                skipped_empty += 1;
-                continue;
-            }
-            pending.push((file, dig, text));
-        }
+        let EmbedCandidates {
+            reused,
+            skipped_empty,
+            mut out_files,
+            mut out_digests,
+            mut out_scales,
+            mut out_matrix,
+            mut pending,
+        } = collect_embed_candidates(
+            &self.db.conn,
+            prev_ref,
+            &prev_by_file,
+            req.max_cards,
+            req.max_new,
+        )?;
 
         // Length-sort pending cards so transformer batches have near-uniform sequence length
         // (eliminates GPU padding waste on local servers without changing card contents).
@@ -1549,6 +1603,137 @@ struct CandidateHit {
     meta: StreamMeta,
     semantic_only: bool,
     semantic_score: Option<f32>,
+}
+
+fn normalize_mirror_title(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn lifetimes_overlap(
+    first_a: i64,
+    last_a: i64,
+    first_b: i64,
+    last_b: i64,
+    slack_secs: i64,
+) -> bool {
+    if first_a <= 0 || last_a <= 0 || first_b <= 0 || last_b <= 0 {
+        return false;
+    }
+    let (a0, a1) = if first_a <= last_a {
+        (first_a, last_a)
+    } else {
+        (last_a, first_a)
+    };
+    let (b0, b1) = if first_b <= last_b {
+        (first_b, last_b)
+    } else {
+        (last_b, first_b)
+    };
+    a0.max(b0) <= a1.min(b1).saturating_add(slack_secs)
+}
+
+/// In-memory prefilter returning indices in `candidates` that participate in at least one
+/// same-workspace, different-agent, overlapping-lifetime pair. Avoids loading `file_cards`
+/// from SQLite when no mirror pair is possible.
+fn mirror_candidate_indices(candidates: &[CandidateHit]) -> Vec<usize> {
+    let mut by_cwd: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, c) in candidates.iter().enumerate() {
+        if c.meta.first_ts <= 0 || c.meta.last_ts <= 0 {
+            continue;
+        }
+        let cwd = c.meta.cwd.as_deref().unwrap_or("").trim_end_matches('/');
+        by_cwd.entry(cwd).or_default().push(idx);
+    }
+    let mut flagged = vec![false; candidates.len()];
+    for group in by_cwd.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        for i in 0..group.len() {
+            let a = &candidates[group[i]];
+            for &j_idx in &group[(i + 1)..] {
+                let b = &candidates[j_idx];
+                if a.meta.origin_agent != b.meta.origin_agent
+                    && lifetimes_overlap(
+                        a.meta.first_ts,
+                        a.meta.last_ts,
+                        b.meta.first_ts,
+                        b.meta.last_ts,
+                        MIRROR_OVERLAP_SLACK_SECS,
+                    )
+                {
+                    flagged[group[i]] = true;
+                    flagged[j_idx] = true;
+                }
+            }
+        }
+    }
+    flagged
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, f)| f.then_some(i))
+        .collect()
+}
+
+struct MirrorSpan {
+    agent: String,
+    first_ts: i64,
+    last_ts: i64,
+}
+
+fn collapse_cross_agent_mirrors(
+    candidates: Vec<CandidateHit>,
+    acc_cache: &HashMap<String, CardAccumulator>,
+    helper_mains: &HashMap<String, Vec<String>>,
+) -> (Vec<CandidateHit>, usize) {
+    let mut kept_by_key: HashMap<(String, String), Vec<MirrorSpan>> = HashMap::new();
+    let mut out = Vec::with_capacity(candidates.len());
+    let mut collapsed = 0usize;
+
+    for c in candidates {
+        let title_opt = resolve_card_title(&c.meta, acc_cache, helper_mains, false)
+            .map(|t| normalize_mirror_title(&t))
+            .filter(|t| t.len() >= MIRROR_MIN_TITLE_LEN);
+
+        if let Some(norm_title) = title_opt {
+            if c.meta.first_ts > 0 && c.meta.last_ts > 0 {
+                let cwd = c
+                    .meta
+                    .cwd
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim_end_matches('/')
+                    .to_string();
+                let key = (cwd, norm_title);
+                let is_mirror = kept_by_key.get(&key).is_some_and(|seen| {
+                    seen.iter().any(|span| {
+                        span.agent != c.meta.origin_agent
+                            && lifetimes_overlap(
+                                span.first_ts,
+                                span.last_ts,
+                                c.meta.first_ts,
+                                c.meta.last_ts,
+                                MIRROR_OVERLAP_SLACK_SECS,
+                            )
+                    })
+                });
+                if is_mirror {
+                    collapsed += 1;
+                    continue;
+                }
+                kept_by_key.entry(key).or_default().push(MirrorSpan {
+                    agent: c.meta.origin_agent.clone(),
+                    first_ts: c.meta.first_ts,
+                    last_ts: c.meta.last_ts,
+                });
+            }
+        }
+        out.push(c);
+    }
+    (out, collapsed)
 }
 
 fn own_session_id(keep_own: bool, exclude: &[String]) -> Option<String> {
@@ -1874,6 +2059,174 @@ pub fn resolve_embed_api_key(provider: EmbedProvider, explicit: Option<&str>) ->
     None
 }
 
+struct EmbedCandidates {
+    reused: usize,
+    skipped_empty: usize,
+    out_files: Vec<String>,
+    out_digests: Vec<[u8; 32]>,
+    out_scales: Vec<f32>,
+    out_matrix: Vec<i8>,
+    pending: Vec<(String, [u8; 32], String)>,
+}
+
+/// Phase 1: scan lightweight `(file, digest, agent, cwd)` metadata ordered by `last_ts DESC`
+/// without pulling `accumulator` BLOBs into SQLite's ORDER BY sort.
+/// Phase 2: fetch `accumulator` BLOBs in bounded chunks ONLY for cards that are not reused
+/// from `prev_ref`, preserving exact `max_cards` / `max_new` / `skipped_empty` semantics.
+fn collect_embed_candidates(
+    conn: &rusqlite::Connection,
+    prev_ref: Option<&CardVectorIndex>,
+    prev_by_file: &HashMap<&str, usize>,
+    max_cards: Option<usize>,
+    max_new: Option<usize>,
+) -> Result<EmbedCandidates, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.file, c.digest, s.agent, s.cwd \
+             FROM file_cards c JOIN streams s ON s.file = c.file \
+             ORDER BY s.last_ts DESC",
+        )
+        .map_err(|e| format!("failed to query file_cards: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(|e| format!("query_map failed: {e}"))?;
+
+    let mut reused = 0usize;
+    let mut skipped_empty = 0usize;
+    let mut out_files: Vec<String> = Vec::new();
+    let mut out_digests: Vec<[u8; 32]> = Vec::new();
+    let mut out_scales: Vec<f32> = Vec::new();
+    let mut out_matrix: Vec<i8> = Vec::new();
+    let mut pending: Vec<(String, [u8; 32], String)> = Vec::new();
+    let mut need_batch: Vec<(String, [u8; 32], String, Option<String>)> = Vec::new();
+
+    const ACC_BATCH: usize = 200;
+    let flush_need_batch = |batch: &mut Vec<(String, [u8; 32], String, Option<String>)>,
+                            out_len: usize,
+                            pending: &mut Vec<(String, [u8; 32], String)>,
+                            skipped_empty: &mut usize|
+     -> bool {
+        if batch.is_empty() {
+            return false;
+        }
+        let files: Vec<String> = batch.iter().map(|(f, _, _, _)| f.clone()).collect();
+        let accs = load_accumulators(conn, &files);
+        let mut hit_cap = false;
+        for (file, dig, agent, cwd) in batch.drain(..) {
+            if let Some(cap) = max_cards {
+                if out_len + pending.len() >= cap {
+                    hit_cap = true;
+                    break;
+                }
+            }
+            if let Some(cap_new) = max_new {
+                if pending.len() >= cap_new {
+                    break;
+                }
+            }
+            let Some(acc) = accs.get(&file) else {
+                continue;
+            };
+            let (origin, _) = crate::db::split_agent(&agent);
+            let text = card_embedding_text(acc, cwd.as_deref(), &origin);
+            if text.trim().is_empty() {
+                *skipped_empty += 1;
+                continue;
+            }
+            pending.push((file, dig, text));
+        }
+        hit_cap
+    };
+
+    let mut stopped_by_max_cards = false;
+    for row in rows.flatten() {
+        if let Some(cap) = max_cards {
+            if out_files.len() + pending.len() >= cap {
+                stopped_by_max_cards = true;
+                break;
+            }
+        }
+        let (file, dig_vec, agent, cwd) = row;
+        if dig_vec.len() != 32 {
+            continue;
+        }
+        let mut dig = [0u8; 32];
+        dig.copy_from_slice(&dig_vec);
+        if let (Some(prev), Some(&prev_idx)) = (prev_ref, prev_by_file.get(file.as_str())) {
+            if prev.digest(prev_idx) == dig {
+                if max_cards.is_some() && !need_batch.is_empty() {
+                    if flush_need_batch(
+                        &mut need_batch,
+                        out_files.len(),
+                        &mut pending,
+                        &mut skipped_empty,
+                    ) {
+                        stopped_by_max_cards = true;
+                        break;
+                    }
+                    if let Some(cap) = max_cards {
+                        if out_files.len() + pending.len() >= cap {
+                            stopped_by_max_cards = true;
+                            break;
+                        }
+                    }
+                }
+                out_files.push(file);
+                out_digests.push(dig);
+                out_scales.push(prev.scale(prev_idx));
+                out_matrix.extend_from_slice(prev.row(prev_idx));
+                reused += 1;
+                continue;
+            }
+        }
+        if let Some(cap_new) = max_new {
+            if pending.len() >= cap_new {
+                continue;
+            }
+        }
+        need_batch.push((file, dig, agent, cwd));
+        let batch_limit = max_new
+            .map(|c| c.saturating_sub(pending.len()).clamp(1, ACC_BATCH))
+            .unwrap_or(ACC_BATCH);
+        if need_batch.len() >= batch_limit
+            && flush_need_batch(
+                &mut need_batch,
+                out_files.len(),
+                &mut pending,
+                &mut skipped_empty,
+            )
+        {
+            stopped_by_max_cards = true;
+            break;
+        }
+    }
+    if !stopped_by_max_cards {
+        let _ = flush_need_batch(
+            &mut need_batch,
+            out_files.len(),
+            &mut pending,
+            &mut skipped_empty,
+        );
+    }
+
+    Ok(EmbedCandidates {
+        reused,
+        skipped_empty,
+        out_files,
+        out_digests,
+        out_scales,
+        out_matrix,
+        pending,
+    })
+}
+
 pub fn dir_size_bytes(path: &Path) -> u64 {
     fn walk(p: &Path, acc: &mut u64) {
         let Ok(rd) = fs::read_dir(p) else {
@@ -1948,6 +2301,70 @@ mod tests {
     }
 
     #[test]
+    fn collapse_cross_agent_mirrors_dedups_router_pairs_only() {
+        let mk_hit = |file: &str, session: &str, agent: &str, cwd: &str, fts: i64, lts: i64| {
+            CandidateHit {
+                raw: RawHit {
+                    file: file.to_string(),
+                    line: 1,
+                    block: 0,
+                    preview: String::new(),
+                },
+                meta: StreamMeta {
+                    file: file.to_string(),
+                    agent: agent.to_string(),
+                    origin_agent: agent.to_string(),
+                    parser_agent: agent.to_string(),
+                    key: file.to_string(),
+                    version: 1,
+                    session: session.to_string(),
+                    cwd: Some(cwd.to_string()),
+                    store_off: 0,
+                    content_off: 0,
+                    lines: 10,
+                    docs: 10,
+                    first_ts: fts,
+                    last_ts: lts,
+                },
+                semantic_only: false,
+                semantic_score: None,
+            }
+        };
+        let mk_acc = |first: &str| CardAccumulator {
+            first: Some(first.to_string()),
+            users: vec![],
+            last: String::new(),
+            assistant: None,
+        };
+        let prompt = "we were working on building a better version of cass for retrieval";
+        let mut accs = HashMap::new();
+        accs.insert("agy/1.jsonl".to_string(), mk_acc(prompt));
+        accs.insert("cc/1.jsonl".to_string(), mk_acc(prompt));
+        accs.insert("cc/later.jsonl".to_string(), mk_acc(prompt));
+        accs.insert("agy/short.jsonl".to_string(), mk_acc("continue"));
+        accs.insert("cc/short.jsonl".to_string(), mk_acc("continue"));
+
+        let cands = vec![
+            // Active pair: overlapping lifetimes across antigravity and claude -> collapse 2nd.
+            mk_hit("agy/1.jsonl", "s1", "antigravity", "/repo", 1_000_000, 1_005_000),
+            mk_hit("cc/1.jsonl", "s2", "claude", "/repo/", 999_963, 1_080_000),
+            // Separate conversation days later with same prompt -> non-overlapping, keep!
+            mk_hit("cc/later.jsonl", "s3", "claude", "/repo", 2_000_000, 2_001_000),
+            // Short generic prompt (< 24 chars) -> never collapse!
+            mk_hit("agy/short.jsonl", "s4", "antigravity", "/repo", 1_000_000, 1_001_000),
+            mk_hit("cc/short.jsonl", "s5", "claude", "/repo", 1_000_005, 1_001_000),
+        ];
+        let helper_mains = HashMap::new();
+        let (kept, collapsed) = collapse_cross_agent_mirrors(cands, &accs, &helper_mains);
+        assert_eq!(collapsed, 1);
+        let kept_files: Vec<&str> = kept.iter().map(|c| c.meta.file.as_str()).collect();
+        assert_eq!(
+            kept_files,
+            vec!["agy/1.jsonl", "cc/later.jsonl", "agy/short.jsonl", "cc/short.jsonl"]
+        );
+    }
+
+    #[test]
     fn embed_lock_blocks_concurrent_and_recovers_stale() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1964,5 +2381,126 @@ mod tests {
         let _guard2 = EmbedLock::acquire(&lp).unwrap();
         drop(_guard2);
         assert!(!lp.exists());
+    }
+
+    #[test]
+    fn collect_embed_candidates_two_phase_skips_reused_blobs_and_honors_caps() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE streams (
+                 file TEXT PRIMARY KEY,
+                 agent TEXT NOT NULL,
+                 session TEXT NOT NULL,
+                 cwd TEXT,
+                 lines INTEGER NOT NULL,
+                 last_ts INTEGER
+             );
+             CREATE TABLE file_cards (
+                 file TEXT PRIMARY KEY,
+                 digest BLOB NOT NULL,
+                 accumulator BLOB NOT NULL
+             );",
+        )
+        .unwrap();
+
+        let make_blob = |title: &str| -> Vec<u8> {
+            let payload = serde_json::json!({
+                "title": title,
+                "user": [title],
+                "files": [],
+                "cmds": [],
+                "tools": [],
+                "tail": []
+            });
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(payload.to_string().as_bytes()).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let d_reused = [1u8; 32];
+        let d_new1 = [2u8; 32];
+        let d_empty = [3u8; 32];
+        let d_new2 = [4u8; 32];
+        let d_reused2 = [5u8; 32];
+
+        // Reused cards intentionally store invalid zlib bytes in `accumulator` so
+        // decoding them would fail; two-phase collection must never read them.
+        let rows = [
+            ("codex/r1.jsonl", "codex", Some("/work/app"), 500, d_reused, b"NOT_ZLIB".to_vec()),
+            ("codex/n1.jsonl", "codex", Some("/work/app"), 400, d_new1, make_blob("first new card")),
+            ("codex/em.jsonl", "codex", None, 300, d_empty, make_blob("")),
+            ("codex/n2.jsonl", "codex", Some("/work/app"), 200, d_new2, make_blob("second new card")),
+            ("codex/r2.jsonl", "codex", Some("/work/app"), 100, d_reused2, b"NOT_ZLIB".to_vec()),
+        ];
+        for (file, agent, cwd, ts, dig, blob) in &rows {
+            conn.execute(
+                "INSERT INTO streams (file, agent, session, cwd, lines, last_ts) VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                rusqlite::params![file, agent, file, cwd, ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_cards (file, digest, accumulator) VALUES (?1, ?2, ?3)",
+                rusqlite::params![file, dig.as_slice(), blob.as_slice()],
+            )
+            .unwrap();
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vec_path = std::env::temp_dir().join(format!("hov-embed-cand-{nanos}.vec"));
+        let (s1, q1) = quantize_normalized(&[1.0, 0.0, 0.0, 0.0]);
+        let (s2, q2) = quantize_normalized(&[0.0, 1.0, 0.0, 0.0]);
+        let mut matrix = Vec::new();
+        matrix.extend_from_slice(&q1);
+        matrix.extend_from_slice(&q2);
+        CardVectorIndex::save_parts_atomic(
+            &vec_path,
+            "gemini",
+            "test-model",
+            "",
+            4,
+            &["codex/r1.jsonl".to_string(), "codex/r2.jsonl".to_string()],
+            &[d_reused, d_reused2],
+            &[s1, s2],
+            &matrix,
+        )
+        .unwrap();
+        let prev = CardVectorIndex::load(&vec_path).unwrap().unwrap();
+        let _ = fs::remove_file(&vec_path);
+
+        let mut prev_by_file: HashMap<&str, usize> = HashMap::new();
+        for i in 0..prev.len() {
+            prev_by_file.insert(prev.file_str(i), i);
+        }
+
+        // Full scan: 2 reused (never decoded), 1 skipped_empty, 2 new pending.
+        let all = collect_embed_candidates(&conn, Some(&prev), &prev_by_file, None, None).unwrap();
+        assert_eq!(all.reused, 2);
+        assert_eq!(all.skipped_empty, 1);
+        assert_eq!(all.out_files, vec!["codex/r1.jsonl", "codex/r2.jsonl"]);
+        assert_eq!(
+            all.pending.iter().map(|(f, _, _)| f.as_str()).collect::<Vec<_>>(),
+            vec!["codex/n1.jsonl", "codex/n2.jsonl"]
+        );
+
+        // max_new=1 caps new cards while still reusing all existing vectors.
+        let capped_new =
+            collect_embed_candidates(&conn, Some(&prev), &prev_by_file, None, Some(1)).unwrap();
+        assert_eq!(capped_new.reused, 2);
+        assert_eq!(capped_new.pending.len(), 1);
+        assert_eq!(capped_new.pending[0].0, "codex/n1.jsonl");
+
+        // max_cards=2 preserves exact last_ts DESC order across reused + new (r1 then n1).
+        let capped_total =
+            collect_embed_candidates(&conn, Some(&prev), &prev_by_file, Some(2), None).unwrap();
+        assert_eq!(capped_total.reused, 1);
+        assert_eq!(capped_total.out_files, vec!["codex/r1.jsonl"]);
+        assert_eq!(capped_total.pending.len(), 1);
+        assert_eq!(capped_total.pending[0].0, "codex/n1.jsonl");
     }
 }

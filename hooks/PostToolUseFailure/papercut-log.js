@@ -737,16 +737,66 @@ function isTranscriptTarget(target) {
 const REPEAT_THRESHOLD = 3;
 const REPEAT_SCAN_LINES = 300;
 
+// Read at most the last `maxLines` lines from EOF without loading the full store
+// (which can grow to MAX_LOG_BYTES = 32 MiB). Stops once `maxLines + 1` newlines
+// have been seen from the tail, concatenating raw buffers before UTF-8 decode so
+// multi-byte characters across chunk boundaries stay intact.
+function readTailLines(storeFile, maxLines) {
+  const limit = Number(maxLines) || 0;
+  if (limit <= 0) return [];
+  let fd;
+  try {
+    fd = fs.openSync(storeFile, 'r');
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size === 0) return [];
+    const CHUNK = 65536;
+    let pos = st.size;
+    let nlCount = 0;
+    const chunks = [];
+    while (pos > 0 && nlCount <= limit) {
+      const len = Math.min(CHUNK, pos);
+      pos -= len;
+      const buf = Buffer.allocUnsafe(len);
+      const got = fs.readSync(fd, buf, 0, len, pos);
+      if (got <= 0) break;
+      const view = got === len ? buf : buf.subarray(0, got);
+      let cut = -1;
+      let searchFrom = got - 1;
+      while (searchFrom >= 0) {
+        const nl = view.lastIndexOf(10, searchFrom);
+        if (nl < 0) break;
+        nlCount += 1;
+        if (nlCount > limit) {
+          cut = nl + 1;
+          break;
+        }
+        searchFrom = nl - 1;
+      }
+      if (cut >= 0) {
+        chunks.push(view.subarray(cut));
+        break;
+      }
+      chunks.push(view);
+    }
+    chunks.reverse();
+    const lines = Buffer.concat(chunks).toString('utf8').split('\n');
+    return lines.length > limit ? lines.slice(lines.length - limit) : lines;
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+  }
+}
+
 // The caller is (session, agent): a fleet's siblings share a session, and
 // counting by session alone summed their single failures into one agent's
 // "attempt N" (vet finding, 2026-09-02). Records written before the agent
 // field existed carry none and read as the main conversation.
 function repeatCount(storeFile, session, target, sig, agent = '') {
   try {
-    const lines = fs.readFileSync(storeFile, 'utf8').split('\n');
+    const lines = readTailLines(storeFile, REPEAT_SCAN_LINES);
+    const fastSession = Boolean(session) && !/[\\"\x00-\x1f]/.test(session);
     let count = 0;
-    for (const line of lines.slice(-REPEAT_SCAN_LINES)) {
-      if (!line) continue;
+    for (const line of lines) {
+      if (!line || (fastSession && !line.includes(session))) continue;
       try {
         const r = JSON.parse(line);
         if (r.session === session && String(r.agent || '') === agent

@@ -502,3 +502,21 @@ test('sessionStartMs reads agy created_at timestamps for change-gating', async (
     rmTmp(dir);
   }
 });
+
+test('untracked nested directories expand selectively: docs-only skips, nested .ts triggers', async () => {
+  const { dir, canary } = gitProject({ typecheckExit: 0, nodeModules: true });
+  try {
+    const tp = transcriptFor(dir);
+    fs.mkdirSync(path.join(dir, 'docs-new', 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'docs-new', 'sub', 'notes.md'), '# hello\n');
+    assertQuietPassThrough(await runHook(HOOK, { cwd: dir, stop_hook_active: false, transcript_path: tp }, { env: trustEnv(dir) }));
+    assert.ok(!fs.existsSync(canary), 'untracked directory with only .md files must skip the js gate');
+
+    fs.mkdirSync(path.join(dir, 'src-new', 'nested'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src-new', 'nested', 'feature.ts'), 'export const x = 1;\n');
+    assertQuietPassThrough(await runHook(HOOK, { cwd: dir, stop_hook_active: false, transcript_path: tp }, { env: trustEnv(dir) }));
+    assert.ok(fs.existsSync(canary), 'untracked directory containing a fresh .ts file must run the js gate');
+  } finally {
+    rmTmp(dir);
+  }
+});

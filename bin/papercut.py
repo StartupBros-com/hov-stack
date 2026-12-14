@@ -49,8 +49,10 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import bisect
 import collections
 import fcntl
+import functools
 import hashlib
 import json
 import math
@@ -174,8 +176,18 @@ REDACTIONS = [
 ]
 
 
+_REDACT_TRIGGER = re.compile(
+    r"-----BEGIN |bearer\s|authorization\s*[:=]|sk-|gh[pousr]_|github_pat_|xox[abprs]-|"
+    r"AKIA|glpat-|(?:sk|pk|rk)_(?:live|test)_|AIza|eyJ|://|"
+    r"password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key",
+    re.I,
+)
+
+
 def redact(s: str) -> str:
     out = str(s)
+    if not _REDACT_TRIGGER.search(out):
+        return out
     for pattern, replacement in REDACTIONS:
         out = pattern.sub(replacement, out)
     return out
@@ -196,10 +208,16 @@ def parse_ts(value) -> datetime | None:
     same-second `...789Z` record sorts after a chronologically later
     `...789012+00:00` resolve. Always compare parsed datetimes.
     """
-    try:
-        ts = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (ValueError, TypeError):
+    if value is None:
         return None
+    raw = value if isinstance(value, str) else str(value)
+    try:
+        ts = datetime.fromisoformat(raw)
+    except ValueError:
+        try:
+            ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
     return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
@@ -1203,6 +1221,48 @@ def cmd_staleness(args: argparse.Namespace) -> None:
         print(f"papercut capture: healthy (newest record {gap_h:.1f}h behind newest session)")
 
 
+def _line_older_than_day(line: str, cutoff_day: str) -> bool:
+    """Fast zero-regex pre-filter for standard JSONL lines whose leading `"ts"`
+    ISO date prefix (`YYYY-MM-DD`) is strictly before `cutoff_day` (cutoff - 1d).
+    Returns False whenever the line does not start with a standard `"ts"` key so
+    unusual formatting always falls through to full `json.loads()`."""
+    if line.startswith('{"ts":"'):
+        day = line[7:17]
+        return len(day) == 10 and day[4] == "-" and day[7] == "-" and day < cutoff_day
+    if line.startswith('{"ts": "'):
+        day = line[8:18]
+        return len(day) == 10 and day[4] == "-" and day[7] == "-" and day < cutoff_day
+    return False
+
+
+def _iter_store_files(project: str | None, mtime_cutoff: float | None):
+    """Yield `(path_str, stem)` for `.jsonl` store files, pruning files whose positive
+    mtime predates `mtime_cutoff` (with a 24h clock-skew safety margin). Files with
+    epoch-zero mtime (`st_mtime <= 0`) are never pruned."""
+    if project:
+        fp = STORE / f"{project}.jsonl"
+        if fp.is_file():
+            yield str(fp), project
+        return
+    try:
+        entries = list(os.scandir(STORE))
+    except OSError:
+        return
+    entries.sort(key=lambda e: e.name)
+    for entry in entries:
+        name = entry.name
+        if not name.endswith(".jsonl"):
+            continue
+        if mtime_cutoff is not None:
+            try:
+                mtime = entry.stat().st_mtime
+                if mtime > 0 and mtime < mtime_cutoff:
+                    continue
+            except OSError:
+                continue
+        yield entry.path, name[:-6]
+
+
 def read_records(days: int, project: str | None = None, *,
                  include_fixtures: bool = False):
     """Yield records newer than `days`. Malformed lines are skipped, never fatal —
@@ -1213,35 +1273,87 @@ def read_records(days: int, project: str | None = None, *,
     if not STORE.is_dir():
         return
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    for fp in sorted(STORE.glob("*.jsonl")):
-        if project and fp.stem != project:
-            continue
+    cutoff_day = (cutoff - timedelta(days=1)).strftime("%Y-%m-%d")
+    mtime_cutoff = cutoff.timestamp() - 86400.0
+    for path_str, stem in _iter_store_files(project, mtime_cutoff):
         try:
-            text = fp.read_text(encoding="utf-8", errors="replace")
+            fh = open(path_str, "r", encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(rec, dict) or "sig" not in rec:
-                continue
-            try:
-                ts = datetime.fromisoformat(str(rec.get("ts", "")).replace("Z", "+00:00"))
-            except ValueError:
-                continue
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            if ts < cutoff:
-                continue
-            if not include_fixtures and fixture_rule(rec):
-                continue
-            rec["_project"] = fp.stem
-            yield rec
+        with fh:
+            for line in fh:
+                line = line.strip()
+                if not line or _line_older_than_day(line, cutoff_day):
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict) or "sig" not in rec:
+                    continue
+                ts = parse_ts(rec.get("ts"))
+                if ts is None or ts < cutoff:
+                    continue
+                if not include_fixtures and fixture_rule(rec):
+                    continue
+                rec["_project"] = stem
+                yield rec
+
+
+def _load_rollup_window(
+    window_days: int, horizon_days: int
+) -> tuple[list[dict], list[dict], int, dict[int, datetime]]:
+    """Single-pass reader for `cmd_rollup`: loads non-fixture records across
+    `max(window_days, horizon_days)`, splits out the `window_days` slice, counts
+    fixture records dropped in `window_days`, and retains parsed datetimes keyed
+    by `id(rec)` so downstream verification avoids re-parsing timestamps."""
+    if not STORE.is_dir():
+        return [], [], 0, {}
+    now = datetime.now(timezone.utc)
+    win_cutoff = now - timedelta(days=window_days)
+    max_days = max(window_days, horizon_days)
+    max_cutoff = win_cutoff if max_days == window_days else (now - timedelta(days=max_days))
+    cutoff_day = (max_cutoff - timedelta(days=1)).strftime("%Y-%m-%d")
+    mtime_cutoff = max_cutoff.timestamp() - 86400.0
+
+    win_records: list[dict] = []
+    horizon_records: list[dict] = []
+    ts_by_id: dict[int, datetime] = {}
+    fixture_dropped = 0
+    same_window = max_days == window_days
+
+    for path_str, stem in _iter_store_files(None, mtime_cutoff):
+        try:
+            fh = open(path_str, "r", encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                line = line.strip()
+                if not line or _line_older_than_day(line, cutoff_day):
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict) or "sig" not in rec:
+                    continue
+                ts = parse_ts(rec.get("ts"))
+                if ts is None or ts < max_cutoff:
+                    continue
+                in_win = same_window or ts >= win_cutoff
+                if fixture_rule(rec):
+                    if in_win:
+                        fixture_dropped += 1
+                    continue
+                rec["_project"] = stem
+                ts_by_id[id(rec)] = ts
+                horizon_records.append(rec)
+                if in_win and not same_window:
+                    win_records.append(rec)
+    if same_window:
+        win_records = horizon_records
+    return win_records, horizon_records, fixture_dropped, ts_by_id
 
 
 # Junk-fingerprint quarantine. A 2026-08-26 census of the live corpus found 7 of
@@ -1258,6 +1370,7 @@ def read_records(days: int, project: str | None = None, *,
 _PLACEHOLDER = re.compile(r"<(?:path|n|hex)>")
 
 
+@functools.lru_cache(maxsize=8192)
 def quarantine_rule(sig: str) -> str | None:
     """The quarantine rule id `sig` trips, or None for a coherent signature.
 
@@ -1532,7 +1645,18 @@ def rollup_lanes(records: list[dict], family_views: dict, *, min_count: int,
     """
     resolutions = read_resolutions()
     raw_ranked = rank(records, membership={})
-    suppressed = [row for row in raw_ranked if is_resolved(row["sig"], records, resolutions)]
+    if resolutions:
+        resolved_by_sig: dict[str, list[dict]] = defaultdict(list)
+        for rec in records:
+            sig = rec.get("sig")
+            if sig in resolutions:
+                resolved_by_sig[sig].append(rec)
+        suppressed = [
+            row for row in raw_ranked
+            if is_resolved(row["sig"], resolved_by_sig.get(row["sig"], ()), resolutions)
+        ]
+    else:
+        suppressed = []
     resolved_sigs = {row["sig"] for row in suppressed}
     unresolved_records = [row for row in records if str(row["sig"]) not in resolved_sigs]
     quarantined = [
@@ -2105,7 +2229,7 @@ def gh(*argv: str, check: bool = False) -> tuple[int, str]:
 def repo_for(sample_cwd: str) -> str | None:
     """Derive owner/name from the directory the friction happened in, so a papercut
     lands in the repo it belongs to rather than a catch-all."""
-    if not sample_cwd:
+    if not sample_cwd or not os.path.isdir(sample_cwd):
         return None
     # Read the remote directly rather than `gh repo view`, which resolves against
     # the CALLER's cwd — the rollup runs from anywhere and must attribute each
@@ -2762,7 +2886,7 @@ def scope_prefix(scope) -> str:
     return str(scope.get("prefix") or "") if isinstance(scope, dict) else ""
 
 
-def repeat_marks(records) -> set[int]:
+def repeat_marks(records, *, _ts_by_id: dict[int, datetime] | None = None) -> set[int]:
     """Identities of records that are the second or later occurrence of their
     signature for the same session, agent and target, in time order.
 
@@ -2771,26 +2895,31 @@ def repeat_marks(records) -> set[int]:
     ceiling guard denies retries, and structured-output unwrapping rewrites
     them, yet both families read `regressed` on first failures alone.
     """
-    seen: dict[tuple, int] = {}
-    marks: set[int] = set()
-    # Parsed order, never raw strings: the hook writes ms+Z and the CLI writes
-    # us+offset, and string order inverts them (refute-vet finding). An
-    # unparseable ts sorts first and never counts as a repeat.
-    def order(r):
-        when = parse_ts(r.get("ts"))
-        return (0, "") if when is None else (1, when.isoformat())
-    ordered = sorted((r for r in records if isinstance(r, dict)), key=order)
-    for record in ordered:
-        subject = str(record.get("target") or record.get("cmd") or "")
-        if not subject or parse_ts(record.get("ts")) is None:
-            # No subject cannot prove a repeat of anything (a third of
-            # auto-capture had none before target keying); fail-closed, and
-            # it seeds no count either.
+    # Group in O(N) without sorting singletons; only buckets with >= 2 records
+    # can contain a repeat, and comparing parsed datetimes (with input index as
+    # tie-breaker) matches stable chronological sorting identically.
+    buckets: dict[tuple, list[tuple[datetime, int, int]]] = defaultdict(list)
+    for idx, record in enumerate(records):
+        if not isinstance(record, dict):
             continue
+        subject = str(record.get("target") or record.get("cmd") or "")
+        if not subject:
+            continue
+        rid = id(record)
+        when = _ts_by_id.get(rid) if _ts_by_id is not None else None
+        if when is None:
+            when = parse_ts(record.get("ts"))
+            if when is None:
+                continue
         key = (record.get("sig"), record.get("session"), record.get("agent") or "", subject)
-        seen[key] = seen.get(key, 0) + 1
-        if seen[key] >= 2:
-            marks.add(id(record))
+        buckets[key].append((when, idx, rid))
+    marks: set[int] = set()
+    for bucket in buckets.values():
+        if len(bucket) >= 2:
+            first_pos = min(range(len(bucket)), key=bucket.__getitem__)
+            for pos, (_, _, rid) in enumerate(bucket):
+                if pos != first_pos:
+                    marks.add(rid)
     return marks
 
 
@@ -2986,10 +3115,43 @@ def verification_horizon_days(states, window_days: int) -> int:
     return max(spans, default=0)
 
 
+def _build_verification_index(
+    records, *, ts_by_id: dict[int, datetime] | None = None
+) -> dict:
+    """Pre-index records once across all families in `verification_view`:
+    - `by_sig`: signature -> records
+    - `ts_keys` / `ts_sessions`: sorted (ts, session) for O(log N + k) exposure queries
+    - `marks_by_sig`: per-signature lazily computed `repeat_marks` (avoids scanning unrelated sigs)"""
+    by_sig: dict[str, list[dict]] = defaultdict(list)
+    ts_pairs: list[tuple[datetime, str]] = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        sig = record.get("sig")
+        if sig is not None:
+            by_sig[sig].append(record)
+        session = record.get("session")
+        if session:
+            ts = ts_by_id.get(id(record)) if ts_by_id is not None else None
+            if ts is None:
+                ts = parse_ts(record.get("ts"))
+            if ts is not None:
+                ts_pairs.append((ts, str(session)))
+    ts_pairs.sort(key=lambda item: item[0])
+    return {
+        "by_sig": by_sig,
+        "ts_keys": [t for t, _ in ts_pairs],
+        "ts_sessions": [s for _, s in ts_pairs],
+        "ts_by_id": ts_by_id,
+        "marks_by_sig": {},
+    }
+
+
 def verification_details(state: dict, members, records,
                          window_days: int = VERIFY_WINDOW_DAYS,
                          resolutions: dict[str, dict] | None = None,
-                         scopes: dict[str, str] | None = None) -> dict | None:
+                         scopes: dict[str, str] | None = None,
+                         *, _index: dict | None = None) -> dict | None:
     """Classify one adopted-and-closed family's fix. None when it has no closure.
 
     Exposure is store-wide distinct capture sessions, not family-specific eligible
@@ -3018,9 +3180,11 @@ def verification_details(state: dict, members, records,
     # call sites so no future caller can reintroduce the disagreement.
     if resolutions is None:
         resolutions = read_resolutions()
+    by_sig = _index["by_sig"] if _index is not None else None
     live_members = {
         sig for sig in members
-        if quarantine_rule(sig) is None and not is_resolved(sig, records, resolutions)
+        if quarantine_rule(sig) is None
+        and not is_resolved(sig, by_sig.get(sig, ()) if by_sig is not None else records, resolutions)
     }
 
     # A recurrence comment is durable evidence; the records that caused it age out
@@ -3034,8 +3198,28 @@ def verification_details(state: dict, members, records,
     # its instant, project and signature makes the read checkable in place.
     first = None
     first_when = None
-    marks = repeat_marks(records) if needs_repeat_marks(live_members, scopes) else None
-    for record in records:
+    if needs_repeat_marks(live_members, scopes):
+        if _index is not None:
+            marks = set()
+            marks_by_sig = _index["marks_by_sig"]
+            ts_by_id = _index["ts_by_id"]
+            for sig in live_members:
+                if not scope_parts((scopes or {}).get(sig))[1]:
+                    continue
+                sig_marks = marks_by_sig.get(sig)
+                if sig_marks is None:
+                    sig_marks = repeat_marks(by_sig.get(sig, ()), _ts_by_id=ts_by_id)
+                    marks_by_sig[sig] = sig_marks
+                marks.update(sig_marks)
+        else:
+            marks = repeat_marks(records)
+    else:
+        marks = None
+    if by_sig is not None:
+        member_records = (rec for sig in live_members for rec in by_sig.get(sig, ()))
+    else:
+        member_records = records
+    for record in member_records:
         if not (member_record(live_members, scopes, record, marks)
                 and newer_than(record.get("ts"), boundary)):
             continue
@@ -3057,6 +3241,12 @@ def verification_details(state: dict, members, records,
         # Session-less records are skipped, matching `rank`: they cannot attest
         # that a distinct session was alive, and 0.6% of the live corpus has no
         # session field. Counting them together would inflate exposure by one.
+        if _index is not None:
+            ts_keys = _index["ts_keys"]
+            ts_sessions = _index["ts_sessions"]
+            lo = bisect.bisect_right(ts_keys, start)
+            hi = bisect.bisect_right(ts_keys, end)
+            return len(set(ts_sessions[lo:hi]))
         seen = set()
         for record in records:
             session = record.get("session")
@@ -3179,18 +3369,38 @@ def verification_line(family: str, details: dict) -> str:
 
 
 def verification_view(adoption: dict, membership: dict, window_days: int,
-                      scopes: dict[str, str] | None = None) -> dict:
+                      scopes: dict[str, str] | None = None,
+                      *, preloaded_records: list[dict] | None = None,
+                      preloaded_days: int = 0,
+                      preloaded_ts_by_id: dict[int, datetime] | None = None) -> dict:
     """Every adopted-and-closed family's stage, keyed by family id."""
     horizon = verification_horizon_days(adoption.values(), window_days)
     if not horizon:
         return {}
-    records = list(read_records(horizon))
+    ts_by_id = None
+    if preloaded_records is not None and preloaded_days >= horizon:
+        ts_by_id = preloaded_ts_by_id
+        if preloaded_days == horizon:
+            records = preloaded_records
+        else:
+            horizon_cutoff = datetime.now(timezone.utc) - timedelta(days=horizon)
+            records = [
+                r for r in preloaded_records
+                if (ts := (ts_by_id.get(id(r)) if ts_by_id is not None else None) or parse_ts(r.get("ts"))) is not None
+                and ts >= horizon_cutoff
+            ]
+    else:
+        records = list(read_records(horizon))
     resolutions = read_resolutions()
+    index = _build_verification_index(records, ts_by_id=ts_by_id)
+    members_by_family: dict[str, set[str]] = defaultdict(set)
+    for sig, assigned in membership.items():
+        members_by_family[assigned].add(sig)
     view = {}
     for family, state in adoption.items():
-        members = {sig for sig, assigned in membership.items() if assigned == family}
+        members = members_by_family.get(family, set())
         details = verification_details(state, members, records, window_days,
-                                       resolutions, scopes)
+                                       resolutions, scopes, _index=index)
         if details is not None:
             view[family] = details
     return view
@@ -3626,8 +3836,10 @@ def cmd_rollup(args: argparse.Namespace) -> None:
     # Refused up front: an unusable window must not surface after a full report,
     # and must never reach the --apply path that writes to GitHub.
     window_days = validate_window(getattr(args, "window", None))
-    records = list(read_records(args.days))
-    fixture_dropped = count_fixture_records(args.days)
+    family_views = fold_families()
+    initial_horizon = verification_horizon_days(family_views["adoption"].values(), window_days)
+    preloaded_days = max(args.days, initial_horizon)
+    records, horizon_records, fixture_dropped, ts_by_id = _load_rollup_window(args.days, initial_horizon)
     # The dropped count alone is a one-sided view: it says what the fixture
     # rules caught, never what they missed. That asymmetry is why a 28%
     # synthetic corpus went unnoticed for weeks, and why the first version of
@@ -3638,7 +3850,6 @@ def cmd_rollup(args: argparse.Namespace) -> None:
     # Baseline at introduction (2026-08-29): 4 of 16,499 over 7 days. A step
     # change means a rule stopped matching, not that friction increased.
     synthetic_ranked = sum(1 for rec in records if synthesized_identity(rec))
-    family_views = fold_families()
     lanes = rollup_lanes(
         records, family_views,
         min_count=args.min_count, min_sessions=args.min_sessions,
@@ -3747,7 +3958,10 @@ def cmd_rollup(args: argparse.Namespace) -> None:
     # passes --apply -- is itself the automatic re-measure. A closed family says
     # nothing here otherwise, and silence reads as "fixed".
     verification = verification_view(adoption, family_views["membership"], window_days,
-                                     family_views.get("scopes"))
+                                     family_views.get("scopes"),
+                                     preloaded_records=horizon_records,
+                                     preloaded_days=preloaded_days,
+                                     preloaded_ts_by_id=ts_by_id)
     if verification:
         print(f"verification (window {window_days}d):")
         for family, details in verification.items():

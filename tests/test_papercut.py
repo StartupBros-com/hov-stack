@@ -5362,5 +5362,41 @@ class TestFixtureRollup(PapercutBase):
         self.assertNotIn("test-fixture record(s) dropped", out)
 
 
+class TestReadRecordsFastPaths(PapercutBase):
+    def test_epoch_zero_mtime_files_are_not_pruned(self):
+        self.write("-epoch-zero", [self.rec(sig="kept:epoch0", days_ago=1)])
+        fp = self.store / "-epoch-zero.jsonl"
+        os.utime(fp, (0, 0))
+        sigs = [r["sig"] for r in PC.read_records(7)]
+        self.assertEqual(sigs, ["kept:epoch0"])
+
+    def test_old_mtime_file_is_pruned_and_embedded_ts_in_msg_is_not_misread(self):
+        # Backdated file strictly older than window + 24h is pruned cleanly.
+        self.write("-ancient", [self.rec(sig="old:sig", days_ago=30)])
+        ancient = self.store / "-ancient.jsonl"
+        old_epoch = time.time() - 30 * 86400
+        os.utime(ancient, (old_epoch, old_epoch))
+
+        # Active file with non-leading ts and an old `"ts":"2020-01-01"` quoted in err must still load.
+        rec_ts = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        line = json.dumps({
+            "err": 'embedded {"ts":"2020-01-01T00:00:00Z"} quote',
+            "sig": "kept:embedded-ts",
+            "ts": rec_ts,
+            "session": "s1",
+            "cwd": "/work/app",
+        })
+        (self.store / "-active.jsonl").write_text(line + "\n", encoding="utf-8")
+        sigs = [r["sig"] for r in PC.read_records(7)]
+        self.assertEqual(sigs, ["kept:embedded-ts"])
+
+    def test_redact_fast_trigger_matches_all_redaction_classes(self):
+        clean = "plain command error without credentials or urls"
+        self.assertEqual(PC.redact(clean), clean)
+        self.assertIn("<redacted>", PC.redact("Authorization: Bearer abcdefghijklmnop"))
+        self.assertIn("<redacted>", PC.redact("https://alice:supersecret@db.example/app"))
+        self.assertIn("<redacted>", PC.redact("password=mysecretvalue"))
+
+
 if __name__ == "__main__":
     unittest.main()

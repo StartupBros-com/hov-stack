@@ -939,5 +939,34 @@ class SessionHandoffTests(unittest.TestCase):
         self.assertIn("markdown", data_po)
         self.assertIn("Fix the division guard in app.py", data_po["markdown"])
 
+    def test_claude_byte_probe_handles_agent_name_order_ai_title_and_deep_user_line(self):
+        sid = "55555555-6666-7777-8888-999999999999"
+        slug = str(self.wt).replace("/", "-")
+        cpath = self.home / ".claude" / "projects" / slug / f"{sid}.jsonl"
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        # >80 noise lines + two agent-name entries in tail + user line only in tail.
+        recs = [
+            {"type": "progress", "sessionId": sid, "cwd": str(self.wt), "gitBranch": "feat-wt", "pad": "x" * 512}
+            for _ in range(90)
+        ]
+        recs.append({"type": "agent-name", "agentName": "first-agent-name"})
+        recs.append({"type": "agent-name", "agentName": "second-agent-name"})
+        recs.append({"type": "user", "message": {"role": "user", "content": "Late user message"}})
+        cpath.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+        st = cpath.stat()
+        cand = H._probe_claude_file(str(cpath), st)
+        self.assertIsNotNone(cand)
+        self.assertEqual(cand.session_id, sid)
+        self.assertEqual(cand.cwd, str(self.wt))
+        self.assertEqual(cand.branch, "feat-wt")
+        self.assertEqual(cand.title, "first-agent-name")
+
+        # ai-title overrides agent-name even when appended at the end of tail.
+        with cpath.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "ai-title", "aiTitle": "Final AI Title"}) + "\n")
+        cand2 = H._probe_claude_file(str(cpath), cpath.stat())
+        self.assertEqual(cand2.title, "Final AI Title")
+
 if __name__ == "__main__":
     unittest.main()
