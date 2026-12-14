@@ -73,6 +73,10 @@ The [local procps stand-ins](harness/pgrep-standins.md) correct wrapper self-mat
 activated Bash and Monitor tool shells. The guard above still checks calls in sessions
 without activation evidence and calls whose lookup or options bypass correction.
 
+The [account stand-ins](harness/multi-account-standins.md) put `gws`, `gcloud` and `aws`
+first on the same tool-shell PATH. A call that leaves its account unnamed names the other
+signed-in accounts on stderr; stdout and the exit code stay the real tool's.
+
 ## PR ownership
 
 Retired 2026-10-17 (merge-and-end; fleet removed by dotfiles#1872). Only `lib/pr-owner-state.sh` remains, sourced by `wt-sweep.sh` and `pro-gate-loop.sh`.

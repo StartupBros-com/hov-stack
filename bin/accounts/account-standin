@@ -1,0 +1,22 @@
+#!/bin/sh
+# gws, gcloud and aws stand-in for Claude Code tool shells (harness/multi-account-standins.md).
+# standin.py does the work; without an interpreter, run the real tool from the rest of PATH.
+tool=${0##*/}
+dir=${0%/*}
+case $tool in
+  gws|gcloud|aws) ;;
+  *) printf 'account stand-in: %s is not gws, gcloud or aws\n' "$tool" >&2; exit 127 ;;
+esac
+if [ -x /usr/bin/python3 ] && [ -r "$dir/standin.py" ]; then
+  exec /usr/bin/python3 -IB "$dir/standin.py" "$tool" "$@"
+fi
+rest=
+old_ifs=$IFS
+IFS=:
+for entry in ${PATH-}; do
+  [ "$entry" = "$dir" ] && continue
+  rest=${rest:+$rest:}$entry
+done
+IFS=$old_ifs
+printf '%s: account hints unavailable (no /usr/bin/python3 or standin.py); running the real %s\n' "$tool" "$tool" >&2
+PATH=$rest exec "$tool" "$@"

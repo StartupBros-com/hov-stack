@@ -464,6 +464,25 @@ class StripeTests(unittest.TestCase):
     def test_missing_positionals_is_a_usage_error(self):
         code, out = self.main("prbot")
         self.assertEqual((code, out["error"]["code"]), (2, "usage"))
+        # The error names what ACCOUNT may be, so the retry needs no --where first.
+        self.assertIn("ACCOUNT is one of prbot, startupbros", out["error"]["message"])
+
+    def test_method_first_is_redirected_to_the_account_first_form(self):
+        opener = self.opener([])
+        with mock.patch.object(cli, "credentials") as creds:
+            code, out = self.main("GET", "/v1/customers?email=x@example.com")
+            message = out["error"]["message"]
+            self.assertEqual((code, out["error"]["code"]), (2, "usage"))
+            self.assertIn("stripe-api takes the account before the method: stripe-api prbot GET /v1/customers ...",
+                          message)
+            self.assertIn("ACCOUNT is one of prbot, startupbros", message)
+            self.assertNotIn("email=", message)
+            # Only a well-formed API path is echoed back.
+            code, out = self.main("get", PRBOT_KEY)
+            self.assertNotIn(PRBOT_KEY, json.dumps(out))
+            self.assertIn("stripe-api prbot GET /v1/... ...", out["error"]["message"])
+            creds.assert_not_called()
+        opener.open.assert_not_called()
 
     # 6. Errors and key hygiene
     def test_provider_error_fields_and_key_scrubbing(self):
