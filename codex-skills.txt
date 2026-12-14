@@ -80,6 +80,11 @@ pickup
 #     which Codex never sets.
 papercut
 
+# --- Local session archive search (single Rust binary on PATH, zero Claude-only hooks/subagents).
+#     Model-invoked by design (agents/openai.yaml omits policy block) so Codex sessions
+#     can recall past Claude, Codex, Antigravity, and Pi work via `hov-search`.
+hov-search
+
 # --- Deliberately NOT deployed to Codex (add here if that changes):
 #   improve-animations          fans out subagents and hands off to ce-plan/wt-new.sh;
 #                               drive it from the Claude side where that chain lives.

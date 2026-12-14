@@ -1,8 +1,10 @@
 ---
 name: cass-rerank-local
 description: >-
-  Lexical session search with optional semantic reranking. Use INSTEAD of bare `cass search` for top-1/top-few relevant-session results
-  (past fixes, decisions, "how did I do X"); for broad scans, plain cass.
+  Legacy cross-encoder reranker wrapper over cass / session-search candidates. Superseded by
+  the `hov-search` skill for everyday session search; invoke explicitly only when running
+  `cass-rerank` or diagnosing legacy cass lexical retrieval.
+disable-model-invocation: true
 ---
 
 <!--
