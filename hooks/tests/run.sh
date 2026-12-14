@@ -47,7 +47,68 @@ export USERPROFILE="$SANDBOX_HOME"
 mkdir -p "$SANDBOX_HOME/fs-root"
 export STRAY_DOT_GIT_FS_ROOT="$SANDBOX_HOME/fs-root"
 
-# Timing guards must not contend with other test files. Node's CPU-count default
-# oversubscribes shared CI runners and can trip unchanged wall bounds (#1822).
-# Tests still exercise their own concurrent children; only test FILES serialize.
-node --test --test-concurrency=1 ./*.test.js
+RUN_LOG_DIR="$(mktemp -d)" || exit 1
+trap 'rm -rf "$CLAUDE_SEAM_DIR" "$PIN_BIN" "$RUN_LOG_DIR" ${SANDBOX_HOME:+"$SANDBOX_HOME"}' EXIT
+
+# Wall-clock timing-sensitive suites run serially in Phase 2 on an idle machine
+# so oversubscription on shared CI runners cannot trip unchanged wall bounds
+# (#1822). Every other suite runs concurrently in Phase 1.
+if [ -n "${HOV_HOOK_TEST_CONCURRENCY:-}" ]; then
+  CONC=$HOV_HOOK_TEST_CONCURRENCY
+else
+  _nproc=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+  if [ "$_nproc" -gt 8 ]; then CONC=8; else CONC=$_nproc; fi
+fi
+case $CONC in ''|*[!0-9]*|0) echo "hooks/tests/run.sh: invalid HOV_HOOK_TEST_CONCURRENCY '$CONC'" >&2; exit 2 ;; esac
+
+shopt -s nullglob
+all_files=(./*.test.js)
+if [ "${#all_files[@]}" -eq 0 ]; then
+  echo "hooks/tests/run.sh: no *.test.js files found" >&2
+  exit 1
+fi
+
+parallel_files=()
+serial_files=()
+for f in "${all_files[@]}"; do
+  case $f in
+    ./agy-guard.test.js | ./gateway-models-refresh.test.js | ./grep-cost-guard.test.js | \
+    ./local-statusline.test.js | ./native-hooks-parity.test.js | ./outside-read.test.js | \
+    ./papercut-log.test.js | ./peer-loop-guard.test.js | ./perf-guard.test.js | \
+    ./pgrep-self-match-guard.test.js | ./verify-on-stop.test.js)
+      serial_files+=("$f")
+      ;;
+    *)
+      parallel_files+=("$f")
+      ;;
+  esac
+done
+
+if [ "$CONC" -le 1 ]; then
+  node --test --test-concurrency=1 "${all_files[@]}"
+elif [ "${#serial_files[@]}" -eq 0 ]; then
+  node --test --test-concurrency="$CONC" "${parallel_files[@]}"
+elif [ "${#parallel_files[@]}" -eq 0 ]; then
+  node --test --test-concurrency=1 "${serial_files[@]}"
+else
+  set +e
+  node --test --test-concurrency="$CONC" "${parallel_files[@]}" 2>&1 | tee "$RUN_LOG_DIR/p1.log"
+  p1_rc=${PIPESTATUS[0]}
+  node --test --test-concurrency=1 "${serial_files[@]}" 2>&1 | tee "$RUN_LOG_DIR/p2.log"
+  p2_rc=${PIPESTATUS[0]}
+  set -e
+  # Emit one combined summary line so callers that read the final pass/fail
+  # totals (e.g. scripts/harness-doctor.sh) see both phases together.
+  awk '
+    /(^|[[:space:]])(#|ℹ)[[:space:]]+tests[[:space:]]+[0-9]+/   { tests   += $NF }
+    /(^|[[:space:]])(#|ℹ)[[:space:]]+pass[[:space:]]+[0-9]+/    { pass    += $NF }
+    /(^|[[:space:]])(#|ℹ)[[:space:]]+fail[[:space:]]+[0-9]+/    { fail    += $NF }
+    /(^|[[:space:]])(#|ℹ)[[:space:]]+skipped[[:space:]]+[0-9]+/ { skipped += $NF }
+    END {
+      printf "# hooks/tests/run.sh combined: tests %d pass %d fail %d skipped %d\n", tests, pass, fail, skipped
+    }
+  ' "$RUN_LOG_DIR/p1.log" "$RUN_LOG_DIR/p2.log"
+  if [ "$p1_rc" -ne 0 ] || [ "$p2_rc" -ne 0 ]; then
+    exit 1
+  fi
+fi

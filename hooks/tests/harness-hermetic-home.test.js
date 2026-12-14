@@ -31,7 +31,7 @@ const bash = (command) => ({ tool_name: 'Bash', tool_input: { command } });
 // Same fixture as runner-guard.test.js: an expected denial.
 const UNIT = 'actions.runner.StartupBros-com.runner-01.service';
 
-test('suite launcher serializes every test file and preserves failures and sandbox cleanup', () => {
+test('suite launcher runs every test file (serializing timing-bound files), preserves failures and sandbox cleanup', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-suite-launcher-'));
   try {
     // Inspect the real launcher's invocation without recursively running this suite.
@@ -43,7 +43,7 @@ process.stdout.write(JSON.stringify({
   seam: process.env.CLAUDE_SEAM_DIR,
   root: process.env.STRAY_DOT_GIT_FS_ROOT,
   homeExists: require('node:fs').existsSync(process.env.HOME),
-}));
+}) + '\\n');
 process.exit(Number(process.env.FIXTURE_EXIT));
 `, { mode: 0o755 });
     const files = fs.readdirSync(__dirname)
@@ -55,17 +55,45 @@ process.exit(Number(process.env.FIXTURE_EXIT));
         timeout: 10000,
       });
       assert.ifError(result.error);
-      assert.strictEqual(result.status, status, result.stderr);
-      const seen = JSON.parse(result.stdout);
-      assert.deepStrictEqual(seen.args, ['--test', '--test-concurrency=1', ...files],
-        'timed hook tests must not compete with other test files; no files may be omitted');
-      assert.ok(seen.homeExists, 'launcher must create its sandbox before invoking node');
-      assert.notStrictEqual(seen.home, process.env.HOME);
-      assert.strictEqual(seen.profile, seen.home);
-      assert.strictEqual(seen.root, path.join(seen.home, 'fs-root'));
-      assert.strictEqual(fs.existsSync(seen.home), false, 'HOME is removed even on failure');
-      assert.strictEqual(fs.existsSync(seen.seam), false, 'seam directory is removed even on failure');
+      if (status === 0) {
+        assert.strictEqual(result.status, 0, result.stderr);
+      } else {
+        assert.notStrictEqual(result.status, 0, 'failure exit status must be preserved');
+      }
+      const invocations = result.stdout
+        .split('\n')
+        .filter((line) => line.startsWith('{'))
+        .map((line) => JSON.parse(line));
+      assert.strictEqual(invocations.length, 2, 'default 2-phase launcher must invoke Phase 1 (parallel) and Phase 2 (serial)');
+      const [p1, p2] = invocations;
+      assert.strictEqual(p1.args[0], '--test');
+      assert.match(p1.args[1], /^--test-concurrency=[1-9]\d*$/);
+      assert.strictEqual(p2.args[0], '--test');
+      assert.strictEqual(p2.args[1], '--test-concurrency=1', 'timed hook tests in Phase 2 must not compete with other test files');
+      const p1Files = p1.args.slice(2);
+      const p2Files = p2.args.slice(2);
+      const combined = [...p1Files, ...p2Files].sort();
+      assert.strictEqual(new Set(combined).size, combined.length, 'no test file may run in both phases');
+      assert.deepStrictEqual(combined, files, 'no test files may be omitted across the two phases');
+      for (const seen of invocations) {
+        assert.ok(seen.homeExists, 'launcher must create its sandbox before invoking node');
+        assert.notStrictEqual(seen.home, process.env.HOME);
+        assert.strictEqual(seen.profile, seen.home);
+        assert.strictEqual(seen.root, path.join(seen.home, 'fs-root'));
+        assert.strictEqual(fs.existsSync(seen.home), false, 'HOME is removed even on failure');
+        assert.strictEqual(fs.existsSync(seen.seam), false, 'seam directory is removed even on failure');
+      }
     }
+    // HOV_HOOK_TEST_CONCURRENCY=1 must still run all files in a single serial invocation and preserve exact exit code.
+    const serialRes = spawnSync('/bin/bash', [path.join(__dirname, 'run.sh')], {
+      env: buildEnv({ PATH: `${tmp}:${process.env.PATH}`, FIXTURE_EXIT: '17', HOV_HOOK_TEST_CONCURRENCY: '1' }),
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+    assert.ifError(serialRes.error);
+    assert.strictEqual(serialRes.status, 17, serialRes.stderr);
+    const serialSeen = JSON.parse(serialRes.stdout.trim());
+    assert.deepStrictEqual(serialSeen.args, ['--test', '--test-concurrency=1', ...files]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
