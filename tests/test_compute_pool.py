@@ -937,6 +937,343 @@ class Helpers(unittest.TestCase):
         with self.assertRaises(pool.UsageError):
             pool.parse_ttl("")
 
+    def test_explicit_adapter_dispatch_fails_closed(self):
+        """Unknown adapter names must raise UsageError rather than falling through to Azure."""
+        for table, action in (
+            (pool.PRICE_ADAPTERS, "prices"),
+            (pool.RESOURCE_ADAPTERS, "ls/sweep"),
+            (pool.LABEL_ADAPTERS, "label"),
+            (pool.CURRENT_ADAPTERS, "sweep current"),
+            (pool.DESTROY_ADAPTERS, "sweep destroy"),
+        ):
+            with self.assertRaises(pool.UsageError):
+                pool._dispatch(table, "bogus-provider", action)
+
+
+FAKE_COLAB_SDK = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import hashlib, json, os, sys
+    from pathlib import Path
+
+    d = Path(os.environ["FAKE_COLAB_DIR"])
+    req = json.loads(sys.stdin.read() or "{}")
+    op = sys.argv[1]
+    payload = req.get("payload") or {}
+    with open(d / "colab_calls.log", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"op": op, "payload": payload}) + "\\n")
+
+    def read_assignments():
+        p = d / "assignments.json"
+        return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else []
+
+    def write_assignments(rows):
+        (d / "assignments.json").write_text(json.dumps(rows), encoding="utf-8")
+
+    mode = os.environ.get("FAKE_COLAB_MODE", "ok")
+
+    if op == "usage":
+        if mode == "usage_fail":
+            print(json.dumps({"error": "401 unauthorized"}))
+            sys.exit(0)
+        print(json.dumps({
+            "balance_cu": 2725.45,
+            "usage_rate_per_hr": 0.0,
+            "active_assignments": len(read_assignments()),
+            "observed_at": "2027-01-15T08:00:00Z",
+        }))
+    elif op == "assignments":
+        print(json.dumps({"assignments": read_assignments(), "observed_at": "2027-01-15T08:00:00Z"}))
+    elif op == "unassign":
+        ep = payload["endpoint"]
+        if mode == "unassign_fail":
+            print(json.dumps({"released": False, "error": "backend 503"}))
+            sys.exit(0)
+        rows = [r for r in read_assignments() if r["endpoint"] != ep]
+        write_assignments(rows)
+        print(json.dumps({"released": True}))
+    elif op == "reconcile":
+        nbh = payload["notebook_hash"]
+        rec_map = json.loads((d / "reconcile.json").read_text()) if (d / "reconcile.json").is_file() else {}
+        ep = rec_map.get(nbh)
+        print(json.dumps({"found": bool(ep), "endpoint": ep}))
+    elif op == "run_job":
+        binding = payload["binding"]
+        attempt_dir = Path(payload["attempt_dir"])
+        receipt_path = Path(payload["receipt_path"])
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path.is_file() else {}
+        if mode == "crash_mid_assign":
+            ep = "m-h100-orphan-1"
+            rows = read_assignments()
+            rows.append({"endpoint": ep, "accelerator": "H100", "variant": "GPU", "machine_shape": "STANDARD"})
+            write_assignments(rows)
+            (d / "reconcile.json").write_text(json.dumps({binding["notebook_hash"]: ep}), encoding="utf-8")
+            print("simulated crash with user@example.com and https://proxy.example.com/?token=secret", file=sys.stderr)
+            sys.exit(1)
+        ep = "m-h100-job-1"
+        if mode == "wrong_hw":
+            actual = {"machine": "x86_64", "cpus": 12, "mem_total_bytes": 80 * 2**30,
+                      "gpus": [{"name": "NVIDIA A100-SXM4-40GB", "compute_cap": "8.0", "memory_total_mib": 40960}]}
+            ok_hw, reason = False, "runtime GPU 'NVIDIA A100-SXM4-40GB' compute capability '8.0' does not match required '9.0'"
+            receipt.update({
+                "runtime_id": ep,
+                "actual_hardware": actual,
+                "state": "refused",
+                "phase": "done",
+                "cleanup_status": "released",
+                "finished_at": "2027-01-15T08:01:00Z",
+                "reason": f"hardware verification failed: {reason}",
+            })
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            print(json.dumps({"receipt": receipt}))
+            sys.exit(0)
+        actual = {"machine": "x86_64", "cpus": 26, "mem_total_bytes": 167 * 2**30,
+                  "gpus": [{"name": "NVIDIA H100 80GB HBM3", "compute_cap": "9.0", "memory_total_mib": 81559}]}
+        out_dir = attempt_dir / "outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        verified_outputs = {}
+        for name in binding.get("outputs") or []:
+            body = f"result for {name}\\n".encode("utf-8")
+            (out_dir / name).write_bytes(body)
+            verified_outputs[name] = hashlib.sha256(body).hexdigest()
+        cleanup_status = "released"
+        if mode == "release_failed":
+            cleanup_status = "release_failed"
+            rows = read_assignments()
+            rows.append({"endpoint": ep, "accelerator": "H100", "variant": "GPU", "machine_shape": "STANDARD"})
+            write_assignments(rows)
+        receipt.update({
+            "runtime_id": ep,
+            "actual_hardware": actual,
+            "state": "succeeded",
+            "phase": "done",
+            "returncode": 0,
+            "stdout": "QK PASS\\nPV PASS\\n",
+            "stderr": "",
+            "outputs": verified_outputs,
+            "cleanup_status": cleanup_status,
+            "finished_at": "2027-01-15T08:02:00Z",
+            "quota_observation": {
+                "before": {"balance_cu": 2725.45, "usage_rate_per_hr": 0.0, "active_assignments": 0, "observed_at": "2027-01-15T08:00:00Z"},
+                "after": {"balance_cu": 2725.00, "usage_rate_per_hr": 0.0, "active_assignments": 0, "observed_at": "2027-01-15T08:02:00Z"},
+            },
+        })
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        print(json.dumps({"receipt": receipt}))
+    else:
+        print(json.dumps({"error": f"unexpected op {op}"}))
+        sys.exit(2)
+''')
+
+
+class ComputePoolColab(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="compute-pool-colab-")
+        self.d = Path(self.temp.name)
+        self.fake_sdk = self.d / "fake-colab-sdk"
+        self.fake_sdk.write_text(FAKE_COLAB_SDK, encoding="utf-8")
+        self.fake_sdk.chmod(0o755)
+        self.fake_colab_cli = self.d / "colab"
+        self.fake_colab_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.fake_colab_cli.chmod(0o755)
+        (self.d / "assignments.json").write_text("[]", encoding="utf-8")
+        self.pool_file = self.d / "compute-pool.json"
+        self.pool_file.write_text(json.dumps({
+            "venues": [{
+                "name": "colab",
+                "state": "wired",
+                "adapter": "colab",
+                "tool": str(self.fake_colab_cli),
+                "adc_path": str(self.d / "adc.json"),
+                "rents": "Colab GPU/CPU/TPU runtimes",
+                "allowed": "bounded ML/compute; no Docker, no deepfake/proxy serving",
+                "credit": [],
+                "missing": [],
+                "notes": "live CU balance",
+            }]
+        }), encoding="utf-8")
+        self.state_dir = self.d / "state"
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.d),
+            "COMPUTE_POOL_FILE": str(self.pool_file),
+            "COMPUTE_POOL_STATE_DIR": str(self.state_dir),
+            "COMPUTE_POOL_NOW": str(NOW),
+            "COMPUTE_POOL_LOCK": str(self.d / "pool.lock"),
+            "COLAB_RUNNER_FAKE_BIN": str(self.fake_sdk),
+            "FAKE_COLAB_DIR": str(self.d),
+            "CLAUDE_CODE_SESSION_ID": "deadbeef-1111-2222-3333-444444444444",
+        }
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_cli(self, *args, extra_env=None):
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run([str(CLI), *args], capture_output=True, text=True, env=env, check=False)
+
+    def calls(self):
+        p = self.d / "colab_calls.log"
+        if not p.is_file():
+            return []
+        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_status_reads_live_cu_without_fabricating_usd(self):
+        p = self.run_cli("status", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = json.loads(p.stdout)
+        v = data["venues"][0]
+        self.assertEqual(v["name"], "colab")
+        c = v["credit"][0]
+        self.assertEqual(c["billing_surface"], "colab_compute_units")
+        self.assertEqual(c["balance_cu"], 2725.45)
+        self.assertNotIn("usd", c)
+
+        p_off = self.run_cli("status", "--offline", "--json")
+        self.assertEqual(p_off.returncode, 0, p_off.stderr)
+        self.assertEqual(json.loads(p_off.stdout)["venues"][0]["credit"], [])
+
+    def test_prices_exposes_subscription_options_without_fake_usd_rows(self):
+        p = self.run_cli("prices", "--gpu", "H100", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["rows"], [])
+        self.assertEqual(len(data["subscription_options"]), 1)
+        opt = data["subscription_options"][0]
+        self.assertEqual(opt["shape"], "H100")
+        self.assertEqual(opt["compute_cap"], "9.0")
+        self.assertEqual(opt["billing_surface"], "colab_compute_units")
+
+    def test_sweep_destroys_only_expired_owned_endpoint_never_external_browser_notebook(self):
+        (self.d / "assignments.json").write_text(json.dumps([
+            {"endpoint": "m-browser-1", "accelerator": "T4", "variant": "GPU", "machine_shape": "STANDARD"},
+            {"endpoint": "m-owned-expired", "accelerator": "H100", "variant": "GPU", "machine_shape": "STANDARD"},
+            {"endpoint": "m-owned-fresh", "accelerator": "G4", "variant": "GPU", "machine_shape": "STANDARD"},
+        ]), encoding="utf-8")
+        leases_dir = self.state_dir / "colab"
+        leases_dir.mkdir(parents=True, exist_ok=True)
+        (leases_dir / "leases.json").write_text(json.dumps({
+            "run-exp": {"run_id": "run-exp", "endpoint": "m-owned-expired", "owner": "camp-a", "expires": NOW - 3600, "status": "active", "created_at": NOW - 7200},
+            "run-ok": {"run_id": "run-ok", "endpoint": "m-owned-fresh", "owner": "camp-a", "expires": NOW + 3600, "status": "active", "created_at": NOW - 600},
+        }), encoding="utf-8")
+
+        p = self.run_cli("sweep", "--venue", "colab", "--apply", "--grace", "30m", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rep = json.loads(p.stdout)
+        self.assertEqual([r["id"] for r in rep["destroyed"]], ["m-owned-expired"])
+        self.assertEqual([r["id"] for r in rep["unlabelled"]], ["m-browser-1"])
+        remaining = [r["endpoint"] for r in json.loads((self.d / "assignments.json").read_text())]
+        self.assertEqual(sorted(remaining), ["m-browser-1", "m-owned-fresh"])
+
+    def test_label_renews_endpoint_and_protects_from_sweep(self):
+        (self.d / "assignments.json").write_text(json.dumps([
+            {"endpoint": "m-ep-1", "accelerator": "G4", "variant": "GPU", "machine_shape": "STANDARD"},
+        ]), encoding="utf-8")
+        p = self.run_cli("label", "colab", "m-ep-1", "--owner", "camp-b", "--ttl", "2h")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("labelled colab m-ep-1: owner camp-b", p.stdout)
+        p_ls = self.run_cli("ls", "--venue", "colab", "--json")
+        rows = json.loads(p_ls.stdout)["resources"]
+        self.assertEqual(rows[0]["owner"], "camp-b")
+        self.assertEqual(rows[0]["flag"], "")
+
+    def test_run_refuses_incompatible_needs_before_any_sdk_call(self):
+        for bad_args in (
+            ("--needs", "docker", "--", "python3", "-c", "print(1)"),
+            ("--needs", "deepfake", "--", "python3", "-c", "print(1)"),
+            ("--gpu", "metal", "--", "python3", "-c", "print(1)"),
+            ("--platform", "darwin-arm64", "--", "python3", "-c", "print(1)"),
+            ("--needs", "sm_90a", "--accelerator", "A100", "--", "python3", "-c", "print(1)"),
+        ):
+            p = self.run_cli("run", "--venue", "colab", "--json", *bad_args)
+            self.assertEqual(p.returncode, 4, (bad_args, p.stdout, p.stderr))
+            self.assertEqual(json.loads(p.stdout)["state"], "refused")
+        self.assertEqual(self.calls(), [])
+
+    def test_run_succeeds_verifies_outputs_idempotent_key_and_result_into(self):
+        inp = self.d / "wgmma_test.py"
+        inp.write_text("print('QK PASS')\n", encoding="utf-8")
+        p = self.run_cli(
+            "run", "--venue", "colab", "--key", "hopper-1", "--needs", "sm_90a",
+            "--input", str(inp), "--output", "report.txt", "--json",
+            "--", "python3", "wgmma_test.py",
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["state"], "succeeded")
+        self.assertEqual(doc["cleanup_status"], "released")
+        self.assertEqual(doc["actual_hardware"]["gpus"][0]["compute_cap"], "9.0")
+        self.assertIn("report.txt", doc["outputs"])
+
+        # Same key + same request returns existing receipt without a second run_job call.
+        before_runs = sum(1 for c in self.calls() if c["op"] == "run_job")
+        p_retry = self.run_cli(
+            "run", "--venue", "colab", "--key", "hopper-1", "--needs", "sm_90a",
+            "--input", str(inp), "--output", "report.txt", "--json",
+            "--", "python3", "wgmma_test.py",
+        )
+        self.assertEqual(p_retry.returncode, 0, p_retry.stderr)
+        after_runs = sum(1 for c in self.calls() if c["op"] == "run_job")
+        self.assertEqual(before_runs, after_runs)
+
+        # Same key + changed command refuses cleanly.
+        p_conflict = self.run_cli(
+            "run", "--venue", "colab", "--key", "hopper-1", "--needs", "sm_90a",
+            "--input", str(inp), "--output", "report.txt", "--json",
+            "--", "python3", "other.py",
+        )
+        self.assertEqual(p_conflict.returncode, 4)
+        self.assertIn("key conflict", json.loads(p_conflict.stdout)["reason"])
+
+        # job-result --into copies SHA-256 verified output into a new directory.
+        out_dest = self.d / "collected"
+        p_res = self.run_cli("job-result", "hopper-1", "--into", str(out_dest), "--json")
+        self.assertEqual(p_res.returncode, 0, p_res.stderr)
+        self.assertEqual((out_dest / "report.txt").read_text(encoding="utf-8"), "result for report.txt\n")
+
+    def test_run_hardware_mismatch_refuses_and_releases(self):
+        p = self.run_cli(
+            "run", "--venue", "colab", "--key", "hw-mismatch", "--needs", "sm_90a", "--json",
+            "--", "python3", "-c", "print(1)",
+            extra_env={"FAKE_COLAB_MODE": "wrong_hw"},
+        )
+        self.assertEqual(p.returncode, 4)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["state"], "refused")
+        self.assertEqual(doc["cleanup_status"], "released")
+        self.assertIn("hardware verification failed", doc["reason"])
+
+    def test_crash_mid_assign_reconciles_by_notebook_hash_and_scrubs_secrets(self):
+        p = self.run_cli(
+            "run", "--venue", "colab", "--key", "crash-1", "--needs", "sm_90a", "--json",
+            "--", "python3", "-c", "print(1)",
+            extra_env={"FAKE_COLAB_MODE": "crash_mid_assign"},
+        )
+        self.assertEqual(p.returncode, 7)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["state"], "unknown")
+        self.assertEqual(doc["runtime_id"], "m-h100-orphan-1")
+        self.assertEqual(doc["cleanup_status"], "released")
+        self.assertNotIn("user@example.com", doc["reason"])
+        self.assertNotIn("token=secret", doc["reason"])
+        self.assertEqual(json.loads((self.d / "assignments.json").read_text()), [])
+
+    def test_release_failed_keeps_lease_active_for_sweep(self):
+        p = self.run_cli(
+            "run", "--venue", "colab", "--key", "leak-1", "--needs", "sm_90a", "--json",
+            "--", "python3", "-c", "print(1)",
+            extra_env={"FAKE_COLAB_MODE": "release_failed"},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["cleanup_status"], "release_failed")
+        p_ls = self.run_cli("ls", "--venue", "colab", "--json")
+        rows = json.loads(p_ls.stdout)["resources"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "m-h100-job-1")
+        self.assertEqual(rows[0]["owner"], "colab-job")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

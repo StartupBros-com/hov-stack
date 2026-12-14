@@ -51,6 +51,7 @@ import argparse
 import contextlib
 import decimal
 import fcntl
+import importlib.util
 import json
 import math
 import os
@@ -71,6 +72,18 @@ from pathlib import Path
 
 UTC = timezone.utc  # datetime.UTC needs Python 3.11; a host's python3 may be 3.9
 
+
+def _load_colab_runner():
+    mod_path = Path(__file__).resolve().parent / "colab_runner.py"
+    spec = importlib.util.spec_from_file_location("compute_pool_colab_runner", mod_path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["compute_pool_colab_runner"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+colab_runner = _load_colab_runner()
+
 POOL_NAME = "compute-pool.json"
 POOL_ENV = "COMPUTE_POOL_FILE"
 OWNER = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
@@ -83,8 +96,10 @@ SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "CODEX_COMPANION_SESSION_ID")
 NEBIUS_OWNER = "pool-owner"
 NEBIUS_EXPIRES = "pool-expires"
 NEBIUS_SESSION = "pool-session"
-ADAPTERS = ("vast", "nebius", "azure")
+ADAPTERS = ("vast", "nebius", "azure", "colab")
 STATES = ("wired", "granted", "applied", "paid", "off")
+SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([kmgt]?)(i?b)?$", re.IGNORECASE)
+SIZE_UNITS = {"": 1, "k": 2**10, "m": 2**20, "g": 2**30, "t": 2**40}
 CALL_TIMEOUT = int(os.environ.get("COMPUTE_POOL_CALL_TIMEOUT", "180"))
 LOCK_WAIT = float(os.environ.get("COMPUTE_POOL_LOCK_WAIT", "120"))
 VAST_PASSES = max(1, int(os.environ.get("COMPUTE_POOL_VAST_PASSES", "6")))
@@ -134,6 +149,9 @@ def load_pool():
             raise UsageError(f"{where}: adapter must be one of {', '.join(ADAPTERS)} or null")
         if adapter and not isinstance(v.get("tool"), str):
             raise UsageError(f"{where}: an adapter venue needs \"tool\" (the command that rents there)")
+        adc_path = v.get("adc_path")
+        if adc_path is not None and not (isinstance(adc_path, str) and adc_path.strip()):
+            raise UsageError(f"{where}: \"adc_path\" must be a non-empty path string or null")
         regions = v.get("regions")
         if regions is not None and not (isinstance(regions, list) and all(isinstance(r, str) and r for r in regions)):
             raise UsageError(f"{where}: \"regions\" is a list of region names, e.g. [\"eastus\"]")
@@ -663,6 +681,76 @@ def azure_label_cmd(venue, res_id, owner, expires):
                                "--tags"] + azure_tags(owner, expires)
 
 
+def colab_resources(venue):
+    try:
+        return colab_runner.list_resources(venue)
+    except colab_runner.ColabError as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
+def colab_current(venue, res):
+    try:
+        return colab_runner.current_lease(venue, res["id"])
+    except colab_runner.ColabError as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
+def colab_destroy(venue, res):
+    return colab_runner.destroy_runtime(venue, res["id"])
+
+
+def colab_balance_credits(venue, t):
+    try:
+        info = colab_runner.usage_summary(venue)
+    except colab_runner.ColabError as exc:
+        return [{"what": "Colab compute units", "error": str(exc)}], True
+    bal = info.get("balance_cu")
+    rate = info.get("usage_rate_per_hr")
+    active = info.get("active_assignments")
+    parts = [f"{bal:.2f} CU" if bal is not None else "balance unknown"]
+    if rate is not None:
+        parts.append(f"rate {rate:.2f}/hr")
+    if active is not None:
+        parts.append(f"{active} active")
+    return [{
+        "what": "Colab compute units",
+        "amount": ", ".join(parts),
+        "balance_cu": bal,
+        "usage_rate_per_hr": rate,
+        "active_assignments": active,
+        "billing_surface": "colab_compute_units",
+        "as_of": datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%d"),
+        "observed_at": info.get("observed_at"),
+        "source": "live: colab usage",
+    }], False
+
+
+def vast_balance_credits(venue, t):
+    bal, err = vast_balance(venue)
+    if err:
+        return [{"what": "prepaid balance", "error": err}], True
+    return [{
+        "what": "prepaid balance",
+        "usd": round(bal, 2),
+        "as_of": datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%d"),
+        "source": "live: show user",
+    }], False
+
+
+def _dispatch(table, adapter, action):
+    fn = table.get(adapter)
+    if fn is None:
+        raise UsageError(f"unsupported adapter {adapter!r} for {action}")
+    return fn
+
+
+def parse_size(text):
+    m = SIZE_RE.match((text or "").strip())
+    if not m or (not m.group(2) and not m.group(3)):
+        raise UsageError(f"{text!r} is not a size: use a number with K, M, G or T (binary), e.g. 8G or 512M")
+    return int(float(m.group(1)) * SIZE_UNITS[m.group(2).lower()])
+
+
 
 # GPU families the fleet has rented, as vast.ai spells them in `search offers`
 # (spaces become "_" in a query). Anything else passes through as one vast name.
@@ -888,19 +976,43 @@ def credit_on_file(venue):
     return out
 
 
+def _vast_prices_dispatch(venue, key, names, token, limit):
+    return vast_prices(venue, names, limit), []
+
+
+def _nebius_prices_dispatch(venue, key, names, token, limit):
+    return nebius_prices(venue, token, limit), []
+
+
+def _azure_prices_dispatch(venue, key, names, token, limit):
+    return azure_prices(venue, key, token, limit), []
+
+
+def _colab_prices_dispatch(venue, key, names, token, limit):
+    opts = colab_runner.colab_prices_for(key, token)
+    for row in opts:
+        row["venue"] = venue["name"]
+    return ([], []), opts
+
+
+PRICE_ADAPTERS = {
+    "vast": _vast_prices_dispatch,
+    "nebius": _nebius_prices_dispatch,
+    "azure": _azure_prices_dispatch,
+    "colab": _colab_prices_dispatch,
+}
+
+
 def cmd_prices(args):
     _, venues = load_pool()
     key, names, token = gpu_family(args.gpu)
-    rows, errors = [], []
+    rows, errors, sub_opts = [], [], []
     for v in adapter_venues(venues, args.venue):
-        if v["adapter"] == "vast":
-            r, e = vast_prices(v, names, args.limit)
-        elif v["adapter"] == "nebius":
-            r, e = nebius_prices(v, token, args.limit)
-        else:
-            r, e = azure_prices(v, key, token, args.limit)
+        fn = _dispatch(PRICE_ADAPTERS, v["adapter"], "prices")
+        (r, e), s_opts = fn(v, key, names, token, args.limit)
         rows += r
         errors += e
+        sub_opts += s_opts
     wired = {v["name"] for v in adapter_venues(venues)}
     idle = [{"venue": v["name"], "state": v.get("state", "wired"), "credit": credit_on_file(v),
              "missing": v.get("missing") or []}
@@ -914,12 +1026,15 @@ def cmd_prices(args):
     od, bid = floors.get(("vast", "on-demand")), floors.get(("vast", "interruptible"))
     under = round((1 - bid / od) * 100) if od and bid is not None and bid < od else None
     if args.json:
-        print(json.dumps({"gpu": key, "vast_names": names, "rows": rows, "credit_on_file": credit,
-                          "credit_not_wired": idle, "vast_interruptible_pct_under_on_demand": under,
-                          "errors": errors}, indent=1))
+        payload = {"gpu": key, "vast_names": names, "rows": rows, "credit_on_file": credit,
+                   "credit_not_wired": idle, "vast_interruptible_pct_under_on_demand": under,
+                   "errors": errors}
+        if sub_opts:
+            payload["subscription_options"] = sub_opts
+        print(json.dumps(payload, indent=1))
         return 1 if errors else 0
     print(f"{args.gpu}, one GPU, cheapest per venue and tier, read {iso(now())}:")
-    if not rows and not errors:
+    if not rows and not sub_opts and not errors:
         print("  no offers matched")
     for r in sorted(rows, key=lambda r: r["usd_per_gpu_hour"]):
         rel = f"  rel {r['reliability']:.3f}" if r["reliability"] is not None else ""
@@ -930,6 +1045,12 @@ def cmd_prices(args):
         if (r["venue"], r["tier"]) not in seen:
             seen.add((r["venue"], r["tier"]))
             print(f"  ({r['venue']} {r['tier']}: {r['basis']})")
+    if sub_opts:
+        print("Subscription compute-unit options (not USD; verify live balance with `compute-pool status`):")
+        for s in sub_opts:
+            cc = f", cc {s['compute_cap']}" if s.get("compute_cap") else ""
+            print(f"  ~{s['cu_per_hour_ref']:5.2f} CU/h  {s['venue']:<8} {s['shape']:<10} "
+                  f"{s['vram_gb']}GB VRAM, {s['ram_gb']}GB RAM{cc}  (no Docker; no deepfake/proxy serving)")
     for name, entries in sorted(credit.items()):
         if entries:
             print(f"credit on file at {name}: " + "; ".join(entries))
@@ -1015,17 +1136,32 @@ def adapter_venues(venues, only=None):
     return picked
 
 
+def _vast_resources_dispatch(venue):
+    return vast_resources(venue), []
+
+
+RESOURCE_ADAPTERS = {
+    "vast": _vast_resources_dispatch,
+    "nebius": nebius_resources,
+    "azure": azure_resources,
+    "colab": colab_resources,
+}
+
+BALANCE_ADAPTERS = {
+    "vast": vast_balance_credits,
+    "colab": colab_balance_credits,
+}
+
+
 def gather(venues, only=None):
     """Every resource on the wired venues, plus per-venue read errors."""
     rows, errors = [], []
     for v in adapter_venues(venues, only):
+        fn = _dispatch(RESOURCE_ADAPTERS, v["adapter"], "ls/sweep")
         try:
-            if v["adapter"] == "vast":
-                rows += vast_resources(v)
-            else:
-                found, errs = (nebius_resources if v["adapter"] == "nebius" else azure_resources)(v)
-                rows += found
-                errors += [f"{v['name']}: {e}" for e in errs]
+            found, errs = fn(v)
+            rows += found
+            errors += [f"{v['name']}: {e}" for e in errs]
         except RuntimeError as exc:
             errors.append(f"{v['name']}: {exc}")
     t = now()
@@ -1054,15 +1190,12 @@ def cmd_status(args):
                 left = (datetime.strptime(c["expires"], "%Y-%m-%d").replace(tzinfo=UTC).timestamp() - t) / 86400
                 c["days_left"] = int(left // 1)
             credits.append(c)
-        if v.get("adapter") == "vast" and row["state"] == "wired" and not args.offline:
-            bal, err = vast_balance(v)
-            if err:
+        bal_fn = BALANCE_ADAPTERS.get(v.get("adapter"))
+        if bal_fn and row["state"] == "wired" and not args.offline:
+            live_credits, failed = bal_fn(v, t)
+            if failed:
                 rc = 1
-                credits.insert(0, {"what": "prepaid balance", "error": err})
-            else:
-                credits.insert(0, {"what": "prepaid balance", "usd": round(bal, 2),
-                                   "as_of": datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%d"),
-                                   "source": "live: show user"})
+            credits = live_credits + credits
         row["credit"] = credits
         out.append(row)
     if args.json:
@@ -1172,55 +1305,98 @@ def cmd_stamp(args):
     return 0
 
 
+def _label_vast(venue, args, owner, expires):
+    # vast keeps one label, so carry the session token already on it: a renewal by
+    # another session must not change who rented the machine
+    try:
+        inst = vast_show(venue, args.id)
+    except RuntimeError as exc:
+        return 1, None, f"label failed: could not read the current label, so nothing was written: {exc}"
+    if inst is None:
+        return 1, None, f"label failed: {venue['name']} has no instance {args.id}"
+    session = parse_vast_session(inst.get("label"))
+    rc, out, err = run(vast_label_cmd(venue, args.id, owner, expires, session))
+    if rc != 0:
+        return 1, None, f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}"
+    return 0, session, None
+
+
+def _label_nebius(venue, args, owner, expires):
+    rc, out, err = run(nebius_label_cmd(venue, args.id, owner, expires, args.kind))
+    if rc != 0:
+        return 1, None, f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}"
+    return 0, None, None
+
+
+def _label_azure(venue, args, owner, expires):
+    # sweep reads only a rental group's tags, so tags on a resource inside one would
+    # report a renewal that protects nothing: renew the group instead
+    group_id = _azure_group_id(args.id)
+    try:
+        group_tags = _azure_tags_now(venue, group_id) if group_id else {}
+    except RuntimeError as exc:
+        return 1, None, f"label failed: could not read the resource's group, so nothing was written: {exc}"
+    if group_tags is None:
+        return 1, None, f"label failed: {venue['name']} has no group {group_id}"
+    if _pool_tagged(group_tags):
+        return 2, None, (
+            f"label refused: {args.id} is inside the rental group {group_id}, and sweep goes by the "
+            f"group's tags; renew the group: compute-pool label {venue['name']} {group_id} "
+            f"--owner {owner} --ttl {args.ttl}"
+        )
+    rc, out, err = run(azure_label_cmd(venue, args.id, owner, expires))
+    if rc != 0:
+        return 1, None, f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}"
+    return 0, None, None
+
+
+def _label_colab(venue, args, owner, expires):
+    try:
+        ok, msg, session = colab_runner.label_runtime(venue, args.id, owner, expires, session_token())
+    except colab_runner.ColabError as exc:
+        return 1, None, f"label failed: {exc}"
+    if not ok:
+        return 1, None, f"label failed: {msg}"
+    return 0, session, None
+
+
+LABEL_ADAPTERS = {
+    "vast": _label_vast,
+    "nebius": _label_nebius,
+    "azure": _label_azure,
+    "colab": _label_colab,
+}
+
+
 def cmd_label(args):
     owner = check_owner(args.owner)
     expires = now() + parse_ttl(args.ttl)
     _, venues = load_pool()
     venue = adapter_venues(venues, args.venue)[0]
-    session = None
+    fn = _dispatch(LABEL_ADAPTERS, venue["adapter"], "label")
     with label_lock():
-        if venue["adapter"] == "vast":
-            # vast keeps one label, so carry the session token already on it: a renewal by
-            # another session must not change who rented the machine
-            try:
-                inst = vast_show(venue, args.id)
-            except RuntimeError as exc:
-                print(f"label failed: could not read the current label, so nothing was written: {exc}",
-                      file=sys.stderr)
-                return 1
-            if inst is None:
-                print(f"label failed: {venue['name']} has no instance {args.id}", file=sys.stderr)
-                return 1
-            session = parse_vast_session(inst.get("label"))
-            argv = vast_label_cmd(venue, args.id, owner, expires, session)
-        elif venue["adapter"] == "nebius":
-            argv = nebius_label_cmd(venue, args.id, owner, expires, args.kind)
-        else:
-            # sweep reads only a rental group's tags, so tags on a resource inside one would
-            # report a renewal that protects nothing: renew the group instead
-            group_id = _azure_group_id(args.id)
-            try:
-                group_tags = _azure_tags_now(venue, group_id) if group_id else {}
-            except RuntimeError as exc:
-                print(f"label failed: could not read the resource's group, so nothing was written: {exc}",
-                      file=sys.stderr)
-                return 1
-            if group_tags is None:
-                print(f"label failed: {venue['name']} has no group {group_id}", file=sys.stderr)
-                return 1
-            if _pool_tagged(group_tags):
-                print(f"label refused: {args.id} is inside the rental group {group_id}, and sweep goes by the "
-                      f"group's tags; renew the group: compute-pool label {venue['name']} {group_id} "
-                      f"--owner {owner} --ttl {args.ttl}", file=sys.stderr)
-                return 2
-            argv = azure_label_cmd(venue, args.id, owner, expires)
-        rc, out, err = run(argv)
+        rc, session, err_msg = fn(venue, args, owner, expires)
     if rc != 0:
-        print(f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}", file=sys.stderr)
-        return 1
+        print(err_msg, file=sys.stderr)
+        return rc
     kept = f", session {session} kept" if session else ""
     print(f"labelled {venue['name']} {args.id}: owner {owner}, expires {iso(expires)}{kept}")
     return 0
+
+
+CURRENT_ADAPTERS = {
+    "vast": vast_current,
+    "nebius": nebius_current,
+    "azure": azure_current,
+    "colab": colab_current,
+}
+
+DESTROY_ADAPTERS = {
+    "vast": vast_destroy,
+    "nebius": nebius_destroy,
+    "azure": azure_destroy,
+    "colab": colab_destroy,
+}
 
 
 def cmd_sweep(args):
@@ -1235,19 +1411,19 @@ def cmd_sweep(args):
     # machines, jobs and Azure groups before disks, snapshots and IPs: a disk or IP still
     # attached to its machine cannot go first
     expired.sort(key=lambda r: (r["kind"] in ("disk", "snapshot", "ip"), r["venue"], r["id"]))
-    current_of = {"vast": vast_current, "nebius": nebius_current, "azure": azure_current}
-    destroy = {"vast": vast_destroy, "nebius": nebius_destroy, "azure": azure_destroy}
     unlabelled = [r for r in rows if r["flag"] == "UNLABELLED"]
     report = {"expired": expired, "in_grace": in_grace, "grace_seconds": grace, "unlabelled": unlabelled,
               "errors": errors, "destroyed": [], "skipped": [], "failed": []}
     if args.apply:
         for r in expired:
             v = by_name[r["venue"]]
+            cur_fn = _dispatch(CURRENT_ADAPTERS, v["adapter"], "sweep current")
+            del_fn = _dispatch(DESTROY_ADAPTERS, v["adapter"], "sweep destroy")
             # The listing can be minutes old: delete only what is still labelled as listed
             # and still past its expiry and grace, read again under the lock `label` takes.
             with label_lock():
                 try:
-                    current = current_of[v["adapter"]](v, r)
+                    current = cur_fn(v, r)
                 except KeepResource as exc:
                     report["skipped"].append({**r, "result": str(exc)})
                     continue
@@ -1261,7 +1437,7 @@ def cmd_sweep(args):
                     report["skipped"].append({**r, "result": "relabelled since the listing: owner "
                                               f"{current[0]}, expires {iso(current[1]) if current[1] else 'none'}"})
                     continue
-                rc, out, err = destroy[v["adapter"]](v, r)
+                rc, out, err = del_fn(v, r)
             (report["destroyed"] if rc == 0 else report["failed"]).append(
                 {**r, "result": "ok" if rc == 0 else (last_line(err) or last_line(out) or f"exit {rc}")})
     if args.json:
@@ -1292,6 +1468,129 @@ def cmd_sweep(args):
     return 1 if errors or report["failed"] else 0
 
 
+def _colab_venue(only=None):
+    _, venues = load_pool()
+    target = only or "colab"
+    picked = [v for v in venues if v["name"] == target and v.get("adapter") == "colab" and v.get("state", "wired") == "wired"]
+    if not picked:
+        raise UsageError(f"venue {target!r} is not a wired colab venue in {pool_file()}")
+    return picked[0]
+
+
+JOB_EXIT_CODES = {
+    "succeeded": 0,
+    "starting": 0,
+    "running": 0,
+    "refused": 4,
+    "busy": 5,
+    "failed": 6,
+    "timeout": 7,
+    "cancelled": 7,
+    "incomplete": 7,
+    "unknown": 7,
+}
+
+
+def _emit_job(doc, as_json, verb="run"):
+    if as_json:
+        print(json.dumps(doc, indent=1))
+    else:
+        if "jobs" in doc:
+            for row in doc["jobs"]:
+                print(f"{iso(row.get('created') or 0)}  {row.get('id')}  {row.get('venue', 'colab')}  {row.get('attempt')}")
+        else:
+            print(f"{doc.get('id', '')}  {doc.get('venue', 'colab')}  {doc.get('state')}  "
+                  f"cleanup={doc.get('cleanup_status', '?')}  {doc.get('reason') or ''}".rstrip())
+            if doc.get("stdout"):
+                sys.stdout.write(doc["stdout"])
+            if doc.get("stderr"):
+                sys.stderr.write(doc["stderr"])
+    state = doc.get("state")
+    if verb in ("job-status", "job-logs", "job-cancel", "jobs") and state not in ("unknown", "refused"):
+        return 0
+    if verb == "job-result" and state in colab_runner.ACTIVE_STATES:
+        return 7
+    return JOB_EXIT_CODES.get(state, 0)
+
+
+def cmd_run(args):
+    venue = _colab_venue(args.venue)
+    cmd = list(args.command or [])
+    if cmd[:1] == ["--"]:
+        cmd = cmd[1:]
+    if not cmd:
+        raise UsageError("run requires a command after --")
+    spec = {
+        "key": args.key,
+        "argv": cmd,
+        "accelerator": args.accelerator,
+        "high_mem": args.high_mem,
+        "gpu": args.gpu,
+        "gpu_mem_bytes": parse_size(args.gpu_mem) if args.gpu_mem else 0,
+        "mem_bytes": parse_size(args.mem) if args.mem else 0,
+        "cores": args.cores or 1,
+        "platform": args.platform,
+        "needs": list(args.needs or []),
+        "inputs": list(args.input or []),
+        "outputs": list(args.output or []),
+        "timeout": args.timeout,
+        "transfer": parse_size(args.transfer) if args.transfer else colab_runner.DEFAULT_TRANSFER_BYTES,
+        "owner": check_owner(args.owner) if args.owner else "colab-job",
+        "ttl_seconds": parse_ttl(args.ttl) if args.ttl else None,
+        "session": session_token(),
+        "detach": args.detach,
+    }
+    try:
+        doc = colab_runner.submit_job(venue, spec)
+    except colab_runner.ColabRefused as exc:
+        doc = {"id": args.key or "", "venue": venue["name"], "state": "refused", "reason": str(exc)}
+    return _emit_job(doc, args.json, "run")
+
+
+def cmd_jobs(args):
+    _ = _colab_venue(args.venue)
+    return _emit_job({"jobs": colab_runner.list_jobs()}, args.json, "jobs")
+
+
+def cmd_job_status(args):
+    venue = _colab_venue(args.venue)
+    return _emit_job(colab_runner.job_status(venue, args.key), args.json, "job-status")
+
+
+def cmd_job_logs(args):
+    venue = _colab_venue(args.venue)
+    return _emit_job(colab_runner.job_logs(venue, args.key), args.json, "job-logs")
+
+
+def cmd_job_result(args):
+    venue = _colab_venue(args.venue)
+    try:
+        doc = colab_runner.job_result(venue, args.key, args.into)
+    except (FileExistsError, ValueError) as exc:
+        doc = {"id": args.key, "venue": venue["name"], "state": "refused", "reason": str(exc)}
+    return _emit_job(doc, args.json, "job-result")
+
+
+def cmd_job_cancel(args):
+    venue = _colab_venue(args.venue)
+    return _emit_job(colab_runner.job_cancel(venue, args.key), args.json, "job-cancel")
+
+
+def _colab_rpc():
+    req = json.loads(sys.stdin.read() or "{}")
+    try:
+        venue = _colab_venue(req.get("venue_name"))
+        res = colab_runner.rpc_dispatch(venue, req["op"], req.get("payload") or {})
+    except (UsageError, colab_runner.ColabRefused, FileExistsError, ValueError) as exc:
+        print(json.dumps({"state": "refused", "reason": str(exc)}))
+        return 0
+    except colab_runner.ColabError as exc:
+        print(json.dumps({"state": "unknown", "reason": str(exc)}))
+        return 0
+    print(json.dumps(res))
+    return 0
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="compute-pool", description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1306,7 +1605,7 @@ def build_parser():
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_ls)
     s = sub.add_parser("prices", help="cheapest live offers for one GPU on the wired venues, beside the credit held")
-    s.add_argument("--gpu", required=True, help="H100, H200, B200, A100, L40S, RTX4090, RTX5090, or one vast gpu_name "
+    s.add_argument("--gpu", required=True, help="H100, H200, B200, A100, L40S, RTX4090, RTX5090, G4, L4, T4, or one vast gpu_name "
                    "(Azure also reads T4, A10, V100, MI300X)")
     s.add_argument("--venue")
     s.add_argument("--limit", type=int, default=3, help="offers per venue and tier (default 3)")
@@ -1332,6 +1631,52 @@ def build_parser():
                    "(30m, 1h; default 0), so an overrunning job can finish or be renewed with `label`")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_sweep)
+    s = sub.add_parser("run", help="run a bounded job on an external venue (currently colab) with verified artifacts and cleanup")
+    s.add_argument("--venue", default="colab")
+    s.add_argument("--key")
+    s.add_argument("--accelerator", help="explicit Colab accelerator: H100, G4, A100, L4, T4, V5E1, V6E1, CPU")
+    s.add_argument("--high-mem", action="store_true")
+    s.add_argument("--gpu", help="cuda or tpu")
+    s.add_argument("--gpu-mem", dest="gpu_mem")
+    s.add_argument("--mem")
+    s.add_argument("--cores", type=int)
+    s.add_argument("--platform")
+    s.add_argument("--needs", action="append", default=[])
+    s.add_argument("--input", action="append", default=[])
+    s.add_argument("--output", action="append", default=[])
+    s.add_argument("--timeout", type=int, default=600)
+    s.add_argument("--transfer")
+    s.add_argument("--owner")
+    s.add_argument("--ttl")
+    s.add_argument("--detach", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("command", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("jobs", help="list bounded jobs recorded for an external venue")
+    s.add_argument("--venue", default="colab")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_jobs)
+    s = sub.add_parser("job-status", help="status and receipt for one bounded job")
+    s.add_argument("key")
+    s.add_argument("--venue", default="colab")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_job_status)
+    s = sub.add_parser("job-logs", help="stdout/stderr for one bounded job")
+    s.add_argument("key")
+    s.add_argument("--venue", default="colab")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_job_logs)
+    s = sub.add_parser("job-result", help="collect SHA-256-verified outputs for one succeeded job")
+    s.add_argument("key")
+    s.add_argument("--into")
+    s.add_argument("--venue", default="colab")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_job_result)
+    s = sub.add_parser("job-cancel", help="cancel one bounded job and verify runtime release")
+    s.add_argument("key")
+    s.add_argument("--venue", default="colab")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_job_cancel)
     return p
 
 
@@ -1341,6 +1686,8 @@ def main(argv=None):
         return nebius_dump(argv[1])
     if argv[:1] == ["_azure-dump"]:
         return azure_dump()
+    if argv[:1] == ["_colab-rpc"]:
+        return _colab_rpc()
     args = build_parser().parse_args(argv)
     try:
         return args.fn(args)
