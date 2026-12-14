@@ -85,6 +85,11 @@ papercut
 #     can recall past Claude, Codex, Antigravity, and Pi work via `hov-search`.
 hov-search
 
+# --- Domain & history vocabulary coach (pure stdlib Python miner, zero Claude-only hooks/subagents).
+#     Invoke-only (agents/openai.yaml sets allow_implicit_invocation: false) so it costs zero
+#     ambient prompt budget until called explicitly.
+learn-more-words
+
 # --- Deliberately NOT deployed to Codex (add here if that changes):
 #   improve-animations          fans out subagents and hands off to ce-plan/wt-new.sh;
 #                               drive it from the Claude side where that chain lives.
