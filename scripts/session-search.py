@@ -655,6 +655,7 @@ PARSERS = {
     "factory": factory_docs,
     "antigravity": antigravity_docs,
 }
+_DEFAULT_PARSERS = dict(PARSERS)
 
 # A search echo is a tool call that runs one of these, or that call's result. A program that reads the
 # archive back to an agent counts with the subcommands that do so (None: every subcommand).
@@ -668,6 +669,11 @@ SEARCH_PROGRAMS = {
     "cass-rerank": None,
     "cass-vec": None,
 }
+_DEFAULT_SEARCH_PROGRAMS = dict(SEARCH_PROGRAMS)
+_SEARCH_NEEDLE_RE = re.compile(
+    "|".join(sorted((re.escape(name) for name in SEARCH_PROGRAMS), key=len, reverse=True))
+)
+_QUOTE_ESC_TRANS = str.maketrans("", "", "'\"\\")
 # Words that run the command after them: an env assignment, these, and their own options are skipped.
 COMMAND_WRAPPERS = {
     "command", "env", "exec", "nice", "nohup", "python", "python3", "stdbuf", "sudo", "time",
@@ -714,6 +720,15 @@ def stage_runs_search(words: list[str]) -> bool:
 def runs_search(command: str) -> bool:
     """Whether a shell command runs a search program (SEARCH_PROGRAMS) as the command word of any stage,
     quotes respected: grepping, editing, echoing or naming the script is not running it."""
+    # Sound C-speed prefilter: posix shlex only strips quotes/backslashes when joining word parts,
+    # so any command invoking a SEARCH_PROGRAMS binary must contain its stem after stripping "'\\.
+    if SEARCH_PROGRAMS == _DEFAULT_SEARCH_PROGRAMS and not _SEARCH_NEEDLE_RE.search(command):
+        if (
+            "'" not in command
+            and '"' not in command
+            and "\\" not in command
+        ) or not _SEARCH_NEEDLE_RE.search(command.translate(_QUOTE_ESC_TRANS)):
+            return False
     for line in command.splitlines():
         lexer = shlex.shlex(line, posix=True, punctuation_chars=SHELL_OPERATORS)
         lexer.whitespace_split = True
@@ -755,12 +770,152 @@ def call_command(value) -> str | None:
     return command if isinstance(command, str) else None
 
 
+def _message_blocks_with_links(who: str, role: str, content) -> list[tuple]:
+    """Single-pass (role, kind, text, call_id, answers, is_search) for Anthropic-style messages."""
+    spoken = "user_prompt" if who == "user" else "assistant_text"
+    if isinstance(content, str):
+        return [(role, spoken, content, None, None, False)] if content.strip() else []
+    if not isinstance(content, list):
+        return []
+    out: list[tuple] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        kind_of = block.get("type")
+        if kind_of == "text":
+            text = block.get("text") or ""
+            if text and text.strip():
+                out.append((role, spoken, text, None, None, False))
+        elif kind_of == "thinking":
+            text = block.get("thinking") or ""
+            if text and text.strip():
+                out.append((role, "thinking", text, None, None, False))
+        elif kind_of in ("tool_use", "server_tool_use"):
+            inp = block.get("input")
+            text = (block.get("name") or "") + " " + json.dumps(inp, ensure_ascii=False)
+            if text and text.strip():
+                command = call_command(inp)
+                out.append(
+                    (role, "tool_input", text, block.get("id"), None, bool(command and runs_search(command)))
+                )
+        elif kind_of in ("tool_result", "advisor_tool_result") or (kind_of or "").endswith("_tool_result"):
+            text = flat_text(block.get("content"))
+            if text and text.strip():
+                out.append((role, "tool_output", text, None, block.get("tool_use_id"), False))
+    return out
+
+
+def parse_with_links(base: str, record: dict) -> list[tuple]:
+    """Single-pass (role, kind, text, call_id, answers, is_search) matching PARSERS[base] + doc_links."""
+    if base == "claude":
+        who = record.get("type")
+        if who not in ("user", "assistant"):
+            return []
+        message = record.get("message")
+        if not isinstance(message, dict):
+            return []
+        return _message_blocks_with_links(who, message.get("role") or who, message.get("content"))
+    if base == "factory":
+        if record.get("type") != "message":
+            return []
+        message = record.get("message")
+        if not isinstance(message, dict) or message.get("role") not in ("user", "assistant"):
+            return []
+        return _message_blocks_with_links(message["role"], message["role"], message.get("content"))
+    if base in ("pi", "omp"):
+        if record.get("type") != "message":
+            return []
+        message = record.get("message")
+        if not isinstance(message, dict):
+            return []
+        role, content = message.get("role"), message.get("content")
+        if role == "toolResult":
+            text = flat_text(content)
+            return [("tool", "tool_output", text, None, message.get("toolCallId"), False)] if text.strip() else []
+        if role not in ("user", "assistant"):
+            return []
+        spoken = "user_prompt" if role == "user" else "assistant_text"
+        if isinstance(content, str):
+            return [(role, spoken, content, None, None, False)] if content.strip() else []
+        if not isinstance(content, list):
+            return []
+        out: list[tuple] = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            kind_of = block.get("type")
+            if kind_of == "text":
+                text = block.get("text") or ""
+                if text and text.strip():
+                    out.append((role, spoken, text, None, None, False))
+            elif kind_of == "thinking":
+                text = block.get("thinking") or ""
+                if text and text.strip():
+                    out.append((role, "thinking", text, None, None, False))
+            elif kind_of == "toolCall":
+                args = block.get("arguments")
+                text = (block.get("name") or "") + " " + json.dumps(args, ensure_ascii=False)
+                if text and text.strip():
+                    command = call_command(args)
+                    out.append(
+                        (role, "tool_input", text, block.get("id"), None, bool(command and runs_search(command)))
+                    )
+        return out
+    if base == "codex":
+        payload = record.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
+        out = []
+        for role, kind, text in codex_docs(record):
+            if kind == "tool_input":
+                command = call_command(
+                    payload.get("arguments") or payload.get("input") or payload.get("action")
+                )
+                out.append(
+                    (role, kind, text, payload.get("call_id"), None, bool(command and runs_search(command)))
+                )
+            elif kind == "tool_output":
+                out.append((role, kind, text, None, payload.get("call_id"), False))
+            else:
+                out.append((role, kind, text, None, None, False))
+        return out
+    if base == "antigravity":
+        if record.get("type") == "PLANNER_RESPONSE":
+            out = []
+            thinking = record.get("thinking")
+            if isinstance(thinking, str) and thinking.strip():
+                out.append(("assistant", "thinking", thinking, None, None, False))
+            content = record.get("content")
+            if isinstance(content, str) and content.strip():
+                out.append(("assistant", "assistant_text", content, None, None, False))
+            tool_calls = record.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    name = tc.get("name") or ""
+                    args = tc.get("args")
+                    text = (f"{name} " if name else "") + json.dumps(args, ensure_ascii=False)
+                    if text.strip():
+                        command = call_command(args)
+                        out.append(
+                            ("assistant", "tool_input", text, None, None, bool(command and runs_search(command)))
+                        )
+            return out
+        return [(role, kind, text, None, None, False) for role, kind, text in antigravity_docs(record)]
+    return [(role, kind, text, None, None, False) for role, kind, text in PARSERS[base](record)]
+
+
 def doc_links(agent: str, record: dict) -> list[tuple]:
     """(kind, call id, id of the call it answers, whether it runs a search) for each doc PARSERS makes of
     `record`, in the same order. Each block of a message is parsed on its own, so a doc lines up with the
     block it came from whatever the parser skips."""
     base = base_agent(agent)
     parse = PARSERS[base]
+    if parse is _DEFAULT_PARSERS.get(base):
+        return [
+            (kind, call_id, answers, is_search)
+            for _role, kind, _text, call_id, answers, is_search in parse_with_links(base, record)
+        ]
     if base == "antigravity":
         out = []
         if record.get("type") == "PLANNER_RESPONSE":
@@ -959,6 +1114,18 @@ def decode_from(archive, path: str, start: int, end: int) -> Iterator[bytes]:
     """
     if end <= start:
         return
+    if getattr(archive, "use_libzstd", None) and archive.use_libzstd():
+        try:
+            fh = open(path, "rb")
+        except OSError as error:
+            raise archive.StoreError(f"cannot open {path}: {error}") from error
+        try:
+            yield from archive.decode_stream_libzstd(
+                fh, path, start, end, f"zstd cannot decode {path} from byte {start}"
+            )
+        finally:
+            fh.close()
+        return
     with contextlib.ExitStack() as resources:
         try:
             fh = resources.enter_context(open(path, "rb"))
@@ -1019,6 +1186,9 @@ def decode_from(archive, path: str, start: int, end: int) -> Iterator[bytes]:
         raise archive.StoreError(
             f"zstd cannot decode {path} from byte {start}: {detail or f'exit {code:d}'}"
         )
+
+
+_DEFAULT_DECODE_FROM = decode_from
 
 
 def guard_of(path: str, offset: int) -> bytes:
@@ -1611,29 +1781,53 @@ class Indexer:
             )
             if not spans or spans[-1][1] != store_end:
                 spans = [(cursor.store_off, store_end)]
-            for f_start, f_end in spans:
-                has_carry = any(parts)
-                stream_frames.append(
-                    (
-                        cursor.lines + (2 if has_carry else 1),
-                        f_start,
-                        cur_content,
-                        1 if has_carry else 0,
+            use_shared_fh = (
+                decode_from is _DEFAULT_DECODE_FROM
+                and getattr(self.A, "use_libzstd", None)
+                and self.A.use_libzstd()
+            )
+            with contextlib.ExitStack() as stream_stack:
+                stream_fh = None
+                if use_shared_fh:
+                    try:
+                        stream_fh = stream_stack.enter_context(open(path, "rb"))
+                    except OSError as error:
+                        raise self.A.StoreError(f"cannot open {path}: {error}") from error
+                for f_start, f_end in spans:
+                    has_carry = any(parts)
+                    stream_frames.append(
+                        (
+                            cursor.lines + (2 if has_carry else 1),
+                            f_start,
+                            cur_content,
+                            1 if has_carry else 0,
+                        )
                     )
-                )
-                for chunk in decode_from(self.A, path, f_start, f_end):
-                    decoded += len(chunk)
-                    cur_content += len(chunk)
-                    self.n["bytes_decoded"] += len(chunk)
-                    cut = chunk.rfind(b"\n")
-                    if cut < 0:
-                        parts.append(chunk)
-                        continue
-                    whole = b"".join(parts) + chunk[:cut]
-                    parts = [chunk[cut + 1 :]] if cut + 1 < len(chunk) else []
-                    for line in whole.split(b"\n"):
-                        cursor.lines += 1
-                        self.one_line(cursor, line)
+                    if stream_fh is not None:
+                        if f_end <= f_start:
+                            continue
+                        chunks = self.A.decode_stream_libzstd(
+                            stream_fh,
+                            path,
+                            f_start,
+                            f_end,
+                            f"zstd cannot decode {path} from byte {f_start}",
+                        )
+                    else:
+                        chunks = decode_from(self.A, path, f_start, f_end)
+                    for chunk in chunks:
+                        decoded += len(chunk)
+                        cur_content += len(chunk)
+                        self.n["bytes_decoded"] += len(chunk)
+                        cut = chunk.rfind(b"\n")
+                        if cut < 0:
+                            parts.append(chunk)
+                            continue
+                        whole = b"".join(parts) + chunk[:cut]
+                        parts = [chunk[cut + 1 :]] if cut + 1 < len(chunk) else []
+                        for line in whole.split(b"\n"):
+                            cursor.lines += 1
+                            self.one_line(cursor, line)
         except (self.A.StoreError, OSError) as error:
             self.n["store_errors"] += 1
             self.discard(mark, str(error), path)
@@ -1713,6 +1907,40 @@ class Indexer:
             title = omp_title_of(record)
             if title:
                 self.active_card.add("user", "user_prompt", title, base)
+        if PARSERS[base] is _DEFAULT_PARSERS.get(base):
+            parsed_items = parse_with_links(base, record)
+            for block_idx, (role, kind, text, call_id, answers, is_search) in enumerate(parsed_items):
+                if kind == "tool_input" and is_search:
+                    if call_id:
+                        self.active_echo_calls.add(call_id)
+                        self.active_echo_new_calls.add(call_id)
+                    self.active_echo_blocks.append((cursor.lines, block_idx))
+                elif (
+                    kind == "tool_output"
+                    and answers
+                    and answers in self.active_echo_calls
+                ):
+                    self.active_echo_blocks.append((cursor.lines, block_idx))
+                if self.active_card is not None:
+                    self.active_card.add(role, kind, text, base)
+                doc = {
+                    "id": f"{cursor.file}:{cursor.lines:d}:{block_idx:d}",
+                    "session": cursor.session,
+                    "file": cursor.file,
+                    "agent": cursor.agent,
+                    "role": role,
+                    "kind": kind,
+                    "ts": ts,
+                    "text": text,
+                }
+                assert self.batch is not None
+                self.batch.write(
+                    json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace") + b"\n"
+                )
+                self.batch_text += len(text)
+                cursor.docs += 1
+                self.n["docs"] += 1
+            return
         blocks = list(PARSERS[base](record))
         if any(k in ("tool_input", "tool_output") for _r, k, _t in blocks):
             links = doc_links(cursor.agent, record)
@@ -1731,7 +1959,7 @@ class Indexer:
                         self.active_echo_blocks.append((cursor.lines, block_idx))
         for block, (role, kind, text) in enumerate(blocks):
             if self.active_card is not None:
-                self.active_card.add(role, kind, text, base_agent(cursor.agent))
+                self.active_card.add(role, kind, text, base)
             doc = {
                 "id": f"{cursor.file}:{cursor.lines:d}:{block:d}",
                 "session": cursor.session,
@@ -1744,7 +1972,7 @@ class Indexer:
             }
             assert self.batch is not None
             self.batch.write(
-                json.dumps(doc, ensure_ascii=False).encode("utf-8", "replace") + b"\n"
+                json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace") + b"\n"
             )
             self.batch_text += len(text)
             cursor.docs += 1
@@ -2067,19 +2295,31 @@ class Indexer:
             if seen != (store_bytes, content_bytes):
                 todo.append(stream_id)
         self.n["waiting"] = len(todo)
-        # Readiness bootstrap and the secondary index read and write the corpus,
+        # Readiness bootstrap and secondary indexes read and write the corpus,
         # even on a run with no changed transcripts. Both need normal admission.
-        build_session_index = (
-            bool(todo or before[0])
-            and not self.index.db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='streams_session'"
-            ).fetchone()
+        streams_indexes = (
+            ("streams_session", "CREATE INDEX IF NOT EXISTS streams_session ON streams(session)"),
+            (
+                "streams_last_ts_file",
+                "CREATE INDEX IF NOT EXISTS streams_last_ts_file ON streams(last_ts DESC, file ASC)",
+            ),
+            ("streams_agent", "CREATE INDEX IF NOT EXISTS streams_agent ON streams(agent)"),
         )
+        missing_indexes: list[str] = []
+        if todo or before[0]:
+            existing_indexes = {
+                row[0]
+                for row in self.index.db.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='index' "
+                    "AND name IN ('streams_session', 'streams_last_ts_file', 'streams_agent')"
+                )
+            }
+            missing_indexes = [sql for name, sql in streams_indexes if name not in existing_indexes]
         bootstrap_cards = not self.index.db.execute(
             "SELECT 1 FROM card_completion WHERE id=1"
         ).fetchone()
         position = 0
-        while build_session_index or bootstrap_cards or position < len(todo):
+        while missing_indexes or bootstrap_cards or position < len(todo):
             over_time = (
                 self.max_seconds and time.monotonic() - started >= self.max_seconds
             )
@@ -2099,13 +2339,13 @@ class Indexer:
                 # share the first stream's admission.
                 if before[0] or not todo:
                     continue
-            if build_session_index:
-                self.index.db.execute(
-                    "CREATE INDEX streams_session ON streams(session)"
-                )
-                build_session_index = False
+            if missing_indexes:
                 if before[0]:
+                    self.index.db.execute(missing_indexes.pop(0))
                     continue
+                for sql in missing_indexes:
+                    self.index.db.execute(sql)
+                missing_indexes.clear()
             self.one_stream(todo[position])
             if self.batch_text >= self.batch_bytes:
                 self.flush()

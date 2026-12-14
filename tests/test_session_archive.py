@@ -2671,5 +2671,58 @@ class OmpTitleSlotTests(Case):
         self.assertEqual(second["versions"], 1)
 
 
+class LibzstdParityTests(Case):
+    def test_libzstd_matches_cli_on_exact_frame_boundaries_and_errors(self):
+        if not A.use_libzstd():
+            self.skipTest("libzstd unavailable")
+        # Payload spanning >2 MiB so frame 0 hits exact 1 MiB (8 * 131072) output boundary
+        # and includes embedded NUL/non-ASCII bytes.
+        unit = b'{"msg":"caf\xc3\xa9\x00probe","n":12345}\n'
+        payload = unit * ((2 * (1 << 20)) // len(unit) + 17)
+        rel = "proj/11111111-1111-4111-8111-111111111111.jsonl"
+        self.put(rel, payload)
+        self.run_pass()
+
+        store_file = self.store_path("claude", "11111111-1111-4111-8111-111111111111.jsonl", 1)
+        size = os.path.getsize(store_file)
+        spans = A.frame_spans(store_file, 0, size)
+        self.assertGreaterEqual(len(spans), 3)
+
+        # CLI zstd decodes our libzstd-written frames identically.
+        self.assertEqual(zstd_decode(store_file), payload)
+        # In-process libzstd decodes both whole file and each individual span identically.
+        self.assertEqual(b"".join(A.decode(store_file)), payload)
+        with open(store_file, "rb") as fh:
+            span_decoded = b"".join(
+                chunk
+                for s, e in spans
+                for chunk in A.decode_stream_libzstd(fh, store_file, s, e, "test")
+            )
+        self.assertEqual(span_decoded, payload)
+
+        # Fallback CLI path via SESSION_ARCHIVE_NO_LIBZSTD=1 also matches identically.
+        with mock.patch.dict(os.environ, {"SESSION_ARCHIVE_NO_LIBZSTD": "1"}):
+            self.assertFalse(A.use_libzstd())
+            self.assertEqual(b"".join(A.decode(store_file)), payload)
+
+        # In-process libzstd decodes CLI-compressed --long=27 frames identically.
+        cli_long = os.path.join(self.tmp, "cli-long.zst")
+        with open(cli_long, "wb") as fh:
+            fh.write(zstd_frame(payload, "--long=27"))
+        self.assertEqual(b"".join(A.decode(cli_long)), payload)
+
+        # Error parity: empty file, truncated frame, and mid-frame offset all raise StoreError.
+        empty = os.path.join(self.tmp, "empty.zst")
+        with open(empty, "wb"):
+            pass
+        with self.assertRaises(A.StoreError):
+            b"".join(A.decode(empty))
+        with self.assertRaises(A.StoreError):
+            b"".join(A.decode(store_file, upto=spans[0][1] - 5))
+        with open(store_file, "rb") as fh:
+            with self.assertRaises(A.StoreError):
+                b"".join(A.decode_stream_libzstd(fh, store_file, 7, spans[0][1], "test"))
+
+
 if __name__ == "__main__":
     unittest.main()

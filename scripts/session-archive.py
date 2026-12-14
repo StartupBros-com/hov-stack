@@ -103,6 +103,8 @@ from __future__ import annotations
 
 import argparse
 import collections
+import ctypes
+import ctypes.util
 import fcntl
 import hashlib
 import json
@@ -137,6 +139,219 @@ RACY_NS = 2 * 10 ** 9          # a folder listed this soon after it changed is l
 GONE = (FileNotFoundError, NotADirectoryError)   # a path that went away: passed over, not an error
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 ZSTD = shutil.which("zstd")
+_SYSTEM_ZSTD = ZSTD
+
+
+class _ZstdInBuffer(ctypes.Structure):
+    _fields_ = [("src", ctypes.c_void_p), ("size", ctypes.c_size_t), ("pos", ctypes.c_size_t)]
+
+
+class _ZstdOutBuffer(ctypes.Structure):
+    _fields_ = [("dst", ctypes.c_void_p), ("size", ctypes.c_size_t), ("pos", ctypes.c_size_t)]
+
+
+_ZSTD_C_COMPRESSION_LEVEL = 100
+_ZSTD_C_WINDOW_LOG = 101
+_ZSTD_C_LDM = 160
+_ZSTD_C_CHECKSUM_FLAG = 201
+_ZSTD_E_CONTINUE = 0
+_ZSTD_E_END = 2
+_ZSTD_RESET_SESSION_AND_PARAMETERS = 3
+
+
+def _load_libzstd():
+    """Load libzstd via ctypes when available so frame compression/decompression avoids fork+exec per 1 MiB frame."""
+    try:
+        name = ctypes.util.find_library("zstd")
+        if not name:
+            return None
+        lib = ctypes.CDLL(name)
+        required = (
+            "ZSTD_createCCtx", "ZSTD_freeCCtx", "ZSTD_CCtx_reset", "ZSTD_CCtx_setParameter",
+            "ZSTD_compressStream2", "ZSTD_createDCtx", "ZSTD_freeDCtx", "ZSTD_DCtx_reset",
+            "ZSTD_decompressStream", "ZSTD_isError", "ZSTD_getErrorName",
+            "ZSTD_CStreamOutSize", "ZSTD_DStreamOutSize",
+        )
+        if not all(hasattr(lib, sym) for sym in required):
+            return None
+        lib.ZSTD_createCCtx.restype = ctypes.c_void_p
+        lib.ZSTD_freeCCtx.argtypes = [ctypes.c_void_p]
+        lib.ZSTD_freeCCtx.restype = ctypes.c_size_t
+        lib.ZSTD_CCtx_reset.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.ZSTD_CCtx_reset.restype = ctypes.c_size_t
+        lib.ZSTD_CCtx_setParameter.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        lib.ZSTD_CCtx_setParameter.restype = ctypes.c_size_t
+        lib.ZSTD_compressStream2.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(_ZstdOutBuffer), ctypes.POINTER(_ZstdInBuffer), ctypes.c_int,
+        ]
+        lib.ZSTD_compressStream2.restype = ctypes.c_size_t
+        lib.ZSTD_createDCtx.restype = ctypes.c_void_p
+        lib.ZSTD_freeDCtx.argtypes = [ctypes.c_void_p]
+        lib.ZSTD_freeDCtx.restype = ctypes.c_size_t
+        lib.ZSTD_DCtx_reset.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.ZSTD_DCtx_reset.restype = ctypes.c_size_t
+        lib.ZSTD_decompressStream.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(_ZstdOutBuffer), ctypes.POINTER(_ZstdInBuffer),
+        ]
+        lib.ZSTD_decompressStream.restype = ctypes.c_size_t
+        lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_isError.restype = ctypes.c_uint
+        lib.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_getErrorName.restype = ctypes.c_char_p
+        lib.ZSTD_CStreamOutSize.restype = ctypes.c_size_t
+        lib.ZSTD_DStreamOutSize.restype = ctypes.c_size_t
+        return lib
+    except OSError:
+        return None
+
+
+_LIBZSTD = _load_libzstd()
+_ZSTD_C_OUT_CAP = max(int(_LIBZSTD.ZSTD_CStreamOutSize()), 131072) if _LIBZSTD is not None else 131072
+_ZSTD_D_OUT_CAP = max(int(_LIBZSTD.ZSTD_DStreamOutSize()), 131072) if _LIBZSTD is not None else 131072
+
+
+class _ZstdPool:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.cctx: list = []
+        self.dctx: list = []
+
+    def acquire_dctx(self):
+        with self._lock:
+            if self.dctx:
+                return self.dctx.pop()
+        ctx = _LIBZSTD.ZSTD_createDCtx()
+        if not ctx:
+            raise StoreError("libzstd failed to allocate decompression context")
+        return ctx
+
+    def release_dctx(self, ctx) -> None:
+        with self._lock:
+            if len(self.dctx) < 4:
+                self.dctx.append(ctx)
+                return
+        _LIBZSTD.ZSTD_freeDCtx(ctx)
+
+    def acquire_cctx(self):
+        with self._lock:
+            if self.cctx:
+                return self.cctx.pop()
+        ctx = _LIBZSTD.ZSTD_createCCtx()
+        if not ctx:
+            raise StoreError("libzstd failed to allocate compression context")
+        return ctx
+
+    def release_cctx(self, ctx) -> None:
+        with self._lock:
+            if len(self.cctx) < 4:
+                self.cctx.append(ctx)
+                return
+        _LIBZSTD.ZSTD_freeCCtx(ctx)
+
+    def __del__(self) -> None:
+        lib = _LIBZSTD
+        if lib is None:
+            return
+        for ctx in self.cctx:
+            lib.ZSTD_freeCCtx(ctx)
+        for ctx in self.dctx:
+            lib.ZSTD_freeDCtx(ctx)
+        self.cctx.clear()
+        self.dctx.clear()
+
+
+_ZSTD_POOL = _ZstdPool()
+
+
+def use_libzstd() -> bool:
+    """True when the in-process libzstd codec can serve in place of the system zstd CLI.
+
+    Falls back automatically whenever ZSTD is unset or overridden (e.g. test shims)
+    or when SESSION_ARCHIVE_NO_LIBZSTD is set.
+    """
+    return (
+        _LIBZSTD is not None
+        and ZSTD is not None
+        and ZSTD == _SYSTEM_ZSTD
+        and not os.environ.get("SESSION_ARCHIVE_NO_LIBZSTD")
+    )
+
+
+def _zstd_err(code: int) -> str:
+    raw = _LIBZSTD.ZSTD_getErrorName(code)
+    return raw.decode("utf-8", "replace") if raw else f"zstd error {code}"
+
+
+def _acquire_dctx():
+    return _ZSTD_POOL.acquire_dctx()
+
+
+def _release_dctx(ctx) -> None:
+    _ZSTD_POOL.release_dctx(ctx)
+
+
+def _acquire_cctx():
+    return _ZSTD_POOL.acquire_cctx()
+
+
+def _release_cctx(ctx) -> None:
+    _ZSTD_POOL.release_cctx(ctx)
+
+
+def decode_stream_libzstd(fh, path: str, start: int, end: Optional[int], err_prefix: str) -> Iterator[bytes]:
+    """Decode zstd frames from an already-open binary file `fh` over [start, end) (or to EOF if end is None)."""
+    lib = _LIBZSTD
+    dctx = _acquire_dctx()
+    try:
+        ret = lib.ZSTD_DCtx_reset(dctx, _ZSTD_RESET_SESSION_AND_PARAMETERS)
+        if lib.ZSTD_isError(ret):
+            raise StoreError(f"{err_prefix}: {_zstd_err(ret)}")
+        try:
+            if start > 0 or fh.tell() != start:
+                fh.seek(start)
+        except OSError as error:
+            raise StoreError(f"cannot read {path}: {error}") from error
+        out_arr = (ctypes.c_char * _ZSTD_D_OUT_CAP)()
+        out_ptr = ctypes.addressof(out_arr)
+        out_mv = memoryview(out_arr)
+        out_buf = _ZstdOutBuffer(out_ptr, _ZSTD_D_OUT_CAP, 0)
+        left = None if end is None else (end - start)
+        saw_bytes = False
+        last_ret = 0
+        read_size = min(CHUNK, 262144)
+        while True:
+            if left is not None:
+                if left <= 0:
+                    break
+                want = min(read_size, left)
+            else:
+                want = read_size
+            try:
+                chunk = fh.read(want)
+            except OSError as error:
+                raise StoreError(f"cannot read {path}: {error}") from error
+            if not chunk:
+                break
+            saw_bytes = True
+            if left is not None:
+                left -= len(chunk)
+            c_ptr = ctypes.c_char_p(chunk)
+            in_buf = _ZstdInBuffer(ctypes.cast(c_ptr, ctypes.c_void_p), len(chunk), 0)
+            while True:
+                out_buf.pos = 0
+                last_ret = lib.ZSTD_decompressStream(dctx, ctypes.byref(out_buf), ctypes.byref(in_buf))
+                if lib.ZSTD_isError(last_ret):
+                    raise StoreError(f"{err_prefix}: {_zstd_err(last_ret)}")
+                if out_buf.pos:
+                    yield bytes(out_mv[:out_buf.pos])
+                if in_buf.pos >= in_buf.size and (last_ret == 0 or out_buf.pos < out_buf.size):
+                    break
+        if not saw_bytes:
+            raise StoreError(f"{err_prefix}: unexpected end of file")
+        if last_ret != 0:
+            raise StoreError(f"{err_prefix}: truncated or incomplete zstd frame")
+    finally:
+        _release_dctx(dctx)
 
 # agent, folder below $HOME, leading folders left out of the key. Claude Code,
 # pi and factory keep one folder per working directory, and a session's files
@@ -378,6 +593,12 @@ def decode(path: str, upto: Optional[int] = None) -> Iterator[bytes]:
         fh = open(path, "rb")
     except OSError as error:
         raise StoreError(f"cannot open {path}: {error}") from error
+    if use_libzstd():
+        try:
+            yield from decode_stream_libzstd(fh, path, 0, upto, f"zstd cannot decode {path}")
+        finally:
+            fh.close()
+        return
     feeder = None
     try:
         if upto is None:
@@ -727,43 +948,119 @@ class Archive:
             hasher = hashlib.blake2b(digest_size=16)
             tail = window
             offset = start
-            while offset < end and failure is None:
-                frame_end = min(end, offset + cap) if cap > 0 else end
-                command = [ZSTD, "-q", "-c", "-3", "-T1"] + (
-                    ["--long=27"] if frame_end - offset >= LONG_MIN else []
-                )
+            in_process = use_libzstd()
+            if in_process:
+                lib = _LIBZSTD
+                cctx = _acquire_cctx()
+                out_arr = (ctypes.c_char * _ZSTD_C_OUT_CAP)()
+                out_ptr = ctypes.addressof(out_arr)
+                out_mv = memoryview(out_arr)
+                out_buf = _ZstdOutBuffer(out_ptr, _ZSTD_C_OUT_CAP, 0)
+                empty_in = _ZstdInBuffer(None, 0, 0)
                 try:
-                    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.PIPE)
-                except OSError as error:
-                    failure = StoreError(f"cannot start zstd: {error}")
-                    break
-                try:
-                    while offset < frame_end and failure is None:
-                        try:
-                            chunk = os.pread(fd, min(CHUNK, frame_end - offset), offset)
-                        except OSError as error:
-                            failure = SourceError(f"read failed: {error}")
+                    while offset < end and failure is None:
+                        frame_end = min(end, offset + cap) if cap > 0 else end
+                        use_long = frame_end - offset >= LONG_MIN
+                        ret = lib.ZSTD_CCtx_reset(cctx, _ZSTD_RESET_SESSION_AND_PARAMETERS)
+                        if not lib.ZSTD_isError(ret):
+                            ret = lib.ZSTD_CCtx_setParameter(cctx, _ZSTD_C_COMPRESSION_LEVEL, 3)
+                        if not lib.ZSTD_isError(ret):
+                            ret = lib.ZSTD_CCtx_setParameter(cctx, _ZSTD_C_CHECKSUM_FLAG, 1)
+                        if not lib.ZSTD_isError(ret) and use_long:
+                            ret = lib.ZSTD_CCtx_setParameter(cctx, _ZSTD_C_LDM, 1)
+                            if not lib.ZSTD_isError(ret):
+                                ret = lib.ZSTD_CCtx_setParameter(cctx, _ZSTD_C_WINDOW_LOG, 27)
+                        if lib.ZSTD_isError(ret):
+                            failure = StoreError(f"zstd failed writing {path}: {_zstd_err(ret)}")
                             break
-                        if not chunk:
-                            failure = Skipped("the source shrank while it was read")
-                            break
-                        proc.stdin.write(chunk)
-                        masked_chunk = mask_prefix(chunk, offset, mask)
-                        hasher.update(masked_chunk)
-                        tail = (tail + masked_chunk)[-TAIL:]
-                        offset += len(chunk)
-                except OSError:
-                    pass                     # zstd went away; its exit code and stderr say why
+                        while offset < frame_end and failure is None:
+                            try:
+                                chunk = os.pread(fd, min(CHUNK, frame_end - offset), offset)
+                            except OSError as error:
+                                failure = SourceError(f"read failed: {error}")
+                                break
+                            if not chunk:
+                                failure = Skipped("the source shrank while it was read")
+                                break
+                            c_ptr = ctypes.c_char_p(chunk)
+                            in_buf = _ZstdInBuffer(ctypes.cast(c_ptr, ctypes.c_void_p), len(chunk), 0)
+                            while in_buf.pos < in_buf.size:
+                                out_buf.pos = 0
+                                ret = lib.ZSTD_compressStream2(
+                                    cctx, ctypes.byref(out_buf), ctypes.byref(in_buf), _ZSTD_E_CONTINUE
+                                )
+                                if lib.ZSTD_isError(ret):
+                                    failure = StoreError(f"zstd failed writing {path}: {_zstd_err(ret)}")
+                                    break
+                                if out_buf.pos:
+                                    try:
+                                        out.write(out_mv[:out_buf.pos])
+                                    except OSError as error:
+                                        failure = StoreError(f"zstd failed writing {path}: {error}")
+                                        break
+                            if failure is not None:
+                                break
+                            masked_chunk = mask_prefix(chunk, offset, mask)
+                            hasher.update(masked_chunk)
+                            tail = (tail + masked_chunk)[-TAIL:]
+                            offset += len(chunk)
+                        if failure is None:
+                            while True:
+                                out_buf.pos = 0
+                                ret = lib.ZSTD_compressStream2(
+                                    cctx, ctypes.byref(out_buf), ctypes.byref(empty_in), _ZSTD_E_END
+                                )
+                                if lib.ZSTD_isError(ret):
+                                    failure = StoreError(f"zstd failed writing {path}: {_zstd_err(ret)}")
+                                    break
+                                if out_buf.pos:
+                                    try:
+                                        out.write(out_mv[:out_buf.pos])
+                                    except OSError as error:
+                                        failure = StoreError(f"zstd failed writing {path}: {error}")
+                                        break
+                                if ret == 0:
+                                    break
                 finally:
+                    _release_cctx(cctx)
+            else:
+                while offset < end and failure is None:
+                    frame_end = min(end, offset + cap) if cap > 0 else end
+                    command = [ZSTD, "-q", "-c", "-3", "-T1"] + (
+                        ["--long=27"] if frame_end - offset >= LONG_MIN else []
+                    )
                     try:
-                        proc.stdin.close()
+                        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.PIPE)
+                    except OSError as error:
+                        failure = StoreError(f"cannot start zstd: {error}")
+                        break
+                    try:
+                        while offset < frame_end and failure is None:
+                            try:
+                                chunk = os.pread(fd, min(CHUNK, frame_end - offset), offset)
+                            except OSError as error:
+                                failure = SourceError(f"read failed: {error}")
+                                break
+                            if not chunk:
+                                failure = Skipped("the source shrank while it was read")
+                                break
+                            proc.stdin.write(chunk)
+                            masked_chunk = mask_prefix(chunk, offset, mask)
+                            hasher.update(masked_chunk)
+                            tail = (tail + masked_chunk)[-TAIL:]
+                            offset += len(chunk)
                     except OSError:
-                        pass
-                detail = proc.stderr.read().decode("utf-8", "replace").strip()
-                proc.stderr.close()
-                code = proc.wait()
-                if failure is None and (code != 0 or offset < frame_end):
-                    failure = StoreError(f"zstd failed writing {path}: {detail or 'exit %d' % code}")
+                        pass                     # zstd went away; its exit code and stderr say why
+                    finally:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                    detail = proc.stderr.read().decode("utf-8", "replace").strip()
+                    proc.stderr.close()
+                    code = proc.wait()
+                    if failure is None and (code != 0 or offset < frame_end):
+                        failure = StoreError(f"zstd failed writing {path}: {detail or 'exit %d' % code}")
             if failure is None:
                 # The source may have been written while it was read. An append is
                 # fine; a rewrite is not, and both move the mtime. Accept only when
@@ -788,6 +1085,10 @@ class Archive:
                     failure = StoreError(f"cannot sync {path}: {error}")
             if failure is not None:
                 # Take back only what this attempt wrote. Nothing committed is touched.
+                try:
+                    out.flush()
+                except OSError:
+                    pass
                 try:
                     os.ftruncate(out.fileno(), before)
                 except OSError:
@@ -1068,14 +1369,34 @@ class Archive:
         looked: set = set()
         plain: dict = {}
         fillable = self.has_dev()
+        dev_col = "s.dev" if fillable else "NULL"
+        _MISS = object()
+        source_cache: dict = {}
+
+        def prefetch_sources(paths) -> None:
+            missing = [p for p in paths if p not in source_cache]
+            if not missing:
+                return
+            for i in range(0, len(missing), 500):
+                batch = missing[i:i + 500]
+                for p in batch:
+                    source_cache[p] = None
+                placeholders = ",".join("?" for _ in batch)
+                for p, size, mtime_ns, ino, content_bytes, broken, dev in self.db.execute(
+                        f"SELECT s.path, s.size, s.mtime_ns, s.ino, t.content_bytes, t.broken, {dev_col} "
+                        f"FROM sources s LEFT JOIN streams t ON t.id = s.stream WHERE s.path IN ({placeholders})",
+                        batch):
+                    source_cache[p] = (size, mtime_ns, ino, content_bytes, broken, dev)
 
         def consider(root: Root, key: str, path: str, st: os.stat_result) -> None:
             looked.add(path)
             self.n["scanned"] += 1
-            row = self.db.execute(
-                "SELECT s.size, s.mtime_ns, s.ino, t.content_bytes, t.broken, " + ("s.dev" if fillable else "NULL")
-                + " FROM sources s "
-                "LEFT JOIN streams t ON t.id = s.stream WHERE s.path=?", (path,)).fetchone()
+            row = source_cache.get(path, _MISS)
+            if row is _MISS:
+                row = self.db.execute(
+                    f"SELECT s.size, s.mtime_ns, s.ino, t.content_bytes, t.broken, {dev_col} "
+                    "FROM sources s LEFT JOIN streams t ON t.id = s.stream WHERE s.path=?", (path,)).fetchone()
+                source_cache[path] = row
             # Left alone on the full pass's terms, except that the store file's
             # size is not read: that check runs on the full pass.
             if (row and row[:3] == (st.st_size, st.st_mtime_ns, st.st_ino)
@@ -1086,8 +1407,15 @@ class Archive:
             work[path] = (st.st_mtime_ns, path, root.agent, key)
 
         # Sources that changed lately, and files an earlier pass found and did not store.
-        recent = [row[0] for row in self.db.execute("SELECT path FROM sources WHERE mtime_ns >= ?", (cutoff,))]
+        recent = []
+        for path, size, mtime_ns, ino, content_bytes, broken, dev in self.db.execute(
+                f"SELECT s.path, s.size, s.mtime_ns, s.ino, t.content_bytes, t.broken, {dev_col} "
+                "FROM sources s LEFT JOIN streams t ON t.id = s.stream WHERE s.mtime_ns >= ?", (cutoff,)):
+            recent.append(path)
+            source_cache[path] = (size, mtime_ns, ino, content_bytes, broken, dev)
         waiting = [row[0] for row in self.db.execute("SELECT path FROM pending")]
+        if waiting:
+            prefetch_sources(waiting)
         ancestors: set = set()
         named: set = set()
         for path in recent + waiting:
@@ -1127,14 +1455,29 @@ class Archive:
                     "SELECT path, mtime_ns FROM folders WHERE (path=? OR (path >= ? AND path < ?)) "
                     "AND (depth <= ? OR mtime_ns >= ? OR mtime_ns = 0)", (root.path, low, high, root.depth, cutoff)):
                 check[path] = mtime_ns
-        for folder in named:
+        named_list = list(named)
+        existing_named: list = []
+        for i in range(0, len(named_list), 500):
+            batch = named_list[i:i + 500]
+            placeholders = ",".join("?" for _ in batch)
+            for path, mtime_ns in self.db.execute(
+                    f"SELECT path, mtime_ns FROM folders WHERE path IN ({placeholders})", batch):
+                check[path] = mtime_ns
+                existing_named.append(path)
+        for folder in existing_named:
             low, high = self.below(folder)
             for path, mtime_ns in self.db.execute(
-                    "SELECT path, mtime_ns FROM folders WHERE path=? OR (path >= ? AND path < ?)", (folder, low, high)):
+                    "SELECT path, mtime_ns FROM folders WHERE path >= ? AND path < ?", (low, high)):
                 check[path] = mtime_ns
-        for folder in ancestors - check.keys():
-            row = self.db.execute("SELECT mtime_ns FROM folders WHERE path=?", (folder,)).fetchone()
-            check[folder] = row[0] if row else None
+        missing_ancestors = list(ancestors - check.keys())
+        for i in range(0, len(missing_ancestors), 500):
+            batch = missing_ancestors[i:i + 500]
+            for folder in batch:
+                check[folder] = None
+            placeholders = ",".join("?" for _ in batch)
+            for path, mtime_ns in self.db.execute(
+                    f"SELECT path, mtime_ns FROM folders WHERE path IN ({placeholders})", batch):
+                check[path] = mtime_ns
 
         listed: set = set()
         for directory in sorted(check):
@@ -1159,6 +1502,8 @@ class Archive:
             row = len(folders)
             folders.append((directory, len(parts), st.st_mtime_ns, read_at))
             whole = True
+            dir_entries = []
+            file_entries = []
             with entries:
                 while True:
                     try:
@@ -1171,29 +1516,62 @@ class Archive:
                         break
                     try:
                         if entry.is_dir(follow_symlinks=False):
-                            if entry.path in check or entry.path in listed or self.db.execute(
-                                    "SELECT 1 FROM folders WHERE path=?", (entry.path,)).fetchone():
-                                continue            # looked at in its own turn, or left to the full pass
-                            # A folder no pass has listed: everything in it is new here.
-                            mark = len(folders)
-                            for key, path, fst in walk(root, self.unreadable, folders, entry.path,
-                                                       parts + (entry.name,)):
-                                if path not in looked:
-                                    consider(root, key, path, fst)
-                            listed.update(item[0] for item in folders[mark:])
+                            if entry.path not in check and entry.path not in listed:
+                                dir_entries.append(entry)
                         elif entry.is_file(follow_symlinks=False):
                             rel = parts + (entry.name,)
-                            if len(rel) <= root.depth or not followed(root.agent, rel) or entry.path in looked:
-                                continue
-                            known = self.db.execute("SELECT ino FROM sources WHERE path=?", (entry.path,)).fetchone()
-                            # A file no pass has stored, or one replaced under its name
-                            # (another inode, which the listing gives without a stat).
-                            if known is None or known[0] != entry.inode():
-                                consider(root, "/".join(rel[root.depth:]), entry.path,
-                                         entry.stat(follow_symlinks=False))
+                            if len(rel) > root.depth and followed(root.agent, rel) and entry.path not in looked:
+                                file_entries.append((entry, rel))
                     except OSError as error:
                         self.problem(entry.path, error)
                         whole = whole and isinstance(error, GONE)
+            if dir_entries:
+                known_dirs: set = set()
+                dir_paths = [e.path for e in dir_entries]
+                for i in range(0, len(dir_paths), 500):
+                    batch = dir_paths[i:i + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    known_dirs.update(
+                        r[0] for r in self.db.execute(
+                            f"SELECT path FROM folders WHERE path IN ({placeholders})", batch))
+                for entry in dir_entries:
+                    if entry.path in check or entry.path in listed or entry.path in known_dirs:
+                        continue            # looked at in its own turn, or left to the full pass
+                    # A folder no pass has listed: everything in it is new here.
+                    mark = len(folders)
+                    new_files = list(walk(root, self.unreadable, folders, entry.path, parts + (entry.name,)))
+                    if new_files:
+                        prefetch_sources([p for _, p, _ in new_files if p not in looked])
+                    for key, path, fst in new_files:
+                        if path not in looked:
+                            consider(root, key, path, fst)
+                    listed.update(item[0] for item in folders[mark:])
+            if file_entries:
+                known_inos: dict = {}
+                file_paths = [e.path for e, _ in file_entries]
+                for i in range(0, len(file_paths), 500):
+                    batch = file_paths[i:i + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    for p, ino in self.db.execute(
+                            f"SELECT path, ino FROM sources WHERE path IN ({placeholders})", batch):
+                        known_inos[p] = ino
+                to_consider = []
+                for entry, rel in file_entries:
+                    if entry.path in looked:
+                        continue
+                    try:
+                        # A file no pass has stored, or one replaced under its name
+                        # (another inode, which the listing gives without a stat).
+                        if known_inos.get(entry.path) != entry.inode():
+                            to_consider.append((entry.path, "/".join(rel[root.depth:]), entry.stat(follow_symlinks=False)))
+                    except OSError as error:
+                        self.problem(entry.path, error)
+                        whole = whole and isinstance(error, GONE)
+                if to_consider:
+                    prefetch_sources([p for p, _, _ in to_consider])
+                    for path, key, fst in to_consider:
+                        if path not in looked:
+                            consider(root, key, path, fst)
             if not whole:
                 folders[row] = (directory, len(parts), 0, read_at)
 
