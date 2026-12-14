@@ -315,6 +315,96 @@ wsl_open "" "$tmp/page.html"; rc=$?
 out=$(WSL_DISTRO_NAME=Fake WSL_INTEROP_BINFMT_DIR="$tmp/binfmt" WSL_INTEROP_OSRELEASE="$osr" DELIVERABLE_BROWSER="$tmp/fakebrave.exe" "$BIN" --print "$tmp/page.html" 2>&1); rc=$?
 [ "$rc" -eq 0 ] && grep -Fq 'would open: file://wsl.localhost/Fake' <<<"$out" && ok || bad "--print with interop down: rc=$rc out=$out"
 
+# 30. Detached launch survives immediate caller process-group teardown (killpg SIGKILL):
+#     the launched process must already have detached into its own session before open-deliverable
+#     returns, and a shebang-less POSIX script (ENOEXEC) still runs via /bin/sh fallback.
+if command -v python3 >/dev/null 2>&1; then
+  printf 'printf "%%s\\n" "$@" > "$FAKE_MARK"\n' > "$tmp/no-shebang"
+  chmod +x "$tmp/no-shebang"
+  if python3 - "$BIN" "$tmp/linux-browser" "$tmp/no-shebang" "$tmp/page.html" "$tmp" <<'PY'; then
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+bin_path, browser, no_shebang, page, tmp = sys.argv[1:6]
+tmp_dir = Path(tmp)
+for label, exe, trials in (("linux-browser", browser, 25), ("no-shebang", no_shebang, 5)):
+    for i in range(trials):
+        mark = tmp_dir / f"killpg-{label}-{i}.mark"
+        env = {**os.environ, "WSL_DISTRO_NAME": "Fake", "DELIVERABLE_BROWSER": exe, "FAKE_MARK": str(mark)}
+        proc = subprocess.Popen(
+            [bin_path, page],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+        rc = proc.wait()
+        if rc != 0:
+            raise SystemExit(f"{label} trial {i} exited {rc}")
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        for _ in range(60):
+            if mark.exists() and mark.stat().st_size > 0:
+                break
+            time.sleep(0.01)
+        else:
+            raise SystemExit(f"{label} trial {i} lost child to immediate killpg")
+PY
+    ok
+  else
+    bad "detached launch did not survive immediate killpg or ENOEXEC fallback failed"
+  fi
+else
+  echo "skip: python3 not on PATH, case 30 (killpg race) not run" >&2
+fi
+
+# 31. WSL_INTEROP socket resolution: recover from unset or stale sockets, preserve a live caller
+#     socket, and unset a stale socket when no live socket exists.
+if command -v python3 >/dev/null 2>&1; then
+  mkdir -p "$tmp/wslrun" "$tmp/emptyrun" "$tmp/fakeproc/100" "$tmp/fakeproc/200"
+  python3 - "$tmp/wslrun" <<'PY'
+import os, socket, sys
+d = sys.argv[1]
+for name, mtime in (("100_interop", 1000), ("200_interop", 2000), ("999_interop", 3000)):
+    p = os.path.join(d, name)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(p)
+    s.close()
+    os.utime(p, (mtime, mtime))
+PY
+  cat > "$tmp/env-browser" <<'EOF'
+#!/bin/sh
+printf '%s\n' "${WSL_INTEROP-<unset>}" > "$FAKE_MARK"
+EOF
+  chmod +x "$tmp/env-browser"
+  interop_case() {
+    local label=$1 sock_dir=$2 want=$3; shift 3
+    rm -f "$mark"
+    env "$@" WSL_DISTRO_NAME=Fake WSL_INTEROP_SOCKET_DIR="$sock_dir" WSL_INTEROP_PROC_DIR="$tmp/fakeproc" \
+      DELIVERABLE_BROWSER="$tmp/env-browser" FAKE_MARK="$mark" "$BIN" "$tmp/page.html" >"$tmp/out" 2>"$tmp/err"
+    local rc=$?
+    if [ "$rc" -eq 0 ] && marked && [ "$(cat "$mark")" = "$want" ]; then
+      ok
+    else
+      bad "$label: rc=$rc got=$(cat "$mark" 2>/dev/null) want=$want err=$(cat "$tmp/err")"
+    fi
+  }
+  interop_case "unset WSL_INTEROP picks newest live socket" "$tmp/wslrun" "$tmp/wslrun/200_interop" -u WSL_INTEROP
+  interop_case "stale WSL_INTEROP replaced by newest live socket" "$tmp/wslrun" "$tmp/wslrun/200_interop" "WSL_INTEROP=$tmp/wslrun/999_interop"
+  interop_case "live caller WSL_INTEROP preserved" "$tmp/wslrun" "$tmp/wslrun/100_interop" "WSL_INTEROP=$tmp/wslrun/100_interop"
+  interop_case "stale WSL_INTEROP unset when no live socket exists" "$tmp/emptyrun" "<unset>" "WSL_INTEROP=$tmp/wslrun/999_interop"
+else
+  echo "skip: python3 not on PATH, case 31 (WSL_INTEROP resolution) not run" >&2
+fi
+
+# 32. Unexecutable / missing explicit browser fails closed with exit 3 ("not shown"),
+#     never printing "launched:".
+rm -f "$mark"
+WSL_DISTRO_NAME=Fake DELIVERABLE_BROWSER="$tmp/does-not-exist-browser" "$BIN" "$tmp/page.html" >"$tmp/out" 2>"$tmp/err"; rc=$?
+[ "$rc" -eq 3 ] && grep -Fq 'not shown: could not launch does-not-exist-browser' "$tmp/err" && [ "$(cat "$tmp/out")" = "$tmp/page.html" ] && ! grep -Fq 'launched:' "$tmp/out" "$tmp/err" && ok || bad "missing explicit browser: rc=$rc out=$(cat "$tmp/out") err=$(cat "$tmp/err")"
+
 if [ "$fail" -eq 0 ]; then
   echo "ok — open-deliverable: $pass passed, $fail failed"
 else

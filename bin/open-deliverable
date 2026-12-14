@@ -171,6 +171,38 @@ windows_program() {
   [ "$(head -c 2 -- "$p" 2>/dev/null)" = MZ ]
 }
 
+# Sessions started from systemd, tmux, or daemonized agent shells can have WSL_INTEROP unset or
+# pointing at a dead session's socket. When that happens, select the newest live
+# /run/WSL/<pid>_interop socket whose /proc/<pid> still exists. WSL_INTEROP_SOCKET_DIR and
+# WSL_INTEROP_PROC_DIR override those paths for hermetic tests.
+interop_socket_dir=${WSL_INTEROP_SOCKET_DIR:-/run/WSL}
+interop_proc_dir=${WSL_INTEROP_PROC_DIR:-/proc}
+resolve_wsl_interop() {
+  local sock pid best=""
+  if [ -n "${WSL_INTEROP:-}" ] && [ -S "$WSL_INTEROP" ]; then
+    pid=${WSL_INTEROP##*/}; pid=${pid%_interop}
+    case $pid in
+      ''|*[!0-9]*) return 0 ;;
+      *) [ -d "$interop_proc_dir/$pid" ] && return 0 ;;
+    esac
+  fi
+  for sock in "$interop_socket_dir"/*_interop; do
+    [ -S "$sock" ] || continue
+    pid=${sock##*/}; pid=${pid%_interop}
+    case $pid in ''|*[!0-9]*) continue ;; esac
+    [ -d "$interop_proc_dir/$pid" ] || continue
+    if [ -z "$best" ] || [ "$sock" -nt "$best" ]; then
+      best=$sock
+    fi
+  done
+  if [ -n "$best" ]; then
+    export WSL_INTEROP="$best"
+  elif [ -n "${WSL_INTEROP:-}" ]; then
+    unset WSL_INTEROP
+  fi
+  return 0
+}
+
 # A launch that would not reach the screen: say so, print the path the caller reports (as every
 # other failure here does), and exit 3.
 not_shown() {
@@ -238,10 +270,45 @@ else
   url="file://$(url_encode_path "$abs")"
 fi
 
-# Detached launch: never blocks the caller, never inherits our stdio. LAUNCH_CWD lets the WSL
-# branch start from a Windows-visible directory (interop warns on a Linux cwd).
+# Detached launch: never blocks the caller, never inherits our stdio (an open PTY stdin can hang
+# WSL /init). Using python3's Popen(start_new_session=True) blocks on its O_CLOEXEC errpipe until
+# setsid() and execve() have completed in the child, eliminating the race where a short-lived
+# caller (e.g. tool runner PTY teardown / killpg) kills a backgrounded child before setsid() runs.
 LAUNCH_CWD=/
-launch() { ( cd "$LAUNCH_CWD" 2>/dev/null || cd /; setsid nohup "$@" >/dev/null 2>&1 & ); }
+launch() {
+  (
+    cd "$LAUNCH_CWD" 2>/dev/null || cd /
+    trap '' HUP
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c '
+import errno, shutil, subprocess, sys
+argv = sys.argv[1:]
+kw = dict(
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+    close_fds=True,
+)
+try:
+    subprocess.Popen(argv, **kw)
+except OSError as exc:
+    if exc.errno == errno.ENOEXEC and argv:
+        resolved = shutil.which(argv[0]) or argv[0]
+        try:
+            subprocess.Popen(["/bin/sh", resolved, *argv[1:]], **kw)
+        except OSError:
+            sys.exit(1)
+    else:
+        sys.exit(1)
+' "$@" 2>/dev/null
+    elif command -v setsid >/dev/null 2>&1; then
+      setsid -f -- "$@" </dev/null >/dev/null 2>&1
+    else
+      nohup "$@" </dev/null >/dev/null 2>&1 &
+    fi
+  )
+}
 
 if [ "$os" = Darwin ]; then
   app=${DELIVERABLE_BROWSER:-}
@@ -267,7 +334,8 @@ elif [ "$is_wsl" = 1 ]; then
   if [ -n "$exe" ]; then
     if [ "$print_only" = 1 ]; then echo "would open: $url via wsl $(basename "$exe")$note"; exit 0; fi
     if windows_program "$exe" && why=$(interop_down); then not_shown "$(interop_message "$why")"; fi
-    launch "$exe" "$url"
+    resolve_wsl_interop
+    launch "$exe" "$url" || not_shown "could not launch $(basename "$exe")"
     launched "launched: $url via wsl $(basename "$exe")$note"
   fi
   # No Brave: Windows' default browser (Edge here), better than nothing. cmd.exe is a Windows
@@ -276,7 +344,8 @@ elif [ "$is_wsl" = 1 ]; then
   if [ "$kind" = file ]; then win=$(wslpath -w "$abs" 2>/dev/null) || win=""; else win=$url; fi
   [ -n "$win" ] || { echo "open-deliverable: wslpath could not translate $abs" >&2; echo "$src"; exit 3; }
   if [ "$print_only" = 1 ]; then echo "would open: $win via wsl cmd.exe start (default browser)$note"; exit 0; fi
-  if ( cd /mnt/c 2>/dev/null || cd /; cmd.exe /c start "" "$win" >/dev/null 2>&1 ); then
+  resolve_wsl_interop
+  if ( cd /mnt/c 2>/dev/null || cd /; cmd.exe /c start "" "$win" </dev/null >/dev/null 2>&1 ); then
     launched "launched: $win via wsl cmd.exe start (default browser)$note"
   fi
   echo "open-deliverable: cmd.exe start failed for $win" >&2; [ "$kind" = file ] && echo "$src"; exit 3
@@ -289,14 +358,18 @@ elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
     done
   fi
   if [ "$print_only" = 1 ]; then echo "would open: $url via linux ${bin:-xdg-open}$note"; exit 0; fi
-  if [ -n "$bin" ]; then launch "$bin" "$url"; else launch env -u BROWSER xdg-open "$url"; fi
+  if [ -n "$bin" ]; then
+    launch "$bin" "$url" || not_shown "could not launch $(basename "$bin")"
+  else
+    launch env -u BROWSER xdg-open "$url" || not_shown "could not launch xdg-open"
+  fi
   launched "launched: $url via linux ${bin:-xdg-open}$note"
 
 else
   # Headless: only an explicit, executable override can launch anything here.
   if [ -n "${DELIVERABLE_BROWSER:-}" ] && command -v "$DELIVERABLE_BROWSER" >/dev/null 2>&1; then
     if [ "$print_only" = 1 ]; then echo "would open: $url via headless $(basename "$DELIVERABLE_BROWSER")$note"; exit 0; fi
-    launch "$DELIVERABLE_BROWSER" "$url"
+    launch "$DELIVERABLE_BROWSER" "$url" || not_shown "could not launch $(basename "$DELIVERABLE_BROWSER")"
     launched "launched: $url via headless $(basename "$DELIVERABLE_BROWSER")$note"
   fi
   echo "no viewer on this host (no display, not WSL, not macOS): $url$note" >&2
