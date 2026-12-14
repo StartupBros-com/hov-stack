@@ -246,18 +246,25 @@ def run_teed(real, args, env, keep_stdout=False, drop_line=None):
     tail = bytearray()
 
     def pump_out():
-        open_ = True
         while True:
             chunk = os.read(proc.stdout.fileno(), 65536)
             if not chunk:
                 break
-            if open_:
-                open_ = write_all(1, chunk)
             room = STDOUT_HEAD - len(head)
             if room > 0:
                 head.extend(chunk[:room])
             if len(chunk) > max(room, 0):
                 overflow[0] = True
+            if not write_all(1, chunk):
+                # The reader is gone (`| head -n1`). Close this end too, so the tool's
+                # next write fails as it would with no stand-in between, instead of the
+                # tool running on into a pipe nobody reads.
+                overflow[0] = True
+                proc.stdout.close()
+                devnull = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(devnull, 1)
+                os.close(devnull)
+                break
 
     def pump_err():
         pending = b""
@@ -336,8 +343,28 @@ class Profile:
 
 
 def gws_config_root(env):
+    """Where gws keeps its default profile. gws checks ~/.config/gws first whatever
+    XDG_CONFIG_HOME says (seen on 0.22.5: an alternate XDG_CONFIG_HOME still read
+    ~/.config/gws/credentials.enc), and falls back to an absolute XDG_CONFIG_HOME."""
+    home_root = Path(home(env), ".config")
+    if (home_root / "gws").is_dir():
+        return home_root
     xdg = env.get("XDG_CONFIG_HOME")
-    return Path(xdg if xdg and xdg.startswith("/") else os.path.join(home(env), ".config"))
+    if xdg and xdg.startswith("/") and (Path(xdg) / "gws").is_dir():
+        return Path(xdg)
+    return home_root
+
+
+def gws_profile_env(env, directory, nested=True):
+    """The environment for a call as one profile. GOOGLE_WORKSPACE_CLI_TOKEN and
+    GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE outrank the config dir in gws, so they go too,
+    or the call would run as whatever account they hold."""
+    drop = {"GOOGLE_WORKSPACE_CLI_ACCOUNT": None, **dict.fromkeys(GWS_CREDENTIAL_ENV)}
+    if nested:
+        return child_env(env, GOOGLE_WORKSPACE_CLI_CONFIG_DIR=directory, **drop)
+    out = {k: v for k, v in env.items() if k not in drop}
+    out["GOOGLE_WORKSPACE_CLI_CONFIG_DIR"] = directory
+    return out
 
 
 def gws_profiles(real, env):
@@ -361,7 +388,7 @@ def gws_profiles(real, env):
             stale.append((p, mark))
 
     def status(p):
-        text = lookup([real, "auth", "status"], dict(env, GOOGLE_WORKSPACE_CLI_CONFIG_DIR=p.dir))
+        text = lookup([real, "auth", "status"], gws_profile_env(env, p.dir, nested=False))
         try:
             data = json.loads(text) if text else {}
         except ValueError:
@@ -552,7 +579,7 @@ def gws_fan_out(real, args, env, profiles):
         try:
             done = subprocess.run(
                 [real, *args],
-                env=child_env(env, GOOGLE_WORKSPACE_CLI_CONFIG_DIR=p.dir, GOOGLE_WORKSPACE_CLI_ACCOUNT=None),
+                env=gws_profile_env(env, p.dir),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 check=False,
@@ -679,11 +706,15 @@ def gws(real, args, env):
                 lines.append("a new account gets its own profile: GOOGLE_WORKSPACE_CLI_CONFIG_DIR="
                              f"{gws_config_root(env)}/gws-<name> gws auth login")
             return gws_error(f"no gws account here matches '{value}'", lines)
+        overridden = [k for k in GWS_CREDENTIAL_ENV if env.get(k)]
+        if overridden:
+            say("gws", f"--account {value} leaves out {' and '.join(overridden)} from the environment for this "
+                       f"call, since gws would otherwise run as the account it holds")
         if chosen == "all":
             if not profiles:
                 return gws_error("--account all found no saved logins", ["sign in: gws auth login"])
             return gws_fan_out(real, rest, env, profiles)
-        env2 = child_env(env, GOOGLE_WORKSPACE_CLI_CONFIG_DIR=chosen.dir, GOOGLE_WORKSPACE_CLI_ACCOUNT=None)
+        env2 = gws_profile_env(env, chosen.dir)
         if words[:1] == ["auth"] or wants_help(rest):
             run_real(real, rest, env2)
         others = [p for p in profiles if p is not chosen]
@@ -721,6 +752,9 @@ GCLOUD_PIN_ENV = (
 )
 GCLOUD_SILENT = {"help", "version", "info", "components", "topic", "config", "init", "feedback",
                  "survey", "cheat-sheet", "auth"}
+# Commands that hand the terminal to ssh or a tunnel. A backgrounded ssh (`-- -f`) keeps
+# the output pipes open after gcloud exits, so teeing them would hold the call open.
+GCLOUD_SESSION = {"ssh", "scp", "start-iap-tunnel", "connect-to-serial-port"}
 # The auth commands that answer as an account, and so can fail as the wrong one.
 GCLOUD_AUTH_HINTED = {"application-default", "print-access-token", "print-identity-token"}
 GCLOUD_DENIED = re.compile(
@@ -782,7 +816,7 @@ def gcloud(real, args, env):
     words = command_words(args, GCLOUD_VALUE_FLAGS)
     adc = words[:2] == ["auth", "application-default"]
     hinted_auth = words[:1] == ["auth"] and words[1:2] and words[1] in GCLOUD_AUTH_HINTED
-    if not words or (words[0] in GCLOUD_SILENT and not hinted_auth):
+    if not words or (words[0] in GCLOUD_SILENT and not hinted_auth) or GCLOUD_SESSION.intersection(words):
         run_real(real, args, env)
     accounts, active = gcloud_accounts(real, env)
     if len(accounts) < 2:

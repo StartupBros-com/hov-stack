@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -27,6 +28,7 @@ LOG = textwrap.dedent('''\
     with open(os.environ["FAKE_LOG"], "a") as fh:
         fh.write(json.dumps({"tool": TOOL, "args": args,
                              "dir": os.environ.get("GOOGLE_WORKSPACE_CLI_CONFIG_DIR"),
+                             "token": os.environ.get("GOOGLE_WORKSPACE_CLI_TOKEN"),
                              "nested": os.environ.get("HOV_ACCOUNT_STANDIN_ACTIVE")}) + "\\n")
 ''')
 
@@ -34,6 +36,8 @@ FAKE_GWS = '''
 d = os.environ.get("GOOGLE_WORKSPACE_CLI_CONFIG_DIR") or os.path.join(os.environ["HOME"], ".config", "gws")
 sys.stderr.write("Using keyring backend: keyring\\n")
 def user():
+    if os.environ.get("GOOGLE_WORKSPACE_CLI_TOKEN"):  # gws ranks a token above the config dir
+        return "token-holder@example.com"
     try:
         return open(os.path.join(d, "user")).read().strip()
     except OSError:
@@ -61,6 +65,13 @@ elif args[:1] == ["denied"]:
     sys.exit(1)
 elif "+send" in args:
     print("SENT")
+elif "+watch" in args:
+    import time
+    for i in range(200):
+        print(json.dumps({"n": i}), flush=True)
+        with open(os.environ["FAKE_LOG"] + ".watch", "w") as fh:
+            fh.write(str(i + 1))
+        time.sleep(0.01)
 else:
     print(json.dumps({"args": args}))
 '''
@@ -83,6 +94,10 @@ elif mode == "adc":
     sys.stderr.write("ERROR: (gcloud.auth.application-default.print-access-token) Your default credentials "
                      "were not found. To set up Application Default Credentials, see the docs.\\n")
     sys.exit(1)
+elif "ssh" in args:
+    import subprocess
+    subprocess.Popen(["sleep", "3"])  # a backgrounded ssh keeps the output open after gcloud exits
+    print("ssh started")
 elif "list" in args:
     if mode == "empty":
         sys.stderr.write("Listed 0 items.\\n")
@@ -303,6 +318,37 @@ class GwsTests(Base):
         r = self.run_tool("gws", "--account", "all", "gmail", "+triage", "--query", "q", "--format", "json")
         self.assertEqual(json.loads(r.stdout)["searched"], 3)
 
+    def test_a_chosen_account_is_not_overridden_by_a_token_in_the_environment(self):
+        r = self.run_tool("gws", "--account", "work", "gmail", "users", "getProfile",
+                          GOOGLE_WORKSPACE_CLI_TOKEN="t0k")
+        self.assertEqual(json.loads(r.stdout), {"emailAddress": "b@example.org"})
+        self.assertIn("--account work leaves out GOOGLE_WORKSPACE_CLI_TOKEN", r.stderr)
+        r = self.run_tool("gws", "--account", "all", "drive", "files", "list", GOOGLE_WORKSPACE_CLI_TOKEN="t0k")
+        data = json.loads(r.stdout)
+        self.assertEqual([row["account"] for row in data["accounts"]], ["a@example.com", "c@example.net", "b@example.org"])
+        self.assertTrue(all(c["token"] is None for c in self.calls("gws") if c["args"][:1] != ["--version"]))
+        # With no account named, a token in the environment is the caller's pin: untouched.
+        r = self.run_tool("gws", "gmail", "users", "getProfile", GOOGLE_WORKSPACE_CLI_TOKEN="t0k")
+        self.assertEqual((json.loads(r.stdout), r.stderr), ({"emailAddress": "token-holder@example.com"},
+                                                           "Using keyring backend: keyring\n"))
+
+    def test_a_closed_reader_stops_a_streaming_command(self):
+        cmd = f"{shlex.quote(str(ACCOUNTS / 'gws'))} --account work gmail +watch | head -n1"
+        r = subprocess.run(["/bin/sh", "-c", cmd], env=self.env(), capture_output=True, text=True,
+                           timeout=60, check=False)
+        self.assertEqual(r.stdout, '{"n": 0}\n')
+        written = int(Path(str(self.log) + ".watch").read_text())
+        self.assertLess(written, 20, "the tool kept running after its reader closed the pipe")
+
+    def test_the_default_profile_root_follows_gws_not_xdg_config_home(self):
+        alt = self.tmp / "alt"
+        (alt / "gws-elsewhere").mkdir(parents=True)
+        (alt / "gws-elsewhere" / "credentials.enc").write_text("x")
+        r = self.run_tool("gws", "auth", "list", XDG_CONFIG_HOME=str(alt))
+        data = json.loads(r.stdout)
+        self.assertEqual(data["config_root"], str(self.home / ".config"))
+        self.assertEqual([a["profile"] for a in data["accounts"]], ["default", "side", "work"])
+
     def test_stderr_joined_to_a_pipe_keeps_a_successful_result_parseable(self):
         r = self.run_merged("gws", "gmail", "users", "labels", "list")
         self.assertEqual(json.loads(r.stdout), {"args": ["gmail", "users", "labels", "list"]})
@@ -445,6 +491,21 @@ class GcloudTests(Base):
         r = self.run_tool("gcloud", "projects", "list", FAKE_GCLOUD="empty")
         self.assertIn("Listed 0 items.", r.stderr)
         self.assertIn("listed nothing as x@example.com", r.stderr)
+
+    def test_ssh_runs_the_real_tool_directly(self):
+        out = self.tmp / "ssh.out"
+        with open(out, "w") as fh:
+            start = time.monotonic()
+            r = subprocess.run([str(ACCOUNTS / "gcloud"), "compute", "ssh", "vm", "--", "-f"],
+                               env=self.env(), stdout=fh, stderr=fh, timeout=60, check=False)
+            elapsed = time.monotonic() - start
+        self.assertEqual(r.returncode, 0)
+        self.assertLess(elapsed, 2.5, "the stand-in waited on a backgrounded child's output")
+        self.assertEqual(out.read_text(), "ssh started\n")
+        self.assertIsNone(self.calls("gcloud")[-1]["nested"])
+        r = self.run_tool("gcloud", "compute", "ssh", "vm", FAKE_GCLOUD="reauth")
+        direct = self.run_fake("gcloud", "compute", "ssh", "vm", FAKE_GCLOUD="reauth")
+        self.assertEqual((r.returncode, r.stderr), (direct.returncode, direct.stderr))
 
     def test_a_list_piped_with_stderr_joined_stays_data_unless_empty(self):
         r = self.run_merged("gcloud", "projects", "list", "--format=json")

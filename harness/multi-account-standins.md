@@ -31,6 +31,8 @@ running picks the stand-ins up only after a restart.
   gcloud calls merged stderr into a parser.
 - Options before the command (`aws --region us-east-1 sts ...`, `gcloud --format=json
   projects list`) are read past, so the command is found wherever the options sit.
+- When the reader closes stdout (`gws gmail +watch | head -n1`), the stand-in closes its
+  end of the tool's pipe too, so the tool stops on its next write as it would alone.
 - The stand-in runs the real binary untouched (it `exec`s it) when the call already names
   its account, when the host has only one account, for help and version calls, and for a
   call made from inside a stand-in run (`HOV_ACCOUNT_STANDIN_ACTIVE`).
@@ -47,7 +49,14 @@ running picks the stand-ins up only after a restart.
 gws keeps one login per config directory, chosen only by
 `GOOGLE_WORKSPACE_CLI_CONFIG_DIR`. Upstream 0.7.0 removed its `--account` flag,
 `auth list`, `auth default` and `GOOGLE_WORKSPACE_CLI_ACCOUNT`. The stand-in finds the
-profiles under `~/.config`: `gws` is `default`, and `gws-NAME` is `NAME`.
+profiles where gws keeps its default: `~/.config` when `~/.config/gws` exists, whatever
+`XDG_CONFIG_HOME` says, else an absolute `XDG_CONFIG_HOME` holding `gws/`. There, `gws` is
+`default`, and `gws-NAME` is `NAME`.
+
+`GOOGLE_WORKSPACE_CLI_TOKEN` and `GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE` outrank the config
+dir in gws. A call that names no account and has one of them set runs untouched, as the
+caller's pin. A call with `--account` (or `all`) drops both for that call and says so on
+stderr, so it runs as the account it names.
 
 | Call | What the stand-in does |
 | --- | --- |
@@ -74,7 +83,10 @@ gws prints on every call. A new account gets its own profile:
 gcloud has `--account` and configurations, but a call without them runs as the active
 account. Calls with `--account`, `--configuration`, impersonation, an access-token file
 or the matching `CLOUDSDK_*` variables pass through untouched. So do `config`, `auth`
-(apart from the token-printing commands), `components`, `info` and help. Otherwise:
+(apart from the token-printing commands), `components`, `info`, help, and the commands
+that hand over to ssh or a tunnel (`ssh`, `scp`, `start-iap-tunnel`,
+`connect-to-serial-port`), where a backgrounded ssh (`-- -f`) would otherwise hold the
+call open. Otherwise:
 
 - A failure that looks like the wrong identity (reauthentication, refresh, permission
   denied, 403, invalid credentials) lists each other credentialed account with the same
