@@ -5251,5 +5251,141 @@ class OmpSearchTests(Case):
         self.assertEqual(hit2["title"], "Session header title")
 
 
+class PipelineOptimizationParityTests(Case):
+    def test_runs_search_prefilter_preserves_quoted_and_escaped_commands(self):
+        tricky_runs = [
+            'c"a"ss search osprey',
+            "c'a'ss view /tmp/a.jsonl",
+            r"c\ass search osprey",
+            "'session'-search search osprey",
+            r"session-\search show codex/abc:1",
+            'session-"handoff" pack --agent codex',
+        ]
+        tricky_non_runs = [
+            'echo "hello world" && rg -n "def foo" src/',
+            r"printf '%s\n' 'nothing here' | awk '{print $1}'",
+            "git commit -m 'fix parser quotes \"inner\"'",
+        ]
+        self.assertEqual([c for c in tricky_runs if not S.runs_search(c)], [])
+        self.assertEqual([c for c in tricky_non_runs if S.runs_search(c)], [])
+
+    def test_parse_with_links_matches_parsers_and_doc_links_across_agents(self):
+        samples = [
+            (
+                "claude",
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "plan"},
+                            {"type": "text", "text": "checking"},
+                            {"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "cass search foo"}},
+                            {"type": "tool_result", "tool_use_id": "c1", "content": "result body"},
+                        ],
+                    },
+                },
+            ),
+            (
+                "factory",
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": "f1", "name": "Bash", "input": {"command": "git status"}},
+                        ],
+                    },
+                },
+            ),
+            (
+                "omp",
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "searching"},
+                            {"type": "toolCall", "id": "o1", "name": "bash", "arguments": {"command": "session-search search q"}},
+                        ],
+                    },
+                },
+            ),
+            (
+                "omp",
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "o1",
+                        "content": [{"type": "text", "text": "hit text"}],
+                    },
+                },
+            ),
+            (
+                "codex",
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "call_id": "x1",
+                        "arguments": json.dumps({"cmd": "cass-vec query"}),
+                    },
+                },
+            ),
+            (
+                "antigravity",
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "thinking": "check history",
+                    "content": "running tool",
+                    "tool_calls": [
+                        {"name": "run_command", "args": {"CommandLine": "session-handoff list"}},
+                    ],
+                },
+            ),
+        ]
+        for agent, rec in samples:
+            with self.subTest(agent=agent, rec=rec):
+                unified = S.parse_with_links(agent, rec)
+                self.assertEqual(
+                    [(r, k, t) for r, k, t, _, _, _ in unified],
+                    list(S.PARSERS[agent](rec)),
+                )
+                self.assertEqual(
+                    [(k, cid, ans, srch) for _, k, _, cid, ans, srch in unified],
+                    S.doc_links(agent, rec),
+                )
+
+    def test_secondary_stream_indexes_are_created_and_rebuilt(self):
+        self.put("proj/" + U1 + ".jsonl", lines("plover", 3))
+        self.capture()
+        self.run_index()
+        driver = os.path.join(self.index_dir, "driver.sqlite3")
+        with contextlib.closing(sqlite3.connect(driver, isolation_level=None)) as con:
+            def idx_names():
+                return {
+                    r[0]
+                    for r in con.execute(
+                        "SELECT name FROM sqlite_schema WHERE type='index' "
+                        "AND name IN ('streams_session', 'streams_last_ts_file', 'streams_agent')"
+                    )
+                }
+
+            self.assertEqual(
+                idx_names(),
+                {"streams_session", "streams_last_ts_file", "streams_agent"},
+            )
+            con.execute("DROP INDEX streams_last_ts_file")
+            con.execute("DROP INDEX streams_agent")
+            self.assertEqual(idx_names(), {"streams_session"})
+            self.run_index()
+            self.assertEqual(
+                idx_names(),
+                {"streams_session", "streams_last_ts_file", "streams_agent"},
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
