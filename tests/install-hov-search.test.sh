@@ -24,6 +24,9 @@ has() {
   esac
 }
 
+# Isolate from any caller-exported Cargo target overrides before running fake cargo.
+unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
+
 # Build a fake hov-stack repo tree and fake cargo so zero real compilation happens.
 FAKE_REPO="$TMP/repo"
 mkdir -p "$FAKE_REPO/tools/hov-search/src"
@@ -49,8 +52,8 @@ mkdir -p "\$target_root/release"
 exe="\$target_root/release/hov-search"
 cat "\$dir/src/main.rs" > "\$exe"
 chmod +x "\$exe"
-canon_manifest=\$(realpath "\$manifest" 2>/dev/null || printf '%s' "\$manifest")
-printf '{"reason":"compiler-artifact","manifest_path":"%s","target":{"name":"hov-search","kind":["bin"]},"executable":"%s"}\n' "\$canon_manifest" "\$exe"
+# Real Cargo preserves the supplied --manifest-path without resolving symlinks.
+printf '{"reason":"compiler-artifact","manifest_path":"%s","target":{"name":"hov-search","kind":["bin"]},"executable":"%s"}\n' "\$manifest" "\$exe"
 EOF
 chmod +x "$FAKE_CARGO"
 
@@ -122,6 +125,16 @@ grep -q 'v3-alt-target' "$BIN" && ok || bad 'installed stale default-target bina
 grep -q 'v2' "$FAKE_REPO/tools/hov-search/target/release/hov-search" && ok || bad 'fixture check: default target still holds older v2 binary'
 out=$(bash "$SCRIPT" --check --repo "$FAKE_REPO" --bin "$BIN" --state-dir "$STATE" 2>&1)
 has 'CARGO_BUILD_TARGET_DIR build passes --check' "$out" 'hov-search: OK ('
+
+# 9. Regression: symlinked --repo checkout must still match Cargo's reported manifest_path.
+LINK_REPO="$TMP/repo-link"
+ln -s "$FAKE_REPO" "$LINK_REPO"
+printf 'fn main() { println!("v4-symlink"); }\n' >"$FAKE_REPO/tools/hov-search/src/main.rs"
+out=$(bash "$SCRIPT" --if-stale --repo "$LINK_REPO" --bin "$BIN" --state-dir "$STATE" --cargo "$FAKE_CARGO" 2>&1)
+has 'symlinked checkout installs cleanly' "$out" 'hov-search: installed ('
+grep -q 'v4-symlink' "$BIN" && ok || bad 'symlinked checkout did not install rebuilt binary'
+out=$(bash "$SCRIPT" --check --repo "$LINK_REPO" --bin "$BIN" --state-dir "$STATE" 2>&1)
+has 'symlinked checkout passes --check' "$out" 'hov-search: OK ('
 
 if [ "$fail" -eq 0 ]; then
   echo "ok — install-hov-search: $pass/$((pass + fail)) assertions passed"

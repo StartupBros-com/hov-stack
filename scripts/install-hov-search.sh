@@ -162,7 +162,8 @@ if [ -z "$CARGO_BIN" ] || [ ! -x "$CARGO_BIN" ]; then
   exit 1
 fi
 
-BUILD_ARGS=(build --release --manifest-path "$MANIFEST" --message-format=json-render-diagnostics)
+CANON_MANIFEST="$(cd "$(dirname "$MANIFEST")" && pwd -P)/$(basename "$MANIFEST")"
+BUILD_ARGS=(build --release --manifest-path "$CANON_MANIFEST" --message-format=json-render-diagnostics)
 if [ "$OFFLINE" -eq 1 ]; then
   BUILD_ARGS+=(--offline)
 fi
@@ -177,7 +178,6 @@ trap cleanup EXIT
 
 "$CARGO_BIN" "${BUILD_ARGS[@]}" >"$CARGO_OUT"
 
-CANON_MANIFEST=$(realpath "$MANIFEST" 2>/dev/null || printf '%s' "$MANIFEST")
 BUILT=""
 if command -v jq >/dev/null 2>&1; then
   BUILT=$(jq -Rr --arg mp "$CANON_MANIFEST" '
