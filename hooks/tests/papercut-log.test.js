@@ -1278,3 +1278,48 @@ test('a blank PAPERCUT_STORE falls back to the default store', async () => {
       'a blank override must not redirect the write');
   } finally { rmTmp(home); }
 });
+
+test('read-limit repeatCount tail reader respects the 300-line window across multi-chunk UTF-8 stores', async () => {
+  const { home, env } = sandbox();
+  try {
+    const cwd = '/work/tail-test';
+    const target = '/work/tail-test/big.ts';
+    const err = 'File content (30000 tokens) exceeds maximum allowed tokens (25000).';
+    const sig = signature(err, 'Read', target, '');
+    const storeDirPath = path.join(home, '.claude', 'papercuts');
+    fs.mkdirSync(storeDirPath, { recursive: true });
+    const storeFile = path.join(storeDirPath, '-work-tail-test.jsonl');
+    const oldMatch = JSON.stringify({
+      ts: '2026-09-01T00:00:00Z', sig, tool: 'Read', err, cmd: '', target,
+      cwd, session: '11223344', agent: '', ms: null, source: 'auto',
+    });
+    // Multi-byte UTF-8 filler (>128 KiB, >305 lines) pushes oldMatch past the
+    // 300-line tail window and forces multi-chunk reading across UTF-8 boundaries.
+    const fillerLine = JSON.stringify({
+      ts: '2026-09-01T00:00:01Z', sig: 'bash:other', tool: 'Bash',
+      err: 'café—日本語 ' + 'x'.repeat(350), cmd: '', target: '', cwd,
+      session: '99999999', agent: '', ms: null, source: 'auto',
+    });
+    const lines = [oldMatch, oldMatch, oldMatch];
+    for (let i = 0; i < 310; i += 1) lines.push(fillerLine);
+    fs.writeFileSync(storeFile, lines.join('\n') + '\n');
+
+    const payload = {
+      hook_event_name: 'PostToolUseFailure',
+      session_id: 'abcdef0011223344',
+      cwd,
+      tool_name: 'Read',
+      tool_input: { file_path: target },
+      error: err,
+    };
+    // Attempt 1 & 2 inside the 300-line window must NOT trigger the >=3 repeat hint
+    // (oldMatch records above the 300-line window are excluded).
+    const r1 = await runHook(HOOK, payload, { env });
+    assert.ok(!r1.stdout.includes('Attempt 3'), `old records outside 300-line tail must not count: ${r1.stdout}`);
+    const r2 = await runHook(HOOK, payload, { env });
+    assert.ok(!r2.stdout.includes('Attempt 3'), `2nd recent attempt must not trigger repeat hint: ${r2.stdout}`);
+    // Attempt 3 inside the 300-line window MUST trigger the repeat hint.
+    const r3 = await runHook(HOOK, payload, { env });
+    assert.ok(r3.stdout.includes('Attempt 3 on this file in this session'), `3rd recent attempt must trigger repeat hint: ${r3.stdout}`);
+  } finally { rmTmp(home); }
+});

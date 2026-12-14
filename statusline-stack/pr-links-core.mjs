@@ -43,13 +43,35 @@ export function parsePr(url) {
   return { repo, number: Number(m[3]), url: `https://github.com/${repo}/pull/${m[3]}` };
 }
 
+function readJsonIfContains(file, needleBuf, max = READ_MAX) {
+  let fd;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size === 0 || st.size > max) return null;
+    const buf = Buffer.allocUnsafe(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const got = fs.readSync(fd, buf, offset, st.size - offset, offset);
+      if (got <= 0) break;
+      offset += got;
+    }
+    const view = offset === st.size ? buf : buf.subarray(0, offset);
+    if (needleBuf instanceof Uint8Array && view.indexOf(needleBuf) < 0) return null;
+    return JSON.parse(view.toString('utf8'));
+  } catch { return null; } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
 function nativeLinks(session) {
   const matches = (d) => d && (d.sessionId === session || d.resumeSessionId === session);
   const links = (d) => Array.isArray(d.children) ? d.children.filter((c) => c?.kind === 'pr').map((c) => c.href) : [];
+  const needleBuf = typeof session === 'string' && session && !/[\\"\x00-\x1f]/.test(session)
+    ? Buffer.from(session, 'utf8')
+    : null;
   const current = process.env.CLAUDE_JOB_DIR;
   const found = [];
   if (current) {
-    const d = readJson(path.join(current, 'state.json'));
+    const d = readJsonIfContains(path.join(current, 'state.json'), needleBuf);
     if (matches(d)) found.push(...links(d));
   }
   // Bounded discovery for resumed jobs. Read only state.json, never job output.
@@ -61,7 +83,7 @@ function nativeLinks(session) {
       const entry = dir.readSync();
       if (!entry) break;
       if (!entry.isDirectory()) continue;
-      const d = readJson(path.join(dir.path, entry.name, 'state.json'), 65536);
+      const d = readJsonIfContains(path.join(dir.path, entry.name, 'state.json'), needleBuf, 65536);
       if (matches(d)) found.push(...links(d));
     }
   } catch { /* interactive session or unavailable metadata */ } finally { if (dir) dir.closeSync(); }

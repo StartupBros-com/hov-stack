@@ -289,6 +289,47 @@ function safeName(value) {
 // reads as a remap.
 const normModel = (m) => (m || '').replace(/\[[^\]]*\]/g, '').trim();
 
+const SERVED_ASST_MARKER = Buffer.from('"assistant"');
+const SERVED_MODEL_MARKER = Buffer.from('"model"');
+const SERVED_FAST_TAIL = 65536;
+const SERVED_MAX_TAIL = 1048576;
+
+function scanServedModelWindow(view, skipPartialFirst) {
+  let minStart = 0;
+  if (skipPartialFirst) {
+    const firstNl = view.indexOf(10);
+    if (firstNl < 0) return null;
+    minStart = firstNl + 1;
+  }
+  let pos = view.length;
+  while (pos > minStart) {
+    const hit = view.lastIndexOf(SERVED_ASST_MARKER, pos - 1);
+    if (hit < minStart) break;
+    const prevNl = hit > 0 ? view.lastIndexOf(10, hit - 1) : -1;
+    const lineStart = prevNl + 1;
+    if (lineStart < minStart) break;
+    const nlAfter = view.indexOf(10, hit);
+    const lineEnd = nlAfter < 0 ? view.length : nlAfter;
+    const lineBuf = view.subarray(lineStart, lineEnd);
+    if (lineBuf.indexOf(SERVED_MODEL_MARKER) >= 0) {
+      try {
+        const rec = JSON.parse(lineBuf.toString('utf8'));
+        if (rec.type === 'assistant' && rec.isSidechain !== true) {
+          const m = rec.message?.model;
+          if (typeof m === 'string' && m) {
+            const model = safeModel(normModel(m));
+            if (!model) return { invalid: true };
+            const timestamp = typeof rec.timestamp === 'string' ? Date.parse(rec.timestamp) : rec.timestamp;
+            return { found: { model, timestamp } };
+          }
+        }
+      } catch { /* partial or non-JSON line */ }
+    }
+    pos = lineStart > 0 ? lineStart - 1 : 0;
+  }
+  return null;
+}
+
 // Actually-served model for this chat's MAIN chain: HoV Router rewrites the
 // model field on responses (e.g. claude-fable-5 -> gpt-5.6-sol) and Claude Code
 // records it verbatim in the transcript. Tail the transcript and take the last
@@ -303,31 +344,28 @@ function servedModel(transcriptPath) {
     // wedging every render. Open non-blocking, then only read regular files.
     fd = fs.openSync(transcriptPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
     const st = fs.fstatSync(fd);
-    if (!st.isFile()) return null;
+    if (!st.isFile() || st.size === 0) return null;
     const size = st.size;
+    // Fast 64 KiB tail probe first (only inspecting complete lines when the
+    // window is smaller than the file so a truncated final record cannot be
+    // bypassed by an older record). Fall back to the full 1 MiB tail bound on miss.
+    if (size > SERVED_FAST_TAIL) {
+      const fastBuf = Buffer.allocUnsafe(SERVED_FAST_TAIL);
+      const got = fs.readSync(fd, fastBuf, 0, SERVED_FAST_TAIL, size - SERVED_FAST_TAIL);
+      if (got > 0) {
+        const fastRes = scanServedModelWindow(got === SERVED_FAST_TAIL ? fastBuf : fastBuf.subarray(0, got), true);
+        if (fastRes) return fastRes.invalid ? null : fastRes.found;
+      }
+    }
     // 1 MiB tail: a final assistant record BIGGER than this bound parses as
     // garbage and the last-reply annotation is absent (never wrong, just missing) —
     // so keep the bound comfortably above real-world record sizes.
-    const len = Math.min(size, 1048576);
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, size - len);
-    const lines = buf.toString('utf8').split('\n');
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i];
-      if (!line.includes('"assistant"') || !line.includes('"model"')) continue;
-      try {
-        const rec = JSON.parse(line);
-        if (rec.type === 'assistant' && rec.isSidechain !== true) {
-          const m = rec.message?.model;
-          if (typeof m === 'string' && m) {
-            const model = safeModel(normModel(m));
-            if (!model) return null;
-            const timestamp = typeof rec.timestamp === 'string' ? Date.parse(rec.timestamp) : rec.timestamp;
-            return { model, timestamp };
-          }
-        }
-      } catch { /* partial or non-JSON line */ }
-    }
+    const len = Math.min(size, SERVED_MAX_TAIL);
+    const buf = Buffer.allocUnsafe(len);
+    const got = fs.readSync(fd, buf, 0, len, size - len);
+    if (got <= 0) return null;
+    const res = scanServedModelWindow(got === len ? buf : buf.subarray(0, got), false);
+    return res && !res.invalid ? res.found : null;
   } catch { /* no transcript yet */ } finally {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } }
   }
