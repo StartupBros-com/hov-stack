@@ -67,7 +67,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execSync, spawnSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const { writeHookOutput } = require('../lib/hook-output.js');
 
 const TIMEOUT_MS = Number(process.env.CLAUDE_VERIFY_TIMEOUT_MS || 180000);
@@ -177,7 +177,7 @@ function isTrusted(cwd) {
 // partial index.lock (dotfiles#1590); GIT_OPTIONAL_LOCKS=0 on the verify command below
 // gives the git that turbo spawns the same guarantee.
 function git(cwd, args) {
-  return execSync(`git --no-optional-locks ${args}`, {
+  return execFileSync('git', ['--no-optional-locks', ...args], {
     cwd,
     timeout: GIT_TIMEOUT_MS,
     stdio: ['ignore', 'pipe', 'ignore'],
@@ -229,16 +229,43 @@ function sessionStartMs(input) {
 
 function defaultRemoteRef(cwd) {
   try {
-    const m = git(cwd, 'symbolic-ref --quiet refs/remotes/origin/HEAD').trim().match(/^refs\/remotes\/(origin\/.+)$/);
+    const m = git(cwd, ['symbolic-ref', '--quiet', 'refs/remotes/origin/HEAD']).trim().match(/^refs\/remotes\/(origin\/.+)$/);
     if (m) return m[1];
   } catch { /* origin/HEAD unset */ }
-  for (const cand of ['origin/main', 'origin/master']) {
-    try {
-      git(cwd, `rev-parse --verify --quiet ${cand}`);
-      return cand;
-    } catch { /* try next */ }
-  }
+  try {
+    const out = git(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/remotes/origin/main', 'refs/remotes/origin/master']).trim();
+    if (out) {
+      const refs = new Set(out.split('\n').filter(Boolean));
+      if (refs.has('origin/main')) return 'origin/main';
+      if (refs.has('origin/master')) return 'origin/master';
+    }
+  } catch { /* ignore */ }
   return null;
+}
+
+function parsePorcelainLine(line) {
+  const status = line.slice(0, 2);
+  let file = line.slice(3);
+  const arrow = file.indexOf(' -> ');
+  if (arrow !== -1) file = file.slice(arrow + 4);
+  if (file.startsWith('"') && file.endsWith('"')) {
+    try { file = JSON.parse(file); } catch { /* keep quoted form */ }
+  }
+  return { status, file };
+}
+
+function isDirtyEntryRelevant(cwd, status, file, kind, startMs) {
+  if (!isRelevant(file, kind)) return false;
+  // Deletions have no mtime to scope by; err toward running the gate.
+  if (status.includes('D')) return true;
+  // Without a session timestamp every dirty relevant file counts.
+  if (startMs == null) return true;
+  try {
+    const st = fs.statSync(path.resolve(cwd, file));
+    return st.mtimeMs >= startMs - SLACK_MS;
+  } catch {
+    return true; // vanished mid-check, err toward running
+  }
 }
 
 /**
@@ -250,32 +277,39 @@ function defaultRemoteRef(cwd) {
 function relevantChanges(cwd, kind, startMs) {
   let statusOut;
   try {
-    git(cwd, 'rev-parse --is-inside-work-tree');
-    statusOut = git(cwd, 'status --porcelain -uall');
+    // `git status --porcelain` (default -unormal) fails non-zero outside a
+    // work tree and avoids walking deep untracked directories unless needed.
+    statusOut = git(cwd, ['status', '--porcelain']);
   } catch {
     return null;
   }
   const lines = statusOut.split('\n').filter(Boolean);
   if (lines.length > 2000) return null; // pathological tree: do not stat-storm, just verify
-  const found = [];
+  const untrackedDirs = [];
   for (const line of lines) {
-    const status = line.slice(0, 2);
-    let file = line.slice(3);
-    const arrow = file.indexOf(' -> ');
-    if (arrow !== -1) file = file.slice(arrow + 4);
-    if (file.startsWith('"') && file.endsWith('"')) {
-      try { file = JSON.parse(file); } catch { /* keep quoted form */ }
+    const { status, file } = parsePorcelainLine(line);
+    if (status === '??' && file.endsWith('/')) {
+      untrackedDirs.push(file);
+      continue;
     }
-    if (!isRelevant(file, kind)) continue;
-    // Deletions have no mtime to scope by; err toward running the gate.
-    if (status.includes('D')) { found.push(file); continue; }
-    // Without a session timestamp every dirty relevant file counts.
-    if (startMs == null) { found.push(file); continue; }
+    if (isDirtyEntryRelevant(cwd, status, file, kind, startMs)) {
+      return [file];
+    }
+  }
+  if (untrackedDirs.length > 0) {
+    let subOut;
     try {
-      const st = fs.statSync(path.resolve(cwd, file));
-      if (st.mtimeMs >= startMs - SLACK_MS) found.push(file);
+      subOut = git(cwd, ['status', '--porcelain', '-uall', '--', ...untrackedDirs.map((d) => `:(top)${d}`)]);
     } catch {
-      found.push(file); // vanished mid-check, err toward running
+      return null;
+    }
+    const subLines = subOut.split('\n').filter(Boolean);
+    if (lines.length + subLines.length > 2000) return null;
+    for (const line of subLines) {
+      const { status, file } = parsePorcelainLine(line);
+      if (isDirtyEntryRelevant(cwd, status, file, kind, startMs)) {
+        return [file];
+      }
     }
   }
   try {
@@ -287,27 +321,27 @@ function relevantChanges(cwd, kind, startMs) {
       // unlanded work.
       const base = defaultRemoteRef(cwd);
       const range = base ? `${base}..HEAD` : 'HEAD';
-      const out = git(cwd, `log --since=${JSON.stringify(iso)} --name-only --pretty=format: -n 500 ${range}`);
+      const out = git(cwd, ['log', `--since=${iso}`, '--name-only', '--pretty=format:', '-n', '500', range]);
       for (const f of out.split('\n')) {
         const t = f.trim();
-        if (t && isRelevant(t, kind)) found.push(t);
+        if (t && isRelevant(t, kind)) return [t];
       }
     } else {
       // No session timestamp: fall back to whole-branch scope vs the origin
       // default, which errs toward running on any branch with committed work.
       const base = defaultRemoteRef(cwd);
       if (!base) return null;
-      const mb = git(cwd, `merge-base HEAD ${base}`).trim();
-      const out = git(cwd, `diff --name-only ${mb} HEAD`);
+      const mb = git(cwd, ['merge-base', 'HEAD', base]).trim();
+      const out = git(cwd, ['diff', '--name-only', mb, 'HEAD']);
       for (const f of out.split('\n')) {
         const t = f.trim();
-        if (t && isRelevant(t, kind)) found.push(t);
+        if (t && isRelevant(t, kind)) return [t];
       }
     }
   } catch {
     return null; // unborn HEAD, no merge base, etc: verify rather than guess
   }
-  return [...new Set(found)];
+  return [];
 }
 
 // A checkout with package.json but no node_modules cannot pass any JS verify
