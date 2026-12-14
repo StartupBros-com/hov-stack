@@ -103,6 +103,10 @@ struct SearchArgs {
     #[arg(long)]
     include_echoes: bool,
 
+    /// Include cross-agent router mirror sessions (collapsed by default in session mode)
+    #[arg(long)]
+    include_mirrors: bool,
+
     /// Field preset ('minimal', 'summary') or comma-separated list
     #[arg(long)]
     fields: Option<String>,
@@ -592,6 +596,7 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
                 exclude_sessions,
                 keep_own_session,
                 include_echoes,
+                include_mirrors,
                 fields,
                 hybrid,
                 lexical,
@@ -622,6 +627,7 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
                 exclude_sessions,
                 keep_own_session,
                 include_echoes,
+                include_mirrors,
                 fields,
                 no_redact,
                 no_cards,
@@ -649,6 +655,9 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
                 );
                 if resp.echoes_suppressed > 0 {
                     hdr.push_str(&format!(", {} echoes suppressed", resp.echoes_suppressed));
+                }
+                if resp.mirrors_collapsed > 0 {
+                    hdr.push_str(&format!(", {} mirrors collapsed", resp.mirrors_collapsed));
                 }
                 if let Some(ref r) = resp.retried_as {
                     hdr.push_str(&format!(", retried as: {r}"));

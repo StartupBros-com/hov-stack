@@ -26,7 +26,7 @@ use crate::query_parser::{explain_query, ExplainOutput};
 use crate::redact::redact;
 use crate::vectors::{
     embed_batch, quantize_normalized, rrf_hybrid_fuse, CardVectorIndex, EmbedCall, EmbedProvider,
-    EmbedTask, VectorInfo, DEFAULT_QUERY_INSTRUCT, GEMINI_BASE_URL,
+    EmbedTask, VectorInfo, VectorMatrix, DEFAULT_QUERY_INSTRUCT, GEMINI_BASE_URL,
 };
 
 const CARD_POOL: usize = 120;
@@ -36,6 +36,8 @@ pub const DEFAULT_RRF_K: f64 = 30.0;
 pub const DEFAULT_SEM_WEIGHT: f64 = 0.50;
 pub const AUTO_HYBRID_MIN_COVERAGE_PCT: usize = 80;
 const CHECKPOINT_EVERY: usize = 1000;
+const MIRROR_OVERLAP_SLACK_SECS: i64 = 300;
+const MIRROR_MIN_TITLE_LEN: usize = 24;
 
 #[derive(Debug, Clone)]
 pub struct EmbedRequest<'a> {
@@ -65,6 +67,7 @@ pub struct SearchRequest {
     pub exclude_sessions: Vec<String>,
     pub keep_own_session: bool,
     pub include_echoes: bool,
+    pub include_mirrors: bool,
     pub fields: Option<String>,
     pub no_redact: bool,
     pub no_cards: bool,
@@ -95,6 +98,7 @@ impl Default for SearchRequest {
             exclude_sessions: Vec::new(),
             keep_own_session: false,
             include_echoes: false,
+            include_mirrors: false,
             fields: None,
             no_redact: false,
             no_cards: false,
@@ -157,6 +161,7 @@ pub struct SearchResponse {
     pub offset: usize,
     pub limit: usize,
     pub echoes_suppressed: usize,
+    pub mirrors_collapsed: usize,
     pub wildcard_truncated: bool,
     pub elapsed_ms: f64,
     pub hits: Vec<SearchHit>,
@@ -328,6 +333,8 @@ impl SearchEngine {
         // Determine how many eligible hits we need before card fusion / session rollup.
         let files_wanted = if best_file || (rank_files && cards_usable) {
             CARD_POOL.max(need_total)
+        } else if by_session && !req.include_mirrors {
+            need_total.saturating_mul(2).max(need_total)
         } else {
             need_total
         };
@@ -569,6 +576,28 @@ impl SearchEngine {
             collected = rolled;
         }
 
+        // Phase 3b: Collapse cross-agent router mirror sessions (e.g. Claude <-> Antigravity
+        // sessions sharing the same workspace, normalized clean title, and overlapping lifetimes).
+        // Only active in session-grouped mode unless `--include-mirrors` is set; leaves
+        // `group_by=file|doc` completely untouched for evaluation parity.
+        let mut helper_mains: HashMap<String, Vec<String>> = HashMap::new();
+        let mut mirrors_collapsed = 0usize;
+        if by_session && !req.include_mirrors && collected.len() > 1 {
+            let inspect_n = need_total
+                .saturating_mul(2)
+                .saturating_add(16)
+                .min(collected.len());
+            self.preload_cards_for_candidates(
+                &collected[..inspect_n],
+                &mut acc_cache,
+                &mut helper_mains,
+            );
+            let (deduped, collapsed) =
+                collapse_cross_agent_mirrors(collected, &acc_cache, &helper_mains);
+            collected = deduped;
+            mirrors_collapsed = collapsed;
+        }
+
         // Slice requested page.
         let page: Vec<CandidateHit> = collected
             .into_iter()
@@ -580,39 +609,9 @@ impl SearchEngine {
         let (want_cards, want_blocks, want_ending) = wanted_evidence(req.fields.as_deref());
         let do_redact = !req.no_redact;
 
-        // Load missing file cards (including main session file cards for subagent helper hits).
-        let mut helper_mains: HashMap<String, Vec<String>> = HashMap::new();
+        // Load any remaining file cards (including main session file cards for subagent helper hits).
         if want_cards && !page.is_empty() {
-            let helper_sessions: Vec<String> = page
-                .iter()
-                .filter(|c| is_helper_file(&c.meta.file))
-                .map(|c| c.meta.session.clone())
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            if !helper_sessions.is_empty() {
-                helper_mains = self
-                    .db
-                    .find_session_main_files(&helper_sessions)
-                    .unwrap_or_default();
-            }
-            let mut need_card_files: Vec<String> = Vec::new();
-            for c in &page {
-                if !acc_cache.contains_key(&c.meta.file) {
-                    need_card_files.push(c.meta.file.clone());
-                }
-                if let Some(mains) = helper_mains.get(&c.meta.session) {
-                    for mf in mains {
-                        if !acc_cache.contains_key(mf) {
-                            need_card_files.push(mf.clone());
-                        }
-                    }
-                }
-            }
-            if !need_card_files.is_empty() {
-                let extra = load_accumulators(&self.db.conn, &need_card_files);
-                acc_cache.extend(extra);
-            }
+            self.preload_cards_for_candidates(&page, &mut acc_cache, &mut helper_mains);
         }
 
         // Parallel in-process libzstd + memchr extraction for all lexical page hits.
@@ -749,10 +748,50 @@ impl SearchEngine {
             offset: req.offset,
             limit: req.limit,
             echoes_suppressed,
+            mirrors_collapsed,
             wildcard_truncated,
             elapsed_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
             hits,
         })
+    }
+
+    fn preload_cards_for_candidates(
+        &self,
+        candidates: &[CandidateHit],
+        acc_cache: &mut HashMap<String, CardAccumulator>,
+        helper_mains: &mut HashMap<String, Vec<String>>,
+    ) {
+        let missing_helper_sessions: Vec<String> = candidates
+            .iter()
+            .filter(|c| {
+                is_helper_file(&c.meta.file) && !helper_mains.contains_key(&c.meta.session)
+            })
+            .map(|c| c.meta.session.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !missing_helper_sessions.is_empty() {
+            if let Ok(found) = self.db.find_session_main_files(&missing_helper_sessions) {
+                helper_mains.extend(found);
+            }
+        }
+        let mut need_card_files: Vec<String> = Vec::new();
+        for c in candidates {
+            if !acc_cache.contains_key(&c.meta.file) {
+                need_card_files.push(c.meta.file.clone());
+            }
+            if let Some(mains) = helper_mains.get(&c.meta.session) {
+                for mf in mains {
+                    if !acc_cache.contains_key(mf) {
+                        need_card_files.push(mf.clone());
+                    }
+                }
+            }
+        }
+        if !need_card_files.is_empty() {
+            let extra = load_accumulators(&self.db.conn, &need_card_files);
+            acc_cache.extend(extra);
+        }
     }
 
     fn collect_filtered(
@@ -1289,9 +1328,12 @@ impl SearchEngine {
         if existing_matches {
             if let Some(prev) = existing {
                 known_dim = Some(prev.dim);
-                for (i, f) in prev.files.into_iter().enumerate() {
-                    let row = prev.matrix[i * prev.dim..(i + 1) * prev.dim].to_vec();
-                    prev_by_file.insert(f, (prev.digests[i], prev.scales[i], row));
+                for i in 0..prev.files.len() {
+                    let row = prev.row(i).to_vec();
+                    prev_by_file.insert(
+                        prev.files[i].clone(),
+                        (prev.digests[i], prev.scales[i], row),
+                    );
                 }
             }
         }
@@ -1469,7 +1511,7 @@ impl SearchEngine {
                 files: out_files,
                 digests: out_digests,
                 scales: out_scales,
-                matrix: out_matrix,
+                matrix: VectorMatrix::Owned(out_matrix),
             };
             idx.save_atomic(&vec_path)
                 .map_err(|e| format!("failed to write {}: {e}", vec_path.display()))?;
@@ -1546,6 +1588,94 @@ struct CandidateHit {
     meta: StreamMeta,
     semantic_only: bool,
     semantic_score: Option<f32>,
+}
+
+fn normalize_mirror_title(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn lifetimes_overlap(
+    first_a: i64,
+    last_a: i64,
+    first_b: i64,
+    last_b: i64,
+    slack_secs: i64,
+) -> bool {
+    if first_a <= 0 || last_a <= 0 || first_b <= 0 || last_b <= 0 {
+        return false;
+    }
+    let (a0, a1) = if first_a <= last_a {
+        (first_a, last_a)
+    } else {
+        (last_a, first_a)
+    };
+    let (b0, b1) = if first_b <= last_b {
+        (first_b, last_b)
+    } else {
+        (last_b, first_b)
+    };
+    a0.max(b0) <= a1.min(b1).saturating_add(slack_secs)
+}
+
+struct MirrorSpan {
+    agent: String,
+    first_ts: i64,
+    last_ts: i64,
+}
+
+fn collapse_cross_agent_mirrors(
+    candidates: Vec<CandidateHit>,
+    acc_cache: &HashMap<String, CardAccumulator>,
+    helper_mains: &HashMap<String, Vec<String>>,
+) -> (Vec<CandidateHit>, usize) {
+    let mut kept_by_key: HashMap<(String, String), Vec<MirrorSpan>> = HashMap::new();
+    let mut out = Vec::with_capacity(candidates.len());
+    let mut collapsed = 0usize;
+
+    for c in candidates {
+        let title_opt = resolve_card_title(&c.meta, acc_cache, helper_mains, false)
+            .map(|t| normalize_mirror_title(&t))
+            .filter(|t| t.len() >= MIRROR_MIN_TITLE_LEN);
+
+        if let Some(norm_title) = title_opt {
+            if c.meta.first_ts > 0 && c.meta.last_ts > 0 {
+                let cwd = c
+                    .meta
+                    .cwd
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim_end_matches('/')
+                    .to_string();
+                let key = (cwd, norm_title);
+                let is_mirror = kept_by_key.get(&key).is_some_and(|seen| {
+                    seen.iter().any(|span| {
+                        span.agent != c.meta.origin_agent
+                            && lifetimes_overlap(
+                                span.first_ts,
+                                span.last_ts,
+                                c.meta.first_ts,
+                                c.meta.last_ts,
+                                MIRROR_OVERLAP_SLACK_SECS,
+                            )
+                    })
+                });
+                if is_mirror {
+                    collapsed += 1;
+                    continue;
+                }
+                kept_by_key.entry(key).or_default().push(MirrorSpan {
+                    agent: c.meta.origin_agent.clone(),
+                    first_ts: c.meta.first_ts,
+                    last_ts: c.meta.last_ts,
+                });
+            }
+        }
+        out.push(c);
+    }
+    (out, collapsed)
 }
 
 fn own_session_id(keep_own: bool, exclude: &[String]) -> Option<String> {
@@ -1942,6 +2072,70 @@ mod tests {
             Some("http://127.0.0.1:8080/v1/embeddings")
         );
         assert_eq!(first_config_line("# only comment\n  \n"), None);
+    }
+
+    #[test]
+    fn collapse_cross_agent_mirrors_dedups_router_pairs_only() {
+        let mk_hit = |file: &str, session: &str, agent: &str, cwd: &str, fts: i64, lts: i64| {
+            CandidateHit {
+                raw: RawHit {
+                    file: file.to_string(),
+                    line: 1,
+                    block: 0,
+                    preview: String::new(),
+                },
+                meta: StreamMeta {
+                    file: file.to_string(),
+                    agent: agent.to_string(),
+                    origin_agent: agent.to_string(),
+                    parser_agent: agent.to_string(),
+                    key: file.to_string(),
+                    version: 1,
+                    session: session.to_string(),
+                    cwd: Some(cwd.to_string()),
+                    store_off: 0,
+                    content_off: 0,
+                    lines: 10,
+                    docs: 10,
+                    first_ts: fts,
+                    last_ts: lts,
+                },
+                semantic_only: false,
+                semantic_score: None,
+            }
+        };
+        let mk_acc = |first: &str| CardAccumulator {
+            first: Some(first.to_string()),
+            users: vec![],
+            last: String::new(),
+            assistant: None,
+        };
+        let prompt = "we were working on building a better version of cass for retrieval";
+        let mut accs = HashMap::new();
+        accs.insert("agy/1.jsonl".to_string(), mk_acc(prompt));
+        accs.insert("cc/1.jsonl".to_string(), mk_acc(prompt));
+        accs.insert("cc/later.jsonl".to_string(), mk_acc(prompt));
+        accs.insert("agy/short.jsonl".to_string(), mk_acc("continue"));
+        accs.insert("cc/short.jsonl".to_string(), mk_acc("continue"));
+
+        let cands = vec![
+            // Active pair: overlapping lifetimes across antigravity and claude -> collapse 2nd.
+            mk_hit("agy/1.jsonl", "s1", "antigravity", "/repo", 1_000_000, 1_005_000),
+            mk_hit("cc/1.jsonl", "s2", "claude", "/repo/", 999_963, 1_080_000),
+            // Separate conversation days later with same prompt -> non-overlapping, keep!
+            mk_hit("cc/later.jsonl", "s3", "claude", "/repo", 2_000_000, 2_001_000),
+            // Short generic prompt (< 24 chars) -> never collapse!
+            mk_hit("agy/short.jsonl", "s4", "antigravity", "/repo", 1_000_000, 1_001_000),
+            mk_hit("cc/short.jsonl", "s5", "claude", "/repo", 1_000_005, 1_001_000),
+        ];
+        let helper_mains = HashMap::new();
+        let (kept, collapsed) = collapse_cross_agent_mirrors(cands, &accs, &helper_mains);
+        assert_eq!(collapsed, 1);
+        let kept_files: Vec<&str> = kept.iter().map(|c| c.meta.file.as_str()).collect();
+        assert_eq!(
+            kept_files,
+            vec!["agy/1.jsonl", "cc/later.jsonl", "agy/short.jsonl", "cc/short.jsonl"]
+        );
     }
 
     #[test]

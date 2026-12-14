@@ -24,11 +24,12 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Cursor, Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 
 static SHARED_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
@@ -86,7 +87,37 @@ pub enum EmbedTask {
     Query,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+pub enum VectorMatrix {
+    Owned(Vec<i8>),
+    Mapped {
+        mmap: Mmap,
+        offset: usize,
+        len: usize,
+    },
+}
+
+impl VectorMatrix {
+    #[inline]
+    pub fn as_slice(&self) -> &[i8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Mapped { mmap, offset, len } => {
+                let bytes = &mmap[*offset..(*offset + *len)];
+                // SAFETY: `i8` and `u8` share size 1 and alignment 1, every bit pattern is
+                // valid for `i8`, and the returned slice borrows `mmap` for `&self`.
+                unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const i8, *len) }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_mapped(&self) -> bool {
+        matches!(self, Self::Mapped { .. })
+    }
+}
+
+#[derive(Debug)]
 pub struct CardVectorIndex {
     pub provider: String,
     pub model: String,
@@ -95,8 +126,9 @@ pub struct CardVectorIndex {
     pub files: Vec<String>,
     pub digests: Vec<[u8; 32]>,
     pub scales: Vec<f32>,
-    /// Flat row-major `[count * dim]` quantized `i8` matrix (L2-normalized vectors * 127 / max_abs).
-    pub matrix: Vec<i8>,
+    /// Flat row-major `[count * dim]` quantized `i8` matrix (L2-normalized vectors * 127 / max_abs),
+    /// memory-mapped zero-copy when loaded from disk.
+    pub matrix: VectorMatrix,
 }
 
 #[derive(Debug, Clone)]
@@ -148,14 +180,93 @@ pub fn quantize_normalized(v: &[f32]) -> (f32, Vec<i8>) {
 }
 
 #[inline]
-fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
+fn dot_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
-    let mut sum = 0i32;
-    for i in 0..n {
+    let mut s0 = 0i32;
+    let mut s1 = 0i32;
+    let mut s2 = 0i32;
+    let mut s3 = 0i32;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        s0 += i32::from(a[i]) * i32::from(b[i]);
+        s1 += i32::from(a[i + 1]) * i32::from(b[i + 1]);
+        s2 += i32::from(a[i + 2]) * i32::from(b[i + 2]);
+        s3 += i32::from(a[i + 3]) * i32::from(b[i + 3]);
+        i += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while i < n {
         sum += i32::from(a[i]) * i32::from(b[i]);
+        i += 1;
     }
     sum
+}
+
+/// Exact AVX2 int8 dot product using 16-lane sign-extension (`_mm256_cvtepi8_epi16`) +
+/// fused 16-bit multiply-accumulate (`_mm256_madd_epi16`). Exact across the entire `i8`
+/// domain `[-128, 127]` (including `-128 * -128 = 16384`) with zero overflow for dims <= 131k.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = a.len().min(b.len());
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    let mut i = 0usize;
+
+    while i + 32 <= n {
+        let va0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(ap.add(i) as *const __m128i));
+        let vb0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(i) as *const __m128i));
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(va0, vb0));
+
+        let va1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(ap.add(i + 16) as *const __m128i));
+        let vb1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(i + 16) as *const __m128i));
+        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(va1, vb1));
+
+        i += 32;
+    }
+
+    if i + 16 <= n {
+        let va = _mm256_cvtepi8_epi16(_mm_loadu_si128(ap.add(i) as *const __m128i));
+        let vb = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(i) as *const __m128i));
+        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(va, vb));
+        i += 16;
+    }
+
+    let sum256 = _mm256_add_epi32(acc0, acc1);
+    let hi = _mm256_extracti128_si256::<1>(sum256);
+    let lo = _mm256_castsi256_si128(sum256);
+    let sum128 = _mm_add_epi32(lo, hi);
+    let shuf = _mm_shuffle_epi32::<0b01_00_11_10>(sum128);
+    let sum64 = _mm_add_epi32(sum128, shuf);
+    let shuf2 = _mm_shuffle_epi32::<0b00_00_00_01>(sum64);
+    let mut total = _mm_cvtsi128_si32(_mm_add_epi32(sum64, shuf2));
+
+    while i < n {
+        total += i32::from(*ap.add(i)) * i32::from(*bp.add(i));
+        i += 1;
+    }
+    total
+}
+
+#[inline]
+#[allow(dead_code)]
+fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified at runtime above.
+            return unsafe { dot_i8_avx2(a, b) };
+        }
+    }
+    dot_i8_scalar(a, b)
 }
 
 impl CardVectorIndex {
@@ -169,8 +280,13 @@ impl CardVectorIndex {
             files: Vec::new(),
             digests: Vec::new(),
             scales: Vec::new(),
-            matrix: Vec::new(),
+            matrix: VectorMatrix::Owned(Vec::new()),
         }
+    }
+
+    #[inline]
+    pub fn row(&self, idx: usize) -> &[i8] {
+        &self.matrix.as_slice()[idx * self.dim..(idx + 1) * self.dim]
     }
 
     fn read_header_from<R: Read>(r: &mut R) -> io::Result<VectorHeader> {
@@ -260,7 +376,17 @@ impl CardVectorIndex {
             return Ok(None);
         }
         let f = File::open(path)?;
-        let mut r = BufReader::with_capacity(1 << 20, f);
+        let file_len = f.metadata()?.len();
+        if file_len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty cards.vec",
+            ));
+        }
+        // SAFETY: `cards.vec` is only updated via atomic write-temp + rename (`save_parts_atomic`),
+        // so the underlying inode bytes remain immutable for the lifetime of this mapping.
+        let mmap = unsafe { Mmap::map(&f)? };
+        let mut r = Cursor::new(&mmap[..]);
         let VectorHeader {
             provider,
             model,
@@ -290,15 +416,21 @@ impl CardVectorIndex {
             scales.push(scale);
         }
 
-        let total_bytes = count.saturating_mul(dim);
-        let mut matrix: Vec<i8> = Vec::with_capacity(total_bytes);
-        let mut chunk = vec![0u8; (1 << 20).min(total_bytes.max(1))];
-        let mut rem = total_bytes;
-        while rem > 0 {
-            let want = rem.min(chunk.len());
-            r.read_exact(&mut chunk[..want])?;
-            matrix.extend(chunk[..want].iter().map(|&b| b as i8));
-            rem -= want;
+        let offset = r.position() as usize;
+        let total_bytes = count.checked_mul(dim).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "cards.vec matrix size overflow")
+        })?;
+        let end = offset.checked_add(total_bytes).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "cards.vec matrix offset overflow")
+        })?;
+        if end > mmap.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "truncated cards.vec matrix: need {end} bytes, file has {}",
+                    mmap.len()
+                ),
+            ));
         }
 
         Ok(Some(Self {
@@ -309,7 +441,11 @@ impl CardVectorIndex {
             files,
             digests,
             scales,
-            matrix,
+            matrix: VectorMatrix::Mapped {
+                mmap,
+                offset,
+                len: total_bytes,
+            },
         }))
     }
 
@@ -351,12 +487,11 @@ impl CardVectorIndex {
                 w.write_all(&digests[i])?;
                 w.write_all(&scales[i].to_le_bytes())?;
             }
-            let mut buf = Vec::with_capacity((1 << 20).min(matrix.len().max(1)));
-            for piece in matrix.chunks(1 << 20) {
-                buf.clear();
-                buf.extend(piece.iter().map(|&v| v as u8));
-                w.write_all(&buf)?;
-            }
+            // SAFETY: `i8` and `u8` have identical size (1) and alignment (1); writing the raw
+            // two's-complement bytes directly avoids an intermediate 1 MiB copy buffer.
+            let raw_matrix =
+                unsafe { std::slice::from_raw_parts(matrix.as_ptr() as *const u8, matrix.len()) };
+            w.write_all(raw_matrix)?;
             w.flush()?;
             w.get_ref().sync_all()?;
         }
@@ -374,7 +509,7 @@ impl CardVectorIndex {
             &self.files,
             &self.digests,
             &self.scales,
-            &self.matrix,
+            self.matrix.as_slice(),
         )
     }
 
@@ -417,8 +552,12 @@ impl CardVectorIndex {
         let threads = std::thread::available_parallelism()
             .map(|p| p.get())
             .unwrap_or(4)
-            .clamp(1, 8)
+            .clamp(1, 16)
             .min(n.div_ceil(4096).max(1));
+
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let use_avx2 = std::is_x86_feature_detected!("avx2");
+        let mat_slice = self.matrix.as_slice();
 
         let chunk_size = n.div_ceil(threads);
         let partials: Vec<Vec<(f32, usize)>> = std::thread::scope(|s| {
@@ -429,16 +568,35 @@ impl CardVectorIndex {
                     break;
                 }
                 let end = (start + chunk_size).min(n);
-                let mat = &self.matrix;
                 let scales = &self.scales;
                 let qref = &q_i8;
                 handles.push(s.spawn(move || {
                     let mut local: Vec<(f32, usize)> = Vec::with_capacity(end - start);
-                    for idx in start..end {
-                        let row = &mat[idx * dim..(idx + 1) * dim];
-                        let d = dot_i8(row, qref);
-                        let sim = (d as f32) * scales[idx] * q_scale;
-                        local.push((sim, idx));
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                    if use_avx2 {
+                        for idx in start..end {
+                            let row = &mat_slice[idx * dim..(idx + 1) * dim];
+                            // SAFETY: AVX2 availability verified once above.
+                            let d = unsafe { dot_i8_avx2(row, qref) };
+                            let sim = (d as f32) * scales[idx] * q_scale;
+                            local.push((sim, idx));
+                        }
+                    } else {
+                        for idx in start..end {
+                            let row = &mat_slice[idx * dim..(idx + 1) * dim];
+                            let d = dot_i8_scalar(row, qref);
+                            let sim = (d as f32) * scales[idx] * q_scale;
+                            local.push((sim, idx));
+                        }
+                    }
+                    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+                    {
+                        for idx in start..end {
+                            let row = &mat_slice[idx * dim..(idx + 1) * dim];
+                            let d = dot_i8_scalar(row, qref);
+                            let sim = (d as f32) * scales[idx] * q_scale;
+                            local.push((sim, idx));
+                        }
                     }
                     if local.len() > top_k {
                         local.select_nth_unstable_by(top_k, |a, b| {
@@ -704,13 +862,15 @@ mod tests {
             ("codex/b.jsonl", [0.0f32, 1.0, 0.0, 0.0]),
             ("codex/c.jsonl", [0.7f32, 0.7, 0.0, 0.0]),
         ];
+        let mut mat = Vec::new();
         for (i, (name, v)) in vecs.iter().enumerate() {
             let (sc, q) = quantize_normalized(v);
             idx.files.push((*name).to_string());
             idx.digests.push([i as u8; 32]);
             idx.scales.push(sc);
-            idx.matrix.extend_from_slice(&q);
+            mat.extend_from_slice(&q);
         }
+        idx.matrix = VectorMatrix::Owned(mat);
 
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -733,6 +893,7 @@ mod tests {
         assert_eq!(hdr.count, 3);
 
         let loaded = CardVectorIndex::load(&path).unwrap().unwrap();
+        assert!(loaded.matrix.is_mapped(), "load() must memory-map cards.vec");
         assert_eq!(loaded.dim, 4);
         assert_eq!(loaded.files.len(), 3);
         assert_eq!(loaded.provider, "openai");
@@ -746,6 +907,32 @@ mod tests {
         assert_eq!(wide_hits[0].0, "codex/a.jsonl");
         assert!(wide_hits[0].1 > 0.98);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dot_i8_simd_matches_scalar_across_edge_lengths_and_extremes() {
+        let lengths = [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 127, 1024, 4096];
+        for len in lengths {
+            let mut a = Vec::with_capacity(len);
+            let mut b = Vec::with_capacity(len);
+            for i in 0..len {
+                // Deterministic pseudo-random pattern covering full [-128, 127] range.
+                let va = ((i.wrapping_mul(73).wrapping_add(19)) & 0xff) as i8;
+                let vb = ((i.wrapping_mul(137).wrapping_add(53)) & 0xff) as i8;
+                a.push(va);
+                b.push(vb);
+            }
+            assert_eq!(
+                dot_i8(&a, &b),
+                dot_i8_scalar(&a, &b),
+                "mismatch at len={len}"
+            );
+        }
+        // Extreme -128 * -128 overflow edge check (every lane at -128).
+        let all_min = vec![-128i8; 4096];
+        assert_eq!(dot_i8(&all_min, &all_min), 4096 * 128 * 128);
+        let all_max = vec![127i8; 4096];
+        assert_eq!(dot_i8(&all_min, &all_max), -4096 * 128 * 127);
     }
 
     #[test]

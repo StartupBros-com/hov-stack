@@ -56,8 +56,9 @@ Each result prints the ranked snippet + `source_path:line` you can open.
 
 | Situation | Tool |
 |-----------|------|
-| Fast local session search (default, sub-50 ms, echo-suppressed, all agents) | `hov-search search "<query>"` (or `session-search.py search "<query>"`) |
-| "Find the ONE session where I solved X" with external neural reranker | `cass-rerank` |
+| Default session search (sub-100 ms hybrid lexical + F2LLM-v2-8B semantic, echo-suppressed, all agents) | `hov-search search "<query>"` (fallback: `session-search.py search "<query>"`) |
+| Inspect transcript lines around a hit | `hov-search show <ref>` |
+| Legacy neural reranker over cass / session-search candidates | `cass-rerank` |
 | Legacy cass archive fallback (only if needed; reads full index per call) | `CASS_AUTO_REFRESH=0 cass search "query" --robot --no-maintenance --mode lexical --limit 3 --timeout 300000` |
 | Deep dive / cited evidence pack | `cass pack "..." --robot` (jsm cass skill) |
 

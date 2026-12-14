@@ -11,15 +11,16 @@ Built directly on top of the existing compressed zstd archive (`~/.local/share/s
    - Fast-field `GroupTopCollector` and `GroupCountCollector` without touching stored documents during scoring.
    - Retained `IndexHandle` with `meta.json` mtime-based live reload for sub-20 ms resident queries.
 2. **File-card BM25F fusion (`src/cards.rs`)**
-   - Batched SQLite scoring over `file_cards` (1–2 queries instead of 120 sequential queries), weighted rank fusion (`fuse_indices`), and boilerplate-stripped titles/endings.
-3. **Global search-echo suppression & clean agent attribution (`src/db.rs`, `src/engine.rs`)**
-   - Suppresses prior `session-search` / `cass` command echoes across *all* sessions by default (`--include-echoes` to inspect them).
+   - Batched SQLite scoring over `file_cards` (1–2 queries instead of 120 sequential queries), weighted rank fusion (`fuse_indices`), and boilerplate-stripped titles/endings (including HoV Router `agy-adapter` handoff banners).
+3. **Global search-echo suppression, mirror dedup & clean agent attribution (`src/db.rs`, `src/engine.rs`)**
+   - Suppresses prior `hov-search` / `session-search` / `cass` command echoes across *all* sessions by default (`--include-echoes` to inspect them).
+   - Collapses cross-agent HoV Router mirror sessions (`claude` <-> `antigravity` with matching workspace, clean title, and overlapping lifetimes) in `session` mode by default (`--include-mirrors` to show both).
    - Separates legacy imported origin agents (`cursor`, `grok`, `opencode`, `antigravity`) from `--agent claude`.
 4. **In-process parallel `libzstd` + `memchr` evidence & linear-time redaction (`src/evidence.rs`, `src/redact.rs`)**
    - Uses `frame_offsets` seek checkpoints for O(1) archive seeks and parallel multi-threaded zstd line extraction in-process.
    - Linear-time Rust `regex` secret redaction (no catastrophic backtracking).
-5. **Compact int8 card-level semantic vectors (`src/vectors.rs`)**
-   - Optional `cards.vec` (`HOVVEC02`, quantized `i8`, storing provider, model, dim, and query instruction prefix) for exact multi-threaded cosine scan + weighted Reciprocal Rank Fusion (default `k=30`, `sem_weight=0.50`), supporting both OpenAI-compatible `/v1/embeddings` (with persistent HTTP/TLS keep-alive pooling) and native Google Gemini (`RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY` + Matryoshka `--dim`).
+5. **Zero-copy `mmap` + AVX2 SIMD compact int8 card vectors (`src/vectors.rs`)**
+   - Memory-maps `cards.vec` (`HOVVEC02`, quantized `i8`, storing provider, model, dim, and query instruction prefix) via `memmap2` with exact multi-threaded AVX2 SIMD `dot_i8` cosine scan + weighted Reciprocal Rank Fusion (default `k=30`, `sem_weight=0.50`), supporting both OpenAI-compatible `/v1/embeddings` (with persistent HTTP/TLS keep-alive pooling) and native Google Gemini (`RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY` + Matryoshka `--dim`).
    - Auto-enables hybrid retrieval once `cards.vec` covers >= 80% of `file_cards` and an embedding endpoint (`HOV_EMBED_ENDPOINT` or `~/.config/hov-search/endpoint`) is configured, with overlapped query embedding, `--lexical` opt-out, crash-safe zero-clone checkpointing, PID lockfile, and automatic 4s fail-open lexical fallback.
 6. **Resident stdio & MCP server (`src/mcp.rs`)**
    - `hov-search serve --stdio` (JSON-lines RPC) and `hov-search serve --stdio --mcp` (standard MCP JSON-RPC 2.0 exposing `hov_search`, `hov_show`, `hov_sessions`, `hov_timeline`, `hov_stats`, `hov_status`).

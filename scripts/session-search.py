@@ -659,6 +659,7 @@ PARSERS = {
 # A search echo is a tool call that runs one of these, or that call's result. A program that reads the
 # archive back to an agent counts with the subcommands that do so (None: every subcommand).
 SEARCH_PROGRAMS = {
+    "hov-search": {"search", "show", "export"},
     "session-search": {"search", "show"},
     "session-search.py": {"search", "show"},
     "session-handoff": {"pack", "list"},

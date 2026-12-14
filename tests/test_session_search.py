@@ -1412,6 +1412,9 @@ class DocTests(unittest.TestCase):
 class EchoRuleTests(unittest.TestCase):
     def test_a_search_is_a_command_that_runs_one_not_one_that_names_it(self):
         runs = [
+            "hov-search search osprey --limit 5",
+            "~/.local/bin/hov-search --index-dir /p show codex/abc:12",
+            "hov-search export sess-123 --format markdown",
             "~/.claude/scripts/session-search.py search osprey --limit 5",
             "python3 -I ~/.claude/scripts/session-search.py search x",
             "timeout 60s cass search 'x' --robot",
@@ -1430,6 +1433,8 @@ class EchoRuleTests(unittest.TestCase):
             "if true; then cass search x; fi",
         ]
         names = [
+            "hov-search status",
+            "hov-search doctor --json",
             "grep -n search scripts/session-search.py",
             "sed -n 1,40p ~/.claude/scripts/session-search.py",
             "echo 'session-search search x'",
