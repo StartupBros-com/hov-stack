@@ -580,6 +580,8 @@ impl SearchEngine {
         // sessions sharing the same workspace, normalized clean title, and overlapping lifetimes).
         // Only active in session-grouped mode unless `--include-mirrors` is set; leaves
         // `group_by=file|doc` completely untouched for evaluation parity.
+        // Prefilter in memory by (cwd, different origin_agent, overlapping lifetime) so queries
+        // with no overlapping cross-agent candidates pay zero SQLite card-loading overhead.
         let mut helper_mains: HashMap<String, Vec<String>> = HashMap::new();
         let mut mirrors_collapsed = 0usize;
         if by_session && !req.include_mirrors && collected.len() > 1 {
@@ -587,15 +589,16 @@ impl SearchEngine {
                 .saturating_mul(2)
                 .saturating_add(16)
                 .min(collected.len());
-            self.preload_cards_for_candidates(
-                &collected[..inspect_n],
-                &mut acc_cache,
-                &mut helper_mains,
-            );
-            let (deduped, collapsed) =
-                collapse_cross_agent_mirrors(collected, &acc_cache, &helper_mains);
-            collected = deduped;
-            mirrors_collapsed = collapsed;
+            let pair_idxs = mirror_candidate_indices(&collected[..inspect_n]);
+            if !pair_idxs.is_empty() {
+                let pair_refs: Vec<&CandidateHit> =
+                    pair_idxs.iter().map(|&idx| &collected[idx]).collect();
+                self.preload_cards_for_refs(&pair_refs, &mut acc_cache, &mut helper_mains);
+                let (deduped, collapsed) =
+                    collapse_cross_agent_mirrors(collected, &acc_cache, &helper_mains);
+                collected = deduped;
+                mirrors_collapsed = collapsed;
+            }
         }
 
         // Slice requested page.
@@ -611,7 +614,8 @@ impl SearchEngine {
 
         // Load any remaining file cards (including main session file cards for subagent helper hits).
         if want_cards && !page.is_empty() {
-            self.preload_cards_for_candidates(&page, &mut acc_cache, &mut helper_mains);
+            let page_refs: Vec<&CandidateHit> = page.iter().collect();
+            self.preload_cards_for_refs(&page_refs, &mut acc_cache, &mut helper_mains);
         }
 
         // Parallel in-process libzstd + memchr extraction for all lexical page hits.
@@ -755,9 +759,9 @@ impl SearchEngine {
         })
     }
 
-    fn preload_cards_for_candidates(
+    fn preload_cards_for_refs(
         &self,
-        candidates: &[CandidateHit],
+        candidates: &[&CandidateHit],
         acc_cache: &mut HashMap<String, CardAccumulator>,
         helper_mains: &mut HashMap<String, Vec<String>>,
     ) {
@@ -1618,6 +1622,49 @@ fn lifetimes_overlap(
         (last_b, first_b)
     };
     a0.max(b0) <= a1.min(b1).saturating_add(slack_secs)
+}
+
+/// In-memory prefilter returning indices in `candidates` that participate in at least one
+/// same-workspace, different-agent, overlapping-lifetime pair. Avoids loading `file_cards`
+/// from SQLite when no mirror pair is possible.
+fn mirror_candidate_indices(candidates: &[CandidateHit]) -> Vec<usize> {
+    let mut by_cwd: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, c) in candidates.iter().enumerate() {
+        if c.meta.first_ts <= 0 || c.meta.last_ts <= 0 {
+            continue;
+        }
+        let cwd = c.meta.cwd.as_deref().unwrap_or("").trim_end_matches('/');
+        by_cwd.entry(cwd).or_default().push(idx);
+    }
+    let mut flagged = vec![false; candidates.len()];
+    for group in by_cwd.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        for i in 0..group.len() {
+            let a = &candidates[group[i]];
+            for &j_idx in &group[(i + 1)..] {
+                let b = &candidates[j_idx];
+                if a.meta.origin_agent != b.meta.origin_agent
+                    && lifetimes_overlap(
+                        a.meta.first_ts,
+                        a.meta.last_ts,
+                        b.meta.first_ts,
+                        b.meta.last_ts,
+                        MIRROR_OVERLAP_SLACK_SECS,
+                    )
+                {
+                    flagged[group[i]] = true;
+                    flagged[j_idx] = true;
+                }
+            }
+        }
+    }
+    flagged
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, f)| f.then_some(i))
+        .collect()
 }
 
 struct MirrorSpan {
