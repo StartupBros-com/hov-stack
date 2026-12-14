@@ -34,6 +34,7 @@ const os = require('os');
 const path = require('path');
 const { analyzeCommand } = require('./heavy-job-admission.js');
 const { shellTokens } = require('../lib/shell-words');
+const { scanHeredocSpans, NestingTooDeep, ScanBudgetExceeded } = require('../lib/heredoc-scan');
 const { logDenial } = require('../PostToolUseFailure/papercut-log.js');
 const { writeHookOutput } = require('../lib/hook-output');
 const { permissionRuleMayApply } = require('../lib/permission-rule-overlap');
@@ -204,100 +205,37 @@ function maskQuotes(command) {
 }
 
 /**
- * Finds every top-level (unquoted, unescaped) `<<`/`<<-` heredoc operator and
- * returns, for each, its delimiter, whether the delimiter was quoted or
- * backslash-escaped (which suppresses expansion inside the body — a POSIX
- * heredoc rule, not a guess), and the body text plus the offset range the
- * WHOLE construct (operator through terminator line) occupies, so a caller
- * can excise it from the surrounding text.
+ * Finds every shell `<<`/`<<-` heredoc operator via the shared bash-5.2-fuzzed
+ * `scanHeredocSpans()` scanner in `lib/heredoc-scan.js` and adapts each span
+ * to shape-rewrite's `{ opStart, delimEnd, quoted, delimiter, body, skipTo,
+ * sameLineEnd }` record shape. Maps `ScanBudgetExceeded` into
+ * `AnalysisBudgetExceeded` and propagates `NestingTooDeep` so callers fail
+ * closed without granting a rewrite.
  */
 function findHeredocs(command, deadline) {
-  const masked = maskQuotes(command);
-  const results = [];
-  const opRe = /<<-?/g;
-  let m;
-  // Multiple `<<` operators can share one source line (`cmd <<'A' <<'B'`);
-  // bash then reads their bodies back-to-back, in operator order, starting
-  // right after that shared line -- A's body first, then B's immediately
-  // after A's terminator, and so on. `nextBodyStart` is that running
-  // pointer: each heredoc's body search begins at whichever is later, its
-  // own line's end or where the PRECEDING heredoc's body search actually
-  // stopped. Without it, every heredoc in a shared-line group would
-  // restart its scan from the same shared line end and re-walk all of the
-  // earlier heredocs' body text to reach its own delimiter -- silently
-  // reintroducing O(heredocs^2) cost (round-5 F6 profiling: this, not
-  // hasInterpStdinShape, was the still-quadratic remainder after that
-  // function's own fix) and also mis-attributing body text: B's `body`
-  // field would wrongly include A's body+terminator as a prefix.
-  let nextBodyStart = 0;
-  while ((m = opRe.exec(masked))) {
-    checkBudget(deadline); // F2: bounds a pathological heredoc-COUNT input (the exact shape round 5 finding #6 profiled)
-    const opStart = m.index;
-    const dash = m[0].endsWith('-');
-    let i = opStart + m[0].length;
-    while (i < command.length && (command[i] === ' ' || command[i] === '\t')) i += 1;
-    let delimiter = '';
-    let quoted = false;
-    if (command[i] === '"' || command[i] === "'") {
-      quoted = true;
-      const q = command[i];
-      let j = i + 1;
-      while (j < command.length && command[j] !== q) j += 1;
-      delimiter = command.slice(i + 1, j);
-      i = j < command.length ? j + 1 : j;
-    } else if (command[i] === '\\') {
-      quoted = true;
-      i += 1;
-      let j = i;
-      while (j < command.length && /[A-Za-z0-9_]/.test(command[j])) j += 1;
-      delimiter = command.slice(i, j);
-      i = j;
-    } else {
-      let j = i;
-      while (j < command.length && /[A-Za-z0-9_]/.test(command[j])) j += 1;
-      delimiter = command.slice(i, j);
-      i = j;
+  checkBudget(deadline);
+  let spans;
+  try {
+    spans = scanHeredocSpans(command, { deadline });
+  } catch (err) {
+    if (err instanceof ScanBudgetExceeded) {
+      throw new AnalysisBudgetExceeded(err.message);
     }
-    if (!delimiter) continue; // not a real heredoc (e.g. `a << b` comparison-ish text); skip
-    const delimEnd = i;
-    const firstNl = command.indexOf('\n', delimEnd);
-    if (firstNl === -1) {
-      results.push({ opStart, delimEnd, quoted, delimiter, body: '', skipTo: command.length });
-      nextBodyStart = command.length;
-      continue;
-    }
-    const bodyStart = Math.max(firstNl + 1, nextBodyStart);
-    let pos = bodyStart;
-    let bodyEnd = command.length;
-    let skipTo = command.length;
-    for (;;) {
-      let lineEnd = command.indexOf('\n', pos);
-      const atEof = lineEnd === -1;
-      if (atEof) lineEnd = command.length;
-      const line = command.slice(pos, lineEnd);
-      const compare = dash ? line.replace(/^\t+/, '') : line;
-      if (compare === delimiter) {
-        bodyEnd = pos;
-        skipTo = atEof ? lineEnd : lineEnd + 1;
-        break;
-      }
-      if (atEof) { bodyEnd = command.length; skipTo = command.length; break; }
-      pos = lineEnd + 1;
-    }
-    nextBodyStart = skipTo;
-    const body = bodyEnd > bodyStart ? command.slice(bodyStart, bodyEnd - 1) : '';
-    // `sameLineEnd` marks where the heredoc's OWN START LINE ends (the
-    // newline right after the `<<delim` token) -- everything between
-    // `delimEnd` and here is NOT part of the heredoc body; it is more of
-    // the same command (finding #1, adversarial review of PR #1295 round
-    // 3: `cat <<'EOF' | bash` has ` | bash` sitting right here, on the
-    // heredoc's own start line, not inside its body). excludeHeredocBodies
-    // must keep this span, and only exclude from the FIRST newline onward.
-    results.push({
-      opStart, delimEnd, quoted, delimiter, body, skipTo, sameLineEnd: firstNl,
-    });
+    throw err;
   }
-  return results;
+  return spans.map((h) => {
+    const rec = {
+      opStart: h.opStart,
+      delimEnd: h.delimEnd,
+      quoted: h.quoted,
+      delimiter: h.delimiter,
+      body: h.body,
+      skipTo: h.end,
+    };
+    if (h.sameLineEnd !== undefined) rec.sameLineEnd = h.sameLineEnd;
+    if (h.inSubstitution) rec.inSubstitution = true;
+    return rec;
+  });
 }
 
 /**
@@ -430,12 +368,59 @@ function excludeHeredocBodies(command, heredocs) {
   const parts = [];
   let last = 0;
   for (const h of heredocs) {
-    const cut = h.sameLineEnd === undefined ? h.delimEnd : h.sameLineEnd + 1;
-    parts.push(command.slice(last, cut));
-    last = h.skipTo;
+    // A heredoc on a single line with no newline has no body to excise; keep
+    // everything on its opening line (including e.g. `cat <<'EOF' | bash`).
+    if (h.sameLineEnd === undefined) continue;
+    const cut = h.sameLineEnd + 1;
+    if (cut > last) parts.push(command.slice(last, cut));
+    if (h.skipTo > last) last = h.skipTo;
   }
   parts.push(command.slice(last));
   return parts.join('');
+}
+
+/**
+ * Aligns `reachWords()` `<<`/`<<-` op entries with their `findHeredocs()` span
+ * records by exact offset in the body-excluded text (rather than sequential
+ * index counting), so `<<` inside `(( ))` arithmetic, incomplete `<<` tokens,
+ * or heredocs inside `$(...)` can never shift later heredoc metadata off by one.
+ */
+function buildHeredocOpMap(entries, heredocs) {
+  const byOffset = new Map();
+  const removed = [];
+  let last = 0;
+  for (const h of heredocs) {
+    if (h.sameLineEnd === undefined) continue;
+    const cut = h.sameLineEnd + 1;
+    const remStart = cut > last ? cut : last;
+    if (h.skipTo > remStart) {
+      removed.push([remStart, h.skipTo]);
+      last = h.skipTo;
+    } else if (cut > last) {
+      last = cut;
+    }
+  }
+  let rIdx = 0;
+  let removedBefore = 0;
+  for (const h of heredocs) {
+    while (rIdx < removed.length && removed[rIdx][1] <= h.opStart) {
+      removedBefore += removed[rIdx][1] - removed[rIdx][0];
+      rIdx += 1;
+    }
+    byOffset.set(h.opStart - removedBefore, h);
+  }
+  const map = new Map();
+  const matched = new Set();
+  for (const e of entries) {
+    if (e.type === 'op' && (e.value === '<<' || e.value === '<<-')) {
+      const info = byOffset.get(e.offset);
+      if (info) {
+        map.set(e, info);
+        matched.add(info);
+      }
+    }
+  }
+  return { map, matched };
 }
 
 // ---------------------------------------------------------------------------
@@ -692,7 +677,7 @@ function detectShapes(command, deadline) {
   try {
     return detectShapesInner(command, effectiveDeadline);
   } catch (err) {
-    if (err instanceof AnalysisBudgetExceeded) {
+    if (err instanceof AnalysisBudgetExceeded || err instanceof NestingTooDeep) {
       // Fail closed for shape detection means "detect nothing rewritable":
       // an empty shape list makes run() fall through to its normal
       // no-known-shape path, i.e. no rewrite is offered.
@@ -1015,16 +1000,7 @@ function hasInterpStdinShape(command, heredocs, deadline) {
 function hasBareExecShape(topLevel, heredocsForMasking, deadline) {
   if (!heredocsForMasking.length && !topLevel.includes('|')) return false;
   const entries = reachWords(topLevel);
-  const heredocOpToInfo = new Map();
-  {
-    let hIdx = 0;
-    for (const e of entries) {
-      if (e.type === 'op' && (e.value === '<<' || e.value === '<<-')) {
-        heredocOpToInfo.set(e, heredocsForMasking[hIdx]);
-        hIdx += 1;
-      }
-    }
-  }
+  const { map: heredocOpToInfo } = buildHeredocOpMap(entries, heredocsForMasking);
   for (const { tokens: seg, pipedStdin } of segment(entries)) {
     checkBudget(deadline); // F2: bounds a pathological segment-COUNT input
     const { core, uncertain } = stripWordWrappers(seg);
@@ -1217,6 +1193,7 @@ function reachWords(command, options) {
     if (/\s/.test(ch)) { flushWord(i); continue; }
     if (ch === '<' || ch === '>') {
       flushWord(i);
+      const opStart = i;
       let op = ch;
       if (command[i + 1] === ch) {
         op += command[++i];
@@ -1243,7 +1220,7 @@ function reachWords(command, options) {
       } else if (ch === '>' && command[i + 1] === '|') op += command[++i];
       else if (ch === '<' && command[i + 1] === '>') op += command[++i];
       if (command[i + 1] === '&') op += command[++i];
-      out.push({ type: 'op', value: op });
+      out.push({ type: 'op', value: op, offset: opStart });
       continue;
     }
     if (ch === '&' && command[i + 1] === '>') {
@@ -1661,6 +1638,9 @@ function reaches(command, roots, options) {
       // analyzed in time.
       return 'internal reach analysis exceeded its execution budget and could not be fully checked -- treated as reaching outright, fail closed';
     }
+    if (err instanceof NestingTooDeep) {
+      return `command nesting exceeds the ${err.limit}-level analysis limit and could not be fully checked -- treated as reaching outright, fail closed`;
+    }
     throw err;
   }
 }
@@ -1701,22 +1681,14 @@ function reachesWithin(command, roots, rootsResolved, deadline, heredocBody, inh
     }
   }
 
-  // Maps each `<<`/`<<-` op ENTRY (by object identity) in `entries` to its
-  // `findHeredocs()` record (quoted flag included), for the interpreter
-  // carve-out below (interp family). `entries` is the flat, unsegmented
-  // stream in the same left-to-right order `findHeredocs` scanned the
-  // original text in, and body-removal never reorders operators, so the
-  // k-th heredoc op encountered here is always `heredocs[k]` -- this holds
-  // regardless of which segment the op ends up in after segment().
-  const heredocOpToInfo = new Map();
-  {
-    let hIdx = 0;
-    for (const e of entries) {
-      if (e.type === 'op' && (e.value === '<<' || e.value === '<<-')) {
-        heredocOpToInfo.set(e, heredocs[hIdx]);
-        hIdx += 1;
-      }
-    }
+  // Align each `<<`/`<<-` op ENTRY in `entries` to its `findHeredocs()` record
+  // by exact offset in `withoutHeredocBodies` rather than sequential index
+  // counting, and fail closed if any top-level heredoc cannot be aligned (for
+  // instance a line-continuation-split `<\n<` operator or prior `$'...'` quote
+  // desync in `reachWords`).
+  const { map: heredocOpToInfo, matched: matchedHeredocs } = buildHeredocOpMap(entries, heredocs);
+  if (!heredocBody && heredocs.some((h) => !h.inSubstitution && !matchedHeredocs.has(h))) {
+    return 'contains a heredoc operator syntax that this hook cannot align with its tokenizer -- treated as reaching outright';
   }
 
   for (const { tokens: seg, pipedStdin } of segment(entries)) {
