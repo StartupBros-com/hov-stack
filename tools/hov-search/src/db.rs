@@ -49,6 +49,15 @@ impl Default for SeekCheckpoint {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct StatusCounts {
+    pub streams: i64,
+    pub docs: i64,
+    pub frame_offsets: i64,
+    pub echo_blocks: i64,
+    pub file_cards: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct IndexStats {
     pub streams: i64,
@@ -487,11 +496,13 @@ impl DriverDb {
             .ok()
     }
 
-    pub fn stats(&self, top_workspaces_n: usize, recent_days_n: usize) -> rusqlite::Result<IndexStats> {
-        let (streams, docs, content_bytes): (i64, i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(docs), 0), COALESCE(SUM(content_off), 0) FROM streams",
+    /// Lightweight table counts needed by `status` and `doctor` (avoids the three
+    /// full-table `GROUP BY` scans that `stats()` computes for workspaces/agents/days).
+    pub fn status_counts(&self) -> rusqlite::Result<StatusCounts> {
+        let (streams, docs): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(docs), 0) FROM streams",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let frame_offsets: i64 = self
             .conn
@@ -505,72 +516,146 @@ impl DriverDb {
             .conn
             .query_row("SELECT COUNT(*) FROM file_cards", [], |r| r.get(0))
             .unwrap_or(0);
+        Ok(StatusCounts {
+            streams,
+            docs,
+            frame_offsets,
+            echo_blocks,
+            file_cards,
+        })
+    }
+
+    pub fn stats(&self, top_workspaces_n: usize, recent_days_n: usize) -> rusqlite::Result<IndexStats> {
+        let frame_offsets: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM frame_offsets", [], |r| r.get(0))
+            .unwrap_or(0);
+        let echo_blocks: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM echo_blocks", [], |r| r.get(0))
+            .unwrap_or(0);
+        let file_cards: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM file_cards", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        // Single streaming pass over `streams` replaces four separate full-table SQL scans
+        // (totals, GROUP BY agent, GROUP BY cwd with COUNT(DISTINCT), and strftime per row).
+        let mut streams: i64 = 0;
+        let mut docs: i64 = 0;
+        let mut content_bytes: i64 = 0;
+        let mut by_raw_agent: HashMap<String, AgentStat> = HashMap::new();
+        let mut by_ws: HashMap<String, (HashSet<String>, i64, i64)> = HashMap::new();
+        let mut by_day: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT agent, session, cwd, docs, content_off, last_ts FROM streams",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let agent_s = r.get_ref(0)?.as_str().unwrap_or("");
+                let sess_s = r.get_ref(1)?.as_str().unwrap_or("");
+                let cwd_s = r.get_ref(2)?.as_str().unwrap_or("");
+                let row_docs: i64 = r.get(3).unwrap_or(0);
+                let row_bytes: i64 = r.get(4).unwrap_or(0);
+                let last_ts: i64 = r.get(5).unwrap_or(0);
+
+                streams += 1;
+                docs += row_docs;
+                content_bytes += row_bytes;
+
+                if let Some(st) = by_raw_agent.get_mut(agent_s) {
+                    st.streams += 1;
+                    st.docs += row_docs;
+                    st.raw_bytes += row_bytes;
+                } else {
+                    by_raw_agent.insert(
+                        agent_s.to_string(),
+                        AgentStat {
+                            streams: 1,
+                            docs: row_docs,
+                            raw_bytes: row_bytes,
+                        },
+                    );
+                }
+
+                if top_workspaces_n > 0 && !cwd_s.is_empty() {
+                    if let Some((sess_set, ws_docs, ws_last)) = by_ws.get_mut(cwd_s) {
+                        if !sess_set.contains(sess_s) {
+                            sess_set.insert(sess_s.to_string());
+                        }
+                        *ws_docs += row_docs;
+                        if last_ts > *ws_last {
+                            *ws_last = last_ts;
+                        }
+                    } else {
+                        let mut sess_set = HashSet::with_capacity(4);
+                        sess_set.insert(sess_s.to_string());
+                        by_ws.insert(cwd_s.to_string(), (sess_set, row_docs, last_ts));
+                    }
+                }
+
+                if recent_days_n > 0 && last_ts > 0 {
+                    let day_num = last_ts.div_euclid(86_400);
+                    let entry = by_day.entry(day_num).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 += row_docs;
+                }
+            }
+        }
 
         let mut by_origin_agent: BTreeMap<String, AgentStat> = BTreeMap::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT agent, COUNT(*), COALESCE(SUM(docs), 0), COALESCE(SUM(content_off), 0) \
-                 FROM streams GROUP BY agent",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (agent, s, d, b) = row?;
-                let (origin, _) = split_agent(&agent);
-                let entry = by_origin_agent.entry(origin).or_insert(AgentStat {
-                    streams: 0,
-                    docs: 0,
-                    raw_bytes: 0,
-                });
-                entry.streams += s;
-                entry.docs += d;
-                entry.raw_bytes += b;
-            }
+        for (raw_agent, st) in by_raw_agent {
+            let (origin, _) = split_agent(&raw_agent);
+            let entry = by_origin_agent.entry(origin).or_insert(AgentStat {
+                streams: 0,
+                docs: 0,
+                raw_bytes: 0,
+            });
+            entry.streams += st.streams;
+            entry.docs += st.docs;
+            entry.raw_bytes += st.raw_bytes;
         }
 
-        let mut top_workspaces = Vec::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT cwd, COUNT(DISTINCT session), COALESCE(SUM(docs), 0), MAX(last_ts) \
-                 FROM streams WHERE cwd IS NOT NULL AND cwd != '' \
-                 GROUP BY cwd ORDER BY COUNT(DISTINCT session) DESC LIMIT ?",
-            )?;
-            let rows = stmt.query_map(params![top_workspaces_n as i64], |r| {
-                Ok(WorkspaceStat {
-                    workspace: r.get(0)?,
-                    sessions: r.get(1)?,
-                    docs: r.get(2)?,
-                    last_ts: r.get(3)?,
-                })
-            })?;
-            for row in rows {
-                top_workspaces.push(row?);
-            }
+        let mut ws_vec: Vec<WorkspaceStat> = by_ws
+            .into_iter()
+            .map(|(workspace, (sess_set, ws_docs, last_ts))| WorkspaceStat {
+                workspace,
+                sessions: sess_set.len() as i64,
+                docs: ws_docs,
+                last_ts,
+            })
+            .collect();
+        if ws_vec.len() > top_workspaces_n && top_workspaces_n > 0 {
+            ws_vec.select_nth_unstable_by(top_workspaces_n, |a, b| {
+                b.sessions
+                    .cmp(&a.sessions)
+                    .then_with(|| b.docs.cmp(&a.docs))
+                    .then_with(|| a.workspace.cmp(&b.workspace))
+            });
+            ws_vec.truncate(top_workspaces_n);
         }
+        ws_vec.sort_unstable_by(|a, b| {
+            b.sessions
+                .cmp(&a.sessions)
+                .then_with(|| b.docs.cmp(&a.docs))
+                .then_with(|| a.workspace.cmp(&b.workspace))
+        });
+        let top_workspaces = ws_vec;
 
-        let mut recent_days = Vec::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT strftime('%Y-%m-%d', last_ts, 'unixepoch') AS d, COUNT(*), COALESCE(SUM(docs), 0) \
-                 FROM streams WHERE last_ts > 0 GROUP BY d ORDER BY d DESC LIMIT ?",
-            )?;
-            let rows = stmt.query_map(params![recent_days_n as i64], |r| {
-                Ok(DayStat {
-                    day: r.get(0)?,
-                    streams: r.get(1)?,
-                    docs: r.get(2)?,
-                })
-            })?;
-            for row in rows {
-                recent_days.push(row?);
-            }
-        }
+        let recent_days: Vec<DayStat> = by_day
+            .into_iter()
+            .rev()
+            .take(recent_days_n)
+            .map(|(day_num, (ds, dd))| {
+                let ts_str = format_utc_ts(day_num * 86_400);
+                DayStat {
+                    day: ts_str[..10].to_string(),
+                    streams: ds,
+                    docs: dd,
+                }
+            })
+            .collect();
 
         Ok(IndexStats {
             streams,
@@ -596,6 +681,26 @@ impl DriverDb {
     ) -> rusqlite::Result<(usize, Vec<StreamMeta>)> {
         let mut clauses: Vec<String> = Vec::new();
         let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+        let want_agent = agent.map(|a| a.to_lowercase());
+        if let Some(ref al) = want_agent {
+            let mut raw_cands: Vec<String> = Vec::with_capacity(4);
+            let mut seen_cands: HashSet<String> = HashSet::new();
+            for cand in [
+                al.clone(),
+                format!("claude-cassdb-{al}"),
+                format!("{al}-cassdb"),
+                format!("{al}-runtime"),
+            ] {
+                if seen_cands.insert(cand.clone()) {
+                    raw_cands.push(cand);
+                }
+            }
+            let ph = vec!["?"; raw_cands.len()].join(",");
+            clauses.push(format!("lower(agent) IN ({ph})"));
+            for c in raw_cands {
+                bind.push(c.into());
+            }
+        }
         if let Some(ws) = workspace {
             clauses.push("(cwd = ? OR cwd LIKE ?)".to_string());
             bind.push(ws.to_string().into());
@@ -614,49 +719,64 @@ impl DriverDb {
         } else {
             format!("WHERE {}", clauses.join(" AND "))
         };
-        let sql = format!(
-            "SELECT file, agent, key, version, session, cwd, store_off, content_off, lines, first_ts, last_ts, docs \
-             FROM streams {where_sql} ORDER BY last_ts DESC, file ASC"
-        );
+        // Sequential table scan without SQLite's O(N log N) temp B-tree sort:
+        // deduplicate by `session` keeping `(max_last_ts, min_file)` and use O(N)
+        // partial selection (`select_nth_unstable_by`) for the requested page.
+        let sql = format!("SELECT file, agent, session, last_ts FROM streams {where_sql}");
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |r| {
-            let raw_agent: String = r.get(1)?;
-            let (origin_agent, parser_agent) = split_agent(&raw_agent);
-            Ok(StreamMeta {
-                file: r.get(0)?,
-                agent: raw_agent,
-                origin_agent,
-                parser_agent,
-                key: r.get(2)?,
-                version: r.get(3)?,
-                session: r.get(4)?,
-                cwd: r.get(5)?,
-                store_off: r.get(6)?,
-                content_off: r.get(7)?,
-                lines: r.get(8)?,
-                first_ts: r.get(9)?,
-                last_ts: r.get(10)?,
-                docs: r.get(11)?,
-            })
-        })?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(bind.iter()))?;
 
-        // Collapse to one main row per distinct session, filtering by origin_agent cleanly.
-        let mut seen_sessions: HashSet<String> = HashSet::new();
-        let mut all: Vec<StreamMeta> = Vec::new();
-        let want_agent = agent.map(|a| a.to_lowercase());
-        for row in rows {
-            let m = row?;
+        let mut best_by_session: HashMap<String, (i64, String)> = HashMap::new();
+        while let Some(r) = rows.next()? {
             if let Some(ref wa) = want_agent {
-                if m.origin_agent.to_lowercase() != *wa && m.agent.to_lowercase() != *wa {
+                let raw_agent = r.get_ref(1)?.as_str().unwrap_or("");
+                let (origin_agent, _) = split_agent(raw_agent);
+                if origin_agent.to_lowercase() != *wa && raw_agent.to_lowercase() != *wa {
                     continue;
                 }
             }
-            if seen_sessions.insert(m.session.clone()) {
-                all.push(m);
+            let file_s = r.get_ref(0)?.as_str().unwrap_or("");
+            let sess_s = r.get_ref(2)?.as_str().unwrap_or("");
+            let last_ts: i64 = r.get(3).unwrap_or(0);
+            if let Some((cur_ts, cur_file)) = best_by_session.get_mut(sess_s) {
+                if last_ts > *cur_ts || (last_ts == *cur_ts && file_s < cur_file.as_str()) {
+                    *cur_ts = last_ts;
+                    cur_file.clear();
+                    cur_file.push_str(file_s);
+                }
+            } else {
+                best_by_session.insert(sess_s.to_string(), (last_ts, file_s.to_string()));
             }
         }
-        let total = all.len();
-        let page = all.into_iter().skip(offset).take(limit).collect();
+
+        let total = best_by_session.len();
+        if limit == 0 || offset >= total {
+            return Ok((total, Vec::new()));
+        }
+        let mut entries: Vec<(i64, String)> = best_by_session.into_values().collect();
+        let need = offset.saturating_add(limit).min(entries.len());
+        let cmp = |a: &(i64, String), b: &(i64, String)| {
+            b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+        };
+        if need < entries.len() {
+            entries.select_nth_unstable_by(need, cmp);
+            entries.truncate(need);
+        }
+        entries.sort_unstable_by(cmp);
+        let page_files: Vec<String> = entries
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|(_, f)| f)
+            .collect();
+        if page_files.is_empty() {
+            return Ok((total, Vec::new()));
+        }
+        let mut metas = self.get_streams(&page_files)?;
+        let page = page_files
+            .into_iter()
+            .filter_map(|f| metas.remove(&f))
+            .collect();
         Ok((total, page))
     }
 }
@@ -900,5 +1020,53 @@ mod tests {
             }
             other => panic!("expected Allow, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stats_status_counts_and_list_sessions_single_pass_parity() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE streams (
+                file TEXT PRIMARY KEY, agent TEXT, key TEXT, version INTEGER,
+                session TEXT, cwd TEXT, store_off INTEGER, content_off INTEGER,
+                lines INTEGER, first_ts INTEGER, last_ts INTEGER, docs INTEGER
+            );
+            CREATE TABLE frame_offsets (file TEXT, first_line INTEGER);
+            CREATE TABLE echo_blocks (file TEXT, line INTEGER, block INTEGER);
+            CREATE TABLE file_cards (file TEXT PRIMARY KEY);
+            INSERT INTO streams VALUES
+                ('f1', 'claude-cassdb-grok', 'k1', 1, 's1', '/work/a', 0, 100, 10, 1700000000, 1700000100, 5),
+                ('f2', 'claude-cassdb-grok', 'k2', 1, 's1', '/work/a', 0, 200, 20, 1700000000, 1700000050, 7),
+                ('f3', 'omp-runtime',        'k3', 1, 's2', '/work/b', 0, 300, 30, 1700086400, 1700086500, 11),
+                ('f4', 'omp',                'k4', 1, 's3', '/work/b/sub', 0, 400, 40, 1700172800, 1700172900, 13);
+            INSERT INTO frame_offsets VALUES ('f1', 1), ('f3', 1);
+            INSERT INTO echo_blocks VALUES ('f1', 2, 0);
+            INSERT INTO file_cards VALUES ('f1'), ('f3'), ('f4');",
+        )
+        .unwrap();
+        let db = DriverDb { conn };
+
+        let sc = db.status_counts().unwrap();
+        assert_eq!((sc.streams, sc.docs, sc.frame_offsets, sc.echo_blocks, sc.file_cards), (4, 36, 2, 1, 3));
+
+        let st = db.stats(10, 10).unwrap();
+        assert_eq!((st.streams, st.docs, st.content_bytes), (4, 36, 1000));
+        assert_eq!(st.by_origin_agent["grok"].streams, 2);
+        assert_eq!(st.by_origin_agent["grok"].docs, 12);
+        assert_eq!(st.by_origin_agent["omp"].streams, 2);
+        assert_eq!(st.by_origin_agent["omp"].docs, 24);
+        assert_eq!(st.recent_days.len(), 3);
+        assert_eq!(st.recent_days[0].day, "2023-11-16");
+        assert_eq!(st.recent_days[0].docs, 13);
+
+        // Deduplicates s1 (f1 wins over older f2) and paginates accurately.
+        let (total_all, page) = db.list_sessions(None, None, None, None, 1, 1).unwrap();
+        assert_eq!(total_all, 3);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].file, "f3");
+
+        let (total_omp, omp_page) = db.list_sessions(Some("omp"), Some("/work/b"), None, None, 10, 0).unwrap();
+        assert_eq!(total_omp, 2);
+        assert_eq!(omp_page.iter().map(|m| m.file.as_str()).collect::<Vec<_>>(), vec!["f4", "f3"]);
     }
 }

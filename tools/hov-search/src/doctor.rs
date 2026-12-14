@@ -37,21 +37,13 @@ pub fn run_doctor(index_dir: &Path, archive_dir: &Path) -> DoctorReport {
     if state_db.exists() {
         match open_readonly(&state_db) {
             Ok(conn) => {
-                let count: i64 = conn
-                    .query_row("SELECT COUNT(*) FROM streams", [], |r| r.get(0))
-                    .unwrap_or(-1);
-                let broken: i64 = conn
-                    .query_row("SELECT COUNT(*) FROM streams WHERE broken != 0", [], |r| {
-                        r.get(0)
-                    })
-                    .unwrap_or(0);
-                let store_bytes: i64 = conn
+                let (count, broken, store_bytes): (i64, i64, i64) = conn
                     .query_row(
-                        "SELECT COALESCE(SUM(store_bytes), 0) FROM streams",
+                        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN broken != 0 THEN 1 ELSE 0 END), 0), COALESCE(SUM(store_bytes), 0) FROM streams",
                         [],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
-                    .unwrap_or(0);
+                    .unwrap_or((-1, 0, 0));
                 let gb = store_bytes.max(0) as f64 / (1024.0 * 1024.0 * 1024.0);
                 checks.push(CheckItem {
                     name: "archive_store".to_string(),
@@ -91,7 +83,7 @@ pub fn run_doctor(index_dir: &Path, archive_dir: &Path) -> DoctorReport {
     let mut file_cards_count: i64 = 0;
     match DriverDb::open(index_dir) {
         Ok(db) => {
-            match db.stats(1, 1) {
+            match db.status_counts() {
                 Ok(st) => {
                     driver_docs = st.docs;
                     file_cards_count = st.file_cards;

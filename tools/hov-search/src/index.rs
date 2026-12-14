@@ -1775,10 +1775,23 @@ fn rerank_proximity(
         .map(|w| Term::from_field_text(text_field, w))
         .collect();
 
-    let mut invs = Vec::with_capacity(n_segs);
-    let mut term_infos = Vec::with_capacity(n_segs);
+    // Determine which segments actually appear in `top` so `cfg.first` mode skips
+    // opening inverted indexes and term infos for untouched segments.
+    let mut seg_needed = vec![false; n_segs];
+    for &(_score, addr) in &top {
+        seg_needed[addr.segment_ord as usize] = true;
+    }
+
+    let mut invs: Vec<Option<std::sync::Arc<tantivy::InvertedIndexReader>>> =
+        Vec::with_capacity(n_segs);
+    let mut term_infos: Vec<Vec<Option<tantivy::postings::TermInfo>>> = Vec::with_capacity(n_segs);
     let mut dfs = vec![0u64; n_words];
-    for seg in segs {
+    for (seg_ord, seg) in segs.iter().enumerate() {
+        if cfg.first && !seg_needed[seg_ord] {
+            invs.push(None);
+            term_infos.push(Vec::new());
+            continue;
+        }
         let inv = seg.inverted_index(text_field)?;
         let mut tis = Vec::with_capacity(n_words);
         for (ti_idx, term) in terms.iter().enumerate() {
@@ -1788,7 +1801,7 @@ fn rerank_proximity(
             }
             tis.push(ti);
         }
-        invs.push(inv);
+        invs.push(Some(inv));
         term_infos.push(tis);
     }
 
@@ -1799,8 +1812,12 @@ fn rerank_proximity(
     };
     let mut seg_cols: Vec<Option<tantivy::columnar::StrColumn>> = Vec::with_capacity(n_segs);
     if let Some(gf) = group_field {
-        for seg in segs {
-            seg_cols.push(seg.fast_fields().str(gf)?);
+        for (seg_ord, seg) in segs.iter().enumerate() {
+            if seg_needed[seg_ord] {
+                seg_cols.push(seg.fast_fields().str(gf)?);
+            } else {
+                seg_cols.push(None);
+            }
         }
     }
 
@@ -1826,8 +1843,16 @@ fn rerank_proximity(
     let mut early_winners: Vec<DocAddress> = Vec::with_capacity(limit.min(top.len()));
     let mut key_buf = String::new();
 
+    // Cache open SegmentPostings per (seg_ord, term) across batches and only reopen
+    // when a subsequent batch asks for an earlier doc_id than the cursor. When
+    // `!stoppable`, evaluate all `top` docs in a single pass per segment (1 open per
+    // segment/term instead of up to ~41 batch reopens).
+    let mut cached_postings: Vec<Vec<Option<tantivy::postings::SegmentPostings>>> = (0..n_segs)
+        .map(|_| (0..n_words).map(|_| None).collect())
+        .collect();
+
     let mut pos = 0usize;
-    let mut step = cfg.batch0;
+    let mut step = if stoppable { cfg.batch0 } else { top.len() };
     let mut batches = 0usize;
     let mut evaluated = 0usize;
     let mut stopped = false;
@@ -1847,20 +1872,28 @@ fn rerank_proximity(
                 continue;
             }
             docs.sort_unstable_by_key(|&(doc_id, _)| doc_id);
-            let inv = &invs[seg_ord];
-            let mut postings = Vec::with_capacity(n_words);
-            for ti_opt in &term_infos[seg_ord] {
-                let p = match ti_opt {
-                    Some(ti) => Some(inv.read_postings_from_terminfo(
-                        ti,
-                        IndexRecordOption::WithFreqsAndPositions,
-                    )?),
-                    None => None,
+            let min_doc = docs[0].0;
+            let Some(ref inv) = invs[seg_ord] else {
+                continue;
+            };
+            let seg_postings = &mut cached_postings[seg_ord];
+            for (t, ti_opt) in term_infos[seg_ord].iter().enumerate() {
+                let need_reopen = match seg_postings[t].as_ref() {
+                    Some(p) => p.doc() > min_doc,
+                    None => true,
                 };
-                postings.push(p);
+                if need_reopen {
+                    seg_postings[t] = match ti_opt {
+                        Some(ti) => Some(inv.read_postings_from_terminfo(
+                            ti,
+                            IndexRecordOption::WithFreqsAndPositions,
+                        )?),
+                        None => None,
+                    };
+                }
             }
             for &(doc_id, k) in docs.iter() {
-                for (t, p_opt) in postings.iter_mut().enumerate() {
+                for (t, p_opt) in seg_postings.iter_mut().enumerate() {
                     pos_bufs[t].clear();
                     if let Some(ref mut p) = p_opt {
                         let cur = p.doc();

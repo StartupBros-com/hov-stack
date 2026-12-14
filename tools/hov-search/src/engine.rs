@@ -247,23 +247,52 @@ pub struct SearchEngine {
     pub index_dir: PathBuf,
     pub archive_dir: PathBuf,
     pub index: Option<IndexHandle>,
+    index_loaded: bool,
     pub db: DriverDb,
     vectors: Option<CardVectorIndex>,
     vectors_mtime: Option<SystemTime>,
     echo_cache: Option<HashSet<(String, u32, u32)>>,
 }
 
+/// Fast read-only Tantivy `(num_docs, num_segments)` summary directly from `backend/meta.json`
+/// without opening and mmapping every segment file.
+fn read_tantivy_meta_summary(backend_dir: &Path) -> Option<(u64, usize)> {
+    #[derive(serde::Deserialize)]
+    struct SegDeletes {
+        #[serde(default)]
+        num_deleted_docs: u32,
+    }
+    #[derive(serde::Deserialize)]
+    struct SegMeta {
+        max_doc: u32,
+        deletes: Option<SegDeletes>,
+    }
+    #[derive(serde::Deserialize)]
+    struct MetaJson {
+        segments: Vec<SegMeta>,
+    }
+    let raw = fs::read(backend_dir.join("meta.json")).ok()?;
+    let meta: MetaJson = serde_json::from_slice(&raw).ok()?;
+    let num_docs: u64 = meta
+        .segments
+        .iter()
+        .map(|s| {
+            let del = s.deletes.as_ref().map_or(0, |d| d.num_deleted_docs);
+            u64::from(s.max_doc.saturating_sub(del))
+        })
+        .sum();
+    Some((num_docs, meta.segments.len()))
+}
+
 impl SearchEngine {
     pub fn open(index_dir: PathBuf, archive_dir: PathBuf) -> Result<Self, String> {
         let db = DriverDb::open(&index_dir)
             .map_err(|e| format!("failed to open {}: {e}", index_dir.join("driver.sqlite3").display()))?;
-        let backend_dir = index_dir.join("backend");
-        let index = IndexHandle::open(&backend_dir)
-            .map_err(|e| format!("failed to open Tantivy backend {}: {e}", backend_dir.display()))?;
         Ok(Self {
             index_dir,
             archive_dir,
-            index,
+            index: None,
+            index_loaded: false,
             db,
             vectors: None,
             vectors_mtime: None,
@@ -271,8 +300,19 @@ impl SearchEngine {
         })
     }
 
-    /// Preload warm caches for resident `serve` mode (echo blocks + optional `cards.vec`).
+    pub fn ensure_index(&mut self) -> Result<Option<&IndexHandle>, String> {
+        if !self.index_loaded {
+            let backend_dir = self.index_dir.join("backend");
+            self.index = IndexHandle::open(&backend_dir)
+                .map_err(|e| format!("failed to open Tantivy backend {}: {e}", backend_dir.display()))?;
+            self.index_loaded = true;
+        }
+        Ok(self.index.as_ref())
+    }
+
+    /// Preload warm caches for resident `serve` mode (Tantivy index + echo blocks + optional `cards.vec`).
     pub fn warm_for_serve(&mut self) {
+        let _ = self.ensure_index();
         self.echo_cache = Some(self.db.all_echo_blocks());
         let _ = self.ensure_vectors_loaded();
     }
@@ -356,6 +396,7 @@ impl SearchEngine {
         };
 
         if !req.semantic_only {
+            let _ = self.ensure_index()?;
             let query_group = if by_doc {
                 "doc"
             } else if rank_files {
@@ -1194,33 +1235,68 @@ impl SearchEngine {
     }
 
     pub fn status(&self) -> Result<StatusReport, String> {
-        let st = self.db.stats(1, 1).map_err(|e| format!("stats failed: {e}"))?;
-        let cs = card_status(&self.db.conn);
-        let (tantivy_docs, tantivy_segments) = self
-            .index
-            .as_ref()
-            .map(|h| {
-                let s = h.summary();
-                (s.num_docs, s.num_segments)
-            })
-            .unwrap_or((0, 0));
-        let vec_info = CardVectorIndex::inspect(&self.index_dir.join("cards.vec"));
-        let last_run = self
-            .db
-            .meta_value("last_run")
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        let archive_bytes = crate::db::open_readonly(&self.archive_dir.join("state.sqlite3"))
-            .ok()
-            .and_then(|c| {
-                c.query_row(
-                    "SELECT COALESCE(SUM(store_bytes), 0) FROM streams",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .ok()
-            })
-            .map(|v| v.max(0) as u64)
-            .unwrap_or_else(|| dir_size_bytes(&self.archive_dir));
+        let index_dir = &self.index_dir;
+        let archive_dir = &self.archive_dir;
+        let index_ref = self.index.as_ref();
+
+        // Overlap the independent archive SQLite scan, directory size walk,
+        // cards.vec header read, and meta.json read with driver.sqlite3 counts.
+        let ((tantivy_docs, tantivy_segments), vec_info, index_bytes, archive_bytes, st, cs, last_run) =
+            std::thread::scope(|s| -> Result<_, String> {
+                let arch_handle = s.spawn(move || {
+                    crate::db::open_readonly(&archive_dir.join("state.sqlite3"))
+                        .ok()
+                        .and_then(|c| {
+                            c.query_row(
+                                "SELECT COALESCE(SUM(store_bytes), 0) FROM streams",
+                                [],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .ok()
+                        })
+                        .map(|v| v.max(0) as u64)
+                        .unwrap_or_else(|| dir_size_bytes(archive_dir))
+                });
+                let fs_handle = s.spawn(move || {
+                    let tantivy = if let Some(h) = index_ref {
+                        let sum = h.summary();
+                        (sum.num_docs, sum.num_segments)
+                    } else {
+                        let backend_dir = index_dir.join("backend");
+                        read_tantivy_meta_summary(&backend_dir).unwrap_or_else(|| {
+                            IndexHandle::open(&backend_dir)
+                                .ok()
+                                .flatten()
+                                .map(|h| {
+                                    let sum = h.summary();
+                                    (sum.num_docs, sum.num_segments)
+                                })
+                                .unwrap_or((0, 0))
+                        })
+                    };
+                    let vinfo = CardVectorIndex::inspect(&index_dir.join("cards.vec"));
+                    let ibytes = dir_size_bytes(index_dir);
+                    (tantivy, vinfo, ibytes)
+                });
+
+                let st = self
+                    .db
+                    .status_counts()
+                    .map_err(|e| format!("stats failed: {e}"))?;
+                let cs = card_status(&self.db.conn);
+                let last_run = self
+                    .db
+                    .meta_value("last_run")
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+
+                let (tantivy, vec_info, index_bytes) = fs_handle
+                    .join()
+                    .map_err(|_| "status fs worker panicked".to_string())?;
+                let archive_bytes = arch_handle
+                    .join()
+                    .map_err(|_| "status archive worker panicked".to_string())?;
+                Ok((tantivy, vec_info, index_bytes, archive_bytes, st, cs, last_run))
+            })?;
         Ok(StatusReport {
             index_dir: self.index_dir.display().to_string(),
             archive_dir: self.archive_dir.display().to_string(),
@@ -1234,7 +1310,7 @@ impl SearchEngine {
             frame_offsets: st.frame_offsets,
             echo_blocks: st.echo_blocks,
             vectors: vec_info,
-            index_bytes: dir_size_bytes(&self.index_dir),
+            index_bytes,
             archive_bytes,
             last_run,
         })
@@ -1299,86 +1375,21 @@ impl SearchEngine {
             }
         }
 
-        let mut stmt = self
-            .db
-            .conn
-            .prepare(
-                "SELECT c.file, c.accumulator, c.digest, s.agent, s.cwd \
-                 FROM file_cards c JOIN streams s ON s.file = c.file \
-                 ORDER BY s.last_ts DESC",
-            )
-            .map_err(|e| format!("failed to query file_cards: {e}"))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get_ref(1)?.as_bytes().ok().map(|b| b.to_vec()),
-                    r.get_ref(1)?.as_str().ok().map(|s| s.to_string()),
-                    r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            })
-            .map_err(|e| format!("query_map failed: {e}"))?;
-
-        let mut reused = 0usize;
-        let mut skipped_empty = 0usize;
-        let mut out_files: Vec<String> = Vec::new();
-        let mut out_digests: Vec<[u8; 32]> = Vec::new();
-        let mut out_scales: Vec<f32> = Vec::new();
-        let mut out_matrix: Vec<i8> = Vec::new();
-        let mut pending: Vec<(String, [u8; 32], String)> = Vec::new();
-
-        for row in rows.flatten() {
-            if let Some(cap) = req.max_cards {
-                if out_files.len() + pending.len() >= cap {
-                    break;
-                }
-            }
-            let (file, acc_bytes, acc_str, dig_vec, agent, cwd) = row;
-            if dig_vec.len() != 32 {
-                continue;
-            }
-            let mut dig = [0u8; 32];
-            dig.copy_from_slice(&dig_vec);
-            if let (Some(prev), Some(&prev_idx)) = (prev_ref, prev_by_file.get(file.as_str())) {
-                if prev.digest(prev_idx) == dig {
-                    out_files.push(file);
-                    out_digests.push(dig);
-                    out_scales.push(prev.scale(prev_idx));
-                    out_matrix.extend_from_slice(prev.row(prev_idx));
-                    reused += 1;
-                    continue;
-                }
-            }
-            if let Some(cap_new) = req.max_new {
-                if pending.len() >= cap_new {
-                    continue;
-                }
-            }
-            let raw_acc = if let Some(b) = acc_bytes {
-                let mut dec = flate2::read::ZlibDecoder::new(b.as_slice());
-                let mut buf = Vec::new();
-                if std::io::Read::read_to_end(&mut dec, &mut buf).is_err() {
-                    continue;
-                }
-                buf
-            } else if let Some(s) = acc_str {
-                s.into_bytes()
-            } else {
-                continue;
-            };
-            let Ok(acc) = serde_json::from_slice::<CardAccumulator>(&raw_acc) else {
-                continue;
-            };
-            let (origin, _) = crate::db::split_agent(&agent);
-            let text = card_embedding_text(&acc, cwd.as_deref(), &origin);
-            if text.trim().is_empty() {
-                skipped_empty += 1;
-                continue;
-            }
-            pending.push((file, dig, text));
-        }
+        let EmbedCandidates {
+            reused,
+            skipped_empty,
+            mut out_files,
+            mut out_digests,
+            mut out_scales,
+            mut out_matrix,
+            mut pending,
+        } = collect_embed_candidates(
+            &self.db.conn,
+            prev_ref,
+            &prev_by_file,
+            req.max_cards,
+            req.max_new,
+        )?;
 
         // Length-sort pending cards so transformer batches have near-uniform sequence length
         // (eliminates GPU padding waste on local servers without changing card contents).
@@ -1874,6 +1885,174 @@ pub fn resolve_embed_api_key(provider: EmbedProvider, explicit: Option<&str>) ->
     None
 }
 
+struct EmbedCandidates {
+    reused: usize,
+    skipped_empty: usize,
+    out_files: Vec<String>,
+    out_digests: Vec<[u8; 32]>,
+    out_scales: Vec<f32>,
+    out_matrix: Vec<i8>,
+    pending: Vec<(String, [u8; 32], String)>,
+}
+
+/// Phase 1: scan lightweight `(file, digest, agent, cwd)` metadata ordered by `last_ts DESC`
+/// without pulling `accumulator` BLOBs into SQLite's ORDER BY sort.
+/// Phase 2: fetch `accumulator` BLOBs in bounded chunks ONLY for cards that are not reused
+/// from `prev_ref`, preserving exact `max_cards` / `max_new` / `skipped_empty` semantics.
+fn collect_embed_candidates(
+    conn: &rusqlite::Connection,
+    prev_ref: Option<&CardVectorIndex>,
+    prev_by_file: &HashMap<&str, usize>,
+    max_cards: Option<usize>,
+    max_new: Option<usize>,
+) -> Result<EmbedCandidates, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.file, c.digest, s.agent, s.cwd \
+             FROM file_cards c JOIN streams s ON s.file = c.file \
+             ORDER BY s.last_ts DESC",
+        )
+        .map_err(|e| format!("failed to query file_cards: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(|e| format!("query_map failed: {e}"))?;
+
+    let mut reused = 0usize;
+    let mut skipped_empty = 0usize;
+    let mut out_files: Vec<String> = Vec::new();
+    let mut out_digests: Vec<[u8; 32]> = Vec::new();
+    let mut out_scales: Vec<f32> = Vec::new();
+    let mut out_matrix: Vec<i8> = Vec::new();
+    let mut pending: Vec<(String, [u8; 32], String)> = Vec::new();
+    let mut need_batch: Vec<(String, [u8; 32], String, Option<String>)> = Vec::new();
+
+    const ACC_BATCH: usize = 200;
+    let flush_need_batch = |batch: &mut Vec<(String, [u8; 32], String, Option<String>)>,
+                            out_len: usize,
+                            pending: &mut Vec<(String, [u8; 32], String)>,
+                            skipped_empty: &mut usize|
+     -> bool {
+        if batch.is_empty() {
+            return false;
+        }
+        let files: Vec<String> = batch.iter().map(|(f, _, _, _)| f.clone()).collect();
+        let accs = load_accumulators(conn, &files);
+        let mut hit_cap = false;
+        for (file, dig, agent, cwd) in batch.drain(..) {
+            if let Some(cap) = max_cards {
+                if out_len + pending.len() >= cap {
+                    hit_cap = true;
+                    break;
+                }
+            }
+            if let Some(cap_new) = max_new {
+                if pending.len() >= cap_new {
+                    break;
+                }
+            }
+            let Some(acc) = accs.get(&file) else {
+                continue;
+            };
+            let (origin, _) = crate::db::split_agent(&agent);
+            let text = card_embedding_text(acc, cwd.as_deref(), &origin);
+            if text.trim().is_empty() {
+                *skipped_empty += 1;
+                continue;
+            }
+            pending.push((file, dig, text));
+        }
+        hit_cap
+    };
+
+    let mut stopped_by_max_cards = false;
+    for row in rows.flatten() {
+        if let Some(cap) = max_cards {
+            if out_files.len() + pending.len() >= cap {
+                stopped_by_max_cards = true;
+                break;
+            }
+        }
+        let (file, dig_vec, agent, cwd) = row;
+        if dig_vec.len() != 32 {
+            continue;
+        }
+        let mut dig = [0u8; 32];
+        dig.copy_from_slice(&dig_vec);
+        if let (Some(prev), Some(&prev_idx)) = (prev_ref, prev_by_file.get(file.as_str())) {
+            if prev.digest(prev_idx) == dig {
+                if max_cards.is_some() && !need_batch.is_empty() {
+                    if flush_need_batch(
+                        &mut need_batch,
+                        out_files.len(),
+                        &mut pending,
+                        &mut skipped_empty,
+                    ) {
+                        stopped_by_max_cards = true;
+                        break;
+                    }
+                    if let Some(cap) = max_cards {
+                        if out_files.len() + pending.len() >= cap {
+                            stopped_by_max_cards = true;
+                            break;
+                        }
+                    }
+                }
+                out_files.push(file);
+                out_digests.push(dig);
+                out_scales.push(prev.scale(prev_idx));
+                out_matrix.extend_from_slice(prev.row(prev_idx));
+                reused += 1;
+                continue;
+            }
+        }
+        if let Some(cap_new) = max_new {
+            if pending.len() >= cap_new {
+                continue;
+            }
+        }
+        need_batch.push((file, dig, agent, cwd));
+        let batch_limit = max_new
+            .map(|c| c.saturating_sub(pending.len()).clamp(1, ACC_BATCH))
+            .unwrap_or(ACC_BATCH);
+        if need_batch.len() >= batch_limit
+            && flush_need_batch(
+                &mut need_batch,
+                out_files.len(),
+                &mut pending,
+                &mut skipped_empty,
+            )
+        {
+            stopped_by_max_cards = true;
+            break;
+        }
+    }
+    if !stopped_by_max_cards {
+        let _ = flush_need_batch(
+            &mut need_batch,
+            out_files.len(),
+            &mut pending,
+            &mut skipped_empty,
+        );
+    }
+
+    Ok(EmbedCandidates {
+        reused,
+        skipped_empty,
+        out_files,
+        out_digests,
+        out_scales,
+        out_matrix,
+        pending,
+    })
+}
+
 pub fn dir_size_bytes(path: &Path) -> u64 {
     fn walk(p: &Path, acc: &mut u64) {
         let Ok(rd) = fs::read_dir(p) else {
@@ -1964,5 +2143,126 @@ mod tests {
         let _guard2 = EmbedLock::acquire(&lp).unwrap();
         drop(_guard2);
         assert!(!lp.exists());
+    }
+
+    #[test]
+    fn collect_embed_candidates_two_phase_skips_reused_blobs_and_honors_caps() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE streams (
+                 file TEXT PRIMARY KEY,
+                 agent TEXT NOT NULL,
+                 session TEXT NOT NULL,
+                 cwd TEXT,
+                 lines INTEGER NOT NULL,
+                 last_ts INTEGER
+             );
+             CREATE TABLE file_cards (
+                 file TEXT PRIMARY KEY,
+                 digest BLOB NOT NULL,
+                 accumulator BLOB NOT NULL
+             );",
+        )
+        .unwrap();
+
+        let make_blob = |title: &str| -> Vec<u8> {
+            let payload = serde_json::json!({
+                "title": title,
+                "user": [title],
+                "files": [],
+                "cmds": [],
+                "tools": [],
+                "tail": []
+            });
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(payload.to_string().as_bytes()).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let d_reused = [1u8; 32];
+        let d_new1 = [2u8; 32];
+        let d_empty = [3u8; 32];
+        let d_new2 = [4u8; 32];
+        let d_reused2 = [5u8; 32];
+
+        // Reused cards intentionally store invalid zlib bytes in `accumulator` so
+        // decoding them would fail; two-phase collection must never read them.
+        let rows = [
+            ("codex/r1.jsonl", "codex", Some("/work/app"), 500, d_reused, b"NOT_ZLIB".to_vec()),
+            ("codex/n1.jsonl", "codex", Some("/work/app"), 400, d_new1, make_blob("first new card")),
+            ("codex/em.jsonl", "codex", None, 300, d_empty, make_blob("")),
+            ("codex/n2.jsonl", "codex", Some("/work/app"), 200, d_new2, make_blob("second new card")),
+            ("codex/r2.jsonl", "codex", Some("/work/app"), 100, d_reused2, b"NOT_ZLIB".to_vec()),
+        ];
+        for (file, agent, cwd, ts, dig, blob) in &rows {
+            conn.execute(
+                "INSERT INTO streams (file, agent, session, cwd, lines, last_ts) VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                rusqlite::params![file, agent, file, cwd, ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_cards (file, digest, accumulator) VALUES (?1, ?2, ?3)",
+                rusqlite::params![file, dig.as_slice(), blob.as_slice()],
+            )
+            .unwrap();
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vec_path = std::env::temp_dir().join(format!("hov-embed-cand-{nanos}.vec"));
+        let (s1, q1) = quantize_normalized(&[1.0, 0.0, 0.0, 0.0]);
+        let (s2, q2) = quantize_normalized(&[0.0, 1.0, 0.0, 0.0]);
+        let mut matrix = Vec::new();
+        matrix.extend_from_slice(&q1);
+        matrix.extend_from_slice(&q2);
+        CardVectorIndex::save_parts_atomic(
+            &vec_path,
+            "gemini",
+            "test-model",
+            "",
+            4,
+            &["codex/r1.jsonl".to_string(), "codex/r2.jsonl".to_string()],
+            &[d_reused, d_reused2],
+            &[s1, s2],
+            &matrix,
+        )
+        .unwrap();
+        let prev = CardVectorIndex::load(&vec_path).unwrap().unwrap();
+        let _ = fs::remove_file(&vec_path);
+
+        let mut prev_by_file: HashMap<&str, usize> = HashMap::new();
+        for i in 0..prev.len() {
+            prev_by_file.insert(prev.file_str(i), i);
+        }
+
+        // Full scan: 2 reused (never decoded), 1 skipped_empty, 2 new pending.
+        let all = collect_embed_candidates(&conn, Some(&prev), &prev_by_file, None, None).unwrap();
+        assert_eq!(all.reused, 2);
+        assert_eq!(all.skipped_empty, 1);
+        assert_eq!(all.out_files, vec!["codex/r1.jsonl", "codex/r2.jsonl"]);
+        assert_eq!(
+            all.pending.iter().map(|(f, _, _)| f.as_str()).collect::<Vec<_>>(),
+            vec!["codex/n1.jsonl", "codex/n2.jsonl"]
+        );
+
+        // max_new=1 caps new cards while still reusing all existing vectors.
+        let capped_new =
+            collect_embed_candidates(&conn, Some(&prev), &prev_by_file, None, Some(1)).unwrap();
+        assert_eq!(capped_new.reused, 2);
+        assert_eq!(capped_new.pending.len(), 1);
+        assert_eq!(capped_new.pending[0].0, "codex/n1.jsonl");
+
+        // max_cards=2 preserves exact last_ts DESC order across reused + new (r1 then n1).
+        let capped_total =
+            collect_embed_candidates(&conn, Some(&prev), &prev_by_file, Some(2), None).unwrap();
+        assert_eq!(capped_total.reused, 1);
+        assert_eq!(capped_total.out_files, vec!["codex/r1.jsonl"]);
+        assert_eq!(capped_total.pending.len(), 1);
+        assert_eq!(capped_total.pending[0].0, "codex/n1.jsonl");
     }
 }
