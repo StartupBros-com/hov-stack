@@ -1,7 +1,7 @@
 ---
 name: learn-more-words
 description: Turn your coding-agent history or a named craft into ultra-concise stepping-stone ladders of rare practitioner words that steer AI past bland defaults, with literal definitions and plain everyday pictures.
-argument-hint: "[domain, vague complaint, --current, --project <name>, --all, --page, or blank for history]"
+argument-hint: "[domain, vague complaint, --current, --project <name>, --all, or blank for history]"
 disable-model-invocation: true
 ---
 
@@ -24,7 +24,7 @@ Route `$ARGUMENTS` cleanly:
 
 | Invocation | Mode | Evidence to gather |
 | --- | --- | --- |
-| Blank, or flags only (`--project <name>`, `--days N`, `--all`, `--source <list>`, `--page`) | **History Mode** | Run the bundled miner with only recognized miner flags below; include substantive turns from the current chat if present. |
+| Blank, or flags only (`--project <name>`, `--days N`, `--all`, `--source <list>`) | **History Mode** | Run the bundled miner with only recognized miner flags below; include substantive turns from the current chat if present. |
 | `--current` | **Current-Session Mode** | Read the current conversation from turn 1 and inspect the active repo briefly; skip the disk miner. |
 | A craft or topic (`game feel`, `typography`, `audio mixing`, `pricing`) | **Domain Mode** | Optionally run the miner with `--budget 6000` (and `--project <repo>` inside a repo) to calibrate against words the user already knows. |
 | A vague complaint or draft prompt (`"combat feels floaty"`, `"looks like AI slop"`) | **Complaint Mode** | Read the complaint alongside the current session/repo so every rung maps directly to what feels off. |
@@ -92,16 +92,14 @@ In **Complaint Mode**, close the ladder with a 2-line **Before → After** rewri
 
 **Completion criterion:** Every rung has a literal plain-English definition, one everyday sentence with zero nested jargon, and one short `💬` prompt; total words stay at 6–9 (fewer if evidence is narrow); every term passes the Steering Test; zero already-fluent words are repeated; zero boilerplate labels appear.
 
-## Step 4: Make it interactive (and optional visual page)
+## Step 4: Follow-ups that ship or teach visually
 
 Close every initial reply with one compact footer:
 
-> **Next:** reply with a **word** (zoom in), **`try <word>`** (apply to your repo), **`quiz`** (60-sec game from your history), **`more`** (next ladders), or **`page`** (visual cheat sheet).
+> **Next:** reply with a **word** (visual deep-dive explainer), **`use <word>`** (copy-paste prompt grounded in your actual codebase), or **`more`** (fresh ladders from other projects).
 
 Handle follow-ups in the same conversation:
 
-- **`<word>`:** Give its two failure poles (*too little* vs *too much*), contrast it with one easily confused neighbor word, and show 2 short examples.
-- **`try <word>`:** Inspect the active repo/context briefly and write a tailored, ready-to-run prompt (edit project files only if asked).
-- **`quiz`:** Give **one** short messy scenario at a time (3 rounds total) from the user's real projects so they guess which word fits; celebrate hits and give gentle one-line hints on misses.
+- **`<word>` (deep-dive visual explainer):** Explain this one concept clearly for a sharp adult who is new to it — big pictures, few words, zero nested jargon. Cover: (1) the mechanism in one visual diagram, (2) its two failure poles (*too little* vs *too much*), (3) one easily confused cousin word so they never mix the two up, and (4) how it maps straight onto their real project. Write one clean, self-contained HTML explainer page with crisp inline SVG diagrams to the path the user names, else `.claude/deliverables/learn-more-words/<YYYY-MM-DD-HHMM>-<word-slug>.html` in the active repo (`~/.claude/deliverables/learn-more-words/` outside a repo). If `open-deliverable` is on `PATH`, run `open-deliverable <path>` and report the path (plus a 2-line chat summary); otherwise report the saved path directly (never bare `open` or `xdg-open`).
+- **`use <word>` (grounded copy-paste prompt):** Briefly inspect the user's matching repo or current codebase (files, tests, architecture) so every path and surface is real. Output one ready-to-paste fenced prompt tailored to that exact codebase: what to apply, which real files/components it touches, what behavior must stay intact, and the concrete check that proves it worked. Edit no project files unless the user asks you to run it.
 - **`more`:** Deliver 2–3 fresh ladders from *different* projects in their history, never repeating earlier words.
-- **`page` (or `--page` flag):** Write one clean, self-contained HTML field guide (visual stepping-stone cards + crisp inline SVG diagrams) to the user's path, else `.claude/deliverables/learn-more-words/<YYYY-MM-DD-HHMM>-<slug>.html` in the active repo (`~/.claude/deliverables/learn-more-words/` outside a repo). Run `open-deliverable <path>` when `open-deliverable` is on `PATH`, else report the saved path directly (never bare `open` or `xdg-open`).
