@@ -1,0 +1,8 @@
+interface:
+  display_name: "Learn More Words"
+  short_description: "Mine your agent history or a domain for rare practitioner terms that unlock deeper AI steering"
+  default_prompt: "Use $learn-more-words to mine my recent coding-agent history (or a named domain) for high-leverage practitioner vocabulary from immediate unlocks to 5-levels-ahead concepts."
+policy:
+  # Mirrors `disable-model-invocation: true` in the Claude frontmatter, which Codex
+  # does not read. Invoked on request so it costs zero ambient prompt budget.
+  allow_implicit_invocation: false
