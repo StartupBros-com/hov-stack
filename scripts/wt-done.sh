@@ -741,12 +741,45 @@ native_activation() {
   return 0
 }
 
+# Compiled Rust hov-search binary (issue #1356): when this checkout is the live
+# hov-stack checkout and ~/.local/bin/hov-search is already installed, refresh it
+# idempotently (`--if-stale --best-effort`) right after freshening so merged
+# tools/hov-search changes never leave the live binary stale.
+hov_search_activation() {
+  local repo=$1 cfg hs_bin out rc summary
+  [ "${WT_DONE_SKIP_HOV_SEARCH:-0}" = 1 ] && return 0
+  cfg=${CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
+  [ -f "$repo/scripts/install-hov-search.sh" ] && [ -f "$repo/tools/hov-search/Cargo.toml" ] || return 0
+  [ "$(readlink -f "$cfg/hooks" 2>/dev/null)" = "$(readlink -f "$repo/hooks" 2>/dev/null)" ] || return 0
+  hs_bin=${HOV_SEARCH_BIN:-$HOME/.local/bin/hov-search}
+  if [ ! -x "$hs_bin" ] && [ "${HOV_SEARCH_AUTO_BUILD:-0}" != 1 ]; then
+    return 0
+  fi
+  local budget=${WT_DONE_HOV_SEARCH_TIMEOUT:-600}
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "      would: timeout --kill-after=5 $budget bash '$repo/scripts/install-hov-search.sh' --if-stale --best-effort --bin '$hs_bin'"
+    return 0
+  fi
+  out=$(timeout --kill-after=5 "$budget" \
+    bash "$repo/scripts/install-hov-search.sh" --if-stale --best-effort --bin "$hs_bin" 2>&1 < /dev/null); rc=$?
+  summary=${out//$'\n'/; }
+  if [ "$rc" != 0 ]; then
+    echo "      !! activation: hov-search rebuild failed (rc=$rc; 124 means timeout): ${summary:-see install-hov-search.sh}"
+  elif [[ $out == *'hov-search: skipped ('* ]]; then
+    echo "      !! activation: $summary"
+  else
+    echo "      activation: hov-search (${summary:-ok})"
+  fi
+  return 0
+}
+
 # What a current checkout deploys beyond its own files, in this order. Each step
 # prints its own activation line and never fails the closeout.
 deploy_activation() {
   settings_activation "$1"
   skills_activation "$1"
   native_activation "$1"
+  hov_search_activation "$1"
 }
 
 activate_checkout() {

@@ -2543,6 +2543,15 @@ if [ "$update" = 1 ]; then
   fi
   update_programs
   update_uv_tools
+  if [ -x "$HOME/.local/bin/hov-search" ] && [ -f "$HOV_STACK/scripts/install-hov-search.sh" ]; then
+    _hs_out=$(bash "$HOV_STACK/scripts/install-hov-search.sh" --if-stale --best-effort 2>&1) || _hs_rc=$?
+    if [ "${_hs_rc:-0}" -eq 0 ]; then
+      urow hov-search ok "$_hs_out"
+    else
+      urow hov-search warning "rebuild failed (exit ${_hs_rc}): ${_hs_out}"
+    fi
+    unset _hs_rc _hs_out
+  fi
   # jsm's skills are the user's paid account: setup names the command and leaves it to them.
   if command -v jsm >/dev/null 2>&1; then
     echo "hov-stack: jsm's skills are not updated here. To update them, run: jsm upgrade"

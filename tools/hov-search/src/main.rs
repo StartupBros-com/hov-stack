@@ -151,7 +151,7 @@ struct SearchArgs {
     #[arg(long)]
     rrf_k: Option<f64>,
 
-    /// Override semantic RRF weight relative to lexical 1.0 (default: 0.50 or $HOV_SEM_WEIGHT)
+    /// Override semantic RRF weight relative to lexical 1.0 (default: 0.35 or $HOV_SEM_WEIGHT)
     #[arg(long)]
     sem_weight: Option<f64>,
 

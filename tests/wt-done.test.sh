@@ -1447,6 +1447,41 @@ out=$(WT_DONE_SKIP_NATIVE=1 runordinary)
 hasnot 'native opt-out skips the build' "$out" 'activation: native'
 unset CLAUDE_HOME SETTINGS_CALLS
 
+# Compiled Rust hov-search refresh mirrors native_activation: optional unless already installed,
+# skipped compiler or timeout warns without failing closeout.
+settingsfix hov-search-refresh
+mkdir -p "$C/scripts" "$C/tools/hov-search" "$TMP/hov-search-refresh/bin"
+: >"$C/tools/hov-search/Cargo.toml"
+HS_BIN="$TMP/hov-search-refresh/bin/hov-search"
+printf '#!/bin/sh\nexit 0\n' >"$HS_BIN"
+chmod +x "$HS_BIN"
+cat >"$C/scripts/install-hov-search.sh" <<'HS_FIXTURE'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${HS_TEST:-ok}" in
+  slow) sleep 5 ;;
+  skip) echo 'hov-search: skipped (cargo not on PATH)' ;;
+  *) echo "hov-search: up-to-date ($*)" ;;
+esac
+HS_FIXTURE
+chmod +x "$C/scripts/install-hov-search.sh"
+unset WT_DONE_SKIP_HOV_SEARCH WT_DONE_HOV_SEARCH_TIMEOUT HOV_SEARCH_AUTO_BUILD
+out=$(HOV_SEARCH_BIN="$HS_BIN" runordinary)
+has 'hov-search activation reports up-to-date' "$out" 'activation: hov-search (hov-search: up-to-date'
+out=$(HOV_SEARCH_BIN="$HS_BIN" HS_TEST=skip runordinary); rc=$?
+chk 'missing cargo never fails closeout' 0 "$rc"
+has 'missing cargo warns instead of claiming success' "$out" '!! activation: hov-search: skipped (cargo not on PATH)'
+out=$(HOV_SEARCH_BIN="$HS_BIN" WT_DONE_HOV_SEARCH_TIMEOUT=0.2 HS_TEST=slow runordinary); rc=$?
+chk 'hov-search timeout never fails closeout' 0 "$rc"
+has 'hov-search timeout honors the override' "$out" '!! activation: hov-search rebuild failed (rc=124;'
+out=$(cd "$W" && HOV_SEARCH_BIN="$HS_BIN" DRY_RUN=1 bash "$ORDINARY_SCRIPT" 2>&1)
+has 'hov-search preview reports the full rebuild budget' "$out" 'timeout --kill-after=5 600 bash'
+out=$(HOV_SEARCH_BIN="$HS_BIN" WT_DONE_SKIP_HOV_SEARCH=1 runordinary)
+hasnot 'hov-search opt-out skips the build' "$out" 'activation: hov-search'
+out=$(HOV_SEARCH_BIN="$TMP/hov-search-refresh/bin/missing-hov-search" runordinary)
+hasnot 'uninstalled hov-search skips without building' "$out" 'activation: hov-search'
+unset CLAUDE_HOME SETTINGS_CALLS HS_BIN
+
 # --- 53b. skills activation: once the merge is current in a checkout that holds a
 #          skills-localize input, the installed copy's `apply` runs; any other
 #          checkout gets nothing. Until 2026-11-14 nothing on the merge path ran it,

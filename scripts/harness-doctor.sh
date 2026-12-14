@@ -2901,6 +2901,17 @@ else
       ok "hov-search healthy (${_hs_summary})"
     fi
   fi
+  _hs_installer=${_nat_repo:+$_nat_repo/scripts/install-hov-search.sh}
+  if [ -n "$_hs_installer" ] && [ -f "$_hs_installer" ] && [ -f "$_nat_repo/tools/hov-search/Cargo.toml" ]; then
+    _hs_bin=$(command -v hov-search)
+    _hs_chk=$(bash "$_hs_installer" --check --bin "$_hs_bin" 2>&1 || true)
+    case "$_hs_chk" in
+      'hov-search: OK '*) ;;
+      *)
+        warn "${_hs_chk:-hov-search binary stale} (rebuild: bash $_hs_installer --if-stale)"
+        ;;
+    esac
+  fi
 fi
 
 echo
