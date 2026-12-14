@@ -56,17 +56,24 @@ fi
 [ "${TEST_JOURNAL_RC:-0}" -eq 0 ] || exit "$TEST_JOURNAL_RC"
 if [ -n "${TEST_JOURNAL_FILE:-}" ]; then
   entries=$(cat "$TEST_JOURNAL_FILE")
-  lines=20 format=cat fields="" since=""
+  lines=20 format=cat fields="" since="" matches=()
   while [ "$#" -gt 0 ]; do
     case $1 in
       -n) lines=$2; shift ;;
       -o) format=$2; shift ;;
       --since) since=${2#@}; shift ;;
       --output-fields=*) fields=${1#--output-fields=} ;;
-      *=*) entries=$(printf '%s\n' "$entries" | jq -c --arg k "${1%%=*}" --arg v "${1#*=}" 'select(.[$k] == $v)') ;;
+      *=*) matches+=("$1") ;;
     esac
     shift
   done
+  # FIELD=VALUE matches as journalctl applies them: the same field given twice
+  # is an OR, different fields are an AND.
+  if [ "${#matches[@]}" -gt 0 ]; then
+    entries=$(printf '%s\n' "$entries" | jq -c --args '
+      (reduce ($ARGS.positional[] | capture("^(?<k>[^=]+)=(?<v>.*)$")) as $p ({}; .[$p.k] += [$p.v])) as $m
+      | select(. as $e | $m | to_entries | all(.key as $k | .value | any(. == $e[$k])))' "${matches[@]}")
+  fi
   # --since @EPOCH keeps entries at or after it, by their microsecond timestamp.
   if [ -n "$since" ]; then
     entries=$(printf '%s\n' "$entries" | jq -c --argjson s "$since" \
@@ -633,16 +640,38 @@ grep -q 'cannot tell from the journal' "$TMP/serr" && ok "11d: the unreadable jo
 # 11e. PLANTED NEGATIVE: a journal that does not show THIS failure is not
 # trusted to prove "no success since" either (journald may be behind, or the
 # disk full): the only failure record predates the page, so it pages.
-streak_case 7200 F:-9000
+: >"$TMP/jargs"
+( export TEST_JARGS="$TMP/jargs"; streak_case 7200 F:-9000 )
 [ "$(pages)" -eq 2 ] && ok "11e: a journal missing the current failure pages" \
   || bad "11e: suppressed on a journal that could not see the failure (pages: $(pages))"
+# The streak reads are the ones with --since. A read that worked but did not
+# show the failure is retried once, never more (the 60 s unit budget).
+[ "$(grep -c -e '--since' "$TMP/jargs")" -eq 2 ] && ok "11e: a read without the failure is retried exactly once" \
+  || bad "11e: streak reads were not 2: $(grep -c -e '--since' "$TMP/jargs")"
 
-# 11f. a hung journal is bounded and pages.
+# 11f. a hung journal is bounded, pages, and is read only once: the unit's
+# TimeoutStartSec is 60 s, and three hung reads plus the tail read and the
+# send's 15 s would not fit in it.
 reset
 run backup-harness.service >/dev/null 2>&1
 plant_stamps "$((now_s - 7200))" || bad "11f: no stamp"
-( export TEST_JOURNAL_HANG=1 UNIT_ALERT_JOURNAL_TIMEOUT=1 UNIT_ALERT_JOURNAL_LINES=1; run backup-harness.service >/dev/null 2>&1 ) || true
+: >"$TMP/jargs"
+( export TEST_JOURNAL_HANG=1 UNIT_ALERT_JOURNAL_TIMEOUT=1 UNIT_ALERT_JOURNAL_LINES=1 TEST_JARGS="$TMP/jargs"; run backup-harness.service >/dev/null 2>&1 ) || true
 [ "$(pages)" -eq 2 ] && ok "11f: a hung journal does not suppress the page" || bad "11f: a hung journal suppressed the page"
+[ "$(grep -c -e '--since' "$TMP/jargs")" -eq 1 ] && ok "11f: a hung streak read is not retried" \
+  || bad "11f: a hung journal was read $(grep -c -e '--since' "$TMP/jargs") times by the streak rule"
+
+# 11k. a read whose output is not the journal's JSON pages without a retry.
+reset
+run backup-harness.service >/dev/null 2>&1
+plant_stamps "$((now_s - 7200))" || bad "11k: no stamp"
+: >"$TMP/jargs"
+( export TEST_JARGS="$TMP/jargs"; run backup-harness.service >/dev/null 2>"$TMP/serr" ) || true
+[ "$(pages)" -eq 2 ] && grep -q 'cannot tell from the journal' "$TMP/serr" \
+  && ok "11k: unparseable journal output pages and says why" \
+  || bad "11k: unparseable journal output suppressed or went unexplained: $(cat "$TMP/serr")"
+[ "$(grep -c -e '--since' "$TMP/jargs")" -eq 1 ] && ok "11k: unparseable output is not retried" \
+  || bad "11k: unparseable output was read $(grep -c -e '--since' "$TMP/jargs") times"
 
 # 11g. UNIT_ALERT_REPEAT=0 turns the rule off: the cooldown alone decides.
 reset
