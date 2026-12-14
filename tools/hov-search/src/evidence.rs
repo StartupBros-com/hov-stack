@@ -2,7 +2,7 @@
 //! transcript block parsers (Claude, Codex, Pi, Factory, Antigravity), and query-centered
 //! excerpt cutting.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -718,6 +718,49 @@ fn best_window(occ: &[(usize, usize, usize)], width: usize, nwords: usize) -> (u
     best
 }
 
+fn format_excerpt_slice(slice: &str, has_prefix: bool, has_suffix: bool) -> String {
+    let mut out = String::with_capacity(slice.len() + 8);
+    if has_prefix {
+        out.push_str("... ");
+    }
+    let mut first = true;
+    for part in slice.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        out.push_str(part);
+        first = false;
+    }
+    if has_suffix {
+        out.push_str(" ...");
+    }
+    out
+}
+
+fn cut_ascii(text: &str, mut lo: usize, mut hi: usize, keep_from: usize, keep_to: usize) -> String {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    if lo > 0 && !(bytes[lo - 1] as char).is_whitespace() {
+        let end = keep_from.min(lo + SLACK).min(n);
+        for (at, &b) in bytes.iter().enumerate().take(end).skip(lo) {
+            if (b as char).is_whitespace() {
+                lo = at + 1;
+                break;
+            }
+        }
+    }
+    if hi < n && !(bytes[hi] as char).is_whitespace() {
+        let start = keep_to.max(hi.saturating_sub(SLACK));
+        for at in (start..hi).rev() {
+            if (bytes[at] as char).is_whitespace() {
+                hi = at;
+                break;
+            }
+        }
+    }
+    format_excerpt_slice(&text[lo..hi], lo > 0, hi < n)
+}
+
 fn cut_chars(chars: &[char], mut lo: usize, mut hi: usize, keep_from: usize, keep_to: usize) -> String {
     let n = chars.len();
     if lo > 0 && !chars[lo - 1].is_whitespace() {
@@ -739,15 +782,112 @@ fn cut_chars(chars: &[char], mut lo: usize, mut hi: usize, keep_from: usize, kee
         }
     }
     let slice: String = chars[lo..hi].iter().collect();
-    let body = slice.split_whitespace().collect::<Vec<_>>().join(" ");
-    let prefix = if lo > 0 { "... " } else { "" };
-    let suffix = if hi < n { " ..." } else { "" };
-    format!("{prefix}{body}{suffix}")
+    format_excerpt_slice(&slice, lo > 0, hi < n)
+}
+
+fn match_token_against_words(
+    tok_raw: &str,
+    tok_is_ascii: bool,
+    words: &[String],
+    has_wildcard: &[bool],
+    scratch: &mut String,
+) -> Option<usize> {
+    let mut lower_ready = false;
+    for (wi, pat) in words.iter().enumerate() {
+        let matched = if has_wildcard[wi] {
+            if !lower_ready {
+                scratch.clear();
+                if tok_is_ascii {
+                    scratch.push_str(tok_raw);
+                    scratch.make_ascii_lowercase();
+                } else {
+                    for c in tok_raw.chars() {
+                        for lc in c.to_lowercase() {
+                            scratch.push(lc);
+                        }
+                    }
+                }
+                lower_ready = true;
+            }
+            crate::query_parser::glob_matches(pat, scratch)
+        } else if tok_is_ascii && pat.is_ascii() {
+            tok_raw.len() == pat.len() && tok_raw.eq_ignore_ascii_case(pat)
+        } else {
+            if !lower_ready {
+                scratch.clear();
+                for c in tok_raw.chars() {
+                    for lc in c.to_lowercase() {
+                        scratch.push(lc);
+                    }
+                }
+                lower_ready = true;
+            }
+            scratch.as_str() == pat.as_str()
+        };
+        if matched {
+            return Some(wi);
+        }
+    }
+    None
 }
 
 /// Cut up to `width` characters around the densest window of distinct query words.
 /// Input `text` should already be redacted.
 pub fn excerpt(text: &str, words: &[String], width: usize) -> (String, usize) {
+    if text.is_empty() {
+        return (String::new(), 0);
+    }
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        if words.is_empty() {
+            return (cut_ascii(text, 0, n.min(width), 0, 0), 0);
+        }
+        let has_wildcard: Vec<bool> = words.iter().map(|w| w.contains('*')).collect();
+        let mut occ: Vec<(usize, usize, usize)> = Vec::new();
+        let mut found_mask = 0u64;
+        let mut found_extra: Vec<usize> = Vec::new();
+        let mut scratch = String::new();
+        let mut i = 0usize;
+        while i < n {
+            if bytes[i].is_ascii_alphanumeric() {
+                let st = i;
+                i += 1;
+                while i < n && bytes[i].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+                if let Some(wi) =
+                    match_token_against_words(&text[st..i], true, words, &has_wildcard, &mut scratch)
+                {
+                    occ.push((st, i, wi));
+                    if wi < 64 {
+                        found_mask |= 1u64 << wi;
+                    } else if !found_extra.contains(&wi) {
+                        found_extra.push(wi);
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if occ.is_empty() {
+            return (cut_ascii(text, 0, n.min(width), 0, 0), 0);
+        }
+        let (distinct, mut left, mut right) = best_window(&occ, width, words.len());
+        if distinct == 0 {
+            left = 0;
+            right = 1;
+        }
+        let start = occ[left].0;
+        let end = occ[right - 1].1.min(start + width);
+        let span = end.saturating_sub(start);
+        let lo = start.saturating_sub((width.saturating_sub(span)) / 2);
+        let hi = n.min(lo + width);
+        let lo = hi.saturating_sub(width);
+        let found_count = found_mask.count_ones() as usize + found_extra.len();
+        return (cut_ascii(text, lo, hi, start, end), found_count);
+    }
+
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() {
         return (String::new(), 0);
@@ -756,29 +896,35 @@ pub fn excerpt(text: &str, words: &[String], width: usize) -> (String, usize) {
         return (cut_chars(&chars, 0, chars.len().min(width), 0, 0), 0);
     }
 
-    // Tokenize text into (char_start, char_end, lower_token) and match against `words`
-    // (supporting `*` wildcards identically to session-search-evidence.py).
+    let has_wildcard: Vec<bool> = words.iter().map(|w| w.contains('*')).collect();
     let mut occ: Vec<(usize, usize, usize)> = Vec::new();
-    let mut found_words: HashSet<usize> = HashSet::new();
+    let mut found_mask = 0u64;
+    let mut found_extra: Vec<usize> = Vec::new();
+    let mut tok_buf = String::new();
+    let mut scratch = String::new();
     let mut i = 0usize;
     let n = chars.len();
     while i < n {
         if chars[i].is_alphanumeric() {
             let st = i;
+            tok_buf.clear();
+            let mut is_ascii = true;
             while i < n && chars[i].is_alphanumeric() {
+                let c = chars[i];
+                if !c.is_ascii() {
+                    is_ascii = false;
+                }
+                tok_buf.push(c);
                 i += 1;
             }
-            let tok: String = chars[st..i].iter().collect::<String>().to_lowercase();
-            for (wi, pat) in words.iter().enumerate() {
-                let matched = if pat.contains('*') {
-                    crate::query_parser::glob_matches(pat, &tok)
-                } else {
-                    tok == *pat
-                };
-                if matched {
-                    occ.push((st, i, wi));
-                    found_words.insert(wi);
-                    break;
+            if let Some(wi) =
+                match_token_against_words(&tok_buf, is_ascii, words, &has_wildcard, &mut scratch)
+            {
+                occ.push((st, i, wi));
+                if wi < 64 {
+                    found_mask |= 1u64 << wi;
+                } else if !found_extra.contains(&wi) {
+                    found_extra.push(wi);
                 }
             }
         } else {
@@ -800,7 +946,8 @@ pub fn excerpt(text: &str, words: &[String], width: usize) -> (String, usize) {
     let lo = start.saturating_sub((width.saturating_sub(span)) / 2);
     let hi = chars.len().min(lo + width);
     let lo = hi.saturating_sub(width);
-    (cut_chars(&chars, lo, hi, start, end), found_words.len())
+    let found_count = found_mask.count_ones() as usize + found_extra.len();
+    (cut_chars(&chars, lo, hi, start, end), found_count)
 }
 
 #[cfg(test)]
@@ -820,6 +967,17 @@ mod tests {
         assert!(cut.contains("stripe webhook signature"));
         assert!(cut.starts_with("... "));
         assert!(cut.ends_with(" ..."));
+
+        // Non-ASCII + wildcard + mixed case parity check.
+        let unicode_text = format!(
+            "{} café Stripe_V2   WebHook\t\nSIGNATURES naïve {}",
+            "word ".repeat(30),
+            "end ".repeat(30)
+        );
+        let uwords = query_words("stripe* webhook sign*", true);
+        let (ucut, ucnt) = excerpt(&unicode_text, &uwords, 80);
+        assert_eq!(ucnt, 3);
+        assert!(ucut.contains("Stripe_V2 WebHook SIGNATURES"));
     }
 
     #[test]

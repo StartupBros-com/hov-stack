@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use flate2::read::ZlibDecoder;
 use regex::Regex;
 use rusqlite::Connection;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 
 use crate::redact::redact;
@@ -127,58 +128,178 @@ pub fn card_status(conn: &Connection) -> CardStatus {
     }
 }
 
-fn decompress_zlib(blob: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+fn decompress_zlib_into(blob: &[u8], max_bytes: usize, out: &mut Vec<u8>) -> bool {
+    out.clear();
     let mut dec = ZlibDecoder::new(blob);
-    let mut out = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
         match dec.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => return true,
             Ok(n) => {
                 if out.len() + n > max_bytes {
-                    return None;
+                    return false;
                 }
                 out.extend_from_slice(&buf[..n]);
             }
-            Err(_) => return None,
+            Err(_) => return false,
         }
     }
-    Some(out)
+}
+
+fn decompress_zlib(blob: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if decompress_zlib_into(blob, max_bytes, &mut out) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation streaming deserializer over `analyzed` JSON blobs (`{field: {token: count}}`).
+/// Sums per-field token lengths and extracts counts only for query terms, avoiding allocating
+/// thousands of `HashMap`/`String` entries per candidate card.
+struct AnalyzedFieldSeed<'a> {
+    terms: &'a [String],
+    max_term_len: usize,
+    total_len: &'a mut i64,
+    term_counts: &'a mut [i64],
+}
+
+impl<'de> DeserializeSeed<'de> for AnalyzedFieldSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct FieldMapVisitor<'a> {
+            terms: &'a [String],
+            max_term_len: usize,
+            total_len: &'a mut i64,
+            term_counts: &'a mut [i64],
+        }
+
+        impl<'de> Visitor<'de> for FieldMapVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("token count map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    let cnt: i64 = map.next_value()?;
+                    *self.total_len += cnt;
+                    if key.len() <= self.max_term_len {
+                        let k = key.as_ref();
+                        for (ti, term) in self.terms.iter().enumerate() {
+                            if term.as_str() == k {
+                                self.term_counts[ti] = cnt;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_map(FieldMapVisitor {
+            terms: self.terms,
+            max_term_len: self.max_term_len,
+            total_len: self.total_len,
+            term_counts: self.term_counts,
+        })
+    }
+}
+
+struct AnalyzedDocSeed<'a> {
+    terms: &'a [String],
+    max_term_len: usize,
+    lengths: &'a mut [i64; 6],
+    /// Flattened `[field_idx * terms.len() + term_idx]` counts.
+    counts: &'a mut [i64],
+}
+
+impl<'de> DeserializeSeed<'de> for AnalyzedDocSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct DocMapVisitor<'a> {
+            terms: &'a [String],
+            max_term_len: usize,
+            lengths: &'a mut [i64; 6],
+            counts: &'a mut [i64],
+        }
+
+        impl<'de> Visitor<'de> for DocMapVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("analyzed fields map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let n_terms = self.terms.len();
+                while let Some(fname) = map.next_key::<Cow<'de, str>>()? {
+                    if let Some(fi) = FIELDS.iter().position(|&f| f == fname.as_ref()) {
+                        let start = fi * n_terms;
+                        map.next_value_seed(AnalyzedFieldSeed {
+                            terms: self.terms,
+                            max_term_len: self.max_term_len,
+                            total_len: &mut self.lengths[fi],
+                            term_counts: &mut self.counts[start..start + n_terms],
+                        })?;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_map(DocMapVisitor {
+            terms: self.terms,
+            max_term_len: self.max_term_len,
+            lengths: self.lengths,
+            counts: self.counts,
+        })
+    }
 }
 
 fn score_analyzed_blob(
     analyzed_blob: &[u8],
     terms: &[String],
+    max_term_len: usize,
     idfs: &[f64],
     averages: &[f64; 6],
+    scratch: &mut Vec<u8>,
+    counts: &mut Vec<i64>,
 ) -> f64 {
-    let Some(analyzed_raw) = decompress_zlib(analyzed_blob, 2 * 1024 * 1024) else {
+    if !decompress_zlib_into(analyzed_blob, 2 * 1024 * 1024, scratch) {
         return 0.0;
-    };
-    let Ok(fields_map) =
-        serde_json::from_slice::<HashMap<Cow<'_, str>, HashMap<Cow<'_, str>, i64>>>(&analyzed_raw)
-    else {
-        return 0.0;
-    };
+    }
+    let n_terms = terms.len();
+    let mut lengths = [0i64; 6];
+    counts.clear();
+    counts.resize(6 * n_terms, 0);
 
-    let mut lengths = [0.0f64; 6];
-    for (i, fname) in FIELDS.iter().enumerate() {
-        if let Some(m) = fields_map.get(*fname) {
-            lengths[i] = m.values().sum::<i64>() as f64;
-        }
+    let mut de = serde_json::Deserializer::from_slice(scratch);
+    let seed = AnalyzedDocSeed {
+        terms,
+        max_term_len,
+        lengths: &mut lengths,
+        counts: counts.as_mut_slice(),
+    };
+    if seed.deserialize(&mut de).is_err() || de.end().is_err() {
+        return 0.0;
     }
 
     let mut total_score = 0.0f64;
-    for (t_idx, term) in terms.iter().enumerate() {
+    for t_idx in 0..n_terms {
         let mut tf = 0.0f64;
-        for (i, fname) in FIELDS.iter().enumerate() {
-            if let Some(m) = fields_map.get(*fname) {
-                if let Some(&cnt) = m.get(term.as_str()) {
-                    if cnt > 0 {
-                        tf += WEIGHTS[i] * (cnt as f64)
-                            / (0.25 + 0.75 * lengths[i] / averages[i]);
-                    }
-                }
+        for i in 0..6 {
+            let cnt = counts[i * n_terms + t_idx];
+            if cnt > 0 {
+                tf += WEIGHTS[i] * (cnt as f64)
+                    / (0.25 + 0.75 * (lengths[i] as f64) / averages[i]);
             }
         }
         if tf > 0.0 {
@@ -258,6 +379,7 @@ pub fn score_cards(
         }
     }
 
+    let max_term_len = terms.iter().map(|t| t.len()).max().unwrap_or(0);
     let n_blobs = raw_blobs.len();
     let threads = std::thread::available_parallelism()
         .map(|p| p.get())
@@ -266,9 +388,24 @@ pub fn score_cards(
         .min(n_blobs.div_ceil(16).max(1));
 
     let computed: Vec<(&str, f64)> = if threads <= 1 || n_blobs < 16 {
+        let mut scratch = Vec::with_capacity(64 * 1024);
+        let mut counts = Vec::with_capacity(6 * terms.len());
         raw_blobs
             .iter()
-            .map(|(f, blob)| (f.as_str(), score_analyzed_blob(blob, &terms, &idfs, &averages)))
+            .map(|(f, blob)| {
+                (
+                    f.as_str(),
+                    score_analyzed_blob(
+                        blob,
+                        &terms,
+                        max_term_len,
+                        &idfs,
+                        &averages,
+                        &mut scratch,
+                        &mut counts,
+                    ),
+                )
+            })
             .collect()
     } else {
         let chunk_size = n_blobs.div_ceil(threads);
@@ -279,12 +416,22 @@ pub fn score_cards(
                 let idfs_ref = &idfs;
                 let avg_ref = &averages;
                 handles.push(s.spawn(move || {
+                    let mut scratch = Vec::with_capacity(64 * 1024);
+                    let mut counts = Vec::with_capacity(6 * terms_ref.len());
                     slice
                         .iter()
                         .map(|(f, blob)| {
                             (
                                 f.as_str(),
-                                score_analyzed_blob(blob, terms_ref, idfs_ref, avg_ref),
+                                score_analyzed_blob(
+                                    blob,
+                                    terms_ref,
+                                    max_term_len,
+                                    idfs_ref,
+                                    avg_ref,
+                                    &mut scratch,
+                                    &mut counts,
+                                ),
                             )
                         })
                         .collect::<Vec<_>>()
@@ -659,5 +806,42 @@ mod tests {
         let tie = fuse_indices(3, &[0.1, 0.2, 5.0]);
         assert_eq!(tie[0], 0);
         assert_eq!(tie[1], 2);
+    }
+
+    #[test]
+    fn streaming_score_analyzed_blob_matches_bm25f_reference() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let doc = serde_json::json!({
+            "title": {"stripe": 2, "webhook": 1},
+            "first_user": {"stripe": 1, "other": 9},
+            "users": {"retry": 3},
+            "assistant": {"webhook": 4, "token": 10},
+            "last_assistant": {"done": 2},
+            "tool": {"stripe": 5, "curl": 15},
+            "ignored_extra_field": {"stripe": 99}
+        });
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(doc.to_string().as_bytes()).unwrap();
+        let blob = enc.finish().unwrap();
+
+        let terms = vec!["stripe".to_string(), "webhook".to_string(), "missing".to_string()];
+        let idfs = vec![1.5f64, 2.2f64, 3.0f64];
+        let avgs = [4.0, 10.0, 5.0, 20.0, 4.0, 25.0];
+        let mut scratch = Vec::new();
+        let mut counts = Vec::new();
+        let got = score_analyzed_blob(&blob, &terms, 7, &idfs, &avgs, &mut scratch, &mut counts);
+
+        let lens = [3.0, 10.0, 3.0, 14.0, 2.0, 20.0];
+        let tf_stripe = WEIGHTS[0] * 2.0 / (0.25 + 0.75 * lens[0] / avgs[0])
+            + WEIGHTS[1] * 1.0 / (0.25 + 0.75 * lens[1] / avgs[1])
+            + WEIGHTS[5] * 5.0 / (0.25 + 0.75 * lens[5] / avgs[5]);
+        let tf_webhook = WEIGHTS[0] * 1.0 / (0.25 + 0.75 * lens[0] / avgs[0])
+            + WEIGHTS[3] * 4.0 / (0.25 + 0.75 * lens[3] / avgs[3]);
+        let expected = idfs[0] * tf_stripe / (1.2 + tf_stripe)
+            + idfs[1] * tf_webhook / (1.2 + tf_webhook);
+        assert!((got - expected).abs() < 1e-12, "got={got} expected={expected}");
     }
 }
