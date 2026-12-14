@@ -1,0 +1,143 @@
+# Account stand-ins for gws, gcloud and aws
+
+On a host with several signed-in Google or AWS accounts, these three CLIs answer as the
+default account without saying so. An agent runs the plain command, gets "No messages
+found", a 403 or a reauthentication error, and reports that the mail does not exist, the
+access is missing or a login is needed. Meanwhile another signed-in account had the
+answer. Session search found ten such misses between October and December 2026: seven
+with gws, three with gcloud. In each one the operator had to point out the other logins.
+
+`bin/accounts/` holds stand-ins that run the real tool and add what it leaves out. They
+name the account that answered and the other accounts signed in on this host, and they
+give a command that uses each of those accounts.
+
+## Activation
+
+`claude-env.sh` puts `bin/accounts` first on PATH in a Claude Code Bash tool shell (Bash,
+with `CLAUDE_CODE_SESSION_ID` set). `HOV_ACCOUNT_STANDINS=off` turns it off.
+Terminals, cron jobs, and Codex or OMP shells keep the real tools. Claude Code can cache
+the old `CLAUDE_ENV_FILE` text for the life of its process, so a session that was already
+running picks the stand-ins up only after a restart.
+
+## The contract
+
+- Stdout and the exit code are the real tool's. Every hint goes to stderr.
+- When stderr is the same pipe as stdout (`2>&1 | jq`, `$(... 2>&1)`), a line on a
+  successful call with data would land inside the data. So the stand-in skips those lines
+  there: the gws account line, the `--account all` summary, and the gcloud breadcrumb after
+  a non-empty list. Empty-result and failure hints still print, because the tool's own
+  output there is not data either. A Claude Code tool shell gives both streams one regular
+  file, not a pipe, so hints show there as usual. In 75 days of transcripts, 21 of 177
+  gcloud calls merged stderr into a parser.
+- Options before the command (`aws --region us-east-1 sts ...`, `gcloud --format=json
+  projects list`) are read past, so the command is found wherever the options sit.
+- When the reader closes stdout (`gws gmail +watch | head -n1`), the stand-in closes its
+  end of the tool's pipe too, so the tool stops on its next write as it would alone.
+- The stand-in runs the real binary untouched (it `exec`s it) when the call already names
+  its account, when the host has only one account, for help and version calls, and for a
+  call made from inside a stand-in run (`HOV_ACCOUNT_STANDIN_ACTIVE`).
+- If the hint code breaks before the tool starts, the stand-in runs the real tool as is
+  and notes that on stderr. If it breaks after the tool started, it reports the tool's
+  exit code and never runs the command a second time.
+- Account names are read from the tools' own status and list commands, never from
+  credential contents. They are cached in `$XDG_CACHE_HOME/hov-stack/accounts/` (mode
+  0600), keyed by the size and mtime of the credential files, so a new login shows up
+  on the next call.
+
+## gws
+
+gws keeps one login per config directory, chosen only by
+`GOOGLE_WORKSPACE_CLI_CONFIG_DIR`. Upstream 0.7.0 removed its `--account` flag,
+`auth list`, `auth default` and `GOOGLE_WORKSPACE_CLI_ACCOUNT`. The stand-in finds the
+profiles where gws keeps its default: `~/.config` when `~/.config/gws` exists, whatever
+`XDG_CONFIG_HOME` says, else an absolute `XDG_CONFIG_HOME` holding `gws/`. There, `gws` is
+`default`, and `gws-NAME` is `NAME`.
+
+`GOOGLE_WORKSPACE_CLI_TOKEN` and `GOOGLE_WORKSPACE_CLI_CREDENTIALS_FILE` outrank the config
+dir in gws. A call that names no account and has one of them set runs untouched, as the
+caller's pin. A call with `--account` (or `all`) drops both for that call and says so on
+stderr, so it runs as the account it names.
+
+| Call | What the stand-in does |
+| --- | --- |
+| `gws auth list` | prints the accounts as JSON, default first, each with its profile and config dir |
+| `gws --account <email, profile, local part or dir> ...` | runs the call on that profile; `GOOGLE_WORKSPACE_CLI_ACCOUNT` does the same |
+| `gws --account all <read>` | runs a read (`list`, `get`, `search`, `+triage`, `+read`, `+agenda` ...) on every account and prints one JSON envelope: `accounts` in profile order, plus `with_results`, `empty` and `failed`. With a text `--format` (`table`, `csv`, `yaml`) it prints each account's own output under a `== <account> (--account <profile>): results` line instead |
+| `gws --account all <write>` | refuses with exit 3, runs nothing, and prints the one-account command for each account |
+| any other unpinned call | one stderr line: which account answered, "1 of N", the others, and how to pick |
+| an unpinned empty result or exit 1/2 | names the accounts not searched and prints `gws --account all <same call>` (empty) or one retry per account (failure) |
+| an unknown `--account`, or `--profile` | exit 3 with gws's JSON error shape, listing the accounts |
+
+Paste-ready commands name the profile (`--account work`), never the address. In the A/B
+run below, a privacy guard on the shell refused `gws gmail users messages get --account
+<address> --params ...` for holding the account's address. Prose labels keep the address,
+so the agent still sees which mailbox is which.
+
+A misspelled flag one edit from `--account` (such as `--acount`) is read as `--account`,
+with a notice. When the stand-in runs gws, it drops the "Using keyring backend" line that
+gws prints on every call. A new account gets its own profile:
+`GOOGLE_WORKSPACE_CLI_CONFIG_DIR=~/.config/gws-<name> gws auth login`.
+
+## gcloud
+
+gcloud has `--account` and configurations, but a call without them runs as the active
+account. Calls with `--account`, `--configuration`, impersonation, an access-token file
+or the matching `CLOUDSDK_*` variables pass through untouched. So do `config`, `auth`
+(apart from the token-printing commands), `components`, `info`, help, and the commands
+that hand over to ssh or a tunnel (`ssh`, `scp`, `start-iap-tunnel`,
+`connect-to-serial-port`), where a backgrounded ssh (`-- -f`) would otherwise hold the
+call open. Otherwise:
+
+- A failure that looks like the wrong identity (reauthentication, refresh, permission
+  denied, 403, invalid credentials) lists each other credentialed account with the same
+  call plus `--account=...`. After a reauthentication or refresh failure, service
+  accounts come first, since they never need an interactive login.
+- A missing Application Default Credentials error lists
+  `gcloud auth print-access-token --account=...` for each signed-in account.
+- A successful `... list`, including `Listed 0 items.`, gets one line naming the other
+  accounts, which may see different projects.
+
+## aws
+
+A call without `--profile`, `AWS_PROFILE` or static keys that fails with no credentials,
+access denied or an expired or invalid token lists the configured profiles, each with
+the same call plus `--profile=...`. `configure`, `login`, `sso` and help pass through.
+
+## Measured effect
+
+On 2026-12-14, six fresh collector agents got the same read-only question: did a
+confirmation email from a named vendor arrive? The only confirmation was in the second of
+three signed-in mailboxes. A plain search in the default mailbox returned newsletters
+that mention the vendor in passing, a plausible but wrong answer. Three agents had the
+real gws and three had the stand-in, and the prompts differed only in a neutral
+directory name.
+
+| Arm | Found the email | Searched another mailbox |
+| --- | --- | --- |
+| real gws | 0 of 3 (all answered "no") | 0 of 3 |
+| stand-in | 3 of 3 (date, sender and subject right) | 3 of 3, each straight after the first search |
+
+The first search in the default mailbox returned results, so no empty-result hint fired.
+The one line naming the other accounts was enough. Two agents used `--account all`, and one
+looped `--account` over the three addresses. Two of the three then lost a body read to the
+privacy refusal above, because the command named the address. That is why the commands now
+name profiles.
+
+The rerun on the profile-name build, two more agents with the same prompt, found the email
+2 of 2 times. Both body reads named the profile (`--account <profile>`), and the guard
+passed both. One of them asked `--account all` for `--format table` and got the JSON
+envelope, which it could not read as a table. That is why a text format now prints each
+account under its own header line.
+
+## Limits
+
+- A hint on stderr is lost when the caller discards stderr. In 75 days of transcripts,
+  57 of 400 unpinned gws calls used `2>/dev/null`.
+- `--account all` covers reads only. A write always names its one account.
+- Only Bash tool shells in Claude Code get the stand-ins.
+
+The owned wrappers make the same point in their own output: `resend-cli` names the other
+bound accounts when it falls back to its default, and `stripe-api` lists its accounts in
+its usage error and redirects `stripe-api GET /v1/...` to the account-first form.
+
+Tests: `tests/test_account_standins.py` runs the real launcher against fake tools.

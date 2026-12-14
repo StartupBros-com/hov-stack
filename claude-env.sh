@@ -285,3 +285,20 @@ if [ -n "${BASH_VERSION-}" ] && [ -n "${CLAUDE_PID-}" ] &&
       ;;
   esac
 fi
+
+# Account stand-ins (harness/multi-account-standins.md): gws, gcloud and aws in a
+# tool shell name the other signed-in accounts. HOV_ACCOUNT_STANDINS=off skips them.
+if [ -n "${BASH_VERSION-}" ] && [ -n "${CLAUDE_CODE_SESSION_ID-}" ] &&
+    [ "${HOV_ACCOUNT_STANDINS-}" != off ]; then
+  case ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/bin/accounts in
+    *:*) ;;
+    /*)
+      if [ -x "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/bin/accounts/account-standin" ]; then
+        case :${PATH-}: in
+          *":${CLAUDE_CONFIG_DIR:-$HOME/.claude}/bin/accounts:"*) ;;
+          *) export PATH="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/bin/accounts${PATH:+:$PATH}" ;;
+        esac
+      fi
+      ;;
+  esac
+fi

@@ -686,6 +686,38 @@ def emit(payload):
     sys.stdout.flush()
 
 
+def stderr_joins_a_pipe():
+    """Whether stderr is the very pipe stdout writes to (`2>&1 | jq`), where a notice would
+    land inside the JSON a parser reads."""
+    try:
+        out, err = os.fstat(1), os.fstat(2)
+    except OSError:
+        return False
+    return (out.st_dev, out.st_ino) == (err.st_dev, err.st_ino) and stat.S_ISFIFO(out.st_mode)
+
+
+def default_account_notice(path):
+    """One stderr line when a call without --account falls back to the default while
+    other accounts are bound too, so an agent knows a second account exists before it
+    reports "not found". Metadata only: load_binding reads the file, never a credential."""
+    names, default = known_accounts(path)
+    others = []
+    for name in names:
+        if name == default:
+            continue
+        try:
+            load_binding(path, name)
+        except CliError:
+            continue
+        others.append(name)
+    if not others:
+        return None
+    return (
+        f"resend-cli: as account {default} (the default); also bound: {', '.join(sorted(others))}. "
+        "Pick one per call with --account <name>; resend-cli --where lists them.\n"
+    )
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
@@ -705,7 +737,12 @@ def main(argv=None):
         binary = check_vendor(vendor_prefix())
         credential = None
         if inv.kind != METADATA:
-            credential = resolve_credential(load_binding(bindings_path(), inv.account))
+            binding = load_binding(bindings_path(), inv.account)
+            notice = None if inv.account or stderr_joins_a_pipe() else default_account_notice(bindings_path())
+            if notice:
+                sys.stderr.write(notice)
+                sys.stderr.flush()
+            credential = resolve_credential(binding)
         env = child_env(credential)
         del credential
         exec_vendor(vendor_argv(binary, inv), env)
