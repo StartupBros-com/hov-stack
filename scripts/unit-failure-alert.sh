@@ -229,15 +229,26 @@ fi
 
 JOURNAL_TIMEOUT="${UNIT_ALERT_JOURNAL_TIMEOUT:-10}"
 
-# count_since <match>...: how many of this unit's manager records match since
-# the last page. Prints the count; returns non-zero when the journal could not
-# be read, so the caller pages. Only the catalog id is printed, never content.
-count_since() {
+# streak_counts: ONE bounded read of this unit's manager records since the last
+# page (journald ORs the two MESSAGE_ID matches). Prints "<successful runs>
+# <TAB> <failed runs>"; returns non-zero when the journal could not be read or
+# parsed, so the caller pages. Only the catalog id and job result are read,
+# never content.
+#
+# Time budget: the unit's TimeoutStartSec is 60 s and the notifier's curl takes
+# up to 15 s, so the streak rule makes at most two reads (the second only after
+# a read that worked but did not show this failure yet), and a read that fails
+# or hangs pages at once. Worst case before the send at the defaults: two reads
+# of JOURNAL_TIMEOUT+1 s, the 1 s pause and the 10 s tail read, about 33 s,
+# which leaves the send its 15 s inside the 60.
+streak_counts() {
   local out
-  out=$(group_timeout --kill-after=1 "$JOURNAL_TIMEOUT" journalctl --user "USER_UNIT=$UNIT" "$@" \
-    --since "@$last" -n 1000 -o cat --output-fields=MESSAGE_ID --no-pager 2>/dev/null) || return 1
-  printf '%s\n' "$out" | grep -cx '[0-9a-f]\{32\}'
-  return 0
+  out=$(group_timeout --kill-after=1 "$JOURNAL_TIMEOUT" journalctl --user "USER_UNIT=$UNIT" \
+    "MESSAGE_ID=$MSG_JOB_DONE" "MESSAGE_ID=$MSG_UNIT_FAILED" --since "@$last" -n 5000 \
+    -o json --output-fields=MESSAGE_ID,JOB_RESULT --no-pager 2>/dev/null) || return 1
+  printf '%s\n' "$out" | jq -sr --arg ok_id "$MSG_JOB_DONE" --arg failed_id "$MSG_UNIT_FAILED" '
+    [(map(select(.MESSAGE_ID == $ok_id and .JOB_RESULT == "done")) | length),
+     (map(select(.MESSAGE_ID == $failed_id)) | length)] | @tsv' 2>/dev/null
 }
 
 # The streak rule (#1339, header above the cooldown). It needs a previous page
@@ -246,15 +257,18 @@ count_since() {
 # the cooldown alone.
 STREAK_NOTE=""
 if [ "$REPEAT_SECONDS" -gt 0 ] && [ "$last" -gt 0 ] && [ "$JOURNAL_LINES" -ne 0 ]; then
-  ok_runs=$(count_since "MESSAGE_ID=$MSG_JOB_DONE" JOB_RESULT=done) || ok_runs=""
-  failed_runs=$(count_since "MESSAGE_ID=$MSG_UNIT_FAILED") || failed_runs=""
-  if [ "${failed_runs:-0}" -eq 0 ]; then
+  counts_re=$'^[0-9]+\t[0-9]+$'
+  counts=$(streak_counts) || counts=""
+  [[ "$counts" =~ $counts_re ]] || counts=""
+  if [ -n "$counts" ] && [ "${counts#*$'\t'}" -eq 0 ]; then
     # journald can still be ingesting the manager's record of this failure.
     sleep 1
-    failed_runs=$(count_since "MESSAGE_ID=$MSG_UNIT_FAILED") || failed_runs=""
+    counts=$(streak_counts) || counts=""
+    [[ "$counts" =~ $counts_re ]] || counts=""
   fi
+  ok_runs=${counts%%$'\t'*} failed_runs=${counts#*$'\t'}
   last_page=$(date -d "@$last" -Is 2>/dev/null) || last_page="epoch $last"
-  if [ -z "$ok_runs" ] || [ "${failed_runs:-0}" -eq 0 ]; then
+  if [ -z "$counts" ] || [ "$failed_runs" -eq 0 ]; then
     log "cannot tell from the journal whether $UNIT is in the failure streak paged at $last_page; paging"
   elif [ "$ok_runs" -gt 0 ]; then
     log "$UNIT succeeded $ok_runs time(s) since the page at $last_page; a new failure streak pages"
