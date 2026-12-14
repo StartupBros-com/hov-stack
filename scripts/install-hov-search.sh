@@ -162,36 +162,80 @@ if [ -z "$CARGO_BIN" ] || [ ! -x "$CARGO_BIN" ]; then
   exit 1
 fi
 
-BUILD_ARGS=(build --release --manifest-path "$MANIFEST")
+BUILD_ARGS=(build --release --manifest-path "$MANIFEST" --message-format=json-render-diagnostics)
 if [ "$OFFLINE" -eq 1 ]; then
   BUILD_ARGS+=(--offline)
 fi
 
-"$CARGO_BIN" "${BUILD_ARGS[@]}" >&2
+CARGO_OUT=$(mktemp "${TMPDIR:-/tmp}/hov-search-cargo.XXXXXX") || exit 1
+TMP_BIN=""
+TMP_STAMP=""
+cleanup() {
+  rm -f "${CARGO_OUT:-}" "${TMP_BIN:-}" "${TMP_STAMP:-}"
+}
+trap cleanup EXIT
 
-TARGET_ROOT=${CARGO_TARGET_DIR:-$SRC_DIR/target}
-BUILT="$TARGET_ROOT/release/hov-search"
-if [ ! -x "$BUILT" ]; then
-  echo "install-hov-search: expected release binary at $BUILT after build" >&2
+"$CARGO_BIN" "${BUILD_ARGS[@]}" >"$CARGO_OUT"
+
+CANON_MANIFEST=$(realpath "$MANIFEST" 2>/dev/null || printf '%s' "$MANIFEST")
+BUILT=""
+if command -v jq >/dev/null 2>&1; then
+  BUILT=$(jq -Rr --arg mp "$CANON_MANIFEST" '
+    (try fromjson catch empty)
+    | select(.reason == "compiler-artifact"
+      and (.target.name == "hov-search")
+      and ((.target.kind // []) | index("bin"))
+      and (.executable | type == "string" and length > 0)
+      and (.manifest_path == $mp))
+    | .executable
+  ' "$CARGO_OUT" 2>/dev/null | tail -n 1 || true)
+elif command -v python3 >/dev/null 2>&1; then
+  BUILT=$(python3 - "$CARGO_OUT" "$CANON_MANIFEST" <<'PY'
+import json, os, sys
+out_path, want_mp = sys.argv[1], os.path.realpath(sys.argv[2])
+found = ""
+with open(out_path, encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if obj.get("reason") != "compiler-artifact":
+            continue
+        target = obj.get("target") or {}
+        if target.get("name") != "hov-search" or "bin" not in (target.get("kind") or []):
+            continue
+        mp = obj.get("manifest_path") or ""
+        exe = obj.get("executable") or ""
+        if exe and os.path.realpath(mp) == want_mp:
+            found = exe
+print(found)
+PY
+  )
+else
+  echo "install-hov-search: jq or python3 is required to read cargo --message-format JSON" >&2
+  exit 1
+fi
+
+if [ -z "$BUILT" ] || [ ! -x "$BUILT" ]; then
+  echo "install-hov-search: cargo did not report an executable hov-search artifact for $CANON_MANIFEST" >&2
   exit 1
 fi
 
 BIN_DIR=$(dirname "$BIN")
 mkdir -p "$BIN_DIR" "$STATE_DIR"
 
-TMP_BIN=$(mktemp "$BIN_DIR/.hov-search.XXXXXX")
-cleanup() {
-  rm -f "${TMP_BIN:-}" "${TMP_STAMP:-}"
-}
-trap cleanup EXIT
-
+TMP_BIN=$(mktemp "$BIN_DIR/.hov-search.XXXXXX") || exit 1
 cp "$BUILT" "$TMP_BIN"
 chmod 0755 "$TMP_BIN"
 BIN_HASH=$(hash_file "$TMP_BIN")
 mv -f "$TMP_BIN" "$BIN"
 TMP_BIN=""
 
-TMP_STAMP=$(mktemp "$STATE_DIR/.installed.sha256.XXXXXX")
+TMP_STAMP=$(mktemp "$STATE_DIR/.installed.sha256.XXXXXX") || exit 1
 printf 'source=%s\nbinary=%s\n' "$SRC_HASH" "$BIN_HASH" > "$TMP_STAMP"
 mv -f "$TMP_STAMP" "$STAMP"
 TMP_STAMP=""

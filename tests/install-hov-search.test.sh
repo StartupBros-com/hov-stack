@@ -5,7 +5,7 @@ set -euo pipefail
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SCRIPT="$REPO/scripts/install-hov-search.sh"
 
-TMP=$(mktemp -d)
+TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 
 pass=0
@@ -44,9 +44,13 @@ while [ \$# -gt 0 ]; do
   shift
 done
 dir=\$(dirname "\$manifest")
-mkdir -p "\$dir/target/release"
-cat "\$dir/src/main.rs" > "\$dir/target/release/hov-search"
-chmod +x "\$dir/target/release/hov-search"
+target_root="\${CARGO_TARGET_DIR:-\${CARGO_BUILD_TARGET_DIR:-\$dir/target}}"
+mkdir -p "\$target_root/release"
+exe="\$target_root/release/hov-search"
+cat "\$dir/src/main.rs" > "\$exe"
+chmod +x "\$exe"
+canon_manifest=\$(realpath "\$manifest" 2>/dev/null || printf '%s' "\$manifest")
+printf '{"reason":"compiler-artifact","manifest_path":"%s","target":{"name":"hov-search","kind":["bin"]},"executable":"%s"}\n' "\$canon_manifest" "\$exe"
 EOF
 chmod +x "$FAKE_CARGO"
 
@@ -108,6 +112,16 @@ chk 'tampered binary repaired' 3 "$(wc -l < "$CALLS" | tr -d ' ')"
 out=$(bash "$SCRIPT" --force --repo "$FAKE_REPO" --bin "$BIN" --state-dir "$STATE" --cargo "$FAKE_CARGO" 2>&1)
 has '--force rebuilds fresh binary' "$out" 'hov-search: installed ('
 chk '--force invokes cargo' 4 "$(wc -l < "$CALLS" | tr -d ' ')"
+
+# 8. Regression: CARGO_BUILD_TARGET_DIR override must install the new artifact, never a stale default target binary.
+printf 'fn main() { println!("v3-alt-target"); }\n' >"$FAKE_REPO/tools/hov-search/src/main.rs"
+ALT_TARGET="$TMP/alt-target"
+out=$(CARGO_BUILD_TARGET_DIR="$ALT_TARGET" bash "$SCRIPT" --if-stale --repo "$FAKE_REPO" --bin "$BIN" --state-dir "$STATE" --cargo "$FAKE_CARGO" 2>&1)
+has 'CARGO_BUILD_TARGET_DIR rebuilds' "$out" 'hov-search: installed ('
+grep -q 'v3-alt-target' "$BIN" && ok || bad 'installed stale default-target binary instead of CARGO_BUILD_TARGET_DIR artifact'
+grep -q 'v2' "$FAKE_REPO/tools/hov-search/target/release/hov-search" && ok || bad 'fixture check: default target still holds older v2 binary'
+out=$(bash "$SCRIPT" --check --repo "$FAKE_REPO" --bin "$BIN" --state-dir "$STATE" 2>&1)
+has 'CARGO_BUILD_TARGET_DIR build passes --check' "$out" 'hov-search: OK ('
 
 if [ "$fail" -eq 0 ]; then
   echo "ok — install-hov-search: $pass/$((pass + fail)) assertions passed"
