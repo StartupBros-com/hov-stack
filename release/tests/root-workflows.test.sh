@@ -115,9 +115,12 @@ cat >"$TMP/public-ci.jq" <<'PUBLICCI'
   (.on | keys == ["merge_group","pull_request","push"])
   and .on.pull_request == null and .on.merge_group == null and .on.push == {"branches":["main"]}
   and .permissions == {"contents":"read"}
-  and (.jobs | keys == ["hooks","public-safety","setup","suites","test"])
+  and (.jobs | keys == ["hooks","native-hooks","public-safety","setup","suites-1","suites-2","suites-3","test"])
   and .jobs.test.name == "setup, hooks, suites, secrets"
   and .jobs["public-safety"].name == "public-safety scan"
+  and any(.jobs["suites-1"].steps[]; .run? == "bash tests/run-claude-tests.sh --shard 1/3")
+  and any(.jobs["suites-2"].steps[]; .run? == "bash tests/run-claude-tests.sh --shard 2/3")
+  and any(.jobs["suites-3"].steps[]; .run? == "bash tests/run-claude-tests.sh --shard 3/3")
   and all(.jobs[];
     .["runs-on"] == "ubuntu-26.04"
     and (has("permissions") | not) and (has("environment") | not)
@@ -135,6 +138,8 @@ jq -e -f "$TMP/public-ci.jq" "$TMP/ci.yml.json" >/dev/null || die 'public CI che
 pass 'general CI stays open on hosted read-only runners without persisted checkout credentials'
 part_mutants=(
   'a part left out of needs|.jobs.test.needs -= ["hooks"]'
+  'native-hooks left out of needs|.jobs.test.needs -= ["native-hooks"]'
+  'a suite shard left out of needs|.jobs.test.needs -= ["suites-3"]'
   'a part job outside needs|.jobs.lint = .jobs.hooks'
   'the summary job run only on success|.jobs.test.if = "success()"'
   'the summary job skipped on a cancel|.jobs.test.if = "!cancelled()"'
@@ -142,15 +147,16 @@ part_mutants=(
   'no aggregate step|.jobs.test.steps |= map(select(.run? != "release/scripts/ci-aggregate.sh"))'
   'the aggregate step not fed needs|(.jobs.test.steps[] | select(.run? == "release/scripts/ci-aggregate.sh") | .env.NEEDS_JSON) = "{}"'
   'the aggregate step itself conditional|(.jobs.test.steps[] | select(.run? == "release/scripts/ci-aggregate.sh") | .if) = "success()"'
-  "an if on a part|.jobs.suites.if = \"github.event_name != 'merge_group'\""
-  'a part waiting on another|.jobs.suites.needs = ["setup"]'
+  "an if on a part|.jobs[\"suites-1\"].if = \"github.event_name != 'merge_group'\""
+  'a part waiting on another|.jobs["suites-1"].needs = ["setup"]'
+  'a missing shard|.jobs["suites-3"].steps |= map(if .run? == "bash tests/run-claude-tests.sh --shard 3/3" then .run = "bash tests/run-claude-tests.sh --shard 2/3" else . end)'
 )
 for mutant in "${part_mutants[@]}"; do
   jq "${mutant#*|}" "$TMP/ci.yml.json" >"$TMP/ci-mutant.json"
   if jq -e -f "$TMP/public-ci.jq" "$TMP/ci-mutant.json" >/dev/null; then die "accepted CI part mutant: ${mutant%%|*}"; fi
 done
 pass 'the required check needs every part on always() through the aggregate, and no part can be skipped'
-for job in setup hooks suites test public-safety; do
+for job in setup hooks native-hooks suites-1 suites-2 suites-3 test public-safety; do
   for mutation in 'del(.with["persist-credentials"])' '.with["persist-credentials"] = true'; do
     jq --arg job "$job" ".jobs[\$job].steps |= map(if ((.uses // \"\") | startswith(\"actions/checkout@\")) then $mutation else . end)" \
       "$TMP/ci.yml.json" >"$TMP/ci-mutant.json"

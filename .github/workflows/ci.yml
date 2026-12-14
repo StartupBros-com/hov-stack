@@ -58,10 +58,23 @@ jobs:
           node-version: 22
       - name: Hook tests
         run: bash hooks/tests/run.sh
+
+  native-hooks:
+    name: native hook build and parity
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
       # Dual-run native hook parity gate (Phase 1, #1218): build the unified
       # ScriptC binary with pinned SHA-256 verification and --node-islands=off,
-      # then verify byte-for-byte differential parity and run all 7 existing
-      # Bash-guard test suites against the compiled executable.
+      # then verify byte-for-byte differential parity and run all compiled
+      # hook test suites against the compiled executable in parallel with `hooks`.
       - name: Build native hooks binary (pinned scriptc, --node-islands=off)
         run: |
           node scripts/build-native-hooks.mjs \
@@ -71,7 +84,7 @@ jobs:
           node scripts/build-native-hooks.mjs \
             --check \
             --out "$RUNNER_TEMP/native-hooks/hov-hooks"
-      - name: Native hooks differential parity and existing 7-guard test suites
+      - name: Native hooks differential parity and compiled hook test suites
         env:
           HOV_NATIVE_TEST_BIN: ${{ runner.temp }}/native-hooks/hov-hooks
           TMPDIR: /tmp
@@ -79,8 +92,8 @@ jobs:
           node --test hooks/tests/native-hooks-parity.test.js
           node scripts/run-native-hook-suites.mjs "$HOV_NATIVE_TEST_BIN"
 
-  suites:
-    name: suites and secrets scan
+  suites-1:
+    name: suites (1/3) and secrets scan
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -101,9 +114,9 @@ jobs:
       - name: The suite runner fails closed on its own skip list
         if: ${{ !cancelled() }}
         run: bash tests/repo/run-claude-tests.test.sh
-      - name: Unit suites under tests/ (tests/claude-tests.skips names what cannot run here, and why)
+      - name: Unit suites under tests/ shard 1/3 (tests/claude-tests.skips names what cannot run here, and why)
         if: ${{ !cancelled() }}
-        run: bash tests/run-claude-tests.sh
+        run: bash tests/run-claude-tests.sh --shard 1/3
       # Full history of the commit under test, not of every branch. With no --log-opts,
       # gitleaks runs `git log --all`, and fetch-depth 0 fetches every branch, so one secret
       # pushed to any branch failed every other pull request (six runs on 2026-11-14, all from
@@ -121,13 +134,51 @@ jobs:
           "$RUNNER_TEMP/gitleaks" git --config .gitleaks.toml --redact --no-banner --exit-code 1 \
             --log-opts="--full-history HEAD" .
 
+  suites-2:
+    name: suites (2/3)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Tools the suites need that the runner image lacks (ripgrep, gawk, PyYAML, venv, minisign)
+        if: ${{ !cancelled() }}
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends ripgrep gawk python3-yaml python3-venv minisign
+      - name: Unit suites under tests/ shard 2/3 (tests/claude-tests.skips names what cannot run here, and why)
+        if: ${{ !cancelled() }}
+        run: bash tests/run-claude-tests.sh --shard 2/3
+
+  suites-3:
+    name: suites (3/3)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Tools the suites need that the runner image lacks (ripgrep, gawk, PyYAML, venv, minisign)
+        if: ${{ !cancelled() }}
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends ripgrep gawk python3-yaml python3-venv minisign
+      - name: Unit suites under tests/ shard 3/3 (tests/claude-tests.skips names what cannot run here, and why)
+        if: ${{ !cancelled() }}
+        run: bash tests/run-claude-tests.sh --shard 3/3
+
   # The required check `setup, hooks, suites, secrets`. A job whose `needs` failed is
   # skipped unless it runs on always(), and a skipped required check counts as passed, so
   # this job always runs and fails itself unless every part succeeded. A cancelled run
   # cancels the parts, and they fail it too.
   test:
     name: setup, hooks, suites, secrets
-    needs: [setup, hooks, suites]
+    needs: [setup, hooks, native-hooks, suites-1, suites-2, suites-3]
     if: always()
     runs-on: ubuntu-26.04
     timeout-minutes: 10
