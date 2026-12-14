@@ -54,6 +54,50 @@ if count_file:
 
 sid = os.environ.get("HOV_SESSION_ID", "unknown")
 vdir = os.environ.get("HOV_OMP_STOP_VERDICT_DIR")
+agent_dir = os.environ.get("PI_CODING_AGENT_DIR")
+session_mode = os.environ.get("FAKE_OMP_SESSION_MODE", "auto")
+
+def _write_session_jsonl(records):
+    if not agent_dir or sid == "unknown":
+        return
+    sdir = Path(agent_dir) / "sessions" / "--tmp-omp-work--"
+    sdir.mkdir(parents=True, exist_ok=True)
+    path = sdir / f"2026-12-14T20-00-00-000Z_{sid}.jsonl"
+    with path.open("w", encoding="utf-8") as fh:
+        for rec in records:
+            if isinstance(rec, str):
+                fh.write(rec + "\n")
+            else:
+                fh.write(json.dumps(rec) + "\n")
+
+req_model = None
+if "--model" in argv:
+    idx = argv.index("--model")
+    if idx + 1 < len(argv):
+        req_model = argv[idx + 1]
+
+if session_mode == "auto" and mode == "ok" and req_model:
+    prov, mod = (req_model.split("/", 1) if "/" in req_model else (None, req_model))
+    msg = {"role": "assistant", "model": mod, "stopReason": "stop", "content": [{"type": "text", "text": "result: ok"}]}
+    if prov:
+        msg["provider"] = prov
+    _write_session_jsonl([
+        {"type": "session", "version": 3, "id": sid, "cwd": os.getcwd()},
+        {"type": "model_change", "model": req_model, "resolvedModelIsFallback": False},
+        {"type": "message", "message": msg},
+    ])
+elif session_mode == "fallback":
+    _write_session_jsonl([
+        {"type": "session", "version": 3, "id": sid, "cwd": os.getcwd()},
+        {"type": "model_change", "model": "hov-router/claude-bccf-route-codex", "resolvedModelIsFallback": True},
+        {"type": "message", "message": {"role": "assistant", "provider": "hov-router", "model": "claude-bccf-route-codex", "stopReason": "stop", "content": [{"type": "text", "text": "result: ok"}]}},
+    ])
+elif session_mode == "corrupt":
+    _write_session_jsonl([
+        "{not valid json",
+        {"type": "session", "version": 3, "id": sid, "cwd": os.getcwd()},
+        {"type": "model_change", "model": req_model or "google-ai-ultra/gemini-4-neon", "resolvedModelIsFallback": False},
+    ])
 
 if mode == "ok":
     print("All done.\nresult: ok")
@@ -380,12 +424,54 @@ process.stdout.write(JSON.stringify({ msg }));
         data = json.loads(res.stdout)
         self.assertEqual(data["outcome"], "result: ok")
         self.assertEqual(data["harness"], "omp")
+        self.assertEqual(data["requested_model"], "google-ai-ultra/gemini-4-neon")
+        self.assertEqual(data["actual_provider"], "google-ai-ultra")
+        self.assertEqual(data["actual_model"], "gemini-4-neon")
         self.assertEqual(data["model"], "google-ai-ultra/gemini-4-neon")
+        self.assertEqual(data["observed_models"], ["google-ai-ultra/gemini-4-neon"])
+        self.assertFalse(data["fallback_used"])
+        self.assertEqual(data["model_evidence_source"], "omp_session_jsonl")
         self.assertFalse(data["restarted"])
         calls = [json.loads(line) for line in self.omp_log.read_text().splitlines()]
         self.assertEqual(calls[0]["HOV_JOB"], "1")
         self.assertIn("--model", calls[0]["argv"])
         self.assertIn("google-ai-ultra/gemini-4-neon", calls[0]["argv"])
+
+    def test_u12_launch_omp_reports_actual_provider_and_model_on_fallback(self):
+        res = self.hov(
+            "launch", "--harness", "omp", "--model", "google-ai-ultra/gemini-4-neon",
+            "--as", "pool-worker", "--cwd", str(self.work), "--session-id", OMP_JOB_SID,
+            "--json", "do work",
+            env_extra={"FAKE_OMP_MODE": "ok", "FAKE_OMP_SESSION_MODE": "fallback"},
+        )
+        data = json.loads(res.stdout)
+        self.assertEqual(data["outcome"], "result: ok")
+        self.assertEqual(data["requested_model"], "google-ai-ultra/gemini-4-neon")
+        self.assertEqual(data["actual_provider"], "hov-router")
+        self.assertEqual(data["actual_model"], "claude-bccf-route-codex")
+        self.assertEqual(data["model"], "hov-router/claude-bccf-route-codex")
+        self.assertEqual(data["observed_models"], ["hov-router/claude-bccf-route-codex"])
+        self.assertTrue(data["fallback_used"])
+        self.assertEqual(data["model_evidence_source"], "omp_session_jsonl")
+
+    def test_u12_launch_omp_never_echoes_requested_model_without_session_evidence(self):
+        for mode in ("none", "corrupt"):
+            sid = f"5555eeee-1111-2222-3333-44444444444{0 if mode == 'none' else 1}"
+            res = self.hov(
+                "launch", "--harness", "omp", "--model", "google-ai-ultra/gemini-4-neon",
+                "--as", "pool-worker", "--cwd", str(self.work), "--session-id", sid,
+                "--json", "do work",
+                env_extra={"FAKE_OMP_MODE": "ok", "FAKE_OMP_SESSION_MODE": mode},
+            )
+            data = json.loads(res.stdout)
+            self.assertEqual(data["outcome"], "result: ok")
+            self.assertEqual(data["requested_model"], "google-ai-ultra/gemini-4-neon")
+            self.assertIsNone(data["actual_provider"])
+            self.assertIsNone(data["actual_model"])
+            self.assertIsNone(data["model"])
+            self.assertEqual(data["observed_models"], [])
+            self.assertIsNone(data["fallback_used"])
+            self.assertEqual(data["model_evidence_source"], "none")
 
     def test_u12_launch_omp_restarts_once_on_block_verdict_and_reports_second_outcome(self):
         res = self.hov(
