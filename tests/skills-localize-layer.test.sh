@@ -131,18 +131,19 @@ fail_cp() {
 #    removed byte-exactly by unapply. Plain skills and forks are never touched.
 reset
 mkdir -p "$U/zzl-noted/references" "$U/zzl-refvocab/references" "$U/zzl-plain" "$U/zzl-npm/node_modules/dep" \
-  "$U/zzl-bd" "$U/zzl-bvp"
+  "$U/zzl-bd" "$U/zzl-bvp" "$U/zzl-cass"
 skill_md zzl-noted '# Noted' 'Run br create to file the issue.' >"$U/zzl-noted/SKILL.md"
 # Every command skills-beads-sweep-check.py flags earns the note, bd and bv prioritize too.
 skill_md zzl-bd '# Bd' 'Start with bd ready.' >"$U/zzl-bd/SKILL.md"
 skill_md zzl-bvp '# Bvp' 'Then bv prioritize the queue.' >"$U/zzl-bvp/SKILL.md"
+skill_md zzl-cass '# Cass' 'Search sessions with cass search "timeout".' >"$U/zzl-cass/SKILL.md"
 printf 'No vocabulary here.\n' >"$U/zzl-noted/references/guide.md"
 skill_md zzl-refvocab '# Ref' 'See the guide.' >"$U/zzl-refvocab/SKILL.md"
 printf 'Coordinate through Agent Mail.\n' >"$U/zzl-refvocab/references/guide.md"
 skill_md zzl-plain '# Plain' 'Use gh issue create.' >"$U/zzl-plain/SKILL.md"
 skill_md zzl-npm '# Npm' 'Nothing to see.' >"$U/zzl-npm/SKILL.md"
 printf 'This dependency mentions beads.\n' >"$U/zzl-npm/node_modules/dep/README.md"
-for s in zzl-noted zzl-refvocab zzl-plain zzl-npm zzl-bd zzl-bvp; do install "$C" "$s"; done
+for s in zzl-noted zzl-refvocab zzl-plain zzl-npm zzl-bd zzl-bvp zzl-cass; do install "$C" "$s"; done
 install "$X" zzl-noted
 install "$A" zzl-noted
 mkdir -p "$T/local/zzl-fork"
@@ -156,6 +157,7 @@ assert_line 'would localize (agents): zzl-noted/SKILL.md' "dry run names the age
 assert_line 'would localize (claude): zzl-refvocab/SKILL.md' "vocabulary in a reference file earns the note"
 assert_line 'would localize (claude): zzl-bd/SKILL.md' "a bd command earns the note"
 assert_line 'would localize (claude): zzl-bvp/SKILL.md' "bv prioritize earns the note"
+assert_line 'would localize (claude): zzl-cass/SKILL.md' "a retired cass command earns the note"
 assert_same "$U/zzl-noted/SKILL.md" "$C/zzl-noted/SKILL.md" "dry run changes no file"
 assert_gone "$S/claude" "dry run saves no state"
 

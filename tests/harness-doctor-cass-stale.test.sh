@@ -127,6 +127,40 @@ expect "12 repair deferral streak" \
   '.index.lexical_repair_deferred = {"consecutive_runs": 3, "reason": "db over the deferred-repair size gate"}' \
   warn "cass index unhealthy"
 
+# 13 & 14. Retired cass: absent cass is ok when hov-search is installed, and
+#          warns when neither cass nor hov-search is on PATH.
+mkdir -p "$TMP/nocass-with-hs" "$TMP/nocass-bare"
+cp "$TMP/bin/systemctl" "$TMP/nocass-with-hs/systemctl"
+cp "$TMP/bin/systemctl" "$TMP/nocass-bare/systemctl"
+printf '#!/usr/bin/env bash\necho hov-search 0.1.0\n' > "$TMP/nocass-with-hs/hov-search"
+chmod +x "$TMP/nocass-with-hs/hov-search"
+for tool in jq timeout; do
+  tpath=$(command -v "$tool" || true)
+  [ -n "$tpath" ] && ln -sf "$tpath" "$TMP/nocass-with-hs/$tool" && ln -sf "$tpath" "$TMP/nocass-bare/$tool"
+done
+run_8b_with_path() {
+  local p=$1
+  ( export PATH="$p"
+    WARNS=0
+    # shellcheck disable=SC2329
+    warn() { echo "WARN: $*"; WARNS=$((WARNS + 1)); }
+    # shellcheck disable=SC2329
+    ok() { echo "  ok: $*"; }
+    # shellcheck disable=SC1091
+    . "$TMP/s8b.sh" 2>&1 )
+}
+out13=$(run_8b_with_path "$TMP/nocass-with-hs:/usr/bin:/bin")
+case "$out13" in
+  *"WARN: "*) bad "13 cass absent + hov-search present: wanted quiet, got warn: $out13" ;;
+  *"ok: cass retired (hov-search active) + jsm auto-update timer green"*) ok_ ;;
+  *) bad "13 cass absent + hov-search present: unexpected output: $out13" ;;
+esac
+out14=$(run_8b_with_path "$TMP/nocass-bare:/usr/bin:/bin")
+case "$out14" in
+  *"WARN: "*"session history search unavailable"*) ok_ ;;
+  *) bad "14 cass + hov-search both absent: wanted warn, got: $out14" ;;
+esac
+
 total=$((pass + fail))
 if [ "$fail" -eq 0 ]; then
   echo "ok — harness-doctor cass staleness: $pass/$total assertions passed"

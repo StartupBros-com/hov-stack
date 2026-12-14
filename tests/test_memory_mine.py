@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -83,12 +84,13 @@ class Fixture:
         path.write_text("x" * size)
         return path
 
-    def run(self, *args):
+    def run(self, *args, env=None):
         return subprocess.run(
             ["python3", str(MINE), *args],
             text=True,
             capture_output=True,
             check=False,
+            env=env,
         )
 
     def validate(self, cands, out_name="validated.json"):
@@ -289,6 +291,172 @@ class InventorySelectionTests(unittest.TestCase):
             self.assertEqual(
                 [Path(item["path"]).name for item in inventory],
                 ["settled.jsonl"],
+            )
+
+    def test_workspace_prefers_hov_search_and_deduplicates_basenames(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project_dir = root / "project"
+            project_dir.mkdir()
+            fixture = Fixture(project_dir)
+            now = time.time()
+
+            claude_s = fixture.add_session("shared-claude.jsonl", size=200)
+            os.utime(claude_s, (now - 300, now - 300))
+
+            cross_dir = root / "cross"
+            (cross_dir / "a").mkdir(parents=True)
+            (cross_dir / "b").mkdir(parents=True)
+            codex_s = cross_dir / "codex-01.jsonl"
+            codex_s.write_text("x" * 200)
+            os.utime(codex_s, (now - 200, now - 200))
+
+            # Two sessions sharing the basename transcript_full.jsonl: the first
+            # is too fresh (filtered out by --settled-seconds), so the second
+            # eligible one should still be admitted, while a third eligible copy
+            # with the same basename is deduplicated.
+            ag_active = cross_dir / "a" / "transcript_full.jsonl"
+            ag_active.write_text("x" * 200)
+            os.utime(ag_active, (now, now))
+            ag_settled = cross_dir / "b" / "transcript_full.jsonl"
+            ag_settled.write_text("x" * 200)
+            os.utime(ag_settled, (now - 250, now - 250))
+            (cross_dir / "c").mkdir(parents=True)
+            ag_dup = cross_dir / "c" / "transcript_full.jsonl"
+            ag_dup.write_text("x" * 200)
+            os.utime(ag_dup, (now - 260, now - 260))
+
+            non_jsonl = cross_dir / "notes.json"
+            non_jsonl.write_text("x" * 200)
+            link_s = cross_dir / "symlinked.jsonl"
+            link_s.symlink_to(codex_s)
+
+            archive_dir = root / "archive"
+            archive_dir.mkdir()
+            conn = sqlite3.connect(archive_dir / "state.sqlite3")
+            conn.executescript(
+                """
+                CREATE TABLE streams(id INTEGER PRIMARY KEY, agent TEXT, key TEXT, version INTEGER);
+                CREATE TABLE sources(path TEXT PRIMARY KEY, stream INTEGER, mtime_ns INTEGER);
+                """
+            )
+            rows = [
+                (1, "claude", "shared-claude.jsonl", str(claude_s)),
+                (2, "codex", "codex-01.jsonl", str(codex_s)),
+                (3, "antigravity", "a/transcript_full.jsonl", str(ag_active)),
+                (4, "antigravity", "b/transcript_full.jsonl", str(ag_settled)),
+                (5, "antigravity", "c/transcript_full.jsonl", str(ag_dup)),
+                (6, "opencode", "notes.json", str(non_jsonl)),
+                (7, "codex", "symlinked.jsonl", str(link_s)),
+            ]
+            for sid, ag, key, spath in rows:
+                conn.execute(
+                    "INSERT INTO streams(id, agent, key, version) VALUES (?, ?, ?, 1)",
+                    (sid, ag, key),
+                )
+                conn.execute(
+                    "INSERT INTO sources(path, stream, mtime_ns) VALUES (?, ?, ?)",
+                    (spath, sid, 1000 + sid),
+                )
+            conn.commit()
+            conn.close()
+
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_hs = fake_bin / "hov-search"
+            payload = {
+                "sessions": [
+                    {"agent": ag, "file": f"{ag}/{key}"}
+                    for _, ag, key, _ in rows
+                ]
+            }
+            fake_hs.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "${1:-}" != "sessions" ]; then exit 2; fi\n'
+                f"cat <<'JSON'\n{json.dumps(payload)}\nJSON\n"
+            )
+            fake_hs.chmod(0o755)
+
+            out = fixture.root / "inv.json"
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "HOV_ARCHIVE_DIR": str(archive_dir),
+            }
+            result = fixture.run(
+                "inventory",
+                "--project-dir",
+                str(fixture.root),
+                "--workspace",
+                "/tmp/ws",
+                "--days",
+                "3650",
+                "--min-bytes",
+                "0",
+                "--settled-seconds",
+                "60",
+                "--out",
+                str(out),
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sessions = json.loads(out.read_text())["sessions"]
+            by_path = {item["path"]: item["agent"] for item in sessions}
+            self.assertEqual(
+                by_path,
+                {
+                    str(claude_s): "claude_code",
+                    str(codex_s): "hov_search",
+                    str(ag_settled): "hov_search",
+                },
+            )
+            self.assertIn("2 cross-agent", result.stdout)
+
+    def test_workspace_falls_back_to_cass_when_hov_search_absent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project_dir = root / "project"
+            project_dir.mkdir()
+            fixture = Fixture(project_dir)
+            now = time.time()
+            cass_s = root / "legacy-cass.jsonl"
+            cass_s.write_text("x" * 200)
+            os.utime(cass_s, (now - 200, now - 200))
+
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_cass = fake_bin / "cass"
+            fake_cass.write_text(
+                f"#!/usr/bin/env bash\nprintf '%s\\n' {str(cass_s)!r}\n"
+            )
+            fake_cass.chmod(0o755)
+
+            out = fixture.root / "inv.json"
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "HOME": str(root / "empty-home"),
+                "HOV_ARCHIVE_DIR": str(root / "missing-archive"),
+            }
+            result = fixture.run(
+                "inventory",
+                "--project-dir",
+                str(fixture.root),
+                "--workspace",
+                "/tmp/ws",
+                "--days",
+                "3650",
+                "--min-bytes",
+                "0",
+                "--out",
+                str(out),
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sessions = json.loads(out.read_text())["sessions"]
+            self.assertEqual(
+                [(item["path"], item["agent"]) for item in sessions],
+                [(str(cass_s), "cass")],
             )
 
 

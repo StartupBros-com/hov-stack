@@ -130,6 +130,8 @@ check '[ "$FLAGGED" -eq 1 ]'                       "anchored expect-regex still 
 
 # ── 11. production probe registration + trailing counter ────────────────────────────────
 # A generic smoke helper test cannot prove a new production row was actually wired.
+check 'grep -qE "^smoke_cmd hov-search[[:space:]]" "$REPO/scripts/tool-smoke.sh"' \
+                                                   "hov-search has no production proof-of-life probe"
 check 'grep -qE "^smoke_cmd wacli[[:space:]]" "$REPO/scripts/tool-smoke.sh"' \
                                                    "wacli has no production proof-of-life probe"
 check 'grep -qE "^smoke_cmd gsc[[:space:]]" "$REPO/scripts/tool-smoke.sh"' \

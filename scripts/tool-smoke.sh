@@ -209,7 +209,7 @@ smoke_cmd sg       '^ast-grep [0-9]+\.[0-9]+\.[0-9]+' - ast-grep --version
 smoke_cmd dcg 'dcg v' - - --version
 
 # Harness tooling the CLAUDE.md rules and weekly timers depend on.
-smoke_cmd cass     '^cass [0-9]+\.[0-9]+\.[0-9]+' - - --version
+smoke_cmd hov-search '^hov-search [0-9]+\.[0-9]+\.[0-9]+' - - --version
 # Account-authority binary: offline/version-only. Live connectivity belongs to
 # the human-attended WhatsApp runbook, never the weekly proof-of-life sweep.
 smoke_cmd wacli    '^wacli [0-9]+\.[0-9]+\.[0-9]+$' - - --version
