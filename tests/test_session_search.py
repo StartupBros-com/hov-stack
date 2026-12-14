@@ -5265,6 +5265,8 @@ class PipelineOptimizationParityTests(Case):
             "'session'-search search osprey",
             r"session-\search show codex/abc:1",
             'session-"handoff" pack --agent codex',
+            'hov-"search" export sess-123 --format markdown',
+            r"~/.local/bin/hov-\search --index-dir /p show codex/abc:12",
         ]
         tricky_non_runs = [
             'echo "hello world" && rg -n "def foo" src/',

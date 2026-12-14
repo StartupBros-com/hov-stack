@@ -670,7 +670,9 @@ SEARCH_PROGRAMS = {
     "cass-vec": None,
 }
 _DEFAULT_SEARCH_PROGRAMS = dict(SEARCH_PROGRAMS)
-_SEARCH_NEEDLE_RE = re.compile(r"session-search|session-handoff|cass")
+_SEARCH_NEEDLE_RE = re.compile(
+    "|".join(sorted((re.escape(name) for name in SEARCH_PROGRAMS), key=len, reverse=True))
+)
 _QUOTE_ESC_TRANS = str.maketrans("", "", "'\"\\")
 # Words that run the command after them: an env assignment, these, and their own options are skipped.
 COMMAND_WRAPPERS = {
