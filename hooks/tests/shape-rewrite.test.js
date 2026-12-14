@@ -11,8 +11,9 @@ const { assertPerfScaling } = require('./lib/perf-guard');
 const { projectSlug } = require('../PostToolUseFailure/papercut-log.js');
 const {
   run, detectShapes, reaches, stripWrappers,
-  isUnbundledFlagCluster, isWordChar, isAlphaChar, reachWords,
+  isUnbundledFlagCluster, isWordChar, isAlphaChar, reachWords, findHeredocs,
 } = require('../PreToolUse/shape-rewrite.js');
+const { MAX_NESTING } = require('../lib/heredoc-scan.js');
 const { wordLiteralText } = require('../lib/shape-rewrite-reach.js');
 
 const HOOK = 'PreToolUse/shape-rewrite.js';
@@ -2973,4 +2974,134 @@ test('reachWords: <<-EOF tokenizes as op "<<-" + word "EOF" (finding #4, tokeniz
     'EOF',
     `expected the delimiter word's literal text to be "EOF" with the dash consumed by the operator, got "${wordLiteralText(delimWord)}"`,
   );
+});
+
+// ===========================================================================
+// #1358: Unify findHeredocs onto lib/heredoc-scan.js (scanHeredocSpans) with
+// shared deadline budget, fail-closed NestingTooDeep, preserved # hashWord,
+// and offset-aligned heredocOpToInfo.
+// ===========================================================================
+
+test('#1358 reaches/run: odd single or double quote inside a heredoc body never hides a later dangerous command', () => {
+  withScratch(({ root, wt, scratch }) => {
+    const cases = [
+      "cat <<'EOF'\nit's\nEOF\ncat <<'B'\nit's\nB\ngit push",
+      'cat <<\'EOF\'\nsay "hi\nEOF\ncat <<\'B\'\nsay "hi\nB\ngit push',
+      "cat <<'EOF'\n{\"msg\": \"it's\"}\nEOF\ncat <<'B'\n'\nB\ngit push",
+    ];
+    for (const cmd of cases) {
+      const reason = reaches(cmd, [root]);
+      assert.ok(reason, `reaches() must catch trailing git push in: ${JSON.stringify(cmd)}`);
+      const raw = JSON.stringify(payload(cmd, { cwd: wt, scratchpad_dir: scratch }));
+      assert.strictEqual(run(raw), raw, `run() must not rewrite: ${JSON.stringify(cmd)}`);
+    }
+  });
+});
+
+test('#1358 reaches/findHeredocs: fake <<EOF / <<\'FAKE\' inside a heredoc body never creates phantom spans or hides trailing commands', () => {
+  withScratch(({ root, wt, scratch }) => {
+    const quotedFake = "cat <<'EOF'\n<<'FAKE'\nEOF\ngit push";
+    const spans = findHeredocs(quotedFake);
+    assert.strictEqual(spans.length, 1, `expected only the real EOF heredoc, got ${JSON.stringify(spans)}`);
+    assert.strictEqual(spans[0].delimiter, 'EOF');
+    assert.strictEqual(spans[0].body, "<<'FAKE'");
+    assert.ok(reaches(quotedFake, [root]), 'fake quoted <<FAKE inside body must not swallow trailing git push');
+    const raw = JSON.stringify(payload(quotedFake, { cwd: wt, scratchpad_dir: scratch }));
+    assert.strictEqual(run(raw), raw);
+
+    const unquotedFake = "cat <<'EOF'\n<<FAKE\nEOF\ngit push";
+    assert.strictEqual(findHeredocs(unquotedFake).length, 1);
+    assert.deepStrictEqual(detectShapes(unquotedFake), []);
+    assert.ok(reaches(unquotedFake, [root]));
+  });
+});
+
+test('#1358 detectShapes/reaches/findHeredocs: $((1<<2)) and (( 1 << 2 )) arithmetic shifts are not heredocs and never desync heredocOpToInfo', () => {
+  const { root } = mkWorktree();
+  try {
+    assert.deepStrictEqual(findHeredocs('echo $((1<<2))'), []);
+    assert.ok(!detectShapes('echo $((1<<2))').includes('heredoc'));
+
+    const withReal = "echo $((1<<2)); cat <<'EOF'\nhi\nEOF";
+    const spans = findHeredocs(withReal);
+    assert.strictEqual(spans.length, 1);
+    assert.strictEqual(spans[0].delimiter, 'EOF');
+    assert.strictEqual(spans[0].body, 'hi');
+    assert.strictEqual(spans[0].quoted, true);
+    assert.ok(!detectShapes(withReal).includes('heredoc'));
+
+    // (( 1 << 2 )) emits a raw `<<` token in reachWords(), which must not
+    // shift heredocOpToInfo off the real quoted heredoc on `ssh`.
+    const arithThenSsh = "(( 1 << 2 )); ssh host <<'X'\nevil\nX";
+    assert.ok(reaches(arithThenSsh, [root]), 'arithmetic shift before ssh <<X must still classify ssh as reaching');
+  } finally { rmTmp(root); }
+});
+
+test('#1358 reaches: heredoc inside $() before a top-level quoted heredoc and single-line heredoc | bash never desync or drop the pipe', () => {
+  const { root } = mkWorktree();
+  try {
+    const subThenSsh = 'echo "$(cat <<EOF\nhi\nEOF\n)"; ssh host <<\'X\'\nevil\nX';
+    assert.ok(reaches(subThenSsh, [root]), 'heredoc inside $() must not desync heredocOpToInfo for later top-level ssh');
+
+    const singleLinePipe = "cat <<'EOF' | bash";
+    assert.ok(reaches(singleLinePipe, [root]), 'single-line heredoc without trailing newline must preserve | bash');
+  } finally { rmTmp(root); }
+});
+
+test('#1358 shared-line multiple heredocs preserve exact bodies, sameLineEnd, and trailing command scrutiny', () => {
+  const { root } = mkWorktree();
+  try {
+    const cmd = "cat <<'A' <<'B'\nfirst 'line\nA\nsecond <<FAKE\nB\ngit push";
+    const spans = findHeredocs(cmd);
+    assert.strictEqual(spans.length, 2);
+    assert.strictEqual(spans[0].delimiter, 'A');
+    assert.strictEqual(spans[0].body, "first 'line");
+    assert.strictEqual(spans[1].delimiter, 'B');
+    assert.strictEqual(spans[1].body, 'second <<FAKE');
+    assert.strictEqual(spans[0].sameLineEnd, spans[1].sameLineEnd);
+    assert.ok(reaches(cmd, [root]));
+  } finally { rmTmp(root); }
+});
+
+test('#1358 planted negative: top-level # comments still trigger hashWord fail-closed after heredoc unification', () => {
+  withScratch(({ root, wt, scratch }) => {
+    for (const cmd of [
+      'echo $(date) # trailing comment',
+      "cat <<'EOF'\n{\"a\": 1}\nEOF\n# comment after heredoc\necho hi",
+    ]) {
+      const reason = reaches(cmd, [root]);
+      assert.ok(reason, `reaches() must reject top-level # comment in: ${JSON.stringify(cmd)}`);
+      assert.match(String(reason), /#/, 'reason should identify the word-start # check');
+      const raw = JSON.stringify(payload(cmd, { cwd: wt, scratchpad_dir: scratch }));
+      assert.strictEqual(run(raw), raw, `run() must not rewrite command with # comment: ${JSON.stringify(cmd)}`);
+    }
+  });
+});
+
+test('#1358 planted negative: NestingTooDeep fails closed in detectShapes, reaches, and run (never grants a rewrite)', () => {
+  withScratch(({ root, wt, scratch }) => {
+    const depth = MAX_NESTING + 5;
+    const deepHeredoc = `${'echo "$('.repeat(depth)}cat <<'H'\nhi\nH\n${')"'.repeat(depth)}\n`;
+    const deepPlain = `${'echo "$('.repeat(depth)}date${')"'.repeat(depth)}\n`;
+    for (const cmd of [deepHeredoc, deepPlain]) {
+      assert.deepStrictEqual(detectShapes(cmd), [], 'detectShapes() must fail closed ([]) on NestingTooDeep');
+      const reason = reaches(cmd, [root]);
+      assert.ok(reason, 'reaches() must fail closed (truthy reason) on NestingTooDeep');
+      assert.match(String(reason), /nest/i);
+      const raw = JSON.stringify(payload(cmd, { cwd: wt, scratchpad_dir: scratch }));
+      assert.strictEqual(run(raw), raw, 'run() must return rawInput unchanged on NestingTooDeep');
+    }
+  });
+});
+
+test('#1358 budgetMs: -1 / expired deadline fails closed through scanHeredocSpans in detectShapes, reaches, and findHeredocs', () => {
+  const { root } = mkWorktree();
+  try {
+    const cmd = "cat <<'EOF'\n{\"a\": 1}\nEOF\n";
+    assert.deepStrictEqual(detectShapes(cmd, Date.now() - 1), []);
+    const reason = reaches(cmd, [root], { budgetMs: -1 });
+    assert.ok(reason);
+    assert.match(String(reason), /budget|exceeded/i);
+    assert.throws(() => findHeredocs(cmd, Date.now() - 1));
+  } finally { rmTmp(root); }
 });
