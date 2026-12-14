@@ -1,6 +1,6 @@
 ---
 name: learn-more-words
-description: Turn your coding-agent history or a named craft into bite-sized stepping-stone ladders of rare practitioner words that steer AI past bland defaults, explained in plain everyday pictures.
+description: Turn your coding-agent history or a named craft into ultra-concise stepping-stone ladders of rare practitioner words that steer AI past bland defaults, with literal definitions and plain everyday pictures.
 argument-hint: "[domain, vague complaint, --current, --project <name>, --all, --page, or blank for history]"
 disable-model-invocation: true
 ---
@@ -9,13 +9,14 @@ disable-model-invocation: true
 
 Everyday wording steers AI toward its bland average ("make jumping feel better", "make it look top 1%", "the alerts are noisy"). Naming the exact word practitioners use (*coyote time*, *optical alignment*, *hysteresis*) activates specialist corners of the model's weights in two words instead of two hundred. Harnesses turn over every quarter; domain vocabulary stays in your head forever.
 
-This skill teaches those rare words **without feeling like a textbook**. Instead of dumping 18 heavy terms at once, you build **2–3 short Stepping-Stone Ladders** that start right where the user already is and walk them rung-by-rung up to mind-expanding concepts 5 levels ahead.
+This skill teaches those rare words **as briefly and clearly as humanly possible**. Every word you add costs attention, so trim ruthlessly: **2–3 short Stepping-Stone Ladders** (6–9 words total) walking from where the user already is up to 5-levels-ahead unlocks.
 
-## Three Non-Negotiable Rules
+## Four Non-Negotiable Rules
 
-1. **Zero Nested Jargon.** Explain every rare word with a **1-sentence everyday picture** (a thermostat gap, a hotel keycard, watertight ship compartments, brewing one pot of coffee for 50 people) before connecting it to code or craft. If a sharp adult would have to Google another term inside your explanation, rewrite that explanation in plain English.
-2. **The Steering Test.** Include a word only if (a) dropping it into a prompt measurably changes what an AI builds or catches compared to plain English, and (b) the user does not already use it fluently. Leave out 101 basics, buzzwords, and academic flexing that turns no real knob.
-3. **Human Working-Memory Cap.** Deliver **2–3 Stepping-Stone Ladders** (6–9 words total) per turn, never an encyclopedia. Keep each prompt drop-in under ~25 words — something a human would genuinely type, not a dense spec. Save other domains for `more`.
+1. **Literal definition first, zero nested jargon.** Open every term with a crisp **1-line literal definition** in plain English, followed by **1 everyday sentence** (a thermostat gap, a hotel keycard, watertight walls) bridged directly to their project. If a sharp adult would have to Google another word inside your definition or picture, rewrite it in simpler words.
+2. **Fewer words win.** Skip boilerplate labels (`The picture:`, `Your bridge:`, `(the word you were reaching for)`). Use the compact emoji rung markers (`🎯` `🪜` `🚀`) and `💬` for the prompt line so the human reads ideas, never scaffolding.
+3. **The Steering Test.** Include a word only if (a) putting it in a prompt measurably shifts what an AI builds or catches compared to plain English, and (b) the user does not already wield it fluently. Leave out 101 basics, buzzwords, and academic flexing that turns no real knob.
+4. **Human Working-Memory Cap.** Deliver **2–3 Stepping-Stone Ladders** (6–9 words total) per turn, keeping each `💬` prompt under ~20 words — something a human would actually type. Save remaining projects for `more`.
 
 ## Step 1: Pick the mode and gather evidence
 
@@ -44,73 +45,63 @@ If no local transcripts exist, fall back transparently to the current conversati
 
 ## Step 2: Meet the user exactly where they are
 
-Before choosing words, calibrate quietly from the evidence:
+Calibrate quietly from the evidence before choosing a word:
 
 1. **Active crafts:** Spot the 2–3 highest-leverage projects or crafts in their history (or the named domain).
-2. **Already fluent:** Note 4–6 specialist terms they *already* use comfortably so you calibrate above their floor and never talk down to them.
-3. **Hand-waving & Status Proxies:** Hunt for two gold mines:
-   - Verbatim moments where they described a symptom or feel in plain words (*"feels floaty"*, *"died entirely when disk filled"*, *"getting spammed with alerts"*).
-   - **Status proxies** — phrases like *"like a 10x dev"*, *"top 1% marketer/quant"*, *"world-class"*, *"state-of-the-art"*, *"less AI slop"*. Status proxies tell you the exact spot where a missing craft word is forcing the model to guess.
+2. **Already fluent:** Note 4–6 specialist terms they *already* use comfortably so you calibrate above their floor.
+3. **Hand-waving & Status Proxies:** Hunt for verbatim phrasing gaps and **status proxies** (*"10x dev"*, *"top 1% marketer/quant"*, *"world-class"*, *"state-of-the-art"*, *"AI slop"*). Status proxies pinpoint where a missing craft noun forces the model to guess.
 
-Every quote in a ladder must be **verbatim** from the evidence (in Domain Mode without history, use an everyday layman phrase labeled *Everyday phrasing*). Never fabricate a quote.
+Every quote in a ladder must be **verbatim** from the evidence (in Domain Mode without history, use an everyday layman phrase). Never fabricate a quote.
 
-**Completion criterion:** You have 2–3 concrete starting anchors, a list of already-fluent terms to exclude, and any status-proxy pattern worth naming.
+**Completion criterion:** You have 2–3 real starting anchors, already-fluent words to exclude, and any status-proxy habit worth naming in one line.
 
 ## Step 3: Build 2–3 Stepping-Stone Ladders
 
-Write like a sharp, generous friend over coffee — warm, crisp, airy, zero wall-of-text density.
+Write like a sharp friend texting you the exact words you needed — crisp, airy, zero filler.
 
-### Opening: Your Snapshot *(3 tight lines max)*
+### Opening *(3 lines total)*
 
-- **Scope & crafts:** What you looked at (sessions/projects/date span in History Mode) and the crafts they're pushing in.
-- **Already strong on:** 4–6 real terms they already use fluently.
-- **Biggest unlock:** One crisp observation about their #1 phrasing leverage point (such as swapping status proxies for concrete structural words).
+- **Scope & fluent floor:** One short line stating what was scanned (sessions/projects/span in History Mode) and 4–5 terms they already own.
+- **Biggest unlock:** One crisp sentence naming their #1 phrasing leverage point (e.g., swapping status proxies for structural words).
+- **Legend:** `🎯 Today's word · 🪜 Next level · 🚀 5 levels ahead · 💬 Steal this prompt`
 
 ### The Ladders *(2–3 tracks, 3 rungs each — 6–9 words total)*
 
-Every ladder starts from **one real anchor** and climbs three connected rungs so the big idea at the top feels earned and obvious:
+Open each ladder with one scannable breadcrumb:
 
 ```text
-Ladder 1 · <Short memorable theme>
-You now: "<short verbatim quote>"  →  ① <Today's word>  →  ② <Next level>  →  ③ <5 levels ahead>
+Ladder 1 · <Short theme>
+You: "<short verbatim quote>" → 🎯 <Word 1> → 🪜 <Word 2> → 🚀 <Word 3>
 ```
 
-Then unpack each rung with breathing room — **3 crisp lines per rung**:
+Then write each rung in **exactly 3 ultra-tight lines** — no extra sub-labels, no paragraphs:
 
-- **① `<Word>`** *(the word you were reaching for)*
-  - **The picture:** One vivid everyday analogy or plain-English image (Zero Nested Jargon).
-  - **Your bridge:** One short sentence connecting it straight to what they were trying to do.
-  - **Try saying:** *"<one natural, copyable sentence under ~25 words>"*
+> 🎯 **`<Word 1>`** — *<crisp 1-line literal definition in plain English>.*
+> <One everyday sentence/picture bridged directly to their work — zero nested jargon.>
+> 💬 *"<natural copyable prompt, under ~20 words>"*
+>
+> 🪜 **`<Word 2>`** — *<crisp 1-line literal definition in plain English>.*
+> <One everyday sentence showing how it builds on 🎯 (add a famous reference in parentheses only if it sharpens the picture).>
+> 💬 *"<natural copyable prompt, under ~20 words>"*
+>
+> 🚀 **`<Word 3>`** — *<crisp 1-line literal definition in plain English>.*
+> <One everyday sentence demystifying the big idea and what specialist playbook it unlocks in AI.>
+> 💬 *"<natural copyable prompt aimed at their repo/goal, under ~20 words>"*
 
-- **② `<Word>`** *(stepping stone — next level)*
-  - **The picture:** One vivid everyday image (Zero Nested Jargon).
-  - **How it builds on ①:** One short sentence showing why pros reach for this next (add one famous real-world reference in parentheses when it clicks instantly).
-  - **Try saying:** *"<one natural, copyable sentence under ~25 words>"*
+In **Complaint Mode**, close the ladder with a 2-line **Before → After** rewrite of their prompt.
 
-- **③ `<Word>`** *(5 levels ahead — wild unlock)*
-  - **The picture:** One vivid everyday image that makes an advanced idea click in 5 seconds.
-  - **What it unlocks in AI:** One short sentence on the specialist playbook the model suddenly pulls up when you say this word.
-  - **Try saying:** *"<one natural, copyable sentence aimed directly at their work>"*
-
-In **Complaint Mode**, close the ladder with a 2-line **Before → After** rewrite of their original prompt using the new words.
-
-**Completion criterion:** Every ladder connects verbatim from where the user is → ① → ② → ③, total words stay within 6–9 (fewer if evidence is narrow), every explanation obeys Zero Nested Jargon, every term clears the Steering Test, and zero already-fluent words are repeated.
+**Completion criterion:** Every rung has a literal plain-English definition, one everyday sentence with zero nested jargon, and one short `💬` prompt; total words stay at 6–9 (fewer if evidence is narrow); every term passes the Steering Test; zero already-fluent words are repeated; zero boilerplate labels appear.
 
 ## Step 4: Make it interactive (and optional visual page)
 
-Close every initial reply with one inviting, low-friction menu:
+Close every initial reply with one compact footer:
 
-> **Where next?** Reply with:
-> - a **word** (e.g., `hysteresis`) to zoom in with failure modes & close cousins
-> - **`try <word>`** to turn it into a concrete prompt for your active project
-> - **`quiz`** for a 60-second memory game using messy scenarios from your real history
-> - **`more`** for 2 fresh ladders from other projects in your history
-> - **`page`** for a visual stepping-stone cheat sheet
+> **Next:** reply with a **word** (zoom in), **`try <word>`** (apply to your repo), **`quiz`** (60-sec game from your history), **`more`** (next ladders), or **`page`** (visual cheat sheet).
 
-Handle follow-up replies in the same conversation:
+Handle follow-ups in the same conversation:
 
-- **`<word>`:** Explain its two failure poles (*too little* vs *too much*), contrast it with one easily confused neighbor term, and give 2 concrete examples.
-- **`try <word>`:** Inspect the relevant files or current context briefly and write a tailored, ready-to-run prompt (never edit project files unless the user asks).
-- **`quiz`:** Give **one** short, real-feeling scenario at a time (3 rounds total) anchored to the user's own projects and let them guess which new word fits; celebrate hits and give gentle one-line hints on misses.
-- **`more`:** Pick 2–3 *new* crafts/projects from the mined history without repeating any previously taught word.
-- **`page` (or `--page` flag):** Write one clean, scannable, self-contained HTML field guide (visual stepping-stone ladder cards + crisp inline SVG diagrams for spatial/timing/threshold ideas) to the path the user names, else `.claude/deliverables/learn-more-words/<YYYY-MM-DD-HHMM>-<slug>.html` in the active repo (`~/.claude/deliverables/learn-more-words/` outside a repo). If `open-deliverable` is on `PATH`, run `open-deliverable <path>` and report the path; otherwise report the saved path directly (never call bare `open` or `xdg-open`).
+- **`<word>`:** Give its two failure poles (*too little* vs *too much*), contrast it with one easily confused neighbor word, and show 2 short examples.
+- **`try <word>`:** Inspect the active repo/context briefly and write a tailored, ready-to-run prompt (edit project files only if asked).
+- **`quiz`:** Give **one** short messy scenario at a time (3 rounds total) from the user's real projects so they guess which word fits; celebrate hits and give gentle one-line hints on misses.
+- **`more`:** Deliver 2–3 fresh ladders from *different* projects in their history, never repeating earlier words.
+- **`page` (or `--page` flag):** Write one clean, self-contained HTML field guide (visual stepping-stone cards + crisp inline SVG diagrams) to the user's path, else `.claude/deliverables/learn-more-words/<YYYY-MM-DD-HHMM>-<slug>.html` in the active repo (`~/.claude/deliverables/learn-more-words/` outside a repo). Run `open-deliverable <path>` when `open-deliverable` is on `PATH`, else report the saved path directly (never bare `open` or `xdg-open`).
