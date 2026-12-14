@@ -349,18 +349,47 @@ MODE=${1:-check}
 # High precision (private-key/service-account signatures only) -> no false
 # positives on ordinary config. Returns 1 and prints offenders if any found.
 guard_no_credentials() {
-  local hits re
+  local hits='' re rg_rc=2 _d _p _rg_out
+  local -a find_prunes
   # Patterns are assembled from fragments so this scanner does not match its
   # own source (grep would otherwise flag sync.sh itself). At runtime the
   # shell concatenates each fragment back into the full signature.
   re="BEGIN [A-Z ]*PRIV""ATE KEY|\"type\":[[:space:]]*\"service""_account\"|\"priv""ate_key_id\""
   # Pruned: .git anywhere; every node_modules, whose package READMEs carry example
-  # keys (dotenv's does) and which this tree never tracks; and .claude/worktrees,
-  # other agents' separate checkouts, which a run from the main checkout would
-  # otherwise sweep and refuse on. Everything else is scanned as before, symlinks
-  # still not followed.
-  hits=$(find "$HERE" \( -name .git -o -type d -name node_modules -o -path "$HERE/.claude/worktrees" \) -prune \
-      -o -type f -print0 2>/dev/null | xargs -0 -r grep -IlE "$re" -- 2>/dev/null) || true
+  # keys (dotenv's does) and which this tree never tracks; every .scriptc build dir;
+  # .claude/worktrees, other agents' separate checkouts, which a run from the main
+  # checkout would otherwise sweep and refuse on; and tools/*/target, Cargo build
+  # caches (gigabytes of compiled .rlib/.rmeta artifacts). Everything else is
+  # scanned as before, symlinks still not followed.
+  if command -v rg >/dev/null 2>&1; then
+    rg_rc=0
+    _rg_out=$(
+      cd "$HERE" && rg --no-config -l --no-ignore --hidden \
+        -g '!**/.git' -g '!**/.git/**' \
+        -g '!**/node_modules/**' \
+        -g '!**/.scriptc/**' \
+        -g '!/.claude/worktrees/**' \
+        -g '!/tools/*/target/**' \
+        -e "$re" -- . 2>/dev/null
+    ) || rg_rc=$?
+    if [ "$rg_rc" -eq 0 ]; then
+      while IFS= read -r _p; do
+        [ -n "$_p" ] || continue
+        _p=${_p#./}
+        hits="${hits}${hits:+$'\n'}${HERE}/${_p}"
+      done <<< "$_rg_out"
+    elif [ "$rg_rc" -eq 1 ]; then
+      hits=
+    fi
+  fi
+  if [ "$rg_rc" -ne 0 ] && [ "$rg_rc" -ne 1 ]; then
+    find_prunes=(-name .git -o -type d -name node_modules -o -type d -name .scriptc -o \( -type d -path "$HERE/.claude/worktrees" \))
+    for _d in "$HERE"/tools/*/target; do
+      [ -d "$_d" ] && find_prunes+=(-o -path "$_d")
+    done
+    hits=$(find "$HERE" \( "${find_prunes[@]}" \) -prune \
+        -o -type f -print0 2>/dev/null | xargs -0 -r grep -IlE "$re" -- 2>/dev/null) || true
+  fi
   if [ -n "$hits" ]; then
     echo "SECRET GUARD: credential material found in the dotfiles tree — refusing to proceed:" >&2
     echo "$hits" | sed 's/^/  /' >&2
