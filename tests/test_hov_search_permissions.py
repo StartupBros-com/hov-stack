@@ -31,7 +31,7 @@ class HovSearchPermissionTests(unittest.TestCase):
     def test_readonly_subcommands_are_allowed(self) -> None:
         allowed = [
             "hov-search search \"oauth refresh\" --json --limit 5",
-            "hov-search show claude/abc.jsonl:42 -C 5",
+            "hov-search show codex/abc.jsonl:42 -C 5",
             "hov-search sessions --workspace /tmp/repo --days 14 --json",
             "hov-search timeline --days 7",
             "hov-search stats --json",
@@ -48,9 +48,9 @@ class HovSearchPermissionTests(unittest.TestCase):
     def test_no_redact_escalates_to_ask(self) -> None:
         redaction_bypass = [
             "hov-search search \"token\" --no-redact --json",
-            "hov-search show claude/abc.jsonl:1 --no-redact",
+            "hov-search show codex/abc.jsonl:1 --no-redact",
             "hov-search sessions --no-redact --json",
-            "hov-search export claude/abc.jsonl --no-redact",
+            "hov-search export codex/abc.jsonl --no-redact",
         ]
         for cmd in redaction_bypass:
             with self.subTest(cmd=cmd):
@@ -60,7 +60,7 @@ class HovSearchPermissionTests(unittest.TestCase):
         must_prompt = [
             "hov-search",
             "hov-search embed --limit 100",
-            "hov-search export claude/abc.jsonl",
+            "hov-search export codex/abc.jsonl",
             "hov-search serve --mcp",
             "hov-search --index-dir /tmp/other search foo",
             "hov-search --archive-dir /tmp/other doctor --json",
