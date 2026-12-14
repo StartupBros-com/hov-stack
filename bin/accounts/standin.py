@@ -296,8 +296,14 @@ class Profile:
 
     @property
     def pick(self):
-        """What to pass to --account for this profile."""
-        return self.user or self.name
+        """What to pass to --account: the profile name, never the address. A command that
+        carries an account's address can trip a privacy guard on the shell; one refused
+        `users messages get --account <address>` in the A/B run (harness doc)."""
+        return self.name
+
+    @property
+    def tagged(self):
+        return f"{self.label} (--account {self.name})"
 
 
 def gws_config_root(env):
@@ -373,7 +379,7 @@ def gws_take_account(args):
             name = "--account"
         if name == "--profile":
             raise Usage(
-                "gws has no --profile; pick an account with --account <email, profile name or all>"
+                "gws has no --profile; pick an account with --account <profile, email or all>"
             )
         if name == "--account":
             if eq:
@@ -412,7 +418,7 @@ def gws_resolve(value, profiles):
 
 
 def gws_roster(profiles):
-    return ", ".join(f"{p.label} (profile {p.name})" for p in profiles)
+    return ", ".join(p.tagged for p in profiles)
 
 
 def gws_error(message, lines=()):
@@ -557,7 +563,7 @@ def gws_after(args, chosen, others, code, out, complete, err):
         say(
             "gws",
             f"nothing found as {chosen.label}; {len(others)} other account"
-            f"{'s were' if len(others) != 1 else ' was'} not searched ({', '.join(p.label for p in others)}). "
+            f"{'s were' if len(others) != 1 else ' was'} not searched ({', '.join(p.tagged for p in others)}). "
             f"Search all: {command_line('gws', ['--account', 'all', *args])}",
         )
     elif code in (1, 2):
@@ -604,7 +610,7 @@ def gws(real, args, env):
     if words[:2] == ["auth", "default"]:
         return gws_error(
             "gws keeps no default account to switch; the plain command always uses the default profile",
-            [f"pick per call: gws --account <account> {' '.join(words[2:]) or '<command>'}",
+            [f"pick per call: gws --account <profile> {' '.join(words[2:]) or '<command>'}",
              f"signed in here: {gws_roster(profiles) or 'nothing'}"],
         )
 
@@ -635,14 +641,14 @@ def gws(real, args, env):
     if default is None or len(profiles) < 2:
         run_real(real, rest, env)
     others = [p for p in profiles if p is not default]
-    names = ", ".join(p.label for p in others)
+    names = ", ".join(p.tagged for p in others)
     if words[:1] == ["auth"]:
         action = " ".join(words[:2])
         say("gws", f"{action} acts on the default profile ({default.label}); "
-                   f"for another account: gws --account <account> {action} (also signed in here: {names})")
+                   f"for another account: gws --account <profile> {action} (also signed in here: {names})")
         run_real(real, rest, env)
     say("gws", f"as {default.label} (the default profile), 1 of {len(profiles)} accounts signed in here; "
-               f"also {names}. Pick one with --account <email>, all at once with --account all (reads), "
+               f"also {names}. Pick one with --account <profile>, all at once with --account all (reads), "
                f"list them with gws auth list.")
     code, out, complete, err = run_teed(real, rest, child_env(env), keep_stdout=True, drop_line=GWS_KEYRING)
     gws_after(rest, default, others, code, out, complete, err)

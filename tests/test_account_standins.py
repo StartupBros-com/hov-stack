@@ -180,7 +180,8 @@ class GwsTests(Base):
         direct = self.run_fake("gws", "gmail", "users", "getProfile")
         self.assertEqual((r.returncode, r.stdout), (direct.returncode, direct.stdout))
         self.assertIn("as a@example.com (the default profile), 1 of 3 accounts signed in here; "
-                      "also c@example.net, b@example.org.", r.stderr)
+                      "also c@example.net (--account side), b@example.org (--account work). "
+                      "Pick one with --account <profile>", r.stderr)
         self.assertIn("--account all", r.stderr)
         self.assertIn("gws auth list", r.stderr)
         self.assertNotIn("Using keyring backend", r.stderr)
@@ -190,7 +191,7 @@ class GwsTests(Base):
         self.assertEqual((r.returncode, r.stdout), (0, ""))
         self.assertIn("No messages found matching query: from:x y", r.stderr)
         self.assertIn("nothing found as a@example.com; 2 other accounts were not searched "
-                      "(c@example.net, b@example.org).", r.stderr)
+                      "(c@example.net (--account side), b@example.org (--account work)).", r.stderr)
         self.assertIn("Search all: " + shlex.join(["gws", "--account", "all", "gmail", "+triage", "--query", "from:x y"]),
                       r.stderr)
 
@@ -243,16 +244,16 @@ class GwsTests(Base):
         self.assertEqual(r.returncode, 3)
         self.assertEqual(json.loads(r.stdout)["error"]["reason"], "validationError")
         self.assertIn("no gws account here matches 'nobody@example.com'", r.stderr)
-        self.assertIn("a@example.com (profile default), c@example.net (profile side), b@example.org (profile work)",
-                      r.stderr)
-        self.assertIn("pick one: gws --account a@example.com gmail +triage", r.stderr)
+        self.assertIn("a@example.com (--account default), c@example.net (--account side), "
+                      "b@example.org (--account work)", r.stderr)
+        self.assertIn("pick one: gws --account default gmail +triage", r.stderr)
         self.assertEqual(self.work_calls(), [])
 
     def test_profile_flag_is_refused_with_the_right_flag(self):
         r = self.run_tool("gws", "--profile", "work", "gmail", "+triage")
         self.assertEqual(r.returncode, 3)
         self.assertIn("gws has no --profile", r.stderr)
-        self.assertIn("b@example.org (profile work)", r.stderr)
+        self.assertIn("b@example.org (--account work)", r.stderr)
         self.assertEqual(self.work_calls(), [])
 
     def test_auth_list_prints_every_account_default_first(self):
@@ -289,6 +290,9 @@ class GwsTests(Base):
         self.assertEqual(r.returncode, 3)
         self.assertIn("--account all runs reads only", r.stderr)
         self.assertEqual(r.stderr.count("run it on one account: gws --account "), 3)
+        self.assertIn("run it on one account: gws --account work gmail +send", r.stderr)
+        # Paste-ready commands carry profile names, never an address.
+        self.assertNotIn("--account b@example.org", r.stderr)
         self.assertEqual(self.work_calls(), [])
 
     def test_a_failure_offers_the_same_call_as_each_other_account(self):
@@ -296,8 +300,8 @@ class GwsTests(Base):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(json.loads(r.stdout)["error"]["code"], 403)
         self.assertIn("that failed as a@example.com; the same call as another account:", r.stderr)
-        self.assertIn("  gws --account c@example.net denied\n", r.stderr)
-        self.assertIn("  gws --account b@example.org denied\n", r.stderr)
+        self.assertIn("  gws --account side denied\n", r.stderr)
+        self.assertIn("  gws --account work denied\n", r.stderr)
 
     def test_pinned_config_dir_is_pure_passthrough(self):
         r = self.run_tool("gws", "gmail", "users", "getProfile",

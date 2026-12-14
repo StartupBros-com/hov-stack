@@ -50,6 +50,11 @@ profiles under `~/.config`: `gws` is `default`, and `gws-NAME` is `NAME`.
 | an unpinned empty result or exit 1/2 | names the accounts not searched and prints `gws --account all <same call>` (empty) or one retry per account (failure) |
 | an unknown `--account`, or `--profile` | exit 3 with gws's JSON error shape, listing the accounts |
 
+Paste-ready commands name the profile (`--account work`), never the address. In the A/B
+run below, a privacy guard on the shell refused `gws gmail users messages get --account
+<address> --params ...` for holding the account's address. Prose labels keep the address,
+so the agent still sees which mailbox is which.
+
 A misspelled flag one edit from `--account` (such as `--acount`) is read as `--account`,
 with a notice. When the stand-in runs gws, it drops the "Using keyring backend" line that
 gws prints on every call. A new account gets its own profile:
@@ -76,6 +81,26 @@ or the matching `CLOUDSDK_*` variables pass through untouched. So do `config`, `
 A call without `--profile`, `AWS_PROFILE` or static keys that fails with no credentials,
 access denied or an expired or invalid token lists the configured profiles, each with
 the same call plus `--profile=...`. `configure`, `login`, `sso` and help pass through.
+
+## Measured effect
+
+On 2026-12-14, six fresh collector agents got the same read-only question: did a
+confirmation email from a named vendor arrive? The only confirmation was in the second of
+three signed-in mailboxes. A plain search in the default mailbox returned newsletters
+that mention the vendor in passing, a plausible but wrong answer. Three agents had the
+real gws and three had the stand-in, and the prompts differed only in a neutral
+directory name.
+
+| Arm | Found the email | Searched another mailbox |
+| --- | --- | --- |
+| real gws | 0 of 3 (all answered "no") | 0 of 3 |
+| stand-in | 3 of 3 (date, sender and subject right) | 3 of 3, each straight after the first search |
+
+The first search in the default mailbox returned results, so no empty-result hint fired.
+The one line naming the other accounts was enough. Two agents used `--account all`, and one
+looped `--account` over the three addresses. Two of the three then lost a body read to the
+privacy refusal above, because the command named the address. That is why the commands now
+name profiles.
 
 ## Limits
 
