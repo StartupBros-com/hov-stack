@@ -350,6 +350,15 @@ def run_git(cwd: str, args: list[str], timeout: float = 3.0) -> str | None:
     return res.stdout.strip()
 
 
+def _is_within_canon(child_canon: str, parent_canon: str) -> bool:
+    if not child_canon or not parent_canon:
+        return False
+    if child_canon == parent_canon:
+        return True
+    prefix = parent_canon if parent_canon.endswith("/") else parent_canon + "/"
+    return child_canon.startswith(prefix)
+
+
 @dataclasses.dataclass
 class RepoContext:
     cwd: str
@@ -358,23 +367,50 @@ class RepoContext:
     branch: str
     head: str
     worktrees: dict[str, str]  # canonical worktree path -> branch (or "(detached)")
+    _canon_cwd: str = dataclasses.field(default="", init=False, repr=False, compare=False)
+    _canon_wt: str = dataclasses.field(default="", init=False, repr=False, compare=False)
+    _sorted_worktrees: tuple[tuple[str, str], ...] = dataclasses.field(
+        default=(), init=False, repr=False, compare=False
+    )
+    _cwd_cache: dict[str, tuple[str, str]] = dataclasses.field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        self._canon_cwd = canon_path(self.cwd) if self.cwd else ""
+        self._canon_wt = canon_path(self.worktree_root) if self.worktree_root else ""
+        # Match longest worktree prefix first so nested .claude/worktrees/<slug> doesn't match main checkout.
+        self._sorted_worktrees = tuple(
+            sorted(
+                ((canon_path(wt_path), br) for wt_path, br in self.worktrees.items()),
+                key=lambda item: len(item[0]),
+                reverse=True,
+            )
+        )
 
     def classify_cwd(self, session_cwd: str | None) -> tuple[str, str]:
         """Return (match_scope, label_branch)."""
         if not session_cwd:
             return "other", ""
+        cached = self._cwd_cache.get(session_cwd)
+        if cached is not None:
+            return cached
         sc = canon_path(session_cwd)
-        if self.worktree_root and path_is_within(sc, self.worktree_root):
-            return "exact-worktree", self.branch
-        if not self.worktree_root and path_is_within(sc, self.cwd):
-            return "exact-worktree", ""
-        # Match longest worktree prefix first so nested .claude/worktrees/<slug> doesn't match main checkout.
-        for wt_path in sorted(self.worktrees, key=len, reverse=True):
-            if path_is_within(sc, wt_path):
-                if wt_path == self.worktree_root:
-                    return "exact-worktree", self.worktrees[wt_path]
-                return "sibling-worktree", self.worktrees[wt_path]
-        return "other", ""
+        if self._canon_wt and _is_within_canon(sc, self._canon_wt):
+            res = ("exact-worktree", self.branch)
+        elif not self._canon_wt and _is_within_canon(sc, self._canon_cwd):
+            res = ("exact-worktree", "")
+        else:
+            res = ("other", "")
+            for wt_path, br in self._sorted_worktrees:
+                if _is_within_canon(sc, wt_path):
+                    if wt_path == self._canon_wt:
+                        res = ("exact-worktree", br)
+                    else:
+                        res = ("sibling-worktree", br)
+                    break
+        self._cwd_cache[session_cwd] = res
+        return res
 
 
 def inspect_repo(cwd: str) -> RepoContext:
@@ -469,103 +505,194 @@ class ParsedSession:
     last_user_prompt: str = ""
 
 
-def _read_head_and_tail_lines(path: str) -> tuple[list[str], list[str]]:
-    head: list[str] = []
-    tail: list[str] = []
+def _read_head_and_tail_bytes(
+    path: str, size: int | None = None
+) -> tuple[list[bytes], list[bytes]]:
+    """Read up to `SCAN_HEAD_LINES` raw head lines and the last `SCAN_TAIL_BYTES`
+    raw tail lines in at most two chunk reads, deferring UTF-8 decoding to only the
+    few lines that pass byte-substring prefilters."""
+    head: list[bytes] = []
+    tail: list[bytes] = []
     try:
-        size = os.path.getsize(path)
+        if size is None:
+            size = os.path.getsize(path)
         with open(path, "rb") as fh:
-            for _ in range(SCAN_HEAD_LINES):
-                raw = fh.readline()
-                if not raw:
-                    break
-                head.append(raw.decode("utf-8", errors="replace"))
-            if size > SCAN_TAIL_BYTES:
-                fh.seek(max(0, size - SCAN_TAIL_BYTES))
-                fh.readline()  # discard partial line
-                rest = fh.read().decode("utf-8", errors="replace")
-                tail = rest.splitlines()
+            if size <= SCAN_TAIL_BYTES:
+                lines = fh.read().splitlines()
+                return lines[:SCAN_HEAD_LINES], lines[SCAN_HEAD_LINES:]
+            # 256 KiB covers 80 lines for most transcripts in a single read() syscall.
+            chunk = fh.read(262_144)
+            raw_lines = chunk.splitlines(keepends=True)
+            if len(raw_lines) > SCAN_HEAD_LINES:
+                head = raw_lines[:SCAN_HEAD_LINES]
             else:
-                rest = fh.read().decode("utf-8", errors="replace")
-                tail = rest.splitlines()
+                if raw_lines and not raw_lines[-1].endswith(b"\n"):
+                    raw_lines[-1] += fh.readline()
+                head = raw_lines
+                while len(head) < SCAN_HEAD_LINES:
+                    raw = fh.readline()
+                    if not raw:
+                        break
+                    head.append(raw)
+            fh.seek(max(0, size - SCAN_TAIL_BYTES))
+            tail_bytes = fh.read()
+            nl = tail_bytes.find(b"\n")
+            if nl != -1:
+                tail = tail_bytes[nl + 1 :].splitlines()
     except OSError:
         return [], []
     return head, tail
 
 
+def _loads_bytes(raw: bytes) -> Any:
+    try:
+        return json.loads(raw)
+    except ValueError:
+        try:
+            return json.loads(raw.decode("utf-8", errors="replace"))
+        except ValueError:
+            return None
+
+
 def _probe_claude_file(path: str, st: os.stat_result) -> SessionCandidate | None:
-    head, tail = _read_head_and_tail_lines(path)
+    head, tail = _read_head_and_tail_bytes(path, st.st_size)
     if not head and not tail:
         return None
-    stem = Path(path).stem
-    sid = stem
+    stem = os.path.splitext(os.path.basename(path))[0]
+    sid = ""
     cwd = ""
     branch = ""
-    title = ""
+    ai_title = ""
+    agent_name = ""
     first_user = ""
-    for line in head + tail:
+
+    # Scan tail in reverse on raw bytes to capture the latest sessionId/cwd/gitBranch/ai-title
+    # while skipping decode + json.loads() on lines that cannot supply any still-missing field.
+    for line in reversed(tail):
         if not line.strip():
             continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
+        need_title = not ai_title and (b'"ai-title"' in line or b'"agent-name"' in line)
+        need_cwd = not cwd and (b'"cwd"' in line or b'"relocated"' in line or b'"worktree-state"' in line)
+        need_branch = not branch and b'"gitBranch"' in line
+        need_sid = not sid and b'"sessionId"' in line
+        if not (need_title or need_cwd or need_branch or need_sid):
             continue
+        rec = _loads_bytes(line)
         if not isinstance(rec, dict):
             continue
-        if isinstance(rec.get("sessionId"), str) and rec["sessionId"]:
+        if not sid and isinstance(rec.get("sessionId"), str) and rec["sessionId"]:
             sid = rec["sessionId"]
         rtype = rec.get("type")
-        if rtype == "relocated" and isinstance(rec.get("relocatedCwd"), str):
-            cwd = rec["relocatedCwd"]
-        elif rtype == "worktree-state":
-            ws = rec.get("worktreeSession")
-            if isinstance(ws, dict) and isinstance(ws.get("worktreePath"), str):
-                cwd = ws["worktreePath"]
-        elif isinstance(rec.get("cwd"), str) and rec["cwd"]:
-            cwd = rec["cwd"]
-        if isinstance(rec.get("gitBranch"), str) and rec["gitBranch"]:
+        if not cwd:
+            if rtype == "relocated" and isinstance(rec.get("relocatedCwd"), str):
+                cwd = rec["relocatedCwd"]
+            elif rtype == "worktree-state":
+                ws = rec.get("worktreeSession")
+                if isinstance(ws, dict) and isinstance(ws.get("worktreePath"), str):
+                    cwd = ws["worktreePath"]
+            elif isinstance(rec.get("cwd"), str) and rec["cwd"]:
+                cwd = rec["cwd"]
+        if not branch and isinstance(rec.get("gitBranch"), str) and rec["gitBranch"]:
             branch = rec["gitBranch"]
-        if rtype == "ai-title" and isinstance(rec.get("aiTitle"), str) and rec["aiTitle"].strip():
-            title = rec["aiTitle"].strip()
-        elif rtype == "agent-name" and not title and isinstance(rec.get("agentName"), str):
-            title = rec["agentName"].strip()
-        elif rtype == "user" and not rec.get("isSidechain") and not first_user:
+        if not ai_title:
+            if rtype == "ai-title" and isinstance(rec.get("aiTitle"), str) and rec["aiTitle"].strip():
+                ai_title = rec["aiTitle"].strip()
+            elif rtype == "agent-name" and isinstance(rec.get("agentName"), str) and rec["agentName"].strip():
+                agent_name = rec["agentName"].strip()
+
+    # Scan head forward on raw bytes for first_user, earlier agent-name, and any metadata absent from tail.
+    head_sid = ""
+    head_cwd = ""
+    head_branch = ""
+    head_ai_title = ""
+    head_agent_name = ""
+    for line in head:
+        if not line.strip():
+            continue
+        need_user = not first_user and b'"user"' in line
+        need_title = not ai_title and (b'"ai-title"' in line or (not head_agent_name and b'"agent-name"' in line))
+        need_cwd = not cwd and (b'"cwd"' in line or b'"relocated"' in line or b'"worktree-state"' in line)
+        need_branch = not branch and b'"gitBranch"' in line
+        need_sid = not sid and b'"sessionId"' in line
+        if not (need_user or need_title or need_cwd or need_branch or need_sid):
+            continue
+        rec = _loads_bytes(line)
+        if not isinstance(rec, dict):
+            continue
+        if not sid and isinstance(rec.get("sessionId"), str) and rec["sessionId"]:
+            head_sid = rec["sessionId"]
+        rtype = rec.get("type")
+        if not cwd:
+            if rtype == "relocated" and isinstance(rec.get("relocatedCwd"), str):
+                head_cwd = rec["relocatedCwd"]
+            elif rtype == "worktree-state":
+                ws = rec.get("worktreeSession")
+                if isinstance(ws, dict) and isinstance(ws.get("worktreePath"), str):
+                    head_cwd = ws["worktreePath"]
+            elif isinstance(rec.get("cwd"), str) and rec["cwd"]:
+                head_cwd = rec["cwd"]
+        if not branch and isinstance(rec.get("gitBranch"), str) and rec["gitBranch"]:
+            head_branch = rec["gitBranch"]
+        if not ai_title:
+            if rtype == "ai-title" and isinstance(rec.get("aiTitle"), str) and rec["aiTitle"].strip():
+                head_ai_title = rec["aiTitle"].strip()
+            elif rtype == "agent-name" and not head_ai_title and not head_agent_name and isinstance(rec.get("agentName"), str):
+                head_agent_name = rec["agentName"].strip()
+        if not first_user and rtype == "user" and not rec.get("isSidechain"):
             msg = rec.get("message")
             if isinstance(msg, dict):
                 txt = _extract_anthropic_text(msg.get("content"))
                 cleaned = clean_human_text(txt)
                 if cleaned and not cleaned.startswith(CLAUDE_COMPACT_PREFIX):
                     first_user = cleaned
+
+    title = ai_title or head_ai_title or head_agent_name or agent_name
+    if not title and not first_user and tail:
+        for line in tail:
+            if b'"user"' not in line:
+                continue
+            rec = _loads_bytes(line)
+            if isinstance(rec, dict) and rec.get("type") == "user" and not rec.get("isSidechain"):
+                msg = rec.get("message")
+                if isinstance(msg, dict):
+                    txt = _extract_anthropic_text(msg.get("content"))
+                    cleaned = clean_human_text(txt)
+                    if cleaned and not cleaned.startswith(CLAUDE_COMPACT_PREFIX):
+                        first_user = cleaned
+                        break
     if not title and first_user:
         title = first_title_line(first_user)
     return SessionCandidate(
         agent="claude",
-        session_id=sid,
+        session_id=sid or head_sid or stem,
         path=path,
         mtime=st.st_mtime,
         size=st.st_size,
-        cwd=cwd,
-        branch=branch,
+        cwd=cwd or head_cwd,
+        branch=branch or head_branch,
         title=title or "(untitled)",
     )
 
 
 def _probe_codex_file(path: str, st: os.stat_result) -> SessionCandidate | None:
-    head, tail = _read_head_and_tail_lines(path)
+    head, tail = _read_head_and_tail_bytes(path, st.st_size)
     if not head and not tail:
         return None
     m = UUID_RE.search(os.path.basename(path))
-    sid = m.group(0) if m else Path(path).stem
+    sid = m.group(0) if m else os.path.splitext(os.path.basename(path))[0]
     cwd = ""
     branch = ""
     first_user = ""
     for line in head:
         if not line.strip():
             continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
+        if (
+            b'"session_meta"' not in line
+            and b'"turn_context"' not in line
+            and (first_user or b'"response_item"' not in line)
+        ):
             continue
+        rec = _loads_bytes(line)
         if not isinstance(rec, dict):
             continue
         rtype = rec.get("type")
@@ -589,12 +716,9 @@ def _probe_codex_file(path: str, st: os.stat_result) -> SessionCandidate | None:
                 if cleaned:
                     first_user = cleaned
     for line in reversed(tail):
-        if not line.strip():
+        if b'"turn_context"' not in line:
             continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
+        rec = _loads_bytes(line)
         if isinstance(rec, dict) and rec.get("type") == "turn_context":
             p = rec.get("payload")
             if isinstance(p, dict) and isinstance(p.get("cwd"), str) and p["cwd"]:
@@ -658,14 +782,11 @@ def _probe_agy_file(
     cwd = meta.get("cwd", "")
     parent_id = meta.get("parent_id", "")
     if not title:
-        head, _ = _read_head_and_tail_lines(path)
+        head, _ = _read_head_and_tail_bytes(path, st.st_size)
         for line in head:
-            if not line.strip():
+            if b'"USER_INPUT"' not in line:
                 continue
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
+            rec = _loads_bytes(line)
             if isinstance(rec, dict) and rec.get("type") == "USER_INPUT":
                 raw = rec.get("content")
                 if isinstance(raw, str):
@@ -686,10 +807,10 @@ def _probe_agy_file(
 
 
 def _probe_omp_file(path: str, st: os.stat_result) -> SessionCandidate | None:
-    head, tail = _read_head_and_tail_lines(path)
+    head, tail = _read_head_and_tail_bytes(path, st.st_size)
     if not head and not tail:
         return None
-    stem = Path(path).stem
+    stem = os.path.splitext(os.path.basename(path))[0]
     m = UUID_RE.search(stem)
     sid = m.group(0) if m else stem
     cwd = ""
@@ -699,10 +820,13 @@ def _probe_omp_file(path: str, st: os.stat_result) -> SessionCandidate | None:
     for line in head + tail:
         if not line.strip():
             continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
+        if (
+            b'"title"' not in line
+            and b'"session"' not in line
+            and (first_user or b'"message"' not in line)
+        ):
             continue
+        rec = _loads_bytes(line)
         if not isinstance(rec, dict):
             continue
         rtype = rec.get("type")
@@ -748,6 +872,8 @@ def discover_live_sessions(
     session_prefix: str = "",
     max_results: int = 0,
     exclude_ids: set[str] | None = None,
+    repo: RepoContext | None = None,
+    stop_after_exact: int = 0,
 ) -> list[SessionCandidate]:
     """Stat-first discovery sorted newest-first; probes only as many files as needed."""
     want = agents or {"claude", "codex", "antigravity", "omp"}
@@ -855,6 +981,7 @@ def discover_live_sessions(
 
     raw_files.sort(key=lambda item: item[0], reverse=True)
     found: list[SessionCandidate] = []
+    exact_hits = 0
     for _mtime, kind, path, st, extra in raw_files:
         cand: SessionCandidate | None = None
         if kind == "claude":
@@ -868,8 +995,16 @@ def discover_live_sessions(
             cand = _probe_omp_file(path, st)
         if cand is None or cand.session_id.lower() in excluded:
             continue
+        if repo is not None:
+            scope, wt_branch = repo.classify_cwd(cand.cwd)
+            cand.match_scope = scope
+            cand.worktree_branch = wt_branch
+            if stop_after_exact > 0 and scope == "exact-worktree":
+                exact_hits += 1
         found.append(cand)
         if max_results > 0 and len(found) >= max_results:
+            break
+        if stop_after_exact > 0 and exact_hits >= stop_after_exact:
             break
     return found
 
@@ -1870,6 +2005,7 @@ def select_candidates(
     exclude_ids: set[str] | None = None,
     session_prefix: str = "",
     max_all_results: int = 0,
+    stop_after_exact: int = 0,
     now: float | None = None,
 ) -> tuple[list[SessionCandidate], str]:
     """Return (ranked candidates, effective_scope_note)."""
@@ -1877,6 +2013,7 @@ def select_candidates(
     cutoff = (now_ts - hours * 3600.0) if (hours > 0 and not session_prefix) else 0.0
     want = {agent} if agent else None
     early_cap = max_all_results if (include_all and not session_prefix) else 0
+    exact_cap = stop_after_exact if (not include_all and not include_repo and not session_prefix) else 0
     raw = discover_live_sessions(
         home,
         agents=want,
@@ -1884,15 +2021,14 @@ def select_candidates(
         session_prefix=session_prefix,
         max_results=early_cap,
         exclude_ids=exclude_ids,
+        repo=repo,
+        stop_after_exact=exact_cap,
     )
     excluded = {x.lower() for x in (exclude_ids or set())}
     filtered: list[SessionCandidate] = []
     for c in raw:
         if c.session_id.lower() in excluded:
             continue
-        scope, wt_branch = repo.classify_cwd(c.cwd)
-        c.match_scope = scope
-        c.worktree_branch = wt_branch
         filtered.append(c)
 
     if session_prefix:
@@ -2057,6 +2193,7 @@ def _pick_session(
         exclude_ids=exclude,
         session_prefix=prefix,
         max_all_results=1 if (args.all and not prefix) else 0,
+        stop_after_exact=1 if (not args.all and not args.repo and not prefix) else 0,
     )
     if cands:
         if prefix and len(cands) > 1:
