@@ -11,6 +11,17 @@
 //                             then dispatches input+change so page JS reacts.
 //                             winPath must be a WINDOWS path the browser can
 //                             read (the CLI wrapper handles staging/translation).
+//   click <selector> <tabId>  a trusted left click (Input.dispatchMouseEvent) at
+//                             the middle of the element's box, once it is
+//                             scrolled into view and known to be what a click
+//                             there hits
+//   type <append|replace> <selector> <text> <tabId>
+//                             click the field, then Input.insertText: added
+//                             after what it holds, or replacing it
+//   key <key> <tabId>         one trusted key press (Enter, Tab, Escape, ...,
+//                             optionally Shift+/Control+/Alt+/Meta+)
+//                             The input verbs need a tab id: none falls back to
+//                             the first page, which is another session's newest tab.
 //
 // Tab verbs (see wsl-cdp-tabs.mjs for the record they keep and the rules):
 //   open <url> [--new]        the caller's own tab on <url> reloaded, else a new
@@ -25,7 +36,8 @@
 //   sweep [--print] [--dry-run]
 //                             close the recorded tabs that are safe to close
 //
-// Tab selection for the page verbs: explicit tabId, else the first "page" target.
+// Tab selection for eval, text, screenshot and upload: explicit tabId, else the
+// first "page" target. click, type and key take only an explicit tabId.
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -304,9 +316,12 @@ function touch(page, kind) {
 // and a page that renders on requestAnimationFrame never fills in. Focus
 // emulation makes this DevTools session hold the page visible (measured: a
 // background tab reads hidden and draws nothing without it, visible and
-// drawing with it). Only `read` asks for it, because only `read` works in a
-// tab it put in the background itself; the other verbs leave the page's own
-// view of its visibility alone.
+// drawing with it). `read` asks for it, because it works in a tab it put in
+// the background itself, and so do click, type and key: in a tab that is not
+// showing, a trusted click took 4.7 s to land without it and 62 ms with it,
+// and the page had no focus to type into (measured on Brave, 2026-12-14).
+// eval, text, screenshot and upload leave the page's own view of its
+// visibility alone.
 async function keepDrawing(cdp) {
   try {
     await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true });
@@ -382,6 +397,310 @@ async function capture(cdp, file) {
   const buf = Buffer.from(data, "base64");
   writeFileSync(file, buf);
   return buf.length;
+}
+
+// Real input: click, type and key send CDP's Input domain, so the page gets
+// trusted events (isTrusted true), as from a person, where an eval'd .click()
+// or value set is synthetic and ignored by pages that check. They act only in
+// the tab named: with no id the first page in /json/list is the newest tab any
+// session opened (measured 2026-12-14: one session's no-id call moved to
+// another session's tab the moment that tab opened), and real input into the
+// wrong tab cannot be taken back. Nothing is sent until the target is known to
+// be there, to have a box on screen, and to be what a click at that point hits.
+// Each call to the page gets this long: a page with a JavaScript dialog open
+// takes no input at all.
+const INPUT_MS = 10000;
+
+class UsageError extends Error {}
+
+function requireTab(tabId, usage) {
+  if (!tabId) throw new UsageError(`${usage} (the tab id is required: input goes only to a tab named by id; list yours with wsl-cdp tabs --mine)`);
+  return tabId;
+}
+
+// Keys `key` can press: [key, code, Windows virtual key code, text]. A key
+// with text (Enter, Space) is sent as keyDown with that text, so the page
+// also gets keypress and the default action (Enter submits a form); one
+// without is a rawKeyDown, as Chromium sends for a non-character key.
+const KEYS = {
+  enter: ["Enter", "Enter", 13, "\r"],
+  tab: ["Tab", "Tab", 9],
+  escape: ["Escape", "Escape", 27],
+  backspace: ["Backspace", "Backspace", 8],
+  delete: ["Delete", "Delete", 46],
+  space: [" ", "Space", 32, " "],
+  arrowup: ["ArrowUp", "ArrowUp", 38],
+  arrowdown: ["ArrowDown", "ArrowDown", 40],
+  arrowleft: ["ArrowLeft", "ArrowLeft", 37],
+  arrowright: ["ArrowRight", "ArrowRight", 39],
+  home: ["Home", "Home", 36],
+  end: ["End", "End", 35],
+  pageup: ["PageUp", "PageUp", 33],
+  pagedown: ["PageDown", "PageDown", 34],
+};
+const KEY_NAMES = "Enter, Tab, Escape, Backspace, Delete, Space, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown";
+// CDP's modifier bits.
+const MODIFIERS = { alt: 1, control: 2, ctrl: 2, meta: 4, shift: 8 };
+
+function parseKey(spec) {
+  const parts = String(spec || "").split("+");
+  const name = parts.pop().toLowerCase();
+  let modifiers = 0;
+  for (const m of parts) {
+    const bit = MODIFIERS[m.toLowerCase()];
+    if (!bit) throw new UsageError(`unknown modifier '${m}' in '${spec}': use Shift+, Control+, Alt+ or Meta+`);
+    modifiers |= bit;
+  }
+  const k = KEYS[name];
+  if (!k) throw new UsageError(`unknown key '${spec}': supported keys are ${KEY_NAMES}, each optionally after Shift+, Control+, Alt+ or Meta+ (type text with wsl-cdp type)`);
+  // With Control, Alt or Meta held a key types nothing, as on a keyboard: a
+  // page's Control+Enter handler sees the key, and no line break goes in.
+  const text = k[3] && !(modifiers & 7) ? k[3] : undefined;
+  return { key: k[0], code: k[1], keyCode: k[2], text, modifiers, label: parts.concat(k[0] === " " ? "Space" : k[0]).join("+") };
+}
+
+async function pressKey(cdp, k) {
+  const base = { key: k.key, code: k.code, windowsVirtualKeyCode: k.keyCode, nativeVirtualKeyCode: k.keyCode, modifiers: k.modifiers };
+  const down = k.text ? { type: "keyDown", ...base, text: k.text, unmodifiedText: k.text } : { type: "rawKeyDown", ...base };
+  // Once the key has gone down it always comes back up, even when the page is
+  // slow to answer the press, so no key is left held in the tab.
+  let downErr = null;
+  try {
+    await cdp.send("Input.dispatchKeyEvent", down, INPUT_MS);
+  } catch (e) {
+    downErr = e;
+  }
+  const up = cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...base }, INPUT_MS);
+  if (downErr) {
+    await up.catch(() => {});
+    throw inputError(downErr);
+  }
+  await up;
+}
+
+function inputError(e) {
+  return /timed out/.test(e.message) && !/dialog blocks/.test(e.message)
+    ? new Error(`${e.message}: the page did not answer (a JavaScript alert, confirm or prompt dialog blocks the page until someone answers it)`)
+    : e;
+}
+// The whole of click, type and key: a lookup that times out gets the same hint.
+const hinted = (fn) => (cdp, t) => fn(cdp, t).catch((e) => {
+  throw inputError(e);
+});
+
+// Shared by the page functions below. whyNot(e) is "" when e takes typed text,
+// and otherwise says why not. owns(a) is true when a is the target, inside it,
+// or the control of a target label.
+const EDITABLE_JS = `const TEXT_INPUT = /^(text|search|email|url|tel|password|number)$/;
+  const whyNot = (e) => {
+    if (!e || !e.tagName) return "not a text field";
+    if (e instanceof HTMLInputElement) {
+      if (!TEXT_INPUT.test(e.type)) return "a " + e.type + " input, not a text field";
+      return e.disabled ? "disabled" : e.readOnly ? "read-only" : "";
+    }
+    if (e instanceof HTMLTextAreaElement) return e.disabled ? "disabled" : e.readOnly ? "read-only" : "";
+    return e.isContentEditable ? "" : "not a text field";
+  };
+  const owns = (t, a) => !!a && (a === t || t.contains(a) || (t.tagName === "LABEL" && t.control === a));`;
+
+// Runs in the page, on the target element: what it is, for the report, and
+// whether a click at (x, y) reaches it. A click on a label reaches its control.
+// What a field holds is never read into the description: it may be a password,
+// or an unsent draft in an editable area. So an element's own text is left out
+// when it is a field or holds one, and always for type and key ("quiet").
+// "field" is "" when the target can take typed text (it is a text field, holds
+// one, or is the label of one), and otherwise says why not.
+const LOOK_FN = `function (x, y, quiet) {
+  ${EDITABLE_JS}
+  const name = (el) => {
+    if (!el || !el.tagName) return "nothing";
+    let s = el.tagName.toLowerCase();
+    if (el.id) s += "#" + el.id;
+    for (const a of ["name", "type", "role"]) { const v = el.getAttribute(a); if (v) s += "[" + a + "=" + v + "]"; }
+    const button = el.tagName === "INPUT" && /^(submit|button|reset)$/i.test(el.type);
+    const field = el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable ||
+      !!(el.querySelector && el.querySelector("input, textarea, select, [contenteditable]"));
+    const label = el.getAttribute("aria-label") || (el.labels && el.labels[0] && el.labels[0].innerText) ||
+      el.getAttribute("placeholder") || (button ? el.value : "") || (quiet || field ? "" : el.innerText) || "";
+    const l = String(label).replace(/\\s+/g, " ").trim().slice(0, 60);
+    return l ? s + ' "' + l + '"' : s;
+  };
+  const hit = document.elementFromPoint(x, y);
+  const label = hit && hit.closest ? hit.closest("label") : null;
+  const reaches = !!hit && (hit === this || this.contains(hit) || (!!label && label.control === this));
+  let field = whyNot(this);
+  if (field === "not a text field") {
+    const inner = this.tagName === "LABEL" && this.control ? [this.control] : Array.from(this.querySelectorAll("input, textarea, [contenteditable]"));
+    field = inner.some((e) => whyNot(e) === "") ? "" : this.tagName === "LABEL" && this.control ? whyNot(this.control) : "not a text field, and it holds none";
+  }
+  return { desc: name(this), covered: reaches ? null : name(hit), field };
+}`;
+
+// Runs in the page after the focusing click, for `type`: is focus on the
+// target (or inside it, for a wrapper around the field), and where the text
+// goes. "replace" selects what the field holds, so the new text replaces it;
+// otherwise the caret moves to the end, so the text is added after it and
+// never into the middle where the click happened to land.
+const CARET_FN = `function (mode) {
+  ${EDITABLE_JS}
+  const a = document.activeElement;
+  const at = a && a.tagName ? a.tagName.toLowerCase() + (a.id ? "#" + a.id : "") : "nothing";
+  if (!owns(this, a)) return { focused: false, active: at };
+  const why = whyNot(a);
+  if (why) return { focused: true, editable: false, active: at + ", " + why };
+  if (a instanceof HTMLInputElement || a instanceof HTMLTextAreaElement) {
+    const had = [...a.value].length;
+    if (mode === "replace") {
+      try { a.select(); return { focused: true, editable: true, had }; }
+      catch (e) { return { focused: true, editable: true, had, needSelectAll: true }; }
+    }
+    try { a.setSelectionRange(had, had); return { focused: true, editable: true, had }; }
+    catch (e) { return { focused: true, editable: true, had, needEnd: true }; }
+  }
+  const had = [...(a.innerText || "")].length;
+  const r = document.createRange();
+  r.selectNodeContents(a);
+  if (mode !== "replace") r.collapse(false);
+  const s = getSelection();
+  s.removeAllRanges();
+  s.addRange(r);
+  return { focused: true, editable: true, had };
+}`;
+
+// Runs in the page before the text goes in: what the field holds, kept in the
+// page. The driver gets back only a handle to this object, never its contents,
+// and hands the handle to LANDED_FN.
+const SNAP_FN = `function () {
+  ${EDITABLE_JS}
+  const a = owns(this, document.activeElement) ? document.activeElement : this;
+  return { v: "value" in a && typeof a.value === "string" ? a.value : a.innerText || "" };
+}`;
+
+// Runs in the page after the text went in: did it land? Compares inside the
+// page, so only a length and yes or no answers leave it, never what the field
+// holds. "same" is whether the field still holds exactly what SNAP_FN saw, so
+// text a page reformats to the same length is not taken for text it dropped.
+// An editable area turns spaces it shows into no-break spaces and may end in a
+// line break, so both are evened out first.
+const LANDED_FN = `function (text, mode, before) {
+  ${EDITABLE_JS}
+  const a = owns(this, document.activeElement) ? document.activeElement : this;
+  const raw = "value" in a && typeof a.value === "string" ? a.value : a.innerText || "";
+  const norm = (s) => String(s).replace(/\\u00a0/g, " ").replace(/\\r\\n?/g, "\\n").replace(/\\n+$/, "");
+  const v = norm(raw);
+  const t = norm(text);
+  const same = !!before && typeof before.v === "string" && raw === before.v;
+  return { len: [...raw].length, exact: mode === "replace" ? v === t : v.endsWith(t), same };
+}`;
+
+// An object made in the page and left there: the driver holds only its handle.
+async function keepIn(cdp, objectId, fn) {
+  const r = await cdp.send("Runtime.callFunctionOn", { objectId, functionDeclaration: fn, returnByValue: false });
+  if (r.exceptionDetails || !r.result?.objectId) return null;
+  return r.result.objectId;
+}
+
+async function callOn(cdp, objectId, fn, args = []) {
+  const r = await cdp.send("Runtime.callFunctionOn", {
+    objectId,
+    functionDeclaration: fn,
+    // A { handle } argument passes an object kept in the page by its id.
+    arguments: args.map((a) => (a && typeof a === "object" && "handle" in a ? (a.handle ? { objectId: a.handle } : { value: null }) : { value: a })),
+    returnByValue: true,
+  });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || "the page threw");
+  return r.result?.value;
+}
+
+function quadArea(q) {
+  let a = 0;
+  for (let i = 0; i < 8; i += 2) a += q[i] * q[(i + 3) % 8] - q[(i + 2) % 8] * q[i + 1];
+  return Math.abs(a) / 2;
+}
+
+// Find the element, scroll it into view and work out where a click lands:
+// the middle of its first box, clipped to the part of the page on screen. The
+// lookup is the DOM domain's, not the page's own querySelector, so page script
+// cannot move it. Throws, having sent no input, when there is nothing to click.
+async function locate(cdp, selector, { quiet = false } = {}) {
+  await cdp.send("DOM.enable");
+  const { root } = await cdp.send("DOM.getDocument", { depth: 0 });
+  let nodeId;
+  try {
+    ({ nodeId } = await cdp.send("DOM.querySelector", { nodeId: root.nodeId, selector }));
+  } catch (e) {
+    throw new UsageError(`not a CSS selector the page accepts: ${selector} (${e.message}); nothing was sent`);
+  }
+  if (!nodeId) throw new Error(`no element matches selector: ${selector}; nothing was sent`);
+  try {
+    await cdp.send("DOM.scrollIntoViewIfNeeded", { nodeId });
+  } catch {
+    // No layout object (display:none): the box check below reports it.
+  }
+  let quads = [];
+  try {
+    ({ quads } = await cdp.send("DOM.getContentQuads", { nodeId }));
+  } catch {
+    quads = [];
+  }
+  const q = (quads || []).find((x) => quadArea(x) >= 1);
+  if (!q) throw new Error(`${selector} has no visible box (hidden, zero size, or not rendered); nothing was sent`);
+  const xs = [q[0], q[2], q[4], q[6]];
+  const ys = [q[1], q[3], q[5], q[7]];
+  let [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+  try {
+    const m = await cdp.send("Page.getLayoutMetrics");
+    const vp = m.cssLayoutViewport || m.layoutViewport;
+    if (vp && vp.clientWidth > 0 && vp.clientHeight > 0) {
+      [x0, x1] = [Math.max(x0, 0), Math.min(x1, vp.clientWidth)];
+      [y0, y1] = [Math.max(y0, 0), Math.min(y1, vp.clientHeight)];
+      if (x1 <= x0 || y1 <= y0) throw new Error(`${selector} is outside the visible part of the page even after scrolling; nothing was sent`);
+    }
+  } catch (e) {
+    if (/nothing was sent/.test(e.message)) throw e;
+    // No layout metrics: the hit test below still decides.
+  }
+  const x = Math.round((x0 + x1) / 2);
+  const y = Math.round((y0 + y1) / 2);
+  const { object } = await cdp.send("DOM.resolveNode", { nodeId });
+  const look = (await callOn(cdp, object.objectId, LOOK_FN, [x, y, quiet])) || {};
+  const desc = cleanText(look.desc || selector).slice(0, 120);
+  if (look.covered) {
+    throw new Error(`${selector} (${desc}) is covered at (${x},${y}) by ${cleanText(look.covered).slice(0, 120)}, which a click there would hit instead; nothing was sent`);
+  }
+  return { objectId: object.objectId, x, y, desc, field: typeof look.field === "string" ? look.field : "" };
+}
+
+// A left click at (x, y): move, press, release. Once the press has gone out
+// the release always follows, so no button is left held down in the tab.
+async function clickAt(cdp, x, y) {
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, INPUT_MS).catch((e) => {
+    throw inputError(e);
+  });
+  let pressErr = null;
+  try {
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 }, INPUT_MS);
+  } catch (e) {
+    pressErr = e;
+  }
+  const release = cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 }, INPUT_MS);
+  if (pressErr) {
+    await release.catch(() => {});
+    throw inputError(pressErr);
+  }
+  await release.catch((e) => {
+    throw inputError(e);
+  });
+}
+
+function tabWhere(t) {
+  let host = "";
+  try {
+    host = new URL(t.url).host;
+  } catch {
+    host = "";
+  }
+  return host ? `tab ${t.id} (${host})` : `tab ${t.id}`;
 }
 
 // "Loaded" for a reader means more than the load event: a single-page app fires
@@ -746,6 +1065,78 @@ try {
     await withCdp(a2 || undefined, "read", async (cdp, t) => {
       console.log(`${a1} (${await capture(cdp, a1)} bytes, tab ${t.id})`);
     });
+    startSweep({ onlyIfStore: true });
+  } else if (cmd === "click") {
+    const usage = "usage: wsl-cdp click SELECTOR TAB_ID";
+    if (!a1) throw new UsageError(usage);
+    requireTab(a2, usage);
+    await withCdp(a2, "drive", hinted(async (cdp, t) => {
+      const el = await locate(cdp, a1);
+      await clickAt(cdp, el.x, el.y);
+      console.log(`clicked ${el.desc} at (${el.x},${el.y}) in ${tabWhere(t)}`);
+    }), { draw: true });
+    startSweep({ onlyIfStore: true });
+  } else if (cmd === "type") {
+    // From the CLI: type <append|replace> SELECTOR TEXT TAB_ID.
+    const [mode, selector, text, tabId] = rest;
+    const usage = "usage: wsl-cdp type [--replace] SELECTOR TEXT TAB_ID";
+    if (mode !== "append" && mode !== "replace") throw new UsageError(usage);
+    if (!selector || text === undefined) throw new UsageError(usage);
+    requireTab(tabId, usage);
+    if (text === "" && mode !== "replace") throw new UsageError("nothing to type: TEXT is empty (to empty a field: wsl-cdp type --replace SELECTOR '' TAB_ID)");
+    await withCdp(tabId, "drive", hinted(async (cdp, t) => {
+      const el = await locate(cdp, selector, { quiet: true });
+      // Refused before the click: a click on a checkbox, a button or a link
+      // would act on the page, and no text could go into it anyway.
+      if (el.field) throw new Error(`${selector} (${el.desc}) is ${cleanText(el.field)}; nothing was sent`);
+      await clickAt(cdp, el.x, el.y);
+      const caret = (await callOn(cdp, el.objectId, CARET_FN, [mode])) || {};
+      if (!caret.focused) {
+        throw new Error(`clicking ${selector} (${el.desc}) did not put focus on it (focus is on ${cleanText(caret.active)}); nothing was typed`);
+      }
+      if (!caret.editable) {
+        throw new Error(`${selector} (${el.desc}) is not a text field (focus is on ${cleanText(caret.active)}); nothing was typed`);
+      }
+      const before = await keepIn(cdp, el.objectId, SNAP_FN).catch(() => null);
+      // A field that keeps no caret position (type=email, number): End puts the
+      // caret last, and Control+A selects what it holds.
+      if (caret.needEnd) await pressKey(cdp, parseKey("End"));
+      if (caret.needSelectAll) await pressKey(cdp, { key: "a", code: "KeyA", keyCode: 65, modifiers: MODIFIERS.control });
+      if (text === "") {
+        if (caret.had > 0) await pressKey(cdp, parseKey("Backspace"));
+      } else {
+        await cdp.send("Input.insertText", { text }, INPUT_MS).catch((e) => {
+          throw inputError(e);
+        });
+      }
+      const landed = await callOn(cdp, el.objectId, LANDED_FN, [text, mode, { handle: before }]).catch(() => null);
+      if (before) await cdp.send("Runtime.releaseObject", { objectId: before }).catch(() => {});
+      const n = [...text].length;
+      const had = caret.had || 0;
+      const chars = (k) => `${k} char${k === 1 ? "" : "s"}`;
+      const how = mode === "replace" ? `, replacing the ${chars(had)} it held` : had ? `, after the ${chars(had)} it held` : "";
+      const ok = landed && typeof landed.len === "number";
+      if (ok && !landed.exact && landed.same) {
+        throw new Error(`the text did not go into ${el.desc}: it still holds ${chars(had)} (the page dropped it: a field script controls, or one at its maxlength); the click went in, no text did`);
+      }
+      console.log(`typed ${chars(n)} into ${el.desc} at (${el.x},${el.y}) in ${tabWhere(t)}${how}${ok ? `; it now holds ${landed.len}` : ""}`);
+      if (ok && !landed.exact) {
+        console.error(`wsl-cdp: ${el.desc} does not ${mode === "replace" ? "hold exactly" : "end with"} the text typed: the page changed, cut or reformatted it (an input mask, maxlength or autocomplete); look before going on (wsl-cdp screenshot FILE ${t.id})`);
+      }
+    }), { draw: true });
+    startSweep({ onlyIfStore: true });
+  } else if (cmd === "key") {
+    const usage = "usage: wsl-cdp key KEY TAB_ID";
+    if (!a1) throw new UsageError(usage);
+    const k = parseKey(a1);
+    requireTab(a2, usage);
+    await withCdp(a2, "drive", hinted(async (cdp, t) => {
+      // What has focus, so the caller can see where the key went: LOOK_FN on
+      // the focused element, with a point off the page (only its name is used).
+      const on = await evaluate(cdp, `(${LOOK_FN}).call(document.activeElement || document.body, -1, -1, true).desc`).catch(() => null);
+      await pressKey(cdp, k);
+      console.log(`pressed ${k.label} in ${tabWhere(t)}${on ? ` with focus on ${cleanText(on).slice(0, 120)}` : ""}`);
+    }), { draw: true });
     startSweep({ onlyIfStore: true });
   } else if (cmd === "upload") {
     if (!a1 || !a2) throw new Error("usage: wsl-cdp upload FILE SELECTOR [TAB_ID]");
@@ -1120,11 +1511,11 @@ try {
       }
     }
   } else {
-    console.error("usage: wsl-cdp <eval|text|screenshot|upload|open|read|tabs|hold|release|gc> ...");
+    console.error("usage: wsl-cdp <eval|text|screenshot|upload|click|type|key|open|read|tabs|hold|release|gc> ...");
     process.exit(2);
   }
   process.exit(0);
 } catch (e) {
   console.error(`wsl-cdp: ${e.message}`);
-  process.exit(1);
+  process.exit(e instanceof UsageError ? 2 : 1);
 }

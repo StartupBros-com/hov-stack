@@ -26,8 +26,8 @@
 #
 # Usage: wsl-cdp <up|down|status|doctor|url|tabs|open URL|read URL|close ID...|
 #                 hold ID...|release ID... [--after S]|gc|eval JS [TAB]|text [TAB]|
-#                 screenshot [FILE] [TAB]|
-#                 print-launch|setup-windows|mcp-add|version>
+#                 screenshot [FILE] [TAB]|click SEL TAB|type [--replace] SEL TEXT TAB|
+#                 key KEY TAB|print-launch|setup-windows|mcp-add|version>
 # Env:   WSL_CDP_PORT=9223  WSL_CDP_PROXY_PORT=9224
 #        WSL_CDP_WINUSER=<Windows username>  WSL_CDP_BROWSER=/mnt/c/.../browser.exe
 #        WSL_CDP_USERS_ROOT=/mnt/c/Users  (override the Windows users root; testing)
@@ -894,13 +894,23 @@ usage: wsl-cdp <command>
                                              once unused that long (default 3h),
                                              even a held one, or sooner once its
                                              session has 2 newer released tabs; a
-                                             later eval, upload or hold cancels this
+                                             later eval, upload, click, type, key
+                                             or hold cancels this
   gc [--dry-run]                             close recorded tabs that are safe to
                                              close now (also runs by itself)
   eval JS [TAB] | text [TAB]                              page access (needs node >=22)
   screenshot [FILE] [TAB]
   upload FILE SELECTOR [TAB]                 set FILE on a file-input (drives
                                              upload UIs that have no API)
+  click SELECTOR TAB                         real input the page cannot tell from
+  type [--replace] SELECTOR TEXT TAB         a person's (isTrusted events): click
+  key KEY TAB                                the element; type TEXT after what the
+                                             field holds (--replace: instead of
+                                             it); press Enter, Tab, Escape, ...
+                                             (Shift+Tab, Control+Enter). TAB is
+                                             required. Prefer these over eval
+                                             wherever a page checks for a real
+                                             click or keystroke
   browsers [--json]                          installed browsers in autodetect rank
                                              order + recommended/running/recorded
   harden                                     scrub saved passwords + disable the
@@ -918,10 +928,10 @@ never closed or reloaded for you. A recorded one is closed once that is safe:
 only read and unused for 30 minutes; the session has since opened the same
 address again and left this one unused for 30 minutes; its session gone for 6
 hours; on a sign-in page and unused for 10 minutes; or unused for a day. A
-tab you drove (eval, upload) is never reloaded. Held pages (ChatGPT temporary
-chats, WSL_CDP_TAB_HOLD patterns, `hold`) are never closed automatically until
-someone releases them (`release`, once what they hold is saved); a session
-keeps its 2 newest released tabs, and older ones close. With
+tab you drove (eval, upload, click, type, key) is never reloaded. Held pages
+(ChatGPT temporary chats, WSL_CDP_TAB_HOLD patterns, `hold`) are never closed
+automatically until someone releases them (`release`, once what they hold is
+saved); a session keeps its 2 newest released tabs, and older ones close. With
 WSL_CDP_TAB_SAVE_IDLE set, a held tab unused that long has its text saved
 first, then closes. A pattern never holds a tab while it shows a sign-in page.
 A tab showing in a window and the last tab are never closed automatically. A
@@ -1153,6 +1163,24 @@ case "$cmd" in
                  run_drive eval "$js" "${2:-}" ;;
   text)          need_drive; need_chain
                  run_drive text "${1:-}" ;;
+  # Real (trusted) input. The tab id is required: with none, a page verb goes
+  # to the newest tab any session opened, and a click or keystroke sent there
+  # cannot be taken back. An extra word is an error, never a different tab:
+  # unquoted TEXT would otherwise shift its last word into the tab id.
+  click)         [ $# -eq 2 ] || { echo "usage: wsl-cdp click SELECTOR TAB_ID (the tab id is required; list yours with wsl-cdp tabs --mine)" >&2; exit 2; }
+                 valid_tab_id "$2"
+                 need_drive; need_chain
+                 run_drive click "$1" "$2" ;;
+  type)          tmode=append
+                 [ "${1:-}" = "--replace" ] && { tmode=replace; shift; }
+                 [ $# -eq 3 ] || { echo "usage: wsl-cdp type [--replace] SELECTOR TEXT TAB_ID (quote TEXT; the tab id is required; list yours with wsl-cdp tabs --mine)" >&2; exit 2; }
+                 valid_tab_id "$3"
+                 need_drive; need_chain
+                 run_drive type "$tmode" "$1" "$2" "$3" ;;
+  key)           [ $# -eq 2 ] || { echo "usage: wsl-cdp key KEY TAB_ID (Enter, Tab, Escape, ..., optionally Shift+/Control+/Alt+/Meta+; the tab id is required)" >&2; exit 2; }
+                 valid_tab_id "$2"
+                 need_drive; need_chain
+                 run_drive key "$1" "$2" ;;
   screenshot)    need_drive; need_chain
                  run_drive screenshot "${1:-/tmp/wsl-cdp-$$.png}" "${2:-}" ;;
   setup-windows) cmd_setup_windows "$@" ;;
