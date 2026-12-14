@@ -57,7 +57,7 @@ function readJsonIfContains(file, needleBuf, max = READ_MAX) {
       offset += got;
     }
     const view = offset === st.size ? buf : buf.subarray(0, offset);
-    if (needleBuf && view.indexOf(needleBuf) < 0) return null;
+    if (needleBuf instanceof Uint8Array && view.indexOf(needleBuf) < 0) return null;
     return JSON.parse(view.toString('utf8'));
   } catch { return null; } finally { if (fd !== undefined) fs.closeSync(fd); }
 }

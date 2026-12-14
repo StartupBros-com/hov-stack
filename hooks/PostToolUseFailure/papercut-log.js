@@ -742,6 +742,8 @@ const REPEAT_SCAN_LINES = 300;
 // have been seen from the tail, concatenating raw buffers before UTF-8 decode so
 // multi-byte characters across chunk boundaries stay intact.
 function readTailLines(storeFile, maxLines) {
+  const limit = Number(maxLines) || 0;
+  if (limit <= 0) return [];
   let fd;
   try {
     fd = fs.openSync(storeFile, 'r');
@@ -751,7 +753,7 @@ function readTailLines(storeFile, maxLines) {
     let pos = st.size;
     let nlCount = 0;
     const chunks = [];
-    while (pos > 0 && nlCount <= maxLines) {
+    while (pos > 0 && nlCount <= limit) {
       const len = Math.min(CHUNK, pos);
       pos -= len;
       const buf = Buffer.allocUnsafe(len);
@@ -764,7 +766,7 @@ function readTailLines(storeFile, maxLines) {
         const nl = view.lastIndexOf(10, searchFrom);
         if (nl < 0) break;
         nlCount += 1;
-        if (nlCount > maxLines) {
+        if (nlCount > limit) {
           cut = nl + 1;
           break;
         }
@@ -777,7 +779,8 @@ function readTailLines(storeFile, maxLines) {
       chunks.push(view);
     }
     chunks.reverse();
-    return Buffer.concat(chunks).toString('utf8').split('\n').slice(-maxLines);
+    const lines = Buffer.concat(chunks).toString('utf8').split('\n');
+    return lines.length > limit ? lines.slice(lines.length - limit) : lines;
   } finally {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } }
   }
@@ -790,7 +793,7 @@ function readTailLines(storeFile, maxLines) {
 function repeatCount(storeFile, session, target, sig, agent = '') {
   try {
     const lines = readTailLines(storeFile, REPEAT_SCAN_LINES);
-    const fastSession = session && !/[\\"\x00-\x1f]/.test(session);
+    const fastSession = Boolean(session) && !/[\\"\x00-\x1f]/.test(session);
     let count = 0;
     for (const line of lines) {
       if (!line || (fastSession && !line.includes(session))) continue;
