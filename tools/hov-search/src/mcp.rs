@@ -284,6 +284,10 @@ fn dispatch_op(engine: &mut SearchEngine, op: &str, args: &Value) -> Result<Valu
                     .get("include_echoes")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                include_mirrors: args
+                    .get("include_mirrors")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 fields: args
                     .get("fields")
                     .and_then(|v| v.as_str())
@@ -428,6 +432,7 @@ fn mcp_tool_definitions() -> Value {
                     "until": { "type": "string", "description": "Upper time bound" },
                     "days": { "type": "integer", "description": "Shorthand for last N days" },
                     "fields": { "type": "string", "description": "Optional field preset ('minimal', 'summary') or comma-separated list" },
+                    "include_mirrors": { "type": "boolean", "default": false, "description": "Keep cross-agent router mirror sessions instead of collapsing them in session mode" },
                     "hybrid": { "type": "boolean", "default": false, "description": "Explicitly request card-vector RRF hybrid search (auto-enabled when cards.vec covers >=80% and endpoint is configured)" },
                     "lexical_only": { "type": "boolean", "default": false, "description": "Force pure lexical+cards search without vector fusion" },
                     "include_echoes": { "type": "boolean", "default": false, "description": "Include prior session-search / cass command echoes (suppressed by default)" }

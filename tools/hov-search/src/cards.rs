@@ -414,7 +414,7 @@ fn title_rules() -> &'static TitleRules {
     static R: OnceLock<TitleRules> = OnceLock::new();
     R.get_or_init(|| TitleRules {
         wrapper: Regex::new(
-            r"(?i)^\s*(?:<[^>]{1,80}>.*|\[Request interrupted.*|\[Workflow harness.*|Caveat:.*|This session is being continued.*|Base directory for this skill.*|#+\s*$|[-=*_`~\s]*)$",
+            r"(?i)^\s*(?:<[^>]{1,80}>.*|\[Request interrupted.*|\[Workflow harness.*|Caveat:.*|This session is being continued.*|Earlier conversation context is saved at .*|Base directory for this skill.*|#+\s*$|[-=*_`~\s]*)$",
         )
         .expect("valid wrapper regex"),
         html_comment: Regex::new(r"(?s)<!--.*?-->").expect("valid html_comment regex"),
@@ -629,6 +629,22 @@ mod tests {
         assert_eq!(
             clean_title(&acc, true).as_deref(),
             Some("Audit Stripe webhook signature verification across all routes.")
+        );
+    }
+
+    #[test]
+    fn clean_title_skips_hov_router_agy_handoff_banner() {
+        let acc = CardAccumulator {
+            first: Some(
+                "Earlier conversation context is saved at /home/user/.local/state/hov-router/agy-adapter/tmp/11c62b22404b42cc/handoff-5b82329b25afec09-68.md; read it if needed to answer the request below.\n\nwow I am surprised that model won, as it is quite far down on MTEB!".to_string(),
+            ),
+            users: vec![],
+            last: String::new(),
+            assistant: None,
+        };
+        assert_eq!(
+            clean_title(&acc, true).as_deref(),
+            Some("wow I am surprised that model won, as it is quite far down on MTEB!")
         );
     }
 
