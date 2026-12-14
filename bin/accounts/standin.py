@@ -278,7 +278,6 @@ def run_teed(real, args, env, keep_stdout=False, drop_line=None):
     return code, out, not overflow[0], text
 
 
-# ---------------------------------------------------------------- gws
 
 GWS_KEYRING = re.compile(rb"Using keyring backend: \S+")
 GWS_READ_HELPERS = {"+triage", "+read", "+agenda", "+meeting-prep", "+standup-report", "+weekly-digest"}
@@ -655,7 +654,6 @@ def gws(real, args, env):
     return code
 
 
-# ---------------------------------------------------------------- gcloud
 
 GCLOUD_PINS = ("--account", "--configuration", "--impersonate-service-account", "--access-token-file")
 GCLOUD_PIN_ENV = (
@@ -757,7 +755,6 @@ def gcloud(real, args, env):
     return code
 
 
-# ---------------------------------------------------------------- aws
 
 AWS_PIN_ENV = ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN",
                "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
