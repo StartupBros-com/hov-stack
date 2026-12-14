@@ -31,6 +31,7 @@ import os
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -55,6 +56,17 @@ RUN = {"started": False, "code": None}
 def say(tool, text):
     sys.stderr.write(f"{tool}: {text}\n")
     sys.stderr.flush()
+
+
+def stderr_joins_a_pipe():
+    """Whether stderr is the very pipe stdout writes to (`2>&1 | jq`, `$(... 2>&1)`), so
+    a stderr line would land inside the data a parser reads. A Claude Code tool shell gives
+    both streams one regular file, which this does not count: the agent reads that as text."""
+    try:
+        out, err = os.fstat(1), os.fstat(2)
+    except OSError:
+        return False
+    return (out.st_dev, out.st_ino) == (err.st_dev, err.st_ino) and stat.S_ISFIFO(out.st_mode)
 
 
 def home(env):
@@ -157,6 +169,24 @@ def leading_words(args):
     for a in args:
         if a.startswith("-"):
             break
+        words.append(a)
+    return words
+
+
+def command_words(args, value_flags):
+    """The non-option arguments before `--`, wherever the options sit, so `aws --region x
+    sts ...` reads as `sts ...`. The value of an option in value_flags written as its own
+    argument (`--format json`) is skipped; any other option is taken to have none."""
+    words, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+            continue
+        if a == "--":
+            break
+        if a.startswith("-"):
+            skip = "=" not in a and a in value_flags
+            continue
         words.append(a)
     return words
 
@@ -490,8 +520,21 @@ def gws_parse(text):
         return {"text": text}
 
 
+def gws_format(args):
+    """The --format value given before `--`, or None for gws's JSON default."""
+    for i, a in enumerate(args):
+        if a == "--":
+            break
+        if a == "--format":
+            return args[i + 1] if i + 1 < len(args) else None
+        if a.startswith("--format="):
+            return a.split("=", 1)[1]
+    return None
+
+
 def gws_fan_out(real, args, env, profiles):
-    """Run one read on every profile; print one JSON envelope in profile order."""
+    """Run one read on every profile, in profile order: one JSON envelope by default, or
+    each account's own output under a `== account` line when --format asks for text."""
     if not gws_is_read(args):
         what = " ".join(leading_words(args)) or "this command"
         lines = [f"run it on one account: {command_line('gws', ['--account', p.pick, *args])}" for p in profiles]
@@ -540,8 +583,19 @@ def gws_fan_out(real, args, env, profiles):
                 row["note"] = note[-2000:]
             (empty if is_empty else matched).append(p.label)
         rows.append(row)
-    envelope = {"accounts": rows, "searched": len(profiles), "with_results": matched, "empty": empty, "failed": failed}
-    sys.stdout.write(json.dumps(envelope, indent=2) + "\n")
+    fmt = gws_format(args)
+    if fmt and fmt != "json":
+        for p, row, (code, out, _err) in zip(profiles, rows, results):
+            state = f"failed (exit {code})" if code != 0 else "nothing found" if row["empty"] else "results"
+            sys.stdout.write(f"== {p.label} (--account {p.name}): {state}\n")
+            if out:
+                sys.stdout.write(out if out.endswith("\n") else out + "\n")
+            if code != 0 and row.get("error"):
+                sys.stderr.write(f"gws [{p.name}]: {row['error']}\n")
+    else:
+        envelope = {"accounts": rows, "searched": len(profiles), "with_results": matched, "empty": empty,
+                    "failed": failed}
+        sys.stdout.write(json.dumps(envelope, indent=2) + "\n")
     sys.stdout.flush()
     parts = [f"ran on {len(profiles)} accounts"]
     if matched:
@@ -550,7 +604,8 @@ def gws_fan_out(real, args, env, profiles):
         parts.append("nothing in " + ", ".join(empty))
     if failed:
         parts.append("failed in " + ", ".join(failed))
-    say("gws", "; ".join(parts))
+    if failed or not stderr_joins_a_pipe():
+        say("gws", "; ".join(parts))
     return first_bad
 
 
@@ -646,16 +701,18 @@ def gws(real, args, env):
         say("gws", f"{action} acts on the default profile ({default.label}); "
                    f"for another account: gws --account <profile> {action} (also signed in here: {names})")
         run_real(real, rest, env)
-    say("gws", f"as {default.label} (the default profile), 1 of {len(profiles)} accounts signed in here; "
-               f"also {names}. Pick one with --account <profile>, all at once with --account all (reads), "
-               f"list them with gws auth list.")
+    if not stderr_joins_a_pipe():
+        say("gws", f"as {default.label} (the default profile), 1 of {len(profiles)} accounts signed in here; "
+                   f"also {names}. Pick one with --account <profile>, all at once with --account all (reads), "
+                   f"list them with gws auth list.")
     code, out, complete, err = run_teed(real, rest, child_env(env), keep_stdout=True, drop_line=GWS_KEYRING)
     gws_after(rest, default, others, code, out, complete, err)
     return code
 
-
-
 GCLOUD_PINS = ("--account", "--configuration", "--impersonate-service-account", "--access-token-file")
+GCLOUD_VALUE_FLAGS = {"--project", "--format", "--verbosity", "--region", "--zone", "--location",
+                      "--billing-project", "--flags-file", "--flatten", "--filter", "--limit",
+                      "--page-size", "--sort-by", "--trace-token"}
 GCLOUD_PIN_ENV = (
     "CLOUDSDK_CORE_ACCOUNT",
     "CLOUDSDK_ACTIVE_CONFIG_NAME",
@@ -722,7 +779,7 @@ def gcloud_accounts(real, env):
 def gcloud(real, args, env):
     if env.get(NESTED) or gcloud_pinned(args, env) or wants_help(args):
         run_real(real, args, env)
-    words = leading_words(args)
+    words = command_words(args, GCLOUD_VALUE_FLAGS)
     adc = words[:2] == ["auth", "application-default"]
     hinted_auth = words[:1] == ["auth"] and words[1:2] and words[1] in GCLOUD_AUTH_HINTED
     if not words or (words[0] in GCLOUD_SILENT and not hinted_auth):
@@ -747,7 +804,7 @@ def gcloud(real, args, env):
             note = "   (service account: no interactive reauthentication)" if SERVICE_ACCOUNT.search(a) else ""
             sys.stderr.write(f"  {command_line('gcloud', with_flag(args, '--account=' + a))}{note}\n")
         sys.stderr.write("  (--account changes this one call; gcloud auth list names every account)\n")
-    elif code == 0 and words and words[-1] == "list":
+    elif code == 0 and words and words[-1] == "list" and (GCLOUD_EMPTY.search(err) or not stderr_joins_a_pipe()):
         found = "nothing " if GCLOUD_EMPTY.search(err) else ""
         say("gcloud", f"listed {found}as {as_whom}; {len(others)} other signed-in account"
                       f"{'s' if len(others) != 1 else ''} may list different items: {', '.join(others)}. "
@@ -755,11 +812,12 @@ def gcloud(real, args, env):
     return code
 
 
-
 AWS_PIN_ENV = ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN",
                "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
                "AWS_WEB_IDENTITY_TOKEN_FILE")
 AWS_SILENT = {"help", "configure", "login", "logout", "sso"}
+AWS_VALUE_FLAGS = {"--region", "--output", "--endpoint-url", "--query", "--color", "--ca-bundle",
+                   "--cli-read-timeout", "--cli-connect-timeout", "--cli-binary-format"}
 AWS_DENIED = re.compile(
     r"NoCredentials|Unable to locate credentials|AccessDenied|UnauthorizedOperation|ExpiredToken"
     r"|InvalidClientTokenId|SignatureDoesNotMatch|UnrecognizedClientException|security token included in the request is invalid",
@@ -790,7 +848,7 @@ def aws(real, args, env):
         run_real(real, args, env)
     if any(env.get(k) for k in AWS_PIN_ENV):
         run_real(real, args, env)
-    words = leading_words(args)
+    words = command_words(args, AWS_VALUE_FLAGS)
     if not words or words[0] in AWS_SILENT:
         run_real(real, args, env)
     profiles = [p for p in aws_profiles(real, env) if p != "default"]

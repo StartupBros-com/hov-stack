@@ -139,6 +139,11 @@ class Base(unittest.TestCase):
         return subprocess.run([str(ACCOUNTS / tool), *args], env=self.env(**env),
                               capture_output=True, text=True, timeout=60, check=False)
 
+    def run_merged(self, tool, *args, **env):
+        """Run with stderr joined to the stdout pipe, as `2>&1 | jq` does."""
+        return subprocess.run([str(ACCOUNTS / tool), *args], env=self.env(**env), stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, timeout=60, check=False)
+
     def run_fake(self, tool, *args, **env):
         return subprocess.run([str(self.fakebin / tool), *args], env=self.env(**env),
                               capture_output=True, text=True, timeout=60, check=False)
@@ -285,6 +290,29 @@ class GwsTests(Base):
         self.assertEqual(sorted(c["dir"] for c in work), sorted(str(p) for p in self.profiles.values()))
         self.assertTrue(all(c["nested"] == "1" for c in work))
 
+    def test_account_all_with_a_text_format_prints_each_account_under_a_header(self):
+        (self.profiles["gws-work"] / "triage.json").write_text("ID  SUBJECT\nm1  hello\n")
+        for fmt in (["--format", "table"], ["--format=table"]):
+            r = self.run_tool("gws", "--account", "all", "gmail", "+triage", "--query", "q", *fmt)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout, "== a@example.com (--account default): nothing found\n"
+                                       "== c@example.net (--account side): nothing found\n"
+                                       "== b@example.org (--account work): results\n"
+                                       "ID  SUBJECT\nm1  hello\n")
+            self.assertIn("ran on 3 accounts; results in b@example.org", r.stderr)
+        r = self.run_tool("gws", "--account", "all", "gmail", "+triage", "--query", "q", "--format", "json")
+        self.assertEqual(json.loads(r.stdout)["searched"], 3)
+
+    def test_stderr_joined_to_a_pipe_keeps_a_successful_result_parseable(self):
+        r = self.run_merged("gws", "gmail", "users", "labels", "list")
+        self.assertEqual(json.loads(r.stdout), {"args": ["gmail", "users", "labels", "list"]})
+        (self.profiles["gws-work"] / "triage.json").write_text(json.dumps({"messages": [{"id": "m1"}]}))
+        r = self.run_merged("gws", "--account", "all", "gmail", "+triage", "--query", "q")
+        self.assertEqual(json.loads(r.stdout)["with_results"], ["b@example.org"])
+        # An empty result still names the accounts not searched: that output was not data.
+        r = self.run_merged("gws", "drive", "files", "list")
+        self.assertIn("nothing found as a@example.com", r.stdout)
+
     def test_account_all_refuses_a_write_and_runs_nothing(self):
         r = self.run_tool("gws", "--account", "all", "gmail", "+send", "--to", "x@example.com", "--subject", "s")
         self.assertEqual(r.returncode, 3)
@@ -392,6 +420,15 @@ class GcloudTests(Base):
              "(service account: no interactive reauthentication)"),
             "gcloud projects list --account=y@example.com"])
 
+    def test_options_before_the_command_still_get_hints(self):
+        for args in (["--format", "json", "projects", "list"], ["--format=json", "projects", "list"],
+                     ["--project", "p", "projects", "list"]):
+            r = self.run_tool("gcloud", *args, FAKE_GCLOUD="reauth")
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("Retry as one of them:", r.stderr, args)
+        r = self.run_tool("gcloud", "--project", "p", "config", "list", FAKE_GCLOUD="reauth")
+        self.assertNotIn("Retry as one of them:", r.stderr)
+
     def test_permission_failure_keeps_gcloud_order(self):
         r = self.run_tool("gcloud", "projects", "describe", "p", FAKE_GCLOUD="denied")
         self.assertEqual(r.returncode, 1)
@@ -408,6 +445,12 @@ class GcloudTests(Base):
         r = self.run_tool("gcloud", "projects", "list", FAKE_GCLOUD="empty")
         self.assertIn("Listed 0 items.", r.stderr)
         self.assertIn("listed nothing as x@example.com", r.stderr)
+
+    def test_a_list_piped_with_stderr_joined_stays_data_unless_empty(self):
+        r = self.run_merged("gcloud", "projects", "list", "--format=json")
+        self.assertEqual((r.returncode, r.stdout), (0, "proj-1\n"))
+        r = self.run_merged("gcloud", "projects", "list", FAKE_GCLOUD="empty")
+        self.assertIn("listed nothing as x@example.com", r.stdout)
 
     def test_adc_failure_points_at_the_signed_in_accounts(self):
         r = self.run_tool("gcloud", "auth", "application-default", "print-access-token", FAKE_GCLOUD="adc")
@@ -458,6 +501,16 @@ class AwsTests(Base):
         self.assertIn("no profile was given, and 2 profiles are configured here: dev, ops.", r.stderr)
         self.assertIn("  aws sts get-caller-identity --profile=dev\n", r.stderr)
         self.assertIn("  aws sts get-caller-identity --profile=ops\n", r.stderr)
+
+    def test_options_before_the_command_still_get_hints(self):
+        for args in (["--region", "us-east-1", "sts", "get-caller-identity"],
+                     ["--output=json", "sts", "get-caller-identity"]):
+            r = self.run_tool("aws", *args)
+            self.assertEqual(r.returncode, 253, args)
+            self.assertIn("2 profiles are configured here: dev, ops.", r.stderr, args)
+        r = self.run_tool("aws", "--output", "json", "configure", "list")
+        direct = self.run_fake("aws", "--output", "json", "configure", "list")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (direct.returncode, direct.stdout, direct.stderr))
 
     def test_a_profile_is_pure_passthrough(self):
         for args, env in ((["sts", "get-caller-identity", "--profile", "dev"], {}),

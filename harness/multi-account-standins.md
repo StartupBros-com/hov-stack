@@ -22,6 +22,15 @@ running picks the stand-ins up only after a restart.
 ## The contract
 
 - Stdout and the exit code are the real tool's. Every hint goes to stderr.
+- When stderr is the same pipe as stdout (`2>&1 | jq`, `$(... 2>&1)`), a line on a
+  successful call with data would land inside the data. So the stand-in skips those lines
+  there: the gws account line, the `--account all` summary, and the gcloud breadcrumb after
+  a non-empty list. Empty-result and failure hints still print, because the tool's own
+  output there is not data either. A Claude Code tool shell gives both streams one regular
+  file, not a pipe, so hints show there as usual. In 75 days of transcripts, 21 of 177
+  gcloud calls merged stderr into a parser.
+- Options before the command (`aws --region us-east-1 sts ...`, `gcloud --format=json
+  projects list`) are read past, so the command is found wherever the options sit.
 - The stand-in runs the real binary untouched (it `exec`s it) when the call already names
   its account, when the host has only one account, for help and version calls, and for a
   call made from inside a stand-in run (`HOV_ACCOUNT_STANDIN_ACTIVE`).
@@ -44,7 +53,7 @@ profiles under `~/.config`: `gws` is `default`, and `gws-NAME` is `NAME`.
 | --- | --- |
 | `gws auth list` | prints the accounts as JSON, default first, each with its profile and config dir |
 | `gws --account <email, profile, local part or dir> ...` | runs the call on that profile; `GOOGLE_WORKSPACE_CLI_ACCOUNT` does the same |
-| `gws --account all <read>` | runs a read (`list`, `get`, `search`, `+triage`, `+read`, `+agenda` ...) on every account and prints one JSON envelope: `accounts` in profile order, plus `with_results`, `empty` and `failed` |
+| `gws --account all <read>` | runs a read (`list`, `get`, `search`, `+triage`, `+read`, `+agenda` ...) on every account and prints one JSON envelope: `accounts` in profile order, plus `with_results`, `empty` and `failed`. With a text `--format` (`table`, `csv`, `yaml`) it prints each account's own output under a `== <account> (--account <profile>): results` line instead |
 | `gws --account all <write>` | refuses with exit 3, runs nothing, and prints the one-account command for each account |
 | any other unpinned call | one stderr line: which account answered, "1 of N", the others, and how to pick |
 | an unpinned empty result or exit 1/2 | names the accounts not searched and prints `gws --account all <same call>` (empty) or one retry per account (failure) |
@@ -101,6 +110,12 @@ The one line naming the other accounts was enough. Two agents used `--account al
 looped `--account` over the three addresses. Two of the three then lost a body read to the
 privacy refusal above, because the command named the address. That is why the commands now
 name profiles.
+
+The rerun on the profile-name build, two more agents with the same prompt, found the email
+2 of 2 times. Both body reads named the profile (`--account <profile>`), and the guard
+passed both. One of them asked `--account all` for `--format table` and got the JSON
+envelope, which it could not read as a table. That is why a text format now prints each
+account under its own header line.
 
 ## Limits
 
