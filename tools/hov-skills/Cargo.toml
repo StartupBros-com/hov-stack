@@ -1,0 +1,25 @@
+[package]
+name = "hov-skills"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Immutable-upstream skill compiler, tiered overlay engine, jsm policy guard, and self-auditing doctor"
+publish = false
+
+[[bin]]
+name = "hov-skills"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
