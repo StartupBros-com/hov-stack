@@ -2316,12 +2316,15 @@ class DockerMountTests(_FixtureTree):
 
     def _docker(self, mounts=(), ps_rc=0, ps_err="", inspect_rc=0, inspect_err=""):
         """A stand-in docker CLI: `ps` answers with one id per container, or
-        fails as given; `inspect` prints one Mounts JSON list per container."""
+        fails as given; `inspect` prints one line per container in the shape
+        lib/docker_mounts.py's INSPECT_FORMAT asks for (name, state, Mounts)."""
         d = os.path.join(self.tmp.name, "fake-docker")
         os.makedirs(d, exist_ok=True)
         Path(d, "ps.out").write_text("".join(f"c{n}\n" for n in range(len(mounts))))
         Path(d, "ps.err").write_text(ps_err)
-        Path(d, "inspect.out").write_text("".join(json.dumps(m) + "\n" for m in mounts))
+        Path(d, "inspect.out").write_text("".join(
+            json.dumps({"name": f"/c{n}", "state": "exited", "mounts": m}) + "\n"
+            for n, m in enumerate(mounts)))
         Path(d, "inspect.err").write_text(inspect_err)
         script = Path(d, "docker")
         script.write_text(f'#!/bin/sh\nif [ "$1" = ps ]; then cat "{d}/ps.out"; cat "{d}/ps.err" >&2; '

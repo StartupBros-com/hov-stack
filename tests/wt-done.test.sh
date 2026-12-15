@@ -29,6 +29,7 @@ SCRIPT="$HERE/../scripts/wt-done.sh"
 TMP="$(mktemp -d)" || exit 1
 export WT_CLAUDE_HOME="$TMP/claude-home"  # the session check (hov-stack#384) never reads the real ~/.claude
 export WT_HOLD_CACHE_DIR="$TMP/hold-cache"  # nor writes its transcript index to the real ~/.cache (#394)
+export WT_DOCKER_BIN="$TMP/no-docker"       # nor asks the host's docker (#1413): absent reads as no container
 trap 'rm -rf "$TMP"' EXIT
 
 # `gh` stub: wt-done funnels every GitHub read through one function that prints
@@ -967,7 +968,7 @@ INSTALLED="$TMP/installed/scripts"
 mkdir -p "$INSTALLED/lib"
 cp "$SCRIPT" "$INSTALLED/wt-done.sh"
 cp "$HERE/../scripts/lib/wt-anchor.sh" "$INSTALLED/lib/wt-anchor.sh"
-cp "$HERE/../scripts/lib/wt-preserve.sh" "$HERE/../scripts/lib/wt_session_hold.py" "$INSTALLED/lib/"
+cp "$HERE/../scripts/lib/wt-preserve.sh" "$HERE/../scripts/lib/wt_session_hold.py" "$HERE/../scripts/lib/docker_mounts.py" "$INSTALLED/lib/"
 export REAL_FRESHEN="$HERE/../scripts/launchpad-freshen.sh"
 export FRESHEN_CALLS="$TMP/freshen.calls" STUB_SYSTEMCTL_CALLS="$TMP/ordinary.systemctl"
 cat >"$INSTALLED/launchpad-freshen.sh" <<'STUB'
@@ -1615,6 +1616,74 @@ has "a failed fetch names git's reason" "$out" \
     "fetch failed (fatal: '$TMP/fetchwhy/gone.git' does not appear to be a git repository); proceeding on cached refs"
 hasnot "a failed fetch no longer guesses offline" "$out" "fetch failed (offline?)"
 chk "reconciliation still proceeds on cached refs" 0 "$rc"
+
+# --- 55. a docker container that bind-mounts the worktree (hov-stack#1413) -------
+# On 2026-12-14 a removed worktree took a running Supabase stack's bind sources with
+# it; at its next start docker re-created them as empty root-owned directories and
+# Kong exited 127. From outside, wt-done refuses before anything moves; its twin
+# with only a mount ABOVE the worktree is removed as before, so the guard cannot
+# pass by refusing everything. A docker that cannot answer refuses too. From inside,
+# it reconciles but must not call the worktree safe to close. --reconcile-only
+# removes nothing and is not asked. The stand-in docker prints tab-separated
+# "container state source" lines from DOCKER_ROWS as binds; DOCKER_DENY makes `ps`
+# fail as a host without socket access does. Its answers are pinned in
+# wt-container-hold.test.sh.
+cat >"$TMP/fake-docker" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys
+rows = [l.split("\t") for l in os.environ.get("DOCKER_ROWS", "").splitlines() if l.strip()]
+if sys.argv[1:2] == ["ps"]:
+    if os.environ.get("DOCKER_DENY"):
+        sys.exit(print("permission denied while trying to connect to the Docker daemon socket", file=sys.stderr) or 1)
+    print("\n".join(r[0] for r in rows))
+elif sys.argv[1:2] == ["inspect"]:
+    for name, state, source in rows:
+        print(json.dumps({"name": "/" + name, "state": state,
+                          "mounts": [{"Type": "bind", "Source": source, "Destination": "/m"}]}))
+PY
+chmod +x "$TMP/fake-docker"
+S=$(mkfix cheld); export STUB_GH_OUT="7 $S"
+before=$(git -C "$TMP/cheld/wt" rev-parse HEAD)
+out=$(WT_DOCKER_BIN="$TMP/fake-docker" DOCKER_ROWS=$(printf 'sb_kong\trunning\t%s' "$TMP/cheld/wt/supabase/kong.yml") \
+  DRY_RUN=0 bash "$SCRIPT" "$TMP/cheld/wt" 2>&1); rc=$?
+chk "container hold, outside: exits 1" 1 "$rc"
+has "container hold, outside: names the container" "$out" \
+  "=> REFUSE (bind-mounted by docker container(s): sb_kong (running))"
+[ -d "$TMP/cheld/wt" ] && ok "container hold, outside: worktree kept" || no "container hold, outside: worktree kept"
+chk "container hold, outside: refused before the pointer moved" "$before" "$(git -C "$TMP/cheld/wt" rev-parse HEAD)"
+git -C "$TMP/cheld/repo" rev-parse --verify -q refs/heads/feat >/dev/null \
+  && ok "container hold, outside: branch kept" || no "container hold, outside: branch kept"
+
+S=$(mkfix cfree); export STUB_GH_OUT="7 $S"
+out=$(WT_DOCKER_BIN="$TMP/fake-docker" DOCKER_ROWS=$(printf 'up\trunning\t%s' "$TMP/cfree") \
+  DRY_RUN=0 bash "$SCRIPT" "$TMP/cfree/wt" 2>&1); rc=$?
+chk "mount above the worktree only: exits 0" 0 "$rc"
+[ -d "$TMP/cfree/wt" ] && no "mount above the worktree only: worktree removed" \
+                       || ok "mount above the worktree only: worktree removed"
+
+S=$(mkfix cdeny); export STUB_GH_OUT="7 $S"
+out=$(WT_DOCKER_BIN="$TMP/fake-docker" DOCKER_DENY=1 DRY_RUN=0 bash "$SCRIPT" "$TMP/cdeny/wt" 2>&1); rc=$?
+chk "docker cannot answer, outside: exits 1" 1 "$rc"
+has "docker cannot answer, outside: says so" "$out" "=> REFUSE (docker check unavailable (exit 2"
+[ -d "$TMP/cdeny/wt" ] && ok "docker cannot answer, outside: worktree kept" \
+                       || no "docker cannot answer, outside: worktree kept"
+
+S=$(mkfix cin); export STUB_GH_OUT="7 $S"
+out=$(cd "$TMP/cin/wt" && WT_DOCKER_BIN="$TMP/fake-docker" \
+  DOCKER_ROWS=$(printf 'sb_studio\texited\t%s' "$TMP/cin/wt/supabase/snippets") DRY_RUN=0 bash "$SCRIPT" 2>&1); rc=$?
+chk "container hold, inside: exits 0" 0 "$rc"
+chk "container hold, inside: still reconciled" 0 "$(git -C "$TMP/cin/wt" rev-list --count HEAD --not --remotes)"
+has "container hold, inside: says it is not safe to close" "$out" \
+  "!! not safe to close yet: bind-mounted by docker container(s): sb_studio (exited)."
+hasnot "container hold, inside: never says safe to close" "$out" "=> safe to close"
+hasnot "container hold, inside: never tells Agent View it can close" "$out" "Agent View can close"
+
+S=$(mkfix crec); export STUB_GH_OUT="7 $S"
+out=$(WT_DOCKER_BIN="$TMP/fake-docker" DOCKER_ROWS=$(printf 'sb_kong\trunning\t%s' "$TMP/crec/wt") \
+  DRY_RUN=0 bash "$SCRIPT" --reconcile-only "$TMP/crec/wt" 2>&1); rc=$?
+chk "container hold, --reconcile-only: exits 0" 0 "$rc"
+hasnot "container hold, --reconcile-only: not refused" "$out" "REFUSE"
+chk "container hold, --reconcile-only: reconciled" 0 "$(git -C "$TMP/crec/wt" rev-list --count HEAD --not --remotes)"
 
 echo "wt-done: $pass passed, $fail failed"
 [ "$fail" = 0 ] || exit 1
