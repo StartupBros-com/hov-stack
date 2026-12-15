@@ -142,6 +142,18 @@ passed both. One of them asked `--account all` for `--format table` and got the 
 envelope, which it could not read as a table. That is why a text format now prints each
 account under its own header line.
 
+On 2026-12-15 the same prompt, minus its PATH line, ran on the Gemini route (Gemini 4
+Neon through agy). Two throwaway adapters served it, both copies of the live unit except
+for PATH; each arm had three runs, set before the first one ran.
+
+| Arm | Found the email | Profiles queried | gws calls | Seconds |
+| --- | --- | --- | --- | --- |
+| real gws (unit PATH as it was) | 0 of 3 (all answered "no") | default only | 37 to 47 | 300 to 307 |
+| stand-ins first on the unit PATH | 3 of 3 (date, sender and subject right) | default, then `--account all`, then the profile that held it | 7 to 9 | 69 to 94 |
+
+Every real-gws answer guessed that a separate team inbox might exist, and still said "no":
+nothing on the host told it how to reach one. Every gws call in all six runs was a read.
+
 ## Limits
 
 - A hint on stderr is lost when the caller discards stderr. In 75 days of transcripts,
