@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Verify and refresh the pinned program releases in install-release.sh.
 #
-# install-release.sh pins one archive per tool and platform (gh, uv, cass, jsm) by
+# install-release.sh pins one archive per tool and platform (gh, uv, jsm) by
 # url and sha256. Left alone those pins go stale, and a pin nobody re-checks can
 # rot unnoticed (a maker re-uploads an asset, a URL moves). This script does two jobs:
 #
@@ -99,12 +99,11 @@ JSM_BASE="${HOV_PINS_JSM_BASE:-https://jeffreys-skills.md/api/v1/downloads/jsm}"
 # ASSETS  tool|platform|asset|members (comma-separated paths inside the archive)
 #   Row order in the table follows this order: tools as listed, platforms as listed.
 #   Only supported release platforms are listed. Refresh adds a missing platform row
-#   at the current version. cass has no darwin-x86_64 build.
+#   at the current version.
 # ---------------------------------------------------------------------------
 META='
 gh|github|cli/cli|v|gh_{V}_checksums.txt|yes
 uv|github|astral-sh/uv||sha256.sum|yes
-cass|github|Dicklesworthstone/coding_agent_session_search|v|SHA256SUMS|no
 jsm|jsm||v|SHA256SUMS|no
 '
 ASSETS='
@@ -116,9 +115,6 @@ uv|linux-x86_64|uv-x86_64-unknown-linux-gnu.tar.gz|uv-x86_64-unknown-linux-gnu/u
 uv|linux-aarch64|uv-aarch64-unknown-linux-gnu.tar.gz|uv-aarch64-unknown-linux-gnu/uv,uv-aarch64-unknown-linux-gnu/uvx
 uv|darwin-arm64|uv-aarch64-apple-darwin.tar.gz|uv-aarch64-apple-darwin/uv,uv-aarch64-apple-darwin/uvx
 uv|darwin-x86_64|uv-x86_64-apple-darwin.tar.gz|uv-x86_64-apple-darwin/uv,uv-x86_64-apple-darwin/uvx
-cass|linux-x86_64|cass-linux-amd64.tar.gz|cass
-cass|linux-aarch64|cass-linux-arm64.tar.gz|cass
-cass|darwin-arm64|cass-darwin-arm64.tar.gz|cass
 jsm|linux-x86_64|jsm-x86_64-unknown-linux-musl.tar.gz|jsm
 jsm|linux-aarch64|jsm-aarch64-unknown-linux-gnu.tar.gz|jsm
 jsm|darwin-arm64|jsm-aarch64-apple-darwin.tar.gz|jsm

@@ -217,6 +217,7 @@ count = 1
         state_dir: Some(state.display().to_string()),
         jsm_db: None,
         plugins_cache: None,
+        unmanaged_allow: vec![],
     };
 
     // Cold compile
@@ -326,6 +327,7 @@ fn unowned_collision_refuses_overwrite_without_adopt() {
         state_dir: Some(state.display().to_string()),
         jsm_db: None,
         plugins_cache: None,
+        unmanaged_allow: vec![],
     };
 
     let s1 = compile_all(&manifest, &tools, &retired, false, false).unwrap();
@@ -556,6 +558,7 @@ fn host_overlay_overrides_repo_tier3_and_conflicts_persist_and_doctor_scans_refs
         state_dir: Some(state.display().to_string()),
         jsm_db: None,
         plugins_cache: None,
+        unmanaged_allow: vec![],
     };
 
     let stats = compile_all(&manifest, &tools, &retired, false, false).unwrap();
@@ -681,4 +684,131 @@ fn cli_bare_subcommand_auto_resolves_manifest_and_tooling_map() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("\"beads\""));
     assert!(stdout.contains("\"ubs\""));
+}
+
+#[test]
+fn doctor_distinguishes_real_findings_from_guarded_noise_and_valid_symlinks() {
+    let tmp = TempDir::new("doctor-precision");
+    let up = tmp.path().join("up");
+    let out = tmp.path().join("out");
+    let state = tmp.path().join("state");
+    let first_party = tmp.path().join("first-party/my-skill");
+    write(&first_party.join("SKILL.md"), "---\nname: my-skill\n---\n");
+
+    // 1. Clean skill with guarded commands, heredoc USAGE, dotfile probes, and "subscription" text
+    write(&up.join("clean-skill/SKILL.md"), "---\nname: clean-skill\n---\n# Clean\n");
+    write(
+        &up.join("clean-skill/scripts/helper.sh"),
+        r#"#!/usr/bin/env bash
+usage() {
+  cat <<USAGE
+Mentions /ubs and bv --robot-triage in help text only.
+USAGE
+}
+echo "Example: bash $0 Dicklesworthstone/mcp_agent_mail"
+printf '## Heading (bv --robot-triage --diff-since)\n'
+ev_unknown demo beads "blocked" "br blocked --json; bv --robot-triage --no-cache"
+[[ -f "$PWD/.agent-mail-lock" ]] && echo "legacy lock"
+if command -v bv >/dev/null 2>&1; then
+  bv --robot-triage --no-cache
+fi
+if command -v ubs >/dev/null 2>&1; then
+  ubs --ci .
+fi
+# jsm install checks subscription word (contains "ubs" substring) — must not false-positive!
+reason="subscription required"
+if jsm install "valid-skill"; then echo ok; fi
+"#,
+    );
+
+    // 2. Bad skill with REAL unguarded invocation, else-branch leak, and retired jsm install
+    write(&up.join("bad-skill/SKILL.md"), "---\nname: bad-skill\n---\n# Bad\n");
+    write(
+        &up.join("bad-skill/scripts/unguarded.sh"),
+        "#!/usr/bin/env bash\nbv --robot-triage\n",
+    );
+    write(
+        &up.join("bad-skill/scripts/else-leak.sh"),
+        "#!/usr/bin/env bash\nif command -v ubs >/dev/null 2>&1; then\n  ubs --ci .\nelse\n  ubs --ci .\nfi\n",
+    );
+    write(
+        &up.join("bad-skill/scripts/subst-leak.sh"),
+        "#!/usr/bin/env bash\necho \"$(bv --robot-triage)\"\n",
+    );
+    write(
+        &up.join("bad-skill/scripts/install-retired.sh"),
+        "#!/usr/bin/env bash\nSKILLS=(cass)\nfor s in \"${SKILLS[@]}\"; do jsm install \"$s\"; done\n",
+    );
+
+    let map_path = default_map(tmp.path());
+    let tools = load_tooling_map(&[map_path]).unwrap();
+    let retired = load_retired_skills(&[], &tools).unwrap();
+
+    let manifest = ManifestFile {
+        sources: vec![SourceSpec {
+            name: "s".into(),
+            dir: up.display().to_string(),
+            mode: "compile".into(),
+            lockfile: None,
+        }],
+        targets: vec![TargetSpec {
+            name: "claude".into(),
+            dir: out.display().to_string(),
+            flavor: "claude".into(),
+            sources: vec!["s".into()],
+            only: vec![],
+        }],
+        overlay_dirs: vec![],
+        retired_files: vec![],
+        state_dir: Some(state.display().to_string()),
+        jsm_db: None,
+        plugins_cache: None,
+        unmanaged_allow: vec!["sbh".into()],
+    };
+
+    compile_all(&manifest, &tools, &retired, false, false).unwrap();
+
+    // Add: valid first-party symlink, broken symlink, allowed unmanaged dir (sbh), real orphan dir
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&first_party, out.join("my-skill")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("does-not-exist"), out.join("dangling-link"))
+            .unwrap();
+    }
+    write(&out.join("sbh/SKILL.md"), "owned by sbh installer\n");
+    write(&out.join("stray-orphan/SKILL.md"), "unexpected plain dir\n");
+
+    let doc = run_doctor(&manifest, &tools, &retired).unwrap();
+
+    // Valid first-party symlink is informational, not an orphan
+    assert_eq!(doc.first_party_symlinks.len(), 1);
+    assert_eq!(doc.first_party_symlinks[0].skill, "my-skill");
+
+    // Broken symlink + stray plain dir ARE flagged; allowed `sbh` is NOT
+    let orphan_keys: Vec<(&str, &str)> = doc
+        .unmanaged_orphans
+        .iter()
+        .map(|o| (o.skill.as_str(), o.kind.as_str()))
+        .collect();
+    assert_eq!(
+        orphan_keys,
+        vec![("dangling-link", "broken_symlink"), ("stray-orphan", "dir")]
+    );
+
+    // Clean skill produces 0 script findings; bad skill catches both unguarded + else-leak + retired install
+    let ug_locs: Vec<&str> = doc.unguarded_scripts.iter().map(|f| f.location.as_str()).collect();
+    assert!(
+        !ug_locs.iter().any(|l| l.starts_with("clean-skill/")),
+        "clean-skill false positive: {ug_locs:?}"
+    );
+    assert!(ug_locs.contains(&"bad-skill/scripts/unguarded.sh"), "got {ug_locs:?}");
+    assert!(ug_locs.contains(&"bad-skill/scripts/else-leak.sh"), "got {ug_locs:?}");
+    assert!(ug_locs.contains(&"bad-skill/scripts/subst-leak.sh"), "got {ug_locs:?}");
+
+    let inst_locs: Vec<&str> = doc
+        .jsm_installer_scripts
+        .iter()
+        .map(|f| f.location.as_str())
+        .collect();
+    assert_eq!(inst_locs, vec!["bad-skill/scripts/install-retired.sh"]);
 }

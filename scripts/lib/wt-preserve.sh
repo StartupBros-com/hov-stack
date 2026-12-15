@@ -10,6 +10,9 @@
 #   - commits on a detached HEAD, which sit on no ref once the worktree's reflog
 #     goes with it.
 #
+# And one thing a removal breaks: a Docker container that bind-mounts the
+# worktree (hov-stack#1413; wt_container_hold below).
+#
 # Sourced, never executed. Callers must fail closed if this file is missing.
 
 WT_PRESERVE_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
@@ -42,6 +45,28 @@ wt_session_hold() {
        esac
        return 0 ;;
     *) printf 'session check unavailable (exit %s); treating as held' "$rc"; return 0 ;;
+  esac
+}
+
+# Prints why worktree $1 is held by Docker ("bind-mounted by docker container(s):
+# name (state), ...") and returns 0; returns 1 when no container bind-mounts it
+# (hov-stack#1413). A
+# container runs as root in its own mount namespace, so alive()'s procfs walk
+# never sees it. On 2026-12-14 wt-sweep removed a project's worktree under a running
+# Supabase stack: the stack ran on the deleted inodes until its next start, when
+# docker re-created each source as an empty root-owned directory and Kong exited
+# 127. Docker not installed or no daemon reads as none; any other failure reads as
+# held, like alive(). WT_DOCKER_BIN names the docker CLI (tests).
+wt_container_hold() {
+  local out rc
+  out=$(python3 "$WT_PRESERVE_DIR/docker_mounts.py" --docker "${WT_DOCKER_BIN:-docker}" -- "$1" 2>&1); rc=$?
+  case $rc in
+    0) printf 'bind-mounted by docker container(s): '
+       printf '%s\n' "$out" | awk '{print $1 " " $2}' | sort -u | paste -sd, - | sed 's/,/, /g' | tr -d '\n'
+       return 0 ;;
+    1) return 1 ;;
+    *) printf 'docker check unavailable (exit %s: %s); treating as held' "$rc" "$(printf '%s' "$out" | tail -n1)"
+       return 0 ;;
   esac
 }
 

@@ -14,6 +14,8 @@ pub struct DoctorReport {
     pub stale_overlays: Vec<Finding>,
     pub version_lag: Vec<VersionLag>,
     pub unmanaged_orphans: Vec<OrphanFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first_party_symlinks: Vec<OrphanFinding>,
     pub plugin_collisions: Vec<String>,
     pub jsm_installer_scripts: Vec<Finding>,
 }
@@ -74,6 +76,217 @@ fn is_caveat_or_ignored(line: &str) -> bool {
 
 fn is_dual_engine_cass_fallback(text: &str) -> bool {
     text.contains("hov-search") && text.contains("command -v cass")
+}
+
+fn is_pure_print_line(trimmed: &str) -> bool {
+    let starts_print = trimmed.starts_with("echo ")
+        || trimmed == "echo"
+        || trimmed.starts_with("printf ")
+        || trimmed.starts_with("log ");
+    starts_print && !trimmed.contains("$(") && !trimmed.contains('`')
+}
+
+fn is_dotfile_existence_probe(trimmed: &str) -> bool {
+    // Checks like `[ -f .agent-mail-project-id ]` or `[[ -f "$DIR/.agent-mail-lock" ]]`
+    // only detect whether a repo contains a legacy lock/state marker; they never invoke the tool.
+    (trimmed.contains("[ -f ") || trimmed.contains("[ -e ") || trimmed.contains("[ -d "))
+        && trimmed.contains(".agent-mail")
+}
+
+/// Strip literal single-quoted and double-quoted strings from a shell line while preserving
+/// command substitutions (`$(...)` and backticks) and keeping full lines for `eval`/`sh -c`/`bash -c`.
+fn strip_non_exec_shell_quotes(line: &str) -> String {
+    if line.contains("bash -c") || line.contains("sh -c") || line.contains("eval ") {
+        return line.to_string();
+    }
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut subst_depth: usize = 0;
+    let mut in_backtick = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double && subst_depth == 0 && !in_backtick {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                subst_depth = 1;
+                out.push_str("$(");
+                i += 2;
+                continue;
+            }
+            if b == b'`' {
+                in_backtick = true;
+                out.push('`');
+                i += 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            out.push(b as char);
+            if b == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if subst_depth > 0 {
+            if b == b'(' {
+                subst_depth += 1;
+            } else if b == b')' {
+                subst_depth -= 1;
+            }
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    out
+}
+
+struct ExecLine {
+    text: String,
+    guarded_bins: BTreeSet<String>,
+}
+
+/// Extract non-comment, non-heredoc lines from a script along with any binaries guarded
+/// by enclosing `if/elif command -v <bin>` (or inline `command -v <bin> && ...`) checks.
+fn executable_script_lines(text: &str, ext: &str) -> Vec<ExecLine> {
+    let is_shell = matches!(ext, "sh" | "bash");
+    let heredoc_re = Regex::new(r#"(?:^|[^<])<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?"#).unwrap();
+    let guard_bin_re =
+        Regex::new(r"\b(?:command\s+-v|which|type\s+-P|hash)\s+([A-Za-z0-9_.-]+)").unwrap();
+
+    let mut out = Vec::new();
+    let mut heredoc_end: Option<String> = None;
+    let mut guard_stack: Vec<Vec<String>> = Vec::new();
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(ref delim) = heredoc_end {
+            if trimmed == delim {
+                heredoc_end = None;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        if is_shell {
+            let line_bins: Vec<String> = if trimmed.contains("! command -v")
+                || trimmed.starts_with("if !")
+                || trimmed.starts_with("elif !")
+            {
+                Vec::new()
+            } else {
+                guard_bin_re
+                    .captures_iter(trimmed)
+                    .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+                    .collect()
+            };
+
+            let starts_if = trimmed.starts_with("if ") || trimmed.starts_with("if\t");
+            let starts_elif = trimmed.starts_with("elif ") || trimmed.starts_with("elif\t");
+            let starts_else =
+                trimmed == "else" || trimmed.starts_with("else ") || trimmed.starts_with("else;");
+            let ends_fi = trimmed == "fi"
+                || trimmed.starts_with("fi ")
+                || trimmed.starts_with("fi;")
+                || trimmed.ends_with("; fi")
+                || trimmed.ends_with(";fi");
+
+            if starts_if && !ends_fi {
+                guard_stack.push(line_bins.clone());
+            } else if starts_elif {
+                if let Some(top) = guard_stack.last_mut() {
+                    *top = line_bins.clone();
+                } else {
+                    guard_stack.push(line_bins.clone());
+                }
+            } else if starts_else {
+                if let Some(top) = guard_stack.last_mut() {
+                    top.clear();
+                }
+            }
+
+            let mut guarded_bins: BTreeSet<String> = guard_stack
+                .iter()
+                .flat_map(|v| v.iter().cloned())
+                .collect();
+            for b in &line_bins {
+                guarded_bins.insert(b.clone());
+            }
+
+            out.push(ExecLine {
+                text: trimmed.to_string(),
+                guarded_bins,
+            });
+
+            if ends_fi && !starts_if {
+                guard_stack.pop();
+            }
+
+            if let Some(cap) = heredoc_re.captures(trimmed) {
+                if let Some(m) = cap.get(1) {
+                    heredoc_end = Some(m.as_str().to_string());
+                }
+            }
+        } else {
+            out.push(ExecLine {
+                text: trimmed.to_string(),
+                guarded_bins: BTreeSet::new(),
+            });
+        }
+    }
+    out
+}
+
+fn build_retired_token_regex(retired: &BTreeSet<String>) -> Option<Regex> {
+    if retired.is_empty() {
+        return None;
+    }
+    let mut names: Vec<&str> = retired.iter().map(|s| s.as_str()).collect();
+    names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let alts: Vec<String> = names.into_iter().map(regex::escape).collect();
+    Regex::new(&format!(
+        r"(?:^|[^A-Za-z0-9_-])(?:{})(?:$|[^A-Za-z0-9_-])",
+        alts.join("|")
+    ))
+    .ok()
 }
 
 fn is_claude_synced_dir(name: &str, dir: &Path) -> bool {
@@ -253,6 +466,8 @@ pub fn run_doctor(
             .unwrap_or("~/.local/state/hov-skills"),
     );
     let jsm_install_re = Regex::new(r"\bjsm\s+install\b").unwrap();
+    let retired_token_re = build_retired_token_regex(retired);
+    let unmanaged_allow: BTreeSet<String> = manifest.unmanaged_allow.iter().cloned().collect();
 
     let mut target_skill_names: BTreeSet<String> = BTreeSet::new();
     let first_target = manifest.targets.first().map(|t| t.name.as_str()).unwrap_or("");
@@ -293,18 +508,32 @@ pub fn run_doctor(
                 }
                 target_skill_names.insert(name.clone());
                 if !ledger.skills.contains_key(&name) {
-                    let kind = if p.is_symlink() {
-                        "symlink".to_string()
-                    } else if p.is_dir() {
-                        "dir".to_string()
-                    } else {
-                        "file".to_string()
-                    };
-                    report.unmanaged_orphans.push(OrphanFinding {
-                        target: target.name.clone(),
-                        skill: name.clone(),
-                        kind,
-                    });
+                    if p.is_symlink() {
+                        if p.exists() {
+                            report.first_party_symlinks.push(OrphanFinding {
+                                target: target.name.clone(),
+                                skill: name.clone(),
+                                kind: "symlink".to_string(),
+                            });
+                        } else {
+                            report.unmanaged_orphans.push(OrphanFinding {
+                                target: target.name.clone(),
+                                skill: name.clone(),
+                                kind: "broken_symlink".to_string(),
+                            });
+                        }
+                    } else if !unmanaged_allow.contains(&name) {
+                        let kind = if p.is_dir() {
+                            "dir".to_string()
+                        } else {
+                            "file".to_string()
+                        };
+                        report.unmanaged_orphans.push(OrphanFinding {
+                            target: target.name.clone(),
+                            skill: name.clone(),
+                            kind,
+                        });
+                    }
                 }
 
                 if target.name == first_target && p.is_dir() {
@@ -321,15 +550,49 @@ pub fn run_doctor(
                                 continue;
                             };
                             let rel = sf.strip_prefix(&p).unwrap().display().to_string();
-                            if jsm_install_re.is_match(&text)
-                                && retired.iter().any(|r| text.contains(r))
-                            {
+                            let exec_lines = executable_script_lines(&text, ext);
+
+                            let mut dynamic_jsm_install = false;
+                            let mut direct_retired_install: Option<String> = None;
+                            for l in &exec_lines {
+                                if jsm_install_re.is_match(&l.text)
+                                    && !is_pure_print_line(&l.text)
+                                    && !l.text.contains("grep ")
+                                    && !is_caveat_or_ignored(&l.text)
+                                {
+                                    if let Some(ref rre) = retired_token_re {
+                                        if rre.is_match(&l.text) {
+                                            direct_retired_install = Some(l.text.clone());
+                                            break;
+                                        }
+                                    }
+                                    if l.text.contains('$') {
+                                        dynamic_jsm_install = true;
+                                    }
+                                }
+                            }
+                            if let Some(sample) = direct_retired_install {
                                 report.jsm_installer_scripts.push(Finding {
                                     location: format!("{name}/{rel}"),
                                     tool_id: "jsm-install-retired".to_string(),
-                                    sample: "calls `jsm install` referencing retired skill(s)"
-                                        .to_string(),
+                                    sample: sample.chars().take(90).collect(),
                                 });
+                            } else if dynamic_jsm_install {
+                                if let Some(ref rre) = retired_token_re {
+                                    if let Some(hit) = exec_lines.iter().find(|l| {
+                                        !is_pure_print_line(&l.text)
+                                            && !is_caveat_or_ignored(&l.text)
+                                            && !is_dotfile_existence_probe(&l.text)
+                                            && l.guarded_bins.is_empty()
+                                            && rre.is_match(&l.text)
+                                    }) {
+                                        report.jsm_installer_scripts.push(Finding {
+                                            location: format!("{name}/{rel}"),
+                                            tool_id: "jsm-install-retired".to_string(),
+                                            sample: hit.text.chars().take(90).collect(),
+                                        });
+                                    }
+                                }
                             }
                             for tool in &absent_tools {
                                 let Some(ref sre) = tool.script_matcher else {
@@ -338,16 +601,31 @@ pub fn run_doctor(
                                 if tool.id == "cass" && is_dual_engine_cass_fallback(&text) {
                                     continue;
                                 }
-                                if let Some(line) = text.lines().find(|l| {
-                                    let t = l.trim();
-                                    !t.starts_with('#')
-                                        && !is_caveat_or_ignored(t)
-                                        && sre.is_match(t)
+                                if let Some(hit) = exec_lines.iter().find(|l| {
+                                    let guarded = tool
+                                        .spec
+                                        .binaries
+                                        .iter()
+                                        .any(|b| l.guarded_bins.contains(b));
+                                    if guarded
+                                        || is_caveat_or_ignored(&l.text)
+                                        || is_pure_print_line(&l.text)
+                                        || (tool.id == "agent_mail"
+                                            && is_dotfile_existence_probe(&l.text))
+                                    {
+                                        return false;
+                                    }
+                                    let candidate = if matches!(ext, "sh" | "bash") {
+                                        strip_non_exec_shell_quotes(&l.text)
+                                    } else {
+                                        l.text.clone()
+                                    };
+                                    sre.is_match(&candidate)
                                 }) {
                                     report.unguarded_scripts.push(Finding {
                                         location: format!("{name}/{rel}"),
                                         tool_id: tool.id.clone(),
-                                        sample: line.trim().chars().take(90).collect(),
+                                        sample: hit.text.chars().take(90).collect(),
                                     });
                                 }
                             }

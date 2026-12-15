@@ -317,6 +317,10 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 println!("  stale_overlays        : {}", report.stale_overlays.len());
                 println!("  version_lag           : {}", report.version_lag.len());
                 println!("  unmanaged_orphans     : {}", report.unmanaged_orphans.len());
+                println!(
+                    "  first_party_symlinks  : {} (informational)",
+                    report.first_party_symlinks.len()
+                );
                 println!("  plugin_collisions     : {}", report.plugin_collisions.len());
             }
             if let Some(cats) = fail_on {

@@ -309,7 +309,7 @@ function realRows() {
 
 test("the real table has well-formed rows", () => {
   const rows = realRows();
-  assert.equal(rows.length, 15);
+  assert.equal(rows.length, 12);
   assert.deepEqual(rows.filter((r) => r.platform === "darwin-x86_64").map((r) => r.tool).sort(), ["gh", "jsm", "uv"]);
   const platforms = ["darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-aarch64"];
   const seen = new Set();
@@ -340,7 +340,7 @@ test("every install-release.sh install line in offers.json has a table row per p
       );
     }
   }
-  assert.ok(checked >= 15, `expected at least 15 install-release lines, saw ${checked}`);
+  assert.ok(checked >= 12, `expected at least 12 install-release lines, saw ${checked}`);
 });
 
 test("the script's header documents both env vars, the exit codes and the bash 3.2 rule", () => {
@@ -667,7 +667,6 @@ test("--update compares versions by number, not by text (0.10.0 is newer than 0.
 
 for (const [tool, hint] of [
   ["jsm", "changed since hov-stack installed it, most likely by jsm's own auto-update; nothing changed (jsm update updates it; install-release.sh jsm --force puts the pinned copy back)"],
-  ["cass", "changed since hov-stack installed it, possibly by cass upgrade; nothing changed (cass upgrade updates it; install-release.sh cass --force puts the pinned copy back)"],
 ]) {
   test(`--update on a ${tool} that changed names ${tool}'s own updater and leaves it alone`, () => {
     world((w) => {

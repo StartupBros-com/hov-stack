@@ -2314,18 +2314,24 @@ class DockerMountTests(_FixtureTree):
             os.makedirs(os.path.join(self.root, name, "supabase"))
             Path(self.root, name, "supabase", "otp.html").write_text("x" * 4096)
 
-    def _docker(self, mounts=(), ps_rc=0, ps_err="", inspect_rc=0, inspect_err=""):
+    def _docker(self, mounts=(), ps_rc=0, ps_err="", inspect_rc=0, inspect_err="", drop=(), killed=False):
         """A stand-in docker CLI: `ps` answers with one id per container, or
-        fails as given; `inspect` prints one Mounts JSON list per container."""
+        fails as given; `inspect` prints one line per container in the shape
+        lib/docker_mounts.py's INSPECT_FORMAT asks for (id, name, state, Mounts),
+        leaves out the containers numbered in `drop`, and with `killed` dies to
+        SIGKILL after printing instead of exiting."""
         d = os.path.join(self.tmp.name, "fake-docker")
         os.makedirs(d, exist_ok=True)
         Path(d, "ps.out").write_text("".join(f"c{n}\n" for n in range(len(mounts))))
         Path(d, "ps.err").write_text(ps_err)
-        Path(d, "inspect.out").write_text("".join(json.dumps(m) + "\n" for m in mounts))
+        Path(d, "inspect.out").write_text("".join(
+            json.dumps({"id": f"c{n}", "name": f"/c{n}", "state": "exited", "mounts": m}) + "\n"
+            for n, m in enumerate(mounts) if n not in drop))
         Path(d, "inspect.err").write_text(inspect_err)
+        end = "kill -KILL $$" if killed else f"exit {inspect_rc}"
         script = Path(d, "docker")
         script.write_text(f'#!/bin/sh\nif [ "$1" = ps ]; then cat "{d}/ps.out"; cat "{d}/ps.err" >&2; '
-                          f'exit {ps_rc}; fi\ncat "{d}/inspect.out"; cat "{d}/inspect.err" >&2; exit {inspect_rc}\n')
+                          f'exit {ps_rc}; fi\ncat "{d}/inspect.out"; cat "{d}/inspect.err" >&2; {end}\n')
         script.chmod(0o755)
         return str(script)
 
@@ -2376,9 +2382,31 @@ class DockerMountTests(_FixtureTree):
         self.assertEqual(plan.kept.get("docker mounts unknown"), 2)
 
     def test_a_container_removed_between_ps_and_inspect_still_lets_the_rest_answer(self):
-        docker = self._docker([self._bind(os.path.join(self.root, "sbl-stacks"))],
-                              inspect_rc=1, inspect_err="Error: No such object: c9\n")
+        """docker 29.7.2 names each missing id on its own lowercase line and exits 1."""
+        docker = self._docker([self._bind(os.path.join(self.root, "sbl-stacks")), []], drop=(1,),
+                              inspect_rc=1, inspect_err="error: no such object: c1\n")
         self.assertEqual(self._names(self._plan(docker)), ["sp11-sam3"])
+
+    def _cut_short(self, **how):
+        """c0 mounts nothing; c1, which mounts sbl-stacks, never answers."""
+        return self._plan(self._docker([[], self._bind(os.path.join(self.root, "sbl-stacks"))],
+                                       drop=(1,), **how))
+
+    def test_an_inspect_killed_after_a_partial_answer_keeps_everything(self):
+        """Pro review of #1415 (P1): exit -9 after one unrelated record read as no hold."""
+        plan = self._cut_short(killed=True)
+        self.assertEqual(plan.items, [])
+        self.assertEqual(plan.kept.get("docker mounts unknown"), 2)
+
+    def test_an_inspect_that_exits_nonzero_without_a_reason_keeps_everything(self):
+        plan = self._cut_short(inspect_rc=1)
+        self.assertEqual(plan.items, [])
+        self.assertEqual(plan.kept.get("docker mounts unknown"), 2)
+
+    def test_an_inspect_that_skips_a_listed_container_keeps_everything(self):
+        plan = self._cut_short()
+        self.assertEqual(plan.items, [])
+        self.assertEqual(plan.kept.get("docker mounts unknown"), 2)
 
     def test_an_inspect_that_fails_otherwise_keeps_everything(self):
         docker = self._docker([self._bind(os.path.join(self.root, "sbl-stacks"))],
