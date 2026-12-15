@@ -17,16 +17,16 @@ use std::time::Instant;
     about = "Immutable-upstream skill compiler, policy guard, and self-auditing doctor"
 )]
 struct Cli {
-    /// Path to skills-manifest.toml
-    #[arg(long)]
-    manifest: PathBuf,
+    /// Path to skills-manifest.toml (defaults to ~/.config/hov-stack/skills-manifest.toml or <repo>/tools/hov-skills/skills-manifest.toml)
+    #[arg(long, global = true)]
+    manifest: Option<PathBuf>,
 
     /// Optional hov-stack repository root used to expand `${REPO}` inside manifest paths
-    #[arg(long)]
+    #[arg(long, global = true)]
     repo: Option<PathBuf>,
 
     /// One or more tooling-map.toml files (later files override earlier)
-    #[arg(long = "tooling-map")]
+    #[arg(long = "tooling-map", global = true)]
     tooling_maps: Vec<PathBuf>,
 
     #[command(subcommand)]
@@ -91,13 +91,82 @@ fn main() -> ExitCode {
     }
 }
 
+fn resolve_repo_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p);
+    }
+    if let Some(p) = std::env::var_os("HOV_STACK_REPO") {
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    let scripts_link = expand_tilde("~/.claude/scripts");
+    if let Ok(target) = fs::canonicalize(&scripts_link) {
+        if let Some(parent) = target.parent() {
+            if parent.join("tools/hov-skills/skills-manifest.toml").is_file() {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_default_manifest_and_maps(
+    cli_manifest: Option<PathBuf>,
+    cli_maps: Vec<PathBuf>,
+    repo_dir: Option<&PathBuf>,
+) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    if let Some(m) = cli_manifest {
+        return Ok((m, cli_maps));
+    }
+    let host_dir = std::env::var_os("HOV_SKILLS_HOST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(|x| PathBuf::from(x).join("hov-stack"))
+                .unwrap_or_else(|| expand_tilde("~/.config/hov-stack"))
+        });
+
+    let manifest = if let Some(env_m) = std::env::var_os("HOV_SKILLS_MANIFEST") {
+        PathBuf::from(env_m)
+    } else if host_dir.join("skills-manifest.toml").is_file() {
+        host_dir.join("skills-manifest.toml")
+    } else if let Some(r) = repo_dir {
+        r.join("tools/hov-skills/skills-manifest.toml")
+    } else {
+        return Err(
+            "could not locate skills-manifest.toml; pass --manifest <path> or set HOV_STACK_REPO"
+                .to_string(),
+        );
+    };
+
+    let maps = if !cli_maps.is_empty() {
+        cli_maps
+    } else {
+        let mut auto_maps = Vec::new();
+        if let Some(r) = repo_dir {
+            let rm = r.join("tools/hov-skills/tooling-map.toml");
+            if rm.is_file() {
+                auto_maps.push(rm);
+            }
+        }
+        let hm = host_dir.join("tooling-map.toml");
+        if hm.is_file() {
+            auto_maps.push(hm);
+        }
+        auto_maps
+    };
+
+    Ok((manifest, maps))
+}
+
 fn run(cli: Cli) -> Result<ExitCode, String> {
-    let mut manifest = load_manifest(&cli.manifest)?;
-    let repo_dir = cli
-        .repo
-        .or_else(|| std::env::var_os("HOV_STACK_REPO").map(PathBuf::from));
+    let repo_dir = resolve_repo_dir(cli.repo);
+    let (manifest_path, tooling_maps) =
+        resolve_default_manifest_and_maps(cli.manifest, cli.tooling_maps, repo_dir.as_ref())?;
+    let mut manifest = load_manifest(&manifest_path)?;
     resolve_manifest_paths(&mut manifest, repo_dir.as_deref());
-    let tools = load_tooling_map(&cli.tooling_maps)?;
+    let tools = load_tooling_map(&tooling_maps)?;
     let retired = load_retired_skills(&manifest.retired_files, &tools)?;
 
     match cli.command {

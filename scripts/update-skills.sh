@@ -26,7 +26,11 @@ if [ "${SKILLS_UPDATE_LEGACY:-0}" != 1 ] \
   && [ -x "${HOV_SKILLS_BIN:-$HOME/.local/bin/hov-skills}" ] \
   && [ -x "$SCRIPT_DIR/hov-skills-run.sh" ]; then
   NODE_BIN=""
-  if ! command -v npx >/dev/null 2>&1; then
+  NPX_PATH=$(command -v npx 2>/dev/null || true)
+  # A mise shim re-reads trust state under $HOME/.local/state/mise, which breaks
+  # when HOME is redirected to SKILLS_CLI_UPSTREAM (non-TTY exits 1 "not trusted").
+  # Always resolve past mise/shims to the real node/npx binary directory.
+  if [ -z "$NPX_PATH" ] || [[ "$NPX_PATH" == *"/mise/shims/"* ]]; then
     if command -v mise >/dev/null 2>&1; then
       NODE_PATH=$(mise which node 2>/dev/null || true)
       [ -n "$NODE_PATH" ] && NODE_BIN=$(dirname "$NODE_PATH")

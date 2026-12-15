@@ -1428,13 +1428,18 @@ if hov_skills_active; then
   if [ "$MODE" = check ]; then
     hs_out=$(HOV_STACK_REPO="$HERE" "$HERE/scripts/hov-skills-run.sh" check 2>&1) || hs_rc=$?
     if [ "$hs_rc" -ne 0 ]; then
-      printf '%s\n' "$hs_out"
+      # Strip leading indent on DRIFT:/ANCHOR ERROR: so callers grepping ^(DRIFT|ERROR): see them.
+      printf '%s\n' "$hs_out" | sed -E 's/^[[:space:]]+(DRIFT:)/\1/; s/^[[:space:]]+(ANCHOR ERROR:)/ERROR: \1/'
       drift=1
     fi
   elif [ "$DRY" = 1 ]; then
-    HOV_STACK_REPO="$HERE" "$HERE/scripts/hov-skills-run.sh" compile --dry-run || errors=1
+    hs_out=$(HOV_STACK_REPO="$HERE" "$HERE/scripts/hov-skills-run.sh" compile --dry-run 2>&1) || hs_rc=$?
+    printf '%s\n' "$hs_out" | sed -E 's/^[[:space:]]+(ANCHOR ERROR:)/ERROR: \1/; s/^[[:space:]]+(COLLISION:)/WARN: \1/; s/^[[:space:]]+MERGE CONFLICT \(kept ours\): /conflict (hov-skills): /'
+    [ "$hs_rc" -eq 0 ] || errors=1
   else
-    HOV_STACK_REPO="$HERE" "$HERE/scripts/hov-skills-run.sh" compile || errors=1
+    hs_out=$(HOV_STACK_REPO="$HERE" "$HERE/scripts/hov-skills-run.sh" compile 2>&1) || hs_rc=$?
+    printf '%s\n' "$hs_out" | sed -E 's/^[[:space:]]+(ANCHOR ERROR:)/ERROR: \1/; s/^[[:space:]]+(COLLISION:)/WARN: \1/; s/^[[:space:]]+MERGE CONFLICT \(kept ours\): /conflict (hov-skills): /'
+    [ "$hs_rc" -eq 0 ] || errors=1
   fi
   deploy_codex
 else

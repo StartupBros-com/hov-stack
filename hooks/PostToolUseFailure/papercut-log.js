@@ -838,7 +838,7 @@ function readLimitHint(input) {
   if (!/\.jsonl$/.test(target)) return null;
   if (isTranscriptTarget(target)) {
     return ('This target is a session transcript larger than the Read ceiling. '
-      + 'The cass CLI searches transcripts without loading them; '
+      + 'The hov-search CLI searches transcripts without loading them; '
       + 'jq/grep/tail also work for slicing.');
   }
   return ('This target is a .jsonl store larger than the Read ceiling. '

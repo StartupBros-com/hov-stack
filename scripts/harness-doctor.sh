@@ -1891,10 +1891,16 @@ if [ -x "$LOCALIZE" ]; then
   if systemctl --user list-unit-files jsm-auto-update.service >/dev/null 2>&1; then
     [ -f "$JSM_DROPIN" ] || warn "skills-localize: jsm-auto-update post-service drop-in missing ($JSM_DROPIN) — retired skills will silently return at 03:00 (./setup --enable-units restores it)"
   fi
-  # Surface residual drift regardless of wiring.
+  # Surface residual drift regardless of wiring (capture stderr too so hov-skills
+  # anchor/config errors are never silently dropped).
+  _loc_rc=0
+  _loc_out=$("$LOCALIZE" check 2>&1) || _loc_rc=$?
   while IFS= read -r line; do
     [ -n "$line" ] && warn "skills-localize: $line"
-  done < <("$LOCALIZE" check 2>/dev/null | grep -E '^(DRIFT|ERROR):' || true)
+  done < <(printf '%s\n' "$_loc_out" | grep -E '^[[:space:]]*(DRIFT|ERROR|ANCHOR ERROR):' || true)
+  if [ "$_loc_rc" -ne 0 ] && [ "$WARNS" -eq "$w0" ]; then
+    warn "skills-localize: check exited $_loc_rc: $(printf '%s\n' "$_loc_out" | tail -1)"
+  fi
 else
   warn "skills-localize.sh missing or not executable: jsm can re-add retired skills with no reconciler"
 fi
@@ -2931,9 +2937,9 @@ if command -v hov-skills >/dev/null 2>&1; then
   _hsk_runner=${_nat_repo:+$_nat_repo/scripts/hov-skills-run.sh}
   if [ -n "$_hsk_runner" ] && [ -x "$_hsk_runner" ] && [ -d "${HOV_SKILLS_JSM_UPSTREAM:-$HOME/.local/share/jsm-upstream/skills}" ]; then
     _hsk_doc_rc=0
-    _hsk_doc_out=$(HOV_STACK_REPO="$_nat_repo" "$_hsk_runner" doctor --fail-on unredirected-markdown,stale-overlays,version-lag 2>&1) || _hsk_doc_rc=$?
+    _hsk_doc_out=$(HOV_STACK_REPO="$_nat_repo" "$_hsk_runner" doctor --fail-on unredirected-markdown,stale-overlays,version-lag,plugin-collisions 2>&1) || _hsk_doc_rc=$?
     if [ "$_hsk_doc_rc" -eq 0 ]; then
-      ok "hov-skills healthy (immutable upstream active; 0 unredirected markdown, 0 stale overlays, 0 version lag)"
+      ok "hov-skills healthy (immutable upstream active; 0 unredirected markdown, 0 stale overlays, 0 version lag, 0 plugin collisions)"
     else
       _hsk_first=$(printf '%s\n' "$_hsk_doc_out" | grep -m1 'gate failed' || printf '%s\n' "$_hsk_doc_out" | head -n1)
       warn "hov-skills doctor failed: ${_hsk_first}"

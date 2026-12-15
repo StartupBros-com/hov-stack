@@ -7,23 +7,30 @@
 [tools.beads]
 binaries = ["br", "bv", "bd"]
 retired_skills = ["beads", "beads-viewer", "beads-br", "beads-bv", "br", "bv"]
-match_regex = '\bbr (create|list|close|update|ready|show|sync|dep)\b|\bbv (--|robot|prioritize\b)|\bbd (onboard|ready|show|update|close|sync)\b|\bbeads\b|\bbeads-'
-script_regex = '\b(br|bv|bd)\s+(create|list|close|update|ready|show|sync|dep|--robot|robot-)'
+match_regex = '\bbr (create|list|close|update|ready|show|sync|dep|init|q|comments|stats|doctor|epic|graph|search|label|lint|blocked|reopen|defer)\b|\bbv (-{1,2}robot\S*|--|prioritize\b)|\bbd (onboard|ready|show|update|close|sync|create|list|dep|init|dolt)\b|\bbeads\b|\bbeads-'
+script_regex = '\b(br|bv|bd)\s+(create|list|close|update|ready|show|sync|dep|init|blocked|doctor|-{1,2}robot)'
 redirect_all = 'Work tracking (`br`/`bv`/`bd`/beads): not installed; use GitHub issues (`gh issue create|list|edit|close` with type and priority labels).'
 
 [tools.cass]
 binaries = ["cass", "cass-vec", "cass-rerank"]
 retired_skills = ["cass", "cass-rerank-local", "cm"]
-match_regex = '\bcass (search|index|health|stats|status|view|expand|timeline|export|doctor|capabilities|introspect|context|diag)\b|\bcass-rerank\b|\bcass-vec\b|/cass\b|\bcass-mine\b|\bcass-juncture-mine\b'
+match_regex = '\bcass (search|index|health|stats|status|view|expand|timeline|export|doctor|capabilities|introspect|context|diag|analytics|sessions)\b|\bcass-rerank\b|\bcass-vec\b|/cass\b|\bcass-mine\b|\bcass-juncture-mine\b'
 script_regex = '\bcass\s+(search|index|health|stats|status|view|expand|timeline|export|doctor|diag)\b|\bcass-(rerank|vec)\b'
 redirect_claude = 'Past-session search (`cass`): not installed; use `hov-search` (`hov-search search "<query>" --json`, `hov-search show <file>:<line> -C 5`; see the `hov-search` skill).'
 redirect_codex = 'Past-session search (`cass`): not installed; use `hov-search` (`hov-search search "<query>" --json`, `hov-search show <file>:<line> -C 5`).'
+
+[tools.cm]
+binaries = ["cm"]
+retired_skills = ["cm", "cass-memory"]
+match_regex = '\bcm (context|reflect|onboard|playbook|mark|outcome|search|doctor|stats|init|add|forget)\b|\bcass[- ]memory\b|\bcass_memory\b'
+script_regex = '\bcm\s+(context|reflect|onboard|playbook|mark|outcome)\b'
+redirect_all = 'Procedural memory (`cm` / cass-memory): not installed; use repo `docs/solutions/`, auto-memory, and `hov-search`.'
 
 [tools.ntm]
 binaries = ["ntm"]
 retired_skills = ["ntm"]
 match_regex = '\bntm\b'
-script_regex = '\bntm\s+(spawn|send|list|kill|status|attach|broadcast)\b'
+script_regex = '\bntm\s+(spawn|send|list|kill|status|attach|broadcast|--robot)\b'
 redirect_claude = 'Multi-agent swarms (`ntm`): not installed; use the Workflow tool or subagents.'
 redirect_codex = 'Multi-agent swarms (`ntm`): not installed; run parallel subagents or sequential tasks natively.'
 
@@ -31,7 +38,7 @@ redirect_codex = 'Multi-agent swarms (`ntm`): not installed; run parallel subage
 binaries = ["am"]
 force_absent = true
 retired_skills = ["agent-mail", "mcp-agent-mail"]
-match_regex = 'agent mail|agent-mail|mcp_agent_mail|file_reservation'
+match_regex = 'agent mail|agent-mail|mcp_agent_mail|file_reservation|macro_start_session|register_agent|fetch_inbox|\bam (send|inbox|reserve|release|ack|reply|search|register|whoami|threads)\b'
 script_regex = '\b(mcp_agent_mail|agent-mail)\b'
 redirect_all = 'Agent coordination (Agent Mail / `file_reservation`): not installed; coordinate via subagents, worktrees, or `hov` mail.'
 
@@ -39,7 +46,7 @@ redirect_all = 'Agent coordination (Agent Mail / `file_reservation`): not instal
 binaries = ["ubs"]
 retired_skills = ["ubs"]
 match_regex = '\bubs\b'
-script_regex = '\bubs\s+(--|scan|check|diff)\b'
+script_regex = '\bubs\s+(--|scan|check|diff)\b|/ubs\b'
 redirect_all = 'Static analysis (`ubs`): not installed; use the repo native linter/typechecker (`pnpm lint`, `cargo clippy`, `ruff`, `shellcheck`).'
 
 [tools.rch]
@@ -49,13 +56,20 @@ match_regex = '\brch\b'
 script_regex = '\brch\s+(exec|status|workers|check)\b'
 redirect_all = 'Remote build offload (`rch`): not installed; run builds/tests locally.'
 
+[tools.slb]
+binaries = ["slb"]
+retired_skills = ["slb"]
+match_regex = '\bslb (run|approve|reject|pending|status|check|init|request|review|history|watch)\b|\bsimultaneous launch button\b'
+script_regex = '\bslb\s+(run|approve|reject|request|pending|status)\b'
+redirect_all = 'Two-person command gate (`slb`): not installed; destructive commands are guarded by `dcg` and explicit operator approval.'
+
 [tools.idea_wizard]
 binaries = []
 force_absent = true
 retired_skills = []
 match_regex = '\bidea-wizard\b'
-redirect_claude = 'Cross-model ideation (`idea-wizard`): for multi-model review/ideation use `/ce-pov oracle` or `/ce-brainstorm`.'
-redirect_codex = 'Cross-model ideation (`idea-wizard`): run structured critique passes natively.'
+redirect_claude = 'Cross-model ideation (`idea-wizard`): installed `user-invocable-only`; for autonomous multi-model review/ideation prefer `/ce-pov oracle` or `/ce-brainstorm`.'
+redirect_codex = 'Cross-model ideation (`idea-wizard`): installed on demand; run structured critique passes natively when needed.'
 
 [tools.multi_model_triangulation]
 binaries = []

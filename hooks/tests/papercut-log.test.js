@@ -409,7 +409,7 @@ test('the hook emits additionalContext JSON for an oversized jsonl read', async 
     }, { env });
     const parsed = JSON.parse(out.stdout);
     assert.strictEqual(parsed.hookSpecificOutput.hookEventName, 'PostToolUseFailure');
-    assert.match(parsed.hookSpecificOutput.additionalContext, /cass/);
+    assert.match(parsed.hookSpecificOutput.additionalContext, /hov-search/);
     // The failure is still captured — the hint never replaces the record.
     const recs = readRecords(home, '/home/user/SITES/demo');
     assert.strictEqual(recs.length, 1);
@@ -426,11 +426,11 @@ test('read-limit hint fires on oversized jsonl, names the right tool per shape',
   };
   const transcript = readLimitHint({ ...base,
     tool_input: { file_path: '/home/u/.claude/projects/-home-u-x/abc.jsonl' } });
-  assert.match(transcript, /cass/);
+  assert.match(transcript, /hov-search/);
   const store = readLimitHint({ ...base,
     tool_input: { file_path: '/home/u/.claude/papercuts/-x.jsonl' } });
   assert.match(store, /jq/);
-  assert.ok(!/cass/.test(store), 'store hint does not claim transcript search');
+  assert.ok(!/hov-search/.test(store), 'store hint does not claim transcript search');
 });
 
 test('transcript detection honors CLAUDE_CONFIG_DIR (refute-vet finding)', () => {
@@ -442,7 +442,7 @@ test('transcript detection honors CLAUDE_CONFIG_DIR (refute-vet finding)', () =>
       error: 'File content (85675 tokens) exceeds maximum allowed tokens (25000).',
       tool_input: { file_path: '/srv/claude-state/projects/-x/abc.jsonl' },
     });
-    assert.match(hint, /cass/, 'overridden config dir still routes to the transcript hint');
+    assert.match(hint, /hov-search/, 'overridden config dir still routes to the transcript hint');
   } finally {
     if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = saved;

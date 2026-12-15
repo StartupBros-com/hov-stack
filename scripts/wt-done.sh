@@ -665,7 +665,7 @@ settings_activation() {
 # its unapply until jsm has written, so a closeout during an upgrade waits and layers
 # onto the new version. A failed `sources` is reported, never read as "not a source".
 skills_activation() {
-  local repo=$1 cfg localize real srcs src hit="" out rc first problems n
+  local repo=$1 cfg localize real srcs src hit="" out rc first problems n hs_line hs_compiled hs_unchanged
   cfg=${CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
   localize=${WT_DONE_SKILLS_LOCALIZE:-$cfg/scripts/skills-localize.sh}
   [ -x "$localize" ] || return 0
@@ -689,14 +689,19 @@ skills_activation() {
   fi
   out=$(timeout --kill-after=5 "${WT_DONE_SKILLS_TIMEOUT:-240}" "$localize" apply 2>&1); rc=$?
   if [ "$rc" != 0 ]; then
-    first=$(printf '%s\n' "$out" | grep -m1 '^ERROR:')
+    first=$(printf '%s\n' "$out" | grep -m1 -E '^[[:space:]]*(ERROR:|ANCHOR ERROR:)')
     echo "      !! activation: skills apply failed (rc=$rc; 124 means timeout)${first:+: $first}; $localize --dry-run shows why"
     return 0
   fi
-  problems=$(printf '%s\n' "$out" | grep -E '^(ERROR:|DRIFT:|WARN:|conflict \()')
+  problems=$(printf '%s\n' "$out" | grep -E '^[[:space:]]*(ERROR:|ANCHOR ERROR:|DRIFT:|WARN:|COLLISION:|MERGE CONFLICT|conflict \()')
   if [ -n "$problems" ]; then
     n=$(printf '%s\n' "$problems" | wc -l | tr -d ' ')
     echo "      !! activation: skills applied, but $n problem line(s) remain (first: ${problems%%$'\n'*}); $localize --dry-run shows them"
+  elif grep -qF 'hov-skills compile (' <<<"$out"; then
+    hs_line=$(printf '%s\n' "$out" | grep -m1 -F 'hov-skills compile (')
+    hs_compiled=$(printf '%s\n' "$hs_line" | sed -nE 's/.*compiled=([0-9]+).*/\1/p')
+    hs_unchanged=$(printf '%s\n' "$hs_line" | sed -nE 's/.*unchanged=([0-9]+).*/\1/p')
+    echo "      activation: skills applied (hov-skills: ${hs_compiled:-0} compiled, ${hs_unchanged:-0} unchanged, $(printf '%s\n' "$out" | grep -c '^deployed ') fork(s) synced)"
   else
     echo "      activation: skills applied ($(printf '%s\n' "$out" | grep -c -E '^(localized|restored|removed|retired|dropped) ') change(s), $(printf '%s\n' "$out" | grep -c '^deployed ') fork(s) synced)"
   fi

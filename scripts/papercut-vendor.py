@@ -290,11 +290,11 @@ EXACT: list[tuple[str, str]] = [
     ("'the hook died'. cass exited 0 daily for 21 days",
      "'the hook died'. A sibling indexing tool exited 0 daily for 21 days"),
     ("# The cass shape:", "# The dead-index shape:"),
-    # The transcript hint names cass, this harness's transcript-search CLI.
-    # A stranger's machine has no cass; the packaged hint keeps the generic
+    # The transcript hint names hov-search, this harness's transcript-search CLI.
+    # A stranger's machine has no hov-search; the packaged hint keeps the generic
     # slicing advice instead of advertising a tool that is not there.
     (
-        "'The cass CLI searches transcripts without loading them; '\n"
+        "'The hov-search CLI searches transcripts without loading them; '\n"
         "      + 'jq/grep/tail also work for slicing.'",
         "'jq, grep and tail can slice it without loading the whole file.'",
     ),

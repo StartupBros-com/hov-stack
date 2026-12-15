@@ -225,6 +225,113 @@ pub fn synthesize_scoped_note(
     }
 }
 
+/// Apply or extend the local-tooling redirect block on `doc_text` based on `corpus`.
+///
+/// - If `doc_text` contains an explicit `<!-- hov-skills:local-tooling -->` marker, leave untouched.
+/// - If `doc_text` has no `**Local tooling on this machine` block yet, insert a fresh scoped block.
+/// - If `doc_text` already has a partial `> **Local tooling on this machine` block (e.g., from a
+///   manual overlay preamble), merge in any missing redirect bullets so newly-added absent tools
+///   are never silently dropped.
+pub fn apply_scoped_note(
+    doc_text: &str,
+    corpus: &str,
+    absent_tools: &[&CompiledTool],
+    flavor: &str,
+) -> Option<String> {
+    if doc_text.contains("<!-- hov-skills:local-tooling -->") {
+        return None;
+    }
+    let mut needed: Vec<String> = Vec::new();
+    let mut seen_redirects: BTreeSet<String> = BTreeSet::new();
+    for tool in absent_tools {
+        if tool.matcher.is_match(corpus) {
+            let redir = tool.redirect_for(flavor).trim();
+            if !redir.is_empty() && seen_redirects.insert(redir.to_string()) {
+                needed.push(redir.to_string());
+            }
+        }
+    }
+    if needed.is_empty() {
+        return None;
+    }
+    if !doc_text.contains("**Local tooling on this machine") {
+        let note = if needed.len() == 1 {
+            format!("> **Local tooling on this machine.** {}", needed[0])
+        } else {
+            let mut out = String::from("> **Local tooling on this machine.**\n");
+            for b in needed {
+                out.push_str("> - ");
+                out.push_str(&b);
+                out.push('\n');
+            }
+            out.trim_end().to_string()
+        };
+        return Some(insert_after_frontmatter(doc_text, &note));
+    }
+
+    let missing: Vec<String> = needed
+        .into_iter()
+        .filter(|redir| {
+            let key = redir.split(':').next().unwrap_or("").trim();
+            key.is_empty() || !doc_text.contains(key)
+        })
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+
+    let trailing_nl = doc_text.ends_with('\n');
+    let lines: Vec<&str> = doc_text.lines().collect();
+    let start_idx = lines
+        .iter()
+        .position(|l| l.contains("**Local tooling on this machine"))?;
+
+    let mut end_idx = start_idx + 1;
+    while end_idx < lines.len() && lines[end_idx].trim_start().starts_with('>') {
+        end_idx += 1;
+    }
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + missing.len() + 1);
+    for line in &lines[..start_idx] {
+        out_lines.push((*line).to_string());
+    }
+
+    // If the existing block was single-line (`> **Local tooling on this machine.** <one>`),
+    // promote it to multi-bullet form before appending the missing bullets.
+    let first = lines[start_idx];
+    if end_idx == start_idx + 1 {
+        if let Some(pos) = first.find("**Local tooling on this machine.**") {
+            let prefix = &first[..pos + "**Local tooling on this machine.**".len()];
+            let rest = first[pos + "**Local tooling on this machine.**".len()..].trim();
+            if !rest.is_empty() {
+                out_lines.push(prefix.to_string());
+                out_lines.push(format!("> - {rest}"));
+            } else {
+                out_lines.push(first.to_string());
+            }
+        } else {
+            out_lines.push(first.to_string());
+        }
+    } else {
+        for line in &lines[start_idx..end_idx] {
+            out_lines.push((*line).to_string());
+        }
+    }
+
+    for m in missing {
+        out_lines.push(format!("> - {m}"));
+    }
+    for line in &lines[end_idx..] {
+        out_lines.push((*line).to_string());
+    }
+
+    let mut joined = out_lines.join("\n");
+    if trailing_nl {
+        joined.push('\n');
+    }
+    Some(joined)
+}
+
 fn run_git_merge_file(
     upstream: &[u8],
     base: &[u8],
@@ -243,26 +350,44 @@ fn run_git_merge_file(
     fs::write(&f_base, base).map_err(|e| format!("write merge base: {e}"))?;
     fs::write(&f_cur, upstream).map_err(|e| format!("write merge cur: {e}"))?;
 
-    let output = Command::new("git")
-        .args(["merge-file", "-p", "--ours"])
+    // Probe without `--ours` first: `git merge-file --ours` resolves every
+    // conflict in favor of ours and exits 0, hiding conflict detection.
+    let probe = Command::new("git")
+        .args(["merge-file", "-p"])
         .arg(&f_ov)
         .arg(&f_base)
         .arg(&f_cur)
         .output()
         .map_err(|e| format!("git merge-file failed to spawn: {e}"))?;
 
+    let (stdout, had_conflict) = if probe.status.success() {
+        (probe.stdout, false)
+    } else {
+        let ours = Command::new("git")
+            .args(["merge-file", "-p", "--ours"])
+            .arg(&f_ov)
+            .arg(&f_base)
+            .arg(&f_cur)
+            .output()
+            .map_err(|e| format!("git merge-file --ours failed to spawn: {e}"))?;
+        (ours.stdout, true)
+    };
+
     let _ = fs::remove_dir_all(&tmp);
-    let had_conflict = !output.status.success();
-    Ok((output.stdout, had_conflict))
+    Ok((stdout, had_conflict))
 }
 
 fn apply_overlays_for_skill(
+    target_name: &str,
     skill_name: &str,
     overlay_dirs: &[PathBuf],
     files: &mut BTreeMap<PathBuf, (Vec<u8>, u32)>,
     stats: &mut CompileStats,
 ) -> Result<(), String> {
-    let mut applied_files: BTreeSet<PathBuf> = BTreeSet::new();
+    // Collect Tier 3 overlays across overlay_dirs with later-overrides-earlier
+    // semantics (matching Tier 1/2 and tooling-map.toml: host overlays override
+    // repo defaults).
+    let mut tier3_selected: BTreeMap<PathBuf, (PathBuf, Vec<u8>, u32)> = BTreeMap::new();
 
     for ov_root in overlay_dirs {
         let skill_ov = ov_root.join(skill_name);
@@ -397,7 +522,7 @@ fn apply_overlays_for_skill(
             }
         }
 
-        // 3. Tier 3 whole-file overlays + host-added files
+        // 3. Collect Tier 3 whole-file overlays + host-added files (later overlay dir wins)
         let mut ov_files: BTreeMap<PathBuf, (Vec<u8>, u32)> = BTreeMap::new();
         collect_tree_files(&skill_ov, &skill_ov, &mut ov_files)?;
         for (rel, (ov_bytes, ov_mode)) in ov_files {
@@ -407,48 +532,50 @@ fn apply_overlays_for_skill(
                     continue;
                 }
             }
-            if !applied_files.insert(rel.clone()) {
-                continue;
-            }
-            let base_path = skill_ov.join(".base").join(&rel);
-            if base_path.is_file() {
-                let base_bytes = fs::read(&base_path)
-                    .map_err(|e| format!("read base {}: {e}", base_path.display()))?;
-                if let Some((up_bytes, up_mode)) = files.get(&rel).cloned() {
-                    stats.tier3_applied += 1;
-                    if up_bytes == base_bytes {
-                        stats.tier3_fast_path += 1;
-                        let mode = if ov_mode & 0o111 != 0 {
-                            ov_mode
-                        } else {
-                            up_mode
-                        };
-                        files.insert(rel, (ov_bytes, mode));
+            tier3_selected.insert(rel, (skill_ov.clone(), ov_bytes, ov_mode));
+        }
+    }
+
+    for (rel, (skill_ov, ov_bytes, ov_mode)) in tier3_selected {
+        let base_path = skill_ov.join(".base").join(&rel);
+        if base_path.is_file() {
+            let base_bytes = fs::read(&base_path)
+                .map_err(|e| format!("read base {}: {e}", base_path.display()))?;
+            if let Some((up_bytes, up_mode)) = files.get(&rel).cloned() {
+                stats.tier3_applied += 1;
+                if up_bytes == base_bytes {
+                    stats.tier3_fast_path += 1;
+                    let mode = if ov_mode & 0o111 != 0 {
+                        ov_mode
                     } else {
-                        stats.tier3_merged += 1;
-                        let (merged, conflict) =
-                            run_git_merge_file(&up_bytes, &base_bytes, &ov_bytes)?;
-                        if conflict {
-                            stats
-                                .tier3_conflicts
-                                .push(format!("{skill_name}/{}", rel.display()));
-                        }
-                        let mode = if ov_mode & 0o111 != 0 {
-                            ov_mode
-                        } else {
-                            up_mode
-                        };
-                        files.insert(rel, (merged, mode));
-                    }
+                        up_mode
+                    };
+                    files.insert(rel, (ov_bytes, mode));
                 } else {
-                    stats.tier3_applied += 1;
-                    files.insert(rel, (ov_bytes, ov_mode));
+                    stats.tier3_merged += 1;
+                    let (merged, conflict) =
+                        run_git_merge_file(&up_bytes, &base_bytes, &ov_bytes)?;
+                    if conflict {
+                        stats.tier3_conflicts.push(format!(
+                            "{target_name} {skill_name}/{}",
+                            rel.display()
+                        ));
+                    }
+                    let mode = if ov_mode & 0o111 != 0 {
+                        ov_mode
+                    } else {
+                        up_mode
+                    };
+                    files.insert(rel, (merged, mode));
                 }
             } else {
                 stats.tier3_applied += 1;
-                stats.tier3_fast_path += 1;
                 files.insert(rel, (ov_bytes, ov_mode));
             }
+        } else {
+            stats.tier3_applied += 1;
+            stats.tier3_fast_path += 1;
+            files.insert(rel, (ov_bytes, ov_mode));
         }
     }
     Ok(())
@@ -562,6 +689,19 @@ pub fn compile_all(
             adopt,
             &mut stats,
         )?;
+    }
+
+    if !dry_run {
+        let conflicts_path = state_dir.join("conflicts");
+        if stats.tier3_conflicts.is_empty() {
+            if conflicts_path.exists() {
+                let _ = fs::remove_file(&conflicts_path);
+            }
+        } else {
+            let mut body = stats.tier3_conflicts.join("\n");
+            body.push('\n');
+            write_atomic_synced(&conflicts_path, body.as_bytes())?;
+        }
     }
     Ok(stats)
 }
@@ -692,7 +832,7 @@ fn compile_target(
         let mut files: BTreeMap<PathBuf, (Vec<u8>, u32)> = BTreeMap::new();
         collect_tree_files(&sk.upstream_dir, &sk.upstream_dir, &mut files)?;
 
-        apply_overlays_for_skill(name, overlay_dirs, &mut files, stats)?;
+        apply_overlays_for_skill(&target.name, name, overlay_dirs, &mut files, stats)?;
 
         // For SKILL.md, scan all non-subagent markdown files in the skill (SKILL.md,
         // AGENTS.md, references/*.md) so redirects cover linked docs and companion
@@ -707,15 +847,11 @@ fn compile_target(
         }
         if let Some((bytes, _mode)) = files.get_mut(Path::new("SKILL.md")) {
             let text = String::from_utf8_lossy(bytes).to_string();
-            if !text.contains("<!-- hov-skills:local-tooling -->")
-                && !text.contains("**Local tooling on this machine")
+            if let Some(updated) =
+                apply_scoped_note(&text, &skill_md_corpus, absent_tools, &target.flavor)
             {
-                if let Some(note) =
-                    synthesize_scoped_note(&skill_md_corpus, absent_tools, &target.flavor)
-                {
-                    *bytes = insert_after_frontmatter(&text, &note).into_bytes();
-                    stats.skill_mds_localized += 1;
-                }
+                *bytes = updated.into_bytes();
+                stats.skill_mds_localized += 1;
             }
         }
 
@@ -731,8 +867,10 @@ fn compile_target(
         for rel in subagent_targets {
             if let Some((bytes, _mode)) = files.get_mut(&rel) {
                 let text = String::from_utf8_lossy(bytes).to_string();
-                if let Some(note) = synthesize_scoped_note(&text, absent_tools, &target.flavor) {
-                    *bytes = insert_after_frontmatter(&text, &note).into_bytes();
+                if let Some(updated) =
+                    apply_scoped_note(&text, &text, absent_tools, &target.flavor)
+                {
+                    *bytes = updated.into_bytes();
                     stats.subagents_localized += 1;
                 }
             }
@@ -741,14 +879,11 @@ fn compile_target(
         let tree_hash = hash_compiled_tree(&files);
         let disk_matches = if was_owned && exists_on_disk && !dst.is_symlink() {
             if prev_ledger.skills.get(name).map(|e| e.sha256.as_str()) == Some(tree_hash.as_str()) {
-                if dry_run {
-                    // In check mode, also verify actual on-disk bytes haven't been altered out-of-band.
-                    let mut live_files = BTreeMap::new();
-                    collect_tree_files(&dst, &dst, &mut live_files).is_ok()
-                        && hash_compiled_tree(&live_files) == tree_hash
-                } else {
-                    true
-                }
+                // Verify actual on-disk bytes haven't been altered out-of-band so
+                // `compile` always repairs drift that `check` detects.
+                let mut live_files = BTreeMap::new();
+                collect_tree_files(&dst, &dst, &mut live_files).is_ok()
+                    && hash_compiled_tree(&live_files) == tree_hash
             } else {
                 false
             }
