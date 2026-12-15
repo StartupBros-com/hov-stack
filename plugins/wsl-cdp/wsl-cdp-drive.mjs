@@ -20,8 +20,9 @@
 //                             after what it holds, or replacing it
 //   key <key> <tabId>         one trusted key press (Enter, Tab, Escape, ...,
 //                             optionally Shift+/Control+/Alt+/Meta+)
-//                             The input verbs need a tab id: none falls back to
-//                             the first page, which is another session's newest tab.
+//                             The input verbs need a tab id. With none, eval,
+//                             text, screenshot and upload use the caller's own
+//                             newest tab (see defaultTab).
 //
 // Tab verbs (see wsl-cdp-tabs.mjs for the record they keep and the rules):
 //   open <url> [--new]        the caller's own tab on <url> reloaded, else a new
@@ -416,6 +417,31 @@ class UsageError extends Error {}
 function requireTab(tabId, usage) {
   if (!tabId) throw new UsageError(`${usage} (the tab id is required: input goes only to a tab named by id; list yours with wsl-cdp tabs --mine)`);
   return tabId;
+}
+
+// The tab eval, text, screenshot and upload act in when the caller names none.
+// A caller with a session identity gets its own newest tab (tabs.pickDefault),
+// and a usage error when it has none open, so it never lands in another
+// session's tab or a person's. A caller without one (a person at a terminal, a
+// timer, another agent's shell) cannot own a tab: it keeps the old default,
+// the newest tab in the browser, and is warned when that is one of several.
+async function defaultTab(tabId, verb) {
+  if (tabId) return tabId;
+  const pages = (await getJson("/json/list")).filter((x) => x.type === "page");
+  if (!ME) {
+    if (pages.length > 1) {
+      console.error(`wsl-cdp: no tab id given, so ${verb} uses the newest tab in the browser (${pages[0].id}), which may be another session's or a person's; name a tab id (list them: wsl-cdp tabs)`);
+    }
+    return pages.length ? pages[0].id : undefined;
+  }
+  const pick = tabs.pickDefault({ recs: book(() => STORE.load()) || new Map(), pages, owner: ME.owner });
+  if (!pick) {
+    throw new UsageError(`${verb}: no tab id given, and this session has no tab of its own open; open one with wsl-cdp open URL, or name a tab id (list them: wsl-cdp tabs)`);
+  }
+  if (pick.count > 1) {
+    console.error(`wsl-cdp: no tab id given, so ${verb} uses your newest tab (${pick.page.id}) of the ${pick.count} you have open; name a tab id to choose (wsl-cdp tabs --mine)`);
+  }
+  return pick.page.id;
 }
 
 // Keys `key` can press: [key, code, Windows virtual key code, text]. A key
@@ -1051,18 +1077,18 @@ const [a1, a2, a3] = TAB_VERBS.has(cmd) ? rest.filter((a) => !a.startsWith("--")
 try {
   if (cmd === "eval") {
     if (!a1) throw new Error("usage: wsl-cdp eval JS [TAB_ID]");
-    await withCdp(a2 || undefined, "drive", async (cdp) => {
+    await withCdp(await defaultTab(a2, "eval"), "drive", async (cdp) => {
       console.log(JSON.stringify(await evaluate(cdp, a1)));
     });
     startSweep({ onlyIfStore: true });
   } else if (cmd === "text") {
-    await withCdp(a1 || undefined, "read", async (cdp) => {
+    await withCdp(await defaultTab(a1, "text"), "read", async (cdp) => {
       console.log(cleanText(await evaluate(cdp, "document.body.innerText")));
     });
     startSweep({ onlyIfStore: true });
   } else if (cmd === "screenshot") {
     if (!a1) throw new Error("usage: wsl-cdp screenshot FILE [TAB_ID]");
-    await withCdp(a2 || undefined, "read", async (cdp, t) => {
+    await withCdp(await defaultTab(a2, "screenshot"), "read", async (cdp, t) => {
       console.log(`${a1} (${await capture(cdp, a1)} bytes, tab ${t.id})`);
     });
     startSweep({ onlyIfStore: true });
@@ -1140,7 +1166,7 @@ try {
     startSweep({ onlyIfStore: true });
   } else if (cmd === "upload") {
     if (!a1 || !a2) throw new Error("usage: wsl-cdp upload FILE SELECTOR [TAB_ID]");
-    await withCdp(a3 || undefined, "drive", async (cdp, t) => {
+    await withCdp(await defaultTab(a3, "upload"), "drive", async (cdp, t) => {
       await cdp.send("DOM.enable");
       const { root } = await cdp.send("DOM.getDocument", { depth: 1 });
       const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: root.nodeId, selector: a2 });

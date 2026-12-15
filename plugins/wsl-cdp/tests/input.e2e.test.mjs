@@ -273,3 +273,45 @@ test("refused: a checkbox, a read-only field, a covered or hidden button, no tab
     before,
   );
 });
+
+// hov-stack#1387 in a real browser: with no tab id, a session's call stays in
+// its own tab after another session opens a newer one; a session with no tab
+// of its own is refused; a shell with no session identity gets the browser's
+// newest tab, as before, and is told which.
+test("no tab id: a session's call stays in its own tab when another session opens a newer one", { skip }, async () => {
+  const as = (owner, ...args) => {
+    const e = { ...env };
+    for (const k of ["CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "WSL_CDP_OWNER", "WSL_CDP_OWNER_PID"]) delete e[k];
+    if (owner) e.WSL_CDP_OWNER = owner;
+    const r = spawnSync(CLI, args, { env: e, encoding: "utf8", timeout: 60000 });
+    return { code: r.status, out: r.stdout || "", err: r.stderr || "" };
+  };
+  const openAs = (owner, title) => {
+    const r = as(owner, "open", "--new", "data:text/html;charset=utf-8," + encodeURIComponent(`<title>${title}</title>`));
+    assert.strictEqual(r.code, 0, r.err);
+    return r.out.split("\t")[0].trim();
+  };
+  const titleIn = (owner, id) => as(owner, "eval", "document.title", id).out.trim();
+  const mine = openAs("input-e2e", "mark-a");
+  const theirs = openAs("input-e2e-other", "mark-b");
+  try {
+    await waitFor(() => titleIn("input-e2e", mine) === '"mark-a"', 15000, "the session's own tab to load");
+    await waitFor(() => titleIn("input-e2e-other", theirs) === '"mark-b"', 15000, "the other session's tab to load");
+    const a = as("input-e2e", "eval", "document.title");
+    assert.strictEqual(a.code, 0, a.err);
+    assert.strictEqual(a.out.trim(), '"mark-a"', "its own newest tab, not the newer one another session opened");
+    const b = as("input-e2e-other", "eval", "document.title");
+    assert.strictEqual(b.out.trim(), '"mark-b"', b.err);
+    const none = as("input-e2e-none", "text");
+    assert.strictEqual(none.code, 2, none.out + none.err);
+    assert.match(none.err, /no tab id given, and this session has no tab of its own open/);
+    const anon = as(null, "eval", "document.title");
+    assert.strictEqual(anon.code, 0, anon.err);
+    const named = /the newest tab in the browser \(([A-F0-9]{32})\)/.exec(anon.err);
+    assert.ok(named, `a shell with no session is warned: ${anon.err}`);
+    assert.strictEqual(anon.out.trim(), titleIn("input-e2e", named[1]), "and its call went to the tab the warning names");
+  } finally {
+    as("input-e2e", "close", mine);
+    as("input-e2e-other", "close", theirs);
+  }
+});

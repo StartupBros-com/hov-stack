@@ -901,7 +901,11 @@ usage: wsl-cdp <command>
   eval JS [TAB] | text [TAB]                              page access (needs node >=22)
   screenshot [FILE] [TAB]
   upload FILE SELECTOR [TAB]                 set FILE on a file-input (drives
-                                             upload UIs that have no API)
+                                             upload UIs that have no API).
+                                             With no TAB, these four use your
+                                             session's newest tab (none open:
+                                             an error); a shell with no session
+                                             gets the browser's newest tab
   click SELECTOR TAB                         real input the page cannot tell from
   type [--replace] SELECTOR TEXT TAB         a person's (isTrusted events): click
   key KEY TAB                                the element; type TEXT after what the

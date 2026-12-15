@@ -116,6 +116,28 @@ test("reuse: the most recently used of several wins", () => {
   assert.equal(got.id, "B");
 });
 
+test("default tab: the caller's newest open tab, never another session's, a person's or a read's own", () => {
+  const recs = new Map(
+    [
+      rec("A1", { opened: T0 }),
+      rec("A2", { opened: T0 + 60 }),
+      rec("B1", { owner: "sess-b", opened: T0 + 120 }),
+      rec("R1", { opened: T0 + 180, ephemeral: true }),
+      rec("GONE", { opened: T0 + 240 }),
+    ].map((r) => [r.id, r]),
+  );
+  // In /json/list order, newest first: a read's tab, another session's, a
+  // person's with no record, then the caller's two. GONE has closed.
+  const pages = ["R1", "B1", "P1", "A1", "A2"].map((id) => ({ id, url: U }));
+  const pick = tabs.pickDefault({ recs, pages, owner: "sess-a" });
+  assert.equal(pick.page.id, "A2", "opened last, though listed after A1");
+  assert.equal(pick.count, 2);
+  assert.equal(tabs.pickDefault({ recs, pages, owner: "sess-c" }), null, "no tab of its own");
+  assert.equal(tabs.pickDefault({ recs, pages: pages.filter((p) => !p.id.startsWith("A")), owner: "sess-a" }), null, "only closed tabs of its own");
+  const tie = new Map([rec("X", { opened: T0 }), rec("Y", { opened: T0 })].map((r) => [r.id, r]));
+  assert.equal(tabs.pickDefault({ recs: tie, pages: [{ id: "Y" }, { id: "X" }], owner: "sess-a" }).page.id, "Y", "a tie goes to the one listed first");
+});
+
 test("sweep: a tab that was only read is closed once it has sat for half an hour", () => {
   const other = page("Z", "https://person.example/");
   assert.deepEqual(closes(plan([rec("A", { read: true, used: T0 })], [page("A"), other], { now: T0 + cfg.idleRead })), ["A"]);
@@ -577,6 +599,81 @@ test("open: one session never reuses another's tab", async (t) => {
   await drive(["text", a], at(T0 + 5, { owner: "sess-a" }));
   assert.notEqual(idOf(await drive(["open", U], at(T0 + 900, { owner: "sess-b" }))), a);
   assert.equal(b.tabs.length, 2);
+});
+
+// The page verbs whose tab id may be left out (hov-stack#1387). Which tab a
+// call went to is the tab its DevTools messages reached.
+const pageVerbs = (dir) => [["eval", "1"], ["text"], ["screenshot", join(dir, "shot.png")], ["upload", "C:\\x.png", "#f"]];
+const spoken = (b) => {
+  const n = new Map();
+  for (const c of b.calls) n.set(c.tab, (n.get(c.tab) || 0) + 1);
+  return n;
+};
+
+test("no tab id: eval, text, screenshot and upload go to the caller's own tab, not a newer one", async (t) => {
+  const { b, at } = await rig(t);
+  const dir = scratch(t);
+  const mine = idOf(await drive(["open", U], at(T0)));
+  const theirs = idOf(await drive(["open", `${U}?b`], at(T0 + 5, { owner: "sess-b" })));
+  const person = b.add("https://person.example/").id;
+  assert.equal(b.ids()[0], person, "the newest tab in the browser is a person's");
+  for (const args of pageVerbs(dir)) {
+    const before = spoken(b);
+    const r = await drive(args, at(T0 + 10));
+    // The fake browser has no DOM, so upload stops after reaching the tab.
+    if (args[0] !== "upload") assert.equal(r.code, 0, `${args[0]}: ${r.stderr}`);
+    assert.doesNotMatch(r.stderr, /no tab id/, `${args[0]}: one tab of its own, nothing to say`);
+    const after = spoken(b);
+    assert.ok((after.get(mine) || 0) > (before.get(mine) || 0), `${args[0]} reached the caller's tab`);
+    for (const other of [theirs, person]) assert.equal(after.get(other) || 0, before.get(other) || 0, `${args[0]} left ${other} alone`);
+  }
+});
+
+test("no tab id and no tab of its own: a usage error, and no tab is spoken to", async (t) => {
+  const { b, at } = await rig(t);
+  const dir = scratch(t);
+  await drive(["open", U], at(T0, { owner: "sess-b" }));
+  b.add("https://person.example/");
+  const before = b.calls.length;
+  for (const args of pageVerbs(dir)) {
+    const r = await drive(args, at(T0 + 5));
+    assert.equal(r.code, 2, `${args[0]}: ${r.stderr}`);
+    assert.match(r.stderr, new RegExp(`^wsl-cdp: ${args[0]}: no tab id given, and this session has no tab of its own open; open one with wsl-cdp open URL, or name a tab id`));
+  }
+  const viaCli = await drive(["text"], at(T0 + 6, { bin: CLI }));
+  assert.equal(viaCli.code, 2, `through the CLI too: ${viaCli.stderr}`);
+  assert.equal(b.calls.length, before, "no call reached any tab");
+});
+
+test("no tab id with two tabs of its own: the one opened last, and a note saying which", async (t) => {
+  const { b, at } = await rig(t);
+  const older = idOf(await drive(["open", U], at(T0)));
+  const newer = idOf(await drive(["open", `${U}?2`], at(T0 + 5)));
+  b.tabs.reverse();
+  assert.equal(b.ids()[0], older, "the browser now lists the older tab first");
+  const before = spoken(b);
+  const r = await drive(["text"], at(T0 + 10));
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok((spoken(b).get(newer) || 0) > (before.get(newer) || 0));
+  assert.equal(spoken(b).get(older) || 0, before.get(older) || 0);
+  assert.match(r.stderr, new RegExp(`no tab id given, so text uses your newest tab \\(${newer}\\) of the 2 you have open`));
+});
+
+test("no tab id and no session identity: the browser's newest tab as before, with a warning once there are others", async (t) => {
+  const { b, state, at } = await rig(t);
+  const only = b.add("https://one.example/").id;
+  let r = await drive(["eval", "1"], at(T0, { owner: null }));
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stderr, "", "one tab: nothing to warn about");
+  assert.equal(r.stdout, '"evaluated:1"\n');
+  const newest = b.add("https://two.example/").id;
+  const before = spoken(b);
+  r = await drive(["eval", "1"], at(T0 + 5, { owner: null }));
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok((spoken(b).get(newest) || 0) > (before.get(newest) || 0));
+  assert.equal(spoken(b).get(only) || 0, before.get(only) || 0);
+  assert.match(r.stderr, new RegExp(`no tab id given, so eval uses the newest tab in the browser \\(${newest}\\), which may be another session's or a person's; name a tab id`));
+  assert.deepEqual(readdirSync(state), [], "and still nothing on disk");
 });
 
 test("a record store that cannot be written costs nobody their tab", async (t) => {
