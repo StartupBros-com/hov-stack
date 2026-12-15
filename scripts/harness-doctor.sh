@@ -463,6 +463,22 @@ while IFS= read -r f; do
 done < <(find "$HOME/SITES" -maxdepth 3 -path '*/.claude/settings.json' 2>/dev/null)
 [ "$WARNS" -eq "$w0" ] && ok "no project-level model pins"
 
+echo "== 2b. Live model is an alias or route, not an explicit versioned id =="
+w0=$WARNS
+_live_model=$(python3 -c '
+import json, os
+try:
+    m = json.load(open(os.path.expanduser("~/.claude/settings.json"))).get("model")
+except (OSError, ValueError):
+    m = None
+print(m if isinstance(m, str) else "")
+' 2>/dev/null)
+case "$_live_model" in
+  claude-bccf-route-*) ;;
+  claude-*[a-z]-[0-9]*|claude-[0-9]*) warn "live ~/.claude/settings.json model is the explicit versioned id '$_live_model' — it goes stale when a newer model ships. Fix: set an alias (opus, sonnet, haiku, fable, optionally with [1m]) or a router route name." ;;
+esac
+[ "$WARNS" -eq "$w0" ] && ok "live model is unset, an alias or a router route"
+
 echo "== 3. Global MCP policy (http global, stdio per-repo) =="
 w0=$WARNS
 _global_mcp=$(python3 -c '

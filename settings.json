@@ -483,7 +483,6 @@
     "disableAutoMode": "disable",
     "additionalDirectories": []
   },
-  "model": "claude-fable-5-1[1m]",
   "skillOverrides": {
     "brand-voice-builder": "name-only",
     "claude-api": "user-invocable-only",
