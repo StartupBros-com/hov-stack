@@ -102,7 +102,7 @@ dm(){ FAKE_DOCKER_MOUNTS="$1" python3 "$DM" --docker "$TMP/docker" -- "$2" 2>&1;
 
 echo "wt-container-hold — a docker bind mount holds a worktree (#1413)"
 
-# --- A. docker_mounts.py ----------------------------------------------------------
+# Part A: docker_mounts.py's own answers.
 P="$TMP/a/wt"; mkdir -p "$P/supabase/templates" "$TMP/a/wt-2" "$TMP/a/links"
 ln -s "$P" "$TMP/a/links/wt"
 M="$TMP/a/mounts"
@@ -153,7 +153,7 @@ mounts "$M" sb_kong running bind "$P/supabase/templates/otp.html" zz_gone runnin
 out=$(FAKE_DOCKER_MODE=vanish dm "$M" "$P"); rc=$?
 chk "a container removed between ps and inspect: the rest still answer" 0 "$rc"
 
-# --- B. wt-sweep apply ------------------------------------------------------------
+# Part B: the real wt-sweep, applied.
 cat >"$TMP/scan-ok.py" <<'PY'
 #!/usr/bin/env python3
 import json
