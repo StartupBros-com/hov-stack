@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
 use hov_skills::compiler;
-use hov_skills::config::{expand_tilde, load_retired_skills, load_tooling_map, ManifestFile};
+use hov_skills::config::{
+    expand_tilde, load_retired_skills, load_tooling_map, resolve_manifest_paths, ManifestFile,
+};
 use hov_skills::doctor;
 use hov_skills::jsm_wrap;
 use std::fs;
@@ -18,6 +20,10 @@ struct Cli {
     /// Path to skills-manifest.toml
     #[arg(long)]
     manifest: PathBuf,
+
+    /// Optional hov-stack repository root used to expand `${REPO}` inside manifest paths
+    #[arg(long)]
+    repo: Option<PathBuf>,
 
     /// One or more tooling-map.toml files (later files override earlier)
     #[arg(long = "tooling-map")]
@@ -86,7 +92,11 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<ExitCode, String> {
-    let manifest = load_manifest(&cli.manifest)?;
+    let mut manifest = load_manifest(&cli.manifest)?;
+    let repo_dir = cli
+        .repo
+        .or_else(|| std::env::var_os("HOV_STACK_REPO").map(PathBuf::from));
+    resolve_manifest_paths(&mut manifest, repo_dir.as_deref());
     let tools = load_tooling_map(&cli.tooling_maps)?;
     let retired = load_retired_skills(&manifest.retired_files, &tools)?;
 

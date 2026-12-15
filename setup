@@ -2552,6 +2552,15 @@ if [ "$update" = 1 ]; then
     fi
     unset _hs_rc _hs_out
   fi
+  if [ -x "$HOME/.local/bin/hov-skills" ] && [ -f "$HOV_STACK/scripts/install-hov-skills.sh" ]; then
+    _hsk_out=$(bash "$HOV_STACK/scripts/install-hov-skills.sh" --if-stale --best-effort 2>&1) || _hsk_rc=$?
+    if [ "${_hsk_rc:-0}" -eq 0 ]; then
+      urow hov-skills ok "$_hsk_out"
+    else
+      urow hov-skills warning "rebuild failed (exit ${_hsk_rc}): ${_hsk_out}"
+    fi
+    unset _hsk_rc _hsk_out
+  fi
   # jsm's skills are the user's paid account: setup names the command and leaves it to them.
   if command -v jsm >/dev/null 2>&1; then
     echo "hov-stack: jsm's skills are not updated here. To update them, run: jsm upgrade"

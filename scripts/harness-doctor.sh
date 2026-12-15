@@ -2916,6 +2916,31 @@ else
   fi
 fi
 
+if command -v hov-skills >/dev/null 2>&1; then
+  _hsk_bin=$(command -v hov-skills)
+  _hsk_installer=${_nat_repo:+$_nat_repo/scripts/install-hov-skills.sh}
+  if [ -n "$_hsk_installer" ] && [ -f "$_hsk_installer" ] && [ -f "$_nat_repo/tools/hov-skills/Cargo.toml" ]; then
+    _hsk_chk=$(bash "$_hsk_installer" --check --bin "$_hsk_bin" 2>&1 || true)
+    case "$_hsk_chk" in
+      'hov-skills: OK '*) ;;
+      *)
+        warn "${_hsk_chk:-hov-skills binary stale} (rebuild: bash $_hsk_installer --if-stale)"
+        ;;
+    esac
+  fi
+  _hsk_runner=${_nat_repo:+$_nat_repo/scripts/hov-skills-run.sh}
+  if [ -n "$_hsk_runner" ] && [ -x "$_hsk_runner" ] && [ -d "${HOV_SKILLS_JSM_UPSTREAM:-$HOME/.local/share/jsm-upstream/skills}" ]; then
+    _hsk_doc_rc=0
+    _hsk_doc_out=$(HOV_STACK_REPO="$_nat_repo" "$_hsk_runner" doctor --fail-on unredirected-markdown,stale-overlays,version-lag 2>&1) || _hsk_doc_rc=$?
+    if [ "$_hsk_doc_rc" -eq 0 ]; then
+      ok "hov-skills healthy (immutable upstream active; 0 unredirected markdown, 0 stale overlays, 0 version lag)"
+    else
+      _hsk_first=$(printf '%s\n' "$_hsk_doc_out" | grep -m1 'gate failed' || printf '%s\n' "$_hsk_doc_out" | head -n1)
+      warn "hov-skills doctor failed: ${_hsk_first}"
+    fi
+  fi
+fi
+
 echo
 if [ "$WARNS" -eq 0 ]; then
   echo "harness-doctor: CLEAN ($NOTES note(s))"

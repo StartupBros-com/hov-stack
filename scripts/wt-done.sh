@@ -773,10 +773,42 @@ hov_search_activation() {
   return 0
 }
 
+# Compiled Rust hov-skills binary (issue #1394): refresh idempotently when
+# ~/.local/bin/hov-skills is installed so merged tools/hov-skills edits take
+# effect before skills_activation or the nightly jsm unit runs.
+hov_skills_activation() {
+  local repo=$1 cfg hs_bin out rc summary
+  [ "${WT_DONE_SKIP_HOV_SKILLS:-0}" = 1 ] && return 0
+  cfg=${CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
+  [ -f "$repo/scripts/install-hov-skills.sh" ] && [ -f "$repo/tools/hov-skills/Cargo.toml" ] || return 0
+  [ "$(readlink -f "$cfg/hooks" 2>/dev/null)" = "$(readlink -f "$repo/hooks" 2>/dev/null)" ] || return 0
+  hs_bin=${HOV_SKILLS_BIN:-$HOME/.local/bin/hov-skills}
+  if [ ! -x "$hs_bin" ] && [ "${HOV_SKILLS_AUTO_BUILD:-0}" != 1 ]; then
+    return 0
+  fi
+  local budget=${WT_DONE_HOV_SKILLS_TIMEOUT:-600}
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "      would: timeout --kill-after=5 $budget bash '$repo/scripts/install-hov-skills.sh' --if-stale --best-effort --bin '$hs_bin'"
+    return 0
+  fi
+  out=$(timeout --kill-after=5 "$budget" \
+    bash "$repo/scripts/install-hov-skills.sh" --if-stale --best-effort --bin "$hs_bin" 2>&1 < /dev/null); rc=$?
+  summary=${out//$'\n'/; }
+  if [ "$rc" != 0 ]; then
+    echo "      !! activation: hov-skills rebuild failed (rc=$rc; 124 means timeout): ${summary:-see install-hov-skills.sh}"
+  elif [[ $out == *'hov-skills: skipped ('* ]]; then
+    echo "      !! activation: $summary"
+  else
+    echo "      activation: hov-skills (${summary:-ok})"
+  fi
+  return 0
+}
+
 # What a current checkout deploys beyond its own files, in this order. Each step
 # prints its own activation line and never fails the closeout.
 deploy_activation() {
   settings_activation "$1"
+  hov_skills_activation "$1"
   skills_activation "$1"
   native_activation "$1"
   hov_search_activation "$1"

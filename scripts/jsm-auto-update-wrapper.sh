@@ -159,6 +159,13 @@ clear_bytecode() {
 #      back, so as with 4 jsm is not run and the night fails; it outranks 4
 upgrade_skill() {
   local name=$1 rc=0
+  # When jsm targets an immutable upstream store separate from ~/.claude/skills,
+  # jsm always sees 100% pristine files — no unapply/lock dance is needed and
+  # ExecStopPost compiles the updated skill atomically via hov-skills.
+  if [ "$IMMUTABLE_UPSTREAM" -eq 1 ]; then
+    run_jsm upgrade "$name"
+    return
+  fi
   if ! { mkdir -p "$LOCALIZE_STATE" && exec 8>>"$LOCALIZE_STATE/.lock" && flock -x -w 120 8; }; then
     echo "jsm-auto-update: $name was not updated: could not take the skills-localize lock $LOCALIZE_STATE/.lock"
     note_failure 1 stage-failed
@@ -244,11 +251,19 @@ if [ "${#pending[@]}" -eq 0 ]; then
 else
   echo "jsm-auto-update: ${#pending[@]} skill update(s) available: ${pending[*]}"
   trees=()
+  "$JSM_BIN" config show --json >"$work/config.json" 2>/dev/null || : >"$work/config.json"
   while IFS= read -r tree; do trees+=("$tree"); done < <(
-    "$JSM_BIN" config show --json \
-      | jq -r '.values.skills // {} | to_entries[] | select(.key | endswith("_dir")) | .value | strings | select(startswith("/"))')
+    jq -r '.values.skills // {} | to_entries[] | select(.key | endswith("_dir")) | .value | strings | select(startswith("/"))' "$work/config.json" 2>/dev/null || true)
+  IMMUTABLE_UPSTREAM=0
+  if [ "${SKILLS_LOCALIZE_LEGACY:-0}" != 1 ] && [ -x "${HOV_SKILLS_BIN:-$HOME/.local/bin/hov-skills}" ]; then
+    jsm_skills_dir=$(jq -r '.values.skills_dir // empty' "$work/config.json" 2>/dev/null || true)
+    expected_up="${HOV_SKILLS_JSM_UPSTREAM:-$HOME/.local/share/jsm-upstream/skills}"
+    if [ -n "$jsm_skills_dir" ] && [ "$jsm_skills_dir" = "$expected_up" ] && [ -d "$jsm_skills_dir" ]; then
+      IMMUTABLE_UPSTREAM=1
+    fi
+  fi
   for name in "${pending[@]}"; do
-    clear_bytecode "$name"
+    [ "$IMMUTABLE_UPSTREAM" -eq 1 ] || clear_bytecode "$name"
     upgrade_skill "$name"
   done
 fi

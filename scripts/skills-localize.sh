@@ -1368,11 +1368,29 @@ print_sources() {
   local p
   for p in "$HERE" "$LOCAL" ${STACK_SKILLS:+"$STACK_SKILLS"} "$CODEX_ONLY" "$PATCHES" "$NOTE_CLAUDE" "$NOTE_CODEX" "$CODEX_LIST" \
     "$LEGACY" "$RETIRED" ${OVERLAY:+"$OVERLAY"} ${HOST_PATCHES:+"$HOST_PATCHES"} \
+    ${OVERLAY:+"$OVERLAY/skills-overlays"} ${OVERLAY:+"$OVERLAY/skills-manifest.toml"} ${OVERLAY:+"$OVERLAY/tooling-map.toml"} \
+    "$HERE/tools/hov-skills/tooling-map.toml" "$HERE/tools/hov-skills/skills-manifest.toml" \
     ${CODEX_HOST_LIST:+"$CODEX_HOST_LIST"} ${RETIRED_HOST_LIST:+"$RETIRED_HOST_LIST"} \
     ${PLUGIN_LIST:+"$PLUGIN_LIST"} ${PLUGIN_FOLDERS[@]+"${PLUGIN_FOLDERS[@]}"}; do
     [ -e "$p" ] && readlink -f -- "$p"
   done
   return 0
+}
+
+# Detect when this host has migrated to the immutable-upstream hov-skills
+# compiler (StartupBros-com/hov-stack#1394). Hermetic tests that override
+# SKILLS_*_DIR/SKILLS_PATCHES_DIR/SKILLS_LOCALIZE_STATE stay on the legacy
+# engine unless they explicitly invoke hov-skills directly.
+hov_skills_active() {
+  [ "${SKILLS_LOCALIZE_LEGACY:-0}" = 1 ] && return 1
+  [ -n "${SKILLS_CLAUDE_DIR+x}" ] && return 1
+  [ -n "${SKILLS_CODEX_DIR+x}" ] && return 1
+  [ -n "${SKILLS_AGENTS_DIR+x}" ] && return 1
+  [ -n "${SKILLS_PATCHES_DIR+x}" ] && return 1
+  [ -n "${SKILLS_LOCALIZE_STATE+x}" ] && return 1
+  local hs_bin="${HOV_SKILLS_BIN:-$HOME/.local/bin/hov-skills}"
+  local up_dir="${HOV_SKILLS_JSM_UPSTREAM:-$HOME/.local/share/jsm-upstream/skills}"
+  [ -x "$hs_bin" ] && [ -d "$up_dir" ] && [ -x "$HERE/scripts/hov-skills-run.sh" ]
 }
 
 case "$MODE" in
@@ -1405,9 +1423,25 @@ reap_broken_links "$SKILLS" "claude-skills"
 reap_broken_links "$CODEX_SKILLS" "codex-skills"
 deploy_forks
 report_shadowed
-apply_layer
-deploy_codex
-check_unowned
+if hov_skills_active; then
+  hs_rc=0
+  if [ "$MODE" = check ]; then
+    hs_out=$(HOV_STACK_REPO="$HERE" "$HERE/scripts/hov-skills-run.sh" check 2>&1) || hs_rc=$?
+    if [ "$hs_rc" -ne 0 ]; then
+      printf '%s\n' "$hs_out"
+      drift=1
+    fi
+  elif [ "$DRY" = 1 ]; then
+    HOV_STACK_REPO="$HERE" "$HERE/scripts/hov-skills-run.sh" compile --dry-run || errors=1
+  else
+    HOV_STACK_REPO="$HERE" "$HERE/scripts/hov-skills-run.sh" compile || errors=1
+  fi
+  deploy_codex
+else
+  apply_layer
+  deploy_codex
+  check_unowned
+fi
 if [ "$MODE" = check ]; then
   [ "$drift" -eq 0 ] && echo "skills policy in sync" || true
   exit "$drift"

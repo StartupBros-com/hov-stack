@@ -163,17 +163,53 @@ fn default_count() -> usize {
 }
 
 pub fn expand_tilde(raw: &str) -> PathBuf {
-    if raw == "~" {
+    expand_path(raw, None)
+}
+
+pub fn expand_path(raw: &str, repo: Option<&Path>) -> PathBuf {
+    let replaced = match repo {
+        Some(r) => raw.replace("${REPO}", &r.display().to_string()),
+        None => raw.to_string(),
+    };
+    if replaced == "~" {
         if let Ok(home) = env::var("HOME") {
             return PathBuf::from(home);
         }
     }
-    if let Some(rest) = raw.strip_prefix("~/") {
+    if let Some(rest) = replaced.strip_prefix("~/") {
         if let Ok(home) = env::var("HOME") {
             return PathBuf::from(home).join(rest);
         }
     }
-    PathBuf::from(raw)
+    PathBuf::from(replaced)
+}
+
+pub fn resolve_manifest_paths(manifest: &mut ManifestFile, repo: Option<&Path>) {
+    let map = |s: &str| expand_path(s, repo).display().to_string();
+    for s in &mut manifest.sources {
+        s.dir = map(&s.dir);
+        if let Some(ref lf) = s.lockfile {
+            s.lockfile = Some(map(lf));
+        }
+    }
+    for t in &mut manifest.targets {
+        t.dir = map(&t.dir);
+    }
+    for d in &mut manifest.overlay_dirs {
+        *d = map(d);
+    }
+    for rf in &mut manifest.retired_files {
+        *rf = map(rf);
+    }
+    if let Some(ref sd) = manifest.state_dir {
+        manifest.state_dir = Some(map(sd));
+    }
+    if let Some(ref db) = manifest.jsm_db {
+        manifest.jsm_db = Some(map(db));
+    }
+    if let Some(ref pc) = manifest.plugins_cache {
+        manifest.plugins_cache = Some(map(pc));
+    }
 }
 
 pub fn binary_on_path(bin: &str) -> bool {
@@ -248,6 +284,7 @@ pub fn load_retired_skills(
     retired_files: &[String],
     tools: &[CompiledTool],
 ) -> Result<BTreeSet<String>, String> {
+    let installed_plugins = load_installed_plugins();
     let mut retired = BTreeSet::new();
     for rf in retired_files {
         let p = expand_tilde(rf);
@@ -258,9 +295,25 @@ pub fn load_retired_skills(
             .map_err(|e| format!("failed to read retired list {}: {e}", p.display()))?;
         for line in raw.lines() {
             let trimmed = line.split('#').next().unwrap_or("").trim();
-            if !trimmed.is_empty() {
-                retired.insert(trimmed.to_string());
+            if trimmed.is_empty() {
+                continue;
             }
+            let mut parts = trimmed.split_whitespace();
+            let Some(skill_name) = parts.next() else {
+                continue;
+            };
+            // Honor `<skill> replaced-by=<plugin>@<marketplace>`: only retire if the
+            // replacement plugin is installed (when installed_plugins.json exists).
+            if let Some(clause) = parts.next() {
+                if let Some(plugin_id) = clause.strip_prefix("replaced-by=") {
+                    if let Some(ref plugins) = installed_plugins {
+                        if !plugins.contains(plugin_id) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            retired.insert(skill_name.to_string());
         }
     }
     for t in tools {
@@ -271,6 +324,14 @@ pub fn load_retired_skills(
         }
     }
     Ok(retired)
+}
+
+fn load_installed_plugins() -> Option<BTreeSet<String>> {
+    let path = expand_tilde("~/.claude/plugins/installed_plugins.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let obj = val.get("plugins").and_then(|v| v.as_object()).or_else(|| val.as_object())?;
+    Some(obj.keys().cloned().collect())
 }
 
 pub fn load_lockfile_names(lockfile: &Path) -> Result<BTreeSet<String>, String> {
