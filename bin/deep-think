@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# deep-think: run verified Gemini Deep Think (browser DOM) research and
-# counter-analysis packets via Oracle, returning SHA-256-tracked private
-# Markdown packets + provenance receipts without silent HTTP/API fallback.
+# deep-think: run verified Gemini 4 Ultra (browser DOM) research and
+# counter-analysis packets via native Chrome DevTools Protocol (CDP), returning
+# SHA-256-tracked private Markdown packets + provenance receipts without silent
+# downgrade or API fallback.
 #
 # Deploy mechanism: versioned at bin/deep-think and symlinked to
 # ~/.local/bin/deep-think by ./setup (lib/manifest.sh's DATA_CLIS).
