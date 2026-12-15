@@ -38,13 +38,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/pro-gate",
-        "sha": "19d80310a12104c7eb1e900f3f760171e282e2b2"
+        "sha": "232297828387e2b5cca4ded41fc95c785878b26d"
       },
       "description": "Run a final pull request review using the Pro model selected by your ChatGPT account, with guided runtime setup and no automatic merge.",
       "metadata": {
-        "version": "0.66.1",
-        "releaseId": 468257590,
-        "releaseTag": "pro-gate--v0.66.1"
+        "version": "0.67.0",
+        "releaseId": 484038039,
+        "releaseTag": "pro-gate--v0.67.0"
       },
       "card": {
         "rows": [
