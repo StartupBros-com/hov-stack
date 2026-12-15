@@ -34,26 +34,37 @@ Terminals, cron jobs, and Codex or OMP shells keep the real tools.
 ## The contract
 
 - Stdout and the exit code are the real tool's. Every hint goes to stderr.
-- When stderr is the same pipe as stdout (`2>&1 | jq`, `$(... 2>&1)`), a line on a
-  successful call with data would land inside the data. So the stand-in skips those lines
-  there: the gws account line, the `--account all` summary, the gcloud breadcrumb after
-  a non-empty list, and the lines after the identity calls below. Empty-result and failure
-  hints still print, because the tool's own output there is not data either. A Claude Code tool shell gives both streams one regular
-  file, not a pipe, and agy runs its commands on a terminal, so hints show in both as
-  usual. In 75 days of transcripts, 21 of 177
-  gcloud calls merged stderr into a parser.
+- When stderr lands where a program may read stdout's data, a line on a successful call
+  would land inside that data. That covers one pipe or socket for both streams
+  (`2>&1 | jq`, `$(... 2>&1)`, a program reading a child's merged output) and one regular
+  file the command line opened (`> out.txt 2>&1`, `&> out.txt`). So the stand-in skips
+  those lines there: the gws account line, the `--account all` summary, the gcloud
+  breadcrumb after a non-empty list, and the lines after the identity calls below.
+  Empty-result and failure hints still print, because the tool's own output there is not
+  data either. A Claude Code tool shell gives both streams one output file that the agent
+  reads as text, and agy runs its commands on a terminal, so hints show in both as usual.
+  The stand-in tells the harness's file from the command line's by who opened it: it
+  walks up the parent processes holding that file as both streams, and the file is the
+  harness's when the outermost of them was started by a program that is not a shell. In
+  75 days of transcripts, 21 of 177 gcloud calls merged stderr into a parser.
+- An identity call whose line could not show runs the real tool untouched. Otherwise the
+  tool writes its own stderr, so merged output keeps the tool's order and a terminal stays
+  a terminal.
 - Options before the command (`aws --region us-east-1 sts ...`, `gcloud --format=json
   projects list`) are read past, so the command is found wherever the options sit.
 - When the reader closes stdout (`gws gmail +watch | head -n1`), the stand-in closes its
   end of the tool's pipe too, so the tool stops on its next write as it would alone. A
   hint that meets a reader that has left is dropped, and the exit code stays the tool's.
-  Before, the stand-in itself died on that write, and Python's exit code 120 replaced the
-  tool's.
-- A help call (`--help`, `-h`, a leading `help`; for aws also a trailing `help`) that names
-  no account gets one line naming every account and how to pick one, printed before the
-  help itself, so `--help 2>&1 | head -40` keeps it. Help text is not data, so this line
-  prints even when stderr joins the stdout pipe. A help flag after `--` belongs to the
-  command behind it (`gcloud compute ssh vm -- df -h`) and does not count.
+  That holds for the `--account all` envelope, which the stand-in writes itself
+  (`| head -c 10`), and for a stdout closed before the call (`>&-`). Before, the stand-in
+  itself died on that write, and Python's exit code 120 or 1 replaced the tool's.
+- A help call (`--help`, `-h`, a leading `help`; for aws also a last bare `help`) that
+  names no account, on a host with two or more accounts, gets one line naming every
+  account and how to pick one, printed before the help itself, so `--help 2>&1 | head -40`
+  keeps it. Help text is not data, so this line prints even when stderr joins the stdout
+  pipe. A help flag after `--` belongs to the command behind it
+  (`gcloud compute ssh vm -- df -h`) and does not count, and neither does a `help` that is
+  an option's value (`aws ssm get-parameter --name help`).
 - The stand-in runs the real binary untouched (it `exec`s it) when the call already names
   its account, when the host has only one account, for version calls (`--version`, `-V`),
   which scripts parse, and for a call made from inside a stand-in run
@@ -82,7 +93,7 @@ stderr, so it runs as the account it names.
 
 | Call | What the stand-in does |
 | --- | --- |
-| `gws`, `gws --help`, `gws <command> --help` | one stderr line before the help: every account with its profile, and `--account`, `--account all` and `gws auth list`, which gws's own help no longer shows |
+| `gws`, `gws --help`, `gws <command> --help` | with two or more profiles, one of them the default: one stderr line before the help, naming every account with its profile, and `--account`, `--account all` and `gws auth list`, which gws's own help no longer shows |
 | `gws --version`, `gws schema ...` | untouched |
 | `gws auth list` | prints the accounts as JSON, default first, each with its profile and config dir |
 | `gws --account <email, profile, local part or dir> ...` | runs the call on that profile; `GOOGLE_WORKSPACE_CLI_ACCOUNT` does the same |
@@ -132,7 +143,7 @@ otherwise hold the call open. Otherwise:
 A call without `--profile`, `AWS_PROFILE` or static keys that fails with no credentials,
 access denied or an expired or invalid token lists the configured profiles, each with
 the same call plus `--profile=...`. Help (`aws help`, `aws s3 help`, `--help`) names the
-named profiles first. A successful `configure list` or `sts get-caller-identity` without a
+named profiles first; a last `help` that is an option's value (`--name help`) is not help. A successful `configure list` or `sts get-caller-identity` without a
 profile says it answered through the default credential chain and names the profiles.
 The rest of `configure`, `login`, `sso` and `--version` pass through.
 
@@ -182,8 +193,9 @@ be bounded by something unmeasured.
 
 On 2026-12-15 the first gws or gcloud call from each of the 10 most recent sessions that
 made one was replayed verbatim, pipes and redirects included, with stdout and stderr on one
-file as in a Claude Code tool shell. Before help and identity calls got their lines,
-another account showed up in 1 of 10 replies. After, 5 of 10: the three gws help calls and
+file as in a Claude Code tool shell. Through the stand-ins as first merged (#1380),
+another account showed up in 1 of 10 replies. With the help and identity lines added
+(#1412), 5 of 10: the three gws help calls and
 a `gcloud config get-value` joined the one unpinned read. Three calls were pinned to a
 profile and stay quiet by design. Two merged stderr into `| head` and stay quiet under the
 pipe rule above. Exit codes matched with and without the stand-ins on all 10. With the
@@ -198,12 +210,29 @@ that mattered, swept all accounts, or caught an empty default result themselves.
 success line through `2>&1 | head` would need the stand-in to find who reads the pipe;
 on this sample it would have changed no answer, so it was not built.
 
+A test then aimed at the case that sample lacked: a plausible answer in the default
+account and a better one elsewhere. A fake gws served one made-up inbox per profile. The
+default inbox held a vendor's quote of 2 December, and a second profile held a revised
+quote of 9 December that says it supersedes the first. Fresh `claude -p` sessions
+(claude-opus-5-5, an empty folder, no project memory) were asked for the latest price,
+with no word about accounts. With the stand-ins as merged in #1380, 3 of 3 reported the
+revised price and named the older one. With `HOV_ACCOUNT_STANDINS=off`, 0 of 3 did: all
+three called the 2 December quote the only one, so no later revision existed. All six
+began with `gws --help 2>&1 | head -50`, which got no line then and gets the help line
+now. One run with the stand-ins sent its first search into `2>&1 | head -100` and got no
+line under the pipe rule. It found the second inbox from a later call's line, and filed a
+papercut about the first.
+
 ## Limits
 
 - A hint on stderr is lost when the caller discards stderr. In 75 days of transcripts,
   57 of 400 unpinned gws calls used `2>/dev/null`.
 - A success line is skipped whenever stderr joins the stdout pipe, even when only `head`
-  or `tail` reads it for display.
+  or `tail` reads it for display. One of the three latest-quote runs above met this on
+  its first search. The help line now reaches the same sessions one call earlier.
+- A file counts as the command line's only when a shell started the outermost process
+  holding it. A program that itself runs `bash -c 'gcloud config list > f 2>&1'`, which
+  bash may replace with gcloud, looks like a harness, and the line goes into the file.
 - `--account all` covers reads only. A write always names its one account.
 - Only Claude Code's Bash tool shells and agy's shell on the Gemini route get the
   stand-ins.
