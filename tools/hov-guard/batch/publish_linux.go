@@ -82,9 +82,13 @@ func inventory(dir string, names []string, manifest []byte) (batch, error) {
 	return batch{dir, receipt.String()}, nil
 }
 
-func (b batch) publish() error {
+func moveNew(from, to string) error {
 	// Never fall back to a check followed by an overwriting rename.
-	return unix.Renameat2(unix.AT_FDCWD, b.dir, unix.AT_FDCWD, "result", unix.RENAME_NOREPLACE)
+	return unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
+}
+
+func (b batch) publish() error {
+	return moveNew(b.dir, "result")
 }
 
 func (b batch) commit(out io.Writer) error {

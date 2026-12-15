@@ -335,9 +335,7 @@ fn run() -> Result<(), String> {
             break;
         }
         count += 1;
-        let trimmed = line
-            .strip_suffix('\n')
-            .unwrap_or(&line);
+        let trimmed = line.strip_suffix('\n').unwrap_or(&line);
         let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
         evaluate_into(trimmed, mode, &mut out).map_err(|e| format!("line {count}: {e}"))?;
     }
