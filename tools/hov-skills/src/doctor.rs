@@ -75,6 +75,7 @@ fn is_caveat_or_ignored(line: &str) -> bool {
 fn scan_markdown_unredirected(
     root: &Path,
     label: &str,
+    ledger: &OwnedLedger,
     absent_tools: &[&CompiledTool],
     out: &mut Vec<Finding>,
 ) {
@@ -89,7 +90,12 @@ fn scan_markdown_unredirected(
             continue;
         }
         let skill_dir = entry.path();
-        if !skill_dir.is_dir() {
+        if !skill_dir.is_dir() || skill_dir.is_symlink() {
+            continue;
+        }
+        // Only audit skills owned and compiled by hov-skills (when a ledger exists);
+        // unmanaged first-party symlinks/dirs are reported under unmanaged_orphans.
+        if !ledger.skills.is_empty() && !ledger.skills.contains_key(&name) {
             continue;
         }
         let mut md_paths = vec![skill_dir.join("SKILL.md")];
@@ -185,13 +191,6 @@ pub fn run_doctor(
         if !tdir.exists() {
             continue;
         }
-        scan_markdown_unredirected(
-            &tdir,
-            &target.name,
-            &absent_tools,
-            &mut report.unredirected_markdown,
-        );
-
         let ledger_path = state_dir.join(format!("owned.{}.json", target.name));
         let ledger: OwnedLedger = if ledger_path.is_file() {
             serde_json::from_str(&fs::read_to_string(&ledger_path).unwrap_or_default())
@@ -199,6 +198,14 @@ pub fn run_doctor(
         } else {
             OwnedLedger::default()
         };
+
+        scan_markdown_unredirected(
+            &tdir,
+            &target.name,
+            &ledger,
+            &absent_tools,
+            &mut report.unredirected_markdown,
+        );
 
         if let Ok(rd) = fs::read_dir(&tdir) {
             let mut entries: Vec<_> = rd.flatten().collect();
