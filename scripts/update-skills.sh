@@ -14,10 +14,43 @@ if [ "$#" -ne 0 ]; then
 fi
 export PATH="$HOME/.local/bin:$PATH"
 
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+SCRIPT_DIR=$(dirname "$SELF")
+SKILLS_CLI_UPSTREAM=${HOV_SKILLS_CLI_UPSTREAM:-$HOME/.local/share/skills-cli-upstream}
+
+# When this host keeps skills-cli packs in an immutable upstream home, run
+# `npx skills update -g` against that isolated HOME (preserving mise/node on
+# PATH) and re-project via hov-skills compile.
+if [ "${SKILLS_UPDATE_LEGACY:-0}" != 1 ] \
+  && [ -f "$SKILLS_CLI_UPSTREAM/.agents/.skill-lock.json" ] \
+  && [ -x "${HOV_SKILLS_BIN:-$HOME/.local/bin/hov-skills}" ] \
+  && [ -x "$SCRIPT_DIR/hov-skills-run.sh" ]; then
+  NODE_BIN=""
+  if ! command -v npx >/dev/null 2>&1; then
+    if command -v mise >/dev/null 2>&1; then
+      NODE_PATH=$(mise which node 2>/dev/null || true)
+      [ -n "$NODE_PATH" ] && NODE_BIN=$(dirname "$NODE_PATH")
+    fi
+    if [ -z "$NODE_BIN" ] && [ -d "$HOME/.local/share/mise/installs/node" ]; then
+      NODE_BIN="$(find "$HOME/.local/share/mise/installs/node" -maxdepth 2 -type d -name bin 2>/dev/null | sort -V | tail -1 || true)"
+    fi
+  fi
+  env HOME="$SKILLS_CLI_UPSTREAM" npm_config_cache="${npm_config_cache:-$HOME/.npm}" PATH="${NODE_BIN:+$NODE_BIN:}$PATH" npx -y skills@latest update -g
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    "$SCRIPT_DIR/hov-skills-run.sh" compile
+    rc=$?
+  fi
+  exit "$rc"
+fi
+
 if command -v mise >/dev/null 2>&1; then
   exec mise exec -- npx -y skills@latest update -g
 fi
 
 # Fallback: newest mise-installed node bin on PATH
-NODE_BIN="$(ls -d "$HOME"/.local/share/mise/installs/node/*/bin 2>/dev/null | sort -V | tail -1)"
+NODE_BIN=""
+if [ -d "$HOME/.local/share/mise/installs/node" ]; then
+  NODE_BIN="$(find "$HOME/.local/share/mise/installs/node" -maxdepth 2 -type d -name bin 2>/dev/null | sort -V | tail -1 || true)"
+fi
 exec env PATH="${NODE_BIN}:$PATH" npx -y skills@latest update -g

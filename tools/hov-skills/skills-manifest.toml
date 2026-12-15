@@ -9,12 +9,12 @@ jsm_db = "~/.config/jsm/jsm.db"
 plugins_cache = "~/.claude/plugins/cache"
 
 overlay_dirs = [
-  "~/.claude/skills-patches",
-  "~/.config/hov-stack/skills-patches",
+  "${REPO}/skills-patches",
+  "~/.config/hov-stack/skills-overlays",
 ]
 
 retired_files = [
-  "~/.claude/retired-skills.txt",
+  "${REPO}/retired-skills.txt",
   "~/.config/hov-stack/retired-skills.txt",
 ]
 

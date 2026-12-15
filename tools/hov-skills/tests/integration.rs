@@ -438,3 +438,47 @@ fn cli_jsm_wrap_and_doctor_fail_on() {
     assert!(!out3.status.success());
     assert!(String::from_utf8_lossy(&out3.stderr).contains("gate failed on stale-overlays"));
 }
+
+#[test]
+fn repo_token_expansion_and_replaced_by_retired_parsing() {
+    let bin = env!("CARGO_BIN_EXE_hov-skills");
+    let tmp = TempDir::new("repo-expand");
+    let fake_repo = tmp.path().join("fake-repo");
+    write(
+        &fake_repo.join("retired-skills.txt"),
+        "# comment\nold-tool # inline comment\nplugin-skill replaced-by=some-plugin@mkt\n",
+    );
+    let map_path = default_map(tmp.path());
+    let man_path = tmp.path().join("manifest.toml");
+    write(
+        &man_path,
+        &format!(
+            "state_dir = \"{}\"\nretired_files = [\"${{REPO}}/retired-skills.txt\"]\n",
+            tmp.path().join("state").display()
+        ),
+    );
+
+    let out = Command::new(bin)
+        .env("HOME", tmp.path().join("isolated-home"))
+        .args([
+            "--repo",
+            &fake_repo.display().to_string(),
+            "--manifest",
+            &man_path.display().to_string(),
+            "--tooling-map",
+            &map_path.display().to_string(),
+            "jsm-wrap",
+            "--dry-run",
+            "--",
+            "install",
+            "old-tool",
+            "plugin-skill",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("skipped retired skill 'old-tool'"));
+    assert!(err.contains("skipped retired skill 'plugin-skill'"));
+}
