@@ -424,13 +424,13 @@ function requireTab(tabId, usage) {
 // and a usage error when it has none open, so it never lands in another
 // session's tab or a person's. A caller without one (a person at a terminal, a
 // timer, another agent's shell) cannot own a tab: it keeps the old default,
-// the newest tab in the browser, and is warned when that is one of several.
+// the tab the browser lists first, and is warned when that is one of several.
 async function defaultTab(tabId, verb) {
   if (tabId) return tabId;
   const pages = (await getJson("/json/list")).filter((x) => x.type === "page");
   if (!ME) {
     if (pages.length > 1) {
-      console.error(`wsl-cdp: no tab id given, so ${verb} uses the newest tab in the browser (${pages[0].id}), which may be another session's or a person's; name a tab id (list them: wsl-cdp tabs)`);
+      console.error(`wsl-cdp: no tab id given, so ${verb} uses the tab the browser lists first (${pages[0].id}), the last one opened or brought to the front, which may be another session's or a person's; name a tab id (list them: wsl-cdp tabs)`);
     }
     return pages.length ? pages[0].id : undefined;
   }

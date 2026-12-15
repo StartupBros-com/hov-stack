@@ -616,7 +616,7 @@ test("no tab id: eval, text, screenshot and upload go to the caller's own tab, n
   const mine = idOf(await drive(["open", U], at(T0)));
   const theirs = idOf(await drive(["open", `${U}?b`], at(T0 + 5, { owner: "sess-b" })));
   const person = b.add("https://person.example/").id;
-  assert.equal(b.ids()[0], person, "the newest tab in the browser is a person's");
+  assert.equal(b.ids()[0], person, "the tab the browser lists first is a person's");
   for (const args of pageVerbs(dir)) {
     const before = spoken(b);
     const r = await drive(args, at(T0 + 10));
@@ -659,7 +659,7 @@ test("no tab id with two tabs of its own: the one opened last, and a note saying
   assert.match(r.stderr, new RegExp(`no tab id given, so text uses your newest tab \\(${newer}\\) of the 2 you have open`));
 });
 
-test("no tab id and no session identity: the browser's newest tab as before, with a warning once there are others", async (t) => {
+test("no tab id and no session identity: the tab the browser lists first, as before, with a warning once there are others", async (t) => {
   const { b, state, at } = await rig(t);
   const only = b.add("https://one.example/").id;
   let r = await drive(["eval", "1"], at(T0, { owner: null }));
@@ -672,7 +672,7 @@ test("no tab id and no session identity: the browser's newest tab as before, wit
   assert.equal(r.code, 0, r.stderr);
   assert.ok((spoken(b).get(newest) || 0) > (before.get(newest) || 0));
   assert.equal(spoken(b).get(only) || 0, before.get(only) || 0);
-  assert.match(r.stderr, new RegExp(`no tab id given, so eval uses the newest tab in the browser \\(${newest}\\), which may be another session's or a person's; name a tab id`));
+  assert.match(r.stderr, new RegExp(`no tab id given, so eval uses the tab the browser lists first \\(${newest}\\), the last one opened or brought to the front, which may be another session's or a person's; name a tab id`));
   assert.deepEqual(readdirSync(state), [], "and still nothing on disk");
 });
 

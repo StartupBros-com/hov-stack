@@ -706,9 +706,9 @@ export function pickReuse({ recs, pages, owner, url, now, cfg, globs }) {
 }
 
 // Which tab do eval, text, screenshot and upload act in when the caller names
-// none? It used to be the first page in /json/list, the newest tab any session
-// opened: one session's call moved into another's tab the moment that tab
-// opened (measured 2026-12-14, hov-stack#1387). Now it is the caller's own
+// none? It used to be the first page in /json/list, the tab last opened or brought
+// to the front by anyone: one session's call moved into another's tab the
+// moment that tab opened (measured 2026-12-14, hov-stack#1387). Now it is the caller's own
 // newest tab: one it opened through the CLI that is still open, never a
 // `read`'s own tab, which closes when the read ends. `pages` is in /json/list
 // order, which settles a tie. Returns the page and how many of the caller's

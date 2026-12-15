@@ -905,7 +905,8 @@ usage: wsl-cdp <command>
                                              With no TAB, these four use your
                                              session's newest tab (none open:
                                              an error); a shell with no session
-                                             gets the browser's newest tab
+                                             gets the tab the browser lists
+                                             first
   click SELECTOR TAB                         real input the page cannot tell from
   type [--replace] SELECTOR TEXT TAB         a person's (isTrusted events): click
   key KEY TAB                                the element; type TEXT after what the
