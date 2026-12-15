@@ -14,12 +14,13 @@ pg_os() {
   esac
 }
 
-# How oracle reaches Chrome:
-#   native        — macOS: oracle drives the user's signed-in Chrome itself (no Xvfb/CDP)
-#   remote-chrome — WSL/Linux: attach to the durable Xvfb Chrome over CDP (127.0.0.1:PORT)
+# How the engine reaches Chrome:
+#   native        — macOS ChatGPT: oracle drives the user's signed-in Chrome itself (no Xvfb/CDP)
+#   remote-chrome — WSL/Linux, or any platform with PRO_GATE_PROVIDER=gemini: attach over CDP (127.0.0.1:PORT)
 # Override with PRO_GATE_BROWSER_MODE.
 pg_browser_mode() {
   if [ -n "${PRO_GATE_BROWSER_MODE:-}" ]; then echo "$PRO_GATE_BROWSER_MODE"; return; fi
+  if [ "$(pg_provider)" = gemini ]; then echo remote-chrome; return; fi
   case "$(pg_os)" in macos) echo native ;; *) echo remote-chrome ;; esac
 }
 
@@ -1294,7 +1295,8 @@ PG_REJECTED_CAPTURE_MAX_BYTES=4194304
 pg_rejected_capture_dir() { printf '%s\n' "$PRO_GATE_HOME/rejected-captures"; }
 
 pg_conversation_url_ok() { # url: cdp-salvage.mjs CONVERSATION_URL_RE
-  [[ "${1-}" =~ ^https://chatgpt\.com/c/[A-Za-z0-9-]+([?#].*)?$ ]]
+  [[ "${1-}" =~ ^https://chatgpt\.com/c/[A-Za-z0-9-]+([?#].*)?$ ]] \
+    || [[ "${1-}" =~ ^https://gemini\.google\.com(/u/[0-9]+)?/app/[A-Za-z0-9_-]+([?#].*)?$ ]]
 }
 
 pg_rejected_capture_validate() { # canonical-json marker input-binding-json
@@ -1382,6 +1384,13 @@ pg_provider() {
   case "${PRO_GATE_PROVIDER:-chatgpt}" in
     gemini|GEMINI|Gemini) printf 'gemini\n' ;;
     *) printf 'chatgpt\n' ;;
+  esac
+}
+
+pg_gemini_app_url() {
+  case "${PRO_GATE_GEMINI_AUTHUSER:-}" in
+    ''|*[!0-9]*) printf 'https://gemini.google.com/app\n' ;;
+    *) printf 'https://gemini.google.com/u/%s/app\n' "$PRO_GATE_GEMINI_AUTHUSER" ;;
   esac
 }
 

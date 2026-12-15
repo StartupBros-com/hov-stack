@@ -84,6 +84,9 @@ export const GEMINI_CONVERSATION_URL_RE =
 export const GEMINI_THROTTLE_RE =
   /reached your (?:usage |daily |weekly |5-hour |five-hour )?limit|you(?:'ve| have) reached (?:the |your )?(?:usage )?limit|limit (?:will )?refresh(?:es)?|continue(?: your conversation)? with flash-lite|temporarily unavailable due to high demand|too many requests/i;
 
+const GEMINI_ERROR_RE =
+  /something went wrong|there was an error generating|couldn't process your request|unable to complete your request/i;
+
 const MARKER_RE = /\b(pg-run-[A-Za-z0-9.-]+)\b/;
 const MARKER_SAFE_RE = /^pg-run-[A-Za-z0-9.-]+$/;
 
@@ -652,7 +655,15 @@ export const EXTRACT_MARKDOWN_EXPR = `(() => {
   return md || (root.innerText || root.textContent || '').trim();
 })()`;
 
-async function waitForComposer(cdp, deadline) {
+function signedOutHint(authuser) {
+  const slot = String(authuser ?? '').trim();
+  if (!slot) {
+    return 'Sign into gemini.google.com, or if your Google AI Ultra account is a secondary Chrome slot, set PRO_GATE_GEMINI_AUTHUSER=1 (check /u/1/app).';
+  }
+  return `Sign into gemini.google.com/u/${slot}/app or verify PRO_GATE_GEMINI_AUTHUSER=${slot}.`;
+}
+
+async function waitForComposer(cdp, deadline, authuser = '') {
   let sawSignIn = false;
   while (Date.now() < deadline) {
     const state = await cdp.evaluate(`(() => {
@@ -679,13 +690,13 @@ async function waitForComposer(cdp, deadline) {
   }
   if (sawSignIn) {
     throw new Error(
-      'Gemini is not signed in for this authuser slot (Sign in button visible / accounts.google.com). Sign into gemini.google.com or set PRO_GATE_GEMINI_AUTHUSER.',
+      `Gemini is not signed in for this authuser slot (Sign in button visible / accounts.google.com). ${signedOutHint(authuser)}`,
     );
   }
   throw new Error('Timed out waiting for Gemini composer and mode picker to become ready.');
 }
 
-async function checkUsagePreflight(cdp, usageUrl, alreadyAtUrl = false) {
+async function checkUsagePreflight(cdp, usageUrl, alreadyAtUrl = false, authuser = '') {
   if (!alreadyAtUrl) {
     await cdp.send('Page.navigate', { url: usageUrl });
   }
@@ -704,7 +715,7 @@ async function checkUsagePreflight(cdp, usageUrl, alreadyAtUrl = false) {
       };
     })()`);
     if (state?.signedOut) {
-      throw new Error('Gemini /usage page indicates signed-out session; sign in or check PRO_GATE_GEMINI_AUTHUSER.');
+      throw new Error(`Gemini /usage page indicates signed-out session. ${signedOutHint(authuser)}`);
     }
     if (state?.text && /current usage|weekly limit/i.test(state.text)) {
       parsed = parseUsageText(state.text);
@@ -1007,6 +1018,7 @@ async function waitForCommitAndResponse(cdp, {
   let lastHeartbeat = startMs;
   let recordedUrl = null;
   let settledStableTicks = 0;
+  let errorBannerTicks = 0;
 
   while (Date.now() < hardDeadline) {
     const snap = await cdp.evaluate(`(() => {
@@ -1064,6 +1076,23 @@ async function waitForCommitAndResponse(cdp, {
       const err = new Error(`Gemini rate limit / fallback banner observed: ${snap.bannerText}`);
       err.exitCode = 5;
       throw err;
+    }
+
+    if (
+      committed &&
+      !snap.pending &&
+      !snap.stopBtn &&
+      !snap.busy &&
+      snap.contentLen === 0 &&
+      snap.bannerText &&
+      GEMINI_ERROR_RE.test(snap.bannerText)
+    ) {
+      errorBannerTicks += 1;
+      if (errorBannerTicks >= 2) {
+        throw new Error(`Gemini error banner observed after generation stopped: ${snap.bannerText}`);
+      }
+    } else {
+      errorBannerTicks = 0;
     }
 
     if (!committed && Date.now() >= commitDeadline) {
@@ -1220,6 +1249,34 @@ async function main() {
   let target = null;
   let cdp = null;
   let submitted = false;
+  let shuttingDown = false;
+
+  const handleSignal = (sig, code) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.error(`[gemini-cdp] Received ${sig}; cleaning up (submitted=${submitted})...`);
+    metaState.status = 'error';
+    if (!metaState.error) {
+      metaState.error = {
+        message: `Interrupted by ${sig}`,
+        details: { code: 'interrupted', runtime: { ...metaState.browser.runtime } },
+      };
+    }
+    writeSessionMeta(slug, metaState);
+    cdp?.close();
+    const finish = () => process.exit(code);
+    // Close only unsubmitted tabs so in-flight reviews remain harvestable via --harvest.
+    if (!submitted && target?.id) {
+      const tid = target.id;
+      target = null;
+      closeTab(baseUrl, tid).finally(finish);
+      setTimeout(finish, 3_000).unref();
+    } else {
+      finish();
+    }
+  };
+  process.on('SIGTERM', () => handleSignal('SIGTERM', 143));
+  process.on('SIGINT', () => handleSignal('SIGINT', 130));
 
   try {
     const ver = await fetchJson(`${baseUrl}/json/version`, {}, 10_000);
@@ -1233,7 +1290,7 @@ async function main() {
     await cdp.send('Runtime.enable');
 
     if (opts.checkUsage) {
-      const usage = await checkUsagePreflight(cdp, usageUrl, true);
+      const usage = await checkUsagePreflight(cdp, usageUrl, true, opts.authuser);
       if (usage.exhausted) {
         recordThrottleCooldown('gemini-usage-exhausted');
         metaState.status = 'error';
@@ -1250,7 +1307,7 @@ async function main() {
       await cdp.send('Page.navigate', { url: appUrl });
     }
 
-    await waitForComposer(cdp, Date.now() + 60_000);
+    await waitForComposer(cdp, Date.now() + 60_000, opts.authuser);
     if (opts.tempChat) {
       await enableTempChat(cdp);
     }

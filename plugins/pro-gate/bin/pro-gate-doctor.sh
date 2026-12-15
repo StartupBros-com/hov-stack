@@ -312,7 +312,7 @@ else W "fixer: will fall back to plain Claude Code edits (fine; no codex/CE dete
 if [ "$MODE" = remote-chrome ]; then
   if curl -sf "localhost:${PORT}/json/version" >/dev/null 2>&1; then
     title=$(curl -s "localhost:${PORT}/json" 2>/dev/null | jq -r '[.[]|select(.type=="page")][0].url // ""' 2>/dev/null)
-    P "browser session up on :${PORT} (${title:-chatgpt})"
+    P "browser session up on :${PORT} (${title:-$PROVIDER})"
     TABS=$(curl -s "localhost:${PORT}/json" 2>/dev/null | jq -r '[.[]|select(.type=="page")]|length' 2>/dev/null)
     case "$TABS" in ''|*[!0-9]*) : ;; *)
       if [ "$TABS" -le 10 ]; then P "browser tabs: ${TABS} open"
@@ -320,8 +320,16 @@ if [ "$MODE" = remote-chrome ]; then
     esac
     [ "$SVC" = systemd ] && { systemctl is-active --quiet oracle-chrome.service 2>/dev/null && P "oracle-chrome.service active" || W "oracle-chrome.service not active"; }
   else
-    X "browser session not reachable on :${PORT} — start it (sudo systemctl start oracle-chrome) and sign in (login-view.sh)"
+    if [ "$SVC" = systemd ]; then
+      X "browser session not reachable on :${PORT} — start it (sudo systemctl start oracle-chrome) and sign in (login-view.sh)"
+    elif [ "$OS" = macos ]; then
+      X "browser session not reachable on :${PORT} — start Chrome with CDP: open -a \"Google Chrome\" --args --remote-debugging-port=${PORT} --user-data-dir=\"\$HOME/.oracle/browser-profile\""
+    else
+      X "browser session not reachable on :${PORT} — start Chrome with --remote-debugging-port=${PORT}"
+    fi
   fi
+elif [ "$PROVIDER" = gemini ]; then
+  W "PRO_GATE_BROWSER_MODE=native set explicitly under gemini — gemini-cdp requires Chrome CDP on 127.0.0.1:${PORT} (unset PRO_GATE_BROWSER_MODE or set remote-chrome)"
 else
   W "macOS native mode — cannot pre-check ChatGPT login; ensure Chrome is signed into ChatGPT Pro"
 fi

@@ -85,6 +85,11 @@ kill -0 "$XVFB_PID" 2>/dev/null \
   || { echo "ERROR: Xvfb failed to start on $DISPLAY_NUM" >&2; wait "$XVFB_PID"; exit 1; }
 export DISPLAY="$DISPLAY_NUM"
 
+START_URL="https://chatgpt.com/"
+if type pg_provider >/dev/null 2>&1 && [ "$(pg_provider)" = gemini ]; then
+  START_URL="$(pg_gemini_app_url)"
+fi
+
 # Chrome 144 can still launch and repeatedly crash a software GPU subprocess under Xvfb when only
 # --disable-gpu is set. This browser needs ordinary page rendering and CDP, not WebGL.
 "$CHROME" \
@@ -95,7 +100,7 @@ export DISPLAY="$DISPLAY_NUM"
   --remote-debugging-address=127.0.0.1 \
   --remote-debugging-port="$PORT" \
   --user-data-dir="$PROFILE" \
-  "https://chatgpt.com/" &
+  "$START_URL" &
 CHROME_PID=$!
 
 CDP_READY=0

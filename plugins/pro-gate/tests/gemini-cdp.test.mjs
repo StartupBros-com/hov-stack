@@ -686,6 +686,7 @@ test('e2e mock-CDP: cdp-salvage --sweep-root respects PRO_GATE_PROVIDER isolatio
     seedTabs: [
       { id: 'chat-root', url: 'https://chatgpt.com/' },
       { id: 'gem-root-1', url: 'https://gemini.google.com/u/1/app' },
+      { id: 'gem-usage-1', url: 'https://gemini.google.com/u/1/usage' },
       { id: 'gem-conv', url: 'https://gemini.google.com/u/1/app/eaf61820f84cb158' },
     ],
   });
@@ -694,7 +695,7 @@ test('e2e mock-CDP: cdp-salvage --sweep-root respects PRO_GATE_PROVIDER isolatio
       PRO_GATE_PROVIDER: 'gemini',
     });
     assert.equal(res.code, 0, res.stderr);
-    assert.deepEqual(cdp.log.closedIds, ['gem-root-1']);
+    assert.deepEqual(cdp.log.closedIds, ['gem-root-1', 'gem-usage-1']);
     assert.equal(cdp.tabs.has('chat-root'), true);
     assert.equal(cdp.tabs.has('gem-conv'), true);
   } finally {
@@ -769,6 +770,15 @@ test('shell integration: pro-gate-lib, doctor, and install.sh wire Gemini provid
       echo "fallback=$(pg_model_label '')"
       echo "warn_low=$(pg_derive_model_warn 'Gemini 4 Carbon (Low)' 'selected')"
       echo "warn_high=$(pg_derive_model_warn 'Gemini 4 Carbon (High)' 'selected')"
+      echo "url_gem_ok=$(pg_conversation_url_ok 'https://gemini.google.com/u/1/app/eaf61820f84cb158' && echo yes || echo no)"
+      echo "url_gem_root=$(pg_conversation_url_ok 'https://gemini.google.com/u/1/app' && echo yes || echo no)"
+      echo "url_chat_ok=$(pg_conversation_url_ok 'https://chatgpt.com/c/abc-123' && echo yes || echo no)"
+      echo "app_url_default=$(unset PRO_GATE_GEMINI_AUTHUSER; pg_gemini_app_url)"
+      echo "app_url_u1=$(PRO_GATE_GEMINI_AUTHUSER=1 pg_gemini_app_url)"
+      pg_os() { echo macos; }
+      echo "mac_mode_gemini=$(unset PRO_GATE_BROWSER_MODE; pg_browser_mode)"
+      echo "mac_mode_chatgpt=$(unset PRO_GATE_BROWSER_MODE; PRO_GATE_PROVIDER=chatgpt pg_browser_mode)"
+      echo "mac_mode_explicit=$(PRO_GATE_BROWSER_MODE=native pg_browser_mode)"
     `, '_', LIB_SH], { encoding: 'utf8' });
     assert.equal(libOut.status, 0, libOut.stderr);
     assert.match(libOut.stdout, /provider=gemini/);
@@ -776,6 +786,14 @@ test('shell integration: pro-gate-lib, doctor, and install.sh wire Gemini provid
     assert.match(libOut.stdout, /fallback=the frontier Gemini reasoning model/);
     assert.match(libOut.stdout, /warn_low=resolved model 'Gemini 4 Carbon \(Low\)' matches the weak-model denylist/);
     assert.match(libOut.stdout, /warn_high=$/m);
+    assert.match(libOut.stdout, /url_gem_ok=yes/);
+    assert.match(libOut.stdout, /url_gem_root=no/);
+    assert.match(libOut.stdout, /url_chat_ok=yes/);
+    assert.match(libOut.stdout, /app_url_default=https:\/\/gemini\.google\.com\/app$/m);
+    assert.match(libOut.stdout, /app_url_u1=https:\/\/gemini\.google\.com\/u\/1\/app$/m);
+    assert.match(libOut.stdout, /mac_mode_gemini=remote-chrome/);
+    assert.match(libOut.stdout, /mac_mode_chatgpt=native/);
+    assert.match(libOut.stdout, /mac_mode_explicit=native/);
 
     // install.sh deploys executable gemini-cdp.mjs
     const pgHome = path.join(tmp, 'installed');
@@ -941,6 +959,70 @@ test('e2e mock-CDP: oracle-review.sh treats Gemini exit-5 usage exhaustion as th
     assert.match(res.stderr, /Gemini usage limit exhausted pre-flight/);
   } finally {
     await cdp.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('e2e mock-CDP: gemini-cdp closes unsubmitted tab on SIGTERM and hints authuser=1 on signed-out /app', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gemini-sig-'));
+  const oracleHome = path.join(tmp, 'oracle-home');
+
+  // 1. Signed-out /usage with empty authuser hints PRO_GATE_GEMINI_AUTHUSER=1
+  const signedOutCdp = await startMockGeminiCdp({ signedOut: true });
+  try {
+    const res = await runProcess('node', [
+      GEMINI_BIN,
+      '--remote-chrome', `127.0.0.1:${signedOutCdp.port}`,
+      '-m', 'gemini-4-carbon',
+      '--thinking', 'high',
+      '--slug', 'signed-out-slug',
+      '-p', 'Review this PR.',
+      '--timeout', '30s',
+    ], { ORACLE_HOME_DIR: oracleHome, PRO_GATE_GEMINI_AUTHUSER: '' });
+    assert.equal(res.code, 1);
+    assert.match(res.stderr, /PRO_GATE_GEMINI_AUTHUSER=1/);
+    assert.equal(signedOutCdp.log.closedIds.length, 1);
+  } finally {
+    await signedOutCdp.close();
+  }
+
+  // 2. SIGTERM before Send closes the unsubmitted tab and records promptSubmitted=false
+  const slowCdp = await startMockGeminiCdp({
+    customEval: (tab, expr) => {
+      // Keep composer unready so SIGTERM lands cleanly before Send
+      if (expr.includes('hasSNlM0e') && expr.includes('modeAria')) {
+        return { href: tab.url, ready: false, signedOut: false, hasSNlM0e: true, modeAria: null };
+      }
+      return undefined;
+    },
+  });
+  try {
+    const child = spawn('node', [
+      GEMINI_BIN,
+      '--remote-chrome', `127.0.0.1:${slowCdp.port}`,
+      '-m', 'gemini-4-carbon',
+      '--thinking', 'high',
+      '--no-check-usage',
+      '--slug', 'sigterm-unsubmitted-slug',
+      '-p', 'Review this PR.',
+      '--timeout', '30s',
+    ], { env: { ...process.env, ORACLE_HOME_DIR: oracleHome } });
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    const deadline = Date.now() + 5_000;
+    while (slowCdp.log.openedUrls.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.equal(slowCdp.log.openedUrls.length, 1, 'expected tab to open before SIGTERM');
+    child.kill('SIGTERM');
+    const code = await new Promise((resolve) => child.on('close', resolve));
+    assert.equal(code, 143, `expected exit 143 on SIGTERM, got ${code}\nstderr=${stderr}`);
+    assert.equal(slowCdp.log.closedIds.length, 1, 'expected unsubmitted tab to close on SIGTERM');
+    const meta = JSON.parse(fs.readFileSync(path.join(oracleHome, 'sessions', 'sigterm-unsubmitted-slug', 'meta.json'), 'utf8'));
+    assert.equal(meta.browser.runtime.promptSubmitted, false);
+    assert.equal(meta.error.details.code, 'interrupted');
+  } finally {
+    await slowCdp.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
