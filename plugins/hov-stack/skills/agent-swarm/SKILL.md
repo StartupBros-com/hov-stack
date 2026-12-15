@@ -145,8 +145,6 @@ not just pass their separate tests.
   files (`experiments/lean-reader-2026-09-19/RESULTS-effort-2026-09-22.md`). A lower tier
   needs a latency reason plus a real-task quality measurement, never a token saving (#1332).
   Escalate only contested or design-level verdicts: a handful, never the fleet.
-- `wf-pin-audit.py` (harness-doctor check 23) scans the week's workflow scripts for missing pins,
-  uncapped fan-outs and over-broad schema `required` lists.
 
 ### Fan-out hygiene (full text; `CLAUDE.md` carries the short form)
 
@@ -158,7 +156,6 @@ not just pass their separate tests.
 - Mark `required` only the fields a downstream stage actually reads, at any nesting depth; leave the
   rest optional and default them in the reader. Every mismatch silently regenerates the whole
   output, and one- and two-field schemas fail this way too (issue #676 has the live numbers).
-  wf-pin-audit WARNs past 7 required, or 5 paired with `additionalProperties: false`.
 
 ## Verification ladder (compose, don't stack)
 

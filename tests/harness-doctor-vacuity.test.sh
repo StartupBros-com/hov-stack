@@ -179,10 +179,6 @@ A short durable fact.
 NOTE
   printf '%s\n' '- [fixture](note.md)' >"$home/.claude/projects/project/memory/MEMORY.md"
   printf '%s\n' '# Current harness detail' >"$home/dotfiles/harness/current.md"
-  local flow=$home/.claude/projects/project/session/workflows/scripts/flow.js
-  mkdir -p "$(dirname "$flow")"
-  printf '%s\n' "await agent('fixture', {model: 'sonnet'})" >"$flow"
-  touch -d '30 days ago' "$flow"
   # Section 30 (ff-only autostash audit, #481): one guarded call site. The
   # scanner inventories `git ls-files`, so the fixture has to be a checkout —
   # the empty home stays a plain directory, which is its planted negative.
@@ -257,8 +253,6 @@ run_doctor() {
   PATH="${DOCTOR_TEST_PATH:-$TEST_PATH}" \
   DOTFILES_REPO="$home/dotfiles" \
   CLAUDE_FF_AUDIT="${CLAUDE_FF_AUDIT:-}" \
-  CLAUDE_WF_PIN_AUDIT="${CLAUDE_WF_PIN_AUDIT:-}" \
-  CLAUDE_WF_PIN_AUDIT_TIMEOUT_S="${CLAUDE_WF_PIN_AUDIT_TIMEOUT_S:-}" \
   CLAUDE_BASH_SUITE_TIMEOUT_S="${CLAUDE_BASH_SUITE_TIMEOUT_S:-}" \
   CLAUDE_HOOK_SUITE_TIMEOUT_S="${CLAUDE_HOOK_SUITE_TIMEOUT_S:-}" \
   CLAUDE_MEMORY_LIVE_ROOT="$home/.claude/projects" \
@@ -517,7 +511,8 @@ contains "$FULL_OUT" "0 finding(s) across 1 --ff-only call site(s)" "B12 populat
 # if every suite reads </dev/null. b-fail, test_fail.py and the node failures
 # each name their failing test, which the WARN must carry instead of a bare
 # count or a trailing summary line. b-fail prints enough FAIL lines to pass
-# the 64 KiB pipe capacity, and the run ignores SIGPIPE as B23's does, so a
+# the 64 KiB pipe capacity, and the run ignores SIGPIPE as systemd starts
+# every service (with the default disposition the writers die silently), so a
 # name cap that closed its input early would put "Broken pipe" in the WARN.
 DRAIN_HARNESS=$TMP/drain-harness
 make_harness_repo "$DRAIN_HARNESS"
@@ -993,11 +988,11 @@ write_agent "$HOOKWIRE_HOME" fenced "$HOOKWIRE_HOME/.claude/hooks/agent-scoped/f
 write_agent "$HOOKWIRE_HOME" unfenced "$HOOKWIRE_HOME/.claude/hooks/agent-scoped/gone.js"
 # Two more live paths (#355). papercut@hov runs its vendored copies of
 # papercut-log, read-ceiling-chunk and structured-output-unwrap from its own
-# hooks/hooks.json, so settings.json never names them, and
-# scripts/lib/wf-pin-lex.js loads PreToolUse/fanout-admission.js as a library
-# for section 23. On 2026-11-03 those four were four of section 8's five orphan
-# WARNs on wm, all false. PLANTED NEGATIVES: a disabled plugin's hooks.json and a
-# require() from a script's test vouch for nothing.
+# hooks/hooks.json, so settings.json never names them, and a script can load
+# a hook module as a library (scripts/papercut-backfill.js loads
+# PostToolUseFailure/papercut-log.js). On 2026-11-03 four such hooks were four
+# of section 8's five orphan WARNs on wm, all false. PLANTED NEGATIVES: a
+# disabled plugin's hooks.json and a require() from a script's test vouch for nothing.
 HOOKWIRE_PLUG=$HOOKWIRE_HOME/.claude/plugins/cache/mk/plug/1.0.0
 HOOKWIRE_OFF=$HOOKWIRE_HOME/.claude/plugins/cache/mk/off/1.0.0
 mkdir -p "$HOOKWIRE_PLUG/hooks" "$HOOKWIRE_OFF/hooks" \
@@ -1044,125 +1039,6 @@ contains "$HOOKWIRE_OUT" "agent unfenced.md registers a hook at a path that does
   "B8a gone agent hook named"
 omits "$HOOKWIRE_OUT" "does not exist, so that hook never runs: $HOOKWIRE_HOME/.claude/hooks/agent-scoped/fence.js" \
   "B8a resolvable agent hook not reported"
-
-# Check 23 read only wf-pin-audit's exit code (unpinned calls) and its last
-# line, so every uncapped-fan-out and over-broad-schema WARN it computed was
-# discarded (rent-check 2026-09-02, dotfiles#837: 699 in one week). A fresh
-# script with one of each, and a pinned model so the exit code stays 0, must
-# surface as a tallied warning; the fixtures with no in-window script must not.
-HYGIENE_HOME=$(make_home hygiene 60 1)
-populate_home "$HYGIENE_HOME"
-HYGIENE_FLOW=$HYGIENE_HOME/.claude/projects/project/session/workflows/scripts/hygiene.js
-cat >"$HYGIENE_FLOW" <<'JS'
-const items = ['a', 'b']
-await parallel(items.map(i => () => agent(i, {model: 'sonnet', schema: {type: 'object', properties: {},
-  required: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], additionalProperties: false}})))
-JS
-# Many more DISTINCT offenders (wf-pin-audit skips byte-identical duplicates)
-# so the deduped example-path list overflows awk's output buffer: that is
-# what made a trailing `head -3` close the pipe early on the first live run
-# (2026-09-02, 692 WARN lines) and put "Broken pipe" from sed/grep/printf
-# into the report. Four short paths never reproduce it.
-# The deduped path list must exceed the 64 KiB pipe capacity so the writers
-# are still writing when the reader closes (~400 paths of ~250 bytes), AND
-# SIGPIPE must be ignored, as systemd starts every service: with the default
-# disposition the writers die silently and no fixture size reproduces the
-# report noise (measured at 120, 400 and 1000 paths). `trap '' PIPE` in the
-# subshell is inherited across exec by every process the doctor spawns.
-hygiene_pad=$(printf 'x%.0s' $(seq 1 160))
-hygiene_i=2
-while [ "$hygiene_i" -le 400 ]; do
-  printf '// offender %s\n' "$hygiene_i" \
-    | cat - "$HYGIENE_FLOW" >"$HYGIENE_HOME/.claude/projects/project/session/workflows/scripts/hygiene-offender-$hygiene_pad-$hygiene_i.js"
-  hygiene_i=$((hygiene_i + 1))
-done
-HYGIENE_OUT=$( (trap '' PIPE; run_doctor "$HYGIENE_HOME" "$EMPTY_HARNESS" 1) 2>&1)
-contains "$HYGIENE_OUT" "wf-pin-audit soft findings (last 8 days, 400 scripts scanned): 400 with an uncapped fan-out, 400 with an over-broad required schema" \
-  "B23 soft findings tallied with the scanned denominator"
-contains "$HYGIENE_OUT" "e.g. $HYGIENE_HOME/.claude/projects/project/session/workflows/scripts/hygiene" \
-  "B23 an offending script is named, not just counted"
-omits "$HYGIENE_OUT" "Broken pipe" "B23 the example-path cap must drain its input, not close the pipe"
-omits "$HYGIENE_OUT" "unpinned agent() call" "B23 pinned fixture must not trip the exit-code path"
-omits "$HYGIENE_OUT" "workflow scripts pinned, capped, and schema-lean" "B23 soft findings suppress the clean line"
-contains "$HYGIENE_OUT" "  note: wf-pin-audit soft findings" "B23 soft findings are a note"
-omits "$HYGIENE_OUT" "WARN: wf-pin-audit soft findings" "B23 soft findings never move the exit code"
-omits "$EMPTY_OUT" "wf-pin-audit soft findings" "B23 planted negative: no scripts, no tally"
-omits "$FULL_OUT" "wf-pin-audit soft findings" "B23 planted negative: only a 30-day-old script, no tally"
-
-# A schema-only script pins the zero-count wording of the other counter, so
-# the `||` branch is exercised on its own and a counter stuck at 0 renders.
-HYGIENE2_HOME=$(make_home hygiene-schema-only 60 1)
-populate_home "$HYGIENE2_HOME"
-HYGIENE2_FLOW=$HYGIENE2_HOME/.claude/projects/project/session/workflows/scripts/schema-only.js
-cat >"$HYGIENE2_FLOW" <<'JS'
-await agent('one', {model: 'sonnet', schema: {type: 'object', properties: {},
-  required: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], additionalProperties: false}})
-JS
-HYGIENE2_OUT=$(run_doctor "$HYGIENE2_HOME" "$EMPTY_HARNESS" 1)
-contains "$HYGIENE2_OUT" "1 scripts scanned): 0 with an uncapped fan-out, 1 with an over-broad required schema" \
-  "B23 schema-only fixture renders the zero fan-out counter"
-
-# Round 11 (#1351 fourth adversarial pass): check 23 reads wf-pin-audit.py
-# through `_wf_out=$(python3 wf-pin-audit.py --days 8 2>&1)` and warns with
-# `echo "$_wf_out" | tail -1`. stdout is block-buffered when piped and only
-# flushes at process exit, while stderr is unbuffered -- a per-script
-# "lexer budget exceeded ... unaudited" WARN written to stderr used to reach
-# that merged capture before stdout's own buffered summary flushed, so
-# tail -1 always saw the stdout "wf-pin-audit: clean (...)" line even though
-# a script had gone unaudited. WF_PIN_LEX_BUDGET_MS=1 guarantees the large
-# synthetic script below blows its own per-script lexer budget regardless of
-# machine speed (findAllDeclarationPositions() runs unconditionally), while
-# containing zero agent() calls, so a false "clean" reading would be
-# indistinguishable from a genuinely quiet window without this assertion.
-UNAUDITED_HOME=$(make_home wf-pin-unaudited 60 1)
-populate_home "$UNAUDITED_HOME"
-UNAUDITED_SCRIPTS=$UNAUDITED_HOME/.claude/projects/project/session/workflows/scripts
-python3 - "$UNAUDITED_SCRIPTS/huge.js" <<'PY'
-import sys
-path = sys.argv[1]
-with open(path, "w", encoding="utf-8") as handle:
-    for i in range(50000):
-        handle.write(f"const helper_{i} = 0\n")
-PY
-UNAUDITED_OUT=$(WF_PIN_LEX_BUDGET_MS=1 run_doctor "$UNAUDITED_HOME" "$EMPTY_HARNESS" 1)
-contains "$UNAUDITED_OUT" "UNAUDITED" \
-  "B23 lexer-budget-exceeded WARN surfaces through harness-doctor's own consumer idiom"
-omits "$UNAUDITED_OUT" "wf-pin-audit: clean" \
-  "B23 planted negative: an unaudited script must never render as the clean summary through 2>&1 | tail -1"
-omits "$UNAUDITED_OUT" "wf-pin-audit: wf-pin-audit:" \
-  "B23 the WARN does not repeat the auditor's own name prefix"
-
-# Finding #7 (PR #1352 round 7): unlike every other subprocess this doctor
-# shells out to, wf-pin-audit.py's node-backed lexer call had no external
-# timeout of its own -- an oversized corpus could hang check 23 indefinitely.
-# CLAUDE_WF_PIN_AUDIT points the doctor at a stub auditor that sleeps well
-# past a tiny CLAUDE_WF_PIN_AUDIT_TIMEOUT_S, so `timeout`'s own exit 124 must
-# be mapped to a dedicated WARN naming the timeout -- never silently treated
-# as ok (a stuck check 23 must never render the "workflow scripts pinned,
-# capped, and schema-lean" ok-line).
-cat >"$TMP/wf-pin-audit-sleeper.py" <<'PY'
-import time
-time.sleep(5)
-PY
-WF_TIMEOUT_OUT=$(CLAUDE_WF_PIN_AUDIT="$TMP/wf-pin-audit-sleeper.py" \
-  CLAUDE_WF_PIN_AUDIT_TIMEOUT_S=1 run_doctor "$EMPTY_HOME" "$EMPTY_HARNESS" 1)
-contains "$WF_TIMEOUT_OUT" "wf-pin-audit: timed out after 1s" \
-  "B23 an oversized corpus that hangs the lexer times out with a named WARN"
-omits "$WF_TIMEOUT_OUT" "workflow scripts pinned, capped, and schema-lean" \
-  "B23 planted negative: a timed-out run must never render the ok-line"
-
-# Exit 1 is both the auditor's "unpinned call sites" verdict and python's status
-# for an unhandled exception. Only the first, recognised by the auditor's own count
-# line, is the standing backlog note; the second must stay a WARN.
-printf '%s\n' 'import sys' 'print("wf-pin-audit: 3 unpinned agent() call(s) in 2 script(s) (9 distinct script(s), 0 duplicate file(s) skipped, 8d window)")' 'sys.exit(1)' >"$TMP/wf-pin-audit-unpinned.py"
-printf '%s\n' 'import sys' 'print("Traceback (most recent call last):")' 'sys.exit(1)' >"$TMP/wf-pin-audit-crash.py"
-WF_UNPINNED_OUT=$(CLAUDE_WF_PIN_AUDIT="$TMP/wf-pin-audit-unpinned.py" run_doctor "$EMPTY_HOME" "$EMPTY_HARNESS" 1)
-contains "$WF_UNPINNED_OUT" "  note: wf-pin-audit: 3 unpinned agent() call(s) in 2 script(s)" "B23 the unpinned count is a note"
-omits "$WF_UNPINNED_OUT" "WARN: wf-pin-audit" "B23 the unpinned count never moves the exit code"
-omits "$WF_UNPINNED_OUT" "workflow scripts pinned, capped, and schema-lean" "B23 an unpinned count suppresses the clean line"
-WF_CRASH_OUT=$(CLAUDE_WF_PIN_AUDIT="$TMP/wf-pin-audit-crash.py" run_doctor "$EMPTY_HOME" "$EMPTY_HARNESS" 1)
-contains "$WF_CRASH_OUT" "WARN: wf-pin-audit exited 1 without its count line: Traceback (most recent call last):" "B23 planted negative: a crashed auditor stays a WARN"
-omits "$WF_CRASH_OUT" "workflow scripts pinned, capped, and schema-lean" "B23 a crashed auditor never renders the ok-line"
 
 # Check 33 (#1355, round 3 / #1356): the comparison itself now lives in
 # scripts/cross-model-catalog-check.js (node --test covers it
