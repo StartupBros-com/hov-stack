@@ -83,6 +83,7 @@ def _load_colab_runner():
 
 
 colab_runner = _load_colab_runner()
+colab_storage = colab_runner.colab_storage
 
 POOL_NAME = "compute-pool.json"
 POOL_ENV = "COMPUTE_POOL_FILE"
@@ -161,7 +162,37 @@ def load_pool():
             for key in ("expires", "as_of"):
                 if c.get(key) is not None and not _is_date(c[key]):
                     raise UsageError(f"{where}: credit {key} must be YYYY-MM-DD or null")
+    if data.get("storage") is not None:
+        try:
+            colab_storage.validate_storage_config(data["storage"], where=f"{path}: storage")
+        except colab_storage.StorageRefused as exc:
+            raise UsageError(str(exc)) from exc
     return path, venues
+
+
+def load_storage_config(required=False):
+    """Return validated top-level `storage` config from compute-pool.json, or None."""
+    path = pool_file()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if required:
+            raise UsageError(f"missing venue file {path}; configure top-level 'storage' first")
+        return None
+    except (OSError, ValueError) as exc:
+        raise UsageError(f"cannot read the venue file {path}: {exc}")
+    raw = data.get("storage") if isinstance(data, dict) else None
+    if raw is None:
+        if required:
+            raise UsageError(
+                f"{path}: no top-level 'storage' section configured "
+                "(shape: config/compute-pool.example.json)"
+            )
+        return None
+    try:
+        return colab_storage.validate_storage_config(raw, where=f"{path}: storage")
+    except colab_storage.StorageRefused as exc:
+        raise UsageError(str(exc)) from exc
 
 
 def _is_date(value):
@@ -1533,6 +1564,9 @@ def cmd_run(args):
         "needs": list(args.needs or []),
         "inputs": list(args.input or []),
         "outputs": list(args.output or []),
+        "datasets": list(args.dataset or []),
+        "checkpoint_id": args.checkpoint_id,
+        "checkpoint_gen": args.checkpoint_gen,
         "timeout": args.timeout,
         "transfer": parse_size(args.transfer) if args.transfer else colab_runner.DEFAULT_TRANSFER_BYTES,
         "owner": check_owner(args.owner) if args.owner else "colab-job",
@@ -1540,8 +1574,9 @@ def cmd_run(args):
         "session": session_token(),
         "detach": args.detach,
     }
+    storage = load_storage_config(required=False)
     try:
-        doc = colab_runner.submit_job(venue, spec)
+        doc = colab_runner.submit_job(venue, spec, storage=storage)
     except colab_runner.ColabRefused as exc:
         doc = {"id": args.key or "", "venue": venue["name"], "state": "refused", "reason": str(exc)}
     return _emit_job(doc, args.json, "run")
@@ -1576,11 +1611,127 @@ def cmd_job_cancel(args):
     return _emit_job(colab_runner.job_cancel(venue, args.key), args.json, "job-cancel")
 
 
+def cmd_dataset_put(args):
+    storage = load_storage_config(required=True)
+    try:
+        res = colab_storage.dataset_put(
+            storage,
+            args.name,
+            args.path,
+            gzip_compress=args.gzip,
+            replace=args.replace,
+            note=args.note,
+        )
+    except colab_storage.StorageRefused as exc:
+        raise UsageError(str(exc)) from exc
+    except colab_storage.StorageError as exc:
+        print(f"compute-pool: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=1))
+    else:
+        tag = " (deduplicated)" if res.get("deduplicated") else ""
+        print(f"{res['name']}  sha256={res['digest'][:16]}  bytes={res['size_bytes']}  files={res['file_count']}{tag}")
+    return 0
+
+
+def cmd_dataset_ls(args):
+    storage = load_storage_config(required=True)
+    try:
+        items = colab_storage.dataset_ls(storage)
+    except colab_storage.StorageError as exc:
+        print(f"compute-pool: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"bucket": storage["bucket"], "datasets": items}, indent=1))
+    else:
+        if not items:
+            print(f"no staged datasets in gs://{storage['bucket']}")
+        for ds in items:
+            print(f"{ds.get('name')}  sha256={str(ds.get('digest') or '')[:16]}  "
+                  f"bytes={ds.get('size_bytes')}  files={ds.get('file_count')}  {ds.get('created_at') or ''}")
+    return 0
+
+
+def cmd_dataset_show(args):
+    storage = load_storage_config(required=True)
+    try:
+        res = colab_storage.dataset_show(storage, args.name)
+    except colab_storage.StorageRefused as exc:
+        raise UsageError(str(exc)) from exc
+    except colab_storage.StorageError as exc:
+        print(f"compute-pool: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=1))
+    else:
+        print(f"{res['name']}  sha256={res['digest']}  bytes={res['size_bytes']}  files={res['file_count']}  {res.get('gcs_uri', '')}")
+    return 0
+
+
+def cmd_checkpoint_ls(args):
+    storage = load_storage_config(required=True)
+    try:
+        items = colab_storage.checkpoint_ls(storage)
+    except colab_storage.StorageError as exc:
+        print(f"compute-pool: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"bucket": storage["bucket"], "checkpoints": items}, indent=1))
+    else:
+        if not items:
+            print(f"no checkpoints in gs://{storage['bucket']}")
+        for ck in items:
+            gens = ck.get("generations") or []
+            print(f"{ck.get('checkpoint_id')}  latest={ck.get('latest_generation')}  "
+                  f"generations={len(gens)}  updated={ck.get('updated_at') or ''}")
+    return 0
+
+
+def cmd_checkpoint_show(args):
+    storage = load_storage_config(required=True)
+    try:
+        res = colab_storage.checkpoint_show(storage, args.checkpoint_id)
+    except colab_storage.StorageRefused as exc:
+        raise UsageError(str(exc)) from exc
+    except colab_storage.StorageError as exc:
+        print(f"compute-pool: {exc}", file=sys.stderr)
+        return 1
+    if res is None:
+        raise UsageError(f"checkpoint {args.checkpoint_id!r} not found in gs://{storage['bucket']}")
+    if args.json:
+        print(json.dumps(res, indent=1))
+    else:
+        print(f"{res['checkpoint_id']}  latest={res.get('latest_generation')}")
+        for g in res.get("generations") or []:
+            print(f"  {g['generation']}  sha256={g['sha256'][:16]}  bytes={g['size_bytes']}  "
+                  f"files={g['file_count']}  job={g.get('job_id')}  {g.get('committed_at', '')}")
+    return 0
+
+
+def cmd_checkpoint_pull(args):
+    storage = load_storage_config(required=True)
+    try:
+        res = colab_storage.checkpoint_pull(storage, args.checkpoint_id, args.into, generation=args.gen)
+    except (colab_storage.StorageRefused, FileExistsError) as exc:
+        raise UsageError(str(exc)) from exc
+    except colab_storage.StorageError as exc:
+        print(f"compute-pool: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=1))
+    else:
+        print(f"{res['checkpoint_id']}@{res['generation']} -> {res['directory']} "
+              f"(sha256={res['sha256'][:16]}, files={res['file_count']})")
+    return 0
+
+
 def _colab_rpc():
     req = json.loads(sys.stdin.read() or "{}")
     try:
         venue = _colab_venue(req.get("venue_name"))
-        res = colab_runner.rpc_dispatch(venue, req["op"], req.get("payload") or {})
+        storage = load_storage_config(required=False)
+        res = colab_runner.rpc_dispatch(venue, req["op"], req.get("payload") or {}, storage=storage)
     except (UsageError, colab_runner.ColabRefused, FileExistsError, ValueError) as exc:
         print(json.dumps({"state": "refused", "reason": str(exc)}))
         return 0
@@ -1644,6 +1795,12 @@ def build_parser():
     s.add_argument("--needs", action="append", default=[])
     s.add_argument("--input", action="append", default=[])
     s.add_argument("--output", action="append", default=[])
+    s.add_argument("--dataset", action="append", default=[],
+                   help="staged immutable dataset NAME or NAME@SHA_PREFIX streamed via curl into $HOV_DATASETS_DIR/<NAME>")
+    s.add_argument("--checkpoint-id", dest="checkpoint_id",
+                   help="checkpoint family id; restores latest generation into $HOV_CHECKPOINT_IN and commits $HOV_CHECKPOINT_OUT")
+    s.add_argument("--checkpoint-gen", dest="checkpoint_gen",
+                   help="pin a specific prior generation to restore (requires --checkpoint-id)")
     s.add_argument("--timeout", type=int, default=600)
     s.add_argument("--transfer")
     s.add_argument("--owner")
@@ -1677,6 +1834,34 @@ def build_parser():
     s.add_argument("--venue", default="colab")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_job_cancel)
+    s = sub.add_parser("dataset-put", help="package and upload an immutable content-addressed dataset to staging storage")
+    s.add_argument("name")
+    s.add_argument("path")
+    s.add_argument("--gzip", action="store_true", help="compress archive with gzip (default uncompressed tar for fast streaming)")
+    s.add_argument("--replace", action="store_true", help="update manifest when name exists with a different digest (old blob stays intact)")
+    s.add_argument("--note", help="provenance note stored in the dataset manifest")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_dataset_put)
+    s = sub.add_parser("dataset-ls", help="list immutable staged datasets")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_dataset_ls)
+    s = sub.add_parser("dataset-show", help="show manifest for one staged dataset")
+    s.add_argument("name")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_dataset_show)
+    s = sub.add_parser("checkpoint-ls", help="list generation-manifest checkpoint families")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_checkpoint_ls)
+    s = sub.add_parser("checkpoint-show", help="show all committed generations for one checkpoint family")
+    s.add_argument("checkpoint_id")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_checkpoint_show)
+    s = sub.add_parser("checkpoint-pull", help="download and SHA-256-verify a committed checkpoint generation into a new directory")
+    s.add_argument("checkpoint_id")
+    s.add_argument("--into", required=True)
+    s.add_argument("--gen", help="specific generation id (default: latest committed generation)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_checkpoint_pull)
     return p
 
 
