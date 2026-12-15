@@ -691,6 +691,15 @@ test("no tab id and no session identity: a usage error with one tab open or seve
   assert.match(viaCli.stderr, /text: no tab id given, and this caller has no session identity/);
   assert.equal(b.calls.length, calls, "through the CLI: no call reached any tab");
   assert.deepEqual(b.http.slice(asked).filter((h) => h.path !== "/json/version"), [], "through the CLI: only the bridge check reached the browser");
+  // The CLI copies a Linux-side upload to the Windows side before the driver
+  // runs; the refusal comes first, so nothing is copied and no "staged:" line.
+  const linuxFile = join(dir, "up.txt");
+  writeFileSync(linuxFile, "x");
+  const up = await drive(["upload", linuxFile, "#f"], at(T0 + 3, { owner: null, bin: CLI }));
+  assert.equal(up.code, 2, `upload through the CLI: ${up.stderr}`);
+  assert.match(up.stderr, /^wsl-cdp: upload: no tab id given, and this caller has no session identity to find a tab of its own by; name the tab id wsl-cdp open printed/);
+  assert.doesNotMatch(up.stdout, /staged:/, "refused before the file is staged");
+  assert.equal(b.calls.length, calls, "upload through the CLI: no call reached any tab");
   const named = await drive(["eval", "1", only], at(T0 + 4, { owner: null }));
   assert.equal(named.code, 0, `naming a tab works as before: ${named.stderr}`);
   assert.equal(named.stdout, '"evaluated:1"\n');

@@ -427,7 +427,8 @@ function requireTab(tabId, usage) {
 // session's tab or a person's. A caller without one (a person at a terminal, a
 // timer, another agent's shell) owns no tab, so there is nothing safe to pick:
 // the tab the browser lists first is whichever was last opened or brought to
-// the front. It gets a usage error before anything reaches the browser, as
+// the front. It gets a usage error before the driver asks the browser for
+// anything (the CLI's bridge check asks only for its version), as
 // click, type and key do and as chrome-devtools-mcp does for a page tool with
 // no pageId (hov-stack#1432).
 async function defaultTab(tabId, verb) {
