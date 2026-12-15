@@ -23,6 +23,18 @@ Each round runs all three arms in seeded random order. Wall time includes alloca
 
 These are accident controls for trusted local fixtures. Bringing an existing hard link **into** scratch exposes its other name to writes. Moving a candidate **out** does not revoke a writer's open handle. The tests reproduce both failures and check independent copies, competing publications and a producer that fails after writing. The experiment does not restrict reads, network access, all metadata changes or existing descriptors, authenticate a caller, protect against outside writers or guarantee crash durability.
 
+### What if a suite or one of its helpers hardcodes `/tmp`?
+
+Optional: `python3 -IB tools/hov-guard/scope/private_tmp.py -v` needs a merged-`/usr` Linux layout, `jq`, `/usr/bin/bwrap` with `--bind-fd`, and unprivileged user namespaces. It fails rather than running a fixture on the host if setup fails. This is a separate experiment, not part of the timing trial or a dependency of the regular tests.
+
+Every child sees a **new private directory** as `/tmp`, a disposable writable peer mount, read-only fixture sources, and no host network. The doctor symlink suite and the marketplace suite (which stubs GitHub) run unchanged. The trial compares:
+
+- No Landlock inside the namespace: require a positive assertion count and no failures.
+- Landlock limited to the nested `TMPDIR`: expect the fixed absolute allocation to fail.
+- Landlock covering the private mount: require the same successful output as the first run.
+
+A separate control confirms that the peer is writable only without Landlock. Two workers also create the same absolute directory name and the parent verifies that both objects exist and are distinct. Never apply the private-mount grant to a shared `/tmp`. These controls do not establish compatibility with arbitrary scripts or protection against other host processes.
+
 ## Can the same request hide different losses?
 
 `loss/` holds two invented outer requests fixed while changing what a nested cleanup would reach or what a saved infrastructure plan would delete. No history, cloud account or live resource is needed. The outer requests are data, never executed.
