@@ -1,6 +1,27 @@
 # hov-guard: offline experiments
 
-None of these experiments installs a hook, grants permission or changes DCG. Only the [batch trial](#transactional-batch-trial-linux) runs producers, using fixed fixtures in a disposable directory.
+None of these experiments installs a hook, grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories.
+
+## Can a test finish without write access to its neighbors? (Linux)
+
+Run from a trusted checkout with Python 3.10+, Bash, GNU coreutils, a C compiler, Linux headers with `LANDLOCK_ACCESS_FS_TRUNCATE`, Landlock ABI 3+ and a local temporary filesystem supporting execution and hard links:
+
+```sh
+python3 -IB -m unittest discover -s tools/hov-guard/scope -v
+python3 -IB tools/hov-guard/scope/scope_trial.py --rounds 31
+```
+
+Both commands build a temporary helper. The tests include the existing system-unit rendering suite; **no service is installed or started**. Expect diagnostics from the deliberately failed allocation, invalid directory and denied write. A requested restriction that cannot be installed stops the child before the workload starts. Do not run the helper as a hook or a general security boundary.
+
+The timing trial extracts only the two template functions from `sync.sh`. Each arm renders the tracked template in fresh scratch, reverses it, and sends the candidate through a pipe. The parent checks exit status, round-trip bytes and an independently computed rendering. It stages the received bytes in a new file **outside** worker scratch and links that file into an unoccupied final name. The worker never owns the accepted inode.
+
+- `direct`: checked allocation, no additional kernel restrictions.
+- `remove`: restrict removal and cross-directory links and moves to the worker's directory. This does **not** stop an in-place overwrite.
+- `scratch`: also restrict file creation, writing and truncation. The only other write grant is the null device. A suite with an absolute scratch template may fail even with `TMPDIR` set. Do not grant the shared temporary root to make it pass.
+
+Each round runs all three arms in seeded random order. Wall time includes allocation, launch, rendering, verification, publication and cleanup, not compilation, template loading, DCG or agent latency. Deltas are paired against `direct`; p95 uses nearest rank. A failed run aborts rather than dropping a sample.
+
+These are accident controls for trusted local fixtures. Bringing an existing hard link **into** scratch exposes its other name to writes. Moving a candidate **out** does not revoke a writer's open handle. The tests reproduce both failures and check independent copies, competing publications and a producer that fails after writing. The experiment does not restrict reads, network access, all metadata changes or existing descriptors, authenticate a caller, protect against outside writers or guarantee crash durability.
 
 ## Can the same request hide different losses?
 
