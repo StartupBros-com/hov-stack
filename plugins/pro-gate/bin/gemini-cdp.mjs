@@ -168,6 +168,24 @@ export function resolvedModelLabel(modelSpec, thinkingSpec) {
   return `${modelSpec.displayName} (${thinkingSpec.label})`;
 }
 
+export function extractUsageWindow(raw) {
+  const text = String(raw ?? '');
+  const tail = text.slice(-12_000);
+  const currentIdx = tail.search(/current usage/i);
+  const limitsIdx = tail.search(/usage limits/i);
+  let anchor = -1;
+  if (limitsIdx >= 0 && (currentIdx < 0 || limitsIdx <= currentIdx)) {
+    anchor = limitsIdx;
+  } else if (currentIdx >= 0) {
+    anchor = currentIdx;
+  }
+  if (anchor >= 0) {
+    const start = Math.max(0, anchor - 500);
+    return tail.slice(start, start + 4_500);
+  }
+  return tail.slice(-8_000);
+}
+
 export function parseUsageText(text) {
   const normalized = String(text ?? '').replace(/\r\n?/g, '\n');
   const lines = normalized.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -675,11 +693,16 @@ async function checkUsagePreflight(cdp, usageUrl, alreadyAtUrl = false) {
   let parsed = null;
   while (Date.now() < deadline) {
     await sleep(1_000);
-    const state = await cdp.evaluate(`(() => ({
-      href: location.href || '',
-      text: (document.querySelector('main')?.innerText || document.body?.innerText || '').slice(0, 4000),
-      signedOut: location.href.includes('accounts.google.com') || (!window.WIZ_global_data?.SNlM0e && /\\bsign in\\b/i.test(document.body?.innerText || '')),
-    }))()`);
+    const state = await cdp.evaluate(`(() => {
+      const bodyText = document.body?.innerText || '';
+      const raw = document.querySelector('main')?.innerText || bodyText;
+      const extractUsageWindow = ${extractUsageWindow.toString()};
+      return {
+        href: location.href || '',
+        text: extractUsageWindow(raw),
+        signedOut: location.href.includes('accounts.google.com') || (!window.WIZ_global_data?.SNlM0e && /\\bsign in\\b/i.test(bodyText)),
+      };
+    })()`);
     if (state?.signedOut) {
       throw new Error('Gemini /usage page indicates signed-out session; sign in or check PRO_GATE_GEMINI_AUTHUSER.');
     }
@@ -891,16 +914,31 @@ async function attachFiles(cdp, filePaths, filePathStyle = '') {
   while (Date.now() < deadline) {
     await sleep(600);
     const status = await cdp.evaluate(`(() => {
-      const previews = document.querySelectorAll('.file-preview-container, uploader-file-preview, [data-test-id*="file-preview"], .file-preview, [class*="attachment-chip"]');
+      const sel = 'uploader-file-preview, .file-preview-container, [data-test-id*="file-preview"], .file-preview, [class*="attachment-chip"]';
       const area = document.querySelector('input-container, input-area-v2, .input-area-container') || document.body;
-      const areaText = area?.innerText || '';
+      const isVisible = (el) => el instanceof HTMLElement && el.offsetParent !== null;
+      const rawMatches = Array.from(document.querySelectorAll(sel)).filter((el) =>
+        isVisible(el) && !el.closest('user-query, model-response, message-content'),
+      );
+      const chips = rawMatches.filter((el) => !el.parentElement?.closest(sel));
+      const chipText = chips.map((c) => [
+        c.innerText,
+        c.textContent,
+        c.getAttribute('aria-label'),
+        c.getAttribute('title'),
+      ].filter(Boolean).join('\\n')).join('\\n');
+      const areaText = (area?.innerText || '') + '\\n' + chipText;
       const names = ${JSON.stringify(basenames)};
       const matched = names.filter((n) => areaText.includes(n)).length;
-      const spinners = Array.from(area.querySelectorAll('[role="progressbar"], mat-progress-spinner')).filter(
-        (el) => el instanceof HTMLElement && el.offsetParent !== null,
-      ).length;
+      const spinnerSet = new Set();
+      for (const rootEl of [area, ...chips]) {
+        if (!rootEl) continue;
+        for (const sp of rootEl.querySelectorAll('[role="progressbar"], mat-progress-spinner')) {
+          if (isVisible(sp)) spinnerSet.add(sp);
+        }
+      }
       const errText = (document.querySelector('[role="alert"], .mat-mdc-snack-bar-label')?.innerText || '').trim();
-      return { previews: previews.length, matched, spinners, errText };
+      return { previews: chips.length, matched, spinners: spinnerSet.size, errText };
     })()`);
     if (status?.errText && /unsupported|failed|cannot upload|too large/i.test(status.errText)) {
       throw new Error(`Gemini rejected attachment upload: ${status.errText}`);

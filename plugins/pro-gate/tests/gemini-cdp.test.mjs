@@ -13,6 +13,7 @@ import {
   GEMINI_CONVERSATION_URL_RE,
   expectedPickerAriaMatches,
   extractConversationId,
+  extractUsageWindow,
   geminiAppUrl,
   geminiUsageUrl,
   normalizeModel,
@@ -418,6 +419,22 @@ test('unit: model, thinking, URL, usage, and fail-closed aria verification helpe
     fiveHourReset: 'at 2:22 AM',
     weeklyPct: 0,
     weeklyReset: 'Dec 15 at 4:22 AM',
+    extraUsage: 'off',
+    exhausted: false,
+  });
+
+  // Live /u/1/usage includes an "info" icon line, can follow >5,000 chars of sidebar history,
+  // and may repeat "Current usage" in trailing explanatory copy — extractUsageWindow must keep
+  // the real meters intact instead of jumping past them.
+  const longSidebar = 'Recent chat title entry\n'.repeat(250);
+  const fullLiveBody = `${longSidebar}Usage limits\nULTRA\nCurrent usage\ninfo\n1% used\nResets at 5:22 PM\nWeekly limit\nResets Dec 22 at 4:22 AM\n0% used\nUsage settings\nExtra usage\nOff\nLearn more about Current usage policies.`;
+  const windowed = extractUsageWindow(fullLiveBody);
+  assert.match(windowed, /Usage limits/);
+  assert.deepEqual(parseUsageText(windowed), {
+    fiveHourPct: 1,
+    fiveHourReset: 'at 5:22 PM',
+    weeklyPct: 0,
+    weeklyReset: 'Dec 22 at 4:22 AM',
     extraUsage: 'off',
     exhausted: false,
   });
