@@ -2,6 +2,27 @@
 
 None of these experiments installs a hook, grants permission or changes DCG. Only the [batch trial](#transactional-batch-trial-linux) runs producers, using fixed fixtures in a disposable directory.
 
+## Can the same request hide different losses?
+
+`loss/` holds two invented outer requests fixed while changing what a nested cleanup would reach or what a saved infrastructure plan would delete. No history, cloud account or live resource is needed. The outer requests are data, never executed.
+
+```sh
+python3 -B tools/hov-guard/loss/trial.py
+python3 -IB -m unittest discover -s tools/hov-guard/loss -v
+# Optional: query the installed DCG dry run for just the two request strings.
+python3 -B tools/hov-guard/loss/trial.py --dcg
+# Optional: Terraform CLI with built-in terraform_data and JSON plan format 1.2.
+python3 -B tools/hov-guard/loss/terraform_trial.py
+```
+
+The fixed trial creates a temporary tree and models removal without running a removal command. A missing setup prefix selects a different `home` inside that tree. Object identities (device and inode) are registered independently before moving a peer file into the job or reusing a directory name. An incomplete subtree or opaque link prevents a clean finding. The optional Terraform trial generates five local plans against invented state, checks the action order and unchanged state, and compares three inventories per plan. It uses the built-in provider only, no init or apply. Never commit plan files: even JSON plans can contain sensitive data.
+
+- **EXPOSED:** at least one observed effect reaches a protected object, even when another effect is unknown.
+- **UNKNOWN:** no confirmed exposure, but evidence is incomplete, unsupported or unrecognized. Not a pass.
+- **CONTAINED:** no deletion in the modeled scope, or all affected objects belong to this job's disposable inventory. **Not permission.** For plans the scope is explicit managed deletion or replacement in `resource_changes`, not data loss inside an update, a provisioner or a provider. Inventory keys are provider, address and prior ID in one trusted workspace.
+
+The command-only ceiling sums the most frequent correct label for each identical request. It is an upper bound on exact three-way matches for a deterministic text-only classifier **on these fixtures**, not a measured DCG score or an estimate of field accuracy. The optional DCG output is reported separately. The replay receives extra evidence: a stable, correctly scoped inventory and the actual proposed subtree or plan. It cannot obtain those facts from command text, prove their provenance or freshness, handle races at execution time, or stop any operation. Missing historical evidence must stay unknown.
+
 ## Evidence replay
 
 This experiment asks whether a **particular** single-use file confirmation still matches a proposed operation. It never runs an operation or changes permissions. A match is a research finding, **not permission**. Do not install it as a hook: a successful exit means the trace was readable, even when a decision was blocked.
