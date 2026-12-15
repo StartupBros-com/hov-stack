@@ -1391,7 +1391,7 @@ class ComputePoolColabStreaming(unittest.TestCase):
         self.gcs_dir.mkdir()
         self.faults = {"tamper_get": False, "fail_put": False}
 
-        gcs_root = self.gcs_dir
+        gcs_base = os.path.normpath(str(self.gcs_dir.resolve()))
         faults = self.faults
 
         class FakeGCSHandler(http.server.BaseHTTPRequestHandler):
@@ -1400,12 +1400,17 @@ class ComputePoolColabStreaming(unittest.TestCase):
 
             def do_GET(self):
                 obj = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path.lstrip("/"))
-                fp = gcs_root / obj
-                if not fp.is_file():
+                fullpath = os.path.normpath(os.path.join(gcs_base, obj))
+                if not fullpath.startswith(gcs_base + os.sep):
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if not os.path.isfile(fullpath):
                     self.send_response(404)
                     self.end_headers()
                     return
-                body = fp.read_bytes()
+                with open(fullpath, "rb") as fh:
+                    body = fh.read()
                 if faults["tamper_get"]:
                     body = b"corrupted-" + body
                 self.send_response(200)
@@ -1422,9 +1427,14 @@ class ComputePoolColabStreaming(unittest.TestCase):
                     self.wfile.write(b"simulated gcs outage")
                     return
                 obj = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path.lstrip("/"))
-                fp = gcs_root / obj
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                fp.write_bytes(body)
+                fullpath = os.path.normpath(os.path.join(gcs_base, obj))
+                if not fullpath.startswith(gcs_base + os.sep):
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                os.makedirs(os.path.dirname(fullpath), exist_ok=True)
+                with open(fullpath, "wb") as fh:
+                    fh.write(body)
                 self.send_response(200)
                 self.end_headers()
 
