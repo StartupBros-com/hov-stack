@@ -13,6 +13,9 @@ import (
 )
 
 func run(args []string) error {
+	if len(args) > 0 && (args[0] == "start" || args[0] == "resume") {
+		return runRestart(args)
+	}
 	var op *operation
 	if len(args) > 0 && (args[0] == "attempt" || args[0] == "observe") {
 		var err error
@@ -50,11 +53,7 @@ func run(args []string) error {
 			// GNU printf emits bytes AND exits nonzero on this conversion.
 			number = "bad"
 		}
-		cmd := exec.CommandContext(ctx, "/usr/bin/printf", fmt.Sprintf("%%0%dd\\0", size-1), number)
-		cmd.Env = []string{"LC_ALL=C"}
-		cmd.Stderr = os.Stderr
-		cmd.WaitDelay = time.Second
-		return cmd.Output()
+		return printJob(ctx, fmt.Sprintf("%%0%dd\\0", size-1), number)
 	}
 	if op != nil {
 		if args[0] != strconv.Itoa(count) || args[2] != strconv.Itoa(writer) {
@@ -80,6 +79,16 @@ func run(args []string) error {
 		}
 	}
 	return staged.commit(os.Stdout)
+}
+
+const printfPath = "/usr/bin/printf"
+
+func printJob(ctx context.Context, format, number string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, printfPath, format, number)
+	cmd.Env = []string{"LC_ALL=C"}
+	cmd.Stderr = os.Stderr
+	cmd.WaitDelay = time.Second
+	return cmd.Output()
 }
 
 // Test barrier: the driver can interrupt the child or release it with '!'.

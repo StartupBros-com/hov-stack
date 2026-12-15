@@ -18,12 +18,16 @@ type operation struct {
 	observe            bool
 }
 
+func validID(id string) bool {
+	return len(id) == 32 && strings.Trim(id, "0123456789abcdef") == ""
+}
+
 func parseOperation(args []string) (*operation, error) {
 	if len(args) != 5 && !(len(args) == 6 && args[0] == "attempt") {
 		return nil, fmt.Errorf("expected attempt|observe ID COUNT MODE WRITER [pause]")
 	}
 	id := args[1]
-	if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+	if !validID(id) {
 		return nil, fmt.Errorf("expected 32 lowercase hex digits")
 	}
 	op := &operation{claim: ".claim-" + id, observe: args[0] == "observe"}
@@ -62,13 +66,7 @@ func (op operation) attempt(count int, produce func(int) ([]byte, error), out io
 	if err := op.at("staged"); err != nil {
 		return err
 	}
-	proof := filepath.Join(op.claim, "proof")
-	if err := create(proof, []byte(op.spec+b.receipt)); err != nil {
-		return err
-	}
-	// Pin the same proof inode on both sides of publication. A copied marker
-	// (even a copy of the entire result tree) is not this operation's result.
-	if err := os.Link(proof, filepath.Join(b.dir, "ORIGIN")); err != nil {
+	if err := op.seal(b); err != nil {
 		return err
 	}
 	if err := op.at("sealed"); err != nil {
@@ -107,8 +105,22 @@ func regular(path string, limit int, links uint64) ([]byte, os.FileInfo, error) 
 	return data, info, nil
 }
 
+func (op operation) seal(b batch) error {
+	proof := filepath.Join(op.claim, "proof")
+	if err := create(proof, []byte(op.spec+b.receipt)); err != nil {
+		return err
+	}
+	// Pin the same proof inode on both sides of publication. A copied marker
+	// (even a copy of the entire result tree) is not this operation's result.
+	return os.Link(proof, filepath.Join(b.dir, "ORIGIN"))
+}
+
 func (op operation) matches(count, size int) bool {
-	for _, dir := range []string{op.claim, "result"} {
+	return op.matchesAt("result", count, size)
+}
+
+func (op operation) matchesAt(path string, count, size int) bool {
+	for _, dir := range []string{op.claim, path} {
 		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
 			return false
 		}
@@ -117,11 +129,11 @@ func (op operation) matches(count, size int) bool {
 	if err != nil {
 		return false
 	}
-	origin, err := os.Lstat("result/ORIGIN")
+	origin, err := os.Lstat(filepath.Join(path, "ORIGIN"))
 	if err != nil || !os.SameFile(pinned, origin) {
 		return false
 	}
-	dir, err := os.Open("result")
+	dir, err := os.Open(path)
 	if err != nil {
 		return false
 	}
@@ -134,17 +146,17 @@ func (op operation) matches(count, size int) bool {
 	var sums strings.Builder
 	for i := range count {
 		name := fmt.Sprintf("job-%02d", i)
-		data, _, err := regular(filepath.Join("result", name), size, 1)
+		data, _, err := regular(filepath.Join(path, name), size, 1)
 		if err != nil || len(data) != size {
 			return false
 		}
 		fmt.Fprintf(&sums, "%x  %s\n", sha256.Sum256(data), name)
 		names = append(names, name)
 	}
-	manifest, _, err := regular("result/SHA256SUMS", sums.Len(), 1)
+	manifest, _, err := regular(filepath.Join(path, "SHA256SUMS"), sums.Len(), 1)
 	if err != nil || string(manifest) != sums.String() {
 		return false
 	}
-	actual, err := inventory("result", append(names, "SHA256SUMS"), manifest)
+	actual, err := inventory(path, append(names, "SHA256SUMS"), manifest)
 	return err == nil && string(proof) == op.spec+actual.receipt
 }
