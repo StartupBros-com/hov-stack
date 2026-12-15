@@ -1531,13 +1531,22 @@ The secrets runbook keeps credentials out of ambient state on purpose. A
   - The dashboard name "StartupBros Terraform" belongs to the Workers deploy
     token `CLOUDFLARE_API_TOKEN`, not to `CLOUDFLARE_TERRAFORM_TOKEN`.
 
+## Verified Gemini Deep Think packets (`deep-think`)
+
+`deep-think` (`bin/deep-think`, `bin/deep_think.py`) wraps Oracle's Gemini Deep Think browser-DOM path (`gemini-3-deep-think`) for source-linked research and counter-analysis packets without silent HTTP or paid-API fallback:
+
+- `deep-think check [--remote-chrome 127.0.0.1:9223] --json` verifies `oracle` on PATH and loopback Chrome CDP reachability (`/json/version`).
+- `deep-think run --prompt "..." [--source FILE]... [--title "..."] [--project NAME] [--out-dir DIR] [--remote-chrome 127.0.0.1:9223] [--timeout 900] [--json]` hashes every UTF-8 `--source` file (SHA-256 + git commit/dirty state), inlines sources directly into the text prompt (never passing `--file`, which causes Oracle to skip Deep Think DOM and fall back to HTTP cookie mode), acquires an exclusive per-endpoint `flock`, and verifies Oracle's captured log proves both `Using browser DOM automation for Deep Think` and `Deep Think response received`.
+- Sign-in redirects, missing Deep Think toggles, or unreachable CDP exit `4` (`state: "blocked"`); DOM-skip downgrades or unverified runs exit `6` (`state: "failed"`); lock contention exits `5` (`busy`).
+- Completed runs write `packet.md`, `answer.md`, `oracle.log`, and `receipt.json` (with `billing_surface: "google_ai_ultra_web"` and `release_status: "private_capture"`, strictly separate from any public release ledger) under `.claude/deliverables/deep-think/<run-id>/`.
+
 ## Install mechanics
 
 Every deployed copy is a **symlink**, so edits to the versioned source take
 effect immediately — no re-install step. `./setup` links each wrapper that
 `lib/manifest.sh`'s `DATA_CLIS` names (`bin/gsc`, `bin/dfs`,
 `bin/exa-cli`, `bin/firecrawl-cli`, `bin/ga4`,
-`bin/discord-cli`, `bin/resend-cli`, `bin/stripe-api`, `bin/posthog-api`, `bin/supabase-api`, `bin/fal-api`, `bin/vastai`, `bin/vast-ssh`, `bin/compute-pool`) into `~/.local/bin/` as a direct symlink into the checkout.
+`bin/discord-cli`, `bin/resend-cli`, `bin/stripe-api`, `bin/posthog-api`, `bin/supabase-api`, `bin/fal-api`, `bin/vastai`, `bin/vast-ssh`, `bin/compute-pool`, `bin/deep-think`) into `~/.local/bin/` as a direct symlink into the checkout.
 A path there that already holds something else (a `vastai` of your own, a link
 into another copy) is left alone and named in setup's `commands` row, and that
 wrapper still runs as `~/.claude/bin/<name>`; `./setup --check` names any not yet

@@ -56,6 +56,7 @@ export const DATA_COMMANDS = [
   ["vastai", "live money"],
   ["vast-ssh"],
   ["compute-pool"],
+  ["deep-think"],
 ];
 const DATA = "data-commands";
 // session-search (scripts/session-search.py) is not an offer: every checkout ships it, and its

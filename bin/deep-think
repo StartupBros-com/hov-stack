@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# deep-think: run verified Gemini Deep Think (browser DOM) research and
+# counter-analysis packets via Oracle, returning SHA-256-tracked private
+# Markdown packets + provenance receipts without silent HTTP/API fallback.
+#
+# Deploy mechanism: versioned at bin/deep-think and symlinked to
+# ~/.local/bin/deep-think by ./setup (lib/manifest.sh's DATA_CLIS).
+set -euo pipefail
+if [ -n "${HOME:-}" ] && [ -d "$HOME/.local/bin" ]; then
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) PATH="$HOME/.local/bin:$PATH" ;;
+  esac
+  export PATH
+fi
+exec python3 "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/deep_think.py" "$@"
