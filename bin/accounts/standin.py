@@ -1,6 +1,7 @@
-"""Account stand-ins for gws, gcloud and aws in Claude Code tool shells.
+"""Account stand-ins for gws, gcloud and aws in agent tool shells.
 
-claude-env.sh puts this directory first on PATH in a Claude Code tool shell
+claude-env.sh puts this directory first on PATH in a Claude Code tool shell, and
+the agy adapter's unit PATH does the same in agy's shell on the Gemini route
 (harness/multi-account-standins.md). Each of these CLIs can hold several
 accounts on one host and answers silently as a default one, so agents take
 the default for the only account and report "not found", "no access" or

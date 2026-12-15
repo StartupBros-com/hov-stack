@@ -195,6 +195,14 @@ class GwsTests(Base):
     def work_calls(self):
         return [c for c in self.calls("gws") if c["args"][:2] != ["auth", "status"]]
 
+    def test_off_switch_passes_the_command_through_unchanged(self):
+        r = self.run_tool("gws", "--account", "work", "gmail", "users", "getProfile", HOV_ACCOUNT_STANDINS="off")
+        direct = self.run_fake("gws", "--account", "work", "gmail", "users", "getProfile")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (direct.returncode, direct.stdout, direct.stderr))
+        self.assertEqual([c["args"] for c in self.calls("gws")],
+                         [["--account", "work", "gmail", "users", "getProfile"]] * 2)
+        self.assertIsNone(self.calls("gws")[0]["nested"])
+
     def test_unpinned_call_names_the_account_used_and_the_others(self):
         r = self.run_tool("gws", "gmail", "users", "getProfile")
         direct = self.run_fake("gws", "gmail", "users", "getProfile")
@@ -491,6 +499,15 @@ class GcloudTests(Base):
         r = self.run_tool("gcloud", "projects", "list", FAKE_GCLOUD="empty")
         self.assertIn("Listed 0 items.", r.stderr)
         self.assertIn("listed nothing as x@example.com", r.stderr)
+
+    def test_off_switch_runs_the_real_tool_untouched(self):
+        # The agy shell and inherited PATHs put the stand-ins on PATH without claude-env.sh, so the
+        # switch must work in the stand-in itself, per command.
+        r = self.run_tool("gcloud", "projects", "list", FAKE_GCLOUD="empty", HOV_ACCOUNT_STANDINS="off")
+        direct = self.run_fake("gcloud", "projects", "list", FAKE_GCLOUD="empty")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (direct.returncode, direct.stdout, direct.stderr))
+        self.assertEqual(self.list_calls(), [])
+        self.assertIn("listed nothing as", self.run_tool("gcloud", "projects", "list", FAKE_GCLOUD="empty").stderr)
 
     def test_ssh_runs_the_real_tool_directly(self):
         out = self.tmp / "ssh.out"

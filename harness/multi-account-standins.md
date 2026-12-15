@@ -14,10 +14,22 @@ give a command that uses each of those accounts.
 ## Activation
 
 `claude-env.sh` puts `bin/accounts` first on PATH in a Claude Code Bash tool shell (Bash,
-with `CLAUDE_CODE_SESSION_ID` set). `HOV_ACCOUNT_STANDINS=off` turns it off.
-Terminals, cron jobs, and Codex or OMP shells keep the real tools. Claude Code can cache
-the old `CLAUDE_ENV_FILE` text for the life of its process, so a session that was already
-running picks the stand-ins up only after a restart.
+with `CLAUDE_CODE_SESSION_ID` set). Claude Code can cache the old `CLAUDE_ENV_FILE` text
+for the life of its process, so a session that was already running picks the stand-ins
+up only after a restart.
+
+A session on hov-router's Gemini route runs its commands in agy's shell, which never
+reads `claude-env.sh`. agy takes that shell's PATH from the adapter's user unit
+(`hov-router-agy-adapter.service`) and puts only its own bin directory in front. So the
+unit's `Environment=PATH=` line starts with `%h/.claude/bin/accounts` (hov-router
+`docs/antigravity-adapter.md`), and the change takes effect when the adapter restarts.
+
+`HOV_ACCOUNT_STANDINS=off` turns them off. In `claude-env.sh` it keeps the directory off
+PATH for the session. In the stand-in it runs the real tool for that one command
+(`HOV_ACCOUNT_STANDINS=off gcloud ...`), wherever the directory sits on PATH. The adapter
+passes agy only an allowlisted environment, so the switch cannot reach agy's shell from
+outside. To remove the stand-ins on that route, drop the entry from the unit's PATH.
+Terminals, cron jobs, and Codex or OMP shells keep the real tools.
 
 ## The contract
 
@@ -27,7 +39,8 @@ running picks the stand-ins up only after a restart.
   there: the gws account line, the `--account all` summary, and the gcloud breadcrumb after
   a non-empty list. Empty-result and failure hints still print, because the tool's own
   output there is not data either. A Claude Code tool shell gives both streams one regular
-  file, not a pipe, so hints show there as usual. In 75 days of transcripts, 21 of 177
+  file, not a pipe, and agy runs its commands on a terminal, so hints show in both as
+  usual. In 75 days of transcripts, 21 of 177
   gcloud calls merged stderr into a parser.
 - Options before the command (`aws --region us-east-1 sts ...`, `gcloud --format=json
   projects list`) are read past, so the command is found wherever the options sit.
@@ -129,12 +142,25 @@ passed both. One of them asked `--account all` for `--format table` and got the 
 envelope, which it could not read as a table. That is why a text format now prints each
 account under its own header line.
 
+On 2026-12-15 the same prompt, minus its PATH line, ran on the Gemini route (Gemini 4
+Neon through agy). Two throwaway adapters served it, both copies of the live unit except
+for PATH; each arm had three runs, set before the first one ran.
+
+| Arm | Found the email | Profiles queried | gws calls | Seconds |
+| --- | --- | --- | --- | --- |
+| real gws (unit PATH as it was) | 0 of 3 (all answered "no") | default only | 37 to 47 | 300 to 307 |
+| stand-ins first on the unit PATH | 3 of 3 (date, sender and subject right) | default, then `--account all`, then the profile that held it | 7 to 9 | 69 to 94 |
+
+Every real-gws answer guessed that a separate team inbox might exist, and still said "no":
+nothing on the host told it how to reach one. Every gws call in all six runs was a read.
+
 ## Limits
 
 - A hint on stderr is lost when the caller discards stderr. In 75 days of transcripts,
   57 of 400 unpinned gws calls used `2>/dev/null`.
 - `--account all` covers reads only. A write always names its one account.
-- Only Bash tool shells in Claude Code get the stand-ins.
+- Only Claude Code's Bash tool shells and agy's shell on the Gemini route get the
+  stand-ins.
 
 The owned wrappers make the same point in their own output: `resend-cli` names the other
 bound accounts when it falls back to its default, and `stripe-api` lists its accounts in
