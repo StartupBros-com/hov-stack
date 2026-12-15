@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-"""Verified Gemini Deep Think (browser DOM) research packet CLI via Oracle.
+"""Verified Gemini 4 Ultra (browser DOM) research packet CLI via native CDP.
 
 Design invariants:
-- Text-only inline source packaging: never passes `--file`, `--generate-image`,
-  or `--edit-image` to Oracle, because Oracle's `selectGeminiExecutionMode`
-  silently downgrades Deep Think to private HTTP cookie mode when attachments
-  or image flags are present.
-- Fail-closed mode verification: requires Oracle's captured log to prove
-  `Using browser DOM automation for Deep Think` AND `Deep Think response received`,
-  and refuses any run where Oracle logs a DOM-skip or fallback notice.
-- Explicit blocked classification: sign-in redirects, missing Deep Think menu
-  toggles, or unreachable Chrome CDP endpoints exit 4 (`blocked`) instead of
-  silently switching models or billing surfaces.
-- Per-endpoint exclusive `flock` locking: concurrent callers never collide on
-  the same remote Chrome DevTools endpoint.
-- Private capture boundary: packets carry `release_status: "private_capture"`
-  and source git/SHA-256 provenance, keeping raw model commentary strictly
-  separate from any public release ledger.
+- Native Chrome DevTools Protocol (CDP) driver (`bin/deep_think_cdp.mjs`, Node >= 22):
+  opens and always closes its own dedicated browser tab (`Target.createTarget` /
+  `Target.closeTarget`), auto-discovers (or targets explicit `--account-index`) the
+  signed-in Google AI Ultra `/u/N/app` session, and uses Temporary Chat by default.
+- Text-only inline source packaging: hashes every UTF-8 `--source` file (SHA-256 + git
+  commit/dirty provenance) and inlines it directly into the prompt.
+- Fail-closed mode verification: requires the browser driver to select AND independently
+  re-verify both the requested Gemini 4 model (`carbon`|`neon`|`hydrogen`) and thinking
+  level (`high`|`medium`|`low`) via DOM `aria-label` + `aria-checked="true"` before
+  submitting, refusing any silent downgrade or unverified response.
+- Explicit blocked classification: sign-in redirects, non-Ultra tiers, missing UI
+  controls, or unreachable Chrome CDP endpoints exit 4 (`blocked`) instead of silently
+  switching models or quota surfaces.
+- Per-endpoint exclusive `flock` locking: concurrent callers never collide on the same
+  remote Chrome DevTools endpoint.
+- Private capture boundary: packets carry `release_status: "private_capture"` and
+  source SHA-256 provenance, keeping raw model commentary strictly separate from any
+  public release ledger.
 """
 
 from __future__ import annotations
@@ -45,30 +48,20 @@ DEFAULT_TIMEOUT_S = 900
 DEFAULT_LOCK_WAIT_S = 15
 DEFAULT_MAX_SOURCE_BYTES = 120_000
 DEFAULT_MAX_TOTAL_BYTES = 400_000
-TARGET_MODEL = "gemini-3-deep-think"
+DEFAULT_MODEL = "carbon"
+DEFAULT_THINKING = "high"
 QUOTA_SURFACE = "google_ai_ultra_web"
+
+MODEL_IDS: dict[str, str] = {
+    "carbon": "gemini-4-carbon",
+    "neon": "gemini-4-neon",
+    "hydrogen": "gemini-4-hydrogen",
+}
+THINKING_LEVELS = ("high", "medium", "low")
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ENDPOINT_RE = re.compile(r"^([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\]):([0-9]{1,5})$")
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
-
-DOM_START_MARKER = "Using browser DOM automation for Deep Think"
-DOM_DONE_MARKER = "Deep Think response received"
-ORACLE_CLI_DEEP_THINK_BUG_MARKER = "Gemini Deep Think is browser-only today"
-DOWNGRADE_MARKERS = (
-    "Deep Think DOM path skipped",
-    "using HTTP/header fallback path",
-    "Falling back to",
-)
-BLOCKED_PATTERNS = (
-    ("sign_in_required", "showing a sign-in flow"),
-    ("sign_in_required", "Waiting for Google sign-in"),
-    ("sign_in_required", "Timed out waiting for Google sign-in"),
-    ("deep_think_unavailable", "Unable to open Gemini tools menu"),
-    ("deep_think_unavailable", 'Unable to select "Deep Think"'),
-    ("deep_think_unavailable", "Deep Think did not appear selected"),
-    ("ui_not_ready", "Timed out waiting for Gemini UI prompt input"),
-)
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -82,7 +75,7 @@ class UsageError(Exception):
 
 
 class BlockedError(Exception):
-    """Environment/UI precondition prevents verified Deep Think execution."""
+    """Environment/UI precondition prevents verified Gemini Ultra DOM execution."""
 
     def __init__(self, reason: str, category: str = "blocked"):
         super().__init__(reason)
@@ -110,121 +103,44 @@ def _state_dir() -> Path:
     return base
 
 
-def _oracle_bin() -> str | None:
-    override = os.environ.get("DEEP_THINK_ORACLE_BIN")
+def _node_bin() -> str | None:
+    override = os.environ.get("DEEP_THINK_NODE_BIN")
     if override is not None:
         return override or None
-    return shutil.which("oracle")
+    return shutil.which("node")
 
 
-def resolve_oracle_executor_js(oracle_path: str) -> Path | None:
-    """Locate @steipete/oracle's dist/src/gemini-web/executor.js from the CLI shim or binary."""
-    override = os.environ.get("DEEP_THINK_ORACLE_EXECUTOR_JS")
+def _cdp_driver_path() -> Path:
+    override = os.environ.get("DEEP_THINK_CDP_DRIVER")
     if override:
-        p = Path(override)
-        return p if p.is_file() else None
-    cli_path = Path(oracle_path)
-    candidates: list[Path] = []
-    try:
-        resolved = cli_path.resolve()
-        candidates.append(resolved)
-        if resolved.is_file() and resolved.stat().st_size < 65536:
-            text = resolved.read_text(encoding="utf-8", errors="ignore")
-            m = re.search(r"cmd-shim-target=(.+)", text)
-            if m:
-                candidates.insert(0, Path(m.group(1).strip()))
-            m2 = re.search(r"(/[^'\"\s]+/node_modules/@steipete/oracle/dist/bin/oracle-cli\.js)", text)
-            if m2:
-                candidates.append(Path(m2.group(1)))
-    except OSError:
-        return None
-    for cand in candidates:
-        # cand is .../dist/bin/oracle-cli.js -> dist is cand.parents[1]
-        for base in (cand.parent.parent, cand.parent):
-            for rel in ("src/gemini-web/executor.js", "gemini-web/executor.js"):
-                ex = base / rel
-                if ex.is_file():
-                    return ex
-    return None
+        return Path(override)
+    return Path(__file__).resolve().parent / "deep_think_cdp.mjs"
 
 
-def _run_oracle_executor_workaround(
-    executor_js: Path,
-    *,
-    host: str,
-    port: int,
-    timeout_s: int,
-    prompt_file: Path,
-    answer_file: Path,
-    tmp_dir: Path,
-    child_env: dict[str, str],
-) -> tuple[int, str]:
-    """Invoke Oracle's own createGeminiWebExecutor when oracle-cli.js rejects Deep Think in browser mode."""
-    node = shutil.which("node")
-    if not node:
-        return 127, "[deep-think] node not found on PATH for Oracle executor workaround\n"
-    runner_js = tmp_dir / "run_gemini_executor.mjs"
-    runner_js.write_text(
-        """import fs from "node:fs";
-import { pathToFileURL } from "node:url";
-const [executorPath, promptPath, answerPath, host, portStr, timeoutMsStr] = process.argv.slice(2);
-const mod = await import(pathToFileURL(executorPath).href);
-if (typeof mod.createGeminiWebExecutor !== "function") {
-  throw new Error("createGeminiWebExecutor export not found");
-}
-const prompt = fs.readFileSync(promptPath, "utf8");
-const exec = mod.createGeminiWebExecutor({ showThoughts: false });
-const res = await exec({
-  prompt,
-  attachments: [],
-  model: "gemini-3-pro-deep-think",
-  config: {
-    desiredModel: "gemini-3-deep-think",
-    remoteChrome: { host, port: Number(portStr) },
-    timeoutMs: Number(timeoutMsStr),
-    keepBrowser: false,
-    manualLogin: true,
-  },
-  log: (msg) => console.log(String(msg)),
-});
-const text = res?.answerMarkdown ?? res?.answerText ?? "";
-fs.writeFileSync(answerPath, text, "utf8");
-""",
-        encoding="utf-8",
+def _probe_node_runtime(node_bin: str) -> tuple[str | None, bool, str | None]:
+    """Return `(version, has_native_ws, error_reason)` for the Node binary."""
+    proc = subprocess.run(
+        [
+            node_bin,
+            "-e",
+            "console.log(JSON.stringify({version: process.version, ws: typeof globalThis.WebSocket === 'function', fetch: typeof globalThis.fetch === 'function'}))",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
     )
-    cmd = [
-        node,
-        str(runner_js),
-        str(executor_js),
-        str(prompt_file),
-        str(answer_file),
-        host,
-        str(port),
-        str(timeout_s * 1000),
-    ]
+    if proc.returncode != 0:
+        return None, False, f"node runtime check failed (exit {proc.returncode})"
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s + 90,
-            env=child_env,
-            check=False,
-        )
-        out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-        return proc.returncode, out
-    except subprocess.TimeoutExpired as exc:
-        out_s = (
-            exc.stdout.decode("utf-8", errors="replace")
-            if isinstance(exc.stdout, bytes)
-            else (exc.stdout or "")
-        )
-        err_s = (
-            exc.stderr.decode("utf-8", errors="replace")
-            if isinstance(exc.stderr, bytes)
-            else (exc.stderr or "")
-        )
-        return 124, out_s + "\n" + err_s + f"\n[deep-think] timed out after {timeout_s + 90}s\n"
+        info = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None, False, "node runtime check returned unexpected output"
+    ver = str(info.get("version") or "")
+    ok = bool(info.get("ws") and info.get("fetch"))
+    if not ok:
+        return ver, False, f"node {ver} lacks native WebSocket/fetch (Node >= 22 required)"
+    return ver, True, None
 
 
 def parse_endpoint(raw: str, *, allow_remote_host: bool = False) -> tuple[str, int, str]:
@@ -232,7 +148,9 @@ def parse_endpoint(raw: str, *, allow_remote_host: bool = False) -> tuple[str, i
     val = (raw or "").strip()
     m = ENDPOINT_RE.fullmatch(val)
     if not m:
-        raise UsageError(f"invalid --remote-chrome endpoint {raw!r}; expected HOST:PORT (e.g. 127.0.0.1:9223)")
+        raise UsageError(
+            f"invalid --remote-chrome endpoint {raw!r}; expected HOST:PORT (e.g. 127.0.0.1:9223)"
+        )
     host, port_s = m.group(1), m.group(2)
     port = int(port_s)
     if not 1 <= port <= 65535:
@@ -251,7 +169,9 @@ def probe_cdp(host: str, port: int, timeout_s: float = 3.0) -> dict[str, Any]:
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             if resp.status != 200:
-                raise BlockedError(f"Chrome CDP {host}:{port} answered HTTP {resp.status}", "cdp_unreachable")
+                raise BlockedError(
+                    f"Chrome CDP {host}:{port} answered HTTP {resp.status}", "cdp_unreachable"
+                )
             data = json.loads(resp.read().decode("utf-8"))
     except BlockedError:
         raise
@@ -261,7 +181,9 @@ def probe_cdp(host: str, port: int, timeout_s: float = 3.0) -> dict[str, Any]:
             "cdp_unreachable",
         ) from exc
     if not isinstance(data, dict) or not data.get("Browser"):
-        raise BlockedError(f"Chrome CDP {host}:{port} returned unexpected version payload", "cdp_unreachable")
+        raise BlockedError(
+            f"Chrome CDP {host}:{port} returned unexpected version payload", "cdp_unreachable"
+        )
     return {
         "browser": str(data.get("Browser")),
         "protocol_version": str(data.get("Protocol-Version") or ""),
@@ -270,7 +192,7 @@ def probe_cdp(host: str, port: int, timeout_s: float = 3.0) -> dict[str, Any]:
 
 
 def _git_info(path: Path) -> dict[str, Any] | None:
-    """Return {repo_name, commit, dirty, rel_path} if `path` is inside a git repo."""
+    """Return {repo, commit, dirty, rel_path} if `path` is inside a git repo."""
     parent = path.parent if path.is_file() else path
     proc = subprocess.run(
         ["git", "-C", str(parent), "rev-parse", "--show-toplevel", "HEAD"],
@@ -361,7 +283,7 @@ def load_sources(
 
 
 def assemble_prompt(base_prompt: str, inlined: list[tuple[dict[str, Any], str]]) -> str:
-    """Build one text-only prompt with explicit SHA-256 source fences (no --file attachments)."""
+    """Build one text-only prompt with explicit SHA-256 source fences."""
     parts = [base_prompt.strip()]
     if inlined:
         parts.append(
@@ -426,49 +348,66 @@ def endpoint_lock(host: str, port: int, wait_s: float = DEFAULT_LOCK_WAIT_S):
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-def verify_oracle_log(combined_log: str, rc: int, answer_text: str) -> tuple[str, bool, str | None]:
-    """Fail-closed classification of Oracle's Gemini Deep Think execution log.
+def verify_driver_result(
+    result_doc: dict[str, Any] | None,
+    rc: int,
+    *,
+    requested_model_id: str,
+    requested_thinking: str,
+    require_ultra: bool,
+    combined_log: str,
+) -> tuple[str, bool, str | None]:
+    """Fail-closed classification of the native Gemini 4 CDP driver result.
 
-    Returns `(state, verified_deep_think_dom, reason)`.
+    Returns `(state, verified_mode_dom, reason)`.
     """
-    for marker in DOWNGRADE_MARKERS:
-        if marker in combined_log:
-            return (
-                "failed",
-                False,
-                f"oracle downgraded away from Gemini Deep Think DOM path ({marker!r})",
-            )
-    for category, pattern in BLOCKED_PATTERNS:
-        if pattern in combined_log:
-            hint = (
-                " (verify Chrome is signed into gemini.google.com on the AI Ultra account)"
-                if category == "deep_think_unavailable"
-                else ""
-            )
-            return (
-                "blocked",
-                False,
-                f"Gemini Deep Think UI blocked ({category}: {pattern}){hint}",
-            )
-    saw_dom = DOM_START_MARKER in combined_log
-    saw_done = DOM_DONE_MARKER in combined_log
-    if rc != 0:
+    if result_doc is None:
         tail = [ln.strip() for ln in combined_log.splitlines() if ln.strip()][-3:]
         snippet = " | ".join(tail)[:300]
-        return ("failed", False, f"oracle exited {rc}: {snippet}")
-    if not saw_dom or not saw_done:
-        missing = [
-            name
-            for name, ok in ((DOM_START_MARKER, saw_dom), (DOM_DONE_MARKER, saw_done))
-            if not ok
-        ]
+        return ("failed", False, f"CDP driver exited {rc} without writing a result payload: {snippet}")
+
+    status = str(result_doc.get("status") or "")
+    category = str(result_doc.get("category") or "")
+    reason = str(result_doc.get("reason") or "")
+
+    if status == "blocked":
+        detail = f"{category}: {reason}" if category and reason else (reason or category or "blocked")
+        return ("blocked", False, f"Gemini web UI blocked ({detail})")
+
+    if rc != 0 or status != "succeeded":
+        detail = reason or f"CDP driver exited {rc} with status={status!r}"
+        return ("failed", False, detail)
+
+    if result_doc.get("verified_mode_dom") is not True:
+        return ("failed", False, "Gemini mode DOM verification flag was not true")
+
+    actual_model = str(result_doc.get("actual_model") or "")
+    if actual_model != requested_model_id:
         return (
             "failed",
             False,
-            f"Deep Think DOM execution unverified (missing log marker: {', '.join(missing)})",
+            f"model mismatch: requested {requested_model_id!r}, driver observed {actual_model!r}",
         )
-    if not answer_text.strip():
-        return ("failed", False, "oracle exited 0 but wrote an empty answer")
+
+    actual_thinking = str(result_doc.get("actual_thinking_level") or "")
+    if actual_thinking != requested_thinking:
+        return (
+            "failed",
+            False,
+            f"thinking level mismatch: requested {requested_thinking!r}, driver observed {actual_thinking!r}",
+        )
+
+    actual_tier = str(result_doc.get("account_tier") or "")
+    if require_ultra and actual_tier != "Ultra":
+        return (
+            "blocked",
+            False,
+            f"Gemini web UI blocked (ultra_tier_required: observed tier {actual_tier!r})",
+        )
+
+    if not str(result_doc.get("answer_markdown") or "").strip():
+        return ("failed", False, "CDP driver exited 0 but captured an empty answer")
+
     return ("succeeded", True, None)
 
 
@@ -488,11 +427,12 @@ def render_packet_markdown(
         "",
         f"- **Run ID:** `{receipt['run_id']}`",
         f"- **Release status:** `{receipt['release_status']}` (not auto-published to `research-hub`)",
-        f"- **Requested model:** `{receipt['requested_model']}`",
-        f"- **Verified execution mode:** `{receipt['actual_mode']}` (`verified_deep_think_dom={receipt['verified_deep_think_dom']}`)",
+        f"- **Model:** `{receipt['actual_model']}` (`{receipt.get('verified_model_label') or 'unverified'}`)",
+        f"- **Thinking level:** `{receipt['actual_thinking_level']}` (`{receipt.get('verified_thinking_label') or 'unverified'}`)",
+        f"- **Verified DOM mode:** `{receipt['actual_mode']}` (`verified_mode_dom={receipt['verified_mode_dom']}`, account_index=`{receipt.get('account_index')}`, tier=`{receipt.get('account_tier')}`, temporary_chat=`{receipt.get('temporary_chat')}`)",
         f"- **Quota surface:** `{quota_surface}`",
         f"- **Project:** `{receipt.get('project') or 'unspecified'}`",
-        f"- **Timestamp (UTC):** `{receipt['started_at']}` → `{receipt['finished_at']}` ({receipt['duration_seconds']}s)",
+        f"- **Timestamp (UTC):** `{receipt['started_at']}` -> `{receipt['finished_at']}` ({receipt['duration_seconds']}s)",
         f"- **Answer SHA-256:** `{receipt['answer_sha256']}`",
         "",
     ]
@@ -513,13 +453,19 @@ def render_packet_markdown(
                 f"| `{src['label']}` | {commit} | {dirty} | {src['size_bytes']} | `{src['sha256'][:16]}` |"
             )
         lines.append("")
+    citations = receipt.get("citations") or []
+    if citations:
+        lines.extend(["### Web citations captured", ""])
+        for cite in citations:
+            lines.append(f"- [{cite.get('title') or cite.get('url')}]({cite.get('url')})")
+        lines.append("")
     lines.extend(
         [
             "## Prompt",
             "",
             prompt_text.strip(),
             "",
-            "## Deep Think Analysis",
+            "## Gemini Analysis",
             "",
             answer_text.strip(),
             "",
@@ -529,23 +475,35 @@ def render_packet_markdown(
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    host, port, endpoint = parse_endpoint(args.remote_chrome, allow_remote_host=args.allow_remote_host)
-    oracle = _oracle_bin()
+    host, port, endpoint = parse_endpoint(
+        args.remote_chrome, allow_remote_host=args.allow_remote_host
+    )
+    node = _node_bin()
+    driver = _cdp_driver_path()
     doc: dict[str, Any] = {
-        "oracle_bin": oracle,
-        "oracle_version": None,
+        "node_bin": node,
+        "node_version": None,
+        "cdp_driver": str(driver),
+        "cdp_driver_present": driver.is_file(),
         "chrome_endpoint": endpoint,
         "chrome_reachable": False,
         "browser": None,
         "ready": False,
         "reason": None,
     }
-    if oracle:
-        v = subprocess.run([oracle, "--version"], capture_output=True, text=True, timeout=10, check=False)
-        if v.returncode == 0:
-            doc["oracle_version"] = v.stdout.strip().splitlines()[-1] if v.stdout.strip() else None
+    node_ok = False
+    if node:
+        ver, ok, err = _probe_node_runtime(node)
+        doc["node_version"] = ver
+        node_ok = ok
+        if not ok:
+            doc["reason"] = err
     else:
-        doc["reason"] = "oracle CLI not found on PATH"
+        doc["reason"] = "node (>= 22) not found on PATH"
+
+    if not driver.is_file():
+        doc["reason"] = f"CDP driver script missing: {driver}"
+
     if not args.skip_probe:
         try:
             info = probe_cdp(host, port)
@@ -555,12 +513,15 @@ def cmd_check(args: argparse.Namespace) -> int:
             doc["reason"] = str(exc)
     else:
         doc["chrome_reachable"] = True
-    doc["ready"] = bool(oracle and doc["chrome_reachable"])
+
+    doc["ready"] = bool(node_ok and driver.is_file() and doc["chrome_reachable"])
     if args.json:
         print(json.dumps(doc, indent=2, sort_keys=True))
     else:
         status = "READY" if doc["ready"] else f"BLOCKED ({doc['reason']})"
-        print(f"deep-think check: {status} | oracle={doc['oracle_version']} | chrome={endpoint} ({doc['browser']})")
+        print(
+            f"deep-think check: {status} | node={doc['node_version']} | chrome={endpoint} ({doc['browser']})"
+        )
     return EXIT_OK if doc["ready"] else EXIT_BLOCKED
 
 
@@ -578,8 +539,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise UsageError("prompt must not be empty")
     if not 30 <= args.timeout <= 3600:
         raise UsageError("--timeout must be between 30 and 3600 seconds")
+    if args.account_index is not None and not 0 <= args.account_index <= 9:
+        raise UsageError("--account-index must be between 0 and 9")
 
-    host, port, endpoint = parse_endpoint(args.remote_chrome, allow_remote_host=args.allow_remote_host)
+    host, port, endpoint = parse_endpoint(
+        args.remote_chrome, allow_remote_host=args.allow_remote_host
+    )
+    requested_model_id = MODEL_IDS[args.model]
+    require_ultra = not args.allow_any_tier
 
     run_id = args.run_id or f"dt-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     if not RUN_ID_RE.fullmatch(run_id) or ".." in run_id:
@@ -588,7 +555,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else _default_out_dir(run_id)
     receipt_path = out_dir / "receipt.json"
     if receipt_path.exists():
-        raise UsageError(f"refusing to overwrite existing receipt: {receipt_path}; choose a new --run-id or --out-dir")
+        raise UsageError(
+            f"refusing to overwrite existing receipt: {receipt_path}; choose a new --run-id or --out-dir"
+        )
 
     source_metas, inlined = load_sources(
         args.source,
@@ -598,9 +567,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     assembled_prompt = assemble_prompt(base_prompt, inlined)
     prompt_sha256 = _sha256_bytes(assembled_prompt.encode("utf-8"))
 
-    oracle = _oracle_bin()
-    if not oracle:
-        raise BlockedError("oracle CLI not found on PATH; install @steipete/oracle", "missing_oracle")
+    node = _node_bin()
+    if not node:
+        raise BlockedError("node (>= 22) not found on PATH", "missing_node")
+    driver = _cdp_driver_path()
+    if not driver.is_file():
+        raise BlockedError(f"CDP driver script missing: {driver}", "missing_driver")
 
     cdp_info = (
         {"browser": "probe-skipped", "protocol_version": "", "endpoint": endpoint}
@@ -608,23 +580,25 @@ def cmd_run(args: argparse.Namespace) -> int:
         else probe_cdp(host, port)
     )
 
-    title = args.title or f"Deep Think Research Packet ({run_id})"
-    cmd = [
-        oracle,
-        "--engine",
-        "browser",
-        "--remote-chrome",
-        endpoint,
+    title = args.title or f"Gemini Research Packet ({run_id})"
+    driver_argv_template = [
+        node,
+        str(driver),
+        "--host",
+        host,
+        "--port",
+        str(port),
         "--model",
-        TARGET_MODEL,
-        "--verbose",
-        "--browser-timeout",
-        f"{args.timeout}s",
-        "--write-output",
-        "<answer.md>",
-        "--prompt",
-        "<inlined-prompt>",
+        args.model,
+        "--thinking",
+        args.thinking,
+        "--timeout",
+        str(args.timeout),
+        "--temporary" if not args.no_temporary else "--no-temporary",
+        "--require-ultra" if require_ultra else "--allow-any-tier",
     ]
+    if args.account_index is not None:
+        driver_argv_template.extend(["--account-index", str(args.account_index)])
 
     if args.dry_run:
         preview = {
@@ -632,15 +606,20 @@ def cmd_run(args: argparse.Namespace) -> int:
             "run_id": run_id,
             "title": title,
             "project": args.project,
-            "requested_model": TARGET_MODEL,
+            "requested_model": requested_model_id,
+            "requested_thinking_level": args.thinking,
+            "require_ultra": require_ultra,
+            "temporary_chat": not args.no_temporary,
+            "account_index": args.account_index,
             "billing_surface": QUOTA_SURFACE,
+            "transport": "native_cdp",
             "chrome_endpoint": endpoint,
             "browser": cdp_info["browser"],
             "out_dir": str(out_dir),
             "prompt_bytes": len(assembled_prompt.encode("utf-8")),
             "prompt_sha256": prompt_sha256,
             "sources": source_metas,
-            "oracle_argv_template": cmd,
+            "driver_argv_template": driver_argv_template,
             "release_status": "private_capture",
         }
         print(json.dumps(preview, indent=2, sort_keys=True))
@@ -649,44 +628,33 @@ def cmd_run(args: argparse.Namespace) -> int:
     started_ts = time.time()
     started_at = _iso_utc(started_ts)
     out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    log_path = out_dir / "oracle.log"
+    log_path = out_dir / "cdp.log"
     packet_path = out_dir / "packet.md"
     answer_path = out_dir / "answer.md"
 
-    oracle_transport = "cli"
+    result_doc: dict[str, Any] | None = None
     with (
         endpoint_lock(host, port, wait_s=args.lock_wait),
         tempfile.TemporaryDirectory(prefix="deep-think-", dir=str(out_dir)) as tmp_dir,
     ):
         tmp_path = Path(tmp_dir)
-        tmp_answer = tmp_path / "answer.md"
         tmp_prompt = tmp_path / "prompt.txt"
+        tmp_result = tmp_path / "result.json"
         tmp_prompt.write_text(assembled_prompt, encoding="utf-8")
+
         real_cmd = [
-            oracle,
-            "--engine",
-            "browser",
-            "--remote-chrome",
-            endpoint,
-            "--model",
-            TARGET_MODEL,
-            "--verbose",
-            "--browser-timeout",
-            f"{args.timeout}s",
-            "--write-output",
-            str(tmp_answer),
-            "--prompt",
-            assembled_prompt,
+            *driver_argv_template,
+            "--prompt-file",
+            str(tmp_prompt),
+            "--result-file",
+            str(tmp_result),
         ]
-        child_env = dict(os.environ)
-        child_env["ORACLE_BROWSER_ALLOW_COOKIE_ERRORS"] = "1"
         try:
             proc = subprocess.run(
                 real_cmd,
                 capture_output=True,
                 text=True,
-                timeout=args.timeout + 90,
-                env=child_env,
+                timeout=args.timeout + 120,
                 check=False,
             )
             rc = proc.returncode
@@ -703,60 +671,66 @@ def cmd_run(args: argparse.Namespace) -> int:
                 if isinstance(exc.stderr, bytes)
                 else (exc.stderr or "")
             )
-            combined_log = out_s + "\n" + err_s + f"\n[deep-think] timed out after {args.timeout + 90}s\n"
-
-        # Work around upstream @steipete/oracle CLI parser bug where `oracle-cli.js`
-        # runs `resolveApiModel` on gemini-3-deep-think even with `--engine browser`.
-        if rc != 0 and ORACLE_CLI_DEEP_THINK_BUG_MARKER in combined_log:
-            ex_js = resolve_oracle_executor_js(oracle)
-            if ex_js is not None:
-                oracle_transport = "executor_module_workaround"
-                rc, mod_log = _run_oracle_executor_workaround(
-                    ex_js,
-                    host=host,
-                    port=port,
-                    timeout_s=args.timeout,
-                    prompt_file=tmp_prompt,
-                    answer_file=tmp_answer,
-                    tmp_dir=tmp_path,
-                    child_env=child_env,
-                )
-                combined_log = (
-                    combined_log
-                    + "\n[deep-think] oracle CLI hit browser-only parser bug; invoked Oracle gemini-web executor directly\n"
-                    + mod_log
-                )
+            combined_log = (
+                out_s + "\n" + err_s + f"\n[deep-think] timed out after {args.timeout + 120}s\n"
+            )
 
         log_path.write_text(combined_log, encoding="utf-8")
-        answer_text = tmp_answer.read_text(encoding="utf-8") if tmp_answer.is_file() else ""
+        if tmp_result.is_file():
+            try:
+                loaded = json.loads(tmp_result.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    result_doc = loaded
+            except ValueError:
+                result_doc = None
 
     finished_ts = time.time()
     finished_at = _iso_utc(finished_ts)
     duration_s = round(finished_ts - started_ts, 2)
 
-    state, verified_dom, reason = verify_oracle_log(combined_log, rc, answer_text)
-    actual_mode = "gemini_deep_think_dom" if verified_dom else ("blocked" if state == "blocked" else "unverified")
+    state, verified_dom, reason = verify_driver_result(
+        result_doc,
+        rc,
+        requested_model_id=requested_model_id,
+        requested_thinking=args.thinking,
+        require_ultra=require_ultra,
+        combined_log=combined_log,
+    )
+    actual_mode = (
+        "gemini_4_web_dom" if verified_dom else ("blocked" if state == "blocked" else "unverified")
+    )
+    doc_dict = result_doc or {}
+    answer_text = str(doc_dict.get("answer_markdown") or "") if verified_dom else ""
 
     receipt: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "run_id": run_id,
         "title": title,
         "project": args.project,
         "state": state,
-        "requested_model": TARGET_MODEL,
-        "actual_model": TARGET_MODEL if verified_dom else None,
+        "transport": "native_cdp",
+        "requested_model": requested_model_id,
+        "requested_thinking_level": args.thinking,
+        "actual_model": doc_dict.get("actual_model") if verified_dom else None,
+        "actual_thinking_level": doc_dict.get("actual_thinking_level") if verified_dom else None,
         "actual_mode": actual_mode,
-        "verified_deep_think_dom": verified_dom,
+        "verified_mode_dom": verified_dom,
+        "verified_model_label": doc_dict.get("verified_model_label") if verified_dom else None,
+        "verified_thinking_label": doc_dict.get("verified_thinking_label") if verified_dom else None,
+        "verified_picker_label": doc_dict.get("verified_picker_label") if verified_dom else None,
+        "account_index": doc_dict.get("account_index"),
+        "account_tier": doc_dict.get("account_tier"),
+        "temporary_chat": doc_dict.get("temporary_chat"),
         "billing_surface": QUOTA_SURFACE,
         "chrome_endpoint": endpoint,
         "browser": cdp_info["browser"],
-        "oracle_transport": oracle_transport,
-        "oracle_returncode": rc,
+        "driver_returncode": rc,
         "started_at": started_at,
         "finished_at": finished_at,
         "duration_seconds": duration_s,
         "prompt_sha256": prompt_sha256,
         "sources": source_metas,
+        "citations": doc_dict.get("citations") if verified_dom else [],
         "answer_path": None,
         "answer_sha256": None,
         "packet_path": None,
@@ -790,7 +764,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     else:
         if state == "succeeded":
             print(
-                f"deep-think {run_id}: SUCCEEDED ({duration_s}s, verified DOM)\n"
+                f"deep-think {run_id}: SUCCEEDED ({duration_s}s, {receipt['actual_model']} "
+                f"thinking={receipt['actual_thinking_level']}, tier={receipt['account_tier']})\n"
                 f"  packet:  {packet_path}\n"
                 f"  receipt: {receipt_path}"
             )
@@ -812,56 +787,97 @@ def cmd_run(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="deep-think",
-        description="Run verified Gemini Deep Think (browser DOM) research packets via Oracle.",
+        description="Run verified Gemini 4 Ultra (browser DOM) research packets via native CDP.",
     )
-    sub = p.add_subparsers(dest="subcommand", required=True)
+    sub = p.add_subparsers(dest="command", required=True)
 
-    p_check = sub.add_parser("check", help="Check Oracle CLI and Chrome CDP reachability.")
-    p_check.add_argument(
+    ck = sub.add_parser("check", help="Check Node >= 22 runtime and Chrome CDP reachability.")
+    ck.add_argument(
         "--remote-chrome",
         default=os.environ.get("DEEP_THINK_CHROME", DEFAULT_CHROME),
         help=f"Chrome DevTools HOST:PORT (default: {DEFAULT_CHROME})",
     )
-    p_check.add_argument("--allow-remote-host", action="store_true", help="Allow non-loopback CDP host.")
-    p_check.add_argument("--skip-probe", action="store_true", help=argparse.SUPPRESS)
-    p_check.add_argument("--json", action="store_true", help="Emit JSON output.")
-    p_check.set_defaults(func=cmd_check)
+    ck.add_argument("--allow-remote-host", action="store_true", help="Allow non-loopback CDP host.")
+    ck.add_argument("--skip-probe", action="store_true", help=argparse.SUPPRESS)
+    ck.add_argument("--json", action="store_true", help="Emit JSON status.")
+    ck.set_defaults(func=cmd_check)
 
-    p_run = sub.add_parser("run", help="Run one verified Gemini Deep Think research packet.")
-    p_run.add_argument("-p", "--prompt", help="Research or counter-analysis prompt text.")
-    p_run.add_argument("--prompt-file", help="Read prompt text from a UTF-8 file.")
-    p_run.add_argument("--title", help="Markdown title for packet.md.")
-    p_run.add_argument("--project", help="Consuming project name (recorded in provenance).")
-    p_run.add_argument(
+    rn = sub.add_parser("run", help="Run one verified Gemini 4 Ultra research packet.")
+    rn.add_argument("-p", "--prompt", help="Research or counter-analysis prompt text.")
+    rn.add_argument("--prompt-file", help="Read prompt text from a UTF-8 file.")
+    rn.add_argument("--title", help="Markdown title for packet.md.")
+    rn.add_argument("--project", help="Consuming project name (recorded in provenance).")
+    rn.add_argument(
+        "--model",
+        choices=tuple(MODEL_IDS.keys()),
+        default=DEFAULT_MODEL,
+        help=f"Gemini 4 web model to select and verify (default: {DEFAULT_MODEL}).",
+    )
+    rn.add_argument(
+        "--thinking",
+        choices=THINKING_LEVELS,
+        default=DEFAULT_THINKING,
+        help=f"Thinking level to select and verify (default: {DEFAULT_THINKING}).",
+    )
+    rn.add_argument(
+        "--account-index",
+        type=int,
+        default=None,
+        help="Explicit Google multi-account /u/N/app index (default: auto-discover signed-in Ultra).",
+    )
+    rn.add_argument(
+        "--no-temporary",
+        action="store_true",
+        help="Persist chat in Gemini sidebar instead of enabling Temporary Chat.",
+    )
+    rn.add_argument(
+        "--allow-any-tier",
+        action="store_true",
+        help="Allow non-Ultra signed-in Gemini sessions instead of requiring Ultra tier.",
+    )
+    rn.add_argument(
         "--source",
         action="append",
         default=[],
         help="Repeatable UTF-8 source file to hash and inline text-only into the prompt.",
     )
-    p_run.add_argument("--max-source-bytes", type=int, default=DEFAULT_MAX_SOURCE_BYTES)
-    p_run.add_argument("--max-total-bytes", type=int, default=DEFAULT_MAX_TOTAL_BYTES)
-    p_run.add_argument(
+    rn.add_argument("--max-source-bytes", type=int, default=DEFAULT_MAX_SOURCE_BYTES)
+    rn.add_argument("--max-total-bytes", type=int, default=DEFAULT_MAX_TOTAL_BYTES)
+    rn.add_argument(
         "--remote-chrome",
         default=os.environ.get("DEEP_THINK_CHROME", DEFAULT_CHROME),
         help=f"Chrome DevTools HOST:PORT (default: {DEFAULT_CHROME})",
     )
-    p_run.add_argument("--allow-remote-host", action="store_true", help="Allow non-loopback CDP host.")
-    p_run.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S, help="Browser timeout in seconds (30..3600).")
-    p_run.add_argument("--lock-wait", type=float, default=DEFAULT_LOCK_WAIT_S, help="Seconds to wait for endpoint lock.")
-    p_run.add_argument("--run-id", help="Explicit run id (alphanumeric, . _ -).")
-    p_run.add_argument("--out-dir", help="Output directory for packet.md and receipt.json.")
-    p_run.add_argument("--dry-run", action="store_true", help="Validate inputs and print plan without calling Oracle.")
-    p_run.add_argument("--skip-probe", action="store_true", help=argparse.SUPPRESS)
-    p_run.add_argument("--json", action="store_true", help="Emit JSON receipt on stdout.")
-    p_run.set_defaults(func=cmd_run)
-
+    rn.add_argument("--allow-remote-host", action="store_true", help="Allow non-loopback CDP host.")
+    rn.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_TIMEOUT_S,
+        help="Browser timeout in seconds (30..3600).",
+    )
+    rn.add_argument(
+        "--lock-wait",
+        type=float,
+        default=DEFAULT_LOCK_WAIT_S,
+        help="Seconds to wait for endpoint lock.",
+    )
+    rn.add_argument("--run-id", help="Explicit run id (alphanumeric, . _ -).")
+    rn.add_argument("--out-dir", help="Output directory for packet.md and receipt.json.")
+    rn.add_argument("--skip-probe", action="store_true", help=argparse.SUPPRESS)
+    rn.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate inputs and print plan without opening a browser tab.",
+    )
+    rn.add_argument("--json", action="store_true", help="Emit JSON receipt on stdout.")
+    rn.set_defaults(func=cmd_run)
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    args = parser.parse_args(argv)
     try:
-        args = parser.parse_args(argv)
         return int(args.func(args))
     except UsageError as exc:
         print(f"deep-think: {exc}", file=sys.stderr)

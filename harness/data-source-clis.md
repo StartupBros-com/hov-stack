@@ -1531,14 +1531,14 @@ The secrets runbook keeps credentials out of ambient state on purpose. A
   - The dashboard name "StartupBros Terraform" belongs to the Workers deploy
     token `CLOUDFLARE_API_TOKEN`, not to `CLOUDFLARE_TERRAFORM_TOKEN`.
 
-## Verified Gemini Deep Think packets (`deep-think`)
+## Verified Gemini 4 Ultra packets (`deep-think`)
 
-`deep-think` (`bin/deep-think`, `bin/deep_think.py`) wraps Oracle's Gemini Deep Think browser-DOM path (`gemini-3-deep-think`) for source-linked research and counter-analysis packets without silent HTTP or paid-API fallback:
+`deep-think` (`bin/deep-think`, `bin/deep_think.py`, `bin/deep_think_cdp.mjs`) drives the signed-in Gemini 4 Ultra web UI directly via native Chrome DevTools Protocol (CDP, Node >= 22, zero npm dependencies) for source-linked research and counter-analysis packets without silent downgrade or API fallback:
 
-- `deep-think check [--remote-chrome 127.0.0.1:9223] --json` verifies `oracle` on PATH and loopback Chrome CDP reachability (`/json/version`).
-- `deep-think run --prompt "..." [--source FILE]... [--title "..."] [--project NAME] [--out-dir DIR] [--remote-chrome 127.0.0.1:9223] [--timeout 900] [--json]` hashes every UTF-8 `--source` file (SHA-256 + git commit/dirty state), inlines sources directly into the text prompt (never passing `--file`, which causes Oracle to skip Deep Think DOM and fall back to HTTP cookie mode), acquires an exclusive per-endpoint `flock`, and verifies Oracle's captured log proves both `Using browser DOM automation for Deep Think` and `Deep Think response received`.
-- Sign-in redirects, missing Deep Think toggles, or unreachable CDP exit `4` (`state: "blocked"`); DOM-skip downgrades or unverified runs exit `6` (`state: "failed"`); lock contention exits `5` (`busy`).
-- Completed runs write `packet.md`, `answer.md`, `oracle.log`, and `receipt.json` (with `billing_surface: "google_ai_ultra_web"` and `release_status: "private_capture"`, strictly separate from any public release ledger) under `.claude/deliverables/deep-think/<run-id>/`.
+- `deep-think check [--remote-chrome 127.0.0.1:9223] --json` verifies Node >= 22 (native `WebSocket` + `fetch`), `bin/deep_think_cdp.mjs`, and loopback Chrome CDP reachability (`/json/version`).
+- `deep-think run --prompt "..." [--source FILE]... [--model carbon|neon|hydrogen] [--thinking high|medium|low] [--account-index N] [--no-temporary] [--title "..."] [--project NAME] [--out-dir DIR] [--remote-chrome 127.0.0.1:9223] [--timeout 900] [--json]` hashes every UTF-8 `--source` file (SHA-256 + git commit/dirty state), inlines sources directly into the text prompt, acquires an exclusive per-endpoint `flock`, opens and always closes its own dedicated Chrome tab (`Target.createTarget` / `Target.closeTarget`), auto-discovers the signed-in Ultra `/u/N/app` session, enables Temporary Chat by default (`--no-temporary` to persist), and selects plus independently re-verifies both model and thinking level (`aria-label` + `aria-checked="true"`) before submitting.
+- Sign-in redirects, non-Ultra tiers, missing UI controls, or unreachable CDP exit `4` (`state: "blocked"`); model/thinking downgrades or unverified DOM responses exit `6` (`state: "failed"`); lock contention exits `5` (`busy`).
+- Completed runs write `packet.md`, `answer.md`, `cdp.log`, and `receipt.json` (with `billing_surface: "google_ai_ultra_web"`, `verified_mode_dom: true`, and `release_status: "private_capture"`, strictly separate from any public release ledger) under `.claude/deliverables/deep-think/<run-id>/`.
 
 ## Install mechanics
 
