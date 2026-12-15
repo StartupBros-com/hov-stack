@@ -905,8 +905,7 @@ usage: wsl-cdp <command>
                                              With no TAB, these four use your
                                              session's newest tab (none open:
                                              an error); a shell with no session
-                                             gets the tab the browser lists
-                                             first
+                                             must name the TAB
   click SELECTOR TAB                         real input the page cannot tell from
   type [--replace] SELECTOR TEXT TAB         a person's (isTrusted events): click
   key KEY TAB                                the element; type TEXT after what the
@@ -1169,9 +1168,8 @@ case "$cmd" in
   text)          need_drive; need_chain
                  run_drive text "${1:-}" ;;
   # Real (trusted) input. The tab id is required: with none, a page verb picks
-  # a tab for you (your own newest, or for a shell with no session, whichever
-  # tab the browser lists first), and a click or keystroke sent to the wrong
-  # one cannot be taken back. An extra word is an error, never a different tab:
+  # your session's newest tab for you, and a click or keystroke sent to a tab
+  # you did not mean cannot be taken back. An extra word is an error, never a different tab:
   # unquoted TEXT would otherwise shift its last word into the tab id.
   click)         [ $# -eq 2 ] || { echo "usage: wsl-cdp click SELECTOR TAB_ID (the tab id is required; list yours with wsl-cdp tabs --mine)" >&2; exit 2; }
                  valid_tab_id "$2"
