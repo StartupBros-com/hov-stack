@@ -213,9 +213,9 @@ pub fn synthesize_scoped_note(
         return None;
     }
     if bullets.len() == 1 {
-        Some(format!("> **Local tooling on this machine:** {}", bullets[0]))
+        Some(format!("> **Local tooling on this machine.** {}", bullets[0]))
     } else {
-        let mut out = String::from("> **Local tooling on this machine:**\n");
+        let mut out = String::from("> **Local tooling on this machine.**\n");
         for b in bullets {
             out.push_str("> - ");
             out.push_str(&b);
@@ -517,7 +517,9 @@ fn write_tree_atomically(
         }
         return Err(format!("rename new {}: {e}", dst_dir.display()));
     }
-    if old_dir.exists() {
+    if old_dir.is_symlink() {
+        let _ = fs::remove_file(&old_dir);
+    } else if old_dir.exists() {
         let _ = fs::remove_dir_all(&old_dir);
     }
     Ok(())

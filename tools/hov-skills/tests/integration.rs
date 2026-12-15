@@ -98,6 +98,7 @@ fn scoped_note_only_emits_referenced_absent_tools_and_is_idempotent() {
 
     let only_ubs = "---\nname: linter\n---\nRun ubs on the repo.\n";
     let note = synthesize_scoped_note(only_ubs, &absent, "claude").unwrap();
+    assert!(note.starts_with("> **Local tooling on this machine.**"));
     assert!(note.contains("Static analysis"));
     assert!(!note.contains("hov-search"));
     assert!(!note.contains("gh issue"));
@@ -170,8 +171,9 @@ count = 1
 "#,
     );
 
-    // Pre-existing unmanaged local skill in out_a — MUST NEVER be overwritten or deleted!
-    write(&out_a.join("my-local/SKILL.md"), "handcrafted");
+    // Pre-existing unmanaged local skill mentioning absent tools — MUST NEVER be
+    // overwritten, deleted, or false-flagged in unredirected_markdown!
+    write(&out_a.join("my-local/SKILL.md"), "handcrafted mentions ubs and br create");
 
     let map_path = default_map(tmp.path());
     let tools = load_tooling_map(&[map_path]).unwrap();
@@ -254,7 +256,7 @@ count = 1
     // Unmanaged local skill untouched
     assert_eq!(
         fs::read_to_string(out_a.join("my-local/SKILL.md")).unwrap(),
-        "handcrafted"
+        "handcrafted mentions ubs and br create"
     );
 
     // Check mode: in sync!
