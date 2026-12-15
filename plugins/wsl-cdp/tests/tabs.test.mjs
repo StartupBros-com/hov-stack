@@ -682,8 +682,15 @@ test("no tab id and no session identity: a usage error with one tab open or seve
     assert.equal(b.calls.length, before, `${open} tab(s) open: no call reached any tab`);
     assert.deepEqual(b.http.slice(asked), [], `${open} tab(s) open: the browser was not even asked for its tabs`);
   }
+  // Through the CLI the bridge check asks the browser for its version first;
+  // no tab is listed or spoken to there either.
+  const calls = b.calls.length;
+  const asked = b.http.length;
   const viaCli = await drive(["text"], at(T0 + 3, { owner: null, bin: CLI }));
   assert.equal(viaCli.code, 2, `through the CLI too: ${viaCli.stderr}`);
+  assert.match(viaCli.stderr, /text: no tab id given, and this caller has no session identity/);
+  assert.equal(b.calls.length, calls, "through the CLI: no call reached any tab");
+  assert.deepEqual(b.http.slice(asked).filter((h) => h.path !== "/json/version"), [], "through the CLI: only the bridge check reached the browser");
   const named = await drive(["eval", "1", only], at(T0 + 4, { owner: null }));
   assert.equal(named.code, 0, `naming a tab works as before: ${named.stderr}`);
   assert.equal(named.stdout, '"evaluated:1"\n');
