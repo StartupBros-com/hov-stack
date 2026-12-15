@@ -70,6 +70,8 @@ from typing import NamedTuple, Optional
 # Shared liveness check (fd + cwd + cmdline), one implementation for every
 # sweeper — see lib/proc_liveness.py and issue #378 for why fd-only was a hole.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+# Which containers bind-mount what, shared with the worktree removers (hov-stack#1413).
+import docker_mounts
 import proc_liveness  # noqa: E402
 
 HOME = os.path.expanduser("~")
@@ -1328,38 +1330,10 @@ def _cited_units() -> tuple:
 
 def _docker_mounts() -> tuple:
     """(bind-mount sources of every container, running or exited; what docker
-    said). The sources are None when docker could not say."""
-    def docker(*args):
-        return subprocess.run([DOCKER, *args], capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, timeout=DOCKER_TIMEOUT_S)
-
-    try:
-        ps = docker("ps", "-aq", "--no-trunc")
-        if ps.returncode != 0:
-            if "Cannot connect to the Docker daemon" in ps.stderr:
-                return [], "no daemon"
-            return None, f"unknown: docker ps exited {ps.returncode}: {ps.stderr.strip()[-200:]}"
-        ids = ps.stdout.split()
-        if not ids:
-            return [], "0 container(s) asked"
-        inspect = docker("inspect", "--format", "{{json .Mounts}}", *ids)
-    except FileNotFoundError:
-        return [], "not installed"
-    except (OSError, subprocess.SubprocessError) as e:
-        return None, f"unknown: {e}"
-    # A container removed between the two calls is "No such object"; the rest still answer.
-    errors = [ln for ln in inspect.stderr.splitlines() if ln.strip() and "No such object" not in ln]
-    if errors or (inspect.returncode != 0 and not inspect.stdout.strip()):
-        return None, f"unknown: docker inspect exited {inspect.returncode}: {' '.join(errors)[-200:]}"
-    sources = []
-    try:
-        for line in inspect.stdout.splitlines():
-            for m in (json.loads(line) if line.strip() else None) or ():
-                if m.get("Type") == "bind" and m.get("Source"):
-                    sources.append(str(m["Source"]))
-    except (ValueError, TypeError, AttributeError):
-        return None, "unknown: docker inspect printed something other than mounts"
-    return sources, f"{len(ids)} container(s) asked"
+    said). The sources are None when docker could not say. One implementation,
+    lib/docker_mounts.py, shared with the worktree removers (hov-stack#1413)."""
+    mounts, said = docker_mounts.bind_mounts(DOCKER, DOCKER_TIMEOUT_S)
+    return (None if mounts is None else [m.source for m in mounts]), said
 
 
 def _mounted_units(sources: list) -> set:

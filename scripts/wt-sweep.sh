@@ -24,6 +24,8 @@
 #   no remote configured ..................... bundle --all as backup, leave worktree in place
 #   recently active / under /tmp or .claude/jobs ..... SKIP (a live job owns it)
 #   any live process has its cwd inside ...... SKIP (/proc scan — mtime alone is not liveness)
+#   a docker container bind-mounts it ........ SKIP (lib/docker_mounts.py, running or exited;
+#                                               docker that cannot answer holds: hov-stack#1413)
 #   locked (git worktree lock) ............... SKIP, before any other check
 #   a Claude Code job/session holds it ....... SKIP (lib/wt_session_hold.py; a done job holds the
 #                                               worktree it is bound to for WT_RESUMABLE_HOURS (24)
@@ -341,6 +343,12 @@ except Exception:
     fi
     mt=$(stat -c %Y "$wt" 2>/dev/null||echo 0); if (( (now-mt)/60 < ACTIVE_MIN )); then echo "  ~ skip (active <${ACTIVE_MIN}m): $(basename "$wt")"; n_skip=$((n_skip+1)); continue; fi
     if alive "$wt"; then echo "  ~ skip (held by live process): $(basename "$wt")"; n_skip=$((n_skip+1)); continue; fi
+    # A container's processes run as root in their own mount namespace, so alive()
+    # cannot see a bind mount; removing the worktree breaks the container at its
+    # next start (hov-stack#1413).
+    if chold=$(wt_container_hold "$wt"); then
+      echo "  ~ skip ($chold): $(basename "$wt")"; n_skip=$((n_skip+1)); continue
+    fi
     if pr_owner_worktree_owned "$wt"; then echo "  ~ skip (PR owner): $(basename "$wt")"; n_skip=$((n_skip+1)); continue; fi
     # A session idling in a worktree it entered shows up in neither check above
     # (hov-stack#384: a working job lost its worktree on 2026-11-03).

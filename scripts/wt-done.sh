@@ -322,7 +322,9 @@ anchor_pr() {
     echo "      !! anchored $ref, but $left commit(s) are still outside remote refs"
     return 1
   fi
-  echo "      ok: anchored $ref -> ${oid:0:12} (0 commits outside remote refs; Agent View can close it)"
+  # Shipped, not closable: remove_worktree says whether the worktree can close,
+  # since only it knows about a container hold (hov-stack#1413).
+  echo "      ok: anchored $ref -> ${oid:0:12} (0 commits outside remote refs)"
   return 0
 }
 
@@ -346,6 +348,16 @@ still_proven() {
 
 # Proof A and C leave the pointer where it is (see close_one); B moves it.
 pointer_kept() { case "$1" in head|contained) return 0 ;; esac; return 1; }
+
+# The dry-run line for the removal step. Only an inside run reaches it with a
+# container hold, and remove_worktree then keeps the worktree.
+plan_removal() {
+  if [ -n "${CONTAINER_HOLD:-}" ]; then
+    echo "      would: keep worktree + branch $1 (containers bind-mount it)"
+  else
+    echo "      would: remove worktree + delete branch $1"
+  fi
+}
 
 close_one() {
   local wt="$1" repo cdir br porc unp def prline pr mc head_oid tip proof orig unreach=0 cmp_said=""
@@ -390,6 +402,26 @@ close_one() {
       esac
     fi
     [ -n "$hold" ] && while IFS= read -r l; do echo "      ~ $l"; done <<<"$hold"
+  fi
+
+  # A Docker container that bind-mounts the worktree breaks at its next start once
+  # the worktree is gone (hov-stack#1413: Kong exited 127 on 2026-12-14). Run from
+  # outside this is a removal, so it refuses before any mutation. From inside,
+  # nothing is removed here; the warning goes out now, because a dry run and the
+  # anchor paths print their own plan or result before remove_worktree runs, and
+  # nothing after may call the worktree closable. --reconcile-only never removes
+  # anything, so it is not asked.
+  CONTAINER_HOLD=""
+  if [ "$RECONCILE_ONLY" != 1 ] && CONTAINER_HOLD=$(wt_container_hold "$wt"); then
+    if ! run_from_inside "$wt"; then
+      echo "      => REFUSE ($CONTAINER_HOLD)"
+      echo "         Removing it breaks them at their next start; wt-sweep keeps it while they exist (\`supabase stop\` keeps a Supabase stack's data)."
+      return 1
+    fi
+    echo "      !! not safe to close yet: $CONTAINER_HOLD."
+    echo "         Closing it breaks them at their next start; wt-sweep keeps it while they exist."
+  else
+    CONTAINER_HOLD=""
   fi
 
   # A lock left by a killed git probe (a 0-byte index.lock, a ref lock) would
@@ -544,7 +576,7 @@ close_one() {
     fi
     activate "$repo" "$mc"
     if [ "$DRY_RUN" = 1 ]; then
-      echo "      would: remove worktree + delete branch $br"
+      plan_removal "$br"
       return 0
     fi
     still_proven "$wt" "$br" "$tip" || return 1
@@ -557,7 +589,7 @@ close_one() {
 
   if [ "$DRY_RUN" = 1 ]; then
     echo "      would: git -C '$wt' reset --soft $mc"
-    [ "$RECONCILE_ONLY" = 1 ] || echo "      would: remove worktree + delete branch $br"
+    [ "$RECONCILE_ONLY" = 1 ] || plan_removal "$br"
     [ "$RECONCILE_ONLY" = 1 ] || activate "$repo" "$mc"
     return 0
   fi
@@ -925,6 +957,12 @@ run_from_inside() {
 remove_worktree() {
   local repo="$1" wt="$2" br="$3" def="$4" proof="${5:-}" tip="${6:-}"
   if run_from_inside "$wt"; then
+    # close_one found containers that bind-mount it and has said so (hov-stack#1413):
+    # wt-sweep keeps it while they exist, and Agent View must not be told it can close it.
+    if [ -n "${CONTAINER_HOLD:-}" ]; then
+      echo "      => shipped; kept open while those containers exist"
+      return 0
+    fi
     # Under proof A/C the pointer was deliberately NOT moved. With the pr-merged anchor
     # in place Agent View / `claude rm` can close the worktree; if the anchor could not
     # be written (offline) they still refuse on their unpushed-commit count, and
