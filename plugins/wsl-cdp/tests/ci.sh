@@ -26,6 +26,7 @@ echo "== node syntax =="
 node --check wsl-cdp-drive.mjs
 node --check wsl-cdp-tabs.mjs
 node --check tests/fake-browser.mjs
+node --check tests/input.e2e.test.mjs
 
 echo "== powershell syntax =="
 if command -v pwsh >/dev/null; then
