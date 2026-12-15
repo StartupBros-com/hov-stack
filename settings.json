@@ -478,7 +478,6 @@
     "disableAutoMode": "disable",
     "additionalDirectories": []
   },
-  "model": "claude-fable-5-1[1m]",
   "skillOverrides": {
     "brand-voice-builder": "name-only",
     "claude-api": "user-invocable-only",
@@ -647,11 +646,6 @@
       }
     ]
   },
-  "statusLine": {
-    "type": "command",
-    "command": "sh $HOME/.config/statusline-stack/stack.sh",
-    "refreshInterval": 30
-  },
   "enabledPlugins": {
     "codex@openai-codex": true,
     "compound-engineering@every-marketplace": true,
@@ -759,8 +753,5 @@
   "advisorModel": "fable",
   "isolatePeerMachines": true,
   "crossSessionInbound": "accept",
-  "agentPushNotifEnabled": true,
-  "feedbackSurveyState": {
-    "lastShownTime": 1754087353919
-  }
+  "agentPushNotifEnabled": true
 }
