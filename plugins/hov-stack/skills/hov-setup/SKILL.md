@@ -482,7 +482,7 @@ hov-search status
 
 Ready means both succeed and `hov-search status` shows an indexed session store.
 
-1. If the detector reports hov-search `absent`, run its `next` line. It builds `hov-search` from your hov-stack checkout into `~/.local/bin`. If `cargo` is not installed, tell them they can either install Rust or use `~/.claude/scripts/session-search.py` with the `session-search.timer` unit (`systemd/README.md`) instead.
+1. If the detector reports hov-search `absent`, run its `next` line. It builds `hov-search` from your hov-stack checkout into `~/.local/bin`. If `cargo` is not installed, tell them they can either install Rust or use the checkout's Python `session-search.py` script with the `session-search.timer` unit (`systemd/README.md`) instead.
 2. Run `hov-search index` (or enable the `session-search.timer` unit from `systemd/README.md`) so your past sessions are indexed on this computer. Tell the user the first pass reads their saved sessions and can take a few minutes, then run it.
 3. Run the check.
 4. Tell them how to use it: ask Claude in plain words to look through their past sessions, such as "how did we fix the login bug last month?". hov-stack's `hov-search` skill tells Claude how.
