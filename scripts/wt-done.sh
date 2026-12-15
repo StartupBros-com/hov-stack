@@ -697,7 +697,7 @@ skills_activation() {
   if [ -n "$problems" ]; then
     n=$(printf '%s\n' "$problems" | wc -l | tr -d ' ')
     echo "      !! activation: skills applied, but $n problem line(s) remain (first: ${problems%%$'\n'*}); $localize --dry-run shows them"
-  elif printf '%s\n' "$out" | grep -qF 'hov-skills compile ('; then
+  elif grep -qF 'hov-skills compile (' <<<"$out"; then
     hs_line=$(printf '%s\n' "$out" | grep -m1 -F 'hov-skills compile (')
     hs_compiled=$(printf '%s\n' "$hs_line" | sed -nE 's/.*compiled=([0-9]+).*/\1/p')
     hs_unchanged=$(printf '%s\n' "$hs_line" | sed -nE 's/.*unchanged=([0-9]+).*/\1/p')
