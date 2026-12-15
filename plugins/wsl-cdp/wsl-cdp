@@ -1168,9 +1168,10 @@ case "$cmd" in
                  run_drive eval "$js" "${2:-}" ;;
   text)          need_drive; need_chain
                  run_drive text "${1:-}" ;;
-  # Real (trusted) input. The tab id is required: with none, a page verb goes
-  # to the newest tab any session opened, and a click or keystroke sent there
-  # cannot be taken back. An extra word is an error, never a different tab:
+  # Real (trusted) input. The tab id is required: with none, a page verb picks
+  # a tab for you (your own newest, or for a shell with no session, whichever
+  # tab the browser lists first), and a click or keystroke sent to the wrong
+  # one cannot be taken back. An extra word is an error, never a different tab:
   # unquoted TEXT would otherwise shift its last word into the tab id.
   click)         [ $# -eq 2 ] || { echo "usage: wsl-cdp click SELECTOR TAB_ID (the tab id is required; list yours with wsl-cdp tabs --mine)" >&2; exit 2; }
                  valid_tab_id "$2"

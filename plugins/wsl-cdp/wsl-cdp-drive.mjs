@@ -403,10 +403,12 @@ async function capture(cdp, file) {
 // Real input: click, type and key send CDP's Input domain, so the page gets
 // trusted events (isTrusted true), as from a person, where an eval'd .click()
 // or value set is synthetic and ignored by pages that check. They act only in
-// the tab named: with no id the first page in /json/list is the newest tab any
-// session opened (measured 2026-12-14: one session's no-id call moved to
-// another session's tab the moment that tab opened), and real input into the
-// wrong tab cannot be taken back. Nothing is sent until the target is known to
+// the tab named. The page verbs' no-id default (defaultTab) is a guess: before
+// 0.9.0 it was the first page in /json/list, the tab anyone last opened or
+// brought to the front (measured 2026-12-14: one session's no-id call moved to
+// another session's tab the moment that tab opened), and even a session's own
+// newest tab may be the wrong one. Real input into the wrong tab cannot be
+// taken back. Nothing is sent until the target is known to
 // be there, to have a box on screen, and to be what a click at that point hits.
 // Each call to the page gets this long: a page with a JavaScript dialog open
 // takes no input at all.
