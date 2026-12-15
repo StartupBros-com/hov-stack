@@ -143,8 +143,10 @@ envelope, which it could not read as a table. That is why a text format now prin
 account under its own header line.
 
 On 2026-12-15 the same prompt, minus its PATH line, ran on the Gemini route (Gemini 4
-Neon through agy). Two throwaway adapters served it, both copies of the live unit except
-for PATH; each arm had three runs, set before the first one ran.
+Neon through agy). Two throwaway adapters served it, started from the live unit's
+environment with their own port, state and log folders, lower process and queue limits and a
+shorter stop timeout; only the stand-ins arm put `bin/accounts` first on PATH. Each arm had
+three runs, set before the first one ran.
 
 | Arm | Found the email | Profiles queried | gws calls | Seconds |
 | --- | --- | --- | --- | --- |
@@ -153,6 +155,10 @@ for PATH; each arm had three runs, set before the first one ran.
 
 Every real-gws answer guessed that a separate team inbox might exist, and still said "no":
 nothing on the host told it how to reach one. Every gws call in all six runs was a read.
+Each real-gws run ended with a finished answer at about 300 s. Neither the test harness
+(20-minute timeout), the adapter (it yields at 22 minutes) nor agy (no headless time limit)
+stops a turn there, and the cause was not found, so that arm's call counts and times may
+be bounded by something unmeasured.
 
 ## Limits
 
