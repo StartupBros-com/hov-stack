@@ -231,16 +231,18 @@
       "marketplace": { "name": "claude-plugins-official", "github": "anthropics/claude-plugins-official" }
     },
     {
-      "name": "cass",
+      "name": "hov-search",
       "kind": "tool",
       "group": "tuning",
-      "publisher": "Jeffrey Emanuel",
-      "what": "searches everything you and Claude said in past sessions",
-      "bin": "cass",
+      "publisher": "hov-stack",
+      "what": "searches everything you and your coding agents said in past sessions",
+      "bin": "hov-search",
+      "checkoutScript": "scripts/install-hov-search.sh",
       "install": {
-        "darwin-arm64": "bash \"<skill-dir>/scripts/install-release.sh\" cass",
-        "linux-x86_64": "bash \"<skill-dir>/scripts/install-release.sh\" cass",
-        "linux-aarch64": "bash \"<skill-dir>/scripts/install-release.sh\" cass"
+        "darwin-arm64": "bash \"<config-dir>/scripts/install-hov-search.sh\"",
+        "darwin-x86_64": "bash \"<config-dir>/scripts/install-hov-search.sh\"",
+        "linux-x86_64": "bash \"<config-dir>/scripts/install-hov-search.sh\"",
+        "linux-aarch64": "bash \"<config-dir>/scripts/install-hov-search.sh\""
       }
     },
     {

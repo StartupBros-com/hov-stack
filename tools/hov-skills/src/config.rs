@@ -78,6 +78,10 @@ pub struct ManifestFile {
     pub jsm_db: Option<String>,
     #[serde(default)]
     pub plugins_cache: Option<String>,
+    /// Unmanaged top-level skill directories explicitly owned by external tool installers
+    /// (e.g. `sbh` written by `sbh`'s own installer), excluded from `unmanaged_orphans`.
+    #[serde(default)]
+    pub unmanaged_allow: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

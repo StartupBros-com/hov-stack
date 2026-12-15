@@ -2953,9 +2953,9 @@ if command -v hov-skills >/dev/null 2>&1; then
   _hsk_runner=${_nat_repo:+$_nat_repo/scripts/hov-skills-run.sh}
   if [ -n "$_hsk_runner" ] && [ -x "$_hsk_runner" ] && [ -d "${HOV_SKILLS_JSM_UPSTREAM:-$HOME/.local/share/jsm-upstream/skills}" ]; then
     _hsk_doc_rc=0
-    _hsk_doc_out=$(HOV_STACK_REPO="$_nat_repo" "$_hsk_runner" doctor --fail-on unredirected-markdown,stale-overlays,version-lag,plugin-collisions 2>&1) || _hsk_doc_rc=$?
+    _hsk_doc_out=$(HOV_STACK_REPO="$_nat_repo" "$_hsk_runner" doctor --fail-on all 2>&1) || _hsk_doc_rc=$?
     if [ "$_hsk_doc_rc" -eq 0 ]; then
-      ok "hov-skills healthy (immutable upstream active; 0 unredirected markdown, 0 stale overlays, 0 version lag, 0 plugin collisions)"
+      ok "hov-skills healthy (immutable upstream active; 0 findings across all doctor categories)"
     else
       _hsk_first=$(printf '%s\n' "$_hsk_doc_out" | grep -m1 'gate failed' || printf '%s\n' "$_hsk_doc_out" | head -n1)
       warn "hov-skills doctor failed: ${_hsk_first}"
