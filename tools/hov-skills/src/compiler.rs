@@ -694,25 +694,46 @@ fn compile_target(
 
         apply_overlays_for_skill(name, overlay_dirs, &mut files, stats)?;
 
-        let md_targets: Vec<PathBuf> = files
+        // For SKILL.md, scan all non-subagent markdown files in the skill (SKILL.md,
+        // AGENTS.md, references/*.md) so redirects cover linked docs and companion
+        // instructions too; subagents/*.md each stay tightly scoped to their own file.
+        let mut skill_md_corpus = String::new();
+        for (rel, (bytes, _mode)) in &files {
+            let s = rel.to_string_lossy();
+            if s.ends_with(".md") && !s.starts_with("subagents/") {
+                skill_md_corpus.push_str(&String::from_utf8_lossy(bytes));
+                skill_md_corpus.push('\n');
+            }
+        }
+        if let Some((bytes, _mode)) = files.get_mut(Path::new("SKILL.md")) {
+            let text = String::from_utf8_lossy(bytes).to_string();
+            if !text.contains("<!-- hov-skills:local-tooling -->")
+                && !text.contains("**Local tooling on this machine")
+            {
+                if let Some(note) =
+                    synthesize_scoped_note(&skill_md_corpus, absent_tools, &target.flavor)
+                {
+                    *bytes = insert_after_frontmatter(&text, &note).into_bytes();
+                    stats.skill_mds_localized += 1;
+                }
+            }
+        }
+
+        let subagent_targets: Vec<PathBuf> = files
             .keys()
             .filter(|rel| {
                 let s = rel.to_string_lossy();
-                s == "SKILL.md" || (s.starts_with("subagents/") && s.ends_with(".md"))
+                s.starts_with("subagents/") && s.ends_with(".md")
             })
             .cloned()
             .collect();
 
-        for rel in md_targets {
+        for rel in subagent_targets {
             if let Some((bytes, _mode)) = files.get_mut(&rel) {
                 let text = String::from_utf8_lossy(bytes).to_string();
                 if let Some(note) = synthesize_scoped_note(&text, absent_tools, &target.flavor) {
                     *bytes = insert_after_frontmatter(&text, &note).into_bytes();
-                    if rel == Path::new("SKILL.md") {
-                        stats.skill_mds_localized += 1;
-                    } else {
-                        stats.subagents_localized += 1;
-                    }
+                    stats.subagents_localized += 1;
                 }
             }
         }
