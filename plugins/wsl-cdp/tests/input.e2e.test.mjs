@@ -276,8 +276,8 @@ test("refused: a checkbox, a read-only field, a covered or hidden button, no tab
 
 // hov-stack#1387 in a real browser: with no tab id, a session's call stays in
 // its own tab after another session opens a newer one; a session with no tab
-// of its own is refused; a shell with no session identity gets the tab the
-// browser lists first, as before, and is told which.
+// of its own is refused; and so is a shell with no session identity
+// (hov-stack#1432), before its script reaches any tab.
 test("no tab id: a session's call stays in its own tab when another session opens a newer one", { skip }, async () => {
   const as = (owner, ...args) => {
     const e = { ...env };
@@ -305,11 +305,11 @@ test("no tab id: a session's call stays in its own tab when another session open
     const none = as("input-e2e-none", "text");
     assert.strictEqual(none.code, 2, none.out + none.err);
     assert.match(none.err, /no tab id given, and this session has no tab of its own open/);
-    const anon = as(null, "eval", "document.title");
-    assert.strictEqual(anon.code, 0, anon.err);
-    const named = /the tab the browser lists first \(([A-F0-9]{32})\)/.exec(anon.err);
-    assert.ok(named, `a shell with no session is warned: ${anon.err}`);
-    assert.strictEqual(anon.out.trim(), titleIn("input-e2e", named[1]), "and its call went to the tab the warning names");
+    const anon = as(null, "eval", "document.title = 'touched'");
+    assert.strictEqual(anon.code, 2, anon.out + anon.err);
+    assert.match(anon.err, /no tab id given, and this caller has no session identity to find a tab of its own by/);
+    assert.strictEqual(titleIn("input-e2e", mine), '"mark-a"', "the script ran in no tab");
+    assert.strictEqual(titleIn("input-e2e-other", theirs), '"mark-b"', "the script ran in no tab");
   } finally {
     as("input-e2e", "close", mine);
     as("input-e2e-other", "close", theirs);

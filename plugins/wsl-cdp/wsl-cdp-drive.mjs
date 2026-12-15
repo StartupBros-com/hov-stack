@@ -425,17 +425,18 @@ function requireTab(tabId, usage) {
 // A caller with a session identity gets its own newest tab (tabs.pickDefault),
 // and a usage error when it has none open, so it never lands in another
 // session's tab or a person's. A caller without one (a person at a terminal, a
-// timer, another agent's shell) cannot own a tab: it keeps the old default,
-// the tab the browser lists first, and is warned when that is one of several.
+// timer, another agent's shell) owns no tab, so there is nothing safe to pick:
+// the tab the browser lists first is whichever was last opened or brought to
+// the front. It gets a usage error before the driver asks the browser for
+// anything (the CLI's bridge check asks only for its version), as
+// click, type and key do and as chrome-devtools-mcp does for a page tool with
+// no pageId (hov-stack#1432).
 async function defaultTab(tabId, verb) {
   if (tabId) return tabId;
-  const pages = (await getJson("/json/list")).filter((x) => x.type === "page");
   if (!ME) {
-    if (pages.length > 1) {
-      console.error(`wsl-cdp: no tab id given, so ${verb} uses the tab the browser lists first (${pages[0].id}), the last one opened or brought to the front, which may be another session's or a person's; name a tab id (list them: wsl-cdp tabs)`);
-    }
-    return pages.length ? pages[0].id : undefined;
+    throw new UsageError(`${verb}: no tab id given, and this caller has no session identity to find a tab of its own by; name the tab id wsl-cdp open printed (list tabs: wsl-cdp tabs), or set WSL_CDP_OWNER to a name only this caller uses`);
   }
+  const pages = (await getJson("/json/list")).filter((x) => x.type === "page");
   const pick = tabs.pickDefault({ recs: book(() => STORE.load()) || new Map(), pages, owner: ME.owner });
   if (!pick) {
     throw new UsageError(`${verb}: no tab id given, and this session has no tab of its own open; open one with wsl-cdp open URL, or name a tab id (list them: wsl-cdp tabs)`);
