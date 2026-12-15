@@ -154,6 +154,7 @@ fn compile_multi_source_tiers_subagents_ownership_and_check_roundtrip() {
 
     // 4. skills-cli lockfile-filtered source (gamma included, ghost excluded!)
     write(&up_cli.join("gamma/SKILL.md"), "---\nname: gamma\n---\nClean skill.\n");
+    write(&up_cli.join("gamma/AGENTS.md"), "Run br create for tracking.\n");
     write(&up_cli.join("ghost/SKILL.md"), "---\nname: ghost\n---\nOrphan.\n");
     let lockfile = tmp.path().join("skill-lock.json");
     write(&lockfile, r#"{"skills":{"gamma":{"source":"example/skills"}}}"#);
@@ -247,10 +248,12 @@ count = 1
     assert!(beta_md.contains("Line4-overlay-edit"));
     assert!(out_a.join("beta/extra.txt").is_file());
 
-    // Retired & non-lockfile skills must NOT appear
+    // Retired & non-lockfile skills must NOT appear; gamma/SKILL.md picks up redirect from gamma/AGENTS.md
     assert!(!out_a.join("ubs").exists());
     assert!(!out_a.join("ghost").exists());
-    assert!(out_a.join("gamma/SKILL.md").is_file());
+    let gamma_md = fs::read_to_string(out_a.join("gamma/SKILL.md")).unwrap();
+    assert!(gamma_md.contains("> **Local tooling on this machine.**"));
+    assert!(gamma_md.contains("Work tracking (`br`/`bv`)"));
     assert!(!out_b.join("gamma").exists());
 
     // Unmanaged local skill untouched
