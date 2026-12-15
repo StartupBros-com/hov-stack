@@ -12,6 +12,14 @@ REPO=${HOV_STACK_REPO:-$(cd "$(dirname "$SELF")/.." && pwd)}
 HOV_SKILLS_BIN=${HOV_SKILLS_BIN:-$HOME/.local/bin/hov-skills}
 HOST_CONFIG_DIR=${HOV_SKILLS_HOST_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/hov-stack}
 
+# Ensure ~/.local/bin is visible to `hov-skills` capability probing even under
+# systemd user units whose default PATH omits it (appended so caller/test PATH
+# overrides still win).
+case ":${PATH:-}:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) export PATH="${PATH:+$PATH:}$HOME/.local/bin" ;;
+esac
+
 if [ ! -x "$HOV_SKILLS_BIN" ]; then
   echo "hov-skills-run: binary not found or not executable at $HOV_SKILLS_BIN" >&2
   exit 127

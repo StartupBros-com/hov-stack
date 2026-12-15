@@ -1531,6 +1531,12 @@ has 'skills timeout is explicit' "$out" '!! activation: skills apply failed (rc=
 out=$(SKILLS_APPLY_OUT="$(printf 'DRIFT: claude x/SKILL.md was edited after skills-localize wrote it - left alone\nconflict (codex): x/SKILL.md - upstream changed it; kept our side\nskills-localize: done')" runordinary)
 has 'skills drift left after apply is explicit' "$out" \
   "!! activation: skills applied, but 2 problem line(s) remain (first: DRIFT: claude x/SKILL.md was edited after skills-localize wrote it - left alone); $WT_DONE_SKILLS_LOCALIZE --dry-run shows them"
+out=$(SKILLS_APPLY_OUT="$(printf 'hov-skills compile (84.2ms): targets=3 compiled=2 unchanged=180 symlinked=0 removed=0 retired_skipped=0 skill_mds_localized=0 subagents_localized=0 tier1=0 tier2=0 tier3=0 (fast=0 merged=0 conflicts=0)\ndeployed codex fork: z\nskills-localize: done')" runordinary)
+has 'skills apply reports hov-skills compiled/unchanged counts' "$out" \
+  'activation: skills applied (hov-skills: 2 compiled, 180 unchanged, 1 fork(s) synced)'
+out=$(SKILLS_APPLY_OUT="$(printf '  MERGE CONFLICT (kept ours): claude foo/SKILL.md\n  COLLISION: target claude: unowned bar\nskills-localize: done')" runordinary)
+has 'skills apply surfaces indented hov-skills conflict and collision lines' "$out" \
+  '!! activation: skills applied, but 2 problem line(s) remain'
 : >"$SKILLS_CALLS"
 out=$(SKILLS_SOURCES_RC=1 runordinary); rc=$?
 chk 'skills sources failure keeps the closeout successful' 0 "$rc"

@@ -1,5 +1,6 @@
 use hov_skills::compiler::{
-    compile_all, insert_after_frontmatter, split_frontmatter, synthesize_scoped_note,
+    apply_scoped_note, compile_all, insert_after_frontmatter, split_frontmatter,
+    synthesize_scoped_note,
 };
 use hov_skills::config::{load_retired_skills, load_tooling_map, ManifestFile, SourceSpec, TargetSpec};
 use hov_skills::doctor::run_doctor;
@@ -267,13 +268,18 @@ count = 1
     assert!(chk.drifted.is_empty());
     assert_eq!(chk.skills_unchanged, 5);
 
-    // Out-of-band edit in target detected by check mode!
+    // Out-of-band edit in target detected by check mode AND by doctor (since
+    // gamma/AGENTS.md still mentions br create while gamma/SKILL.md lost its note).
     write(&out_a.join("gamma/SKILL.md"), "tampered");
     let chk2 = compile_all(&manifest, &tools, &retired, true, false).unwrap();
     assert_eq!(chk2.drifted.len(), 1);
     assert!(chk2.drifted[0].contains("gamma"));
+    let doc_tampered = run_doctor(&manifest, &tools, &retired).unwrap();
+    assert_eq!(doc_tampered.unredirected_markdown.len(), 1);
+    assert_eq!(doc_tampered.unredirected_markdown[0].location, "primary:gamma/AGENTS.md");
 
-    // Doctor reports 0 unredirected markdown, 1 unmanaged orphan (my-local)
+    // Recompile restores gamma/SKILL.md; doctor now reports 0 unredirected markdown.
+    let _ = compile_all(&manifest, &tools, &retired, false, false).unwrap();
     let doc = run_doctor(&manifest, &tools, &retired).unwrap();
     assert!(doc.unredirected_markdown.is_empty());
     assert_eq!(doc.unmanaged_orphans.len(), 1);
@@ -486,4 +492,193 @@ fn repo_token_expansion_and_replaced_by_retired_parsing() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("skipped retired skill 'old-tool'"));
     assert!(err.contains("skipped retired skill 'plugin-skill'"));
+}
+
+#[test]
+fn partial_note_merges_missing_bullets_idempotently() {
+    let tmp = TempDir::new("partial-note");
+    let map_path = default_map(tmp.path());
+    let tools = load_tooling_map(&[map_path]).unwrap();
+    let absent: Vec<_> = tools.iter().filter(|t| !t.present).collect();
+
+    // Existing single-line note only covers beads, but body also runs ubs.
+    let doc = "---\nname: combo\n---\n\n> **Local tooling on this machine.** Work tracking (`br`/`bv`): use `gh issue`.\n\nRun br create and ubs.\n";
+    let updated = apply_scoped_note(doc, doc, &absent, "claude").unwrap();
+    assert!(updated.contains("> **Local tooling on this machine.**\n> - Work tracking (`br`/`bv`)"));
+    assert!(updated.contains("> - Static analysis (`ubs`): use native linters."));
+    // Re-running is a no-op (idempotent).
+    assert!(apply_scoped_note(&updated, &updated, &absent, "claude").is_none());
+}
+
+#[test]
+fn host_overlay_overrides_repo_tier3_and_conflicts_persist_and_doctor_scans_refs() {
+    let tmp = TempDir::new("precedence");
+    let up = tmp.path().join("up");
+    let repo_ov = tmp.path().join("repo-ov");
+    let host_ov = tmp.path().join("host-ov");
+    let out = tmp.path().join("out");
+    let state = tmp.path().join("state");
+
+    write(&up.join("demo/SKILL.md"), "---\nname: demo\n---\n# Demo\n");
+    write(&up.join("demo/extra.txt"), "upstream\n");
+    write(&repo_ov.join("demo/extra.txt"), "from-repo\n");
+    write(&host_ov.join("demo/extra.txt"), "from-host\n");
+
+    // Conflict fixture: upstream and host both change line 1 differently from .base
+    write(&up.join("conf/SKILL.md"), "upstream-line\n");
+    write(&host_ov.join("conf/.base/SKILL.md"), "base-line\n");
+    write(&host_ov.join("conf/SKILL.md"), "host-line\n");
+
+    // Claude built-in synced dir must not be reported as an unmanaged orphan
+    write(&out.join("synced/.bucket-abc"), "");
+    write(&out.join("synced/abc/docs/SKILL.md"), "cloud synced");
+
+    let map_path = default_map(tmp.path());
+    let tools = load_tooling_map(&[map_path]).unwrap();
+    let retired = load_retired_skills(&[], &tools).unwrap();
+
+    let manifest = ManifestFile {
+        sources: vec![SourceSpec {
+            name: "s".into(),
+            dir: up.display().to_string(),
+            mode: "compile".into(),
+            lockfile: None,
+        }],
+        targets: vec![TargetSpec {
+            name: "claude".into(),
+            dir: out.display().to_string(),
+            flavor: "claude".into(),
+            sources: vec!["s".into()],
+            only: vec![],
+        }],
+        overlay_dirs: vec![repo_ov.display().to_string(), host_ov.display().to_string()],
+        retired_files: vec![],
+        state_dir: Some(state.display().to_string()),
+        jsm_db: None,
+        plugins_cache: None,
+    };
+
+    let stats = compile_all(&manifest, &tools, &retired, false, false).unwrap();
+    assert_eq!(fs::read_to_string(out.join("demo/extra.txt")).unwrap(), "from-host\n");
+    assert_eq!(stats.tier3_conflicts, vec!["claude conf/SKILL.md"]);
+    let conflicts_file = fs::read_to_string(state.join("conflicts")).unwrap();
+    assert!(conflicts_file.contains("claude conf/SKILL.md"));
+
+    // Built-in synced dir is ignored by unmanaged_orphans
+    let doc = run_doctor(&manifest, &tools, &retired).unwrap();
+    assert!(doc.unmanaged_orphans.is_empty(), "got {:?}", doc.unmanaged_orphans);
+
+    // Plant an unredirected reference inside references/GUIDE.md directly in output;
+    // doctor must catch it now that doctor scans all non-subagent *.md files.
+    write(&out.join("demo/references/GUIDE.md"), "Run ubs --ci . before commit.\n");
+    let doc2 = run_doctor(&manifest, &tools, &retired).unwrap();
+    assert_eq!(doc2.unredirected_markdown.len(), 1);
+    assert_eq!(doc2.unredirected_markdown[0].location, "claude:demo/references/GUIDE.md");
+    assert_eq!(doc2.unredirected_markdown[0].tool_id, "ubs");
+
+    // Clearing the conflict removes <state>/conflicts on next compile
+    write(&up.join("conf/SKILL.md"), "base-line\n");
+    let stats2 = compile_all(&manifest, &tools, &retired, false, false).unwrap();
+    assert!(stats2.tier3_conflicts.is_empty());
+    assert!(!state.join("conflicts").exists());
+}
+
+#[test]
+fn jsm_wrap_blocks_install_all_versioned_retired_and_honors_allow_env() {
+    let bin = env!("CARGO_BIN_EXE_hov-skills");
+    let tmp = TempDir::new("jsm-wrap-hardening");
+    let map_path = default_map(tmp.path());
+    let man_path = tmp.path().join("manifest.toml");
+    write(
+        &man_path,
+        &format!("state_dir = \"{}\"\n", tmp.path().join("state").display()),
+    );
+
+    // 1. install-all blocked by default (exit 2)
+    let out = Command::new(bin)
+        .args([
+            "--manifest",
+            &man_path.display().to_string(),
+            "--tooling-map",
+            &map_path.display().to_string(),
+            "jsm-wrap",
+            "--dry-run",
+            "--",
+            "install-all",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("blocked `jsm install-all`"));
+
+    // 2. install cass@3 strips version suffix when matching retired list
+    let out2 = Command::new(bin)
+        .args([
+            "--manifest",
+            &man_path.display().to_string(),
+            "--tooling-map",
+            &map_path.display().to_string(),
+            "jsm-wrap",
+            "--dry-run",
+            "--",
+            "install",
+            "cass@3",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    assert!(String::from_utf8_lossy(&out2.stdout).trim().is_empty());
+    assert!(String::from_utf8_lossy(&out2.stderr).contains("skipped retired skill 'cass@3'"));
+
+    // 3. HOV_SKILLS_ALLOW_RETIRED=1 allows retired install (for jsm-fork-vendor.sh)
+    let out3 = Command::new(bin)
+        .env("HOV_SKILLS_ALLOW_RETIRED", "1")
+        .args([
+            "--manifest",
+            &man_path.display().to_string(),
+            "--tooling-map",
+            &map_path.display().to_string(),
+            "jsm-wrap",
+            "--dry-run",
+            "--",
+            "install",
+            "cass",
+            "--version",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert!(out3.status.success());
+    assert!(String::from_utf8_lossy(&out3.stdout).contains("install cass --version 3"));
+}
+
+#[test]
+fn cli_bare_subcommand_auto_resolves_manifest_and_tooling_map() {
+    let bin = env!("CARGO_BIN_EXE_hov-skills");
+    let tmp = TempDir::new("auto-resolve");
+    let fake_repo = tmp.path().join("repo");
+    let host_dir = tmp.path().join("host-cfg");
+    write(
+        &fake_repo.join("tools/hov-skills/tooling-map.toml"),
+        &fs::read_to_string(default_map(tmp.path())).unwrap(),
+    );
+    write(
+        &host_dir.join("skills-manifest.toml"),
+        &format!("state_dir = \"{}\"\n", tmp.path().join("state").display()),
+    );
+
+    let out = Command::new(bin)
+        .env("HOV_STACK_REPO", &fake_repo)
+        .env("HOV_SKILLS_HOST_DIR", &host_dir)
+        .args(["probe", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "bare `hov-skills probe --json` failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"beads\""));
+    assert!(stdout.contains("\"ubs\""));
 }

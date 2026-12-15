@@ -84,6 +84,61 @@ else
   bad "update-skills immutable-upstream flow unexpected: $(cat "$CALL_LOG")"
 fi
 
+# 4b. update-skills.sh bypasses mise/shims/npx so redirecting HOME never trips mise trust.
+MISE_SHIMS="$TMP/mise/shims"
+REAL_NODE_BIN="$TMP/real-node/bin"
+mkdir -p "$MISE_SHIMS" "$REAL_NODE_BIN" "$TMP/mise-bin"
+cat >"$MISE_SHIMS/npx" <<'EOF'
+#!/usr/bin/env bash
+echo "mise ERROR Config files are not trusted" >&2
+exit 1
+EOF
+chmod +x "$MISE_SHIMS/npx"
+cat >"$TMP/mise-bin/mise" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = "which" ] && [ "\$2" = "node" ]; then
+  echo "$REAL_NODE_BIN/node"
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "$TMP/mise-bin/mise"
+: >"$REAL_NODE_BIN/node"
+chmod +x "$REAL_NODE_BIN/node"
+CALL_LOG2="$TMP/update-skills-mise.calls"
+: >"$CALL_LOG2"
+cat >"$REAL_NODE_BIN/npx" <<EOF
+#!/usr/bin/env bash
+echo "REAL_NPX HOME=\$HOME ARGS=\$*" >> "$CALL_LOG2"
+EOF
+chmod +x "$REAL_NODE_BIN/npx"
+
+mkdir -p "$TMP/fake-home/.local/bin"
+HOME="$TMP/fake-home" PATH="$MISE_SHIMS:$TMP/mise-bin:/usr/bin:/bin" \
+  HOV_SKILLS_CLI_UPSTREAM="$UP_CLI" \
+  HOV_SKILLS_BIN="$FAKE_HS2" \
+  HOV_SKILLS_HOST_DIR="$TMP/no-host" \
+  bash "$REPO/scripts/update-skills.sh"
+if grep -qF "REAL_NPX HOME=$UP_CLI ARGS=-y skills@latest update -g" "$CALL_LOG2"; then
+  ok
+else
+  bad "update-skills failed to bypass mise/shims/npx: $(cat "$CALL_LOG2")"
+fi
+
+# 4c. hov-skills-run.sh appends $HOME/.local/bin to PATH for systemd runs.
+FAKE_HS_PATH="$TMP/fake-hs-path"
+cat >"$FAKE_HS_PATH" <<'EOF'
+#!/usr/bin/env bash
+echo "PATH=$PATH"
+EOF
+chmod +x "$FAKE_HS_PATH"
+out_path=$(HOME="$TMP/fake-home" PATH="/usr/bin:/bin" HOV_SKILLS_BIN="$FAKE_HS_PATH" HOV_SKILLS_HOST_DIR="$TMP/no-host" \
+  bash "$REPO/scripts/hov-skills-run.sh" probe 2>&1)
+case "$out_path" in
+  *":$TMP/fake-home/.local/bin"*) ok ;;
+  *) bad "hov-skills-run.sh did not append \$HOME/.local/bin to PATH: $out_path" ;;
+esac
+
 # 5. Run Rust unit + integration tests when a configured cargo toolchain is available.
 CARGO_BIN=""
 if command -v cargo >/dev/null 2>&1; then

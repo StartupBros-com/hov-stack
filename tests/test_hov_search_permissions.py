@@ -70,5 +70,37 @@ class HovSearchPermissionTests(unittest.TestCase):
                 self.assertEqual(decide(cmd, self.permissions), "prompt")
 
 
+class HovSkillsPermissionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.permissions = json.loads(SETTINGS.read_text(encoding="utf-8"))["permissions"]
+
+    def test_readonly_subcommands_are_allowed(self) -> None:
+        allowed = [
+            "hov-skills probe",
+            "hov-skills probe --json",
+            "hov-skills check",
+            "hov-skills check --json",
+            "hov-skills doctor --json",
+            "hov-skills doctor --fail-on unredirected-markdown,stale-overlays,version-lag",
+            "hov-skills --version",
+            "hov-skills --help",
+        ]
+        for cmd in allowed:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(decide(cmd, self.permissions), "allow")
+
+    def test_mutating_subcommands_are_not_allowed(self) -> None:
+        must_prompt = [
+            "hov-skills",
+            "hov-skills compile",
+            "hov-skills compile --adopt",
+            "hov-skills jsm-wrap -- install rg-optimized",
+        ]
+        for cmd in must_prompt:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(decide(cmd, self.permissions), "prompt")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

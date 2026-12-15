@@ -72,9 +72,27 @@ fn is_caveat_or_ignored(line: &str) -> bool {
         || lower.contains("lost capability")
 }
 
+fn is_dual_engine_cass_fallback(text: &str) -> bool {
+    text.contains("hov-search") && text.contains("command -v cass")
+}
+
+fn is_claude_synced_dir(name: &str, dir: &Path) -> bool {
+    if name != "synced" || !dir.is_dir() {
+        return false;
+    }
+    fs::read_dir(dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".bucket-"))
+        })
+        .unwrap_or(false)
+}
+
 fn scan_markdown_unredirected(
     root: &Path,
     label: &str,
+    flavor: &str,
     ledger: &OwnedLedger,
     absent_tools: &[&CompiledTool],
     out: &mut Vec<Finding>,
@@ -98,28 +116,81 @@ fn scan_markdown_unredirected(
         if !ledger.skills.is_empty() && !ledger.skills.contains_key(&name) {
             continue;
         }
-        let mut md_paths = vec![skill_dir.join("SKILL.md")];
-        let sub_dir = skill_dir.join("subagents");
-        if sub_dir.is_dir() {
-            if let Ok(srd) = fs::read_dir(&sub_dir) {
-                let mut sub_entries: Vec<_> = srd.flatten().collect();
-                sub_entries.sort_by_key(|e| e.file_name());
-                for se in sub_entries {
-                    if se.path().extension().and_then(|s| s.to_str()) == Some("md") {
-                        md_paths.push(se.path());
+
+        // 1. Audit SKILL.md against all non-subagent *.md files in the skill (matching compiler.rs).
+        let mut all_files = Vec::new();
+        walk_files(&skill_dir, &mut all_files);
+        let mut non_sub_md = Vec::new();
+        let mut sub_md = Vec::new();
+        for f in all_files {
+            if f.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            let rel = f.strip_prefix(&skill_dir).unwrap();
+            let rel_s = rel.to_string_lossy();
+            if rel_s.starts_with("subagents/") {
+                sub_md.push(f);
+            } else {
+                non_sub_md.push(f);
+            }
+        }
+
+        let skill_md_path = skill_dir.join("SKILL.md");
+        if let Ok(skill_text) = fs::read_to_string(&skill_md_path) {
+            let has_note = skill_text.contains("**Local tooling on this machine")
+                || skill_text.contains("<!-- hov-skills:local-tooling -->");
+            let mut corpus_docs: Vec<(String, String)> = Vec::new();
+            for mf in &non_sub_md {
+                if let Ok(t) = fs::read_to_string(mf) {
+                    let rel = mf.strip_prefix(&skill_dir).unwrap().display().to_string();
+                    corpus_docs.push((rel, t));
+                }
+            }
+            for tool in absent_tools {
+                let first_match = corpus_docs.iter().find_map(|(rel, t)| {
+                    if tool.matcher.is_match(t) {
+                        let sample: String = t
+                            .lines()
+                            .find(|l| tool.matcher.is_match(l))
+                            .unwrap_or("")
+                            .trim()
+                            .chars()
+                            .take(90)
+                            .collect();
+                        Some((rel.clone(), sample))
+                    } else {
+                        None
                     }
+                });
+                let Some((matched_rel, sample)) = first_match else {
+                    continue;
+                };
+                let covered = has_note && {
+                    let redir = tool.redirect_for(flavor);
+                    let key = redir.split(':').next().unwrap_or("").trim();
+                    !key.is_empty() && skill_text.contains(key)
+                };
+                if !covered {
+                    out.push(Finding {
+                        location: format!("{label}:{name}/{matched_rel}"),
+                        tool_id: tool.id.clone(),
+                        sample,
+                    });
                 }
             }
         }
-        for md in md_paths {
+
+        // 2. Audit each subagents/*.md tightly against itself.
+        for md in sub_md {
             let Ok(text) = fs::read_to_string(&md) else {
                 continue;
             };
-            let has_note = text.contains("**Local tooling on this machine");
+            let has_note = text.contains("**Local tooling on this machine")
+                || text.contains("<!-- hov-skills:local-tooling -->");
             for tool in absent_tools {
                 if tool.matcher.is_match(&text) {
                     let covered = has_note && {
-                        let redir = tool.redirect_for("claude");
+                        let redir = tool.redirect_for(flavor);
                         let key = redir.split(':').next().unwrap_or("").trim();
                         !key.is_empty() && text.contains(key)
                     };
@@ -202,6 +273,7 @@ pub fn run_doctor(
         scan_markdown_unredirected(
             &tdir,
             &target.name,
+            &target.flavor,
             &ledger,
             &absent_tools,
             &mut report.unredirected_markdown,
@@ -216,6 +288,9 @@ pub fn run_doctor(
                     continue;
                 }
                 let p = entry.path();
+                if is_claude_synced_dir(&name, &p) {
+                    continue;
+                }
                 target_skill_names.insert(name.clone());
                 if !ledger.skills.contains_key(&name) {
                     let kind = if p.is_symlink() {
@@ -260,7 +335,7 @@ pub fn run_doctor(
                                 let Some(ref sre) = tool.script_matcher else {
                                     continue;
                                 };
-                                if tool.id == "cass" && text.contains("hov-search") {
+                                if tool.id == "cass" && is_dual_engine_cass_fallback(&text) {
                                     continue;
                                 }
                                 if let Some(line) = text.lines().find(|l| {
@@ -323,7 +398,7 @@ pub fn run_doctor(
                 let Some(ref sre) = tool.script_matcher else {
                     continue;
                 };
-                if tool.id == "cass" && scan_text.contains("hov-search") {
+                if tool.id == "cass" && is_dual_engine_cass_fallback(&scan_text) {
                     continue;
                 }
                 if let Some(line) = scan_text.lines().find(|l| {

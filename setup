@@ -2567,6 +2567,14 @@ if [ "$update" = 1 ]; then
   fi
 fi
 
+# Keep the jsm policy shim linked whenever both hov-skills and jsm are installed.
+if [ -x "$HOME/.local/bin/hov-skills" ] && [ -x "$HOME/.local/bin/jsm" ] && [ -x "$HOV_STACK/scripts/jsm-policy-wrap.sh" ]; then
+  _hsk_shim_dir="${XDG_DATA_HOME:-$HOME/.local/share}/hov-stack/shims"
+  mkdir -p "$_hsk_shim_dir"
+  ln -sfn "$HOV_STACK/scripts/jsm-policy-wrap.sh" "$_hsk_shim_dir/jsm"
+  unset _hsk_shim_dir
+fi
+
 instructions_row
 agy_row run
 omp_row run
