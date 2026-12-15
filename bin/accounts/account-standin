@@ -1,13 +1,15 @@
 #!/bin/sh
-# gws, gcloud and aws stand-in for Claude Code tool shells (harness/multi-account-standins.md).
-# standin.py does the work; without an interpreter, run the real tool from the rest of PATH.
+# gws, gcloud and aws stand-in for agent tool shells (harness/multi-account-standins.md): Claude Code's,
+# through claude-env.sh, and agy's on the Gemini route, through the adapter unit's PATH.
+# standin.py does the work. HOV_ACCOUNT_STANDINS=off, or no interpreter, runs the real tool from the
+# rest of PATH; the switch is read here because PATH can carry this directory without claude-env.sh.
 tool=${0##*/}
 dir=${0%/*}
 case $tool in
   gws|gcloud|aws) ;;
   *) printf 'account stand-in: %s is not gws, gcloud or aws\n' "$tool" >&2; exit 127 ;;
 esac
-if [ -x /usr/bin/python3 ] && [ -r "$dir/standin.py" ]; then
+if [ "${HOV_ACCOUNT_STANDINS-}" != off ] && [ -x /usr/bin/python3 ] && [ -r "$dir/standin.py" ]; then
   exec /usr/bin/python3 -IB "$dir/standin.py" "$tool" "$@"
 fi
 rest=
@@ -18,5 +20,7 @@ for entry in ${PATH-}; do
   rest=${rest:+$rest:}$entry
 done
 IFS=$old_ifs
-printf '%s: account hints unavailable (no /usr/bin/python3 or standin.py); running the real %s\n' "$tool" "$tool" >&2
+if [ "${HOV_ACCOUNT_STANDINS-}" != off ]; then
+  printf '%s: account hints unavailable (no /usr/bin/python3 or standin.py); running the real %s\n' "$tool" "$tool" >&2
+fi
 PATH=$rest exec "$tool" "$@"
