@@ -1378,9 +1378,32 @@ pg_delivery_condition_dir() { printf '%s\n' "${PRO_GATE_DELIVERY_CONDITION_DIR:-
 # An unknown build stops the next fresh review as delivery-state-unavailable, so the read gets a
 # limit a busy host can meet and says on stderr why it gave up (#735): Oracle 0.20.0-sb.5 took
 # about 7.4 s to print its version under a 5% CPU quota, which the old 5 s limit read as unknown.
+pg_provider() {
+  case "${PRO_GATE_PROVIDER:-chatgpt}" in
+    gemini|GEMINI|Gemini) printf 'gemini\n' ;;
+    *) printf 'chatgpt\n' ;;
+  esac
+}
+
+pg_gemini_cdp_bin() {
+  local self_dir
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  for c in "$self_dir/gemini-cdp.mjs" "$self_dir/../bin/gemini-cdp.mjs" "${PRO_GATE_HOME:-$HOME/.pro-review-daemon}/gemini-cdp.mjs"; do
+    [ -x "$c" ] && { printf '%s\n' "$c"; return 0; }
+  done
+  printf '%s/gemini-cdp.mjs\n' "${PRO_GATE_HOME:-$HOME/.pro-review-daemon}"
+}
+
 pg_oracle_identity() {
-  local oracle_bin="${PRO_GATE_ORACLE_BIN:-oracle}" timeout_bin="${PRO_GATE_TIMEOUT_BIN:-timeout}" v="" raw rc tries=0
+  local oracle_bin timeout_bin="${PRO_GATE_TIMEOUT_BIN:-timeout}" v="" raw rc tries=0
   local limit outcomes=""
+  if [ -n "${PRO_GATE_ORACLE_BIN:-}" ]; then
+    oracle_bin="$PRO_GATE_ORACLE_BIN"
+  elif [ "$(pg_provider)" = gemini ]; then
+    oracle_bin="$(pg_gemini_cdp_bin)"
+  else
+    oracle_bin="oracle"
+  fi
   if [[ "$oracle_bin" == */* ]]; then
     [ -x "$oracle_bin" ] || { pg_oracle_identity_unknown "$oracle_bin is not an executable file"; return 0; }
   else
@@ -2084,9 +2107,15 @@ pg_reservation_read_model() {
 # role-based, version-free fallback so no surface ever hardcodes a model version (R5). Override
 # the fallback wording with PRO_GATE_MODEL_ROLE_LABEL.
 pg_model_label() {
-  local m="${1:-}"
+  local m="${1:-}" fallback
   case "$m" in
-    ''|'(unavailable)') printf '%s\n' "${PRO_GATE_MODEL_ROLE_LABEL:-the frontier OpenAI Pro reasoning model (web-UI-only, via the oracle bridge)}" ;;
+    ''|'(unavailable)')
+      if [ "$(pg_provider)" = gemini ]; then
+        fallback="the frontier Gemini reasoning model (web-UI, via gemini-cdp)"
+      else
+        fallback="the frontier OpenAI Pro reasoning model (web-UI-only, via the oracle bridge)"
+      fi
+      printf '%s\n' "${PRO_GATE_MODEL_ROLE_LABEL:-$fallback}" ;;
     *) printf '%s\n' "$m" ;;
   esac
 }
@@ -2131,7 +2160,13 @@ pg_derive_model_warn() {
     printf '%s\n' "oracle's model-evidence line carries neither resolvedLabel= nor resolved=, so its format may have changed; showing role-based text"
     return 0
   fi
-  weak="${PRO_GATE_MODEL_WEAK_PATTERN:-mini|nano|instant}"
+  if [ -n "${PRO_GATE_MODEL_WEAK_PATTERN:-}" ]; then
+    weak="$PRO_GATE_MODEL_WEAK_PATTERN"
+  elif [ "$(pg_provider)" = gemini ]; then
+    weak='(^|[^[:alnum:]])(mini|nano|instant|flash-lite|hydrogen|auto|low)([^[:alnum:]]|$)'
+  else
+    weak='mini|nano|instant'
+  fi
   if [ -n "$m" ]; then
     grep -qiE "$weak" <<<"$m" 2>/dev/null \
       && printf "resolved model '%s' matches the weak-model denylist; not the top Pro tier\n" "$m"

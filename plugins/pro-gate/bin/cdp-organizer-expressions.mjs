@@ -74,6 +74,98 @@ export function readReviewText(document, marker) {
     }
     return { text, promptAt: 0, scope };
   }
+  const geminiTurns = [...document.querySelectorAll('user-query, model-response')];
+  let geminiPrompt = -1;
+  for (let i = 0; i < geminiTurns.length; i++) {
+    if (geminiTurns[i].tagName?.toLowerCase() === 'user-query' && exact(geminiTurns[i].innerText ?? '')) {
+      geminiPrompt = i;
+    }
+  }
+  if (geminiPrompt >= 0) {
+    const following = geminiTurns.slice(geminiPrompt + 1);
+    const GEMINI_SKIP = new Set([
+      'BUTTON', 'MAT-ICON', 'GEM-ICON', 'SVG', 'SCRIPT', 'STYLE',
+      'SOURCES-LIST', 'SOURCES-CAROUSEL-INLINE', 'SOURCE-INLINE-CHIP', 'SOURCE-FOOTNOTE',
+      'MODEL-RESPONSE-DISCLAIMERS', 'THINKING-OVERLAY',
+    ]);
+    const GEMINI_BLOCKS = new Set([
+      'P', 'DIV', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI',
+      'PRE', 'CODE-BLOCK', 'BLOCKQUOTE', 'TABLE', 'TR', 'HR',
+    ]);
+    const skipGemini = (el) => GEMINI_SKIP.has(el.tagName)
+      || (el.tagName === 'RESPONSE-ELEMENT' && el.classList?.contains?.('no-md'))
+      || Boolean(el.classList?.contains?.('hide-from-message-actions'));
+    const readGeminiDom = (node) => {
+      if (!node || !node.childNodes || !node.childNodes.length) return read(node);
+      const inline = (n, before = '', after = '') => {
+        if (!n) return '';
+        if (n.nodeType === 3) return n.nodeValue || '';
+        if (n.nodeType !== 1 || skipGemini(n)) return '';
+        if (n.tagName === 'BR') return '\n';
+        if (n.matches?.('blockquote, pre')) {
+          return (n.innerText ?? n.textContent ?? '').split('\n').map((l) => '> ' + l).join('\n');
+        }
+        if (n.matches?.('code') && !before.trim() && !after.trim()) {
+          const ct = n.innerText ?? n.textContent ?? '';
+          if (ct.split('\n').some((l) =>
+            /^[*_# \t-]*VERDICT[*_ \t]*:[*_ \t]*(ship|fix-first|needs-discussion)([^a-z0-9_-]|$)/i.test(l))) {
+            return ct.split('\n').map((l) => '> ' + l).join('\n');
+          }
+        }
+        const kids = [...(n.childNodes ?? [])];
+        let out = '';
+        for (let i = 0; i < kids.length; i++) {
+          const prevTxt = out.split('\n').at(-1) ?? '';
+          const nextTxt = kids.slice(i + 1).map((k) => (k.nodeType === 3 ? (k.nodeValue || '') : (skipGemini(k) ? '' : (k.textContent || '')))).join('').split('\n')[0] ?? '';
+          out += inline(kids[i], before + prevTxt, nextTxt + after);
+        }
+        return out;
+      };
+      const block = (n) => {
+        if (!n) return '';
+        if (n.nodeType === 3) return (n.nodeValue || '').trim();
+        if (n.nodeType !== 1 || skipGemini(n)) return '';
+        if (n.matches?.('blockquote, pre, code-block')) {
+          const pre = n.tagName === 'CODE-BLOCK' ? (n.querySelector?.('pre') ?? n) : n;
+          return (pre.innerText ?? pre.textContent ?? '').split('\n').map((l) => '> ' + l).join('\n');
+        }
+        const hasBlockChild = [...(n.children ?? [])].some((c) => !skipGemini(c) && GEMINI_BLOCKS.has(c.tagName));
+        if (hasBlockChild) {
+          return [...(n.childNodes ?? [])].map(block).filter(Boolean).join('\n\n');
+        }
+        return inline(n).trim();
+      };
+      return block(node);
+    };
+    const readTurn = (turn) => {
+      if (turn.tagName?.toLowerCase() === 'model-response') {
+        const content = turn.querySelector?.('message-content .markdown-main-panel')
+          ?? turn.querySelector?.('message-content')
+          ?? turn;
+        return readGeminiDom(content);
+      }
+      return read(turn);
+    };
+    const text = 'run marker: ' + marker + '\n' + following.map(readTurn).join('\n\n');
+    let scope = { following: -1, assistantLast: false, finished: false, generating: true, href: null };
+    try {
+      const answer = following.length === 1 ? following[0] : null;
+      const assistantLast = !!answer && answer.tagName?.toLowerCase() === 'model-response'
+        && answer === geminiTurns[geminiTurns.length - 1];
+      const finished = assistantLast && (
+        (answer.querySelector?.('.response-footer.complete') ?? null) !== null
+        || (answer.querySelector?.('button[aria-label="Copy"]') ?? null) !== null
+      );
+      const generating = document.querySelector('pending-response') !== null
+        || document.querySelector('button[aria-label*="Stop" i]') !== null
+        || (assistantLast && (answer.querySelector?.('[aria-busy="true"], [role="progressbar"]') ?? null) !== null);
+      const href = typeof document.location?.href === 'string' ? document.location.href : null;
+      scope = { following: following.length, assistantLast, finished, generating, href };
+    } catch {
+      // Unproven: defaults above fail closed.
+    }
+    return { text, promptAt: 0, scope };
+  }
   return { text: read(document.body), promptAt: null };
 }
 
@@ -752,11 +844,9 @@ export function buildArchiveConversationExpression({
 })()`;
 }
 
-// ChatGPT's account-level rate-limit copy. The same two sentences appear on the short
-// interstitial page (no conversation rendered at all) and inside the "Too many requests" modal
-// ChatGPT shows OVER a real conversation. Deliberately NOT a generic /rate.?limit/ — review
-// findings routinely discuss rate limits.
-export const THROTTLE_RE = /making requests too quickly|temporarily limited access to your conversations/i;
+// ChatGPT and Gemini account-level rate-limit copy. Deliberately NOT a generic /rate.?limit/ —
+// review findings routinely discuss rate limits.
+export const THROTTLE_RE = /making requests too quickly|temporarily limited access to your conversations|reached your (?:usage |daily |weekly |5-hour |five-hour )?limit|you(?:'ve| have) reached (?:the |your )?(?:usage )?limit|continue(?: your conversation)? with flash-lite/i;
 
 // #162: the limiter's MODAL over a rendered conversation. Whole-page text shape cannot see it —
 // the page is long and carries the run marker, so the interstitial guard (short, marker-less)
@@ -775,7 +865,7 @@ export function buildThrottleModalExpression() {
     const visible = (node) => {
       try { return node.getClientRects().length > 0; } catch { return true; }
     };
-    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]'));
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="alert"], resque-banner, chat-app-banners'));
     for (const dialog of dialogs) {
       const value = text(dialog);
       if (!value || value.length > 2000) continue;
