@@ -1638,7 +1638,7 @@ if sys.argv[1:2] == ["ps"]:
     print("\n".join(r[0] for r in rows))
 elif sys.argv[1:2] == ["inspect"]:
     for name, state, source in rows:
-        print(json.dumps({"name": "/" + name, "state": state,
+        print(json.dumps({"id": name, "name": "/" + name, "state": state,
                           "mounts": [{"Type": "bind", "Source": source, "Destination": "/m"}]}))
 PY
 chmod +x "$TMP/fake-docker"
@@ -1677,6 +1677,42 @@ has "container hold, inside: says it is not safe to close" "$out" \
   "!! not safe to close yet: bind-mounted by docker container(s): sb_studio (exited)."
 hasnot "container hold, inside: never says safe to close" "$out" "=> safe to close"
 hasnot "container hold, inside: never tells Agent View it can close" "$out" "Agent View can close"
+
+# Pro review of #1415 (P2): proofs A and C anchor the tip before remove_worktree
+# runs, and the anchor's success line used to say Agent View could close it. Each
+# fixture publishes the PR's server ref so the anchor really is written.
+S=$(mkfix cinhead 0 1); TIP=$(git -C "$TMP/cinhead/wt" rev-parse HEAD)
+pullref cinhead "$TIP" 7
+export STUB_GH_OUT="7 $S $TIP" STUB_GH_API_JSON=""
+out=$(cd "$TMP/cinhead/wt" && WT_DOCKER_BIN="$TMP/fake-docker" \
+  DOCKER_ROWS=$(printf 'sb_kong\trunning\t%s' "$TMP/cinhead/wt/supabase/kong.yml") DRY_RUN=0 bash "$SCRIPT" 2>&1); rc=$?
+chk "container hold, inside, proof A: exits 0" 0 "$rc"
+has "container hold, inside, proof A: the anchor was written" "$out" "ok: anchored refs/remotes/pr-merged/feat"
+has "container hold, inside, proof A: says it is not safe to close" "$out" \
+  "!! not safe to close yet: bind-mounted by docker container(s): sb_kong (running)."
+hasnot "container hold, inside, proof A: never tells Agent View it can close" "$out" "Agent View can close"
+
+S=$(mkfix cincont 0 1); TIP=$(git -C "$TMP/cincont/wt" rev-parse HEAD)
+pullref cincont "$TIP" 7
+PRHEAD=$(git -C "$TMP/cincont/origin.git" commit-tree "$TIP^{tree}" -p "$TIP" -m "follow-up on the PR")
+git -C "$TMP/cincont/origin.git" update-ref refs/pull/7/head "$PRHEAD"
+export STUB_GH_OUT="7 $S $PRHEAD" STUB_GH_API_JSON=""
+out=$(cd "$TMP/cincont/wt" && WT_DOCKER_BIN="$TMP/fake-docker" \
+  DOCKER_ROWS=$(printf 'sb_kong\trunning\t%s' "$TMP/cincont/wt/supabase/kong.yml") DRY_RUN=0 bash "$SCRIPT" 2>&1); rc=$?
+chk "container hold, inside, proof C: exits 0" 0 "$rc"
+has "container hold, inside, proof C: proved by containment" "$out" "which contains this tip"
+has "container hold, inside, proof C: the anchor was written" "$out" "ok: anchored refs/remotes/pr-merged/feat"
+has "container hold, inside, proof C: says it is not safe to close" "$out" "!! not safe to close yet"
+hasnot "container hold, inside, proof C: never tells Agent View it can close" "$out" "Agent View can close"
+
+# A dry run returns before remove_worktree, so the warning has to come first.
+S=$(mkfix cindry 0 1); TIP=$(git -C "$TMP/cindry/wt" rev-parse HEAD)
+export STUB_GH_OUT="7 $S $TIP" STUB_GH_API_JSON=""
+out=$(cd "$TMP/cindry/wt" && WT_DOCKER_BIN="$TMP/fake-docker" \
+  DOCKER_ROWS=$(printf 'sb_kong\trunning\t%s' "$TMP/cindry/wt/supabase/kong.yml") DRY_RUN=1 bash "$SCRIPT" 2>&1); rc=$?
+chk "container hold, inside dry run: exits 0" 0 "$rc"
+has "container hold, inside dry run: says it is not safe to close" "$out" "!! not safe to close yet"
+hasnot "container hold, inside dry run: plans no removal" "$out" "would: remove worktree"
 
 S=$(mkfix crec); export STUB_GH_OUT="7 $S"
 out=$(WT_DOCKER_BIN="$TMP/fake-docker" DOCKER_ROWS=$(printf 'sb_kong\trunning\t%s' "$TMP/crec/wt") \

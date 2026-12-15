@@ -59,10 +59,12 @@ gone(){ [ -d "$2" ] && no "$1 (worktree $2 still there)" || ok "$1"; }
 # "container state type source" lines; FAKE_DOCKER_MODE makes `ps` fail as a host
 # without a daemon (nodaemon) or without socket access (denied) does, makes
 # `inspect` print something other than JSON (garbage), or makes the last container
-# vanish between `ps` and `inspect` (vanish).
+# vanish between `ps` and `inspect` (vanish, in docker 29's own lowercase wording).
+# Three modes answer for the first container only: inspect then dies to SIGKILL
+# (killed), exits 1 with nothing on stderr (partial), or exits 0 (short).
 cat >"$TMP/docker" <<'PY'
 #!/usr/bin/env python3
-import json, os, sys
+import json, os, signal, sys
 mode = os.environ.get("FAKE_DOCKER_MODE", "")
 rows = {}
 path = os.environ.get("FAKE_DOCKER_MOUNTS", "")
@@ -83,13 +85,17 @@ elif cmd == "inspect":
     if mode == "garbage":
         print("not json"); sys.exit(0)
     gone = ids[-1:] if mode == "vanish" else []
+    if mode in ("killed", "partial", "short"):
+        ids = ids[:1]
     for i in ids:
         if i not in gone:
             state, mounts = rows[i]
-            print(json.dumps({"name": "/" + i, "state": state, "mounts": mounts}))
+            print(json.dumps({"id": i, "name": "/" + i, "state": state, "mounts": mounts}), flush=True)
     for i in gone:
-        print(f"Error: No such object: {i}", file=sys.stderr)
-    sys.exit(1 if gone else 0)
+        print(f"error: no such object: {i}", file=sys.stderr)
+    if mode == "killed":
+        os.kill(os.getpid(), signal.SIGKILL)
+    sys.exit(1 if gone or mode == "partial" else 0)
 else:
     sys.exit(2)
 PY
@@ -153,6 +159,17 @@ mounts "$M" sb_kong running bind "$P/supabase/templates/otp.html" zz_gone runnin
 out=$(FAKE_DOCKER_MODE=vanish dm "$M" "$P"); rc=$?
 chk "a container removed between ps and inspect: the rest still answer" 0 "$rc"
 
+# Pro review of #1415 (P1): an inspect that stops early must not read as an
+# inventory. Each answers for an unrelated first container and never reaches the
+# one that mounts the path.
+mounts "$M" other running bind /var/lib/x sb_kong running bind "$P/supabase/templates/otp.html"
+out=$(FAKE_DOCKER_MODE=killed dm "$M" "$P"); rc=$?
+chk "inspect killed after a partial answer: cannot say, exit 2" 2 "$rc"
+out=$(FAKE_DOCKER_MODE=partial dm "$M" "$P"); rc=$?
+chk "inspect exits 1 without saying why: cannot say, exit 2" 2 "$rc"
+out=$(FAKE_DOCKER_MODE=short dm "$M" "$P"); rc=$?
+chk "inspect exits 0 but skips a container ps listed: cannot say, exit 2" 2 "$rc"
+
 # Part B: the real wt-sweep, applied.
 cat >"$TMP/scan-ok.py" <<'PY'
 #!/usr/bin/env python3
@@ -215,6 +232,15 @@ out=$(sweep "$TMP/b3" "$M" nodaemon)
 hasnot "no daemon: no docker skip" "$out" "docker"
 gone "no daemon: held removed" "$TMP/b3/held"
 gone "no daemon: free removed" "$TMP/b3/free"
+
+# B4. an inspect killed before it reached the mounting container keeps both
+mkfix b4; M="$TMP/b4.mounts"
+mounts "$M" other running bind /var/lib/x sb_kong running bind "$TMP/b4/held/supabase/kong.yml"
+out=$(sweep "$TMP/b4" "$M" killed)
+has "killed inspect: the plan says why it keeps them" "$out" "~ skip (docker check unavailable (exit 2"
+kept "killed inspect: held kept" "$TMP/b4/held"
+chk "killed inspect: its mounted file is still there" k "$(cat "$TMP/b4/held/supabase/kong.yml" 2>/dev/null)"
+kept "killed inspect: free kept" "$TMP/b4/free"
 
 echo "wt-container-hold: $pass passed, $fail failed"
 [ "$fail" = 0 ] || exit 1

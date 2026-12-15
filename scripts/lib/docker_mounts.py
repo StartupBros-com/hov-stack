@@ -16,7 +16,9 @@ FAILURE DIRECTION
   against the path, so nothing holds it. Any other failure (permission denied,
   a timeout, output that does not parse) is "cannot say", and callers keep the
   path. Every container counts, running or exited: an exited one comes back on
-  `docker start` or through its restart policy.
+  `docker start` or through its restart policy. An inspect that stops early
+  (killed, an unexplained non-zero exit, a container `ps` listed that it never
+  answers for) is "cannot say" too: a partial inventory cannot clear a path.
 
 CLI (lib/wt-preserve.sh's wt_container_hold):
     docker_mounts.py [--docker BIN] -- PATH [PATH...]
@@ -39,8 +41,14 @@ from typing import NamedTuple
 DOCKER = "docker"
 TIMEOUT_S = 30
 # One JSON object per container. `docker inspect` prints a container's name
-# with a leading "/".
-INSPECT_FORMAT = '{"name":{{json .Name}},"state":{{json .State.Status}},"mounts":{{json .Mounts}}}'
+# with a leading "/". The id lets every id `ps` listed be accounted for.
+INSPECT_FORMAT = (
+    '{"id":{{json .Id}},"name":{{json .Name}},"state":{{json .State.Status}},'
+    '"mounts":{{json .Mounts}}}'
+)
+# docker 29.7.2 writes "error: no such object: <id>", one line per id it
+# could not find; older clients capitalise it.
+GONE = "no such object:"
 
 
 class Mount(NamedTuple):
@@ -70,23 +78,35 @@ def bind_mounts(docker: str = DOCKER, timeout: float = TIMEOUT_S) -> tuple:
         return [], "not installed"
     except (OSError, subprocess.SubprocessError) as e:
         return None, f"unknown: {e}"
-    # A container removed between the two calls is "No such object"; the rest still answer.
-    errors = [ln for ln in inspect.stderr.splitlines() if ln.strip() and "No such object" not in ln]
-    if errors or (inspect.returncode != 0 and not inspect.stdout.strip()):
-        return None, f"unknown: docker inspect exited {inspect.returncode}: {' '.join(errors)[-200:]}"
-    mounts = []
+    # A container removed between the two calls is reported gone, exit 1, and the
+    # rest still answer. Nothing else excuses a non-zero exit: a signal (rc < 0) or
+    # a bare failure can come after only some of the records were printed.
+    gone, errors = set(), []
+    for ln in inspect.stderr.splitlines():
+        if GONE in ln.lower():
+            gone.add(ln.rsplit(":", 1)[1].strip())
+        elif ln.strip():
+            errors.append(ln.strip())
+    rc = inspect.returncode
+    if errors or rc < 0 or (rc != 0 and not gone):
+        return None, f"unknown: docker inspect exited {rc}: {' '.join(errors)[-200:]}"
+    mounts, seen = [], set()
     try:
         for line in inspect.stdout.splitlines():
             if not line.strip():
                 continue
             c = json.loads(line)
+            seen.add(str(c["id"]))
             name = str(c.get("name") or "?").lstrip("/")
             state = str(c.get("state") or "?")
             for m in c.get("mounts") or ():
                 if m.get("Type") == "bind" and m.get("Source"):
                     mounts.append(Mount(name, state, str(m["Source"])))
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, KeyError):
         return None, "unknown: docker inspect printed something other than mounts"
+    missing = [i for i in ids if i not in seen and i not in gone]
+    if missing:
+        return None, f"unknown: docker inspect answered for {len(ids) - len(missing)} of {len(ids)} container(s)"
     return mounts, f"{len(ids)} container(s) asked"
 
 
