@@ -46,7 +46,7 @@ DEFAULT_LOCK_WAIT_S = 15
 DEFAULT_MAX_SOURCE_BYTES = 120_000
 DEFAULT_MAX_TOTAL_BYTES = 400_000
 TARGET_MODEL = "gemini-3-deep-think"
-BILLING_SURFACE = "google_ai_ultra_web"
+QUOTA_SURFACE = "google_ai_ultra_web"
 
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ENDPOINT_RE = re.compile(r"^([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\]):([0-9]{1,5})$")
@@ -476,6 +476,7 @@ def render_packet_markdown(
     *,
     title: str,
     receipt: dict[str, Any],
+    quota_surface: str,
     prompt_text: str,
     answer_text: str,
 ) -> str:
@@ -489,7 +490,7 @@ def render_packet_markdown(
         f"- **Release status:** `{receipt['release_status']}` (not auto-published to `research-hub`)",
         f"- **Requested model:** `{receipt['requested_model']}`",
         f"- **Verified execution mode:** `{receipt['actual_mode']}` (`verified_deep_think_dom={receipt['verified_deep_think_dom']}`)",
-        f"- **Billing surface:** `{receipt['billing_surface']}`",
+        f"- **Quota surface:** `{quota_surface}`",
         f"- **Project:** `{receipt.get('project') or 'unspecified'}`",
         f"- **Timestamp (UTC):** `{receipt['started_at']}` → `{receipt['finished_at']}` ({receipt['duration_seconds']}s)",
         f"- **Answer SHA-256:** `{receipt['answer_sha256']}`",
@@ -632,7 +633,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "title": title,
             "project": args.project,
             "requested_model": TARGET_MODEL,
-            "billing_surface": BILLING_SURFACE,
+            "billing_surface": QUOTA_SURFACE,
             "chrome_endpoint": endpoint,
             "browser": cdp_info["browser"],
             "out_dir": str(out_dir),
@@ -746,7 +747,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "actual_model": TARGET_MODEL if verified_dom else None,
         "actual_mode": actual_mode,
         "verified_deep_think_dom": verified_dom,
-        "billing_surface": BILLING_SURFACE,
+        "billing_surface": QUOTA_SURFACE,
         "chrome_endpoint": endpoint,
         "browser": cdp_info["browser"],
         "oracle_transport": oracle_transport,
@@ -773,6 +774,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         packet_md = render_packet_markdown(
             title=title,
             receipt=receipt,
+            quota_surface=QUOTA_SURFACE,
             prompt_text=base_prompt,
             answer_text=answer_text,
         )
