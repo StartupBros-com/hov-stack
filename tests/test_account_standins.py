@@ -470,6 +470,7 @@ class GwsTests(Base):
         self.assertEqual(r.stdout.strip(), "0", r.stderr[-400:])
         self.assertNotIn("BrokenPipe", r.stderr)
 
+    @unittest.skipUnless(os.path.exists("/proc/self/stat"), "the command-line file rule reads /proc")
     def test_a_read_line_stays_out_of_a_file_the_command_line_opened(self):
         out = self.tmp / "out.json"
         r = self.run_shell(f"gws gmail users getProfile > {out} 2>&1; echo $?")
@@ -662,6 +663,7 @@ class GcloudTests(Base):
         direct = self.run_fake("gcloud", "config", "list", FAKE_GCLOUD="reauth")
         self.assertEqual((r.returncode, r.stdout, r.stderr), (direct.returncode, direct.stdout, direct.stderr))
 
+    @unittest.skipUnless(os.path.exists("/proc/self/stat"), "the command-line file rule reads /proc")
     def test_identity_lines_go_where_the_agent_reads_text_only(self):
         # `> out.txt 2>&1` and `&> out.txt` make a file a later step may parse: no line.
         out = self.tmp / "out.txt"
@@ -790,6 +792,7 @@ class AwsTests(Base):
             self.assertNotIn("named profiles are configured here", r.stderr, args)
             self.assertIn(f"  aws {' '.join(args)} --profile=dev\n", r.stderr, args)
 
+    @unittest.skipUnless(os.path.exists("/proc/self/stat"), "the command-line file rule reads /proc")
     def test_configure_list_keeps_out_of_a_file_the_command_line_opened(self):
         out = self.tmp / "out.txt"
         r = self.run_shell(f"aws configure list &> {out}; echo $?", FAKE_AWS="chain")

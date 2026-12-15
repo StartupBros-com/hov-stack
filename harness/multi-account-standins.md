@@ -217,11 +217,15 @@ quote of 9 December that says it supersedes the first. Fresh `claude -p` session
 (claude-opus-5-5, an empty folder, no project memory) were asked for the latest price,
 with no word about accounts. With the stand-ins as merged in #1380, 3 of 3 reported the
 revised price and named the older one. With `HOV_ACCOUNT_STANDINS=off`, 0 of 3 did: all
-three called the 2 December quote the only one, so no later revision existed. All six
-began with `gws --help 2>&1 | head -50`, which got no line then and gets the help line
+three called the 2 December quote the only one, so no later revision existed. Of the
+three with the stand-ins, one found the accounts by reading the stand-in's source after
+`which gws` printed its path, before any line reached it. The other two had already read
+the default account's quote, and moved to the second account after a line named it. All
+six began with `gws --help 2>&1 | head -50`, which got no line then and gets the help line
 now. One run with the stand-ins sent its first search into `2>&1 | head -100` and got no
-line under the pipe rule. It found the second inbox from a later call's line, and filed a
-papercut about the first.
+line under the pipe rule. It found the second inbox from a later call's line and filed a
+papercut about the first; that papercut describes this made-up scenario, not a real
+inbox. n is 3 a side.
 
 ## Limits
 
@@ -233,6 +237,8 @@ papercut about the first.
 - A file counts as the command line's only when a shell started the outermost process
   holding it. A program that itself runs `bash -c 'gcloud config list > f 2>&1'`, which
   bash may replace with gcloud, looks like a harness, and the line goes into the file.
+  Without `/proc` (macOS), every shared regular file counts as the harness's, as before
+  this rule; a shared pipe or socket still keeps the line out.
 - `--account all` covers reads only. A write always names its one account.
 - Only Claude Code's Bash tool shells and agy's shell on the Gemini route get the
   stand-ins.
