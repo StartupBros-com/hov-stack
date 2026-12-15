@@ -9,20 +9,25 @@ the default for the only account and report "not found", "no access" or
 stand-in runs the real tool and adds what it leaves out: which account
 answered, the others signed in here, and a paste-ready command for each.
 
-Stdout and the exit code are the real tool's; every hint goes to stderr.
-A call that names its account, a host with one account, a nested call, or
-any missing piece runs the real binary untouched.
+Stdout and the exit code are the real tool's; every hint goes to stderr, and
+a success line stays out of output a program may read (stderr_joins_the_data).
+A call that names its account, a host with one account, a version call, a
+nested call, or any missing piece runs the real binary untouched.
 
   gws     --account <email|profile|all>, or GOOGLE_WORKSPACE_CLI_ACCOUNT, picks a
           profile: the config directory gws reads from GOOGLE_WORKSPACE_CLI_CONFIG_DIR
           (~/.config/gws is "default", ~/.config/gws-NAME is "NAME"). `gws auth list`
           lists them. `--account all` runs a read once per account and prints one
-          JSON envelope; it refuses writes. Upstream gws removed its own --account,
-          `auth list` and GOOGLE_WORKSPACE_CLI_ACCOUNT in 0.7.0.
+          JSON envelope; it refuses writes. Help names every profile first. Upstream
+          gws removed its own --account, `auth list` and GOOGLE_WORKSPACE_CLI_ACCOUNT
+          in 0.7.0.
   gcloud  a call without --account that fails for want of the right identity, or
-          lists anything, names the other credentialed accounts with retries.
+          lists anything, names the other credentialed accounts with retries. Help,
+          and a successful identity call (config list, config get-value, config get,
+          info), names them too.
   aws     a call without a profile that finds no credentials or is refused names
-          the configured profiles with --profile retries.
+          the configured profiles with --profile retries. Help, and a successful
+          configure list or sts get-caller-identity, names them too.
 
 Usage (from the launcher): python3 -IB standin.py <gws|gcloud|aws> [args ...]
 """
@@ -54,20 +59,83 @@ class Usage(Exception):
 RUN = {"started": False, "code": None}
 
 
+def tell(text):
+    """Write hint text to stderr, straight to the descriptor. A reader that has left
+    (`2>&1 | head -1`) loses the text but never changes the exit code: through sys.stderr
+    the failed write stays buffered, and Python ends with 120 instead of the tool's code."""
+    try:
+        write_all(2, text.encode("utf-8", "replace"))
+    except OSError:
+        pass
+
+
 def say(tool, text):
-    sys.stderr.write(f"{tool}: {text}\n")
-    sys.stderr.flush()
+    tell(f"{tool}: {text}\n")
 
 
-def stderr_joins_a_pipe():
-    """Whether stderr is the very pipe stdout writes to (`2>&1 | jq`, `$(... 2>&1)`), so
-    a stderr line would land inside the data a parser reads. A Claude Code tool shell gives
-    both streams one regular file, which this does not count: the agent reads that as text."""
+SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "busybox"})
+
+
+def proc_stat(pid):
+    """(command name, parent pid) from /proc/<pid>/stat."""
+    with open(f"/proc/{pid}/stat", "rb") as fh:
+        data = fh.read()
+    name = data[data.index(b"(") + 1:data.rindex(b")")].decode("utf-8", "replace")
+    return name, int(data[data.rindex(b")") + 2:].split()[1])
+
+
+def holds_as_output(pid, key):
+    """Whether process pid has the file `key` (device, inode) as both stdout and stderr."""
+    for fd in (1, 2):
+        try:
+            st = os.stat(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            return False
+        if (st.st_dev, st.st_ino) != key:
+            return False
+    return True
+
+
+def harness_output_file(key):
+    """Whether the regular file `key`, this process's stdout and stderr, came from the agent's
+    harness rather than from the command line. Claude Code hands its tool shell one output
+    file for both streams, which the agent reads as text. `> out.txt 2>&1` makes a file a
+    later step may parse. The outermost process in the parent chain that holds the file as
+    both streams was started by the harness in the first case (its parent is no shell) and
+    by a shell in the second. Without /proc to tell, the file counts as the harness's."""
+    if not os.path.exists(f"/proc/{os.getpid()}/stat"):
+        return True
+    try:
+        holder = os.getpid()
+        for _ in range(64):
+            parent = proc_stat(holder)[1]
+            if parent <= 1 or not holds_as_output(parent, key):
+                break
+            holder = parent
+        parent = proc_stat(holder)[1]
+        return parent > 1 and proc_stat(parent)[0] not in SHELLS
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def stderr_joins_the_data():
+    """Whether a line on stderr would land inside output a program may read: stdout and
+    stderr are one pipe or socket (`2>&1 | jq`, `$(... 2>&1)`, a program reading both over
+    one socket), or one regular file the command line opened (`> out.txt 2>&1`). The
+    harness's own output file (a Claude Code tool shell's) and a terminal (agy's) do not
+    count: the agent reads those as text."""
     try:
         out, err = os.fstat(1), os.fstat(2)
     except OSError:
         return False
-    return (out.st_dev, out.st_ino) == (err.st_dev, err.st_ino) and stat.S_ISFIFO(out.st_mode)
+    key = (out.st_dev, out.st_ino)
+    if key != (err.st_dev, err.st_ino):
+        return False
+    if stat.S_ISFIFO(out.st_mode) or stat.S_ISSOCK(out.st_mode):
+        return True
+    if stat.S_ISREG(out.st_mode):
+        return not harness_output_file(key)
+    return False
 
 
 def home(env):
@@ -192,8 +260,19 @@ def command_words(args, value_flags):
     return words
 
 
+def before_separator(args):
+    """The arguments the tool reads itself: what follows `--` belongs to another command
+    (`gcloud compute ssh vm -- df -h`)."""
+    return args[:args.index("--")] if "--" in args else args
+
+
 def wants_help(args):
-    return (args[:1] == ["help"]) or any(a in ("--help", "-h", "--version", "-V") for a in args)
+    own = before_separator(args)
+    return own[:1] == ["help"] or any(a in ("--help", "-h") for a in own)
+
+
+def wants_version(args):
+    return any(a in ("--version", "-V") for a in before_separator(args))
 
 
 def with_flag(args, flag):
@@ -206,6 +285,14 @@ def with_flag(args, flag):
 
 def command_line(tool, args):
     return shlex.join([tool, *args])
+
+
+def quiet_stdout():
+    """Point fd 1 at /dev/null once its reader has left, so later writes and the flush at
+    exit succeed and the exit code stays the tool's."""
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 1)
+    os.close(devnull)
 
 
 def write_all(fd, data):
@@ -225,20 +312,21 @@ def could_drop(pattern, partial):
     return partial.startswith(probe) or probe.startswith(partial)
 
 
-def run_teed(real, args, env, keep_stdout=False, drop_line=None):
+def run_teed(real, args, env, keep_stdout=False, drop_line=None, keep_stderr=True):
     """Run the real tool, passing its output through as it arrives.
 
     Returns (exit code, stdout head or None, stdout complete?, stderr tail). Stdout is
     inherited unless keep_stdout, in which case it is copied through byte for byte and
     its first STDOUT_HEAD bytes are kept. Stderr is copied through; a whole line
-    matching drop_line is left out (gws's keyring notice, on every call).
+    matching drop_line is left out (gws's keyring notice, on every call). Without
+    keep_stderr the tool writes stderr itself, and the tail comes back empty.
     """
     RUN["started"] = True
     proc = subprocess.Popen(
         [real, *args],
         env=env,
         stdout=subprocess.PIPE if keep_stdout else None,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.PIPE if keep_stderr else None,
     )
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda signum, _frame: proc.send_signal(signum))
@@ -262,9 +350,7 @@ def run_teed(real, args, env, keep_stdout=False, drop_line=None):
                 # tool running on into a pipe nobody reads.
                 overflow[0] = True
                 proc.stdout.close()
-                devnull = os.open(os.devnull, os.O_WRONLY)
-                os.dup2(devnull, 1)
-                os.close(devnull)
+                quiet_stdout()
                 break
 
     def pump_err():
@@ -295,7 +381,7 @@ def run_teed(real, args, env, keep_stdout=False, drop_line=None):
             tail.extend(pending)
             del tail[:-STDERR_TAIL]
 
-    threads = [threading.Thread(target=pump_err)]
+    threads = [threading.Thread(target=pump_err)] if keep_stderr else []
     if keep_stdout:
         threads.append(threading.Thread(target=pump_out))
     for t in threads:
@@ -478,6 +564,18 @@ def gws_roster(profiles):
     return ", ".join(p.tagged for p in profiles)
 
 
+def gws_help_line(real, env):
+    """The accounts line on a help call, printed before the help itself so `| head` keeps it.
+    gws's own help names none of this: upstream removed --account and `auth list` in 0.7.0."""
+    profiles = gws_profiles(real, env)
+    if len(profiles) < 2 or not any(p.name == "default" for p in profiles):
+        return
+    say("gws", f"{len(profiles)} accounts are signed in here: {gws_roster(profiles)}. The plain command runs as "
+               f"the default profile. Pick one per call with --account <profile>, every account at once with "
+               f"--account all (reads), list them with gws auth list; these come from this host's gws stand-in, "
+               f"so the help below does not show them.")
+
+
 def gws_error(message, lines=()):
     """A gws-shaped validation error: JSON on stdout, text on stderr, exit 3."""
     sys.stdout.write(
@@ -486,7 +584,7 @@ def gws_error(message, lines=()):
     sys.stdout.flush()
     say("gws", f"error: {message}")
     for line in lines:
-        sys.stderr.write(f"  {line}\n")
+        tell(f"  {line}\n")
     return 3
 
 
@@ -612,19 +710,22 @@ def gws_fan_out(real, args, env, profiles):
             (empty if is_empty else matched).append(p.label)
         rows.append(row)
     fmt = gws_format(args)
-    if fmt and fmt != "json":
-        for p, row, (code, out, _err) in zip(profiles, rows, results):
-            state = f"failed (exit {code})" if code != 0 else "nothing found" if row["empty"] else "results"
-            sys.stdout.write(f"== {p.label} (--account {p.name}): {state}\n")
-            if out:
-                sys.stdout.write(out if out.endswith("\n") else out + "\n")
-            if code != 0 and row.get("error"):
-                sys.stderr.write(f"gws [{p.name}]: {row['error']}\n")
-    else:
-        envelope = {"accounts": rows, "searched": len(profiles), "with_results": matched, "empty": empty,
-                    "failed": failed}
-        sys.stdout.write(json.dumps(envelope, indent=2) + "\n")
-    sys.stdout.flush()
+    try:
+        if fmt and fmt != "json":
+            for p, row, (code, out, _err) in zip(profiles, rows, results):
+                state = f"failed (exit {code})" if code != 0 else "nothing found" if row["empty"] else "results"
+                sys.stdout.write(f"== {p.label} (--account {p.name}): {state}\n")
+                if out:
+                    sys.stdout.write(out if out.endswith("\n") else out + "\n")
+                if code != 0 and row.get("error"):
+                    tell(f"gws [{p.name}]: {row['error']}\n")
+        else:
+            envelope = {"accounts": rows, "searched": len(profiles), "with_results": matched, "empty": empty,
+                        "failed": failed}
+            sys.stdout.write(json.dumps(envelope, indent=2) + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:  # the reader left (`| head -c 10`): its exit code is still first_bad
+        quiet_stdout()
     parts = [f"ran on {len(profiles)} accounts"]
     if matched:
         parts.append("results in " + ", ".join(matched))
@@ -632,7 +733,7 @@ def gws_fan_out(real, args, env, profiles):
         parts.append("nothing in " + ", ".join(empty))
     if failed:
         parts.append("failed in " + ", ".join(failed))
-    if failed or not stderr_joins_a_pipe():
+    if failed or not stderr_joins_the_data():
         say("gws", "; ".join(parts))
     return first_bad
 
@@ -651,7 +752,7 @@ def gws_after(args, chosen, others, code, out, complete, err):
     elif code in (1, 2):
         say("gws", f"that failed as {chosen.label}; the same call as another account:")
         for p in others:
-            sys.stderr.write(f"  {command_line('gws', ['--account', p.pick, *args])}\n")
+            tell(f"  {command_line('gws', ['--account', p.pick, *args])}\n")
 
 
 def gws(real, args, env):
@@ -668,7 +769,12 @@ def gws(real, args, env):
     pinned_dir = env.get("GOOGLE_WORKSPACE_CLI_CONFIG_DIR")
     if value is None and (pinned_dir or any(env.get(k) for k in GWS_CREDENTIAL_ENV)):
         run_real(real, rest, env)
-    if not rest or (value is None and (wants_help(rest) or words[:1] == ["schema"])):
+    if value is None and (wants_version(rest) or words[:1] == ["schema"]):
+        run_real(real, rest, env)
+    if value is None and (not rest or wants_help(rest)):
+        gws_help_line(real, env)
+        run_real(real, rest, env)
+    if not rest:
         run_real(real, rest, env)
 
     profiles = gws_profiles(real, env)
@@ -716,7 +822,7 @@ def gws(real, args, env):
                 return gws_error("--account all found no saved logins", ["sign in: gws auth login"])
             return gws_fan_out(real, rest, env, profiles)
         env2 = gws_profile_env(env, chosen.dir)
-        if words[:1] == ["auth"] or wants_help(rest):
+        if words[:1] == ["auth"] or wants_help(rest) or wants_version(rest):
             run_real(real, rest, env2)
         others = [p for p in profiles if p is not chosen]
         code, out, complete, err = run_teed(real, rest, env2, keep_stdout=True, drop_line=GWS_KEYRING)
@@ -733,7 +839,7 @@ def gws(real, args, env):
         say("gws", f"{action} acts on the default profile ({default.label}); "
                    f"for another account: gws --account <profile> {action} (also signed in here: {names})")
         run_real(real, rest, env)
-    if not stderr_joins_a_pipe():
+    if not stderr_joins_the_data():
         say("gws", f"as {default.label} (the default profile), 1 of {len(profiles)} accounts signed in here; "
                    f"also {names}. Pick one with --account <profile>, all at once with --account all (reads), "
                    f"list them with gws auth list.")
@@ -753,6 +859,9 @@ GCLOUD_PIN_ENV = (
 )
 GCLOUD_SILENT = {"help", "version", "info", "components", "topic", "config", "init", "feedback",
                  "survey", "cheat-sheet", "auth"}
+# Calls an agent makes to learn who it is before it starts: they answer as the active
+# account without saying any other is signed in, so they name the others after a success.
+GCLOUD_ORIENTATION = (["config", "list"], ["config", "get-value"], ["config", "get"], ["info"])
 # Commands that hand the terminal to ssh or a tunnel. A backgrounded ssh (`-- -f`) keeps
 # the output pipes open after gcloud exits, so teeing them would hold the call open.
 GCLOUD_SESSION = {"ssh", "scp", "start-iap-tunnel", "connect-to-serial-port"}
@@ -811,25 +920,48 @@ def gcloud_accounts(real, env):
     return accounts, active
 
 
+def gcloud_roster(accounts, active):
+    others = [a for a in accounts if a != active]
+    who = (f"{active} is active (calls without --account run as it)" if active
+           else "none is active (calls without --account have no identity)")
+    return (f"{len(accounts)} accounts are signed in to gcloud here; {who}; "
+            f"{'the others are' if active else 'they are'} {', '.join(others)}. "
+            f"One call as another: add --account=<account> (gcloud auth list names them).")
+
+
 def gcloud(real, args, env):
-    if env.get(NESTED) or gcloud_pinned(args, env) or wants_help(args):
+    if env.get(NESTED) or gcloud_pinned(args, env) or wants_version(args):
+        run_real(real, args, env)
+    if wants_help(args):
+        accounts, active = gcloud_accounts(real, env)
+        if len(accounts) >= 2:
+            say("gcloud", gcloud_roster(accounts, active))
         run_real(real, args, env)
     words = command_words(args, GCLOUD_VALUE_FLAGS)
     adc = words[:2] == ["auth", "application-default"]
     hinted_auth = words[:1] == ["auth"] and words[1:2] and words[1] in GCLOUD_AUTH_HINTED
-    if not words or (words[0] in GCLOUD_SILENT and not hinted_auth) or GCLOUD_SESSION.intersection(words):
+    orientation = any(words[:len(w)] == w for w in GCLOUD_ORIENTATION)
+    if (not words or (words[0] in GCLOUD_SILENT and not hinted_auth and not orientation)
+            or GCLOUD_SESSION.intersection(words)):
+        run_real(real, args, env)
+    if orientation and stderr_joins_the_data():
         run_real(real, args, env)
     accounts, active = gcloud_accounts(real, env)
     if len(accounts) < 2:
         run_real(real, args, env)
     others = [a for a in accounts if a != active]
+    if orientation:
+        code = run_teed(real, args, child_env(env), keep_stderr=False)[0]
+        if code == 0:
+            say("gcloud", gcloud_roster(accounts, active))
+        return code
     code, _, _, err = run_teed(real, args, child_env(env))
     as_whom = f"{active}, the active account" if active else "no active account"
     if adc and code != 0 and GCLOUD_ADC.search(err):
         say("gcloud", f"Application Default Credentials are not set, but {len(accounts)} accounts are "
                       f"signed in to gcloud. A token from one of them:")
         for a in sorted(accounts, key=lambda a: not SERVICE_ACCOUNT.search(a)):
-            sys.stderr.write(f"  gcloud auth print-access-token --account={a}\n")
+            tell(f"  gcloud auth print-access-token --account={a}\n")
     elif code != 0 and GCLOUD_DENIED.search(err):
         if GCLOUD_REAUTH.search(err):
             others.sort(key=lambda a: not SERVICE_ACCOUNT.search(a))
@@ -837,9 +969,9 @@ def gcloud(real, args, env):
                       f"{'s are' if len(others) != 1 else ' is'} signed in here. Retry as one of them:")
         for a in others:
             note = "   (service account: no interactive reauthentication)" if SERVICE_ACCOUNT.search(a) else ""
-            sys.stderr.write(f"  {command_line('gcloud', with_flag(args, '--account=' + a))}{note}\n")
-        sys.stderr.write("  (--account changes this one call; gcloud auth list names every account)\n")
-    elif code == 0 and words and words[-1] == "list" and (GCLOUD_EMPTY.search(err) or not stderr_joins_a_pipe()):
+            tell(f"  {command_line('gcloud', with_flag(args, '--account=' + a))}{note}\n")
+        tell("  (--account changes this one call; gcloud auth list names every account)\n")
+    elif code == 0 and words and words[-1] == "list" and (GCLOUD_EMPTY.search(err) or not stderr_joins_the_data()):
         found = "nothing " if GCLOUD_EMPTY.search(err) else ""
         say("gcloud", f"listed {found}as {as_whom}; {len(others)} other signed-in account"
                       f"{'s' if len(others) != 1 else ''} may list different items: {', '.join(others)}. "
@@ -878,25 +1010,56 @@ def aws_profiles(real, env):
     return profiles
 
 
+def aws_trailing_help(args):
+    """aws reads a last bare `help` as help (`aws s3 help`, `aws s3 ls help`). After an option
+    (`--name help`) it is that option's value."""
+    return len(args) >= 1 and args[-1] == "help" and (len(args) < 2 or not args[-2].startswith("-"))
+
+
+def aws_roster(profiles):
+    return (f"{len(profiles)} named profile{'s are' if len(profiles) != 1 else ' is'} configured here: "
+            f"{', '.join(profiles)}. Without --profile, aws uses its default credential chain; pick one "
+            f"per call with --profile <name> (aws configure list-profiles names them).")
+
+
 def aws(real, args, env):
-    if env.get(NESTED) or wants_help(args) or any(a == "--profile" or a.startswith("--profile=") for a in args):
+    if (env.get(NESTED) or wants_version(args)
+            or any(a == "--profile" or a.startswith("--profile=") for a in args)):
         run_real(real, args, env)
     if any(env.get(k) for k in AWS_PIN_ENV):
         run_real(real, args, env)
     words = command_words(args, AWS_VALUE_FLAGS)
-    if not words or words[0] in AWS_SILENT:
+    if wants_help(args) or aws_trailing_help(args):
+        profiles = [p for p in aws_profiles(real, env) if p != "default"]
+        if profiles:
+            say("aws", aws_roster(profiles))
+        run_real(real, args, env)
+    configure_list = words[:2] == ["configure", "list"]
+    orientation = configure_list or words[:2] == ["sts", "get-caller-identity"]
+    if not words or (words[0] in AWS_SILENT and not configure_list):
+        run_real(real, args, env)
+    if configure_list and stderr_joins_the_data():
         run_real(real, args, env)
     profiles = [p for p in aws_profiles(real, env) if p != "default"]
     if not profiles:
         run_real(real, args, env)
+    if configure_list:
+        code = run_teed(real, args, child_env(env), keep_stderr=False)[0]
+        if code == 0:
+            say("aws", "that answered through the default credential chain. " + aws_roster(profiles))
+        return code
     code, _, _, err = run_teed(real, args, child_env(env))
+    if orientation and code == 0:
+        if not stderr_joins_the_data():
+            say("aws", "that answered through the default credential chain. " + aws_roster(profiles))
+        return code
     if code != 0 and AWS_DENIED.search(err):
         say("aws", f"no profile was given, and {len(profiles)} profile"
                    f"{'s are' if len(profiles) != 1 else ' is'} configured here: {', '.join(profiles)}. "
                    f"Retry with one before signing in again:")
         for p in profiles:
-            sys.stderr.write(f"  {command_line('aws', with_flag(args, '--profile=' + p))}\n")
-        sys.stderr.write("  (aws configure list-profiles names them; --profile or AWS_PROFILE picks one per call)\n")
+            tell(f"  {command_line('aws', with_flag(args, '--profile=' + p))}\n")
+        tell("  (aws configure list-profiles names them; --profile or AWS_PROFILE picks one per call)\n")
     return code
 
 
@@ -905,7 +1068,7 @@ ADAPTERS = {"gws": gws, "gcloud": gcloud, "aws": aws}
 
 def main(argv):
     if not argv or argv[0] not in ADAPTERS:
-        sys.stderr.write("usage: standin.py <gws|gcloud|aws> [args ...]\n")
+        tell("usage: standin.py <gws|gcloud|aws> [args ...]\n")
         return 2
     tool, args = argv[0], argv[1:]
     env = dict(os.environ)
@@ -926,5 +1089,21 @@ def main(argv):
         return 127
 
 
+def finish(code):
+    """The tool's exit code, even when the reader left before Python flushed what the stand-in
+    wrote to stdout itself (`gws auth list | head -1`): a failed flush at interpreter exit
+    turns any code into 120. What could not be written goes to /dev/null instead."""
+    if sys.stdout is None:  # stdout was closed (`>&-`): nothing is buffered
+        return code
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        try:
+            quiet_stdout()
+        except OSError:
+            pass
+    return code
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(finish(main(sys.argv[1:])))
