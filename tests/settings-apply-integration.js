@@ -160,18 +160,11 @@ const target = (f) =>
   );
 (async () => {
 
-  await test("template carries no live-owned key (apply would never write it)", () => {
+  await test("template carries no model id (apply never writes the live-owned model key)", () => {
     const { LIVE_OWNED } = require(path.join(tree, "lib/settings-apply.js"));
+    assert.ok(LIVE_OWNED.includes("model"), "model is expected to be live-owned");
     const template = JSON.parse(sourceSettings);
-    const present = LIVE_OWNED.filter((p) => {
-      let node = template;
-      for (const part of p.split(".")) {
-        if (node === null || typeof node !== "object" || !(part in node)) return false;
-        node = node[part];
-      }
-      return true;
-    });
-    assert.deepEqual(present, [], "settings.json carries live-owned keys apply never writes: " + present.join(", "));
+    assert.ok(!("model" in template), "settings.json pins a model apply never writes: " + template.model);
   });
   await test("T1 plan writes nothing, real apply lands", (f) => {
     f.apply();

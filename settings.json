@@ -646,6 +646,11 @@
       }
     ]
   },
+  "statusLine": {
+    "type": "command",
+    "command": "sh $HOME/.config/statusline-stack/stack.sh",
+    "refreshInterval": 30
+  },
   "enabledPlugins": {
     "codex@openai-codex": true,
     "compound-engineering@every-marketplace": true,
@@ -753,5 +758,8 @@
   "advisorModel": "fable",
   "isolatePeerMachines": true,
   "crossSessionInbound": "accept",
-  "agentPushNotifEnabled": true
+  "agentPushNotifEnabled": true,
+  "feedbackSurveyState": {
+    "lastShownTime": 1754087353919
+  }
 }
