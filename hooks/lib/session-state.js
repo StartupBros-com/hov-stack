@@ -2,8 +2,10 @@
 /**
  * Shared per-session state helpers (atomic temp+rename, self-reaping dead
  * sessions, session_id-keyed) — extracted from loop-guard.js (issue #1284)
- * so a second PreToolUse hook needing cross-call state (fanout-admission.js's
- * Task path) doesn't hand-roll a second copy of the same read/write dance.
+ * so a second PreToolUse hook needing cross-call state doesn't hand-roll a
+ * second copy of the same read/write dance. The hook it was extracted for,
+ * fanout-admission.js, was deleted in #1428; loop-guard.js and
+ * peer-loop-guard.js are the callers now.
  *
  * loadState()/saveState() started as a byte-for-byte port of loop-guard.js's
  * original inline logic (lines 394-444 as of the #1284 extraction), and their
@@ -16,14 +18,14 @@
  * updateState() (added for adversarial-review defect P2 on PR #1294) wraps
  * load+mutate+save in a cross-process mkdir-based exclusive lock. A plain
  * "loadState, mutate the returned object, saveState" pair — the shape both
- * loop-guard.js and fanout-admission.js's Task path used before this fix —
- * is a read-modify-write race across separate hook processes: 20 concurrent
- * Task spawns against that shape were measured at 10-17 of 20 recorded, not
- * 20, across 3 repeated runs (20 real concurrent `node fanout-admission.js`
- * child processes per run, one shared session_id, against ce0af4f -- round 2
+ * loop-guard.js and the since-deleted fanout-admission.js used before this
+ * fix — is a read-modify-write race across separate hook processes: 20
+ * concurrent Task spawns against that shape were measured at 10-17 of 20
+ * recorded, not 20, across 3 repeated runs (20 real concurrent hook child
+ * processes per run, one shared session_id, against ce0af4f -- round 2
  * review finding 2 corrected three conflicting single-number citations of
  * this same measurement to one measured range with the method stated;
- * reproduced live and captured as a fixture in fanout-admission.test.js).
+ * tests/session-state.test.js keeps the 20-process check).
  * Every caller with
  * cross-call state should go through updateState(); loadState()/saveState()
  * remain exported for read-only inspection and for tests.
@@ -59,7 +61,7 @@ function sessionKey(input) {
  * runs when someone else later contends for that SAME lock. Routing through
  * reapStaleLock() here (rather than an unconditional rmSync) keeps this
  * loop's much larger caller-supplied reapOlderThanMs (hours, per
- * loop-guard.js/fanout-admission.js) from ever being able to steal a lock
+ * loop-guard.js) from ever being able to steal a lock
  * still held by a live owner -- reapStaleLock() re-applies its own
  * independent LOCK_STALE_MS/owner-liveness gate before removing anything.
  *
@@ -378,8 +380,8 @@ function updateState(stateDir, sid, opts, mutator) {
   const lockDir = path.join(stateDir, `.${sid}.lock`);
   // Round 2 review finding 7: this mkdirSync was the one unguarded call in
   // the module -- on EACCES/ENOSPC (e.g. an unwritable parent dir) it threw
-  // straight through analyzeTaskSpawn()/run() in fanout-admission.js and
-  // loop-guard.js (exit 1, empty stdout, no decision emitted). Same
+  // straight through its callers, loop-guard.js among them (exit 1, empty
+  // stdout, no decision emitted). Same
   // "counting is optional; admission is not" fail-open philosophy as
   // acquireLock()'s own non-EEXIST path below: on failure, skip the lock and
   // fall through to the best-effort load+mutate+save (loadState()/
