@@ -705,6 +705,26 @@ export function pickReuse({ recs, pages, owner, url, now, cfg, globs }) {
   return best;
 }
 
+// Which tab do eval, text, screenshot and upload act in when the caller names
+// none? It used to be the first page in /json/list, the tab last opened or brought
+// to the front by anyone: one session's call moved into another's tab the
+// moment that tab opened (measured 2026-12-14, hov-stack#1387). Now it is the caller's own
+// newest tab: one it opened through the CLI that is still open, never a
+// `read`'s own tab, which closes when the read ends. `pages` is in /json/list
+// order, which settles a tie. Returns the page and how many of the caller's
+// tabs are open, or null when none is.
+export function pickDefault({ recs, pages, owner }) {
+  let best = null;
+  let count = 0;
+  for (const page of pages) {
+    const rec = recs.get(page.id);
+    if (!rec || rec.owner !== owner || rec.ephemeral) continue;
+    count += 1;
+    if (!best || rec.opened > best.rec.opened) best = { page, rec };
+  }
+  return best ? { page: best.page, count } : null;
+}
+
 // A tab the browser discards to save memory comes back under a new id, showing
 // the same address and title, and answers nothing until a person shows it
 // again (measured on Chrome, 2026-12-05). Its old id is gone from the list, so
