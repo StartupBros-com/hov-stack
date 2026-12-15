@@ -1437,7 +1437,7 @@ async function tabTerminalInfrastructure(tab) {
     for (const node of candidates) {
       const value = text(node);
       if (!accepted.has(value)) continue;
-      if (node.closest('[data-message-author-role="user"]')) continue;
+      if (node.closest('[data-message-author-role="user"], user-query')) continue;
       let scope = node;
       for (let depth = 0; scope && depth < 6; depth += 1, scope = scope.parentElement) {
         const retry = Array.from(scope.querySelectorAll('button')).some((button) => /^(retry|try again|regenerate)$/i.test(text(button)));
@@ -1538,7 +1538,7 @@ if (sweepRoot) {
   const provider = (process.env.PRO_GATE_PROVIDER || 'chatgpt').toLowerCase();
   const isRoot = (t) => (
     provider === 'gemini'
-      ? /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/app\/?(\?.*)?$/.test(t.url || '')
+      ? /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/(?:app|usage)\/?(\?.*)?$/.test(t.url || '')
       : /^https:\/\/chatgpt\.com\/?(\?.*)?$/.test(t.url || '')
   );
   const roots = tabs.filter(isRoot);
@@ -1895,7 +1895,7 @@ async function openOrganizerScratch(url) {
           : { target: live, reason: ownership.reason };
       }
       if (FOREIGN_MARKER_RE.test(text)) return { target: live, reason: 'stale-memo' };
-      if (/\b(log in|sign up)\b/i.test(text) && text.length < 10_000) sawLogin = true;
+      if (/\b(log in|sign in|sign up)\b/i.test(text) && text.length < 10_000) sawLogin = true;
     }
     return { target, reason: sawLogin ? 'login-wall' : 'memo-not-hydrated' };
   } catch {

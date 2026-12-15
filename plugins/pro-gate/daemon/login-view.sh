@@ -23,13 +23,40 @@ pkill -x x11vnc 2>/dev/null || true
 x11vnc -display "$DISPLAY_NUM" -localhost -rfbport "$VNC_PORT" -nopw -forever -shared -bg -quiet >/tmp/x11vnc.log 2>&1
 
 echo "Starting noVNC bridge..."
-nohup websockify --web="$NOVNC_WEB" "${BIND}:${NOVNC_PORT}" "localhost:${VNC_PORT}" >/tmp/novnc.log 2>&1 &
+pkill -f "[w]ebsockify.*${NOVNC_PORT}" 2>/dev/null || true
+if command -v setsid >/dev/null 2>&1; then
+  setsid websockify --web="$NOVNC_WEB" "${BIND}:${NOVNC_PORT}" "localhost:${VNC_PORT}" </dev/null >/tmp/novnc.log 2>&1 &
+else
+  nohup websockify --web="$NOVNC_WEB" "${BIND}:${NOVNC_PORT}" "localhost:${VNC_PORT}" </dev/null >/tmp/novnc.log 2>&1 &
+fi
 sleep 1
 
-cat <<EOF
+PROVIDER="chatgpt"
+type pg_provider >/dev/null 2>&1 && PROVIDER="$(pg_provider)"
+if [ "$PROVIDER" = gemini ]; then
+  GEMINI_URL="https://gemini.google.com/app"
+  type pg_gemini_app_url >/dev/null 2>&1 && GEMINI_URL="$(pg_gemini_app_url)"
+  cat <<EOF
 
   ────────────────────────────────────────────────────────────────────
-  ►  Open in your browser:   http://localhost:${NOVNC_PORT}/vnc.html
+  ►  Open in your browser:   http://${BIND}:${NOVNC_PORT}/vnc.html
+       (click Connect — no password; WSL forwards localhost to Windows)
+  ►  Open ${GEMINI_URL} and sign in to your Google AI Ultra account.
+  ►  While there, confirm:
+        • mode picker shows 4 Carbon + Thinking level → High
+        • /usage shows ULTRA (if your Ultra account lands in a second
+          Google slot /u/1, set PRO_GATE_GEMINI_AUTHUSER=1 in .env)
+  ►  The login persists in ${ORACLE_BROWSER_PROFILE_DIR:-\$HOME/.oracle/browser-profile}
+     and survives reboots (oracle-chrome.service).
+  ►  When finished, close the view:   pkill x11vnc; pkill -f '[w]ebsockify.*${NOVNC_PORT}'
+  ────────────────────────────────────────────────────────────────────
+
+EOF
+else
+  cat <<EOF
+
+  ────────────────────────────────────────────────────────────────────
+  ►  Open in your browser:   http://${BIND}:${NOVNC_PORT}/vnc.html
        (click Connect — no password; WSL forwards localhost to Windows)
   ►  You'll see Chrome on chatgpt.com. Sign in to your ChatGPT Pro account.
   ►  While there, confirm:
@@ -37,7 +64,8 @@ cat <<EOF
         • Settings → Apps → GitHub connector is enabled for your repos
   ►  The login persists in ${ORACLE_BROWSER_PROFILE_DIR:-\$HOME/.oracle/browser-profile}
      and survives reboots (oracle-chrome.service).
-  ►  When finished, close the view:   pkill x11vnc; pkill -f websockify
+  ►  When finished, close the view:   pkill x11vnc; pkill -f '[w]ebsockify.*${NOVNC_PORT}'
   ────────────────────────────────────────────────────────────────────
 
 EOF
+fi

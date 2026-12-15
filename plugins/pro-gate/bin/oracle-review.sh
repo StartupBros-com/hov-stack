@@ -2820,8 +2820,12 @@ if [ "$MODE" = "remote-chrome" ]; then
   export DISPLAY="${ORACLE_DISPLAY:-:99}"
   # v0.19: one self-heal attempt (non-interactive service start) before giving up.
   if ! pg_cdp_heal; then
-    echo "ERROR: oracle browser session (CDP) not reachable on ${PORT} (self-heal attempted)." >&2
-    [ "$(pg_service_mgr)" = systemd ] && echo "  start it: sudo systemctl start oracle-chrome" >&2
+    echo "ERROR: browser session (CDP) not reachable on ${PORT} (self-heal attempted)." >&2
+    if [ "$(pg_service_mgr)" = systemd ]; then
+      echo "  start it: sudo systemctl start oracle-chrome" >&2
+    elif [ "$OS" = macos ]; then
+      echo "  start Chrome with CDP: open -a \"Google Chrome\" --args --remote-debugging-port=${PORT} --user-data-dir=\"\${ORACLE_BROWSER_PROFILE_DIR:-\$HOME/.oracle/browser-profile}\"" >&2
+    fi
     pg_status failed "browser CDP unreachable"
     exit 3
   fi
@@ -4587,7 +4591,7 @@ while :; do
   case "$EARLY_PROBE_DELAY" in ''|*[!0-9]*) EARLY_PROBE_DELAY=75;; esac
   # Armed on EVERY attempt (gate #54 P1): a dead first attempt commonly outlives the probe
   # window, and a successful retry would otherwise generate with no early pointer at all.
-  if [ "$MODE" = remote-chrome ] && [ "$EARLY_PROBE_DELAY" -gt 0 ] \
+  if [ "$MODE" = remote-chrome ] && [ "$PROVIDER" != gemini ] && [ "$EARLY_PROBE_DELAY" -gt 0 ] \
      && command -v node >/dev/null 2>&1; then
     # Close inherited descriptors FIRST: the subshell inherits every open fd, including the
     # per-change flock and the account-slot fd — without this, the sleeping probe holds the

@@ -27,8 +27,10 @@ chatgpt.com web UI. There is no API. It also draws on a usage pool separate from
 you run, so that capacity reviews nothing while you pay for it, and pasting diffs into a
 browser by hand doesn't scale.
 
-**The solution**: `pro-gate` drives a logged-in ChatGPT Pro browser session headlessly (via
-[`steipete/oracle`](https://github.com/steipete/oracle)), sends it your PR as the last review
+**The solution**: `pro-gate` drives a logged-in frontier web chat session headlessly — either
+ChatGPT Pro (via [`steipete/oracle`](https://github.com/steipete/oracle), default) or Gemini
+Ultra (`PRO_GATE_PROVIDER=gemini`, via the built-in direct CDP driver `bin/gemini-cdp.mjs`,
+targeting `Gemini 4 Carbon` at `High` thinking) — sends it your PR as the last review
 tier after your cheaper tiers have run, parses its P0–P3 findings, routes confirmed problems
 to the best available fixer, and posts the review on the PR. The gate stops before merge; after
 local verification and adversarial review are green, the surrounding agent may arm guarded squash
@@ -671,6 +673,36 @@ an endless collect. Use `bundle` or `both` for the final round.
 | `PRO_GATE_GEMINI_TEMP_CHAT`         | `0`                               | Set `1` to enable Gemini Temporary Chat (keeps sidebar clean; note temporary chats have no persistent `/app/<id>` URL for `--harvest`)                                                                                                   |
 | `PRO_GATE_GEMINI_USAGE_CHECK`       | `1`                               | Pre-flight check of `/u/<authuser>/usage` before submitting; exits deferred (rc `8`, zero spend) and arms cooldown if 5-hour or weekly usage is already `100%`                                                                           |
 
+### Using the Gemini web pool (`PRO_GATE_PROVIDER=gemini`)
+
+If your ChatGPT Pro web pool is unified with Codex limits—or you want to harvest Google AI Ultra's
+separate `gemini.google.com` 5-hour/weekly web chat pool with zero marginal API spend—set in
+`~/.pro-review-daemon/.env`:
+
+```bash
+PRO_GATE_PROVIDER=gemini
+PRO_GATE_GEMINI_MODEL=gemini-4-carbon
+PRO_GATE_GEMINI_THINKING=high
+# Set only if your Google AI Ultra account is a non-default Chrome slot (/u/1, /u/2, ...):
+# PRO_GATE_GEMINI_AUTHUSER=1
+```
+
+- **Linux / WSL (systemd):** `oracle-chrome.service` runs headless Chrome on `127.0.0.1:9222`.
+  Run `~/.pro-review-daemon/login-view.sh`, open `http://127.0.0.1:6080/vnc.html`, sign into
+  `gemini.google.com`, and verify `4 Carbon` + `Thinking level → High`. If an older Google account
+  already occupies `/u/0` and `/app` loops back signed out, open `/u/1/app` and set
+  `PRO_GATE_GEMINI_AUTHUSER=1`.
+- **macOS:** `PRO_GATE_PROVIDER=gemini` uses CDP directly (`remote-chrome` mode by default) instead
+  of Oracle's native launcher, so start a signed-in Chrome instance with CDP enabled:
+  ```bash
+  open -a "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.oracle/browser-profile"
+  ```
+- **Fail-closed guarantees:** `gemini-cdp.mjs` checks `/u/<authuser>/usage` pre-flight (deferring
+  cleanly with exit `8` and zero spend if 5-hour or weekly usage is `100%`), explicitly re-selects
+  both model and thinking level on every new tab and refuses to submit unless the picker `aria-label`
+  confirms `Carbon High`, uploads diffs directly via CDP `DOM.setFileInputFiles`, and participates in
+  `pro-gate`'s nonce binding, `--harvest`, and tab finalization.
+
 ### Conversation lifecycle
 
 The remote-browser organizer never calls a ChatGPT backend API. It first proves the open or
@@ -696,6 +728,7 @@ semantics. Native mode keeps the prompt's title hint and does not run remote-CDP
 | Path                                | What it is                                                                                                          |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
 | `bin/oracle-review.sh`              | **The engine**: assembles context, runs the review, captures/salvages/harvests the verdict                          |
+| `bin/gemini-cdp.mjs`                | Zero-dependency Node 24 direct CDP driver for `gemini.google.com` (`PRO_GATE_PROVIDER=gemini`)                      |
 | `bin/cdp-salvage.mjs`               | Marker-owned CDP salvage and conversation organizer: recover, exact-rename, archive, and local cleanup decisions    |
 | `bin/cdp-organizer-expressions.mjs` | Auditable ChatGPT UI expressions for exact rename and archive; no backend API calls                                 |
 | `bin/cdp-test-timing.mjs`           | Test-only timing override parsers that cdp-salvage.mjs imports; production keeps its own defaults                   |
