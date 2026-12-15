@@ -1,1 +1,0 @@
-- Use `cass` only when session-search has nothing useful for the period you need: cass can hold sessions the archive never captured.

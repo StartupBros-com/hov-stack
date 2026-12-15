@@ -145,7 +145,10 @@ for (;;) {
 if (mode !== 'organize' && (finalize || archive || !rename || resultFile || acceptedUrl)) usage();
 if (archive && !finalize) usage();
 if (finalize !== !!resultFile || (acceptedUrl && !finalize)) usage();
-if (acceptedUrl && !/^https:\/\/chatgpt\.com\/c\//.test(acceptedUrl)) usage();
+const isGeminiConversationUrl = (url) => /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/app\/[A-Za-z0-9_-]+(?:[?#].*)?$/.test(url || '');
+const isCandidateConversationTabUrl = (url) =>
+  /chatgpt\.com\/c\//.test(url || '') || isGeminiConversationUrl(url);
+if (acceptedUrl && !/^https:\/\/chatgpt\.com\/c\//.test(acceptedUrl) && !isGeminiConversationUrl(acceptedUrl)) usage();
 const probe = mode === 'probe';
 const close = mode === 'close';
 const sweepRoot = mode === 'sweep-root';
@@ -264,7 +267,7 @@ const sameMarker = (a, b) => !!a && !!b && asciiFold(a) === asciiFold(b);
 // body after the prefix is a well-formed UUID, because the whole segment is anchored. This is a
 // shape gate like MARKER_SAFE_RE, not proof the conversation exists; a stricter hex-and-dash
 // shape is deferred until test fixtures stop using named ids such as mock-conversation.
-const CONVERSATION_URL_RE = /^https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+(?:[?#].*)?$/;
+const CONVERSATION_URL_RE = /^(?:https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+|https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/app\/[A-Za-z0-9_-]+)(?:[?#].*)?$/;
 const conversationUrlOk = (url) => CONVERSATION_URL_RE.test(url || '');
 const memoPath = (m) => (MARKER_SAFE_RE.test(m) ? path.join(URL_MEMO_DIR, m) : null);
 const titleMemoPath = (m) => (MARKER_SAFE_RE.test(m) ? path.join(TITLE_MEMO_DIR, m) : null);
@@ -1434,7 +1437,7 @@ async function tabTerminalInfrastructure(tab) {
     for (const node of candidates) {
       const value = text(node);
       if (!accepted.has(value)) continue;
-      if (node.closest('[data-message-author-role="user"]')) continue;
+      if (node.closest('[data-message-author-role="user"], user-query')) continue;
       let scope = node;
       for (let depth = 0; scope && depth < 6; depth += 1, scope = scope.parentElement) {
         const retry = Array.from(scope.querySelectorAll('button')).some((button) => /^(retry|try again|regenerate)$/i.test(text(button)));
@@ -1532,7 +1535,12 @@ if (sweepRoot) {
   try {
     tabs = (await listTargets(deadline)).filter((t) => t.type === 'page');
   } catch { process.exit(0); }
-  const isRoot = (t) => /^https:\/\/chatgpt\.com\/?(\?.*)?$/.test(t.url || '');
+  const provider = (process.env.PRO_GATE_PROVIDER || 'chatgpt').toLowerCase();
+  const isRoot = (t) => (
+    provider === 'gemini'
+      ? /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/(?:app|usage)\/?(\?.*)?$/.test(t.url || '')
+      : /^https:\/\/chatgpt\.com\/?(\?.*)?$/.test(t.url || '')
+  );
   const roots = tabs.filter(isRoot);
   const keepers = tabs.length - roots.length;
   // Keep one tab alive when root tabs are all Chrome has left.
@@ -1887,7 +1895,7 @@ async function openOrganizerScratch(url) {
           : { target: live, reason: ownership.reason };
       }
       if (FOREIGN_MARKER_RE.test(text)) return { target: live, reason: 'stale-memo' };
-      if (/\b(log in|sign up)\b/i.test(text) && text.length < 10_000) sawLogin = true;
+      if (/\b(log in|sign in|sign up)\b/i.test(text) && text.length < 10_000) sawLogin = true;
     }
     return { target, reason: sawLogin ? 'login-wall' : 'memo-not-hydrated' };
   } catch {
@@ -1992,7 +2000,9 @@ async function organizeConversation() {
   let tabs;
   try {
     tabs = (await listTargets(deadline))
-      .filter((tab) => tab.type === 'page' && /^https:\/\/chatgpt\.com\/c\//.test(tab.url || ''));
+      .filter((tab) => tab.type === 'page' && (
+        /^https:\/\/chatgpt\.com\/c\//.test(tab.url || '') || isGeminiConversationUrl(tab.url)
+      ));
   } catch { return { ...result, reason: 'cdp-list-failed' }; }
 
   const reads = await Promise.all(tabs.map(async (tab) => {
@@ -2123,8 +2133,11 @@ async function organizeConversation() {
   target = before.tab;
   const expressionBinding = finalize ? acceptedReview : null;
 
+  const targetIsGemini = isGeminiConversationUrl(targetUrl);
   if (rename) {
-    if (!title) {
+    if (targetIsGemini) {
+      result.renameStatus = 'skipped';
+    } else if (!title) {
       result.renameStatus = 'skipped';
       result.reason = 'title-memo-missing';
     } else {
@@ -2152,18 +2165,22 @@ async function organizeConversation() {
 
   let closeAuthorized = false;
   if (archive) {
-    const archiveOutcome = organizerUiStatus(
-      await evaluateMutation(target, (mutation) => buildArchiveConversationExpression({
-        marker,
-        conversationUrl: targetUrl,
-        expectedReview: expressionBinding,
-        ...mutation,
-      })),
-      'archive',
-    );
-    result.archiveStatus = archiveOutcome.status;
-    if (archiveOutcome.reason !== 'ok' && result.reason === 'ok') result.reason = archiveOutcome.reason;
-    closeAuthorized = ['archived', 'already'].includes(archiveOutcome.status);
+    if (targetIsGemini) {
+      result.archiveStatus = 'skipped';
+    } else {
+      const archiveOutcome = organizerUiStatus(
+        await evaluateMutation(target, (mutation) => buildArchiveConversationExpression({
+          marker,
+          conversationUrl: targetUrl,
+          expectedReview: expressionBinding,
+          ...mutation,
+        })),
+        'archive',
+      );
+      result.archiveStatus = archiveOutcome.status;
+      if (archiveOutcome.reason !== 'ok' && result.reason === 'ok') result.reason = archiveOutcome.reason;
+      closeAuthorized = ['archived', 'already'].includes(archiveOutcome.status);
+    }
   }
 
   if (finalize && !closeAuthorized) {
@@ -2188,7 +2205,7 @@ if (close) {
   let tabs = [];
   try {
     tabs = (await listTargets(deadline))
-      .filter((t) => t.type === 'page' && /chatgpt\.com\/c\//.test(t.url || ''));
+      .filter((t) => t.type === 'page' && isCandidateConversationTabUrl(t.url));
   } catch { process.exit(0); }
   let closed = 0;
   for (const tab of tabs) {
@@ -2450,7 +2467,7 @@ while (Date.now() < deadline) {
   let tabs = [];
   try {
     tabs = (await listTargets(Math.max(deadline, Date.now() + MIN_LIST_MS)))
-      .filter((t) => t.type === 'page' && /chatgpt\.com\/c\//.test(t.url || ''));
+      .filter((t) => t.type === 'page' && isCandidateConversationTabUrl(t.url));
     listFailures = 0;
     lastListOk = true;
   } catch (e) {
@@ -2756,7 +2773,7 @@ if (!probe && stillGeneratingUrl && !lastMatchWasSeeded) {
   try {
     // Past the deadline by construction, so it gets the fixed late-list budget (#224).
     const tabs = (await listTargets(Date.now() + LATE_LIST_MS))
-      .filter((t) => t.type === 'page' && /chatgpt\.com\/c\//.test(t.url || ''));
+      .filter((t) => t.type === 'page' && isCandidateConversationTabUrl(t.url));
     const reads = await Promise.all(tabs.map(async (tab) => ({ tab, text: await tabText(tab) })));
     const live = reads.find(({ text }) => text && foldedIncludes(text, marker));
     stillGeneratingUrl = live?.tab?.url ?? null;

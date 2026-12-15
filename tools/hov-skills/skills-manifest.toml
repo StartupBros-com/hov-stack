@@ -7,6 +7,8 @@
 state_dir = "~/.local/state/hov-skills"
 jsm_db = "~/.config/jsm/jsm.db"
 plugins_cache = "~/.claude/plugins/cache"
+# External tool installers that write their own skill dir (see scripts/skills-localize.sh).
+unmanaged_allow = ["sbh"]
 
 overlay_dirs = [
   "${REPO}/skills-patches",

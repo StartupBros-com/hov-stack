@@ -1795,7 +1795,12 @@ case "${PRO_GATE_CHAT_ARCHIVE:-1}" in
   *) CHAT_ARCHIVE=0
      echo "[oracle-review] WARNING: invalid PRO_GATE_CHAT_ARCHIVE='${PRO_GATE_CHAT_ARCHIVE}'; conversation archive disabled for safety (use 0 or 1)." >&2 ;;
 esac
-MODEL="${ORACLE_MODEL:-gpt-5.6}"
+PROVIDER="$(pg_provider)"
+if [ "$PROVIDER" = gemini ]; then
+  MODEL="${PRO_GATE_GEMINI_MODEL:-gemini-4-carbon}"
+else
+  MODEL="${ORACLE_MODEL:-gpt-5.6}"
+fi
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/pro-review.XXXXXX")" || exit 1
 [ -n "$OUT" ] || OUT="$WORK/findings.md"
 # gate #91 P1 (:192): a caller-supplied relative --out is resolved against whatever directory
@@ -2815,8 +2820,12 @@ if [ "$MODE" = "remote-chrome" ]; then
   export DISPLAY="${ORACLE_DISPLAY:-:99}"
   # v0.19: one self-heal attempt (non-interactive service start) before giving up.
   if ! pg_cdp_heal; then
-    echo "ERROR: oracle browser session (CDP) not reachable on ${PORT} (self-heal attempted)." >&2
-    [ "$(pg_service_mgr)" = systemd ] && echo "  start it: sudo systemctl start oracle-chrome" >&2
+    echo "ERROR: browser session (CDP) not reachable on ${PORT} (self-heal attempted)." >&2
+    if [ "$(pg_service_mgr)" = systemd ]; then
+      echo "  start it: sudo systemctl start oracle-chrome" >&2
+    elif [ "$OS" = macos ]; then
+      echo "  start Chrome with CDP: open -a \"Google Chrome\" --args --remote-debugging-port=${PORT} --user-data-dir=\"\${ORACLE_BROWSER_PROFILE_DIR:-\$HOME/.oracle/browser-profile}\"" >&2
+    fi
     pg_status failed "browser CDP unreachable"
     exit 3
   fi
@@ -3428,7 +3437,13 @@ elif [ "$DIFF_LINES" -gt "$DIFF_WARN_LINES" ]; then
   echo "[oracle-review] WARNING: diff is ${DIFF_LINES} lines (> ${DIFF_WARN_LINES}); large diffs risk exceeding the Pro review window: consider scoping with --diff to the unreviewed delta." >&2
 fi
 
-ORACLE_BIN="${PRO_GATE_ORACLE_BIN:-oracle}"
+if [ -n "${PRO_GATE_ORACLE_BIN:-}" ]; then
+  ORACLE_BIN="$PRO_GATE_ORACLE_BIN"
+elif [ "$PROVIDER" = gemini ]; then
+  ORACLE_BIN="$SELF/gemini-cdp.mjs"
+else
+  ORACLE_BIN="oracle"
+fi
 TIMEOUT_BIN="${PRO_GATE_TIMEOUT_BIN:-timeout}"
 # Internal seam (like the two above): the run-log tee whose clean drain authorizes a transcript
 # proof. Overridable so a regression can inject a FAILING tee — PATH injection cannot reach it,
@@ -3601,13 +3616,21 @@ FILE_ARGS=(); for f in ${FILES[@]+"${FILES[@]}"}; do [ -n "$f" ] && FILE_ARGS+=(
 
 # Route through a connector-bound ChatGPT Project when configured (pre-binds GitHub).
 URL_ARGS=()
-if [ -n "${ORACLE_CHATGPT_URL:-}" ] && [ "${ORACLE_CHATGPT_URL}" != "https://chatgpt.com/" ]; then
+if [ "$PROVIDER" != gemini ] && [ -n "${ORACLE_CHATGPT_URL:-}" ] && [ "${ORACLE_CHATGPT_URL}" != "https://chatgpt.com/" ]; then
   URL_ARGS+=(--chatgpt-url "$ORACLE_CHATGPT_URL")
 fi
 
 # Platform browser flags: WSL/Linux attaches to the Xvfb Chrome; macOS lets oracle drive Chrome.
 ENGINE_ARGS=(-e browser)
-[ "$MODE" = "remote-chrome" ] && ENGINE_ARGS+=(--remote-chrome "127.0.0.1:${PORT}")
+if [ "$MODE" = "remote-chrome" ] || [ "$PROVIDER" = gemini ]; then
+  ENGINE_ARGS+=(--remote-chrome "127.0.0.1:${PORT}")
+fi
+if [ "$PROVIDER" = gemini ]; then
+  ENGINE_ARGS+=(--thinking "${PRO_GATE_GEMINI_THINKING:-high}")
+  [ -n "${PRO_GATE_GEMINI_AUTHUSER:-}" ] && ENGINE_ARGS+=(--authuser "$PRO_GATE_GEMINI_AUTHUSER")
+  [ "${PRO_GATE_GEMINI_TEMP_CHAT:-0}" = 1 ] && ENGINE_ARGS+=(--temp-chat)
+  [ "${PRO_GATE_GEMINI_USAGE_CHECK:-1}" = 0 ] && ENGINE_ARGS+=(--no-check-usage)
+fi
 # Keep oracle from auto-archiving the conversation. Its default (auto) archives a "successful"
 # one-shot and navigates the tab off the conversation, which strips the RUN_MARKER from the
 # open tabs and blinds BOTH the pre-retry liveness probe (-> false "dead submission" -> a
@@ -3792,7 +3815,7 @@ if [ "$MODE" = remote-chrome ] && [ "${PRO_GATE_TAB_SWEEP:-1}" = 1 ] && command 
   while read -r ORACLE_AGE; do
     case "$ORACLE_AGE" in ''|*[!0-9]*) continue;; esac
     [ "$ORACLE_AGE" -lt "$YOUNGEST_ORACLE" ] && YOUNGEST_ORACLE="$ORACLE_AGE"
-  done < <(pgrep -f 'bin/oracle-cli\.js' 2>/dev/null | xargs -r -I{} ps -o etimes= -p {} 2>/dev/null | tr -d ' ')
+  done < <(pgrep -f 'bin/oracle-cli\.js|gemini-cdp\.mjs' 2>/dev/null | xargs -r -I{} ps -o etimes= -p {} 2>/dev/null | tr -d ' ')
   if [ "$YOUNGEST_ORACLE" -ge 120 ]; then
     timeout 30 node "$SELF/cdp-salvage.mjs" --sweep-root - 25 "$PORT" 2>&1 | sed 's/^/[oracle-review] /' >&2 || true
   fi
@@ -4330,6 +4353,7 @@ SLUG_BASE="$(pg_oracle_slug "$RUN_MARKER")"
 # a duration-style typo used to cause.
 LIVE_CONVERSATION=0
 THROTTLED=0
+PREFLIGHT_THROTTLED=0
 CLOUDFLARE=0
 
 pg_oracle_attempt_meta() { # verified transcript proof -> exact Oracle session metadata for this run
@@ -4392,7 +4416,7 @@ pg_oracle_attempt_send_outcome() {
       and $probe.editorLength == 0
       and ($conversation_ids | length) == 0
       and ($tab_urls | length) > 0
-      and ($tab_urls | all(if type == "string" then (test("\\S") and (test("/c/") | not)) else false end))
+      and ($tab_urls | all(if type == "string" then (test("\\S") and (test("/c/|/app/[A-Za-z0-9_-]+") | not)) else false end))
     then "no-conversation"
     else empty end
   ' <<<"$json" 2>/dev/null
@@ -4567,7 +4591,7 @@ while :; do
   case "$EARLY_PROBE_DELAY" in ''|*[!0-9]*) EARLY_PROBE_DELAY=75;; esac
   # Armed on EVERY attempt (gate #54 P1): a dead first attempt commonly outlives the probe
   # window, and a successful retry would otherwise generate with no early pointer at all.
-  if [ "$MODE" = remote-chrome ] && [ "$EARLY_PROBE_DELAY" -gt 0 ] \
+  if [ "$MODE" = remote-chrome ] && [ "$PROVIDER" != gemini ] && [ "$EARLY_PROBE_DELAY" -gt 0 ] \
      && command -v node >/dev/null 2>&1; then
     # Close inherited descriptors FIRST: the subshell inherits every open fd, including the
     # per-change flock and the account-slot fd — without this, the sleeping probe holds the
@@ -4583,7 +4607,25 @@ while :; do
       pg_organize_chat rename "$EARLY_ORGANIZER_LEASE" "$WORK/run.log" 90 60
     ) >/dev/null 2>&1 &
   fi
-  run_oracle "${PRO_GATE_MODEL_STRATEGY:-current}" || true
+  RUN_ORACLE_RC=0
+  run_oracle "${PRO_GATE_MODEL_STRATEGY:-current}" || RUN_ORACLE_RC=$?
+  # Gemini usage-limit / rate-limit exit (5): cooldown is already recorded by gemini-cdp.mjs.
+  # Never retry or reattach; if the limit hit pre-flight (unsubmitted), refund the round cleanly.
+  if [ "$PROVIDER" = gemini ] && [ "$RUN_ORACLE_RC" -eq 5 ] && ! pg_is_review "$CAPTURE_OUT"; then
+    THROTTLED=1
+    LAST_SEND_OUTCOME="$(pg_oracle_attempt_send_outcome \
+      "${ORACLE_LOG_TRANSCRIPTS[${#ORACLE_LOG_TRANSCRIPTS[@]}-1]}" \
+      "${ORACLE_LOG_PROOFS[${#ORACLE_LOG_PROOFS[@]}-1]}" 2>/dev/null || true)"
+    if [ "$LAST_SEND_OUTCOME" = unsubmitted ]; then
+      PREFLIGHT_THROTTLED=1
+      pg_fresh_dispatch_refund '{"state":"not-applicable"}' \
+        || echo "[oracle-review] charged marker state could not be proven for refund; preserving it for recovery." >&2
+      pg_status deferred "gemini usage limit exhausted; cooldown started"
+    else
+      pg_status throttled "gemini rate limit / fallback banner; cooldown started"
+    fi
+    break
+  fi
   # UI fallback: the requested model was not selectable in the picker (select strategy) -> retry
   # pinned to the account's already-selected model. oracle's wording varies ("model selector",
   # "model picker", "model switcher", "Unable to find model option matching ..."), so match them
@@ -4591,8 +4633,8 @@ while :; do
   # falling back (dogfood 2026-07-17, PR #32: `select` + gpt-5.6 emitted "Unable to find model
   # option matching 'GPT-5.6 Sol' in the model switcher" and released the slot without submitting,
   # then the engine burned ~32 min on a pointless salvage). Skip when the primary run was already
-  # `current` (a second current pass changes nothing).
-  if [ ! -s "$CAPTURE_OUT" ] && [ "${PRO_GATE_MODEL_STRATEGY:-current}" != current ] \
+  # `current` (a second current pass changes nothing) or under Gemini (where thinking resets to Low).
+  if [ "$PROVIDER" != gemini ] && [ ! -s "$CAPTURE_OUT" ] && [ "${PRO_GATE_MODEL_STRATEGY:-current}" != current ] \
      && grep -qiE "model selector|model.?picker|model switcher|unable to find model option" "$RUNLOG" 2>/dev/null; then
     echo "[oracle-review] requested model not selectable in the picker; retrying with --browser-model-strategy current (reviews whichever model your ChatGPT account already has selected)..." >&2
     run_oracle current || true
@@ -4660,6 +4702,8 @@ while :; do
     "${ORACLE_LOG_PROOFS[${#ORACLE_LOG_PROOFS[@]}-1]}" 2>/dev/null || true)"
   if [ -n "$LAST_SEND_OUTCOME" ]; then
     echo "[oracle-review] no output — skipping reattach: Oracle's session record shows no conversation to harvest (${LAST_SEND_OUTCOME})." >&2
+  elif [ "$PROVIDER" = gemini ]; then
+    echo "[oracle-review] no output — skipping Oracle CLI reattach under Gemini provider (CDP salvage handles recovery)." >&2
   else
     echo "[oracle-review] no output — bounded salvage via reattach (session ${SLUG}, ${REATTACH_TIMEOUT}s)..." >&2
     pg_status salvaging "reattach ${SLUG}"
@@ -4787,7 +4831,8 @@ MODEL_WARN="$(pg_derive_model_warn "$RESOLVED_MODEL" "$MODEL_STATUS" "$MODEL_EVI
 # Skip salvage entirely on a Cloudflare challenge: the submission never landed (nothing to
 # collect), and rendering conversation pages against a challenged account only deepens the block.
 if { ! pg_is_review "$CAPTURE_OUT" || ! pg_check_review_shape "$CAPTURE_OUT"; } \
-   && [ "${CLOUDFLARE:-0}" != 1 ] && command -v node >/dev/null 2>&1; then
+   && [ "${CLOUDFLARE:-0}" != 1 ] && [ "${PREFLIGHT_THROTTLED:-0}" != 1 ] \
+   && command -v node >/dev/null 2>&1; then
   # Live conversation (v0.14 probe hit): the review may still be thinking, so
   # wait with the full hard-cap budget; otherwise a short window suffices.
   # v0.30.1: the non-live window is its own knob. It used to ride PRO_GATE_STALL_SECS, so
@@ -5021,6 +5066,10 @@ elif [ "${SALVAGE_RAN:-0}" = 1 ] && [ "${SALVAGE_PRESERVE:-0}" = 1 ]; then
   echo "    ${PRO_GATE_HOME:-\$HOME/.pro-review-daemon}/oracle-review.sh --harvest '${RUN_MARKER}' --out '${OUT}' --timeout ${HARVEST_HINT_TIMEOUT}" >&2
   pg_status in-progress "slot spent, model still generating; harvest with --harvest"
   pg_finish 9
+elif [ "${PREFLIGHT_THROTTLED:-0}" = 1 ]; then
+  echo "[oracle-review] Gemini usage limit exhausted pre-flight; round refunded and cooldown started (zero quota spent)." >&2
+  pg_status deferred "gemini usage limit exhausted; cooldown started"
+  pg_finish 8
 else
   RETRIES=$(( attempt > 0 ? attempt - 1 : 0 ))
   echo "ERROR: oracle produced no usable review after salvage + ${RETRIES} retr$([ "${RETRIES}" -eq 1 ] && echo y || echo ies) (reattach: oracle session ${SLUG_BASE})." >&2

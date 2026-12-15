@@ -843,36 +843,36 @@ new_fake "$FK" 2.1.310
 cp "$ROOT/lib/default-plugin-skills.txt" "$copy/lib/default-plugin-skills.txt"
 HF=$WORK/home-fake
 mkdir -p "$WORK/tool-bin"
-printf '#!/bin/sh\nexit 0\n' > "$WORK/tool-bin/cass"
-chmod +x "$WORK/tool-bin/cass"
-# cass on PATH, and no extra install dirs, for these runs only: a tool off PATH gets no line.
+printf '#!/bin/sh\nexit 0\n' > "$WORK/tool-bin/hov-search"
+chmod +x "$WORK/tool-bin/hov-search"
+# hov-search on PATH, and no extra install dirs, for these runs only: a tool off PATH gets no line.
 tools_setup() { HOV_SETUP_EXTRA_BIN_DIRS='' PATH=$WORK/tool-bin:$PATH fake_setup "$@"; }
 tools_setup "$FK" "$HF" "$WORK/run-fake.log" --no-dcg || { cat "$WORK/run-fake.log"; fail "setup with a fake claude exited non-zero"; }
 TOOLS=$HF/.claude/rules/hov-stack-tools.md
 [ -f "$TOOLS" ] && [ ! -L "$TOOLS" ] || fail "no regular generated tool rules file"
-grep -q -F 'Search past agent sessions with' "$TOOLS" || fail "installed cass has no instruction"
-grep -q -E '^  instructions +ok +rules/hov-stack-tools.md updated; mentions .*cass' "$WORK/run-fake.log" || fail "the instructions row does not say the file was written for cass"
+grep -q -F 'Search past agent sessions with' "$TOOLS" || fail "installed hov-search has no instruction"
+grep -q -E '^  instructions +ok +rules/hov-stack-tools.md updated; mentions .*hov-search' "$WORK/run-fake.log" || fail "the instructions row does not say the file was written for hov-search"
 tools_before=$(sha256sum < "$TOOLS")
 tools_mtime=$(stat -c %y "$TOOLS")
 tools_setup "$FK" "$HF" "$WORK/tools-rerun.log" --no-dcg || fail "tool rules rerun exited non-zero"
 ! grep -q 'backed up' "$WORK/tools-rerun.log" || fail "tool rules rerun moved something"
 [ "$(sha256sum < "$TOOLS")" = "$tools_before" ] && [ "$(stat -c %y "$TOOLS")" = "$tools_mtime" ] || fail "tool rules rerun changed bytes or mtime"
 tools_setup "$FK" "$HF" "$WORK/tools-check.log" --check --no-dcg || fail "tool rules check is not green"
-rm "$WORK/tool-bin/cass"
+rm "$WORK/tool-bin/hov-search"
 rc=0; tools_setup "$FK" "$HF" "$WORK/tools-stale.log" --check --no-dcg || rc=$?
 [ "$rc" = 1 ] || fail "removed tool did not fail check"
 grep -q -E '^  instructions +stale +rules/hov-stack-tools.md ' "$WORK/tools-stale.log" || fail "check did not name stale tool rules"
 [ "$(sha256sum < "$TOOLS")" = "$tools_before" ] && [ "$(stat -c %y "$TOOLS")" = "$tools_mtime" ] || fail "stale check wrote tool rules"
 tools_setup "$FK" "$HF" "$WORK/tools-refresh.log" --no-dcg || fail "tool rules refresh exited non-zero"
 ! grep -q -F 'Search past agent sessions with' "$TOOLS" 2>/dev/null || fail "the refresh kept the removed tool's line"
-printf '#!/bin/sh\nexit 0\n' > "$WORK/tool-bin/cass"
-chmod +x "$WORK/tool-bin/cass"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/tool-bin/hov-search"
+chmod +x "$WORK/tool-bin/hov-search"
 rm -f "$TOOLS"
 rc=0; tools_setup "$FK" "$HF" "$WORK/tools-missing.log" --check --no-dcg || rc=$?
 [ "$rc" = 1 ] || fail "a missing tool rules file did not fail check"
 grep -q -E '^  instructions +missing +rules/hov-stack-tools.md is not written yet' "$WORK/tools-missing.log" || fail "check did not name the missing tool rules"
 [ ! -e "$TOOLS" ] || fail "the missing check wrote tool rules"
-rm "$WORK/tool-bin/cass"
+rm "$WORK/tool-bin/hov-search"
 ok "tool rules follow installed tools, reruns move nothing, and check reports stale and missing without writing"
 # The data commands those runs linked into ~/.local/bin get one line once it is on PATH (#440).
 HOV_SETUP_EXTRA_BIN_DIRS='' PATH=$HF/.local/bin:$PATH fake_setup "$FK" "$HF" "$WORK/tools-data.log" --no-dcg \
@@ -2018,19 +2018,19 @@ mk_release() {
   fi
   printf '%s|%s|linux-x86_64|file://%s|%s|%s\n' "$t" "$v" "$UP/rel/$t-$v.tar.gz" "$(sha256sum < "$UP/rel/$t-$v.tar.gz" | cut -d' ' -f1)" "$t"
 }
-T_SEED=$(mk_release gh 1.0.0; mk_release uv 1.0.0; mk_release jsm 1.0.0)
-T_NEW=$(mk_release gh 2.0.0; mk_release uv 1.0.0; mk_release cass 2.0.0; mk_release jsm 1.0.0)
+T_SEED=$(mk_release gh 1.0.0; mk_release uv 1.0.0)
+T_NEW=$(mk_release gh 2.0.0; mk_release uv 1.0.0; mk_release jsm 2.0.0)
 # The same, but gh 2.0.0 has a wrong pinned checksum: install-release.sh exits 1 for it.
 BAD_SHA=$(printf '0%.0s' $(seq 64))
-T_BADGH=$(printf 'gh|2.0.0|linux-x86_64|file://%s|%s|gh\n' "$UP/rel/gh-2.0.0.tar.gz" "$BAD_SHA"; mk_release uv 1.0.0; mk_release cass 2.0.0; mk_release jsm 1.0.0)
-seed_programs() {  # seed_programs <home>: gh, uv and jsm 1.0.0 installed by install-release.sh, cass placed by hand
+T_BADGH=$(printf 'gh|2.0.0|linux-x86_64|file://%s|%s|gh\n' "$UP/rel/gh-2.0.0.tar.gz" "$BAD_SHA"; mk_release uv 1.0.0; mk_release jsm 2.0.0)
+seed_programs() {  # seed_programs <home>: gh and uv 1.0.0 installed by install-release.sh, jsm placed by hand
   local t
-  for t in gh uv jsm; do
+  for t in gh uv; do
     HOME=$1 HOV_SETUP_PLATFORM=linux-x86_64 HOV_SETUP_RELEASE_TABLE=$T_SEED PATH=$WORK/file-curl:$PATH bash "$IRS" "$t" > /dev/null \
       || fail "could not seed $t 1.0.0 into $1"
   done
-  printf '#!/bin/sh\necho by-hand\n' > "$1/.local/bin/cass"
-  chmod +x "$1/.local/bin/cass"
+  printf '#!/bin/sh\necho by-hand\n' > "$1/.local/bin/jsm"
+  chmod +x "$1/.local/bin/jsm"
 }
 
 # The offered git-tag uv tool, read from offers.json so the pin can move without this test.
@@ -2123,7 +2123,7 @@ git -C "$SEED" push -q origin main
 C1=$(git -C "$SEED" rev-parse HEAD)
 [ "$C0" != "$C1" ] || fail "the upstream did not move"
 
-# 1. Fast-forward, then the new setup runs the rest: gh, uv, cass and jsm through
+# 1. Fast-forward, then the new setup runs the rest: gh, uv and jsm through
 #    install-release.sh, the uv tools, the marketplaces and the plugins.
 HA=$UP/home-a
 FA=$UP/fake-a
@@ -2154,11 +2154,10 @@ ok "marketplace and plugin updates are exactly hov, the two offered marketplaces
 grep -q -E '^  gh +ok +gh: 1\.0\.0 -> 2\.0\.0$' "$WORK/upd-a.log" || fail "gh was not updated 1.0.0 -> 2.0.0"
 [ "$("$HA/.local/bin/gh")" = "gh 2.0.0" ] || fail "the gh at ~/.local/bin is not 2.0.0"
 grep -q -E '^  uv +ok +uv: 1\.0\.0, current$' "$WORK/upd-a.log" || fail "uv at the pin was not reported current"
-grep -q -E '^  jsm +ok +jsm: 1\.0\.0, current$' "$WORK/upd-a.log" || fail "jsm at the pin was not reported current"
-grep -q -E "^  cass +skipped +cass: $HA/\.local/bin/cass has no hov-stack install record" "$WORK/upd-a.log" || fail "a cass nobody recorded was not left alone with its reason"
-[ "$("$HA/.local/bin/cass")" = by-hand ] || fail "the hand-placed cass was replaced"
+grep -q -E "^  jsm +skipped +jsm: $HA/\.local/bin/jsm has no hov-stack install record" "$WORK/upd-a.log" || fail "a jsm nobody recorded was not left alone with its reason"
+[ "$("$HA/.local/bin/jsm")" = by-hand ] || fail "the hand-placed jsm was replaced"
 ! grep -q -E 'steps? above (is|are) not finished' "$WORK/upd-a.log" || fail "a program left alone counted as an unfinished step"
-ok "gh moves 1.0.0 -> 2.0.0, uv and jsm are current, a cass hov-stack never installed is left alone, and none of that makes setup exit non-zero"
+ok "gh moves 1.0.0 -> 2.0.0, uv is current, a jsm hov-stack never installed is left alone, and none of that makes setup exit non-zero"
 want_uv=$(printf '%s\n' 'tool upgrade ast-grep-cli' 'tool upgrade synthetic-panel' "$OFFER_LINE" | LC_ALL=C sort)
 got_uv=$(grep -v -x -E 'tool (list|dir)' "$UA/calls" | LC_ALL=C sort)
 [ "$got_uv" = "$want_uv" ] || { diff <(printf '%s\n' "$want_uv") <(printf '%s\n' "$got_uv") || true; fail "uv was not asked for exactly the two upgrades and the offer's own line"; }
@@ -2212,7 +2211,7 @@ if [ ! -e /usr/local/bin/uv ] && [ ! -e /opt/homebrew/bin/uv ]; then
   grep -q -E '^  uvtools +skipped +uv is not installed here' "$WORK/upd-s1.log" || fail "with no uv, there was no skip row for the uv tools"
   [ ! -s "$UP/uv-s1/calls" ] || fail "uv was called although none was installed"
 fi
-for t in gh uv cass jsm; do
+for t in gh uv jsm; do
   grep -q -E "^  $t +skipped +$t: not installed here; nothing to update\$" "$WORK/upd-s1.log" || fail "$t, not installed, was not reported as nothing to update"
 done
 ! grep -q 'jsm upgrade' "$WORK/upd-s1.log" || fail "the jsm upgrade line was printed with no jsm on PATH"
@@ -2276,7 +2275,7 @@ rc=0; UPD_TABLE=$T_BADGH UPD_PATH=$HFX/.local/bin upd_run "$UP/clone-f" "$HFX" "
 grep -q -E '^  gh +failed +install-release\.sh gh --update exited 1: ' "$WORK/upd-f.log" || fail "no failed row for gh"
 grep -q -F 'checksum mismatch for gh-2.0.0.tar.gz' "$WORK/upd-f.log" || fail "the checksum failure was not relayed"
 [ "$("$HFX/.local/bin/gh")" = "gh 1.0.0" ] || fail "a failed update changed the gh you had"
-for t in uv cass jsm; do grep -q -E "^  $t +(ok|skipped) " "$WORK/upd-f.log" || fail "$t's row is missing after gh failed"; done
+for t in uv jsm; do grep -q -E "^  $t +(ok|skipped) " "$WORK/upd-f.log" || fail "$t's row is missing after gh failed"; done
 grep -q -E '^  uvtools ' "$WORK/upd-f.log" || fail "the uv tools did not run after gh failed"
 ok "a program whose update fails is a failed row and exit 1, the copy you had is untouched, and the rest still runs"
 grep -q -F 'Error: papercut@hov declares a command and needs --accept-command to update' "$WORK/upd-f.log" || { cat "$WORK/upd-f.log"; fail "Claude Code's refusal was not relayed"; }

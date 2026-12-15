@@ -1,6 +1,60 @@
 # hov-guard: offline experiments
 
-None of these experiments installs a hook, grants permission or changes DCG. Only the [batch trial](#transactional-batch-trial-linux) runs producers, using fixed fixtures in a disposable directory.
+None of these experiments installs a hook, grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories.
+
+## Can a test finish without write access to its neighbors? (Linux)
+
+Run from a trusted checkout with Python 3.10+, Bash, GNU coreutils, a C compiler, Linux headers with `LANDLOCK_ACCESS_FS_TRUNCATE`, Landlock ABI 3+ and a local temporary filesystem supporting execution and hard links:
+
+```sh
+python3 -IB -m unittest discover -s tools/hov-guard/scope -v
+python3 -IB tools/hov-guard/scope/scope_trial.py --rounds 31
+```
+
+Both commands build a temporary helper. The tests include the existing system-unit rendering suite; **no service is installed or started**. Expect diagnostics from the deliberately failed allocation, invalid directory and denied write. A requested restriction that cannot be installed stops the child before the workload starts. Do not run the helper as a hook or a general security boundary.
+
+The timing trial extracts only the two template functions from `sync.sh`. Each arm renders the tracked template in fresh scratch, reverses it, and sends the candidate through a pipe. The parent checks exit status, round-trip bytes and an independently computed rendering. It stages the received bytes in a new file **outside** worker scratch and links that file into an unoccupied final name. The worker never owns the accepted inode.
+
+- `direct`: checked allocation, no additional kernel restrictions.
+- `remove`: restrict removal and cross-directory links and moves to the worker's directory. This does **not** stop an in-place overwrite.
+- `scratch`: also restrict file creation, writing and truncation. The only other write grant is the null device. A suite with an absolute scratch template may fail even with `TMPDIR` set. Do not grant the shared temporary root to make it pass.
+
+Each round runs all three arms in seeded random order. Wall time includes allocation, launch, rendering, verification, publication and cleanup, not compilation, template loading, DCG or agent latency. Deltas are paired against `direct`; p95 uses nearest rank. A failed run aborts rather than dropping a sample.
+
+These are accident controls for trusted local fixtures. Bringing an existing hard link **into** scratch exposes its other name to writes. Moving a candidate **out** does not revoke a writer's open handle. The tests reproduce both failures and check independent copies, competing publications and a producer that fails after writing. The experiment does not restrict reads, network access, all metadata changes or existing descriptors, authenticate a caller, protect against outside writers or guarantee crash durability.
+
+### What if a suite or one of its helpers hardcodes `/tmp`?
+
+Optional: `python3 -IB tools/hov-guard/scope/private_tmp.py -v` needs a merged-`/usr` Linux layout, `jq`, `/usr/bin/bwrap` with `--bind-fd`, and unprivileged user namespaces. It fails rather than running a fixture on the host if setup fails. This is a separate experiment, not part of the timing trial or a dependency of the regular tests.
+
+Every child sees a **new private directory** as `/tmp`, a disposable writable peer mount, read-only fixture sources, and no host network. The doctor symlink suite and the marketplace suite (which stubs GitHub) run unchanged. The trial compares:
+
+- No Landlock inside the namespace: require a positive assertion count and no failures.
+- Landlock limited to the nested `TMPDIR`: expect the fixed absolute allocation to fail.
+- Landlock covering the private mount: require the same successful output as the first run.
+
+A separate control confirms that the peer is writable only without Landlock. Two workers also create the same absolute directory name and the parent verifies that both objects exist and are distinct. Never apply the private-mount grant to a shared `/tmp`. These controls do not establish compatibility with arbitrary scripts or protection against other host processes.
+
+## Can the same request hide different losses?
+
+`loss/` holds two invented outer requests fixed while changing what a nested cleanup would reach or what a saved infrastructure plan would delete. No history, cloud account or live resource is needed. The outer requests are data, never executed.
+
+```sh
+python3 -B tools/hov-guard/loss/trial.py
+python3 -IB -m unittest discover -s tools/hov-guard/loss -v
+# Optional: query the installed DCG dry run for just the two request strings.
+python3 -B tools/hov-guard/loss/trial.py --dcg
+# Optional: Terraform CLI with built-in terraform_data and JSON plan format 1.2.
+python3 -B tools/hov-guard/loss/terraform_trial.py
+```
+
+The fixed trial creates a temporary tree and models removal without running a removal command. A missing setup prefix selects a different `home` inside that tree. Object identities (device and inode) are registered independently before moving a peer file into the job or reusing a directory name. An incomplete subtree or opaque link prevents a clean finding. The optional Terraform trial generates five local plans against invented state, checks the action order and unchanged state, and compares three inventories per plan. It uses the built-in provider only, no init or apply. Never commit plan files: even JSON plans can contain sensitive data.
+
+- **EXPOSED:** at least one observed effect reaches a protected object, even when another effect is unknown.
+- **UNKNOWN:** no confirmed exposure, but evidence is incomplete, unsupported or unrecognized. Not a pass.
+- **CONTAINED:** no deletion in the modeled scope, or all affected objects belong to this job's disposable inventory. **Not permission.** For plans the scope is explicit managed deletion or replacement in `resource_changes`, not data loss inside an update, a provisioner or a provider. Inventory keys are provider, address and prior ID in one trusted workspace.
+
+The command-only ceiling sums the most frequent correct label for each identical request. It is an upper bound on exact three-way matches for a deterministic text-only classifier **on these fixtures**, not a measured DCG score or an estimate of field accuracy. The optional DCG output is reported separately. The replay receives extra evidence: a stable, correctly scoped inventory and the actual proposed subtree or plan. It cannot obtain those facts from command text, prove their provenance or freshness, handle races at execution time, or stop any operation. Missing historical evidence must stay unknown.
 
 ## Evidence replay
 
@@ -82,3 +136,11 @@ The additional `attempt` mode reserves a caller-retained operation ID with an ex
 `observe` is read-only. `applied` means the original publication is still present and matches the request, pinned proof, exact inventory, object identities and checksums. Everything else is `unknown`, including an empty destination. A result can be moved after publication. Neither status permits a retry. A repeated attempt with the same ID fails before running producers, even after a pre-publication interruption. This trades progress for duplicate suppression. The caller must retain both the ID and the private claim directory; losing or rolling back this state invalidates the guarantee.
 
 The driver compares a content-only Bash reader, an identity-aware Bash reader and the native reader on **the same published files**. It interrupts after reservation, staging, sealing and publication, then tests moved, copied and separately published byte-identical results. A lost reply alone gives no ownership evidence. Timings cover fresh reader startup through exit, not publication, DCG, or agent latency. The fixture assumes a quiescent, trusted local workspace with hard links. It tests process death, not power loss, concurrent tampering, or arbitrary side effects.
+
+### Finish an interrupted batch
+
+With the same binary, Linux `flock` and `strace` (permission to trace the fixture's own child processes), run `python3 -I tools/hov-guard/batch/resume.py --rounds 10`. This experiment uses separate `start` and `resume` commands, never an `attempt` claim. A request fixes the ID, 1–20 input digits, decimal or hexadecimal format, locale and SHA-256 of GNU `printf`. Producers run serially so the driver can kill the process at every checkpoint boundary. The fixture assumes a stable local runtime and trusted, retained private state.
+
+- A nonblocking claim lock excludes competing resumers. Each checkpoint binds the request, job position and 4 KiB output in one digest. A short or mismatched record is set aside; that job runs again. Oversized records, links and changed requests fail. A job interrupted before its checkpoint can run twice. Only these fixed, side-effect-free producers are eligible.
+- The publisher stages one verified batch with its proof. It moves the request to `committing` **before** moving the sealed data to `result` without replacement. After that transition it may finish that move or recognize the original publication, but never build another. A moved or damaged publication is not success. Losing or rolling back the claim itself invalidates the guarantee. There is no power-loss or remote delivery guarantee.
+- The driver scores producer launches and incorrect candidate jobs. Three controls use the same pre-interruption bytes: recompute everything, reuse by filename, or verify a per-action digest keyed by producer, format and operand. The controls compare computation only, not publication or timing. The driver traces the actual resumer's producer arguments and final renames, and checks the published bytes, manifest and proof link. An input or format change under an old ID must yield a conflict, **not** a completed batch. A cache hit says nothing about permission.

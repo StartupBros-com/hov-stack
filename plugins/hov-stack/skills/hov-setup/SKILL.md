@@ -1,6 +1,6 @@
 ---
 name: hov-setup
-description: "Setup stage 2 for hov-stack, as one plain-language conversation: shows what ./setup installed, then offers everything else hov-stack works with, in three groups (everyday work, working on code, tuning your own Claude setup): the optional hov plugins, plugins from Every, OpenAI, Anthropic and Matt Van Horn, and programs such as GitHub's gh, ast-grep, synthetic-panel, cass and Jeffrey Emanuel's paid skill library. It says what each does, costs and needs, installs the ones picked and gets each one working in the same session, one at a time. Run it after ./setup, and again any time; it skips what is done."
+description: "Setup stage 2 for hov-stack, as one plain-language conversation: shows what ./setup installed, then offers everything else hov-stack works with, in three groups (everyday work, working on code, tuning your own Claude setup): the optional hov plugins, plugins from Every, OpenAI, Anthropic and Matt Van Horn, and programs such as GitHub's gh, ast-grep, synthetic-panel, hov-search and Jeffrey Emanuel's paid skill library. It says what each does, costs and needs, installs the ones picked and gets each one working in the same session, one at a time. Run it after ./setup, and again any time; it skips what is done."
 disable-model-invocation: true
 argument-hint: "[one name, or blank for all]"
 ---
@@ -99,7 +99,7 @@ In the commands below, `<install-path>` is the entry's `installPath`, `<version>
 
 Programs: a program's `next` line installs it into `~/.local/bin` without a password. Either it runs `install-release.sh` from this skill, which downloads the one version hov-stack checked, compares it with the checksum written in that file, installs nothing if they differ and removes what it installed if the program then fails to start; or it runs uv. Two have their own line: wacli runs `wacli-install.sh` from this skill, which checks its one release the same way, and vercel runs `pnpm add -g vercel`, which puts it in pnpm's global folder, `~/.local/bin` once pnpm is set up as the vercel section says. gsc, ga4 and vastai are hov-stack's own commands, which `./setup` links into `~/.local/bin`; their `next` line runs `venv-install.sh` from this skill, which builds the Python environment each one runs from with uv and the package versions written in that file, and removes what it built if that fails. If an entry's `needs` names a helper whose `path` is null, install the helper first with that helper's `next` line, after one line saying what it is: uv installs Python programs, and Python itself, without touching the system's own copy. Then run the detector again, so the program's `next` line names the uv it found. When `install-release.sh` prints `on PATH: no`, or uv warns that `~/.local/bin` is not on PATH, use full paths in this session's commands. Tell the user once that new terminal windows won't find these programs by name until that folder is on their PATH, and offer to add it to their shell's startup file; change that file only after a yes.
 
-Updates: `./setup --update`, run in the hov-stack checkout, updates the checkout and then everything this skill installed except wacli, vercel and the Python environments of gsc, ga4 and vastai, whose sections give their own update step: the plugins, and each program `install-release.sh` or uv installed. It replaces a program `install-release.sh` installed only when the copy on disk is still the one it put there, and only after the new version matches its checksum and starts. jsm updates itself, and `cass upgrade` updates cass; after either, `./setup --update` leaves that program to its own updater and says so. A copy installed some other way, such as through Homebrew or apt, updates through that instead; `./setup --update` leaves it and says so. When it says a copy has no install record, an earlier run of this skill probably put it there: `install-release.sh <tool> --force` from this skill replaces it and starts the record. When the user asks how to update, offer to run `./setup --update`, and run it after a yes.
+Updates: `./setup --update`, run in the hov-stack checkout, updates the checkout and then everything this skill installed except wacli, vercel and the Python environments of gsc, ga4 and vastai, whose sections give their own update step: the plugins, and each program `install-release.sh` or uv installed. It replaces a program `install-release.sh` installed only when the copy on disk is still the one it put there, and only after the new version matches its checksum and starts. jsm updates itself; after that, `./setup --update` leaves jsm to its own updater and says so. `hov-search` rebuilds automatically during `./setup --update` whenever its source changes. A copy installed some other way, such as through Homebrew or apt, updates through that instead; `./setup --update` leaves it and says so. When it says a copy has no install record, an earlier run of this skill probably put it there: `install-release.sh <tool> --force` from this skill replaces it and starts the record. When the user asks how to update, offer to run `./setup --update`, and run it after a yes.
 
 System tools: on macOS, `brew install` needs no password, so you run it after a yes. A Mac without Homebrew needs it installed first, from brew.sh, in a separate terminal window; it asks for their password. On Debian or Ubuntu, `sudo apt install` asks for a password, so the user pastes it into a separate terminal window.
 
@@ -469,23 +469,23 @@ Check: the detector reports it `installed`. There is nothing else to set up.
 
 1. Ask for `/reload-plugins` if this run has not had one. Then tell them how to use it: type `/skill-creator:skill-creator` and describe the task they repeat.
 
-### cass
+### hov-search
 
-**Card:** Searches everything you and Claude said in past sessions, so Claude can find how a problem was solved before instead of starting over. By Jeffrey Emanuel. Free for you; its licence bars OpenAI, Anthropic and anyone working for them from using it. It reads the past sessions saved on this computer and keeps its search files here. Good for people who use Claude most days.
+**Card:** Searches everything you and your coding agents said in past sessions, so Claude can find how a problem was solved before instead of starting over. Built in hov-stack, free, and keeps all search files on this computer. Needs Rust (`cargo`) to build from your hov-stack folder; without Rust, the checkout's Python search script works too. Good for people who use Claude most days.
 
 Check:
 
 ```bash
-cass --version
-cass health --json
+hov-search --version
+hov-search status
 ```
 
-Ready means the first succeeds and the second reports `"healthy": true`, which needs its search files built (step 2).
+Ready means both succeed and `hov-search status` shows an indexed session store.
 
-1. If the detector reports cass `absent`, run its `next` line. It installs the version hov-stack checked into `~/.local/bin`.
-2. Run `cass onboarding`. It changes nothing; it says what past sessions it found and the one command to run next, usually `cass index`. Tell the user that step reads their past sessions and builds its search files on this computer, and can take a few minutes the first time, then run it.
+1. If the detector reports hov-search `absent`, run its `next` line. It builds `hov-search` from your hov-stack checkout into `~/.local/bin`. If `cargo` is not installed, tell them they can either install Rust or use the checkout's Python `session-search.py` script with the `session-search.timer` unit (`systemd/README.md`) instead.
+2. Run `hov-search index` (or enable the `session-search.timer` unit from `systemd/README.md`) so your past sessions are indexed on this computer. Tell the user the first pass reads their saved sessions and can take a few minutes, then run it.
 3. Run the check.
-4. Tell them how to use it: ask Claude in plain words to look through their past sessions, such as "how did we fix the login bug last month?". hov-stack's `cass-rerank-local` skill tells Claude how.
+4. Tell them how to use it: ask Claude in plain words to look through their past sessions, such as "how did we fix the login bug last month?". hov-stack's `hov-search` skill tells Claude how.
 5. Updates: as in Step 4's "Updates" paragraph.
 
 ### jeffreys-skills

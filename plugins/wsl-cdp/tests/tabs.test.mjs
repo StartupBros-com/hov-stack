@@ -659,21 +659,66 @@ test("no tab id with two tabs of its own: the one opened last, and a note saying
   assert.match(r.stderr, new RegExp(`no tab id given, so text uses your newest tab \\(${newer}\\) of the 2 you have open`));
 });
 
-test("no tab id and no session identity: the tab the browser lists first, as before, with a warning once there are others", async (t) => {
+// A caller with no session identity (another agent's shell, a timer, a person
+// at a terminal) owns no tab, so a page verb with no tab id has nothing safe to
+// pick: the tab the browser lists first is whichever was last opened or brought
+// to the front, often a person's or another agent's (hov-stack#1432). It is
+// refused, as click, type and key already are, and as chrome-devtools-mcp
+// refuses a page tool with no pageId.
+test("no tab id and no session identity: a usage error with one tab open or several, and no tab is spoken to", async (t) => {
   const { b, state, at } = await rig(t);
+  const dir = scratch(t);
   const only = b.add("https://one.example/").id;
-  let r = await drive(["eval", "1"], at(T0, { owner: null }));
-  assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stderr, "", "one tab: nothing to warn about");
-  assert.equal(r.stdout, '"evaluated:1"\n');
-  const newest = b.add("https://two.example/").id;
-  const before = spoken(b);
-  r = await drive(["eval", "1"], at(T0 + 5, { owner: null }));
-  assert.equal(r.code, 0, r.stderr);
-  assert.ok((spoken(b).get(newest) || 0) > (before.get(newest) || 0));
-  assert.equal(spoken(b).get(only) || 0, before.get(only) || 0);
-  assert.match(r.stderr, new RegExp(`no tab id given, so eval uses the tab the browser lists first \\(${newest}\\), the last one opened or brought to the front, which may be another session's or a person's; name a tab id`));
+  for (const open of [1, 2]) {
+    if (open === 2) b.add("https://two.example/");
+    const before = b.calls.length;
+    const asked = b.http.length;
+    for (const args of pageVerbs(dir)) {
+      const r = await drive(args, at(T0 + open, { owner: null }));
+      assert.equal(r.code, 2, `${args[0]}, ${open} tab(s) open: ${r.stderr}`);
+      assert.match(r.stderr, new RegExp(`^wsl-cdp: ${args[0]}: no tab id given, and this caller has no session identity to find a tab of its own by; name the tab id wsl-cdp open printed`));
+      assert.equal(r.stdout, "", `${args[0]}: nothing printed as a result`);
+    }
+    assert.equal(b.calls.length, before, `${open} tab(s) open: no call reached any tab`);
+    assert.deepEqual(b.http.slice(asked), [], `${open} tab(s) open: the browser was not even asked for its tabs`);
+  }
+  // Through the CLI the bridge check asks the browser for its version first;
+  // no tab is listed or spoken to there either.
+  const calls = b.calls.length;
+  const asked = b.http.length;
+  const viaCli = await drive(["text"], at(T0 + 3, { owner: null, bin: CLI }));
+  assert.equal(viaCli.code, 2, `through the CLI too: ${viaCli.stderr}`);
+  assert.match(viaCli.stderr, /text: no tab id given, and this caller has no session identity/);
+  assert.equal(b.calls.length, calls, "through the CLI: no call reached any tab");
+  assert.deepEqual(b.http.slice(asked).filter((h) => h.path !== "/json/version"), [], "through the CLI: only the bridge check reached the browser");
+  // The CLI copies a Linux-side upload to the Windows side before the driver
+  // runs; the refusal comes first, so nothing is copied and no "staged:" line.
+  const linuxFile = join(dir, "up.txt");
+  writeFileSync(linuxFile, "x");
+  const up = await drive(["upload", linuxFile, "#f"], at(T0 + 3, { owner: null, bin: CLI }));
+  assert.equal(up.code, 2, `upload through the CLI: ${up.stderr}`);
+  assert.match(up.stderr, /^wsl-cdp: upload: no tab id given, and this caller has no session identity to find a tab of its own by; name the tab id wsl-cdp open printed/);
+  assert.doesNotMatch(up.stdout, /staged:/, "refused before the file is staged");
+  assert.equal(b.calls.length, calls, "upload through the CLI: no call reached any tab");
+  const named = await drive(["eval", "1", only], at(T0 + 4, { owner: null }));
+  assert.equal(named.code, 0, `naming a tab works as before: ${named.stderr}`);
+  assert.equal(named.stdout, '"evaluated:1"\n');
   assert.deepEqual(readdirSync(state), [], "and still nothing on disk");
+});
+
+// The refusal names WSL_CDP_OWNER as the other way out; an owner with no pid
+// must then be enough for the own-newest-tab default.
+test("WSL_CDP_OWNER alone is a session identity: no tab id goes to its own newest tab", async (t) => {
+  const { b, at } = await rig(t);
+  const env = { WSL_CDP_OWNER_PID: undefined };
+  const mine = idOf(await drive(["open", U], at(T0, { owner: "my-script", env })));
+  const person = b.add("https://person.example/").id;
+  assert.equal(b.ids()[0], person, "the tab the browser lists first is a person's");
+  const before = spoken(b);
+  const r = await drive(["text"], at(T0 + 5, { owner: "my-script", env }));
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok((spoken(b).get(mine) || 0) > (before.get(mine) || 0), "its own tab");
+  assert.equal(spoken(b).get(person) || 0, before.get(person) || 0, "not the person's");
 });
 
 test("a record store that cannot be written costs nobody their tab", async (t) => {

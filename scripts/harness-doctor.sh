@@ -770,8 +770,7 @@ hook_registered() {
   return 1
 }
 # A hook module that a script outside tests/ loads as a library:
-# scripts/lib/wf-pin-lex.js loads PreToolUse/fanout-admission.js for section 23,
-# and scripts/papercut-backfill.js loads PostToolUseFailure/papercut-log.js. $1 is
+# scripts/papercut-backfill.js loads PostToolUseFailure/papercut-log.js. $1 is
 # the hook's path under the hooks root; the match is the require's literal tail.
 hook_required_by_script() {
   local rel=$1 stem=${1%.*}
@@ -2150,64 +2149,6 @@ while IFS= read -r val; do
 done < <(git config --global --get-all credential.helper 2>/dev/null)
 [ "$WARNS" -eq "$w0" ] && ok "no dangling absolute-path git credential helpers"
 
-echo "== 23. Workflow scripts: model pins + fan-out caps + schema breadth =="
-# The agent-swarm skill ("Workflow stage tiers", from CLAUDE.md -> Model Routing
-# until 2026-10-18) cites wf-pin-audit.py as defense-in-depth; until
-# 2026-08-11 nothing invoked it (rent-check dogfood run 1: paper-tiger gate).
-# --days 8 covers the weekly cadence with a day of margin. Exit 1 = unpinned
-# agent() call sites. Uncapped-fan-out and over-broad-required-schema
-# findings never touch the exit code -- they are WARN lines in stdout, and
-# until 2026-09-02 this check read only the exit code and the last line, so
-# every one of them (699 in one week) was computed and discarded (rent-check
-# run 2: the same gate, paper tiger for two of its three checks). Tally them.
-w0=$WARNS
-n23=$NOTES
-# CLAUDE_WF_PIN_AUDIT is a test seam (harness-doctor-vacuity.test.sh points it
-# at a stub auditor); the live doctor never sets it. CLAUDE_WF_PIN_AUDIT_TIMEOUT_S
-# overrides the external timeout bound below for the same reason -- a stub
-# that deliberately sleeps past a small bound, instead of the vacuity suite
-# waiting out the real default. Finding #7 (PR #1352 round 7): unlike every
-# other subprocess this doctor shells out to (see the `timeout 300` calls
-# above), this call had no external timeout of its own -- an oversized
-# corpus could hang check 23 indefinitely instead of failing closed within a
-# bounded time. `timeout`'s own exit 124 is mapped to a dedicated WARN naming
-# the timeout, never treated as a silent ok.
-WF_PIN_AUDIT=${CLAUDE_WF_PIN_AUDIT:-$DOCTOR_DIR/wf-pin-audit.py}
-WF_PIN_AUDIT_TIMEOUT_S=${CLAUDE_WF_PIN_AUDIT_TIMEOUT_S:-330}
-if [ -f "$WF_PIN_AUDIT" ]; then
-  _wf_out=$(timeout "$WF_PIN_AUDIT_TIMEOUT_S" python3 "$WF_PIN_AUDIT" --days 8 2>&1)
-  _wf_status=$?
-  if [ "$_wf_status" -eq 124 ]; then
-    warn "wf-pin-audit: timed out after ${WF_PIN_AUDIT_TIMEOUT_S}s — run wf-pin-audit.py --days 8 for the list"
-  elif [ "$_wf_status" -ne 0 ]; then
-    # Exit 1 with the auditor's own count line is the standing unpinned backlog (a
-    # note); any other exit, or exit 1 without that line (python's status for an
-    # unhandled exception), means the audit did not finish, and stays a WARN.
-    _wf_last=$(echo "$_wf_out" | tail -1)
-    case "$_wf_status:$_wf_last" in
-      1:*"unpinned agent() call"*) note "wf-pin-audit: ${_wf_last#wf-pin-audit: } — run wf-pin-audit.py --days 8 for the list" ;;
-      *) warn "wf-pin-audit exited $_wf_status without its count line: $_wf_last" ;;
-    esac
-  fi
-  # Expected to stay nonzero until a bulk remediation (2026-09-02: 431 and 270
-  # of 1,327 scanned) -- the denominator and the example paths are the signal,
-  # a bare count would read as a fresh finding every Monday.
-  _wf_fanout=$(printf '%s\n' "$_wf_out" | grep -c 'data-driven fan-out with no .slice( cap')
-  _wf_schema=$(printf '%s\n' "$_wf_out" | grep -c 'demands too many required properties')
-  _wf_agents=$(printf '%s\n' "$_wf_out" | grep -c 'missing omitClaudeMd: true')
-  _wf_scanned=$(printf '%s\n' "$_wf_out" | tail -1 | sed -n 's/.*(\([0-9][0-9]*\) distinct script(s).*/\1/p')
-  # awk both dedups and caps: a trailing `head -3` closed the pipe early on a
-  # long WARN list and the upstream writers printed "Broken pipe" into the
-  # report (first live run, 2026-09-02, 692 WARN lines). awk drains its input.
-  _wf_paths=$(printf '%s\n' "$_wf_out" | grep '^WARN ' | sed 's/^WARN *//; s/:.*$//' | awk '!seen[$0]++ && n < 3 { print; n++ }' | tr '\n' ' ')
-  if [ "$_wf_fanout" -gt 0 ] || [ "$_wf_schema" -gt 0 ] || [ "$_wf_agents" -gt 0 ]; then
-    note "wf-pin-audit soft findings (last 8 days, ${_wf_scanned:-?} scripts scanned): $_wf_fanout with an uncapped fan-out, $_wf_schema with an over-broad required schema — e.g. ${_wf_paths}— run wf-pin-audit.py --days 8 for the list, $_wf_agents agents file(s) missing omitClaudeMd"
-  fi
-else
-  warn "wf-pin auditor missing: $WF_PIN_AUDIT"
-fi
-[ "$WARNS" -eq "$w0" ] && [ "$NOTES" -eq "$n23" ] && ok "workflow scripts pinned, capped, and schema-lean (last 8 days)"
-
 ### harness test suites -------------------------------------------------------
 # Until 2026-08-06 NOTHING ran the harness's own tests, so harness-weekly's run
 # of this script became their first automation. CI (ci.yml) now runs
@@ -2233,8 +2174,8 @@ else
   w0=$WARNS
   # Up to three failing test names from a suite's output, so a red WARN says
   # what failed instead of sending the reader to re-run the suite. awk caps
-  # without closing the pipe early (check 23's `head -3` printed "Broken pipe"
-  # into the weekly report) and drops the indent TAP gives a failing subtest.
+  # without closing the pipe early (a trailing `head -3` once printed "Broken
+  # pipe" into the weekly report) and drops the indent TAP gives a failing subtest.
   _fail_names() { grep -E "$1" | awk 'n < 3 { sub(/^[[:space:]]+/, ""); print; n++ }' | cut -c1-90 | paste -sd ';' -; }
   # The doctor no longer loops over suites itself (#356). It asks the CI runner,
   # tests/run-claude-tests.sh, which gives every suite a scratch HOME, honours
@@ -2760,7 +2701,7 @@ echo "== 33. cross-model Codex model pinned in the served catalog (#1355) =="
 # plugin-version scope, and catalog visibility policy are all in one place
 # that node --test can exercise directly, and this check becomes a thin
 # `timeout` + `jq` consumer of its JSON, same shape as memory-audit.py /
-# skills-beads-sweep-check.py / wf-pin-audit.py elsewhere in this doctor.
+# skills-beads-sweep-check.py elsewhere in this doctor.
 w0=$WARNS
 CM_CODEX_CACHE=${CLAUDE_CODEX_MODELS_CACHE:-$HOME/.codex/models_cache.json}
 CM_REGISTRY=${CLAUDE_INSTALLED_PLUGINS:-$HOME/.claude/plugins/installed_plugins.json}
@@ -2953,9 +2894,9 @@ if command -v hov-skills >/dev/null 2>&1; then
   _hsk_runner=${_nat_repo:+$_nat_repo/scripts/hov-skills-run.sh}
   if [ -n "$_hsk_runner" ] && [ -x "$_hsk_runner" ] && [ -d "${HOV_SKILLS_JSM_UPSTREAM:-$HOME/.local/share/jsm-upstream/skills}" ]; then
     _hsk_doc_rc=0
-    _hsk_doc_out=$(HOV_STACK_REPO="$_nat_repo" "$_hsk_runner" doctor --fail-on unredirected-markdown,stale-overlays,version-lag,plugin-collisions 2>&1) || _hsk_doc_rc=$?
+    _hsk_doc_out=$(HOV_STACK_REPO="$_nat_repo" "$_hsk_runner" doctor --fail-on all 2>&1) || _hsk_doc_rc=$?
     if [ "$_hsk_doc_rc" -eq 0 ]; then
-      ok "hov-skills healthy (immutable upstream active; 0 unredirected markdown, 0 stale overlays, 0 version lag, 0 plugin collisions)"
+      ok "hov-skills healthy (immutable upstream active; 0 findings across all doctor categories)"
     else
       _hsk_first=$(printf '%s\n' "$_hsk_doc_out" | grep -m1 'gate failed' || printf '%s\n' "$_hsk_doc_out" | head -n1)
       warn "hov-skills doctor failed: ${_hsk_first}"

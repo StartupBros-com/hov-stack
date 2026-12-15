@@ -82,6 +82,10 @@ acct = next((a.split("=", 1)[1] for a in args if a.startswith("--account=")), No
 mode = os.environ.get("FAKE_GCLOUD", "")
 if args[:2] == ["auth", "list"]:
     sys.stdout.write(open(os.path.join(cfg, "fake_accounts.json")).read())
+elif mode == "interleave":
+    for i in range(6):
+        os.write(2, b"E%d\\n" % i)
+        os.write(1, b"O%d\\n" % i)
 elif mode == "reauth" and not acct:
     sys.stderr.write("ERROR: (gcloud.projects.list) There was a problem refreshing your current auth tokens: "
                      "Reauthentication failed. cannot prompt during non-interactive execution.\\n")
@@ -116,10 +120,12 @@ if args[:2] == ["configure", "list-profiles"]:
     sys.stdout.write(open(os.path.join(os.environ["HOME"], ".aws", "fake_profiles")).read())
 elif args[:1] == ["configure"]:
     print("configure")
-elif not prof:
+elif not prof and os.environ.get("FAKE_AWS") != "chain":
     sys.stderr.write('\\naws: [ERROR]: An error occurred (NoCredentials): Unable to locate credentials. '
                      'You can configure credentials by running "aws login".\\n')
     sys.exit(253)
+elif "help" in args or "--help" in args:
+    print("AWS help")
 else:
     print(json.dumps({"Account": "1", "Profile": prof}))
 '''
@@ -158,6 +164,32 @@ class Base(unittest.TestCase):
         """Run with stderr joined to the stdout pipe, as `2>&1 | jq` does."""
         return subprocess.run([str(ACCOUNTS / tool), *args], env=self.env(**env), stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, timeout=60, check=False)
+
+    def run_shell(self, script, **env):
+        """Run a bash snippet with the stand-ins first on PATH."""
+        return subprocess.run(["bash", "-c", script], env=self.env(**env), capture_output=True, text=True,
+                              timeout=60, check=False)
+
+    def run_into_file(self, path, *argv, **env):
+        """Run with stdout and stderr on one regular file this (non-shell) process opened, the shape
+        of a Claude Code tool shell's output file. Returns (exit code, file text)."""
+        with open(path, "w") as fh:
+            code = subprocess.run(list(argv), env=self.env(**env), stdout=fh, stderr=fh, timeout=60,
+                                  check=False).returncode
+        return code, Path(path).read_text()
+
+    def run_on_socket(self, *argv, **env):
+        """Run with stdout and stderr on one socket. Returns (exit code, bytes read)."""
+        import socket
+        ours, theirs = socket.socketpair()
+        with ours, theirs:
+            proc = subprocess.Popen(list(argv), env=self.env(**env), stdout=theirs.fileno(),
+                                    stderr=theirs.fileno())
+            theirs.close()
+            data = b""
+            while chunk := ours.recv(65536):
+                data += chunk
+            return proc.wait(timeout=60), data.decode()
 
     def run_fake(self, tool, *args, **env):
         return subprocess.run([str(self.fakebin / tool), *args], env=self.env(**env),
@@ -398,9 +430,58 @@ class GwsTests(Base):
         r = self.run_tool("gws", "gmail", "+triage", "--query", "q")
         self.assertEqual(r.stderr, "Using keyring backend: keyring\nNo messages found matching query: q\n")
 
-    def test_help_and_nested_calls_pass_through_untouched(self):
+    def test_help_names_the_accounts_before_the_help(self):
+        for args in (["--help"], [], ["gmail", "+send", "--help"], ["help"], ["drive", "-h"]):
+            r = self.run_tool("gws", *args)
+            direct = self.run_fake("gws", *args)
+            self.assertEqual((r.returncode, r.stdout), (direct.returncode, direct.stdout), args)
+            first, rest = r.stderr.split("\n", 1)
+            self.assertEqual(rest, direct.stderr, args)
+            self.assertIn("gws: 3 accounts are signed in here: a@example.com (--account default), "
+                          "c@example.net (--account side), b@example.org (--account work).", first, args)
+            self.assertIn("--account all", first, args)
+            self.assertIn("gws auth list", first, args)
+        # Help text is not data: the line survives `2>&1 | head -1`, which keeps only it.
+        r = self.run_shell("gws --help 2>&1 | head -1")
+        self.assertIn("accounts are signed in here", r.stdout)
+
+    def test_version_schema_and_pinned_help_pass_through_untouched(self):
+        for args, env in ((["--version"], {}), (["-V"], {}), (["schema", "gmail.users.messages.list"], {}),
+                          (["--help"], {"GOOGLE_WORKSPACE_CLI_CONFIG_DIR": str(self.profiles["gws-work"])})):
+            r = self.run_tool("gws", *args, **env)
+            direct = self.run_fake("gws", *args, **env)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (direct.returncode, direct.stdout, direct.stderr),
+                             (args, env))
+        self.assertEqual(self.status_calls(), [])
+        shutil.rmtree(self.profiles["gws-work"])
+        shutil.rmtree(self.profiles["gws-side"])
         r = self.run_tool("gws", "--help")
         self.assertEqual(r.stderr, "Using keyring backend: keyring\n")
+
+    def test_a_reader_that_left_early_keeps_the_tools_exit_code(self):
+        # The failure hint meets a closed pipe; pipefail still sees gws's own code, not Python's 120.
+        r = self.run_shell("gws denied 2>&1 | true; echo ${PIPESTATUS[0]}")
+        self.assertEqual(r.stdout.strip(), "1")
+        r = self.run_shell("gws auth list | true; echo ${PIPESTATUS[0]}")
+        self.assertEqual(r.stdout.strip(), "0")
+        # --account all writes its envelope itself; a reader that leaves after 10 bytes is not a failure.
+        r = self.run_shell("gws --account all drive files list | head -c 10 >/dev/null; echo ${PIPESTATUS[0]}",
+                           FAKE_BIG="40000")
+        self.assertEqual(r.stdout.strip(), "0", r.stderr[-400:])
+        self.assertNotIn("BrokenPipe", r.stderr)
+
+    @unittest.skipUnless(os.path.exists("/proc/self/stat"), "the command-line file rule reads /proc")
+    def test_a_read_line_stays_out_of_a_file_the_command_line_opened(self):
+        out = self.tmp / "out.json"
+        r = self.run_shell(f"gws gmail users getProfile > {out} 2>&1; echo $?")
+        self.assertEqual(r.stdout.strip(), "0")
+        self.assertEqual(json.loads(out.read_text()), {"emailAddress": "a@example.com"})
+        code, text = self.run_into_file(self.tmp / "harness.txt", str(ACCOUNTS / "gws"), "gmail", "users",
+                                        "getProfile")
+        self.assertEqual(code, 0)
+        self.assertIn("gws: as a@example.com (the default profile), 1 of 3 accounts signed in here", text)
+
+    def test_nested_calls_pass_through_untouched(self):
         r = self.run_tool("gws", "--account", "work", "gmail", HOV_ACCOUNT_STANDIN_ACTIVE="1")
         self.assertEqual(json.loads(r.stdout)["args"], ["--account", "work", "gmail"])
         self.assertEqual(self.status_calls(), [])
@@ -542,15 +623,102 @@ class GcloudTests(Base):
                           (["projects", "list", "--configuration", "other"], {}),
                           (["projects", "list"], {"CLOUDSDK_CORE_ACCOUNT": "y@example.com"}),
                           (["projects", "list"], {"CLOUDSDK_ACTIVE_CONFIG_NAME": "other"}),
-                          (["config", "list"], {}), (["--help"], {})):
+                          (["config", "list", "--account=y@example.com"], {}),
+                          (["--help"], {"CLOUDSDK_CORE_ACCOUNT": "y@example.com"}),
+                          (["--version"], {}), (["version"], {}), (["config", "set", "project", "p"], {})):
             r = self.run_tool("gcloud", *args, FAKE_GCLOUD="reauth", **env)
             direct = self.run_fake("gcloud", *args, FAKE_GCLOUD="reauth", **env)
             self.assertEqual((r.returncode, r.stdout, r.stderr), (direct.returncode, direct.stdout, direct.stderr),
                              (args, env))
         self.assertEqual(self.list_calls(), [])
 
+    def test_help_names_the_accounts_before_the_help(self):
+        for args in (["--help"], ["help"], ["compute", "instances", "list", "--help"], ["projects", "list", "-h"]):
+            r = self.run_tool("gcloud", *args, FAKE_GCLOUD="reauth")
+            direct = self.run_fake("gcloud", *args, FAKE_GCLOUD="reauth")
+            self.assertEqual((r.returncode, r.stdout), (direct.returncode, direct.stdout), args)
+            first, rest = r.stderr.split("\n", 1)
+            self.assertEqual(rest, direct.stderr, args)
+            self.assertEqual(first, "gcloud: 3 accounts are signed in to gcloud here; x@example.com is active "
+                                    "(calls without --account run as it); the others are y@example.com, "
+                                    "svc@proj.iam.gserviceaccount.com. One call as another: add "
+                                    "--account=<account> (gcloud auth list names them).", args)
+
+    def test_orientation_calls_name_the_other_accounts_after_success(self):
+        for args in (["config", "list"], ["config", "get-value", "account"], ["config", "get", "project"],
+                     ["--verbosity", "error", "config", "list"], ["info"]):
+            r = self.run_tool("gcloud", *args)
+            direct = self.run_fake("gcloud", *args)
+            self.assertEqual((r.returncode, r.stdout), (direct.returncode, direct.stdout), args)
+            self.assertIn("x@example.com is active", r.stderr, args)
+            self.assertIn("the others are y@example.com, svc@proj.iam.gserviceaccount.com", r.stderr, args)
+
+    def test_orientation_calls_stay_quiet_when_their_output_is_data_or_they_fail(self):
+        # `$(gcloud config get-value project 2>&1)` and `2>&1 | jq` read stderr as data.
+        r = self.run_merged("gcloud", "config", "get-value", "project")
+        self.assertEqual((r.returncode, r.stdout), (0, "ok \n"))
+        r = self.run_shell("v=$(gcloud config get-value project 2>&1); printf '%s' \"$v\"")
+        self.assertEqual(r.stdout, "ok ")
+        r = self.run_tool("gcloud", "config", "list", FAKE_GCLOUD="reauth")
+        direct = self.run_fake("gcloud", "config", "list", FAKE_GCLOUD="reauth")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (direct.returncode, direct.stdout, direct.stderr))
+
+    @unittest.skipUnless(os.path.exists("/proc/self/stat"), "the command-line file rule reads /proc")
+    def test_identity_lines_go_where_the_agent_reads_text_only(self):
+        # `> out.txt 2>&1` and `&> out.txt` make a file a later step may parse: no line.
+        out = self.tmp / "out.txt"
+        for redirect in (f"> {out} 2>&1", f"&> {out}"):
+            r = self.run_shell(f"gcloud config get-value project {redirect}; echo $?")
+            self.assertEqual((r.stdout, out.read_text()), ("0\n", "ok \n"), redirect)
+        # A script's whole output sent to a file by the shell that ran it: still the command line's file.
+        script = self.tmp / "s.sh"
+        script.write_text("gcloud config get-value project\n")
+        r = self.run_shell(f"bash {script} > {out} 2>&1; echo $?")
+        self.assertEqual(out.read_text(), "ok \n")
+        # One socket for both streams (a program reading a child's merged output): no line.
+        code, data = self.run_on_socket(str(ACCOUNTS / "gcloud"), "config", "get-value", "project")
+        self.assertEqual((code, data), (0, "ok \n"))
+        # The harness's own output file (a Claude Code tool shell's): the line shows.
+        code, text = self.run_into_file(self.tmp / "harness.txt", str(ACCOUNTS / "gcloud"), "config", "list")
+        self.assertEqual(code, 0)
+        self.assertIn("x@example.com is active", text)
+
+    def test_identity_calls_leave_stderr_order_and_terminal_to_the_tool(self):
+        # The tool writes its own stderr, so merged output keeps the tool's order.
+        code, text = self.run_into_file(self.tmp / "h.txt", str(ACCOUNTS / "gcloud"), "config", "get-value",
+                                        "project", FAKE_GCLOUD="interleave")
+        _, direct = self.run_into_file(self.tmp / "d.txt", str(self.fakebin / "gcloud"), "config", "get-value",
+                                       "project", FAKE_GCLOUD="interleave")
+        kept = [line for line in text.splitlines(True) if not line.startswith("gcloud: ")]
+        self.assertEqual((code, "".join(kept)), (0, direct))
+        self.assertIn("x@example.com is active", text)
+        r = self.run_merged("gcloud", "config", "list", FAKE_GCLOUD="interleave")
+        direct = subprocess.run([str(self.fakebin / "gcloud"), "config", "list"],
+                                env=self.env(FAKE_GCLOUD="interleave"), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, timeout=60, check=False)
+        self.assertEqual(r.stdout, direct.stdout)
+
+    def test_a_closed_stdout_keeps_the_tools_exit_code(self):
+        fake = self.fakebin / "gcloud"
+        r = self.run_shell(f"gcloud config get-value project >&-; echo $?; {fake} config get-value project >&-; "
+                           "echo $?")
+        self.assertEqual(r.stdout.split(), ["0", "0"], r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        r = self.run_shell("gcloud projects list >&- 2>&-; echo $?")
+        self.assertEqual(r.stdout.strip(), "0")
+
+    def test_a_help_flag_after_the_separator_belongs_to_another_command(self):
+        r = self.run_tool("gcloud", "projects", "list", "--", "-h")
+        self.assertEqual(r.stdout, "proj-1\n")
+        self.assertIn("listed as x@example.com", r.stderr)
+        self.assertNotIn("accounts are signed in to gcloud here", r.stderr)
+
     def test_one_account_is_pure_passthrough(self):
         self.set_accounts(self.ACCOUNTS[:1])
+        for args in (["--help"], ["config", "list"]):
+            r = self.run_tool("gcloud", *args)
+            direct = self.run_fake("gcloud", *args)
+            self.assertEqual((r.stdout, r.stderr), (direct.stdout, direct.stderr), args)
         r = self.run_tool("gcloud", "projects", "list")
         self.assertEqual((r.stdout, r.stderr), ("proj-1\n", ""))
 
@@ -586,18 +754,59 @@ class AwsTests(Base):
             r = self.run_tool("aws", *args)
             self.assertEqual(r.returncode, 253, args)
             self.assertIn("2 profiles are configured here: dev, ops.", r.stderr, args)
-        r = self.run_tool("aws", "--output", "json", "configure", "list")
-        direct = self.run_fake("aws", "--output", "json", "configure", "list")
-        self.assertEqual((r.returncode, r.stdout, r.stderr), (direct.returncode, direct.stdout, direct.stderr))
+        r = self.run_tool("aws", "--output", "json", "configure", "list", FAKE_AWS="chain")
+        direct = self.run_fake("aws", "--output", "json", "configure", "list", FAKE_AWS="chain")
+        self.assertEqual((r.returncode, r.stdout), (direct.returncode, direct.stdout))
+        self.assertIn("2 named profiles are configured here: dev, ops.", r.stderr)
 
     def test_a_profile_is_pure_passthrough(self):
         for args, env in ((["sts", "get-caller-identity", "--profile", "dev"], {}),
                           (["sts", "get-caller-identity", "--profile=dev"], {}),
                           (["sts", "get-caller-identity"], {"AWS_PROFILE": "dev"}),
-                          (["configure", "list"], {})):
+                          (["configure", "list", "--profile", "dev"], {})):
             r = self.run_tool("aws", *args, **env)
             self.assertEqual((r.returncode, r.stderr), (0, ""), (args, env))
+        for args, env in ((["--version"], {}), (["configure", "set", "region", "x"], {}),
+                          (["help"], {"AWS_PROFILE": "dev"})):
+            r = self.run_tool("aws", *args, **env)
+            direct = self.run_fake("aws", *args, **env)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (direct.returncode, direct.stdout, direct.stderr),
+                             (args, env))
         self.assertEqual([c for c in self.calls("aws") if c["args"][:2] == ["configure", "list-profiles"]], [])
+
+    def test_help_names_the_profiles_before_the_help(self):
+        for args in (["help"], ["s3", "help"], ["s3", "ls", "help"], ["--help"]):
+            r = self.run_tool("aws", *args)
+            direct = self.run_fake("aws", *args)
+            self.assertEqual((r.returncode, r.stdout), (direct.returncode, direct.stdout), args)
+            self.assertEqual(r.stderr.split("\n", 1)[0],
+                             "aws: 2 named profiles are configured here: dev, ops. Without --profile, aws uses "
+                             "its default credential chain; pick one per call with --profile <name> "
+                             "(aws configure list-profiles names them).", args)
+
+    def test_a_value_named_help_is_not_a_help_call(self):
+        for args in (["ssm", "get-parameter", "--name", "help"], ["s3api", "get-object", "--key=x", "--bucket", "help"]):
+            r = self.run_tool("aws", *args)
+            direct = self.run_fake("aws", *args)
+            self.assertEqual((r.returncode, r.stdout), (direct.returncode, direct.stdout), args)
+            self.assertNotIn("named profiles are configured here", r.stderr, args)
+            self.assertIn(f"  aws {' '.join(args)} --profile=dev\n", r.stderr, args)
+
+    @unittest.skipUnless(os.path.exists("/proc/self/stat"), "the command-line file rule reads /proc")
+    def test_configure_list_keeps_out_of_a_file_the_command_line_opened(self):
+        out = self.tmp / "out.txt"
+        r = self.run_shell(f"aws configure list &> {out}; echo $?", FAKE_AWS="chain")
+        self.assertEqual((r.stdout, out.read_text()), ("0\n", "configure\n"))
+        r = self.run_merged("aws", "configure", "list", FAKE_AWS="chain")
+        self.assertEqual(r.stdout, "configure\n")
+
+    def test_identity_calls_name_the_profiles_after_success(self):
+        r = self.run_tool("aws", "sts", "get-caller-identity", FAKE_AWS="chain")
+        direct = self.run_fake("aws", "sts", "get-caller-identity", FAKE_AWS="chain")
+        self.assertEqual((r.returncode, r.stdout), (direct.returncode, direct.stdout))
+        self.assertIn("aws: that answered through the default credential chain. 2 named profiles", r.stderr)
+        r = self.run_merged("aws", "sts", "get-caller-identity", FAKE_AWS="chain")
+        self.assertEqual(json.loads(r.stdout), {"Account": "1", "Profile": None})
 
     def test_only_a_default_profile_gets_no_hint(self):
         (self.home / ".aws" / "fake_profiles").write_text("default\n")

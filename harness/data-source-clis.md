@@ -1531,13 +1531,22 @@ The secrets runbook keeps credentials out of ambient state on purpose. A
   - The dashboard name "StartupBros Terraform" belongs to the Workers deploy
     token `CLOUDFLARE_API_TOKEN`, not to `CLOUDFLARE_TERRAFORM_TOKEN`.
 
+## Verified Gemini 4 Ultra packets (`deep-think`)
+
+`deep-think` (`bin/deep-think`, `bin/deep_think.py`, `bin/deep_think_cdp.mjs`) drives the signed-in Gemini 4 Ultra web UI directly via native Chrome DevTools Protocol (CDP, Node >= 22, zero npm dependencies) for source-linked research and counter-analysis packets without silent downgrade or API fallback:
+
+- `deep-think check [--remote-chrome 127.0.0.1:9223] --json` verifies Node >= 22 (native `WebSocket` + `fetch`), `bin/deep_think_cdp.mjs`, and loopback Chrome CDP reachability (`/json/version`).
+- `deep-think run --prompt "..." [--source FILE]... [--model carbon|neon|hydrogen] [--thinking high|medium|low] [--account-index N] [--no-temporary] [--title "..."] [--project NAME] [--out-dir DIR] [--remote-chrome 127.0.0.1:9223] [--timeout 900] [--json]` hashes every UTF-8 `--source` file (SHA-256 + git commit/dirty state), inlines sources directly into the text prompt, acquires an exclusive per-endpoint `flock`, opens and always closes its own dedicated Chrome tab (`Target.createTarget` / `Target.closeTarget`), auto-discovers the signed-in Ultra `/u/N/app` session, enables Temporary Chat by default (`--no-temporary` to persist), and selects plus independently re-verifies both model and thinking level (`aria-label` + `aria-checked="true"`) before submitting.
+- Sign-in redirects, non-Ultra tiers, missing UI controls, or unreachable CDP exit `4` (`state: "blocked"`); model/thinking downgrades or unverified DOM responses exit `6` (`state: "failed"`); lock contention exits `5` (`busy`).
+- Completed runs write `packet.md`, `answer.md`, `cdp.log`, and `receipt.json` (with `billing_surface: "google_ai_ultra_web"`, `verified_mode_dom: true`, and `release_status: "private_capture"`, strictly separate from any public release ledger) under `.claude/deliverables/deep-think/<run-id>/`.
+
 ## Install mechanics
 
 Every deployed copy is a **symlink**, so edits to the versioned source take
 effect immediately — no re-install step. `./setup` links each wrapper that
 `lib/manifest.sh`'s `DATA_CLIS` names (`bin/gsc`, `bin/dfs`,
 `bin/exa-cli`, `bin/firecrawl-cli`, `bin/ga4`,
-`bin/discord-cli`, `bin/resend-cli`, `bin/stripe-api`, `bin/posthog-api`, `bin/supabase-api`, `bin/fal-api`, `bin/vastai`, `bin/vast-ssh`, `bin/compute-pool`) into `~/.local/bin/` as a direct symlink into the checkout.
+`bin/discord-cli`, `bin/resend-cli`, `bin/stripe-api`, `bin/posthog-api`, `bin/supabase-api`, `bin/fal-api`, `bin/vastai`, `bin/vast-ssh`, `bin/compute-pool`, `bin/deep-think`) into `~/.local/bin/` as a direct symlink into the checkout.
 A path there that already holds something else (a `vastai` of your own, a link
 into another copy) is left alone and named in setup's `commands` row, and that
 wrapper still runs as `~/.claude/bin/<name>`; `./setup --check` names any not yet
