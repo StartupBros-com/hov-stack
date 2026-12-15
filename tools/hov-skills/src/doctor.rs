@@ -1,5 +1,5 @@
 use crate::compiler::OwnedLedger;
-use crate::config::{expand_tilde, CompiledTool, ManifestFile};
+use crate::config::{expand_tilde, CompiledTool, ManifestFile, OverlaySpec};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -289,14 +289,37 @@ pub fn run_doctor(
                 continue;
             };
             let rel = f.strip_prefix(&ov_root).unwrap().display().to_string();
+            // For declarative overlay.toml files, scan ONLY inserted/replacement content
+            // (never `find = ...` anchors that are removing dead upstream text!).
+            let scan_text: String = if f.file_name().and_then(|s| s.to_str()) == Some("overlay.toml") {
+                match toml::from_str::<OverlaySpec>(&text) {
+                    Ok(spec) => {
+                        let mut buf = String::new();
+                        for ins in &spec.insert {
+                            if let Some(c) = &ins.content {
+                                buf.push_str(c);
+                                buf.push('\n');
+                            }
+                        }
+                        for rep in &spec.replace {
+                            buf.push_str(&rep.replace);
+                            buf.push('\n');
+                        }
+                        buf
+                    }
+                    Err(_) => text,
+                }
+            } else {
+                text
+            };
             for tool in &absent_tools {
                 let Some(ref sre) = tool.script_matcher else {
                     continue;
                 };
-                if tool.id == "cass" && text.contains("hov-search") {
+                if tool.id == "cass" && scan_text.contains("hov-search") {
                     continue;
                 }
-                if let Some(line) = text.lines().find(|l| {
+                if let Some(line) = scan_text.lines().find(|l| {
                     let t = l.trim();
                     !t.starts_with('#') && !is_caveat_or_ignored(t) && sre.is_match(t)
                 }) {

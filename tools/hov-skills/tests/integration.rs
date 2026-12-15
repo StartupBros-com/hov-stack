@@ -388,6 +388,40 @@ fn cli_jsm_wrap_and_doctor_fail_on() {
     assert!(s2.contains("install rg-optimized"));
     assert!(!s2.contains("ubs"));
 
+    // doctor --fail-on stale-overlays ignores `find` anchors in overlay.toml
+    // (removing dead upstream text) while catching dead tools inside `replace`.
+    let clean_ov = tmp.path().join("overlays-clean");
+    write(
+        &clean_ov.join("demo/overlay.toml"),
+        "[[replace]]\nfile = \"SKILL.md\"\nfind = \"br create --title old\"\nreplace = \"gh issue create --title new\"\ncount = 1\n",
+    );
+    let clean_man = tmp.path().join("manifest-clean.toml");
+    write(
+        &clean_man,
+        &format!(
+            "state_dir = \"{}\"\noverlay_dirs = [\"{}\"]\n",
+            tmp.path().join("state-clean").display(),
+            clean_ov.display()
+        ),
+    );
+    let out_clean = Command::new(bin)
+        .args([
+            "--manifest",
+            &clean_man.display().to_string(),
+            "--tooling-map",
+            &map_path.display().to_string(),
+            "doctor",
+            "--fail-on",
+            "stale-overlays",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_clean.status.success(),
+        "find-only anchor should not trip stale-overlays: {}",
+        String::from_utf8_lossy(&out_clean.stderr)
+    );
+
     // doctor --fail-on stale-overlays exits non-zero on our planted stale overlay
     let out3 = Command::new(bin)
         .args([

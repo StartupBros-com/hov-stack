@@ -53,7 +53,8 @@ case "$out" in
   *) bad "dispatch mismatch: $out" ;;
 esac
 
-# 4. Run Rust unit + integration tests when cargo is available.
+# 4. Run Rust unit + integration tests when a configured cargo toolchain is available
+# (some CI images expose a rustup shim with no default toolchain configured).
 CARGO_BIN=""
 if command -v cargo >/dev/null 2>&1; then
   CARGO_BIN=$(command -v cargo)
@@ -61,7 +62,7 @@ elif [ -x "$HOME/.cargo/bin/cargo" ]; then
   CARGO_BIN="$HOME/.cargo/bin/cargo"
 fi
 
-if [ -n "$CARGO_BIN" ]; then
+if [ -n "$CARGO_BIN" ] && "$CARGO_BIN" --version >/dev/null 2>&1; then
   if "$CARGO_BIN" test --manifest-path "$REPO/tools/hov-skills/Cargo.toml" --quiet; then
     ok
   else
