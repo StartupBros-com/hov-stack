@@ -84,13 +84,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/wsl-cdp",
-        "sha": "e3a338b7e69a98394213e86b097ec20317d73a1c"
+        "sha": "30529172bde382c653d3171640ce8bcf3cbfe6a0"
       },
       "description": "Drive your real, logged-in Windows browser (Chrome, Edge, or Brave) from Claude Code inside WSL2 over the Chrome DevTools Protocol. Read authenticated dashboards, take real screenshots, and run a guided one-time setup; sends native-Windows users to the official extension instead.",
       "metadata": {
-        "version": "0.7.0",
-        "releaseId": 470724926,
-        "releaseTag": "wsl-cdp--v0.7.0"
+        "version": "0.8.0",
+        "releaseId": 482480685,
+        "releaseTag": "wsl-cdp--v0.8.0"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 WSL2 only \u00b7 2-min setup \u00b7 auto-updates",
@@ -317,13 +317,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "19d80310a12104c7eb1e900f3f760171e282e2b2"
+        "sha": "53a5428a3f8710b43af23fe8a84b570cefe237cb"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.3.12",
-        "releaseId": 468257491,
-        "releaseTag": "hov-stack--v0.3.12"
+        "version": "0.3.13",
+        "releaseId": 482485516,
+        "releaseTag": "hov-stack--v0.3.13"
       },
       "card": {
         "rows": [
