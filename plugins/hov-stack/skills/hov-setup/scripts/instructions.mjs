@@ -3,8 +3,8 @@
   Writes Claude's tool instructions: <config-dir>/rules/hov-stack-tools.md, holding
   ../instructions/<offer>.md for each installed offer that has one, in offers.json order,
   then ../instructions/data-commands.md naming the bundled data commands on PATH.
-  Where session-search's timer is enabled, ../instructions/session-search.md comes first in
-  cass's place and ../instructions/cass-with-session-search.md replaces cass's line.
+  Where session-search's timer is enabled and hov-search is not already on PATH,
+  ../instructions/session-search.md is appended as the fallback past-session search line.
   Every line names a command Claude will run, so a tool counts only when its program is on
   PATH, and a data command only when PATH runs the config dir's own bin/<name> (the link
   ./setup makes), never a copy of the user's own. The file is written atomically and
@@ -60,11 +60,10 @@ export const DATA_COMMANDS = [
 const DATA = "data-commands";
 // session-search (scripts/session-search.py) is not an offer: every checkout ships it, and its
 // index is worth searching only on a host whose owner turned its timer on (systemd/README.md).
-// Its line, and cass's demoted one in place of cass's own, appear only while `systemctl --user
+// When hov-search is not already installed on PATH, its line appears while `systemctl --user
 // enable` has linked the timer and the config dir holds the script. HOME and XDG_CONFIG_HOME are
 // read from the environment, never the password file, so a run without them reads the timer as off.
 const SESSION_SEARCH = "session-search";
-const CASS_DEMOTED = "cass-with-session-search";
 
 function stat(path) {
   try {
@@ -183,16 +182,10 @@ function wanted(report, cfg) {
     }
     blocks.push({ name: offer.name, text });
   }
-  // session-search goes where cass's line would be, and cass's line becomes the fallback.
-  const ss = sessionSearchBlock(cfg, leftOut);
-  if (ss) {
-    const at = blocks.findIndex((b) => b.name === "cass");
-    if (at < 0) blocks.push(ss);
-    else
-      blocks.splice(at, 1, ss, {
-        name: "cass",
-        text: readFileSync(join(SOURCES, `${CASS_DEMOTED}.md`), "utf8").trim(),
-      });
+  // When hov-search is not already emitted on PATH, session-search's line stands in while its timer is on.
+  if (!blocks.some((b) => b.name === "hov-search")) {
+    const ss = sessionSearchBlock(cfg, leftOut);
+    if (ss) blocks.push(ss);
   }
   const data = dataBlock(cfg, search, leftOut);
   if (data) blocks.push(data);

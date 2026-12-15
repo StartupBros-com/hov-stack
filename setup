@@ -24,11 +24,11 @@
 #                          those catalogs that hov-stack offers and you have installed. It never
 #                          passes -y or --accept-command: if Claude Code refuses an update,
 #                          its line is shown and the rest goes on.
-#                        - updates gh, uv, cass and jsm with hov-setup's install-release.sh
+#                        - updates gh, uv and jsm with hov-setup's install-release.sh
 #                          --update, only where hov-stack installed them and the file is
 #                          unchanged since (its record is under ~/.local/state/hov-stack),
 #                          and never to an older version; one you installed some other way,
-#                          or one that updated itself (jsm, cass upgrade), is left alone.
+#                          or one that updated itself (jsm), is left alone.
 #                        - runs `uv tool upgrade` for the uv tools hov-stack offers that you
 #                          have installed, never installing one you lack; the git-tag offer is
 #                          re-installed at its current tag only when uv's own record says it was
@@ -185,14 +185,14 @@
 #      any other settings.json it only says whether auto-update is on.
 #      --check reads what Claude Code reports installed; it writes no record of its own.
 #      Then it regenerates rules/hov-stack-tools.md: a line for each installed gh, ast-grep,
-#      codex, pro-gate and cass whose program is on PATH, and one naming the data commands
+#      codex, pro-gate and hov-search whose program is on PATH, and one naming the data commands
 #      PATH runs from this checkout. Only setup's own regular file is
 #      replaced or removed; into a rules/ that is a symlink it writes nothing and names the
 #      lines to add there, and it leaves a symlink or a file of yours at that path alone.
 #   6. Never reads or writes memory, projects/, credentials, or anything outside the config
 #      dir, ~/.hov-stack-backups, ~/.local (dcg and the data commands' links in ~/.local/bin;
 #      with --update or agy also records under ~/.local/state/hov-stack and gh, uv,
-#      cass and jsm in ~/.local/bin), ~/.gemini (only when agy is on PATH), links in
+#      and jsm in ~/.local/bin), ~/.gemini (only when agy is on PATH), links in
 #      ~/.omp/agent and ~/.local/bin/hov-omp (only when omp 19.4.10 or later is on PATH) and this
 #      checkout (its git state, with --update, and with --adopt in a shallow checkout),
 #      apart from reading the overlay. No sudo.
@@ -789,10 +789,10 @@ EOF
   if [ "$p_ok" -gt 0 ]; then echo "hov-stack: Claude Code sessions started from now on load the new plugin versions."; fi
 }
 
-update_programs() {  # gh, uv, cass, jsm through install-release.sh --update
+update_programs() {  # gh, uv, jsm through install-release.sh --update
   local t rc out first
-  echo "hov-stack: updating gh, uv, cass and jsm where hov-stack installed them"
-  for t in gh uv cass jsm; do
+  echo "hov-stack: updating gh, uv and jsm where hov-stack installed them"
+  for t in gh uv jsm; do
     rc=0
     out=$(bash "$INSTALL_RELEASE" "$t" --update 2>&1 < /dev/null) || rc=$?
     first=${out%%$'\n'*}

@@ -28,7 +28,12 @@ redirect_all = 'Procedural memory (`cm` / cass-memory): not installed; use repo 
 
 [tools.ntm]
 binaries = ["ntm"]
-retired_skills = ["ntm"]
+retired_skills = [
+  "ntm",
+  "brennerbot-with-ntm",
+  "code-review-gemini-swarm-with-ntm",
+  "vibing-with-ntm",
+]
 match_regex = '\bntm\b'
 script_regex = '\bntm\s+(spawn|send|list|kill|status|attach|broadcast|--robot)\b'
 redirect_claude = 'Multi-agent swarms (`ntm`): not installed; use the Workflow tool or subagents.'
@@ -39,14 +44,14 @@ binaries = ["am"]
 force_absent = true
 retired_skills = ["agent-mail", "mcp-agent-mail"]
 match_regex = 'agent mail|agent-mail|mcp_agent_mail|file_reservation|macro_start_session|register_agent|fetch_inbox|\bam (send|inbox|reserve|release|ack|reply|search|register|whoami|threads)\b'
-script_regex = '\b(mcp_agent_mail|agent-mail)\b'
+script_regex = '(?:^|[^A-Za-z0-9_.-])(mcp_agent_mail|agent-mail)(?:$|[^A-Za-z0-9_-])'
 redirect_all = 'Agent coordination (Agent Mail / `file_reservation`): not installed; coordinate via subagents, worktrees, or `hov` mail.'
 
 [tools.ubs]
 binaries = ["ubs"]
 retired_skills = ["ubs"]
 match_regex = '\bubs\b'
-script_regex = '\bubs\s+(--|scan|check|diff)\b|/ubs\b'
+script_regex = '\bubs\s+(--|scan|check|diff)\b|(?:^|\s)/ubs\b'
 redirect_all = 'Static analysis (`ubs`): not installed; use the repo native linter/typechecker (`pnpm lint`, `cargo clippy`, `ruff`, `shellcheck`).'
 
 [tools.rch]

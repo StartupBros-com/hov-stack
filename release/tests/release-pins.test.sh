@@ -94,10 +94,6 @@ spec() { # tool version -> platform|asset|members
         tr_=${p#*:}
         echo "${p%%:*}|uv-$tr_.tar.gz|uv-$tr_/uv,uv-$tr_/uvx"
       done ;;
-    cass)
-      echo "linux-x86_64|cass-linux-amd64.tar.gz|cass"
-      echo "linux-aarch64|cass-linux-arm64.tar.gz|cass"
-      echo "darwin-arm64|cass-darwin-arm64.tar.gz|cass" ;;
     jsm)
       echo "linux-x86_64|jsm-x86_64-unknown-linux-musl.tar.gz|jsm"
       echo "linux-aarch64|jsm-aarch64-unknown-linux-gnu.tar.gz|jsm"
@@ -109,12 +105,11 @@ reldir() { # tool version
   case $1 in
     gh) echo "$FIX/github/cli/cli/releases/download/v$2" ;;
     uv) echo "$FIX/github/astral-sh/uv/releases/download/$2" ;;
-    cass) echo "$FIX/github/Dicklesworthstone/coding_agent_session_search/releases/download/v$2" ;;
     jsm) echo "$FIX/jsm/v$2" ;;
   esac
 }
 sumsname() { case $1 in gh) echo "gh_$2_checksums.txt" ;; uv) echo sha256.sum ;; *) echo SHA256SUMS ;; esac; }
-repo_of() { case $1 in gh) echo cli/cli ;; uv) echo astral-sh/uv ;; cass) echo Dicklesworthstone/coding_agent_session_search ;; esac; }
+repo_of() { case $1 in gh) echo cli/cli ;; uv) echo astral-sh/uv ;; esac; }
 tagof() { case $1 in uv) echo "$2" ;; *) echo "v$2" ;; esac; }
 
 # The fake programs. Each answers --version, and fails unless it runs in the scratch
@@ -257,7 +252,7 @@ new_world() {
   local tv t v
   : > "$FIX/rows"
   # shellcheck disable=SC2086  # WORLD is a space-separated list of tool:version
-  for tv in ${WORLD:-gh:2.0.0 uv:1.0.0 cass:3.0.0 jsm:4.0.0}; do
+  for tv in ${WORLD:-gh:2.0.0 uv:1.0.0 jsm:4.0.0}; do
     t=${tv%%:*}; v=${tv##*:}
     mkrelease "$t" "$v"
     if [ "$t" != jsm ]; then printf '[]' > "$FIX/releases/$(repo_of "$t" | tr / _ | sed 's/_/__/').json"; addrel "$t" 2026-09-01T00:00:00Z "$v"; fi
@@ -299,10 +294,10 @@ run_apply() { # rows-file
 new_world
 run_verify --table-from "$IR"
 expect_rc 0 'verify passes on a good table'
-[ "$(printf '%s\n' "$OUT" | grep -c '^ok ')" -eq 15 ] || die 'verify prints one ok line per row (15)'
-expect_out 'ok cass linux-x86_64 3.0.0' 'verify names the row'
+[ "$(printf '%s\n' "$OUT" | grep -c '^ok ')" -eq 12 ] || die 'verify prints one ok line per row (12)'
+expect_out 'ok uv linux-x86_64 1.0.0' 'verify names the row'
 expect_out 'ok jsm darwin-arm64 4.0.0' 'verify covers rows of other platforms'
-[ "$(sort "$RANLOG" | tr '\n' ' ')" = 'cass gh jsm uv ' ] \
+[ "$(sort "$RANLOG" | tr '\n' ' ')" = 'gh jsm uv ' ] \
   || die "verify installs each tool for this machine's platform and only that (ran: $(tr '\n' ' ' < "$RANLOG"))"
 pass 'verify passes on a good file:// table, installs only this platform, and runs each program in the scratch environment'
 
@@ -312,12 +307,12 @@ check_darwin_execution() { # sysctl output status expected-platform [override]
   FAKE_DARWIN=1 FAKE_TRANSLATED="$1" FAKE_SYSCTL_RC="$2" TEST_PLATFORM="${4-}" run_verify --table-from "$IR"
   expect_rc 0 'Darwin detection verifies the offline table'
   case "$3" in
-    darwin-arm64) printf 'cass darwin-arm64\ngh darwin-arm64\njsm darwin-arm64\nuv darwin-arm64\n' > "$FIX/ran.want" ;;
+    darwin-arm64) printf 'gh darwin-arm64\njsm darwin-arm64\nuv darwin-arm64\n' > "$FIX/ran.want" ;;
     darwin-x86_64) printf 'gh darwin-x86_64\njsm darwin-x86_64\nuv darwin-x86_64\n' > "$FIX/ran.want" ;;
     *) die 'unsupported expected Darwin fixture platform' ;;
   esac
   sort "$RANLOG.platform" > "$FIX/ran.got"
-  expect_same "$FIX/ran.got" "$FIX/ran.want" 'verify executes exactly the detected platform fixtures (cass absent on Intel)'
+  expect_same "$FIX/ran.got" "$FIX/ran.want" 'verify executes exactly the detected platform fixtures'
 }
 check_darwin_execution 0 0 darwin-x86_64
 pass 'native Intel Darwin executes only Intel fixtures'
@@ -338,12 +333,12 @@ expect_out 'FAIL gh linux-x86_64: download failed: file://' 'the refusal is a fa
 pass 'downloads are https only outside the tests'
 
 new_world
-real=$(sha256sum "$(reldir cass 3.0.0)/cass-darwin-arm64.tar.gz" | awk '{print $1}')
+real=$(sha256sum "$(reldir uv 1.0.0)/uv-aarch64-apple-darwin.tar.gz" | awk '{print $1}')
 bad=$(printf 'a%.0s' $(seq 64))
-edit_row "$IR" cass darwin-arm64 5 "$bad"
+edit_row "$IR" uv darwin-arm64 5 "$bad"
 run_verify --table-from "$IR"
 expect_rc 1 'verify fails on a sha mismatch'
-expect_out "FAIL cass darwin-arm64: sha256 is $real, pin is $bad" 'verify names tool, platform and both shas'
+expect_out "FAIL uv darwin-arm64: sha256 is $real, pin is $bad" 'verify names tool, platform and both shas'
 expect_out 'ok gh linux-x86_64 2.0.0' 'verify keeps checking the other rows'
 pass 'verify fails on a sha mismatch'
 
@@ -355,13 +350,13 @@ expect_out 'FAIL gh darwin-arm64: archive lacks member nope/bin/gh' 'verify name
 pass 'verify fails on a missing archive member'
 
 new_world
-BADBIN=cass mkrelease cass 3.0.0   # same names, binaries that fail --version
-{ rows_for gh 2.0.0; rows_for uv 1.0.0; rows_for cass 3.0.0; rows_for jsm 4.0.0; } > "$FIX/rows"
+BADBIN=uv mkrelease uv 1.0.0   # same names, binaries that fail --version
+{ rows_for gh 2.0.0; rows_for uv 1.0.0; rows_for jsm 4.0.0; } > "$FIX/rows"
 mkir "$IR" "$FIX/rows"
 run_verify --table-from "$IR"
 expect_rc 1 'verify fails when the installed program fails --version'
-expect_out 'FAIL cass linux-x86_64: install-release.sh cass exited 1' 'verify reports the installer failure'
-expect_out 'ok cass linux-aarch64 3.0.0' 'a platform that is not this machine is not installed'
+expect_out 'FAIL uv linux-x86_64: install-release.sh uv exited 1' 'verify reports the installer failure'
+expect_out 'ok uv linux-aarch64 1.0.0' 'a platform that is not this machine is not installed'
 pass 'verify runs install-release.sh for this platform and reports its failure'
 
 # --if-changed-since, in a scratch git repo that holds a copy of the script.
@@ -416,10 +411,10 @@ expect_same "$PLAN" "$FIX/plan.want" 'the plan has one TSV line per moved tool, 
 expect_same "$IR" "$FIX/ir.orig" 'without --write the table is untouched'
 grep -q 'attestation verify .*--repo cli/cli' "$CALLS" || die 'gh is attestation-verified'
 grep -q 'attestation verify .*--repo astral-sh/uv' "$CALLS" || die 'uv is attestation-verified'
-! grep -q 'attestation verify .*--repo Dicklesworthstone' "$CALLS" || die 'cass has no attestations and is not asked for one'
+! grep -q 'attestation verify .*jsm' "$CALLS" || die 'jsm has no attestations and is not asked for one'
 run_refresh --write
 expect_rc 0 'refresh --write'
-{ rows_for gh 2.1.0; rows_for uv 1.1.0; rows_for cass 3.0.0; rows_for jsm 4.0.0; } > "$FIX/rows.want"
+{ rows_for gh 2.1.0; rows_for uv 1.1.0; rows_for jsm 4.0.0; } > "$FIX/rows.want"
 rows_of "$IR" > "$FIX/rows.got"
 expect_same "$FIX/rows.got" "$FIX/rows.want" '--write replaces exactly the moved rows, in table order'
 outside_of "$IR" > "$FIX/out.got"; outside_of "$FIX/ir.orig" > "$FIX/out.want"
@@ -455,7 +450,7 @@ newrel gh 2.10.0 2026-10-20T00:00:00Z
 run_refresh
 expect_rc 0 'refresh with 2.9.9 and 2.10.0 eligible'
 grep -q "^gh${TAB}2.0.0${TAB}2.10.0${TAB}" "$PLAN" || die '2.10.0 is above 2.9.9: versions compare as numbers, field by field'
-WORLD='gh:2.10.0 uv:1.0.0 cass:3.0.0 jsm:4.10.0' new_world
+WORLD='gh:2.10.0 uv:1.0.0 jsm:4.10.0' new_world
 newrel gh 2.9.9 2026-10-20T00:00:00Z
 JT=4.9.9 run_refresh --write
 expect_rc 0 'a pin at x.10.0 with x.9.9 on offer'
@@ -489,7 +484,7 @@ pass 'refresh never moves backwards (gh and jsm) and ignores drafts and prerelea
 
 new_world
 grep -v '^gh|2.0.0|darwin-arm64|' "$IR" | grep -v '^jsm|4.0.0|darwin-arm64|' > "$IR.new"; mv "$IR.new" "$IR"
-[ "$(rows_of "$IR" | wc -l)" -eq 13 ] || die 'fixture: two rows removed'
+[ "$(rows_of "$IR" | wc -l)" -eq 10 ] || die 'fixture: two rows removed'
 run_refresh --write
 expect_rc 0 'refresh adds missing platform rows'
 printf 'gh\t2.0.0\t2.0.0\tdarwin-arm64\njsm\t4.0.0\t4.0.0\tdarwin-arm64\n' > "$FIX/plan.want"
@@ -497,19 +492,18 @@ expect_same "$PLAN" "$FIX/plan.want" 'the plan names the added platform at the s
 expect_same "$IR" "$FIX/ir.orig" 'the added rows land in their ordered places'
 pass 'refresh adds a missing platform row at the current version'
 
-# The table used before Intel support must gain only the three supported rows.
+# The table used before Intel support must gain the three supported Intel rows.
 new_world
 awk -F'|' '$3 != "darwin-x86_64"' "$FIX/rows" > "$FIX/legacy.rows"
-[ "$(wc -l < "$FIX/legacy.rows")" -eq 12 ] || die 'fixture: legacy table has exactly 12 rows'
+[ "$(wc -l < "$FIX/legacy.rows")" -eq 9 ] || die 'fixture: legacy table has exactly 9 rows'
 mkir "$IR" "$FIX/legacy.rows"
 run_refresh --write
 expect_rc 0 'refresh upgrades the legacy table without a version move'
 printf 'gh\t2.0.0\t2.0.0\tdarwin-x86_64\nuv\t1.0.0\t1.0.0\tdarwin-x86_64\njsm\t4.0.0\t4.0.0\tdarwin-x86_64\n' > "$FIX/plan.want"
 expect_same "$PLAN" "$FIX/plan.want" 'exactly three Intel additions are planned at the current versions'
 expect_same "$IR" "$FIX/ir.orig" 'only the three Intel rows are inserted in metadata order'
-[ "$(rows_of "$IR" | wc -l)" -eq 15 ] || die 'upgraded table has exactly 15 rows'
-! grep -q '^cass|[^|]*|darwin-x86_64|' "$IR" || die 'cass must not gain an unsupported Intel row'
-pass 'refresh upgrades a legacy 12-row table with exactly three Intel rows at current versions'
+[ "$(rows_of "$IR" | wc -l)" -eq 12 ] || die 'upgraded table has exactly 12 rows'
+pass 'refresh upgrades a legacy 9-row table with exactly three Intel rows at current versions'
 
 # fail closed
 for intel_failure in missing checksum member; do
@@ -556,23 +550,24 @@ pass 'refresh fails closed on a failed attestation of an attested tool'
 new_world
 newrel gh 2.1.0 2026-10-30T00:00:00Z
 newrel uv 1.1.0 2026-10-30T00:00:00Z
-newrel cass 3.1.0 2026-10-30T00:00:00Z
-printf 'Dicklesworthstone/coding_agent_session_search\njsm\n' > "$FIX/attest-fail"
-run_refresh --write
+newrel jsm 5.0.0 2026-10-30T00:00:00Z
+printf 'jsm\n' > "$FIX/attest-fail"
+JT=5.0.0 run_refresh --write
 expect_rc 0 'attestation is not asked of tools without any'
-grep -q "^cass${TAB}3.0.0${TAB}3.1.0" "$PLAN" || die 'cass moves without an attestation'
-pass 'refresh does not require attestations for cass'
+grep -q "^jsm${TAB}4.0.0${TAB}5.0.0" "$PLAN" || die 'jsm moves without an attestation'
+pass 'refresh does not require attestations for jsm'
 
 new_world
 newrel gh 2.1.0 2026-10-30T00:00:00Z
 newrel uv 1.1.0 2026-10-30T00:00:00Z
-newrel cass 3.1.0 2026-10-30T00:00:00Z
-sed -i "s/^[0-9a-f]\\{8\\}/deadbeef/" "$(reldir cass 3.1.0)/SHA256SUMS"
-run_refresh --write
-expect_rc 1 'one of four tools failing fails the run'
-expect_out 'FAIL cass ' 'the failing tool is named'
-[ ! -s "$PLAN" ] || die 'the three good tools are not planned either'
-expect_same "$IR" "$FIX/ir.orig" 'the three good tools are not written either'
+newrel jsm 5.0.0 2026-10-30T00:00:00Z
+sed -i "s/^[0-9a-f]\\{8\\}/deadbeef/" "$(reldir jsm 5.0.0)/SHA256SUMS"
+touch -d 2026-10-30T00:00:00Z "$(reldir jsm 5.0.0)/SHA256SUMS"
+JT=5.0.0 run_refresh --write
+expect_rc 1 'one of three tools failing fails the run'
+expect_out 'FAIL jsm ' 'the failing tool is named'
+[ ! -s "$PLAN" ] || die 'the two good tools are not planned either'
+expect_same "$IR" "$FIX/ir.orig" 'the two good tools are not written either'
 pass 'refresh is all-or-nothing when one tool fails'
 
 new_world
@@ -622,7 +617,7 @@ run_refresh
 expect_rc 0 'refresh writes ROWS_FILE'
 cp "$PLAN" "$FIX/plan.refresh"
 cp "$ROWSOUT" "$FIX/rows.good"
-{ rows_for gh 2.1.0; rows_for uv 1.1.0; rows_for cass 3.0.0; rows_for jsm 4.0.0; } > "$FIX/rows.want"
+{ rows_for gh 2.1.0; rows_for uv 1.1.0; rows_for jsm 4.0.0; } > "$FIX/rows.want"
 expect_same "$FIX/rows.good" "$FIX/rows.want" 'ROWS_FILE holds every new row, in table order'
 expect_same "$IR" "$FIX/ir.orig" 'refresh without --write leaves the table alone'
 
@@ -638,10 +633,10 @@ cp "$FIX/rows.good" "$FIX/r1"; edit_row "$FIX/r1" gh linux-x86_64 4 'https://evi
 refuse "$FIX/r1" 'FAIL gh linux-x86_64: the url is not the gh 2.1.0 release asset for linux-x86_64' 'a url off the release template'
 cp "$FIX/rows.good" "$FIX/r2"; edit_row "$FIX/r2" uv darwin-arm64 6 'uv-aarch64-apple-darwin/uv'
 refuse "$FIX/r2" 'FAIL uv darwin-arm64: the members are not the uv 1.1.0 members' 'members off the template'
-cp "$FIX/rows.good" "$FIX/r3"; edit_row "$FIX/r3" cass linux-x86_64 5 "$(printf 'c%.0s' $(seq 64))"
-refuse "$FIX/r3" 'FAIL cass linux-x86_64: the row changes while cass stays at 3.0.0' 'a sha256 change without a version move'
+cp "$FIX/rows.good" "$FIX/r3"; edit_row "$FIX/r3" jsm linux-x86_64 5 "$(printf 'c%.0s' $(seq 64))"
+refuse "$FIX/r3" 'FAIL jsm linux-x86_64: the row changes while jsm stays at 4.0.0' 'a sha256 change without a version move'
 mkrelease gh 1.9.0
-{ rows_for gh 1.9.0; rows_for uv 1.1.0; rows_for cass 3.0.0; rows_for jsm 4.0.0; } > "$FIX/r4"
+{ rows_for gh 1.9.0; rows_for uv 1.1.0; rows_for jsm 4.0.0; } > "$FIX/r4"
 refuse "$FIX/r4" 'FAIL gh all: the rows move it backwards, 2.0.0 -> 1.9.0' 'a backwards move'
 sed '2d' "$FIX/rows.good" > "$FIX/r5"
 refuse "$FIX/r5" 'FAIL rows all: not exactly one row per tool and platform' 'a missing row'
@@ -673,7 +668,7 @@ pass 'apply writes the rows refresh produced, with the same plan and nothing els
 
 new_world
 newrel gh 2.1.0 2026-10-30T00:00:00Z
-{ rows_for gh 2.1.0; rows_for uv 1.0.0; rows_for cass 3.0.0; rows_for jsm 4.0.0; } > "$FIX/rows.want"
+{ rows_for gh 2.1.0; rows_for uv 1.0.0; rows_for jsm 4.0.0; } > "$FIX/rows.want"
 printf '%s' "$(cat "$FIX/rows.want")" > "$FIX/rows.nonl"
 run_apply "$FIX/rows.nonl"
 expect_rc 0 'apply takes rows whose last line has no newline'
