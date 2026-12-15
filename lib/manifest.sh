@@ -132,6 +132,7 @@ DATA_CLIS=(
   vastai
   vast-ssh
   compute-pool
+  deep-think
 )
 for _data_cli in "${DATA_CLIS[@]}"; do
   DOTFILES_LINKS+=("bin/$_data_cli|.local/bin/$_data_cli")
