@@ -7,9 +7,15 @@ for c in "$SELF/lib.sh" "$SELF/../lib/pro-gate-lib.sh" "${PRO_GATE_HOME:-$HOME/.
 done
 type pg_os >/dev/null 2>&1 || { echo "ERROR: lib.sh not found"; exit 1; }
 pg_augment_path; pg_load_env
-OS="$(pg_os)"; MODE="$(pg_browser_mode)"; SVC="$(pg_service_mgr)"
+OS="$(pg_os)"; MODE="$(pg_browser_mode)"; SVC="$(pg_service_mgr)"; PROVIDER="$(pg_provider)"
 PORT="${ORACLE_BROWSER_PORT:-9222}"
-ORACLE_BIN="${PRO_GATE_ORACLE_BIN:-oracle}"
+if [ -n "${PRO_GATE_ORACLE_BIN:-}" ]; then
+  ORACLE_BIN="$PRO_GATE_ORACLE_BIN"
+elif [ "$PROVIDER" = gemini ]; then
+  ORACLE_BIN="$(pg_gemini_cdp_bin)"
+else
+  ORACLE_BIN="oracle"
+fi
 TIMEOUT_BIN="${PRO_GATE_TIMEOUT_BIN:-timeout}"
 GH_BIN="${PRO_GATE_GH_BIN:-gh}"
 
@@ -36,7 +42,7 @@ P(){ printf '  \033[32m✓\033[0m %s\n' "$*"; ok=$((ok+1)); }
 W(){ printf '  \033[33m!\033[0m %s\n' "$*"; warn=$((warn+1)); }
 X(){ printf '  \033[31m✗\033[0m %s\n' "$*"; bad=$((bad+1)); }
 
-echo "pro-gate doctor — $OS (browser mode: $MODE, service: $SVC)"
+echo "pro-gate doctor — $OS (provider: $PROVIDER, browser mode: $MODE, service: $SVC)"
 
 INSTALLED_VERSION="$(pg_runtime_version)"
 EXPECTED_VERSION="$(pg_expected_version)"
@@ -173,7 +179,15 @@ fi
 # back empty, after which the release nudge called the unread build up to date (#772).
 ORACLE_VERSION=""; ORACLE_LOCAL=""
 ORACLE_VERSION_LIMIT="$(pg_oracle_version_timeout)"
-if have_bin "$ORACLE_BIN"; then
+if [ "$PROVIDER" = gemini ]; then
+  P "provider: gemini (model: ${PRO_GATE_GEMINI_MODEL:-gemini-4-carbon}, thinking: ${PRO_GATE_GEMINI_THINKING:-high}, authuser: ${PRO_GATE_GEMINI_AUTHUSER:-0})"
+  if have_bin "$ORACLE_BIN"; then
+    GEMINI_VER="$(run_bounded "$ORACLE_VERSION_LIMIT" "$ORACLE_BIN" --version </dev/null 2>/dev/null | head -1 || true)"
+    P "gemini-cdp driver installed${GEMINI_VER:+ ($GEMINI_VER)}"
+  else
+    X "gemini-cdp driver missing or not executable: $ORACLE_BIN"
+  fi
+elif have_bin "$ORACLE_BIN"; then
   ORACLE_VERSION="$(run_bounded "$ORACLE_VERSION_LIMIT" "$ORACLE_BIN" --version </dev/null 2>/dev/null | head -1 || true)"
   ORACLE_LOCAL="$(printf '%s\n' "$ORACLE_VERSION" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
   if [ -n "$ORACLE_VERSION" ] || ! have_bin "$TIMEOUT_BIN"; then
@@ -235,7 +249,7 @@ fi
 # offline-tolerant signals below: a version FLOOR (releases below it are known-broken for
 # pro-gate) and a skew nudge (a newer release than installed often fixes ChatGPT UI drift).
 ORACLE_MIN="${PRO_GATE_ORACLE_MIN_VERSION:-0.16.0}"
-if have_bin "$ORACLE_BIN" && have_bin "$TIMEOUT_BIN"; then
+if [ "$PROVIDER" != gemini ] && have_bin "$ORACLE_BIN" && have_bin "$TIMEOUT_BIN"; then
   # Version floor (no network needed): below 0.16.0 oracle can capture a settled preamble as
   # the final answer and flag healthy ChatGPT pages as Cloudflare challenges; pro-gate's round
   # budget and Cloudflare backoff then amplify those into spurious exit-12 blocks and account
