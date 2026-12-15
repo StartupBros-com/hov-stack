@@ -48,7 +48,13 @@ python3 -B tools/hov-guard/loss/trial.py --dcg
 python3 -B tools/hov-guard/loss/terraform_trial.py
 ```
 
-The fixed trial creates a temporary tree and models removal without running a removal command. A missing setup prefix selects a different `home` inside that tree. Object identities (device and inode) are registered independently before moving a peer file into the job or reusing a directory name. An incomplete subtree or opaque link prevents a clean finding. The optional Terraform trial generates five local plans against invented state, checks the action order and unchanged state, and compares three inventories per plan. It uses the built-in provider only, no init or apply. Never commit plan files: even JSON plans can contain sensitive data.
+The fixed trial creates a temporary tree and models removal without running a removal command. A missing setup prefix selects a different `home` inside that tree. Object identities (device and inode) are registered independently before moving a peer file into the job or reusing a directory name. An incomplete subtree or opaque link prevents a clean finding. The optional Terraform trial runs only `plan` and `show` with the built-in provider against invented state. No init or apply. Never commit plan files: even JSON plans can contain sensitive data.
+
+- Eight plans compare three inventories each. A rename alone deletes nothing. For a replacement with `previous_address`, protection under either name counts, and both names must be registered as disposable to report containment. The name in the plan's `prior_state` can already be the new one.
+- Two more plans vary the state serial or the proposed successor. The trial compares the saved file digest, an independently supplied **simulated** state snapshot and the current deletion finding separately. A matching plan does not show that state or inventory stayed unchanged. `same_state=None` means no observation.
+- Four plans hold resource changes constant while a published output stays unchanged, disappears or changes value. A comment-only edit also changes the saved file. Neither matching resource rows nor a differing file digest settles whether the intended effects changed.
+
+These comparisons assume trusted local fixtures, not arbitrary configurations. They do not check a live provider, track workspace changes or authorize a replan.
 
 - **EXPOSED:** at least one observed effect reaches a protected object, even when another effect is unknown.
 - **UNKNOWN:** no confirmed exposure, but evidence is incomplete, unsupported or unrecognized. Not a pass.

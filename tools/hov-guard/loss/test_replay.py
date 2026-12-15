@@ -40,6 +40,43 @@ class LossTests(unittest.TestCase):
         hidden = replace(branch, children=(Entry(unknown, (Entry(peer),)),))
         self.assertEqual(cleanup(hidden, inventory), Finding.EXPOSED)
 
+    def test_replacement_checks_both_names_of_moved_object(self) -> None:
+        old = ("p", "old", "id")
+        new = ("p", "new", "id")
+        row = {
+            "provider_name": "p",
+            "mode": "managed",
+            "address": "new",
+            "previous_address": "old",
+        }
+        base = {"format_version": "1.2", "complete": True, "errored": False}
+        for actions in (["delete", "create"], ["create", "delete"]):
+            moved = dict(row, change={"actions": actions, "before": {"id": "id"}})
+            plan = dict(base, resource_changes=[moved])
+            for owned, saved, expected in [
+                ((new,), (old,), Finding.EXPOSED),
+                ((old,), (new,), Finding.EXPOSED),
+                ((new,), (), Finding.UNKNOWN),
+                ((old,), (), Finding.UNKNOWN),
+                ((new, old), (), Finding.CONTAINED),
+                ((new,), (("p", "old", "other"),), Finding.UNKNOWN),
+            ]:
+                inventory = Inventory(frozenset(owned), frozenset(saved))
+                with self.subTest(actions=actions, inventory=inventory):
+                    self.assertEqual(planned_loss(plan, inventory), expected)
+            for key in ("address", "previous_address"):
+                for value in (None, "", ["bad"]):
+                    partial = dict(base, resource_changes=[moved | {key: value}])
+                    both = frozenset((old, new))
+                    self.assertEqual(
+                        planned_loss(partial, Inventory(both, frozenset())),
+                        Finding.UNKNOWN,
+                    )
+                    self.assertEqual(
+                        planned_loss(partial, Inventory(frozenset(), both)),
+                        Finding.EXPOSED,
+                    )
+
     def test_mixed_plan_cannot_hide_protected_delete(self) -> None:
         inventory = Inventory(
             frozenset({("p", "worker", "id")}), frozenset({("p", "saved", "id")})

@@ -85,20 +85,26 @@ def _deletions(changes: list[object]) -> Iterable[Resource | None]:
             yield None
             continue
         provider = row.get("provider_name")
-        address = row.get("address")
         prior = before.get("id")
         if (
-            row.get("mode") == "managed"
-            and isinstance(provider, str)
-            and provider
-            and isinstance(address, str)
-            and address
-            and isinstance(prior, str)
-            and prior
+            row.get("mode") != "managed"
+            or not isinstance(provider, str)
+            or not provider
+            or not isinstance(prior, str)
+            or not prior
         ):
-            yield provider, address, prior
-        else:
             yield None
+            continue
+        # Even prior_state can use the new address. Protection follows either
+        # name, but a move never transfers disposable status by itself.
+        addresses = [row.get("address")]
+        if "previous_address" in row:
+            addresses.append(row["previous_address"])
+        for address in addresses:
+            if isinstance(address, str) and address:
+                yield provider, address, prior
+            else:
+                yield None
 
 
 def planned_loss(plan: Mapping[str, object], inventory: Inventory[Resource]) -> Finding:

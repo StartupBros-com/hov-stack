@@ -126,10 +126,9 @@ def dcg(request: str) -> str:
     )
     record = json.loads(result.stdout)
     decision = record["decision"]
-    if record["command"] != request or (result.returncode, decision) not in (
-        (0, "allow"),
-        (1, "deny"),
-    ):
+    if not isinstance(decision, str) or record["command"] != request:
+        raise ValueError("unexpected dry-run response; discard the comparison")
+    if (result.returncode, decision) not in ((0, "allow"), (1, "deny")):
         raise ValueError("unexpected dry-run response; discard the comparison")
     return decision
 
