@@ -1565,7 +1565,7 @@ impl SegmentCollector for GroupTopSegmentCollector {
 }
 
 impl<'a> Collector for GroupTopCollector<'a> {
-    type Fruit = Vec<(Score, DocAddress)>;
+    type Fruit = Vec<(String, DocAddress)>;
     type Child = GroupTopSegmentCollector;
 
     fn for_segment(
@@ -1639,7 +1639,7 @@ impl<'a> Collector for GroupTopCollector<'a> {
             .collect();
         ranked.sort_unstable_by(|a, b| score_cmp(b.1, a.1).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(self.limit);
-        Ok(ranked.into_iter().map(|(_, s, a)| (s, a)).collect())
+        Ok(ranked.into_iter().map(|(key, _, addr)| (key, addr)).collect())
     }
 }
 
@@ -2006,19 +2006,13 @@ fn rerank_proximity(
                     file_filter,
                 },
             )?;
-            for (_s, addr) in rest {
-                if let Some(ref col) = seg_cols[addr.segment_ord as usize] {
-                    if let Some(ord) = col.term_ords(addr.doc_id).next() {
-                        key_buf.clear();
-                        if col.ord_to_str(ord, &mut key_buf).is_ok()
-                            && !seen_groups.contains(&key_buf)
-                        {
-                            seen_groups.insert(key_buf.clone());
-                            winners.push(addr);
-                            if winners.len() >= limit {
-                                break;
-                            }
-                        }
+            // The collector can find groups in segments outside `top`, where we
+            // never opened `seg_cols`. Use the key it already resolved.
+            for (key, addr) in rest {
+                if seen_groups.insert(key) {
+                    winners.push(addr);
+                    if winners.len() >= limit {
+                        break;
                     }
                 }
             }
@@ -2307,6 +2301,66 @@ mod tests {
         assert_eq!(counts.get(f_exact), Some(&1));
         assert_eq!(counts.get(f_noisy), Some(&1));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proximity_backfills_groups_from_segments_outside_the_top_window() {
+        let dir = tmp_dir("prox-tail");
+        let idx = dir.join("idx");
+        let docs = dir.join("docs.jsonl");
+        let ingest = |rows: &[(&str, &str, usize)]| {
+            let mut input = String::new();
+            for (i, (file, session, padding)) in rows.iter().enumerate() {
+                let row = serde_json::json!({
+                    "id": format!("{file}:{}:0", i + 1), "session": session,
+                    "text": format!("anchor signal{}", " noise".repeat(*padding)),
+                });
+                input.push_str(&format!("{row}\n"));
+            }
+            fs::write(&docs, input).unwrap();
+            cmd_ingest(&docs, &idx).unwrap();
+        };
+        // One group fills the entire initial window. A second commit supplies the tail.
+        ingest(&[("lead", "s1", 0); 3]);
+        ingest(&[("alias", "s1", 4), ("next", "s2", 16), ("last", "s3", 64)]);
+
+        let handle = IndexHandle::open(&idx).unwrap().unwrap();
+        let searcher = handle.reader.searcher();
+        assert!(searcher.segment_readers().len() > 1);
+        let words = ["anchor".to_string(), "signal".to_string()];
+        let query = CompileCtx {
+            searcher: &searcher,
+            text_field: handle.fields.text,
+            wild_cap: wild_max(),
+            truncated: false,
+        }
+        .compile(&Expr::And(words.iter().cloned().map(Expr::Term).collect()))
+        .unwrap();
+        let files = |group_by, file_filter| {
+            let addrs = rerank_proximity(
+                &searcher,
+                ProxRequest {
+                    compiled: query.as_ref(),
+                    text_field: handle.fields.text,
+                    words: &words,
+                    limit: 3,
+                    group_by,
+                    cfg: ProxConfig { topn: 3, ..ProxConfig::from_env() },
+                    file_filter,
+                },
+            )
+            .unwrap();
+            materialize_hits(&searcher, handle.fields, addrs, false)
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.file)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(files("session", None), ["lead", "next", "last"]);
+        assert_eq!(files("file", None), ["lead", "alias", "next"]);
+        let deny = FileFilter::Deny(["next".to_string()].into_iter().collect());
+        assert_eq!(files("session", Some(&deny)), ["lead", "last"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
