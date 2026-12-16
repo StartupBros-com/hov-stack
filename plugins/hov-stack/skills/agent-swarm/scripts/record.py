@@ -237,6 +237,10 @@ class RecordError(Exception):
         self.status = status
 
 
+class LockHeld(RecordError):
+    """The record's lock was not free within the wait. Nothing was written: the same call works once it is."""
+
+
 def run(argv, cwd=None, data=None, timeout=600, env=None):
     return subprocess.run(argv, cwd=cwd, input=data, capture_output=True, timeout=timeout, env=env)
 
@@ -1234,7 +1238,7 @@ def lock(root: str):
             return handle
         except OSError:
             if time.monotonic() > deadline:
-                raise RecordError("another sync has held %s for over %d seconds" % (root, LOCK_WAIT_SECONDS))
+                raise LockHeld("another sync has held %s for over %d seconds" % (root, LOCK_WAIT_SECONDS))
             time.sleep(0.5)
 
 
@@ -1431,8 +1435,10 @@ prints), "number" (the last line printed is the number) or "regex" (score is a p
 one group; its last match is the number). better is "higher" or "lower". Optional: valid names a key that must be true, pin lists keys that must equal the
 values given (the instance a score is for), candidate is "file" (the default) or "folder",
 files lists the files that make up this scorer (default: every file under frozen/ except what
-a run leaves there: __pycache__, .pyc, .DS_Store), ok_exit lists the exit statuses that are
-not a failure (default: 0).
+a run leaves there: __pycache__, .pyc, .DS_Store; a link there to a file counts as that file,
+so a machine where the link leads nowhere or to other bytes has another scorer, and a link to
+a folder is not followed, so list what a scorer reads through one), ok_exit lists
+the exit statuses that are not a failure (default: 0).
 Tries are ranked within one declared scorer and never across two. A record that covers several
 sizes or cases declares one scorer for each, every one pinned to its own: left unpinned, a
 larger problem's solution outranks a smaller one's and is handed to workers as the best start.""" % SCORER_FILE
@@ -1515,17 +1521,30 @@ def left_by_a_run(rel: str) -> bool:
     return "__pycache__" in parts or parts[-1] == ".DS_Store" or rel.endswith((".pyc", ".pyo"))
 
 
+def scorer_files(root: str) -> list:
+    """What frozen/ holds as files, by path under the record: each file, and each link that leads to one.
+
+    A scorer reads a linked file as it reads any other, so the file behind the link is part of
+    the scorer wherever it is kept. A link to a folder, or to nothing, is not followed.
+    """
+    found = []
+    for base, _dirs, files in os.walk(os.path.join(root, "frozen")):
+        for name in files:
+            path = os.path.join(base, name)
+            if not os.path.islink(path) or os.path.isfile(path):
+                found.append(os.path.relpath(path, root).replace(os.sep, "/"))
+    return sorted(rel for rel in found if rel != SCORER_FILE and not left_by_a_run(rel))
+
+
 def scorer_id(root: str, spec: dict) -> str:
     """Names a scorer by its declaration and the bytes of its files: a changed scorer is another scorer."""
     digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode("utf-8"))
     named = spec.get("files")
-    if named is None:
-        named = sorted(os.path.relpath(path, root).replace(os.sep, "/") for path in frozen_files(root))
-        named = [rel for rel in named if rel != SCORER_FILE and not left_by_a_run(rel)]
     inside = os.path.realpath(root) + os.sep
-    for rel in named:
+    for rel in scorer_files(root) if named is None else named:
         full = os.path.realpath(os.path.join(root, str(rel)))
-        if not full.startswith(inside) or not os.path.isfile(full):
+        # A file the declaration names is one of the record's own. What frozen/ links to may be kept anywhere.
+        if not os.path.isfile(full) or (named is not None and not full.startswith(inside)):
             raise RecordError("the scorer lists %s, which is not a file in %s. Nothing was scored and nothing "
                               "was written." % (rel, root))
         digest.update(("\0%s\0%s" % (rel, file_sha256(full))).encode("utf-8", "surrogateescape"))
@@ -1625,6 +1644,40 @@ def append_line(root: str, row: dict) -> None:
         handle.write(body)
 
 
+def carry_execute_bits(source: str, copy: str) -> None:
+    """A candidate that is a program stays one in its copy; a scorer may run it.
+
+    A try is named by its bytes alone, so a copy kept from a file handed in without the bits
+    is the same try: it is mended here when the same bytes come back as a program.
+    """
+    try:
+        bits = stat.S_IMODE(os.stat(source).st_mode) & 0o111
+        mode = stat.S_IMODE(os.stat(copy).st_mode)
+        if bits and mode | bits != mode:
+            os.chmod(copy, mode | bits)
+    except OSError:
+        pass  # not ours to change: the scorer then says it could not be started
+
+
+def mend_kept_program(root: str, row: dict, candidate: str, try_id: str) -> None:
+    """A try already recorded whose copy was kept without its execute bits gets them when the program comes back.
+
+    The line names the copy, and a line can come from another machine: only a file under the
+    record's tries that still holds this candidate is touched.
+    """
+    try:
+        if not stat.S_IMODE(os.stat(candidate).st_mode) & 0o111:
+            return
+        kept = os.path.realpath(os.path.join(root, str(row.get("file") or "")))
+        if not kept.startswith(os.path.join(os.path.realpath(root), "tries") + os.sep) or not os.path.isfile(kept):
+            return
+        if stat.S_IMODE(os.stat(kept).st_mode) & 0o111 or candidate_id(kept, "file") != try_id:
+            return
+    except OSError:
+        return
+    carry_execute_bits(candidate, kept)
+
+
 def keep_copy(source: str, kept: str, kind: str, try_id: str) -> None:
     """Copy the candidate to the path named by its content. The copy is what gets scored."""
     if not os.path.lexists(kept):
@@ -1635,6 +1688,7 @@ def keep_copy(source: str, kept: str, kind: str, try_id: str) -> None:
                 shutil.copytree(source, scratch, symlinks=True)
             else:
                 shutil.copyfile(source, scratch)
+                carry_execute_bits(source, scratch)
             os.rename(scratch, kept)
         except OSError:
             if kind == "folder":
@@ -1643,6 +1697,8 @@ def keep_copy(source: str, kept: str, kind: str, try_id: str) -> None:
                 os.unlink(scratch)
             if not os.path.lexists(kept):  # no other writer made the same copy first
                 raise
+    elif kind == "file":
+        carry_execute_bits(source, kept)
     if candidate_id(kept, kind) != try_id:
         raise RecordError("%s no longer holds the candidate it is named after: someone changed a kept copy. "
                           "Nothing was scored and nothing was written." % kept)
@@ -1745,6 +1801,17 @@ def as_number(value):
     return number, (str(exact) if decimal.Decimal(repr(number)) != exact else None)
 
 
+def as_json_reads(value):
+    """A scorer's output as a declaration's own numbers are read: its decimals as floats, at any depth."""
+    if isinstance(value, decimal.Decimal):
+        return float(value)
+    if isinstance(value, list):
+        return [as_json_reads(item) for item in value]
+    if isinstance(value, dict):
+        return {key: as_json_reads(item) for key, item in value.items()}
+    return value
+
+
 def judge(spec: dict, ran: dict):
     """(score, exact text, valid, reason, output to keep). Only a valid try is given a score."""
     printed = ran["stdout"].strip()
@@ -1773,9 +1840,7 @@ def judge(spec: dict, ran: dict):
         reason = "the scorer printed no score"
     if reason is None:
         for key, want in (spec.get("pin") or {}).items():
-            got = dig(found, key)
-            if isinstance(got, decimal.Decimal):
-                got = float(got)
+            got = as_json_reads(dig(found, key))
             if got != want:
                 reason = "%s is pinned to %r and the scorer reported %r" % (key, want, got)
                 break
@@ -1818,6 +1883,8 @@ def submit(root: str, candidate: str, scorer=None, line="main", parent=None, **w
                           "`record.py tries %s` lists the ids." % (parent, root, root))
     already = recorded(rows, try_id, scorer_mark)
     if already:
+        if kind == "file":
+            mend_kept_program(root, already, candidate, try_id)
         return already, False
     ending = os.path.splitext(candidate)[1] if kind == "file" else ""
     rel = "tries/%s/%s%s" % (line, try_id, ending if re.fullmatch(r"\.[A-Za-z0-9]{1,12}", ending) else "")

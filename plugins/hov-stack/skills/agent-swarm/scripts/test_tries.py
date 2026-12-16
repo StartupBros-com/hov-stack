@@ -7,6 +7,7 @@ machines use two checkouts of one campaign on a local bare remote, as test_recor
 
   python3 -I -m unittest discover -s <this dir> -p test_tries.py -v
 """
+import hashlib
 import json
 import os
 import signal
@@ -222,6 +223,18 @@ class OneTry(TriesCase):
         self.assertIn(": score 5", self.tried(self.plain, "x\n", name="x.txt").stdout)
         self.assertEqual([row["score"] for row in self.rows(self.plain)], [None, 5])
 
+    def test_a_candidate_that_is_a_program_is_kept_as_one(self):
+        """The kept copy is what gets scored, so it has to run when what was handed in runs."""
+        self.declare(self.plain, run=["{candidate}"], read="number", score=None, valid=None, pin=None)
+        program = self.cand("#!/bin/sh\necho 7\n", name="prog.sh")
+        self.assertIn("could not be started", self.record("try", self.plain, program).stdout)  # handed in as plain text
+        os.chmod(program, 0o755)
+        self.assertIn(": score 7", self.record("try", self.plain, program).stdout)  # the copy kept before is mended
+        self.assertEqual([row["score"] for row in self.rows(self.plain)], [None, 7])
+        other = self.cand("#!/bin/sh\necho 8\n", name="other.sh")
+        os.chmod(other, 0o755)
+        self.assertIn(": score 8", self.record("try", self.plain, other).stdout)
+
     def test_a_verdict_of_the_scorer_is_final(self):
         """Not valid, a failing exit and no score printed are the scorer's answer: the same candidate gets the same one."""
         self.declare(self.plain)
@@ -280,6 +293,15 @@ class OneTry(TriesCase):
         (group,) = self.ranked(self.plain)["scorers"]
         self.assertEqual([row["id"] for row in group["ranked"]], [honest["id"]])
 
+    def test_a_pin_on_a_list_or_an_object_matches_what_the_scorer_printed(self):
+        """A scorer's decimals are read exactly; a pin is compared with them wherever they sit in the output."""
+        source = "print('{\"score\": 5, \"shape\": [0.1, 2.5], \"box\": {\"w\": 0.3, \"n\": 2}}')\n"
+        self.declare(self.plain, source=source, valid=None, pin={"shape": [0.1, 2.5], "box": {"w": 0.3, "n": 2}})
+        self.assertIn(": score 5", self.tried(self.plain, "x").stdout)
+        self.declare(self.plain, source=source, valid=None, pin={"shape": [0.1, 2.6]})
+        self.assertIn("shape is pinned to [0.1, 2.6] and the scorer reported [0.1, 2.5]",
+                      self.tried(self.plain, "y").stdout)
+
     def test_no_declared_scorer_refuses_and_says_how_to_declare_one(self):
         proc = self.tried(self.plain, "n 4\n1\n", expect=1)
         self.assertIn("declares no scorer", proc.stderr)
@@ -331,6 +353,36 @@ class OneTry(TriesCase):
         self.tried(self.plain, "abcd")
         self.assertEqual(len({row["scorer"] for row in self.rows(self.plain)}), 2)
 
+    def test_a_file_frozen_links_to_is_part_of_the_scorer(self):
+        """A scorer that reads its data through a link in frozen/ is another scorer once the data changes."""
+        source = ("import json, sys\n"
+                  "print(json.dumps({'score': int(open('frozen/weight.txt').read()) * len(open(sys.argv[1]).read())}))\n")
+        self.declare(self.plain, source=source, valid=None, pin=None)
+        self.write(self.plain, "data/weight.txt", "2\n")
+        os.symlink("../data/weight.txt", os.path.join(self.plain, "frozen/weight.txt"))
+        self.tried(self.plain, "abc", name="abc.txt")
+        self.write(self.plain, "data/weight.txt", "3\n")
+        self.tried(self.plain, "abc", name="abc.txt")
+        old, new = self.rows(self.plain)
+        self.assertEqual((old["score"], new["score"]), (6, 9))
+        self.assertNotEqual(old["scorer"], new["scorer"])
+        # A link to a folder, or to nothing, is not followed: it leaves the scorer the one it was.
+        os.symlink("../data", os.path.join(self.plain, "frozen/all-the-data"))
+        os.symlink("gone.txt", os.path.join(self.plain, "frozen/left-behind"))
+        self.tried(self.plain, "abcd", name="abcd.txt")
+        self.assertEqual(self.rows(self.plain)[2]["scorer"], new["scorer"])
+
+    def test_a_record_with_no_links_keeps_the_scorer_id_it_had(self):
+        """Every try is filed under this id, so how it is built from the declaration and the files stays as it was."""
+        spec = self.declare(self.plain)
+        self.write(self.plain, "frozen/lib/extra.py", "X = 1\n")
+        self.tried(self.plain, "n 4\n1\n")
+        digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode())
+        for rel in ("frozen/lib/extra.py", "frozen/score.py"):
+            body = hashlib.sha256(self.read(self.plain, rel).encode()).hexdigest()
+            digest.update(("\0%s\0%s" % (rel, body)).encode())
+        self.assertEqual(self.rows(self.plain)[0]["scorer"], digest.hexdigest()[:12])
+
     def test_a_try_left_under_an_older_scorer_id_ranks_again_once_tried_again(self):
         """The way forward for a line recorded under an id that counted frozen/__pycache__: try its kept copy again."""
         self.declare(self.plain)
@@ -368,6 +420,16 @@ class OneTry(TriesCase):
         self.write(self.plain, "tries.jsonl", '{"round": 1, "note": "a worker appended this by hand"}')
         self.tried(self.plain, "n 4\n1 2\n")
         self.assertEqual([row.get("kind") for row in self.rows(self.plain)], [None, "try"])
+
+    def test_a_kept_copy_without_its_execute_bit_is_mended_when_the_program_is_tried_again(self):
+        """An earlier version kept a program without the bit. The try is already recorded; its copy is mended all the same."""
+        self.declare(self.plain)
+        program = self.cand("n 4\n3\n")
+        os.chmod(program, 0o755)
+        kept = os.path.join(self.plain, json.loads(self.record("try", self.plain, program, "--json").stdout)["file"])
+        os.chmod(kept, 0o644)
+        self.assertIn("was already recorded", self.record("try", self.plain, program).stdout)
+        self.assertTrue(os.stat(kept).st_mode & 0o100, "the kept copy is still not a program")
 
 
 class OtherScorers(TriesCase):
