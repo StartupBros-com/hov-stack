@@ -32,6 +32,16 @@ For a pending grant, never infer no effect or recommend retry. A verified origin
 
 **Trust boundary:** the caller supplies a complete, current history, authentic grants and checkpoints, policy, clock and a trusted observer. Writer numbers identify fixture inputs, not authenticated users. Directory identities can be reused. Observation is not atomic with a later write; rollback, concurrent tampering and loss of the private claim directory are outside this model. Never merge competing checkpoint branches or interpret an old recommendation as current.
 
+## Inspect one directory entry (Linux)
+
+`hov-guard inspect` performs a single metadata lookup itself. It does not approve a shell command. Run it from the intended workspace, with **no flags**, and send one JSON object through EOF (16 KiB maximum). Supply the `workspace` observed by `doctor` and a policy from the trusted harness; these example identity values deliberately do not match:
+
+```json
+{"version":1,"operation":"lstat","workspace":{"device":0,"inode":1},"name":"report.txt","policy":"clear"}
+```
+
+With a matching workspace and clear policy, the `code` in the advisory reply is `file`, `directory`, `symlink`, `absent` or `unknown`. A dangling link is still a link. Special files, uncertain observations, non-clear policy or a different workspace report `unknown`. Supply a single literal name, not a path: empty names, `.`, `..`, slashes and control characters are invalid. The guard does not open the named file, follow the link, consult authority, run a child or echo the name. It checks the entry at that instant only. **Never use `absent` as permission to write**; publication still requires its own checks and exclusive creation.
+
 ## Coordinate a single-use publication across restarts (Linux)
 
 `authority` stores decisions for the same disposable batch fixture. Unlike `check`, it changes local state. Only `batch-trial guarded` acts on its reply, and only for exclusive creation of `result`. The other trials are unchanged. Nothing intercepts shell commands or grants permission outside the fixture.
@@ -48,6 +58,18 @@ Run `hov-guard authority VERB /absolute/grants /absolute/witness` from the publi
 2. **Reserve.** Send `generation`, `grant`, `action` and current `policy` (`clear`, `blocked` or `unknown`). Only `reserved_once` returns a private `reservation` and an `operation_id` for preparation. Never log the reservation or reuse it for a different grant. `status` takes just `generation` and `grant`. It never reissues a token.
 3. **Publish.** Run `batch-trial guarded ID COUNT MODE WRITER /absolute/hov-guard /absolute/grants /absolute/witness` using the reserved operation ID. After `ready`, send the reserve fields with fresh policy and the `reservation`, then close stdin. The publisher itself calls `dispatch --observer /absolute/batch-trial --expect ID` with the two database paths before the flags. Rust verifies the sealed candidate before locking, then rechecks the grant, workspace, policy, expiry and destination under the lock. Only a committed `dispatch_once` reply for this ID releases the publisher. The old test barrier token cannot release it.
 4. **Cancel or account for the result.** `revoke` takes `generation` and `grant`. It can win until dispatch commits. After that it reports `too_late`, even when publication failed. `settle` takes `generation`, `grant` and `action` plus the CLI option `--observer /absolute/batch-trial`. Only verified output with the original proof inode retires the grant as `spent`. An unverified effect remains `dispatched`, not retryable. A missing reply, timeout or process death is never permission to repeat the effect.
+
+### Share a commit when a queue is already waiting
+
+For **one trusted coordinator** with up to 16 candidates in the same workspace, append `--group` after the witness path for `confirm`, `reserve`, `status` or `revoke`. Do not delay an individual cancellation to collect more requests. `dispatch`, `settle`, rotation and initialization stay separate. This is not a service that collects independent CLI calls.
+
+Send `{"requests":[request,...]}` (1–16 ordinary objects for the selected verb, 16 KiB total). Read one `{"advisory":true,"version":1,"replies":[...]}` in input order. Keep the whole response private: a successful reservation includes a token. Never forward the group to a worker.
+
+- Each transition sees preceding transitions. A **refusal** is an ordinary reply, not a rollback: a repeat reservation in the same group sees `reserved`, not a second token. `status` uses one read snapshot. A transaction that changed no rows ends without a durable write.
+- A malformed item or database error returns no usable response. The database transaction covers all accepted changes; replies are released only after it ends. Do not infer that nothing committed from a missing or truncated response. Check `status` individually. A lost token is never reissued; cancel an unneeded reservation rather than attempting a dispatch without it.
+- Only use groups for work that can share a failure boundary. The first reply waits for the whole group. This reduces **total** time for a queue, not the durability cost of a lone successful grant. Expiry and policy still apply individually at dispatch.
+
+To compare against single calls on the same build, run `python3 -B tools/hov-guard/batch/bench_authority.py --width 8 --pairs 10` after building both binaries. Pass `--reference /absolute/path/to/previous/hov-guard` for a retained baseline. Every pair uses fresh stores and the same fixed publisher. The queue time ends after all reservations arrive; total time includes initialization, duplicate requests, status, cancellation of the other candidates, one guarded publication, settlement and independent byte and identity checks. The workload is synthetic, not measured fleet traffic.
 
 ### Restore and trust limits
 
