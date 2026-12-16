@@ -226,6 +226,20 @@ class OneTry(TriesCase):
         self.tried(self.plain, "abcd")
         self.assertEqual(len({row["scorer"] for row in self.rows(self.plain)}), 2)
 
+    def test_a_try_left_under_an_older_scorer_id_ranks_again_once_tried_again(self):
+        """The way forward for a line recorded under an id that counted frozen/__pycache__: try its kept copy again."""
+        self.declare(self.plain)
+        self.tried(self.plain, "n 4\n1 2\n")
+        (first,) = self.rows(self.plain)
+        older = dict(first, scorer="0" * len(first["scorer"]))
+        self.write(self.plain, "tries.jsonl", json.dumps(older) + "\n")
+        self.record("try", self.plain, os.path.join(self.plain, first["file"]))  # the kept copy itself
+        left, again = self.rows(self.plain)
+        self.assertEqual((left["scorer"], again["scorer"]), (older["scorer"], first["scorer"]))
+        self.assertEqual((again["id"], again["score"]), (first["id"], 3))
+        now = [group for group in self.ranked(self.plain)["scorers"] if group["scorer"] == first["scorer"]]
+        self.assertEqual([row["score"] for row in now[0]["ranked"]], [3])
+
     def test_a_changed_kept_copy_is_refused(self):
         self.declare(self.plain)
         self.tried(self.plain, "n 4\n1 2\n")
