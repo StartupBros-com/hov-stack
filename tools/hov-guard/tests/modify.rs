@@ -76,6 +76,8 @@ impl Fixture {
     }
 
     fn propose(&self, id: &str, text: String) {
+        let snapshot = self.call("read", json!({"proposal":id}), "snapshot");
+        assert_eq!(snapshot["revision"], self.base);
         self.call(
             "propose",
             json!({"proposal":id,"base":self.base,"text":text}),
@@ -95,6 +97,47 @@ impl Fixture {
         );
         json!({"plan":plan["plan"],"approval_id":approval,"policy":"clear"})
     }
+}
+
+#[test]
+fn a_peer_receipt_cannot_replace_the_snapshot_read_for_an_edit() {
+    let f = Fixture::new();
+    f.call(
+        "propose",
+        json!({"proposal":A,"base":f.base,"text":limits(80,100)}),
+        "read_required",
+    );
+    let a = f.call("read", json!({"proposal":A}), "snapshot");
+    assert_eq!(a["revision"], f.base);
+    assert_eq!(a["text"], limits(40, 100));
+    let candidate = a["text"]
+        .as_str()
+        .unwrap()
+        .replace("default=40", "default=80");
+    f.propose(B, limits(40, 60));
+    let peer = f.call("apply", f.permit(&f.prepare(B), B), "applied");
+    f.call(
+        "propose",
+        json!({"proposal":A,"base":peer["revision"],"text":candidate}),
+        "base_mismatch",
+    );
+    f.call("prepare", json!({"proposal":A}), "no_proposal");
+    f.call("status", json!({"proposal":A}), "no_proposal");
+    assert_eq!(f.call("read", json!({"proposal":A}), "snapshot"), a);
+    f.call(
+        "propose",
+        json!({"proposal":A,"base":a["revision"],"text":candidate}),
+        "proposed",
+    );
+    let refusal = f.call("prepare", json!({"proposal":A}), "invalid_result");
+    assert!(refusal.get("plan").is_none());
+    assert_eq!(
+        f.call("status", json!({"proposal":A}), "pending")["text"],
+        candidate
+    );
+    let head = f.call("head", json!({}), "current");
+    assert_eq!(head["revision"], peer["revision"]);
+    assert_eq!(head["text"], limits(40, 60));
 }
 
 #[test]
@@ -245,12 +288,41 @@ fn preserve_original_on_reuse_and_reject_unknown_bases() {
 }
 
 #[test]
+fn preparing_a_published_edit_after_a_revert_or_overwrite_reports_already_applied() {
+    let f = Fixture::new();
+    f.propose(A, limits(50, 100));
+    let first = f.call("apply", f.permit(&f.prepare(A), A), "applied");
+    for (id, default) in [(B, 40), (C, 55)] {
+        let snapshot = f.call("read", json!({"proposal":id}), "snapshot");
+        f.call(
+            "propose",
+            json!({"proposal":id,"base":snapshot["revision"],"text":limits(default,90)}),
+            "proposed",
+        );
+        f.call("apply", f.permit(&f.prepare(id), id), "applied");
+        let anchor = f.root.path().join("anchor");
+        let before = std::fs::read(&anchor).unwrap();
+        let reply = f.call("prepare", json!({"proposal":A}), "already_applied");
+        assert!(reply.get("plan").is_none());
+        assert_eq!(std::fs::read(&anchor).unwrap(), before);
+        let saved = f.call("status", json!({"proposal":A}), "applied");
+        assert_eq!(saved["revision"], first["revision"]);
+        assert_eq!(
+            f.call("head", json!({}), "current")["text"],
+            limits(default, 90)
+        );
+    }
+}
+
+#[test]
 fn changing_back_to_identical_bytes_does_not_revive_an_old_plan() {
     let f = Fixture::new();
     f.propose(A, limits(50, 100));
     f.propose(B, limits(40, 90));
     let obsolete = f.permit(&f.prepare(A), A);
     let prior = f.call("apply", f.permit(&f.prepare(B), B), "applied");
+    let snapshot = f.call("read", json!({"proposal":C}), "snapshot");
+    assert_eq!(snapshot["revision"], prior["revision"]);
     f.call(
         "propose",
         json!({"proposal":C,"base":prior["revision"],"text":limits(40,100)}),

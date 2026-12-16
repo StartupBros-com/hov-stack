@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-const USAGE: &str = "usage: hov-guard modify seed|head|propose|prepare|status|confirm|apply|revoke /absolute/grants /absolute/witness";
+const USAGE: &str = "usage: hov-guard modify seed|head|read|propose|prepare|status|confirm|apply|revoke /absolute/grants /absolute/witness";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS main.revisions (
@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS main.revisions (
     proposal TEXT, approval TEXT, UNIQUE(generation,proposal));
 CREATE INDEX IF NOT EXISTS main.latest ON revisions(generation,seq);
 CREATE TABLE IF NOT EXISTS main.proposals (
-    generation TEXT NOT NULL, proposal TEXT NOT NULL, base TEXT NOT NULL, body TEXT NOT NULL,
+    generation TEXT NOT NULL, proposal TEXT NOT NULL, base TEXT NOT NULL, body TEXT,
     PRIMARY KEY(generation,proposal)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS main.plans (
     plan TEXT PRIMARY KEY, generation TEXT NOT NULL, proposal TEXT NOT NULL,
@@ -52,7 +52,7 @@ impl Request {
             validate_stream(id)?;
         }
         let permit = matches!(verb, "confirm" | "apply" | "revoke");
-        if self.proposal.is_some() != matches!(verb, "propose" | "prepare" | "status")
+        if self.proposal.is_some() != matches!(verb, "read" | "propose" | "prepare" | "status")
             || self.base.is_some() != (verb == "propose")
             || self.text.is_some() != matches!(verb, "seed" | "propose")
             || self.validator.is_some() != (verb == "seed")
@@ -176,6 +176,27 @@ fn seed(tx: &Transaction<'_>, req: &Request, workspace: &str) -> Result<Value> {
     Ok(reply)
 }
 
+// A NULL candidate reserves the proposal's base before the editor sees its text.
+// Replaying a lost read reply must return the same bytes, not today's head.
+fn read(tx: &Transaction<'_>, req: &Request, current: &Head) -> Result<Value> {
+    tx.execute(
+        "INSERT INTO main.proposals(generation,proposal,base) VALUES(?,?,?)
+         ON CONFLICT(generation,proposal) DO NOTHING",
+        params![req.generation, req.proposal, current.revision],
+    )?;
+    let (base, body): (String, String) = tx.query_row(
+        "SELECT p.base,r.body FROM main.proposals p JOIN main.revisions r
+         ON r.generation=p.generation AND r.revision=p.base WHERE p.generation=? AND p.proposal=?",
+        params![req.generation, req.proposal],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut reply = answer("snapshot");
+    reply["revision"] = json!(base);
+    reply["text"] = json!(body);
+    reply["validator"] = json!(current.validator);
+    Ok(reply)
+}
+
 fn propose(tx: &Transaction<'_>, req: &Request) -> Result<Value> {
     let text = req.text.as_deref().ok_or(USAGE)?;
     if !text_ok(text) {
@@ -189,20 +210,32 @@ fn propose(tx: &Transaction<'_>, req: &Request) -> Result<Value> {
     if !known {
         return Ok(answer("unknown_base"));
     }
-    let inserted = tx.execute(
-        "INSERT INTO main.proposals VALUES(?,?,?,?) ON CONFLICT(generation,proposal) DO NOTHING",
-        params![req.generation, req.proposal, req.base, text],
+    let submitted = tx.execute(
+        "UPDATE main.proposals SET body=?
+         WHERE generation=? AND proposal=? AND base=? AND body IS NULL",
+        params![text, req.generation, req.proposal, req.base],
     )?;
-    Ok(answer(if inserted == 1 {
-        "proposed"
-    } else {
-        "duplicate_proposal"
+    if submitted == 1 {
+        return Ok(answer("proposed"));
+    }
+    let filled: Option<bool> = tx
+        .query_row(
+            "SELECT body IS NOT NULL FROM main.proposals WHERE generation=? AND proposal=?",
+            params![req.generation, req.proposal],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(answer(match filled {
+        None => "read_required",
+        Some(false) => "base_mismatch",
+        Some(true) => "duplicate_proposal",
     }))
 }
 
 fn status(tx: &Transaction<'_>, req: &Request) -> Result<Value> {
     let sql = "SELECT p.base,p.body,r.revision,r.approval,r.body FROM main.proposals p
-        LEFT JOIN main.revisions r USING(generation,proposal) WHERE p.generation=? AND p.proposal=?";
+        LEFT JOIN main.revisions r USING(generation,proposal)
+        WHERE p.generation=? AND p.proposal=? AND p.body IS NOT NULL";
     let row = tx
         .query_row(sql, params![req.generation, req.proposal], |r| {
             let revision: Option<String> = r.get(2)?;
@@ -222,6 +255,20 @@ fn status(tx: &Transaction<'_>, req: &Request) -> Result<Value> {
         })
         .optional()?;
     Ok(row.unwrap_or_else(|| answer("no_proposal")))
+}
+
+fn applied_approval(
+    tx: &Transaction<'_>,
+    generation: &str,
+    proposal: &str,
+) -> Result<Option<String>> {
+    Ok(tx
+        .query_row(
+            "SELECT approval FROM main.revisions WHERE generation=? AND proposal=?",
+            params![generation, proposal],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 fn authorize(
@@ -248,13 +295,7 @@ fn authorize(
     else {
         return Ok(answer("no_plan"));
     };
-    let applied: Option<String> = tx
-        .query_row(
-            "SELECT approval FROM main.revisions WHERE generation=? AND proposal=?",
-            params![req.generation, proposal],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let applied = applied_approval(tx, &req.generation, &proposal)?;
     if verb == "confirm" {
         if applied.is_some() {
             return Ok(answer("already_applied"));
@@ -397,9 +438,14 @@ fn execute(conn: &mut Connection, verb: &str, req: &Request) -> Result<Value> {
                 reply["validator"] = json!(current.validator);
                 reply
             }
+            "read" => read(&tx, req, &current)?,
             "propose" => propose(&tx, req)?,
             "status" => status(&tx, req)?,
             "prepare" => {
+                let proposal = req.proposal.as_deref().ok_or(USAGE)?;
+                if applied_approval(&tx, &req.generation, proposal)?.is_some() {
+                    return Ok(answer("already_applied"));
+                }
                 let saved = tx.query_row(
                     "SELECT plan,body FROM main.plans WHERE generation=? AND proposal=? AND parent=?",
                     params![req.generation, req.proposal, current.revision],
@@ -409,7 +455,8 @@ fn execute(conn: &mut Connection, verb: &str, req: &Request) -> Result<Value> {
                     return Ok(plan);
                 }
                 let sql = "SELECT p.base,r.body,p.body FROM main.proposals p JOIN main.revisions r
-                    ON r.generation=p.generation AND r.revision=p.base WHERE p.generation=? AND p.proposal=?";
+                    ON r.generation=p.generation AND r.revision=p.base
+                    WHERE p.generation=? AND p.proposal=? AND p.body IS NOT NULL";
                 let Some(snapshot) = tx
                     .query_row(sql, params![req.generation, req.proposal], |r| {
                         Ok(Snapshot {
@@ -424,7 +471,7 @@ fn execute(conn: &mut Connection, verb: &str, req: &Request) -> Result<Value> {
                     return Ok(answer("no_proposal"));
                 };
                 tx.rollback()?;
-                return prepare(conn, req, snapshot);
+                return prepare(conn, &req.generation, proposal, snapshot);
             }
             _ => authorize(&tx, &store, req, verb, &current)?,
         }
@@ -434,27 +481,37 @@ fn execute(conn: &mut Connection, verb: &str, req: &Request) -> Result<Value> {
     Ok(reply)
 }
 
-fn prepare(conn: &mut Connection, req: &Request, snapshot: Snapshot) -> Result<Value> {
+fn prepare(
+    conn: &mut Connection,
+    generation: &str,
+    proposal: &str,
+    snapshot: Snapshot,
+) -> Result<Value> {
     let current = &snapshot.current;
     if !valid(&current.validator, &snapshot.candidate) {
         return Ok(answer("invalid_candidate"));
     }
-    let Some(body) = snapshot.merge()? else {
-        return Ok(answer("conflict"));
-    };
-    if !valid(&current.validator, &body) {
-        return Ok(answer("invalid_result"));
-    }
+    let merged = snapshot.merge()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let (store, synced) = store::load(&tx)?;
     if !synced {
         return Ok(answer("restore_required"));
     }
-    if store.generation != req.generation {
+    if store.generation != generation {
         return Ok(answer("stale_generation"));
     }
-    if head(&tx, &req.generation)?.is_none_or(|h| h.revision != current.revision) {
+    // Another process may have published this proposal while Git was running.
+    if applied_approval(&tx, generation, proposal)?.is_some() {
+        return Ok(answer("already_applied"));
+    }
+    if head(&tx, generation)?.is_none_or(|h| h.revision != current.revision) {
         return Ok(answer("stale_head"));
+    }
+    let Some(body) = merged else {
+        return Ok(answer("conflict"));
+    };
+    if !valid(&current.validator, &body) {
+        return Ok(answer("invalid_result"));
     }
     if body == current.body {
         return Ok(answer("unchanged"));
@@ -462,12 +519,12 @@ fn prepare(conn: &mut Connection, req: &Request, snapshot: Snapshot) -> Result<V
     let mut plan = nonce()?;
     let inserted = tx.execute(
         "INSERT INTO main.plans VALUES(?,?,?,?,?) ON CONFLICT(generation,proposal,parent) DO NOTHING",
-        params![plan, req.generation, req.proposal, current.revision, body],
+        params![plan, generation, proposal, current.revision, body],
     )?;
     if inserted == 0 {
         plan = tx.query_row(
             "SELECT plan FROM main.plans WHERE generation=? AND proposal=? AND parent=? AND body=?",
-            params![req.generation, req.proposal, current.revision, body],
+            params![generation, proposal, current.revision, body],
             |r| r.get(0),
         )?;
     }
@@ -481,7 +538,15 @@ pub(in crate::decision) fn run(args: &[String]) -> Result<()> {
     };
     if !matches!(
         verb.as_str(),
-        "seed" | "head" | "propose" | "status" | "prepare" | "confirm" | "apply" | "revoke"
+        "seed"
+            | "head"
+            | "read"
+            | "propose"
+            | "status"
+            | "prepare"
+            | "confirm"
+            | "apply"
+            | "revoke"
     ) {
         return Err(USAGE.into());
     }
