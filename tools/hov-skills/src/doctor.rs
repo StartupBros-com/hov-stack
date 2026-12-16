@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 #[derive(Debug, Default, Serialize)]
 pub struct DoctorReport {
@@ -185,10 +186,15 @@ struct ExecLine {
 /// Extract non-comment, non-heredoc lines from a script along with any binaries guarded
 /// by enclosing `if/elif command -v <bin>` (or inline `command -v <bin> && ...`) checks.
 fn executable_script_lines(text: &str, ext: &str) -> Vec<ExecLine> {
+    static HEREDOC_RE: OnceLock<Regex> = OnceLock::new();
+    static GUARD_BIN_RE: OnceLock<Regex> = OnceLock::new();
     let is_shell = matches!(ext, "sh" | "bash");
-    let heredoc_re = Regex::new(r#"(?:^|[^<])<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?"#).unwrap();
-    let guard_bin_re =
-        Regex::new(r"\b(?:command\s+-v|which|type\s+-P|hash)\s+([A-Za-z0-9_.-]+)").unwrap();
+    let heredoc_re = HEREDOC_RE.get_or_init(|| {
+        Regex::new(r#"(?:^|[^<])<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?"#).unwrap()
+    });
+    let guard_bin_re = GUARD_BIN_RE.get_or_init(|| {
+        Regex::new(r"\b(?:command\s+-v|which|type\s+-P|hash)\s+([A-Za-z0-9_.-]+)").unwrap()
+    });
 
     let mut out = Vec::new();
     let mut heredoc_end: Option<String> = None;
@@ -440,7 +446,7 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let n = e.file_name().to_string_lossy().to_string();
-        if n == ".base" || n == ".git" || n == "__pycache__" {
+        if n == ".base" || n == ".git" || n == "__pycache__" || n == "node_modules" {
             continue;
         }
         let p = e.path();
@@ -450,6 +456,63 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(p);
         }
     }
+}
+
+/// Enumerate active plugin skills under `<plugins_cache>/<marketplace>/<plugin>/<version>/skills/<name>/SKILL.md`.
+///
+/// Deliberately avoids a recursive walk of the entire plugin cache: plugin versions ship
+/// `node_modules/`, `tests/`, `experiments/` fixtures with non-skill `SKILL.md` files, temp
+/// clone directories (`temp_*`), and superseded `.orphaned_at` versions awaiting Claude Code's
+/// own GC. Checking the fixed plugin layout touches ~dozens of dirs instead of tens of thousands
+/// of files and prevents false collision alerts.
+fn collect_plugin_cache_skills(pc: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let sorted_dirs = |dir: &Path| -> Vec<PathBuf> {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        entries
+            .into_iter()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || name.starts_with("temp_") {
+                    return None;
+                }
+                let p = e.path();
+                p.is_dir().then_some(p)
+            })
+            .collect()
+    };
+
+    for mp_dir in sorted_dirs(pc) {
+        for plugin_dir in sorted_dirs(&mp_dir) {
+            for ver_dir in sorted_dirs(&plugin_dir) {
+                if ver_dir.join(".orphaned_at").exists() {
+                    continue;
+                }
+                let skills_dir = ver_dir.join("skills");
+                if !skills_dir.is_dir() {
+                    continue;
+                }
+                for sk_dir in sorted_dirs(&skills_dir) {
+                    let sk_md = sk_dir.join("SKILL.md");
+                    if sk_md.is_file() {
+                        if let Some(sk_name) = sk_dir.file_name().and_then(|s| s.to_str()) {
+                            let rel = sk_md
+                                .strip_prefix(pc)
+                                .unwrap_or(&sk_md)
+                                .display()
+                                .to_string();
+                            out.push((sk_name.to_string(), rel));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn run_doctor(
@@ -749,28 +812,16 @@ pub fn run_doctor(
         }
     }
 
-    // 4. Read-only plugin collision audit
+    // 4. Read-only plugin collision audit (active plugin skills only)
     if let Some(pc_raw) = &manifest.plugins_cache {
         let pc = expand_tilde(pc_raw);
         if pc.is_dir() {
-            let mut pfiles = Vec::new();
-            walk_files(&pc, &mut pfiles);
             let mut seen = BTreeSet::new();
-            for f in pfiles {
-                if f.file_name().and_then(|s| s.to_str()) == Some("SKILL.md") {
-                    if let Some(sk_name) = f
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .and_then(|s| s.to_str())
-                    {
-                        if target_skill_names.contains(sk_name) && seen.insert(sk_name.to_string())
-                        {
-                            let rel = f.strip_prefix(&pc).unwrap().display().to_string();
-                            report
-                                .plugin_collisions
-                                .push(format!("{sk_name} (also in plugin cache: {rel})"));
-                        }
-                    }
+            for (sk_name, rel) in collect_plugin_cache_skills(&pc) {
+                if target_skill_names.contains(&sk_name) && seen.insert(sk_name.clone()) {
+                    report
+                        .plugin_collisions
+                        .push(format!("{sk_name} (also in plugin cache: {rel})"));
                 }
             }
         }

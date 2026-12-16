@@ -812,3 +812,95 @@ if jsm install "valid-skill"; then echo ok; fi
         .collect();
     assert_eq!(inst_locs, vec!["bad-skill/scripts/install-retired.sh"]);
 }
+
+#[test]
+fn doctor_plugin_collisions_skips_orphans_temp_node_modules_and_fixtures() {
+    let tmp = TempDir::new("plugin-cache");
+    let up = tmp.path().join("up");
+    let out = tmp.path().join("out");
+    let state = tmp.path().join("state");
+    let pcache = tmp.path().join("plugins-cache");
+
+    // Target has 5 compiled skills; only `real-collide` sits in an active plugin's `skills/` dir.
+    for sk in [
+        "real-collide",
+        "orphaned-only",
+        "temp-only",
+        "fixture-only",
+        "nodemod-only",
+    ] {
+        write(&up.join(format!("{sk}/SKILL.md")), &format!("---\nname: {sk}\n---\n# {sk}\n"));
+    }
+
+    // 1. Real active plugin collision (MUST be caught)
+    write(
+        &pcache.join("hov/my-plugin/1.0.0/skills/real-collide/SKILL.md"),
+        "active plugin skill\n",
+    );
+    // 2. Orphaned plugin version awaiting Claude Code GC (MUST be ignored)
+    write(&pcache.join("hov/old-plugin/0.9.0/.orphaned_at"), "1797377966534");
+    write(
+        &pcache.join("hov/old-plugin/0.9.0/skills/orphaned-only/SKILL.md"),
+        "superseded plugin skill\n",
+    );
+    // 3. Temp clone directory during plugin install (MUST be ignored)
+    write(
+        &pcache.join("temp_subdir_12345.clone/my-plugin/1.0.0/skills/temp-only/SKILL.md"),
+        "temp clone\n",
+    );
+    // 4. Experiment / test fixtures inside an active plugin (MUST be ignored)
+    write(
+        &pcache.join("hov/skill-tuner/0.10.1/experiments/run-1/fixture-only/SKILL.md"),
+        "experiment fixture\n",
+    );
+    write(
+        &pcache.join("hov/skill-tuner/0.10.1/tests/fixture-only/SKILL.md"),
+        "test fixture\n",
+    );
+    // 5. node_modules inside an active plugin AND inside an overlay dir (MUST be ignored)
+    write(
+        &pcache.join("every-marketplace/ce/3.41.0/node_modules/nodemod-only/SKILL.md"),
+        "vendored pkg\n",
+    );
+    let ov = tmp.path().join("overlays");
+    write(&ov.join("real-collide/node_modules/pkg/run.sh"), "br create --title noise\n");
+
+    let map_path = default_map(tmp.path());
+    let tools = load_tooling_map(&[map_path]).unwrap();
+    let retired = load_retired_skills(&[], &tools).unwrap();
+
+    let manifest = ManifestFile {
+        sources: vec![SourceSpec {
+            name: "s".into(),
+            dir: up.display().to_string(),
+            mode: "compile".into(),
+            lockfile: None,
+        }],
+        targets: vec![TargetSpec {
+            name: "claude".into(),
+            dir: out.display().to_string(),
+            flavor: "claude".into(),
+            sources: vec!["s".into()],
+            only: vec![],
+        }],
+        overlay_dirs: vec![ov.display().to_string()],
+        retired_files: vec![],
+        state_dir: Some(state.display().to_string()),
+        jsm_db: None,
+        plugins_cache: Some(pcache.display().to_string()),
+        unmanaged_allow: vec![],
+    };
+
+    compile_all(&manifest, &tools, &retired, false, false).unwrap();
+    let doc = run_doctor(&manifest, &tools, &retired).unwrap();
+
+    assert_eq!(
+        doc.plugin_collisions,
+        vec!["real-collide (also in plugin cache: hov/my-plugin/1.0.0/skills/real-collide/SKILL.md)"]
+    );
+    assert!(
+        doc.stale_overlays.is_empty(),
+        "node_modules under overlay_dirs should be skipped: {:?}",
+        doc.stale_overlays
+    );
+}

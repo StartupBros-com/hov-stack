@@ -502,6 +502,35 @@ deploy_codex() {
   done
 }
 
+# In hov-skills mode, jsm and skills-cli compile into ~/.agents/skills (never ~/.codex/skills).
+# Codex CLI loads both ~/.agents/skills and deprecated ~/.codex/skills and lists duplicates twice,
+# so ~/.codex/skills must only hold entries allowlisted in codex-skills.txt (plus symlinks, dot-dirs
+# like .system, and sbh when installed). Report unowned or ~/.agents/skills-duplicated plain dirs
+# as DRIFT in check mode so stale copies never silently shadow fresh compiled skills.
+check_codex_unowned() {
+  [ "$MODE" = check ] && [ -d "$CODEX_SKILLS" ] || return 0
+  local d name
+  for d in "$CODEX_SKILLS"/*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    name=$(basename "$d")
+    case $name in .*) continue ;; esac
+    if [ "$name" = sbh ] && command -v sbh >/dev/null 2>&1; then continue; fi
+    if codex_wants "$name"; then
+      if [ -d "$AGENTS_SKILLS/$name" ]; then
+        note "DRIFT: $CODEX_SKILLS/$name is allowlisted in codex-skills.txt and also present in $AGENTS_SKILLS/$name (Codex CLI lists duplicates twice)"
+        drift=1
+      fi
+      continue
+    fi
+    if [ -d "$AGENTS_SKILLS/$name" ]; then
+      note "DRIFT: $CODEX_SKILLS/$name is an unowned plain copy duplicating $AGENTS_SKILLS/$name (shadows/duplicates in Codex CLI; remove it)"
+    else
+      note "DRIFT: $CODEX_SKILLS/$name is an unowned plain copy not in codex-skills.txt (remove it or add to codex-skills.txt)"
+    fi
+    drift=1
+  done
+}
+
 # A plain copy has no updater; only check mode reports it, when plugins are in use.
 check_unowned() {
   [ "$MODE" = check ] && [ "${#PLUGIN_FOLDERS[@]}" -gt 0 ] || return 0
@@ -1442,6 +1471,7 @@ if hov_skills_active; then
     [ "$hs_rc" -eq 0 ] || errors=1
   fi
   deploy_codex
+  check_codex_unowned
 else
   apply_layer
   deploy_codex
