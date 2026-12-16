@@ -1,7 +1,10 @@
 //! Single-slot, create-only publication in a trusted, quiescent fixture.
-//! Only CLI arguments select the observer. Input records cannot name a path or command.
+//! Only CLI arguments select the observer. Publication records cannot name a
+//! path or command; `inspect` accepts one literal directory entry name.
 #[cfg(target_os = "linux")]
 mod authority;
+#[cfg(target_os = "linux")]
+mod inspect;
 
 use super::{Check, Finding, LiveState, Query, Reason, Scope, Status, Trace};
 use serde::{Deserialize, Serialize};
@@ -17,6 +20,26 @@ use std::time::Instant;
 struct Workspace {
     device: u64,
     inode: u64,
+}
+
+// State-changing requests and native inspections use one bounded object, not
+// the unbounded JSONL replay stream. Read to EOF before doing any work.
+#[cfg(target_os = "linux")]
+fn read_object(kind: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut input = Vec::new();
+    io::stdin()
+        .lock()
+        .take(16385)
+        .read_to_end(&mut input)
+        .map_err(|_| format!("cannot read {kind} request"))?;
+    if input.len() > 16384 {
+        return Err(format!("oversized {kind} request"));
+    }
+    if input.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(format!("expected {kind} request object"));
+    }
+    Ok(input)
 }
 
 fn workspace() -> Option<Workspace> {
@@ -303,12 +326,16 @@ pub(super) fn validate_stream(stream: &str) -> Check<()> {
     Ok(())
 }
 
-const USAGE: &str = "usage: hov-guard check|explain|compare|bench|doctor [--observer /absolute/batch-trial] or replay|checkpoint [--batch]";
+const USAGE: &str = "usage: hov-guard check|explain|compare|bench|doctor [--observer /absolute/batch-trial] or replay|checkpoint [--batch] or inspect (Linux)";
 
 pub(super) fn run(args: &[String]) -> Result<(), String> {
     let Some((cmd, options)) = args.split_first() else {
         return Err(USAGE.into());
     };
+    #[cfg(target_os = "linux")]
+    if cmd == "inspect" && options.is_empty() {
+        return inspect::run();
+    }
     #[cfg(target_os = "linux")]
     if cmd == "authority" {
         return authority::run(options).map_err(|e| e.to_string());

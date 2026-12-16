@@ -14,7 +14,7 @@ mod store;
 use store::Store;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "usage: hov-guard authority init|current|rotate|confirm|reserve|revoke|status|dispatch|settle /absolute/grants /absolute/witness [--observer /absolute/batch-trial]";
+const USAGE: &str = "usage: hov-guard authority init|current|rotate|confirm|reserve|revoke|status|dispatch|settle /absolute/grants /absolute/witness [--observer /absolute/batch-trial | --group (confirm/reserve/revoke/status only)]";
 
 fn nonce() -> Result<String> {
     let mut bytes = [0u8; 16];
@@ -26,8 +26,38 @@ fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-// No arrays, command names, receipts, supplied timestamps or checkpoints. One
-// response corresponds to one committed transaction, never a prefix of a batch.
+// One response per transaction. Only the trusted CLI selects the verb.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Group {
+    requests: Vec<Request>,
+}
+
+impl Group {
+    fn parse(input: &[u8]) -> Result<Vec<Request>> {
+        // Decode the original bytes, not a Value which collapses duplicate keys.
+        let group: Group = serde_json::from_slice(input).map_err(|_| "invalid authority group")?;
+        if !(1..=16).contains(&group.requests.len()) {
+            return Err("expected 1 to 16 authority requests".into());
+        }
+        // Serde structs also accept positional arrays. Only accept object-shaped
+        // requests, including their nested scopes, on the new grouped interface.
+        let shape: Value = serde_json::from_slice(input).map_err(|_| "invalid authority group")?;
+        for item in shape["requests"]
+            .as_array()
+            .ok_or("expected request list")?
+        {
+            if !item.is_object()
+                || (!item["action"].is_null() && !item["action"]["workspace"].is_object())
+                || (!item["policy"].is_null() && !item["policy"].is_string())
+            {
+                return Err("invalid grouped request shape".into());
+            }
+        }
+        Ok(group.requests)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -263,28 +293,29 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         }
         _ => (opts, None),
     };
-    let observer = match (verb, opts) {
+    let (observer, grouped) = match (verb, opts) {
         ("dispatch" | "settle", [flag, path])
             if flag == "--observer" && Path::new(path).is_absolute() =>
         {
-            Some(Path::new(path))
+            (Some(Path::new(path)), false)
         }
-        ("init" | "current" | "rotate" | "confirm" | "revoke" | "status" | "reserve", []) => None,
+        ("confirm" | "reserve" | "revoke" | "status", [flag]) if flag == "--group" => (None, true),
+        ("init" | "current" | "rotate" | "confirm" | "revoke" | "status" | "reserve", []) => {
+            (None, false)
+        }
         _ => return Err(USAGE.into()),
     };
-    let request = if matches!(verb, "init" | "current") {
-        None
+    let mut requests = if matches!(verb, "init" | "current") {
+        Vec::new()
     } else {
-        let mut input = Vec::new();
-        io::stdin().lock().take(16385).read_to_end(&mut input)?;
-        if input.len() > 16384 {
-            return Err("oversized authority request".into());
+        let input = super::read_object("authority")?;
+        if grouped {
+            Group::parse(&input)?
+        } else {
+            vec![serde_json::from_slice(&input).map_err(|_| "invalid authority request")?]
         }
-        if input.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-            return Err("expected authority request object".into());
-        }
-        let req: Request =
-            serde_json::from_slice(&input).map_err(|_| "invalid authority request")?;
+    };
+    for req in &requests {
         req.validate(verb)?;
         if let Some(id) = expected {
             let action = req.action.as_ref().ok_or("missing action")?;
@@ -292,12 +323,11 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 return Err("publisher operation mismatch".into());
             }
         }
-        Some(req)
-    };
+    }
     // Never wait for a child with the SQLite writer lock held. The transaction
     // reloads the grant, generation, cancellation and expiry after observation.
-    let observed = request
-        .as_ref()
+    let observed = requests
+        .first()
         .zip(observer)
         .is_some_and(|(r, p)| r.observe(verb, p));
     let mut conn = store::open(Path::new(db), Path::new(witness), verb == "init")?;
@@ -306,8 +336,24 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         _ => TransactionBehavior::Immediate,
     };
     let tx = conn.transaction_with_behavior(behavior)?;
-    let reply = store::execute(&tx, verb, request, observed)?;
-    tx.commit()?;
+    let before = tx.total_changes();
+    let reply = if grouped {
+        let mut replies = Vec::with_capacity(requests.len());
+        for req in requests {
+            replies.push(store::execute(&tx, verb, Some(req), false)?);
+        }
+        json!({"version": 1, "advisory": true, "replies": replies})
+    } else {
+        store::execute(&tx, verb, requests.pop(), observed)?
+    };
+    // Even an empty IMMEDIATE commit can sync an attached super-journal.
+    // Every durable mutation writes the paired heads; never infer this from
+    // the last reply (an earlier request in a group may have changed state).
+    if tx.total_changes() == before {
+        tx.rollback()?;
+    } else {
+        tx.commit()?;
+    }
     let mut out = io::stdout().lock();
     crate::emit(&mut out, &reply)?;
     out.flush()?;

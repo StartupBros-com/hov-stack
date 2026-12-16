@@ -57,8 +57,11 @@ class AuthorityTests(unittest.TestCase):
         observer: Path | None = None,
         *,
         bad: bool = False,
+        group: bool = False,
     ) -> sp.CompletedProcess[bytes]:
         cmd: list[str | Path] = [GUARD, "authority", verb, self.db, self.witness]
+        if group:
+            cmd.append("--group")
         if observer:
             cmd.extend(["--observer", observer])
         result = sp.run(
@@ -83,6 +86,131 @@ class AuthorityTests(unittest.TestCase):
         response = dict(json.loads(self.invoke(verb, data, observer).stdout))
         self.assertIs(response["advisory"], True)
         return response
+
+    def group(self, verb: str, *requests: Record) -> list[Record]:
+        result = self.invoke(verb, {"requests": requests}, group=True)
+        reply = json.loads(result.stdout)
+        self.assertIs(reply["advisory"], True)
+        self.assertEqual(reply["version"], 1)
+        self.assertEqual(len(reply["replies"]), len(requests))
+        return list(reply["replies"])
+
+    def test_group_order_and_single_use(self) -> None:
+        second = {**self.approval, "grant": "b" * 32, "approval_id": "c" * 32}
+        results = self.group(
+            "confirm", second, self.approval, {**second, "grant": "d" * 32}
+        )
+        self.assertEqual(
+            [r["outcome"] for r in results],
+            ["confirmed", "duplicate_grant", "duplicate_approval"],
+        )
+        request = {**self.request, "grant": second["grant"]}
+        denied, first, again = self.group(
+            "reserve", {**request, "policy": "blocked"}, request, request
+        )
+        self.assertEqual(denied["outcome"], "policy_blocked")
+        self.assertEqual(first["outcome"], "reserved_once")
+        self.assertEqual(again["outcome"], "reserved")
+        for reply in (denied, again, self.call("reserve", request)):
+            self.assertNotIn("reservation", reply)
+        ref = {**self.ref, "grant": second["grant"]}
+        self.assertEqual(
+            self.group("status", ref, self.ref),
+            [self.call("status", ref), self.call("status", self.ref)],
+        )
+        self.assertEqual(self.call("status", ref)["outcome"], "reserved")
+        self.assertEqual(self.group("revoke", ref)[0]["outcome"], "revoked")
+        self.assertEqual(self.call("reserve", request)["outcome"], "revoked")
+
+    def test_group_rejects_bad_tail_and_forbidden_verbs(self) -> None:
+        for bad in (
+            [],
+            [self.request] * 17,
+            [self.request, {**self.request, "now": 0}],
+            [self.request, {**self.request, "policy": "x" * 16384}],
+            [
+                self.request,
+                [self.gen, "a" * 32, None, self.action, None, "clear", None],
+            ],
+        ):
+            self.invoke("reserve", {"requests": bad}, group=True, bad=True)
+        self.assertEqual(len(self.group("status", *[self.ref] * 16)), 16)
+        self.invoke("reserve", {"requests": [self.request]}, bad=True)
+        self.invoke("reserve", self.request, group=True, bad=True)
+        for verb in ("dispatch", "settle", "rotate", "current", "init"):
+            observer = BINARY if verb in ("dispatch", "settle") else None
+            self.invoke(verb, {"requests": [self.ref]}, observer, group=True, bad=True)
+        self.assertEqual(self.call("status", self.ref)["outcome"], "ready")
+
+    def test_group_and_single_reservations_share_one_winner(self) -> None:
+        barrier = Barrier(2, timeout=10)
+
+        def reserve(group: bool) -> list[Record]:
+            barrier.wait()
+            if group:
+                return self.group("reserve", self.request, self.request)
+            return [self.call("reserve", self.request)]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [r for batch in pool.map(reserve, [True, False]) for r in batch]
+        self.assertCountEqual(
+            [r["outcome"] for r in results], ["reserved_once", "reserved", "reserved"]
+        )
+        self.assertEqual(sum("reservation" in r for r in results), 1)
+
+    def test_group_detects_stale_witness_before_any_transition(self) -> None:
+        backup = self.root / "before"
+        shutil.copy2(self.witness, backup)
+        self.assertEqual(self.group("revoke", self.ref)[0]["outcome"], "revoked")
+        shutil.copy2(backup, self.witness)
+        stale = {**self.request, "generation": "0" * 32}
+        for reply in self.group("reserve", stale, self.request):
+            self.assertEqual(reply["outcome"], "restore_required")
+            self.assertNotIn("reservation", reply)
+
+    def test_group_failure_discards_earlier_approval(self) -> None:
+        first = {**self.approval, "grant": "1" * 32, "approval_id": "2" * 32}
+        second = {**self.approval, "grant": "3" * 32, "approval_id": "4" * 32}
+        conn = sqlite3.connect(self.witness)
+        self.addCleanup(conn.close)
+        conn.execute(
+            "CREATE TRIGGER fail BEFORE INSERT ON used WHEN NEW.approval_id LIKE '4%' "
+            "BEGIN SELECT RAISE(ABORT,'second import failed'); END"
+        )
+        result = self.invoke(
+            "confirm", {"requests": [first, second]}, group=True, bad=True
+        )
+        self.assertIn(b"second import failed", result.stderr)
+        self.assertEqual(self.call("confirm", first)["outcome"], "confirmed")
+
+    def test_group_crash_and_lost_reply(self) -> None:
+        approval = {**self.approval, "grant": "b" * 32, "approval_id": "c" * 32}
+        self.assertEqual(self.call("confirm", approval)["outcome"], "confirmed")
+        other = {**self.request, "grant": approval["grant"]}
+        batch = {"requests": [self.request, other]}
+        refs = [self.ref, {**self.ref, "grant": approval["grant"]}]
+        self.interrupt("reserve", batch, group=True, committed=False)
+        for ref in refs:
+            self.assertEqual(self.call("status", ref)["outcome"], "ready")
+        self.interrupt("reserve", batch, group=True, committed=True)
+        for request in batch["requests"]:
+            reply = self.call("reserve", request)
+            self.assertEqual(reply["outcome"], "reserved")
+            self.assertNotIn("reservation", reply)
+
+    def test_group_token_reaches_individual_publisher(self) -> None:
+        reserved, denied = self.group("reserve", self.request, self.request)
+        self.assertEqual(denied["outcome"], "reserved")
+        args = self.args()
+        self.assertEqual(reserved["operation_id"], args[0])
+        child = self.guarded(args)
+        data = {**self.request, "reservation": reserved["reservation"]}
+        _, err = child.communicate(json.dumps(data).encode(), timeout=15)
+        self.assertEqual(child.returncode, 0, err)
+        validate(self.work, args)
+        self.assertEqual(self.group("revoke", self.ref)[0]["outcome"], "too_late")
+        evidence = {**self.ref, "action": self.action}
+        self.assertEqual(self.call("settle", evidence, BINARY)["outcome"], "settled")
 
     def test_revoked_cannot_be_replayed(self) -> None:
         self.assertEqual(self.call("revoke", self.ref)["outcome"], "revoked")
@@ -439,7 +567,9 @@ class AuthorityTests(unittest.TestCase):
         child.communicate(b"?", timeout=5)
         self.assertFalse(os.path.lexists(self.work / "result"))
 
-    def interrupt(self, verb: str, data: Record, *, committed: bool) -> None:
+    def interrupt(
+        self, verb: str, data: Record, *, committed: bool, group: bool = False
+    ) -> None:
         # Hold a reader across the write to prevent commit, or fill the response
         # pipe to stop the real binary after commit. No production fault switches.
         conn = sqlite3.connect(self.db, timeout=3, isolation_level=None)
@@ -454,6 +584,8 @@ class AuthorityTests(unittest.TestCase):
         capacity = fcntl.fcntl(w, fcntl.F_GETPIPE_SZ)
         self.assertEqual(os.write(w, bytes(capacity)), capacity)
         args: list[str | Path] = [GUARD, "authority", verb, self.db, self.witness]
+        if group:
+            args.append("--group")
         if verb in ("dispatch", "settle"):
             args.extend(["--observer", BINARY])
         with sp.Popen(args, stdin=sp.PIPE, stdout=w, cwd=self.work, env=ENV) as proc:
