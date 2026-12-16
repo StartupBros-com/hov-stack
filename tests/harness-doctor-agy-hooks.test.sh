@@ -4,7 +4,7 @@
 # bit. The check must read the script's name, require the shell to resolve and the
 # script to be a readable file, and keep its direct-executable behaviour.
 #
-# Hermetic: agy, systemctl and cass are PATH stubs; every file is under /tmp.
+# Hermetic: agy, systemctl and hov-search are PATH stubs; every file is under /tmp.
 set -uo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -20,7 +20,7 @@ omits() { case "$1" in *"$2"*) bad "$3: unexpectedly contained '$2'" ;; *) ok ;;
 
 STUBBIN=$TMP/bin
 mkdir -p "$STUBBIN" "$TMP/home/.claude" "$TMP/files/direct"
-for n in systemctl cass agy; do printf '#!/usr/bin/env bash\nexit 0\n' >"$STUBBIN/$n"; chmod +x "$STUBBIN/$n"; done
+for n in systemctl hov-search agy; do printf '#!/usr/bin/env bash\nexit 0\n' >"$STUBBIN/$n"; chmod +x "$STUBBIN/$n"; done
 JQ_DIR=$(dirname "$(command -v jq)")
 NODE_DIR=$(dirname "$(command -v node 2>/dev/null || echo /usr/bin/node)")
 TEST_PATH=$STUBBIN:$JQ_DIR:$NODE_DIR:/usr/bin:/bin

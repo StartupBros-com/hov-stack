@@ -15,17 +15,6 @@
 # is every non-Omarchy machine.
 [[ -r /usr/share/omarchy/default/bash/env-bootstrap ]] && source /usr/share/omarchy/default/bash/env-bootstrap
 
-# cass (dotfiles#1235). On cass 0.9.0 a `cass search` against an unusable,
-# over-budget lexical index spawns a detached, uncapped `cass index --full
-# --background`. This keeps terminals, and the pi and Codex sessions launched
-# from them, from starting one. ALSO before the guard: WezTerm launches agents as
-# `bash -lc 'exec ...'`, which is non-interactive (that path reaches this file
-# only through the host's own ~/.profile, which sources ~/.bashrc). Only where
-# the cass-index timer is installed (the workstation bundle): elsewhere cass's
-# on-read refresh is the only indexer, and the knob would switch it off.
-# Revisit with the knob's other placements once upstream cass #494 is fixed.
-[[ -e $HOME/.config/systemd/user/cass-index.timer ]] && export CASS_AUTO_REFRESH=0
-
 # Exit early for non-interactive shells
 [[ $- != *i* ]] && return
 

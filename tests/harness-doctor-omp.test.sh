@@ -20,7 +20,7 @@
 #     and "omp on the shell/desktop PATH is hov-stack's wrapper" are ok; another omp ahead of the
 #     wrapper on either PATH, or binary bytes that do not match the pin, are warnings
 #
-# Hermetic: omp, systemctl and cass are PATH stubs and every file is under one temp dir. bun is
+# Hermetic: omp, systemctl and hov-search are PATH stubs and every file is under one temp dir. bun is
 # the real one when on PATH, else node standing in for it (doctor.ts is plain JavaScript; CI has
 # node only).
 set -uo pipefail
@@ -42,11 +42,11 @@ omits() { case "$1" in *"$2"*) bad "$3: unexpectedly contained '$2'"; printf '%s
 unset XDG_CONFIG_HOME XDG_DATA_HOME HOV_OMP_VERSION_FILE HOV_STACK_OVERLAY PI_CONFIG_FILES PI_CODING_AGENT_DIR BUN_INSTALL
 
 H=$TMP/home
-BASE=$TMP/base     # systemctl, cass
+BASE=$TMP/base     # systemctl, hov-search
 OMPBIN=$TMP/omp    # the omp stub
 BUNBIN=$TMP/bun    # bun, or node as bun
 mkdir -p "$BASE" "$OMPBIN" "$BUNBIN" "$H/.claude"
-for n in systemctl cass; do printf '#!/usr/bin/env bash\nexit 0\n' >"$BASE/$n"; chmod +x "$BASE/$n"; done
+for n in systemctl hov-search; do printf '#!/usr/bin/env bash\nexit 0\n' >"$BASE/$n"; chmod +x "$BASE/$n"; done
 # systemctl --user show-environment prints the desktop session's PATH when DESK_PATH names one.
 printf '#!/usr/bin/env bash\n[ "$1 $2" = "--user show-environment" ] && [ -n "${DESK_PATH:-}" ] && echo "PATH=$DESK_PATH"\nexit 0\n' >"$BASE/systemctl"
 if command -v bun >/dev/null 2>&1; then

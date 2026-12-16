@@ -15,7 +15,7 @@ In the 60 days to 2026-10-19: 4,302 pull requests merged across 17 repos. Everyt
 
 <!-- ![GitHub contributions, 2026](docs/images/github-2026.png) -->
 
-**What nobody else publishes:** the permission lists. 297 allow, 73 ask and 70 deny entries, grown from refusals through `/denial-triage`, plus 11 hooks that run before a tool call lands. The other public stacks hand you skills; this one hands you the part that decides what an agent may run.
+**What nobody else publishes:** the permission lists. 295 allow, 73 ask and 70 deny entries, grown from refusals through `/denial-triage`, plus 11 hooks that run before a tool call lands. The other public stacks hand you skills; this one hands you the part that decides what an agent may run.
 
 ## Who this is for
 
@@ -72,7 +72,7 @@ On an install whose `settings.json` setup has a record of creating, hov-stack ke
 
 - `CLAUDE.md`, the global rules file every session and subagent loads (16 KB), and `HARNESS.md` with 38 detail docs in `harness/` explaining the decisions behind it
 - `hooks/`: 18 hook scripts that `settings.json` registers across 6 hook events; 11 of them run before a tool call (`git-guard`, `settings-guard`, `loop-guard`, `runner-guard`, `peer-loop-guard`, `pgrep-self-match-guard` and the rest), and `dcg` runs beside them when it is installed. The papercut plugin registers its own on top: failure capture, the Read ceiling guard and the StructuredOutput unwrap. The hook suite is the 54 test files in `hooks/tests/`.
-- `settings.json`: the allow / ask / deny lists I run under bypass-permissions mode (297 / 73 / 70 entries)
+- `settings.json`: the allow / ask / deny lists I run under bypass-permissions mode (295 / 73 / 70 entries)
 - `bin/accounts/` makes `gws`, `gcloud` and `aws` in Claude Code tool shells name the other signed-in accounts when the default one finds nothing or is refused, and adds `gws --account` and `gws auth list`. See [the account stand-ins](harness/multi-account-standins.md).
 - `bin/procps/` corrects local `pgrep -f`, `pkill -f`, and `pidwait -f` self-matches in Claude Code tool shells. Run `:` once to activate in a new session. See [activation and supported forms](harness/pgrep-standins.md).
 - `plugins/hov-stack/skills/` (also reachable as `skills/`): 50 skills, 34 of them slash-command only so they never cost tokens until called, plus patches to 3 third-party skills in `skills-patches/` (papers, de-slopify's fact-check scripts, and security-audit-for-saas's lockfile-history, worm-sweep and EOL-check scripts), each with a note of its upstream
@@ -229,9 +229,7 @@ from the overlay too, each adding to this repository's. An overlay
 ## Where it came from
 
 - The two-hour walkthrough of this setup is the House of Vibe workshop "Steal My Whole Claude Code Setup" (Aug 5, 2026), at [House of Vibe](https://houseofvibe.ai/?utm_source=github&utm_medium=repo&utm_campaign=hov-stack).
-- `dcg`, the third-party destructive-command guard this harness runs alongside its own hooks: https://github.com/Dicklesworthstone/destructive_command_guard
-- `cass`, the optional third-party coding-agent session search that `scripts/cass-rerank` and `scripts/cass-index-rebuild.sh` drive: https://github.com/Dicklesworthstone/coding_agent_session_search. Those scripts call an installed `cass` and carry none of its code.
-- Both tools are Jeffrey Emanuel's and are released under the MIT License with an OpenAI/Anthropic rider; read each project's `LICENSE` before you install it.
+- `dcg`, the third-party destructive-command guard this harness runs alongside its own hooks: https://github.com/Dicklesworthstone/destructive_command_guard (Jeffrey Emanuel's tool, released under the MIT License with an OpenAI/Anthropic rider; read its `LICENSE` before you install it).
 
 MIT. Copyright (c) 2026 StartupBros LLC.
 

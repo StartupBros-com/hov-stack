@@ -61,11 +61,11 @@ case " $* " in
 esac
 exit 0
 STUB
-cat >"$STUBBIN/cass" <<'STUB'
+cat >"$STUBBIN/hov-search" <<'STUB'
 #!/usr/bin/env bash
-printf '%s\n' '{"healthy":true,"health_level":"healthy","index":{"partial":false}}'
+exit 0
 STUB
-chmod +x "$STUBBIN/systemctl" "$STUBBIN/cass"
+chmod +x "$STUBBIN/systemctl" "$STUBBIN/hov-search"
 
 write_settings() {
   local home=$1 count=$2 hosted=$3
@@ -429,7 +429,7 @@ for directory in [pathlib.Path("/usr/bin"), pathlib.Path("/bin"), pathlib.Path(s
     if not directory.is_dir():
         continue
     for source in directory.iterdir():
-        if source.name in {"jq", "systemctl", "cass"} or (out / source.name).exists():
+        if source.name in {"jq", "systemctl", "hov-search"} or (out / source.name).exists():
             continue
         try:
             os.symlink(source, out / source.name)
@@ -437,7 +437,7 @@ for directory in [pathlib.Path("/usr/bin"), pathlib.Path("/bin"), pathlib.Path(s
             pass
 PY
 cp "$STUBBIN/systemctl" "$NO_JQ_BIN/systemctl"
-cp "$STUBBIN/cass" "$NO_JQ_BIN/cass"
+cp "$STUBBIN/hov-search" "$NO_JQ_BIN/hov-search"
 DOCTOR_TEST_PATH=$NO_JQ_BIN SYNC_EXAMINED=1 CODEX_STATUS=0 COLLISION_STATUS=0 SWEEP_STATUS=0 \
   POLICY_BAD_NOJQ_OUT=$(run_doctor "$POLICY_BAD_HOME" "$EMPTY_HARNESS" 1)
 contains "$POLICY_BAD_NOJQ_OUT" "settings.json structural drift is unverified because jq is unavailable" "B11 no-jq structural warning"
