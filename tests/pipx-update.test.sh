@@ -46,9 +46,19 @@ case "\$1" in
     echo "\$2 exclude=\${UV_EXCLUDE_NEWER:-} backend=\${PIPX_DEFAULT_BACKEND:-}" >>"$TMP/state/upgrades.log"
     [ -e "$TMP/state/fail/\$2" ] && { echo "boom resolving \$2" >&2; exit 1; }
     [ -e "$TMP/state/noland/\$2" ] && exit 0
-    cp "$TMP/state/target/\$2" "$TMP/state/ver/\$2" ;;
+    cp "\$(bash "$TMP/bin/visible" "\$2")" "$TMP/state/ver/\$2" ;;
   *) exit 2 ;;
 esac
+EOF
+# visible PKG: the target file the floor in UV_EXCLUDE_NEWER can see. state/old/<pkg>
+# is the newest release older than 7 days, for a package whose newest is younger.
+cat >"$TMP/bin/visible" <<EOF
+#!/usr/bin/env bash
+f="$TMP/state/target/\$1"
+if [ -e "$TMP/state/old/\$1" ] && [ \$(( \$(date -u +%s) - \$(date -u -d "\$UV_EXCLUDE_NEWER" +%s) )) -gt 604800 ]; then
+  f="$TMP/state/old/\$1"
+fi
+printf '%s' "\$f"
 EOF
 cat >"$TMP/bin/uv" <<EOF
 #!/usr/bin/env bash
@@ -56,7 +66,7 @@ pkg=\${@: -1}
 echo "\$pkg exclude=\${UV_EXCLUDE_NEWER:-}" >>"$TMP/state/uv.log"
 [ -e "$TMP/state/fail/uv-\$pkg" ] && { echo "error: network unreachable" >&2; exit 2; }
 echo "Resolved 1 package in 1ms"
-t=\$(cat "$TMP/state/target/\$pkg" 2>/dev/null)
+t=\$(cat "\$(bash "$TMP/bin/visible" "\$pkg")" 2>/dev/null)
 c=\$(cat "$TMP/state/ver/\$pkg")
 if [ -n "\$t" ] && [ "\$t" != "\$c" ]; then
   echo "Would install 1 package"; echo " - \$pkg==\$c"; echo " + \$pkg==\$t"; echo " + some-dep==9.9.9"
@@ -72,7 +82,7 @@ printf '# held back: a live job runs this venv\nBittensor_CLI  # trailing\n' >"$
 
 base_set() {
   VENV_JSON=""
-  rm -rf "$TMP/state/fail" "$TMP/state/noland"; mkdir -p "$TMP/state/fail" "$TMP/state/noland"
+  rm -rf "$TMP/state/fail" "$TMP/state/noland" "$TMP/state/old"; mkdir -p "$TMP/state/fail" "$TMP/state/noland" "$TMP/state/old"
   : >"$TMP/state/upgrades.log"; : >"$TMP/state/uv.log"
   add_venv ruff ruff 0.17.3 0.17.7
   add_venv claude-swap claude-swap 0.29.0 1.6.0
@@ -190,6 +200,27 @@ nothing|x/y|a|b|raw|a|nothing
 ' tu); rc=$?
 has "$out" "not installed" "table override run"
 hasnt "$(cat "$TMP/state/upgrades.log")" "ruff" "table override reached pipx"
+
+# 11. a new major waits 14 days. heldmajor's 2.0.0 is younger, so it takes the newest
+#     1.x; stuckmajor has no newer 1.x, so it stays; claude-swap's 1.6.0 is old enough
+#     and goes through under the 14-day floor. Minors keep the 3-day floor.
+base_set
+add_venv heldmajor heldmajor 1.4.0 2.0.0; printf '1.5.0' >"$TMP/state/old/heldmajor"
+add_venv stuckmajor stuckmajor 1.4.0 2.0.0; printf '1.4.0' >"$TMP/state/old/stuckmajor"
+out=$(DRY=1 run)
+has "$out" "heldmajor: major 2.0.0 held until 14 days old" "young major not held"
+has "$out" "WARN heldmajor behind: 1.4.0 -> 1.5.0 (" "held major did not fall back to the newest 1.x"
+hasnt "$out" "heldmajor behind: 1.4.0 -> 2.0.0" "young major planned"
+has "$out" "stuckmajor: 1.4.0 — current" "major with no newer minor not left current"
+has "$out" "claude-swap behind: 0.29.0 -> 1.6.0 MAJOR" "old-enough major not planned"
+out=$(run); rc=$?
+[ $rc -eq 0 ] && ok || bad "major-hold apply exited $rc: $out"
+has "$out" "UPGRADED heldmajor 1.4.0 -> 1.5.0" "held major did not take the newest 1.x"
+[ "$(cat "$TMP/state/ver/stuckmajor")" = 1.4.0 ] && ok || bad "stuck major changed version"
+age=$(( $(date -u +%s) - $(date -u -d "$(sed -n 's/^claude-swap exclude=\([^ ]*\).*/\1/p' "$TMP/state/upgrades.log" | head -1)" +%s) ))
+[ "$age" -ge 1209590 ] && [ "$age" -le 1209900 ] && ok || bad "major upgrade ran under a $age s floor, wanted ~1209600"
+age=$(( $(date -u +%s) - $(date -u -d "$(sed -n 's/^ruff exclude=\([^ ]*\).*/\1/p' "$TMP/state/upgrades.log" | head -1)" +%s) ))
+[ "$age" -ge 259190 ] && [ "$age" -le 259500 ] && ok || bad "minor upgrade ran under a $age s floor, wanted ~259200"
 
 echo "pipx-update: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

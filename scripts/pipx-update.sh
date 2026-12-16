@@ -5,7 +5,9 @@
 # Ceremony Test (HARNESS.md § Doctrine):
 #   consumer    — tool-update.sh, hence tools-auto-update.timer (daily), and the operator.
 #   gate        — only versions uploaded at least PIPX_UPDATE_MIN_AGE_DAYS (3) ago are
-#                 eligible, the same floor Renovate applies to the fleet's dependencies.
+#                 eligible, the same floor Renovate applies to the fleet's dependencies,
+#                 and a new major only once PIPX_UPDATE_MAJOR_AGE_DAYS (14) old, as
+#                 Renovate holds majors.
 #                 Enforced by the resolver, not by this script: pipx runs on the uv
 #                 backend, whose UV_EXCLUDE_NEWER hides every newer upload. The pip
 #                 backend has no such floor. A tool's current version is never lowered
@@ -32,12 +34,14 @@
 #         pipx-update.sh --any-installed exit 0 if pipx lists at least one venv, else 1;
 #                                        no network (tool-update.sh's timer gate)
 # Env:    PIPX_UPDATE_MIN_AGE_DAYS       floor, default 3
+#         PIPX_UPDATE_MAJOR_AGE_DAYS     floor for a new major version, default 14
 #         PIPX_UPDATE_SKIP_FILE          overrides the overlay skip file path
 
 set -uo pipefail
 
 DRY_RUN=${DRY_RUN:-1}
 MIN_AGE_DAYS=${PIPX_UPDATE_MIN_AGE_DAYS:-3}
+MAJOR_AGE_DAYS=${PIPX_UPDATE_MAJOR_AGE_DAYS:-14}
 OVERLAY=${HOV_STACK_OVERLAY:-$HOME/.config/hov-stack}
 SKIP_FILE=${PIPX_UPDATE_SKIP_FILE:-$OVERLAY/pipx-update-skip}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -107,9 +111,33 @@ FLOOR=$(date -u -d "$MIN_AGE_DAYS days ago" +%Y-%m-%dT%H:%M:%SZ) || { echo "FAIL
 VENVS_DIR=$("$PIPX" environment --value PIPX_LOCAL_VENVS 2>/dev/null)
 [ -n "$VENVS_DIR" ] || { echo "FAIL: pipx environment gave no PIPX_LOCAL_VENVS"; exit 1; }
 
-echo "pipx: release floor $FLOOR ($MIN_AGE_DAYS days)"
+MAJOR_FLOOR=$(date -u -d "$MAJOR_AGE_DAYS days ago" +%Y-%m-%dT%H:%M:%SZ) || { echo "FAIL: bad major floor"; exit 1; }
+
+echo "pipx: release floor $FLOOR ($MIN_AGE_DAYS days; a new major $MAJOR_AGE_DAYS days)"
 
 major() { printf '%s' "${1#*:}" | sed 's/^[vV]//; s/[^0-9].*//'; }
+
+# Sets target to the version `pip install --upgrade` resolves for $pkg in $py under the
+# floor $1 (empty when the resolver would not touch it). Returns 1, after saying so,
+# when the resolver fails.
+resolve_target() {
+  local plan prc l want_n
+  plan=$(UV_EXCLUDE_NEWER=$1 timeout 120 "$UV" pip install --dry-run --upgrade \
+           --python "$py" "$pkg" 2>&1)
+  prc=$?
+  if [ $prc -ne 0 ]; then
+    echo "$name: $cur (target unknown: $(printf '%s' "$plan" | tail -1)); leaving in place"
+    return 1
+  fi
+  target=""
+  want_n=$(norm "$pkg")
+  while IFS= read -r l; do
+    case $l in
+      " + "*"=="*) l=${l# + }; [ "$(norm "${l%%==*}")" = "$want_n" ] && target=${l#*==} ;;
+    esac
+  done <<<"$plan"
+  return 0
+}
 
 rc=0
 done_list=()
@@ -127,20 +155,16 @@ while IFS=$'\t' read -r name pkg cur reason; do
 
   # Ask the resolver exactly what the upgrade would do. The same uv, the same floor
   # and the same venv as the upgrade below, so plan and apply cannot disagree.
-  plan=$(UV_EXCLUDE_NEWER=$FLOOR timeout 120 "$UV" pip install --dry-run --upgrade \
-           --python "$py" "$pkg" 2>&1)
-  prc=$?
-  if [ $prc -ne 0 ]; then
-    echo "$name: $cur (target unknown: $(printf '%s' "$plan" | tail -1)); leaving in place"
-    continue
+  tool_floor=$FLOOR
+  resolve_target "$tool_floor" || continue
+  # A new major waits MAJOR_AGE_DAYS, as Renovate holds majors: re-resolve under the
+  # longer floor, which may still land on the newest release of the current major.
+  if [ -n "$target" ] && [ "$(major "$cur")" != "$(major "$target")" ]; then
+    held=$target
+    tool_floor=$MAJOR_FLOOR
+    resolve_target "$tool_floor" || continue
+    [ "$target" != "$held" ] && echo "$name: major $held held until $MAJOR_AGE_DAYS days old"
   fi
-  target=""
-  want_n=$(norm "$pkg")
-  while IFS= read -r l; do
-    case $l in
-      " + "*"=="*) l=${l# + }; [ "$(norm "${l%%==*}")" = "$want_n" ] && target=${l#*==} ;;
-    esac
-  done <<<"$plan"
 
   if [ -z "$target" ] || [ "$target" = "$cur" ]; then echo "$name: $cur — current"; continue; fi
   if [ "$(printf '%s\n%s\n' "$cur" "$target" | sort -V | tail -1)" = "$cur" ]; then
@@ -157,7 +181,7 @@ while IFS=$'\t' read -r name pkg cur reason; do
   fi
 
   echo "$name: $cur -> $target$flag"
-  if ! out=$(PIPX_DEFAULT_BACKEND=uv UV_EXCLUDE_NEWER=$FLOOR timeout 600 "$PIPX" upgrade "$name" 2>&1); then
+  if ! out=$(PIPX_DEFAULT_BACKEND=uv UV_EXCLUDE_NEWER=$tool_floor timeout 600 "$PIPX" upgrade "$name" 2>&1); then
     echo "  FAIL: pipx upgrade $name: $(printf '%s' "$out" | tail -3)"
     say "pipx upgrade $name FAILED ($cur -> $target)" input; rc=1; continue
   fi
