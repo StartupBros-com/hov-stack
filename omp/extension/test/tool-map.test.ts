@@ -201,6 +201,13 @@ test("a target the guard cannot follow to its end is refused", () => {
       assert.equal(mapToolCall("write", { path: "../shut/in/x.txt", content: "x" }, { cwd, home: root }).calls.length, 1);
       assert.deepEqual(landedPath("x.txt", path.join(shut, "in"), root), { unfollowed: true });
       blocked(mapToolCall("write", { path: path.join(shut, "in", "x.txt"), content: "x" }, { cwd: path.join(shut, "in"), home: root }));
+      // The flattened path is judged from the same working folder: this one leads into the
+      // shut folder only once its `..` are dropped.
+      mkdirSync(path.join(root, "far", "a", "b"), { recursive: true });
+      symlinkSync(path.join(root, "far", "a", "b"), path.join(cwd, "behind"));
+      const flattensInside = `${cwd}/behind/../../shut/in/x.txt`;
+      assert.deepEqual(landedPath(flattensInside, path.join(shut, "in"), root), { unfollowed: true });
+      assert.notDeepEqual(landedPath(flattensInside, cwd, root), { unfollowed: true });
     } finally {
       chmodSync(shut, 0o755);
     }
