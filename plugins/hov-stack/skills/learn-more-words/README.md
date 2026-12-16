@@ -17,7 +17,15 @@ Then run `/hov-stack:learn-more-words` in any session (or pass a craft: `/hov-st
 
 ### Standalone single skill (Claude Code, Codex, Antigravity)
 
-Open your coding agent and paste:
+One line with the [`skills`](https://www.npmjs.com/package/skills) CLI:
+
+```text
+npx skills add StartupBros-com/hov-stack --skill learn-more-words -a claude-code -y
+```
+
+Then run `/learn-more-words`. `-a` names the agent to install for; leave it off and the CLI uses the agent you last picked, or the one it detects.
+
+Or open your coding agent and paste:
 
 > Install the `learn-more-words` skill from https://github.com/StartupBros-com/hov-stack/tree/main/plugins/hov-stack/skills/learn-more-words into my skills directory.
 
