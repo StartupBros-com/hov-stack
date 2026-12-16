@@ -3,7 +3,7 @@
 // Runs under both `node --experimental-strip-types --test` (CI) and `bun test` (omp's runtime).
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -59,6 +59,45 @@ test("PostToolUse runs on successful Edit with Claude file_path and returns addi
   assert.equal(payload.hook_event_name, "PostToolUse");
   assert.equal(payload.tool_name, "Edit");
   assert.equal(payload.tool_input.file_path, target);
+});
+
+test("PostToolUse runs once for a write through a link and then .., on the path the call named", async () => {
+  const { home, cwd, env } = scratchHome({ hooks: {} });
+  const rec = path.join(home, "post.log");
+  const script = makeScript(
+    home,
+    "post-write.js",
+    `const fs = require("fs");
+     let raw = ""; process.stdin.on("data", d => raw += d);
+     process.stdin.on("end", () => {
+       fs.appendFileSync(${JSON.stringify(rec)}, JSON.parse(raw).tool_input.file_path + "\\n");
+     });`,
+  );
+  writeFileSync(
+    path.join(home, ".claude", "settings.json"),
+    JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: `node ${script}` }] }] } }),
+  );
+  mkdirSync(path.join(home, "other", "deep"), { recursive: true });
+  symlinkSync(path.join(home, "other", "deep"), path.join(cwd, "l"));
+  // Before the call the guards judge both files this path could reach (tool-map.test.ts). After
+  // it, one file was written, so a hook that acts on the written file must not get two.
+  await handleToolResult(
+    { toolName: "write", toolCallId: "tc-3", input: { path: "l/../x.ts", content: "x" }, content: [{ type: "text", text: "ok" }], isError: false },
+    ctxFor(cwd),
+    { env, home },
+  );
+  assert.deepEqual(readFileSync(rec, "utf8").trim().split("\n"), [path.join(cwd, "x.ts")]);
+
+  // The hooks still run when the path can no longer be followed by the time the call returns
+  // (here, a link loop): the guards refuse such a path before a call, not after one.
+  symlinkSync(path.join(cwd, "loop2"), path.join(cwd, "loop1"));
+  symlinkSync(path.join(cwd, "loop1"), path.join(cwd, "loop2"));
+  await handleToolResult(
+    { toolName: "write", toolCallId: "tc-4", input: { path: "loop1/y.ts", content: "x" }, content: [{ type: "text", text: "ok" }], isError: false },
+    ctxFor(cwd),
+    { env, home },
+  );
+  assert.deepEqual(readFileSync(rec, "utf8").trim().split("\n"), [path.join(cwd, "x.ts"), path.join(cwd, "loop1", "y.ts")]);
 });
 
 test("PostToolUseFailure runs on errored bash tool_result and passes error text", async () => {

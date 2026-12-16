@@ -4,10 +4,10 @@
 // the list below from the pinned release's source when that file changes.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { evalMagic, mapToolCall, PASS_THROUGH, REFUSED, targetPath } from "../lib/tool-map.ts";
+import { evalMagic, landedPath, mapToolCall, PASS_THROUGH, REFUSED, targetPath } from "../lib/tool-map.ts";
 import { test } from "./harness.ts";
 
 // packages/coding-agent/src at v19.4.11: tools/builtin-names.ts BUILTIN_TOOL_NAMES, the special
@@ -122,3 +122,115 @@ test("lsp writes are Edit calls on the file they name", () => {
 function blocked(r) {
   assert.ok(r && typeof r.block === "string", `expected a block, got ${JSON.stringify(r)}`);
 }
+
+test("a write through a link and then .. is mapped to both files it could reach", () => {
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "omp-landed-")));
+  const cwd = path.join(root, "work");
+  mkdirSync(path.join(root, "other", "deep"), { recursive: true });
+  mkdirSync(cwd);
+  symlinkSync(path.join(root, "other", "deep"), path.join(cwd, "l"));
+  // Flattened, l/../x.txt is a file in the work folder; opened, it is a file under other/.
+  assert.equal(targetPath("l/../x.txt", cwd, root), path.join(cwd, "x.txt"));
+  assert.equal(landedPath("l/../x.txt", cwd, root), path.join(root, "other", "x.txt"));
+  // No link before the `..`, or no `..` after the link: one file, so nothing to add.
+  assert.equal(landedPath("a/../x.txt", cwd, root), null);
+  assert.equal(landedPath("l/x.txt", cwd, root), null);
+  assert.equal(landedPath("memory://x", cwd, root), null);
+
+  const write = mapToolCall("write", { path: "l/../x.txt", content: "x" }, { cwd, home: root });
+  assert.deepEqual(
+    write.calls.map(c => [c.tool_name, c.tool_input.file_path, c.path, Boolean(c.synthetic), Boolean(c.landed)]),
+    [
+      ["Write", path.join(cwd, "x.txt"), path.join(cwd, "x.txt"), false, false],
+      ["Write", path.join(root, "other", "x.txt"), path.join(root, "other", "x.txt"), true, true],
+    ],
+  );
+  // The absolute spelling, which omp hands to the system as typed, maps the same way.
+  const absolute = mapToolCall("write", { path: `${cwd}/l/../x.txt`, content: "x" }, { cwd, home: root });
+  assert.deepEqual(absolute.calls.map(c => c.tool_input.file_path), [path.join(cwd, "x.txt"), path.join(root, "other", "x.txt")]);
+  const edit = mapToolCall("edit", { path: "l/../x.txt", edits: [] }, { cwd, home: root });
+  assert.deepEqual(
+    edit.calls.map(c => c.tool_input.file_path),
+    [path.join(cwd, "x.txt"), path.join(root, "other", "x.txt")],
+  );
+  const plain = mapToolCall("write", { path: "notes.md", content: "x" }, { cwd, home: root });
+  assert.equal(plain.calls.length, 1);
+  // ~ is expanded as written, so a `..` after a link under the home folder is walked too.
+  symlinkSync(path.join(root, "other", "deep"), path.join(root, "hl"));
+  assert.equal(targetPath("~/hl/../x.txt", cwd, root), path.join(root, "x.txt"));
+  assert.equal(landedPath("~/hl/../x.txt", cwd, root), path.join(root, "other", "x.txt"));
+  const tilde = mapToolCall("write", { path: "~/hl/../x.txt", content: "x" }, { cwd, home: root });
+  assert.deepEqual(tilde.calls.map(c => c.tool_input.file_path), [path.join(root, "x.txt"), path.join(root, "other", "x.txt")]);
+});
+
+test("a target the guard cannot follow to its end is refused", () => {
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "omp-unfollowed-")));
+  const cwd = path.join(root, "work");
+  mkdirSync(cwd);
+  symlinkSync("loop-b", path.join(cwd, "loop-a"));
+  symlinkSync("loop-a", path.join(cwd, "loop-b"));
+  assert.deepEqual(landedPath("loop-a/x.txt", cwd, root), { unfollowed: true });
+  for (const [tool, input] of [
+    ["write", { path: "loop-a/x.txt", content: "x" }],
+    ["edit", { path: "loop-a/x.txt", edits: [] }],
+    ["edit", { paths: ["ok.txt", "loop-a/x.txt"], edits: [] }],
+    ["lsp", { action: "rename", file: "loop-a/x.ts", line: 1, symbol: "x", new_name: "y" }],
+  ]) {
+    const r = mapToolCall(tool, input, { cwd, home: root });
+    blocked(r);
+    assert.match(r.block, /cannot follow/, tool);
+  }
+  const load = evalMagic("%load loop-a/s.py", "py", cwd, root);
+  blocked(load);
+  assert.match(load.block, /cannot follow/);
+
+  // After a call has run, its hooks are given the call as named: nothing is followed or refused.
+  const after = mapToolCall("write", { path: "loop-a/x.txt", content: "x" }, { cwd, home: root, landed: false });
+  assert.deepEqual(after.calls.map(c => c.tool_input.file_path), [path.join(cwd, "loop-a", "x.txt")]);
+  const afterEdit = mapToolCall("edit", { paths: ["ok.txt", "loop-a/x.txt"], edits: [] }, { cwd, home: root, landed: false });
+  assert.deepEqual(afterEdit.calls.map(c => c.tool_input.file_path), [path.join(cwd, "ok.txt"), path.join(cwd, "loop-a", "x.txt")]);
+
+  // A folder nobody may search stops the system where it stops the guard, so a path into it is
+  // one file and is not refused, unless the working folder itself sits behind that folder.
+  if (!(process.getuid && process.getuid() === 0)) {
+    const shut = path.join(root, "shut");
+    mkdirSync(path.join(shut, "in"), { recursive: true });
+    chmodSync(shut, 0o000);
+    try {
+      assert.equal(landedPath(path.join(shut, "in", "x.txt"), cwd, root), null);
+      assert.equal(mapToolCall("write", { path: "../shut/in/x.txt", content: "x" }, { cwd, home: root }).calls.length, 1);
+      assert.deepEqual(landedPath("x.txt", path.join(shut, "in"), root), { unfollowed: true });
+      blocked(mapToolCall("write", { path: path.join(shut, "in", "x.txt"), content: "x" }, { cwd: path.join(shut, "in"), home: root }));
+      // The flattened path is judged from the same working folder: this one leads into the
+      // shut folder only once its `..` are dropped.
+      mkdirSync(path.join(root, "far", "a", "b"), { recursive: true });
+      symlinkSync(path.join(root, "far", "a", "b"), path.join(cwd, "behind"));
+      const flattensInside = `${cwd}/behind/../../shut/in/x.txt`;
+      assert.deepEqual(landedPath(flattensInside, path.join(shut, "in"), root), { unfollowed: true });
+      assert.notDeepEqual(landedPath(flattensInside, cwd, root), { unfollowed: true });
+    } finally {
+      chmodSync(shut, 0o755);
+    }
+  }
+});
+
+test("eval %load through a link and then .. is refused: the guard cannot tell which script would run", () => {
+  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "omp-load-")));
+  const cwd = path.join(root, "work");
+  mkdirSync(path.join(root, "other", "deep"), { recursive: true });
+  mkdirSync(cwd);
+  symlinkSync(path.join(root, "other", "deep"), path.join(cwd, "l"));
+  writeFileSync(path.join(cwd, "s.py"), "print(1)\n");
+  writeFileSync(path.join(root, "other", "s.py"), "sh('make test')\n");
+  for (const spelling of ["l/../s.py", `${cwd}/l/../s.py`]) {
+    const r = evalMagic(`%load ${spelling}`, "py", cwd, root);
+    blocked(r);
+    assert.match(r.block, /which file would run/, spelling);
+  }
+  // Named directly, each script is read and judged as before.
+  assert.equal(evalMagic("%load s.py", "py", cwd, root).code, "print(1)\n");
+  assert.equal(evalMagic(`%load ${path.join(root, "other", "s.py")}`, "py", cwd, root).code, "sh('make test')\n");
+  // A link straight to a script is one file: the guard reads the script the link leads to.
+  symlinkSync(path.join(root, "other", "s.py"), path.join(cwd, "linked.py"));
+  assert.equal(evalMagic("%load linked.py", "py", cwd, root).code, "sh('make test')\n");
+});

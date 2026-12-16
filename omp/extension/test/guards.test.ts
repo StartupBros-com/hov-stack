@@ -4,10 +4,11 @@
 // DCG_BIN set to the pinned dcg.
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import hovStack from "../index.ts";
 import { loadHooks, runMatchingHooks } from "../lib/claude-hooks.ts";
+import { protectedSurface, surfaceReason } from "../lib/omp-surface.ts";
 import { decideToolCall, hookPayload } from "../modules/10-guards.ts";
 import { ctxFor, event, scratchHome, test } from "./harness.ts";
 
@@ -127,6 +128,94 @@ test("an edit to omp's own config files asks first", async () => {
   blocked(await decide(h, "write", { path: "~/.omp/agent/models.yml", content: "" }, { env }), /omp's settings/);
   blocked(await decide(h, "edit", { path: "~/.omp/agent/config.yml", edits: [] }, { env }), /omp's settings/);
   assert.equal(await decide(h, "write", { path: "notes.md", content: "x" }, { env }), undefined);
+});
+
+test("a path through a link and then .. is judged where the write lands", async () => {
+  const h = scratchHome();
+  const agentDir = path.join(h.home, ".omp", "agent");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(path.join(h.home, ".omp", "deep"), { recursive: true });
+  mkdirSync(path.join(h.home, ".claude", "deep"), { recursive: true });
+  writeFileSync(path.join(agentDir, "config.yml"), "marker: omp config\n");
+  const env = { PI_CODING_AGENT_DIR: agentDir };
+  // Each link points at a folder next to a protected file. Flattened, the typed path is an
+  // ordinary file in the work folder; opened, it is the protected file.
+  symlinkSync(path.join(h.home, ".omp", "deep"), path.join(h.cwd, "l"));
+  symlinkSync(path.join(h.home, ".claude", "deep"), path.join(h.cwd, "m"));
+  // Opening the typed path reads the protected file. (realpathSync cannot show this: under node
+  // and under bun it drops `..` before it follows the link.)
+  assert.equal(readFileSync(path.join(h.cwd, "l") + "/../agent/config.yml", "utf8"), "marker: omp config\n");
+  blocked(await decide(h, "write", { path: "l/../agent/config.yml", content: "x: 1\n" }, { env }), /omp's settings/);
+  blocked(await decide(h, "edit", { path: path.join(h.cwd, "l") + "/../agent/config.yml", edits: [] }, { env }), /omp's settings/);
+  blocked(await decide(h, "edit", { path: "m/../settings.json", edits: [] }, { env }), /permission surface \(settings\.json\)/);
+  // The same shape that stays inside the work folder is an ordinary write.
+  mkdirSync(path.join(h.cwd, "real", "sub"), { recursive: true });
+  symlinkSync(path.join(h.cwd, "real", "sub"), path.join(h.cwd, "inside"));
+  assert.equal(await decide(h, "write", { path: "inside/../notes.md", content: "x" }, { env }), undefined);
+  // The other way round: flattened, the path is the protected file; walked, it is a harmless one.
+  // A tool that flattens before it opens would write the protected file, so both are judged.
+  mkdirSync(path.join(h.home, "elsewhere", "a", "b"), { recursive: true });
+  symlinkSync(path.join(h.home, "elsewhere", "a", "b"), path.join(h.cwd, "n"));
+  const flatProtected = "n/../../.omp/agent/config.yml";
+  assert.equal(path.resolve(h.cwd, flatProtected), path.join(agentDir, "config.yml"));
+  blocked(await decide(h, "write", { path: flatProtected, content: "x: 1\n" }, { env }), /omp's settings/);
+});
+
+test("Claude Code's hooks are given the file a write through a link and then .. lands on", async () => {
+  const h = custom([{ matcher: "Edit|Write", hooks: [recorder] }]);
+  mkdirSync(path.join(h.home, "other", "deep"), { recursive: true });
+  symlinkSync(path.join(h.home, "other", "deep"), path.join(h.cwd, "l"));
+  assert.equal(await decide(h, "write", { path: "l/../x.txt", content: "x" }), undefined);
+  const files = payloads(h).map(p => p.tool_input.file_path).sort();
+  assert.deepEqual(files, [path.join(h.cwd, "x.txt"), path.join(h.home, "other", "x.txt")].sort());
+});
+
+test("the omp settings check asks about a path it cannot follow", () => {
+  const h = scratchHome();
+  symlinkSync("loop-b", path.join(h.cwd, "loop-a"));
+  symlinkSync("loop-a", path.join(h.cwd, "loop-b"));
+  assert.match(surfaceReason(path.join(h.cwd, "loop-a", "x.yml"), { files: [] }), /cannot follow/);
+  assert.equal(surfaceReason(path.join(h.cwd, "notes.md"), { files: [] }), null);
+});
+
+test("the omp settings check still reads a link the way Node resolves it", () => {
+  // <work>/a -> b/../agent/config.yml, with b a link elsewhere. The system follows b and then
+  // steps up, and opens an ordinary file. Node's realpath drops `b/..` first and names omp's
+  // config, so under Node this edit asked before, and still does. bun resolves as the system does.
+  const h = scratchHome();
+  const agentDir = path.join(h.home, ".omp", "agent");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(path.join(h.home, "out", "a"), { recursive: true });
+  mkdirSync(path.join(h.home, "out", "agent"), { recursive: true });
+  writeFileSync(path.join(agentDir, "config.yml"), "marker: omp config\n");
+  writeFileSync(path.join(h.home, "out", "agent", "config.yml"), "marker: ordinary\n");
+  symlinkSync(path.join(h.home, "out", "a"), path.join(h.cwd, "b"));
+  symlinkSync(agentDir, path.join(h.cwd, "agent"));
+  symlinkSync("b/../agent/config.yml", path.join(h.cwd, "a"));
+  const file = path.join(h.cwd, "a");
+  assert.equal(readFileSync(file, "utf8"), "marker: ordinary\n");
+  const surface = protectedSurface({ PI_CODING_AGENT_DIR: agentDir }, h.home);
+  if (realpathSync(file) === path.join(agentDir, "config.yml")) assert.match(surfaceReason(file, surface), /omp's settings/);
+  else assert.equal(surfaceReason(file, surface), null);
+
+  // A link to a settings file that is not there yet: an edit through it creates the file.
+  symlinkSync(path.join(agentDir, "models.yml"), path.join(h.cwd, "later.yml"));
+  assert.match(surfaceReason(path.join(h.cwd, "later.yml"), surface), /omp's settings/);
+
+  // The same holds when a settings file is itself such a link. Where the system lands is
+  // protected under either runtime; the file Node names for it is protected under Node.
+  mkdirSync(path.join(h.home, "out", "x", "y"), { recursive: true });
+  mkdirSync(path.join(h.home, "out", "x", "real"));
+  mkdirSync(path.join(agentDir, "real"));
+  writeFileSync(path.join(h.home, "out", "x", "real", "models.yml"), "marker: where the system lands\n");
+  writeFileSync(path.join(agentDir, "real", "models.yml"), "marker: ordinary\n");
+  symlinkSync(path.join(h.home, "out", "x", "y"), path.join(agentDir, "b"));
+  symlinkSync("b/../real/models.yml", path.join(agentDir, "models.yml"));
+  assert.equal(readFileSync(path.join(agentDir, "models.yml"), "utf8"), "marker: where the system lands\n");
+  assert.match(surfaceReason(path.join(h.home, "out", "x", "real", "models.yml"), surface), /omp's settings/);
+  const named = path.join(agentDir, "real", "models.yml");
+  if (realpathSync(path.join(agentDir, "models.yml")) === named) assert.match(surfaceReason(named, surface), /omp's settings/);
+  else assert.equal(surfaceReason(named, surface), null);
 });
 
 test("loop-guard's authority fence holds under CLAUDE_LOOP_GUARD=1", async () => {

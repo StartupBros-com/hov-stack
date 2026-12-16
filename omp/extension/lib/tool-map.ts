@@ -1,11 +1,14 @@
 // omp tool calls as the Claude Code tool calls hov-stack's hooks are written for (plan U4).
 // Plain JavaScript in a .ts file: node and bun load it.
 //
-// mapToolCall(name, input, { tools, cwd, home }) returns either { block: reason } or
+// mapToolCall(name, input, { tools, cwd, home, landed }) returns either { block: reason } or
 // { calls: [{ tool_name, tool_input, command?, synthetic? }] }: one Claude-shaped call per thing
 // the hooks should judge. `command` is the shell text the deny floor checks; `synthetic` marks
-// a call that stands for something omp runs another way (an eval cell, its sh() commands), where
-// a hook's updatedInput cannot be applied.
+// a call that stands for something omp runs another way (an eval cell, its sh() commands, the
+// file a write lands on when a link and `..` take it elsewhere), where a hook's updatedInput
+// cannot be applied. `landed` marks that last kind. It is judged before the call only: after the
+// call one file has been written, so the PostToolUse mapping passes landed: false and gets a
+// write, edit or lsp call as named, whatever its path leads to by then.
 //
 // Every tool omp 19.4.11 registers is mapped below or sits in one of the lists
 // (omp/extension/test/tool-map.test.ts checks a list of them copied from that release's source).
@@ -16,9 +19,13 @@
 // refused with a reason naming this file.
 
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { cellAsCommand, shellCommands } from "./eval-sh.ts";
+
+const require = createRequire(import.meta.url);
+const { resolveReal } = require("../../../hooks/agy/agy-guard.js");
 
 /** Tools that change nothing outside omp's own state: their hooks are the "*" ones (loop-guard). */
 export const PASS_THROUGH = new Map([
@@ -70,8 +77,8 @@ export const REFUSED = new Map([
 
 const HASHLINE_HEADER = /^\[(?:([\s\S]+)#[0-9A-Fa-f]{4}|([^#]+))\]$/;
 
-/** The filesystem path a write or edit target names: hashline [path#TAG] unwrapped, ~ expanded, absolute. */
-export function targetPath(raw, cwd, home = os.homedir()) {
+/** A write or edit target as typed, before `..` is dropped: hashline [path#TAG] unwrapped, file:// decoded, ~ expanded. */
+function typedPath(raw, home) {
   if (typeof raw !== "string" || !raw.trim()) return null;
   let p = raw.trim();
   const m = HASHLINE_HEADER.exec(p);
@@ -83,10 +90,59 @@ export function targetPath(raw, cwd, home = os.homedir()) {
       return null;
     }
   }
-  if (p === "~" || p.startsWith("~/")) p = path.join(home, p.slice(1));
+  // Plain concatenation: path.join would drop a `..` here, before landedPath() can follow it.
+  if (p === "~" || p.startsWith("~/")) p = home + p.slice(1);
   if (p.includes("\0")) return null;
   if (/^[a-z][a-z0-9+.-]*:/i.test(p) && !/^[a-z]:[\\/]/i.test(p)) return { scheme: p };
-  return path.resolve(cwd, p);
+  return p;
+}
+
+/** The filesystem path a write or edit target names: hashline [path#TAG] unwrapped, ~ expanded, absolute. */
+export function targetPath(raw, cwd, home = os.homedir()) {
+  const p = typedPath(raw, home);
+  return typeof p === "string" ? path.resolve(cwd, p) : p;
+}
+
+/**
+ * The file the operating system reaches for a write or edit target when the path is walked as
+ * typed, if that is a different file from the one targetPath() leads to; otherwise null.
+ * targetPath() drops `..` before any link is followed, so for `link/../x` the two differ. omp
+ * hands an absolute path to the system as typed and flattens a relative one, so the guards judge
+ * both. A link with no `..` around it is one file either way and gets no second path: the hooks
+ * see the name the call gave, as they do under Claude Code.
+ *
+ * Returns { unfollowed: true } when the guard cannot follow either reading to its end (a link
+ * loop, too many links, a folder it cannot read).
+ */
+export function landedPath(raw, cwd, home = os.homedir()) {
+  const p = typedPath(raw, home);
+  if (typeof p !== "string") return null;
+  const landed = resolveReal(p, cwd);
+  const flattened = resolveReal(path.resolve(cwd, p), cwd);
+  if (landed === null || flattened === null) return { unfollowed: true };
+  return landed === flattened ? null : landed;
+}
+
+const UNFOLLOWED =
+  "names a path the guard cannot follow to the file it lands on (a link loop, too many links, or a folder it cannot read), so its hooks cannot judge it";
+
+/**
+ * { calls }: each [call, raw target] pair's call, followed by a second call for the file the write
+ * lands on when landedPath() names another one. { block } when a target cannot be followed.
+ * With follow false, the calls as named.
+ */
+function withLanded(pairs, cwd, home, follow) {
+  if (!follow) return { calls: pairs.map(([call]) => call) };
+  const calls = [];
+  for (const [call, raw] of pairs) {
+    const landed = landedPath(raw, cwd, home);
+    if (landed !== null && typeof landed === "object") return { block: `${call.tool_name.toLowerCase()} call ${UNFOLLOWED}` };
+    calls.push(call);
+    if (landed !== null) {
+      calls.push({ ...call, tool_input: { ...call.tool_input, file_path: landed }, path: landed, synthetic: true, landed: true });
+    }
+  }
+  return { calls };
 }
 
 /**
@@ -162,6 +218,12 @@ export function evalMagic(code, lang, cwd, home = os.homedir()) {
   }
   const p = targetPath(file, cwd, home);
   if (typeof p !== "string") return { block: `eval %load ${file} names a script the guard cannot read` };
+  // The guard reads the script to judge it, so it has to read the file that will run.
+  const landed = landedPath(file, cwd, home);
+  if (landed !== null && typeof landed === "object") return { block: `eval %load ${file} ${UNFOLLOWED}` };
+  if (landed !== null) {
+    return { block: `eval %load ${file} reaches its script through a link and "..", so the guard cannot tell which file would run; name the script's own path` };
+  }
   try {
     return { code: readFileSync(p, "utf8") };
   } catch (err) {
@@ -179,7 +241,7 @@ function isolatedTask(input) {
  * Map one omp tool call. `tools` is pi.getAllTools() or a function returning it (read only for
  * a name no list here holds, to find MCP tools), `cwd` the session's working directory.
  */
-export function mapToolCall(name, input, { tools, cwd, home } = {}) {
+export function mapToolCall(name, input, { tools, cwd, home, landed = true } = {}) {
   const args = input && typeof input === "object" ? input : {};
   const where = cwd || process.cwd();
   switch (name) {
@@ -206,7 +268,7 @@ export function mapToolCall(name, input, { tools, cwd, home } = {}) {
       const p = targetPath(args.path, where, home);
       if (p === null) return { block: "write call whose target path cannot be read" };
       const file = typeof p === "string" ? p : p.scheme;
-      return { calls: [{ tool_name: "Write", tool_input: { file_path: file, content: args.content }, path: p }] };
+      return withLanded([[{ tool_name: "Write", tool_input: { file_path: file, content: args.content }, path: p }, args.path]], where, home, landed);
     }
     case "edit": {
       // Every file any field names: path, paths, and each [PATH#TAG] header in a hashline patch
@@ -218,13 +280,12 @@ export function mapToolCall(name, input, { tools, cwd, home } = {}) {
       if (!paths.length || paths.some(p => p === null)) {
         return { block: "edit call whose target file cannot be read from its input, so its hooks cannot judge it" };
       }
-      return {
-        calls: paths.map(p => ({
-          tool_name: "Edit",
-          tool_input: { ...args, file_path: typeof p === "string" ? p : p.scheme },
-          path: p,
-        })),
-      };
+      return withLanded(
+        paths.map((p, i) => [{ tool_name: "Edit", tool_input: { ...args, file_path: typeof p === "string" ? p : p.scheme }, path: p }, raw[i]]),
+        where,
+        home,
+        landed,
+      );
     }
     case "read": {
       const raw = typeof args.path === "string" ? args.path : "";
@@ -254,9 +315,12 @@ export function mapToolCall(name, input, { tools, cwd, home } = {}) {
       if (paths.some(p => typeof p !== "string")) {
         return { block: `lsp ${action} names no file the guard can read, so its edit hooks cannot judge it` };
       }
-      return {
-        calls: paths.map(p => ({ tool_name: "Edit", tool_input: { ...args, file_path: p }, path: p })),
-      };
+      return withLanded(
+        paths.map((p, i) => [{ tool_name: "Edit", tool_input: { ...args, file_path: p }, path: p }, targets[i]]),
+        where,
+        home,
+        landed,
+      );
     }
     case "task": {
       if (isolatedTask(args)) {

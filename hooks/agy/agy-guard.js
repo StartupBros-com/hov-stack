@@ -67,7 +67,11 @@ function homeDir() {
   return null;
 }
 
-/** Strip file://, percent-decode and expand ~; null for anything with a scheme left or a NUL. */
+/**
+ * Strip file:// and percent-decode, then expand ~. Returns the paths p may name, or null for
+ * anything with a scheme left or a NUL. A leading ~ gives two: the home folder's file, and the
+ * file under a folder literally named `~` in the working folder, since a tool may not expand it.
+ */
 function normalisePath(p, home) {
   if (p.includes('\0')) return null;
   let v = p;
@@ -77,14 +81,135 @@ function normalisePath(p, home) {
   }
   if (v === '~' || v.startsWith('~/')) {
     if (!home) return null;
-    v = path.join(home, v.slice(1));
+    // Plain concatenation: path.join would drop a `..` here, before resolveReal can follow it.
+    return [home + v.slice(1), '.' + path.sep + v];
   }
   if (/^[a-z][a-z0-9+.-]*:/i.test(v)) return null;
-  return v;
+  return [v];
 }
 
-/** realpath of p; for a path that does not exist yet, realpath of its nearest existing ancestor plus the rest. */
+const MAX_LINK_HOPS = 40;
+const NOT_THERE = new Set(['ENOENT', 'ENOTDIR']);
+const parts = (p) => String(p).split(path.sep === '\\' ? /[\\/]+/ : '/');
+const within = (child, parent) => child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
+
+/** The error the system gives for looking at p, or null when it gives none. */
+function lstatError(p) {
+  try {
+    fs.lstatSync(p);
+    return null;
+  } catch (e) {
+    return (e && e.code) || 'EIO';
+  }
+}
+
+/**
+ * What the system's "name too long" for `name` in `dir` stands for, as the error the walk should
+ * act on. The system says it for one name longer than the folder's file system holds, which
+ * cannot exist; and for a whole path longer than it takes in one call, which can exist and be
+ * reached by a shorter name through a link, and about which it then says nothing else.
+ *
+ * So the guard asks again in a shorter spelling. The same number of bytes written `./././` names
+ * the folder itself, so the system can object only to the length or to the folder. Starts of the
+ * name are tried, longest first, until that many bytes fit. Then the folder's own error is the
+ * answer (it is a file, or may not be searched); or the start itself is asked about, and a name
+ * is too long when its start is: ENOENT, since it cannot exist. When no start settles it (the
+ * folder's own path is within a few hundred bytes of the limit), the answer stays ENAMETOOLONG.
+ */
+function tooLongMeans(dir, name) {
+  const under = dir.endsWith(path.sep) ? dir : dir + path.sep;
+  for (let head = name; head; head = head.slice(0, head.length >> 1)) {
+    const bytes = Buffer.byteLength(head);
+    const folder = lstatError(under + './'.repeat(bytes).slice(0, bytes));
+    if (folder === 'ENAMETOOLONG') continue;
+    if (folder !== null) return folder;
+    return lstatError(under + head) === 'ENAMETOOLONG' ? 'ENOENT' : 'ENAMETOOLONG';
+  }
+  return 'ENAMETOOLONG';
+}
+
+/**
+ * One walk of an absolute path, for resolveReal(). `wall` is the folder the working folder sits
+ * behind: a folder's path, null when there is none, or undefined when that is not known. Returns
+ * [path, null]; or [null, folder] when the walk stopped at a folder this user may not search; or
+ * [null, null] when it was given up for another reason.
+ */
+function walk(typed, wall) {
+  let cur = path.parse(typed).root;
+  const todo = parts(typed.slice(cur.length));
+  let hops = 0;
+  let gone = null; // the first part found not to be there, while cur is at or under it
+  while (todo.length) {
+    const part = todo.shift();
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
+      cur = path.dirname(cur);
+      if (gone !== null && !within(cur, gone)) gone = null;
+      continue;
+    }
+    const next = path.join(cur, part);
+    if (gone !== null) { cur = next; continue; }
+    let target = null;
+    try {
+      if (fs.lstatSync(next).isSymbolicLink()) target = fs.readlinkSync(next);
+    } catch (e) {
+      let code = e && e.code;
+      if (code === 'ENAMETOOLONG') code = tooLongMeans(cur, part);
+      if (NOT_THERE.has(code)) gone = next;
+      else if (code === 'EACCES') {
+        // The system stops here too, unless a tool is already past this folder.
+        if (wall === undefined || cur === wall) return [null, cur];
+        gone = next;
+      } else return [null, null];
+    }
+    if (target === null) { cur = next; continue; }
+    hops += 1;
+    if (hops > MAX_LINK_HOPS) return [null, null];
+    const root = path.isAbsolute(target) ? path.parse(target).root : '';
+    if (root) cur = root;
+    todo.unshift(...parts(target.slice(root.length)));
+  }
+  return [cur, null];
+}
+
+/**
+ * The path the operating system reaches for p, or null when the guard cannot tell. Components are
+ * taken left to right: a link is followed where it stands, and `..` steps up from where the link
+ * led. path.resolve() drops `..` first, so for `link/../x` it names a different file than the one
+ * a write lands on. A part that does not exist yet is appended as written, and a link whose
+ * target is missing is still followed.
+ *
+ * Nothing under a part that is not there can be a link, so those parts are appended unexamined.
+ * Two more things count as not there, because no tool can open them by any name: a name the
+ * system calls too long for its folder, and anything in a folder this user may not search.
+ *
+ * The one way past a folder nobody may search is to be inside it already, and a tool's working
+ * folder is the handle it holds. So when the working folder itself sits behind such a folder, a
+ * path that leads into that folder is one the guard cannot follow.
+ *
+ * null means the walk was given up: more than MAX_LINK_HOPS links (a loop, or a chain this guard
+ * will not vouch for); a real path past the system's limit, which a tool can still reach by a
+ * shorter name through a link; or a folder the working folder sits behind. Callers treat null as
+ * protected.
+ */
 function resolveReal(p, cwd) {
+  const start = String(cwd || process.cwd());
+  const base = path.isAbsolute(start) ? start : path.resolve(start);
+  // The starting folder is walked the same way, so a link or `..` in it is followed too.
+  const typed = path.isAbsolute(String(p)) ? String(p) : base + path.sep + String(p);
+  const [there, behind] = walk(base, undefined);
+  const wall = there !== null ? null : behind === null ? undefined : behind;
+  return walk(typed, wall)[0];
+}
+
+/**
+ * The reading this guard used before resolveReal() walked paths itself: Node's realpath of p, or
+ * of its nearest ancestor that resolves plus the rest as written. Node drops a `..` inside a
+ * link's target before it follows the link, and cannot resolve a link whose target is missing,
+ * so this can name a different file than resolveReal() does: where such a link itself sits, for
+ * one. It is kept beside the walk so that nothing refused under it is allowed now.
+ */
+function resolveNearest(p, cwd) {
   let abs = path.resolve(cwd || process.cwd(), p);
   const rest = [];
   for (;;) {
@@ -99,12 +224,19 @@ function resolveReal(p, cwd) {
   }
 }
 
-const within = (child, parent) => child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
-
-function isProtected(p, cwd, home) {
-  if (!home) return true;
+/**
+ * The readings of p, because a tool may flatten a path before it opens it or hand it to the
+ * system as typed: flattened; flattened and then resolved as Node resolves it; flattened and then
+ * walked; and walked as the system walks it. A null member is a reading the guard could not
+ * follow (see resolveReal).
+ */
+function readings(p, cwd) {
   const lexical = path.resolve(cwd || process.cwd(), p);
-  const real = resolveReal(p, cwd);
+  return new Set([lexical, resolveNearest(lexical), resolveReal(lexical, cwd), resolveReal(p, cwd)]);
+}
+
+function isProtected(candidates, home) {
+  if (!home || candidates.has(null)) return true;
   const exact = [
     path.join(home, '.gemini', 'config', 'hooks.json'),
     path.join(home, '.gemini', 'config', 'AGENTS.md'),
@@ -114,15 +246,17 @@ function isProtected(p, cwd, home) {
     path.join(home, '.gemini', 'antigravity-cli', 'settings.json'),
   ];
   const hooksDir = path.join(home, '.claude', 'hooks');
-  for (const cand of new Set([lexical, real])) {
+  // Where the protected places themselves lead, under both ways of following a link. A walk the
+  // guard had to give up (null) matches nothing, so that place is compared by its other names.
+  const exactReal = exact.flatMap((e) => [resolveNearest(e), resolveReal(e)]);
+  const hooksDirReal = [resolveNearest(hooksDir), resolveReal(hooksDir)].filter((d) => d !== null);
+  for (const cand of candidates) {
     const base = path.basename(cand);
     const parent = path.basename(path.dirname(cand));
     if (GUARDED_BASENAMES.has(base) && CONFIG_DIRS.has(parent)) return true;
     if (AGY_AGENT_CONFIG_BASENAMES.has(base) && parent === '.agents') return true;
-    for (const e of exact) {
-      if (cand === e || cand === resolveReal(e)) return true;
-    }
-    if (within(cand, hooksDir) || within(cand, resolveReal(hooksDir))) return true;
+    if (exact.includes(cand) || exactReal.includes(cand)) return true;
+    if (within(cand, hooksDir) || hooksDirReal.some((d) => within(cand, d))) return true;
   }
   return false;
 }
@@ -248,11 +382,21 @@ function evaluate(input) {
       if (inAdapter) return { decision: 'deny', reason: 'Unresolvable path (scheme, NUL or ~ without a home) refused in adapter runs: ' + t };
       return { decision: 'force_ask', reason: 'Unresolvable path: ' + t };
     }
-    if (isProtected(n, cwd, home)) {
-      return {
-        decision: inAdapter ? 'deny' : 'force_ask',
-        reason: 'Protected file (permission or hook surface): ' + t,
-      };
+    for (const reading of n) {
+      const candidates = readings(reading, cwd);
+      if (candidates.has(null)) {
+        return {
+          decision: inAdapter ? 'deny' : 'force_ask',
+          reason: 'Path the guard cannot follow to the file it lands on (a link loop, more than ' + MAX_LINK_HOPS
+            + ' links, a path too long to examine, or a folder it may not look inside): ' + t,
+        };
+      }
+      if (isProtected(candidates, home)) {
+        return {
+          decision: inAdapter ? 'deny' : 'force_ask',
+          reason: 'Protected file (permission or hook surface): ' + t,
+        };
+      }
     }
   }
   return { decision: 'allow' };
@@ -345,4 +489,4 @@ if (require.main === module) {
 }
 
 // resolveReal is shared with omp/extension/lib/omp-surface.ts, the same check for omp.
-module.exports = { evaluate, runParent, runWorker, resolveReal };
+module.exports = { evaluate, runParent, runWorker, resolveReal, resolveNearest };

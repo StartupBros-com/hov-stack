@@ -14,7 +14,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { resolveReal } = require("../../../hooks/agy/agy-guard.js");
+const { resolveReal, resolveNearest } = require("../../../hooks/agy/agy-guard.js");
 
 /** The protected files for this environment. */
 export function protectedSurface(env = process.env, home = os.homedir()) {
@@ -30,8 +30,15 @@ export function protectedSurface(env = process.env, home = os.homedir()) {
 /** The reason a write to `file` (absolute) needs a yes, or null. */
 export function surfaceReason(file, surface) {
   const real = resolveReal(file);
+  if (real === null) {
+    return `Editing ${file}, which the guard cannot follow to the file it lands on (a link loop, too many links, or a folder it cannot read); confirm before applying.`;
+  }
+  // Both ways of following a link, for the file and for each protected one: walked as the system
+  // walks it, and as Node resolves it, which is how this check read a path before (resolveNearest
+  // in agy-guard.js says where the two differ).
+  const names = new Set([file, real, resolveNearest(file)]);
   for (const f of surface.files) {
-    if (file === f || real === f || real === resolveReal(f)) {
+    if (names.has(f) || names.has(resolveNearest(f)) || names.has(resolveReal(f))) {
       return `Editing omp's settings (${f}). It changes the providers, models and tool settings omp sessions use; confirm before applying.`;
     }
   }
