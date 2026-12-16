@@ -393,6 +393,40 @@ class AuthorityTests(unittest.TestCase):
         self.assertEqual(self.call("revoke", self.ref)["outcome"], "restore_required")
         self.invoke("init", bad=True)
 
+    def test_witness_rollback_takes_priority_over_stale_client(self) -> None:
+        old = self.root / "pre-rotation"
+        shutil.copy2(self.witness, old)
+        rotated = self.call("rotate", {"generation": self.gen})
+        active = {**self.ref, "generation": rotated["generation"]}
+        self.witness.rename(self.root / "newer")
+        old.rename(self.witness)
+        for ref in (active, self.ref):
+            self.assertEqual(self.call("status", ref)["outcome"], "restore_required")
+        self.assertEqual(
+            self.call("rotate", {"generation": rotated["generation"]})["outcome"],
+            "stale_generation",
+        )
+        self.assertEqual(
+            self.call("rotate", {"generation": self.gen})["outcome"], "rotated"
+        )
+
+    def test_bad_witness_does_not_strand_a_new_database(self) -> None:
+        original = self.witness
+        snapshot = original.read_bytes()
+        self.db = self.root / "fresh"
+        for witness in (
+            original,
+            self.db,
+            Path("relative"),
+            self.root / "missing" / "witness",
+        ):
+            self.witness = witness
+            self.invoke("init", bad=True)
+            self.assertFalse(os.path.lexists(self.db), witness)
+            self.assertEqual(original.read_bytes(), snapshot)
+        self.witness = self.root / "fresh-witness"
+        self.assertEqual(self.call("init")["outcome"], "current")
+
     def test_rotating_matched_pair_discards_pending_authority(self) -> None:
         data = self.reserve()
         child = self.stage()

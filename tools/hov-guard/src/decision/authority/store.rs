@@ -9,18 +9,35 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
 
+fn create_pair(db: &Path, witness: &Path) -> Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    let first = opts.open(db)?;
+    if let Err(err) = opts.open(witness) {
+        // Trusted private directories only. Never unwind an existing, populated
+        // or replaced database, even when the second create fails.
+        let ours = first.metadata()?;
+        let current = fs::symlink_metadata(db)?;
+        if current.dev() == ours.dev()
+            && current.ino() == ours.ino()
+            && current.len() == 0
+            && current.nlink() == 1
+        {
+            fs::remove_file(db)?;
+        }
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 pub(super) fn open(db: &Path, witness: &Path, init: bool) -> Result<Connection> {
+    if !db.is_absolute() || !witness.is_absolute() || db == witness {
+        return Err("expected two distinct absolute authority paths".into());
+    }
+    if init {
+        create_pair(db, witness)?;
+    }
     for path in [db, witness] {
-        if !path.is_absolute() {
-            return Err("expected absolute authority paths".into());
-        }
-        if init {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)?;
-        }
         let stat = fs::symlink_metadata(path)?;
         if !stat.is_file() || stat.nlink() != 1 || stat.mode() & 0o077 != 0 {
             return Err("expected private regular authority files".into());
@@ -172,6 +189,9 @@ pub(super) fn execute(
         reply["generation"] = json!(store.generation);
         return Ok(reply);
     };
+    if !synced && verb != "rotate" {
+        return Ok(answer("restore_required"));
+    }
     if req.generation != store.generation {
         return Ok(answer("stale_generation"));
     }
@@ -187,9 +207,6 @@ pub(super) fn execute(
         let mut reply = answer("rotated");
         reply["generation"] = json!(store.generation);
         return Ok(reply);
-    }
-    if !synced {
-        return Ok(answer("restore_required"));
     }
     transition(&mut store, verb, req, observed)
 }
