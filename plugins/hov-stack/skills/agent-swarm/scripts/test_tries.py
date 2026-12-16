@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -430,6 +431,20 @@ class OneTry(TriesCase):
         os.chmod(kept, 0o644)
         self.assertIn("was already recorded", self.record("try", self.plain, program).stdout)
         self.assertTrue(os.stat(kept).st_mode & 0o100, "the kept copy is still not a program")
+
+    def test_a_kept_copy_that_is_a_link_leaves_the_file_it_leads_to_as_it_was(self):
+        """A record can come from elsewhere with a link where a kept copy goes. Nothing outside the record is made a program."""
+        self.declare(self.plain)
+        program = self.cand("n 4\n3\n")
+        kept = os.path.join(self.plain, json.loads(self.record("try", self.plain, program, "--json").stdout)["file"])
+        outside = self.write(self.tmp, "elsewhere.txt", open(program).read())
+        os.chmod(outside, 0o644)
+        os.unlink(kept)
+        os.symlink(outside, kept)
+        os.unlink(os.path.join(self.plain, "tries.jsonl"))  # the record no longer says the candidate was tried
+        os.chmod(program, 0o755)
+        self.record("try", self.plain, program)
+        self.assertEqual(stat.S_IMODE(os.stat(outside).st_mode), 0o644, "a file outside the record was made a program")
 
 
 class OtherScorers(TriesCase):

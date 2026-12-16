@@ -1048,6 +1048,12 @@ class WhatARunIsTold(RoundCase):
         self.assertIn("--lines", proc.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.root, "rounds")))
 
+    def test_a_negative_number_of_tries_to_hand_over_or_bring_in_is_refused_before_the_round_opens(self):
+        for flag in ("--top", "--keep"):
+            proc = self.round({"*": [["say", "nothing"]]}, flags=[flag, "-1"], expect=1)
+            self.assertIn(flag, proc.stderr)
+            self.assertFalse(os.path.exists(os.path.join(self.root, "rounds")), flag)
+
     def test_a_later_note_that_begins_as_an_earlier_one_did_is_kept(self):
         touched = os.path.join(self.tmp, "w1.pid")
         driver = self.start_round({"*": [["note", "ok\nmore"], ["touch", touched], ["sleep", 120]]})

@@ -527,10 +527,10 @@ def link_out_of(folder: str):
 
 
 def bring_notes(root: str, state: str, folder: str, worker: str, round_no: int, errors: list) -> int:
-    """Append what a worker added to its notes to the record's. Returns how many characters it added.
+    """Append what a worker added to its notes to the record's. Returns how many characters the worker added.
 
-    Called again for the same folder it adds nothing: an attempt that was cut short is brought
-    in by every later run until the worker has started again.
+    Called again for the same folder it writes nothing more and returns the same count: an attempt
+    that was cut short is brought in by every later run until the worker has started again.
     """
     notes_before = read_text(os.path.join(state, "notes-at-open.md"))
     notes_path = os.path.join(folder, "notes.md")
@@ -825,6 +825,9 @@ def cmd_run(args) -> int:
         raise record.RecordError("--workers must be at least 1 and --timeout above 0")
     if args.lines is not None and args.lines < 0:
         raise record.RecordError("--lines must be 0 or more. No round was opened and no worker was started.")
+    for flag, count in (("--top", args.top), ("--keep", args.keep)):
+        if count < 0:  # a negative count would drop tries from the wrong end of the list
+            raise record.RecordError("%s must be 0 or more. No round was opened and no worker was started." % flag)
     args.scorer, _spec = record.load_scorer(root, args.scorer)  # refuses here, before any worker starts
     several = len(read_json(os.path.join(root, record.SCORER_FILE)) or {}) > 1
     scorer_flag = " --scorer %s" % args.scorer if several else ""

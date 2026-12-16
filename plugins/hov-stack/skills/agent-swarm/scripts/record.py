@@ -1680,7 +1680,8 @@ def mend_kept_program(root: str, row: dict, candidate: str, try_id: str) -> None
 
 def keep_copy(source: str, kept: str, kind: str, try_id: str) -> None:
     """Copy the candidate to the path named by its content. The copy is what gets scored."""
-    if not os.path.lexists(kept):
+    there_already = os.path.lexists(kept)
+    if not there_already:
         os.makedirs(os.path.dirname(kept), exist_ok=True)
         scratch = "%s.part-%d-%s" % (kept, os.getpid(), os.urandom(4).hex())  # one per writer, threads included
         try:
@@ -1697,11 +1698,13 @@ def keep_copy(source: str, kept: str, kind: str, try_id: str) -> None:
                 os.unlink(scratch)
             if not os.path.lexists(kept):  # no other writer made the same copy first
                 raise
-    elif kind == "file":
-        carry_execute_bits(source, kept)
     if candidate_id(kept, kind) != try_id:
         raise RecordError("%s no longer holds the candidate it is named after: someone changed a kept copy. "
                           "Nothing was scored and nothing was written." % kept)
+    # A copy kept without its execute bits is mended once it is known to hold this candidate. A link is
+    # left as it is: a record can come from elsewhere, and what a link leads to is not the record's to change.
+    if there_already and kind == "file" and not os.path.islink(kept):
+        carry_execute_bits(source, kept)
 
 
 def run_scorer(root: str, spec: dict, kept: str) -> dict:
