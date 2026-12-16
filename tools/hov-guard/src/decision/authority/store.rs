@@ -96,7 +96,7 @@ fn initialize(tx: &Transaction<'_>) -> Result<()> {
 
 pub(super) struct Store<'a> {
     tx: &'a Transaction<'a>,
-    generation: String,
+    pub(super) generation: String,
 }
 
 impl Store<'_> {
@@ -147,7 +147,7 @@ impl Store<'_> {
         self.advance()
     }
 
-    fn advance(&self) -> Result<()> {
+    pub(super) fn advance(&self) -> Result<()> {
         let stamp = nonce()?;
         for table in ["main.head", "witness.anchor"] {
             if self.tx.execute(
@@ -162,6 +162,18 @@ impl Store<'_> {
     }
 }
 
+pub(super) fn load<'a>(tx: &'a Transaction<'_>) -> Result<(Store<'a>, bool)> {
+    let (generation, synced): (String, bool) = tx.query_row(
+        "SELECT w.generation, w.generation = h.generation AND w.stamp = h.stamp
+         FROM main.head h JOIN witness.anchor w ON w.lineage=h.lineage
+         WHERE w.singleton=1 AND h.singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    validate_stream(&generation)?;
+    Ok((Store { tx, generation }, synced))
+}
+
 pub(super) fn execute(
     tx: &Transaction<'_>,
     verb: &str,
@@ -171,15 +183,7 @@ pub(super) fn execute(
     if verb == "init" {
         initialize(tx)?;
     }
-    let (generation, synced): (String, bool) = tx.query_row(
-        "SELECT w.generation, w.generation = h.generation AND w.stamp = h.stamp
-         FROM main.head h JOIN witness.anchor w ON w.lineage=h.lineage
-         WHERE w.singleton=1 AND h.singleton=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    validate_stream(&generation)?;
-    let mut store = Store { tx, generation };
+    let (mut store, synced) = load(tx)?;
     let Some(req) = req else {
         let mut reply = answer(if synced {
             "current"

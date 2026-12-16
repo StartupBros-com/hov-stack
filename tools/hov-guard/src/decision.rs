@@ -340,6 +340,10 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     if cmd == "authority" {
         return authority::run(options).map_err(|e| e.to_string());
     }
+    #[cfg(target_os = "linux")]
+    if cmd == "modify" {
+        return authority::modify(options).map_err(|e| e.to_string());
+    }
     let observer = match options {
         [] => None,
         [flag, path] if flag == "--observer" && Path::new(path).is_absolute() => {
