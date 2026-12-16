@@ -155,6 +155,29 @@ driver.say = slow_to_say_it_stopped
 sys.exit(driver.main(sys.argv[2:]))
 """
 
+# A stop signal the kernel hands to a worker's thread, as it may when two arrive together. Python runs the
+# handler in the main thread, which is asleep waiting for the workers.
+SIGNAL_TO_A_WORKER_THREAD = LOADED + """import threading
+real = driver.launch
+
+
+def launch_and_take_the_signal(*args, **kwargs):
+    taker = threading.get_ident()
+
+    def send():
+        while not driver.live:
+            time.sleep(0.05)
+        time.sleep(0.5)
+        signal.pthread_kill(taker, signal.SIGTERM)
+
+    threading.Thread(target=send, daemon=True).start()
+    return real(*args, **kwargs)
+
+
+driver.launch = launch_and_take_the_signal
+sys.exit(driver.main(sys.argv[2:]))
+"""
+
 # What a second stop signal meets when it lands while the first is being handled: the handler called
 # again in the same thread, with the first call's lock held. And a terminal that refuses the last line.
 STOP_TWICE = LOADED + """if sys.argv[2] == "a second signal":
@@ -919,6 +942,20 @@ class AfterTheWorkerEnds(RoundCase):
         self.assertTrue(os.path.exists(touched), "a worker stopped with the run was counted as finished")
         self.assertEqual(self.status("r1w1")["attempt"], 2)
         self.assertEqual([row["score"] for row in self.tries()], [2])
+
+    def test_a_stop_signal_that_a_workers_thread_takes_still_stops_the_run(self):
+        touched = os.path.join(self.tmp, "w1.pid")
+        plan = {"*": [["touch", touched], ["sleep", 60]]}
+        driver = subprocess.Popen(self.wrapped("thread_signal.py", SIGNAL_TO_A_WORKER_THREAD, plan), env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            out, err = driver.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            driver.kill()
+            driver.communicate()
+            self.fail("the run went on after a stop signal: its handler waited for the worker to end")
+        self.assertEqual(driver.returncode, 130, out + err)
+        self.assertIn("stopped by signal 15", out)
 
     def test_a_second_stop_signal_while_the_first_is_handled_still_ends_the_run(self):
         script = self.write(self.tmp, "stop_twice.py", STOP_TWICE)

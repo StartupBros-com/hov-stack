@@ -41,6 +41,8 @@ To let a round outlive the session that started it, start it detached:
   setsid nohup python3 round.py run ... > round.log 2>&1 &
 The number the shell prints for that is setsid's, not this script's: `round.py status`
 prints the process to signal. Stopping this script stops its workers and what they started.
+It does not yet stop the record's scorer when that is scoring a worker's try for this script
+at that moment: look for it and stop it by hand.
 Started under nohup it ignores a hangup, as nohup asks: stop it with TERM or INT.
 A round's files are in <root>/rounds/r<n>/. The workers' folders are scratch (under the
 system temp folder unless --scratch names another place) and can be deleted once the round
@@ -852,8 +854,14 @@ def cmd_run(args) -> int:
     # Worker i gets brief i, going round the list again when there are more workers than briefs.
     workers = [("r%dw%d" % (args.round, index + 1), briefs[index % len(briefs)]) for index in range(args.workers)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        statuses = list(pool.map(lambda job: guarded(root, state, scratch, job[0], args, job[1], scorer_flag),
-                                 workers))
+        jobs = [pool.submit(guarded, root, state, scratch, worker, args, brief, scorer_flag)
+                for worker, brief in workers]
+        # Python runs a signal's handler in this thread, the next time it is awake. The kernel may hand a
+        # stop signal to a worker's thread instead (it does when two arrive together), and a wait with no
+        # end would then sleep through it until a worker finished. So this thread wakes to look.
+        while concurrent.futures.wait(jobs, timeout=0.5).not_done:
+            pass
+        statuses = [job.result() for job in jobs]
     failed = [status["worker"] for status in statuses if status.get("state") != "done"]
     if not failed:
         plan = read_json(os.path.join(state, "round.json")) or {}
