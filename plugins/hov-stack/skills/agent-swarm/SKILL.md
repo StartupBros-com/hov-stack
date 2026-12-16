@@ -190,7 +190,9 @@ model API. `python3 <skill-dir>/scripts/record.py --help` and `round.py --help` 
   on a `campaign/<name>` branch. `record.py try <root> <candidate>` runs the scorer the record
   declares in `frozen/scorer.json` and appends one line to `tries.jsonl`. The try's id is the hash of
   the candidate, so the same candidate is recorded once on any machine, and a scorer that fails
-  leaves a line with no score, never a zero. `record.py tries <root>` ranks them, best first.
+  leaves a line with no score, never a zero. A try whose scorer ran out of time or could not start
+  is scored again the next time the same candidate is tried. `record.py tries <root>` ranks them,
+  best first.
   `open`, `sync` and `list` create a record, push it and list the records on a remote. `sync` pushes
   only to a remote it can confirm is private and holds back files that look like credentials.
 - **`round.py run <root> --round <n> --workers <k> --brief <file> --launcher '<command>'`** starts k

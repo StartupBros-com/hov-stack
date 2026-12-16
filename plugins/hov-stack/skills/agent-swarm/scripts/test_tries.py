@@ -50,6 +50,18 @@ print(json.dumps({"score": total}))
 '''
 
 
+# Scores the number in the candidate once a file named go stands in the record's folder; hangs until then.
+GATED = r'''
+import json, os, sys, time
+if not os.path.exists("go"):
+    time.sleep(120)
+print(json.dumps({"score": int(open(sys.argv[1]).read())}))
+'''
+
+# Prints the candidate's text as its score, every digit of it.
+DIGITS = "import json, sys\nprint(json.dumps({'score': open(sys.argv[1]).read().strip()}))\n"
+
+
 class TriesCase(RecordCase):
     def setUp(self):
         super().setUp()
@@ -162,6 +174,46 @@ class OneTry(TriesCase):
         (row,) = self.rows(self.plain)
         self.assertEqual((row["score"], row["valid"]), (None, False))
         self.assertIn("stopped after 1 seconds", row["reason"])
+
+    def test_a_try_whose_scorer_ran_out_of_time_is_scored_again(self):
+        """Running out of time says how one run went on one machine, not what the candidate is worth."""
+        self.declare(self.plain, source=GATED, valid=None, pin=None, timeout=1)
+        for _ in range(2):
+            self.assertIn("stopped after 1 seconds", self.tried(self.plain, "7\n", name="seven.txt").stdout)
+        self.assertEqual([row["score"] for row in self.rows(self.plain)], [None, None])
+        self.assertEqual(self.ranked(self.plain)["not_valid"], 1)  # two runs of one try
+        self.write(self.plain, "go", "")
+        said = self.tried(self.plain, "7\n", name="seven.txt").stdout
+        self.assertIn(": score 7", said)
+        self.assertNotIn("was already recorded", said)
+        found = self.ranked(self.plain)
+        self.assertEqual(([row["score"] for row in found["scorers"][0]["ranked"]], found["not_valid"]), ([7], 0))
+        self.assertIn("was already recorded: score 7", self.tried(self.plain, "7\n", name="seven.txt").stdout)
+        self.assertEqual(len(self.rows(self.plain)), 3)
+
+    def test_a_try_whose_scorer_could_not_start_is_scored_again(self):
+        tool = os.path.join(self.tmp, "installed-later")
+        self.declare(self.plain, run=[tool, "{candidate}"], read="number", score=None, valid=None, pin=None)
+        self.assertIn("could not be started", self.tried(self.plain, "x\n", name="x.txt").stdout)
+        self.write(self.tmp, "installed-later", "#!/bin/sh\necho 5\n")
+        os.chmod(tool, 0o755)
+        self.assertIn(": score 5", self.tried(self.plain, "x\n", name="x.txt").stdout)
+        self.assertEqual([row["score"] for row in self.rows(self.plain)], [None, 5])
+
+    def test_a_verdict_of_the_scorer_is_final(self):
+        """Not valid, a failing exit and no score printed are the scorer's answer: the same candidate gets the same one."""
+        self.declare(self.plain)
+        for body in ("n 4\nbad\n", "n 4\ncrash\n", "n 4\nsilent\n", "n 9\n3\n"):
+            self.tried(self.plain, body)
+            self.assertIn("was already recorded: not valid", self.tried(self.plain, body).stdout)
+        self.assertEqual(len(self.rows(self.plain)), 4)
+
+    def test_ok_exit_and_files_written_as_null_mean_the_default(self):
+        """The declaration's check lets a null through as not given, so a try must read it the same way."""
+        spec = self.declare(self.plain)
+        self.write(self.plain, "frozen/scorer.json", json.dumps({"main": dict(spec, ok_exit=None, files=None)}))
+        self.assertIn(": score 6", self.tried(self.plain, "n 4\n6\n").stdout)
+        self.assertIn("the scorer exited 3", self.tried(self.plain, "n 4\ncrash\n").stdout)
 
     def test_a_score_for_another_instance_is_recorded_and_never_ranked(self):
         """A size score rises with the instance, so a worker must not be able to win by changing it."""
@@ -292,6 +344,16 @@ class OtherScorers(TriesCase):
         self.assertEqual(rows[0]["score"], rows[1]["score"])  # as floats they are the same number
         (group,) = self.ranked(self.plain)["scorers"]
         self.assertEqual([row["score_text"] for row in group["ranked"]], [better, worse])
+
+    def test_long_decimals_rank_by_every_digit_when_higher_is_better(self):
+        """The negative of a decimal is rounded to 28 digits, so best first cannot be a sort on the negative."""
+        self.declare(self.plain, source=DIGITS, valid=None, pin=None, better="higher")
+        worse, better = "0.70000000000000000000000000000002", "0.70000000000000000000000000000008"
+        self.tried(self.plain, worse)
+        self.tried(self.plain, better)
+        self.tried(self.plain, worse + "0")  # the same number as the first: among equals, the one recorded first
+        (group,) = self.ranked(self.plain)["scorers"]
+        self.assertEqual([row["score_text"] for row in group["ranked"]], [better, worse, worse + "0"])
 
     def test_a_folder_candidate_is_named_by_its_content_not_by_how_it_was_made(self):
         self.declare(self.plain, source=FOLDER_SCORER, candidate="folder", valid=None, pin=None)

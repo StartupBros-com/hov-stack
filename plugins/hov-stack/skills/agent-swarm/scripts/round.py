@@ -425,6 +425,12 @@ def answering_model(logs: str):
     return max(usage, key=weight)
 
 
+def named_parent(row: dict):
+    """The id a worker's line names as its parent, or None. The worker wrote the line, so it can hold anything."""
+    parent = row.get("parent")
+    return parent if isinstance(parent, str) else None
+
+
 def collect(root: str, state: str, folder: str, worker: str, args, ended, who: dict) -> dict:
     """Bring what a worker recorded into the real record, which scores it again.
 
@@ -433,14 +439,21 @@ def collect(root: str, state: str, folder: str, worker: str, args, ended, who: d
     """
     _name, spec = record.load_scorer(root, args.scorer)
     higher = spec["better"] == "higher"
-    seen = {row["id"] for row in record.read_tries(state, "tries-at-open.jsonl") if record.by_try_command(row)}
+    at_open = [row for row in record.read_tries(state, "tries-at-open.jsonl") if record.by_try_command(row)]
+    # A try the record's scorer never answered on (it ran out of time or could not start) is still open:
+    # a worker that scores it brings it in. Its unanswered line, which the worker's copy starts with, is not news.
+    seen = {row["id"] for row in at_open if not record.never_judged(row)}
+    unanswered = {row["id"] for row in at_open} - seen
     theirs = record.read_tries(folder)
     by_id = {row["id"]: row for row in theirs if record.by_try_command(row)}
-    new = [row for row in theirs if record.by_try_command(row) and row["id"] not in seen]
+    new = [row for row in theirs if record.by_try_command(row) and row["id"] not in seen
+           and not (row["id"] in unanswered and record.never_judged(row))]
     # The worker's best few by its own scoring. A forged score only picks a candidate; it does not score it.
     claimed = [(record.exact_score(row), order, row) for order, row in enumerate(new)]
     claimed = [item for item in claimed if item[0] is not None]
-    claimed.sort(key=lambda item: (-item[0] if higher else item[0], item[1]))
+    # Best first, the earlier of two equals first: the list is in that order and the sort keeps it.
+    # Never sort on the negative: negating a decimal rounds it to 28 digits.
+    claimed.sort(key=lambda item: item[0], reverse=higher)
     chosen = sorted(claimed[:args.keep], key=lambda item: item[1])  # parents before the tries built on them
     inside = placed(folder, "tries") + os.sep
     imported, errors, best = [], [], None
@@ -450,9 +463,9 @@ def collect(root: str, state: str, folder: str, worker: str, args, ended, who: d
             errors.append("%s: its file is outside the worker's tries folder, so it was left out" % row.get("id"))
             continue
         in_record = {held["id"] for held in record.read_tries(root) if record.by_try_command(held)}
-        parent, hops = row.get("parent"), 0
+        parent, hops = named_parent(row), 0
         while parent is not None and parent not in in_record and hops < 1000:  # nearest ancestor the record holds
-            parent, hops = (by_id.get(parent) or {}).get("parent"), hops + 1
+            parent, hops = named_parent(by_id.get(parent) or {}), hops + 1
         try:
             line, _wrote = record.submit(root, source, scorer=args.scorer, line=str(row.get("line") or "main"),
                                          parent=parent if parent in in_record else None, round_no=args.round,

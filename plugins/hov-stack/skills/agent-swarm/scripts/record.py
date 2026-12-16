@@ -25,7 +25,9 @@ machine can see what it would have to copy.
       and append the result to tries.jsonl. The try's id is the hash of the
       candidate's content, so the same candidate under the same scorer is recorded
       once, on any machine. A scorer that fails or runs out of time leaves a line
-      with no score, never a zero. --none records a run that produced no candidate.
+      with no score, never a zero. A try whose scorer ran out of time or could not
+      start is scored again the next time the same candidate is tried; any other
+      result is final. --none records a run that produced no candidate.
       Works in a plain folder too: a worker's own copy of a record need not be a
       git checkout.
   record.py tries <root> [--line <name>] [--top <n>] [--json]
@@ -1567,14 +1569,33 @@ def by_try_command(row: dict) -> bool:
     return row.get("kind") == "try" and isinstance(row.get("id"), str) and isinstance(row.get("scorer"), str)
 
 
+STOPPED = "the scorer was stopped after"
+NOT_STARTED = "the scorer could not be started"
+
+
+def never_judged(row: dict) -> bool:
+    """The scorer gave no answer on this line's run: it ran out of time or could not start.
+
+    That says how one run went on one machine, not what the candidate is worth, so the line
+    does not settle the try.
+    """
+    return not row.get("valid") and str(row.get("reason") or "").startswith((STOPPED, NOT_STARTED))
+
+
 def recorded(rows: list, try_id: str, scorer: str):
-    """The line that speaks for this try: the one with a score when a merge left several, else the first."""
+    """The line that speaks for this try, or None while the scorer has still to answer on it.
+
+    The one with a score when a merge left several, else the first that holds the scorer's
+    answer. A try whose every line is a run that ran out of time or could not start is scored
+    again.
+    """
     first = None
     for row in rows:
         if by_try_command(row) and row["id"] == try_id and row["scorer"] == scorer:
             if exact_score(row) is not None:
                 return row
-            first = first or row
+            if first is None and not never_judged(row):
+                first = row
     return first
 
 
@@ -1635,7 +1656,7 @@ def run_scorer(root: str, spec: dict, kept: str) -> dict:
                                 stderr=subprocess.PIPE, start_new_session=True)
     except OSError as error:
         return {"exit": None, "seconds": 0.0, "stdout": "", "stderr": "",
-                "failure": "the scorer could not be started: %s" % error}
+                "failure": "%s: %s" % (NOT_STARTED, error)}
     failure = None
     try:
         out, err = proc.communicate(timeout=limit)
@@ -1645,7 +1666,7 @@ def run_scorer(root: str, spec: dict, kept: str) -> dict:
         except OSError:
             pass
         out, err = proc.communicate()
-        failure = "the scorer was stopped after %s seconds" % limit
+        failure = "%s %s seconds" % (STOPPED, limit)
     return {"exit": proc.returncode, "seconds": round(time.monotonic() - started, 3), "failure": failure,
             "stdout": out.decode("utf-8", "replace"), "stderr": err.decode("utf-8", "replace")}
 
@@ -1714,7 +1735,8 @@ def judge(spec: dict, ran: dict):
     reason = ran["failure"]
     if reason is None and found is not None and spec.get("valid") and not dig(found, spec["valid"]):
         reason = "the scorer says the candidate is not valid"
-    if reason is None and ran["exit"] not in spec.get("ok_exit", [0]):
+    ok_exit = spec.get("ok_exit")  # the declaration check lets a null through as not given
+    if reason is None and ran["exit"] not in ([0] if ok_exit is None else ok_exit):
         reason = "the scorer exited %s" % ran["exit"]
     if reason is None and number is None:
         reason = "the scorer printed no score"
@@ -1850,8 +1872,9 @@ def ranked_tries(rows: list, line=None):
                                                   "better": row["better"], "ranked": []})
         group["ranked"].append((value, len(group["ranked"]), row))
     for group in groups.values():
-        # Best first; among equal scores, the try recorded first.
-        group["ranked"].sort(key=lambda item: (-item[0] if group["better"] == "higher" else item[0], item[1]))
+        # Best first; among equal scores, the try recorded first: the list is in that order and the sort
+        # keeps it. Never sort on the negative: negating a decimal rounds it to 28 digits.
+        group["ranked"].sort(key=lambda item: item[0], reverse=group["better"] == "higher")
         group["ranked"] = [row for _value, _order, row in group["ranked"]]
     return list(groups.values()), counts
 

@@ -18,7 +18,7 @@ import time
 import unittest
 
 from test_record import HERE
-from test_tries import TriesCase
+from test_tries import DIGITS, GATED, TriesCase
 
 ROUND = os.path.join(HERE, "round.py")
 
@@ -176,6 +176,32 @@ class OneRound(RoundCase):
         self.assertEqual((row["score"], row["worker"]), (5, "r1w1"))
         self.assertNotEqual(row["id"], "f" * 12)
         self.assertNotEqual(row["scorer"], "0" * 12)
+
+    def test_a_parent_that_is_not_an_id_is_read_as_no_parent(self):
+        """A worker writes its own lines, so the field can hold anything. The round still closes."""
+        plan = {"*": [["forge", dict(forged("tries/forged/a.txt", ident="a" * 12), parent=["not", "an", "id"]), "n 4\n5\n"],
+                      ["forge", dict(forged("tries/forged/b.txt", ident="b" * 12), parent={"id": "x"}), "n 4\n6\n"],
+                      ["forge", dict(forged("tries/forged/c.txt", ident="c" * 12), parent="a" * 12), "n 4\n7\n"]]}
+        self.assertIn("round 1 done", self.round(plan).stdout)
+        self.assertEqual(sorted((row["score"], row["parent"]) for row in self.tries()), [(5, None), (6, None), (7, None)])
+        self.assertEqual(self.status("r1w1")["errors"], [])
+
+    def test_a_workers_best_is_picked_by_every_digit_when_higher_is_better(self):
+        self.declare(self.root, source=DIGITS, valid=None, pin=None, better="higher")
+        worse, better = "0.70000000000000000000000000000002", "0.70000000000000000000000000000008"
+        self.round({"*": [["try", worse, "digits"], ["try", better, "digits"]]}, flags=("--keep", "1"))
+        self.assertEqual([row["score_text"] for row in self.tries()], [better])
+
+    def test_a_try_the_record_could_not_score_is_brought_in_once_a_worker_scores_it(self):
+        self.declare(self.root, source=GATED, valid=None, pin=None, timeout=1)
+        self.assertIn("stopped after 1 seconds", self.tried(self.root, "7\n", name="seven.txt").stdout)
+        self.write(self.root, "go", "")
+        self.round({"*": [["touch", "go"], ["try", "7\n", "again"]]})
+        self.assertEqual([row["score"] for row in self.tries()], [None, 7])
+        status = self.status("r1w1")
+        self.assertEqual((status["recorded_by_worker"], len(status["brought_in"]), status["best"]), (1, 1, 7))
+        found = self.ranked(self.root)
+        self.assertEqual(([row["score"] for row in found["scorers"][0]["ranked"]], found["not_valid"]), ([7], 0))
 
     def test_a_file_outside_the_workers_folder_is_never_brought_in(self):
         secret = self.write(self.tmp, "outside/secret.txt", "n 4\n424242\n")
