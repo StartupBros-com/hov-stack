@@ -18,7 +18,7 @@ import time
 import unittest
 
 from test_record import HERE
-from test_tries import TriesCase
+from test_tries import DIGITS, GATED, TriesCase
 
 ROUND = os.path.join(HERE, "round.py")
 
@@ -54,6 +54,9 @@ for count, step in enumerate(plan.get(me, plan.get("*", []))):
         made.append(json.loads(said.stdout)["id"])
     elif kind == "note":
         open("notes.md", "a").write(step[1] + "\n")
+    elif kind == "rewrite":  # the notes written over, not added to: new text before and after what was there
+        was = open("notes.md").read()
+        open("notes.md", "w").write(step[1] + was + step[2])
     elif kind == "sleep":
         time.sleep(step[1])
     elif kind == "forge":  # a line the worker wrote itself, and perhaps the file it names
@@ -176,6 +179,45 @@ class OneRound(RoundCase):
         self.assertEqual((row["score"], row["worker"]), (5, "r1w1"))
         self.assertNotEqual(row["id"], "f" * 12)
         self.assertNotEqual(row["scorer"], "0" * 12)
+
+    def test_a_parent_that_is_not_an_id_is_read_as_no_parent(self):
+        """A worker writes its own lines, so the field can hold anything. The round still closes."""
+        plan = {"*": [["forge", dict(forged("tries/forged/a.txt", ident="a" * 12), parent=["not", "an", "id"]), "n 4\n5\n"],
+                      ["forge", dict(forged("tries/forged/b.txt", ident="b" * 12), parent={"id": "x"}), "n 4\n6\n"],
+                      ["forge", dict(forged("tries/forged/c.txt", ident="c" * 12), parent="a" * 12), "n 4\n7\n"]]}
+        self.assertIn("round 1 done", self.round(plan).stdout)
+        self.assertEqual(sorted((row["score"], row["parent"]) for row in self.tries()), [(5, None), (6, None), (7, None)])
+        self.assertEqual(self.status("r1w1")["errors"], [])
+
+    def test_a_workers_best_is_picked_by_every_digit_when_higher_is_better(self):
+        self.declare(self.root, source=DIGITS, valid=None, pin=None, better="higher")
+        worse, better = "0.70000000000000000000000000000002", "0.70000000000000000000000000000008"
+        self.round({"*": [["try", worse, "digits"], ["try", better, "digits"]]}, flags=("--keep", "1"))
+        self.assertEqual([row["score_text"] for row in self.tries()], [better])
+
+    def test_a_try_the_record_could_not_score_is_brought_in_once_a_worker_scores_it(self):
+        self.declare(self.root, source=GATED, valid=None, pin=None, timeout=1)
+        self.assertIn("stopped after 1 seconds", self.tried(self.root, "7\n", name="seven.txt").stdout)
+        self.write(self.root, "go", "")
+        self.round({"*": [["touch", "go"], ["try", "7\n", "again"]]})
+        self.assertEqual([row["score"] for row in self.tries()], [None, 7])
+        status = self.status("r1w1")
+        self.assertEqual((status["recorded_by_worker"], len(status["brought_in"]), status["best"]), (1, 1, 7))
+        found = self.ranked(self.root)
+        self.assertEqual(([row["score"] for row in found["scorers"][0]["ranked"]], found["not_valid"]), ([7], 0))
+
+    def test_notes_a_worker_wrote_over_bring_in_its_new_lines_once(self):
+        """The brief says append. A worker that rewrites the file still has what it added carried, and nothing twice."""
+        old = "".join("old line %03d\n%s" % (number, "\n" if number % 100 == 99 else "") for number in range(700))
+        self.write(self.root, "notes.md", old)
+        self.round({"*": [["rewrite", "# tidied by the worker\n", "seven beats five by two\n\nso start from seven\n"]]})
+        now = self.read(self.root, "notes.md")
+        self.assertTrue(now.startswith(old))
+        added = now[len(old):]
+        self.assertIn("# tidied by the worker", added)
+        self.assertIn("seven beats five by two\n\nso start from seven", added)  # a blank line the worker wrote stays
+        self.assertNotIn("old line", added)
+        self.assertNotIn("\n\n\n", added.strip())
 
     def test_a_file_outside_the_workers_folder_is_never_brought_in(self):
         secret = self.write(self.tmp, "outside/secret.txt", "n 4\n424242\n")
@@ -430,6 +472,33 @@ class StoppedRounds(RoundCase):
         status = self.status("r1w2")
         self.assertEqual((status["attempt"], len(status["salvaged"])), (2, 1))
         self.assertEqual(self.status("r1w1")["attempt"], 1)
+        self.assertEqual([row for row in self.rows(self.root) if row.get("kind") == "empty"], [])
+
+    def test_a_cut_short_worker_whose_tries_were_saved_did_not_come_back_empty(self):
+        touched = os.path.join(self.tmp, "w1.pid")
+        driver = self.start_round({"*": [["try", "n 4\n2\n", "b"], ["touch", touched], ["sleep", 120]]})
+        self.wait_for(touched)
+        driver.send_signal(signal.SIGTERM)
+        driver.communicate(timeout=30)
+        out = self.round({"*": [["say", "nothing new this time"]]}).stdout
+        self.assertIn("r1w1 was cut short earlier: brought in 1 tries it had recorded", out)
+        self.assertIn("round 1 done: 1 workers, 0 brought nothing in", out)
+        self.assertEqual([row["score"] for row in self.tries()], [2])
+        self.assertEqual([row for row in self.rows(self.root) if row.get("kind") == "empty"], [])
+
+    def test_a_worker_cut_short_twice_is_not_empty_while_the_record_holds_its_try(self):
+        """Each run of the round salvages only the attempt before it: the record is what remembers the first."""
+        for attempt, steps in enumerate(([["try", "n 4\n2\n", "b"]], []), 1):
+            touched = os.path.join(self.tmp, "attempt%d.pid" % attempt)
+            driver = self.start_round({"*": steps + [["touch", touched], ["sleep", 120]]})
+            self.wait_for(touched)
+            driver.send_signal(signal.SIGTERM)
+            driver.communicate(timeout=30)
+        out = self.round({"*": [["say", "nothing new this time"]]}).stdout
+        self.assertIn("round 1 done: 1 workers, 0 brought nothing in", out)
+        status = self.status("r1w1")
+        self.assertEqual((status["attempt"], len(status["salvaged"]), status["brought_in"]), (3, 1, []))
+        self.assertEqual([row["score"] for row in self.tries()], [2])
         self.assertEqual([row for row in self.rows(self.root) if row.get("kind") == "empty"], [])
 
     def test_what_a_worker_started_in_another_session_stops_with_it(self):
