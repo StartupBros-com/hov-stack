@@ -39,7 +39,7 @@ local function agent_cmd(_name_prefix, cmd_args)
     'p=${PWD//%/%25}; p=${p// /%20};',
     'printf \'\\033]7;file://%s%s\\033\\\\\' "${HOSTNAME:-localhost}" "$p";',
     'case " ${GOFLAGS:-} " in *" -modcacherw "*) ;; *) export GOFLAGS="${GOFLAGS:+${GOFLAGS} }-modcacherw" ;; esac;',
-    'export DESIGN_RAILS_OPENER="${DESIGN_RAILS_OPENER:-open-deliverable}" CASS_AUTO_REFRESH="${CASS_AUTO_REFRESH:-0}";',
+    'export DESIGN_RAILS_OPENER="${DESIGN_RAILS_OPENER:-open-deliverable}";',
     'exec ' .. table.concat(quoted, ' '),
   }, ' ')
   return { 'bash', '-lc', sh }
@@ -55,7 +55,7 @@ local function default_harness_cmd(mode)
     'p=${PWD//%/%25}; p=${p// /%20};',
     'printf \'\\033]7;file://%s%s\\033\\\\\' "${HOSTNAME:-localhost}" "$p";',
     'case " ${GOFLAGS:-} " in *" -modcacherw "*) ;; *) export GOFLAGS="${GOFLAGS:+${GOFLAGS} }-modcacherw" ;; esac;',
-    'export DESIGN_RAILS_OPENER="${DESIGN_RAILS_OPENER:-open-deliverable}" CASS_AUTO_REFRESH="${CASS_AUTO_REFRESH:-0}";',
+    'export DESIGN_RAILS_OPENER="${DESIGN_RAILS_OPENER:-open-deliverable}";',
     'if [ -z "${HOV_DEFAULT_HARNESS:-}" ]; then _ov=${XDG_CONFIG_HOME:-}; case "$_ov" in /*) ;; *) _ov=$HOME/.config ;; esac; _ov=${HOV_STACK_OVERLAY:-$_ov/hov-stack}; case "$_ov" in /*) [ -f "$_ov/env" ] && { set -a; . "$_ov/env"; set +a; } ;; esac; fi;',
     'h=$(printf "%s" "${HOV_DEFAULT_HARNESS:-claude}" | tr "[:upper:]" "[:lower:]");',
     'case "$h" in',

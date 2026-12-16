@@ -14,11 +14,11 @@
 #                 account-authority review policy changes.
 #
 # WHY THIS ONLY REPORTS, when the operator explicitly asked for auto-update:
-# dcg and cass get real unattended promotion because each has a candidate-first
+# dcg gets real unattended promotion because it has a candidate-first
 # behavioural gate. wacli intentionally gets no unattended promotion and no
 # installer here: a linked-device binary holds messaging-account authority,
 # so every release needs a diff/release-note review and a coordinated service pin.
-# The other five upstream update paths are unsafe to automate in specific, measured
+# The other upstream update paths are unsafe to automate in specific, measured
 # ways (2026-08-07 probe):
 #
 #   wacli New releases report here only; never run a vendor/self updater or move
@@ -50,9 +50,7 @@
 #          trailing step of a full successful scrape, which needs a live share URL,
 #          launches a real headless browser, and can trigger a multi-hundred-MB
 #          Playwright Chromium download.
-#   cass   NO LONGER IN THIS CLASS. It has its own verified promotion lane
-#          (promotion is manual) and is checked against recorded runtime
-#          provenance below, not against a version string — see the pin block.
+#   cass   RETIRED 2026-12-15 (replaced by hov-search): no longer checked.
 #
 # So every check here is EXTERNAL: `<binary> --version` compared against the GitHub
 # releases API. This file never invokes any tool's update or upgrade affordance.
@@ -60,32 +58,6 @@
 set -uo pipefail
 
 FLAGGED=0
-
-# --- cass pin (BOOTSTRAP FALLBACK ONLY) --------------------------------------
-# cass is the one tool where a version-string comparison is actively misleading:
-# a build of upstream main and the tagged release print the SAME string, so
-# `--version` cannot tell them apart and only a hash can. (Reported upstream —
-# embedding the build SHA in --version would retire this whole mechanism.)
-#
-# HISTORY, kept because it is why the promotion lane is shaped the way it is.
-# Through 2026-08-12 the live binary was upstream MAIN at f6c3146b (2026-08-04),
-# built deliberately: the nightly reindex was being SIGTERMed by nohang at
-# 46-78min every run and the watermark froze 07-15..08-04. The fix needed the
-# then-unreleased giant-conversation/large-archive series (fd78c5af, 3d6ad64f,
-# 21f095a3, df31f5a9, f6cd6376). `cass upgrade` installs the newest TAG, so
-# running it would have DOWNGRADED this box and reintroduced that bug, silently.
-#
-# CURRENT STATE (2026-08-13): that main build was retired. The live binary is the
-# official v0.6.24 release, promoted by hand after
-# checksum + read-only smoke gates, and the AUTHORITATIVE record is the runtime
-# provenance manifest at ${XDG_STATE_HOME:-~/.local/state}/cass/provenance.json.
-# The three constants below are now only the bootstrap fallback used when no
-# provenance manifest exists yet — they describe a binary that is no longer
-# installed here. The check below prefers provenance and falls back to these.
-# UPDATE THEM ONLY IF THIS BOX IS EVER RE-SEEDED FROM A HAND-BUILT BINARY.
-CASS_PIN_SHA=866d41a90c33bcc40939d6f8cee7c42bce86c905cbf22ffba38e9944b501b375
-CASS_PIN_COMMIT=f6c3146b
-CASS_PIN_DATE=2026-08-04
 
 # --- helpers -----------------------------------------------------------------
 
@@ -174,7 +146,7 @@ check_gh() {
 
 # --- checks ------------------------------------------------------------------
 
-echo "## upstream tool staleness (report-only — these 5 have no safe unattended promote path)"
+echo "## upstream tool staleness (report-only — these 4 have no safe unattended promote path)"
 
 check_tool wacli openclaw/wacli \
   'review release notes + diff, then update installer URL/hashes, guard target/hash, service path, tests, and runbook together — never auto-promote account authority'
@@ -184,44 +156,6 @@ check_tool ru    Dicklesworthstone/repo_updater \
   'promote by hand: ru self-update — needs a TTY to prompt; it auto-promotes without one'
 check_tool csctf Dicklesworthstone/chat_shared_conversation_to_file \
   'promote by hand: reinstall from the GitHub release'
-
-# cass: provenance-aware pin check. The promotion lane records accepted tagged
-# releases outside this repo, so a successful unattended promotion is current rather
-# than a permanent pin mismatch. The legacy pin remains the bootstrap fallback.
-if command -v cass >/dev/null 2>&1; then
-  cass_path=$(command -v cass)
-  cass_sha=$(sha256sum "$cass_path" 2>/dev/null | cut -d' ' -f1)
-  cass_provenance=${CASS_RELEASE_PROVENANCE:-${XDG_STATE_HOME:-$HOME/.local/state}/cass/provenance.json}
-  if [ -s "$cass_provenance" ] && jq -e . "$cass_provenance" >/dev/null 2>&1; then
-    provenance_sha=$(jq -r '.binary_sha256 // empty' "$cass_provenance")
-    provenance_kind=$(jq -r '.source_kind // "unknown"' "$cass_provenance")
-    provenance_ref=$(jq -r '.source_ref // "unknown"' "$cass_provenance")
-    if [ "$cass_sha" != "$provenance_sha" ]; then
-      echo "WARN cass binary no longer matches recorded provenance ($provenance_kind@$provenance_ref)"
-      FLAGGED=$((FLAGGED + 1))
-    else
-      echo "cass: $provenance_kind@$provenance_ref — current (provenance verified)"
-    fi
-  elif [ "${cass_sha:-}" != "$CASS_PIN_SHA" ]; then
-    echo "WARN cass binary no longer matches the pin (legacy expected $CASS_PIN_COMMIT build)"
-    echo "     A manual cass upgrade would have DOWNGRADED this deliberate main build."
-    echo "     Refusing to infer provenance; review the binary and seed the promotion state."
-    FLAGGED=$((FLAGGED + 1))
-  else
-    cass_latest_date=$(latest_tag_date Dicklesworthstone/coding_agent_session_search)
-    if [ -z "${cass_latest_date:-}" ]; then
-      echo "cass: main@$CASS_PIN_COMMIT ($CASS_PIN_DATE) — latest tag date unknown (offline)"
-    elif [[ "$cass_latest_date" > "$CASS_PIN_DATE" ]]; then
-      echo "WARN cass: a release ($cass_latest_date) is newer than the pinned main build"
-      echo "     promotion is manual: verify the release (checksum + read-only smoke), then install it."
-      FLAGGED=$((FLAGGED + 1))
-    else
-      echo "cass: main@$CASS_PIN_COMMIT ($CASS_PIN_DATE) — ahead of newest tag"
-    fi
-  fi
-else
-  echo "cass: not installed — skipped"
-fi
 
 # gh: the detector for its unattended update path stalling.
 #   defect      — OBSERVED (2026-11-30): a workstation's gh trailed releases for months

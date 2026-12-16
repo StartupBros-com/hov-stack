@@ -894,79 +894,9 @@ _hookreg_note=
 
 echo "== 8b. History-mining and skill-update maintenance =="
 w0=$WARNS
-cass_ok="cass healthy"
-if command -v cass >/dev/null 2>&1; then
-  cass_health=$(timeout 30 cass status --json 2>/dev/null || true)
-  # ROUTINE STALENESS IS NOT A FAULT. cass calls the index stale as soon as one
-  # new session lands after the last lexical checkpoint (reason "database
-  # fingerprint changed ...") or the index passes its 30 min threshold, and the
-  # daily cass-index run is what catches it up, so `.healthy` was false about
-  # 23 h a day and this warn fired on every doctor run (measured 2026-11-20).
-  # Tolerated only when everything else in cass's own healthy AND still holds
-  # (run_status: db present and openable, index present and not empty, no
-  # rebuild, no critical quarantine, no integrity warning): index.status
-  # "stale" already outranks stalled, rebuilding, missing, legacy-engine and
-  # hollow, and the reason list keeps out the four stale reasons that ARE faults
-  # (corrupt manifest, checkpoint for another DB, contract mismatch, incomplete
-  # checkpoint). 48 h covers the longest run seen (7h20m) on a 24 h cycle, and is
-  # the only guard here if the timer stops firing. It cannot see a run that
-  # DEFERS the lexical repair (the 2026-09 rot below): cass resets last_indexed_at
-  # on every run, so that streak is read from index.lexical_repair_deferred,
-  # which cass adds only while it lasts. An unknown reason string from a future
-  # cass warns, the safe direction.
-  cass_routine_stale='
-    .healthy != true and .health_level == "unhealthy"
-    and .index.status == "stale"
-    and (.index.reason == "database fingerprint changed since the last lexical checkpoint"
-         or .index.reason == "lexical index is older than the stale threshold")
-    and (.index.age_seconds // 1e18) < 172800
-    and .index.lexical_repair_deferred == null
-    and .index.exists == true and .index.empty_with_messages != true
-    and .database.exists == true
-    and (.database.opened == true or .database.open_retryable == true)
-    and ((.warnings // []) | length) == 0'
-  if [ -z "$cass_health" ]; then
-    warn "cass status timed out or returned no JSON"
-  elif printf '%s' "$cass_health" | jq -e "$cass_routine_stale" >/dev/null 2>&1; then
-    age_h=$(printf '%s' "$cass_health" | jq -r '(.index.age_seconds / 3600) | floor' 2>/dev/null)
-    cass_ok="cass index ${age_h}h behind new sessions (routine; the daily cass-index run catches it up)"
-  elif ! printf '%s' "$cass_health" | jq -e '.healthy == true' >/dev/null 2>&1; then
-    level=$(printf '%s' "$cass_health" | jq -r '.health_level // "unknown"' 2>/dev/null)
-    istatus=$(printf '%s' "$cass_health" | jq -r '.index.status // "unknown"' 2>/dev/null)
-    ireason=$(printf '%s' "$cass_health" | jq -r '.index.reason // "none given"' 2>/dev/null)
-    age_h=$(printf '%s' "$cass_health" | jq -r 'if .index.age_seconds then (.index.age_seconds / 3600 | floor | tostring) + "h" else "unknown" end' 2>/dev/null)
-    # Backticks stay ESCAPED here. Unescaped inside "..." bash command-substitutes
-    # them, so this advisory RAN `cass status --json` and `cass index --full`
-    # instead of quoting them: a read-only doctor silently launching a 20+ minute
-    # full index rebuild, inline and synchronous, in the one branch that fires when
-    # cass is ALREADY unhealthy. Observed 2026-08-11 — a doctor run wedged for
-    # 23+ minutes on a `cass index --full` child, and the operator's warn text
-    # would have carried those commands' OUTPUT rather than their names.
-    warn "cass index unhealthy (level=$level index=$istatus age=$age_h: $ireason) — inspect \`cass status --json\` and \`systemctl --user status cass-index.service\`; rebuild a damaged index with a detached \`scripts/cass-index-rebuild.sh\`"
-  fi
-  # Independent of .healthy, on purpose. cass's run_status/run_health EXCLUDE
-  # index.partial and index.hollow from their aggregate, so a checkpoint-
-  # incomplete or hollow index reports healthy:true and the branch above never
-  # fires. That is exactly how the lexical index rotted unnoticed 2026-09-07..10:
-  # `cass index` hit the deferred-repair size gate (the DB is ~15x over the 1 GiB
-  # DEFAULT_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES cap), exited 0
-  # with a warning, no unit failed, and search degraded to hangs for three days
-  # before a human noticed. The partial flag was already being READ here at the
-  # line above -- but only to decorate a message inside a branch that cannot run.
-  #
-  # Advisory only: do not repair inline. A prior version of this section ran
-  # `cass index --full` from the doctor and wedged it for 23+ minutes.
-  if [ -n "$cass_health" ] && printf '%s' "$cass_health" \
-       | jq -e '.index.partial == true or .index.hollow == true' >/dev/null 2>&1; then
-    p=$(printf '%s' "$cass_health" | jq -r '.index.partial // false' 2>/dev/null)
-    h=$(printf '%s' "$cass_health" | jq -r '.index.hollow // false' 2>/dev/null)
-    ck=$(printf '%s' "$cass_health" | jq -r '.index.checkpoint.completed // "unknown"' 2>/dev/null)
-    warn "cass lexical index rotting (partial=$p hollow=$h checkpoint.completed=$ck) despite healthy=true — search is silently omitting conversations; repair with a detached \`scripts/cass-index-rebuild.sh\`"
-  fi
-elif command -v hov-search >/dev/null 2>&1; then
-  cass_ok="cass retired (hov-search active)"
-else
-  warn "cass binary missing and hov-search not found; session history search unavailable"
+search_ok="hov-search active"
+if ! command -v hov-search >/dev/null 2>&1; then
+  warn "hov-search not found on PATH; session history search unavailable"
 fi
 # jsm auto-update runs through the tracked wrapper (one `jsm upgrade --list`,
 # then each pending skill by name; jsm's own `auto-update run` deadlocks). The wrapper preserves
@@ -982,7 +912,7 @@ if command -v systemctl >/dev/null 2>&1; then
     *) warn "jsm-auto-update.service last Result='$jsm_result' — inspect journalctl --user -u jsm-auto-update.service" ;;
   esac
 fi
-[ "$WARNS" -eq "$w0" ] && ok "$cass_ok + jsm auto-update timer green"
+[ "$WARNS" -eq "$w0" ] && ok "$search_ok + jsm auto-update timer green"
 
 echo "== 8c. Live hooks/scripts resolve through a default-branch checkout (parked = unmerged code live) =="
 # PR #419 incident (2026-08-21, issue #424): an agent worked directly in the

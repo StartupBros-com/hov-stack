@@ -39,11 +39,11 @@ cat >"$STUBBIN/systemctl" <<'STUB'
 #!/usr/bin/env bash
 exit 0
 STUB
-cat >"$STUBBIN/cass" <<'STUB'
+cat >"$STUBBIN/hov-search" <<'STUB'
 #!/usr/bin/env bash
 exit 0
 STUB
-chmod +x "$STUBBIN/systemctl" "$STUBBIN/cass"
+chmod +x "$STUBBIN/systemctl" "$STUBBIN/hov-search"
 JQ_DIR=$(dirname "$(command -v jq)")
 NODE_DIR=$(dirname "$(command -v node 2>/dev/null || echo /usr/bin/node)")
 TEST_PATH=$STUBBIN:$JQ_DIR:$NODE_DIR:/usr/bin:/bin

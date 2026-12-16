@@ -4,7 +4,6 @@
 - show() skipping pre-window json.loads()
 - index-time echo_blocks / echo_calls (including across incremental passes) with zero archive I/O
 - `sessions` CLI subcommand (filters, titles, redaction, JSON & text)
-- `cass-rerank --backend session-search`
 - Rust + Tantivy drop-in backend (`--backend tantivy`) full parity, exact phrases >4096 tokens,
   wildcards, boolean/aggregate/explain, and cross-format STALE (exit 4) rebuild.
 """
@@ -29,7 +28,6 @@ SCRIPTS = ROOT / "scripts"
 ARCHIVE_PY = SCRIPTS / "session-archive.py"
 SEARCH_PY = SCRIPTS / "session-search.py"
 EVIDENCE_PY = SCRIPTS / "session-search-evidence.py"
-CASS_RERANK = SCRIPTS / "cass-rerank"
 TANTIVY_BIN = SCRIPTS / "session-index-tantivy" / "target" / "release" / "session-index-tantivy"
 
 
@@ -280,38 +278,6 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         data = json.loads(out)
         self.assertEqual([s["session"] for s in data["sessions"]], [U1])
-
-    def test_cass_rerank_session_search_backend(self):
-        self.write_src(
-            f"proj/{U1}.jsonl",
-            claude_msg("supabase rls policy migration fix", ts="2026-12-09T12:00:00Z"),
-        )
-        self.write_src(
-            f"proj/{U2}.jsonl",
-            claude_msg("supabase storage bucket policy", ts="2026-12-09T12:05:00Z"),
-        )
-        self.capture()
-        code, _, err = self.run_cli("index")
-        self.assertEqual(code, 0, err)
-
-        env = {
-            "HOME": str(self.root),
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "SESSION_ARCHIVE_DIR": str(self.store_dir),
-            "SESSION_SEARCH_DIR": str(self.index_dir),
-            "SESSION_SEARCH_SCRIPT": str(SEARCH_PY),
-            "CASS_RERANK_BACKEND": "session-search",
-            # No endpoint -> falls back cleanly to lexical order from session-search.
-        }
-        p = subprocess.run(
-            [sys.executable, str(CASS_RERANK), "supabase policy", "--json", "--limit", "2"],
-            capture_output=True, text=True, env=env,
-        )
-        self.assertEqual(p.returncode, 0, p.stderr)
-        data = json.loads(p.stdout)
-        self.assertEqual(data["rerank_status"], "lexical_fallback")
-        self.assertEqual(len(data["results"]), 2)
-        self.assertTrue(all(r.get("source_path") for r in data["results"]))
 
     @unittest.skipUnless(TANTIVY_BIN.is_file(), "session-index-tantivy release binary not built")
     def test_tantivy_backend_end_to_end_phrases_wildcards_aggregate_and_stale_rebuild(self):
