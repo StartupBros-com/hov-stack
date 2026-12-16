@@ -40,7 +40,7 @@
         "path": "plugins/pro-gate",
         "sha": "232297828387e2b5cca4ded41fc95c785878b26d"
       },
-      "description": "Run a final pull request review using the Pro model selected by your ChatGPT account, with guided runtime setup and no automatic merge.",
+      "description": "Run a final pull request review using your ChatGPT Pro or Gemini Ultra web chat pool, with guided runtime setup and no automatic merge.",
       "metadata": {
         "version": "0.67.0",
         "releaseId": 484038039,
@@ -48,7 +48,7 @@
       },
       "card": {
         "rows": [
-          "\u26a1 **The deepest review, last** \u00b7 your ChatGPT Pro model reads the whole PR before merge",
+          "\u26a1 **The deepest review, last** \u00b7 your ChatGPT Pro or Gemini Ultra (4 Carbon High) model reads the whole PR before merge",
           "\ud83d\udd0d **Finds what earlier tiers missed** \u00b7 logic, security, integrity, race conditions",
           "\ud83d\udee1\ufe0f **You stay in control** \u00b7 findings and a verdict, never an auto-merge"
         ],

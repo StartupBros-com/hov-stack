@@ -1019,6 +1019,7 @@ async function waitForCommitAndResponse(cdp, {
   let recordedUrl = null;
   let settledStableTicks = 0;
   let errorBannerTicks = 0;
+  let lastBringToFrontMs = 0;
 
   while (Date.now() < hardDeadline) {
     const snap = await cdp.evaluate(`(() => {
@@ -1041,6 +1042,7 @@ async function waitForCommitAndResponse(cdp, {
         .join(' | ')
         .slice(0, 600);
       const modeAria = document.querySelector('[data-test-id="bard-mode-menu-button"]')?.getAttribute('aria-label') || '';
+      const hidden = document.visibilityState === 'hidden';
       return {
         href,
         userQueries,
@@ -1054,6 +1056,7 @@ async function waitForCommitAndResponse(cdp, {
         editorLen,
         bannerText,
         modeAria,
+        hidden,
       };
     })()`);
 
@@ -1142,6 +1145,22 @@ async function waitForCommitAndResponse(cdp, {
       }
     } else {
       settledStableTicks = 0;
+      // Under concurrent reviews, another tab can steal foreground focus and throttle
+      // Angular's rAF paint loop after the server finishes streaming (stopBtn disappears
+      // while message-content stays empty). Nudge the tab to front once idle to flush paint.
+      if (
+        committed &&
+        snap.hidden &&
+        !snap.pending &&
+        !snap.stopBtn &&
+        Date.now() - lastBringToFrontMs >= 15_000
+      ) {
+        lastBringToFrontMs = Date.now();
+        console.error(
+          '[gemini-cdp] Background tab stopped generating while hidden; calling Page.bringToFront to flush DOM paint.',
+        );
+        await cdp.send('Page.bringToFront').catch(() => {});
+      }
     }
 
     const now = Date.now();
