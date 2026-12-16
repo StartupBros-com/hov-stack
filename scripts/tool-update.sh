@@ -40,6 +40,10 @@
 #          nightly reindex needs the unreleased large-archive fixes. Installing a tagged
 #          release would DOWNGRADE it. Hash-pinned in tool-staleness.sh instead.
 #
+# pipx-installed tools are upgraded by pipx-update.sh, which this script runs after the
+# table below (its header has the release-age floor and the skip rules). `tool-update.sh pipx`
+# runs only that pass; the TOOL_UPDATE_TABLE test override turns it off.
+#
 # Usage:  tool-update.sh [tool...]      report only (default)
 #         DRY_RUN=0 tool-update.sh      download, verify, install, smoke-check
 #         tool-update.sh --any-installed [tool...]
@@ -55,6 +59,11 @@ BACKUP_DIR=${TOOL_UPDATE_BACKUP_DIR:-$HOME/.local/lib/tool-backups}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 say() { [ -x "$HERE/notify.sh" ] && "$HERE/notify.sh" "$1" "${2:-default}" >/dev/null 2>&1; return 0; }
+
+# Production runs the pipx pass; the test table override does not (it would reach the
+# real host's pipx).
+PIPX_PASS=1
+[ -n "${TOOL_UPDATE_TABLE:-}" ] && PIPX_PASS=0
 
 ANY_INSTALLED=0
 if [ "${1:-}" = --any-installed ]; then ANY_INSTALLED=1; shift; fi
@@ -121,6 +130,7 @@ if [ "$ANY_INSTALLED" = 1 ]; then
     selected "$name" || continue
     [ -n "$(installed_ver "$as")" ] && exit 0
   done <<<"$TOOLS"
+  [ "$PIPX_PASS" = 1 ] && bash "$HERE/pipx-update.sh" --any-installed && exit 0
   exit 1
 fi
 
@@ -277,13 +287,23 @@ done <<<"$TOOLS"
 # rotation is independent of whether any install this run actually succeeded.
 reap_tool_backups "${all_as[@]}"
 
+# pipx tools: independent of the table's result, and its failure counts toward rc.
+pipx_present=0
+if [ "$PIPX_PASS" = 1 ] && selected pipx; then
+  pw=("${want[@]}"); [ "${pw[*]:-}" = pipx ] && pw=()
+  if bash "$HERE/pipx-update.sh" --any-installed; then
+    pipx_present=1
+    bash "$HERE/pipx-update.sh" "${pw[@]}" || rc=1
+  fi
+fi
+
 if [ ${#promoted[@]} -gt 0 ]; then
   say "tools auto-updated: ${promoted[*]}" complete
 fi
 
 # Every tool missing means the environment is wrong, not that the box has no tools.
 # Exiting 0 here is how the first live systemd run looked healthy while doing nothing.
-if [ "$seen" -gt 0 ] && [ "$skipped" -eq "$seen" ]; then
+if [ "$seen" -gt 0 ] && [ "$skipped" -eq "$seen" ] && [ "$pipx_present" = 0 ]; then
   echo "FAIL: none of the $seen tools were found under $BIN_DIR or on PATH."
   echo "      PATH=$PATH"
   echo "      This is an environment fault (systemd units get a minimal PATH), not an"
