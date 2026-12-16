@@ -1423,7 +1423,8 @@ Declare the scorer in %s, one entry per scorer:
             "read": "json", "score": "score", "valid": "valid", "better": "higher",
             "pin": {"instance": "n=64"}, "timeout": 600}}
 run is the command, started in the record's folder without a shell; {candidate} becomes the
-path of the kept copy. read says where the number is: "json" (the key named by score, in the
+path of the kept copy (for a folder candidate, of a copy of it that is deleted after the run, so
+what the scorer writes there is not kept). read says where the number is: "json" (the key named by score, in the
 JSON object the scorer prints), "number" (the last line printed is the number) or "regex"
 (score is a pattern with one group; its last match is the number). better is "higher" or
 "lower". Optional: valid names a key that must be true, pin lists keys that must equal the
@@ -1647,28 +1648,57 @@ def keep_copy(source: str, kept: str, kind: str, try_id: str) -> None:
 
 
 def run_scorer(root: str, spec: dict, kept: str) -> dict:
-    """Run the declared scorer on the kept copy. A scorer's own failure is a result, not an error."""
+    """Run the declared scorer on the kept copy. A scorer's own failure is a result, not an error.
+
+    The scorer writes to files, not pipes, and the wait is for the scorer itself. A process it
+    started in a session of its own outlives it and keeps a pipe open: a reader of that pipe would
+    wait for it, past the time limit and past a scorer that had already answered.
+    """
     argv = [part.replace("{candidate}", kept).replace("{root}", root) for part in spec["run"]]
     limit = spec.get("timeout", 600)
     started = time.monotonic()
-    try:
-        proc = subprocess.Popen(argv, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, start_new_session=True)
-    except OSError as error:
-        return {"exit": None, "seconds": 0.0, "stdout": "", "stderr": "",
-                "failure": "%s: %s" % (NOT_STARTED, error)}
-    failure = None
-    try:
-        out, err = proc.communicate(timeout=limit)
-    except subprocess.TimeoutExpired:
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)  # the scorer and anything it started
+            proc = subprocess.Popen(argv, cwd=root, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                    start_new_session=True)
+        except OSError as error:
+            return {"exit": None, "seconds": 0.0, "stdout": "", "stderr": "",
+                    "failure": "%s: %s" % (NOT_STARTED, error)}
+        failure = None
+        try:
+            proc.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            failure = "%s %s seconds" % (STOPPED, limit)
+        try:  # the scorer, when it ran out of time, and whatever it left running in its process group
+            os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             pass
-        out, err = proc.communicate()
-        failure = "%s %s seconds" % (STOPPED, limit)
-    return {"exit": proc.returncode, "seconds": round(time.monotonic() - started, 3), "failure": failure,
-            "stdout": out.decode("utf-8", "replace"), "stderr": err.decode("utf-8", "replace")}
+        proc.wait()
+        seconds = round(time.monotonic() - started, 3)
+        out.seek(0)
+        err.seek(0)
+        return {"exit": proc.returncode, "seconds": seconds, "failure": failure,
+                "stdout": out.read().decode("utf-8", "replace"), "stderr": err.read().decode("utf-8", "replace")}
+
+
+def run_scorer_on_a_copy(root: str, spec: dict, kept: str) -> dict:
+    """Score a folder candidate on a copy that is thrown away, so the kept copy stays what was submitted.
+
+    A scorer that builds or imports inside its candidate writes files there. Written into the kept
+    copy, they change the content the folder is named after, and the next try of the same candidate
+    (under a second scorer, or after a run that ran out of time) is refused as a changed copy.
+    """
+    scratch = tempfile.mkdtemp(prefix="record-score-")
+    try:
+        copy = os.path.join(scratch, os.path.basename(kept))
+        try:
+            shutil.copytree(kept, copy, symlinks=True)
+        except OSError as error:
+            raise RecordError("%s could not be copied for scoring (%s). Nothing was scored and nothing was "
+                              "written." % (kept, error))
+        return run_scorer(root, spec, copy)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def last_json_object(printed: str):
@@ -1796,7 +1826,8 @@ def submit(root: str, candidate: str, scorer=None, line="main", parent=None, **w
         print("record: %s matches the record's ignore rules, so the kept copy stays on this machine and is "
               "listed under off-git/. Pick another --line name or file ending to have it recorded." % rel,
               file=sys.stderr)
-    ran = run_scorer(root, spec, kept)  # outside the lock: a slow scorer holds up nobody else
+    # Outside the lock: a slow scorer holds up nobody else.
+    ran = run_scorer_on_a_copy(root, spec, kept) if kind == "folder" else run_scorer(root, spec, kept)
     score, exact, valid, reason, printed = judge(spec, ran)
     row = {"id": try_id, "kind": "try", "score": score, "valid": valid, "scorer": scorer_mark,
            "scorer_name": name, "better": spec["better"], "parent": parent, "file": rel}

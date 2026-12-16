@@ -431,11 +431,12 @@ def named_parent(row: dict):
     return parent if isinstance(parent, str) else None
 
 
-def collect(root: str, state: str, folder: str, worker: str, args, ended, who: dict) -> dict:
+def collect(root: str, state: str, folder: str, worker: str, args, ended, who: dict, saved=0) -> dict:
     """Bring what a worker recorded into the real record, which scores it again.
 
     ended is how the worker's run ended; None means an earlier, cut-short attempt is being
-    salvaged, so only its tries are brought in and the run is not yet accounted for.
+    salvaged, so only its tries are brought in and the run is not yet accounted for. saved is
+    how many tries such a salvage already brought in for this worker: it did not come back empty.
     """
     _name, spec = record.load_scorer(root, args.scorer)
     higher = spec["better"] == "higher"
@@ -481,7 +482,7 @@ def collect(root: str, state: str, folder: str, worker: str, args, ended, who: d
              "errors": errors, "notes_chars": 0}
     if ended is None:
         return found
-    if not imported:
+    if not imported and not saved:
         if ended["failure"]:
             reason = ended["failure"]
         elif new:
@@ -501,7 +502,11 @@ def collect(root: str, state: str, folder: str, worker: str, args, ended, who: d
         notes_now = notes_before
     else:
         notes_now = read_text(notes_path)
-    added = (notes_now[len(notes_before):] if notes_now.startswith(notes_before) else notes_now).strip()
+    if notes_now.startswith(notes_before):
+        added = notes_now[len(notes_before):].strip()
+    else:  # written over, not added to: what the worker added is the lines the notes did not hold at the open
+        known = set(notes_before.splitlines())
+        added = "\n".join(line for line in notes_now.splitlines() if line not in known).strip()
     if added:
         heading = "## round %d, worker %s" % (args.round, worker)
         if added.lower().startswith(heading.lower()):  # the worker wrote the same heading itself
@@ -551,7 +556,7 @@ def run_worker(root: str, state: str, scratch: str, worker: str, args, brief: st
         say("%s started (attempt %d) in %s" % (worker, attempt, folder))
         ended = launch(worker, args.launcher, folder, prompt, logs, args.timeout, started)
     who["model"] = answering_model(logs)
-    found = collect(root, state, folder, worker, args, ended, who)
+    found = collect(root, state, folder, worker, args, ended, who, saved=len(salvaged))
     status = {"state": "done", "worker": worker, "attempt": attempt, "workspace": folder, "model": who["model"],
               "salvaged": salvaged, "finished_at": now()}
     status.update(ended)
@@ -643,7 +648,8 @@ def cmd_run(args) -> int:
         if not plan.get("closed_at"):  # a finished round run again keeps the time it closed
             plan["closed_at"] = now()
             write_json(os.path.join(state, "round.json"), plan)
-    empty = sum(1 for status in statuses if status.get("state") == "done" and not status.get("brought_in"))
+    empty = sum(1 for status in statuses if status.get("state") == "done"
+                and not status.get("brought_in") and not status.get("salvaged"))
     say("round %d %s: %d workers, %d brought nothing in%s" % (
         args.round, "done" if not failed else "not finished", len(statuses), empty,
         "; failed: %s (run the same command again to retry them)" % ", ".join(failed) if failed else ""))
@@ -674,7 +680,9 @@ def cmd_status(args) -> int:
             worker, status.get("seconds"), status.get("exit"), " (time limit)" if status.get("timed_out") else "",
             status.get("recorded_by_worker"), len(status.get("brought_in") or []), status.get("best"),
             status.get("model") or "not reported",
-            ", attempt %s" % status["attempt"] if (status.get("attempt") or 1) > 1 else ""))
+            ", attempt %s" % status["attempt"] if (status.get("attempt") or 1) > 1 else "")
+            + (", %d more brought in from an attempt that was cut short" % len(status["salvaged"])
+               if status.get("salvaged") else ""))
     return 0
 
 

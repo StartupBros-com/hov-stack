@@ -9,6 +9,7 @@ machines use two checkouts of one campaign on a local bare remote, as test_recor
 """
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -60,6 +61,27 @@ print(json.dumps({"score": int(open(sys.argv[1]).read())}))
 
 # Prints the candidate's text as its score, every digit of it.
 DIGITS = "import json, sys\nprint(json.dumps({'score': open(sys.argv[1]).read().strip()}))\n"
+
+
+# Starts a process in a session of its own, which outlives the scorer and keeps its output open.
+LEAVES_A_CHILD = r'''
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True)
+open("child.pid", "w").write(str(child.pid))
+near = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])  # in the scorer's process group
+open("near.pid", "w").write(str(near.pid))
+if "hang" in open(sys.argv[1]).read():
+    time.sleep(120)
+print('{"score": 3}')
+'''
+
+# Sums the numbers in a folder candidate and, as a build does, writes a file of its own into it.
+WRITES_INTO_CANDIDATE = r'''
+import json, os, sys
+total = sum(int(open(os.path.join(sys.argv[1], name)).read()) for name in os.listdir(sys.argv[1]))
+open(os.path.join(sys.argv[1], "built.log"), "w").write("0\n")
+print(json.dumps({"score": total}))
+'''
 
 
 class TriesCase(RecordCase):
@@ -215,6 +237,37 @@ class OneTry(TriesCase):
         self.assertIn(": score 6", self.tried(self.plain, "n 4\n6\n").stdout)
         self.assertIn("the scorer exited 3", self.tried(self.plain, "n 4\ncrash\n").stdout)
 
+    def test_a_process_the_scorer_leaves_behind_holds_nothing_up(self):
+        """What a scorer starts in a session of its own outlives it and keeps the scorer's output open."""
+        self.declare(self.plain, source=LEAVES_A_CHILD, valid=None, pin=None, timeout=5)
+        for body, wanted in (("3\n", ": score 3"), ("hang\n", "stopped after 5 seconds")):
+            started = time.monotonic()
+            said = self.tried(self.plain, body).stdout
+            took = time.monotonic() - started
+            self.addCleanup(self.stop, int(self.read(self.plain, "child.pid")))
+            self.assertIn(wanted, said)
+            self.assertLess(took, 30, "the try waited for a process the scorer left behind")
+            self.assertTrue(self.stopped(int(self.read(self.plain, "near.pid"))),
+                            "the try left running what the scorer started in its own process group")
+
+    @staticmethod
+    def stop(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    @staticmethod
+    def stopped(pid, seconds=15):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return True
+            time.sleep(0.1)
+        return False
+
     def test_a_score_for_another_instance_is_recorded_and_never_ranked(self):
         """A size score rises with the instance, so a worker must not be able to win by changing it."""
         self.declare(self.plain)
@@ -354,6 +407,20 @@ class OtherScorers(TriesCase):
         self.tried(self.plain, worse + "0")  # the same number as the first: among equals, the one recorded first
         (group,) = self.ranked(self.plain)["scorers"]
         self.assertEqual([row["score_text"] for row in group["ranked"]], [better, worse, worse + "0"])
+
+    def test_a_scorer_that_writes_into_a_folder_candidate_leaves_the_kept_copy_as_submitted(self):
+        """A scorer that builds or imports inside its candidate writes files there, and the kept copy is named by content."""
+        self.env["TMPDIR"] = self.tmp
+        spec = self.declare(self.plain, source=WRITES_INTO_CANDIDATE, candidate="folder", valid=None, pin=None)
+        self.write(self.plain, "frozen/scorer.json", json.dumps({"one": spec, "two": dict(spec, better="lower")}))
+        folder = os.path.join(self.tmp, "cand")
+        self.write(folder, "a.txt", "4\n")
+        for scorer in ("one", "two"):  # the second run met the first one's leavings and was refused
+            self.assertIn(": score 4", self.record("try", self.plain, folder, "--scorer", scorer).stdout)
+        one, two = self.rows(self.plain)
+        self.assertEqual((one["id"], one["file"]), (two["id"], two["file"]))
+        self.assertEqual(os.listdir(os.path.join(self.plain, one["file"])), ["a.txt"])
+        self.assertEqual([name for name in os.listdir(self.tmp) if name.startswith("record-score-")], [])
 
     def test_a_folder_candidate_is_named_by_its_content_not_by_how_it_was_made(self):
         self.declare(self.plain, source=FOLDER_SCORER, candidate="folder", valid=None, pin=None)
