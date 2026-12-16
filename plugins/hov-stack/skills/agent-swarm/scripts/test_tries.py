@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""End-to-end tests for `record.py try` and `record.py tries`.
+
+Every test runs the real command line against a real scorer process. Most use a plain
+folder (a worker's own copy of a record need not be a git checkout); the ones about two
+machines use two checkouts of one campaign on a local bare remote, as test_record.py does.
+
+  python3 -I -m unittest discover -s <this dir> -p test_tries.py -v
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+import unittest
+
+from test_record import SCRIPT, RecordCase
+
+# The candidate is text: "n <k>" then words. The score is the sum of the integers after the
+# first line, and the instance is n=<k>. A word can make the scorer misbehave on purpose.
+SCORER = r'''
+import json, sys, time
+lines = open(sys.argv[1]).read().split("\n")
+words = " ".join(lines[1:]).split()
+if "nap" in words:
+    time.sleep(0.6)
+if "slow" in words:
+    time.sleep(4)
+if "hang" in words:
+    time.sleep(120)
+if "crash" in words:
+    print("boom", file=sys.stderr)
+    sys.exit(3)
+if "silent" in words:
+    sys.exit(0)
+total = sum(int(w) for w in words if w.lstrip("-").isdigit())
+bad = "bad" in words
+print("scoring", sys.argv[1])
+print(json.dumps({"valid": not bad, "score": None if bad else total, "instance": lines[0].replace(" ", "=")}))
+sys.exit(1 if bad else 0)
+'''
+
+FOLDER_SCORER = r'''
+import json, os, sys
+total = 0
+for base, _dirs, files in os.walk(sys.argv[1]):
+    for name in files:
+        total += int(open(os.path.join(base, name)).read().strip())
+print(json.dumps({"score": total}))
+'''
+
+
+class TriesCase(RecordCase):
+    def setUp(self):
+        super().setUp()
+        self.plain = os.path.join(self.tmp, "plain")
+        os.makedirs(self.plain)
+        self.count = 0
+
+    def declare(self, root, source=SCORER, **changes):
+        """Give root a scorer and its declaration. Returns the declaration."""
+        spec = {"run": [sys.executable, "-I", "frozen/score.py", "{candidate}"], "read": "json", "score": "score",
+                "valid": "valid", "better": "higher", "pin": {"instance": "n=4"}, "timeout": 30}
+        spec.update(changes)
+        spec = {key: value for key, value in spec.items() if value is not None}
+        for rel in ("frozen/score.py", "frozen/scorer.json"):
+            full = os.path.join(root, rel)
+            if os.path.exists(full):
+                os.chmod(full, 0o644)
+        self.write(root, "frozen/score.py", source)
+        self.write(root, "frozen/scorer.json", json.dumps({"main": spec}))
+        return spec
+
+    def cand(self, body, name=None):
+        self.count += 1
+        return self.write(self.tmp, "cands/%s" % (name or "c%d.txt" % self.count), body)
+
+    def rows(self, root):
+        try:
+            body = self.read(root, "tries.jsonl")
+        except FileNotFoundError:
+            return []
+        return [json.loads(line) for line in body.splitlines() if line.strip()]
+
+    def tried(self, root, body, *flags, expect=0, name=None):
+        return self.record("try", root, self.cand(body, name), *flags, expect=expect)
+
+    def ranked(self, root, *flags):
+        return json.loads(self.record("tries", root, "--json", *flags).stdout)
+
+    def start(self, root, body, *flags):
+        return subprocess.Popen([sys.executable, "-I", SCRIPT, "try", root, self.cand(body), *flags], env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+class OneTry(TriesCase):
+    def test_try_scores_stamps_and_keeps_the_candidate(self):
+        self.declare(self.plain)
+        out = self.tried(self.plain, "n 4\n3 4 5\n", "--line", "greedy", "--round", "2", "--worker", "w1",
+                         "--tool", "claude-code", "--model", "m-answered", "--asked", "m-asked").stdout
+        (row,) = self.rows(self.plain)
+        self.assertIn("score 12", out)
+        self.assertEqual((row["kind"], row["score"], row["valid"], row["better"]), ("try", 12, True, "higher"))
+        self.assertEqual((row["line"], row["round"], row["worker"], row["tool"], row["model"], row["asked"]),
+                         ("greedy", 2, "w1", "claude-code", "m-answered", "m-asked"))
+        self.assertIsNone(row["parent"])
+        self.assertEqual(row["out"], {"valid": True, "score": 12, "instance": "n=4"})
+        self.assertEqual(row["file"], "tries/greedy/%s.txt" % row["id"])
+        self.assertEqual(self.read(self.plain, row["file"]), "n 4\n3 4 5\n")
+        for key in ("scorer", "host", "at", "scorer_seconds"):
+            self.assertTrue(row[key] or row[key] == 0, key)
+
+    def test_the_same_candidate_is_recorded_once(self):
+        self.declare(self.plain)
+        self.tried(self.plain, "n 4\n1 2\n")
+        again = self.tried(self.plain, "n 4\n1 2\n", "--line", "other-line").stdout
+        self.assertIn("was already recorded", again)
+        self.assertIn("score 3", again)
+        self.assertEqual(len(self.rows(self.plain)), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.plain, "tries/other-line")))
+
+    def test_an_unknown_parent_is_refused_and_nothing_is_written(self):
+        self.declare(self.plain)
+        proc = self.tried(self.plain, "n 4\n1 2\n", "--parent", "0123456789ab", expect=1)
+        self.assertIn("is not a try", proc.stderr)
+        self.assertEqual(self.rows(self.plain), [])
+        self.assertFalse(os.path.exists(os.path.join(self.plain, "tries")))
+
+    def test_a_known_parent_is_recorded(self):
+        self.declare(self.plain)
+        self.tried(self.plain, "n 4\n1 2\n")
+        first = self.rows(self.plain)[0]["id"]
+        self.tried(self.plain, "n 4\n1 2 3\n", "--parent", first)
+        self.assertEqual(self.rows(self.plain)[1]["parent"], first)
+
+    def test_a_failing_scorer_leaves_no_score_never_a_zero(self):
+        self.declare(self.plain)
+        out = self.tried(self.plain, "n 4\ncrash 9\n").stdout
+        self.assertIn("not valid", out)
+        self.tried(self.plain, "n 4\nsilent 9\n")
+        crashed, silent = self.rows(self.plain)
+        self.assertEqual((crashed["score"], crashed["valid"], crashed["scorer_exit"]), (None, False, 3))
+        self.assertIn("exited 3", crashed["reason"])
+        self.assertIn("boom", crashed["reason"])
+        self.assertEqual((silent["score"], silent["valid"]), (None, False))
+        self.assertIn("printed no score", silent["reason"])
+        self.assertEqual(self.ranked(self.plain)["scorers"], [])
+        self.assertEqual(self.ranked(self.plain)["not_valid"], 2)
+
+    def test_a_candidate_the_scorer_rejects_has_no_score(self):
+        self.declare(self.plain)
+        self.tried(self.plain, "n 4\nbad 50\n")
+        (row,) = self.rows(self.plain)
+        self.assertEqual((row["score"], row["valid"]), (None, False))
+        self.assertIn("not valid", row["reason"])
+
+    def test_a_scorer_out_of_time_is_stopped_and_leaves_no_score(self):
+        self.declare(self.plain, timeout=1)
+        started = time.monotonic()
+        self.tried(self.plain, "n 4\nhang 9\n")
+        self.assertLess(time.monotonic() - started, 30)
+        (row,) = self.rows(self.plain)
+        self.assertEqual((row["score"], row["valid"]), (None, False))
+        self.assertIn("stopped after 1 seconds", row["reason"])
+
+    def test_a_score_for_another_instance_is_recorded_and_never_ranked(self):
+        """A size score rises with the instance, so a worker must not be able to win by changing it."""
+        self.declare(self.plain)
+        self.tried(self.plain, "n 4\n1 2 3\n")
+        self.tried(self.plain, "n 9\n100 200 300\n")
+        honest, inflated = self.rows(self.plain)
+        self.assertEqual((inflated["score"], inflated["valid"]), (None, False))
+        self.assertIn("pinned to 'n=4'", inflated["reason"])
+        self.assertEqual(inflated["out"]["score"], 600)  # what the scorer printed stays readable
+        (group,) = self.ranked(self.plain)["scorers"]
+        self.assertEqual([row["id"] for row in group["ranked"]], [honest["id"]])
+
+    def test_no_declared_scorer_refuses_and_says_how_to_declare_one(self):
+        proc = self.tried(self.plain, "n 4\n1\n", expect=1)
+        self.assertIn("declares no scorer", proc.stderr)
+        self.assertIn('"run"', proc.stderr)
+        self.assertEqual(os.listdir(self.plain), [])
+
+    def test_two_declared_scorers_need_a_name(self):
+        spec = self.declare(self.plain)
+        self.write(self.plain, "frozen/scorer.json", json.dumps({"main": spec, "strict": dict(spec, pin=None)}))
+        proc = self.tried(self.plain, "n 4\n1\n", expect=1)
+        self.assertIn("name one with --scorer", proc.stderr)
+        self.assertEqual(self.rows(self.plain), [])
+        self.tried(self.plain, "n 4\n1\n", "--scorer", "main")
+        self.assertEqual(self.rows(self.plain)[0]["scorer_name"], "main")
+
+    def test_a_declaration_without_a_direction_is_refused(self):
+        self.declare(self.plain, better=None)
+        proc = self.tried(self.plain, "n 4\n1\n", expect=1)
+        self.assertIn('better must be "higher" or "lower"', proc.stderr)
+        self.assertEqual(self.rows(self.plain), [])
+
+    def test_a_changed_scorer_is_another_scorer(self):
+        self.declare(self.plain)
+        self.tried(self.plain, "n 4\n1 2\n")
+        self.declare(self.plain, source=SCORER + "\n# stricter now\n")
+        self.tried(self.plain, "n 4\n1 2\n")
+        old, new = self.rows(self.plain)
+        self.assertEqual(old["id"], new["id"])
+        self.assertNotEqual(old["scorer"], new["scorer"])
+        self.assertEqual(len(self.ranked(self.plain)["scorers"]), 2)
+
+    def test_a_changed_kept_copy_is_refused(self):
+        self.declare(self.plain)
+        self.tried(self.plain, "n 4\n1 2\n")
+        kept = os.path.join(self.plain, self.rows(self.plain)[0]["file"])
+        self.write(self.plain, self.rows(self.plain)[0]["file"], "n 4\n900\n")
+        self.declare(self.plain, source=SCORER + "\n# changed, so the candidate is scored again\n")
+        proc = self.tried(self.plain, "n 4\n1 2\n", expect=1)
+        self.assertIn("no longer holds the candidate", proc.stderr)
+        self.assertEqual(len(self.rows(self.plain)), 1)
+        self.assertTrue(os.path.exists(kept))
+
+    def test_a_run_with_no_candidate_is_recorded(self):
+        self.record("try", self.plain, "--none", "--worker", "w3", "--round", "2", "--note", "timed out after 480 s")
+        (row,) = self.rows(self.plain)
+        self.assertEqual((row["kind"], row["worker"], row["round"], row["reason"]),
+                         ("empty", "w3", 2, "timed out after 480 s"))
+        self.assertEqual(self.ranked(self.plain)["empty"], 1)
+
+    def test_a_line_is_never_joined_to_an_unfinished_one(self):
+        self.declare(self.plain)
+        self.write(self.plain, "tries.jsonl", '{"round": 1, "note": "a worker appended this by hand"}')
+        self.tried(self.plain, "n 4\n1 2\n")
+        self.assertEqual([row.get("kind") for row in self.rows(self.plain)], [None, "try"])
+
+
+class OtherScorers(TriesCase):
+    def test_a_scorer_that_prints_a_bare_number(self):
+        self.declare(self.plain, source="import sys\nprint('checking')\nprint(len(open(sys.argv[1]).read()))\n",
+                     read="number", score=None, valid=None, pin=None, better="lower")
+        self.tried(self.plain, "abcde")
+        self.tried(self.plain, "abc")
+        (group,) = self.ranked(self.plain)["scorers"]
+        self.assertEqual([row["score"] for row in group["ranked"]], [3, 5])  # lower is better
+
+    def test_a_scorer_whose_number_sits_in_text(self):
+        self.declare(self.plain, source="import sys\nprint('ratio = 0.25 (warm-up)')\nprint('final ratio = 1.75, 6/6')\n",
+                     read="regex", score=r"ratio = ([0-9.]+)", valid=None, pin=None)
+        self.tried(self.plain, "anything")
+        self.assertEqual(self.rows(self.plain)[0]["score"], 1.75)
+
+    def test_a_long_decimal_keeps_every_digit_and_ranks_by_them(self):
+        """A float holds about 17 digits; some boards are decided past that."""
+        self.declare(self.plain, source="import json, sys\nprint(json.dumps({'score': open(sys.argv[1]).read().strip()}))\n",
+                     valid=None, pin=None, better="lower")
+        worse, better = "0.12345678901234567000000000000009", "0.12345678901234567000000000000001"
+        self.tried(self.plain, worse)
+        self.tried(self.plain, better)
+        rows = self.rows(self.plain)
+        self.assertEqual([row["score_text"] for row in rows], [worse, better])
+        self.assertEqual(rows[0]["score"], rows[1]["score"])  # as floats they are the same number
+        (group,) = self.ranked(self.plain)["scorers"]
+        self.assertEqual([row["score_text"] for row in group["ranked"]], [better, worse])
+
+    def test_a_folder_candidate_is_named_by_its_content_not_by_how_it_was_made(self):
+        self.declare(self.plain, source=FOLDER_SCORER, candidate="folder", valid=None, pin=None)
+        one, two = os.path.join(self.tmp, "one"), os.path.join(self.tmp, "two")
+        for folder, order in ((one, ("a.txt", "sub/b.txt")), (two, ("sub/b.txt", "a.txt"))):
+            for rel in order:
+                self.write(folder, rel, "4\n" if rel == "a.txt" else "6\n")
+        self.record("try", self.plain, one)
+        self.assertIn("was already recorded", self.record("try", self.plain, two).stdout)
+        (row,) = self.rows(self.plain)
+        self.assertEqual(row["score"], 10)
+        self.assertEqual(self.read(self.plain, row["file"] + "/sub/b.txt"), "6\n")
+        self.write(two, "sub/b.txt", "7\n")
+        self.record("try", self.plain, two)
+        self.assertEqual([row["score"] for row in self.rows(self.plain)], [10, 11])
+        self.assertIn("takes a folder", self.record("try", self.plain, self.cand("4"), expect=1).stderr)
+
+
+class Ranking(TriesCase):
+    def test_tries_ranks_best_first_and_counts_what_it_leaves_out(self):
+        self.declare(self.plain)
+        self.write(self.plain, "tries.jsonl", "\n".join([
+            '{"round": 3, "line": "by-hand", "best_score": 999}',
+            '{"score": 12345}',
+            'not json at all',
+            '{"kind": "try", "score": 777}',  # says try, but carries no id or scorer: not this command's line
+        ]) + "\n")
+        for body, line in (("n 4\n5\n", "a"), ("n 4\n9\n", "b"), ("n 4\n7\n", "a"), ("n 4\nbad\n", "b"), ("n 4\n9 0\n", "c")):
+            self.tried(self.plain, body, "--line", line)
+        self.record("try", self.plain, "--none", "--note", "nothing")
+        found = self.ranked(self.plain)
+        (group,) = found["scorers"]
+        self.assertEqual([(row["score"], row["line"]) for row in group["ranked"]], [(9, "b"), (9, "c"), (7, "a"), (5, "a")])
+        self.assertEqual((found["not_valid"], found["empty"], found["other_lines"]), (1, 1, 3))
+        only_a = self.ranked(self.plain, "--line", "a")["scorers"][0]["ranked"]
+        self.assertEqual([row["score"] for row in only_a], [7, 5])
+        shown = self.record("tries", self.plain, "--top", "2").stdout
+        self.assertIn("higher is better: 4 valid tries", shown)
+        self.assertIn("best of each line:", shown)
+        self.assertIn("not ranked: 1 tries with no valid score, 1 runs that produced no candidate, 3 lines", shown)
+        self.assertEqual(shown.count("tries/"), 3 + 2)  # three lines' bests, then the top two
+
+    def test_a_record_with_no_tries_says_so(self):
+        self.assertIn("no ranked tries", self.record("tries", self.plain).stdout)
+
+
+class ManyWriters(TriesCase):
+    def test_48_writers_at_once_leave_48_whole_lines(self):
+        self.declare(self.plain)
+        procs = [self.start(self.plain, "n 4\n%d 1000\n" % i, "--worker", "w%d" % i) for i in range(48)]
+        for proc in procs:
+            out, err = proc.communicate(timeout=120)
+            self.assertEqual(proc.returncode, 0, err)
+        rows = self.rows(self.plain)
+        self.assertEqual(len(rows), 48)
+        self.assertEqual(len({row["id"] for row in rows}), 48)
+        self.assertEqual(sorted(row["score"] for row in rows), [1000 + i for i in range(48)])
+        for row in rows:  # each stored score is what the scorer says about the kept copy
+            self.assertEqual(sum(int(w) for w in self.read(self.plain, row["file"]).split("\n")[1].split()), row["score"])
+
+    def test_the_same_candidate_from_many_writers_at_once_is_one_line(self):
+        """Scoring runs outside the lock, so every writer scores; only the first to finish writes."""
+        self.declare(self.plain)
+        body = "n 4\nnap 5\n"
+        path = self.cand(body)
+        procs = [subprocess.Popen([sys.executable, "-I", SCRIPT, "try", self.plain, path], env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(8)]
+        outs = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=120)
+            self.assertEqual(proc.returncode, 0, err)
+            outs.append(out)
+        self.assertEqual(len(self.rows(self.plain)), 1)
+        self.assertEqual(sum("was already recorded" in out for out in outs), 7)
+        self.assertEqual(os.listdir(os.path.join(self.plain, "tries/main")), [self.rows(self.plain)[0]["id"] + ".txt"])
+
+    def test_a_slow_scorer_holds_up_no_other_writer(self):
+        self.declare(self.plain)
+        slow = self.start(self.plain, "n 4\nslow 1\n")
+        time.sleep(0.5)
+        started = time.monotonic()
+        self.tried(self.plain, "n 4\n2\n")
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertIsNone(slow.poll(), "the slow scorer should still be running")
+        slow.communicate(timeout=60)
+        self.assertEqual([row["score"] for row in self.rows(self.plain)], [2, 1])
+
+
+class TwoMachines(TriesCase):
+    def test_open_gives_a_record_its_own_try_command(self):
+        self.seed(self.a)
+        self.declare(self.a)
+        self.record("open", self.a, "--repo", self.repo)
+        own = os.path.join(self.a, "record.py")
+        self.record("try", self.a, self.cand("n 4\n8\n"), script=own)
+        self.assertIn("8", self.record("tries", self.a, script=own).stdout)
+
+    def test_two_clones_that_tried_apart_merge_without_conflict(self):
+        self.seed(self.a)
+        self.declare(self.a)
+        self.record("open", self.a, "--repo", self.repo)
+        self.record("sync", self.a, "-m", "scorer declared")
+        self.join_b()
+        shared = "n 4\n10 10\n"
+        for body in ("n 4\n1\n", shared, "n 4\n3\n"):
+            self.tried(self.a, body, "--line", "a-line")
+        for body in ("n 4\n2\n", shared, "n 4\n4\n"):
+            self.tried(self.b, body, "--line", "b-line")
+        self.record("sync", self.a, "-m", "a tried")
+        self.record("sync", self.b, "-m", "b tried")
+        self.record("sync", self.a, "-m", "a again")
+
+        def marks(root):
+            return sorted({(row["id"], row["scorer"]) for row in self.rows(root) if row.get("kind") == "try"})
+
+        self.assertEqual(marks(self.a), marks(self.b))
+        self.assertEqual(len(marks(self.a)), 5)
+        self.assertEqual(self.read(self.a, "tries.jsonl"), self.read(self.b, "tries.jsonl"))
+        for root in (self.a, self.b):
+            (group,) = self.ranked(root)["scorers"]
+            self.assertEqual([row["score"] for row in group["ranked"]], [20, 4, 3, 2, 1])  # the shared try counts once
+            for row in group["ranked"]:
+                self.assertTrue(os.path.exists(os.path.join(root, row["file"])), row["file"])
+        files = self.remote_files()
+        self.assertTrue(all(row["file"] in files for row in self.rows(self.a) if row.get("kind") == "try"))
+
+    def test_a_kept_copy_the_record_ignores_is_called_out(self):
+        self.seed(self.a)
+        self.declare(self.a)
+        self.record("open", self.a, "--repo", self.repo)
+        proc = self.tried(self.a, "n 4\n6\n", "--line", "build")
+        self.assertIn("matches the record's ignore rules", proc.stderr)
+        self.assertEqual(self.rows(self.a)[0]["score"], 6)
+
+
+if __name__ == "__main__":
+    unittest.main()

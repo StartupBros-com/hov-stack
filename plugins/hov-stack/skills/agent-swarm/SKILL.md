@@ -179,3 +179,26 @@ The shape a big campaign skill (refactor, audit, migration, dead-code) routes th
 
 A quick check can stay inline. For broader coverage, split by independent questions or methods.
 Log anything you cap (top-N, no-retry) so a partial search isn't reported as complete.
+
+## Scored work: one way to record a try, and rounds from the shell
+
+When the goal is a number (a benchmark, a record, a contest score), two scripts in `scripts/` beside
+this `SKILL.md` keep every attempt comparable. Both are plain Python 3 standard library and call no
+model API. `python3 <skill-dir>/scripts/record.py --help` and `round.py --help` print the full usage.
+
+- **`record.py`** keeps the work's record (brief, notes, scorer, tries) in a git checkout of its own,
+  on a `campaign/<name>` branch. `record.py try <root> <candidate>` runs the scorer the record
+  declares in `frozen/scorer.json` and appends one line to `tries.jsonl`. The try's id is the hash of
+  the candidate, so the same candidate is recorded once on any machine, and a scorer that fails
+  leaves a line with no score, never a zero. `record.py tries <root>` ranks them, best first.
+  `open`, `sync` and `list` create a record, push it and list the records on a remote. `sync` pushes
+  only to a remote it can confirm is private and holds back files that look like credentials.
+- **`round.py run <root> --round <n> --workers <k> --brief <file> --launcher '<command>'`** starts k
+  fresh agent sessions with any command-line agent tool, each in a folder of its own holding a copy
+  of the record and the best try of every line of attack. When a worker stops, the script submits
+  what it recorded through the real record's `try`, so the record's own scorer scores every line and
+  a worker cannot write a score into it.
+
+Rounds are an option, not a default: in our own two comparisons against starting every worker at
+once, rounds came out ahead on one scored problem and were not clearly better on a second, noisier
+one. A record's pushed files carry the machine's host name and the record's folder path.
