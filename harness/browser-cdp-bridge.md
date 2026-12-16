@@ -106,7 +106,10 @@ Every constant is load-bearing:
   ([[cc-mcp-architecture]]). The CLI is the default agent surface (CLI-over-MCP
   doctrine); reach for the MCP server for long autonomous browse loops in a
   specific repo. `--browserUrl` chosen over playwright-mcp's `--cdp-endpoint`
-  because the URL survives browser restarts.
+  because the URL survives browser restarts. Page ids do not survive server
+  restarts: chrome-devtools-mcp numbers pages afresh in each server process, so a
+  resumed session that reuses an old `pageId` can act on a different tab with no
+  error ([chrome-devtools-mcp discussion 3730](https://github.com/ChromeDevTools/chrome-devtools-mcp/discussions/3730)).
 - Env: `WSL_CDP_PORT` `WSL_CDP_PROXY_PORT` `WSL_CDP_WINUSER` `WSL_CDP_BROWSER`
   `WSL_CDP_USERS_ROOT` (autodetects Windows user + Chrome→Edge→Brave since
   v0.3.1 — Brave demoted because its updater can't swap the shared versioned
