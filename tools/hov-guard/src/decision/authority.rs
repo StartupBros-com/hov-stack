@@ -10,7 +10,9 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod edit;
 mod store;
+pub(super) use edit::run as modify;
 use store::Store;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -354,8 +356,12 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     } else {
         tx.commit()?;
     }
+    write_reply(&reply)
+}
+
+fn write_reply(reply: &Value) -> Result<()> {
     let mut out = io::stdout().lock();
-    crate::emit(&mut out, &reply)?;
+    crate::emit(&mut out, reply)?;
     out.flush()?;
     Ok(())
 }
