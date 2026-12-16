@@ -206,6 +206,26 @@ class OneTry(TriesCase):
         self.assertNotEqual(old["scorer"], new["scorer"])
         self.assertEqual(len(self.ranked(self.plain)["scorers"]), 2)
 
+    def test_what_a_run_leaves_in_frozen_does_not_make_another_scorer(self):
+        """A scorer of two modules writes frozen/__pycache__ on its first run; every try is still one scorer's."""
+        self.declare(self.plain, source="import json, sys\nfrom check import total\n"
+                                        "print(json.dumps({'score': total(sys.argv[1])}))\n",
+                     run=[sys.executable, "frozen/score.py", "{candidate}"], valid=None, pin=None)
+        module = "def total(path):\n    return len(open(path).read())\n"
+        self.write(self.plain, "frozen/check.py", module)
+        self.tried(self.plain, "a")
+        # What Python and a file manager leave there, written by hand as well: this Python may be set to write none.
+        self.write(self.plain, "frozen/__pycache__/check.cpython-399.pyc", "bytes that differ on every machine")
+        self.write(self.plain, "frozen/.DS_Store", "x")
+        self.tried(self.plain, "ab")
+        self.tried(self.plain, "abc")
+        self.assertEqual(len({row["scorer"] for row in self.rows(self.plain)}), 1)
+        (group,) = self.ranked(self.plain)["scorers"]
+        self.assertEqual([row["score"] for row in group["ranked"]], [3, 2, 1])
+        self.write(self.plain, "frozen/check.py", module + "# changed\n")  # a scorer file still counts
+        self.tried(self.plain, "abcd")
+        self.assertEqual(len({row["scorer"] for row in self.rows(self.plain)}), 2)
+
     def test_a_changed_kept_copy_is_refused(self):
         self.declare(self.plain)
         self.tried(self.plain, "n 4\n1 2\n")
@@ -299,6 +319,23 @@ class Ranking(TriesCase):
         self.assertIn("best of each line:", shown)
         self.assertIn("not ranked: 1 tries with no valid score, 1 runs that produced no candidate, 3 lines", shown)
         self.assertEqual(shown.count("tries/"), 3 + 2)  # three lines' bests, then the top two
+
+    def test_a_score_is_not_hidden_by_another_machines_failed_run_of_the_same_try(self):
+        """Two clones tried one candidate; one scorer ran out of time. The merge may put that line first."""
+        self.declare(self.plain)
+        self.tried(self.plain, "n 4\n6\n", "--line", "a")
+        body = "n 4\n1 2\n"
+        self.tried(self.plain, body, "--line", "a")
+        first, scored = self.rows(self.plain)
+        failed = dict(scored, score=None, valid=False, host="slow", reason="the scorer was stopped after 1 seconds")
+        self.write(self.plain, "tries.jsonl", "".join(json.dumps(row) + "\n" for row in (first, failed, scored)))
+        found = self.ranked(self.plain)
+        (group,) = found["scorers"]
+        self.assertEqual([(row["score"], row["host"]) for row in group["ranked"]], [(6, first["host"]), (3, scored["host"])])
+        self.assertEqual(found["not_valid"], 0)
+        again = self.tried(self.plain, body).stdout
+        self.assertIn("was already recorded: score 3", again)
+        self.assertEqual(len(self.rows(self.plain)), 3)
 
     def test_a_record_with_no_tries_says_so(self):
         self.assertIn("no ranked tries", self.record("tries", self.plain).stdout)

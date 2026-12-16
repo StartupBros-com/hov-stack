@@ -15,7 +15,8 @@ it. A worker that brings nothing in still leaves a line saying so.
       Open round n, start k workers at once, wait, and bring their tries and notes into
       <root>. In the launcher, {prompt} is replaced by the worker's whole prompt,
       {prompt_file} by a file holding it and {workspace} by the worker's folder; the
-      command runs in that folder, without a shell. Examples:
+      command runs in that folder, without a shell, so name it as PATH finds it or by
+      its full path: a command that cannot be found opens no round. Examples:
         claude -p {prompt} --output-format json
         codex exec --skip-git-repo-check -C {workspace} -s workspace-write {prompt}
       Name the model in the launcher when the round should run on a particular one.
@@ -33,6 +34,7 @@ To let a round outlive the session that started it, start it detached:
   setsid nohup python3 round.py run ... > round.log 2>&1 &
 The number the shell prints for that is setsid's, not this script's: `round.py status`
 prints the process to signal. Stopping this script stops its workers and what they started.
+Started under nohup it ignores a hangup, as nohup asks: stop it with TERM or INT.
 A round's files are in <root>/rounds/r<n>/. The workers' folders are scratch (under the
 system temp folder unless --scratch names another place) and can be deleted once the round
 is done. Each holds a `scratch/` folder that worker's prompt names as its own, where its
@@ -48,6 +50,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -338,11 +341,9 @@ def stop_tree(pid: int) -> None:
 def launch(worker: str, launcher: str, folder: str, prompt: str, logs: str, timeout: float, started: dict) -> dict:
     """Start the worker's agent and wait for it. Returns how it ended."""
     swap = {"{prompt}": prompt, "{prompt_file}": os.path.join(folder, "PROMPT.md"), "{workspace}": folder}
-    argv = []
-    for part in shlex.split(launcher):
-        for mark, value in swap.items():
-            part = part.replace(mark, value)
-        argv.append(part)
+    # One pass over the launcher's own words: a brief that itself says {workspace} reaches the agent as written.
+    marks = re.compile("|".join(re.escape(mark) for mark in swap))
+    argv = [marks.sub(lambda found: swap[found.group(0)], part) for part in shlex.split(launcher)]
     # A worker runs in a session of its own, so it outlives this script if this script is killed
     # outright. Where coreutils `timeout` exists it gives the worker a deadline of its own.
     if shutil.which("timeout"):
@@ -567,6 +568,30 @@ def stop_everything(signum, _frame):
     os._exit(130)
 
 
+def check_launcher(launcher: str) -> None:
+    """Refuse a launcher no worker could start, before the round opens.
+
+    Started anyway, every worker ends at once with exit 127, each leaves a line saying it
+    recorded nothing, and the round closes as done: its number is spent on a typing mistake.
+    """
+    nothing = "No round was opened and no worker was started."
+    try:
+        command = shlex.split(launcher)
+    except ValueError as error:
+        raise record.RecordError("--launcher cannot be read as a command (%s). %s" % (error, nothing))
+    if not command:
+        raise record.RecordError("--launcher is empty. %s" % nothing)
+    first = command[0]
+    if "{" in first or (os.sep in first and not os.path.isabs(first)):
+        return  # named from the worker's folder, which does not exist yet
+    if shutil.which(first) is None:
+        # A worker looks its command up from its own folder: a PATH entry that is not a full
+        # path may find there what is not found from here, so that case is left to the worker.
+        if any(not os.path.isabs(entry) for entry in os.environ.get("PATH", os.defpath).split(os.pathsep)):
+            return
+        raise record.RecordError("the launcher's command %s was not found, or cannot be run. %s" % (first, nothing))
+
+
 def cmd_run(args) -> int:
     root = os.path.abspath(args.root)
     if not os.path.isdir(root):
@@ -580,6 +605,7 @@ def cmd_run(args) -> int:
     for path in args.brief:
         with open(path, encoding="utf-8") as handle:
             briefs.append(handle.read())
+    check_launcher(args.launcher)
     held = round_lock(root, args.round)
     if held is None:
         raise record.RecordError("another run of round.py holds round %d of %s. Wait for it, or stop it first."
@@ -590,6 +616,8 @@ def cmd_run(args) -> int:
         tempfile.gettempdir(), "campaign-rounds", "%s-%s" % (os.path.basename(root), mark), "r%d" % args.round)
     os.makedirs(scratch, exist_ok=True)
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        if signum == signal.SIGHUP and signal.getsignal(signum) == signal.SIG_IGN:
+            continue  # started under nohup: a hangup stays ignored, as whoever started the round asked
         signal.signal(signum, stop_everything)
     # Worker i gets brief i, going round the list again when there are more workers than briefs.
     workers = [("r%dw%d" % (args.round, index + 1), briefs[index % len(briefs)]) for index in range(args.workers)]

@@ -1426,8 +1426,9 @@ JSON object the scorer prints), "number" (the last line printed is the number) o
 (score is a pattern with one group; its last match is the number). better is "higher" or
 "lower". Optional: valid names a key that must be true, pin lists keys that must equal the
 values given (the instance a score is for), candidate is "file" (the default) or "folder",
-files lists the files that make up this scorer (default: every file under frozen/), ok_exit
-lists the exit statuses that are not a failure (default: 0).
+files lists the files that make up this scorer (default: every file under frozen/ except what
+a run leaves there: __pycache__, .pyc, .DS_Store), ok_exit lists the exit statuses that are
+not a failure (default: 0).
 Tries are ranked within one declared scorer and never across two. A record that covers several
 sizes or cases declares one scorer for each, every one pinned to its own: left unpinned, a
 larger problem's solution outranks a smaller one's and is handed to workers as the best start.""" % SCORER_FILE
@@ -1498,13 +1499,25 @@ def scorer_problems(spec: dict) -> list:
     return found
 
 
+def left_by_a_run(rel: str) -> bool:
+    """A file under frozen/ that running the scorer or opening the folder left there, not a scorer file.
+
+    A scorer of two Python modules writes frozen/__pycache__ on its first run, and those bytes
+    hold the time the source was checked out: counted, the first try would be under one scorer,
+    the rest under another, and every machine under one of its own. The record's own .gitignore
+    keeps these out of git, so a clone starts without them.
+    """
+    parts = rel.split("/")
+    return "__pycache__" in parts or parts[-1] == ".DS_Store" or rel.endswith((".pyc", ".pyo"))
+
+
 def scorer_id(root: str, spec: dict) -> str:
     """Names a scorer by its declaration and the bytes of its files: a changed scorer is another scorer."""
     digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode("utf-8"))
     named = spec.get("files")
     if named is None:
         named = sorted(os.path.relpath(path, root).replace(os.sep, "/") for path in frozen_files(root))
-        named = [rel for rel in named if rel != SCORER_FILE]
+        named = [rel for rel in named if rel != SCORER_FILE and not left_by_a_run(rel)]
     inside = os.path.realpath(root) + os.sep
     for rel in named:
         full = os.path.realpath(os.path.join(root, str(rel)))
@@ -1555,10 +1568,14 @@ def by_try_command(row: dict) -> bool:
 
 
 def recorded(rows: list, try_id: str, scorer: str):
+    """The line that speaks for this try: the one with a score when a merge left several, else the first."""
+    first = None
     for row in rows:
         if by_try_command(row) and row["id"] == try_id and row["scorer"] == scorer:
-            return row
-    return None
+            if exact_score(row) is not None:
+                return row
+            first = first or row
+    return first
 
 
 def append_lock(root: str):
@@ -1807,9 +1824,10 @@ def ranked_tries(rows: list, line=None):
     """What `tries` shows: per scorer, the valid tries best first; and counts of what is left out.
 
     A try is one (id, scorer): two clones that both scored the same candidate keep both lines
-    through a merge, and they count once.
+    through a merge, and they count once. When one clone's scorer ran out of time and the
+    other's gave a score, the score is the try's, whichever line the merge put first.
     """
-    groups, seen = {}, set()
+    groups, speaks = {}, {}
     counts = {"not_valid": 0, "empty": 0, "other_lines": 0}
     for row in rows:
         if row.get("kind") == "empty":
@@ -1819,9 +1837,11 @@ def ranked_tries(rows: list, line=None):
             counts["other_lines"] += 1
             continue
         mark = (row["id"], row["scorer"])
-        if mark in seen or (line is not None and row.get("line") != line):
+        if line is not None and row.get("line") != line:
             continue
-        seen.add(mark)
+        if mark not in speaks or (exact_score(speaks[mark]) is None and exact_score(row) is not None):
+            speaks[mark] = row  # a dict keeps the place of the try's first line
+    for row in speaks.values():
         value = exact_score(row)
         if value is None:
             counts["not_valid"] += 1

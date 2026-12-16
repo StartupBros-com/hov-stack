@@ -79,6 +79,8 @@ for count, step in enumerate(plan.get(me, plan.get("*", []))):
         open(step[1], "w").write(str(child.pid))
     elif kind == "say":
         print(step[1])
+    elif kind == "args":  # what the launcher handed over after the workspace and the plan
+        open(step[1], "w").write("\n".join(sys.argv[3:]))
     elif kind == "exit":
         sys.exit(step[1])
 '''
@@ -100,9 +102,9 @@ class RoundCase(TriesCase):
         self.brief = self.write(self.tmp, "brief-for-workers.md", "Make the sum as large as you can.\n")
         self.scratch = os.path.join(self.tmp, "scratch")
 
-    def argv(self, plan, workers=1, round_no=1, timeout=30, flags=()):
+    def argv(self, plan, workers=1, round_no=1, timeout=30, flags=(), launcher=None):
         self.write(self.tmp, "plan.json", json.dumps(plan))
-        launcher = shlex.join([sys.executable, "-I", self.fake, "{workspace}", self.plan])
+        launcher = launcher or shlex.join([sys.executable, "-I", self.fake, "{workspace}", self.plan])
         return [sys.executable, "-I", ROUND, "run", self.root, "--round", str(round_no), "--workers", str(workers),
                 "--brief", self.brief, "--launcher", launcher, "--timeout", str(timeout), "--scratch", self.scratch,
                 "--tool", "fake-agent", "--asked", "m-asked", *flags]
@@ -274,6 +276,37 @@ class OneRound(RoundCase):
         self.assertIn("declares no scorer", proc.stderr)
         self.assertFalse(os.path.exists(touched))
         self.assertFalse(os.path.exists(os.path.join(self.root, "rounds")))
+
+    def test_a_launcher_no_worker_could_start_opens_no_round(self):
+        """Started anyway, each worker exits 127 at once and the round closes as done with nothing in it."""
+        for launcher, said in (("no-such-agent-tool -p {prompt}", "no-such-agent-tool was not found"),
+                               ("claude -p 'an unfinished quote", "cannot be read as a command"),
+                               ("  ", "--launcher is empty")):
+            proc = self.round({"*": []}, expect=1, launcher=launcher)
+            self.assertIn(said, proc.stderr)
+            self.assertFalse(os.path.exists(os.path.join(self.root, "rounds")), launcher)
+        self.assertEqual(self.rows(self.root), [])
+        self.round({"*": [["try", "n 4\n3\n", "x"]]})  # the round's number was not spent
+        self.assertEqual([row["score"] for row in self.tries()], [3])
+
+    def test_a_command_only_the_workers_folder_could_hold_is_left_to_the_worker(self):
+        """With `.` on PATH a worker may find in its own folder what is not found from here: no refusal up front."""
+        self.env["PATH"] = self.env.get("PATH", os.defpath) + os.pathsep + "."
+        proc = subprocess.run(self.argv({"*": []}, launcher="no-such-agent-tool -p {prompt}"), env=self.env,
+                              capture_output=True, text=True, timeout=180)
+        self.assertNotIn("was not found", proc.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.root, "rounds", "r1")), proc.stderr)
+
+    def test_a_brief_reaches_the_agent_as_written(self):
+        """The launcher's own {workspace} is filled in; the same word inside a brief is the brief's."""
+        self.write(self.tmp, "brief-for-workers.md", "Print f'{workspace}/out' and read {prompt_file}.\n")
+        handed = os.path.join(self.tmp, "handed.txt")
+        launcher = shlex.join([sys.executable, "-I", self.fake, "{workspace}", self.plan, "{prompt}", "in={workspace}"])
+        self.round({"*": [["args", handed]]}, launcher=launcher)
+        prompt, folder = self.read(self.tmp, "handed.txt").rsplit("\nin=", 1)
+        self.assertEqual(folder, self.status("r1w1")["workspace"])
+        self.assertEqual(prompt, self.read(folder, "PROMPT.md"))
+        self.assertTrue(prompt.startswith("Print f'{workspace}/out' and read {prompt_file}."), prompt[:80])
 
 
 class WhatAWorkerStartsFrom(RoundCase):
@@ -462,6 +495,19 @@ class StoppedRounds(RoundCase):
         self.round({"*": [["try", "n 4\n1\n", "x"]]}, workers=2)
         proc = self.round({"*": []}, workers=3, expect=1)
         self.assertIn("was opened with 2 workers, not 3", proc.stderr)
+
+    def test_a_round_started_under_nohup_ignores_a_hangup(self):
+        """nohup asks that a hangup be ignored. A handler of our own for it would stop the round all the same."""
+        touched = os.path.join(self.tmp, "w1.pid")
+        plan = {"*": [["touch", touched], ["sleep", 2], ["try", "n 4\n8\n", "x"]]}
+        driver = subprocess.Popen(["nohup", *self.argv(plan)], env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.wait_for(touched)
+        driver.send_signal(signal.SIGHUP)
+        out, _err = driver.communicate(timeout=60)
+        self.assertEqual(driver.returncode, 0, out)
+        self.assertIn("round 1 done", out)
+        self.assertEqual([row["score"] for row in self.tries()], [8])
 
     def test_a_round_started_detached_finishes_after_its_starter_has_gone(self):
         plan = {"*": [["sleep", 1], ["try", "n 4\n4\n", "x"]]}
