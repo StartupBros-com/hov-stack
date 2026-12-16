@@ -1,4 +1,5 @@
-//! Offline evidence replay. No shell, filesystem or permission-hook interface.
+//! Offline decisions. No permission-hook interface or execution of requested actions.
+mod decision;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,7 +49,14 @@ struct Action {
     payload: String,
 }
 
-impl Action {
+trait Scope: PartialEq {
+    fn validate(&self) -> Check<()>;
+    const ACCEPT_RECEIPTS: bool;
+}
+
+impl Scope for Action {
+    const ACCEPT_RECEIPTS: bool = true;
+
     fn validate(&self) -> Check<()> {
         if [&self.actor, &self.target, &self.version, &self.payload]
             .iter()
@@ -70,9 +78,9 @@ enum Effect {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Event {
+enum Event<A> {
     Confirm {
-        action: Action,
+        action: A,
         until: u64,
     },
     Revoke {
@@ -91,9 +99,9 @@ enum Event {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
+struct Record<A> {
     seq: u64,
-    event: Event,
+    event: Event<A>,
 }
 
 #[derive(Deserialize)]
@@ -106,21 +114,21 @@ enum Policy {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Query {
+struct Query<A> {
     grant: u64,
-    action: Action,
+    action: A,
     now: u64,
     policy: Policy,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Trace {
+struct Trace<A> {
     stream: String,
-    checkpoint: Option<Checkpoint>,
-    events: Vec<Record>,
+    checkpoint: Option<Checkpoint<A>>,
+    events: Vec<Record<A>>,
     through: u64,
-    query: Option<Query>,
+    query: Option<Query<A>>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -132,37 +140,47 @@ enum Status {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Grant {
+struct Grant<A> {
     id: u64,
-    action: Action,
+    action: A,
     until: u64,
     status: Status,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Checkpoint {
+struct Checkpoint<A> {
     stream: String,
     through: u64,
-    open: Vec<Grant>,
+    open: Vec<Grant<A>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    PolicyUnknown,
+    NoOpenGrant,
+    UnresolvedAttempt,
+    Expired,
+    ScopeChanged,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Finding {
     Matched(u64),
-    Withheld(&'static str),
+    Withheld(Reason),
     Blocked,
 }
 
-struct LiveState {
+struct LiveState<A> {
     stream: String,
     through: u64,
-    open: BTreeMap<u64, Grant>,
+    open: BTreeMap<u64, Grant<A>>,
 }
 
-impl LiveState {
-    fn from_checkpoint(cp: Checkpoint, stream: &str) -> Check<Self> {
+impl<A: Scope> LiveState<A> {
+    fn from_checkpoint(cp: Checkpoint<A>, stream: &str) -> Check<Self> {
         cp.validate(stream)?;
         let open = cp.open.into_iter().map(|g| (g.id, g)).collect();
         Ok(Self {
@@ -172,7 +190,7 @@ impl LiveState {
         })
     }
 
-    fn into_checkpoint(self) -> Checkpoint {
+    fn into_checkpoint(self) -> Checkpoint<A> {
         Checkpoint {
             stream: self.stream,
             through: self.through,
@@ -180,7 +198,7 @@ impl LiveState {
         }
     }
 
-    fn apply(&mut self, Record { seq, event }: Record) -> Check<()> {
+    fn apply(&mut self, Record { seq, event }: Record<A>) -> Check<()> {
         if self.through.checked_add(1) != Some(seq) {
             return Err("non-contiguous history");
         }
@@ -241,29 +259,29 @@ impl LiveState {
         Ok(())
     }
 
-    fn inspect(&self, q: Query) -> Check<Finding> {
+    fn inspect(&self, q: &Query<A>) -> Check<Finding> {
         match q.policy {
             Policy::Blocked => return Ok(Finding::Blocked),
-            Policy::Unknown => return Ok(Finding::Withheld("policy_unknown")),
+            Policy::Unknown => return Ok(Finding::Withheld(Reason::PolicyUnknown)),
             Policy::Clear => {}
         }
         q.action.validate()?;
         let Some(g) = self.open.get(&q.grant) else {
-            return Ok(Finding::Withheld("no_open_grant"));
+            return Ok(Finding::Withheld(Reason::NoOpenGrant));
         };
         Ok(if g.status != Status::Ready {
-            Finding::Withheld("unresolved_attempt")
+            Finding::Withheld(Reason::UnresolvedAttempt)
         } else if q.now >= g.until {
-            Finding::Withheld("expired")
+            Finding::Withheld(Reason::Expired)
         } else if q.action != g.action {
-            Finding::Withheld("scope_changed")
+            Finding::Withheld(Reason::ScopeChanged)
         } else {
             Finding::Matched(g.id)
         })
     }
 }
 
-impl Checkpoint {
+impl<A: Scope> Checkpoint<A> {
     fn validate(&self, stream: &str) -> Check<()> {
         if stream.trim().is_empty() || stream != self.stream {
             return Err("wrong or empty stream");
@@ -286,43 +304,76 @@ impl Checkpoint {
     }
 }
 
+impl<A: Scope> Trace<A> {
+    fn replay(self) -> Check<(LiveState<A>, Option<Query<A>>)> {
+        let cp = self.checkpoint.unwrap_or_else(|| Checkpoint {
+            stream: self.stream.clone(),
+            through: 0,
+            open: Vec::new(),
+        });
+        let mut state = LiveState::from_checkpoint(cp, &self.stream)?;
+        for record in self.events {
+            if !A::ACCEPT_RECEIPTS && matches!(record.event, Event::Receipt { .. }) {
+                return Err("publication receipts require observation");
+            }
+            state.apply(record)?;
+        }
+        if state.through != self.through {
+            return Err("missing or excess events");
+        }
+        Ok((state, self.query))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Mode {
     Replay,
     Checkpoint,
+    BatchCheckpoint,
 }
 
 fn evaluate_into<W: Write>(line: &str, mode: Mode, out: &mut W) -> Check<()> {
-    let trace: Trace = serde_json::from_str(line).map_err(|_| "invalid trace format")?;
-    let cp = trace.checkpoint.unwrap_or_else(|| Checkpoint {
-        stream: trace.stream.clone(),
-        through: 0,
-        open: Vec::new(),
-    });
-    let mut state = LiveState::from_checkpoint(cp, &trace.stream)?;
-    for record in trace.events {
-        state.apply(record)?;
+    if matches!(mode, Mode::BatchCheckpoint) {
+        let trace: Trace<decision::Publication> = parse(line)?;
+        decision::validate_stream(&trace.stream)?;
+        let (state, query) = trace.replay()?;
+        if query.is_some() {
+            return Err("omit query for checkpoint");
+        }
+        return emit(out, &state.into_checkpoint());
     }
-    if state.through != trace.through {
-        return Err("missing or excess events");
+    let trace: Trace<Action> = parse(line)?;
+    let (state, query) = trace.replay()?;
+    match (mode, query) {
+        (Mode::Checkpoint, None) => emit(out, &state.into_checkpoint()),
+        (Mode::Replay, Some(query)) => emit(out, &state.inspect(&query)?),
+        _ => Err("provide a query only for replay"),
     }
-    match (mode, trace.query) {
-        (Mode::Checkpoint, None) => serde_json::to_writer(&mut *out, &state.into_checkpoint()),
-        (Mode::Replay, Some(query)) => serde_json::to_writer(&mut *out, &state.inspect(query)?),
-        _ => return Err("provide a query only for replay"),
-    }
-    .map_err(|_| "cannot encode result")?;
+}
+
+fn parse<T: de::DeserializeOwned>(line: &str) -> Check<T> {
+    serde_json::from_str(line).map_err(|_| "invalid trace format")
+}
+
+fn emit(out: &mut impl Write, result: &impl Serialize) -> Check<()> {
+    serde_json::to_writer(&mut *out, result).map_err(|_| "cannot encode result")?;
     out.write_all(b"\n").map_err(|_| "cannot write result")
 }
 
 fn run() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
-    let mode = match (args.next().as_deref(), args.next()) {
-        (Some("checkpoint"), None) => Mode::Checkpoint,
-        (Some("replay"), None) => Mode::Replay,
-        _ => return Err("usage: hov-guard checkpoint|replay < traces.jsonl".into()),
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mode = match args.as_slice() {
+        [cmd] if cmd == "checkpoint" => Mode::Checkpoint,
+        [cmd, flag] if cmd == "checkpoint" && flag == "--batch" => Mode::BatchCheckpoint,
+        [cmd] if cmd == "replay" => Mode::Replay,
+        _ => return decision::run(&args),
     };
     let mut out = BufWriter::new(io::stdout().lock());
+    read_lines(|line| evaluate_into(line, mode, &mut out))?;
+    out.flush().map_err(|_| "cannot flush results".into())
+}
+
+fn read_lines(mut visit: impl FnMut(&str) -> Check<()>) -> Result<usize, String> {
     let mut stdin = io::stdin().lock();
     let mut line = String::new();
     let mut count = 0;
@@ -337,12 +388,12 @@ fn run() -> Result<(), String> {
         count += 1;
         let trimmed = line.strip_suffix('\n').unwrap_or(&line);
         let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
-        evaluate_into(trimmed, mode, &mut out).map_err(|e| format!("line {count}: {e}"))?;
+        visit(trimmed).map_err(|e| format!("line {count}: {e}"))?;
     }
     if count == 0 {
         return Err("expected at least one trace".into());
     }
-    out.flush().map_err(|_| "cannot flush results".into())
+    Ok(count)
 }
 
 fn main() -> ExitCode {

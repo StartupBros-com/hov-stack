@@ -1,6 +1,36 @@
-# hov-guard: offline experiments
+# hov-guard: offline decisions and experiments
 
-None of these experiments installs a hook, grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories.
+Nothing here installs a hook, grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories.
+
+## Check a proposed batch publication (v1, Linux)
+
+The first integrated operation is **exclusive creation of `result`** in the current directory. Rust replays scoped confirmations, observes the workspace and destination, and can ask the existing Go reader to verify a pending publication. It never launches the producer. An `allow` is an offline recommendation, **not** a reservation or permission to execute. Never wire the exit code into an allow rule.
+
+Build from the repository root and run the cross-binary tests:
+
+```sh
+cargo build --release --locked --manifest-path tools/hov-guard/Cargo.toml
+go -C tools/hov-guard/batch build -o ../target/batch-trial .
+python3 -IB -m unittest discover -s tools/hov-guard/batch -p test_decision.py -v
+```
+
+Use absolute paths to the resulting `target/release/hov-guard` and `target/batch-trial` binaries from a trusted, quiescent, disposable workspace. `hov-guard doctor` reports the workspace identity and whether `result` is occupied. This example for `hov-guard explain` intentionally names a different workspace. Supply the observed `workspace` in **both** actions when constructing a fresh test confirmation and use a unique 32-lowercase-hex stream per history.
+
+```json
+{"version":1,"publication":{"stream":"0123456789abcdef0123456789abcdef","through":1,"events":[{"seq":1,"event":{"confirm":{"action":{"workspace":{"device":0,"inode":1},"count":2,"mode":"ok","writer":1},"until":20}}}],"query":{"grant":1,"now":10,"policy":"clear","action":{"workspace":{"device":0,"inode":1},"count":2,"mode":"ok","writer":1}}}}
+```
+
+- `check` reads one object per line; `explain` adds a human explanation. Invalid input stops the batch. Discard partial output. The `publication` value follows the [trace format](#trace-format) with a different action: writer 1–8, count 1–20, mode `ok` or `large`, and parent directory device and inode. No file replacements, general shell commands or infrastructure effects are in scope.
+- `compare` also requires `"baseline":"allow"` or `"baseline":"deny"` alongside `version`. It compares supplied labels, never runs another guard. `agrees` is null for nonbinary decisions. `bench` reports record count, allow count and elapsed microseconds including input and observers but excluding startup. `doctor` checks for an observer file, not its authenticity or behavior.
+- All five commands accept `--observer /absolute/path/to/batch-trial`. This is an **executable selected by the trusted operator**, never by a trace. Only a matching pending attempt needs it. The checker calls `observe` with canonical arguments and an empty environment. Omission, launch failure or unrecognized output cannot establish success. Use the supplied local reader only; it has no external watchdog.
+
+For a ready grant, `allow` requires clear policy, an exact unexpired match, the same workspace and both names absent. A conflicting result suggests `constrain` (keep a separate candidate); an absent or expired grant needs `review`. Missing policy or workspace evidence is `unknown`. Policy blocks and scope changes `deny`. A claim without a result requires `reconcile`; a claim plus a result denies a fresh attempt without attributing ownership.
+
+`attempt` for a ready grant means the **next** sequence, not a reserved ID. Record `begin` there before simulating the publication. Recompute if another event intervenes. `operation_id` is the first 32 hex digits of SHA-256 over the ASCII fields `batch-v1 STREAM DEVICE INODE GRANT ATTEMPT COUNT MODE WRITER` separated by single spaces, no newline, canonical decimal numbers. The [publisher](#restart-after-a-lost-reply) uses this ID. `checkpoint --batch` reads the inner trace without a query. Caller-supplied receipt events are rejected in both batch modes.
+
+For a pending grant, never infer no effect or recommend retry. A verified original produces `deny / already_published` for the repeat, even if the grant has since expired. Its `settled` checkpoint is the computed next history with a single applied receipt at `through + 1`; only that grant is retired. Use the returned `through` and checkpoint together for subsequent replay. Unverified attempts stay unresolved (`reconcile`), including copied results. No checkpoint is persisted automatically.
+
+**Trust boundary:** the caller supplies a complete, current history, authentic grants and checkpoints, policy, clock and a trusted observer. Writer numbers identify fixture inputs, not authenticated users. Directory identities can be reused. Observation is not atomic with a later write; rollback, concurrent tampering and loss of the private claim directory are outside this model. Never merge competing checkpoint branches or interpret an old recommendation as current.
 
 ## Can a test finish without write access to its neighbors? (Linux)
 
@@ -131,7 +161,7 @@ Run the comparison, not the fixture binary by itself. The binary creates a priva
 
 Each timing includes command construction, a fresh `dcg test --dialect posix`, startup, execution and verification. `run-median` starts after the policy check. Runs are interleaved in seeded order; p95 is nearest rank. Fixture setup, compilation, checking and writing the prepared script's source, and teardown are excluded. The script invocation is itself checked. The compact loop probes are **only** submitted to `dcg test`; no denied recipe is executed. These are local command checks, not hook or agent-interruption measurements.
 
-The unit of publication is one name on a trusted private filesystem. This does not atomically update unrelated paths, handle untrusted producers or same-user stage tampering, or ensure persistence across power loss. Receipts are observations, not authentication or replay grants. No receipt enters the Rust replay tool.
+The unit of publication is one name on a trusted private filesystem. This does not atomically update unrelated paths, handle untrusted producers or same-user stage tampering, or ensure persistence across power loss. Receipts are observations, not authentication or replay grants. The integrated checker uses the separate identity-aware `observe` result, never a producer's stdout, to settle a pending publication.
 
 ### Restart after a lost reply
 
