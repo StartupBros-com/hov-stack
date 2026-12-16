@@ -5,9 +5,9 @@ Each worker is a fresh agent session started by a command you pass, so any agent
 be a worker. Each gets a folder of its own holding a copy of the record: the brief, the
 scorer, the notes, the tries so far, and the kept copies of the best try of every line of
 attack. It records candidates there with the record's own `record.py try`. When it stops,
-this script submits what it recorded to the real record through the same `try`, so the real
-record's scorer scored every line the real record holds: a worker cannot write a score into
-it. A worker that brings nothing in still leaves a line saying so.
+this script submits what it recorded with the round's scorer to the real record through the
+same `try`, so the real record's scorer scored every line the real record holds: a worker
+cannot write a score into it. A worker that brings nothing in still leaves a line saying so.
 
   round.py run <root> --round <n> --workers <k> --brief <file> [--brief <file> ...]
       --launcher '<command>' [--timeout <seconds>] [--lines <n>] [--top <n>] [--keep <n>] [--scorer <name>]
@@ -23,9 +23,16 @@ it. A worker that brings nothing in still leaves a line saying so.
       Give --brief once and every worker gets the same assignment. Give it several
       times and the briefs are handed out in turn, so each worker can have a line of
       attack of its own.
+      --lines <n> hands each worker the best try of only the n best lines of attack,
+      for a record with more lines than a worker can use; the script says how many
+      lines it left out. --top adds the best tries overall, and --keep is how many of
+      a worker's tries are brought in, its best first.
       Run the same command again to finish a round that was stopped: a worker that
       finished is not run again, one still running is waited for, and one that was cut
-      short is run again after what it had recorded is brought in.
+      short, or could not be started, is run again after the tries and notes it had
+      recorded are brought in. A worker that ended while its tries could not be
+      brought in (the record's lock held by a long sync) is left unfinished, and the
+      same command brings them in without running it again.
   round.py status <root> --round <n>
       Print what each worker of round n did.
 
@@ -34,17 +41,22 @@ To let a round outlive the session that started it, start it detached:
   setsid nohup python3 round.py run ... > round.log 2>&1 &
 The number the shell prints for that is setsid's, not this script's: `round.py status`
 prints the process to signal. Stopping this script stops its workers and what they started.
+It does not yet stop the record's scorer when that is scoring a worker's try for this script
+at that moment: look for it and stop it by hand.
 Started under nohup it ignores a hangup, as nohup asks: stop it with TERM or INT.
 A round's files are in <root>/rounds/r<n>/. The workers' folders are scratch (under the
 system temp folder unless --scratch names another place) and can be deleted once the round
 is done. Each holds a `scratch/` folder that worker's prompt names as its own, where its
-code and logs are. Exit status: 0 the round is done, 1 usage error, a worker that failed or another
-run holding this round, 130 stopped by a signal.
+code and logs are. One run works on a round at a time: the lock is kept with the record, so a
+second run is refused whatever path or temp folder it was given. Exit status: 0 the round is
+done, 1 usage error, a worker that failed or could not be started, or another run holding this
+round, 130 stopped by a signal.
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -82,6 +94,8 @@ record; nobody else writes to it.
   It runs the scorer in `frozen/` and prints the score. Pass `--parent` with the id of the
   try you built on. Only candidates recorded this way count, and each is scored again
   when it is brought into the real record, so a number written by hand counts for nothing.
+  A candidate that is a folder holds its own files: one with a link that leads outside
+  the folder is not brought in.
 - Leave `frozen/` and `tries.jsonl` as they are: `record.py try` writes every result.
 - Keep every other file you make (code, logs, intermediate output) in
   `{scratch}`
@@ -104,7 +118,9 @@ def load_record():
 
 record = load_record()
 live = {}  # worker -> the process group it runs in, for the signal handler
-live_lock = threading.Lock()
+# Held by the stop handler too, and a second signal enters that handler again in the thread that holds it.
+live_lock = threading.RLock()
+stopping = False  # set by the stop handler before it kills anything
 
 
 def say(message: str) -> None:
@@ -167,39 +183,72 @@ def process_mark(pid):
     return said.stdout.strip() or None
 
 
-def round_lock(root: str, round_no: int):
-    """One run at a time for one round. Returns the held lock, or None when another run holds it."""
+def scratch_home(root: str) -> str:
+    """Where a record's workers get their folders unless --scratch names a place.
+
+    Named after the record's path as it was typed, as earlier versions named it: a round begun
+    by one of them finds its workers' folders again. The round's lock is not kept here.
+    """
     mark = hashlib.sha256(root.encode("utf-8", "surrogateescape")).hexdigest()[:8]
-    folder = os.path.join(tempfile.gettempdir(), "campaign-rounds", "%s-%s" % (os.path.basename(root), mark))
-    os.makedirs(folder, exist_ok=True)
-    handle = open(os.path.join(folder, "r%d.lock" % round_no), "a+")  # never emptied by a run that is refused
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        handle.close()
-        return None
-    handle.seek(0)
-    handle.truncate()
-    handle.write("%d\n" % os.getpid())  # `status` reads it: the process to signal to stop this run
-    handle.flush()
-    return handle
+    return os.path.join(tempfile.gettempdir(), "campaign-rounds", "%s-%s" % (os.path.basename(root), mark))
+
+
+def round_lock_paths(root: str, round_no: int) -> list:
+    """Where one round's lock is kept: with the record, so that every run of the round meets it.
+
+    Two runs need not share a temp folder, and a path typed through a link is another path:
+    a lock placed by either let a second run in. A git record keeps the lock in its git
+    folder, where its own lock is. A plain folder keeps it in its rounds folder, which a round
+    writes to anyway. A plain folder can be made a git record while a round runs in it, so a
+    git record is held to the plain folder's lock as well when one is there.
+    """
+    real = os.path.realpath(root)
+    plain = os.path.join(real, "rounds", ".r%d.lock" % round_no)
+    if record.is_record_top(real):
+        return [os.path.join(record.git_dir(real), "campaign-round-r%d.lock" % round_no), plain]
+    return [plain]
+
+
+def round_lock(root: str, round_no: int):
+    """One run at a time for one round. Returns the held locks, or None when another run holds the round."""
+    own, *others = round_lock_paths(root, round_no)
+    os.makedirs(os.path.dirname(own), exist_ok=True)
+    held = []
+    for path in [own] + [other for other in others if os.path.exists(other)]:
+        handle = open(path, "a+")  # never emptied by a run that is refused
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            for earlier in held:
+                earlier.close()
+            return None
+        held.append(handle)
+    for handle in held:
+        handle.seek(0)
+        handle.truncate()
+        handle.write("%d\n" % os.getpid())  # `status` reads it: the process to signal to stop this run
+        handle.flush()
+    return held
 
 
 def round_holder(root: str, round_no: int):
     """The process id of the run holding this round, or None when no run does."""
-    mark = hashlib.sha256(root.encode("utf-8", "surrogateescape")).hexdigest()[:8]
-    path = os.path.join(tempfile.gettempdir(), "campaign-rounds", "%s-%s" % (os.path.basename(root), mark),
-                        "r%d.lock" % round_no)
     try:
-        handle = open(path, "r+")
+        paths = round_lock_paths(root, round_no)
     except OSError:
-        return None
-    with handle:
+        return None  # git is not to be found, so nothing here says where a git record's lock is
+    for path in paths:
         try:
-            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            handle = open(path, "r+")
         except OSError:
-            said = handle.read().strip()
-            return int(said) if said.isdigit() else 0
+            continue
+        with handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                said = handle.read().strip()
+                return int(said) if said.isdigit() else 0
     return None
 
 
@@ -224,27 +273,58 @@ def open_round(root: str, args) -> str:
     return state
 
 
-def starting_points(root: str, state: str, scorer: str, lines: int, top: int) -> list:
-    """The tries a worker is handed copies of: the best of each line, then the best overall."""
+def starting_points(root: str, state: str, scorer: str, lines, top: int):
+    """The tries a worker is handed copies of, and how many lines of attack the record holds.
+
+    The best of each line, then the best overall. lines caps the first at that many of the
+    best lines; None hands over every line.
+    """
     _name, spec = record.load_scorer(root, scorer)
     mark = record.scorer_id(root, spec)
     groups, _counts = record.ranked_tries(record.read_tries(state, "tries-at-open.jsonl"))
-    chosen, seen = [], set()
+    chosen, seen, held = [], set(), 0
     for group in groups:
         if group["scorer"] != mark:
             continue  # scored by a scorer that has since changed
-        for row in record.best_of_each_line(group["ranked"])[:lines] + group["ranked"][:top]:
+        of_each_line = record.best_of_each_line(group["ranked"])
+        held += len(of_each_line)
+        for row in of_each_line[:lines] + group["ranked"][:top]:
             if row["id"] not in seen:
                 seen.add(row["id"])
                 chosen.append(row)
-    return chosen
+    return chosen, held
 
 
-def build_workspace(root: str, state: str, folder: str, prompt: str, starts: list) -> None:
+def scorer_file_for_worker(root: str, folder: str, rel: str) -> None:
+    """Give a worker's folder one of the scorer's files as a file of its own, at the path the record has it.
+
+    The copy of frozen/ keeps links as links, and a link that led out of frozen/ leads nowhere
+    from the copy. A file the declaration names may be kept anywhere in the record. Without
+    either, the worker's own `try` refuses every candidate.
+    """
+    clean = os.path.normpath(rel)
+    source = os.path.realpath(os.path.join(root, clean))
+    if os.path.isabs(clean) or clean.split(os.sep)[0] == os.pardir or not os.path.isfile(source):
+        return  # the worker's `try` says what is wrong with it, as the record's own does
+    home = os.path.realpath(os.path.dirname(os.path.join(folder, clean)))
+    if not (home + os.sep).startswith(os.path.realpath(folder) + os.sep):
+        return  # a linked folder that leads out of the worker's own
+    target = os.path.join(home, os.path.basename(clean))
+    if os.path.islink(target):
+        os.unlink(target)
+    elif os.path.lexists(target):
+        return
+    os.makedirs(home, exist_ok=True)
+    shutil.copy2(source, target)
+
+
+def build_workspace(root: str, state: str, folder: str, prompt: str, starts: list, spec: dict) -> None:
     """A worker's own copy of the record, as it stood when the round opened."""
     remove_tree(folder)
     os.makedirs(folder)
     shutil.copytree(os.path.join(root, "frozen"), os.path.join(folder, "frozen"), symlinks=True)
+    for rel in record.scorer_files(root) if spec.get("files") is None else spec["files"]:
+        scorer_file_for_worker(root, folder, str(rel))
     shutil.copyfile(os.path.join(HERE, "record.py"), os.path.join(folder, "record.py"))
     for name in ("BOARD.md", "brief.md"):
         if os.path.isfile(os.path.join(root, name)):
@@ -260,7 +340,7 @@ def build_workspace(root: str, state: str, folder: str, prompt: str, starts: lis
         if os.path.isdir(source):
             shutil.copytree(source, target, symlinks=True)
         else:
-            shutil.copyfile(source, target)
+            shutil.copy2(source, target)  # with its mode: a candidate that is a program stays one
     with open(os.path.join(folder, "PROMPT.md"), "w", encoding="utf-8") as handle:
         handle.write(prompt)
 
@@ -354,7 +434,12 @@ def launch(worker: str, launcher: str, folder: str, prompt: str, logs: str, time
             proc = subprocess.Popen(argv, cwd=folder, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                     start_new_session=True)
         except OSError as error:
-            return {"exit": None, "timed_out": False, "seconds": 0.0, "failure": "could not start: %s" % error}
+            # No worker ran, so the round is not done with this one: the same command tries it again.
+            hint = ""
+            if error.errno == errno.E2BIG:
+                hint = (" The prompt is too long to pass as one argument: name {prompt_file} in the launcher "
+                        "where {prompt} is, and have the agent read that file.")
+            raise record.RecordError("the worker could not be started (%s).%s" % (error, hint))
         with live_lock:
             live[worker] = proc.pid
         started.update(pid=proc.pid, pid_mark=process_mark(proc.pid), deadline=time.time() + timeout + GRACE + 15)
@@ -431,78 +516,26 @@ def named_parent(row: dict):
     return parent if isinstance(parent, str) else None
 
 
-def collect(root: str, state: str, folder: str, worker: str, args, ended, who: dict) -> dict:
-    """Bring what a worker recorded into the real record, which scores it again.
+def link_out_of(folder: str):
+    """The first link in a folder that leads outside it, by its path under the folder. None when every link stays in."""
+    for base, dirs, files in os.walk(folder):
+        for name in sorted(dirs + files):
+            full = os.path.join(base, name)
+            if os.path.islink(full) and not record.link_stays_inside(folder, full):
+                return os.path.relpath(full, folder)
+    return None
 
-    ended is how the worker's run ended; None means an earlier, cut-short attempt is being
-    salvaged, so only its tries are brought in and the run is not yet accounted for.
+
+def bring_notes(root: str, state: str, folder: str, worker: str, round_no: int, errors: list) -> int:
+    """Append what a worker added to its notes to the record's. Returns how many characters the worker added.
+
+    Called again for the same folder it writes nothing more and returns the same count: an attempt
+    that was cut short is brought in by every later run until the worker has started again.
     """
-    _name, spec = record.load_scorer(root, args.scorer)
-    higher = spec["better"] == "higher"
-    at_open = [row for row in record.read_tries(state, "tries-at-open.jsonl") if record.by_try_command(row)]
-    # A try the record's scorer never answered on (it ran out of time or could not start) is still open:
-    # a worker that scores it brings it in. Its unanswered line, which the worker's copy starts with, is not news.
-    seen = {row["id"] for row in at_open if not record.never_judged(row)}
-    unanswered = {row["id"] for row in at_open} - seen
-    theirs = record.read_tries(folder)
-    by_id = {row["id"]: row for row in theirs if record.by_try_command(row)}
-    new = [row for row in theirs if record.by_try_command(row) and row["id"] not in seen
-           and not (row["id"] in unanswered and record.never_judged(row))]
-    # The worker's best few by its own scoring. A forged score only picks a candidate; it does not score it.
-    claimed = [(record.exact_score(row), order, row) for order, row in enumerate(new)]
-    claimed = [item for item in claimed if item[0] is not None]
-    # Best first, the earlier of two equals first: the list is in that order and the sort keeps it.
-    # Never sort on the negative: negating a decimal rounds it to 28 digits.
-    claimed.sort(key=lambda item: item[0], reverse=higher)
-    chosen = sorted(claimed[:args.keep], key=lambda item: item[1])  # parents before the tries built on them
-    inside = placed(folder, "tries") + os.sep
-    imported, errors, best = [], [], None
-    for _value, _order, row in chosen:
-        source = os.path.realpath(os.path.join(folder, str(row.get("file"))))
-        if not source.startswith(inside):
-            errors.append("%s: its file is outside the worker's tries folder, so it was left out" % row.get("id"))
-            continue
-        in_record = {held["id"] for held in record.read_tries(root) if record.by_try_command(held)}
-        parent, hops = named_parent(row), 0
-        while parent is not None and parent not in in_record and hops < 1000:  # nearest ancestor the record holds
-            parent, hops = named_parent(by_id.get(parent) or {}), hops + 1
-        try:
-            line, _wrote = record.submit(root, source, scorer=args.scorer, line=str(row.get("line") or "main"),
-                                         parent=parent if parent in in_record else None, round_no=args.round,
-                                         worker=worker, **who)
-        except (record.RecordError, OSError) as error:
-            errors.append("%s: %s" % (row.get("id"), str(error)[:300]))
-            continue
-        imported.append(line["id"])
-        value = record.exact_score(line)
-        if value is not None and (best is None or (value > best[0] if higher else value < best[0])):
-            best = (value, line.get("score_text") or line["score"])
-    found = {"recorded_by_worker": len(new), "brought_in": imported, "best": best[1] if best else None,
-             "errors": errors, "notes_chars": 0}
-    if ended is None:
-        return found
-    # What an attempt that was cut short had recorded is brought in before the worker starts again,
-    # in this run of the round or an earlier one. The record holds it: the worker did not come back empty.
-    found["salvaged"] = [row["id"] for row in record.read_tries(root)
-                         if record.by_try_command(row) and row.get("round") == args.round
-                         and row.get("worker") == worker and row["id"] not in imported]
-    if not imported and not found["salvaged"]:
-        if ended["failure"]:
-            reason = ended["failure"]
-        elif new:
-            reason = "recorded %d tries, none of them valid" % len(new)
-        elif ended["timed_out"]:
-            reason = "stopped at the time limit without recording a try"
-        elif ended["exit"]:
-            reason = "exited %s without recording a try" % ended["exit"]
-        else:
-            reason = "finished without recording a try"
-        record.record_empty(root, reason, round_no=args.round, worker=worker, **who)
-        found["empty_reason"] = reason
     notes_before = read_text(os.path.join(state, "notes-at-open.md"))
     notes_path = os.path.join(folder, "notes.md")
     if os.path.lexists(notes_path) and os.path.realpath(notes_path) != placed(folder, "notes.md"):
-        found["errors"].append("notes.md leads outside the worker's folder, so it was left out")
+        errors.append("notes.md leads outside the worker's folder, so it was left out")
         notes_now = notes_before
     else:
         notes_now = read_text(notes_path)
@@ -512,18 +545,169 @@ def collect(root: str, state: str, folder: str, worker: str, args, ended, who: d
         known = set(notes_before.splitlines())
         fresh = [line for line in notes_now.splitlines() if not line.strip() or line not in known]
         added = re.sub(r"\n{3,}", "\n\n", "\n".join(fresh)).strip()  # blank lines stay, one at a time
-    if added:
-        heading = "## round %d, worker %s" % (args.round, worker)
-        if added.lower().startswith(heading.lower()):  # the worker wrote the same heading itself
-            added = added[len(heading):].strip()
-        held = record.append_lock(root)
-        try:
+    if not added:
+        return 0
+    heading = "## round %d, worker %s" % (round_no, worker)
+    if added.lower().startswith(heading.lower()):  # the worker wrote the same heading itself
+        added = added[len(heading):].strip()
+    block = "%s\n\n%s\n" % (heading, added[:NOTES_KEEP])
+    held = record.append_lock(root)
+    try:
+        # Already there only as a whole block: a shorter note is found inside a longer one that begins alike.
+        notes, at, there = read_text(os.path.join(root, "notes.md")), -1, False
+        while not there:
+            at = notes.find(block, at + 1)
+            if at < 0:
+                break
+            after = at + len(block)
+            there = (at == 0 or notes[at - 1] == "\n") and (after == len(notes) or notes[after] == "\n")
+        if not there:
             with open(os.path.join(root, "notes.md"), "a", encoding="utf-8") as handle:
-                handle.write("\n\n%s\n\n%s\n" % (heading, added[:NOTES_KEEP]))
-        finally:
-            held.close()
-        found["notes_chars"] = len(added)
+                handle.write("\n\n" + block)
+    finally:
+        held.close()
+    return len(added)
+
+
+def collect(root: str, state: str, folder: str, worker: str, args, ended, who: dict) -> dict:
+    """Bring what a worker recorded into the real record, which scores it again.
+
+    ended is how the worker's run ended; None means an earlier, cut-short attempt is being
+    salvaged: its tries and notes are brought in and the run is not yet accounted for.
+    """
+    name, spec = record.load_scorer(root, args.scorer)
+    higher = spec["better"] == "higher"
+    try:
+        mark = record.scorer_id(root, spec)
+    except record.RecordError:
+        mark = None  # a scorer file has gone: each try below is refused by the record, which says why
+    other_scorers = set()  # declared names that score differently: two names declared alike are one scorer
+    for other in set(read_json(os.path.join(root, record.SCORER_FILE)) or {}) - {name}:
+        try:
+            same = mark is not None and record.scorer_id(root, record.load_scorer(root, other)[1]) == mark
+        except record.RecordError:
+            same = False
+        if not same:
+            other_scorers.add(other)
+
+    def as_written(row):
+        return json.dumps(row, sort_keys=True)
+
+    # The record as the round opened. A worker's copy starts with these lines, so they are not the worker's.
+    at_open = [row for row in record.read_tries(state, "tries-at-open.jsonl") if record.by_try_command(row)]
+    started_with = {as_written(row) for row in at_open}
+    # What the record already holds is a candidate under a scorer, so only the round's scorer counts here.
+    # A try it never answered on (it ran out of time or could not start) is still open: a worker that
+    # scores it brings it in.
+    under_this = [row for row in at_open if row["scorer"] == mark]
+    seen = {row["id"] for row in under_this if not record.never_judged(row)}
+    unanswered = {row["id"] for row in under_this} - seen
+    theirs = [row for row in record.read_tries(folder) if record.by_try_command(row)]
+    by_id = {row["id"]: row for row in theirs}
+    own = [row for row in theirs if as_written(row) not in started_with]
+    # A try scored with another of the record's scorers is left out. Its score says nothing about which of
+    # the worker's tries is best here, and the candidate was not made for the scorer the round would file
+    # it under. The worker wrote its lines, so the name can hold anything: only a declared name counts.
+
+    def scored_elsewhere(row):
+        return isinstance(row.get("scorer_name"), str) and row["scorer_name"] in other_scorers
+
+    elsewhere = {(row["id"], row["scorer_name"]) for row in own if scored_elsewhere(row)}
+    new = [row for row in own if not scored_elsewhere(row) and row["id"] not in seen
+           and not (row["id"] in unanswered and record.never_judged(row))]
+    # The worker's best few by its own scoring. A forged score only picks a candidate; it does not score it.
+    claimed = [(record.exact_score(row), order, row) for order, row in enumerate(new)]
+    claimed = [item for item in claimed if item[0] is not None]
+    # Best first, the earlier of two equals first: the list is in that order and the sort keeps it.
+    # Never sort on the negative: negating a decimal rounds it to 28 digits.
+    claimed.sort(key=lambda item: item[0], reverse=higher)
+    chosen = sorted(claimed[:args.keep], key=lambda item: item[1])  # parents before the tries built on them
+    inside = placed(folder, "tries") + os.sep
+    imported, errors, best, hold = [], [], None, None
+    # A folder candidate is brought in from a copy kept beside the worker's folder. A stop ends the run
+    # without tidying up, so a copy an earlier run left there is cleared before another is made.
+    beside, ours = os.path.dirname(os.path.abspath(folder)), "bring-in-%s-" % worker
+    try:
+        for stale in os.listdir(beside):
+            if stale.startswith(ours):
+                shutil.rmtree(os.path.join(beside, stale), ignore_errors=True)
+        for count, (_value, _order, row) in enumerate(chosen):
+            source = os.path.realpath(os.path.join(folder, str(row.get("file"))))
+            if not source.startswith(inside):
+                errors.append("%s: its file is outside the worker's tries folder, so it was left out" % row.get("id"))
+                continue
+            in_record = {held["id"] for held in record.read_tries(root) if record.by_try_command(held)}
+            parent, hops = named_parent(row), 0
+            while parent is not None and parent not in in_record and hops < 1000:  # nearest ancestor the record holds
+                parent, hops = named_parent(by_id.get(parent) or {}), hops + 1
+            try:
+                if os.path.isdir(source):
+                    # Looked at in a copy of this script's own, so what is checked is what is submitted.
+                    # The record keeps a folder's links as links: one that leads out of the folder would
+                    # have the record's scorer read a file the worker never handed in and the record never kept.
+                    hold = hold or tempfile.mkdtemp(prefix=ours, dir=beside)
+                    copy = os.path.join(hold, "%d" % count, os.path.basename(source))
+                    shutil.copytree(source, copy, symlinks=True)
+                    leak = link_out_of(copy)
+                    if leak is not None:
+                        errors.append("%s: it holds a link that leads outside it (%s), so it was left out"
+                                      % (row.get("id"), leak))
+                        continue
+                    source = copy
+                line, _wrote = record.submit(root, source, scorer=args.scorer, line=str(row.get("line") or "main"),
+                                             parent=parent if parent in in_record else None, round_no=args.round,
+                                             worker=worker, **who)
+            except record.LockHeld:
+                raise  # nothing is wrong with the try: the worker is left unfinished and the same command brings it in
+            except (record.RecordError, OSError) as error:
+                errors.append("%s: %s" % (row.get("id"), str(error)[:300]))
+                continue
+            imported.append(line["id"])
+            value = record.exact_score(line)
+            if value is not None and (best is None or (value > best[0] if higher else value < best[0])):
+                best = (value, line.get("score_text") or line["score"])
+    finally:
+        if hold:
+            shutil.rmtree(hold, ignore_errors=True)
+    found = {"recorded_by_worker": len(new), "brought_in": imported, "best": best[1] if best else None,
+             "errors": errors, "other_scorer": len(elsewhere), "notes_chars": 0}
+    if ended is not None:
+        # What an attempt that was cut short had recorded is brought in before the worker starts again,
+        # in this run of the round or an earlier one. The record holds it: the worker did not come back empty.
+        found["salvaged"] = [row["id"] for row in record.read_tries(root)
+                             if record.by_try_command(row) and row.get("round") == args.round
+                             and row.get("worker") == worker and row["id"] not in imported]
+        if not imported and not found["salvaged"]:
+            if ended["failure"]:
+                reason = ended["failure"]
+            elif new:
+                reason = "recorded %d tries, none of them valid" % len(new)
+            elif elsewhere:
+                reason = ("recorded %d tries with another scorer than the round's (%s), so none was brought in"
+                          % (len(elsewhere), name))
+            elif ended["timed_out"]:
+                reason = "stopped at the time limit without recording a try"
+            elif ended["exit"]:
+                reason = "exited %s without recording a try" % ended["exit"]
+            else:
+                reason = "finished without recording a try"
+            said = [row for row in record.read_tries(root) if row.get("kind") == "empty"
+                    and row.get("round") == args.round and row.get("worker") == worker]
+            if not said:  # a run that got this far and no further has already written the line
+                record.record_empty(root, reason, round_no=args.round, worker=worker, **who)
+            found["empty_reason"] = said[0].get("reason") if said else reason
+    found["notes_chars"] = bring_notes(root, state, folder, worker, args.round, found["errors"])
     return found
+
+
+def stand_still_when_stopping() -> None:
+    """A stop kills every worker, says so and ends the run. A worker's end in between is the stop's doing.
+
+    Nothing is written about that end and nothing of the worker's is brought in: the next run
+    finds a worker that was cut short, and runs it again.
+    """
+    while stopping:
+        time.sleep(60)
 
 
 def run_worker(root: str, state: str, scratch: str, worker: str, args, brief: str, scorer_flag: str) -> dict:
@@ -536,10 +720,20 @@ def run_worker(root: str, state: str, scratch: str, worker: str, args, brief: st
     who = {"tool": args.tool, "model": None, "asked": args.asked}
     prior = read_json(os.path.join(logs, "started.json")) or {}
     attempt, salvaged, ended = prior.get("attempt") or 0, [], None
+    # How an attempt ended is written down before its tries are brought in. Bringing them in can fail
+    # (the record's lock held by a long sync, a full disk) and the worker has still had its run.
+    ended_path = os.path.join(logs, "ended.json")
+    before = read_json(ended_path) or {}
     if prior and still_running(prior):
         say("%s is still running from an earlier run: waiting for it" % worker)
         folder = prior["workspace"]
         ended = wait_for_earlier(worker, prior)
+        stand_still_when_stopping()
+        write_json(ended_path, {"attempt": attempt, "ended": ended})
+    elif (prior and before.get("attempt") == attempt and isinstance(before.get("ended"), dict)
+          and os.path.isdir(str(prior.get("workspace")))):
+        say("%s had ended before an earlier run could bring in what it recorded: not run again" % worker)
+        folder, ended = prior["workspace"], before["ended"]
     else:
         if prior and os.path.isdir(str(prior.get("workspace"))):
             # Cut short with a run of this script, or with the machine. What it scored is not thrown away.
@@ -553,13 +747,15 @@ def run_worker(root: str, state: str, scratch: str, worker: str, args, brief: st
                                                         scratch=own)
         with open(os.path.join(logs, "prompt.md"), "w", encoding="utf-8") as handle:
             handle.write(prompt)
-        starts = starting_points(root, state, args.scorer, args.lines, args.top)
-        build_workspace(root, state, folder, prompt, starts)
+        starts, _lines_held = starting_points(root, state, args.scorer, args.lines, args.top)
+        build_workspace(root, state, folder, prompt, starts, record.load_scorer(root, args.scorer)[1])
         started = {"attempt": attempt, "workspace": folder, "scratch": own, "at": now(),
                    "starts": [row["id"] for row in starts]}
         write_json(os.path.join(logs, "started.json"), started)
         say("%s started (attempt %d) in %s" % (worker, attempt, folder))
         ended = launch(worker, args.launcher, folder, prompt, logs, args.timeout, started)
+        stand_still_when_stopping()
+        write_json(ended_path, {"attempt": attempt, "ended": ended})
     who["model"] = answering_model(logs)
     found = collect(root, state, folder, worker, args, ended, who)
     status = {"state": "done", "worker": worker, "attempt": attempt, "workspace": folder, "model": who["model"],
@@ -567,9 +763,10 @@ def run_worker(root: str, state: str, scratch: str, worker: str, args, brief: st
     status.update(ended)
     status.update(found)
     write_json(os.path.join(logs, "status.json"), status)
-    say("%s done in %ss: recorded %d, brought in %d, best %s%s" % (
+    say("%s done in %ss: recorded %d, brought in %d, best %s%s%s" % (
         worker, ended["seconds"], found["recorded_by_worker"], len(found["brought_in"]), found["best"],
-        ", stopped at the time limit" if ended["timed_out"] else ""))
+        ", stopped at the time limit" if ended["timed_out"] else "",
+        ", %d more it scored with another scorer were left out" % found["other_scorer"] if found["other_scorer"] else ""))
     return status
 
 
@@ -583,12 +780,17 @@ def guarded(root: str, state: str, scratch: str, worker: str, args, brief: str, 
 
 
 def stop_everything(signum, _frame):
-    with live_lock:
-        groups = list(live.values())
-    for pid in groups:
-        signal_tree(pid, descendants(pid), signal.SIGKILL)
-    say("stopped by signal %d; run the same command again to finish the round" % signum)
-    os._exit(130)
+    """Kill every worker and end the run. A second signal lands here again, while the first is still at work."""
+    global stopping
+    stopping = True
+    try:
+        with live_lock:
+            groups = list(live.values())
+        for pid in groups:
+            signal_tree(pid, descendants(pid), signal.SIGKILL)
+        say("stopped by signal %d; run the same command again to finish the round" % signum)
+    finally:
+        os._exit(130)  # whatever went wrong above (a terminal that refuses the line), the run ends here
 
 
 def check_launcher(launcher: str) -> None:
@@ -621,6 +823,11 @@ def cmd_run(args) -> int:
         raise record.RecordError("%s is not a folder" % root)
     if args.workers < 1 or args.timeout <= 0:
         raise record.RecordError("--workers must be at least 1 and --timeout above 0")
+    if args.lines is not None and args.lines < 0:
+        raise record.RecordError("--lines must be 0 or more. No round was opened and no worker was started.")
+    for flag, count in (("--top", args.top), ("--keep", args.keep)):
+        if count < 0:  # a negative count would drop tries from the wrong end of the list
+            raise record.RecordError("%s must be 0 or more. No round was opened and no worker was started." % flag)
     args.scorer, _spec = record.load_scorer(root, args.scorer)  # refuses here, before any worker starts
     several = len(read_json(os.path.join(root, record.SCORER_FILE)) or {}) > 1
     scorer_flag = " --scorer %s" % args.scorer if several else ""
@@ -634,10 +841,15 @@ def cmd_run(args) -> int:
         raise record.RecordError("another run of round.py holds round %d of %s. Wait for it, or stop it first."
                                  % (args.round, root))
     state = open_round(root, args)
-    mark = hashlib.sha256(root.encode("utf-8", "surrogateescape")).hexdigest()[:8]
-    scratch = os.path.abspath(args.scratch) if args.scratch else os.path.join(
-        tempfile.gettempdir(), "campaign-rounds", "%s-%s" % (os.path.basename(root), mark), "r%d" % args.round)
+    scratch = os.path.abspath(args.scratch) if args.scratch else os.path.join(scratch_home(root), "r%d" % args.round)
     os.makedirs(scratch, exist_ok=True)
+    try:
+        _starts, lines_held = starting_points(root, state, args.scorer, args.lines, args.top)
+    except (record.RecordError, OSError):
+        lines_held = 0  # a scorer file has gone, say: each worker meets it, fails with the reason and can be retried
+    if args.lines is not None and lines_held > args.lines:
+        say("--lines %d: each worker is handed the best try of %d of the %d lines of attack; the rest are in "
+            "its list of tries without their files" % (args.lines, args.lines, lines_held))
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         if signum == signal.SIGHUP and signal.getsignal(signum) == signal.SIG_IGN:
             continue  # started under nohup: a hangup stays ignored, as whoever started the round asked
@@ -645,8 +857,14 @@ def cmd_run(args) -> int:
     # Worker i gets brief i, going round the list again when there are more workers than briefs.
     workers = [("r%dw%d" % (args.round, index + 1), briefs[index % len(briefs)]) for index in range(args.workers)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        statuses = list(pool.map(lambda job: guarded(root, state, scratch, job[0], args, job[1], scorer_flag),
-                                 workers))
+        jobs = [pool.submit(guarded, root, state, scratch, worker, args, brief, scorer_flag)
+                for worker, brief in workers]
+        # Python runs a signal's handler in this thread, the next time it is awake. The kernel may hand a
+        # stop signal to a worker's thread instead (it does when two arrive together), and a wait with no
+        # end would then sleep through it until a worker finished. So this thread wakes to look.
+        while concurrent.futures.wait(jobs, timeout=0.5).not_done:
+            pass
+        statuses = [job.result() for job in jobs]
     failed = [status["worker"] for status in statuses if status.get("state") != "done"]
     if not failed:
         plan = read_json(os.path.join(state, "round.json")) or {}
@@ -658,7 +876,8 @@ def cmd_run(args) -> int:
     say("round %d %s: %d workers, %d brought nothing in%s" % (
         args.round, "done" if not failed else "not finished", len(statuses), empty,
         "; failed: %s (run the same command again to retry them)" % ", ".join(failed) if failed else ""))
-    held.close()
+    for handle in held:
+        handle.close()
     return 0 if not failed else 1
 
 
@@ -678,6 +897,10 @@ def cmd_status(args) -> int:
         status = read_json(os.path.join(state, worker, "status.json"))
         if not status:
             started = read_json(os.path.join(state, worker, "started.json"))
+            ended = read_json(os.path.join(state, worker, "ended.json")) or {}
+            if started and not still_running(started) and ended.get("attempt") == started.get("attempt"):
+                print("  %s: ended, and what it recorded is not brought in yet: the same run command does that" % worker)
+                continue
             print("  %s: %s" % (worker, ("running" if still_running(started) else "started, not finished")
                                 if started else "not started"))
             continue
@@ -704,7 +927,9 @@ def main(argv=None) -> int:
                             "assignment to hand them out in turn")
     p_run.add_argument("--launcher", required=True, help="command that starts one worker; see the top of this file")
     p_run.add_argument("--timeout", type=float, default=900, help="seconds a worker may run (default 900)")
-    p_run.add_argument("--lines", type=int, default=12, help="lines of attack whose best try each worker is given")
+    p_run.add_argument("--lines", type=int, default=None,
+                       help="hand each worker the best try of only this many lines of attack, the best lines first "
+                            "(default: every line)")
     p_run.add_argument("--top", type=int, default=3, help="best tries overall each worker is also given")
     p_run.add_argument("--keep", type=int, default=5, help="tries brought in from each worker, its best first")
     p_run.add_argument("--scorer", help="which declared scorer the round uses, when the record declares several")
