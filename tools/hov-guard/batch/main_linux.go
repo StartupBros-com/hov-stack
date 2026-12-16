@@ -1,5 +1,6 @@
 // Offline fixture only. The benchmark owns a fresh working directory, including
-// any abandoned stages. Neither commands nor output paths come from callers.
+// any abandoned stages. Only trusted CLI arguments select the authority and
+// its databases; requests never select commands or output paths.
 package main
 
 import (
@@ -17,7 +18,8 @@ func run(args []string) error {
 		return runRestart(args)
 	}
 	var op *operation
-	if len(args) > 0 && (args[0] == "attempt" || args[0] == "observe") {
+	prepared := len(args) > 0 && args[0] == "prepared"
+	if len(args) > 0 && (args[0] == "attempt" || args[0] == "observe" || args[0] == "guarded" || prepared) {
 		var err error
 		op, err = parseOperation(args)
 		if err != nil {
@@ -59,9 +61,11 @@ func run(args []string) error {
 		if args[0] != strconv.Itoa(count) || args[2] != strconv.Itoa(writer) {
 			return fmt.Errorf("expected canonical count and writer")
 		}
-		if op.observe {
+		if prepared || op.observe {
 			status := "unknown"
-			if op.matches(count, size) {
+			if prepared && op.prepared(count, size) {
+				status = "prepared"
+			} else if !prepared && op.matches(count, size) {
 				status = "applied"
 			}
 			_, err := fmt.Println(status)

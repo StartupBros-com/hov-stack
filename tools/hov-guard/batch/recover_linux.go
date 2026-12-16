@@ -16,6 +16,7 @@ import (
 type operation struct {
 	claim, spec, pause string
 	observe            bool
+	guard              *authority
 }
 
 func validID(id string) bool {
@@ -23,8 +24,12 @@ func validID(id string) bool {
 }
 
 func parseOperation(args []string) (*operation, error) {
-	if len(args) != 5 && !(len(args) == 6 && args[0] == "attempt") {
-		return nil, fmt.Errorf("expected attempt|observe ID COUNT MODE WRITER [pause]")
+	if len(args) > 0 && args[0] == "guarded" {
+		if len(args) != 8 || !filepath.IsAbs(args[5]) || !filepath.IsAbs(args[6]) || !filepath.IsAbs(args[7]) {
+			return nil, fmt.Errorf("expected guarded ID COUNT MODE WRITER /guard /grants /witness")
+		}
+	} else if len(args) != 5 && !(len(args) == 6 && args[0] == "attempt") {
+		return nil, fmt.Errorf("expected attempt|observe|prepared ID COUNT MODE WRITER [pause]")
 	}
 	id := args[1]
 	if !validID(id) {
@@ -32,6 +37,9 @@ func parseOperation(args []string) (*operation, error) {
 	}
 	op := &operation{claim: ".claim-" + id, observe: args[0] == "observe"}
 	op.spec = "batch-v1 " + strings.Join(args[1:5], " ") + "\n"
+	if args[0] == "guarded" {
+		op.guard = &authority{id: id, binary: args[5], db: args[6], witness: args[7]}
+	}
 	if len(args) == 6 {
 		switch args[5] {
 		case "claimed", "staged", "sealed", "published":
@@ -71,6 +79,11 @@ func (op operation) attempt(count int, produce func(int) ([]byte, error), out io
 	}
 	if err := op.at("sealed"); err != nil {
 		return err
+	}
+	if op.guard != nil {
+		if err := op.guard.dispatch(); err != nil {
+			return err
+		}
 	}
 	if err := b.publish(); err != nil {
 		return err
@@ -113,6 +126,24 @@ func (op operation) seal(b batch) error {
 	// Pin the same proof inode on both sides of publication. A copied marker
 	// (even a copy of the entire result tree) is not this operation's result.
 	return os.Link(proof, filepath.Join(b.dir, "ORIGIN"))
+}
+
+// The trusted fixture pauses its publisher after seal, before rename. Never
+// accept the published result or a copied receipt as a prepared candidate.
+func (op operation) prepared(count, size int) bool {
+	if _, err := os.Lstat("result"); !os.IsNotExist(err) {
+		return false
+	}
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), ".stage-") && op.matchesAt(e.Name(), count, size) {
+			return true
+		}
+	}
+	return false
 }
 
 func (op operation) matches(count, size int) bool {

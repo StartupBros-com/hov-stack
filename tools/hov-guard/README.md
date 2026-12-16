@@ -32,6 +32,29 @@ For a pending grant, never infer no effect or recommend retry. A verified origin
 
 **Trust boundary:** the caller supplies a complete, current history, authentic grants and checkpoints, policy, clock and a trusted observer. Writer numbers identify fixture inputs, not authenticated users. Directory identities can be reused. Observation is not atomic with a later write; rollback, concurrent tampering and loss of the private claim directory are outside this model. Never merge competing checkpoint branches or interpret an old recommendation as current.
 
+## Coordinate a single-use publication across restarts (Linux)
+
+`authority` stores decisions for the same disposable batch fixture. Unlike `check`, it changes local state. Only `batch-trial guarded` acts on its reply, and only for exclusive creation of `result`. The other trials are unchanged. Nothing intercepts shell commands or grants permission outside the fixture.
+
+Build both binaries as above (bundled SQLite needs a C compiler), then run the [executable examples](batch/test_authority.py):
+
+```sh
+python3 -IB -W error -m unittest discover -s tools/hov-guard/batch -p test_authority.py -v
+```
+
+Run `hov-guard authority VERB /absolute/grants /absolute/witness` from the publication workspace. Use two fresh private files outside it, on local storage with working locks and syncs. Only `init` creates files. `init` and `current` need no input and return the witness generation. Other verbs read one JSON object (16 KiB maximum) to EOF. Check the full response and exit status: **exit zero includes refusals**. The `advisory` flag marks the offline protocol, not an allow rule.
+
+1. **Confirm.** Send `generation`, `grant`, `approval_id`, `action` and `until` (exclusive Unix seconds). `action` has the same shape as in `check`. All three IDs are 32 lowercase hex digits. The trusted importer assigns one stable `approval_id` per original approval, independent of worker, grant, text, scope and restart. A second import cannot mint another grant. A new approval needs a new ID.
+2. **Reserve.** Send `generation`, `grant`, `action` and current `policy` (`clear`, `blocked` or `unknown`). Only `reserved_once` returns a private `reservation` and an `operation_id` for preparation. Never log the reservation or reuse it for a different grant. `status` takes just `generation` and `grant`. It never reissues a token.
+3. **Publish.** Run `batch-trial guarded ID COUNT MODE WRITER /absolute/hov-guard /absolute/grants /absolute/witness` using the reserved operation ID. After `ready`, send the reserve fields with fresh policy and the `reservation`, then close stdin. The publisher itself calls `dispatch --observer /absolute/batch-trial --expect ID` with the two database paths before the flags. Rust verifies the sealed candidate before locking, then rechecks the grant, workspace, policy, expiry and destination under the lock. Only a committed `dispatch_once` reply for this ID releases the publisher. The old test barrier token cannot release it.
+4. **Cancel or account for the result.** `revoke` takes `generation` and `grant`. It can win until dispatch commits. After that it reports `too_late`, even when publication failed. `settle` takes `generation`, `grant` and `action` plus the CLI option `--observer /absolute/batch-trial`. Only verified output with the original proof inode retires the grant as `spent`. An unverified effect remains `dispatched`, not retryable. A missing reply, timeout or process death is never permission to repeat the effect.
+
+### Restore and trust limits
+
+Each mutation updates both databases in one `BEGIN IMMEDIATE` transaction with [rollback journals, not WAL](https://www.sqlite.org/lang_attach.html), and `synchronous=EXTRA`. Keep the witness independent of grant backups. A different commit nonce or generation reports `restore_required` on `current`. Stop outstanding publishers and reconcile any possible effects first. Then `rotate` with only the witness `generation` starts an empty generation and retains the union of used approval IDs. It cannot recall a dispatch that already committed. Missing, corrupt or unrelated files are errors, not a reason to auto-initialize.
+
+A matching rollback of **both** files is undetectable. The fixture assumes a trusted clock, original approval IDs, policy source, binary paths, local database files and stable staging data. It does not authenticate callers, detect arbitrary database edits, or keep a process with direct file access from using another publisher. Each grant has its own stream (first 32 hex digits of SHA-256 over `authority-v1 GENERATION GRANT`); the v1 key uses grant sequence 1 and attempt 2. Separate grants compete by exclusive creation, not by reserving the entire workspace. Publication and SQL commit are not one transaction. Process-death tests are not power-loss tests.
+
 ## Can a test finish without write access to its neighbors? (Linux)
 
 Run from a trusted checkout with Python 3.10+, Bash, GNU coreutils, a C compiler, Linux headers with `LANDLOCK_ACCESS_FS_TRUNCATE`, Landlock ABI 3+ and a local temporary filesystem supporting execution and hard links:
