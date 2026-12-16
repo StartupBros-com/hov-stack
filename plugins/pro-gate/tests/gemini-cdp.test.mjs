@@ -89,6 +89,7 @@ async function startMockGeminiCdp(scenario = {}) {
     fileUploads: [],
     insertedTexts: [],
     sentPrompts: 0,
+    bringToFrontCount: 0,
   };
 
   for (const seed of scenario.seedTabs || []) {
@@ -144,6 +145,7 @@ async function startMockGeminiCdp(scenario = {}) {
           responseText: scenario.responseText ?? '[P0] None\n\nVERDICT: SHIP — clean diff',
           conversationId: scenario.conversationId ?? 'eaf61820f84cb158',
           signedOut: scenario.signedOut ?? false,
+          hidden: scenario.hidden ?? false,
         },
       };
       tabs.set(id, tab);
@@ -188,6 +190,11 @@ async function startMockGeminiCdp(scenario = {}) {
       const s = tab.state;
 
       if (msg.method === 'Page.enable' || msg.method === 'Runtime.enable' || msg.method === 'DOM.enable') {
+        return reply({});
+      }
+      if (msg.method === 'Page.bringToFront') {
+        s.hidden = false;
+        log.bringToFrontCount += 1;
         return reply({});
       }
       if (msg.method === 'Page.navigate') {
@@ -317,22 +324,24 @@ async function startMockGeminiCdp(scenario = {}) {
         }
         if (expr.includes('userQueries') && expr.includes('footerComplete')) {
           s.pollTicks += 1;
-          const finished = s.submitted && s.pollTicks >= s.doneAfterTicks;
+          const streamDone = s.submitted && s.pollTicks >= s.doneAfterTicks;
+          const painted = streamDone && !s.hidden;
           return reply({
             result: {
               value: {
                 href: tab.url,
                 userQueries: s.submitted ? 1 : 0,
-                pending: s.submitted && !finished,
-                stopBtn: s.submitted && !finished,
-                responseCount: finished ? 1 : 0,
-                footerComplete: finished,
+                pending: s.submitted && !streamDone,
+                stopBtn: s.submitted && !streamDone,
+                responseCount: s.submitted ? 1 : 0,
+                footerComplete: painted,
                 busy: false,
-                copyBtn: finished,
-                contentLen: finished ? s.responseText.length : 0,
+                copyBtn: painted,
+                contentLen: painted ? s.responseText.length : 0,
                 editorLen: 0,
                 bannerText: s.bannerText,
                 modeAria: s.modeLabel,
+                hidden: s.hidden,
               },
             },
           });
@@ -1023,6 +1032,42 @@ test('e2e mock-CDP: gemini-cdp closes unsubmitted tab on SIGTERM and hints authu
     assert.equal(meta.error.details.code, 'interrupted');
   } finally {
     await slowCdp.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('e2e mock-CDP: gemini-cdp nudges Page.bringToFront when hidden background tab finishes unpainted', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gemini-raf-'));
+  const pgHome = path.join(tmp, 'pg-home');
+  const oracleHome = path.join(tmp, 'oracle-home');
+  const outPath = path.join(tmp, 'review.md');
+  const marker = 'pg-run-StartupBros-com-hov-stack-1455-1797390000-11';
+  const expectedReview = `P0: none\n\nVERDICT: SHIP — painted after bringToFront (run marker: ${marker})`;
+  const cdp = await startMockGeminiCdp({
+    hidden: true,
+    doneAfterTicks: 2,
+    responseText: expectedReview,
+  });
+
+  try {
+    const res = await runProcess('node', [
+      GEMINI_BIN,
+      '--remote-chrome', `127.0.0.1:${cdp.port}`,
+      '-m', 'gemini-4-carbon',
+      '--thinking', 'high',
+      '--no-check-usage',
+      '--slug', 'hidden-raf-slug',
+      '-p', `Review this PR.\n(run marker: ${marker})`,
+      '--write-output', outPath,
+      '--timeout', '30s',
+    ], { PRO_GATE_HOME: pgHome, ORACLE_HOME_DIR: oracleHome });
+
+    assert.equal(res.code, 0, `stderr=${res.stderr}`);
+    assert.equal(cdp.log.bringToFrontCount, 1);
+    assert.match(res.stderr, /Page\.bringToFront to flush DOM paint/);
+    assert.equal(fs.readFileSync(outPath, 'utf8').trim(), expectedReview);
+  } finally {
+    await cdp.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
