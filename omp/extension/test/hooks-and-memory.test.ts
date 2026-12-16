@@ -87,6 +87,17 @@ test("PostToolUse runs once for a write through a link and then .., on the path 
     { env, home },
   );
   assert.deepEqual(readFileSync(rec, "utf8").trim().split("\n"), [path.join(cwd, "x.ts")]);
+
+  // The hooks still run when the path can no longer be followed by the time the call returns
+  // (here, a link loop): the guards refuse such a path before a call, not after one.
+  symlinkSync(path.join(cwd, "loop2"), path.join(cwd, "loop1"));
+  symlinkSync(path.join(cwd, "loop1"), path.join(cwd, "loop2"));
+  await handleToolResult(
+    { toolName: "write", toolCallId: "tc-4", input: { path: "loop1/y.ts", content: "x" }, content: [{ type: "text", text: "ok" }], isError: false },
+    ctxFor(cwd),
+    { env, home },
+  );
+  assert.deepEqual(readFileSync(rec, "utf8").trim().split("\n"), [path.join(cwd, "x.ts"), path.join(cwd, "loop1", "y.ts")]);
 });
 
 test("PostToolUseFailure runs on errored bash tool_result and passes error text", async () => {

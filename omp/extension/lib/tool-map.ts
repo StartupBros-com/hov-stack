@@ -1,13 +1,14 @@
 // omp tool calls as the Claude Code tool calls hov-stack's hooks are written for (plan U4).
 // Plain JavaScript in a .ts file: node and bun load it.
 //
-// mapToolCall(name, input, { tools, cwd, home }) returns either { block: reason } or
+// mapToolCall(name, input, { tools, cwd, home, landed }) returns either { block: reason } or
 // { calls: [{ tool_name, tool_input, command?, synthetic? }] }: one Claude-shaped call per thing
 // the hooks should judge. `command` is the shell text the deny floor checks; `synthetic` marks
 // a call that stands for something omp runs another way (an eval cell, its sh() commands, the
 // file a write lands on when a link and `..` take it elsewhere), where a hook's updatedInput
-// cannot be applied. `landed` marks that last kind: it is judged before the call and has no
-// PostToolUse run of its own, because one call writes one file.
+// cannot be applied. `landed` marks that last kind. It is judged before the call only: after the
+// call one file has been written, so the PostToolUse mapping passes landed: false and gets a
+// write, edit or lsp call as named, whatever its path leads to by then.
 //
 // Every tool omp 19.4.11 registers is mapped below or sits in one of the lists
 // (omp/extension/test/tool-map.test.ts checks a list of them copied from that release's source).
@@ -117,7 +118,7 @@ export function landedPath(raw, cwd, home = os.homedir()) {
   const p = typedPath(raw, home);
   if (typeof p !== "string") return null;
   const landed = resolveReal(p, cwd);
-  const flattened = resolveReal(path.resolve(cwd, p));
+  const flattened = resolveReal(path.resolve(cwd, p), cwd);
   if (landed === null || flattened === null) return { unfollowed: true };
   return landed === flattened ? null : landed;
 }
@@ -128,8 +129,10 @@ const UNFOLLOWED =
 /**
  * { calls }: each [call, raw target] pair's call, followed by a second call for the file the write
  * lands on when landedPath() names another one. { block } when a target cannot be followed.
+ * With follow false, the calls as named.
  */
-function withLanded(pairs, cwd, home) {
+function withLanded(pairs, cwd, home, follow) {
+  if (!follow) return { calls: pairs.map(([call]) => call) };
   const calls = [];
   for (const [call, raw] of pairs) {
     const landed = landedPath(raw, cwd, home);
@@ -238,7 +241,7 @@ function isolatedTask(input) {
  * Map one omp tool call. `tools` is pi.getAllTools() or a function returning it (read only for
  * a name no list here holds, to find MCP tools), `cwd` the session's working directory.
  */
-export function mapToolCall(name, input, { tools, cwd, home } = {}) {
+export function mapToolCall(name, input, { tools, cwd, home, landed = true } = {}) {
   const args = input && typeof input === "object" ? input : {};
   const where = cwd || process.cwd();
   switch (name) {
@@ -265,7 +268,7 @@ export function mapToolCall(name, input, { tools, cwd, home } = {}) {
       const p = targetPath(args.path, where, home);
       if (p === null) return { block: "write call whose target path cannot be read" };
       const file = typeof p === "string" ? p : p.scheme;
-      return withLanded([[{ tool_name: "Write", tool_input: { file_path: file, content: args.content }, path: p }, args.path]], where, home);
+      return withLanded([[{ tool_name: "Write", tool_input: { file_path: file, content: args.content }, path: p }, args.path]], where, home, landed);
     }
     case "edit": {
       // Every file any field names: path, paths, and each [PATH#TAG] header in a hashline patch
@@ -281,6 +284,7 @@ export function mapToolCall(name, input, { tools, cwd, home } = {}) {
         paths.map((p, i) => [{ tool_name: "Edit", tool_input: { ...args, file_path: typeof p === "string" ? p : p.scheme }, path: p }, raw[i]]),
         where,
         home,
+        landed,
       );
     }
     case "read": {
@@ -315,6 +319,7 @@ export function mapToolCall(name, input, { tools, cwd, home } = {}) {
         paths.map((p, i) => [{ tool_name: "Edit", tool_input: { ...args, file_path: p }, path: p }, targets[i]]),
         where,
         home,
+        landed,
       );
     }
     case "task": {

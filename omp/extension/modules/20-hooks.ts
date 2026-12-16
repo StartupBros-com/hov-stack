@@ -84,7 +84,10 @@ export async function handleToolResult(event, ctx, { tools = [], env = process.e
   const entries = safeLoad(eventName, { cwd, env });
   if (entries.length === 0) return undefined;
 
-  const mapped = mapToolCall(event.toolName, event.input, { tools, cwd, home });
+  // The call has run and wrote one file, so its hooks run once, on the path the call named. The
+  // second path a write through a link and `..` could reach was judged before it ran, and a path
+  // that can no longer be followed is no reason to skip the hooks for a write that happened.
+  const mapped = mapToolCall(event.toolName, event.input, { tools, cwd, home, landed: false });
   if (!mapped || !Array.isArray(mapped.calls) || mapped.calls.length === 0) return undefined;
 
   const { sessionId, transcriptPath, sub } = sessionInfo(ctx, env);
@@ -92,9 +95,6 @@ export async function handleToolResult(event, ctx, { tools = [], env = process.e
   const contexts = [];
 
   for (const call of mapped.calls) {
-    // A landed call names a second path for the same write, judged before it ran. The call wrote
-    // one file, so the hooks that act on a written file run once, on the path the call named.
-    if (call.landed) continue;
     const chosen = dedupeHooks(entries, call.tool_name);
     if (chosen.length === 0) continue;
     const payload = {

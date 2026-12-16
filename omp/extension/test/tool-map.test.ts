@@ -4,7 +4,7 @@
 // the list below from the pinned release's source when that file changes.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { evalMagic, landedPath, mapToolCall, PASS_THROUGH, REFUSED, targetPath } from "../lib/tool-map.ts";
@@ -183,6 +183,28 @@ test("a target the guard cannot follow to its end is refused", () => {
   const load = evalMagic("%load loop-a/s.py", "py", cwd, root);
   blocked(load);
   assert.match(load.block, /cannot follow/);
+
+  // After a call has run, its hooks are given the call as named: nothing is followed or refused.
+  const after = mapToolCall("write", { path: "loop-a/x.txt", content: "x" }, { cwd, home: root, landed: false });
+  assert.deepEqual(after.calls.map(c => c.tool_input.file_path), [path.join(cwd, "loop-a", "x.txt")]);
+  const afterEdit = mapToolCall("edit", { paths: ["ok.txt", "loop-a/x.txt"], edits: [] }, { cwd, home: root, landed: false });
+  assert.deepEqual(afterEdit.calls.map(c => c.tool_input.file_path), [path.join(cwd, "ok.txt"), path.join(cwd, "loop-a", "x.txt")]);
+
+  // A folder nobody may search stops the system where it stops the guard, so a path into it is
+  // one file and is not refused, unless the working folder itself sits behind that folder.
+  if (!(process.getuid && process.getuid() === 0)) {
+    const shut = path.join(root, "shut");
+    mkdirSync(path.join(shut, "in"), { recursive: true });
+    chmodSync(shut, 0o000);
+    try {
+      assert.equal(landedPath(path.join(shut, "in", "x.txt"), cwd, root), null);
+      assert.equal(mapToolCall("write", { path: "../shut/in/x.txt", content: "x" }, { cwd, home: root }).calls.length, 1);
+      assert.deepEqual(landedPath("x.txt", path.join(shut, "in"), root), { unfollowed: true });
+      blocked(mapToolCall("write", { path: path.join(shut, "in", "x.txt"), content: "x" }, { cwd: path.join(shut, "in"), home: root }));
+    } finally {
+      chmodSync(shut, 0o755);
+    }
+  }
 });
 
 test("eval %load through a link and then .. is refused: the guard cannot tell which script would run", () => {

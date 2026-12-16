@@ -298,14 +298,48 @@ test('a folder the guard cannot read is refused, while a part that is not there 
   fs.symlinkSync(path.join(HOME, '.gemini', 'deep'), path.join(inner, 'l'));
   const payload = call('write_file', { Path: 'l/../config/hooks.json', Content: 'x' }, { cwd: inner, workspacePaths: [inner] });
   assert.strictEqual((await decide(payload, ADAPTER)).decision, 'deny', 'readable: judged where it lands');
+  // A second folder nobody may search, holding a protected place, with no working folder in it.
+  const shut = path.join(HOME, '.gemini', 'shut');
+  fs.mkdirSync(path.join(shut, '.agents'), { recursive: true });
+  fs.symlinkSync(path.join(shut, '.agents'), path.join(WS, 'to-shut'));
+  fs.symlinkSync('loop', path.join(root, 'loop'));
+  fs.mkdirSync(path.join(OUTSIDE, 'a', 'b'), { recursive: true });
+  fs.symlinkSync(path.join(OUTSIDE, 'a', 'b'), path.join(WS, 'behind-link'));
+  const fromInner = (p) => call('write_file', { Path: p, Content: 'x' }, { cwd: inner, workspacePaths: [inner] });
   fs.chmodSync(locked, 0o000);
+  fs.chmodSync(shut, 0o000);
   try {
     assert.strictEqual((await decide(payload, BASE)).decision, 'force_ask');
     const adapter = await decide(payload, ADAPTER);
     assert.strictEqual(adapter.decision, 'deny');
     assert.match(adapter.reason, /cannot follow/);
+    // The same goes for any path into that folder from a working folder behind it, with or
+    // without a link in it: the guard cannot see what the name leads to.
+    assert.match((await decide(fromInner('notes.md'), ADAPTER)).reason, /cannot follow/);
+    assert.match((await decide(fromInner(path.join(inner, 'notes.md')), ADAPTER)).reason, /cannot follow/);
+    // And for a path that names that folder only once its `..` are dropped: a tool that drops
+    // them first, then opens the file from where it stands, would be writing inside it.
+    const flattensInside = path.join(WS, 'behind-link') + '/../../' + path.relative(root, path.join(inner, 'x.md'));
+    assert.match((await decide(fromInner(flattensInside), ADAPTER)).reason, /cannot follow/);
+    assert.strictEqual((await decide(write(flattensInside), ADAPTER)).decision, 'allow');
+    // From a working folder that is not behind it, the system stops at the folder just as the
+    // guard does, so the write is judged by its name, as any write the system refuses is.
+    assert.strictEqual((await decide(write(path.join(inner, 'notes.md')), ADAPTER)).decision, 'allow');
+    assert.strictEqual((await decide(write(WS + '/nothing/../' + path.relative(WS, path.join(inner, 'y.md'))), ADAPTER)).decision, 'allow');
+    assert.strictEqual((await decide(call('write_file', { Path: path.relative(WS, path.join(inner, 'z.md')), Content: 'x' }), BASE)).decision, 'allow');
+    // A name long enough to take the whole path past the system's limit changes neither answer.
+    const longInside = path.join(locked, 'n'.repeat(4096 - locked.length - 1));
+    assert.strictEqual((await decide(write(longInside), ADAPTER)).decision, 'allow');
+    assert.match((await decide(fromInner(longInside), ADAPTER)).reason, /cannot follow/);
+    // A protected name in a folder nobody may search is still protected, through a link too.
+    assert.strictEqual((await decide(write(path.join(shut, '.agents', 'hooks.json')), ADAPTER)).decision, 'deny');
+    assert.strictEqual((await decide(write(path.join(WS, 'to-shut', 'hooks.json')), ADAPTER)).decision, 'deny');
+    // A working folder the guard cannot follow may be behind any folder, so it is behind this one.
+    const lost = call('write_file', { Path: path.join(inner, 'notes.md'), Content: 'x' }, { cwd: path.join(root, 'loop'), workspacePaths: [WS] });
+    assert.match((await decide(lost, ADAPTER)).reason, /cannot follow/);
   } finally {
     fs.chmodSync(locked, 0o755);
+    fs.chmodSync(shut, 0o755);
   }
   // Folders that do not exist yet are not an error: the write creates them.
   assert.strictEqual((await decide(write(path.join(WS, 'new', 'deeper', 'a.txt')), ADAPTER)).decision, 'allow');
@@ -450,6 +484,26 @@ test('a name too long for the system to open is not a path the guard must follow
   await allowed(call('save_memory', { Body: '~' + 'b'.repeat(300) }), 'text that starts with ~');
   await allowed(write(path.join(WS, 'n'.repeat(300) + '.txt')), 'a 300-character file name');
   await allowed(write(path.join(WS, ...Array(600).fill('dirname'), 'f.txt')), 'a 4,800-character path through folders that are not there');
+  // The same holds however long the text is: one run with no slash in it is one name.
+  await allowed(call('write_file', { Content: '/' + 'a b '.repeat(600) }), 'a 2,400-character line');
+  await allowed(call('write_file', { Content: '/* ' + 'word '.repeat(300) + '*/' }), 'a comment block of 1,500 characters');
+  await allowed(call('create_note', { Text: '/' + 'a'.repeat(5000) }), 'one name longer than any path');
+  await allowed(write(path.join(WS, 'a'.repeat(1100))), 'a 1,100-character file name');
+  // And however deep the folder it would sit in, short of the system's limit on a whole path.
+  const deepish = path.join(WS, ...Array(5).fill('d'.repeat(180)));
+  fs.mkdirSync(deepish, { recursive: true });
+  await allowed(write(path.join(deepish, 'n'.repeat(300))), 'a 300-character name under 900 characters of folders');
+  // And whether or not that one name also takes the whole path past the system's limit on a path.
+  for (const total of [4090, 4095, 4096, 4097, 4200]) {
+    await allowed(write(path.join(WS, 'n'.repeat(total - WS.length - 1))), `one name that makes a ${total}-character path`);
+    await allowed(write(path.join(deepish, 'n'.repeat(total - deepish.length - 1))), `one name that makes a ${total}-character path, under folders`);
+  }
+  await allowed(call('write_file', { Content: path.join(WS, 'w'.repeat(4096 - WS.length - 1)) }), 'text of 4,096 characters that starts like a path');
+  // Nor does it matter that the folder such a name would sit in is a file, where nothing can be written.
+  fs.writeFileSync(path.join(WS, 'a-file'), 'x');
+  for (const total of [4095, 4096, 4097]) {
+    await allowed(write(path.join(WS, 'a-file', 'n'.repeat(total - WS.length - 8))), `a name under a file that makes a ${total}-character path`);
+  }
   // The flattened name is still judged, however long the typed one is.
   const config = path.join(HOME, '.gemini', 'config');
   assert.strictEqual((await decide(write(config + '/' + 'x/../'.repeat(1000) + 'hooks.json'), ADAPTER)).decision, 'deny');
