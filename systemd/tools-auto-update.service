@@ -1,4 +1,5 @@
-# TEMPLATE: Checksum-verified auto-update of upstream tool binaries (xf, csctf, ru) with rollback.
+# TEMPLATE: Checksum-verified auto-update of upstream tool binaries (xf, csctf, ru) with rollback,
+# plus a release-age-floored upgrade of pipx-installed tools.
 # Replace before enabling:
 #   nothing; the defaults are generic.
 # See systemd/README.md.
@@ -13,6 +14,11 @@
 # artifacts cannot: every repo here publishes a checksummed release asset, and
 # tool-update.sh downloads the pinned tag, verifies sha256 fail-closed, installs under
 # the name we choose, then rolls back if the new binary will not run.
+#
+# pipx tools: pipx-update.sh upgrades each one to the newest release at least 3 days old
+# (the uv backend's UV_EXCLUDE_NEWER), skips names in the overlay's pipx-update-skip and
+# any venv installed from a git URL, path or pinned spec, and exits 1 only when an upgrade
+# of a non-skipped tool fails.
 Description=Verified auto-update for upstream tool binaries
 
 OnFailure=harness-unit-failure-alert@%n.service
@@ -33,6 +39,8 @@ Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/sbin:/usr/l
 # exits 0. ExecStartPre time counts against TimeoutStartSec, which is 1200s
 # so tool-update.sh keeps the 900s it had before the probe existed even when
 # the whole wait is spent (each tool may take 30s to ask and 300s to download).
+# The pipx pass (pipx-update.sh, run by tool-update.sh) asks pypi.org and files.pythonhosted.org
+# instead; offline it reports each target unknown and leaves the tool alone.
 ExecStartPre=-%h/.claude/scripts/net-ready.sh --wait 300 --url https://api.github.com/
 ExecStart=%h/.claude/scripts/tool-update.sh
 Nice=10
