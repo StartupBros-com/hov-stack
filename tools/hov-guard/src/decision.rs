@@ -1,5 +1,8 @@
 //! Single-slot, create-only publication in a trusted, quiescent fixture.
 //! Only CLI arguments select the observer. Input records cannot name a path or command.
+#[cfg(target_os = "linux")]
+mod authority;
+
 use super::{Check, Finding, LiveState, Query, Reason, Scope, Status, Trace};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -79,9 +82,13 @@ impl Publication {
     }
 
     fn observed(&self, observer: &Path, key: &str) -> bool {
+        self.verify(observer, key, "observe", b"applied\n")
+    }
+
+    fn verify(&self, observer: &Path, key: &str, verb: &str, expected: &[u8]) -> bool {
         Command::new(observer)
             .args([
-                "observe",
+                verb,
                 key,
                 &self.count.to_string(),
                 self.mode(),
@@ -89,7 +96,7 @@ impl Publication {
             ])
             .env_clear()
             .output()
-            .is_ok_and(|o| o.status.success() && o.stdout == b"applied\n" && o.stderr.is_empty())
+            .is_ok_and(|o| o.status.success() && o.stdout == expected && o.stderr.is_empty())
     }
 }
 
@@ -302,6 +309,10 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let Some((cmd, options)) = args.split_first() else {
         return Err(USAGE.into());
     };
+    #[cfg(target_os = "linux")]
+    if cmd == "authority" {
+        return authority::run(options).map_err(|e| e.to_string());
+    }
     let observer = match options {
         [] => None,
         [flag, path] if flag == "--observer" && Path::new(path).is_absolute() => {

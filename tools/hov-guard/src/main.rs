@@ -260,13 +260,17 @@ impl<A: Scope> LiveState<A> {
     }
 
     fn inspect(&self, q: &Query<A>) -> Check<Finding> {
+        Self::inspect_grant(q, self.open.get(&q.grant))
+    }
+
+    fn inspect_grant(q: &Query<A>, grant: Option<&Grant<A>>) -> Check<Finding> {
         match q.policy {
             Policy::Blocked => return Ok(Finding::Blocked),
             Policy::Unknown => return Ok(Finding::Withheld(Reason::PolicyUnknown)),
             Policy::Clear => {}
         }
         q.action.validate()?;
-        let Some(g) = self.open.get(&q.grant) else {
+        let Some(g) = grant.filter(|g| g.id == q.grant) else {
             return Ok(Finding::Withheld(Reason::NoOpenGrant));
         };
         Ok(if g.status != Status::Ready {
