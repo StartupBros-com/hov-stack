@@ -91,7 +91,7 @@ Requirements: WSL2 (NAT networking), `jq`, `python3` (stdlib only), node ≥ 22 
 | `harden` | scrub saved passwords from the agent profile and disable the password-save / browser-sign-in UI per-profile (sessions untouched); auto-runs at every `up` launch — the verb exists for on-demand use with the browser closed |
 | `print-launch [--windows]` | show the exact browser command line (port + profile are emitted as a unit); `--windows` emits it PowerShell-paste-ready for launching from the Windows side |
 | `setup-windows` | the one elevated step, once; idempotent |
-| `mcp-add` | write a per-repo `.mcp.json` entry for `chrome-devtools-mcp --browserUrl=http://127.0.0.1:9223` |
+| `mcp-add` | write a per-repo `.mcp.json` entry for `chrome-devtools-mcp --browserUrl=http://127.0.0.1:9223`. Its page ids are numbered afresh each time its server starts, so after a resumed session an old `pageId` can name a different tab with no error: open a new page instead. wsl-cdp's own tab ids are the browser's and stay put |
 
 `tabs` and `open` print tab-separated rows: `<id>\t<url>` (one page target per line) — pipe to `cut -f1` for ids, `cut -f2` for urls. `tabs --json` gives `[{id, url}, …]` instead. `browsers` prints `<rank>\t<name>\t<path>\t<flags>` (flags comma-joined, `-` when none); its `--json` shape is `{browsers: [{rank, name, path, running, recorded, recommended}], selected, source}` with `running` null when Windows interop is down (unknown, never assumed false).
 

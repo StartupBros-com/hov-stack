@@ -46,7 +46,7 @@ Run `/wsl-cdp:setup` for the guided version. The shape:
 | `wsl-cdp tabs --mine --long` | this session's tabs: state, age, last use |
 | `wsl-cdp hold ID...` | never close these automatically |
 | `wsl-cdp release ID... [--after SECONDS]` | saved: close once unused that long (default 3 hours), even if held, or sooner once your session has 2 newer released tabs |
-| `wsl-cdp mcp-add` | per-repo chrome-devtools-mcp wiring for deep work (network traces, accessibility snapshots); needs a session restart |
+| `wsl-cdp mcp-add` | per-repo chrome-devtools-mcp wiring for deep work (network traces, accessibility snapshots); needs a session restart. Its page ids are numbered afresh each time its server starts, so after a resumed session open a new page rather than reuse an old `pageId`, which can name a different tab with no error |
 | `wsl-cdp browsers --json` | installed browsers in rank order + which one `up` would use; `recommended`/`running`/`recorded` flags — the input for the setup flow's explicit browser choice |
 
 Trust `doctor` over guesswork: every known failure mode (stale portproxy rule, rebooted-host IP change, firewall, wrong port pair) is detected with a remediation line.

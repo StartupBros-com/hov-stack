@@ -789,6 +789,7 @@ cmd_mcp_add() {
           }})}' >"$tmp" && mv "$tmp" "$f"; then
     echo "wrote chrome-devtools server to $f (bridge URL http://127.0.0.1:$PORT)"
     echo "next: restart your agent session in this repo and approve the server when prompted"
+    echo "note: chrome-devtools-mcp numbers pages afresh each time its server starts, so after a resumed session an old pageId can name a different tab with no error; open a new page instead of reusing one"
   else
     rm -f "$tmp"
     echo "wsl-cdp: FAILED to update $f — is it valid JSON? (left unchanged)" >&2
