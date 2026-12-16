@@ -92,6 +92,9 @@ export async function handleToolResult(event, ctx, { tools = [], env = process.e
   const contexts = [];
 
   for (const call of mapped.calls) {
+    // A landed call names a second path for the same write, judged before it ran. The call wrote
+    // one file, so the hooks that act on a written file run once, on the path the call named.
+    if (call.landed) continue;
     const chosen = dedupeHooks(entries, call.tool_name);
     if (chosen.length === 0) continue;
     const payload = {

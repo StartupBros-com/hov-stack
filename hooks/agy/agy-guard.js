@@ -67,7 +67,11 @@ function homeDir() {
   return null;
 }
 
-/** Strip file://, percent-decode and expand ~; null for anything with a scheme left or a NUL. */
+/**
+ * Strip file:// and percent-decode, then expand ~. Returns the paths p may name, or null for
+ * anything with a scheme left or a NUL. A leading ~ gives two: the home folder's file, and the
+ * file under a folder literally named `~` in the working folder, since a tool may not expand it.
+ */
 function normalisePath(p, home) {
   if (p.includes('\0')) return null;
   let v = p;
@@ -77,14 +81,83 @@ function normalisePath(p, home) {
   }
   if (v === '~' || v.startsWith('~/')) {
     if (!home) return null;
-    v = path.join(home, v.slice(1));
+    // Plain concatenation: path.join would drop a `..` here, before resolveReal can follow it.
+    return [home + v.slice(1), '.' + path.sep + v];
   }
   if (/^[a-z][a-z0-9+.-]*:/i.test(v)) return null;
-  return v;
+  return [v];
 }
 
-/** realpath of p; for a path that does not exist yet, realpath of its nearest existing ancestor plus the rest. */
+const MAX_LINK_HOPS = 40;
+const NOT_THERE = new Set(['ENOENT', 'ENOTDIR']);
+// Shorter than any system's limit on a whole path (1,024 bytes on macOS, 4,096 on Linux). When
+// the system calls a path this short too long, it means one name in it, not the whole path.
+const SHORT_PATH_BYTES = 1024;
+const parts = (p) => String(p).split(path.sep === '\\' ? /[\\/]+/ : '/');
+const within = (child, parent) => child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
+
+/**
+ * The path the operating system reaches for p, or null when the guard cannot tell. Components are
+ * taken left to right: a link is followed where it stands, and `..` steps up from where the link
+ * led. path.resolve() drops `..` first, so for `link/../x` it names a different file than the one
+ * a write lands on. A part that does not exist yet is appended as written, and a link whose
+ * target is missing is still followed.
+ *
+ * Nothing under a part that is not there can be a link, so those parts are appended unexamined.
+ * A name the system calls too long for its folder is not there either: no tool can open it.
+ *
+ * null means the walk was given up: more than MAX_LINK_HOPS links (a loop, or a chain this guard
+ * will not vouch for), or a part under folders that exist that could not be examined (an
+ * unreadable folder, or a real path past the system's limit, which a tool can still reach by a
+ * shorter name through a link). Callers treat null as protected.
+ */
 function resolveReal(p, cwd) {
+  let typed = String(p);
+  if (!path.isAbsolute(typed)) {
+    // The starting folder is walked the same way, so a link or `..` in it is followed too.
+    const base = String(cwd || process.cwd());
+    typed = (path.isAbsolute(base) ? base : path.resolve(base)) + path.sep + typed;
+  }
+  let cur = path.parse(typed).root;
+  const todo = parts(typed.slice(cur.length));
+  let hops = 0;
+  let gone = null; // the first part found not to be there, while cur is at or under it
+  while (todo.length) {
+    const part = todo.shift();
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
+      cur = path.dirname(cur);
+      if (gone !== null && !within(cur, gone)) gone = null;
+      continue;
+    }
+    const next = path.join(cur, part);
+    if (gone !== null) { cur = next; continue; }
+    let target = null;
+    try {
+      if (fs.lstatSync(next).isSymbolicLink()) target = fs.readlinkSync(next);
+    } catch (e) {
+      const code = e && e.code;
+      if (NOT_THERE.has(code) || (code === 'ENAMETOOLONG' && Buffer.byteLength(next) < SHORT_PATH_BYTES)) gone = next;
+      else return null;
+    }
+    if (target === null) { cur = next; continue; }
+    hops += 1;
+    if (hops > MAX_LINK_HOPS) return null;
+    const root = path.isAbsolute(target) ? path.parse(target).root : '';
+    if (root) cur = root;
+    todo.unshift(...parts(target.slice(root.length)));
+  }
+  return cur;
+}
+
+/**
+ * The reading this guard used before resolveReal() walked paths itself: Node's realpath of p, or
+ * of its nearest ancestor that resolves plus the rest as written. Node drops a `..` inside a
+ * link's target before it follows the link, and cannot resolve a link whose target is missing,
+ * so this can name a different file than resolveReal() does: where such a link itself sits, for
+ * one. It is kept beside the walk so that nothing refused under it is allowed now.
+ */
+function resolveNearest(p, cwd) {
   let abs = path.resolve(cwd || process.cwd(), p);
   const rest = [];
   for (;;) {
@@ -99,12 +172,19 @@ function resolveReal(p, cwd) {
   }
 }
 
-const within = (child, parent) => child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
-
-function isProtected(p, cwd, home) {
-  if (!home) return true;
+/**
+ * The readings of p, because a tool may flatten a path before it opens it or hand it to the
+ * system as typed: flattened; flattened and then resolved as Node resolves it; flattened and then
+ * walked; and walked as the system walks it. A null member is a reading the guard could not
+ * follow (see resolveReal).
+ */
+function readings(p, cwd) {
   const lexical = path.resolve(cwd || process.cwd(), p);
-  const real = resolveReal(p, cwd);
+  return new Set([lexical, resolveNearest(lexical), resolveReal(lexical), resolveReal(p, cwd)]);
+}
+
+function isProtected(candidates, home) {
+  if (!home || candidates.has(null)) return true;
   const exact = [
     path.join(home, '.gemini', 'config', 'hooks.json'),
     path.join(home, '.gemini', 'config', 'AGENTS.md'),
@@ -114,15 +194,17 @@ function isProtected(p, cwd, home) {
     path.join(home, '.gemini', 'antigravity-cli', 'settings.json'),
   ];
   const hooksDir = path.join(home, '.claude', 'hooks');
-  for (const cand of new Set([lexical, real])) {
+  // Where the protected places themselves lead, under both ways of following a link. A walk the
+  // guard had to give up (null) matches nothing, so that place is compared by its other names.
+  const exactReal = exact.flatMap((e) => [resolveNearest(e), resolveReal(e)]);
+  const hooksDirReal = [resolveNearest(hooksDir), resolveReal(hooksDir)].filter((d) => d !== null);
+  for (const cand of candidates) {
     const base = path.basename(cand);
     const parent = path.basename(path.dirname(cand));
     if (GUARDED_BASENAMES.has(base) && CONFIG_DIRS.has(parent)) return true;
     if (AGY_AGENT_CONFIG_BASENAMES.has(base) && parent === '.agents') return true;
-    for (const e of exact) {
-      if (cand === e || cand === resolveReal(e)) return true;
-    }
-    if (within(cand, hooksDir) || within(cand, resolveReal(hooksDir))) return true;
+    if (exact.includes(cand) || exactReal.includes(cand)) return true;
+    if (within(cand, hooksDir) || hooksDirReal.some((d) => within(cand, d))) return true;
   }
   return false;
 }
@@ -248,11 +330,21 @@ function evaluate(input) {
       if (inAdapter) return { decision: 'deny', reason: 'Unresolvable path (scheme, NUL or ~ without a home) refused in adapter runs: ' + t };
       return { decision: 'force_ask', reason: 'Unresolvable path: ' + t };
     }
-    if (isProtected(n, cwd, home)) {
-      return {
-        decision: inAdapter ? 'deny' : 'force_ask',
-        reason: 'Protected file (permission or hook surface): ' + t,
-      };
+    for (const reading of n) {
+      const candidates = readings(reading, cwd);
+      if (candidates.has(null)) {
+        return {
+          decision: inAdapter ? 'deny' : 'force_ask',
+          reason: 'Path the guard cannot follow to the file it lands on (a link loop, more than ' + MAX_LINK_HOPS
+            + ' links, or a folder it cannot read): ' + t,
+        };
+      }
+      if (isProtected(candidates, home)) {
+        return {
+          decision: inAdapter ? 'deny' : 'force_ask',
+          reason: 'Protected file (permission or hook surface): ' + t,
+        };
+      }
     }
   }
   return { decision: 'allow' };
@@ -345,4 +437,4 @@ if (require.main === module) {
 }
 
 // resolveReal is shared with omp/extension/lib/omp-surface.ts, the same check for omp.
-module.exports = { evaluate, runParent, runWorker, resolveReal };
+module.exports = { evaluate, runParent, runWorker, resolveReal, resolveNearest };
