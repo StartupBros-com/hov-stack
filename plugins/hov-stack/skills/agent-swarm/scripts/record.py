@@ -1423,11 +1423,12 @@ Declare the scorer in %s, one entry per scorer:
             "read": "json", "score": "score", "valid": "valid", "better": "higher",
             "pin": {"instance": "n=64"}, "timeout": 600}}
 run is the command, started in the record's folder without a shell; {candidate} becomes the
-path of the kept copy (for a folder candidate, of a copy of it that is deleted after the run, so
-what the scorer writes there is not kept). read says where the number is: "json" (the key named by score, in the
-JSON object the scorer prints), "number" (the last line printed is the number) or "regex"
-(score is a pattern with one group; its last match is the number). better is "higher" or
-"lower". Optional: valid names a key that must be true, pin lists keys that must equal the
+path of the kept copy. A folder candidate is scored on a copy of the kept one that is deleted
+after the run, so what the scorer writes there is not kept. The result is what the command had
+printed when its own process ended: what it left running in its process group is stopped then.
+read says where the number is: "json" (the key named by score, in the JSON object the scorer
+prints), "number" (the last line printed is the number) or "regex" (score is a pattern with
+one group; its last match is the number). better is "higher" or "lower". Optional: valid names a key that must be true, pin lists keys that must equal the
 values given (the instance a score is for), candidate is "file" (the default) or "folder",
 files lists the files that make up this scorer (default: every file under frozen/ except what
 a run leaves there: __pycache__, .pyc, .DS_Store), ok_exit lists the exit statuses that are

@@ -208,15 +208,16 @@ class OneRound(RoundCase):
 
     def test_notes_a_worker_wrote_over_bring_in_its_new_lines_once(self):
         """The brief says append. A worker that rewrites the file still has what it added carried, and nothing twice."""
-        old = "".join("old line %03d\n" % number for number in range(700))
+        old = "".join("old line %03d\n%s" % (number, "\n" if number % 100 == 99 else "") for number in range(700))
         self.write(self.root, "notes.md", old)
-        self.round({"*": [["rewrite", "# tidied by the worker\n", "seven beats five by two\n"]]})
+        self.round({"*": [["rewrite", "# tidied by the worker\n", "seven beats five by two\n\nso start from seven\n"]]})
         now = self.read(self.root, "notes.md")
         self.assertTrue(now.startswith(old))
         added = now[len(old):]
         self.assertIn("# tidied by the worker", added)
-        self.assertIn("seven beats five by two", added)
+        self.assertIn("seven beats five by two\n\nso start from seven", added)  # a blank line the worker wrote stays
         self.assertNotIn("old line", added)
+        self.assertNotIn("\n\n\n", added.strip())
 
     def test_a_file_outside_the_workers_folder_is_never_brought_in(self):
         secret = self.write(self.tmp, "outside/secret.txt", "n 4\n424242\n")
@@ -482,6 +483,21 @@ class StoppedRounds(RoundCase):
         out = self.round({"*": [["say", "nothing new this time"]]}).stdout
         self.assertIn("r1w1 was cut short earlier: brought in 1 tries it had recorded", out)
         self.assertIn("round 1 done: 1 workers, 0 brought nothing in", out)
+        self.assertEqual([row["score"] for row in self.tries()], [2])
+        self.assertEqual([row for row in self.rows(self.root) if row.get("kind") == "empty"], [])
+
+    def test_a_worker_cut_short_twice_is_not_empty_while_the_record_holds_its_try(self):
+        """Each run of the round salvages only the attempt before it: the record is what remembers the first."""
+        for attempt, steps in enumerate(([["try", "n 4\n2\n", "b"]], []), 1):
+            touched = os.path.join(self.tmp, "attempt%d.pid" % attempt)
+            driver = self.start_round({"*": steps + [["touch", touched], ["sleep", 120]]})
+            self.wait_for(touched)
+            driver.send_signal(signal.SIGTERM)
+            driver.communicate(timeout=30)
+        out = self.round({"*": [["say", "nothing new this time"]]}).stdout
+        self.assertIn("round 1 done: 1 workers, 0 brought nothing in", out)
+        status = self.status("r1w1")
+        self.assertEqual((status["attempt"], len(status["salvaged"]), status["brought_in"]), (3, 1, []))
         self.assertEqual([row["score"] for row in self.tries()], [2])
         self.assertEqual([row for row in self.rows(self.root) if row.get("kind") == "empty"], [])
 

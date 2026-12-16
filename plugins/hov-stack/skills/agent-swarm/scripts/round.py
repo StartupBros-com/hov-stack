@@ -431,12 +431,11 @@ def named_parent(row: dict):
     return parent if isinstance(parent, str) else None
 
 
-def collect(root: str, state: str, folder: str, worker: str, args, ended, who: dict, saved=0) -> dict:
+def collect(root: str, state: str, folder: str, worker: str, args, ended, who: dict) -> dict:
     """Bring what a worker recorded into the real record, which scores it again.
 
     ended is how the worker's run ended; None means an earlier, cut-short attempt is being
-    salvaged, so only its tries are brought in and the run is not yet accounted for. saved is
-    how many tries such a salvage already brought in for this worker: it did not come back empty.
+    salvaged, so only its tries are brought in and the run is not yet accounted for.
     """
     _name, spec = record.load_scorer(root, args.scorer)
     higher = spec["better"] == "higher"
@@ -482,7 +481,12 @@ def collect(root: str, state: str, folder: str, worker: str, args, ended, who: d
              "errors": errors, "notes_chars": 0}
     if ended is None:
         return found
-    if not imported and not saved:
+    # What an attempt that was cut short had recorded is brought in before the worker starts again,
+    # in this run of the round or an earlier one. The record holds it: the worker did not come back empty.
+    found["salvaged"] = [row["id"] for row in record.read_tries(root)
+                         if record.by_try_command(row) and row.get("round") == args.round
+                         and row.get("worker") == worker and row["id"] not in imported]
+    if not imported and not found["salvaged"]:
         if ended["failure"]:
             reason = ended["failure"]
         elif new:
@@ -506,7 +510,8 @@ def collect(root: str, state: str, folder: str, worker: str, args, ended, who: d
         added = notes_now[len(notes_before):].strip()
     else:  # written over, not added to: what the worker added is the lines the notes did not hold at the open
         known = set(notes_before.splitlines())
-        added = "\n".join(line for line in notes_now.splitlines() if line not in known).strip()
+        fresh = [line for line in notes_now.splitlines() if not line.strip() or line not in known]
+        added = re.sub(r"\n{3,}", "\n\n", "\n".join(fresh)).strip()  # blank lines stay, one at a time
     if added:
         heading = "## round %d, worker %s" % (args.round, worker)
         if added.lower().startswith(heading.lower()):  # the worker wrote the same heading itself
@@ -556,9 +561,9 @@ def run_worker(root: str, state: str, scratch: str, worker: str, args, brief: st
         say("%s started (attempt %d) in %s" % (worker, attempt, folder))
         ended = launch(worker, args.launcher, folder, prompt, logs, args.timeout, started)
     who["model"] = answering_model(logs)
-    found = collect(root, state, folder, worker, args, ended, who, saved=len(salvaged))
+    found = collect(root, state, folder, worker, args, ended, who)
     status = {"state": "done", "worker": worker, "attempt": attempt, "workspace": folder, "model": who["model"],
-              "salvaged": salvaged, "finished_at": now()}
+              "finished_at": now()}
     status.update(ended)
     status.update(found)
     write_json(os.path.join(logs, "status.json"), status)
