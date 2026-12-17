@@ -28,7 +28,7 @@ cannot write a score into it. A worker that brings nothing in still leaves a lin
       lines it left out. --top adds the best tries overall, and --keep is how many of
       a worker's tries are brought in, its best first.
       Run the same command again to finish a round that was stopped: a worker that
-      finished is not run again, one still running is waited for, and one that was cut
+      finished is not run again, even if it finished while no run was there to see it, one still running is waited for, and one that was cut
       short, or could not be started, is run again after the tries and notes it had
       recorded are brought in. A worker that ended while its tries could not be
       brought in (the record's lock held by a long sync) is left unfinished, and the
@@ -40,9 +40,8 @@ The launcher starts an agent's own command-line tool. This script never calls a 
 To let a round outlive the session that started it, start it detached:
   setsid nohup python3 round.py run ... > round.log 2>&1 &
 The number the shell prints for that is setsid's, not this script's: `round.py status`
-prints the process to signal. Stopping this script stops its workers and what they started.
-It does not yet stop the record's scorer when that is scoring a worker's try for this script
-at that moment: look for it and stop it by hand.
+prints the process to signal. Stopping this script stops its workers and what they started,
+and the record's scorer when that is scoring a worker's try for this script at that moment.
 Started under nohup it ignores a hangup, as nohup asks: stop it with TERM or INT.
 A round's files are in <root>/rounds/r<n>/. The workers' folders are scratch (under the
 system temp folder unless --scratch names another place) and can be deleted once the round
@@ -418,6 +417,22 @@ def stop_tree(pid: int) -> None:
     signal_tree(pid, tree, signal.SIGKILL)
 
 
+# Runs in the worker's own session, around the worker. When the worker exits it writes down how, so a
+# worker that finishes while no run of this script is there to see it is not taken for one cut short.
+# It is its own file, never ended.json, which only the run that watched the worker writes. A stop kills
+# the whole process group, this wrapper with it, so a worker the stop killed leaves nothing here.
+WRAPPER = (
+    "import json, os, subprocess, sys, time\n"
+    "path, attempt, argv = sys.argv[1], int(sys.argv[2]), sys.argv[3:]\n"
+    "begun = time.monotonic()\n"
+    "code = subprocess.call(argv)\n"
+    "body = json.dumps({'attempt': attempt, 'exit': code, 'seconds': round(time.monotonic() - begun, 1)})\n"
+    "with open(path + '.tmp', 'w') as handle:\n"
+    "    handle.write(body)\n"
+    "os.replace(path + '.tmp', path)\n"
+    "sys.exit(code if code >= 0 else 128 - code)\n")
+
+
 def launch(worker: str, launcher: str, folder: str, prompt: str, logs: str, timeout: float, started: dict) -> dict:
     """Start the worker's agent and wait for it. Returns how it ended."""
     swap = {"{prompt}": prompt, "{prompt_file}": os.path.join(folder, "PROMPT.md"), "{workspace}": folder}
@@ -428,6 +443,7 @@ def launch(worker: str, launcher: str, folder: str, prompt: str, logs: str, time
     # outright. Where coreutils `timeout` exists it gives the worker a deadline of its own.
     if shutil.which("timeout"):
         argv = ["timeout", "--kill-after=10", str(int(timeout) + GRACE)] + argv
+    argv = [sys.executable, "-I", "-c", WRAPPER, os.path.join(logs, "exited.json"), str(started["attempt"])] + argv
     begun = time.monotonic()
     with open(os.path.join(logs, "stdout.log"), "wb") as out, open(os.path.join(logs, "stderr.log"), "wb") as err:
         try:
@@ -456,6 +472,17 @@ def launch(worker: str, launcher: str, folder: str, prompt: str, logs: str, time
                 live.pop(worker, None)
     return {"exit": proc.returncode, "timed_out": timed_out, "seconds": round(time.monotonic() - begun, 1),
             "failure": None}
+
+
+def exited_unseen(logs: str, attempt) -> dict | None:
+    """How an attempt ended when no run was there to see it, from the wrapper's own note; else None."""
+    said = read_json(os.path.join(logs, "exited.json"))
+    if not isinstance(said, dict) or said.get("attempt") != attempt or isinstance(said.get("exit"), bool):
+        return None
+    code, seconds = said.get("exit"), said.get("seconds")
+    if not isinstance(code, int) or not isinstance(seconds, (int, float)):
+        return None
+    return {"exit": code, "timed_out": False, "seconds": seconds, "failure": None, "unseen": True}
 
 
 def still_running(prior) -> bool:
@@ -734,6 +761,10 @@ def run_worker(root: str, state: str, scratch: str, worker: str, args, brief: st
           and os.path.isdir(str(prior.get("workspace")))):
         say("%s had ended before an earlier run could bring in what it recorded: not run again" % worker)
         folder, ended = prior["workspace"], before["ended"]
+    elif prior and os.path.isdir(str(prior.get("workspace"))) and exited_unseen(logs, attempt):
+        say("%s finished while no run was watching it: not run again" % worker)
+        folder, ended = prior["workspace"], exited_unseen(logs, attempt)
+        write_json(ended_path, {"attempt": attempt, "ended": ended})
     else:
         if prior and os.path.isdir(str(prior.get("workspace"))):
             # Cut short with a run of this script, or with the machine. What it scored is not thrown away.
@@ -784,6 +815,7 @@ def stop_everything(signum, _frame):
     global stopping
     stopping = True
     try:
+        record.stop_scorers()  # a scorer the record is running for a worker's try is not in a worker's group
         with live_lock:
             groups = list(live.values())
         for pid in groups:
