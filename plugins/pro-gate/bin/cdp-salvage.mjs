@@ -1359,35 +1359,31 @@ function noteResponseScope(text, scope, fresh = false) {
   }
 }
 
-// #1488: completion sightings for finishedWithoutReview, kept apart from #271's proof. A short
-// stock reply arrives as one string before its turn settles, so a read can catch the final bytes
-// with the Stop control still rendered, or with the Copy button before the completion footer.
-// Such a read only restarts the count; poisoning the text for the whole invocation, as #271 does
-// for its fast path, would leave the run "still generating" until its salvage budget ran out.
-// Only a structural conflict disables the check for the invocation: the same bytes under another
-// conversation URL, or more than one response after this run's prompt.
+// #1488: completion sightings for finishedWithoutReview, kept apart from #271's proof and keyed
+// by the same text hash. A short stock reply arrives as one string before its turn settles, so a
+// read can catch the final bytes with the Stop control still rendered, or with the Copy button
+// before the completion footer. Such a read restarts that answer's count; poisoning the text for
+// the whole invocation, as #271 does for its fast path, would leave the run "still generating"
+// until its salvage budget ran out. Only the same bytes read complete under a second conversation
+// URL disable the check for the invocation. A read with more than one response after the prompt
+// is never complete (the scope needs exactly one), and its text joins every response, so it never
+// touches a one-answer count either.
 const finishedTurns = new Map();   // sha256(text) -> { conflict, href, sightings, freshSightings }
 function noteFinishedTurn(key, scope, fresh) {
-  let turn = finishedTurns.get(key);
-  if (!turn) {
-    turn = { conflict: false, href: null, sightings: 0, freshSightings: 0 };
-    finishedTurns.set(key, turn);
-  }
-  if (turn.conflict) return;
+  const turn = finishedTurns.get(key);
   const complete = responseScopeProven(scope) && scope.footerComplete === true;
-  if ((typeof scope?.following === 'number' && scope.following > 1)
-      || (complete && turn.href !== null && turn.href !== scope.href)) {
-    Object.assign(turn, { conflict: true, sightings: 0, freshSightings: 0 });
-    return;
-  }
   if (!complete) {
-    turn.sightings = 0;
-    turn.freshSightings = 0;
+    if (turn && !turn.conflict) Object.assign(turn, { sightings: 0, freshSightings: 0 });
     return;
   }
-  turn.href = scope.href;
-  turn.sightings += 1;
-  if (fresh) turn.freshSightings += 1;
+  if (!turn) {
+    finishedTurns.set(key, { conflict: false, href: scope.href, sightings: 1, freshSightings: fresh ? 1 : 0 });
+  } else if (turn.href !== scope.href) {
+    Object.assign(turn, { conflict: true, sightings: 0, freshSightings: 0 });
+  } else if (!turn.conflict) {
+    turn.sightings += 1;
+    if (fresh) turn.freshSightings += 1;
+  }
 }
 
 // #1488: Gemini can end a turn with an answer that is not a review at all, usually one of its
@@ -1395,8 +1391,9 @@ function noteFinishedTurn(key, scope, fresh) {
 // read as "still generating", so the run held its reservation until the 3-hour cap and the PR
 // went unreviewed. A turn counts as finished without a review only when the same bytes are
 // proven finished (readReviewText's scope: one model response after this run's prompt, its
-// .response-footer.complete rendered, nothing generating) on two consecutive reads under one
-// URL, at least one of them a fresh scratch load (counted by noteFinishedTurn above). A hidden tab can show a finished-looking turn whose
+// .response-footer.complete rendered, nothing generating) on two reads of those bytes under one
+// URL with no incomplete read of them in between, at least one of the two a fresh scratch load
+// (counted by noteFinishedTurn above). A hidden tab can show a finished-looking turn whose
 // text is not fully painted (#1457); a fresh load reads the server's copy. The reason is a fixed
 // label plus a length, never the answer bytes (beyond the stock replies listed here).
 const GEMINI_STOCK_FAILURE_REPLIES = new Set([

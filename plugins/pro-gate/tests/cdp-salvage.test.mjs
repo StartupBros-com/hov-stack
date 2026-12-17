@@ -6424,6 +6424,24 @@ for (const placeholder of PLACEHOLDER_URLS) {
     copyFirst.status === 10 && reason1488(copyFirst.stderr).includes('stock failure reply'),
     `status=${copyFirst.status} reads=${copyFirst.reads} stderr=${copyFirst.stderr.slice(-300)}`);
 
+  // An incomplete read restarts the count instead of being skipped: with finished and
+  // still-generating reads alternating, no two finished reads of the answer ever sit together.
+  const flicker = await run1488(document271([user271(), turn271('assistant', stock1488)],
+    { generating: (n) => n % 2 === 0 }), [MARKER, '5']);
+  check('#1488: a still-generating read between two finished reads restarts the count (never terminal, exit 3)',
+    flicker.status === 3 && flicker.stderr.includes('evidence-kind: owned-incomplete')
+      && !flicker.stderr.includes('terminal-infrastructure:'),
+    `status=${flicker.status} reads=${flicker.reads} stderr=${flicker.stderr.slice(-300)}`);
+  // The same answer read finished under a second conversation URL disables the check for the run.
+  const moved = document271([user271(), turn271('assistant', stock1488)]);
+  const movedUrl = url271.replace('/app/', '/u/1/app/');
+  Object.defineProperty(moved, 'location', { get: () => ({ href: moved.reads.n <= 1 ? url271 : movedUrl }) });
+  const twoUrls = await run1488(moved, [MARKER, '5']);
+  check('#1488: the same answer finished under a second conversation URL is never ended as terminal (exit 3)',
+    movedUrl !== url271 && twoUrls.status === 3 && twoUrls.stderr.includes('evidence-kind: owned-incomplete')
+      && !twoUrls.stderr.includes('terminal-infrastructure:'),
+    `status=${twoUrls.status} reads=${twoUrls.reads} stderr=${twoUrls.stderr.slice(-300)}`);
+
   const liveOnly = await run1488(document271([user271(), turn271('assistant', stock1488)]), [MARKER, '2'],
     { scratchTarget: () => ({ url: 'https://gemini.google.com/app/wrong-conversation' }) });
   check('#1488: repeated live-tab reads without a fresh scratch load never end the run',

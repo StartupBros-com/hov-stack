@@ -812,10 +812,11 @@ memory before retrying.
 
 Gemini sometimes ends a turn with one of its own error lines ("I encountered an error doing what
 you asked", "I'm having a hard time fulfilling your request") or with prose that has no `VERDICT:`
-line. Since v0.69.0 the run settles that attempt as `submitted-terminal` once two consecutive reads
-show the same finished answer under Gemini's completion footer, at least one from a fresh load of
-the conversation (an answer that mentions a verdict anywhere is never settled this way; since
-v0.69.1 a read that catches the turn still finishing only restarts the count): its round stays charged,
+line. Since v0.69.0 the run settles that attempt as `submitted-terminal` once two reads show the
+same finished answer under Gemini's completion footer, at least one from a fresh load of the
+conversation, with no read of that answer still finishing in between (an answer that mentions a
+verdict anywhere is never settled this way; before v0.69.1 one read that caught the turn still
+finishing blocked the check for the rest of that salvage pass): its round stays charged,
 the review slot is freed, and the next decision grants one more review of the same change, bounded
 by the per-PR round budget. It never counts as a review: the decision after it is never a merge
 handoff. A run that discards a capture that is not a review keeps a copy beside `--out` as
