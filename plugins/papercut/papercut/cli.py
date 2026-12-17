@@ -1458,12 +1458,7 @@ def fixture_rule(rec: dict) -> str | None:
 
 
 def count_fixture_records(days: int) -> int:
-    """Window count of the fixture records read_records is dropping.
-
-    Rollup's recurrence counter: read_records filters silently (a generator
-    cannot also report), and a silent filter would hide a NEW leak from the
-    very loop built to catch recurring friction — so rollup re-reads with the
-    escape hatch and prints the volume."""
+    """Count excluded fixtures for callers that don't need the ranked records."""
     return sum(
         1 for rec in read_records(days, include_fixtures=True) if fixture_rule(rec)
     )
@@ -3636,8 +3631,14 @@ def cmd_rollup(args: argparse.Namespace) -> None:
     # Refused up front: an unusable window must not surface after a full report,
     # and must never reach the --apply path that writes to GitHub.
     window_days = validate_window(getattr(args, "window", None))
-    records = list(read_records(args.days))
-    fixture_dropped = count_fixture_records(args.days)
+    # Count and rank the same window, even if a capture arrives mid-report.
+    records = []
+    fixture_dropped = 0
+    for rec in read_records(args.days, include_fixtures=True):
+        if fixture_rule(rec):
+            fixture_dropped += 1
+        else:
+            records.append(rec)
     # The dropped count alone is a one-sided view: it says what the fixture
     # rules caught, never what they missed. That asymmetry is why a 28%
     # synthetic corpus went unnoticed for weeks, and why the first version of
