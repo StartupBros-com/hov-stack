@@ -2052,6 +2052,29 @@ check 'reservation probe terminalizes exact-owned infrastructure error' \
   "$([ ! -e "$INFRA_HOME/in-progress/$INFRA_MARKER" ] && [ ! -e "$INFRA_HOME/run-meta/$INFRA_MARKER" ] \
      && [ -s "$INFRA_HOME/rounds/$INFRA_KEY" ] && jq -e '.terminal_kind=="submitted-terminal"' "$INFRA_HOME/attempt-dispositions/$INFRA_MARKER" >/dev/null 2>&1; echo $?)" \
   "disposition=$(cat "$INFRA_HOME/attempt-dispositions/$INFRA_MARKER" 2>/dev/null)"
+# #1488: Gemini shows no error banner. Its failure is a finished turn holding a stock line instead
+# of a review; the sweep's 10s probe proves it on the open tab plus one fresh load (production
+# 2.5s render sample, no test timing) and terminalizes the reservation the same way.
+GEM_HOME="$TDIR/home-probe-gemini-stock"; GEM_KEY=acme-gem-98
+GEM_MARKER='pg-run-acme-gem-98-1700000010-98'; GEM_EPOCH=1700000010
+mkdir -p "$GEM_HOME/in-progress" "$GEM_HOME/run-meta" "$GEM_HOME/rounds"
+printf '%s\n' "$GEM_EPOCH" > "$GEM_HOME/rounds/$GEM_KEY"
+printf 'github.com\tacme\tgem\t%s\t98\t/tmp/gem.md\t%s\n' "$GEM_KEY" "$GEM_EPOCH" > "$GEM_HOME/run-meta/$GEM_MARKER"
+printf '%s\t/tmp/gem.md\t%s\t0\t\t\t%s\n' "$GEM_KEY" "$(date +%s)" "$GEM_EPOCH" > "$GEM_HOME/in-progress/$GEM_MARKER"
+GEM_PROMPT="Review the attached change.
+(run marker: $GEM_MARKER — internal correlation id; echo it on the VERDICT line)"
+GEM_REPLY='I encountered an error doing what you asked. Could you try again?'
+printf '%s\n\n%s\n' "$GEM_PROMPT" "$GEM_REPLY" > "$TDIR/tab.txt"
+GEM_STATE="$TDIR/gemini-stock-state.json"
+jq -n --arg prompt "$GEM_PROMPT" --arg reply "$GEM_REPLY" \
+  '{domScratch:true,dom:{generating:false,href:"https://gemini.google.com/app/mockconversation",turns:[{role:"user",text:$prompt,actions:true},{role:"assistant",text:$reply,actions:true}]}}' > "$GEM_STATE"
+start_mock "$TDIR/tab.txt" "$GEM_STATE"
+PRO_GATE_HOME="$GEM_HOME" PRO_GATE_RECONCILE_INTERVAL=0 bash -c ". '$HERE/../lib/pro-gate-lib.sh'; pg_reservation_reconcile '$HERE/../bin/cdp-salvage.mjs' '$PORT'" 2>"$TDIR/gem-sweep.err"
+check '#1488: reservation probe terminalizes a finished Gemini stock reply' \
+  "$([ ! -e "$GEM_HOME/in-progress/$GEM_MARKER" ] && [ ! -e "$GEM_HOME/run-meta/$GEM_MARKER" ] \
+     && [ -s "$GEM_HOME/rounds/$GEM_KEY" ] && jq -e '.terminal_kind=="submitted-terminal" and .proof_kind=="exact-owned-infrastructure-terminal"' "$GEM_HOME/attempt-dispositions/$GEM_MARKER" >/dev/null 2>&1 \
+     && grep -qF 'ended without a review' "$TDIR/gem-sweep.err"; echo $?)" \
+  "disposition=$(cat "$GEM_HOME/attempt-dispositions/$GEM_MARKER" 2>/dev/null) err=$(tail -3 "$TDIR/gem-sweep.err")"
 start_mock "$TDIR/tab.txt" "$ORGANIZER_STATE"
 
 echo '# marker validation'
@@ -3923,6 +3946,65 @@ check 'structured pre-submit terminalization removes mutable recovery state' \
 # and 4h22m from charge to release). These classic --pr --diff runs have no evidence relation, so no
 # known delivery evidence, and the round stays charged; the #246 refund with known evidence is covered
 # in tests/delivery-disposition.test.sh.
+echo '# #1488: a fresh run whose Gemini turn finished with a stock error line ends terminal, the line kept beside --out'
+# The fake driver returns Gemini's stock line as its whole answer and leaves the conversation page
+# showing the same finished turn (open tab and a fresh load). The engine must keep the discarded
+# bytes, let the pre-retry probe stop the duplicate send, and record the terminal outcome.
+cat > "$TDIR/bin/oracle-gemini-stock" <<'FAKE_GEMINI_STOCK'
+#!/usr/bin/env bash
+[ "${1:-}" = session ] && exit 1
+prompt=""; out=""
+while [ $# -gt 0 ]; do
+  case "$1" in -p) prompt="$2"; shift 2;; --write-output) out="$2"; shift 2;; *) shift;; esac
+done
+printf 'attempt\n' >> "${PG_TEST_ATTEMPTS_FILE:?}"
+[[ "$prompt" =~ \(run\ marker:\ ([A-Za-z0-9.-]+) ]] || exit 99
+reply='I encountered an error doing what you asked. Could you try again?'
+user="Review the attached change.
+(run marker: ${BASH_REMATCH[1]} — internal correlation id; echo it on the VERDICT line)"
+printf '%s\n\n%s\n' "$user" "$reply" > "${PG_TEST_TAB_FILE:?}"
+jq -n --arg u "$user" --arg r "$reply" \
+  '{domScratch:true,dom:{generating:false,href:"https://gemini.google.com/app/mockconversation",turns:[{role:"user",text:$u,actions:true},{role:"assistant",text:$r,actions:true}]}}' \
+  > "${PG_TEST_STATE_FILE:?}"
+[ -z "$out" ] || printf '%s\n' "$reply" > "$out"
+exit 0
+FAKE_GEMINI_STOCK
+chmod +x "$TDIR/bin/oracle-gemini-stock"
+GS_REPO="$TDIR/gemstock-repo"; git init -q "$GS_REPO"; git -C "$GS_REPO" remote add origin https://github.com/acme/gemstock.git
+GS_HOME="$TDIR/home-gemstock"; GS_RKEY='acme-gemstock.git-97'; GS_ATTEMPTS="$TDIR/gemstock-attempts"; GS_STATE="$TDIR/gemstock-state.json"
+mkdir -p "$GS_HOME"; : > "$GS_ATTEMPTS"; printf '{}\n' > "$GS_STATE"
+printf 'waiting for fake submission\n' > "$TDIR/tab.txt"
+start_mock "$TDIR/tab.txt" "$GS_STATE"
+env PRO_GATE_HOME="$GS_HOME" ORACLE_HOME_DIR="$TDIR/oracle-gemstock" ORACLE_BROWSER_PORT="$PORT" \
+  PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 PRO_GATE_RECONCILE_INTERVAL=3600 \
+  PRO_GATE_MAX_RETRIES=1 PRO_GATE_RETRY_BACKOFF=0 PRO_GATE_REATTACH_TIMEOUT=1 PRO_GATE_TIMEOUT_GRACE=1 \
+  PRO_GATE_TEST_MODE=ci-fixture PRO_GATE_TEST_PRE_RETRY_PROBE_SECS=10 PRO_GATE_SALVAGE_SECS=10 \
+  PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-gemini-stock" PG_TEST_ATTEMPTS_FILE="$GS_ATTEMPTS" \
+  PG_TEST_TAB_FILE="$TDIR/tab.txt" PG_TEST_STATE_FILE="$GS_STATE" \
+  NODE_OPTIONS= bash "$ENGINE" --pr 97 --repo "$GS_REPO" --diff "$TDIR/small.diff" \
+  --out "$GS_HOME/o.md" --timeout 30s >"$TDIR/stdout" 2>"$TDIR/stderr"
+GS_RC=$?
+GS_MARKER="$(jq -r .marker "$GS_HOME/o.md.status" 2>/dev/null)"
+GS_KEPT="$(find "$GS_HOME" -maxdepth 1 -name 'o.md.rejected.*' -print -quit)"
+check '#1488 fresh run: the stock line ends the run (exit 6) after one send, no duplicate' \
+  "$([ "$GS_RC" -eq 6 ] && [ "$(wc -l < "$GS_ATTEMPTS")" -eq 1 ]; echo $?)" \
+  "rc=$GS_RC attempts=$(wc -l < "$GS_ATTEMPTS") $(tail -6 "$TDIR/stderr")"
+check '#1488 fresh run: the discarded answer is kept beside --out' \
+  "$([ -n "$GS_KEPT" ] && grep -qF 'I encountered an error doing what you asked' "$GS_KEPT"; echo $?)" \
+  "kept=$GS_KEPT $(grep -F 'rejected capture' "$TDIR/stderr")"
+check '#1488 fresh run: the pre-retry probe names the finished turn' \
+  "$(grep -qF "pre-retry probe: this run's conversation finished without a review" "$TDIR/stderr"; echo $?)" \
+  "$(grep -F 'pre-retry' "$TDIR/stderr")"
+check '#1488 fresh run: terminal proof written, recovery released, round kept charged' \
+  "$(jq -e '.terminal_kind=="submitted-terminal" and .proof_kind=="exact-owned-infrastructure-terminal"' "$GS_HOME/attempt-dispositions/$GS_MARKER" >/dev/null 2>&1 \
+     && [ ! -e "$GS_HOME/in-progress/$GS_MARKER" ] && [ ! -e "$GS_HOME/run-meta/$GS_MARKER" ] && [ -s "$GS_HOME/rounds/$GS_RKEY" ]; echo $?)" \
+  "marker=$GS_MARKER disp=$(cat "$GS_HOME/attempt-dispositions/$GS_MARKER" 2>/dev/null) rounds=$(cat "$GS_HOME/rounds/$GS_RKEY" 2>/dev/null)"
+GS_ROW="$(grep -F "\"out\":\"$GS_HOME/o.md\"" "$GS_HOME/ledger.jsonl" 2>/dev/null | tail -1)"
+check '#1488 fresh run: ledger says infra-error and carries none of the reply' \
+  "$(jq -e '.reason=="infra-error"' <<<"$GS_ROW" >/dev/null 2>&1 && ! grep -qF 'encountered an error' "$GS_HOME/ledger.jsonl"; echo $?)" \
+  "row=$GS_ROW"
+start_mock "$TDIR/tab.txt"
+
 echo '# #230: a send that produced no ChatGPT conversation releases recovery, charge retained'
 NOCONV_REPO="$TDIR/noconv-repo"; git init -q "$NOCONV_REPO"; git -C "$NOCONV_REPO" remote add origin https://github.com/acme/noconv.git
 run_noconv() { # pr commit-mode tab-url -> NC_HOME NC_RC NC_MARKER NC_RKEY NC_ATTEMPTS NC_SESSIONS; stderr in $TDIR/stderr
@@ -8208,6 +8290,42 @@ UNDELIVERED_AFTER_LIMIT="$(undelivered_query)"
 check '#204: after a usage-limit refund the next query counts no failed delivery (it stops for the cooldown instead)' \
   "$(jq -e '.reason=="account-cooldown-active" and .facts.delivery=={failed_unchanged:0,override:false,state:"known"}' <<<"$UNDELIVERED_AFTER_LIMIT" >/dev/null 2>&1; echo $?)" "$UNDELIVERED_AFTER_LIMIT"
 rm -f "$FRESH_HOME/throttle.cooldown"
+# #1489: the driver proved before Send that Gemini cannot take ANY review right now (6: neither the
+# usage counters nor the composer rendered; 7: the browser is signed out of Google). That is an
+# account-wide pause like the usage limit, not a failed delivery of this input: the same
+# not-applicable refund, a typed deferral (exit 8) with no retry or salvage, then the cooldown.
+cat > "$TDIR/fresh-bin/oracle-preflight-defer" <<'PREFLIGHT_DEFER_ORACLE'
+#!/usr/bin/env bash
+"${PG_TEST_LIMIT_DELEGATE:?}" "$@"
+: > "${PRO_GATE_HOME:?}/throttle.cooldown"
+exit "${PG_TEST_DEFER_RC:?}"
+PREFLIGHT_DEFER_ORACLE
+chmod +x "$TDIR/fresh-bin/oracle-preflight-defer"
+preflight_defer_case() { # driver-rc label stderr-anchor
+  local q m after
+  q="$(undelivered_query PRO_GATE_FORCE_ROUND=1)"; printf '%s\n' "$q" > "$TDIR/undelivered-defer-$1.json"
+  undelivered_effect "$TDIR/undelivered-defer-$1.json" "$TDIR/undelivered-defer-$1.md" PRO_GATE_FORCE_ROUND=1 \
+    PG_TEST_UNDELIVERED_DELEGATE="$TDIR/fresh-bin/oracle-preflight-defer" PG_TEST_LIMIT_DELEGATE="$TDIR/bin/oracle-commit-timeout" \
+    PG_TEST_DEFER_RC="$1"
+  m="$(jq -r .marker "$TDIR/undelivered-defer-$1.md.status" 2>/dev/null)"
+  check "#1489: driver exit $1 ($2) before Send is refunded as not-applicable and deferred (exit 8)" \
+    "$([ "$UNDELIVERED_RC" -eq 8 ] && [ -n "$m" ] \
+       && jq -e '.terminal_kind=="not-submitted" and .record_version==2 and .delivery=={state:"not-applicable"}' "$FRESH_HOME/attempt-dispositions/$m" >/dev/null 2>&1 \
+       && [ ! -e "$FRESH_HOME/delivery-conditions/$m" ] && grep -qF "$3" "$TDIR/undelivered.stderr" \
+       && ! grep -qF 'CDP salvage' "$TDIR/undelivered.stderr"; echo $?)" \
+    "rc=$UNDELIVERED_RC marker=$m disp=$(cat "$FRESH_HOME/attempt-dispositions/$m" 2>/dev/null) stderr=$(tail -4 "$TDIR/undelivered.stderr")"
+  after="$(undelivered_query)"
+  check "#1489: after the exit-$1 deferral the next query waits out the cooldown and counts no failed delivery" \
+    "$(jq -e '.reason=="account-cooldown-active" and .facts.delivery.failed_unchanged==0' <<<"$after" >/dev/null 2>&1; echo $?)" "$after"
+  rm -f "$FRESH_HOME/throttle.cooldown"
+  # Nothing was sent, so once the cooldown clears the unchanged PR is granted a review again
+  # (pro-gate-loop sleeps out the typed cooldown, then dispatches this), never a merge handoff.
+  after="$(undelivered_query)"
+  check "#1489: once the exit-$1 cooldown clears, the unchanged PR is granted a review again" \
+    "$(jq -e '.action=="run-granted-review" and .facts.delivery.failed_unchanged==0' <<<"$after" >/dev/null 2>&1; echo $?)" "$after"
+}
+preflight_defer_case 6 'Gemini pages not rendering' 'Gemini pages are not rendering'
+preflight_defer_case 7 'signed out of Google' 'not signed into Google'
 # #204 gate r2: Oracle upgraded while a failing attempt is still running. The no-send belongs to the
 # build that attempted Send, so the first failure of the replacement build is the first in a row.
 cat > "$TDIR/fresh-bin/oracle-upgrading" <<'UPGRADING_ORACLE'

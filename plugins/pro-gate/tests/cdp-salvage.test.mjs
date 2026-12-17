@@ -6217,7 +6217,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   const prompt271 = `Review the attached change.\n(run marker: ${MARKER}; echo it on the VERDICT line)`;
   const grounded271 = `P0: none\nP1: none\nP2: none\nP3: none\n\nChecked src/review-engine.ts for failure handling.\n\nVERDICT: SHIP (run marker: ${MARKER})`;
   const skeleton271 = `P0: none\nP1: none\nP2: none\nP3: none\nVERDICT: SHIP (run marker: ${MARKER})`;
-  const turn271 = (role, text, { finished = true, busy = false } = {}) => {
+  const turn271 = (role, text, { finished = true, busy = false, copyOnly = false } = {}) => {
     const content = {};
     Object.defineProperty(content, 'innerText', { get: () => (typeof text === 'function' ? text() : text) });
     Object.defineProperty(content, 'textContent', { get: () => content.innerText });
@@ -6227,7 +6227,8 @@ for (const placeholder of PLACEHOLDER_URLS) {
       matches: () => false,
       querySelector: (selector) => {
         if (selector === 'message-content .markdown-main-panel') return content;
-        if (finished && selector.includes('.response-footer.complete')) return { tagName: 'DIV' };
+        if (finished && !copyOnly && selector.includes('.response-footer.complete')) return { tagName: 'DIV' };
+        if (finished && copyOnly && selector.includes('button[aria-label="Copy"]')) return { tagName: 'BUTTON' };
         if (busy && selector.includes('[aria-busy="true"]')) return { tagName: 'SPAN' };
         return null;
       },
@@ -6333,6 +6334,85 @@ for (const placeholder of PLACEHOLDER_URLS) {
   check('#271 proof: template bytes first seen unproven stay unproven for the invocation',
     poisoned.status === 6 && poisoned.proofs.length === 0 && poisoned.reads >= 2,
     `status=${poisoned.status} proofs=${JSON.stringify(poisoned.proofs)} reads=${poisoned.reads}`);
+
+  // #1488: Gemini finished the turn with a reply that is not a review (the live stuck rounds held
+  // these stock lines under a completion footer and Copy button). Two proven reads of the same
+  // bytes, at least one from a fresh scratch load, end the run as terminal-infrastructure (exit
+  // 10, probe-state terminal-infrastructure) instead of "still generating" until the TTL.
+  const stock1488 = 'I encountered an error doing what you asked. Could you try again?';
+  const run1488 = async (document, args, cdpOpts = {}) => {
+    const cdp = await mockCdp(document.body.innerText, [], { document, ...cdpOpts });
+    const result = await runFastCdpDeadlineSalvage(args, cdp.port);
+    await cdp.stop();
+    return { ...result, scratches: cdp.created.length, reads: document.reads.n };
+  };
+  const reason1488 = (stderr) => stderr.split('\n').find((line) => line.startsWith('terminal-infrastructure: ')) ?? '';
+
+  const stock = await run1488(document271([user271(), turn271('assistant', stock1488)]), [MARKER, '5']);
+  check('#1488: a finished stock failure reply ends salvage as terminal-infrastructure (exit 10), confirmed by a scratch load',
+    stock.status === 10 && stock.stdout === '' && stock.scratches >= 1
+      && stock.stderr.includes('evidence-kind: terminal-infrastructure')
+      && reason1488(stock.stderr) === `terminal-infrastructure: Gemini finished the turn without a review (stock failure reply: "${stock1488}")`,
+    `status=${stock.status} scratches=${stock.scratches} reason=${reason1488(stock.stderr)} stderr=${stock.stderr.slice(-400)}`);
+
+  const stockProbe = await run1488(document271([user271(), turn271('assistant', stock1488)]), ['--probe', MARKER, '5']);
+  check('#1488: probe reports the finished stock reply as probe-state terminal-infrastructure',
+    stockProbe.status === 0 && stockProbe.stderr.includes('probe-state: terminal-infrastructure'),
+    `status=${stockProbe.status} stderr=${stockProbe.stderr.slice(-400)}`);
+
+  const curly = await run1488(document271([user271(),
+    turn271('assistant', 'I\u2019m having a hard time fulfilling your request. Can I help you with something else instead?')]), [MARKER, '5']);
+  check('#1488: a stock reply with a typographic apostrophe is still recognised',
+    curly.status === 10 && reason1488(curly.stderr).includes('stock failure reply: "I\'m having a hard time fulfilling your request.'),
+    `status=${curly.status} reason=${reason1488(curly.stderr)}`);
+
+  const prose1488 = 'This change adds a retry loop.\n\nIt looks reasonable to me overall.';
+  const prose = await run1488(document271([user271(), turn271('assistant', prose1488)]), [MARKER, '5']);
+  check('#1488: any other finished answer without a VERDICT is terminal too, labelled by length only',
+    prose.status === 10
+      && reason1488(prose.stderr) === `terminal-infrastructure: Gemini finished the turn without a review (${prose1488.length}-character answer)`
+      && !prose.stderr.includes('retry loop'),
+    `status=${prose.status} reason=${reason1488(prose.stderr)}`);
+
+  // An answer that writes a verdict the parser cannot read is an attempted review, never "no review".
+  for (const [name, answer] of [
+    ['a verdict written without the colon form', 'P0: none\nP1: none\n\nOverall verdict is SHIP: the retry loop is bounded.'],
+    ['a verdict line behind a list marker', 'P0: none\nP1: none\n\n1. VERDICT: SHIP \u2014 bounded retry loop.'],
+  ]) {
+    const unread = await run1488(document271([user271(), turn271('assistant', answer)]), [MARKER, '2']);
+    check(`#1488: ${name} is never ended as a finished non-review (exit 3, not 10)`,
+      unread.status === 3 && !unread.stderr.includes('evidence-kind: terminal-infrastructure'),
+      `status=${unread.status} stderr=${unread.stderr.slice(-300)}`);
+  }
+
+  for (const [name, document] of [
+    ['a stop control is still rendered', document271([user271(), turn271('assistant', stock1488)], { generating: () => true })],
+    ['the answer has no completion footer or Copy button', document271([user271(), turn271('assistant', stock1488, { finished: false })])],
+    ['the finished answer is empty', document271([user271(), turn271('assistant', '')])],
+    ['only a Copy button shows, without the completion footer', document271([user271(), turn271('assistant', stock1488, { copyOnly: true })])],
+  ]) {
+    const unfinished = await run1488(document, [MARKER, '2']);
+    check(`#1488: nothing is terminal while ${name} (still generating, exit 3)`,
+      unfinished.status === 3 && !unfinished.stderr.includes('evidence-kind: terminal-infrastructure'),
+      `status=${unfinished.status} stderr=${unfinished.stderr.slice(-300)}`);
+  }
+
+  // #1457: a hidden live tab can show a finished-looking turn whose text is not fully painted. Its
+  // one sighting must not end the run: the scratch load reads the server's copy, here the review.
+  const partialReads = { n: 0 };
+  const partial = await run1488(document271([
+    user271(),
+    turn271('assistant', () => (partialReads.n <= 1 ? 'P0: none\nP1: none' : grounded271)),
+  ], { reads: partialReads }), [MARKER, '5']);
+  check('#1488: one finished-looking live read of a partial answer is not terminal; the fresh load collects the review',
+    partial.status === 0 && partial.stdout.includes('VERDICT: SHIP') && partial.reads >= 2,
+    `status=${partial.status} reads=${partial.reads} stderr=${partial.stderr.slice(-300)}`);
+
+  const liveOnly = await run1488(document271([user271(), turn271('assistant', stock1488)]), [MARKER, '2'],
+    { scratchTarget: () => ({ url: 'https://gemini.google.com/app/wrong-conversation' }) });
+  check('#1488: repeated live-tab reads without a fresh scratch load never end the run',
+    liveOnly.status === 3 && liveOnly.reads >= 2 && !liveOnly.stderr.includes('evidence-kind: terminal-infrastructure'),
+    `status=${liveOnly.status} reads=${liveOnly.reads} stderr=${liveOnly.stderr.slice(-300)}`);
 }
 
 process.exit(failures === 0 ? 0 : 1);

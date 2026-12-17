@@ -603,7 +603,7 @@ invalid record.
 | 5    | Diff fetch failed                                                                                                                                                                                                                    | no          |
 | 6    | No usable current review. Check `detail`/`attempt`: recoverable work must be harvested; `not-submitted` was refunded; `submitted-terminal`, `recovery-exhausted`, or `superseded` remains charged but permits a fresh typed decision | maybe       |
 | 7    | A wait for exclusive access expired: another run holds this change, every account slot is busy, or the reservation handoff guard could not be acquired. stderr names which, and no review is submitted in any of the three           | no          |
-| 8    | Deferred: box unfit, low memory, or throttle cooldown (including a rate-limit modal over a live conversation); retry later                                                                                                   | no          |
+| 8    | Deferred: box unfit, low memory, throttle cooldown (including a rate-limit modal over a live conversation), or Gemini unusable before Send (usage limit, pages not rendering, browser signed out); retry later                                                                                                   | no          |
 | 9    | In-progress: the model was still generating and the tab stays open. `--harvest` by marker; never submit a new review for it                                                                                                          | yes         |
 | 11   | Oversized diff, past `PRO_GATE_DIFF_HARD_MAX` (default 25,000 lines): scope the payload                                                                                                                                              | no          |
 | 12   | An explicitly enabled round policy denied this change. Default unset configuration is advisory; inspect `--status` for policy source                                                                                                 | no          |
@@ -807,6 +807,30 @@ generating one no longer read alike. A remembered conversation URL whose id is n
 id (a `WEB:<uuid>` placeholder) is revoked on read and the pass rescans; nothing is terminalized from age alone.
 Never delete state, quarantine files, or use a force flag as diagnosis. On a low-memory box, free
 memory before retrying.
+
+### Exit 6 after Gemini answered without a review
+
+Gemini sometimes ends a turn with one of its own error lines ("I encountered an error doing what
+you asked", "I'm having a hard time fulfilling your request") or with prose that has no `VERDICT:`
+line. Since v0.69.0 the run settles that attempt as `submitted-terminal` once two reads show the
+same finished answer, at least one from a fresh load of the conversation (an answer that mentions a
+verdict anywhere is never settled this way): its round stays charged,
+the review slot is freed, and the next decision grants one more review of the same change, bounded
+by the per-PR round budget. It never counts as a review: the decision after it is never a merge
+handoff. A run that discards a capture that is not a review keeps a copy beside `--out` as
+`<out>.rejected.XXXXXX`; a later `--harvest` keeps no text, and the answer stays in the Gemini
+conversation. The ledger records only `infra-error`, never the text.
+
+### Exit 8 because Gemini could not start a review
+
+Before Send, the driver checks that Gemini can take a review at all. A sign-in page (on `/usage`
+or `/app`) means the review browser is signed out of Google; neither the usage counters nor the
+composer appearing means Gemini pages are not rendering. Either way nothing was sent, the round is
+given back, the account cooldown starts (`PRO_GATE_THROTTLE_COOLDOWN`, 15 minutes by default) so
+queued reviews and harvests wait instead of failing one by one, and the run exits 8. For a sign-in page, sign the review browser back in (`login-view.sh` on
+Linux and WSL) or set `PRO_GATE_GEMINI_AUTHUSER` to the signed-in slot. For pages that do not
+render, the run log has a `page at readiness timeout:` line with what the page showed. A composer
+that does not appear while the usage page did render is retried as an ordinary failure.
 
 ### Exit 3 / CDP unreachable (WSL2/Linux)
 

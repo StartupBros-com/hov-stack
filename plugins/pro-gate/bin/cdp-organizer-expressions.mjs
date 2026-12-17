@@ -110,15 +110,17 @@ export function readReviewText(document, marker) {
       const answer = following.length === 1 ? following[0] : null;
       const assistantLast = !!answer && answer.tagName?.toLowerCase() === 'model-response'
         && answer === geminiTurns[geminiTurns.length - 1];
+      const footerComplete = assistantLast
+        && (answer.querySelector?.('.response-footer.complete') ?? null) !== null;
       const finished = assistantLast && (
-        (answer.querySelector?.('.response-footer.complete') ?? null) !== null
+        footerComplete
         || (answer.querySelector?.('button[aria-label="Copy"]') ?? null) !== null
       );
       const generating = document.querySelector('pending-response') !== null
         || document.querySelector('button[aria-label*="Stop" i]') !== null
         || (assistantLast && (answer.querySelector?.('[aria-busy="true"], [role="progressbar"]') ?? null) !== null);
       const href = typeof document.location?.href === 'string' ? document.location.href : null;
-      scope = { following: following.length, assistantLast, finished, generating, href };
+      scope = { following: following.length, assistantLast, finished, footerComplete, generating, href };
     } catch {
       // Unproven: defaults above fail closed.
     }
