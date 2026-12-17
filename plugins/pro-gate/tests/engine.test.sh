@@ -7367,6 +7367,23 @@ PRO_GATE_HOME="$BIND_HOME" pg_review_input_binding_write 'pg-run-acme-widgets-19
 INPUT_READ="$(PRO_GATE_HOME="$BIND_HOME" pg_review_input_binding_read 'pg-run-acme-widgets-1983-1700000700-1')"
 check 'input binding is marker-addressed, validated, canonical, and readable' \
   "$([ "$BIND_RC" -eq 0 ] && [ "$INPUT_READ" = "$INPUT_BINDING" ]; echo $?)" "rc=$BIND_RC read=$INPUT_READ"
+# #1531: .last line 2 names the head the completed run's own input binding reviewed, so
+# scripts/pr-land.sh can bind a clean record to it. Line 1 and its readers stay unchanged.
+mkdir -p "$BIND_HOME/rounds" && : > "$BIND_HOME/rounds/acme-widgets-1983"
+printf '[P1] a.sh:1 - finding\n  Why: test\nP2: none\nP3: none\n**VERDICT:** FIX-FIRST - one open P1.\n' > "$BIND_HOME/sev-1531.md"
+PRO_GATE_HOME="$BIND_HOME" pg_round_note_severity acme-widgets-1983 "$BIND_HOME/sev-1531.md" '' 'pg-run-acme-widgets-1983-1700000700-1'
+check 'severity record line 2 names the head from the run'"'"'s own input binding (#1531)' \
+  "$(awk -F'\t' 'NR==1{ok=(NF==3 && $2==0 && $3==1)} NR==2{ok=ok && ($0=="head\t1111111111111111111111111111111111111111")} END{exit !(ok && NR==2)}' "$BIND_HOME/rounds/acme-widgets-1983.last"; echo $?)" \
+  "last: $(cat "$BIND_HOME/rounds/acme-widgets-1983.last" 2>/dev/null)"
+check 'runtime line-1 reader keeps the P1 count with a head line present (#1531)' \
+  "$([ "$(PRO_GATE_HOME="$BIND_HOME" pg_round_last_severity acme-widgets-1983)" = '0 1' ]; echo $?)" \
+  "read: $(PRO_GATE_HOME="$BIND_HOME" pg_round_last_severity acme-widgets-1983)"
+PRO_GATE_HOME="$BIND_HOME" pg_round_note_severity acme-widgets-1983 "$BIND_HOME/sev-1531.md" ''
+check 'severity record without a marker has no head line (#1531)' \
+  "$([ "$(wc -l < "$BIND_HOME/rounds/acme-widgets-1983.last")" = 1 ]; echo $?)" "last: $(cat "$BIND_HOME/rounds/acme-widgets-1983.last" 2>/dev/null)"
+PRO_GATE_HOME="$BIND_HOME" pg_round_note_severity acme-widgets-1983 "$BIND_HOME/sev-1531.md" '' 'pg-run-acme-widgets-1983-1700000999-1'
+check 'severity record whose marker has no binding has no head line (#1531)' \
+  "$([ "$(wc -l < "$BIND_HOME/rounds/acme-widgets-1983.last")" = 1 ]; echo $?)" "last: $(cat "$BIND_HOME/rounds/acme-widgets-1983.last" 2>/dev/null)"
 INPUT_OTHER="$(jq -cS '.evidence.identity="other"' <<<"$INPUT_BINDING")"
 PRO_GATE_HOME="$BIND_HOME" pg_review_input_binding_write 'pg-run-acme-widgets-1983-1700000700-1' "$INPUT_OTHER" >/dev/null 2>&1; BIND_REPLACE_RC=$?
 check 'input binding is immutable but byte-identical replay is idempotent' \
