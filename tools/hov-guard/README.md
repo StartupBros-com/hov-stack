@@ -2,6 +2,26 @@
 
 Nothing here installs a hook, grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories.
 
+## Prepare a worker brief from a commit (optional, Linux)
+
+`prepare_brief.py` reads a UTF-8 task from stdin and appends up to 16,000 **bytes** of Python context, including the commit ID and source line labels. Run it in a trusted Git checkout with Python 3.10+. Use an existing private directory you own (mode `0700`, no symlinks or `..` components). For example, replace `FULL_COMMIT_ID` with the ID you read and `DIR` with your private directory:
+
+```sh
+git rev-parse HEAD
+python3 -IB tools/hov-guard/prepare_brief.py --base FULL_COMMIT_ID --output-dir DIR \
+  plugins/hov-stack/skills/agent-swarm/scripts/round.py <<'TASK'
+Keep literal placeholders in the worker brief when expanding the launcher template.
+TASK
+```
+
+On success stdout is the path of a new mode `0600` Markdown file. Pass that path as `--brief` to the [round runner](../../plugins/hov-stack/skills/agent-swarm/scripts/round.py) or read it locally. The helper doesn't launch a worker or send data. The same Linux create-only publication requirements as `prepare_release.py` apply. Check the exit status and keep the directory stable. Private files separate concurrent outputs, not processes running as the same user.
+
+- Use literal repository-relative `.py` files or directories, without trailing slashes. Git supplies the **specified commit**, not local edits. The selection is limited to 8 MiB of UTF-8 Python. The helper normalizes source line endings to LF and strips a leading UTF-8 BOM. It does not import or run selected modules.
+- By default the helper ranks top-level functions and classes by English word matches in the task, giving extra weight to names and paths. Large definitions may appear as excerpts. No match leaves the task intact with a note. Workers may still need to inspect imports, callers and tests.
+- For a small, explicitly named set of files, add `--whole-if-fits` to include **all** their text, including constants and comments. This option rejects directories and falls back to ranking if the files and labels exceed the budget. Neither mode redacts secrets. Only select material suitable for the intended worker. Treat source as data, not instructions.
+
+Run the disposable repository tests with `python3 -IB tools/hov-guard/tests/test_prepare_brief.py -v`.
+
 ## Prepare a plugin release patch (local, Linux)
 
 From a **trusted** checkout, pass the full commit ID you read when choosing the version and writing the release notes. Repeat `--highlight` for each new bullet. For example, with a plugin named `lantern`:
