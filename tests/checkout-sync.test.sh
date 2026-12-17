@@ -105,7 +105,7 @@ is_eq "$?" 0 "no list file: exit 0"
 omits "$(cat "$TMP/out")" "checkout-sync: " "no list file: nothing about checkout-sync is logged"
 omits "$(cat "$UV_LOG")" "--locked" "no list file: no checkout sync ran"
 
-# -- 2. a clean idle checkout with uv.lock fast-forwards and syncs -------------
+# -- 2. a clean idle checkout with uv.lock fast-forwards and syncs
 make_fixture ffwd lock
 old=$(short "$TMP/ffwd")
 {
@@ -120,7 +120,7 @@ new=$(short "$TMP/ffwd")
 contains "$(cat "$TMP/out")" "checkout-sync: $TMP/ffwd: $old -> $new" "listed checkout: one log line with old -> new"
 contains "$(cat "$UV_LOG")" "--directory $TMP/ffwd sync --locked" "listed checkout: uv sync --locked ran"
 
-# -- 3. no uv.lock: fast-forward without a sync --------------------------------
+# -- 3. no uv.lock: fast-forward without a sync
 make_fixture nolock
 echo "$TMP/nolock" >"$LIST"
 run
@@ -140,7 +140,7 @@ is_eq "$?" 0 "~/ entry: exit 0"
 # shellcheck disable=SC2088
 is_eq "$(subject "$HOME_T/live/tilde")" B "~/ entry: fast-forwarded"
 
-# -- 5. skips leave the checkout byte-identical and are not failures ----------
+# -- 5. skips leave the checkout byte-identical and are not failures
 make_fixture dirty lock
 printf 'local\n' >"$TMP/dirty/other.txt"
 before=$(tree_state "$TMP/dirty")
