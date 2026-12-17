@@ -1,0 +1,388 @@
+"""Prepare a checked plugin bump as a Git patch. For trusted local repositories only."""
+
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+from contextlib import suppress
+from pathlib import Path
+from typing import Any
+
+CHECK = "release/scripts/plugin-ci.sh"
+CARD = ".claude-plugin/marketplace.json"
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+ISOLATED_GIT_ENV = {
+    k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "BASH_ENV"
+}
+ISOLATED_GIT_ENV.update(
+    GIT_NO_REPLACE_OBJECTS="1",
+    GIT_CONFIG_GLOBAL=os.devnull,
+    GIT_CONFIG_NOSYSTEM="1",
+    GIT_TERMINAL_PROMPT="0",
+)
+
+
+def git(root: Path, *args: str, data: bytes = b"") -> bytes:
+    return subprocess.run(
+        ["git", *args],
+        cwd=root,
+        # Missing objects in a partial clone must not trigger a promisor fetch.
+        env=ISOLATED_GIT_ENV | {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+        input=data,
+        stdout=subprocess.PIPE,
+        check=True,
+        timeout=60,
+    ).stdout
+
+
+def oid(root: Path, *args: str) -> str:
+    return git(root, *args).decode("ascii").strip()
+
+
+def version(text: str) -> tuple[int, ...]:
+    if not VERSION.fullmatch(text) or any(len(n) > 18 for n in text.split(".")):
+        raise ValueError(f"invalid release version: {text!r}")
+    return tuple(int(n) for n in text.split("."))
+
+
+def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def bump(raw: bytes, name: str, old: str, new: str) -> bytes:
+    obj = json.loads(raw, object_pairs_hook=unique)
+    if (
+        not isinstance(obj, dict)
+        or obj.get("name") != name
+        or obj.get("version") != old
+    ):
+        raise ValueError("plugin identity or manifest version mismatch")
+    literal = json.dumps(old).encode()
+    matches = list(re.finditer(rb'"version"\s*:\s*' + re.escape(literal), raw))
+    if len(matches) != 1:
+        raise ValueError("ambiguous manifest version")
+    end = matches[0].end()
+    result = raw[: end - len(literal)] + json.dumps(new).encode() + raw[end:]
+    if json.loads(result) != obj | {"version": new}:
+        raise ValueError("cannot isolate manifest version")
+    return result
+
+
+def listed(root: Path, ref: str, name: str) -> str | None:
+    try:
+        cards = json.loads(
+            git(root, "cat-file", "blob", f"{ref}:{CARD}"), object_pairs_hook=unique
+        )["plugins"]
+        if not isinstance(cards, list):
+            raise TypeError("expected plugin list")
+        entries = [p["metadata"]["version"] for p in cards if p["name"] == name]
+        if not entries:
+            return None
+        (current,) = entries
+        version(current)
+        return str(current)
+    except (KeyError, TypeError, ValueError, subprocess.CalledProcessError) as exc:
+        raise ValueError(f"cannot establish marketplace version: {exc}") from exc
+
+
+def bullets(path: Path) -> list[str]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    headings = [
+        i
+        for i, line in enumerate(lines)
+        if re.fullmatch(r"##[ \t]*Highlights[ \t]*", line)
+    ]
+    if len(headings) != 1:
+        raise ValueError(f"expected one ## Highlights section in {path.name}")
+    result = []
+    for line in lines[headings[0] + 1 :]:
+        if line.startswith("## "):
+            break
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"[-*•]\s+(.+)", line)
+        if not match:
+            raise ValueError(f"cannot carry a non-bullet in {path.name}")
+        result.append(match[1].strip())
+    if not result:
+        raise ValueError(f"empty Highlights in {path.name}")
+    return result
+
+
+def render(
+    folder: Path, old: str, new: str, members: str | None, highlights: list[str]
+) -> str:
+    lines = list(highlights)
+    if any(
+        not line.strip() or len(line.splitlines()) != 1 or line != line.strip()
+        for line in lines
+    ):
+        raise ValueError("each Highlight must be a single nonempty line")
+    if members is not None:
+        current, prior, target = version(members), version(old), version(new)
+        if current > prior:
+            raise ValueError("marketplace is ahead of the plugin version")
+        if current < prior and not (folder / f"v{old}.md").is_file():
+            raise ValueError("missing previous unreleased notes")
+        for path in sorted(folder.glob("v*.md")):
+            v = path.stem[1:]
+            if VERSION.fullmatch(v) and current < version(v) < target:
+                lines.extend(bullets(path))
+    distinct = list(dict.fromkeys(lines))
+    if len(distinct) > 3:
+        raise ValueError(
+            "more than three Highlights; review the announcement before preparing a bump"
+        )
+    return "## Highlights\n" + "".join(f"- {line}\n" for line in distinct)
+
+
+def verify_source(source: Path, head: str, tag: str) -> None:
+    # Verify-only: require both conditions in one local ref transaction. No reservation.
+    try:
+        git(
+            source,
+            "update-ref",
+            "--stdin",
+            data=f"verify HEAD {head}\nverify {tag} {'0' * len(head)}\n".encode(),
+        )
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"cannot verify HEAD {head} and absence of tag {tag}") from exc
+
+
+def manifest_identity(source: Path, ref: str, path: str) -> str:
+    data = git(source, "cat-file", "blob", f"{ref}:{path}")
+    obj = json.loads(data, object_pairs_hook=unique)
+    if not isinstance(obj, dict):
+        raise TypeError("review malformed plugin manifest")
+    for key in ("description", "keywords"):
+        obj.pop(key, None)
+    return json.dumps(obj, sort_keys=True)
+
+
+def check_advance(source: Path, prefix: str, base: str, head: str) -> str:
+    vf = prefix + "/VERSION"
+    if not git(source, "ls-tree", base, "--", vf).startswith(b"100644 blob "):
+        raise ValueError("missing, linked or non-regular VERSION at base")
+    old = git(source, "cat-file", "blob", f"{base}:{vf}").decode().strip()
+    if base == head:
+        return old
+    changed = git(
+        source, "diff", "--no-renames", "--name-only", "-z", base, head, "--", prefix
+    )
+    paths = changed.decode().split("\0")
+    if vf in paths:
+        raise ValueError("competing plugin version; choose a fresh base")
+    for path in filter(None, paths):
+        if path == prefix + "/.claude-plugin/plugin.json" and manifest_identity(
+            source, base, path
+        ) == manifest_identity(source, head, path):
+            continue
+        if path == f"{prefix}/docs/release-notes/v{old}.md":
+            prior = git(source, "cat-file", "blob", f"{base}:{path}")
+            latest = git(source, "cat-file", "blob", f"{head}:{path}")
+            if latest.startswith(prior) and (
+                prior.endswith(b"\n") or latest.startswith((b"\n", b"\r\n"), len(prior))
+            ):
+                continue
+        raise ValueError(
+            f"review concurrent change to {path!r} and supply a fresh base"
+        )
+    return old
+
+
+def commit_and_validate_candidate(
+    root: Path, prefix: str, parent: str, tree: str
+) -> None:
+    git(
+        root,
+        "-c",
+        "user.name=Local candidate",
+        "-c",
+        "user.email=candidate@example.invalid",
+        "commit",
+        "-qm",
+        "Check plugin release",
+    )
+    candidate, actual_tree, actual_parent = oid(
+        root, "rev-parse", "HEAD", "HEAD^{tree}", "HEAD^"
+    ).splitlines()
+    if actual_tree != tree or actual_parent != parent:
+        raise ValueError("unexpected candidate tree or parent")
+    marker = f"ok - {Path(prefix).name} bump release notes pass".encode()
+    with (
+        tempfile.TemporaryFile() as log,
+        subprocess.Popen(
+            ["bash", CHECK, prefix],
+            cwd=root,
+            env=ISOLATED_GIT_ENV | {"BASE_SHA": parent},
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            start_new_session=True,
+        ) as check,
+    ):
+        try:
+            check.wait(timeout=600)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            with suppress(ProcessLookupError):
+                os.killpg(check.pid, signal.SIGKILL)
+            raise
+        finally:
+            log.seek(0)
+            notes_checked = False
+            for line in log:
+                sys.stderr.buffer.write(line)
+                if line.rstrip(b"\r\n") == marker:
+                    notes_checked = True
+    if check.returncode or not notes_checked:
+        raise ValueError("plugin validation failed or skipped release notes")
+    if (
+        oid(root, "rev-parse", "HEAD") != candidate
+        or oid(root, "write-tree") != tree
+        or git(root, "diff", "--name-only")
+    ):
+        raise ValueError("candidate changed during validation")
+
+
+def require_regular_entries(root: Path, prefix: str) -> None:
+    for ancestor in ("plugins", ".claude-plugin", "release", "release/scripts"):
+        if (root / ancestor).is_symlink():
+            raise ValueError(f"link in candidate path: {ancestor}")
+    entries = git(
+        root,
+        "ls-tree",
+        "-r",
+        "-z",
+        "HEAD",
+        "--",
+        prefix,
+        CARD,
+        CHECK,
+        "release/scripts/plugin-tag.sh",
+        "release/scripts/check-release-notes.sh",
+    )
+    for entry in entries.split(b"\0"):
+        if entry and not entry.startswith((b"100644 blob ", b"100755 blob ")):
+            raise ValueError(f"link or unsupported entry: {entry!r}")
+
+
+def prepare(
+    name: str, new: str, base: str, highlights: list[str]
+) -> tuple[str, str, bytes]:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+        raise ValueError("invalid plugin name")
+    version(new)
+    source = Path(
+        os.fsdecode(git(Path.cwd(), "rev-parse", "--show-toplevel").removesuffix(b"\n"))
+    )
+    head = oid(source, "rev-parse", "--verify", "HEAD^{commit}")
+    if len(base) != len(head) or not re.fullmatch("[0-9a-f]+", base):
+        raise ValueError("base must be a full commit ID")
+    try:
+        if oid(source, "cat-file", "-t", base) != "commit":
+            raise ValueError("base must identify a commit")
+        git(source, "merge-base", "--is-ancestor", base, head)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("missing or unrelated base commit") from exc
+    tag = f"refs/tags/{name}--v{new}"
+    verify_source(source, head, tag)
+    prefix = f"plugins/{name}"
+    old = check_advance(source, prefix, base, head)
+    if version(new) <= version(old):
+        raise ValueError("new version must advance the version at base")
+    objects = git(
+        source, "rev-parse", "--path-format=absolute", "--git-path", "objects"
+    ).removesuffix(b"\n")
+    if b"\n" in objects or b"\r" in objects:
+        raise ValueError("unrepresentable Git object directory")
+    with tempfile.TemporaryDirectory(prefix="release-candidate-") as tmp:
+        root = Path(tmp)
+        fmt = oid(source, "rev-parse", "--show-object-format")
+        git(root, "init", "--quiet", "--template=", f"--object-format={fmt}")
+        (root / ".git/objects/info/alternates").write_bytes(objects + b"\n")
+        git(root, "checkout", "--quiet", "--detach", head)
+        require_regular_entries(root, prefix)
+        plugin = root / prefix
+        vf = plugin / "VERSION"
+        mf = plugin / ".claude-plugin/plugin.json"
+        folder = plugin / "docs/release-notes"
+        notes = folder / f"v{new}.md"
+        if vf.read_text().strip() != old:
+            raise ValueError("competing plugin version; choose a fresh base")
+        if notes.exists():
+            raise ValueError(f"notes for {new} already exist")
+        members = listed(root, head, name)
+        if head != base:
+            previous = listed(root, base, name)
+            if previous is not None and (
+                members is None or version(members) < version(previous)
+            ):
+                raise ValueError("review removed or regressed marketplace listing")
+        content = render(folder, old, new, members, highlights)
+        manifest = bump(mf.read_bytes(), name, old, new)
+        folder.mkdir(exist_ok=True, parents=True)
+        with notes.open("x", encoding="utf-8") as out:
+            out.write(content)
+        mf.write_bytes(manifest)
+        vf.write_text(new + "\n")
+        files = [str(p.relative_to(root)) for p in (vf, mf, notes)]
+        git(root, "add", "--", *files)
+        if set(
+            git(root, "diff", "--cached", "--name-only").decode().splitlines()
+        ) != set(files):
+            raise ValueError("expected precisely three release edits")
+        tree = oid(root, "write-tree")
+        patch = git(
+            root,
+            "diff",
+            "--cached",
+            "--full-index",
+            "--binary",
+            "--no-ext-diff",
+            "--no-textconv",
+        )
+        for path in files:
+            if (
+                git(root, "cat-file", "blob", f"{tree}:{path}")
+                != (root / path).read_bytes()
+            ):
+                raise ValueError(f"Git changed the stored bytes of {path}")
+        commit_and_validate_candidate(root, prefix, head, tree)
+    verify_source(source, head, tag)
+    return head, tree, patch
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("plugin")
+    parser.add_argument("version")
+    parser.add_argument(
+        "--base", required=True, help="full commit ID read before preparing this change"
+    )
+    parser.add_argument(
+        "--highlight",
+        action="append",
+        required=True,
+        help="one new customer-facing sentence; repeat for another",
+    )
+    args = parser.parse_args()
+    try:
+        head, tree, patch = prepare(
+            args.plugin, args.version, args.base, args.highlight
+        )
+    except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        print(f"no candidate: {exc}", file=sys.stderr)
+        return 1
+    print(f"checked parent={head} tree={tree}", file=sys.stderr)
+    sys.stdout.buffer.write(patch)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
