@@ -8,7 +8,8 @@ import signal
 import subprocess
 import sys
 import tempfile
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any
 
@@ -358,6 +359,67 @@ def prepare(
     return head, tree, patch
 
 
+@contextmanager
+def private_directory(path: Path) -> Iterator[int]:
+    """Pin the caller's existing directory without following links in its path."""
+    if not sys.platform.startswith("linux") or not hasattr(os, "O_TMPFILE"):
+        raise ValueError("--output-dir requires Linux O_TMPFILE support")
+    if ".." in path.parts or str(path).splitlines() != [str(path)]:
+        raise ValueError("expected an output directory without '..' or line breaks")
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_PATH
+    fd = os.open(path.anchor or ".", flags)
+    try:
+        for part in path.parts[int(path.is_absolute()) :]:
+            parent, fd = fd, os.open(part, flags, dir_fd=fd)
+            os.close(parent)
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError(
+                "output directory must be private and owned by you (mode 0700)"
+            )
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def save_patch(directory: Path, fd: int, tag: str, checked: str, patch: bytes) -> Path:
+    # No temporary name to leak on interruption. The link is the only operation
+    # that makes the bytes visible and it never replaces an existing entry.
+    name = tag + ".patch"
+    tmp = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=fd)
+    with os.fdopen(tmp, "wb") as out:
+        out.write(checked.encode("ascii") + b"\n\n")
+        out.write(patch)
+        out.flush()
+        os.fchmod(tmp, 0o600)
+        os.fsync(tmp)
+        with private_directory(directory) as current:
+            if not os.path.samestat(os.fstat(fd), os.fstat(current)):
+                raise ValueError("output directory changed during validation")
+        try:
+            os.link(f"/proc/self/fd/{tmp}", name, dst_dir_fd=fd, follow_symlinks=True)
+        except FileExistsError as exc:
+            raise ValueError(f"output already exists: {directory / name}") from exc
+        # A concurrent replacement of the directory cannot redirect the link,
+        # but it can make the printable path name a different writer's patch.
+        try:
+            with private_directory(directory) as current:
+                linked = os.stat(name, dir_fd=current, follow_symlinks=False)
+                if not os.path.samestat(os.fstat(tmp), linked) or not os.path.samestat(
+                    os.fstat(fd), os.fstat(current)
+                ):
+                    raise ValueError("published path changed")
+        except (OSError, ValueError) as exc:
+            raise PublicationUncertain(
+                f"patch linked but cannot verify {directory / name}: {exc}"
+            ) from exc
+    return directory / name
+
+
+class PublicationUncertain(Exception):
+    """The patch exists but its path cannot safely be reported as a success."""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plugin")
@@ -371,15 +433,32 @@ def main() -> int:
         required=True,
         help="one new customer-facing sentence; repeat for another",
     )
+    parser.add_argument(
+        "--output-dir",
+        metavar="DIR",
+        help="save a new PLUGIN--vVERSION.patch with checked parent and tree in an existing private directory; print its path instead of the patch",
+    )
     args = parser.parse_args()
+    if args.output_dir == "":
+        parser.error("--output-dir requires a nonempty directory name")
+    directory = Path(args.output_dir) if args.output_dir is not None else None
     try:
-        head, tree, patch = prepare(
-            args.plugin, args.version, args.base, args.highlight
-        )
+        with private_directory(directory) if directory else nullcontext() as fd:
+            head, tree, patch = prepare(
+                args.plugin, args.version, args.base, args.highlight
+            )
+            checked = f"checked parent={head} tree={tree}"
+            if directory is not None and fd is not None:
+                tag = f"{args.plugin}--v{args.version}"
+                saved = save_patch(directory, fd, tag, checked, patch)
+                patch = os.fsencode(saved) + b"\n"
+    except PublicationUncertain as exc:
+        print(exc, file=sys.stderr)
+        return 1
     except (ValueError, TypeError, OSError, subprocess.SubprocessError) as exc:
         print(f"no candidate: {exc}", file=sys.stderr)
         return 1
-    print(f"checked parent={head} tree={tree}", file=sys.stderr)
+    print(checked, file=sys.stderr)
     sys.stdout.buffer.write(patch)
     return 0
 
