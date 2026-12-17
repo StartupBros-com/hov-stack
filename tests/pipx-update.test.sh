@@ -691,15 +691,21 @@ MAIN_EXTRA=',"pip_args":["--index-url","https://example.test/simple"]' add_venv 
 MAIN_EXTRA=',"cooldown_days":7' add_venv cooltool cooltool 1.0.0 1.1.0
 META_EXTRA=',"injected_packages":{"ext":{"package_or_url":"git+https://example.test/ext","package_version":"0.1"}}' \
   add_venv urlinj urlinj 1.0.0 1.1.0
-held="pinnedtool lockedtool argtool cooltool urlinj"
+META_EXTRA=',"injected_packages":{"six":{"package_or_url":"six","package_version":"1.0","pinned":true}}' \
+  add_venv pininj pininj 1.0.0 1.1.0
+META_EXTRA=',"injected_packages":{"six":{"package_or_url":"six","package_version":"1.0","pip_args":["--pre"]}}' \
+  add_venv arginj arginj 1.0.0 1.1.0
+held="pinnedtool lockedtool argtool cooltool urlinj pininj arginj"
 for t in $held; do cp "$TMP/state/venv/$t/freeze" "$TMP/orig-$t"; done
 out=$(run); rc=$?
 is "$rc" 0 "held-back tools exit code: $out"
 has "$out" "pinnedtool: 1.0.0 — skipped (pinned with pipx pin)" "a pipx pin was not honored"
 has "$out" "lockedtool: 1.0.0 — skipped (installed from a lock file)" "a lock-file install was not skipped"
 has "$out" "argtool: 1.0.0 — skipped (installed with pip args this script does not pass to uv)" "recorded pip args were bypassed"
-has "$out" "cooltool: 1.0.0 — skipped (has its own pipx cooldown)" "a tool's own pipx cooldown was bypassed"
+has "$out" "cooltool: 1.0.0 — skipped (given its own pipx cooldown)" "a tool's own pipx cooldown was bypassed"
 has "$out" "urlinj: 1.0.0 — skipped (an injected package is not a plain PyPI requirement)" "a URL injection was not skipped"
+has "$out" "pininj: 1.0.0 — skipped (injected six is pinned with pipx pin)" "a pin on an injected package alone was not honored"
+has "$out" "arginj: 1.0.0 — skipped (injected six is installed with pip args this script does not pass to uv)" "an injected package's own pip args were bypassed"
 for t in $held; do cmp -s "$TMP/state/venv/$t/freeze" "$TMP/orig-$t" && ok || bad "held-back $t was changed: $(cat "$TMP/state/venv/$t/freeze")"; done
 is "$(cat "$TMP/state/uv.log")" "" "a held-back tool reached uv"
 

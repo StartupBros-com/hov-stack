@@ -39,8 +39,9 @@
 #   - any venv whose spec is not a plain PyPI requirement: a git URL, a local path, a
 #     file, a pinned or ranged specifier. pipx upgrade would re-resolve those from
 #     somewhere other than the floored index, or drop the pin.
-#   - a venv pipx itself holds back or installs its own way: `pipx pin`, a lock file,
-#     recorded pip args (an index or flags), its own `--cooldown`, or an injected package
+#   - a venv pipx itself holds back or installs its own way: `pipx pin` (of the tool or,
+#     with --injected-only, of an injected package), a lock file, recorded pip args (an
+#     index or flags), its own `--cooldown`, or an injected package
 #     that is not a plain PyPI requirement. The apply goes through uv, which would bypass
 #     each of those. Plain injected packages are planned and upgraded with the tool.
 #
@@ -94,21 +95,29 @@ list_venvs() {
   "$PIPX" list --json | python3 -I -c '
 import json, re, sys
 plain = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._-]+\])?$")
+
+def held(p):
+    # Each of these is a choice pipx keeps for one package, the tool or an injected one
+    # (pipx pin --injected-only pins only the latter), and an apply through uv would not.
+    return ("pinned with pipx pin" if p.get("pinned")
+            else "installed from a lock file" if p.get("lock_file")
+            else "installed with pip args this script does not pass to uv" if p.get("pip_args")
+            else "given its own pipx cooldown" if p.get("cooldown_days")
+            else "")
+
 for name, venv in sorted(json.load(sys.stdin)["venvs"].items()):
     meta = venv["metadata"]
     main = meta["main_package"]
     spec = main["package_or_url"]
-    injected = [p.get("package_or_url") or "" for p in (meta.get("injected_packages") or {}).values()]
+    inj = meta.get("injected_packages") or {}
+    injected = [p.get("package_or_url") or "" for p in inj.values()]
+    inj_held = next(("injected " + k + " is " + held(p) for k, p in sorted(inj.items()) if held(p)), "")
     # The kind only: a URL can carry a credential, a path names the host.
     kind = "url" if "://" in spec else "path" if "/" in spec else "pinned or ranged"
-    # Each of these is a choice pipx keeps and an apply through uv would not.
     reason = ("spec is not a plain PyPI requirement: " + kind if not plain.match(spec)
-              else "pinned with pipx pin" if main.get("pinned")
-              else "installed from a lock file" if main.get("lock_file")
-              else "installed with pip args this script does not pass to uv" if main.get("pip_args")
-              else "has its own pipx cooldown" if main.get("cooldown_days")
-              else "an injected package is not a plain PyPI requirement" if not all(map(plain.match, injected))
-              else "")
+              else held(main)
+              or ("an injected package is not a plain PyPI requirement" if not all(map(plain.match, injected))
+                  else inj_held))
     reqs = " ".join([spec] + injected) if not reason else spec.split("[")[0] if plain.match(spec) else name
     print("\t".join([name, spec.split("[")[0], main["package_version"], reqs, reason]))
 '
