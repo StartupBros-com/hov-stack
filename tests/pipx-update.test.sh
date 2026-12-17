@@ -6,9 +6,12 @@
 # touched. The fakes keep one `uv pip freeze`-style file per venv, so a plan, an apply, a
 # check and a roll-back act on state the assertions can read back. What the fakes stand
 # in for: the resolver (a package moves to the file state/target/<pkg>, or to
-# state/old/<pkg> when the floor is more than 7 days back), pipx's and uv's own upgrade
-# commands (they move every package in the venv, as the real ones do on the uv backend:
-# measured with pipx 1.18 and uv 0.13 in a scratch home), and `uv pip check`/`sync`.
+# state/old/<pkg> when the floor is more than 7 days back), the upgrade commands, and
+# `uv pip check`/`sync`. `pipx upgrade` moves only the tool's own package: pipx 1.21 on
+# the uv backend passes `--upgrade-package <tool>`, so uv keeps every installed dependency
+# it can (measured with pipx 1.21.3 and uv 0.13.7 in a scratch home; pipx 1.18 moved every
+# package). `uv pip install --upgrade` without --dry-run and `uv tool upgrade` move every
+# package in the venv.
 # The suite runs with a stray UV_EXCLUDE_NEWER in the environment, so a step that must
 # run without the floor (the roll-back) or under the planned one (the apply) shows it.
 # The scripts are copied to a scratch directory so a fake notify.sh sees what they report.
@@ -47,12 +50,13 @@ if [ -e "$FAKE_TMP/state/old/$1" ] && [ $(( $(date -u +%s) - $(date -u -d "$UV_E
 fi
 printf '%s' "$f"
 EOF
-# applyvenv NAME: what `pipx upgrade` and `uv tool upgrade` do. Every package in the venv
-# moves to what the floor can see. Failure switches live in state/{fail,noland,partial,
-# breakcheck}/NAME; the manager's own record gets a line appended so a roll-back shows.
+# applyvenv NAME [main]: what the upgrade commands do. Every package in the venv moves to
+# what the floor can see; with `main` only the tool's own package does (`pipx upgrade`).
+# Failure switches live in state/{fail,noland,partial,breakcheck,hang}/NAME; the manager's
+# own record gets a line appended so a roll-back shows.
 cat >"$TMP/bin/applyvenv" <<'EOF'
 #!/usr/bin/env bash
-S=$FAKE_TMP/state; v=$1
+S=$FAKE_TMP/state; v=$1; mode=${2:-all}
 echo "$v exclude=${UV_EXCLUDE_NEWER:-} backend=${PIPX_DEFAULT_BACKEND:-}" >>"$S/upgrades.log"
 if [ -e "$S/fail/$v" ]; then
   sed -i '1!{s/==.*/==0.0.1/}' "$S/venv/$v/freeze"   # dies half way through, dependencies already moved
@@ -62,7 +66,7 @@ fi
 first=1; : >"$S/venv/$v/new"
 while IFS== read -r p _ c; do
   t=$(cat "$(bash "$FAKE_TMP/bin/visible" "$p")" 2>/dev/null)
-  if [ -n "$t" ] && { [ "$first" = 1 ] || [ ! -e "$S/partial/$v" ]; }; then c=$t; fi
+  if [ -n "$t" ] && { [ "$first" = 1 ] || { [ "$mode" = all ] && [ ! -e "$S/partial/$v" ]; }; }; then c=$t; fi
   first=0; echo "$p==$c" >>"$S/venv/$v/new"
 done <"$S/venv/$v/freeze"
 mv "$S/venv/$v/new" "$S/venv/$v/freeze"
@@ -74,7 +78,7 @@ if [ -f "$r" ]; then   # `uv tool upgrade` records the floor it ran under
   sed -i -e '/^exclude-newer = /d' -e '/^\[tool.options\]/d' "$r"
   printf '[tool.options]\nexclude-newer = "%s"\n' "${UV_EXCLUDE_NEWER:-}" >>"$r"
 fi
-[ -e "$S/hang/$v" ] && sleep 4
+[ -e "$S/hang/$v" ] && [ "$mode" = all ] && sleep 4
 [ -e "$S/breakcheck/$v" ] && touch "$S/checkfail/$v"
 exit 0
 EOF
@@ -83,7 +87,12 @@ cat >"$TMP/bin/pipx" <<'EOF'
 case "$1" in
   list) cat "$FAKE_TMP/state/list.json" ;;
   environment) echo "$FAKE_TMP/venvs" ;;
-  upgrade) exec bash "$FAKE_TMP/bin/applyvenv" "$2" ;;
+  upgrade)   # the venv is the last argument; flags before it are logged; state/pipxfail/NAME fails this step only
+    shift; flags=""
+    while [ $# -gt 1 ]; do flags="$flags $1"; shift; done
+    echo "upgrade$flags $1" >>"$FAKE_TMP/state/pipx.log"
+    [ -e "$FAKE_TMP/state/pipxfail/$1" ] && { echo "pipx could not upgrade $1" >&2; exit 1; }
+    exec bash "$FAKE_TMP/bin/applyvenv" "$1" main ;;
   *) exit 2 ;;
 esac
 EOF
@@ -93,12 +102,13 @@ S=$FAKE_TMP/state
 venv_of() { basename "$(dirname "$(dirname "$1")")"; }
 case "$1 $2" in
   "pip install")
-    shift 2; py=""; reqs=()
-    while [ $# -gt 0 ]; do case $1 in --python) py=$2; shift 2 ;; --*) shift ;; *) reqs+=("$1"); shift ;; esac; done
+    shift 2; py=""; reqs=(); dry=0
+    while [ $# -gt 0 ]; do case $1 in --python) py=$2; shift 2 ;; --dry-run) dry=1; shift ;; --*) shift ;; *) reqs+=("$1"); shift ;; esac; done
     v=$(venv_of "$py")
     echo "${reqs[*]} exclude=${UV_EXCLUDE_NEWER:-}" >>"$S/uv.log"
     main=${reqs[0]%%[*}
     [ -e "$S/fail/uv-$main" ] && { echo "error: network unreachable" >&2; exit 2; }
+    [ "$dry" = 0 ] && exec bash "$FAKE_TMP/bin/applyvenv" "$v"
     echo "Resolved ${#reqs[@]} packages in 1ms"
     out=""
     while IFS== read -r p _ c; do
@@ -159,7 +169,8 @@ add_venv() {
   case $pkg in */*|*@*|*=*) pkg=$name ;; esac
   add_env "$TMP/venvs" "$name" "$pkg" "$ver" "$target"
   printf '{"orig":1}\n' >"$TMP/venvs/$name/pipx_metadata.json"
-  VENV_JSON="${VENV_JSON}${VENV_JSON:+,}\"$name\":{\"metadata\":{\"main_package\":{\"package_or_url\":\"$spec\",\"package_version\":\"$ver\"}}}"
+  # MAIN_EXTRA and META_EXTRA, set on the call, add JSON members to main_package and to metadata.
+  VENV_JSON="${VENV_JSON}${VENV_JSON:+,}\"$name\":{\"metadata\":{\"main_package\":{\"package_or_url\":\"$spec\",\"package_version\":\"$ver\"${MAIN_EXTRA:-}}${META_EXTRA:-}}}"
   printf '{"venvs":{%s}}' "$VENV_JSON" >"$TMP/state/list.json"
 }
 # add_uv NAME REQS VERSION [TARGET]: a uv tool; REQS is the receipt's requirements array body.
@@ -178,8 +189,9 @@ reset() {
   VENV_JSON=""
   rm -rf "$TMP/state" "$TMP/venvs" "$TMP/uvtools"
   mkdir -p "$TMP/state/venv" "$TMP/venvs" "$TMP/uvtools"
-  for d in fail noland partial breakcheck checkfail old target hang reinstall; do mkdir -p "$TMP/state/$d"; done
+  for d in fail noland partial breakcheck checkfail old target hang reinstall pipxfail; do mkdir -p "$TMP/state/$d"; done
   : >"$TMP/state/upgrades.log"; : >"$TMP/state/uv.log"; : >"$TMP/state/syncs.log"; : >"$TMP/state/notify.log"
+  : >"$TMP/state/pipx.log"
   printf '{"venvs":{}}' >"$TMP/state/list.json"
 }
 base_set() {
@@ -356,6 +368,11 @@ is "$(ver depmain otherdep)" 2.0.1 "second dependency not upgraded"
 age=$(floor_age "$TMP/state/upgrades.log" depmain)
 [ "$age" -ge 259190 ] && [ "$age" -le 259500 ] && ok || bad "dependency upgrade ran under a $age s floor, wanted ~259200"
 has "$(cat "$TMP/state/notify.log")" "complete|pipx tools auto-updated: depmain dependencies" "dependency upgrade not announced"
+# the apply is the planned resolver call, then one `pipx upgrade` to refresh pipx's record
+applied=$(grep '^depmain ' "$TMP/state/upgrades.log")
+is "$(printf '%s\n' "$applied" | wc -l | tr -d ' ')" 2 "the apply was not one resolver call and one pipx upgrade: $applied"
+hasnt "$(printf '%s\n' "$applied" | head -1)" "backend=uv" "pipx ran before the resolver call"
+has "$(printf '%s\n' "$applied" | tail -1)" "backend=uv" "pipx did not run after the resolver call to refresh its record"
 # a second run finds nothing to do: (b) an empty plan is current and runs nothing
 : >"$TMP/state/upgrades.log"
 out=$(run)
@@ -441,7 +458,8 @@ has "$out" "UPGRADED sickbefore" "a venv that was already broken was held to a c
 reset
 add_venv gone gone 1.0.0 1.1.0
 # this tool's upgrade deletes its own console script, as a broken release might
-sed 's|upgrade) exec bash "$FAKE_TMP/bin/applyvenv" "$2" ;;|upgrade) rm -f "$FAKE_TMP/venvs/gone/bin/gone"; exec bash "$FAKE_TMP/bin/applyvenv" "$2" ;;|' "$TMP/bin/pipx" >"$TMP/bin/pipx2"
+sed 's|    exec bash "$FAKE_TMP/bin/applyvenv" "$1" main ;;|    rm -f "$FAKE_TMP/venvs/gone/bin/gone"; exec bash "$FAKE_TMP/bin/applyvenv" "$1" main ;;|' "$TMP/bin/pipx" >"$TMP/bin/pipx2"
+grep -q -F 'venvs/gone/bin/gone' "$TMP/bin/pipx2" && ok || bad "the fake pipx was not rewritten for the vanished-script case"
 mv "$TMP/bin/pipx2" "$TMP/bin/pipx"; chmod +x "$TMP/bin/pipx"
 out=$(run gone); rc=$?
 is "$rc" 1 "missing console script exit code: $out"
@@ -663,6 +681,53 @@ is "$(. "$TMP/scripts/lib/py-env-upgrade.sh"; env_version "$TMP/warnpy" anything
 printf '#!/usr/bin/env bash\necho "PackageNotFoundError: nope" >&2\nexit 1\n' >"$TMP/failpy"; chmod +x "$TMP/failpy"
 out=$(. "$TMP/scripts/lib/py-env-upgrade.sh"; env_version "$TMP/failpy" anything); rc=$?
 { [ $rc -ne 0 ] && has "$out" "PackageNotFoundError" "a failed lookup lost its message"; } || bad "a failed lookup returned success"
+
+# 29. the apply goes through uv, so a tool pipx holds back or installs its own way is skipped
+# untouched; plain injected packages and extras are planned and applied with their tool
+reset
+MAIN_EXTRA=',"pinned":true' add_venv pinnedtool pinnedtool 1.0.0 1.1.0
+MAIN_EXTRA=',"lock_file":"/x/pylock.toml"' add_venv lockedtool lockedtool 1.0.0 1.1.0
+MAIN_EXTRA=',"pip_args":["--index-url","https://example.test/simple"]' add_venv argtool argtool 1.0.0 1.1.0
+MAIN_EXTRA=',"cooldown_days":7' add_venv cooltool cooltool 1.0.0 1.1.0
+META_EXTRA=',"injected_packages":{"ext":{"package_or_url":"git+https://example.test/ext","package_version":"0.1"}}' \
+  add_venv urlinj urlinj 1.0.0 1.1.0
+held="pinnedtool lockedtool argtool cooltool urlinj"
+for t in $held; do cp "$TMP/state/venv/$t/freeze" "$TMP/orig-$t"; done
+out=$(run); rc=$?
+is "$rc" 0 "held-back tools exit code: $out"
+has "$out" "pinnedtool: 1.0.0 — skipped (pinned with pipx pin)" "a pipx pin was not honored"
+has "$out" "lockedtool: 1.0.0 — skipped (installed from a lock file)" "a lock-file install was not skipped"
+has "$out" "argtool: 1.0.0 — skipped (installed with pip args this script does not pass to uv)" "recorded pip args were bypassed"
+has "$out" "cooltool: 1.0.0 — skipped (has its own pipx cooldown)" "a tool's own pipx cooldown was bypassed"
+has "$out" "urlinj: 1.0.0 — skipped (an injected package is not a plain PyPI requirement)" "a URL injection was not skipped"
+for t in $held; do cmp -s "$TMP/state/venv/$t/freeze" "$TMP/orig-$t" && ok || bad "held-back $t was changed: $(cat "$TMP/state/venv/$t/freeze")"; done
+is "$(cat "$TMP/state/uv.log")" "" "a held-back tool reached uv"
+
+reset
+META_EXTRA=',"injected_packages":{"injdep":{"package_or_url":"injdep","package_version":"1.0.0"}}' add_venv injtool injtool 1.0.0
+add_dep injtool injdep 1.0.0 1.1.0
+add_venv xtool 'xtool[cli]' 1.0.0 1.1.0
+out=$(run injtool xtool); rc=$?
+is "$rc" 0 "injected and extras exit code: $out"
+has "$out" "UPGRADED injtool 1.0.0 -> 1.0.0 [dependencies: injdep 1.0.0->1.1.0]" "an injected package was not upgraded with its tool"
+is "$(ver injtool injdep)" 1.1.0 "the injected package did not move"
+has "$(cat "$TMP/state/uv.log")" "injtool injdep exclude=" "the plan and apply did not resolve the injected package with its tool"
+has "$(cat "$TMP/state/pipx.log")" "upgrade --include-injected injtool" "pipx did not record the injected package's upgrade"
+has "$(cat "$TMP/state/uv.log")" "xtool[cli] exclude=" "the tool's extras were dropped from the plan and apply"
+has "$out" "UPGRADED xtool 1.0.0 -> 1.1.0" "a tool with extras was not upgraded"
+
+# 30. pipx failing after uv moved the venv rolls back the venv and pipx's record both
+reset
+add_venv pf pf 1.0.0 1.1.0; add_dep pf pfdep 1.0.0 1.1.0; touch "$TMP/state/pipxfail/pf"
+cp "$TMP/state/venv/pf/freeze" "$TMP/orig-freeze"; cp "$TMP/venvs/pf/pipx_metadata.json" "$TMP/orig-meta"
+out=$(run pf); rc=$?
+is "$rc" 1 "failed pipx step exit code: $out"
+has "$(cat "$TMP/state/upgrades.log")" "pf exclude=" "uv never moved the venv, so the case is not the one under test"
+has "$out" "pipx could not upgrade pf" "the pipx step's own error was not shown"
+has "$out" "rolled back to 1.0.0" "a failed pipx step after the uv install was not rolled back"
+cmp -s "$TMP/state/venv/pf/freeze" "$TMP/orig-freeze" && ok || bad "the venv stayed moved after the pipx step failed: $(cat "$TMP/state/venv/pf/freeze")"
+cmp -s "$TMP/venvs/pf/pipx_metadata.json" "$TMP/orig-meta" && ok || bad "pipx's record was not restored after the pipx step failed"
+has "$(cat "$TMP/state/notify.log")" "input|pipx upgrade pf FAILED and was rolled back" "the failed pipx step was not sent to the notify path"
 
 echo "pipx-update and uv-tool-update: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
