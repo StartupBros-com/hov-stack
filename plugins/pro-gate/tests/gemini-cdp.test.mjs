@@ -514,6 +514,7 @@ test('unit: readReviewText extracts Gemini user-query + model-response turns and
     following: 1,
     assistantLast: true,
     finished: true,
+    footerComplete: true,
     generating: false,
     href: 'https://gemini.google.com/u/1/app/eaf61820f84cb158',
   });
@@ -1011,11 +1012,13 @@ test('e2e mock-CDP: an install that never set PRO_GATE_PROVIDER reviews through 
       child.on('close', (code) => resolve({ code, stdout, stderr }));
     });
 
-    assert.notEqual(res.code, 0, `a signed-out browser must not pass\nstderr=${res.stderr}`);
-    assert.notEqual(res.code, 2, `an unset provider must not be refused\nstderr=${res.stderr}`);
+    // #1489: a signed-out browser fails every queued round the same way, so it defers (exit 8) under
+    // a cooldown with the round refunded, instead of failing this round and letting the next one try.
+    assert.equal(res.code, 8, `a signed-out browser defers the queue\nstderr=${res.stderr}`);
     assert.doesNotMatch(res.stderr, /no longer supported/);
     assert.match(res.stderr, /Sign into gemini\.google\.com/, `expected the driver's sign-in hint\nstderr=${res.stderr}`);
-    assert.match(res.stderr, /refunding this round; zero Pro quota was spent/, `expected the round refund\nstderr=${res.stderr}`);
+    assert.match(res.stderr, /not signed into Google .*round refunded, cooldown started, queue deferred/, `expected the deferral\nstderr=${res.stderr}`);
+    assert.match(fs.readFileSync(path.join(pgHome, 'throttle.cooldown'), 'utf8'), / gemini-signed-out\n$/);
     assert.equal(cdp.log.sentPrompts, 0);
     assert.equal(fs.existsSync(outPath), false);
     // The Gemini driver ran: its session record says Send never happened and carries the sign-in hint.
@@ -1024,6 +1027,7 @@ test('e2e mock-CDP: an install that never set PRO_GATE_PROVIDER reviews through 
     const meta = JSON.parse(fs.readFileSync(path.join(oracleHome, 'sessions', sessions[0], 'meta.json'), 'utf8'));
     assert.equal(meta.browser?.runtime?.promptSubmitted, false);
     assert.match(meta.error?.message ?? '', /Sign into gemini\.google\.com/);
+    assert.equal(meta.error?.details?.code, 'signed-out');
   } finally {
     await cdp.close();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1036,6 +1040,7 @@ test('e2e mock-CDP: gemini-cdp closes unsubmitted tab on SIGTERM and hints authu
 
   // 1. Signed-out /usage with empty authuser hints PRO_GATE_GEMINI_AUTHUSER=1
   const signedOutCdp = await startMockGeminiCdp({ signedOut: true });
+  const signedOutHome = path.join(tmp, 'pg-home-signed-out');
   try {
     const res = await runProcess('node', [
       GEMINI_BIN,
@@ -1045,10 +1050,14 @@ test('e2e mock-CDP: gemini-cdp closes unsubmitted tab on SIGTERM and hints authu
       '--slug', 'signed-out-slug',
       '-p', 'Review this PR.',
       '--timeout', '30s',
-    ], { ORACLE_HOME_DIR: oracleHome, PRO_GATE_GEMINI_AUTHUSER: '' });
-    assert.equal(res.code, 1);
+    ], { ORACLE_HOME_DIR: oracleHome, PRO_GATE_HOME: signedOutHome, PRO_GATE_GEMINI_AUTHUSER: '' });
+    assert.equal(res.code, 7, `#1489: signed out exits 7\nstderr=${res.stderr}`);
     assert.match(res.stderr, /PRO_GATE_GEMINI_AUTHUSER=1/);
     assert.equal(signedOutCdp.log.closedIds.length, 1);
+    assert.match(fs.readFileSync(path.join(signedOutHome, 'throttle.cooldown'), 'utf8'), / gemini-signed-out\n$/);
+    const signedOutMeta = JSON.parse(fs.readFileSync(path.join(oracleHome, 'sessions', 'signed-out-slug', 'meta.json'), 'utf8'));
+    assert.equal(signedOutMeta.error.details.code, 'signed-out');
+    assert.equal(signedOutMeta.browser.runtime.promptSubmitted, false);
   } finally {
     await signedOutCdp.close();
   }
@@ -1124,6 +1133,135 @@ test('e2e mock-CDP: gemini-cdp nudges Page.bringToFront when hidden background t
     assert.equal(cdp.log.bringToFrontCount, 1);
     assert.match(res.stderr, /Page\.bringToFront to flush DOM paint/);
     assert.equal(fs.readFileSync(outPath, 'utf8').trim(), expectedReview);
+  } finally {
+    await cdp.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// #1489: a composer that never becomes ready. The page the driver saw goes to the log and the
+// session record; a hidden tab is brought to the front before Send; a timeout on its own stays an
+// ordinary failure (exit 1), and only a usage page that ALSO never rendered makes it provider-wide.
+const COMPOSER_TEST_ENV = { PRO_GATE_TEST_MODE: 'ci-fixture', PRO_GATE_TEST_COMPOSER_MS: '2000' };
+const STUCK_PAGE = {
+  href: 'https://gemini.google.com/u/1/app', title: 'Gemini', readyState: 'complete',
+  visibilityState: 'hidden', editor: false, modeButton: false, textLength: 38,
+  text: 'Something went wrong. Try again later.',
+};
+function stuckComposerEval(tab, expr) {
+  if (expr.includes('hasSNlM0e') && expr.includes('modeAria')) {
+    return { href: tab.url, ready: false, signedOut: false, hasSNlM0e: true, modeAria: null, hidden: tab.state.hidden };
+  }
+  if (expr.includes('textLength') && expr.includes('visibilityState')) {
+    return { ...STUCK_PAGE, href: tab.url, visibilityState: tab.state.hidden ? 'hidden' : 'visible' };
+  }
+  return undefined;
+}
+
+test('e2e mock-CDP: #1489 composer timeout records what the page showed and nudges a hidden tab first', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gemini-composer-'));
+  const pgHome = path.join(tmp, 'pg-home');
+  const oracleHome = path.join(tmp, 'oracle-home');
+  const cdp = await startMockGeminiCdp({ hidden: true, customEval: stuckComposerEval });
+  try {
+    const res = await runProcess('node', [
+      GEMINI_BIN, '--remote-chrome', `127.0.0.1:${cdp.port}`, '-m', 'gemini-4-carbon', '--thinking', 'high',
+      '--no-check-usage', '--slug', 'composer-timeout-slug', '-p', 'Review this PR.', '--timeout', '30s',
+    ], { ...COMPOSER_TEST_ENV, PRO_GATE_HOME: pgHome, ORACLE_HOME_DIR: oracleHome });
+    assert.equal(res.code, 1, `a composer timeout alone stays an ordinary failure\nstderr=${res.stderr}`);
+    assert.equal(cdp.log.sentPrompts, 0);
+    assert.ok(cdp.log.bringToFrontCount >= 1, 'a hidden composer tab is brought to the front before Send');
+    assert.match(res.stderr, /Composer tab is hidden and not ready; calling Page\.bringToFront/);
+    const line = res.stderr.split('\n').find((l) => l.includes('page at readiness timeout: '));
+    assert.ok(line, `expected the readiness snapshot line\nstderr=${res.stderr}`);
+    const logged = JSON.parse(line.slice(line.indexOf('page at readiness timeout: ') + 'page at readiness timeout: '.length));
+    assert.equal(logged.text, STUCK_PAGE.text);
+    assert.equal(logged.editor, false);
+    const meta = JSON.parse(fs.readFileSync(path.join(oracleHome, 'sessions', 'composer-timeout-slug', 'meta.json'), 'utf8'));
+    assert.equal(meta.browser.runtime.promptSubmitted, false);
+    assert.equal(meta.error.details.code, 'composer-timeout');
+    assert.equal(meta.error.details.page.text, STUCK_PAGE.text);
+    assert.equal(fs.existsSync(path.join(pgHome, 'throttle.cooldown')), false, 'one stuck page must not pause the queue');
+    assert.equal(cdp.log.closedIds.length, 1, 'the unsubmitted tab is closed');
+  } finally {
+    await cdp.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('e2e mock-CDP: #1489 usage counters and composer both fail to render: exit 6 and the shared cooldown', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gemini-unavailable-'));
+  const pgHome = path.join(tmp, 'pg-home');
+  const oracleHome = path.join(tmp, 'oracle-home');
+  const cdp = await startMockGeminiCdp({ usageText: '', customEval: stuckComposerEval });
+  try {
+    const res = await runProcess('node', [
+      GEMINI_BIN, '--remote-chrome', `127.0.0.1:${cdp.port}`, '-m', 'gemini-4-carbon', '--thinking', 'high',
+      '--slug', 'unavailable-slug', '-p', 'Review this PR.', '--timeout', '60s',
+    ], { ...COMPOSER_TEST_ENV, PRO_GATE_HOME: pgHome, ORACLE_HOME_DIR: oracleHome });
+    assert.equal(res.code, 6, `stderr=${res.stderr}`);
+    assert.equal(cdp.log.sentPrompts, 0);
+    assert.match(res.stderr, /usage page at pre-flight timeout: \{/);
+    assert.match(res.stderr, /Gemini pages are not rendering/);
+    assert.match(fs.readFileSync(path.join(pgHome, 'throttle.cooldown'), 'utf8'), / gemini-unavailable\n$/);
+    const meta = JSON.parse(fs.readFileSync(path.join(oracleHome, 'sessions', 'unavailable-slug', 'meta.json'), 'utf8'));
+    assert.equal(meta.browser.runtime.promptSubmitted, false);
+    assert.equal(meta.error.details.code, 'gemini-unavailable');
+    assert.equal(meta.error.details.page.text, STUCK_PAGE.text);
+  } finally {
+    await cdp.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('e2e mock-CDP: #1489 oracle-review.sh defers (exit 8) without retrying when Gemini pages do not render', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gemini-unavailable-review-'));
+  // The caller exports no PRO_GATE_HOME (a default install): the engine's own default home must
+  // still reach the driver, or the cooldown is never armed and the queue retries at once.
+  const pgHome = path.join(tmp, '.pro-review-daemon');
+  const oracleHome = path.join(tmp, 'oracle-home');
+  const diffPath = path.join(tmp, 'sample.diff');
+  const outPath = path.join(tmp, 'review.md');
+  fs.mkdirSync(pgHome, { recursive: true });
+  fs.writeFileSync(diffPath, 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n');
+  const cdp = await startMockGeminiCdp({ usageText: '', customEval: stuckComposerEval });
+  try {
+    const env = {
+      ...process.env,
+      ...COMPOSER_TEST_ENV,
+      HOME: tmp,
+      ORACLE_HOME_DIR: oracleHome,
+      PRO_GATE_PROVIDER: 'gemini',
+      PRO_GATE_GEMINI_AUTHUSER: '1',
+      PRO_GATE_BROWSER_MODE: 'remote-chrome',
+      ORACLE_BROWSER_PORT: String(cdp.port),
+      PRO_GATE_MIN_UPTIME: '0',
+      PRO_GATE_SELF_HEAL: '0',
+      PRO_GATE_TAB_SWEEP: '0',
+      PRO_GATE_CHROME_HEADROOM: '0',
+      PRO_GATE_MAX_RETRIES: '2',
+      PRO_GATE_SALVAGE_SECS: '2',
+    };
+    delete env.PRO_GATE_HOME;
+    delete env.PRO_GATE_COOLDOWN_FILE;
+    const res = await new Promise((resolve) => {
+      const child = spawn('bash', [
+        path.join(ROOT, 'bin', 'oracle-review.sh'), '--diff', diffPath, '--out', outPath, '--timeout', '60',
+      ], { env });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d.toString(); });
+      child.stderr.on('data', (d) => { stderr += d.toString(); });
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+    assert.equal(res.code, 8, `expected deferred exit 8\nstderr=${res.stderr}`);
+    assert.equal(cdp.log.sentPrompts, 0);
+    const usageOpens = cdp.log.openedUrls.filter((u) => u.includes('/usage')).length;
+    assert.equal(usageOpens, 1, `one attempt only, no retries (opened=${cdp.log.openedUrls.join(',')})`);
+    assert.match(res.stderr, /Gemini pages are not rendering .*round refunded, cooldown started, queue deferred/);
+    assert.doesNotMatch(res.stderr, /CDP salvage/);
+    assert.match(fs.readFileSync(path.join(pgHome, 'throttle.cooldown'), 'utf8'), / gemini-unavailable\n$/);
+    assert.equal(fs.existsSync(outPath), false);
   } finally {
     await cdp.close();
     fs.rmSync(tmp, { recursive: true, force: true });

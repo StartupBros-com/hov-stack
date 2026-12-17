@@ -89,8 +89,11 @@
 //           of evidence and must never be counted as a miss. A successful TAB listing says
 //           nothing about SERVER-SIDE state, so it alone cannot promote 7 to 4 — only decisive
 //           evidence that the remembered conversation is another run's does that;
-//       10 = exact-owned terminal ChatGPT infrastructure error after this run's prompt. No review
-//            exists to harvest; the caller keeps the charge but releases recovery ownership.
+//       10 = this run's turn ended without a review: an exact-owned infrastructure error banner
+//            after the prompt, or (#1488) a Gemini turn proven finished on two reads, one of them a
+//            fresh page load, whose answer carries no review (a stock error line or other prose).
+//            No review exists to harvest; the caller keeps the charge but releases recovery
+//            ownership. The answer text never goes to stdout or the ledger.
 // Requires Node >= 21 (global WebSocket); the box runs Node 24.
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -1318,7 +1321,9 @@ async function evaluateTab(tab, expression, awaitPromise = false, timeoutMs = 5_
 }
 
 const scopedResponses = new Set();
-async function tabText(tab) {
+// `fresh` marks a read of a scratch tab this process just opened on the conversation URL: a new
+// page load of server-side state, not a long-lived tab whose renderer may be hidden or stale.
+async function tabText(tab, fresh = false) {
   const expression =
     '/* pro-gate:review-text */ (' +
     readReviewText.toString() +
@@ -1330,7 +1335,7 @@ async function tabText(tab) {
   if (typeof result.value === 'string') return result.value;
   if (typeof result.value?.text !== 'string') return null;
   if (result.value.promptAt === 0) scopedResponses.add(result.value.text);
-  noteResponseScope(result.value.text, result.value.scope);
+  noteResponseScope(result.value.text, result.value.scope, fresh);
   return result.value.text;
 }
 
@@ -1338,20 +1343,72 @@ async function tabText(tab) {
 // A text read once unproven, or proven under a different URL, stays unproven for the rest of
 // this invocation: the proof needs every sighting of those exact bytes to agree. Keyed by the
 // text's SHA-256 so a long salvage does not retain one full response body per poll.
-const responseScopes = new Map();   // sha256(text) -> { proven, href }
+// #1488: proven sightings are counted, and so are the ones read from a fresh scratch load, for
+// finishedWithoutReview below.
+const responseScopes = new Map();   // sha256(text) -> { proven, href, sightings, freshSightings }
 const responseScopeKey = (text) => createHash('sha256').update(text).digest('hex');
 const responseScopeProven = (scope) => scope?.following === 1 && scope.assistantLast === true
   && scope.finished === true && scope.generating === false && typeof scope.href === 'string';
-function noteResponseScope(text, scope) {
+function noteResponseScope(text, scope, fresh = false) {
   const key = responseScopeKey(text);
   const seen = responseScopes.get(key);
   if (seen && !seen.proven) return;   // already poisoned for this invocation
   if (!responseScopeProven(scope) || (seen && seen.href !== scope.href)) {
-    responseScopes.set(key, { proven: false, href: null });
+    responseScopes.set(key, { proven: false, href: null, sightings: 0, freshSightings: 0, footerComplete: false });
   } else if (!seen) {
-    responseScopes.set(key, { proven: true, href: scope.href });
+    responseScopes.set(key, {
+      proven: true, href: scope.href, sightings: 1, freshSightings: fresh ? 1 : 0,
+      footerComplete: scope.footerComplete === true,
+    });
+  } else {
+    seen.sightings += 1;
+    if (fresh) seen.freshSightings += 1;
+    seen.footerComplete = seen.footerComplete && scope.footerComplete === true;
   }
 }
+
+// #1488: Gemini can end a turn with an answer that is not a review at all, usually one of its
+// stock failure replies. Nothing more will arrive in that turn, but a missing VERDICT used to
+// read as "still generating", so the run held its reservation until the 3-hour cap and the PR
+// went unreviewed. A turn counts as finished without a review only when the same bytes are
+// proven finished (readReviewText's scope: one model response after this run's prompt, its
+// .response-footer.complete rendered, nothing generating) on two reads under one URL, at
+// least one of them a fresh scratch load. A hidden tab can show a finished-looking turn whose
+// text is not fully painted (#1457); a fresh load reads the server's copy. The reason is a fixed
+// label plus a length, never the answer bytes (beyond the stock replies listed here).
+const GEMINI_STOCK_FAILURE_REPLIES = new Set([
+  'I encountered an error doing what you asked. Could you try again?',
+  'I seem to be encountering an error. Can I try something else for you?',
+  "I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+]);
+const answerAfterHeader = (text) => {
+  const newline = text.indexOf('\n');
+  return newline < 0 ? '' : text.slice(newline + 1).trim();
+};
+function finishedNonReviewAnswer(text) {
+  if (typeof text !== 'string' || !scopedResponses.has(text)) return null;
+  const scope = responseScopes.get(responseScopeKey(text));
+  // Ending a turn as "no review" takes Gemini's own completion marker on every read; a Copy
+  // button alone (enough to accept a review) is not enough to give up on one.
+  if (!scope?.proven || !scope.footerComplete) return null;
+  const answer = answerAfterHeader(text);
+  if (!answer || extractReview(text)) return null;
+  // An answer that writes a verdict at all is an attempted review the parser could not read
+  // (a VERDICT inside a code block, blockquote or list item, or an unrecognised verdict word).
+  // Never discard that as "no review": it keeps the recoverable path and stays readable.
+  if (/\bverdict\b/i.test(answer)) return null;
+  return { answer, sightings: scope.sightings, freshSightings: scope.freshSightings };
+}
+function finishedWithoutReview(text) {
+  const finished = finishedNonReviewAnswer(text);
+  if (!finished || finished.sightings < 2 || finished.freshSightings < 1) return null;
+  const folded = finished.answer.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ');
+  return GEMINI_STOCK_FAILURE_REPLIES.has(folded)
+    ? `Gemini finished the turn without a review (stock failure reply: "${folded}")`
+    : `Gemini finished the turn without a review (${finished.answer.length}-character answer)`;
+}
+// A scratch render that has seen such a turn once keeps sampling for the confirming read.
+const awaitingFinishedConfirm = (text) => finishedNonReviewAnswer(text) !== null && !finishedWithoutReview(text);
 
 // #271: the bytes about to be printed came from this live readable tab, whose latest marked
 // prompt has exactly one finished assistant response, and one re-read after
@@ -1595,7 +1652,7 @@ async function freshRenderText(url, port, outerDeadline, waitForDecisiveEvidence
       // #162: a scratch render against a limited account can paint the modal over the
       // conversation it just loaded. Read the element alongside the text (one bail, not two)
       // before any marker test below can call that page "ours and still generating".
-      const [sample, throttleModal] = await Promise.all([tabText(live), tabThrottleModal(live)]);
+      const [sample, throttleModal] = await Promise.all([tabText(live, true), tabThrottleModal(live)]);
       if (!sample) continue;
       text = sample;
       // Return only on DECISIVE evidence, never on "looks long enough".
@@ -1622,7 +1679,12 @@ async function freshRenderText(url, port, outerDeadline, waitForDecisiveEvidence
           evidence = classifyEvidence(sample, null, throttleModal);
           return { text, reason: 'throttle', evidence }; // interstitial or modal — done
         }
-        if (hasExactMarker(sample, marker)) return { text, reason: 'marker-found' }; // ours — done
+        if (hasExactMarker(sample, marker)) {
+          // #1488: a turn proven finished without a review on this first sample needs one more
+          // matching read before the caller may call it terminal; take it before returning.
+          if (awaitingFinishedConfirm(sample)) continue;
+          return { text, reason: 'marker-found' }; // ours — done
+        }
         if (FOREIGN_MARKER_RE.test(sample)) return { text, reason: 'foreign-marker' }; // provably another run's — done
       }
       // Anything else (shell, pre-hydration, login wall, or a marker-only stale-source render)
@@ -2178,6 +2240,8 @@ function classifyEvidence(text, structuredError = null, throttleModal = null) {
   const review = extractReview(text);
   if (!review) {
     templateReview = null;
+    const finishedWithout = finishedWithoutReview(text);
+    if (finishedWithout) return { kind: 'terminal-infrastructure', reason: finishedWithout };
     return { kind: 'owned-incomplete' };
   }
   const verdict = ownedVerdict(text);

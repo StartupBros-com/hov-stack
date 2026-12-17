@@ -87,6 +87,11 @@ type pg_os >/dev/null 2>&1 || { echo "ERROR: pro-gate lib not found (lib.sh)" >&
 
 pg_augment_path
 [ "$FACTS_STARTUP" = 1 ] || pg_load_env
+# The lib defaults PRO_GATE_HOME without exporting it, and gemini-cdp.mjs writes the shared account
+# cooldown only where PRO_GATE_HOME (or PRO_GATE_COOLDOWN_FILE) points. Without this export, a run
+# whose caller never exported it deferred on a usage limit, sign-out or Gemini outage (driver exits
+# 5/6/7) with no cooldown armed, so the next queued review tried again at once (#1489).
+export PRO_GATE_HOME
 OS="$(pg_os)"; MODE="$(pg_browser_mode)"
 
 # One live run per --out (gate #54 r11): the status sidecar is keyed by $OUT, so two
@@ -2497,7 +2502,7 @@ pg_salvage_fail_reason() { # fail detail
   esac
 }
 
-pg_preserve_rejected_capture() { # diagnostic bytes, never a completed review
+pg_preserve_rejected_capture() { # diagnostic bytes, never a completed review [soft: warn, don't end the run]
   local src="$1" kept
   [ -s "$src" ] || return 0
   if [ -n "${PG_REJECTED_CAPTURE:-}" ] && cmp -s "$src" "$PG_REJECTED_CAPTURE"; then return 0; fi
@@ -2506,6 +2511,11 @@ pg_preserve_rejected_capture() { # diagnostic bytes, never a completed review
     PG_REJECTED_CAPTURE="$kept"
     echo "[oracle-review] rejected capture retained at $kept (not an accepted review)." >&2
     return 0
+  fi
+  if [ "${2:-}" = soft ]; then
+    [ -z "$kept" ] || rm -f "$kept" 2>/dev/null
+    echo "WARNING: rejected capture could not be kept beside $OUT; continuing without it." >&2
+    return 1
   fi
   PG_PRESERVE_STATE=1; PG_KEEP_FINAL=1
   echo "ERROR: rejected capture could not be preserved beside $OUT; private evidence kept at $src." >&2
@@ -3120,6 +3130,26 @@ if [ -n "$HARVEST_MARKER" ]; then
     3) pg_reservation_write "$RUN_MARKER" "" "$OUT" || true
        echo "[oracle-review] still generating: tab left open; run --harvest again later." >&2
        pg_status in-progress "still generating; retry --harvest later"
+       pg_finish 9 ;;
+    10) # #1488: the conversation's turn ended without a review (a Gemini error reply, or a
+       # finished answer with no VERDICT), proven by salvage on two reads, one a fresh page load.
+       # Nothing more will arrive, so holding the reservation only blocks the change until the
+       # TTL. Persist the same terminal proof the fresh run and the reservation sweep write, then
+       # clean up under the per-change lock the way --recover does. A busy lock leaves the proof
+       # durable: --recover and the review decision reconcile it on their next pass.
+       if pg_attempt_terminal_from_meta "$RUN_MARKER" submitted-terminal exact-owned-infrastructure-terminal; then
+         SALVAGE_TERMINAL_INFRA=1
+         if pg_lock "${PRO_GATE_LOCKFILE:-$PRO_GATE_HOME/oracle.lock}.pr-${ROUND_KEY}" "${PRO_GATE_RECOVER_LOCK_WAIT:-30}" \
+            && pg_attempt_reconcile_terminal "$RUN_MARKER"; then
+           echo "[oracle-review] harvest: the conversation ended without a review; recovery released, round retained." >&2
+         else
+           echo "[oracle-review] harvest: the conversation ended without a review; the terminal proof is recorded and its cleanup is pending (the next --recover or review decision completes it)." >&2
+         fi
+         pg_status failed "submitted review ended without a review (an error reply, or a finished answer with no VERDICT); round retained, safe to retry with changed/current evidence"
+         pg_finish 6
+       fi
+       echo "ERROR: the conversation for ${RUN_MARKER} ended without a review, but the terminal proof could not be persisted (no run metadata for this marker?). Reservation kept." >&2
+       pg_status in-progress "conversation ended without a review; terminal proof not persisted; reservation kept"
        pg_finish 9 ;;
     5) echo "[oracle-review] ChatGPT throttle hit during harvest: cooldown written; retry --harvest after it expires." >&2
        THROTTLED=1
@@ -4337,6 +4367,7 @@ SLUG_BASE="$(pg_oracle_slug "$RUN_MARKER")"
 LIVE_CONVERSATION=0
 THROTTLED=0
 PREFLIGHT_THROTTLED=0
+PREFLIGHT_DEFER=""   # #1489: unavailable | signed-out, a pre-Send provider-wide deferral
 
 pg_oracle_attempt_meta() { # verified transcript proof -> exact Oracle session metadata for this run
   local transcript="$1" proof="$2" session meta root expected actual
@@ -4583,6 +4614,22 @@ while :; do
     fi
     break
   fi
+  # #1489: the driver proved, before Send, that the provider or this browser cannot take any review
+  # right now (6: no gemini.google.com page rendered; 7: signed out of Google). Every queued round
+  # would fail the same way, so refund, skip retries and salvage, and defer (exit 8) under the
+  # cooldown the driver started. Not a throttle: the concurrency ramp is left alone.
+  if { [ "$RUN_ORACLE_RC" -eq 6 ] || [ "$RUN_ORACLE_RC" -eq 7 ]; } && [ ! -s "$CAPTURE_OUT" ]; then
+    LAST_SEND_OUTCOME="$(pg_oracle_attempt_send_outcome \
+      "${ORACLE_LOG_TRANSCRIPTS[${#ORACLE_LOG_TRANSCRIPTS[@]}-1]}" \
+      "${ORACLE_LOG_PROOFS[${#ORACLE_LOG_PROOFS[@]}-1]}" 2>/dev/null || true)"
+    if [ "$LAST_SEND_OUTCOME" = unsubmitted ]; then
+      PREFLIGHT_DEFER=unavailable; [ "$RUN_ORACLE_RC" -eq 7 ] && PREFLIGHT_DEFER=signed-out
+      pg_fresh_dispatch_refund '{"state":"not-applicable"}' \
+        || echo "[oracle-review] charged marker state could not be proven for refund; preserving it for recovery." >&2
+      break
+    fi
+    # Unproven send state: fall through to the ordinary probe/salvage/retry path.
+  fi
   # Accept ONLY a real review, not just any non-empty file — a corrupted capture (e.g. a stray "A")
   # must NOT pass as success; it falls through to salvage + retry below.
   if pg_is_review "$CAPTURE_OUT" && pg_check_review_shape "$CAPTURE_OUT"; then
@@ -4590,6 +4637,10 @@ while :; do
   fi
   if [ -s "$CAPTURE_OUT" ]; then
     echo "[oracle-review] discarding a non-review capture ($(wc -c < "$CAPTURE_OUT" 2>/dev/null) bytes, no VERDICT/Pn markers) — will salvage/retry." >&2
+    # #1488: the bytes were the only record of what the model said instead (a Gemini error reply,
+    # a refusal, a truncated answer). Keep them beside --out; the ledger gets none of them. Soft:
+    # a failed copy must not cut off the probe and salvage below.
+    pg_preserve_rejected_capture "$CAPTURE_OUT" soft || true
   fi
 
   # v0.14: a live conversation means the quota is already spent. Reattach is
@@ -4641,9 +4692,16 @@ while :; do
     cat "$WORK/probe.err" >> "$RUNLOG" 2>/dev/null
   fi
   if [ "$PRC" -eq 0 ]; then
-    echo "[oracle-review] pre-retry probe found a live conversation for this run — retry suppressed (quota already spent); CDP salvage will collect it." >&2
     LIVE_CONVERSATION=1
-    pg_status live-detected "pre-retry probe found the conversation"
+    if grep -q '^probe-state: terminal-infrastructure$' "$WORK/probe.err" 2>/dev/null; then
+      # #1488: the conversation exists and its turn is over without a review. The round is spent,
+      # so no retry here; salvage below re-proves the finished turn and records the outcome.
+      echo "[oracle-review] pre-retry probe: this run's conversation finished without a review — retry suppressed; CDP salvage records the outcome." >&2
+      pg_status live-detected "pre-retry probe: conversation finished without a review"
+    else
+      echo "[oracle-review] pre-retry probe found a live conversation for this run — retry suppressed (quota already spent); CDP salvage will collect it." >&2
+      pg_status live-detected "pre-retry probe found the conversation"
+    fi
     if grep -q '^probe-state: throttled$' "$WORK/probe.err" 2>/dev/null; then
       echo "[oracle-review] pre-retry probe: that conversation sits under ChatGPT's rate-limit modal — cooldown started; salvage after the pause." >&2
       THROTTLED=1
@@ -4736,7 +4794,7 @@ MODEL_WARN="$(pg_derive_model_warn "$RESOLVED_MODEL" "$MODEL_STATUS" "$MODEL_EVI
 # Skip salvage entirely when a usage limit stopped the run before submission: nothing landed to
 # collect, and rendering conversation pages against a limited account only deepens the block.
 if { ! pg_is_review "$CAPTURE_OUT" || ! pg_check_review_shape "$CAPTURE_OUT"; } \
-   && [ "${PREFLIGHT_THROTTLED:-0}" != 1 ] \
+   && [ "${PREFLIGHT_THROTTLED:-0}" != 1 ] && [ -z "${PREFLIGHT_DEFER:-}" ] \
    && command -v node >/dev/null 2>&1; then
   # Live conversation (v0.14 probe hit): the review may still be thinking, so
   # wait with the full hard-cap budget; otherwise a short window suffices.
@@ -4801,7 +4859,7 @@ if { ! pg_is_review "$CAPTURE_OUT" || ! pg_check_review_shape "$CAPTURE_OUT"; } 
          && pg_attempt_terminal_transition "$PG_META_HOST" "$PG_META_OWNER" "$PG_META_REPO" "$PR_NUM" \
               "$ROUND_KEY" "$RUN_MARKER" "$RUN_SPEND_EPOCH" submitted-terminal exact-owned-infrastructure-terminal; then
         SALVAGE_TERMINAL_INFRA=1
-        echo "[oracle-review] exact-owned ChatGPT terminal infrastructure error; recovery released, round retained." >&2
+        echo "[oracle-review] this run's conversation ended without a review (an error reply, or a finished answer with no VERDICT); recovery released, round retained." >&2
       else
         SALVAGE_PRESERVE=1
         echo "[oracle-review] terminal infrastructure evidence could not be persisted safely; preserving recovery state." >&2
@@ -4975,12 +5033,20 @@ elif [ "${PREFLIGHT_THROTTLED:-0}" = 1 ]; then
   echo "[oracle-review] Gemini usage limit exhausted pre-flight; round refunded and cooldown started (zero quota spent)." >&2
   pg_status deferred "gemini usage limit exhausted; cooldown started"
   pg_finish 8
+elif [ "${PREFLIGHT_DEFER:-}" = signed-out ]; then
+  echo "[oracle-review] the review browser is not signed into Google (Gemini showed a sign-in page before Send); round refunded, cooldown started, queue deferred. Sign the pro-gate Chrome profile into gemini.google.com (or set PRO_GATE_GEMINI_AUTHUSER to the signed-in slot)." >&2
+  pg_status deferred "review browser not signed into Google; sign in to gemini.google.com; cooldown started"
+  pg_finish 8
+elif [ "${PREFLIGHT_DEFER:-}" = unavailable ]; then
+  echo "[oracle-review] Gemini pages are not rendering (neither the usage counters nor the composer appeared before Send); round refunded, cooldown started, queue deferred (zero quota spent). The run log has what the page showed." >&2
+  pg_status deferred "gemini pages not rendering before Send; cooldown started"
+  pg_finish 8
 else
   RETRIES=$(( attempt > 0 ? attempt - 1 : 0 ))
   echo "ERROR: oracle produced no usable review after salvage + ${RETRIES} retr$([ "${RETRIES}" -eq 1 ] && echo y || echo ies) (session record: ${SLUG_BASE})." >&2
   FAIL_DETAIL="no usable review after salvage"
   [ "${SALVAGE_TERMINAL_INFRA:-0}" != 1 ] \
-    || FAIL_DETAIL="submitted review ended in an exact-owned ChatGPT infrastructure error; round retained, safe to retry with changed/current evidence"
+    || FAIL_DETAIL="submitted review ended without a review (an error reply, or a finished answer with no VERDICT); round retained, safe to retry with changed/current evidence"
   # v0.31 (#65): refund only through the same positive no-spend predicate used before a retry.
   # It requires a clean marker scan, no URL/live/throttle evidence, a stable browser, and complete,
   # digest-verified Oracle transcripts with no browser lifecycle. Missing capture and post-click DOM

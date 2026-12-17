@@ -1,4 +1,5 @@
-// Test-only bounded timing override parsers for cdp-salvage.mjs.
+// Test-only bounded timing override parsers for cdp-salvage.mjs (and gemini-cdp.mjs, whose
+// composer wait reuses parseTestPollMs).
 //
 // Production keeps its own fallback literals in cdp-salvage.mjs. Nothing in production
 // workflow/config sets either test variable; this module lets the Node test harness shorten only

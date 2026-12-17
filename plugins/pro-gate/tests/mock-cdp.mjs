@@ -297,9 +297,12 @@ server.on('upgrade', (req, socket) => {
       // #162: the modal is an ELEMENT read, distinct from the page text: without an explicit
       // fixture value the evaluator must see no dialog, never the body text.
       value = readState().throttleModal ?? null;
-    } else if (targetId === 'tab1' && expression.includes('pro-gate:review-text')) {
-      const dom = readState().dom;
-      if (dom) value = evaluateReviewText(expression, dom);
+    } else if (expression.includes('pro-gate:review-text')) {
+      // #1488: `domScratch` serves the same document to a scratch tab opened on the canonical
+      // conversation URL, the way a fresh page load shows the server's copy of that conversation.
+      const { dom, domScratch } = readState();
+      const scratchOnCanonical = domScratch === true && scratch.get(targetId) === scratchCanonicalUrl;
+      if (dom && (targetId === 'tab1' || scratchOnCanonical)) value = evaluateReviewText(expression, dom);
     }
     socket.write(wsTextFrame(JSON.stringify({ id: request.id, result: { result: { value } } })));
   }));

@@ -20,6 +20,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parseTestPollMs } from './cdp-test-timing.mjs';
 
 export const GEMINI_CDP_VERSION = 'gemini-cdp-1.0.0';
 
@@ -663,8 +664,53 @@ function signedOutHint(authuser) {
   return `Sign into gemini.google.com/u/${slot}/app or verify PRO_GATE_GEMINI_AUTHUSER=${slot}.`;
 }
 
+// #1489: exit codes for a failure before Send that says the provider, not this review, is the
+// problem. The engine refunds the round, skips retries and salvage, and defers (exit 8).
+export const EXIT_GEMINI_UNAVAILABLE = 6; // neither the usage counters nor the composer rendered
+export const EXIT_SIGNED_OUT = 7;         // the review browser is not signed into Google
+const COMPOSER_NUDGE_MS = 15_000;
+// Test-only: a tagged fixture run may shorten the 60s composer wait (parseTestPollMs caps it at
+// 20s, so the override can never lengthen it). Production never sets either variable.
+const COMPOSER_WAIT_MS = process.env.PRO_GATE_TEST_MODE === 'ci-fixture'
+  ? (parseTestPollMs(process.env.PRO_GATE_TEST_COMPOSER_MS) ?? 60_000)
+  : 60_000;
+
+function signedOutError(message) {
+  const err = new Error(message);
+  err.exitCode = EXIT_SIGNED_OUT;
+  err.detailCode = 'signed-out';
+  return err;
+}
+
+// #1489: what the page showed when it never became ready, so the next incident names its cause
+// (outage page, consent or sign-in interstitial, blank renderer, hidden tab). Field lengths are
+// capped so the one log line stays bounded and valid JSON; `main` keeps the history sidebar out.
+async function readinessSnapshot(cdp) {
+  try {
+    const snap = await cdp.evaluate(`(() => {
+      // A sign-in or account page can show the account's address: never log or record it.
+      const text = ((document.querySelector('main') || document.body)?.innerText || '')
+        .replace(/[^\\s@]+@[^\\s@]+/g, '[email]').replace(/\\s+/g, ' ').trim();
+      return {
+        href: (location.href || '').slice(0, 200),
+        title: (document.title || '').slice(0, 120),
+        readyState: document.readyState,
+        visibilityState: document.visibilityState,
+        editor: Boolean(document.querySelector('rich-textarea .ql-editor, [role="textbox"][aria-label*="prompt" i], div[contenteditable="true"]')),
+        modeButton: Boolean(document.querySelector('[data-test-id="bard-mode-menu-button"]')),
+        textLength: text.length,
+        text: text.slice(0, 300),
+      };
+    })()`, { timeoutMs: 5_000 });
+    return snap && typeof snap === 'object' ? snap : { unreadable: true };
+  } catch (err) {
+    return { unreadable: true, error: String(err?.message || err).slice(0, 200) };
+  }
+}
+
 async function waitForComposer(cdp, deadline, authuser = '') {
   let sawSignIn = false;
+  let lastNudge = 0;
   while (Date.now() < deadline) {
     const state = await cdp.evaluate(`(() => {
       const href = location.href || '';
@@ -681,19 +727,32 @@ async function waitForComposer(cdp, deadline, authuser = '') {
         signedOut: bodySignIn,
         hasSNlM0e,
         modeAria: modeBtn ? modeBtn.getAttribute('aria-label') : null,
+        hidden: document.visibilityState === 'hidden',
       };
     })()`);
     if (state?.signedOut) sawSignIn = true;
     if (state?.ready && !state.signedOut) return state;
     if (sawSignIn && Date.now() + 25_000 > deadline) break;
+    // #1489: a background tab can sit unpainted, so the composer never appears. #1457 flushes a
+    // hidden tab after Send; do the same before it, at most once per COMPOSER_NUDGE_MS.
+    if (state?.hidden && Date.now() - lastNudge >= COMPOSER_NUDGE_MS) {
+      lastNudge = Date.now();
+      console.error('[gemini-cdp] Composer tab is hidden and not ready; calling Page.bringToFront to flush its first paint.');
+      await cdp.send('Page.bringToFront').catch(() => {});
+    }
     await sleep(1_000);
   }
   if (sawSignIn) {
-    throw new Error(
+    throw signedOutError(
       `Gemini is not signed in for this authuser slot (Sign in button visible / accounts.google.com). ${signedOutHint(authuser)}`,
     );
   }
-  throw new Error('Timed out waiting for Gemini composer and mode picker to become ready.');
+  const page = await readinessSnapshot(cdp);
+  console.error(`[gemini-cdp] page at readiness timeout: ${JSON.stringify(page)}`);
+  const err = new Error('Timed out waiting for Gemini composer and mode picker to become ready.');
+  err.detailCode = 'composer-timeout';
+  err.page = page;
+  throw err;
 }
 
 async function checkUsagePreflight(cdp, usageUrl, alreadyAtUrl = false, authuser = '') {
@@ -715,7 +774,7 @@ async function checkUsagePreflight(cdp, usageUrl, alreadyAtUrl = false, authuser
       };
     })()`);
     if (state?.signedOut) {
-      throw new Error(`Gemini /usage page indicates signed-out session. ${signedOutHint(authuser)}`);
+      throw signedOutError(`Gemini /usage page indicates signed-out session. ${signedOutHint(authuser)}`);
     }
     if (state?.text && /current usage|weekly limit/i.test(state.text)) {
       parsed = parseUsageText(state.text);
@@ -724,7 +783,9 @@ async function checkUsagePreflight(cdp, usageUrl, alreadyAtUrl = false, authuser
   }
   if (!parsed) {
     console.error('[gemini-cdp] pre-flight usage check inconclusive (usage counters did not render within 15s); continuing.');
-    return { exhausted: false };
+    console.error(`[gemini-cdp] usage page at pre-flight timeout: ${JSON.stringify(await readinessSnapshot(cdp))}`);
+    // #1489: `rendered: false` lets a later composer timeout be read as provider-wide.
+    return { exhausted: false, rendered: false };
   }
   console.error(
     `[gemini-cdp] Usage pre-flight: 5h=${parsed.fiveHourPct ?? '?'}%${parsed.fiveHourReset ? ` (resets ${parsed.fiveHourReset})` : ''}, weekly=${parsed.weeklyPct ?? '?'}%${parsed.weeklyReset ? ` (resets ${parsed.weeklyReset})` : ''}, extra=${parsed.extraUsage ?? '?'}`,
@@ -1308,8 +1369,10 @@ async function main() {
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
 
+    let usageRendered = null;
     if (opts.checkUsage) {
       const usage = await checkUsagePreflight(cdp, usageUrl, true, opts.authuser);
+      usageRendered = usage.rendered !== false;
       if (usage.exhausted) {
         recordThrottleCooldown('gemini-usage-exhausted');
         metaState.status = 'error';
@@ -1326,7 +1389,19 @@ async function main() {
       await cdp.send('Page.navigate', { url: appUrl });
     }
 
-    await waitForComposer(cdp, Date.now() + 60_000, opts.authuser);
+    try {
+      await waitForComposer(cdp, Date.now() + COMPOSER_WAIT_MS, opts.authuser);
+    } catch (err) {
+      // #1489: two different gemini.google.com pages failed to render in one attempt. That is the
+      // provider or this browser, not this review, so every queued round would fail the same way:
+      // start the shared cooldown and let the engine defer instead of retrying.
+      if (err?.detailCode === 'composer-timeout' && usageRendered === false) {
+        err.exitCode = EXIT_GEMINI_UNAVAILABLE;
+        err.detailCode = 'gemini-unavailable';
+        err.message = 'Gemini pages are not rendering: neither the usage counters nor the composer appeared. Cooldown started; the queue is deferred.';
+      }
+      throw err;
+    }
     if (opts.tempChat) {
       await enableTempChat(cdp);
     }
@@ -1371,8 +1446,16 @@ async function main() {
     if (!metaState.error) {
       metaState.error = {
         message: err?.message || String(err),
-        details: { runtime: { ...metaState.browser.runtime } },
+        details: {
+          ...(typeof err?.detailCode === 'string' ? { code: err.detailCode } : {}),
+          ...(err?.page && typeof err.page === 'object' ? { page: err.page } : {}),
+          runtime: { ...metaState.browser.runtime },
+        },
       };
+    }
+    // #1489: a provider-wide failure before Send pauses the whole queue, not just this round.
+    if (!submitted && (exitCode === EXIT_GEMINI_UNAVAILABLE || exitCode === EXIT_SIGNED_OUT)) {
+      recordThrottleCooldown(exitCode === EXIT_SIGNED_OUT ? 'gemini-signed-out' : 'gemini-unavailable');
     }
     writeSessionMeta(slug, metaState);
     console.error(`[gemini-cdp] ERROR: ${err?.message || err}`);

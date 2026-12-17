@@ -2763,7 +2763,7 @@ pg_reservation_reconcile() {
         elif grep -q '^probe-state: terminal-infrastructure$' <<<"$probe_out"; then
           if pg_attempt_terminal_from_meta "$marker" submitted-terminal exact-owned-infrastructure-terminal \
              && pg_attempt_reconcile_terminal "$marker"; then
-            echo "[pro-gate] reservation $marker ended in an exact-owned ChatGPT infrastructure error — recovery released, round retained" >&2
+            echo "[pro-gate] reservation $marker ended without a review (an error reply, or a finished answer with no VERDICT) — recovery released, round retained" >&2
           else
             echo "[pro-gate] terminal infrastructure proof for $marker could not be persisted safely — reservation retained" >&2
           fi

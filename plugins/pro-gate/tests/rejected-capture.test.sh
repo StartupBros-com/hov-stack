@@ -16,7 +16,7 @@ export PRO_GATE_HOME="$TDIR/unused-home" PRO_GATE_LEDGER="$TDIR/unused-ledger.js
 FAILS=0 CHECKS=0
 check() {
   CHECKS=$((CHECKS + 1))
-  if [ "$2" = 0 ]; then echo "ok - $1"; else echo "FAIL - $1"; FAILS=$((FAILS + 1)); fi
+  if [ "$2" = 0 ]; then echo "ok - $1"; else echo "FAIL - $1${3:+ ($3)}"; FAILS=$((FAILS + 1)); fi
 }
 
 # No path below may send: any Oracle invocation is recorded and fails.
@@ -76,8 +76,9 @@ page() { # generating(true|false) href turns-json|none: the conversation the nex
     return
   fi
   jq -r '[.[].text] | join("\n\n")' <<<"$turns" > "$TDIR/tab.txt"
-  jq -n --argjson generating "$1" --arg href "$2" --argjson turns "$turns" \
-    '{title:null,archived:false,events:[],dom:{generating:$generating,href:$href,turns:$turns}}' > "$TDIR/cdp-state.json"
+  # DOM_SCRATCH=true: a fresh load of the conversation URL shows the same DOM (#1488).
+  jq -n --argjson generating "$1" --arg href "$2" --argjson turns "$turns" --argjson scratch "${DOM_SCRATCH:-false}" \
+    '{title:null,archived:false,events:[],domScratch:$scratch,dom:{generating:$generating,href:$href,turns:$turns}}' > "$TDIR/cdp-state.json"
 }
 turn() { jq -cn --arg role "$1" --arg text "$2" --argjson actions "$3" '{role:$role,text:$text,actions:$actions}'; }
 turns() { jq -cs . ; }
@@ -96,6 +97,7 @@ harvest() { # label: real harvest of $MARKER in $HOME_DIR -> HARVEST_RC
     ORACLE_BROWSER_PORT="$PORT" PRO_GATE_BROWSER_MODE=remote-chrome PRO_GATE_ORACLE_BIN="$TDIR/forbidden-oracle" \
     PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 PRO_GATE_CHAT_RENAME=0 PRO_GATE_KEEP_TABS="${KEEP_TABS:-1}" \
     PRO_GATE_TEST_MODE=ci-fixture PRO_GATE_TEST_POLL_MS=100 PRO_GATE_TEST_COMPLETION_CONFIRM_MS=50 \
+    PRO_GATE_TEST_RENDER_SAMPLE_MS="${RENDER_SAMPLE_MS:-2500}" \
     bash "$ROOT/bin/oracle-review.sh" --harvest "$MARKER" --out "$OUT_FILE" --timeout 2s \
     > "$TDIR/$1.harvest.out" 2> "$TDIR/$1.harvest.err"
   HARVEST_RC=$?
@@ -324,6 +326,50 @@ harvest accepted
 check 'valid completion with proof is accepted exactly as before' "$([ "$HARVEST_RC" = 0 ] && [ -s "$HOME_DIR/completed/$MARKER" ] && [ ! -e "$RECORD" ] && grep -q RESULT_FILE "$TDIR/accepted.harvest.out"; echo $?)"
 decide accepted
 check 'accepted completion never reports a rejected capture' "$([ "$DECISION_RC" = 0 ] && jq -e '.action != "stop-without-new-review"' "$TDIR/accepted.decision.json" >/dev/null; echo $?)"
+
+# ── 9. #1488: a Gemini turn that finished without a review ends the attempt ─────────────────────
+# Two stuck reviews (2026-12-16) held Gemini's stock error line under a finished response footer,
+# and harvest kept answering "still generating" until the reservation TTL. Salvage now proves the
+# finished non-review turn on the open tab and on a fresh load of the conversation URL, and the
+# harvest records the exact-owned terminal outcome: reservation freed, round still charged.
+STOCK_REPLY="I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+terminal_ok() { # label: disposition written, recovery released, round kept, nothing published
+  jq -e '.terminal_kind=="submitted-terminal" and .proof_kind=="exact-owned-infrastructure-terminal"' \
+      "$HOME_DIR/attempt-dispositions/$MARKER" >/dev/null \
+    && [ ! -e "$HOME_DIR/in-progress/$MARKER" ] && [ ! -e "$OUT_FILE" ] && [ ! -e "$HOME_DIR/completed/$MARKER" ] \
+    && PRO_GATE_HOME="$HOME_DIR" pg_round_has_epoch "$ROUND_KEY" "$EPOCH" \
+    && ! grep -q RESULT_FILE "$TDIR/$1.harvest.out"
+}
+# The 2s harvest budget fits no 2.5s production render sample, so these cases shorten the sample
+# (test mode only) to let the scratch load actually read the page.
+attempt "$TDIR/home-1488" 30
+DOM_SCRATCH=true page false "$CONVERSATION" "$(completed_page "$STOCK_REPLY")"
+RENDER_SAMPLE_MS=100 harvest t1488
+check '#1488: a finished stock error reply ends the harvest (exit 6), not "still generating"' "$([ "$HARVEST_RC" = 6 ]; echo $?)"
+check '#1488: terminal proof written, reservation released, round kept, nothing published' "$(terminal_ok t1488; echo $?)"
+check '#1488: the ledger row says infra-error and carries none of the reply' "$(jq -se 'any(.[]; .reason=="infra-error")' "$HOME_DIR.ledger.jsonl" >/dev/null && ! grep -qF 'hard time' "$HOME_DIR.ledger.jsonl"; echo $?)"
+check '#1488: the harvest names the outcome' "$(grep -qF 'the conversation ended without a review; recovery released' "$TDIR/t1488.harvest.err"; echo $?)"
+decide t1488
+# The merge side reads this decision: pr-land.sh lands a due round only on
+# allow-existing-merge-workflow with zero open blockers. A turn that ended without a review must
+# instead grant one more real review of the same input (bounded by the per-PR round budget), so
+# the PR stays blocked until a review exists, never merges on the failed round.
+check '#1488: the next decision grants a fresh review, never a merge or a recovery loop' "$([ "$DECISION_RC" = 0 ] && jq -e '.action == "run-granted-review" and .reason == "round-granted-for-changed-input"' "$TDIR/t1488.decision.json" >/dev/null; echo $?)" \
+  "$(jq -c '{action,reason}' "$TDIR/t1488.decision.json" 2>/dev/null)"
+
+attempt "$TDIR/home-1488-prose" 31
+DOM_SCRATCH=true page false "$CONVERSATION" "$(completed_page 'The change looks reasonable to me overall.')"
+RENDER_SAMPLE_MS=100 harvest t1488-prose
+check '#1488: a finished prose answer with no VERDICT ends the same way' "$([ "$HARVEST_RC" = 6 ] && terminal_ok t1488-prose; echo $?)"
+check '#1488: the prose answer never reaches the ledger' "$(! grep -qF 'looks reasonable' "$HOME_DIR.ledger.jsonl"; echo $?)"
+
+# Control: the open tab alone is one read. Without a fresh load showing the same finished turn
+# (a hidden tab can render a partial turn as finished, #1457), the attempt stays recoverable.
+attempt "$TDIR/home-1488-unconfirmed" 32
+page false "$CONVERSATION" "$(completed_page "$STOCK_REPLY")"
+RENDER_SAMPLE_MS=100 harvest t1488-unconfirmed
+check '#1488: without a fresh-load confirmation the reply keeps every handle (exit 9)' "$([ "$HARVEST_RC" = 9 ] && retained t1488-unconfirmed; echo $?)"
+check '#1488: the control really loaded the page fresh (one scratch tab opened)' "$(jq -e '(.created // []) | length >= 1' "$TDIR/cdp-state.json" >/dev/null; echo $?)"
 
 check 'no path invoked Oracle or sent a new review' "$([ ! -e "$TDIR/oracle-calls" ]; echo $?)"
 echo "$CHECKS checks, $FAILS failures"
