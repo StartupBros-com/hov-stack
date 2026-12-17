@@ -2,6 +2,26 @@
 
 Nothing here installs a hook, grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories.
 
+## Prepare a plugin release patch (local, Linux)
+
+From a **trusted** checkout, pass the full commit ID you read when choosing the version and writing the release notes. Repeat `--highlight` for each new bullet. For example, with a plugin named `lantern`:
+
+```sh
+git rev-parse HEAD
+python3 -IB tools/hov-guard/prepare_release.py lantern 1.0.2 --base FULL_COMMIT_ID \
+  --highlight 'Keep your place when switching between folders.'
+```
+
+The command builds on committed `HEAD`, not the caller's index or dirty files. It carries forward unannounced Highlights using the marketplace listing, updates `VERSION` and the manifest, and adds one notes file. It preserves unrelated commits, description and keyword edits, and append-only additions to the prior notes. A competing version, changed plugin code, rewritten notes, occupied local tag, more than three distinct bullets, or failing checks requires review. First releases and plugins needing additional version edits are outside this three-file operation.
+
+The command runs `release/scripts/plugin-ci.sh` **including the plugin's own code** in a private temporary Git repository. The files are separate; the processes are not sandboxed. Use only with trusted commits, validators and suites suitable for local execution. The helper needs Python 3.10+, Git, Bash, jq and the plugin's test dependencies.
+
+On success stdout is the patch. Stderr ends with `checked parent=<commit> tree=<tree>`. Capture both and check the exit status. Before using the patch, review it, check the parent against a clean worktree's `HEAD` and apply with `git apply --index`; `git write-tree` must match the reported tree. If the parent or tree differs, the result is **not** the tested candidate. Reconcile before proceeding. A preparation conflict exits nonzero without emitting a patch.
+
+Only local `HEAD` and tag absence are checked together, at the start and end of preparation. The command neither checks remote tags nor reserves the version. It never publishes, changes marketplace pins or replaces checks at merge and release time.
+
+Run the disposable repository tests with `python3 -IB tools/hov-guard/tests/test_prepare_release.py -v`.
+
 ## Check a proposed batch publication (v1, Linux)
 
 The first integrated operation is **exclusive creation of `result`** in the current directory. Rust replays scoped confirmations, observes the workspace and destination, and can ask the existing Go reader to verify a pending publication. It never launches the producer. An `allow` is an offline recommendation, **not** a reservation or permission to execute. Never wire the exit code into an allow rule.
