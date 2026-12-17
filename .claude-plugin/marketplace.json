@@ -38,13 +38,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/pro-gate",
-        "sha": "232297828387e2b5cca4ded41fc95c785878b26d"
+        "sha": "2b7861ac7081d526692697e6edde8e62382cea4d"
       },
       "description": "Run a final pull request review using your Gemini Ultra web chat pool, with guided runtime setup and no automatic merge.",
       "metadata": {
-        "version": "0.67.0",
-        "releaseId": 484038039,
-        "releaseTag": "pro-gate--v0.67.0"
+        "version": "0.68.0",
+        "releaseId": 485969085,
+        "releaseTag": "pro-gate--v0.68.0"
       },
       "card": {
         "rows": [
@@ -317,13 +317,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "a0019604c52c8742774f6393f4f2b10ac0a82918"
+        "sha": "2b7861ac7081d526692697e6edde8e62382cea4d"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.3.17",
-        "releaseId": 484433977,
-        "releaseTag": "hov-stack--v0.3.17"
+        "version": "0.3.18",
+        "releaseId": 485969579,
+        "releaseTag": "hov-stack--v0.3.18"
       },
       "card": {
         "rows": [
