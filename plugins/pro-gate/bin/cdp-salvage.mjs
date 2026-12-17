@@ -1343,28 +1343,51 @@ async function tabText(tab, fresh = false) {
 // A text read once unproven, or proven under a different URL, stays unproven for the rest of
 // this invocation: the proof needs every sighting of those exact bytes to agree. Keyed by the
 // text's SHA-256 so a long salvage does not retain one full response body per poll.
-// #1488: proven sightings are counted, and so are the ones read from a fresh scratch load, for
-// finishedWithoutReview below.
-const responseScopes = new Map();   // sha256(text) -> { proven, href, sightings, freshSightings }
+const responseScopes = new Map();   // sha256(text) -> { proven, href }
 const responseScopeKey = (text) => createHash('sha256').update(text).digest('hex');
 const responseScopeProven = (scope) => scope?.following === 1 && scope.assistantLast === true
   && scope.finished === true && scope.generating === false && typeof scope.href === 'string';
 function noteResponseScope(text, scope, fresh = false) {
   const key = responseScopeKey(text);
+  noteFinishedTurn(key, scope, fresh);
   const seen = responseScopes.get(key);
   if (seen && !seen.proven) return;   // already poisoned for this invocation
   if (!responseScopeProven(scope) || (seen && seen.href !== scope.href)) {
-    responseScopes.set(key, { proven: false, href: null, sightings: 0, freshSightings: 0, footerComplete: false });
+    responseScopes.set(key, { proven: false, href: null });
   } else if (!seen) {
-    responseScopes.set(key, {
-      proven: true, href: scope.href, sightings: 1, freshSightings: fresh ? 1 : 0,
-      footerComplete: scope.footerComplete === true,
-    });
-  } else {
-    seen.sightings += 1;
-    if (fresh) seen.freshSightings += 1;
-    seen.footerComplete = seen.footerComplete && scope.footerComplete === true;
+    responseScopes.set(key, { proven: true, href: scope.href });
   }
+}
+
+// #1488: completion sightings for finishedWithoutReview, kept apart from #271's proof. A short
+// stock reply arrives as one string before its turn settles, so a read can catch the final bytes
+// with the Stop control still rendered, or with the Copy button before the completion footer.
+// Such a read only restarts the count; poisoning the text for the whole invocation, as #271 does
+// for its fast path, would leave the run "still generating" until its salvage budget ran out.
+// Only a structural conflict disables the check for the invocation: the same bytes under another
+// conversation URL, or more than one response after this run's prompt.
+const finishedTurns = new Map();   // sha256(text) -> { conflict, href, sightings, freshSightings }
+function noteFinishedTurn(key, scope, fresh) {
+  let turn = finishedTurns.get(key);
+  if (!turn) {
+    turn = { conflict: false, href: null, sightings: 0, freshSightings: 0 };
+    finishedTurns.set(key, turn);
+  }
+  if (turn.conflict) return;
+  const complete = responseScopeProven(scope) && scope.footerComplete === true;
+  if ((typeof scope?.following === 'number' && scope.following > 1)
+      || (complete && turn.href !== null && turn.href !== scope.href)) {
+    Object.assign(turn, { conflict: true, sightings: 0, freshSightings: 0 });
+    return;
+  }
+  if (!complete) {
+    turn.sightings = 0;
+    turn.freshSightings = 0;
+    return;
+  }
+  turn.href = scope.href;
+  turn.sightings += 1;
+  if (fresh) turn.freshSightings += 1;
 }
 
 // #1488: Gemini can end a turn with an answer that is not a review at all, usually one of its
@@ -1372,8 +1395,8 @@ function noteResponseScope(text, scope, fresh = false) {
 // read as "still generating", so the run held its reservation until the 3-hour cap and the PR
 // went unreviewed. A turn counts as finished without a review only when the same bytes are
 // proven finished (readReviewText's scope: one model response after this run's prompt, its
-// .response-footer.complete rendered, nothing generating) on two reads under one URL, at
-// least one of them a fresh scratch load. A hidden tab can show a finished-looking turn whose
+// .response-footer.complete rendered, nothing generating) on two consecutive reads under one
+// URL, at least one of them a fresh scratch load (counted by noteFinishedTurn above). A hidden tab can show a finished-looking turn whose
 // text is not fully painted (#1457); a fresh load reads the server's copy. The reason is a fixed
 // label plus a length, never the answer bytes (beyond the stock replies listed here).
 const GEMINI_STOCK_FAILURE_REPLIES = new Set([
@@ -1387,17 +1410,17 @@ const answerAfterHeader = (text) => {
 };
 function finishedNonReviewAnswer(text) {
   if (typeof text !== 'string' || !scopedResponses.has(text)) return null;
-  const scope = responseScopes.get(responseScopeKey(text));
-  // Ending a turn as "no review" takes Gemini's own completion marker on every read; a Copy
-  // button alone (enough to accept a review) is not enough to give up on one.
-  if (!scope?.proven || !scope.footerComplete) return null;
+  const turn = finishedTurns.get(responseScopeKey(text));
+  // Ending a turn as "no review" takes Gemini's own completion marker on each counted read; a
+  // Copy button alone (enough to accept a review) is not enough to give up on one.
+  if (!turn || turn.conflict || turn.sightings < 1) return null;
   const answer = answerAfterHeader(text);
   if (!answer || extractReview(text)) return null;
   // An answer that writes a verdict at all is an attempted review the parser could not read
   // (a VERDICT inside a code block, blockquote or list item, or an unrecognised verdict word).
   // Never discard that as "no review": it keeps the recoverable path and stays readable.
   if (/\bverdict\b/i.test(answer)) return null;
-  return { answer, sightings: scope.sightings, freshSightings: scope.freshSightings };
+  return { answer, sightings: turn.sightings, freshSightings: turn.freshSightings };
 }
 function finishedWithoutReview(text) {
   const finished = finishedNonReviewAnswer(text);
