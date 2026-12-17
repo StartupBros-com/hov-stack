@@ -604,11 +604,11 @@ fi
 # deleted .env line would never be noticed, or a service-set value would be silently dropped.
 if [ "${PRO_GATE_DAEMON_LIB_ONLY:-0}" != 1 ] && ! pg_require_gemini_provider 2>/dev/null; then
   if [ "$PG_PROVIDER_FROM_PROCESS" = set ]; then
-    PG_PROVIDER_FIX="Remove it from the daemon's service environment or set it to gemini, then restart the daemon (if the service does not set it, it was carried over from .env across a reload: fix .env, then restart)"
+    PG_PROVIDER_FIX="Remove it (or set it to gemini) in the daemon's service environment and in any PRO_GATE_PROVIDER line left in $ROOT/.env, then restart the daemon: a value carried over from .env across a reload clears only on a restart"
   else
     PG_PROVIDER_FIX="Remove the line from $ROOT/.env or set it to gemini"
   fi
-  log "FATAL: PRO_GATE_PROVIDER=${PRO_GATE_PROVIDER-} is no longer supported: the ChatGPT provider and @steipete/oracle were retired in pro-gate 0.68.0 (#1490). $PG_PROVIDER_FIX, and sign the review Chrome profile into Google (login-view.sh). Idling."
+  log "FATAL: PRO_GATE_PROVIDER=${PRO_GATE_PROVIDER-} is no longer supported: the ChatGPT provider and @steipete/oracle were retired in pro-gate 0.68.0 (#1490). $PG_PROVIDER_FIX. Also sign the review Chrome profile into Google (login-view.sh). Idling."
   PG_PROVIDER_RECHECK="$(pg_int_or "${PRO_GATE_PROVIDER_RECHECK_SECS:-600}" 600)"
   while true; do
     maybe_self_reload; sleep "$PG_PROVIDER_RECHECK"

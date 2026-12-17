@@ -543,8 +543,8 @@ if [ "$input_seen" = 1 ] && [ -z "$input" ]; then
 fi
 case "$mode" in
   query)
-    # RT_QUERY_REFUSE: the runtime refuses before deciding (exit 2, message on stderr, no JSON),
-    # as pro-gate 0.68.0 does for a retired PRO_GATE_PROVIDER (#1490).
+    # RT_QUERY_REFUSE: the query exits non-zero without writing a decision (exit 2, message on
+    # stderr, no JSON), as pro-gate 0.68.0 does for a retired PRO_GATE_PROVIDER (#1490).
     if [ -n "${RT_QUERY_REFUSE:-}" ]; then printf '%s\n' "$RT_QUERY_REFUSE" >&2; exit 2; fi
     # A hook on the Nth query stands in for a push landing between the loop's
     # head read and the runtime's own: the decision is reduced at the new head.
@@ -2581,9 +2581,9 @@ script_actions run-granted-review
 RT_QUERY_REFUSE='ERROR: PRO_GATE_PROVIDER=chatgpt is no longer supported: the ChatGPT provider and @steipete/oracle were retired in pro-gate 0.68.0 (#1490).' \
   run_loop g22r
 [ "$RC" != 0 ] && ok || bad "G22r exit 0 on a refused query: $OUT"
-printf '%s' "$OUT" | grep -q -F 'decision query failed (exit 2) without writing a decision' && ok || bad "G22r the failed query was not named: $OUT"
-printf '%s' "$OUT" | grep -q -F 'PRO_GATE_PROVIDER=chatgpt is no longer supported' && ok || bad "G22r the runtime's message was not relayed: $OUT"
-if printf '%s' "$OUT" | grep -q -F 'promoted adapter'; then bad "G22r a refusal was reported as an identity mismatch: $OUT"; else ok; fi
+grep -q -F 'decision query failed (exit 2) without writing a decision' <<<"$OUT" && ok || bad "G22r the failed query was not named: $OUT"
+grep -q -F 'PRO_GATE_PROVIDER=chatgpt is no longer supported' <<<"$OUT" && ok || bad "G22r the runtime's message was not relayed: $OUT"
+if grep -q -F 'promoted adapter' <<<"$OUT"; then bad "G22r a refusal was reported as an identity mismatch: $OUT"; else ok; fi
 [ "$(effects)" = 0 ] && ok || bad "G22r a refused query still ran a review effect: $(effects)"
 echo "== G22g (dotfiles#1022, PLANTED NEGATIVE): a recovery the runtime defers under the cooldown is waited out and is not a collect pass =="
 # --recover delegates to --harvest, which defers under the cooldown (a
