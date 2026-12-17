@@ -1,11 +1,14 @@
 """Black-box tests of release preparation. Only disposable local repositories."""
 
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch as replace
 
 SCRIPT = Path(__file__).resolve().parents[1] / "prepare_release.py"
 PLUGIN = "plugins/lantern"
@@ -73,7 +76,11 @@ class CandidateTests(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def run_cli(
-        self, version: str = "1.0.2", highlight: str = FEATURE, plugin: str = "lantern"
+        self,
+        version: str = "1.0.2",
+        highlight: str = FEATURE,
+        plugin: str = "lantern",
+        output: str | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         result = subprocess.run(
             [
@@ -86,6 +93,7 @@ class CandidateTests(unittest.TestCase):
                 self.base,
                 "--highlight",
                 highlight,
+                *([] if output is None else ["--output-dir", output]),
             ],
             cwd=self.root,
             env=self.env,
@@ -117,6 +125,140 @@ class CandidateTests(unittest.TestCase):
             {VERSION, MANIFEST, NEW},
         )
         self.assertEqual((self.root / VERSION).read_bytes(), b"1.0.2\n")
+
+    def test_saved_patch_carries_the_checked_tree_and_applies_directly(self) -> None:
+        folder = self.root / "private output"
+        folder.mkdir(mode=0o700)
+        original = self.run_cli()
+        saved = self.run_cli(output=str(folder))
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        patch = folder / "lantern--v1.0.2.patch"
+        self.assertEqual(list(folder.iterdir()), [patch])
+        self.assertEqual(saved.stdout, os.fsencode(patch) + b"\n")
+        self.assertEqual(patch.stat().st_mode & 0o777, 0o600)
+        check = original.stderr.splitlines()[-1]
+        self.assertEqual(saved.stderr.splitlines()[-1], check)
+        self.assertEqual(patch.read_bytes(), check + b"\n\n" + original.stdout)
+        self.git("apply", "--index", str(patch))
+        self.assertEqual(
+            check.decode(), f"checked parent={self.base} tree={self.git('write-tree')}"
+        )
+
+    def test_output_rejects_occupied_names(self) -> None:
+        for name in ("file", "directory", "link", "dangling"):
+            with self.subTest(name=name):
+                folder = self.root / name
+                folder.mkdir(mode=0o700)
+                target = folder / "lantern--v1.0.2.patch"
+                if name == "file":
+                    target.write_bytes(b"peer")
+                elif name == "directory":
+                    target.mkdir()
+                else:
+                    target.symlink_to(
+                        self.root / (VERSION if name == "link" else "missing")
+                    )
+                prior = target.lstat()
+                self.blocked("exists", output=name)
+                self.assertEqual(target.lstat(), prior)
+                self.assertEqual(list(folder.iterdir()), [target])
+                self.assertFalse((self.root / "missing").exists())
+                self.assertEqual((self.root / VERSION).read_bytes(), b"1.0.1\n")
+                if name == "file":
+                    self.assertEqual(target.read_bytes(), b"peer")
+
+    def test_output_rejects_links_and_shared_directories(self) -> None:
+        folder = self.root / "real"
+        folder.mkdir(mode=0o700)
+        (folder / "nested").mkdir(mode=0o700)
+        (self.root / "alias").symlink_to(folder)
+        self.blocked("nonempty directory", output="")
+        for name in ("alias", "alias/nested", "real/../real", "missing"):
+            self.blocked("no candidate", output=name)
+        folder.chmod(0o755)
+        self.blocked("private", output="real")
+        self.assertEqual(list(folder.iterdir()), [folder / "nested"])
+        self.assertEqual(list((folder / "nested").iterdir()), [])
+
+    def test_trailing_line_break_in_output_path(self) -> None:
+        for suffix in ("\r", "\n"):
+            folder = self.root / ("private" + suffix)
+            folder.mkdir(mode=0o700)
+            self.blocked("line breaks", output=folder.name)
+            self.assertEqual(list(folder.iterdir()), [])
+
+    def test_patch_mode_is_private_and_readable_even_with_strict_umask(self) -> None:
+        api = runpy.run_path(str(SCRIPT))
+        with api["private_directory"](self.root) as fd:
+            previous = os.umask(0o777)
+            try:
+                path = api["save_patch"](self.root, fd, "test", "checked", b"patch")
+            finally:
+                os.umask(previous)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.read_bytes(), b"checked\n\npatch")
+
+    def test_directory_swap_during_link_is_not_reported_as_success(self) -> None:
+        out = self.root / "out"
+        moved = self.root / "moved"
+        out.mkdir(mode=0o700)
+        link = os.link
+
+        def race(
+            src: str, name: str, *, dst_dir_fd: int, follow_symlinks: bool
+        ) -> None:
+            out.rename(moved)
+            out.mkdir(mode=0o700)
+            (out / name).write_bytes(b"peer")
+            link(src, name, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
+
+        api = runpy.run_path(str(SCRIPT))
+        with (
+            api["private_directory"](out) as fd,
+            replace.object(os, "link", race),
+            self.assertRaisesRegex(api["PublicationUncertain"], "cannot verify"),
+        ):
+            api["save_patch"](out, fd, "test", "checked", b"patch")
+        self.assertEqual((out / "test.patch").read_bytes(), b"peer")
+        self.assertEqual((moved / "test.patch").read_bytes(), b"checked\n\npatch")
+
+    def test_failed_check_never_exposes_output(self) -> None:
+        out = self.root / "out"
+        out.mkdir(mode=0o700)
+        self.put(SUITE, "#!/bin/sh\nexit 42\n")
+        self.base = self.commit()
+        self.blocked("tests/ci.sh failed", output="out")
+        self.assertEqual(list(out.iterdir()), [])
+
+    def test_late_writer_wins(self) -> None:
+        out = self.root / "out"
+        out.mkdir(mode=0o700)
+        path = out / "lantern--v1.0.2.patch"
+        self.put(SUITE, f'#!/bin/sh\nset -eC\nprintf peer > "{path}"\n')
+        self.base = self.commit()
+        self.blocked("exists", output="out")
+        self.assertEqual(path.read_bytes(), b"peer")
+
+    def test_simultaneous_saves_publish_one_whole_patch(self) -> None:
+        out = self.root / "out"
+        out.mkdir(mode=0o700)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [
+                pool.submit(self.run_cli, highlight=line, output="out")
+                for line in (EXTRA, FEATURE)
+            ]
+            results = [job.result() for job in jobs]
+        self.assertEqual(sorted(r.returncode for r in results), [0, 1])
+        winner = next(i for i, r in enumerate(results) if r.returncode == 0)
+        self.assertEqual(results[1 - winner].stdout, b"")
+        self.assertIn(b"exists", results[1 - winner].stderr)
+        (patch,) = out.iterdir()
+        self.git("apply", "--index", str(patch))
+        self.assertEqual(
+            (self.root / NEW).read_text(),
+            "## Highlights\n- " + (EXTRA, FEATURE)[winner] + "\n",
+        )
+        self.assertIn(self.git("write-tree").encode(), results[winner].stderr)
 
     def test_current_listing_no_carry(self) -> None:
         self.apply()
