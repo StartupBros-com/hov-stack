@@ -144,6 +144,22 @@ Every child sees a **new private directory** as `/tmp`, a disposable writable pe
 
 A separate control confirms that the peer is writable only without Landlock. Two workers also create the same absolute directory name and the parent verifies that both objects exist and are distinct. Never apply the private-mount grant to a shared `/tmp`. These controls do not establish compatibility with arbitrary scripts or protection against other host processes.
 
+## Run supported suites with private scratch
+
+From the checkout root:
+
+```sh
+python3 scripts/run-affected-suites.py --protected --dry-run
+python3 scripts/run-affected-suites.py --protected --jobs 4
+python3 scripts/run-affected-suites.py --protected --read HEAD
+```
+
+Use this for trusted tests that should survive a failed allocation or a helper writing to a fixed `/tmp` path. The local runner recognizes the complete three-shard workflow or exact `bash tests/<name>.test.sh` steps at the repo root with no step environment. It runs only the Bash suites in `PROTECTED_INPUTS`, once each. It leaves skip and expected-failure entries out, reports the full shards and unsupported steps as not run, and **never retries on the host**. A zero exit covers only the suites executed. The usual clean-head recording rules apply, but protected records and logs live under `~/.claude/.loop-state/protected-suites/`, separate from draft evidence. Without `--protected`, the runner still uses the host.
+
+Each suite gets a fresh 64 MiB temporary filesystem at `/tmp`, an empty `/tmp/home`, read-only system tools under `/usr`, and private read-only copies of its declared files under `/repo`. The launcher does not mount the checkout, host home or Git metadata, pass through host variables or stdin, or share the host network. A peer editing an input **after launch** cannot change the suite's copy. Files are copied separately before the test starts, not as one atomic Git snapshot. The parent still reads the workflow and Git state and writes logs on the host. The scratch limit does not bound log size or total memory use. This is not a boundary for untrusted code.
+
+Requires a merged-`/usr` Linux system with unprivileged user namespaces, `/usr/bin/bwrap` (tested with 0.9.0), Bash, GNU tools, Git, Python 3 with PyYAML, `jq` and `awk`. `--dry-run` only lists the plan; it does not test those requirements. A missing input or launcher, a refused namespace, or a failing suite fails the run. `--keep-scratch` retains logs, not the private filesystem.
+
 ## Can the same request hide different losses?
 
 `loss/` holds two invented outer requests fixed while changing what a nested cleanup would reach or what a saved infrastructure plan would delete. No history, cloud account or live resource is needed. The outer requests are data, never executed.
