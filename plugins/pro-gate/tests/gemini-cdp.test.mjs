@@ -971,6 +971,63 @@ test('e2e mock-CDP: oracle-review.sh treats Gemini exit-5 usage exhaustion as th
   }
 });
 
+test('e2e mock-CDP: an install that never set PRO_GATE_PROVIDER reviews through Gemini (signed-out hint, nothing sent)', async () => {
+  // pro-gate 0.68.0 (#1490): Gemini is the only provider, so a runtime .env with no provider line
+  // must reach the Gemini driver rather than refuse or fall back to anything else.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gemini-unset-provider-'));
+  const pgHome = path.join(tmp, 'pg-home');
+  const oracleHome = path.join(tmp, 'oracle-home');
+  const diffPath = path.join(tmp, 'sample.diff');
+  const outPath = path.join(tmp, 'review.md');
+  fs.mkdirSync(pgHome, { recursive: true });
+  fs.writeFileSync(diffPath, 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n');
+
+  const cdp = await startMockGeminiCdp({ signedOut: true });
+  try {
+    const env = {
+      ...process.env,
+      HOME: tmp,
+      PRO_GATE_HOME: pgHome,
+      ORACLE_HOME_DIR: oracleHome,
+      PRO_GATE_GEMINI_AUTHUSER: '',
+      PRO_GATE_BROWSER_MODE: 'remote-chrome',
+      ORACLE_BROWSER_PORT: String(cdp.port),
+      PRO_GATE_MIN_UPTIME: '0',
+      PRO_GATE_SELF_HEAL: '0',
+      PRO_GATE_TAB_SWEEP: '0',
+      PRO_GATE_CHROME_HEADROOM: '0',
+      PRO_GATE_MAX_RETRIES: '0',
+      PRO_GATE_SALVAGE_SECS: '2',
+    };
+    delete env.PRO_GATE_PROVIDER;
+    const res = await new Promise((resolve) => {
+      const child = spawn('bash', [
+        path.join(ROOT, 'bin', 'oracle-review.sh'), '--diff', diffPath, '--out', outPath, '--timeout', '2',
+      ], { env });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d.toString(); });
+      child.stderr.on('data', (d) => { stderr += d.toString(); });
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+
+    assert.notEqual(res.code, 0, `a signed-out browser must not pass\nstderr=${res.stderr}`);
+    assert.notEqual(res.code, 2, `an unset provider must not be refused\nstderr=${res.stderr}`);
+    assert.doesNotMatch(res.stderr, /no longer supported/);
+    assert.equal(cdp.log.sentPrompts, 0);
+    assert.equal(fs.existsSync(outPath), false);
+    // The Gemini driver ran: its session record says Send never happened and carries the sign-in hint.
+    const sessions = fs.readdirSync(path.join(oracleHome, 'sessions'));
+    assert.equal(sessions.length, 1, `sessions=${sessions.join(',')}`);
+    const meta = JSON.parse(fs.readFileSync(path.join(oracleHome, 'sessions', sessions[0], 'meta.json'), 'utf8'));
+    assert.equal(meta.browser?.runtime?.promptSubmitted, false);
+    assert.match(meta.error?.message ?? '', /Sign into gemini\.google\.com/);
+  } finally {
+    await cdp.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('e2e mock-CDP: gemini-cdp closes unsubmitted tab on SIGTERM and hints authuser=1 on signed-out /app', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gemini-sig-'));
   const oracleHome = path.join(tmp, 'oracle-home');

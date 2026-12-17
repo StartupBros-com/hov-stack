@@ -711,21 +711,19 @@ The remote-browser organizer never calls a backend API. It first proves the open
 conversation carries this run's marker and not another run's completed answer, then closes the
 tab. Rename and archive were ChatGPT sidebar actions and are skipped under Gemini: the organizer
 reports `rename=skipped archive=skipped`, and `PRO_GATE_CHAT_RENAME` / `PRO_GATE_CHAT_ARCHIVE`
-are accepted but change nothing. In the table below, read the rename and archive columns as `skipped` under Gemini; the local tab close still follows the rows.
-UI drift is best-effort and cannot change the review result.
+are accepted but rename and archive nothing. UI drift is best-effort and cannot change the
+review result.
 
-| Remote outcome/configuration                                 |                 Exact rename | Server archive | Local tab close |
-| ------------------------------------------------------------ | ---------------------------: | -------------: | --------------: |
-| Exit 0, readable marker-addressed durable result (defaults)  |                          yes |            yes |             yes |
-| Same, `PRO_GATE_CHAT_ARCHIVE=0`                              |                          yes |             no |             yes |
-| Same, `PRO_GATE_CHAT_RENAME=0`                               |                           no |            yes |             yes |
-| Same, `PRO_GATE_KEEP_TABS=1`                                 |                          yes |             no |              no |
-| Exit 3, 6, or 9 with a proven owned conversation             |                          yes |             no |              no |
-| Volatile-only result or ambiguous/foreign/cross-bound target | at most a proven safe rename |             no |              no |
+| Remote outcome/configuration                                 | Local tab close |
+| ------------------------------------------------------------ | --------------: |
+| Exit 0, readable marker-addressed durable result (defaults)  |             yes |
+| Same, `PRO_GATE_KEEP_TABS=1`                                 |              no |
+| Exit 3, 6, or 9 with a proven owned conversation             |              no |
+| Volatile-only result or ambiguous/foreign/cross-bound target |              no |
 
-Invalid values for the two new boolean controls warn and disable only that mutation. The older
-`PRO_GATE_KEEP_TABS` and `PRO_GATE_BROWSER_ARCHIVE` surfaces keep their exact historical
-semantics.
+Invalid values for `PRO_GATE_CHAT_RENAME` or `PRO_GATE_CHAT_ARCHIVE` warn and fall back to
+disabled. `PRO_GATE_KEEP_TABS` keeps its historical meaning; `PRO_GATE_BROWSER_ARCHIVE` is
+accepted and ignored.
 
 ## Repo map
 

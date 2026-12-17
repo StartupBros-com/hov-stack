@@ -58,6 +58,37 @@ check 'a Gemini conversation URL is a conversation' url_ok 'https://gemini.googl
 check 'a Gemini /u/N conversation URL is a conversation' url_ok 'https://gemini.google.com/u/1/app/2f1c0d9e8b7a6f50'
 check 'a ChatGPT conversation URL is no longer a conversation' not url_ok 'https://chatgpt.com/c/6a1b2c3d-0000-4000-8000-000000000001'
 
+# --- stored rejected-capture records ------------------------------------------------------------
+# A record written before #1490 names a chatgpt.com conversation. It must still validate, or the
+# typed rejected-capture stop for its marker silently disappears; new records stay Gemini-only.
+RHOME="$TDIR/rejected-home"; mkdir -p "$RHOME"
+printf 'P0: none\n\nVERDICT: SHIP\n' > "$TDIR/rejected-capture.md"
+rejected() { # mode url
+  env PRO_GATE_HOME="$RHOME" bash -c '
+    . "$1"; mode="$2" url="$3" capture="$4"
+    marker="pg-run-acme-widgets-7-1797400000-4242"
+    binding="{\"charged_spend_epoch\":1797400000,\"input_digest\":\"x\"}"
+    if [ "$mode" = write ]; then
+      pg_rejected_capture_write "$marker" template-verdict "$capture" "$url" "$binding"
+      exit
+    fi
+    record="$(jq -cnS --arg url "$url" --arg ib "$(pg_review_sha256_text "$binding")" \
+      --arg digest "$(pg_sha256 "$capture")" --rawfile capture "$capture" --arg marker "$marker" \
+      "{capture:\$capture,capture_sha256:\$digest,charged_spend_epoch:1797400000,conversation_url:\$url,
+        input_binding_digest:\$ib,marker:\$marker,record_type:\"rejected-capture/v1\",record_version:1,
+        rejection:\"template-verdict\"}")"
+    pg_rejected_capture_validate "$record" "$marker" "$binding"
+  ' _ "$ROOT/lib/pro-gate-lib.sh" "$1" "$2" "$TDIR/rejected-capture.md"
+}
+CHATGPT_URL='https://chatgpt.com/c/6a1b2c3d-0000-4000-8000-000000000001'
+GEMINI_URL='https://gemini.google.com/app/2f1c0d9e8b7a6f50'
+check 'a stored ChatGPT-era rejected-capture record still validates' rejected validate "$CHATGPT_URL"
+check 'control: a stored Gemini rejected-capture record validates' rejected validate "$GEMINI_URL"
+check 'control: a record with some other URL does not validate' not rejected validate 'https://example.com/c/abc'
+check 'a new rejected-capture record naming a ChatGPT URL is refused' not rejected write "$CHATGPT_URL"
+check 'the refused ChatGPT write leaves no record' test -z "$(find "$RHOME" -mindepth 1 -print -quit)"
+check 'control: a new Gemini rejected-capture record is written' rejected write "$GEMINI_URL"
+
 # --- salvage: legacy ChatGPT memo ---------------------------------------------------------------
 SHOME="$TDIR/salvage-home"; MEMO_DIR="$SHOME/conversation-urls"; mkdir -p "$MEMO_DIR"
 LEGACY_URL='https://chatgpt.com/c/6a1b2c3d-0000-4000-8000-000000000001'
@@ -91,13 +122,31 @@ printf 'PRO_GATE_PROVIDER=chatgpt\n' > "$DH/.env"
 DLOG="$DH/daemon.log"
 env -u PRO_GATE_PROVIDER HOME="$DH" PRO_GATE_HOME="$DH" PRO_GATE_CONSENT_HOME="$DH/.config/pro-gate" \
   PRO_REVIEW_OWNERS=fakeowner PRO_REVIEW_POLL_SECONDS=1 PRO_GATE_BROWSER_MODE=native PATH="/usr/bin:/bin" \
-  bash "$DH/run-daemon.sh" >"$DLOG" 2>&1 &
+  PRO_GATE_PROVIDER_RECHECK_SECS=1 bash "$DH/run-daemon.sh" >"$DLOG" 2>&1 &
 DPID=$!
 for _ in $(seq 1 50); do grep -q 'FATAL: PRO_GATE_PROVIDER=' "$DLOG" 2>/dev/null && break; sleep 0.2; done
 check 'daemon logs the retirement for a .env that still says chatgpt' grep -q -F 'FATAL: PRO_GATE_PROVIDER=chatgpt is no longer supported' "$DLOG"
 sleep 1
 check 'daemon parks (stays alive) instead of exiting into a restart loop' kill -0 "$DPID"
 check 'daemon never starts polling while parked' bash -c '! grep -q "pro-review-daemon starting" "$1"' _ "$DLOG"
+# Deleting the .env line un-parks it at the next re-read.
+printf '\n' > "$DH/.env"
+for _ in $(seq 1 40); do grep -q 'PRO_GATE_PROVIDER accepted' "$DLOG" 2>/dev/null && break; sleep 0.25; done
+check 'daemon resumes once the .env line is gone' grep -q -F 'PRO_GATE_PROVIDER accepted (gemini)' "$DLOG"
+kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; DPID=""
+
+# A value the daemon's own service environment sets is not dropped by the re-read: it stays parked
+# until the service changes (which needs a restart), and its message says where the value lives.
+DLOG2="$DH/daemon-unit.log"
+env PRO_GATE_PROVIDER=chatgpt HOME="$DH" PRO_GATE_HOME="$DH" PRO_GATE_CONSENT_HOME="$DH/.config/pro-gate" \
+  PRO_REVIEW_OWNERS=fakeowner PRO_REVIEW_POLL_SECONDS=1 PRO_GATE_BROWSER_MODE=native PATH="/usr/bin:/bin" \
+  PRO_GATE_PROVIDER_RECHECK_SECS=1 bash "$DH/run-daemon.sh" >"$DLOG2" 2>&1 &
+DPID=$!
+for _ in $(seq 1 50); do grep -q 'FATAL: PRO_GATE_PROVIDER=' "$DLOG2" 2>/dev/null && break; sleep 0.2; done
+check 'daemon names the service environment for a service-set provider' grep -q -F "Remove it from the daemon's service environment" "$DLOG2"
+sleep 3
+check 'daemon stays parked across re-reads while its service sets chatgpt' bash -c '! grep -q "PRO_GATE_PROVIDER accepted" "$1"' _ "$DLOG2"
+check 'the parked daemon is still alive' kill -0 "$DPID"
 kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; DPID=""
 
 if [ "$FAILS" -ne 0 ]; then

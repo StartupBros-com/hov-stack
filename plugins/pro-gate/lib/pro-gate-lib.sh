@@ -1297,8 +1297,15 @@ pg_conversation_url_ok() { # url: cdp-salvage.mjs CONVERSATION_URL_RE (Gemini on
   [[ "${1-}" =~ ^https://gemini\.google\.com(/u/[0-9]+)?/app/[A-Za-z0-9_-]+([?#].*)?$ ]]
 }
 
+# pg_legacy_conversation_url_ok: a ChatGPT conversation URL recorded before #1490. Only a stored
+# record that is read and never navigated may carry one (a rejected-capture record): dropping it
+# would silently lose that record's typed stop. Nothing new is written or opened with this shape.
+pg_legacy_conversation_url_ok() {
+  [[ "${1-}" =~ ^https://chatgpt\.com/c/[A-Za-z0-9-]+([?#].*)?$ ]]
+}
+
 pg_rejected_capture_validate() { # canonical-json marker input-binding-json
-  local json="$1" marker="$2" binding="$3" epoch ib digest
+  local json="$1" marker="$2" binding="$3" epoch ib digest url
   epoch="$(jq -r .charged_spend_epoch <<<"$binding" 2>/dev/null)" || return 1
   case "$epoch" in ''|*[!0-9]*) return 1;; esac
   ib="$(pg_review_sha256_text "$binding")" || return 1
@@ -1309,7 +1316,8 @@ pg_rejected_capture_validate() { # canonical-json marker input-binding-json
     and .input_binding_digest==$ib and (.capture|type=="string" and length>0)
     and (.capture_sha256|type=="string" and test("^[0-9a-f]{64}$"))
     and (.conversation_url|type=="string")' <<<"$json" >/dev/null 2>&1 || return 1
-  pg_conversation_url_ok "$(jq -r .conversation_url <<<"$json")" || return 1
+  url="$(jq -r .conversation_url <<<"$json")"
+  pg_conversation_url_ok "$url" || pg_legacy_conversation_url_ok "$url" || return 1
   digest="$(pg_sha256 <(jq -j .capture <<<"$json" 2>/dev/null))" || return 1
   [ -n "$digest" ] && [ "$digest" = "$(jq -r .capture_sha256 <<<"$json")" ]
 }
@@ -1332,6 +1340,8 @@ pg_rejected_capture_write() { # marker rejection capture-file conversation-url i
   local marker="$1" rejection="$2" capture="$3" url="$4" binding="$5" dir f tmp canonical rc=1 LC_ALL=C
   pg_reservation_marker_ok "$marker" || return 1
   case "$rejection" in template-verdict|unbound) ;; *) return 1;; esac
+  # New records are Gemini-only; the validator also reads pre-#1490 ChatGPT records.
+  pg_conversation_url_ok "$url" || return 1
   [ -f "$capture" ] && [ ! -L "$capture" ] && [ -s "$capture" ] || return 1
   canonical="$(jq -cnS --arg marker "$marker" --arg rejection "$rejection" --arg url "$url" \
     --argjson epoch "$(jq -r .charged_spend_epoch <<<"$binding" 2>/dev/null)" \
