@@ -13,7 +13,7 @@
 set -uo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-SCRIPT=$REPO/scripts/update-mcp-servers.sh
+SCRIPT=${CHECKOUT_SYNC_TEST_SCRIPT:-$REPO/scripts/update-mcp-servers.sh}
 TMP=$(mktemp -d /tmp/checkout-sync.XXXXXX) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 
@@ -211,16 +211,28 @@ contains "$(cat "$TMP/out")" "SKIP $TMP/blind: in use (cannot inspect running pr
 is_eq "$(subject "$TMP/blind")" A "empty /proc: HEAD unchanged"
 make_proc "$PROC"
 
-# -- 7. dry run reports and changes nothing
+# -- 7. dry run fetches, reports old -> new from the fetched upstream, and changes no tree
 make_fixture dry lock
 echo "$TMP/dry" >"$LIST"
 dry_before=$(tree_state "$TMP/dry")
-run CHECKOUT_SYNC_DRY_RUN=1
-is_eq "$?" 0 "dry run: exit 0"
-contains "$(cat "$TMP/out")" "DRY-RUN $TMP/dry: would fast-forward" "dry run: the decision is reported"
+dry_old=$(short "$TMP/dry")
+dry_new=$(git -C "$TMP/dry-upstream.git" rev-parse --short main)
+# The origin guard belongs to the MCP-target step: a dry run of the list runs without it.
+run CHECKOUT_SYNC_DRY_RUN=1 EXPECTED_ORIGIN=
+is_eq "$?" 0 "dry run: exit 0, and no EXPECTED_ORIGIN needed"
+contains "$(cat "$TMP/out")" "DRY-RUN $TMP/dry: would fast-forward $dry_old -> $dry_new from origin/main; would run uv sync --locked" "dry run: target is the fetched upstream (A -> B)"
 is_eq "$(subject "$TMP/dry")" A "dry run: HEAD unchanged"
 is_eq "$(tree_state "$TMP/dry")" "$dry_before" "dry run: tree unchanged"
+is_eq "$(git -C "$TMP/dry" rev-parse --short origin/main)" "$dry_new" "dry run: the fetch did update the remote-tracking ref"
 is_eq "$(grep -c . "$UV_LOG")" 0 "dry run: no uv call, not even for the MCP target"
+run EXPECTED_ORIGIN=
+is_eq "$?" 2 "real run without EXPECTED_ORIGIN: still refused with exit 2"
+make_fixture drynolock
+echo "$TMP/drynolock" >"$LIST"
+run CHECKOUT_SYNC_DRY_RUN=1 EXPECTED_ORIGIN=
+contains "$(cat "$TMP/out")" "DRY-RUN $TMP/drynolock: would fast-forward" "dry run, no uv.lock: reported"
+contains "$(cat "$TMP/out")" "no uv sync would run (no uv.lock)" "dry run, no uv.lock: says no sync would run"
+omits "$(cat "$TMP/out")" "would run uv sync --locked" "dry run, no uv.lock: does not promise a sync"
 
 # -- 8. a real failure still fails the run
 make_fixture badsync lock
@@ -235,10 +247,63 @@ run
 is_eq "$?" 1 "fetch failure: exit 1"
 contains "$(cat "$TMP/out")" "checkout-sync $TMP/badfetch fetch failed" "fetch failure: named"
 is_eq "$(subject "$TMP/badfetch")" A "fetch failure: HEAD unchanged"
-printf 'relative/path\n' >"$LIST"
+run CHECKOUT_SYNC_DRY_RUN=1 EXPECTED_ORIGIN=
+is_eq "$?" 1 "dry run with a fetch failure: exit 1, as a real run"
+printf '# one\n\nrelative/path\n' >"$LIST"
 run
 is_eq "$?" 1 "relative entry: exit 1"
-contains "$(cat "$TMP/out")" "checkout-sync entry is not an absolute path" "relative entry: named"
+contains "$(cat "$TMP/out")" "checkout-sync entry 'relative/path' (line 3) is not an absolute path" "relative entry: names the entry and its line"
+run CHECKOUT_SYNC_DRY_RUN=1 EXPECTED_ORIGIN=
+is_eq "$?" 1 "dry run with a malformed entry: exit 1, as a real run"
+contains "$(cat "$TMP/out")" "entry 'relative/path' (line 3)" "dry run with a malformed entry: named"
+
+# -- 9. a hung remote times out as a logged failure instead of eating the unit's budget
+git config --global protocol.ext.allow always
+make_fixture hung lock
+git -C "$TMP/hung" remote set-url origin 'ext::sleep 20'
+echo "$TMP/hung" >"$LIST"
+SECONDS=0
+run CHECKOUT_SYNC_FETCH_TIMEOUT=1
+is_eq "$?" 1 "hung fetch: exit 1"
+contains "$(cat "$TMP/out")" "checkout-sync $TMP/hung fetch failed: timed out after 1s" "hung fetch: named, with the timeout"
+if [ "$SECONDS" -lt 15 ]; then ok; else bad "hung fetch: took ${SECONDS}s, the timeout did not bound it"; fi
+is_eq "$(subject "$TMP/hung")" A "hung fetch: HEAD unchanged"
+
+# -- 10. a process that appears after the first scan is caught before the merge and the sync
+# A reference-transaction hook plays the process: it starts using the checkout the moment
+# git updates the named ref, which is after the first scan.
+arm_busy_on() { # $1 = checkout, $2 = ref whose update starts a process
+  mkdir -p "$1/.git/hooks"
+  cat >"$1/.git/hooks/reference-transaction" <<HOOK
+#!/usr/bin/env bash
+[ "\$1" = committed ] || exit 0
+while read -r _ _ ref; do
+  if [ "\$ref" = "$2" ]; then
+    mkdir -p "\$CHECKOUT_SYNC_PROC_ROOT/400"
+    ln -sfn "\$PWD/sub" "\$CHECKOUT_SYNC_PROC_ROOT/400/cwd"
+  fi
+done
+HOOK
+  chmod +x "$1/.git/hooks/reference-transaction"
+}
+make_fixture late_fetch lock
+arm_busy_on "$TMP/late_fetch" refs/remotes/origin/main
+echo "$TMP/late_fetch" >"$LIST"
+make_proc "$PROC"
+run
+is_eq "$?" 0 "busy after the first scan: exit 0, a skip is not a failure"
+contains "$(cat "$TMP/out")" "SKIP $TMP/late_fetch: in use before the merge (pid 400 has its cwd under the checkout)" "busy before the merge: skipped, logged"
+is_eq "$(subject "$TMP/late_fetch")" A "busy before the merge: HEAD unchanged"
+omits "$(cat "$UV_LOG")" "$TMP/late_fetch" "busy before the merge: no uv sync"
+make_fixture late_sync lock
+arm_busy_on "$TMP/late_sync" refs/heads/main
+echo "$TMP/late_sync" >"$LIST"
+make_proc "$PROC"
+run
+is_eq "$?" 0 "busy before the sync: exit 0"
+contains "$(cat "$TMP/out")" "SKIP $TMP/late_sync: merged, uv sync skipped, in use before the sync (pid 400 has its cwd under the checkout)" "busy before the sync: skipped, logged"
+omits "$(cat "$UV_LOG")" "$TMP/late_sync" "busy before the sync: no uv sync ran"
+make_proc "$PROC"
 
 echo "checkout-sync: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
