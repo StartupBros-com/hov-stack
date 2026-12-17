@@ -4,6 +4,8 @@ Everyday phrasing steers AI toward its bland average ("make jumping feel better"
 
 `/learn-more-words` scans your own local Claude Code, Codex, and Antigravity session history (or any domain you name) and builds **2 to 3 short stepping-stone ladders** from where you are today up to rare concepts 5 levels ahead. Each word comes with a plain 1-line literal definition, an everyday analogy, and a short prompt you can steal right away.
 
+![One ladder from a /learn-more-words run on the author's own session history: "why in the fuck do we need 400 subagents for anything?" leads to task granularity, bounded concurrency and spawn budget](../../../../docs/images/learn-more-words-subagents.png)
+
 ## Install
 
 ### Claude Code plugin (recommended)
@@ -43,6 +45,12 @@ Requires no third-party packages. The bundled history miner (`scripts/mine-histo
 | `/learn-more-words --current` | Analyzes only the current conversation without reading disk transcripts. |
 
 ## Example output
+
+Given a complaint, `/learn-more-words "idk what any of this means it feels like process porn and ceremony"`:
+
+![Ladder 2 of that run: "it feels like process porn and ceremony" leads to toil, goal displacement and ablation, ending with a Before/After rewrite of the complaint](../../../../docs/images/learn-more-words-process-porn.png)
+
+A game-feel ladder in text:
 
 ```text
 Ladder 1 · Making movement & jumping feel snappy
