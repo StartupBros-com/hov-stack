@@ -25,8 +25,18 @@ done
 type pg_os >/dev/null 2>&1 || { echo "ERROR: pro-gate lib not found (lib.sh)" >&2; exit 10; }
 # #1490: note whether PRO_GATE_PROVIDER came from the daemon's own environment (a service
 # Environment= line) before .env is loaded, so the retired-provider park below re-reads only what
-# .env supplied and never drops a value only a restart can change.
+# .env supplied and never drops a value only a restart can change. A self-reload (maybe_self_reload,
+# including a 0.67 daemon reloading into this one on upgrade) execs in place with every .env line
+# already exported, so a value equal to what .env supplies right now is .env's, not the service's:
+# otherwise deleting the line would never un-park the daemon until a manual restart.
 PG_PROVIDER_FROM_PROCESS="${PRO_GATE_PROVIDER+set}" PG_PROVIDER_PROCESS_VALUE="${PRO_GATE_PROVIDER-}"
+if [ "$PG_PROVIDER_FROM_PROCESS" = set ] && [ -f "$PRO_GATE_HOME/.env" ]; then
+  PG_PROVIDER_ENV_FILE="$(unset PRO_GATE_PROVIDER; set -a; . "$PRO_GATE_HOME/.env" >/dev/null 2>&1; [ -n "${PRO_GATE_PROVIDER+x}" ] && printf 'set:%s' "$PRO_GATE_PROVIDER")" || true
+  if [ "$PG_PROVIDER_ENV_FILE" = "set:$PG_PROVIDER_PROCESS_VALUE" ]; then
+    unset PRO_GATE_PROVIDER; PG_PROVIDER_FROM_PROCESS="" PG_PROVIDER_PROCESS_VALUE=""
+  fi
+  unset PG_PROVIDER_ENV_FILE
+fi
 pg_augment_path; pg_load_env
 OS="$(pg_os)"; MODE="$(pg_browser_mode)"
 

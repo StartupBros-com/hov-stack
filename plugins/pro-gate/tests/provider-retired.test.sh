@@ -149,6 +149,42 @@ check 'daemon stays parked across re-reads while its service sets chatgpt' bash 
 check 'the parked daemon is still alive' kill -0 "$DPID"
 kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; DPID=""
 
+# A self-reload execs in place with .env's lines already exported. That value must still count as
+# .env's, so deleting the line un-parks the reloaded daemon (the upgrade path: a running 0.67 daemon
+# reloads into this one carrying PRO_GATE_PROVIDER=chatgpt from .env).
+printf 'PRO_GATE_PROVIDER=chatgpt\n' > "$DH/.env"
+rm -f "$DH/.deploy-stamp"
+DLOG3="$DH/daemon-reload.log"
+env -u PRO_GATE_PROVIDER HOME="$DH" PRO_GATE_HOME="$DH" PRO_GATE_CONSENT_HOME="$DH/.config/pro-gate" \
+  PRO_REVIEW_OWNERS=fakeowner PRO_REVIEW_POLL_SECONDS=1 PRO_GATE_BROWSER_MODE=native PATH="/usr/bin:/bin" \
+  PRO_GATE_PROVIDER_RECHECK_SECS=1 bash "$DH/run-daemon.sh" >"$DLOG3" 2>&1 &
+DPID=$!
+for _ in $(seq 1 50); do grep -q 'FATAL: PRO_GATE_PROVIDER=' "$DLOG3" 2>/dev/null && break; sleep 0.2; done
+printf 'reload-1\n' > "$DH/.deploy-stamp"
+for _ in $(seq 1 50); do [ "$(grep -c 'FATAL: PRO_GATE_PROVIDER=' "$DLOG3" 2>/dev/null)" -ge 2 ] && break; sleep 0.2; done
+check 'a parked daemon reloads in place on a new deploy' grep -q -F 'reloading in place' "$DLOG3"
+check 'after the reload the park still names .env, not the service environment' \
+  bash -c '[ "$(grep -c -F "Remove the line from" "$1")" -ge 2 ] && ! grep -q -F "service environment" "$1"' _ "$DLOG3"
+printf '\n' > "$DH/.env"
+for _ in $(seq 1 40); do grep -q 'PRO_GATE_PROVIDER accepted' "$DLOG3" 2>/dev/null && break; sleep 0.25; done
+check 'the reloaded daemon resumes once the .env line is gone' grep -q -F 'PRO_GATE_PROVIDER accepted (gemini)' "$DLOG3"
+kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; DPID=""
+rm -f "$DH/.deploy-stamp"
+
+# The same inherited shape started fresh (no reload in this process): a value equal to .env's is .env's.
+printf 'PRO_GATE_PROVIDER=chatgpt\n' > "$DH/.env"
+DLOG4="$DH/daemon-inherited.log"
+env PRO_GATE_PROVIDER=chatgpt HOME="$DH" PRO_GATE_HOME="$DH" PRO_GATE_CONSENT_HOME="$DH/.config/pro-gate" \
+  PRO_REVIEW_OWNERS=fakeowner PRO_REVIEW_POLL_SECONDS=1 PRO_GATE_BROWSER_MODE=native PATH="/usr/bin:/bin" \
+  PRO_GATE_PROVIDER_RECHECK_SECS=1 bash "$DH/run-daemon.sh" >"$DLOG4" 2>&1 &
+DPID=$!
+for _ in $(seq 1 50); do grep -q 'FATAL: PRO_GATE_PROVIDER=' "$DLOG4" 2>/dev/null && break; sleep 0.2; done
+check 'an environment value equal to .env is named as .env' grep -q -F 'Remove the line from' "$DLOG4"
+printf '\n' > "$DH/.env"
+for _ in $(seq 1 40); do grep -q 'PRO_GATE_PROVIDER accepted' "$DLOG4" 2>/dev/null && break; sleep 0.25; done
+check 'and deleting the .env line un-parks it' grep -q -F 'PRO_GATE_PROVIDER accepted (gemini)' "$DLOG4"
+kill "$DPID" 2>/dev/null; wait "$DPID" 2>/dev/null; DPID=""
+
 if [ "$FAILS" -ne 0 ]; then
   echo "provider-retired: $FAILS failure(s)" >&2
   exit 1

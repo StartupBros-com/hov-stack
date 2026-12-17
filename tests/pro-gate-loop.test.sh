@@ -543,6 +543,9 @@ if [ "$input_seen" = 1 ] && [ -z "$input" ]; then
 fi
 case "$mode" in
   query)
+    # RT_QUERY_REFUSE: the runtime refuses before deciding (exit 2, message on stderr, no JSON),
+    # as pro-gate 0.68.0 does for a retired PRO_GATE_PROVIDER (#1490).
+    if [ -n "${RT_QUERY_REFUSE:-}" ]; then printf '%s\n' "$RT_QUERY_REFUSE" >&2; exit 2; fi
     # A hook on the Nth query stands in for a push landing between the loop's
     # head read and the runtime's own: the decision is reduced at the new head.
     if [ -n "${RT_QUERY_HOOK:-}" ] && [ "$(grep -c -F -- '--review-decision --json' "$RT_CALLS")" = "${RT_QUERY_HOOK_AT:-1}" ]; then bash "$RT_QUERY_HOOK"; fi
@@ -2546,6 +2549,16 @@ if grep -q -F 'stop-without-new-review' "$GH_COMMENTS"; then bad "G22f PLANTED N
 grep -q -F "| wait 1 | $HEAD7 | throttled: account-cooldown-active (typed, 120s left) (query); waiting ${G22F_SLEEP}s |" "$GH_COMMENTS" && ok \
   || bad "G22f the typed wait is not on the ledger: $(cat "$GH_COMMENTS")"
 grep -q -F "| review 1 | $HEAD7 | FIX-FIRST |" "$GH_COMMENTS" && ok || bad "G22f the review after the typed wait is missing: $(cat "$GH_COMMENTS")"
+
+echo "== G22r (#1490): a runtime that refuses the query before deciding is relayed as that refusal =="
+script_actions run-granted-review
+RT_QUERY_REFUSE='ERROR: PRO_GATE_PROVIDER=chatgpt is no longer supported: the ChatGPT provider and @steipete/oracle were retired in pro-gate 0.68.0 (#1490).' \
+  run_loop g22r
+[ "$RC" != 0 ] && ok || bad "G22r exit 0 on a refused query: $OUT"
+printf '%s' "$OUT" | grep -q -F 'refused the decision query (exit 2)' && ok || bad "G22r the refusal was not named: $OUT"
+printf '%s' "$OUT" | grep -q -F 'PRO_GATE_PROVIDER=chatgpt is no longer supported' && ok || bad "G22r the runtime's message was not relayed: $OUT"
+if printf '%s' "$OUT" | grep -q -F 'promoted adapter'; then bad "G22r a refusal was reported as an identity mismatch: $OUT"; else ok; fi
+[ "$(effects)" = 0 ] && ok || bad "G22r a refused query still ran a review effect: $(effects)"
 # The typed reason with no usable number backs off the way a warning does.
 script_actions run-granted-review allow-existing-merge-workflow
 PATH="$TMP/sleepbin:$PATH" RT_QUERY_COOLDOWN_AT="1" RT_QUERY_COOLDOWN_BARE=1 run_loop g22f2
