@@ -6227,8 +6227,9 @@ for (const placeholder of PLACEHOLDER_URLS) {
       matches: () => false,
       querySelector: (selector) => {
         if (selector === 'message-content .markdown-main-panel') return content;
-        if (finished && !copyOnly && selector.includes('.response-footer.complete')) return { tagName: 'DIV' };
-        if (finished && copyOnly && selector.includes('button[aria-label="Copy"]')) return { tagName: 'BUTTON' };
+        const copyOnlyNow = typeof copyOnly === 'function' ? copyOnly() : copyOnly;
+        if (finished && !copyOnlyNow && selector.includes('.response-footer.complete')) return { tagName: 'DIV' };
+        if (finished && copyOnlyNow && selector.includes('button[aria-label="Copy"]')) return { tagName: 'BUTTON' };
         if (busy && selector.includes('[aria-busy="true"]')) return { tagName: 'SPAN' };
         return null;
       },
@@ -6407,6 +6408,39 @@ for (const placeholder of PLACEHOLDER_URLS) {
   check('#1488: one finished-looking live read of a partial answer is not terminal; the fresh load collects the review',
     partial.status === 0 && partial.stdout.includes('VERDICT: SHIP') && partial.reads >= 2,
     `status=${partial.status} reads=${partial.reads} stderr=${partial.stderr.slice(-300)}`);
+
+  // A read that catches the turn before it is proven complete (a Stop control still rendered, or
+  // the Copy button before the completion footer) must not disable the check for the rest of the
+  // invocation: a short stock reply arrives as one string before the turn settles.
+  const stopFirst = await run1488(document271([user271(), turn271('assistant', stock1488)],
+    { generating: (n) => n <= 1 }), [MARKER, '5']);
+  check('#1488: a read taken while the Stop control still shows does not block the later terminal (exit 10)',
+    stopFirst.status === 10 && reason1488(stopFirst.stderr).includes('stock failure reply'),
+    `status=${stopFirst.status} reads=${stopFirst.reads} stderr=${stopFirst.stderr.slice(-300)}`);
+  const copyReads = { n: 0 };
+  const copyFirst = await run1488(document271([user271(),
+    turn271('assistant', stock1488, { copyOnly: () => copyReads.n <= 1 })], { reads: copyReads }), [MARKER, '5']);
+  check('#1488: a Copy button seen before the completion footer does not block the later terminal (exit 10)',
+    copyFirst.status === 10 && reason1488(copyFirst.stderr).includes('stock failure reply'),
+    `status=${copyFirst.status} reads=${copyFirst.reads} stderr=${copyFirst.stderr.slice(-300)}`);
+
+  // An incomplete read restarts the count instead of being skipped: with finished and
+  // still-generating reads alternating, no two finished reads of the answer ever sit together.
+  const flicker = await run1488(document271([user271(), turn271('assistant', stock1488)],
+    { generating: (n) => n % 2 === 0 }), [MARKER, '5']);
+  check('#1488: a still-generating read between two finished reads restarts the count (never terminal, exit 3)',
+    flicker.status === 3 && flicker.stderr.includes('evidence-kind: owned-incomplete')
+      && !flicker.stderr.includes('terminal-infrastructure:'),
+    `status=${flicker.status} reads=${flicker.reads} stderr=${flicker.stderr.slice(-300)}`);
+  // The same answer read finished under a second conversation URL disables the check for the run.
+  const moved = document271([user271(), turn271('assistant', stock1488)]);
+  const movedUrl = url271.replace('/app/', '/u/1/app/');
+  Object.defineProperty(moved, 'location', { get: () => ({ href: moved.reads.n <= 1 ? url271 : movedUrl }) });
+  const twoUrls = await run1488(moved, [MARKER, '5']);
+  check('#1488: the same answer finished under a second conversation URL is never ended as terminal (exit 3)',
+    movedUrl !== url271 && twoUrls.status === 3 && twoUrls.stderr.includes('evidence-kind: owned-incomplete')
+      && !twoUrls.stderr.includes('terminal-infrastructure:'),
+    `status=${twoUrls.status} reads=${twoUrls.reads} stderr=${twoUrls.stderr.slice(-300)}`);
 
   const liveOnly = await run1488(document271([user271(), turn271('assistant', stock1488)]), [MARKER, '2'],
     { scratchTarget: () => ({ url: 'https://gemini.google.com/app/wrong-conversation' }) });
