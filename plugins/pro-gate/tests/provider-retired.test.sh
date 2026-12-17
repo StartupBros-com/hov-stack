@@ -20,7 +20,6 @@ check() { local name="$1"; shift; if "$@"; then pass "$name"; else fail "$name";
 not() { ! "$@"; }
 RETIRED='is no longer supported: the ChatGPT provider and the @steipete/oracle package were retired'
 
-# --- engine -------------------------------------------------------------------------------------
 EHOME="$TDIR/engine-home"; mkdir -p "$EHOME" "$TDIR/repo" "$TDIR/stub-bin"
 git -C "$TDIR/repo" init -q
 # No test here may reach GitHub: gh is a stub that fails, and every engine call is time-bounded.
@@ -46,13 +45,11 @@ for accepted in gemini GEMINI ''; do
   check "engine accepts PRO_GATE_PROVIDER='${accepted}' past the provider check" bash -c '! grep -q -F "no longer supported" "$1"' _ "$TDIR/e-accepted.err"
 done
 
-# --- doctor -------------------------------------------------------------------------------------
 DHOME="$TDIR/doctor-home"; mkdir -p "$DHOME"
 env HOME="$TDIR" PRO_GATE_HOME="$DHOME" PRO_GATE_PROVIDER=chatgpt bash "$ROOT/bin/pro-gate-doctor.sh" >"$TDIR/d.out" 2>"$TDIR/d.err"; rc=$?
 check 'doctor fails under PRO_GATE_PROVIDER=chatgpt' test "$rc" -eq 1
 check 'doctor names the retirement' grep -q -F "PRO_GATE_PROVIDER=chatgpt $RETIRED" "$TDIR/d.err"
 
-# --- conversation URL shape ---------------------------------------------------------------------
 url_ok() { bash -c '. "$1"; pg_conversation_url_ok "$2"' _ "$ROOT/lib/pro-gate-lib.sh" "$1"; }
 check 'a Gemini conversation URL is a conversation' url_ok 'https://gemini.google.com/app/2f1c0d9e8b7a6f50'
 check 'a Gemini /u/N conversation URL is a conversation' url_ok 'https://gemini.google.com/u/1/app/2f1c0d9e8b7a6f50'
@@ -89,7 +86,6 @@ check 'a new rejected-capture record naming a ChatGPT URL is refused' not reject
 check 'the refused ChatGPT write leaves no record' test -z "$(find "$RHOME" -mindepth 1 -print -quit)"
 check 'control: a new Gemini rejected-capture record is written' rejected write "$GEMINI_URL"
 
-# --- salvage: legacy ChatGPT memo ---------------------------------------------------------------
 SHOME="$TDIR/salvage-home"; MEMO_DIR="$SHOME/conversation-urls"; mkdir -p "$MEMO_DIR"
 LEGACY_URL='https://chatgpt.com/c/6a1b2c3d-0000-4000-8000-000000000001'
 printf '%s\n' "$LEGACY_URL" > "$MEMO_DIR/pg-run-legacy-1"
@@ -106,7 +102,7 @@ check 'a ChatGPT-era memo leaves no claim or rejection record beside it' \
   test -z "$(find "$MEMO_DIR" -mindepth 1 -name 'pg-run-legacy-1?*' -print -quit)"
 check 'a ChatGPT-era memo is not blacklisted' bash -c '! grep -r -q -F "$1" "$2" --exclude=pg-run-legacy-1' _ "$LEGACY_URL" "$SHOME"
 
-# --- daemon: parks instead of exiting -----------------------------------------------------------
+# The daemon parks instead of exiting.
 DH="$TDIR/daemon"
 mkdir -p "$DH/.local/bin" "$DH/logs" "$DH/.config/pro-gate"
 cp "$ROOT/daemon/daemon.sh" "$ROOT/daemon/run-daemon.sh" "$DH/"

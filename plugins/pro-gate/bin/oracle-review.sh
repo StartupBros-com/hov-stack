@@ -3625,7 +3625,7 @@ ENGINE_ARGS+=(--browser-archive "${PRO_GATE_BROWSER_ARCHIVE:-never}")
 # past its upload cutoff; `always` forces uploads. Pass the configured policy through unchanged.
 ENGINE_ARGS+=(--browser-attachments "${PRO_GATE_BROWSER_ATTACHMENTS:-auto}")
 
-# --- Bound concurrent review runs against the single provider account ---
+# Bound concurrent review runs against the single provider account.
 # DEFAULT IS SERIALIZED (1). The 2026-07-03 throttle incident showed one account under
 # 3 parallel runs (plus their salvage page-loads) trips ChatGPT's anti-scraping limiter
 # ("temporarily limited access to your conversations"). PRO_GATE_MAX_CONCURRENCY is the
