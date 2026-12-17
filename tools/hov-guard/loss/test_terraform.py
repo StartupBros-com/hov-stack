@@ -313,6 +313,55 @@ class TerraformTests(unittest.TestCase):
         self.inventory(((RESOURCE, "fixture"), ("terraform_data.renamed", "fixture")))
         self.review()
 
+    def test_archive_budget(self) -> None:
+        from zipfile import ZIP_DEFLATED, ZipFile
+
+        self.generate()
+        with ZipFile(self.plan, "a") as z:
+            for index in range(257):
+                z.writestr(f"other/{index}", b"")
+        self.assertEqual(self.call("review", self.base)["outcome"], "unsupported")
+        self.generate()
+        with ZipFile(self.plan, "a", compression=ZIP_DEFLATED) as z:
+            z.writestr("tfconfig/m-/large.tf", b" " * (16 * 1024 * 1024))
+        self.assertEqual(self.call("review", self.base)["outcome"], "unsupported")
+
+    def test_moved_with_deposed(self) -> None:
+        data = json.loads(prior_state())
+        instances = data["resources"][0]["instances"]
+        old = deepcopy(instances[0])
+        old["deposed"] = "deafbeef"
+        old["attributes"]["id"] = "older"
+        instances.append(old)
+        self.generate(MOVE + REPLACE.replace("example", "renamed"), json.dumps(data))
+        both = tuple(
+            (name, identity)
+            for name in (RESOURCE, "terraform_data.renamed")
+            for identity in ("fixture", "older")
+        )
+        self.inventory(both)
+        effects = self.review()["observation"]["effects"]
+        self.assertEqual(
+            [effect["previous_address"] for effect in effects], [RESOURCE, RESOURCE]
+        )
+        self.inventory(both, ((RESOURCE, "older"),))
+        self.assertEqual(self.call("review", self.base)["outcome"], "protected")
+
+    def test_lifecycle_changes_outside_replacement(self) -> None:
+        update = BASE.replace("same", "changed")
+        self.generate(
+            update.replace("}", "  lifecycle { create_before_destroy = true }\n}")
+        )
+        self.assertEqual(
+            self.review()["observation"]["effects"][0]["actions"], ["update"]
+        )
+        data = json.loads(prior_state())
+        data["resources"][0]["instances"][0]["create_before_destroy"] = True
+        self.generate(REPLACE, json.dumps(data))
+        self.assertEqual(
+            self.review()["observation"]["effects"][0]["actions"], ["delete", "create"]
+        )
+
     def test_inputs_rechecked_after_observer(self) -> None:
         self.generate()
         self.confirm()

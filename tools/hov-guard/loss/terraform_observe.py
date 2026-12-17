@@ -10,7 +10,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from zipfile import BadZipFile, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 # The native driver launches this trusted script with -I, never from the candidate.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -141,20 +141,35 @@ def saved_state(artifact: bytes) -> Object:
             len(set(names)) == len(names) and {"tfplan", "tfstate"} <= set(names),
             "unobserved",
         )
-        require(sum(entry.file_size for entry in z.infolist()) <= 4 * LIMIT)
+        remaining = 4 * LIMIT
+        require(
+            len(names) <= 256
+            and sum(entry.file_size for entry in z.infolist()) <= remaining
+        )
+
+        def member(name: str) -> bytes:
+            nonlocal remaining
+            entry = z.getinfo(name)
+            require(entry.compress_type in (ZIP_STORED, ZIP_DEFLATED))
+            with z.open(entry) as stream:
+                data = stream.read(remaining + 1)
+            require(len(data) == entry.file_size and len(data) <= remaining)
+            remaining -= len(data)
+            return data
+
         # Terraform's rendered configuration omits removed-block provisioners.
         # Accept only native root HCL. Even a keyword in a comment can withhold.
         for name in names:
             if name.startswith("tfconfig/") and name != "tfconfig/modules.json":
                 require(name.startswith("tfconfig/m-/") and name.endswith(".tf"))
-                source = z.read(name)
+                source = member(name)
                 require(
                     not any(
                         keyword in source
                         for keyword in (b"provisioner", b"backend", b"cloud")
                     )
                 )
-        state = decode(z.read("tfstate"))
+        state = decode(member("tfstate"))
     require(state["terraform_version"] == VERSION)
     return state
 
@@ -174,9 +189,7 @@ def same(left: Any, right: Any) -> bool:
     return bool(left == right)
 
 
-def normalize(
-    state: Object, moves: dict[str, str], create_first: set[tuple[str, str | None]]
-) -> Object:
+def normalize(state: Object, moves: dict[str, str]) -> Object:
     # Compare the full v4 fixture state, undoing only known planner defaults
     # and address moves. Do not collapse instances sharing a resource address.
     require(
@@ -206,8 +219,9 @@ def normalize(
                 instance["attributes"].pop("store", None) is None
                 and "index_key" not in instance
             )
-            if (resource["name"], instance.get("deposed")) in create_first:
-                require(instance.pop("create_before_destroy", True) is True)
+            # Refresh copies lifecycle policy even on in-place updates. We still
+            # bind the original state bytes and check replacement order separately.
+            require(isinstance(instance.pop("create_before_destroy", False), bool))
         resource["instances"].sort(key=lambda obj: obj.get("deposed", ""))
     resources.sort(key=lambda obj: obj["name"])
     return state
@@ -247,8 +261,7 @@ def effects(doc: Object, saved: Object, current: Object) -> list[Object]:
             key = (resource["name"], instance.get("deposed"))
             require(key not in prior)
             prior[key] = instance
-    moves = {}
-    create_first = set()
+    moves: dict[str, str] = {}
     identities = set()
     result = []
     for row in rows:
@@ -267,9 +280,14 @@ def effects(doc: Object, saved: Object, current: Object) -> list[Object]:
             and "generated_config" not in change
         )
         previous = row.get("previous_address")
+        origin = name
         if previous is not None:
-            require(previous.startswith("terraform_data.") and name not in moves)
-            moves[name] = previous.removeprefix("terraform_data.")
+            require(
+                previous.startswith("terraform_data.") and previous != row["address"]
+            )
+            origin = previous.removeprefix("terraform_data.")
+        # All instances (including deposed ones) must agree on the move.
+        require(moves.setdefault(name, origin) == origin)
         deposed = row.get("deposed")
         instance = prior.pop((name, deposed), None)
         identity = None
@@ -287,7 +305,6 @@ def effects(doc: Object, saved: Object, current: Object) -> list[Object]:
             identities.add(identity)
             if actions == ("create", "delete"):
                 require(instance.get("create_before_destroy") is True)
-                create_first.add((moves.get(name, name), deposed))
         result.append(
             {
                 "address": row["address"],
@@ -297,13 +314,8 @@ def effects(doc: Object, saved: Object, current: Object) -> list[Object]:
                 "actions": list(actions),
             }
         )
-    require(not prior)
-    require(
-        same(
-            normalize(saved, moves, create_first), normalize(current, {}, create_first)
-        ),
-        "state_changed",
-    )
+    require(not prior and len(set(moves.values())) == len(moves))
+    require(same(normalize(saved, moves), normalize(current, {})), "state_changed")
     require(doc["applyable"] is True, "no_changes")
     return result
 
