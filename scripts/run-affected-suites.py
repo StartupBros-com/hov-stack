@@ -19,10 +19,15 @@ disk make every later mktemp fail, and a suite that missed the failure once ran
 `rm -rf /home`. The floor is checked once, at the start; it is not a watchdog
 for a run that fills the disk later.
 
-This screen is not a sandbox: the workflow is trusted, reviewed code. Suites
-use the real $HOME and host tools, in parallel. Suites writing shared host
-state (~/.claude, user units, docker, fixed /tmp paths) can collide; run those
-with --jobs 1. This is not CI proof. CI remains the gate on every run.
+The default runs trusted suites with the real $HOME and host tools. Suites
+writing shared host state (~/.claude, user units, docker, fixed /tmp paths)
+can collide; run those with --jobs 1. CI remains the gate on every run.
+
+--protected runs only the supported offline Bash suites. Each gets a private
+64 MiB /tmp, empty HOME, read-only copies of declared inputs and no network.
+Requires Linux user namespaces and /usr/bin/bwrap. A failed launch or suite is
+never retried on the host. Use --protected --read REV for these separate subset
+records. This protects against accidents in trusted tests, not hostile code.
 
 A clean committed head with an origin can record its result for --read;
 --no-lint and CLAUDE_LOOP_GUARD=1 refuse records. --applies checks for a draft
@@ -42,12 +47,15 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack, suppress
 from pathlib import Path
+from typing import BinaryIO
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
@@ -114,7 +122,10 @@ class Step:
 def load_workflow(path: Path) -> dict:
     import yaml
 
-    doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    try:
+        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (yaml.YAMLError, RecursionError) as exc:
+        raise UsageError(str(exc)) from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("jobs"), dict):
         raise UsageError("workflow must contain jobs")
     return doc
@@ -182,6 +193,183 @@ def lint_commands(bare: list[Step]) -> list[tuple[str, str, Step]]:
     return out
 
 
+# Each entry is also the complete set of checkout files visible to that test.
+# Do not discover by running the checkout's shard script on the host.
+PROTECTED_INPUTS: dict[str, tuple[str, ...]] = {
+    "tests/vastai.test.sh": ("bin/vastai", "bin/vast-ssh", "bin/vastai_wrap.py"),
+    "tests/doctor-sites-symlink-dedupe.test.sh": ("scripts/harness-doctor.sh",),
+    "tests/marketplace-repin-merge.test.sh": ("scripts/marketplace-repin-merge.sh",),
+    "tests/merge-freeze.test.sh": (
+        "scripts/merge-freeze.sh",
+        "scripts/lib/gh-repo-helpers.sh",
+    ),
+    "tests/update-skills.test.sh": ("scripts/update-skills.sh",),
+    "tests/papers-no-pycache.test.sh": (
+        "skills-patches/papers/scripts/paper_search.py",
+    ),
+    "tests/overlay-env.test.sh": ("lib/overlay.sh", "scripts/update-mcp-servers.sh"),
+    "tests/deferral-watchlist.test.sh": (
+        "scripts/deferral-watch.sh",
+        "harness/deferral-watchlist.tsv",
+    ),
+    "tests/system-unit-render.test.sh": ("sync.sh", "systemd-system/zram-swap.service"),
+    "tests/group-timeout.test.sh": ("scripts/lib/group-timeout.sh",),
+    "tests/migration-targets.test.sh": (
+        "scripts/migration-targets.sh",
+        "scripts/migration-apply.sh",
+        "tests/fixtures/migration-targets.json",
+        "config/migration-targets.example.json",
+        "config/supabase-projects.example.json",
+    ),
+}
+BWRAP = "/usr/bin/bwrap"
+
+
+def protected_plan(
+    plan: Plan, repo: Path, not_run: Report, selected: list[str]
+) -> Plan:
+    # Sharding depends on the size of *every* discovered suite. Only replace a
+    # complete set; a lone shard does not authorize all of our test commands.
+    shards = {f"bash tests/run-claude-tests.sh --shard {i}/3" for i in (1, 2, 3)}
+    eligible = {cmd for _, cmd, _, _ in plan}
+    whole = shards <= eligible
+    direct = {f"bash {path}": path for path in PROTECTED_INPUTS}
+    for label, cmd, _, _ in plan:
+        if cmd in direct:
+            continue
+        reason = "outside the protected profile"
+        if whole and cmd in shards:
+            reason = (
+                "full shard not run; only the listed protected suites run individually"
+            )
+        not_run.append((label, reason))
+
+    excluded = set()
+    skips = "tests/claude-tests.skips"
+    try:
+        skip_fd = open_input(repo, skips)
+    except FileNotFoundError:
+        skip_fd = None
+    if skip_fd is not None:
+        with os.fdopen(skip_fd, encoding="utf-8") as entries:
+            for line in entries:
+                if not line.strip() or line.startswith("#"):
+                    continue
+                fields = line.rstrip("\n").split("\t")
+                if (
+                    len(fields) < 3
+                    or fields[0] not in ("skip", "xfail")
+                    or not fields[1]
+                ):
+                    raise UsageError(f"invalid suite exclusion in {skips}")
+                excluded.add(fields[1])
+
+    suites: Plan = []
+    for cmd, path in direct.items():
+        if not whole and cmd not in eligible:
+            continue
+        if cmd not in selected:
+            selected.append(cmd)
+        if path in excluded:
+            not_run.append((cmd, "listed in tests/claude-tests.skips"))
+        else:
+            suites.append((cmd, cmd, repo, {}))
+    return suites
+
+
+def open_input(repo: Path, path: str) -> int:
+    """Pin a regular input without following a symlink at any level."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    with ExitStack() as dirs:
+        parent = os.open(repo, flags | os.O_DIRECTORY)
+        dirs.callback(os.close, parent)
+        *parts, name = Path(path).parts
+        for part in parts:
+            parent = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            dirs.callback(os.close, parent)
+        fd = os.open(name, flags | os.O_NONBLOCK, dir_fd=parent)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise OSError(f"not a regular input: {path}")
+        return fd
+
+
+def start_protected(repo: Path, cmd: str, log: BinaryIO) -> subprocess.Popen[bytes]:
+    if sys.platform != "linux":
+        raise OSError("--protected requires Linux and bubblewrap")
+    suite = cmd.removeprefix("bash ")
+    args = [
+        BWRAP,
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--die-with-parent",
+        "--new-session",
+        "--cap-drop",
+        "ALL",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--dir",
+        "/home",
+        "--dir",
+        "/repo",
+        "--symlink",
+        str(Path("/usr/bin/awk").resolve()),
+        "/etc/alternatives/awk",
+    ]
+    for name in ("bin", "lib", "lib64"):
+        args.extend(["--symlink", f"usr/{name}", f"/{name}"])
+    with ExitStack() as inputs:
+        fds = []
+        for path in (suite, *PROTECTED_INPUTS[suite]):
+            fd = open_input(repo, path)
+            inputs.callback(os.close, fd)
+            fds.append(fd)
+            # --file copies before exec. A read-only bind still follows host
+            # writes to that inode while the test runs.
+            mode = "0555" if os.fstat(fd).st_mode & 0o111 else "0444"
+            args.extend(["--perms", mode, "--file", str(fd), f"/repo/{path}"])
+        args.extend(
+            [
+                "--perms",
+                "0700",
+                "--size",
+                "67108864",
+                "--tmpfs",
+                "/tmp",
+                "--dir",
+                "/tmp/home",
+                "--remount-ro",
+                "/",
+                "--chdir",
+                "/repo",
+                "--",
+                *CI_SHELL,
+                cmd,
+            ]
+        )
+        return subprocess.Popen(
+            args,
+            cwd="/",
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            pass_fds=fds,
+            start_new_session=True,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "LC_ALL": "C",
+                "HOME": "/tmp/home",
+                "TMPDIR": "/tmp",
+            },
+        )
+
+
 # Every suite process still running, so an interrupt can kill their process
 # groups: a suite started in its own session never sees the terminal's Ctrl-C.
 _live: set[subprocess.Popen] = set()
@@ -204,7 +392,14 @@ def kill_live() -> int:
 
 
 def run_one(
-    label: str, cmd: str, cwd: Path, env: dict, log_path: Path, timeout: int
+    label: str,
+    cmd: str,
+    cwd: Path,
+    env: dict,
+    log_path: Path,
+    timeout: int,
+    *,
+    protected: bool = False,
 ) -> tuple[str, int, float]:
     """Run one suite under CI's shell in its own process group so a timeout
     or an interrupt kills the suite's children too, not only the bash that
@@ -212,14 +407,17 @@ def run_one(
     start = time.monotonic()
     with open(log_path, "wb") as fh:
         try:
-            proc = subprocess.Popen(
-                CI_SHELL + [cmd],
-                cwd=cwd,
-                env=env,
-                stdout=fh,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+            if protected:
+                proc = start_protected(cwd, cmd, fh)
+            else:
+                proc = subprocess.Popen(
+                    CI_SHELL + [cmd],
+                    cwd=cwd,
+                    env=env,
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
         except OSError as exc:
             fh.write(f"run-affected-suites: could not start: {exc}\n".encode())
             return label, 126, time.monotonic() - start
@@ -281,8 +479,11 @@ READ_ABSENT_EXIT = 4  # 3 stays the nothing-runnable exit
 DRAFT_CONTEXT = "Harness suites (draft)"
 
 
-def record_root() -> Path:
-    return Path.home() / ".claude" / ".loop-state" / "local-suites"
+def record_root(protected: bool = False) -> Path:
+    # Draft readers accept even partial results. Never replace that evidence
+    # with a successful run of the smaller protected set (or vice versa).
+    name = "protected-suites" if protected else "local-suites"
+    return Path.home() / ".claude" / ".loop-state" / name
 
 
 def origin_slug(repo: Path) -> str | None:
@@ -350,14 +551,16 @@ class Recorder:
             # Read-only probes must not take index.lock: a probe killed mid-write leaves a
             # zero-byte lock that dcg will not let an agent remove (dotfiles#1590).
             dirty = subprocess.check_output(
-                ["git", "--no-optional-locks", "status", "--porcelain"], cwd=repo, text=True
+                ["git", "--no-optional-locks", "status", "--porcelain"],
+                cwd=repo,
+                text=True,
             )
         except (OSError, subprocess.CalledProcessError):
             dirty = "?"
         if dirty.strip():
             self.why_not = "the working tree has uncommitted or untracked changes, so this run did not test HEAD alone"
             return
-        self.dir = record_root() / slug
+        self.dir = record_root(args.protected) / slug
 
     def write(
         self,
@@ -437,7 +640,7 @@ def prune_records(directory: Path, keep: tuple[Path, ...]) -> None:
             pass
 
 
-def read_record(repo: Path, rev: str) -> int:
+def read_record(repo: Path, rev: str, protected: bool = False) -> int:
     sha = resolve_commit(repo, rev)
     if not sha:
         print(
@@ -449,7 +652,7 @@ def read_record(repo: Path, rev: str) -> int:
     if not slug:
         print(f"affected-suites: {repo} has no GitHub origin remote", file=sys.stderr)
         return 2
-    path = record_root() / slug / f"{sha}.json"
+    path = record_root(protected) / slug / f"{sha}.json"
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -467,11 +670,16 @@ def gate_applies(repo: Path, base_ref: str = "origin/main") -> bool:
 
     rel = ".github/workflows/ci.yml"
     docs = []
-    try:
+    # Either side can carry the gate when the other is absent or unreadable.
+    with suppress(OSError, UsageError, ValueError, yaml.YAMLError):
         docs.append(load_workflow(repo / rel))
-    except Exception:  # noqa: BLE001 -- unreadable or unparsable: no gate here
-        pass
-    try:
+    with suppress(
+        OSError,
+        subprocess.CalledProcessError,
+        ValueError,
+        RecursionError,
+        yaml.YAMLError,
+    ):
         base = subprocess.run(
             ["git", "show", f"{base_ref}:{rel}"],
             cwd=repo,
@@ -480,8 +688,6 @@ def gate_applies(repo: Path, base_ref: str = "origin/main") -> bool:
             check=True,
         )
         docs.append(yaml.safe_load(base.stdout) or {})
-    except Exception:  # noqa: BLE001 -- absent, unreadable or unparsable base: the tree decides
-        pass
     return any(
         DRAFT_CONTEXT in str((job or {}).get("name") or "")
         for doc in docs
@@ -524,6 +730,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="seconds per suite (default: %(default)s)",
     )
     parser.add_argument(
+        "--protected",
+        action="store_true",
+        help="only run supported offline suites with private scratch; separate --read records",
+    )
+    parser.add_argument(
         "--keep-scratch",
         action="store_true",
         help="keep /tmp suite logs even when every executed suite passes",
@@ -555,7 +766,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def build_plan(doc: dict, repo: Path, lint: bool) -> tuple[Plan, Report, list[str]]:
+def build_plan(
+    doc: dict, repo: Path, lint: bool, *, protected: bool = False
+) -> tuple[Plan, Report, list[str]]:
     """Classify every workflow step; preserve labels in workflow order."""
     plan: Plan = []
     not_run: Report = []
@@ -609,6 +822,9 @@ def build_plan(doc: dict, repo: Path, lint: bool) -> tuple[Plan, Report, list[st
                         plan.append((lint_label, cmd, repo, {}))
             continue
         why = why or st.runnable_reason()
+        cwd = repo / (st.wd or ".")
+        if protected and not why and (st.env or cwd != repo):
+            why = "protected suites require the repo root and no step environment"
         if not why and run.strip() in planned_commands:
             continue
         selected.append(label)
@@ -616,7 +832,9 @@ def build_plan(doc: dict, repo: Path, lint: bool) -> tuple[Plan, Report, list[st
             not_run.append((label, why))
         else:
             planned_commands.add(run.strip())
-            plan.append((label, run.strip(), repo / (st.wd or "."), st.env))
+            plan.append((label, run.strip(), cwd, st.env))
+    if protected:
+        plan = protected_plan(plan, repo, not_run, selected)
     return plan, not_run, selected
 
 
@@ -655,7 +873,7 @@ def _on_term(signum, frame) -> None:
 
 
 def execute(
-    plan: Plan, jobs: int, timeout: int, scratch: Path
+    plan: Plan, jobs: int, timeout: int, scratch: Path, *, protected: bool = False
 ) -> tuple[list[tuple[str, int, float]], dict[str, Path], bool]:
     """Run the plan; (results, log paths, interrupted). On Ctrl-C or SIGTERM
     the queued suites are cancelled, the running ones' process groups killed,
@@ -665,7 +883,7 @@ def execute(
     # reds every suite that refuses a group-writable parent directory
     # (docker-daemon-config.py), so the suites run under CI's umask.
     os.umask(0o022)
-    base_env = dict(os.environ)
+    base_env = {} if protected else dict(os.environ)
     log_names: dict[str, Path] = {}
     for i, (label, _, _, _) in enumerate(plan):
         log_names[label] = scratch / (
@@ -683,7 +901,14 @@ def execute(
                 merged.update({k: str(v) for k, v in env.items()})
                 futures.append(
                     pool.submit(
-                        run_one, label, cmd, cwd, merged, log_names[label], timeout
+                        run_one,
+                        label,
+                        cmd,
+                        cwd,
+                        merged,
+                        log_names[label],
+                        timeout,
+                        protected=protected,
                     )
                 )
             try:
@@ -722,8 +947,12 @@ def short_on_disk(repo: Path, min_free_mb: int) -> str | None:
     if min_free_mb <= 0:
         return None
     seen: set[int] = set()
-    for name, path in (("/tmp", "/tmp"), ("$TMPDIR", os.environ.get("TMPDIR")),
-                       ("$HOME", os.environ.get("HOME")), ("the repository", str(repo))):
+    for name, path in (
+        ("/tmp", "/tmp"),
+        ("$TMPDIR", os.environ.get("TMPDIR")),
+        ("$HOME", os.environ.get("HOME")),
+        ("the repository", str(repo)),
+    ):
         if not path:
             continue
         try:
@@ -745,18 +974,31 @@ def main(argv: list[str] | None = None) -> int:
     if args.applies:
         return 0 if gate_applies(Path(args.applies).resolve(), args.base_ref) else 1
     if args.read:
-        return read_record(repo, args.read)
+        return read_record(repo, args.read, args.protected)
     recorder = None if args.dry_run else Recorder(repo, args)
     workflow_path = (
         Path(args.workflow) if args.workflow else repo / ".github/workflows/ci.yml"
     )
     try:
         doc = load_workflow(workflow_path)
-        plan, not_run, selected = build_plan(doc, repo, lint=not args.no_lint)
-        plan, not_run = screen_plan(plan, not_run, ci_env_exports(doc))
+        plan, not_run, selected = build_plan(
+            doc, repo, lint=not args.no_lint, protected=args.protected
+        )
+        if args.protected:
+            print("protected subset: private scratch per suite; no host fallback")
+        else:
+            plan, not_run = screen_plan(plan, not_run, ci_env_exports(doc))
         order = {label: i for i, label in enumerate(selected)}
         not_run.sort(key=lambda item: order[item[0]])
-    except Exception as exc:
+    except (
+        UsageError,
+        OSError,
+        ImportError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        LookupError,
+    ) as exc:
         print(f"affected-suites: cannot read workflow: {exc}", file=sys.stderr)
         return 2
     workflow_label = (
@@ -802,9 +1044,12 @@ def main(argv: list[str] | None = None) -> int:
     scratch = Path(tempfile.mkdtemp(prefix="run-affected-suites.", dir="/tmp"))
     created = scratch.stat()
     print(
-        f"running {len(plan)} suite(s) with {args.jobs} worker(s); logs under {scratch}"
+        f"running {len(plan)} suite(s) with {args.jobs} worker(s); logs under {scratch}",
+        flush=True,
     )
-    results, log_names, interrupted = execute(plan, args.jobs, args.timeout, scratch)
+    results, log_names, interrupted = execute(
+        plan, args.jobs, args.timeout, scratch, protected=args.protected
+    )
 
     failed = sorted((label, rc) for label, rc, _ in results if rc != 0)
     for label, rc in failed:

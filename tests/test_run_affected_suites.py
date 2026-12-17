@@ -12,6 +12,7 @@ import re
 import runpy
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import textwrap
@@ -177,6 +178,14 @@ class ScratchRepo:
                 return scratch
         return None
 
+    def require_scratch(self, output: str) -> Path:
+        path = self.track_scratch(output)
+        if path is None:
+            raise AssertionError(
+                f"runner did not announce a scratch directory: {output}"
+            )
+        return path
+
     def cleanup_scratch(self) -> None:
         # Only directories named by our own runner subprocesses, never a glob.
         for scratch in self.scratch_dirs:
@@ -203,7 +212,7 @@ class ScratchRepo:
     def keep_steps(self, *names: str) -> None:
         wf = self.root / ".github/workflows/ci.yml"
         text = wf.read_text()
-        starts = list(re.finditer(r"^      - ", text, re.M))
+        starts = list(re.finditer(r"^      - ", text, re.MULTILINE))
         chunks = []
         for i, match in enumerate(starts):
             chunk = text[
@@ -256,8 +265,7 @@ class RunAffectedSuitesTests(unittest.TestCase):
         before = set(Path("/tmp").glob("run-affected-suites.*"))
         proc = self.repo.run()
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        scratch = self.repo.track_scratch(proc.stdout)
-        self.assertIsNotNone(scratch, proc.stdout)
+        scratch = self.repo.require_scratch(proc.stdout)
         after = set(Path("/tmp").glob("run-affected-suites.*"))
         # Concurrent runs may create other directories; check this run's own.
         self.assertNotIn(scratch, before)
@@ -268,8 +276,7 @@ class RunAffectedSuitesTests(unittest.TestCase):
         self.repo.keep_steps("alpha", "gamma")
         proc = self.repo.run("--keep-scratch")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        scratch = self.repo.track_scratch(proc.stdout)
-        self.assertIsNotNone(scratch, proc.stdout)
+        scratch = self.repo.require_scratch(proc.stdout)
         self.assertTrue(scratch.is_dir())
         self.assertEqual(len(list(scratch.glob("*.log"))), 2)
 
@@ -286,8 +293,7 @@ class RunAffectedSuitesTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("BETA_FAILURE_MARKER: planted", proc.stdout)
         self.assertIn("FAIL", proc.stdout)
-        scratch = self.repo.track_scratch(proc.stdout)
-        self.assertIsNotNone(scratch, proc.stdout)
+        scratch = self.repo.require_scratch(proc.stdout)
         self.assertTrue(scratch.is_dir())
         log = next(scratch.glob("*beta.test.sh.log"))
         self.assertIn(str(log), proc.stdout)
@@ -392,7 +398,9 @@ class RunAffectedSuitesTests(unittest.TestCase):
         self.repo.keep_steps("alpha", "gamma")
         proc = self.repo.run("--min-free-mb", str(10**12))
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-        self.assertIn("affected-suites: refusing to start: /tmp (/tmp) has ", proc.stderr)
+        self.assertIn(
+            "affected-suites: refusing to start: /tmp (/tmp) has ", proc.stderr
+        )
         self.assertIn(f"under the {10**12} MB floor", proc.stderr)
         self.assertIsNone(self.repo.track_scratch(proc.stdout), proc.stdout)
         self.assertEqual(self.repo.calls_text(), "")
@@ -536,8 +544,7 @@ class RunAffectedSuitesTests(unittest.TestCase):
         proc = self.repo.run("--timeout", "1")
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("timed out after 1s; process group killed", proc.stdout)
-        scratch = self.repo.track_scratch(proc.stdout)
-        self.assertIsNotNone(scratch, proc.stdout)
+        scratch = self.repo.require_scratch(proc.stdout)
         self.assertTrue(scratch.is_dir())
         pid = read_pid(self.repo.root / "sleeper.pid")
         self.assertTrue(
@@ -573,7 +580,7 @@ class RunAffectedSuitesTests(unittest.TestCase):
             pids = [read_pid(sleeper) for sleeper in sleepers]
             proc.send_signal(signal.SIGINT)
             out, _ = proc.communicate(timeout=15)
-            scratch = self.repo.track_scratch(out)
+            scratch = self.repo.require_scratch(out)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -718,6 +725,7 @@ class RunAffectedSuitesTests(unittest.TestCase):
     def test_real_checkout_plan_and_gate(self) -> None:
         proc = subprocess.run(
             ["python3", str(RUNNER), "--repo", str(REPO_ROOT), "--dry-run"],
+            check=False,
             capture_output=True,
             text=True,
         )
@@ -727,8 +735,341 @@ class RunAffectedSuitesTests(unittest.TestCase):
             'not run locally: archive="$RUNNER_TEMP/gitleaks_8.30.1_linux_x64.tar.gz" (multi-line CI step)',
             proc.stdout,
         )
-        applies = subprocess.run(["python3", str(RUNNER), "--applies", str(REPO_ROOT)])
+        applies = subprocess.run(
+            ["python3", str(RUNNER), "--applies", str(REPO_ROOT)], check=False
+        )
         self.assertEqual(applies.returncode, 1)
+
+
+class ProtectedSuitesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="suite-views.", dir="/tmp")
+        self.addCleanup(tmp.cleanup)
+        self.repo = ScratchRepo(Path(tmp.name))
+        self.addCleanup(self.repo.cleanup_scratch)
+        self.repo.keep_steps()
+        self.repo.append_steps("- run: bash tests/update-skills.test.sh\n")
+        self.suite = self.repo.root / "tests/update-skills.test.sh"
+        self.source = self.repo.root / "scripts/update-skills.sh"
+        write(self.suite, 'printf "host ran" > calls.log\n')
+        write(self.source, "1 0\n", 0o755)
+
+    def test_real_plan_replaces_whole_shards_with_individual_suites(self) -> None:
+        proc = subprocess.run(
+            ["python3", str(RUNNER), "--protected", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        lines = [
+            line for line in proc.stdout.splitlines() if line.startswith("would run:")
+        ]
+        self.assertTrue(all("bash tests/" in line for line in lines))
+        self.assertFalse(any("--shard" in line or "hooks/" in line for line in lines))
+        self.assertEqual(sum("tests/vastai.test.sh" in line for line in lines), 1)
+        self.assertIn(
+            "not run locally: bash tests/run-claude-tests.sh --shard", proc.stdout
+        )
+
+    def test_ineligible_duplicate_does_not_mask_protected_step(self) -> None:
+        self.repo.keep_steps()
+        self.repo.append_steps("""\
+            - run: bash tests/update-skills.test.sh
+              env:
+                EXTRA: value
+            - run: bash tests/update-skills.test.sh
+              working-directory: docs
+            - run: bash tests/update-skills.test.sh
+        """)
+        proc = self.repo.run("--protected", "--dry-run")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            proc.stdout.count("would run: bash tests/update-skills.test.sh"), 1
+        )
+
+    def test_complete_shards_do_not_require_an_exclusion_file(self) -> None:
+        self.repo.keep_steps()
+        for i in range(1, 4):
+            self.repo.append_steps(
+                f"- run: bash tests/run-claude-tests.sh --shard {i}/3\n"
+            )
+        proc = self.repo.run("--protected", "--dry-run")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("would run: bash tests/update-skills.test.sh", proc.stdout)
+
+    def test_deeply_nested_workflow_reports_usage_error(self) -> None:
+        write(
+            self.repo.root / ".github/workflows/ci.yml",
+            "jobs: " + "[" * 600 + "]" * 600,
+        )
+        proc = self.repo.run("--dry-run")
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("cannot read workflow", proc.stderr)
+
+    def test_unrecognized_or_partial_plan_never_runs_on_host(self) -> None:
+        self.repo.keep_steps()
+        self.repo.append_steps("""\
+            - run: bash tests/run-claude-tests.sh --shard 1/3
+            - run: bash tests/update-skills.test.sh && true
+            - run: bash tests/update-skills.test.sh
+              env:
+                HOME: /tmp
+            - run: bash tests/gamma.test.sh
+        """)
+        write(
+            self.repo.root / "tests/run-claude-tests.sh",
+            'printf "shard ran" > calls.log\n',
+        )
+        proc = self.repo.run("--protected")
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertIn("not run locally: bash tests/gamma.test.sh", proc.stdout)
+        self.assertFalse(self.repo.calls.exists())
+
+    def test_skip_and_xfail_are_not_ordinary_protected_passes(self) -> None:
+        for kind in ("skip", "xfail"):
+            write(
+                self.repo.root / "tests/claude-tests.skips",
+                f"{kind}\t{self.suite.relative_to(self.repo.root)}\treason\tsig\n",
+            )
+            proc = self.repo.run("--protected")
+            self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+            self.assertFalse(self.repo.calls.exists())
+
+    def test_missing_launcher_never_starts_the_suite(self) -> None:
+        run_one = RUNNER_MODULE["run_one"]
+        log = self.repo.root / "log"
+        with mock.patch.dict(run_one.__globals__, {"BWRAP": "/nonexistent/bwrap"}):
+            _, rc, _ = run_one(
+                "tests/update-skills.test.sh",
+                "bash tests/update-skills.test.sh",
+                self.repo.root,
+                {},
+                log,
+                10,
+                protected=True,
+            )
+        self.assertEqual(rc, 126, log.read_text())
+        self.assertIn("/nonexistent/bwrap", log.read_text())
+        self.assertFalse(self.repo.calls.exists())
+
+    def test_refuse_symlinked_input_or_parent(self) -> None:
+        if not hasattr(os, "O_PATH"):
+            self.skipTest("Linux file descriptors required")
+        parent = self.source.parent
+        other = parent.with_name("other")
+        parent.rename(other)
+        parent.symlink_to(other)
+        proc = self.repo.run("--protected")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("could not start", proc.stdout)
+        self.assertFalse(self.repo.calls.exists())
+        parent.unlink()
+        parent.mkdir()
+        self.source.symlink_to(other / self.source.name)
+        proc = self.repo.run("--protected")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("could not start", proc.stdout)
+        self.assertFalse(self.repo.calls.exists())
+
+    def require_namespaces(self) -> None:
+        if not Path("/usr/bin/bwrap").is_file():
+            self.skipTest("requires bubblewrap")
+        probe = subprocess.run(
+            [
+                "/usr/bin/bwrap",
+                "--unshare-all",
+                "--unshare-user",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--symlink",
+                "usr/lib",
+                "/lib",
+                "--symlink",
+                "usr/lib64",
+                "/lib64",
+                "--",
+                "/usr/bin/true",
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        if probe.returncode:
+            self.skipTest(f"user namespaces unavailable: {probe.stderr}")
+
+    def test_parallel_children_have_private_scratch_and_read_only_inputs(self) -> None:
+        self.require_namespaces()
+        self.repo.append_steps(
+            "- run: bash tests/doctor-sites-symlink-dedupe.test.sh\n"
+        )
+        write(self.repo.root / "scripts/harness-doctor.sh", "1 0\n", 0o755)
+        for suite, dependency in [
+            (self.suite, self.source.name),
+            (
+                self.suite.with_name("doctor-sites-symlink-dedupe.test.sh"),
+                "harness-doctor.sh",
+            ),
+        ]:
+            write(
+                suite,
+                f"""set -eu
+[[ $PWD == /repo && $HOME == /tmp/home && $TMPDIR == /tmp ]]
+[[ ! -v HOST_SENTINEL && ! -e /repo/docs && ! -e /repo/.git && ! -e {self.repo.root} ]]
+[[ -x scripts/{dependency} ]]
+mkdir /tmp/same-name "$HOME/same-name"
+python3 - <<'PY'
+import errno, os, pathlib
+p = pathlib.Path('scripts/{dependency}')
+assert p.read_bytes() == b'1 0\\n'
+assert os.statvfs(p).f_flag & os.ST_RDONLY
+for op in (lambda: p.write_text('unexpected'), lambda: p.chmod(0o600), p.unlink):
+    try:
+        op()
+    except OSError as exc:
+        assert exc.errno == errno.EROFS, exc
+    else:
+        raise AssertionError('input was writable')
+PY
+""",
+            )
+        with mock.patch.dict(os.environ, {"HOST_SENTINEL": "private"}):
+            proc = self.repo.run("--protected")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("2 pass / 0 fail", proc.stdout)
+        self.assertEqual(self.source.read_text(), "1 0\n")
+
+    def test_failed_suite_is_not_retried_outside_the_view(self) -> None:
+        self.require_namespaces()
+        write(
+            self.suite,
+            """if [[ $PWD == /repo ]]; then printf 'protected failure\\n'; exit 17; fi
+printf 'retried on host' > calls.log
+""",
+        )
+        proc = self.repo.run("--protected")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("exit 17", proc.stdout)
+        self.assertIn("protected failure", proc.stdout)
+        self.assertFalse(self.repo.calls.exists())
+
+    def test_full_private_tmp_cannot_spill_into_checkout(self) -> None:
+        self.require_namespaces()
+        write(
+            self.suite,
+            """set -eu
+python3 - <<'PY'
+import errno, os
+from pathlib import Path
+p = Path('scripts/update-skills.sh')
+assert Path.cwd() == Path('/repo') and os.statvfs(p).f_flag & os.ST_RDONLY
+fs = os.statvfs('/tmp')
+assert 0 < fs.f_blocks * fs.f_frsize <= 64 * 1024 * 1024
+with open('/tmp/full', 'xb') as f:
+    os.posix_fallocate(f.fileno(), 0, fs.f_bavail * fs.f_frsize)
+    try:
+        assert Path.home() == Path('/tmp/home')
+        (Path.home() / 'next').write_bytes(b'x')
+    except OSError as exc:
+        assert exc.errno == errno.ENOSPC, exc
+    else:
+        raise AssertionError('scratch was not full')
+    try:
+        p.write_bytes(b'unexpected')
+    except OSError as exc:
+        assert exc.errno == errno.EROFS, exc
+    else:
+        raise AssertionError('checkout became writable')
+PY
+""",
+        )
+        proc = self.repo.run("--protected")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.source.read_text(), "1 0\n")
+
+    def launch_and_wait_for_read(self) -> tuple[subprocess.Popen[str], Path]:
+        proc = subprocess.Popen(
+            self.repo.args(
+                "--protected", "--jobs", "1", "--keep-scratch", "--timeout", "10"
+            ),
+            cwd=self.repo.root,
+            env=self.repo.env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        self.addCleanup(proc.__exit__, None, None, None)
+        self.addCleanup(proc.kill)
+        assert proc.stdout is not None
+        scratch = None
+        for line in proc.stdout:
+            scratch = self.repo.track_scratch(line)
+            if scratch:
+                break
+        assert scratch is not None
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            for log in scratch.glob("*.log"):
+                if "read-ready" in log.read_text():
+                    return proc, log
+            time.sleep(0.01)
+        self.fail("protected child never reached first read")
+
+    def test_peer_edits_cannot_mix_two_versions_after_first_read(self) -> None:
+        self.require_namespaces()
+        write(
+            self.suite,
+            """set -eu
+read -r x _ < scripts/update-skills.sh
+printf 'read-ready\\n'
+read -r -t 10 -u 1 ack
+read -r _ y < scripts/update-skills.sh
+printf 'observed %s %s\\n' "$x" "$y"
+""",
+        )
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                write(self.source, "1 0\n")
+                # Use a duplex log for this fixture only: the second read must
+                # wait for the host edit, regardless of scheduler delays.
+                peer, child = socket.socketpair()
+                with peer, child, peer.makefile("rb") as lines:
+                    peer.settimeout(10)
+                    proc = RUNNER_MODULE["start_protected"](
+                        self.repo.root, "bash tests/update-skills.test.sh", child
+                    )
+                    with proc:
+                        self.assertEqual(lines.readline(), b"read-ready\n")
+                        if replace:
+                            other = self.source.with_suffix(".new")
+                            write(other, "0 1\n")
+                            other.replace(self.source)
+                        else:
+                            write(self.source, "0 1\n")
+                        peer.sendall(b"updated\n")
+                        self.assertEqual(lines.readline(), b"observed 1 0\n")
+                        self.assertEqual(proc.wait(timeout=10), 0)
+                self.assertEqual(self.source.read_text(), "0 1\n")
+
+    def test_interrupt_cancels_queued_suite(self) -> None:
+        self.require_namespaces()
+        self.repo.append_steps("- run: bash tests/papers-no-pycache.test.sh\n")
+        write(self.suite, "printf 'read-ready\\n'; sleep 30 & wait\n")
+        proc, log = self.launch_and_wait_for_read()
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 130, out)
+        self.assertIn("1 queued suite(s) not started", out)
+        self.assertEqual(list(log.parent.glob("*.log")), [log])
+
+    def test_protected_timeout(self) -> None:
+        self.require_namespaces()
+        write(self.suite, "sleep 30 & wait\n")
+        proc = self.repo.run("--protected", "--timeout", "1")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("exit 124", proc.stdout)
+        self.assertIn("process group killed", proc.stdout)
 
 
 class ScratchCleanupGuardTests(unittest.TestCase):
@@ -875,11 +1216,29 @@ class LocalResultRecordTests(unittest.TestCase):
         log = Path(rec["log"]).read_text(encoding="utf-8")
         self.assertIn("=== bash tests/alpha.test.sh (exit 0", log)
         self.assertNotIn("(log unreadable)", log)
-        self.assertFalse(self.repo.track_scratch(proc.stdout).exists())
+        self.assertFalse(self.repo.require_scratch(proc.stdout).exists())
         self.assertEqual(oct(self.record_dir.stat().st_mode & 0o777), "0o700")
         read = self.run_runner("--read", "HEAD")
         self.assertEqual(read.returncode, 0, read.stderr)
         self.assertEqual(json.loads(read.stdout)["sha"], sha)
+
+    def test_protected_subset_cannot_replace_a_draft_record(self) -> None:
+        import json
+
+        sha = self.git("rev-parse", "HEAD")
+        full = self.run_runner("--read", sha)
+        self.assertEqual(full.returncode, 4)
+        subset = self.run_runner("--protected")
+        self.assertEqual(subset.returncode, 3, subset.stdout + subset.stderr)
+        self.assertEqual(self.run_runner("--read", sha).returncode, 4)
+        partial = self.run_runner("--protected", "--read", sha)
+        self.assertEqual(partial.returncode, 0, partial.stderr)
+        self.assertEqual(json.loads(partial.stdout)["outcome"], "partial")
+        self.assertEqual(self.run_runner().returncode, 0)
+        self.assertEqual(self.record(sha)["outcome"], "pass")
+        self.assertEqual(
+            self.run_runner("--protected", "--read", sha).stdout, partial.stdout
+        )
 
     def test_a_failed_record_write_keeps_the_suite_scratch(self) -> None:
         # PR #1808 review: when the record cannot be written, the scratch logs
@@ -891,8 +1250,7 @@ class LocalResultRecordTests(unittest.TestCase):
         root.parent.mkdir(parents=True)
         root.write_text("not a directory\n", encoding="utf-8")
         proc = self.run_runner()
-        scratch = self.repo.track_scratch(proc.stdout)
-        self.assertIsNotNone(scratch, proc.stdout)
+        scratch = self.repo.require_scratch(proc.stdout)
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("2 pass / 0 fail", proc.stdout)
         self.assertNotIn("local result recorded", proc.stdout)
