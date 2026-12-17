@@ -1014,6 +1014,8 @@ test('e2e mock-CDP: an install that never set PRO_GATE_PROVIDER reviews through 
     assert.notEqual(res.code, 0, `a signed-out browser must not pass\nstderr=${res.stderr}`);
     assert.notEqual(res.code, 2, `an unset provider must not be refused\nstderr=${res.stderr}`);
     assert.doesNotMatch(res.stderr, /no longer supported/);
+    assert.match(res.stderr, /Sign into gemini\.google\.com/, `expected the driver's sign-in hint\nstderr=${res.stderr}`);
+    assert.match(res.stderr, /refunding this round; zero Pro quota was spent/, `expected the round refund\nstderr=${res.stderr}`);
     assert.equal(cdp.log.sentPrompts, 0);
     assert.equal(fs.existsSync(outPath), false);
     // The Gemini driver ran: its session record says Send never happened and carries the sign-in hint.
