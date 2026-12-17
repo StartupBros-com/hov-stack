@@ -14,9 +14,9 @@ check() {
   else printf 'not ok - %s (%s)\n' "$1" "${3:-}" >&2; FAILURES=$((FAILURES + 1)); fi
 }
 MARKER=pg-run-memo-shell-1700000000-1
-FOREIGN=https://chatgpt.com/c/foreign
-GENUINE=https://chatgpt.com/c/genuine
-NEWER=https://chatgpt.com/c/newer
+FOREIGN=https://gemini.google.com/app/foreign
+GENUINE=https://gemini.google.com/app/genuine
+NEWER=https://gemini.google.com/app/newer
 
 seed() { # scenario legacy
   export PRO_GATE_HOME="$TDIR/$1"
@@ -211,7 +211,7 @@ check 'actual engine clean-scan rejects an unresolved claim despite stale exit4'
 
 mkdir -p "$(pg_reservation_dir)"
 reservation="$(pg_reservation_dir)/$MARKER"
-printf '1\t%s\t1\t2\tchatgpt-pro\tpro\t1700000000\tgenerating\n' "$TDIR/review.md" > "$reservation"
+printf '1\t%s\t1\t2\tgemini-pro\tpro\t1700000000\tgenerating\n' "$TDIR/review.md" > "$reservation"
 before="$(cat "$reservation")"
 export PRO_GATE_RECONCILE_INTERVAL=0 PRO_GATE_RESERVATION_TTL=1
 # A reached terminal transition would be a defect; record it instead of altering unrelated state.

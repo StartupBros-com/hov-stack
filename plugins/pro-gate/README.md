@@ -3,7 +3,7 @@
 [![CI](https://github.com/StartupBros-com/hov-stack/actions/workflows/plugins-ci.yml/badge.svg)](https://github.com/StartupBros-com/hov-stack/actions/workflows/plugins-ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-ChatGPT's strongest reasoning tier, the web-only Pro model, as an automated final review
+Gemini Ultra's web chat pool (Gemini 4 Carbon, High thinking) as an automated final review
 gate on your pull requests.
 
 ```bash
@@ -22,16 +22,14 @@ PRO_GATE_EXPECTED_VERSION="$VERSION" ~/.pro-review-daemon/pro-gate-doctor.sh
 
 ## TL;DR
 
-**The problem**: the deepest ChatGPT reasoning model, the Pro tier, exists only in the
-chatgpt.com web UI. There is no API. It also draws on a usage pool separate from every coding agent
-you run, so that capacity reviews nothing while you pay for it, and pasting diffs into a
-browser by hand doesn't scale.
+**The problem**: Google AI Ultra's Gemini web chat (Gemini 4 Carbon at High thinking) has its own
+5-hour and weekly usage pool on gemini.google.com, separate from every coding agent you run, so
+that capacity reviews nothing while you pay for it, and pasting diffs into a browser by hand
+doesn't scale.
 
-**The solution**: `pro-gate` drives a logged-in frontier web chat session headlessly — either
-ChatGPT Pro (via [`steipete/oracle`](https://github.com/steipete/oracle), default) or Gemini
-Ultra (`PRO_GATE_PROVIDER=gemini`, via the built-in direct CDP driver `bin/gemini-cdp.mjs`,
-targeting `Gemini 4 Carbon` at `High` thinking) — sends it your PR as the last review
-tier after your cheaper tiers have run, parses its P0–P3 findings, routes confirmed problems
+**The solution**: `pro-gate` drives a logged-in Gemini web chat session headlessly, through the
+built-in direct CDP driver `bin/gemini-cdp.mjs` (`Gemini 4 Carbon` at `High` thinking), sends it
+your PR as the last review tier after your cheaper tiers have run, parses its P0–P3 findings, routes confirmed problems
 to the best available fixer, and posts the review on the PR. The gate stops before merge; after
 local verification and adversarial review are green, the surrounding agent may arm guarded squash
 auto-merge, with required hosted CI on the exact head remaining the final authority.
@@ -40,9 +38,9 @@ auto-merge, with required hosted CI on the exact head remaining the final author
 
 | Feature                 | What it does                                                                                                                                                                                                                                                                                                          |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Frontier-model reviewer | The web-only Pro reasoning tier, which no API exposes, reviews every gated PR                                                                                                                                                                                                                                         |
+| Frontier-model reviewer | Gemini 4 Carbon at High thinking, driven through the gemini.google.com web chat, reviews every gated PR                                                                                                                                                                                                                                       |
 | Separate usage pool     | Reviews never touch Claude Code or Codex limits; daemon fixer runs carry a hard `--max-budget-usd` cap (default $5/PR)                                                                                                                                                                                                |
-| Spend protection        | Deferrals, oversized refusals, and round caps exit without spending a Pro slot; an interrupted run leaves a harvestable reservation instead of a wasted slot                                                                                                                                                          |
+| Spend protection        | Deferrals, oversized refusals, and round caps exit without spending a review slot; an interrupted run leaves a harvestable reservation instead of a wasted slot                                                                                                                                                          |
 | Crash recovery          | `--status` rediscovers any run from a bare PR number; `--harvest` collects a review the model was still writing when your session died                                                                                                                                                                                |
 | Verified provenance     | Every run embeds a nonce the model echoes back on its verdict line; a capture that doesn't match the run is rejected, never silently accepted                                                                                                                                                                         |
 | Round controls          | Numeric grants are advisory by default: 2 rounds per change per rolling 24 h, +1 per shrinking re-review, up to 8; explicit settings enforce those limits. A separate churn stop covers positive P0/P1 counts that fail to shrink for two consecutive re-reviews; clean and P2/P3-only rounds do not accumulate churn |
@@ -92,10 +90,10 @@ gh pr edit 1292 --add-label pro-review
         │  pro-gate (final tier)                        │
         │  1. assemble: gh pr diff + files + PR url     │
         │  2. usage + session + concurrency guardrails  │
-        │  3. Pro review via oracle (nonce-bound run)   │  ← the web-only model
+        │  3. Gemini review (nonce-bound run)           │  ← the web chat pool
         │  4. capture / salvage / harvest the verdict   │  ← survives crashes + timeouts
         │  5. validate + durably save the verdict        │
-        │  6. name/archive the marker-owned chat         │  ← only after durable success
+        │  6. close the marker-owned tab                 │  ← only after durable success
         │  7. fix confirmed P0/P1 → push                 │  ← CE → codex → Claude Code
         │  8. post the review as a PR comment            │
         │     …stop before merge; surrounding gate may  │
@@ -109,11 +107,11 @@ Two surfaces, one engine:
 - **Set-and-forget**: a daemon watches for PRs labeled `pro-review` and runs the pipeline unattended.
 
 Expect real wall time: p50 ≈ 23 min, p90 ≈ 47 min per review (measured over 723 runs,
-July 2026). The Pro model spends that long reasoning; the engine is built around it.
+July 2026, on the ChatGPT-era provider). The model spends that long reasoning; the engine is built around it.
 
 ## Design philosophy
 
-- **Protect the spend.** A Pro slot is scarce: every exit either produced a review, spent
+- **Protect the spend.** A review slot is scarce: every exit either produced a review, spent
   nothing, or left a recoverable reservation. A run that dies mid-generation keeps its
   conversation reachable for 6 h so `--harvest` can collect it. If immutable proof later shows
   that review targets an old head or merged/closed PR, it remains charged and optionally
@@ -138,7 +136,7 @@ July 2026). The Pro model spends that long reasoning; the engine is built around
 
 ## Typed review-decision contract
 
-The interactive skill and Oracle relay dispatch the runtime's closed `review-decision/v1` contract,
+The interactive skill and relay agent dispatch the runtime's closed `review-decision/v1` contract,
 not independently inferred verdicts, phases, exit codes, recoverability, or round state. The
 contract binds normalized facts and results to one of eight actions: collect an existing result,
 recover existing work, run a granted review, fix findings, prepare matching evidence, stop, hand
@@ -149,7 +147,7 @@ authorizes a runtime effect. Missing, malformed, unknown, stale, or version/corp
 decisions stop and show the exact matching runtime update path rather than starting a fresh review.
 Raw review and repository text are untrusted adapter input and are never used as action policy.
 
-This changes neither review provenance nor merge authority: the runtime remains the Oracle
+This changes neither review provenance nor merge authority: the runtime remains the review
 transport and the gate stops before merge. A surrounding agent may arm guarded auto-merge only
 after its own verification/review gates pass; exact-head required CI remains the final authority.
 
@@ -311,8 +309,9 @@ or merge authorization. Version-matched release and private-consumer migration r
 
 ## Requirements
 
-- A **ChatGPT Pro** account, signed into a browser the tool can drive
-- [`oracle`](https://github.com/steipete/oracle): `pnpm add -g @steipete/oracle`
+- A **Google AI Ultra** account, signed into the review Chrome (`login-view.sh`, below). Reviews
+  run on gemini.google.com with Gemini 4 Carbon at High thinking
+- Node 24 for the bundled CDP driver (`bin/gemini-cdp.mjs`); there is no separate review CLI to install
 - A coding agent to apply fixes: Claude Code (always works); Codex CLI / Compound
   Engineering used automatically if present
 - `gh` (authenticated), `git`, `jq`, and `flock` or `perl` (stock macOS ships `perl`, not `flock`)
@@ -348,15 +347,14 @@ exact installer command.
 
 ### 3. Browser session
 
-**macOS (oracle native).** Oracle reuses your signed-in Chrome (Keychain cookie sync); no
-Xvfb, no background service for interactive use. Open Chrome, sign into `chatgpt.com`,
-confirm your Pro model is selectable, then run the doctor and `/pro-gate <pr>`. The default
-bundle-only delivery does not request the GitHub connector; enable it only for the explicit
-connector-enabled opt-in below.
+**macOS.** Start a Chrome with CDP enabled (`--remote-debugging-port=9222`, see
+[Using the Gemini web pool](#using-the-gemini-web-pool)), sign into the Google AI Ultra account in
+it, then run the doctor and `/pro-gate <pr>`. Reviews attach the diff as a bundle (the default
+`bundle-only` policy).
 
 **WSL2 / Linux (headless Chrome under Xvfb).** Run
-`~/.pro-review-daemon/login-view.sh`, open `http://localhost:6080/vnc.html`, sign into
-ChatGPT Pro once, then run the doctor and `/pro-gate <pr>`.
+`~/.pro-review-daemon/login-view.sh`, open `http://localhost:6080/vnc.html`, sign into the Google
+AI Ultra account once, then run the doctor and `/pro-gate <pr>`.
 
 ### Staying current (opt-in auto-update)
 
@@ -405,7 +403,7 @@ touch ~/.pro-review-daemon/PAUSE        # pause the daemon; logs in ~/.pro-revie
 
 ### Engine commands
 
-`oracle-review.sh` is the single source of truth for "how we call oracle for a review":
+`oracle-review.sh` is the single source of truth for "how we run a review":
 the skill, the relay agent, and the daemon all go through it.
 
 ```bash
@@ -459,7 +457,7 @@ replacement review. Do not rewrite those immutable records to bypass the stop. C
 must adopt the preparation command and both proof paths before upgrading; a raw patch alone now
 returns `prepare-matching-review-evidence` rather than claiming a proven PR relation.
 
-`--brief` replaces the built-in reviewer persona with a task body you supply, so a Pro slot can be
+`--brief` replaces the built-in reviewer persona with a task body you supply, so a review slot can be
 spent on an analysis the engine does not otherwise ship — an architecture critique, a migration-risk
 read, a security-only deep dive. It requires `--diff` and is **refused together with `--pr`**: round
 budget, the per-change guard, supersession and recovery are all keyed on change identity, so a brief
@@ -516,7 +514,7 @@ transition only after immutable identity and charge agree. For pre-v0.31 empty s
 immutable binding and canonical run metadata are revalidated under the reservation lock before the
 proven charge is filled; marker mint time is not charge evidence. Other missing or mismatched proof
 remains fail-closed.
-When ChatGPT's "Too many requests" modal covers the conversation, the probe reports it as
+When a "Too many requests" modal covers the conversation, the probe reports it as
 `throttled` rather than generating: the reservation keeps its miss count, the account cooldown
 engages, reservation probes pause until it clears, and `--harvest` defers with exit 8 instead of
 waiting out its window. A typed query during that cooldown returns `stop-without-new-review` /
@@ -525,9 +523,9 @@ this run's own is charged once per conversation-and-text fingerprint per seven d
 (`PRO_GATE_THROTTLE_SEEN_TTL`, records under `throttle.cooldown.seen.d/`), so a stale notice
 left on an abandoned tab cannot re-arm the cooldown on every attempt; a modal over the run's
 own conversation always re-arms it.
-When Oracle's own session record proves a fresh review's Send was never dispatched (an attachment
+When the driver's own session record proves a fresh review's Send was never dispatched (an attachment
 that never registered, for example), the required durable terminal disposition records the
-attempt-time evidence relation, input mode, `PRO_GATE_BROWSER_ATTACHMENTS` and Oracle build before
+attempt-time evidence relation, input mode, `PRO_GATE_BROWSER_ATTACHMENTS` and driver build before
 refunding the round. It retains either a valid condition/count or an explicit unavailable state,
 even if the optional legacy delivery sidecar cannot be written. If the disposition cannot be
 published, charge and recovery ownership remain; interrupted cleanup can resume from the durable
@@ -537,19 +535,20 @@ history, and an intervening sent attempt (including one later superseded) breaks
 streak. Unknown-send attempts remain charged. These records prove no send, never delivery success.
 
 After two failed deliveries in a row under one known condition (proven no-sends, or since v0.60.0
-sends that produced no ChatGPT conversation), the typed query returns
+sends that produced no conversation), the typed query returns
 `stop-without-new-review` / `delivery-failed-unchanged`. Unreadable history or an unknown current
 build instead produces `delivery-state-unavailable`, with `facts.delivery.failed_unchanged: null`.
-A proven change in relation, input, attachment policy, or a previously known Oracle build can
+A proven change in relation, input, attachment policy, or a previously known driver build can
 permit a new grant, subject to the other guards. Learning a formerly unknown build alone is not
 proof of change. An operator's `PRO_GATE_FORCE_ROUND=1` can bypass the known repeated-failure
-count; it cannot bypass unavailable evidence. A Cloudflare challenge records a separate
-`not-applicable` delivery snapshot and remains governed by account cooldown.
+count; it cannot bypass unavailable evidence. A Gemini usage limit hit before the prompt was
+sent records a separate `not-applicable` delivery snapshot and remains governed by account
+cooldown.
 
 Existing v1 delivery sidecars and `PRO_GATE_DELIVERY_CONDITION_DIR` remain supported. A v1
 disposition with no sidecar is explicitly `legacy-untracked`, with a null count, and retains the
 legacy admission behavior. In v0.58 and earlier, a failed or missing sidecar write is
-indistinguishable from truly old untracked history or a Cloudflare refund. That absence cannot be
+indistinguishable from truly old untracked history or a (ChatGPT-era) Cloudflare refund. That absence cannot be
 reconstructed as proof of changed conditions; new no-send dispositions retain the uncertainty.
 Missing or malformed binding/GitHub proof leaves the review generating. Its plain states
 are **Review ready**, **Checking for completed review**, **Still working**, **Review superseded**,
@@ -599,12 +598,12 @@ invalid record.
 | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------- |
 | 0    | Review ready (P0–P3 findings + `VERDICT:` line)                                                                                                                                                                                      | yes         |
 | 2    | Bad usage                                                                                                                                                                                                                            | no          |
-| 3    | Oracle/browser/CDP failure; run state kept                                                                                                                                                                                           | no          |
+| 3    | Browser/CDP failure; run state kept                                                                                                                                                                                                    | no          |
 | 4    | Repo not found                                                                                                                                                                                                                       | no          |
 | 5    | Diff fetch failed                                                                                                                                                                                                                    | no          |
 | 6    | No usable current review. Check `detail`/`attempt`: recoverable work must be harvested; `not-submitted` was refunded; `submitted-terminal`, `recovery-exhausted`, or `superseded` remains charged but permits a fresh typed decision | maybe       |
 | 7    | A wait for exclusive access expired: another run holds this change, every account slot is busy, or the reservation handoff guard could not be acquired. stderr names which, and no review is submitted in any of the three           | no          |
-| 8    | Deferred: box unfit, low memory, or throttle cooldown (including ChatGPT's rate-limit modal over a live conversation); retry later                                                                                                   | no          |
+| 8    | Deferred: box unfit, low memory, or throttle cooldown (including a rate-limit modal over a live conversation); retry later                                                                                                   | no          |
 | 9    | In-progress: the model was still generating and the tab stays open. `--harvest` by marker; never submit a new review for it                                                                                                          | yes         |
 | 11   | Oversized diff, past `PRO_GATE_DIFF_HARD_MAX` (default 25,000 lines): scope the payload                                                                                                                                              | no          |
 | 12   | An explicitly enabled round policy denied this change. Default unset configuration is advisory; inspect `--status` for policy source                                                                                                 | no          |
@@ -616,15 +615,18 @@ All tunables live in [`.env.example`](.env.example) with inline docs; the engine
 
 ### Input delivery policy
 
-`PRO_GATE_INPUT_POLICY=bundle-only` is the safe default: omitted `--input` attaches the reviewed
-diff as a bundle and Pro-Gate does not request connector delivery. To enable connector delivery,
+`PRO_GATE_INPUT_POLICY=bundle-only` is the safe default and the one to use: omitted `--input`
+attaches the reviewed diff as a bundle and Pro-Gate does not request connector delivery. The
+connector directive was written for the retired ChatGPT provider, and whether Gemini acts on it
+is untested, so `connector-enabled` has no tested use today (it stays accepted, pending a later
+decision). To enable connector delivery,
 make the one-time, explicit opt-in `PRO_GATE_INPUT_POLICY=connector-enabled`; omitted input then
 uses `both`, while explicit `bundle`, `both`, and `connector` remain available. Any other nonempty
 policy value is rejected before review setup. The daemon's `PRO_REVIEW_INPUT` is empty by default so
 it inherits this policy; set it only for an explicit daemon-wide mode.
 
 Bundle-only prevents Pro-Gate from requesting connector delivery but cannot attest to or revoke
-external ChatGPT browser connector grants. Known connector-bound browser or project permissions
+external browser connector grants. Known connector-bound browser or project permissions
 remain an operator trust boundary.
 
 Connector delivery can drive fix rounds but never attests an allow. Merge eligibility binds the
@@ -647,7 +649,7 @@ an endless collect. Use `bundle` or `both` for the final round.
 | `PRO_GATE_ROUNDS_CONTINUE`          | _(unset)_                         | Set `1` for the configured invocation to bypass churn while preserving enforced numeric limits, including exhausted and zero budgets. Stateless: there is no durable one-use counter. Cooldown, provenance and ownership still apply     |
 | `PRO_GATE_MAX_DIFF_LINES`           | `6000`                            | Above this a run proceeds but usually lands in-progress → harvest                                                                                                                                                                        |
 | `PRO_GATE_DIFF_HARD_MAX`            | `25000`                           | Above this the engine refuses (exit 11, no spend)                                                                                                                                                                                        |
-| `PRO_GATE_MAX_CONCURRENCY`          | `1`                               | Ceiling for parallel Pro chats; a ramp governor earns up to it on clean streaks                                                                                                                                                          |
+| `PRO_GATE_MAX_CONCURRENCY`          | `1`                               | Ceiling for parallel review chats; a ramp governor earns up to it on clean streaks                                                                                                                                                          |
 | `PRO_GATE_RESERVATION_TTL`          | `21600`                           | Minimum age before confirmed exact-marker misses may exhaust recovery; elapsed time alone never removes the reservation or its charge                                                                                                     |
 | `PRO_GATE_GENERATION_CEILING`       | `10800`                           | Seconds after its charge that a still-`generating` reservation stops counting against review capacity; it stays harvestable and keeps its charge (`0` = never stop counting)                                                            |
 | `PRO_GATE_BROWSER_MEM_PRESSURE_PCT` | `85`                              | Percent of the browser cgroup's effective limit (the smaller finite of `memory.high` and `memory.max`; `max` means unlimited) at which two consecutive samples arm the pressure sentinel and the health gate defers a slot with no spend |
@@ -655,32 +657,32 @@ an endless collect. Use `bundle` or `both` for the final round.
 | `PRO_GATE_BROWSER_MEM_PRESSURE_TTL` | `60`                              | Seconds a pressure sentinel stays fresh; a stale or absent sentinel never defers a slot                                                                                                                                                  |
 | `PRO_GATE_CGROUP_PATH`              | _(read from `/proc/self/cgroup`)_ | Browser cgroup directory to sample; absent, unreadable or unlimited (`max`) files mean no pressure, never a refusal                                                                                                                      |
 | `PRO_GATE_TIMEOUT`                  | `60m`                             | Default `--timeout` for a fresh review, sized to the ledger's p90 review time; an explicit `--timeout` wins                                                                                                                              |
-| `PRO_GATE_ORACLE_VERSION_TIMEOUT`   | `20`                              | Seconds for each of the two `oracle --version` reads that identify the Oracle build (whole seconds, 1-3600; anything else is `20`). An unread build stops the next fresh review as `delivery-state-unavailable`                          |
+| `PRO_GATE_ORACLE_VERSION_TIMEOUT`   | `20`                              | Seconds for each of the two `--version` reads that identify the review driver build (whole seconds, 1-3600; anything else is `20`). An unread build stops the next fresh review as `delivery-state-unavailable` |
 | `PRO_GATE_LOCK_WAIT`                | `3900`                            | How long a queued review waits for an account capacity slot before giving up                                                                                                                                                             |
 | `PRO_GATE_CHANGE_LOCK_WAIT`         | _(derived)_                       | Wait for the same-change guard; defaults to the holder's whole guarded lifetime (`15710` at stock settings)                                                                                                                              |
 | `PRO_GATE_HARVEST_TIMEOUT`          | `45m`                             | Default `--timeout` for `--harvest`/`--recover` and the value harvest hints print; one pass now usually collects                                                                                                                         |
 | `PRO_GATE_REQUIRE_NONCE`            | `1`                               | Reject any capture that doesn't echo this run's nonce (`0` restores path-overlap matching)                                                                                                                                               |
-| `PRO_GATE_MODEL_STRATEGY`           | `current`                         | Review with whatever Pro model the account has selected; the run reports the one it used                                                                                                                                                 |
-| `PRO_GATE_CHAT_RENAME`              | `1` remote / prompt-only native   | Apply and verify the exact canonical PR/round title through ChatGPT's rendered UI                                                                                                                                                        |
-| `PRO_GATE_CHAT_ARCHIVE`             | `1`                               | Archive through ChatGPT's rendered UI only after marker-addressed durable exit-0 success                                                                                                                                                 |
+| `PRO_GATE_CHAT_RENAME`              | `1`                               | Accepted for compatibility. Rename was a ChatGPT sidebar action: the organizer reports `rename=skipped` and still closes the tab |
+| `PRO_GATE_CHAT_ARCHIVE`             | `1`                               | Accepted for compatibility. Archive was a ChatGPT sidebar action: the organizer reports `archive=skipped` and still closes the tab |
 | `PRO_GATE_KEEP_TABS`                | `0`                               | Exact value `1` permits rename but suppresses both server archive and local tab close                                                                                                                                                    |
-| `PRO_GATE_BROWSER_ARCHIVE`          | `never`                           | Passed unchanged to Oracle; `auto`/`always` can archive before pro-gate validates durable recovery state                                                                                                                                 |
-| `PRO_GATE_BROWSER_ATTACHMENTS`      | `auto`                            | Oracle file-delivery policy: `auto` uses Oracle's inline/upload selection, `never` keeps supported text files inline, and `always` uploads. Empty/unset uses `auto`; review input policy is unchanged.                                   |
-| `PRO_GATE_PROVIDER`                 | `chatgpt`                         | Web-pool provider: `chatgpt` (default, via `@steipete/oracle`) or `gemini` (direct CDP driver `gemini-cdp.mjs` against `gemini.google.com`, harvesting Google AI Ultra's separate web chat pool without marginal API spend)              |
-| `PRO_GATE_GEMINI_MODEL`             | `gemini-4-carbon`                 | Gemini web model when `PRO_GATE_PROVIDER=gemini` (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, or `auto`)                                                                                                                    |
+| `PRO_GATE_BROWSER_ARCHIVE`          | `never`                           | Passed unchanged to the driver, which accepts it and does nothing with it (archive was a ChatGPT action); kept for compatibility |
+| `PRO_GATE_BROWSER_ATTACHMENTS`      | `auto`                            | File-delivery policy: `auto` uses the driver's inline/upload selection, `never` keeps supported text files inline, and `always` uploads. Empty/unset uses `auto`; review input policy is unchanged. |
+| `PRO_GATE_PROVIDER`                 | _(unset = `gemini`)_ | Review provider: unset or `gemini` (the only one, via `gemini-cdp.mjs` against `gemini.google.com`). Any other value is refused with a message naming #1490: the engine exits 2, the doctor fails, and the daemon idles until fixed |
+| `PRO_GATE_GEMINI_MODEL`             | `gemini-4-carbon`                 | Gemini web model (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, or `auto`)                                                                                                                    |
 | `PRO_GATE_GEMINI_THINKING`          | `high`                            | Gemini thinking level (`low`, `medium`, `high`); explicitly re-selected and verified fail-closed on every new chat because Gemini resets thinking to `Low` on fresh tabs                                                                 |
 | `PRO_GATE_GEMINI_AUTHUSER`          | _(empty / `/app`)_                | Optional Google multi-account slot `N` (routes to `/u/N/app` and `/u/N/usage`)                                                                                                                                                           |
 | `PRO_GATE_GEMINI_TEMP_CHAT`         | `0`                               | Set `1` to enable Gemini Temporary Chat (keeps sidebar clean; note temporary chats have no persistent `/app/<id>` URL for `--harvest`)                                                                                                   |
 | `PRO_GATE_GEMINI_USAGE_CHECK`       | `1`                               | Pre-flight check of `/u/<authuser>/usage` before submitting; exits deferred (rc `8`, zero spend) and arms cooldown if 5-hour or weekly usage is already `100%`                                                                           |
 
-### Using the Gemini web pool (`PRO_GATE_PROVIDER=gemini`)
+### Using the Gemini web pool
 
-If your ChatGPT Pro web pool is unified with Codex limits—or you want to harvest Google AI Ultra's
-separate `gemini.google.com` 5-hour/weekly web chat pool with zero marginal API spend—set in
-`~/.pro-review-daemon/.env`:
+pro-gate harvests Google AI Ultra's `gemini.google.com` 5-hour/weekly web chat pool with zero
+marginal API spend. ChatGPT Pro's allowance is now shared between ChatGPT and Codex (OpenAI help
+article 20001625), so ChatGPT no longer gives a separate pool; the ChatGPT provider and the
+`@steipete/oracle` package were retired in 0.68.0 (#1490). The defaults need no settings; to pin
+them or pick an account slot, set in `~/.pro-review-daemon/.env`:
 
 ```bash
-PRO_GATE_PROVIDER=gemini
 PRO_GATE_GEMINI_MODEL=gemini-4-carbon
 PRO_GATE_GEMINI_THINKING=high
 # Set only if your Google AI Ultra account is a non-default Chrome slot (/u/1, /u/2, ...):
@@ -692,8 +694,8 @@ PRO_GATE_GEMINI_THINKING=high
   `gemini.google.com`, and verify `4 Carbon` + `Thinking level → High`. If an older Google account
   already occupies `/u/0` and `/app` loops back signed out, open `/u/1/app` and set
   `PRO_GATE_GEMINI_AUTHUSER=1`.
-- **macOS:** `PRO_GATE_PROVIDER=gemini` uses CDP directly (`remote-chrome` mode by default) instead
-  of Oracle's native launcher, so start a signed-in Chrome instance with CDP enabled:
+- **macOS:** the driver attaches to a Chrome over CDP (`remote-chrome` mode), so start a signed-in
+  Chrome instance with CDP enabled:
   ```bash
   open -a "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.oracle/browser-profile"
   ```
@@ -705,10 +707,12 @@ PRO_GATE_GEMINI_THINKING=high
 
 ### Conversation lifecycle
 
-The remote-browser organizer never calls a ChatGPT backend API. It first proves the open or
-remembered conversation carries this run's marker and not another run's completed answer, then
-uses the visible menu, title input, save, and archive controls. UI drift is best-effort and cannot
-change the review result.
+The remote-browser organizer never calls a backend API. It first proves the open or remembered
+conversation carries this run's marker and not another run's completed answer, then closes the
+tab. Rename and archive were ChatGPT sidebar actions and are skipped under Gemini: the organizer
+reports `rename=skipped archive=skipped`, and `PRO_GATE_CHAT_RENAME` / `PRO_GATE_CHAT_ARCHIVE`
+are accepted but change nothing. In the table below, read the rename and archive columns as `skipped` under Gemini; the local tab close still follows the rows.
+UI drift is best-effort and cannot change the review result.
 
 | Remote outcome/configuration                                 |                 Exact rename | Server archive | Local tab close |
 | ------------------------------------------------------------ | ---------------------------: | -------------: | --------------: |
@@ -721,7 +725,7 @@ change the review result.
 
 Invalid values for the two new boolean controls warn and disable only that mutation. The older
 `PRO_GATE_KEEP_TABS` and `PRO_GATE_BROWSER_ARCHIVE` surfaces keep their exact historical
-semantics. Native mode keeps the prompt's title hint and does not run remote-CDP organization.
+semantics.
 
 ## Repo map
 
@@ -730,10 +734,8 @@ semantics. Native mode keeps the prompt's title hint and does not run remote-CDP
 | `bin/oracle-review.sh`              | **The engine**: assembles context, runs the review, captures/salvages/harvests the verdict                          |
 | `bin/gemini-cdp.mjs`                | Zero-dependency Node 24 direct CDP driver for `gemini.google.com` (`PRO_GATE_PROVIDER=gemini`)                      |
 | `bin/cdp-salvage.mjs`               | Marker-owned CDP salvage and conversation organizer: recover, exact-rename, archive, and local cleanup decisions    |
-| `bin/cdp-organizer-expressions.mjs` | Auditable ChatGPT UI expressions for exact rename and archive; no backend API calls                                 |
+| `bin/cdp-organizer-expressions.mjs` | Auditable page expressions for the conversation organizer; no backend API calls                                     |
 | `bin/cdp-test-timing.mjs`           | Test-only timing override parsers that cdp-salvage.mjs imports; production keeps its own defaults                   |
-| `bin/oracle-bump-gate.sh`           | Holds all review slots and runs the hand-started Oracle bump gate                                                   |
-| `bin/oracle-upload-trial.mjs`       | Static no-Send audit, attachment trial, summary and predeclared verdict                                             |
 | `bin/pro-gate-doctor.sh`            | One-command setup verification (deps, versions, browser, consent)                                                   |
 | `bin/pro-gate-stats.sh`             | Ledger stats: clean rate, exits, per-PR history                                                                     |
 | `bin/pro-gate-autoupdate.sh`        | The opt-in hourly skew-follower                                                                                     |
@@ -744,70 +746,18 @@ semantics. Native mode keeps the prompt's title hint and does not run remote-CDP
 | `daemon/run-oracle-chrome.sh`       | WSL/Linux durable Xvfb Chrome (CDP)                                                                                 |
 | `install.sh`                        | Cross-platform installer (see flags in [Installation](#installation))                                               |
 
-## Hand-started Oracle bumps: predeclared decision rule
-
-In hov-stack, `scripts/oracle-update.sh` reports by default (`DRY_RUN=1`). Start a bump
-with `DRY_RUN=0 scripts/oracle-update.sh`; there is no timer. The candidate must be a newer
-stable release at least three days old. The gate holds every configured review slot through
-testing and promotion, with a budget capped at `PRO_GATE_LOCK_WAIT - 300` seconds. The
-trials stop 720 seconds before the budget ends so promotion has time; when too little
-budget is left the bump defers.
-
-A trial counts when it reached upload start with no review overlap: neither Oracle
-(`oracle-cli.js`) nor the salvage helper (`cdp-salvage.mjs`) running before or after it. A
-review waiting for a slot the bump holds runs neither, so it is not overlap. Pre-upload errors,
-harness errors and overlaps are inconclusive and do not count. Up to three are replaced;
-more than three make the run inconclusive and defer the bump. A drop, any other error after
-upload start, a double upload, a chip gone (or not confirmed) by cleanup, or a chip without
-the network signal counts as a failure.
-The signal is a 2xx file create, blob PUT and finalize before cleanup.
-
-| Result                                                                                                         | Verdict                       |
-| -------------------------------------------------------------------------------------------------------------- | ----------------------------- |
-| Candidate has at most 2 failures in 20 counted trials                                                          | Pass                          |
-| Candidate reaches 3 failures and the control passes 20 trials                                                  | Reject and hold the candidate |
-| Candidate reaches 3 failures and the control also fails                                                        | Defer without a hold          |
-| Candidate or control is inconclusive, including insufficient deadline                                          | Defer without a hold          |
-| Import failure, unacknowledged new audit lines, send block, tripwire, blocked/login or own-tab cleanup failure | Broken; exit 1                |
-
-The candidate and control stop as soon as they reach three failures. The preventive block
-arms on the trial's own CDP client before navigation and blocks conversation submission.
-The static audit reads every JavaScript file under the candidate's `dist` for click, key,
-dispatched-event and submit lines, and its `package.json` for dependency names, install
-scripts and `bin` entries. Pre-submit steps click legitimately (the chat-mode toggle, the
-model menu, removing an attachment), so only items that are new since the live build
-count: they stop the gate as broken until `PRO_GATE_BUMP_AUDIT_ACK` carries the digest
-the gate prints, which covers exactly that set for that candidate and live version. Lines
-are compared by their text, so a known line moved to another file stays known. The audit
-does not read dependency code, and neither control proves what future Oracle code does
-on a path the trial never runs. The served model is not checked, and a
-5–10% upload regression is below what 20 trials can detect. The live path is proven only by
-hermetic tests until the first hand-started bump is observed; issue #781 stays open for that
-run. Remove the live trial after ten consecutive bumps without a catch (candidate fails,
-control passes), or remove this lane if Oracle ships its own self-test.
-
-A successful bump records the versions, verification date and gate counts in
-`${XDG_STATE_HOME:-$HOME/.local/state}/oracle-update/verified-version.json`. The doctor
-compares it with the installed version. `DRY_RUN=0 scripts/oracle-update.sh --rollback`
-reinstalls the recorded previous version under the same review hold and holds the version
-it replaced. Its record says the version came from a rollback, and the doctor warns that
-the gate did not trial it. A rollback never reinstalls a held version. Ctrl-C, or TERM or HUP
-to the updater itself, reaches the held run, and the updater waits for its outcome. An
-interrupt during promotion holds the candidate and tries to reinstall the previous version. Rejections hold
-only that candidate; a successful newer bump clears the hold.
-
 ## Safety and scale
 
-- **Concurrency**: oracle has no cross-process limit, so the engine holds a kernel file lock
+- **Concurrency**: the driver has no cross-process limit, so the engine holds a kernel file lock
   (`flock(2)`, taken with `flock`, or `perl` where `flock` is absent):
-  concurrent calls queue one-at-a-time against the single ChatGPT account by default. An
+  concurrent calls queue one-at-a-time against the single Google account by default. An
   adaptive ramp can earn limited parallelism on clean streaks; true parallelism needs more
-  ChatGPT accounts (one Chrome profile each).
+  Google accounts (one Chrome profile each).
 - **False positives**: every finding must cite `file:line`; an explicit "do not flag" list
   suppresses style/CI-enforced/generated/pre-existing/speculative noise.
 - **Convergence**: identical code plus identical evidence never runs again. Round count,
   open-P0/P1 trajectory, churn, and elapsed time remain visible advice, but default unset
-  configuration does not ration unobservable ChatGPT subscription capacity. Operators who need
+  configuration does not ration unobservable subscription capacity. Operators who need
   hard automation containment can explicitly enable the trajectory governor, flat cap, or lockdown.
   Independent of that policy mode, a change whose open-P0/P1 trajectory has not shrunk for 2
   consecutive re-reviews gets a typed `stop-without-new-review` / `rounds-not-converging` decision
@@ -847,10 +797,10 @@ work must be collected; `not-submitted` was positively proven and refunded; `sub
 or `recovery-exhausted` retains its charge but no longer owns recovery; `superseded` retains its
 charge and optional audit harvest but owns neither capacity nor the current head. Those settled states
 let changed/current evidence receive a fresh typed decision. Unknown post-click fate stays recoverable,
-with one exception: when Oracle's own exact-session record shows the send never reached a ChatGPT
+with one exception: when the driver's own exact-session record shows the send never reached a
 conversation and left the composer empty, and the final scan finds none, the attempt settles as `recovery-exhausted` (proof
 `no-conversation-after-send`, ledger reason `no-conversation`). Since v0.60.0 it counts as a failed delivery and its round is
-refunded, so two in a row under unchanged conditions stop typed with `delivery-failed-unchanged`; when its Oracle build or
+refunded, so two in a row under unchanged conditions stop typed with `delivery-failed-unchanged`; when its driver build or
 evidence relation is unknown it keeps its charge instead.
 Each unresolved reservation also carries `classification` (what the latest collection pass concluded:
 `owned-incomplete`, `inconclusive`, `browser-down`, `absent`, `cross-bound`, `throttle`, `terminal`,
@@ -874,12 +824,11 @@ one-invocation override remains `PRO_GATE_FORCE_ROUND=1`; committed fixes stay o
 ## Limitations
 
 - **One account, one review at a time** by default: runs queue behind a lock, and a busy
-  gate is latency-bound by the Pro model itself (p50 ≈ 23 min, p90 ≈ 47 min).
-- **Coupled to the ChatGPT web UI.** UI changes have broken capture before; the salvage,
+  gate is latency-bound by the model itself (p50 ≈ 23 min, p90 ≈ 47 min, measured on the ChatGPT-era provider).
+- **Coupled to the Gemini web UI.** UI changes have broken capture before; the salvage,
   harvest, and nonce layers exist to recover from exactly that, but a redesign can still
   require an engine update.
-- **The macOS native path is designed but not yet validated on real hardware.** WSL2/Linux
-  is where all production use has run.
+- **macOS is unvalidated on real hardware.** WSL2/Linux is where all production use has run.
 - **Auto-merge is surrounding-workflow authority, not a pro-gate effect.** Agents may arm guarded
   squash auto-merge after local verification and adversarial review are green; unresolved blocking
   findings or missing exact-head required CI prevent arming.
@@ -888,7 +837,7 @@ one-invocation override remains `PRO_GATE_FORCE_ROUND=1`; committed fixes stay o
 
 ### Does it consume my Claude Code or Codex budget?
 
-No. Reviews spend ChatGPT Pro capacity, a separate pool. The daemon's headless fixer runs
+No. Reviews spend Google AI Ultra's Gemini web chat capacity, a separate pool. The daemon's headless fixer runs
 bill API credits, capped by `PRO_REVIEW_MAX_BUDGET_USD` (default $5/PR).
 
 ### My session died mid-review. Is the slot wasted?
@@ -898,9 +847,9 @@ harvesting collects the finished review without spending anything new. Reservati
 
 ### Which model does the reviewing?
 
-Whatever Pro model your account has selected (`PRO_GATE_MODEL_STRATEGY=current`); every run
-reports the model it actually used, and a weak-model guard refuses mini/nano/instant
-resolutions.
+Gemini 4 Carbon at High thinking by default (`PRO_GATE_GEMINI_MODEL`, `PRO_GATE_GEMINI_THINKING`).
+The driver re-selects both on every new chat and refuses to submit unless the picker confirms them;
+every run reports the model it actually used.
 
 ### Can I run it without the daemon?
 
@@ -909,7 +858,7 @@ unattended mode, and it is off until you opt in with versioned consent.
 
 ### Why drive a browser instead of calling an API?
 
-The Pro reasoning tier has no API. The browser session is the only interface, so the
+The Gemini web chat pool has no API. The browser session is the only interface, so the
 engine treats it as production infrastructure: locks, reservations, provenance nonces,
 salvage, and a durable artifact store.
 

@@ -14,14 +14,13 @@ pg_os() {
   esac
 }
 
-# How the engine reaches Chrome:
-#   native        — macOS ChatGPT: oracle drives the user's signed-in Chrome itself (no Xvfb/CDP)
-#   remote-chrome — WSL/Linux, or any platform with PRO_GATE_PROVIDER=gemini: attach over CDP (127.0.0.1:PORT)
-# Override with PRO_GATE_BROWSER_MODE.
+# How the engine reaches Chrome: remote-chrome, attaching over CDP (127.0.0.1:PORT), on every
+# platform. gemini-cdp needs a CDP Chrome; the macOS `native` mode, where Oracle drove the user's
+# own Chrome for ChatGPT, went with the ChatGPT provider (#1490). PRO_GATE_BROWSER_MODE still
+# overrides: `native` keeps a run off any browser, which the tests rely on.
 pg_browser_mode() {
   if [ -n "${PRO_GATE_BROWSER_MODE:-}" ]; then echo "$PRO_GATE_BROWSER_MODE"; return; fi
-  if [ "$(pg_provider)" = gemini ]; then echo remote-chrome; return; fi
-  case "$(pg_os)" in macos) echo native ;; *) echo remote-chrome ;; esac
+  echo remote-chrome
 }
 
 # service manager for the daemon: launchd (macOS) | systemd (linux/wsl with systemctl) | none
@@ -403,7 +402,7 @@ pg_lock() {
 }
 
 # Counting semaphore — acquire one of $maxn slots ("<base>.slotN"), so up to N reviews share the
-# single ChatGPT account concurrently (the account tolerates several parallel chats; this just
+# single account concurrently (the account tolerates several parallel chats; this just
 # bounds it). Returns 0 with a slot HELD until the process exits (the winning descriptor stays
 # open), 1 on timeout or with no lock tool. maxn<=1 is plain mutual exclusion.
 pg_lock_n() {
@@ -705,7 +704,7 @@ pg_browser_mem_pressure() {
 
 # pg_cooldown_active: 0 + a one-line reason on stdout while the account back-off cooldown is
 # live (v0.18: written by cdp-salvage on the "requests too quickly / temporarily limited"
-# throttle interstitial, and by oracle-review.sh on a Cloudflare anti-bot challenge).
+# throttle interstitial, and by gemini-cdp.mjs on a Gemini usage limit).
 # Submitting (or even salvage-rendering) during the cooldown deepens the block. Age-based: the
 # file expires by mtime, no cleanup needed. GNU stat || BSD stat. Checked alone by --harvest
 # (which spends nothing, so box-fitness gates don't apply) and inside pg_health_gate.
@@ -714,7 +713,7 @@ pg_cooldown_active() {
   cdf="${PRO_GATE_COOLDOWN_FILE:-$PRO_GATE_HOME/throttle.cooldown}"
   left="$(pg_cooldown_remaining_secs)"
   [ "$left" -gt 0 ] 2>/dev/null || return 1
-  echo "ChatGPT account back-off cooldown active (${left}s left; throttle/cloudflare; rm $cdf to override)"
+  echo "ChatGPT account back-off cooldown active (${left}s left; throttle; rm $cdf to override)"
 }
 # pg_cooldown_remaining_secs: whole seconds left on that cooldown, 0 when none is active. The
 # typed review decision carries this number (#162) so a wrapper can wait it out instead of
@@ -1294,9 +1293,8 @@ PG_REJECTED_CAPTURE_MAX_BYTES=4194304
 
 pg_rejected_capture_dir() { printf '%s\n' "$PRO_GATE_HOME/rejected-captures"; }
 
-pg_conversation_url_ok() { # url: cdp-salvage.mjs CONVERSATION_URL_RE
-  [[ "${1-}" =~ ^https://chatgpt\.com/c/[A-Za-z0-9-]+([?#].*)?$ ]] \
-    || [[ "${1-}" =~ ^https://gemini\.google\.com(/u/[0-9]+)?/app/[A-Za-z0-9_-]+([?#].*)?$ ]]
+pg_conversation_url_ok() { # url: cdp-salvage.mjs CONVERSATION_URL_RE (Gemini only since #1490)
+  [[ "${1-}" =~ ^https://gemini\.google\.com(/u/[0-9]+)?/app/[A-Za-z0-9_-]+([?#].*)?$ ]]
 }
 
 pg_rejected_capture_validate() { # canonical-json marker input-binding-json
@@ -1370,21 +1368,18 @@ pg_rejected_capture_write() { # marker rejection capture-file conversation-url i
 # that bounds a repeated failed delivery. Neither record claims successful delivery.
 pg_delivery_condition_dir() { printf '%s\n' "${PRO_GATE_DELIVERY_CONDITION_DIR:-$PRO_GATE_HOME/delivery-conditions}"; }
 
-# pg_oracle_identity: the installed Oracle build as its own --version prints it. Upgrading or
-# re-pinning Oracle is the usual repair for a delivery failure, so a new build is a changed
-# condition. Bounded like pg_reattach_render, and "unknown" (never a guess) when the executable or
-# the timeout command is unavailable. An empty read is tried once more: the refund and the next
-# query each read the build, and one slow start under load reading as a different build would
-# silently restart the failed-delivery count.
-#
-# An unknown build stops the next fresh review as delivery-state-unavailable, so the read gets a
-# limit a busy host can meet and says on stderr why it gave up (#735): Oracle 0.20.0-sb.5 took
-# about 7.4 s to print its version under a 5% CPU quota, which the old 5 s limit read as unknown.
-pg_provider() {
-  case "${PRO_GATE_PROVIDER:-chatgpt}" in
-    gemini|GEMINI|Gemini) printf 'gemini\n' ;;
-    *) printf 'chatgpt\n' ;;
+# pg_provider: pro-gate reviews with Gemini only. The ChatGPT provider and the @steipete/oracle
+# package it ran on were retired in pro-gate 0.68.0 (#1490), so this always prints gemini and
+# every provider check stays true. pg_require_gemini_provider is the entry points' refusal of an
+# explicit other value: an install still configured for ChatGPT must say so, not run Gemini.
+pg_provider() { printf 'gemini\n'; }
+
+pg_require_gemini_provider() {
+  case "${PRO_GATE_PROVIDER:-gemini}" in
+    gemini|GEMINI|Gemini) return 0 ;;
   esac
+  echo "ERROR: PRO_GATE_PROVIDER=${PRO_GATE_PROVIDER} is no longer supported: the ChatGPT provider and the @steipete/oracle package were retired in pro-gate 0.68.0 (#1490); pro-gate is Gemini-only. Unset PRO_GATE_PROVIDER or set it to gemini, and sign the review Chrome profile into Google (daemon/login-view.sh)." >&2
+  return 1
 }
 
 pg_gemini_app_url() {
@@ -1403,15 +1398,23 @@ pg_gemini_cdp_bin() {
   printf '%s/gemini-cdp.mjs\n' "${PRO_GATE_HOME:-$HOME/.pro-review-daemon}"
 }
 
+# pg_oracle_identity: the submit CLI's build (gemini-cdp, or a PRO_GATE_ORACLE_BIN stand-in) as
+# its own --version prints it. A new build is a changed condition for a repeated delivery failure.
+# Bounded, and "unknown" (never a guess) when the executable or the timeout command is unavailable.
+# An empty read is tried once more: the refund and the next query each read the build, and one
+# slow start under load reading as a different build would silently restart the failed-delivery
+# count.
+#
+# An unknown build stops the next fresh review as delivery-state-unavailable, so the read gets a
+# limit a busy host can meet and says on stderr why it gave up (#735): a submit CLI took about
+# 7.4 s to print its version under a 5% CPU quota, which the old 5 s limit read as unknown.
 pg_oracle_identity() {
   local oracle_bin timeout_bin="${PRO_GATE_TIMEOUT_BIN:-timeout}" v="" raw rc tries=0
   local limit outcomes=""
   if [ -n "${PRO_GATE_ORACLE_BIN:-}" ]; then
     oracle_bin="$PRO_GATE_ORACLE_BIN"
-  elif [ "$(pg_provider)" = gemini ]; then
-    oracle_bin="$(pg_gemini_cdp_bin)"
   else
-    oracle_bin="oracle"
+    oracle_bin="$(pg_gemini_cdp_bin)"
   fi
   if [[ "$oracle_bin" == */* ]]; then
     [ -x "$oracle_bin" ] || { pg_oracle_identity_unknown "$oracle_bin is not an executable file"; return 0; }
@@ -2119,11 +2122,7 @@ pg_model_label() {
   local m="${1:-}" fallback
   case "$m" in
     ''|'(unavailable)')
-      if [ "$(pg_provider)" = gemini ]; then
-        fallback="the frontier Gemini reasoning model (web-UI, via gemini-cdp)"
-      else
-        fallback="the frontier OpenAI Pro reasoning model (web-UI-only, via the oracle bridge)"
-      fi
+      fallback="the frontier Gemini reasoning model (web-UI, via gemini-cdp)"
       printf '%s\n' "${PRO_GATE_MODEL_ROLE_LABEL:-$fallback}" ;;
     *) printf '%s\n' "$m" ;;
   esac
@@ -2171,10 +2170,8 @@ pg_derive_model_warn() {
   fi
   if [ -n "${PRO_GATE_MODEL_WEAK_PATTERN:-}" ]; then
     weak="$PRO_GATE_MODEL_WEAK_PATTERN"
-  elif [ "$(pg_provider)" = gemini ]; then
-    weak='(^|[^[:alnum:]])(mini|nano|instant|flash-lite|hydrogen|auto|low)([^[:alnum:]]|$)'
   else
-    weak='mini|nano|instant'
+    weak='(^|[^[:alnum:]])(mini|nano|instant|flash-lite|hydrogen|auto|low)([^[:alnum:]]|$)'
   fi
   if [ -n "$m" ]; then
     grep -qiE "$weak" <<<"$m" 2>/dev/null \
@@ -2945,10 +2942,10 @@ pg_title_seq_next() {
   echo "$n"
 }
 
-# v0.32: marker-addressed canonical conversation title. The engine publishes this before the
-# browser run starts; later harvest/fast-path processes can therefore organize the same server-
-# side conversation without reconstructing PR or round state. Atomic replacement prevents the
-# CDP organizer from reading a partial title while a fresh run is publishing it.
+# v0.32: marker-addressed canonical conversation title, published before the browser run starts.
+# The organizer no longer renames anything (a ChatGPT sidebar action, retired in #1490); a
+# present memo now only lets a run that leaves its tab open rescan that tab to refresh the
+# remembered link. Atomic replacement keeps a reader from seeing a partial title.
 pg_conversation_title_dir() { echo "$PRO_GATE_HOME/conversation-titles"; }
 pg_conversation_title_write() {  # <marker> <one-line-title>
   local marker="$1" title="$2" dir f tmp
@@ -3023,9 +3020,8 @@ pg_round_record() {  # $1 = key; prune entries older than the window, append now
 }
 
 # pg_round_unrecord <key>: refund ONE round (drop the newest entry). Called ONLY on outcomes
-# that PROVE the submission never landed (the Cloudflare challenge path: oracle detects the
-# interstitial before any prompt reaches the model). Without the refund, a few challenge
-# responses inside the window would exit-12-block a change for a day despite zero Pro spend
+# that PROVE the submission never landed (for example a Gemini usage limit hit before the
+# prompt was sent). Without the refund, a few such stops inside the window would exit-12-block a change for a day despite zero Pro spend
 # (dogfood gate round-2 P1). Outcomes with an UNKNOWN fate (throttle, watchdog kills, failed
 # salvage) must NOT refund: over-counting wastes one retry, under-counting resurrects the
 # unbounded loop.
@@ -5332,30 +5328,4 @@ pg_ledger_lookup_clean() {
   pg_have jq || return 1
   jq -r --arg m "$marker" 'select((.marker // "") == $m and .outcome == "clean" and .names_nothing != true) | [.out, (.sha256 // "")] | @tsv' \
     "$ledger" 2>/dev/null | tail -n 1
-}
-
-# pg_reattach_render <slug> <out> [timeout_s]: bounded attempt to SALVAGE a review whose
-# generation may have completed server-side after the live oracle call lost its Chrome
-# connection. Hard-timeout-wrapped so a missing tab can never hang the caller. Accepts the
-# salvage ONLY when it is a COMPLETE review (ends with a VERDICT: line) — a partial snapshot
-# is rejected so the caller falls through to a clean retry. Returns 0 on a usable salvage.
-pg_reattach_render() {
-  local slug="$1" out="$2" t="${3:-150}" tmp="${2}.salvage"
-  local oracle_bin="${PRO_GATE_ORACLE_BIN:-oracle}" timeout_bin="${PRO_GATE_TIMEOUT_BIN:-timeout}"
-  if [[ "$oracle_bin" == */* ]]; then
-    [ -x "$oracle_bin" ] || return 1
-  else
-    pg_have "$oracle_bin" || return 1
-  fi
-  [ -n "$slug" ] || return 1
-  rm -f "$tmp"
-  if { [[ "$timeout_bin" == */* ]] && [ -x "$timeout_bin" ]; } || pg_have "$timeout_bin"; then
-    "$timeout_bin" "${t}s" "$oracle_bin" session "$slug" --harvest --write-output "$tmp" >/dev/null 2>&1 || true
-  else
-    "$oracle_bin" session "$slug" --harvest --write-output "$tmp" >/dev/null 2>&1 || true
-  fi
-  if pg_is_review "$tmp"; then
-    mv "$tmp" "$out"; return 0
-  fi
-  rm -f "$tmp"; return 1
 }

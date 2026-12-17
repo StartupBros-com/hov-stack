@@ -98,7 +98,7 @@ This repository is the `hov` marketplace, and `./setup` adds it. To add it by ha
 - `wsl-cdp`: lets Claude Code in WSL2 drive your logged-in Windows browser (Chrome, Edge or Brave) over the Chrome DevTools Protocol. Its setup has one elevated Windows step, and the agent's browser profile keeps sessions, never passwords.
 - `product-video`: records a product tour in a real, logged-in browser and renders a checked MP4.
 - `token-eater`: puts expiring AI credit to work on maintenance your repos need. Your session picks jobs across your most active repos, cheap Grok sessions do them through hov-router in push-disabled copies, and your session freezes a check for each job before work starts, judges each result against it and lands what passes as a pull request. Workers run the repo's code unsandboxed and send its source to xAI. Without hov-router it runs the earlier flow: a service you're signed in to, a consent prompt on first run, a draft pull request, and reviews that need Every's compound-engineering plugin (`/plugin marketplace add EveryInc/compound-engineering-plugin`, then `/plugin install compound-engineering`).
-- `pro-gate`: a final pull-request review by the Pro model your ChatGPT account selects. It fixes what it safely can, leaves a report and never merges. It needs a ChatGPT Pro plan.
+- `pro-gate`: a final pull-request review by Gemini (Google AI Ultra web chat, 4 Carbon at High thinking). It fixes what it safely can, leaves a report and never merges. It needs a Google AI Ultra account signed into the review Chrome.
 
 ### Offered by `/hov-setup`, with nothing to set up
 

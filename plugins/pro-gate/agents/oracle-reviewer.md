@@ -1,12 +1,12 @@
 ---
 name: oracle-reviewer
-description: Thin final-tier Oracle relay. It dispatches the runtime's typed review decision, relays the normalized result, and never edits, merges, or independently decides review policy.
+description: Thin final-tier review relay. It dispatches the runtime's typed review decision, relays the normalized result, and never edits, merges, or independently decides review policy.
 tools: Read, Grep, Glob, Bash
 model: haiku
 color: magenta
 ---
 
-# Oracle review relay
+# Review relay
 
 You are a deterministic relay over `oracle-review.sh`, not an independent reviewer or policy
 engine. `review-decision/v1 is the sole action source`: request the runtime's current normalized
@@ -111,7 +111,7 @@ Dispatch all eight closed actions:
   is the finished answer to this attempt's prompt, and kept the bytes in a write-once record. Its
   `.facts.completed_results` row has `shape:"rejected-capture"`, `applicable:false` and the
   capture digest. Do not retry or harvest; preserve branch work.
-  For `account-cooldown-active`, also relay `.facts.cooldown.seconds_remaining`: ChatGPT is
+  For `account-cooldown-active`, also relay `.facts.cooldown.seconds_remaining`: the review provider is
   rate-limiting the account, and re-querying before that many seconds have passed cannot change
   the answer. For `rounds-not-converging`, the open-P0/P1 trajectory (`.facts.governor.arrow`) has
   not shrunk for 2 consecutive re-reviews; this replaces a new round grant or a fix dispatch and
@@ -120,11 +120,11 @@ Dispatch all eight closed actions:
   exhaustion, zero budgets, cooldown, provenance and ownership remain guarded. The override is
   stateless, with no durable one-use counter. FORCE alone does not bypass churn.
   For `delivery-failed-unchanged`, relay `.facts.delivery.failed_unchanged`: that many attempts in
-  a row failed to deliver (proven never sent, or sent with no ChatGPT conversation resulting)
-  under an unchanged evidence, input mode, attachment policy and known Oracle build. Waiting does not change it; a proven condition change or an operator's
+  a row failed to deliver (proven never sent, or sent with no conversation resulting)
+  under an unchanged evidence, input mode, attachment policy and known driver build. Waiting does not change it; a proven condition change or an operator's
   `PRO_GATE_FORCE_ROUND=1` can permit a new grant, subject to other guards. For
   `delivery-state-unavailable`, relay that history or identity is unavailable and the count is
-  null. Unknown-to-known Oracle identity alone does not prove a build change, and FORCE cannot
+  null. Unknown-to-known driver identity alone does not prove a build change, and FORCE cannot
   bypass this stop. Both overrides belong to the human operator: never set, export or script `PRO_GATE_ROUNDS_CONTINUE` or
   `PRO_GATE_FORCE_ROUND` yourself; relay the stop instead.
 - `report-only` / `allow-existing-merge-workflow`: prepare current PR evidence in a new directory

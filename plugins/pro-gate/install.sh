@@ -308,8 +308,9 @@ put_data() { local src="$1" dst="$2" tmp="$2.deploy.$$"; install -m 0644 "$src" 
 put "$SOURCE_ROOT/lib/pro-gate-lib.sh" "$PRO_GATE_HOME/lib.sh"
 put "$SOURCE_ROOT/bin/oracle-review.sh" "$PRO_GATE_HOME/oracle-review.sh"
 put "$SOURCE_ROOT/bin/gemini-cdp.mjs" "$PRO_GATE_HOME/gemini-cdp.mjs"
-put "$SOURCE_ROOT/bin/oracle-upload-trial.mjs" "$PRO_GATE_HOME/oracle-upload-trial.mjs"
-put "$SOURCE_ROOT/bin/oracle-bump-gate.sh" "$PRO_GATE_HOME/oracle-bump-gate.sh"
+# The Oracle bump gate and its upload trial were retired with the ChatGPT provider (#1490). They
+# stay in the backup lists above, so a failed deploy restores the runtime it replaced exactly.
+rm -f "$PRO_GATE_HOME/oracle-upload-trial.mjs" "$PRO_GATE_HOME/oracle-bump-gate.sh"
 put "$SOURCE_ROOT/bin/record-pro-gate-verdict.mjs" "$PRO_GATE_HOME/record-pro-gate-verdict.mjs"
 put "$SOURCE_ROOT/bin/pro-gate-doctor.sh" "$PRO_GATE_HOME/pro-gate-doctor.sh"
 put "$SOURCE_ROOT/bin/pro-gate-stats.sh" "$PRO_GATE_HOME/pro-gate-stats.sh"

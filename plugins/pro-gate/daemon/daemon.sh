@@ -583,9 +583,23 @@ if [ -z "$OWNERS" ] && [ "${PRO_GATE_DAEMON_LIB_ONLY:-0}" != 1 ]; then
   log "PRO_REVIEW_OWNERS now set to '$OWNERS' — continuing."
 fi
 
+# #1490: the ChatGPT provider is retired. A box still configured for it parks here instead of
+# exiting (systemd would only restart it into the same refusal), and resumes once .env says gemini
+# or drops the line. pg_load_env lets the process environment win over .env, so the loop unsets the
+# variable before each re-read; otherwise a deleted line would never be noticed.
+if [ "${PRO_GATE_DAEMON_LIB_ONLY:-0}" != 1 ] && ! pg_require_gemini_provider 2>/dev/null; then
+  log "FATAL: PRO_GATE_PROVIDER=${PRO_GATE_PROVIDER-} is no longer supported: the ChatGPT provider and @steipete/oracle were retired in pro-gate 0.68.0 (#1490). Remove the line from $ROOT/.env or set it to gemini, and sign the review Chrome profile into Google (login-view.sh). Idling."
+  while true; do
+    maybe_self_reload; sleep 600
+    unset PRO_GATE_PROVIDER; pg_load_env
+    pg_require_gemini_provider 2>/dev/null && break
+  done
+  log "PRO_GATE_PROVIDER accepted (gemini) — continuing."
+fi
+
 # --- guardrails (universal + best-effort) -----------------------------------
 session_up(){
-  [ "$MODE" = remote-chrome ] || return 0   # native (macOS): oracle drives Chrome; errors per-run if not signed in
+  [ "$MODE" = remote-chrome ] || return 0   # native: an explicit override with no CDP browser to check
   pg_cdp_heal || return 1   # v0.19: reachable-or-one-self-heal-attempt (PRO_GATE_SELF_HEAL=0 disables)
   # v0.19.1 (pro-gate self-review P1): a just-healed Chrome must AGE past the engine's
   # min-uptime gate before the daemon dispatches — otherwise process_pr launches into a

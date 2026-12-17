@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Durable Oracle browser session (WSL/Linux, remote-chrome mode only): Xvfb + headful Chrome
-# with CDP on 127.0.0.1:PORT, against a persistent profile signed into ChatGPT. Launched by
+# Durable review browser session (WSL/Linux, remote-chrome mode): Xvfb + headful Chrome with CDP
+# on 127.0.0.1:PORT, against a persistent profile signed into Google for Gemini. Launched by
 # oracle-chrome.service. The wrapper remains the main PID so it can clean up both child processes.
-# (On macOS this is not used; oracle drives signed-in Chrome natively.)
+# (On macOS this is not used; start Chrome with --remote-debugging-port yourself.)
 set -euo pipefail
 PRO_GATE_HOME="${PRO_GATE_HOME:-$HOME/.pro-review-daemon}"
 . "$PRO_GATE_HOME/lib.sh" 2>/dev/null || true
@@ -85,8 +85,8 @@ kill -0 "$XVFB_PID" 2>/dev/null \
   || { echo "ERROR: Xvfb failed to start on $DISPLAY_NUM" >&2; wait "$XVFB_PID"; exit 1; }
 export DISPLAY="$DISPLAY_NUM"
 
-START_URL="https://chatgpt.com/"
-if type pg_provider >/dev/null 2>&1 && [ "$(pg_provider)" = gemini ]; then
+START_URL="https://gemini.google.com/app"
+if type pg_gemini_app_url >/dev/null 2>&1; then
   START_URL="$(pg_gemini_app_url)"
 fi
 

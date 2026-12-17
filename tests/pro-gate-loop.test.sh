@@ -156,8 +156,8 @@
 #        unfixed loop re-queried at once and burned the cap in minutes);
 #        G22c PLANTED NEGATIVE, with the wait cap at 1 a second cooldown
 #        stops the loop with the throttle named, not the step-cap comment,
-#        and a cap of 0 stops on the first without sleeping; G22d oracle's
-#        rate-limit warning backs off 300, 600, 1200, 1800, 1800 and is never
+#        and a cap of 0 stops on the first without sleeping; G22d the watchdog's
+#        throttle line backs off 300, 600, 1200, 1800, 1800 and is never
 #        an upload stall, and a review completed by effect or by recovery
 #        resets the back-off; G22e a wait is cut to the wall clock, which
 #        then ends the loop; G22f a runtime that types the cooldown
@@ -352,9 +352,8 @@ class_of() {
 # as the runtime does under the account back-off cooldown (its exact stderr
 # lines, exit 8, nothing written); RT_COOLDOWN_LEFT is the seconds the line
 # reports (default 120). RT_EFFECT_RATELIMIT_AT="1" ends those effects the
-# way a run does when oracle sees ChatGPT's rate-limit banner: oracle's
-# warning line and thrown error as the runtime relays them ([oracle] prefix),
-# exit 1, nothing written. RT_EFFECT_STALL_THEN_RATELIMIT_AT="2" is the mixed
+# way a run does when the runtime's watchdog sees the throttle: its
+# watchdog line on stderr, exit 1, nothing written. RT_EFFECT_STALL_THEN_RATELIMIT_AT="2" is the mixed
 # shape one effect can carry (gate round 1 on dotfiles#1022, P2): attempt one
 # stalls at upload, the runtime retries inside the same effect, and the retry
 # reaches ChatGPT and ends on the rate-limit banner; both attempts' text in
@@ -404,7 +403,7 @@ fail_upload_now() {
   [ "${RT_EFFECT_FAIL_UPLOAD:-0}" = 1 ] && return 0
   at "$1" "${RT_EFFECT_FAIL_UPLOAD_AT:-}"
 }
-cooldown_line() { printf 'ChatGPT account back-off cooldown active (%ss left; throttle/cloudflare; rm %s/throttle.cooldown to override)' "${RT_COOLDOWN_LEFT:-120}" "$RT_STORE"; }
+cooldown_line() { printf 'ChatGPT account back-off cooldown active (%ss left; throttle; rm %s/throttle.cooldown to override)' "${RT_COOLDOWN_LEFT:-120}" "$RT_STORE"; }
 # oracle-review.sh --harvest when cdp-salvage exits 5: the salvage's stderr
 # relayed with its prefix, then the runtime's own line (oracle-review.sh:2663).
 # Neither is the gate line; the cooldown file was written this instant.
@@ -420,6 +419,7 @@ harvest_throttle_lines() {
 dispatch_throttle_lines() {
   case "$1" in
     watchdog) echo "[oracle-review] watchdog: ChatGPT is rate-limiting this account — killing this attempt; retry suppressed, cooldown started (salvage after the pause)." >&2 ;;
+    watchdog-only) echo "[oracle-review] watchdog: ChatGPT is rate-limiting this account — killing this attempt; retry suppressed, cooldown started (salvage after the pause)." >&2; return 0 ;;
     gate) echo "[oracle-review] not retrying ($(cooldown_line)) — falling through to salvage." >&2 ;;
     *) echo "[oracle-review] pre-retry probe hit the ChatGPT throttle — retry suppressed; cooldown started (salvage after the pause)." >&2 ;;
   esac
@@ -579,8 +579,7 @@ case "$mode" in
       exit 8
     elif at "$n" "${RT_EFFECT_RATELIMIT_AT:-}"; then
       # oracle's own emissions, relayed by the runtime's tee with its prefix.
-      echo "[oracle] [browser] ChatGPT UI warning detected (rate_limit): Too many requests. You're making requests too quickly. We've temporarily limited access to your conversations to protect your data. Please wait a few minutes before trying again." >&2
-      echo "[oracle] ChatGPT displayed a rate-limit warning while waiting for the assistant: Too many requests. You're making requests too quickly." >&2
+      dispatch_throttle_lines watchdog-only
       exit 1
     elif at "$n" "${RT_EFFECT_STALL_THEN_RATELIMIT_AT:-}"; then
       # Attempt one stalls at upload; the runtime's retry inside the same
@@ -588,8 +587,7 @@ case "$mode" in
       # keeps both attempts' words in the one log (oracle-review.sh:3474).
       echo "[oracle] Attachments did not finish uploading before timeout." >&2
       echo "[oracle-review] attempt 1 failed; retrying in 20s (attempt 2/3)..." >&2
-      echo "[oracle] [browser] ChatGPT UI warning detected (rate_limit): Too many requests. You're making requests too quickly. We've temporarily limited access to your conversations to protect your data. Please wait a few minutes before trying again." >&2
-      echo "[oracle] ChatGPT displayed a rate-limit warning while waiting for the assistant: Too many requests. You're making requests too quickly." >&2
+      dispatch_throttle_lines watchdog-only
       exit 1
     elif at "$n" "${RT_EFFECT_THROTTLE_HIT_AT:-}"; then
       # Attempt one stalls; the pre-retry probe finds the interstitial, and
@@ -2483,21 +2481,20 @@ PATH="$TMP/sleepbin:$PATH" RT_EFFECT_COOLDOWN_AT="1" PRO_GATE_LOOP_THROTTLE_WAIT
 [ "$RC" = 4 ] && [ ! -s "$SLEEP_CALLS" ] && grep -q -F 'after 0 wait(s) totalling 0s (PRO_GATE_LOOP_THROTTLE_WAITS=0)' "$GH_COMMENTS" && ok \
   || bad "G22c a wait cap of 0 did not stop on the first throttle without sleeping (rc=$RC): $(cat "$SLEEP_CALLS") $(cat "$GH_COMMENTS")"
 
-echo "== G22d (dotfiles#1022): oracle's rate-limit warning backs off 300, 600, 1200, 1800, 1800 and is never an upload stall =="
-# oracle throws a chatgpt-ui-warning of type rate-limit when the banner
-# appears mid-run and says nothing about how long; the runtime relays the
-# text and writes no cooldown for it. So the wait is exponential from 300s,
+echo "== G22d (dotfiles#1022): the runtime's watchdog throttle line, with no duration, backs off 300, 600, 1200, 1800, 1800 and is never an upload stall =="
+# The runtime's no-think watchdog says the account is rate-limiting and
+# says nothing about how long. So the wait is exponential from 300s,
 # capped at 1800s and by the deadline, and none of it is a stall.
 script_actions run-granted-review run-granted-review run-granted-review run-granted-review run-granted-review run-granted-review allow-existing-merge-workflow
 PATH="$TMP/sleepbin:$PATH" RT_EFFECT_RATELIMIT_AT="1 2 3 4 5" run_loop g22d
 HEAD7=$(git -C "$TREE" rev-parse HEAD | cut -c1-7)
 [ "$RC" = 0 ] && ok || bad "G22d exit $RC (want 0): $OUT"
 [ "$(effects)" = 6 ] && ok || bad "G22d want 6 effects (five warnings, one review), got $(effects): $OUT"
-grep -q -F 'ChatGPT UI warning detected (rate_limit)' "$TMP/g22d-work/q1/effect.log" && [ ! -e "$TMP/g22d-work/q1/review.txt" ] && ok \
+grep -q -F 'watchdog: ChatGPT is rate-limiting this account' "$TMP/g22d-work/q1/effect.log" && [ ! -e "$TMP/g22d-work/q1/review.txt" ] && ok \
   || bad "G22d the fixture did not end the first effect on oracle's warning: $(cat "$TMP/g22d-work/q1/effect.log" 2>/dev/null)"
 [ "$(tr '\n' ' ' < "$SLEEP_CALLS")" = "300 600 1200 1800 1800 " ] && ok \
   || bad "G22d want back-off 300 600 1200 1800 1800, got: $(tr '\n' ' ' < "$SLEEP_CALLS")"
-[ "$(grep -c -F '| wait ' "$GH_COMMENTS" || true)" = 5 ] && grep -q -F "| wait 5 | $HEAD7 | throttled: rate-limit warning (effect); waiting 1800s |" "$GH_COMMENTS" && ok \
+[ "$(grep -c -F '| wait ' "$GH_COMMENTS" || true)" = 5 ] && grep -q -F "| wait 5 | $HEAD7 | throttled: throttle hit during the dispatch (cooldown started, no duration given) (effect); waiting 1800s |" "$GH_COMMENTS" && ok \
   || bad "G22d the five waits are not on the ledger with the capped length: $(cat "$GH_COMMENTS")"
 case "$OUT" in *"bundle upload failed"*) bad "G22d a rate-limit warning was counted as an upload stall: $OUT" ;; *) ok ;; esac
 if grep -q -F 'failed twice' "$GH_COMMENTS"; then bad "G22d two warnings were read as a dead delivery path: $(cat "$GH_COMMENTS")"; else ok; fi
@@ -2660,11 +2657,11 @@ PATH="$TMP/sleepbin:$PATH" RT_EFFECT_FAIL_UPLOAD_AT="1" RT_EFFECT_STALL_THEN_RAT
 HEAD7=$(git -C "$TREE" rev-parse HEAD | cut -c1-7)
 [ "$RC" = 0 ] && ok || bad "G22j exit $RC (want 0): $OUT"
 [ "$(effects)" = 3 ] && ok || bad "G22j want 3 effects (stall, stall-then-throttle, review), got $(effects): $OUT"
-grep -q -F 'did not finish uploading' "$TMP/g22j-work/q2/effect.log" && grep -q -F 'ChatGPT UI warning detected (rate_limit)' "$TMP/g22j-work/q2/effect.log" && [ ! -s "$TMP/g22j-work/q2/review.txt" ] && ok \
+grep -q -F 'did not finish uploading' "$TMP/g22j-work/q2/effect.log" && grep -q -F 'watchdog: ChatGPT is rate-limiting this account' "$TMP/g22j-work/q2/effect.log" && [ ! -s "$TMP/g22j-work/q2/review.txt" ] && ok \
   || bad "G22j the fixture did not put both attempts' text in one effect log with nothing written: $(cat "$TMP/g22j-work/q2/effect.log" 2>/dev/null)"
 if grep -q -F 'failed twice' "$GH_COMMENTS"; then bad "G22j PLANTED NEGATIVE: attempt one's stall text outranked the retry's throttle; the loop stopped at 'failed twice' without a wait: $(cat "$GH_COMMENTS")"; else ok; fi
 [ "$(tr '\n' ' ' < "$SLEEP_CALLS")" = "300 " ] && ok || bad "G22j want one rate-limit wait of 300s, got: $(tr '\n' ' ' < "$SLEEP_CALLS")"
-grep -q -F "| wait 1 | $HEAD7 | throttled: rate-limit warning (effect); waiting 300s |" "$GH_COMMENTS" && ok \
+grep -q -F "| wait 1 | $HEAD7 | throttled: throttle hit during the dispatch (cooldown started, no duration given) (effect); waiting 300s |" "$GH_COMMENTS" && ok \
   || bad "G22j the mixed effect is not a rate-limit wait on the ledger: $(cat "$GH_COMMENTS")"
 [ "$(grep -c -F 'bundle upload failed (' <<<"$OUT")" = 1 ] && grep -q -F 'bundle upload failed (1 in a row)' <<<"$OUT" && ok \
   || bad "G22j the mixed effect was counted as a stall: $OUT"

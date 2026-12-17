@@ -106,7 +106,7 @@ chmod 600 "$REPORT"
     || echo "WARN spend report crashed or spend-report.py missing"
   echo
   echo "## Pro lanes (report-only — sync-lane runs, queue wait, lock-timeouts and headroom from the pro-gate ledger; async-lane freshness from the configured root; pro-lane health row and attention-minutes from the health check's state file; umbrella #849 step 3)"
-  # The ChatGPT Pro chat pool is the third usage pool and had no weekly read
+  # The pro-gate review chat pool (Gemini web chat) is the third usage pool and had no weekly read
   # at all: spend-report covers the router ledger (Claude Code only) and
   # Codex is its own untracked lane. pro-gate's ledger already records
   # pre_slot_secs and the lock-timeout outcome per run — the two numbers that
@@ -696,7 +696,7 @@ ROUTE=$(grep -oE 'repo-route-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
 # spotted twice in passing and never became work, because nothing ever said its name.
 STASH=$(grep -oE 'stash-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
 # pro-lane-report prints a trailing pro-lane-flagged:N: lock-timeouts, throttles,
-# a slot-bound median queue wait on the ChatGPT Pro sync lane, and — from the
+# a slot-bound median queue wait on the pro-gate sync lane, and — from the
 # health row (U3) — a stalled/unit-inactive paging entry or an unsent page.
 # Named so the toast says "Pro lane" instead of folding a saturated
 # single-account slot into the generic drift count (umbrella #849 step 3).

@@ -44,8 +44,7 @@ leg_review=(
 )
 leg_rest=(
   "node --test tests/gemini-cdp.test.mjs"
-  "node --test tests/oracle-upload-trial.test.mjs"
-  "bash tests/oracle-bump-gate.test.sh"
+  "bash tests/provider-retired.test.sh"
   "bash tests/trusted-data.test.sh"
   "node --test tests/github-status.test.mjs"
   "node --test tests/github-base-fetch.test.mjs"

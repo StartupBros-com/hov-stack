@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # #271 (U5): collection-to-decision characterization for a completed current response whose
-# review validation fails. The shipped review-text expression reads a ChatGPT-shaped mock DOM
+# review validation fails. The shipped review-text expression reads a Gemini-shaped mock DOM
 # (tests/mock-cdp.mjs `dom`), the real harvest retains or refuses the evidence, and the real
 # --review-decision reads the same home afterwards. Isolated fixtures prove this contract; they
 # are not a live reproduction of the better-ccflare#486 report that motivated it.
@@ -40,7 +40,7 @@ METADATA="$(jq -cnS --arg base "$BASE" --arg head "$HEAD_OID" '{repository:{host
 METADATA_DIGEST="$(pg_pr_evidence_metadata_digest "$(jq -cnS --argjson metadata "$METADATA" '{metadata:$metadata}')")"
 jq -cnS --argjson metadata "$METADATA" --arg digest "$RAW" '{record_type:"review-pr-evidence/v1",record_version:1,patch_format:"github-compare-diff",metadata:$metadata,endpoint_digest:$digest}' > "$TDIR/pr-evidence.json"
 ROUND_KEY=acme-widgets-1983
-CONVERSATION=https://chatgpt.com/c/mock-conversation
+CONVERSATION=https://gemini.google.com/app/mockconversation
 
 binding() { # marker epoch -> exact-current review-input-binding/v1 for the checkout head
   jq -cnS --arg cd "$(pg_review_decision_contract_digest)" --arg marker "$1" --argjson epoch "$2" \
@@ -239,7 +239,7 @@ ambiguous_page resent-same-marker 14 9 false "$CONVERSATION" resent
 ambiguous_page two-assistant-turns 15 9 false "$CONVERSATION" two-assistant
 ambiguous_page foreign-echo 16 9 false "$CONVERSATION" foreign
 ambiguous_page unmarked-prompt 17 6 false "$CONVERSATION" unmarked-prompt
-ambiguous_page other-conversation 18 6 false https://chatgpt.com/c/another-conversation in-scope
+ambiguous_page other-conversation 18 6 false https://gemini.google.com/app/anotherconversation in-scope
 # Finished actions beside Oracle's loading-shimmer marker in the same turn is interim, not complete.
 ambiguous_page busy-turn 24 6 false "$CONVERSATION" busy
 

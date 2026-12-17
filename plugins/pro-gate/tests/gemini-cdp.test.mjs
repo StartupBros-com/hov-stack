@@ -690,7 +690,7 @@ test('e2e mock-CDP: gemini-cdp exits 5 and writes throttle.cooldown when /usage 
   }
 });
 
-test('e2e mock-CDP: cdp-salvage --sweep-root respects PRO_GATE_PROVIDER isolation', async () => {
+test('e2e mock-CDP: cdp-salvage --sweep-root closes only Gemini root tabs, whatever PRO_GATE_PROVIDER says', async () => {
   const cdp = await startMockGeminiCdp({
     seedTabs: [
       { id: 'chat-root', url: 'https://chatgpt.com/' },
@@ -700,8 +700,9 @@ test('e2e mock-CDP: cdp-salvage --sweep-root respects PRO_GATE_PROVIDER isolatio
     ],
   });
   try {
+    // #1490: the provider setting is no longer read here; a stale value must not widen the sweep.
     const res = await runProcess('node', [SALVAGE_BIN, '--sweep-root', '-', '10', String(cdp.port)], {
-      PRO_GATE_PROVIDER: 'gemini',
+      PRO_GATE_PROVIDER: 'chatgpt',
     });
     assert.equal(res.code, 0, res.stderr);
     assert.deepEqual(cdp.log.closedIds, ['gem-root-1', 'gem-usage-1']);
@@ -786,7 +787,6 @@ test('shell integration: pro-gate-lib, doctor, and install.sh wire Gemini provid
       echo "app_url_u1=$(PRO_GATE_GEMINI_AUTHUSER=1 pg_gemini_app_url)"
       pg_os() { echo macos; }
       echo "mac_mode_gemini=$(unset PRO_GATE_BROWSER_MODE; pg_browser_mode)"
-      echo "mac_mode_chatgpt=$(unset PRO_GATE_BROWSER_MODE; PRO_GATE_PROVIDER=chatgpt pg_browser_mode)"
       echo "mac_mode_explicit=$(PRO_GATE_BROWSER_MODE=native pg_browser_mode)"
     `, '_', LIB_SH], { encoding: 'utf8' });
     assert.equal(libOut.status, 0, libOut.stderr);
@@ -797,11 +797,10 @@ test('shell integration: pro-gate-lib, doctor, and install.sh wire Gemini provid
     assert.match(libOut.stdout, /warn_high=$/m);
     assert.match(libOut.stdout, /url_gem_ok=yes/);
     assert.match(libOut.stdout, /url_gem_root=no/);
-    assert.match(libOut.stdout, /url_chat_ok=yes/);
+    assert.match(libOut.stdout, /url_chat_ok=no/);
     assert.match(libOut.stdout, /app_url_default=https:\/\/gemini\.google\.com\/app$/m);
     assert.match(libOut.stdout, /app_url_u1=https:\/\/gemini\.google\.com\/u\/1\/app$/m);
     assert.match(libOut.stdout, /mac_mode_gemini=remote-chrome/);
-    assert.match(libOut.stdout, /mac_mode_chatgpt=native/);
     assert.match(libOut.stdout, /mac_mode_explicit=native/);
 
     // install.sh deploys executable gemini-cdp.mjs

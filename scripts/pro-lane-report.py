@@ -2,9 +2,9 @@
 """Weekly Pro-lane visibility over the pro-gate ledger (report-only).
 
 Why this exists: the harness spends against three separate usage pools
-(Claude Max, Codex agentic, ChatGPT Pro chat) and only the first has a
+(Claude Max, Codex agentic, the pro-gate review chat lane) and only the first has a
 durable weekly read (`spend-report.py` over the HoV Router ledger). The
-Pro chat pool's sync lane — pro-gate's oracle bridge — already writes one
+pro-gate review lane (Gemini web chat since pro-gate 0.68.0) already writes one
 JSON line per run to `$PRO_GATE_HOME/ledger.jsonl` (default
 `~/.pro-review-daemon`), with the two numbers that decide whether the lane
 is a bottleneck: `pre_slot_secs` (time a run waited for the single-account
@@ -485,7 +485,7 @@ def render(summary, head, asy, malformed, ledger_path):
         flags.append("[WARN] pro-lane: %d reservation(s) still generating past the engine's generation ceiling — no longer pinning a slot, but nothing is collecting them; `oracle-review.sh --recover <marker>` spends no slot"
                      % head["past_ceiling"])
     if summary["throttles"] > 0:
-        flags.append("[WARN] pro-lane: %d throttle outcome(s) — the account tripped ChatGPT's limiter; do not raise concurrency" % summary["throttles"])
+        flags.append("[WARN] pro-lane: %d throttle outcome(s) — the review account tripped the provider's limiter; do not raise concurrency" % summary["throttles"])
     was_bound = prev.get("fresh", 0) >= 5 and prev.get("wait_p50", 0) >= 600
     if summary["fresh"] >= 5 and summary["wait_p50"] >= 600 and not was_bound:
         flags.append("[WARN] pro-lane: median queue wait %s (>= 10m) across %d fresh runs, up from %s prior — capacity, not latency, is now the constraint"
