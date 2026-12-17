@@ -16,6 +16,7 @@ import socket
 import subprocess
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -898,6 +899,155 @@ class ProtectedSuitesTests(unittest.TestCase):
         )
         if probe.returncode:
             self.skipTest(f"user namespaces unavailable: {probe.stderr}")
+
+    def unit_fixture(self, script: str) -> Path:
+        self.require_namespaces()
+        self.repo.keep_steps()
+        self.repo.append_steps("- run: bash tests/onfailure-coverage.test.sh\n")
+        root = self.repo.root
+        write(root / "tests/onfailure-coverage.test.sh", script)
+        write(root / "sync.sh", "# fixture\n")
+        write(root / "lib/manifest.sh", "# fixture\n")
+        write(root / "systemd-system/base.service", "system\n")
+        write(root / "systemd/base.service", "original\n")
+        self.repo.init_git()
+        return root / "systemd"
+
+    def test_tracked_group_discovers_new_and_modified_inputs_not_new_suites(
+        self,
+    ) -> None:
+        units = self.unit_fixture("""set -eu
+[[ ! -e .git && ! -e README.md && ! -e tests/extra.test.sh ]]
+[[ $(<systemd/base.service) == modified ]]
+[[ $(<'systemd/new unit.service.d/override.conf') == broken ]]
+if printf unexpected >> systemd/base.service; then exit 99; fi
+printf 'FAIL: new drop-in detected\\n'
+exit 17
+""")
+        write(units / "base.service", "modified\n")
+        write(units / "new unit.service.d/override.conf", "broken\n")
+        write(self.repo.root / "tests/extra.test.sh", "exit 99\n")
+        subprocess.run(
+            ["git", "add", "systemd/new unit.service.d", "tests/extra.test.sh"],
+            cwd=self.repo.root,
+            check=True,
+        )
+        proc = self.repo.run("--protected")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("exit 17", proc.stdout)
+        self.assertIn("FAIL: new drop-in detected", proc.stdout)
+        self.assertEqual((units / "base.service").read_text(), "modified\n")
+
+    def test_group_refuses_untracked_inputs_even_if_ignored(self) -> None:
+        units = self.unit_fixture("echo 'must not execute'; exit 99\n")
+        write(self.repo.root / ".gitignore", "*.service\n")
+        write(units / "new.service", "private fixture\n")
+        proc = self.repo.run("--protected")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("untracked", proc.stdout)
+        self.assertNotIn("must not execute", proc.stdout)
+        self.assertNotIn("private fixture", proc.stdout)
+
+    def test_group_refuses_missing_and_redirected_inputs(self) -> None:
+        units = self.unit_fixture("echo 'must not execute'; exit 99\n")
+        dep = units / "base.service"
+        dep.unlink()
+        for kind in ("missing", "hardlink", "link", "fifo"):
+            with self.subTest(kind=kind):
+                if kind == "hardlink":
+                    dep.hardlink_to(self.repo.root / "README.md")
+                elif kind == "link":
+                    dep.unlink()
+                    dep.symlink_to(self.repo.root / "README.md")
+                elif kind == "fifo":
+                    dep.unlink()
+                    os.mkfifo(dep)
+                proc = self.repo.run("--protected")
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("could not start", proc.stdout)
+                self.assertNotIn("must not execute", proc.stdout)
+
+    def test_helper_cache_is_neither_copied_nor_required(self) -> None:
+        self.require_namespaces()
+        self.repo.keep_steps()
+        self.repo.append_steps("- run: bash tests/harness-doctor-attribution.test.sh\n")
+        root = self.repo.root
+        for directory in ("scripts/lib", "lib", "hooks/lib", "hooks/PostToolUse"):
+            write(root / directory / "helper", "fixture\n")
+        write(root / "scripts/harness-doctor.sh", "# fixture\n")
+        write(
+            root / "tests/harness-doctor-attribution.test.sh",
+            """set -eu
+[[ -f scripts/lib/helper && ! -e scripts/lib/__pycache__ ]]
+echo 'fixture: 1 passed, 0 failed'
+""",
+        )
+        self.repo.init_git()
+        write(root / "scripts/lib/__pycache__/helper.cpython-312.pyc", "cache\n")
+        proc = self.repo.run("--protected")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_large_untracked_listing_is_rejected_before_launch(self) -> None:
+        units = self.unit_fixture("echo 'must not execute'; exit 99\n")
+        for index in range(650):
+            (units / (str(index) + "x" * 208)).touch()
+        proc = self.repo.run("--protected")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("listing exceeds", proc.stdout)
+        self.assertNotIn("must not execute", proc.stdout)
+
+    def test_cancel_during_discovery_prevents_launch(self) -> None:
+        self.unit_fixture("echo 'must not execute'; exit 99\n")
+        cancelled = threading.Event()
+        run_one = RUNNER_MODULE["run_one"]
+        discover = RUNNER_MODULE["protected_inputs"]
+
+        def cancel(repo, suite, event):
+            paths = discover(repo, suite, event)
+            cancelled.set()
+            return paths
+
+        log = self.repo.root / "out.log"
+        with mock.patch.dict(
+            run_one.__globals__,
+            {
+                "protected_inputs": cancel,
+                "open_input": mock.Mock(
+                    side_effect=AssertionError("opened after cancellation")
+                ),
+            },
+        ):
+            _, rc, _ = run_one(
+                "fixture",
+                "bash tests/onfailure-coverage.test.sh",
+                self.repo.root,
+                {},
+                log,
+                5,
+                protected=True,
+                cancelled=cancelled,
+            )
+        self.assertEqual(rc, 126)
+        self.assertIn("cancelled during protected input setup", log.read_text())
+        self.assertNotIn("must not execute", log.read_text())
+
+    def test_group_requires_positive_assertions_not_a_clean_skip(self) -> None:
+        self.unit_fixture("exit 0\n")
+        suite = self.repo.root / "tests/onfailure-coverage.test.sh"
+        for output, code in [
+            ("note: live verdicts NOT verified", 1),
+            ("fixture: 0 passed, 0 failed", 1),
+            ("fixture: 1/2 assertions passed", 1),
+            ("SKIP: optional command missing\\nfixture: 1/1 assertions passed", 1),
+            ("fixture: 2/2 assertions passed", 0),
+            ("fixture: 4 passed, 0 failed", 0),
+        ]:
+            with self.subTest(output=output):
+                write(suite, f"printf '%b\\n' '{output}'\n")
+                proc = self.repo.run("--protected")
+                self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                if code:
+                    self.assertIn("assertion summary", proc.stdout)
 
     def test_parallel_children_have_private_scratch_and_read_only_inputs(self) -> None:
         self.require_namespaces()
