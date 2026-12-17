@@ -10,7 +10,6 @@ MEMORY_DREAM_*/CLAUDE_MEMORY_*/CLAUDE_JOB_DIR from the outer environment.
 import datetime as dt
 import hashlib
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -18,24 +17,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from _env_support import subprocess_env as _clean_env
+
 from memory_dream import apply as apply_mod
 from memory_dream import audit
 from memory_dream import transcript
 from memory_dream.compat import FileLock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _clean_env(claude_config_dir: Path) -> dict:
-    """A subprocess env with no leaked MEMORY_DREAM_*/CLAUDE_MEMORY_*/CLAUDE_JOB_DIR
-    and a per-test CLAUDE_CONFIG_DIR, so a developer's real config can never leak in."""
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(("MEMORY_DREAM_", "CLAUDE_MEMORY_")) and key != "CLAUDE_JOB_DIR"
-    }
-    env["CLAUDE_CONFIG_DIR"] = str(claude_config_dir)
-    return env
 
 
 def note(name="note", body="Body.", note_type="project"):
