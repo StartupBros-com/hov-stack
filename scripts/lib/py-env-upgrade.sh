@@ -188,7 +188,7 @@ abort_env() {
 
 # process_tool: one tool, start to finish. Sets nothing the caller needs but rc and done_list.
 process_tool() {
-  local tool_floor=$FLOOR held p o n flag="" deps main_new why major_hold=0
+  local tool_floor=$FLOOR held p o n m flag="" deps main_new why major_hold=0
   [ -x "$py" ] || { echo "$name: $cur — skipped (no interpreter at $py)"; return 0; }
 
   # Plan exactly what the upgrade would do: the same uv, floor and venv as the apply.
@@ -204,9 +204,17 @@ process_tool() {
     classify_plan
     while IFS=$'\t' read -r p o n; do
       [ -n "$p" ] || continue
-      [ "$(plan_field "$PLAN_CHANGES" "$p" 3)" = "$n" ] && continue
+      m=$(plan_field "$PLAN_CHANGES" "$p" 3)
+      [ "$m" = "$n" ] && continue
       if [ "$p" = "$(norm "$pkg")" ]; then why="major $n"; else why="major $p $n"; fi
-      echo "$name: $why held until $MAJOR_AGE_DAYS days old"
+      if [ -n "$m" ] && [ "$(major "$m")" = "$(major "$n")" ]; then
+        # The major itself is old enough: it enters at its newest release past the major
+        # floor, and the rest of that major is then a minor or patch, which the next run
+        # takes under the ordinary floor.
+        echo "$name: $why is under $MAJOR_AGE_DAYS days old; the major enters at $m, and $n can follow on the next run"
+      else
+        echo "$name: $why held until $MAJOR_AGE_DAYS days old"
+      fi
     done <<<"$held"
   fi
 

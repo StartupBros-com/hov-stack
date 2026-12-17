@@ -384,6 +384,15 @@ reset   # a dependency major that is old enough goes through, flagged MAJOR
 add_venv oldmajor oldmajor 1.0.0 1.0.0; add_dep oldmajor biglib 1.0.0 2.0.0
 out=$(run)
 has "$out" "UPGRADED oldmajor 1.0.0 -> 1.0.0 MAJOR [dependencies: biglib 1.0.0->2.0.0" "old-enough dependency major not applied and flagged"
+reset   # a major whose first release is old enough enters there; its young patch is not held 14 days
+add_venv majentry majentry 1.0.0 1.0.0; add_dep majentry entrylib 1.0.0 2.0.1; printf '2.0.0' >"$TMP/state/old/entrylib"
+out=$(run)
+has "$out" "majentry: major entrylib 2.0.1 is under 14 days old; the major enters at 2.0.0, and 2.0.1 can follow on the next run" "major entry at an older release not reported as such"
+hasnt "$out" "entrylib 2.0.1 held until" "a patch the next run takes was reported held for 14 days"
+is "$(ver majentry entrylib)" 2.0.0 "major did not enter at its newest release past the major floor"
+out=$(run)
+has "$out" "UPGRADED majentry 1.0.0 -> 1.0.0 [dependencies: entrylib 2.0.0->2.0.1" "the next run did not take the patch under the ordinary floor"
+is "$(ver majentry entrylib)" 2.0.1 "patch within the entered major not applied on the next run"
 
 # 14. a dependency newer than the floor allows is never lowered, and holds the tool
 reset
