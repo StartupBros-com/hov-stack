@@ -39,6 +39,10 @@
 #   - any venv whose spec is not a plain PyPI requirement: a git URL, a local path, a
 #     file, a pinned or ranged specifier. pipx upgrade would re-resolve those from
 #     somewhere other than the floored index, or drop the pin.
+#   - a venv pipx itself holds back or installs its own way: `pipx pin`, a lock file,
+#     recorded pip args (an index or flags), its own `--cooldown`, or an injected package
+#     that is not a plain PyPI requirement. The apply goes through uv, which would bypass
+#     each of those. Plain injected packages are planned and upgraded with the tool.
 #
 # One tool failing never stops the others. Exit 1 only when a real upgrade of a
 # non-skipped tool failed, or the environment is wrong (no uv, no pipx list). A tool
@@ -81,19 +85,32 @@ if [ -z "$PIPX" ]; then
   echo "pipx: not installed — skipped"; exit 0
 fi
 
-# name<TAB>package<TAB>version<TAB>reason. reason is empty for a plain PyPI requirement.
-# package is the PyPI project name (the venv name differs under a pipx --suffix).
+# name<TAB>package<TAB>version<TAB>requirements<TAB>reason. reason is empty when the tool can be
+# upgraded; it comes last because read collapses an empty tab-separated field. package is the
+# PyPI project name (the venv name differs under a pipx --suffix). requirements, space
+# separated, are what the plan and the apply resolve together: the tool's spec with its
+# extras, then each injected package, as pipx upgrade --include-injected would.
 list_venvs() {
   "$PIPX" list --json | python3 -I -c '
 import json, re, sys
 plain = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._-]+\])?$")
 for name, venv in sorted(json.load(sys.stdin)["venvs"].items()):
-    main = venv["metadata"]["main_package"]
+    meta = venv["metadata"]
+    main = meta["main_package"]
     spec = main["package_or_url"]
+    injected = [p.get("package_or_url") or "" for p in (meta.get("injected_packages") or {}).values()]
     # The kind only: a URL can carry a credential, a path names the host.
     kind = "url" if "://" in spec else "path" if "/" in spec else "pinned or ranged"
-    reason = "" if plain.match(spec) else "spec is not a plain PyPI requirement: " + kind
-    print("\t".join([name, spec.split("[")[0], main["package_version"], reason]))
+    # Each of these is a choice pipx keeps and an apply through uv would not.
+    reason = ("spec is not a plain PyPI requirement: " + kind if not plain.match(spec)
+              else "pinned with pipx pin" if main.get("pinned")
+              else "installed from a lock file" if main.get("lock_file")
+              else "installed with pip args this script does not pass to uv" if main.get("pip_args")
+              else "has its own pipx cooldown" if main.get("cooldown_days")
+              else "an injected package is not a plain PyPI requirement" if not all(map(plain.match, injected))
+              else "")
+    reqs = " ".join([spec] + injected) if not reason else spec.split("[")[0] if plain.match(spec) else name
+    print("\t".join([name, spec.split("[")[0], main["package_version"], reqs, reason]))
 '
 }
 
@@ -129,12 +146,12 @@ promote="$HOME/.claude/scripts/pipx-update.sh"
 # left to install, to record the tool's new version and link any app it added.
 apply_env() {
   UV_EXCLUDE_NEWER=$tool_floor timeout 600 "$UV" pip install --upgrade --python "$py" "${reqs[@]}" &&
-    PIPX_DEFAULT_BACKEND=uv UV_EXCLUDE_NEWER=$tool_floor timeout 120 "$PIPX" upgrade "$name"
+    PIPX_DEFAULT_BACKEND=uv UV_EXCLUDE_NEWER=$tool_floor timeout 120 "$PIPX" upgrade --include-injected "$name"
 }
 
 rc=0
 done_list=()
-while IFS=$'\t' read -r name pkg cur reason; do
+while IFS=$'\t' read -r name pkg cur reqline reason; do
   [ -z "$name" ] && continue
   selected "$name" || continue
 
@@ -147,7 +164,7 @@ while IFS=$'\t' read -r name pkg cur reason; do
   meta=$VENVS_DIR/$name/pipx_metadata.json
   # The venv is the truth: a rolled-back upgrade leaves pipx's own record behind it.
   if [ -x "$py" ] && installed=$(env_version "$py" "$pkg"); then cur=$installed; fi
-  reqs=("$pkg")
+  read -r -a reqs <<<"$reqline"
   process_tool
 done <<<"$venvs"
 
