@@ -23,6 +23,13 @@
 #                 pass and the tool's metadata and console scripts must be present, or
 #                 the venv is put back to its pre-upgrade `uv pip freeze` and the run
 #                 reports FAIL (shared code: lib/py-env-upgrade.sh).
+#                 A console script is never run unless the tool opts in: a name listed in
+#                 the overlay file tool-smoke, with the argv to run (`<name> <argv...>`,
+#                 e.g. a --version or --help that loads nothing and needs no network), is
+#                 run before the upgrade and again after it, under a timeout. Passing
+#                 before and failing after rolls the upgrade back. The check exists
+#                 because metadata, console scripts and `uv pip check` all pass for a tool
+#                 whose upgraded dependency removed an API the tool imports.
 #   defect      — an unattended `pipx upgrade-all` installs whatever PyPI published a
 #                 minute ago, including a hijacked or yanked-late release, and moves
 #                 tools across major versions unseen. This script itself compared only the
@@ -58,6 +65,8 @@
 # Env:    PIPX_UPDATE_MIN_AGE_DAYS       floor, default 3
 #         PIPX_UPDATE_MAJOR_AGE_DAYS     floor for a new major version, default 14
 #         PIPX_UPDATE_SKIP_FILE          overrides the overlay skip file path
+#         TOOL_SMOKE_FILE                overrides the overlay tool-smoke file path
+#         TOOL_SMOKE_TIMEOUT             seconds a smoke command may run, default 30
 
 set -uo pipefail
 

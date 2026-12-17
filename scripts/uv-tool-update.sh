@@ -10,7 +10,11 @@
 #                 (shared code: lib/py-env-upgrade.sh): only versions uploaded at least
 #                 UV_TOOL_UPDATE_MIN_AGE_DAYS (3) ago, a new major of the tool or of any
 #                 dependency only once UV_TOOL_UPDATE_MAJOR_AGE_DAYS (14) old, and a
-#                 failed verification puts the venv back to its pre-upgrade freeze.
+#                 failed verification puts the venv back to its pre-upgrade freeze. A tool
+#                 listed in the overlay file tool-smoke (`<name> <argv...>`) also has its
+#                 smoke command run before and after, under a timeout: passing before and
+#                 failing after is a failed verification. No console script is run for a
+#                 tool that is not listed (see lib/py-env-upgrade.sh for why it is opt-in).
 #                 The floor reaches `uv tool upgrade` as UV_EXCLUDE_NEWER, which uv
 #                 prefers over the date its receipt recorded at install time.
 #   defect      — nothing scheduled ran `uv tool upgrade`: a tool installed with
@@ -43,6 +47,8 @@
 # Env:    UV_TOOL_UPDATE_MIN_AGE_DAYS    floor, default 3
 #         UV_TOOL_UPDATE_MAJOR_AGE_DAYS  floor for a new major version, default 14
 #         UV_TOOL_UPDATE_SKIP_FILE       overrides the overlay skip file path
+#         TOOL_SMOKE_FILE                overrides the overlay tool-smoke file path
+#         TOOL_SMOKE_TIMEOUT             seconds a smoke command may run, default 30
 
 set -uo pipefail
 

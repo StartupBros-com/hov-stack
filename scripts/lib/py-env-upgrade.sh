@@ -9,13 +9,19 @@
 #                 changes a package's major version is re-planned under the longer major
 #                 floor; a plan that would lower any package is never applied; after an
 #                 apply the same plan must come back empty and `uv pip check` must pass,
-#                 or the venv goes back to its pre-upgrade `uv pip freeze`.
+#                 or the venv goes back to its pre-upgrade `uv pip freeze`; and a tool
+#                 listed in the overlay file tool-smoke must also pass its smoke command
+#                 after the upgrade if it passed before.
 #   defect      — pipx-update.sh compared only the tool's own version, so a tool whose
 #                 venv held stale dependencies printed "current" for ever (a filelock
 #                 release with 30 OSV advisories, fixed two patches later). The two
-#                 passes had also each grown their own plan and verify code.
+#                 passes had also each grown their own plan and verify code. Metadata,
+#                 console scripts and `uv pip check` all passed for a tool whose
+#                 dependency upgrade (jinja2 3.0 -> 3.1, dropping `jinja2.Markup`) left it
+#                 unable to start, and the run reported UPGRADED.
 #   delete-when — pipx and uv gain a release-age floor and a dependency refresh of
-#                 their own, or the two passes stop existing.
+#                 their own, or the two passes stop existing. The smoke check goes when
+#                 pipx or uv verify that an upgraded tool still starts.
 #
 # A pass may define finish_env, run after a verified upgrade.
 #
@@ -25,10 +31,31 @@
 # `meta` is the file holding the manager's record of the venv (pipx_metadata.json,
 # uv-receipt.toml); it is snapshotted and restored with the venv.
 #
-# What the smoke check is and is not: the tool's distribution metadata must read, every
-# console script it declares must exist in the venv, and `uv pip check` must pass if it
-# passed before. A console script is never run: an arbitrary tool's --version is not a
+# What the check is and is not: the tool's distribution metadata must read, every console
+# script it declares must exist in the venv, and `uv pip check` must pass if it passed
+# before. A console script is not run by default: an arbitrary tool's --version is not a
 # safe thing to execute unattended, and importing its entry point can start a model load.
+# That check cannot see a dependency upgrade that breaks the tool's imports, so a tool can
+# opt in to being run. The overlay file tool-smoke ($TOOL_SMOKE_FILE, else tool-smoke in
+# $HOV_STACK_OVERLAY or ~/.config/hov-stack) holds one tool per line, `<tool-name> <argv...>`
+# (argv starts with the command, as in `scratch scratch --version`). A line whose first
+# non-space character is `#` is a comment; a `#` anywhere else is part of a word. Names
+# match like the skip files (case, - _ . alike) against the venv name or the package. The
+# argv is split shell-word-wise (quotes, backslashes; empty words kept) and never evaluated or
+# globbed. The operator picks an argv that only prints a version or help. For a listed tool
+# the argv runs once before the upgrade and once more in verify_env, with stdin from
+# /dev/null, the venv's bin directory first on PATH, a scratch working directory and
+# `timeout` ($TOOL_SMOKE_TIMEOUT seconds, a positive integer, default 30; the command is
+# killed 5 s after the TERM). The command's output goes to a file, so a child it leaves
+# behind cannot hold the step past the timeout. Passed before and failing after is a verify
+# failure, so the upgrade is rolled back; failing before is reported and never held against
+# the upgrade, as with `uv pip check`. A line with a name and no argv, an argv with an
+# unbalanced quote, an argv[0] that starts with `-`, or a bare argv[0] that is not an
+# executable file in the venv's bin (so a renamed console script cannot pass by running some
+# other program from the host's PATH) is reported as a WARN and the tool is treated as
+# unlisted. An unlisted tool is checked as before. A `--version` or `--help` smoke may exit
+# before importing every dependency: it catches a tool that no longer starts, not every
+# broken import.
 # Roll-back puts back the venv's packages and the manager's record file. It does not touch
 # the manager's links in the tool bin directory, and it needs every pre-upgrade version to
 # still be on the index (a yanked one fails the sync and is reported as ROLLBACK FAILED).
@@ -132,9 +159,93 @@ deps_text() {
     END { if (c > 6) s = s ", and " (c - 6) " more"; print s }'
 }
 
+# smoke_lookup NAME PKG: set SMOKE_ARGV (empty when the tool is not listed in $TOOL_SMOKE_FILE
+# or its line is unusable) and SMOKE_ERR (set when the line is unusable). The first line
+# naming NAME or PKG wins. python3 does the shell-word split, so nothing is evaluated or
+# globbed; it writes NUL-delimited words, which keeps empty words.
+TOOL_SMOKE_FILE=${TOOL_SMOKE_FILE:-${HOV_STACK_OVERLAY:-$HOME/.config/hov-stack}/tool-smoke}
+smoke_lookup() {
+  local words=()
+  SMOKE_ARGV=(); SMOKE_ERR=""
+  [ -f "$TOOL_SMOKE_FILE" ] || return 0
+  mapfile -d '' -t words < <(python3 -I -c '
+import re, shlex, sys
+def n(s): return re.sub(r"[-_.]+", "-", s.lower())
+want = {n(a) for a in sys.argv[2:]}
+def out(*w): sys.stdout.write("".join(x + "\0" for x in w)); sys.exit(0)
+for raw in open(sys.argv[1], encoding="utf-8-sig", errors="replace"):
+    if not raw.strip() or raw.lstrip().startswith("#"):
+        continue
+    try:
+        lex = shlex.shlex(raw, posix=True); lex.whitespace_split = True; lex.commenters = ""
+        words = list(lex)
+        err = ""
+    except ValueError as e:
+        words = raw.split()[:1]
+        err = str(e)
+    if not words or n(words[0]) not in want:
+        continue
+    if err:
+        out("ERR", "unparsable argv (" + err + ")")
+    elif len(words) < 2:
+        out("ERR", "no argv after the tool name")
+    elif words[1].startswith("-"):
+        out("ERR", "argv starts with an option, not a command")
+    else:
+        out("OK", *words[1:])
+out("NONE")
+' "$TOOL_SMOKE_FILE" "$@" 2>/dev/null)
+  case ${words[0]:-} in
+    NONE) return 0 ;;
+    ERR) SMOKE_ERR=${words[1]}; return 0 ;;
+    OK) SMOKE_ARGV=("${words[@]:1}") ;;
+    *) SMOKE_ERR="could not read $TOOL_SMOKE_FILE"; return 0 ;;
+  esac
+  case ${SMOKE_ARGV[0]} in
+    */*) ;;
+    *) if [ ! -f "$(dirname "$py")/${SMOKE_ARGV[0]}" ] || [ ! -x "$(dirname "$py")/${SMOKE_ARGV[0]}" ]; then
+         SMOKE_ERR="${SMOKE_ARGV[0]} is not an executable in the venv's bin"; SMOKE_ARGV=()
+       fi ;;
+  esac
+  return 0
+}
+
+# smoke_secs: SMOKE_SECS is $TOOL_SMOKE_TIMEOUT when it is a positive integer (`timeout 0`
+# would switch the limit off), else 30 with a WARN when it was set to something else.
+smoke_secs() {
+  SMOKE_SECS=30
+  case ${TOOL_SMOKE_TIMEOUT:-} in
+    "") ;;
+    0*|*[!0-9]*) echo "  WARN TOOL_SMOKE_TIMEOUT '$TOOL_SMOKE_TIMEOUT' is not a positive integer; using 30" ;;
+    *) SMOKE_SECS=$TOOL_SMOKE_TIMEOUT ;;
+  esac
+}
+
+# smoke_run: run SMOKE_ARGV as the header describes. Prints the last line of its output, or
+# "timed out after Ns" when `timeout` itself sent a signal (its --verbose line, kept apart from
+# the command's output, says so; an exit status of 124 or 137 does not, a tool can exit with
+# either), else "exit N" for an empty output. Returns the command's status.
+smoke_run() {
+  local scratch out rc secs=${SMOKE_SECS:-30}
+  scratch=$(mktemp -d) || { echo "no scratch directory"; return 1; }
+  (cd "$scratch" && PATH="$(dirname "$py"):$PATH" timeout --verbose -k 5 "$secs" \
+     bash -c 'exec >"$0" 2>&1; exec "$@"' "$scratch/out" "${SMOKE_ARGV[@]}" </dev/null 2>"$scratch/timeout")
+  rc=$?
+  if grep -q '^timeout: sending signal' "$scratch/timeout" 2>/dev/null; then out="timed out after ${secs}s"
+  else
+    out=$(tr -d '\r' <"$scratch/out" | awk 'NF { l = $0 } END { print substr(l, 1, 300) }')
+    out=${out:-exit $rc}
+  fi
+  rm -rf "${scratch:?}"
+  echo "$out"
+  [ $rc -ne 0 ] && return $rc
+  return 0
+}
+
 # verify_env: the plan under $tool_floor must now be empty, the tool's metadata must read,
-# its console scripts must exist, and `uv pip check` must pass when it passed before
-# ($check_before). Prints the first problem and returns 1.
+# its console scripts must exist, `uv pip check` must pass when it passed before
+# ($check_before), and the tool's smoke command must pass when it passed before
+# ($smoke_before is 0; empty when the tool has none). Prints the first problem and returns 1.
 verify_env() {
   local out scripts s
   if ! plan_env "$tool_floor" "${reqs[@]}"; then echo "re-plan failed: $PLAN_ERR"; return 1; fi
@@ -152,6 +263,9 @@ for e in m.distribution(sys.argv[1]).entry_points:
   done <<<"$scripts"
   if [ "$check_before" = 0 ] && ! out=$("$UV" pip check --python "$py" 2>&1); then
     echo "uv pip check failed: $(printf '%s' "$out" | tail -2 | tr '\n' ' ')"; return 1
+  fi
+  if [ "${smoke_before:-}" = 0 ] && ! out=$(smoke_run); then
+    echo "smoke check failed: $name ${SMOKE_ARGV[*]}: $out"; return 1
   fi
   return 0
 }
@@ -188,7 +302,7 @@ abort_env() {
 
 # process_tool: one tool, start to finish. Sets nothing the caller needs but rc and done_list.
 process_tool() {
-  local tool_floor=$FLOOR held p o n m flag="" deps main_new why major_hold=0
+  local tool_floor=$FLOOR held p o n m flag="" deps main_new why major_hold=0 out smoke_before
   [ -x "$py" ] || { echo "$name: $cur — skipped (no interpreter at $py)"; return 0; }
 
   # Plan exactly what the upgrade would do: the same uv, floor and venv as the apply.
@@ -260,9 +374,22 @@ process_tool() {
   check_before=0
   "$UV" pip check --python "$py" >/dev/null 2>&1 || { check_before=1; echo "  WARN $name already fails uv pip check; not held to it after the upgrade"; }
 
-  local out problem
-  # A kill (the unit's timeout, a reboot, ^C) lands mid-apply: put the venv back first.
+  # A kill (the unit's timeout, a reboot, ^C) lands mid-apply: put the venv back first. The
+  # trap is set before the first smoke run, because the snapshot it removes already exists;
+  # the venv is untouched then, so abort_env's roll-back is a no-op sync.
   trap 'abort_env' TERM INT HUP
+  # The opt-in smoke command runs first on the untouched venv, so a tool that was already
+  # broken is not blamed on the upgrade.
+  smoke_before=""
+  smoke_lookup "$name" "$pkg"
+  [ -n "$SMOKE_ERR" ] && echo "  WARN $name: $TOOL_SMOKE_FILE: $SMOKE_ERR; no smoke check"
+  if [ ${#SMOKE_ARGV[@]} -gt 0 ]; then
+    smoke_secs
+    if out=$(smoke_run); then smoke_before=0
+    else smoke_before=1; echo "  WARN $name already fails its smoke check (${SMOKE_ARGV[*]}: $out); not held to it after the upgrade"; fi
+  fi
+
+  local problem
   if ! out=$(apply_env 2>&1); then
     problem="$label upgrade $name: $(printf '%s' "$out" | tail -3)"
   else

@@ -14,6 +14,9 @@
 # package in the venv.
 # The suite runs with a stray UV_EXCLUDE_NEWER in the environment, so a step that must
 # run without the floor (the roll-back) or under the planned one (the apply) shows it.
+# The opt-in smoke check (the overlay file tool-smoke) runs a fake console script in each
+# venv's bin directory, which reads the venv's freeze file to decide whether the tool "still
+# starts".
 # The scripts are copied to a scratch directory so a fake notify.sh sees what they report.
 set -uo pipefail
 
@@ -209,10 +212,12 @@ base_set() {
 
 run() {
   PATH="$TMP/bin:/usr/bin:/bin" HOME="$TMP/home" PIPX_UPDATE_SKIP_FILE="$SKIP" UV_EXCLUDE_NEWER=2020-01-01T00:00:00Z \
+  TOOL_SMOKE_FILE="${SMOKEFILE:-$TMP/no-such-smoke-file}" TOOL_SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-}" \
   DRY_RUN="${DRY:-0}" bash "$SCRIPT" "$@" 2>&1
 }
 runuv() {
   PATH="$TMP/bin:/usr/bin:/bin" HOME="$TMP/home" UV_TOOL_UPDATE_SKIP_FILE="$UVSKIP" UV_EXCLUDE_NEWER=2020-01-01T00:00:00Z \
+  TOOL_SMOKE_FILE="${SMOKEFILE:-$TMP/no-such-smoke-file}" TOOL_SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-}" \
   DRY_RUN="${DRY:-0}" bash "$UVSCRIPT" "$@" 2>&1
 }
 floor_age() {  # floor_age LOGFILE PATTERN: seconds old the floor on the first matching line is
@@ -778,6 +783,217 @@ has "$out" "rolled back to 1.0.0" "a failed pipx step after the uv install was n
 cmp -s "$TMP/state/venv/pf/freeze" "$TMP/orig-freeze" && ok || bad "the venv stayed moved after the pipx step failed: $(cat "$TMP/state/venv/pf/freeze")"
 cmp -s "$TMP/venvs/pf/pipx_metadata.json" "$TMP/orig-meta" && ok || bad "pipx's record was not restored after the pipx step failed"
 has "$(cat "$TMP/state/notify.log")" "input|pipx upgrade pf FAILED and was rolled back" "the failed pipx step was not sent to the notify path"
+
+# 31. the opt-in smoke check (tool-smoke overlay file)
+# smoke_bin BIN BADVER MODE: replace a venv's console script. It logs cwd, stdin size, args and
+# the first word of PATH to state/smoke.log. MODE: version (fails with an ImportError once
+# the tool's own package reaches BADVER, as a dependency upgrade that removes an API does),
+# always (always fails), hang (sleeps once the package reaches BADVER), slow (sleeps 3 s).
+smoke_bin() {
+  local bin=$1 name; name=$(basename "$(dirname "$(dirname "$bin")")")
+  cat >"$bin" <<EOF
+#!/usr/bin/env bash
+echo "cwd=\$PWD stdin=\$(cat | wc -c) path=\${PATH%%:*} args=\$* n=\$#" >>"\$FAKE_TMP/state/smoke.log"
+v=\$(sed -n '1s/.*==//p' "\$FAKE_TMP/state/venv/$name/freeze")
+case "$3" in
+  always) echo "Traceback noise"; echo "ImportError: always broken"; exit 1 ;;
+  hang) [ "\$v" = "$2" ] && sleep 5; exit 0 ;;
+  slow) sleep 3; exit 0 ;;
+  *) [ "\$v" = "$2" ] && { echo "Traceback" >&2; echo "ImportError: cannot import name 'Markup' from 'jinja2'" >&2; exit 1; }; echo "ok \$v"; exit 0 ;;
+esac
+EOF
+  chmod +x "$bin"
+}
+SMOKEFILE=$TMP/tool-smoke
+smoke_log() { cat "$TMP/state/smoke.log" 2>/dev/null; }
+
+# 31a. passes before and after: UPGRADED; runs twice, from the venv's bin, stdin empty, away from the cwd
+base_set; : >"$TMP/state/smoke.log"
+printf '# the smoke list\n   # ruff ruff --bad\n\nruff ruff --version\n' >"$SMOKEFILE"
+smoke_bin "$TMP/venvs/ruff/bin/ruff" 9.9.9 version
+printf '#!/usr/bin/env bash\necho decoy >>"$FAKE_TMP/state/decoy.log"; exit 1\n' >"$TMP/bin/ruff"; chmod +x "$TMP/bin/ruff"
+out=$(run ruff); rc=$?
+is "$rc" 0 "smoke pass exit code: $out"
+has "$out" "UPGRADED ruff 0.17.3 -> 0.17.7" "a passing smoke blocked the upgrade"
+hasnt "$out" "smoke" "a passing smoke printed something"
+is "$(smoke_log | wc -l)" 2 "smoke did not run exactly before and after"
+has "$(smoke_log | head -1)" "stdin=0 path=$TMP/venvs/ruff/bin args=--version" "smoke ran with stdin, PATH or args wrong"
+case $(smoke_log | head -1) in *"cwd=$PWD "*|*"cwd=$TMP/home "*) bad "smoke ran in the caller's directory" ;; *) ok ;; esac
+[ ! -e "$TMP/state/decoy.log" ] && ok || bad "a ruff on the caller's PATH beat the venv's"
+rm -f "$TMP/bin/ruff"
+
+# 31b. passes before, fails after: FAIL names the tool, argv and last line; venv back to its freeze
+base_set; : >"$TMP/state/smoke.log"
+smoke_bin "$TMP/venvs/ruff/bin/ruff" 0.17.7 version
+cp "$TMP/state/venv/ruff/freeze" "$TMP/orig-freeze"; cp "$TMP/venvs/ruff/pipx_metadata.json" "$TMP/orig-meta"
+out=$(run); rc=$?
+is "$rc" 1 "smoke failure exit code: $out"
+has "$out" "FAIL: verification of ruff failed: smoke check failed: ruff ruff --version: ImportError: cannot import name 'Markup' from 'jinja2'; rolled back to 0.17.3" "smoke failure line"
+cmp -s "$TMP/state/venv/ruff/freeze" "$TMP/orig-freeze" && ok || bad "venv not back to its pre-upgrade freeze: $(cat "$TMP/state/venv/ruff/freeze")"
+cmp -s "$TMP/venvs/ruff/pipx_metadata.json" "$TMP/orig-meta" && ok || bad "pipx record not restored after a smoke failure"
+has "$out" "UPGRADED claude-swap" "an unlisted tool was held by another tool's smoke"
+has "$(cat "$TMP/state/notify.log")" "input|pipx upgrade ruff FAILED and was rolled back (verification of ruff failed: smoke check failed" "smoke failure not sent to the notify path"
+is "$(smoke_log | wc -l)" 2 "the unlisted tools ran a smoke, or the listed one did not run twice"
+
+# 31c. already failing before the upgrade: WARN, no rollback, not run after
+base_set; : >"$TMP/state/smoke.log"
+smoke_bin "$TMP/venvs/ruff/bin/ruff" 0.17.7 always
+out=$(run); rc=$?
+is "$rc" 0 "pre-broken smoke exit code: $out"
+has "$out" "WARN ruff already fails its smoke check (ruff --version: ImportError: always broken); not held to it after the upgrade" "pre-broken smoke not reported"
+has "$out" "UPGRADED ruff 0.17.3 -> 0.17.7" "a smoke that failed before blocked the upgrade"
+is "$(smoke_log | wc -l)" 1 "a smoke that failed before was run again after"
+
+# 31d. unlisted tool: its console script is never run, however broken
+base_set; : >"$TMP/state/smoke.log"
+smoke_bin "$TMP/venvs/claude-swap/bin/claude-swap" 0.0.0 always
+out=$(run claude-swap); rc=$?
+is "$rc" 0 "unlisted tool exit code: $out"
+has "$out" "UPGRADED claude-swap" "an unlisted tool was held"
+is "$(smoke_log)" "" "an unlisted tool's console script was run"
+rm -f "$SMOKEFILE"
+base_set; : >"$TMP/state/smoke.log"
+out=$(run ruff); is "$?" 0 "no tool-smoke file exit code"
+has "$out" "UPGRADED ruff" "a missing tool-smoke file broke the run"
+is "$(smoke_log)" "" "a console script ran with no tool-smoke file"
+
+# 31e. a smoke that hangs after the upgrade is cut off by the timeout and rolled back
+base_set; : >"$TMP/state/smoke.log"
+printf 'ruff ruff --version\n' >"$SMOKEFILE"
+smoke_bin "$TMP/venvs/ruff/bin/ruff" 0.17.7 hang
+out=$(SMOKE_TIMEOUT=1 run ruff); rc=$?
+is "$rc" 1 "hung smoke exit code: $out"
+has "$out" "smoke check failed: ruff ruff --version: timed out after 1s; rolled back to 0.17.3" "hung smoke not cut off"
+
+# 31f. names match like the skip file; the argv is split like a shell would, never evaluated
+base_set; : >"$TMP/state/smoke.log"
+printf "odd.name Odd_Name --flag 'two words' \"q\\\\\"x\" \$(touch %s/evaluated) *\n" "$TMP" >"$SMOKEFILE"
+smoke_bin "$TMP/venvs/Odd_Name/bin/Odd_Name" 9.9.9 version
+out=$(run Odd_Name); rc=$?
+has "$out" "UPGRADED Odd_Name" "a differently spelled name did not match: $out"
+has "$(smoke_log | head -1)" "args=--flag two words q\"x \$(touch $TMP/evaluated) *" "argv not split shell-word-wise and left literal"
+[ ! -e "$TMP/evaluated" ] && ok || bad "a command substitution in the argv was evaluated"
+
+# 31g. malformed lines: WARN and no smoke, the upgrade goes ahead
+base_set; : >"$TMP/state/smoke.log"
+printf 'ruff\nclaude-swap claude-swap --version "unbalanced\n' >"$SMOKEFILE"
+smoke_bin "$TMP/venvs/ruff/bin/ruff" 0.17.7 version
+smoke_bin "$TMP/venvs/claude-swap/bin/claude-swap" 1.6.0 version
+out=$(run); rc=$?
+is "$rc" 0 "malformed smoke line exit code: $out"
+has "$out" "WARN ruff: $SMOKEFILE: no argv after the tool name; no smoke check" "name without argv not reported"
+has "$out" "WARN claude-swap: $SMOKEFILE: unparsable argv (No closing quotation); no smoke check" "unbalanced quote not reported"
+has "$out" "UPGRADED ruff" "a malformed smoke line held the tool"
+has "$out" "UPGRADED claude-swap" "an unparsable smoke line held the tool"
+is "$(smoke_log)" "" "a malformed line ran a smoke"
+
+# 31h. the uv tool pass uses the same file and check
+reset; : >"$TMP/state/smoke.log"
+add_uv uvt '{ name = "uvt" }' 1.0.0 1.1.0
+printf 'uvt uvt --version\n' >"$SMOKEFILE"
+smoke_bin "$TMP/uvtools/uvt/bin/uvt" 9.9.9 version
+out=$(runuv); rc=$?
+is "$rc" 0 "uv smoke pass exit code: $out"
+has "$out" "UPGRADED uvt 1.0.0 -> 1.1.0" "uv tool with a passing smoke not upgraded"
+is "$(smoke_log | wc -l)" 2 "uv smoke did not run before and after"
+reset; : >"$TMP/state/smoke.log"
+add_uv uvt '{ name = "uvt" }' 1.0.0 1.1.0
+smoke_bin "$TMP/uvtools/uvt/bin/uvt" 1.1.0 version
+cp "$TMP/state/venv/uvt/freeze" "$TMP/orig-freeze"
+out=$(runuv); rc=$?
+is "$rc" 1 "uv smoke failure exit code: $out"
+has "$out" "FAIL: verification of uvt failed: smoke check failed: uvt uvt --version: ImportError: cannot import name 'Markup' from 'jinja2'; rolled back to 1.0.0" "uv smoke failure line"
+cmp -s "$TMP/state/venv/uvt/freeze" "$TMP/orig-freeze" && ok || bad "uv venv not rolled back after a smoke failure"
+
+# 31i. an empty word survives at any position, and a # inside a word is not a comment
+base_set; : >"$TMP/state/smoke.log"
+printf 'ruff ruff --x ""\nclaude-swap claude-swap --url=http://h/#frag "" y\n' >"$SMOKEFILE"
+smoke_bin "$TMP/venvs/ruff/bin/ruff" 9.9.9 version
+smoke_bin "$TMP/venvs/claude-swap/bin/claude-swap" 9.9.9 version
+out=$(run ruff claude-swap); rc=$?
+is "$rc" 0 "empty word exit code: $out"
+has "$(smoke_log)" "args=--x  n=2" "a trailing empty word was dropped"
+has "$(smoke_log)" "args=--url=http://h/#frag  y n=3" "a # inside a word truncated the argv, or an empty word in the middle was dropped"
+
+# 31j. the timeout holds when the command leaves a detached child behind, and says "timed out" only when timeout fired
+base_set
+printf 'ruff ruff --version\n' >"$SMOKEFILE"
+cat >"$TMP/venvs/ruff/bin/ruff" <<EOF
+#!/usr/bin/env bash
+v=\$(sed -n '1s/.*==//p' "\$FAKE_TMP/state/venv/ruff/freeze")
+[ "\$v" = 0.17.7 ] && { setsid sleep 8 & sleep 30; }
+exit 0
+EOF
+chmod +x "$TMP/venvs/ruff/bin/ruff"
+t0=$(date +%s); out=$(SMOKE_TIMEOUT=1 run ruff); rc=$?; t1=$(date +%s)
+is "$rc" 1 "detached child exit code: $out"
+has "$out" "smoke check failed: ruff ruff --version: timed out after 1s; rolled back to 0.17.3" "detached child case not reported as a timeout"
+[ $((t1 - t0)) -le 6 ] && ok || bad "a detached child held the step for $((t1 - t0)) s past a 1 s timeout"
+# the tool's own exit 124 is not a timeout
+base_set
+cat >"$TMP/venvs/ruff/bin/ruff" <<EOF
+#!/usr/bin/env bash
+v=\$(sed -n '1s/.*==//p' "\$FAKE_TMP/state/venv/ruff/freeze")
+[ "\$v" = 0.17.7 ] && { echo "my own failure"; exit 124; }
+exit 0
+EOF
+out=$(run ruff); rc=$?
+has "$out" "smoke check failed: ruff ruff --version: my own failure; rolled back" "the tool's own exit 124 was not reported as its own failure"
+hasnt "$out" "timed out" "the tool's own exit 124 was called a timeout"
+# a command that ignores TERM and is killed is a timeout too
+base_set
+cat >"$TMP/venvs/ruff/bin/ruff" <<EOF
+#!/usr/bin/env bash
+v=\$(sed -n '1s/.*==//p' "\$FAKE_TMP/state/venv/ruff/freeze")
+[ "\$v" = 0.17.7 ] && { trap '' TERM; while :; do sleep 1; done; }
+exit 0
+EOF
+out=$(SMOKE_TIMEOUT=1 run ruff); rc=$?
+has "$out" "smoke check failed: ruff ruff --version: timed out after 1s; rolled back" "a TERM-ignoring command killed by the grace timer was not reported as a timeout"
+
+# 31k. argv[0] must be in the venv's bin; an option cannot be argv[0]; a BOM does not hide the first line
+base_set; : >"$TMP/state/smoke.log"
+printf '#!/usr/bin/env bash\necho decoy >>"$FAKE_TMP/state/decoy.log"; exit 0\n' >"$TMP/bin/ghost"; chmod +x "$TMP/bin/ghost"
+printf 'ruff ghost --version\nclaude-swap --version\n' >"$SMOKEFILE"
+out=$(run); rc=$?
+is "$rc" 0 "missing argv[0] exit code: $out"
+has "$out" "WARN ruff: $SMOKEFILE: ghost is not an executable in the venv's bin; no smoke check" "a command missing from the venv was not reported"
+has "$out" "WARN claude-swap: $SMOKEFILE: argv starts with an option, not a command; no smoke check" "an option as argv[0] was not reported"
+has "$out" "UPGRADED ruff" "a smoke line with a missing command held the tool"
+[ ! -e "$TMP/state/decoy.log" ] && ok || bad "the host's ghost ran in place of the venv's"
+rm -f "$TMP/bin/ghost"
+base_set; : >"$TMP/state/smoke.log"
+printf '\xef\xbb\xbfruff ruff --version\n' >"$SMOKEFILE"
+smoke_bin "$TMP/venvs/ruff/bin/ruff" 9.9.9 version
+out=$(run ruff)
+is "$(smoke_log | wc -l)" 2 "a byte order mark hid the first line of the file"
+
+# 31l. TOOL_SMOKE_TIMEOUT must be a positive integer, else 30 with a warning
+for bad_secs in 0 abc -1 2.5 007; do
+  base_set; : >"$TMP/state/smoke.log"
+  printf 'ruff ruff --version\n' >"$SMOKEFILE"
+  smoke_bin "$TMP/venvs/ruff/bin/ruff" 9.9.9 version
+  out=$(SMOKE_TIMEOUT=$bad_secs run ruff); rc=$?
+  has "$out" "WARN TOOL_SMOKE_TIMEOUT '$bad_secs' is not a positive integer; using 30" "timeout '$bad_secs' accepted"
+  has "$out" "UPGRADED ruff" "timeout '$bad_secs' stopped the upgrade"
+done
+base_set; printf 'ruff ruff --version\n' >"$SMOKEFILE"; smoke_bin "$TMP/venvs/ruff/bin/ruff" 9.9.9 version
+out=$(SMOKE_TIMEOUT=7 run ruff); hasnt "$out" "TOOL_SMOKE_TIMEOUT" "a valid timeout was warned about"
+
+# 31m. a TERM during the smoke run before the upgrade removes the snapshot and exits 143
+base_set; : >"$TMP/state/smoke.log"; rm -rf "$TMP/tmpdir"; mkdir "$TMP/tmpdir"
+printf 'ruff ruff --version\n' >"$SMOKEFILE"
+smoke_bin "$TMP/venvs/ruff/bin/ruff" 9.9.9 slow
+PATH="$TMP/bin:/usr/bin:/bin" HOME="$TMP/home" TMPDIR="$TMP/tmpdir" PIPX_UPDATE_SKIP_FILE="$SKIP" TOOL_SMOKE_FILE="$SMOKEFILE" \
+  UV_EXCLUDE_NEWER=2020-01-01T00:00:00Z DRY_RUN=0 bash "$SCRIPT" ruff >"$TMP/term.out" 2>&1 &
+tpid=$!
+for _ in $(seq 1 50); do [ -s "$TMP/state/smoke.log" ] && break; sleep 0.1; done
+kill -TERM "$tpid"; wait "$tpid"; rc=$?
+is "$rc" 143 "a TERM during the first smoke run exit code"
+is "$(find "$TMP/tmpdir" -mindepth 1 | wc -l)" 0 "a TERM during the first smoke run left its snapshot behind"
+has "$(cat "$TMP/term.out")" "FAIL: ruff upgrade interrupted; rolled back to 0.17.3" "an interrupted first smoke run not reported"
+is "$(ver ruff ruff)" 0.17.3 "an interrupted first smoke run changed the venv"
+rm -f "$SMOKEFILE"; unset SMOKEFILE
 
 echo "pipx-update and uv-tool-update: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
