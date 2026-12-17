@@ -1709,7 +1709,7 @@ def keep_copy(source: str, kept: str, kind: str, try_id: str) -> None:
 
 
 scorers = set()  # process groups of the scorers running now, for a stop that ends the run at once
-scorers_lock = threading.Lock()
+scorers_lock = threading.RLock()  # a second stop signal runs stop_scorers again in the thread that holds it
 copies = set()  # folders made to score a folder candidate on, removed by a stop that skips the usual cleanup
 scorers_stopped = False  # set by stop_scorers: a scorer's end after that is the stop's doing, nothing is written
 
@@ -1749,10 +1749,10 @@ def run_scorer(root: str, spec: dict, kept: str) -> dict:
         except OSError as error:
             return {"exit": None, "seconds": 0.0, "stdout": "", "stderr": "",
                     "failure": "%s: %s" % (NOT_STARTED, error)}
-        with scorers_lock:
-            scorers.add(proc.pid)
         failure = None
         try:
+            with scorers_lock:
+                scorers.add(proc.pid)
             try:
                 proc.wait(timeout=limit)
             except subprocess.TimeoutExpired:

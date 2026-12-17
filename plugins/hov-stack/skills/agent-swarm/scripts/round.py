@@ -394,13 +394,23 @@ def running(pid: int, mark) -> bool:
 
 
 def signal_tree(pid: int, under: list, sig: int) -> None:
-    """Signal the worker's process group and each process found under it."""
+    """Signal the worker's process group and each process found under it.
+
+    Coreutils `timeout` puts what it runs in a process group of its own, so a worker started under it is
+    not in the group of pid. Each group that a process found under pid leads, within pid's session, is
+    signalled too: what the worker started and left behind is in it.
+    """
     try:
         os.killpg(pid, sig)
     except OSError:
         pass
     for child, mark in under:
         if mark is not None and running(child, mark):  # the same process, not a later one with its number
+            try:
+                if os.getpgid(child) == child and os.getsid(child) == pid:
+                    os.killpg(child, sig)
+            except OSError:
+                pass
             try:
                 os.kill(child, sig)
             except OSError:
@@ -422,7 +432,7 @@ def stop_tree(pid: int) -> None:
 # It is its own file, never ended.json, which only the run that watched the worker writes. A stop kills
 # the whole process group, this wrapper with it, so a worker the stop killed leaves nothing here.
 WRAPPER = (
-    "import json, os, subprocess, sys, time\n"
+    "import json, os, signal, subprocess, sys, time\n"
     "path, attempt, argv = sys.argv[1], int(sys.argv[2]), sys.argv[3:]\n"
     "begun = time.monotonic()\n"
     "code = subprocess.call(argv)\n"
@@ -430,6 +440,12 @@ WRAPPER = (
     "with open(path + '.tmp', 'w') as handle:\n"
     "    handle.write(body)\n"
     "os.replace(path + '.tmp', path)\n"
+    "if code < 0:  # a worker a signal ended ends this the same way, so the exit read is the one a bare launch gives\n"
+    "    try:\n"
+    "        signal.signal(-code, signal.SIG_DFL)\n"
+    "    except (OSError, ValueError):\n"
+    "        pass\n"
+    "    os.kill(os.getpid(), -code)\n"
     "sys.exit(code if code >= 0 else 128 - code)\n")
 
 
@@ -474,7 +490,7 @@ def launch(worker: str, launcher: str, folder: str, prompt: str, logs: str, time
             "failure": None}
 
 
-def exited_unseen(logs: str, attempt) -> dict | None:
+def exited_unseen(logs: str, attempt, timeout: float) -> dict | None:
     """How an attempt ended when no run was there to see it, from the wrapper's own note; else None."""
     said = read_json(os.path.join(logs, "exited.json"))
     if not isinstance(said, dict) or said.get("attempt") != attempt or isinstance(said.get("exit"), bool):
@@ -482,7 +498,10 @@ def exited_unseen(logs: str, attempt) -> dict | None:
     code, seconds = said.get("exit"), said.get("seconds")
     if not isinstance(code, int) or not isinstance(seconds, (int, float)):
         return None
-    return {"exit": code, "timed_out": False, "seconds": seconds, "failure": None, "unseen": True}
+    # The worker's own deadline (the time limit and the grace after it) ends it with 124, or with a kill when
+    # it would not stop. Ending that way after the time limit is the time limit, as a run that watched says.
+    timed_out = code in (124, 137, -signal.SIGKILL) and seconds >= timeout
+    return {"exit": code, "timed_out": timed_out, "seconds": seconds, "failure": None, "unseen": True}
 
 
 def still_running(prior) -> bool:
@@ -761,9 +780,9 @@ def run_worker(root: str, state: str, scratch: str, worker: str, args, brief: st
           and os.path.isdir(str(prior.get("workspace")))):
         say("%s had ended before an earlier run could bring in what it recorded: not run again" % worker)
         folder, ended = prior["workspace"], before["ended"]
-    elif prior and os.path.isdir(str(prior.get("workspace"))) and exited_unseen(logs, attempt):
+    elif prior and os.path.isdir(str(prior.get("workspace"))) and exited_unseen(logs, attempt, args.timeout):
         say("%s finished while no run was watching it: not run again" % worker)
-        folder, ended = prior["workspace"], exited_unseen(logs, attempt)
+        folder, ended = prior["workspace"], exited_unseen(logs, attempt, args.timeout)
         write_json(ended_path, {"attempt": attempt, "ended": ended})
     else:
         if prior and os.path.isdir(str(prior.get("workspace"))):
