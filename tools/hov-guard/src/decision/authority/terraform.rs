@@ -95,7 +95,7 @@ fn decide(
             Some("reviewable") => (),
             Some(
                 outcome @ ("state_changed" | "unknown" | "protected" | "unsupported" | "no_changes"
-                | "unobserved"),
+                | "unobserved" | "scope_changed"),
             ) => return Ok(answer(outcome)),
             _ => return Err("invalid observation".into()),
         }

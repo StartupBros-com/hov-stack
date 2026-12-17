@@ -263,6 +263,56 @@ class TerraformTests(unittest.TestCase):
         self.inventory((), ((RESOURCE, "fixture"),))
         self.assertEqual(self.call("review", self.base)["outcome"], "protected")
 
+    def test_hidden_provisioner_and_state_destination(self) -> None:
+        self.generate(
+            'removed {\n from = terraform_data.example\n provisioner "local-exec" {\n when = destroy\n command = "true"\n }\n}'
+        )
+        self.assertEqual(self.call("review", self.base)["outcome"], "unsupported")
+        self.generate()
+        other = self.work / "second.tfstate"
+        other.write_bytes(self.state.read_bytes())
+        self.inputs[-2] = other
+        self.assertEqual(self.call("review", self.base)["outcome"], "scope_changed")
+
+    def test_numeric_state_comparison_is_exact(self) -> None:
+        data = json.loads(prior_state())
+        attrs = data["resources"][0]["instances"][0]["attributes"]
+        for key in ("input", "output"):
+            attrs[key] = {"value": 0.1, "type": "number"}
+        prior = json.dumps(data)
+        self.generate(REPLACE.replace('"same"', "0.1"), prior)
+        self.review()
+        self.state.write_text(prior.replace("0.1", "0.100000000000000001"))
+        self.assertEqual(self.call("review", self.base)["outcome"], "state_changed")
+
+    def test_ambiguous_deposed_identity(self) -> None:
+        data = json.loads(prior_state())
+        instances = data["resources"][0]["instances"]
+        instances.append(deepcopy(instances[0]) | {"deposed": "deafbeef"})
+        self.generate(REPLACE, json.dumps(data))
+        self.assertEqual(self.call("review", self.base)["outcome"], "unsupported")
+
+    def test_existing_lifecycle_and_move_past_sibling(self) -> None:
+        data = json.loads(prior_state())
+        first = data["resources"][0]
+        first["instances"][0]["create_before_destroy"] = True
+        self.generate(FIRST, json.dumps(data))
+        self.review()
+        del first["instances"][0]["create_before_destroy"]
+        sibling = deepcopy(first)
+        sibling["name"] = "middle"
+        sibling["instances"][0]["attributes"]["id"] = "sibling"
+        data["resources"].append(sibling)
+        self.generate(
+            MOVE
+            + REPLACE.replace("example", "renamed")
+            + "\n"
+            + BASE.replace("example", "middle"),
+            json.dumps(data),
+        )
+        self.inventory(((RESOURCE, "fixture"), ("terraform_data.renamed", "fixture")))
+        self.review()
+
     def test_inputs_rechecked_after_observer(self) -> None:
         self.generate()
         self.confirm()

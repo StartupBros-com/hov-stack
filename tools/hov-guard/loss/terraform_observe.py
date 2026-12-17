@@ -5,6 +5,7 @@ import os
 import stat
 import subprocess
 import sys
+from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -36,8 +37,17 @@ def unique(pairs: list[tuple[str, Any]]) -> Object:
     return result
 
 
+def reject_constant(_: str) -> None:
+    raise Refusal("unobserved")
+
+
 def decode(data: bytes) -> Object:
-    obj: Object = json.loads(data, object_pairs_hook=unique)
+    obj: Object = json.loads(
+        data,
+        object_pairs_hook=unique,
+        parse_float=Decimal,
+        parse_constant=reject_constant,
+    )
     require(isinstance(obj, dict), "unobserved")
     return obj
 
@@ -132,12 +142,41 @@ def saved_state(artifact: bytes) -> Object:
             "unobserved",
         )
         require(sum(entry.file_size for entry in z.infolist()) <= 4 * LIMIT)
+        # Terraform's rendered configuration omits removed-block provisioners.
+        # Accept only native root HCL. Even a keyword in a comment can withhold.
+        for name in names:
+            if name.startswith("tfconfig/") and name != "tfconfig/modules.json":
+                require(name.startswith("tfconfig/m-/") and name.endswith(".tf"))
+                source = z.read(name)
+                require(
+                    not any(
+                        keyword in source
+                        for keyword in (b"provisioner", b"backend", b"cloud")
+                    )
+                )
         state = decode(z.read("tfstate"))
     require(state["terraform_version"] == VERSION)
     return state
 
 
-def normalize(state: Object, moves: dict[str, str]) -> bytes:
+def same(left: Any, right: Any) -> bool:
+    # Plain dict equality treats true as 1; floats can round unlike JSON values together.
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            same(v, right[k]) for k, v in left.items()
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            same(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return bool(left == right)
+
+
+def normalize(
+    state: Object, moves: dict[str, str], create_first: set[tuple[str, str | None]]
+) -> Object:
     # Compare the full v4 fixture state, undoing only known planner defaults
     # and address moves. Do not collapse instances sharing a resource address.
     require(
@@ -167,7 +206,11 @@ def normalize(state: Object, moves: dict[str, str]) -> bytes:
                 instance["attributes"].pop("store", None) is None
                 and "index_key" not in instance
             )
-    return json.dumps(state, sort_keys=True, allow_nan=False).encode()
+            if (resource["name"], instance.get("deposed")) in create_first:
+                require(instance.pop("create_before_destroy", True) is True)
+        resource["instances"].sort(key=lambda obj: obj.get("deposed", ""))
+    resources.sort(key=lambda obj: obj["name"])
+    return state
 
 
 def effects(doc: Object, saved: Object, current: Object) -> list[Object]:
@@ -205,6 +248,8 @@ def effects(doc: Object, saved: Object, current: Object) -> list[Object]:
             require(key not in prior)
             prior[key] = instance
     moves = {}
+    create_first = set()
+    identities = set()
     result = []
     for row in rows:
         change = row["change"]
@@ -238,8 +283,11 @@ def effects(doc: Object, saved: Object, current: Object) -> list[Object]:
                 and 0 < len(identity) <= 256
                 and identity == instance["attributes"]["id"]
             )
+            require(identity not in identities)
+            identities.add(identity)
             if actions == ("create", "delete"):
-                require(instance.pop("create_before_destroy", False) is True)
+                require(instance.get("create_before_destroy") is True)
+                create_first.add((moves.get(name, name), deposed))
         result.append(
             {
                 "address": row["address"],
@@ -250,12 +298,18 @@ def effects(doc: Object, saved: Object, current: Object) -> list[Object]:
             }
         )
     require(not prior)
-    require(normalize(saved, moves) == normalize(current, {}), "state_changed")
+    require(
+        same(
+            normalize(saved, moves, create_first), normalize(current, {}, create_first)
+        ),
+        "state_changed",
+    )
     require(doc["applyable"] is True, "no_changes")
     return result
 
 
 def observe(cli: str, plan: str, state: str, policy: str) -> Object:
+    require(Path(state).absolute() == Path.cwd() / "terraform.tfstate", "scope_changed")
     artifact, current, rules = map(snapshot, (plan, state, policy))
     saved = saved_state(artifact)
     doc = render(cli, artifact)
