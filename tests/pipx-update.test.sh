@@ -691,11 +691,11 @@ MAIN_EXTRA=',"pip_args":["--index-url","https://example.test/simple"]' add_venv 
 MAIN_EXTRA=',"cooldown_days":7' add_venv cooltool cooltool 1.0.0 1.1.0
 META_EXTRA=',"injected_packages":{"ext":{"package_or_url":"git+https://example.test/ext","package_version":"0.1"}}' \
   add_venv urlinj urlinj 1.0.0 1.1.0
-META_EXTRA=',"injected_packages":{"six":{"package_or_url":"six","package_version":"1.0","pinned":true}}' \
-  add_venv pininj pininj 1.0.0 1.1.0
 META_EXTRA=',"injected_packages":{"six":{"package_or_url":"six","package_version":"1.0","pip_args":["--pre"]}}' \
   add_venv arginj arginj 1.0.0 1.1.0
-held="pinnedtool lockedtool argtool cooltool urlinj pininj arginj"
+META_EXTRA=',"injected_packages":{"six":{"package_or_url":"six","package_version":"1.0","cooldown_days":7}}' \
+  add_venv coolinj coolinj 1.0.0 1.1.0
+held="pinnedtool lockedtool argtool cooltool urlinj arginj coolinj"
 for t in $held; do cp "$TMP/state/venv/$t/freeze" "$TMP/orig-$t"; done
 out=$(run); rc=$?
 is "$rc" 0 "held-back tools exit code: $out"
@@ -704,10 +704,11 @@ has "$out" "lockedtool: 1.0.0 — skipped (installed from a lock file)" "a lock-
 has "$out" "argtool: 1.0.0 — skipped (installed with pip args this script does not pass to uv)" "recorded pip args were bypassed"
 has "$out" "cooltool: 1.0.0 — skipped (given its own pipx cooldown)" "a tool's own pipx cooldown was bypassed"
 has "$out" "urlinj: 1.0.0 — skipped (an injected package is not a plain PyPI requirement)" "a URL injection was not skipped"
-has "$out" "pininj: 1.0.0 — skipped (injected six is pinned with pipx pin)" "a pin on an injected package alone was not honored"
 has "$out" "arginj: 1.0.0 — skipped (injected six is installed with pip args this script does not pass to uv)" "an injected package's own pip args were bypassed"
+has "$out" "coolinj: 1.0.0 — skipped (injected six is given its own pipx cooldown)" "an injected package's own pipx cooldown was bypassed"
 for t in $held; do cmp -s "$TMP/state/venv/$t/freeze" "$TMP/orig-$t" && ok || bad "held-back $t was changed: $(cat "$TMP/state/venv/$t/freeze")"; done
 is "$(cat "$TMP/state/uv.log")" "" "a held-back tool reached uv"
+is "$(cat "$TMP/state/pipx.log")" "" "a held-back tool reached pipx upgrade"
 
 reset
 META_EXTRA=',"injected_packages":{"injdep":{"package_or_url":"injdep","package_version":"1.0.0"}}' add_venv injtool injtool 1.0.0
@@ -721,6 +722,18 @@ has "$(cat "$TMP/state/uv.log")" "injtool injdep exclude=" "the plan and apply d
 has "$(cat "$TMP/state/pipx.log")" "upgrade --include-injected injtool" "pipx did not record the injected package's upgrade"
 has "$(cat "$TMP/state/uv.log")" "xtool[cli] exclude=" "the tool's extras were dropped from the plan and apply"
 has "$out" "UPGRADED xtool 1.0.0 -> 1.1.0" "a tool with extras was not upgraded"
+
+# pipx pin --injected-only: as pipx upgrade does, the tool moves and the pinned injected
+# package is held at its installed version (the fake uv does not resolve, so the request is
+# what is checked; real uv honours the ==)
+reset
+META_EXTRA=',"injected_packages":{"six":{"package_or_url":"six","package_version":"1.0","pinned":true},"plug":{"package_or_url":"plug","package_version":"2.0","pinned":false}}' \
+  add_venv pininj pininj 1.0.0 1.1.0
+out=$(run pininj); rc=$?
+is "$rc" 0 "pinned injected exit code: $out"
+has "$out" "UPGRADED pininj 1.0.0 -> 1.1.0" "a pin on an injected package held back the tool itself"
+has "$(cat "$TMP/state/uv.log")" "pininj six==1.0 plug exclude=" "the pinned injected package was not held at its version, or an unpinned one was"
+has "$(cat "$TMP/state/pipx.log")" "upgrade --include-injected pininj" "pipx did not run its own upgrade, which skips the pinned package"
 
 # 30. pipx failing after uv moved the venv rolls back the venv and pipx's record both
 reset
