@@ -2638,6 +2638,17 @@ class TestVerificationLifecycle(PapercutBase):
             PC.cmd_family_show(argparse.Namespace(family=family, json=as_json))
         return output.getvalue()
 
+    def test_older_recurrence_survives_a_shorter_rollup_window(self):
+        self.assign("again", "member")
+        self.adopt("again")
+        self.close("again", days_ago=14)
+        self.write("-p", [self.rec(sig="member", days_ago=10)])
+
+        out, status = self.rollup()
+        self.assertEqual(status, 0)
+        self.assertIn("0 record(s), 0 folded row(s)", out)
+        self.assertIn("again: regressed", out)
+
     def test_planted_negative_a_quiet_family_with_no_exposure_is_provisional(self):
         """Closed 31+ days, zero member records since, zero store-wide capture
         in the post-closure window: silence with no exposure must classify
@@ -5346,6 +5357,32 @@ class TestFixtureRollup(PapercutBase):
             [sys.executable, str(PAPERCUT), "rollup", *argv],
             capture_output=True, text=True, timeout=30, check=False, env=env,
         )
+
+    def test_fixture_count_uses_the_same_read_as_the_ranking(self):
+        from unittest.mock import patch
+
+        fixture = self.rec(sig="guard_blocked:git-guard", session="ppid-99",
+                           cwd="/tmp/gg-branch-zzz")
+        self.write("-p", [self.rec(session="1234abcd"), fixture])
+        read = PC.read_records
+        appended = False
+
+        def append_after_window(*args, **kwargs):
+            nonlocal appended
+            yield from read(*args, **kwargs)
+            if not appended:
+                appended = True
+                self.write("-p", [fixture])
+
+        # A concurrent capture goes into the next report, not this one's count.
+        args = argparse.Namespace(days=7, min_count=3, min_sessions=3, limit=10,
+                                  apply=False, refresh=False)
+        output = io.StringIO()
+        with patch.object(PC, "read_records", append_after_window), contextlib.redirect_stdout(output):
+            PC.cmd_rollup(args)
+        self.assertIn("1 record(s), 1 folded row(s)", output.getvalue())
+        self.assertIn("papercuts-fixture-records:1\n", output.getvalue())
+        self.assertEqual(PC.count_fixture_records(7), 2)
 
     def test_fixture_volume_is_counted_never_ranked(self):
         # Five sessions of fixture records would clear the rollup threshold if
