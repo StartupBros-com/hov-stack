@@ -6,9 +6,12 @@
 # touched. The fakes keep one `uv pip freeze`-style file per venv, so a plan, an apply, a
 # check and a roll-back act on state the assertions can read back. What the fakes stand
 # in for: the resolver (a package moves to the file state/target/<pkg>, or to
-# state/old/<pkg> when the floor is more than 7 days back), pipx's and uv's own upgrade
-# commands (they move every package in the venv, as the real ones do on the uv backend:
-# measured with pipx 1.18 and uv 0.13 in a scratch home), and `uv pip check`/`sync`.
+# state/old/<pkg> when the floor is more than 7 days back), the upgrade commands, and
+# `uv pip check`/`sync`. `pipx upgrade` moves only the tool's own package: pipx 1.21 on
+# the uv backend passes `--upgrade-package <tool>`, so uv keeps every installed dependency
+# it can (measured with pipx 1.21.3 and uv 0.13.7 in a scratch home; pipx 1.18 moved every
+# package). `uv pip install --upgrade` without --dry-run and `uv tool upgrade` move every
+# package in the venv.
 # The suite runs with a stray UV_EXCLUDE_NEWER in the environment, so a step that must
 # run without the floor (the roll-back) or under the planned one (the apply) shows it.
 # The scripts are copied to a scratch directory so a fake notify.sh sees what they report.
@@ -47,12 +50,13 @@ if [ -e "$FAKE_TMP/state/old/$1" ] && [ $(( $(date -u +%s) - $(date -u -d "$UV_E
 fi
 printf '%s' "$f"
 EOF
-# applyvenv NAME: what `pipx upgrade` and `uv tool upgrade` do. Every package in the venv
-# moves to what the floor can see. Failure switches live in state/{fail,noland,partial,
-# breakcheck}/NAME; the manager's own record gets a line appended so a roll-back shows.
+# applyvenv NAME [main]: what the upgrade commands do. Every package in the venv moves to
+# what the floor can see; with `main` only the tool's own package does (`pipx upgrade`).
+# Failure switches live in state/{fail,noland,partial,breakcheck,hang}/NAME; the manager's
+# own record gets a line appended so a roll-back shows.
 cat >"$TMP/bin/applyvenv" <<'EOF'
 #!/usr/bin/env bash
-S=$FAKE_TMP/state; v=$1
+S=$FAKE_TMP/state; v=$1; mode=${2:-all}
 echo "$v exclude=${UV_EXCLUDE_NEWER:-} backend=${PIPX_DEFAULT_BACKEND:-}" >>"$S/upgrades.log"
 if [ -e "$S/fail/$v" ]; then
   sed -i '1!{s/==.*/==0.0.1/}' "$S/venv/$v/freeze"   # dies half way through, dependencies already moved
@@ -62,7 +66,7 @@ fi
 first=1; : >"$S/venv/$v/new"
 while IFS== read -r p _ c; do
   t=$(cat "$(bash "$FAKE_TMP/bin/visible" "$p")" 2>/dev/null)
-  if [ -n "$t" ] && { [ "$first" = 1 ] || [ ! -e "$S/partial/$v" ]; }; then c=$t; fi
+  if [ -n "$t" ] && { [ "$first" = 1 ] || { [ "$mode" = all ] && [ ! -e "$S/partial/$v" ]; }; }; then c=$t; fi
   first=0; echo "$p==$c" >>"$S/venv/$v/new"
 done <"$S/venv/$v/freeze"
 mv "$S/venv/$v/new" "$S/venv/$v/freeze"
@@ -74,7 +78,7 @@ if [ -f "$r" ]; then   # `uv tool upgrade` records the floor it ran under
   sed -i -e '/^exclude-newer = /d' -e '/^\[tool.options\]/d' "$r"
   printf '[tool.options]\nexclude-newer = "%s"\n' "${UV_EXCLUDE_NEWER:-}" >>"$r"
 fi
-[ -e "$S/hang/$v" ] && sleep 4
+[ -e "$S/hang/$v" ] && [ "$mode" = all ] && sleep 4
 [ -e "$S/breakcheck/$v" ] && touch "$S/checkfail/$v"
 exit 0
 EOF
@@ -83,7 +87,7 @@ cat >"$TMP/bin/pipx" <<'EOF'
 case "$1" in
   list) cat "$FAKE_TMP/state/list.json" ;;
   environment) echo "$FAKE_TMP/venvs" ;;
-  upgrade) exec bash "$FAKE_TMP/bin/applyvenv" "$2" ;;
+  upgrade) exec bash "$FAKE_TMP/bin/applyvenv" "$2" main ;;
   *) exit 2 ;;
 esac
 EOF
@@ -93,12 +97,13 @@ S=$FAKE_TMP/state
 venv_of() { basename "$(dirname "$(dirname "$1")")"; }
 case "$1 $2" in
   "pip install")
-    shift 2; py=""; reqs=()
-    while [ $# -gt 0 ]; do case $1 in --python) py=$2; shift 2 ;; --*) shift ;; *) reqs+=("$1"); shift ;; esac; done
+    shift 2; py=""; reqs=(); dry=0
+    while [ $# -gt 0 ]; do case $1 in --python) py=$2; shift 2 ;; --dry-run) dry=1; shift ;; --*) shift ;; *) reqs+=("$1"); shift ;; esac; done
     v=$(venv_of "$py")
     echo "${reqs[*]} exclude=${UV_EXCLUDE_NEWER:-}" >>"$S/uv.log"
     main=${reqs[0]%%[*}
     [ -e "$S/fail/uv-$main" ] && { echo "error: network unreachable" >&2; exit 2; }
+    [ "$dry" = 0 ] && exec bash "$FAKE_TMP/bin/applyvenv" "$v"
     echo "Resolved ${#reqs[@]} packages in 1ms"
     out=""
     while IFS== read -r p _ c; do
@@ -356,6 +361,11 @@ is "$(ver depmain otherdep)" 2.0.1 "second dependency not upgraded"
 age=$(floor_age "$TMP/state/upgrades.log" depmain)
 [ "$age" -ge 259190 ] && [ "$age" -le 259500 ] && ok || bad "dependency upgrade ran under a $age s floor, wanted ~259200"
 has "$(cat "$TMP/state/notify.log")" "complete|pipx tools auto-updated: depmain dependencies" "dependency upgrade not announced"
+# the apply is the planned resolver call, then one `pipx upgrade` to refresh pipx's record
+applied=$(grep '^depmain ' "$TMP/state/upgrades.log")
+is "$(printf '%s\n' "$applied" | wc -l | tr -d ' ')" 2 "the apply was not one resolver call and one pipx upgrade: $applied"
+hasnt "$(printf '%s\n' "$applied" | head -1)" "backend=uv" "pipx ran before the resolver call"
+has "$(printf '%s\n' "$applied" | tail -1)" "backend=uv" "pipx did not run after the resolver call to refresh its record"
 # a second run finds nothing to do: (b) an empty plan is current and runs nothing
 : >"$TMP/state/upgrades.log"
 out=$(run)
@@ -441,7 +451,8 @@ has "$out" "UPGRADED sickbefore" "a venv that was already broken was held to a c
 reset
 add_venv gone gone 1.0.0 1.1.0
 # this tool's upgrade deletes its own console script, as a broken release might
-sed 's|upgrade) exec bash "$FAKE_TMP/bin/applyvenv" "$2" ;;|upgrade) rm -f "$FAKE_TMP/venvs/gone/bin/gone"; exec bash "$FAKE_TMP/bin/applyvenv" "$2" ;;|' "$TMP/bin/pipx" >"$TMP/bin/pipx2"
+sed 's|upgrade) exec bash "$FAKE_TMP/bin/applyvenv" "$2" main ;;|upgrade) rm -f "$FAKE_TMP/venvs/gone/bin/gone"; exec bash "$FAKE_TMP/bin/applyvenv" "$2" main ;;|' "$TMP/bin/pipx" >"$TMP/bin/pipx2"
+grep -q -F 'venvs/gone/bin/gone' "$TMP/bin/pipx2" && ok || bad "the fake pipx was not rewritten for the vanished-script case"
 mv "$TMP/bin/pipx2" "$TMP/bin/pipx"; chmod +x "$TMP/bin/pipx"
 out=$(run gone); rc=$?
 is "$rc" 1 "missing console script exit code: $out"

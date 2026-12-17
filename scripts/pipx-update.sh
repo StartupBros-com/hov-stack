@@ -11,10 +11,11 @@
 #                 eligible, the same floor Renovate applies to the fleet's dependencies,
 #                 and a new major only once PIPX_UPDATE_MAJOR_AGE_DAYS (14) old, as
 #                 Renovate holds majors.
-#                 Enforced by the resolver, not by this script: pipx runs on the uv
-#                 backend, whose UV_EXCLUDE_NEWER hides every newer upload. The pip
-#                 backend has no such floor. A tool's current version is never lowered
-#                 when the floor sits below it.
+#                 Enforced by the resolver, not by this script: the apply is the planned
+#                 `uv pip install --upgrade` itself, whose UV_EXCLUDE_NEWER hides every
+#                 newer upload; `pipx upgrade` then only brings pipx's record and app links
+#                 up to the venv. A tool's current version is never lowered when the floor
+#                 sits below it.
 #                 The plan covers every package in the venv, not only the tool: a tool
 #                 whose own version is current is upgraded when a dependency is stale,
 #                 and a new major of a dependency waits the major floor too.
@@ -27,7 +28,9 @@
 #                 tools across major versions unseen. This script itself compared only the
 #                 tool's own version, so "current" hid stale dependencies (a filelock
 #                 release with 30 OSV advisories survived in a tool reported current).
-#   delete-when — pipx gains a release-age floor of its own.
+#   delete-when — pipx's own floor (`pipx upgrade --cooldown DAYS`, since pipx 1.21) also
+#                 moves a tool's dependencies, holds a new major longer and rolls back an
+#                 upgrade that fails its checks. In pipx 1.21.3 it does none of the three.
 #
 # Skipped, never upgraded:
 #   - a name listed in the overlay file pipx-update-skip (one per line, # comments;
@@ -119,7 +122,15 @@ echo "pipx: release floor $FLOOR ($MIN_AGE_DAYS days; a new major $MAJOR_AGE_DAY
 
 label=pipx
 promote="$HOME/.claude/scripts/pipx-update.sh"
-apply_env() { PIPX_DEFAULT_BACKEND=uv UV_EXCLUDE_NEWER=$tool_floor timeout 600 "$PIPX" upgrade "$name"; }
+# The apply is the plan without --dry-run: the same uv, floor, venv and requirements as
+# plan_env. `pipx upgrade` alone is not: pipx 1.21 on the uv backend passes
+# `--upgrade-package <tool>`, so uv keeps every installed dependency it can and a stale
+# dependency never moves (pipx 1.18 re-resolved them all). pipx runs second, with nothing
+# left to install, to record the tool's new version and link any app it added.
+apply_env() {
+  UV_EXCLUDE_NEWER=$tool_floor timeout 600 "$UV" pip install --upgrade --python "$py" "${reqs[@]}" &&
+    PIPX_DEFAULT_BACKEND=uv UV_EXCLUDE_NEWER=$tool_floor timeout 120 "$PIPX" upgrade "$name"
+}
 
 rc=0
 done_list=()
