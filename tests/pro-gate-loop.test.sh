@@ -2550,15 +2550,6 @@ grep -q -F "| wait 1 | $HEAD7 | throttled: account-cooldown-active (typed, 120s 
   || bad "G22f the typed wait is not on the ledger: $(cat "$GH_COMMENTS")"
 grep -q -F "| review 1 | $HEAD7 | FIX-FIRST |" "$GH_COMMENTS" && ok || bad "G22f the review after the typed wait is missing: $(cat "$GH_COMMENTS")"
 
-echo "== G22r (#1490): a runtime that refuses the query before deciding is relayed as that refusal =="
-script_actions run-granted-review
-RT_QUERY_REFUSE='ERROR: PRO_GATE_PROVIDER=chatgpt is no longer supported: the ChatGPT provider and @steipete/oracle were retired in pro-gate 0.68.0 (#1490).' \
-  run_loop g22r
-[ "$RC" != 0 ] && ok || bad "G22r exit 0 on a refused query: $OUT"
-printf '%s' "$OUT" | grep -q -F 'refused the decision query (exit 2)' && ok || bad "G22r the refusal was not named: $OUT"
-printf '%s' "$OUT" | grep -q -F 'PRO_GATE_PROVIDER=chatgpt is no longer supported' && ok || bad "G22r the runtime's message was not relayed: $OUT"
-if printf '%s' "$OUT" | grep -q -F 'promoted adapter'; then bad "G22r a refusal was reported as an identity mismatch: $OUT"; else ok; fi
-[ "$(effects)" = 0 ] && ok || bad "G22r a refused query still ran a review effect: $(effects)"
 # The typed reason with no usable number backs off the way a warning does.
 script_actions run-granted-review allow-existing-merge-workflow
 PATH="$TMP/sleepbin:$PATH" RT_QUERY_COOLDOWN_AT="1" RT_QUERY_COOLDOWN_BARE=1 run_loop g22f2
@@ -2585,6 +2576,15 @@ PATH="$TMP/sleepbin:$PATH" RT_EFFECT_COOLDOWN_AT="1" RT_COOLDOWN_LEFT=1000000000
 [ "$RC" = 0 ] && [ "$(tr '\n' ' ' < "$SLEEP_CALLS")" = "300 " ] && grep -q -F 'account cooldown (100000000000000000000s left) (effect); seconds unusable, backing off; waiting 300s' "$GH_COMMENTS" && ok \
   || bad "G22f a gate line with 1e20 seconds did not back off 300s (rc=$RC): $(tr '\n' ' ' < "$SLEEP_CALLS") $OUT"
 
+echo "== G22r (#1490): a decision query that fails without a decision is relayed with the runtime's message, not as an identity mismatch =="
+script_actions run-granted-review
+RT_QUERY_REFUSE='ERROR: PRO_GATE_PROVIDER=chatgpt is no longer supported: the ChatGPT provider and @steipete/oracle were retired in pro-gate 0.68.0 (#1490).' \
+  run_loop g22r
+[ "$RC" != 0 ] && ok || bad "G22r exit 0 on a refused query: $OUT"
+printf '%s' "$OUT" | grep -q -F 'decision query failed (exit 2) without writing a decision' && ok || bad "G22r the failed query was not named: $OUT"
+printf '%s' "$OUT" | grep -q -F 'PRO_GATE_PROVIDER=chatgpt is no longer supported' && ok || bad "G22r the runtime's message was not relayed: $OUT"
+if printf '%s' "$OUT" | grep -q -F 'promoted adapter'; then bad "G22r a refusal was reported as an identity mismatch: $OUT"; else ok; fi
+[ "$(effects)" = 0 ] && ok || bad "G22r a refused query still ran a review effect: $(effects)"
 echo "== G22g (dotfiles#1022, PLANTED NEGATIVE): a recovery the runtime defers under the cooldown is waited out and is not a collect pass =="
 # --recover delegates to --harvest, which defers under the cooldown (a
 # salvage render against the throttled account deepens the block). Three

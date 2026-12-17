@@ -140,6 +140,7 @@ env PRO_GATE_PROVIDER=chatgpt HOME="$DH" PRO_GATE_HOME="$DH" PRO_GATE_CONSENT_HO
 DPID=$!
 for _ in $(seq 1 50); do grep -q 'FATAL: PRO_GATE_PROVIDER=' "$DLOG2" 2>/dev/null && break; sleep 0.2; done
 check 'daemon names the service environment for a service-set provider' grep -q -F "Remove it from the daemon's service environment" "$DLOG2"
+check 'and names the reload carry-over, which a restart clears' grep -q -F 'carried over from .env across a reload' "$DLOG2"
 sleep 3
 check 'daemon stays parked across re-reads while its service sets chatgpt' bash -c '! grep -q "PRO_GATE_PROVIDER accepted" "$1"' _ "$DLOG2"
 check 'the parked daemon is still alive' kill -0 "$DPID"

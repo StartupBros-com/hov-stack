@@ -604,7 +604,7 @@ fi
 # deleted .env line would never be noticed, or a service-set value would be silently dropped.
 if [ "${PRO_GATE_DAEMON_LIB_ONLY:-0}" != 1 ] && ! pg_require_gemini_provider 2>/dev/null; then
   if [ "$PG_PROVIDER_FROM_PROCESS" = set ]; then
-    PG_PROVIDER_FIX="Remove it from the daemon's service environment or set it to gemini, then restart the daemon"
+    PG_PROVIDER_FIX="Remove it from the daemon's service environment or set it to gemini, then restart the daemon (if the service does not set it, it was carried over from .env across a reload: fix .env, then restart)"
   else
     PG_PROVIDER_FIX="Remove the line from $ROOT/.env or set it to gemini"
   fi

@@ -1370,11 +1370,11 @@ query() {
   local dir="$1" args=() rc=0
   mapfile -t args < <(evidence_args "$dir")
   "$PG" --review-decision --json --pr "$PR" --repo "$TREE" "${INPUT_ARGS[@]}" "${args[@]}" > "$dir/decision.json" 2>"$dir/query.err" || rc=$?
-  # A runtime that refuses before deciding (non-zero exit, no decision written; since pro-gate
-  # 0.68.0 a retired PRO_GATE_PROVIDER, #1490) is relayed as that refusal, not as an identity
-  # mismatch, whose advice (the version-update path) would send the reader the wrong way.
+  # A runtime that exits non-zero without writing a decision (since pro-gate 0.68.0 a retired
+  # PRO_GATE_PROVIDER, #1490; or a transient failure) is relayed with its own message, not as an
+  # identity mismatch, whose advice (the version-update path) would send the reader the wrong way.
   if [ "$rc" -ne 0 ] && [ ! -s "$dir/decision.json" ]; then
-    warn "the runtime refused the decision query (exit $rc) before deciding; its message follows"
+    warn "the runtime's decision query failed (exit $rc) without writing a decision; its message follows"
     head -c 400 "$dir/query.err" >&2 2>/dev/null
     return 1
   fi
