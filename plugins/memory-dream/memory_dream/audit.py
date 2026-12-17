@@ -203,6 +203,18 @@ def finding(kind: str, project: str, path: str | None = None, **details: Any) ->
     return result
 
 
+def _sensitive_keys(metadata: dict[str, Any]) -> list[str]:
+    keys = [key for key in metadata if SENSITIVE_KEY_RE.search(key)]
+    nested = metadata.get("metadata")
+    if isinstance(nested, dict):
+        keys.extend(f"metadata.{key}" for key in nested if SENSITIVE_KEY_RE.search(key))
+    return keys
+
+
+def _sensitive_content(text: str) -> bool:
+    return any(pattern.search(text) for pattern in CONTENT_SIGNATURES)
+
+
 def audit(args: argparse.Namespace) -> dict[str, Any]:
     live_root = Path(args.live_root).expanduser()
     mirror_root = Path(args.mirror_root).expanduser() if args.mirror_root else None
@@ -247,7 +259,7 @@ def audit(args: argparse.Namespace) -> dict[str, Any]:
                 except OSError:
                     findings.append(finding("unreadable_file", project, relative))
                     continue
-                if any(pattern.search(raw_text) for pattern in CONTENT_SIGNATURES):
+                if _sensitive_content(raw_text):
                     findings.append(finding("sensitive_content_indicator", project, relative))
         live_files = files(memory_dir, markdown_only=True)
         index = live_files.get("MEMORY.md")
@@ -342,13 +354,7 @@ def audit(args: argparse.Namespace) -> dict[str, Any]:
                 name = metadata.get("name")
                 if isinstance(name, str) and name.strip():
                     note_names.setdefault(name.strip(), []).append(relative)
-                sensitive_keys = sorted(
-                    key
-                    for key in metadata
-                    if SENSITIVE_KEY_RE.search(key)
-                )
-                if isinstance(nested, dict):
-                    sensitive_keys.extend(f"metadata.{key}" for key in nested if SENSITIVE_KEY_RE.search(key))
+                sensitive_keys = _sensitive_keys(metadata)
                 if sensitive_keys:
                     findings.append(
                         finding("sensitive_frontmatter_indicator", project, relative, indicators=sorted(set(sensitive_keys)))
@@ -471,14 +477,22 @@ def decay_effective(nested: Any, today: dt.date) -> tuple[float, int] | None:
     return effective, age_days
 
 
-def scan_project_notes(memory_dir: Path) -> dict[str, dict[str, Any]]:
-    """Per-note structural records for one project (excludes MEMORY.md and symlinks)."""
+def scan_project_notes(
+    memory_dir: Path, *, sensitive: set[str] | None = None
+) -> dict[str, dict[str, Any]]:
+    """Collect structural records and, if requested, mark sensitive paths in this snapshot."""
     records: dict[str, dict[str, Any]] = {}
     for relative, path in sorted(files(memory_dir, markdown_only=True).items()):
         if relative in ("MEMORY.md", "MEMORY-archive.md") or path.is_symlink():
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         metadata, _error, body, _raw = parse_frontmatter(text)
+        if sensitive is not None and (
+            _is_sensitive_filename(path.name)
+            or _sensitive_content(text)
+            or (metadata is not None and _sensitive_keys(metadata))
+        ):
+            sensitive.add(relative)
         name = None
         description = None
         if isinstance(metadata, dict):
@@ -664,7 +678,13 @@ def loaded_index_text(index_text: str) -> str:
 
 
 def triage_project(project: str, memory_dir: Path, now: dt.date) -> tuple[int, list[dict[str, Any]]]:
-    records = scan_project_notes(memory_dir)
+    return triage_records(project, scan_project_notes(memory_dir), now)
+
+
+def triage_records(
+    project: str, records: dict[str, dict[str, Any]], now: dt.date
+) -> tuple[int, list[dict[str, Any]]]:
+    """Score the same records the planner uses for note bodies."""
     index = inbound_index(records)
     duplicated = duplicated_descriptions(records)
     flagged: list[dict[str, Any]] = []
