@@ -42,7 +42,9 @@
 #
 # pipx-installed tools are upgraded by pipx-update.sh, which this script runs after the
 # table below (its header has the release-age floor and the skip rules). `tool-update.sh pipx`
-# runs only that pass; the TOOL_UPDATE_TABLE test override turns it off.
+# runs only that pass. uv-tool-update.sh does the same for `uv tool` installs, after the pipx
+# pass (pipx can itself be a uv tool); `tool-update.sh uvtools` runs only that one. The
+# TOOL_UPDATE_TABLE test override turns both off.
 #
 # Usage:  tool-update.sh [tool...]      report only (default)
 #         DRY_RUN=0 tool-update.sh      download, verify, install, smoke-check
@@ -60,8 +62,8 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 say() { [ -x "$HERE/notify.sh" ] && "$HERE/notify.sh" "$1" "${2:-default}" >/dev/null 2>&1; return 0; }
 
-# Production runs the pipx pass; the test table override does not (it would reach the
-# real host's pipx).
+# Production runs the pipx and uv tool passes; the test table override does not (it would
+# reach the real host's tools).
 PIPX_PASS=1
 [ -n "${TOOL_UPDATE_TABLE:-}" ] && PIPX_PASS=0
 
@@ -131,6 +133,7 @@ if [ "$ANY_INSTALLED" = 1 ]; then
     [ -n "$(installed_ver "$as")" ] && exit 0
   done <<<"$TOOLS"
   [ "$PIPX_PASS" = 1 ] && bash "$HERE/pipx-update.sh" --any-installed && exit 0
+  [ "$PIPX_PASS" = 1 ] && selected uvtools && bash "$HERE/uv-tool-update.sh" --any-installed && exit 0
   exit 1
 fi
 
@@ -297,13 +300,23 @@ if [ "$PIPX_PASS" = 1 ] && selected pipx; then
   fi
 fi
 
+# uv tools: after pipx, which may itself be one; same independence, same exit code rule.
+uvtools_present=0
+if [ "$PIPX_PASS" = 1 ] && selected uvtools; then
+  uw=("${want[@]}"); [ "${uw[*]:-}" = uvtools ] && uw=()
+  if bash "$HERE/uv-tool-update.sh" --any-installed; then
+    uvtools_present=1
+    bash "$HERE/uv-tool-update.sh" "${uw[@]}" || rc=1
+  fi
+fi
+
 if [ ${#promoted[@]} -gt 0 ]; then
   say "tools auto-updated: ${promoted[*]}" complete
 fi
 
 # Every tool missing means the environment is wrong, not that the box has no tools.
 # Exiting 0 here is how the first live systemd run looked healthy while doing nothing.
-if [ "$seen" -gt 0 ] && [ "$skipped" -eq "$seen" ] && [ "$pipx_present" = 0 ]; then
+if [ "$seen" -gt 0 ] && [ "$skipped" -eq "$seen" ] && [ "$pipx_present" = 0 ] && [ "$uvtools_present" = 0 ]; then
   echo "FAIL: none of the $seen tools were found under $BIN_DIR or on PATH."
   echo "      PATH=$PATH"
   echo "      This is an environment fault (systemd units get a minimal PATH), not an"
