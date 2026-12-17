@@ -19,8 +19,10 @@
 # (the uv backend's UV_EXCLUDE_NEWER), skips names in the overlay's pipx-update-skip and
 # any venv installed from a git URL, path or pinned spec, and exits 1 only when an upgrade
 # of a non-skipped tool fails. It upgrades the tool's dependencies too, and puts the venv back
-# to its pre-upgrade freeze when the check afterwards fails. uv-tool-update.sh does the same for
-# `uv tool` installs, with the overlay's uv-tool-update-skip.
+# to its pre-upgrade freeze when the check afterwards fails (the plan is empty, metadata and
+# console scripts are present, `uv pip check` passes, and the tool's own smoke command passes when
+# the overlay's tool-smoke lists one: no console script runs otherwise). uv-tool-update.sh does the
+# same for `uv tool` installs, with the overlay's uv-tool-update-skip.
 Description=Verified auto-update for upstream tool binaries
 
 OnFailure=harness-unit-failure-alert@%n.service
