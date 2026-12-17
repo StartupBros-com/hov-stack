@@ -113,10 +113,12 @@ for name, venv in sorted(json.load(sys.stdin)["venvs"].items()):
     inj = meta.get("injected_packages") or {}
     injected = [p.get("package_or_url") or "" for p in inj.values()]
     inj_held = next(("injected " + k + " is " + held(p) for k, p in sorted(inj.items()) if held(p)), "")
-    # pipx upgrade leaves an injected package pinned with pipx pin --injected-only where it is
-    # and upgrades the rest; holding it at its installed version does the same through uv.
-    inj_reqs = [(p.get("package_or_url") or "") + ("==" + p["package_version"] if p.get("pinned") else "")
-                for p in inj.values()]
+    inj_reqs = [p.get("package_or_url") or "" for p in inj.values() if not p.get("pinned")]
+    # pipx upgrade leaves an injected package pinned with pipx pin --injected-only where it is.
+    # The loop holds it at the version the venv has, which the pipx record can lag (a rollback,
+    # or a hand install with pipx runpip). "-" stands for none: an empty field between tabs
+    # would be read as part of the next one.
+    pinned = " ".join(p.get("package_or_url") or "" for p in inj.values() if p.get("pinned")) or "-"
     # The kind only: a URL can carry a credential, a path names the host.
     kind = "url" if "://" in spec else "path" if "/" in spec else "pinned or ranged"
     reason = ("spec is not a plain PyPI requirement: " + kind if not plain.match(spec)
@@ -125,7 +127,7 @@ for name, venv in sorted(json.load(sys.stdin)["venvs"].items()):
               or ("an injected package is not a plain PyPI requirement" if not all(map(plain.match, injected))
                   else inj_held))
     reqs = " ".join([spec] + inj_reqs) if not reason else spec.split("[")[0] if plain.match(spec) else name
-    print("\t".join([name, spec.split("[")[0], main["package_version"], reqs, reason]))
+    print("\t".join([name, spec.split("[")[0], main["package_version"], reqs, pinned, reason]))
 '
 }
 
@@ -166,7 +168,7 @@ apply_env() {
 
 rc=0
 done_list=()
-while IFS=$'\t' read -r name pkg cur reqline reason; do
+while IFS=$'\t' read -r name pkg cur reqline pinned reason; do
   [ -z "$name" ] && continue
   selected "$name" || continue
 
@@ -180,6 +182,16 @@ while IFS=$'\t' read -r name pkg cur reqline reason; do
   # The venv is the truth: a rolled-back upgrade leaves pipx's own record behind it.
   if [ -x "$py" ] && installed=$(env_version "$py" "$pkg"); then cur=$installed; fi
   read -r -a reqs <<<"$reqline"
+  unread=""
+  if [ "$pinned" != - ]; then
+    read -r -a pins <<<"$pinned"
+    for spec in "${pins[@]}"; do
+      if v=$(env_version "$py" "${spec%%\[*}"); then reqs+=("$spec==$v"); else unread=${spec%%\[*}; break; fi
+    done
+  fi
+  if [ -n "$unread" ]; then
+    echo "$name: $cur — skipped (injected $unread is pinned with pipx pin, and its installed version could not be read)"; continue
+  fi
   process_tool
 done <<<"$venvs"
 
