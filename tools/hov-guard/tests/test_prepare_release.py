@@ -129,6 +129,173 @@ class CandidateTests(unittest.TestCase):
         )
         self.assertEqual((self.root / VERSION).read_bytes(), b"1.0.2\n")
 
+    def mirrored_plugin(self, name: str) -> dict[str, str]:
+        prefix = f"plugins/{name}/"
+        manifest = META.replace("lantern", name)
+        originals = {"VERSION": "1.0.1\n", ".claude-plugin/plugin.json": manifest}
+        if name == "skill-tuner":
+            originals["plugin.json"] = manifest.replace("Version", "Mirror")
+        else:
+            originals["pyproject.toml"] = (
+                '[tool.sample]\nversion = "2.3.4"\n\n[project]\n'
+                f'name = "{name}"\nversion = "1.0.1"\ndescription = "Keep 1.0.1"\n'
+            )
+            originals[name.replace("-", "_") + "/__init__.py"] = (
+                '"""Keep the 1.0.1 history."""\n\n__version__ = "1.0.1"\n'
+            )
+        for path, content in originals.items():
+            self.put(prefix + path, content)
+        self.put(prefix + f"skills/{name}/SKILL.md", "# Example\n")
+        self.put(
+            prefix + "tests/ci.sh", '#!/bin/sh\nprintf "tested="\ngit rev-parse HEAD\n'
+        )
+        (self.root / prefix / "tests/ci.sh").chmod(0o755)
+        self.base = self.commit()
+        expected = {
+            prefix + path: content.replace('"1.0.1"', '"1.0.2"')
+            for path, content in originals.items()
+        }
+        expected[prefix + "VERSION"] = "1.0.2\n"
+        expected[prefix + "docs/release-notes/v1.0.2.md"] = (
+            f"## Highlights\n- {FEATURE}\n"
+        )
+        return expected
+
+    def check_mirrors(self, name: str) -> None:
+        expected = self.mirrored_plugin(name)
+        dest = self.root / "out"
+        dest.mkdir(mode=0o700)
+        patch = self.run_cli(plugin=name)
+        bundle = self.run_cli("--bundle", plugin=name, output="out")
+        self.assertEqual(patch.returncode, 0, patch.stderr)
+        self.assertEqual(bundle.returncode, 0, bundle.stderr)
+        path = dest / f"{name}--v1.0.2.bundle"
+        commit, ref = self.git("bundle", "unbundle", str(path)).split()
+        self.assertEqual(ref, "HEAD")
+        self.assertIn(f"tested={commit}", bundle.stderr.decode().splitlines())
+        self.assertEqual(self.git("rev-parse", commit + "^"), self.base)
+        self.git("apply", "--index", "-", data=patch.stdout)
+        self.assertEqual(
+            self.git("write-tree"), self.git("rev-parse", commit + "^{tree}")
+        )
+        self.assertEqual(
+            set(self.git("diff", "--cached", "--name-only").splitlines()), set(expected)
+        )
+        for file, content in expected.items():
+            self.assertEqual((self.root / file).read_bytes(), content.encode())
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "package metadata needs tomllib")
+    def test_papercut_package_mirrors(self) -> None:
+        self.check_mirrors("papercut")
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "package metadata needs tomllib")
+    def test_memory_dream_package_mirrors(self) -> None:
+        self.check_mirrors("memory-dream")
+
+    def test_skill_tuner_root_manifest(self) -> None:
+        self.check_mirrors("skill-tuner")
+
+    def test_root_manifest_preserves_peer_description(self) -> None:
+        self.mirrored_plugin("skill-tuner")
+        key = "plugins/skill-tuner/plugin.json"
+        peer = (self.root / key).read_text().replace("Mirror", "Peer description")
+        self.put(key, peer)
+        self.commit()
+        result = self.run_cli(plugin="skill-tuner")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.git("apply", "--index", "-", data=result.stdout)
+        self.assertEqual(
+            (self.root / key).read_text(), peer.replace('"1.0.1"', '"1.0.2"')
+        )
+
+    def test_root_manifest_behavior_change_needs_review(self) -> None:
+        self.mirrored_plugin("skill-tuner")
+        key = "plugins/skill-tuner/plugin.json"
+        content = (self.root / key).read_text()
+        self.put(key, content.replace("{", '{"skills":"./other",'))
+        self.commit()
+        self.blocked("review", plugin="skill-tuner")
+
+    def test_ordinary_plugin_ignores_lookalike_files(self) -> None:
+        self.put(PLUGIN + "/plugin.json", META)
+        self.put(PLUGIN + "/pyproject.toml", '[project]\nversion = "1.0.1"\n')
+        self.base = self.commit()
+        self.apply()
+
+    def test_missing_linked_and_competing_mirror_never_publish(self) -> None:
+        self.mirrored_plugin("skill-tuner")
+        folder = self.root / "out"
+        folder.mkdir(mode=0o700)
+        key = "plugins/skill-tuner/plugin.json"
+        self.put(key, META.replace("lantern", "skill-tuner").replace("1.0.1", "1.0.3"))
+        advanced = self.commit()
+        self.blocked("review", plugin="skill-tuner", output="out")
+        self.base = advanced
+        self.blocked("version mismatch", plugin="skill-tuner", output="out")
+        (self.root / key).rename(self.root / "peer")
+        self.base = self.commit()
+        self.blocked("plugin.json", plugin="skill-tuner", output="out")
+        (self.root / key).symlink_to("../../peer")
+        self.base = self.commit()
+        self.blocked("link", plugin="skill-tuner", output="out")
+        self.assertEqual(list(folder.iterdir()), [])
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "package metadata needs tomllib")
+    def test_reject_stale_ambiguous_and_dynamic_package_versions(self) -> None:
+        self.mirrored_plugin("papercut")
+        project = "plugins/papercut/pyproject.toml"
+        module = "plugins/papercut/papercut/__init__.py"
+        for path, body in (
+            (project, '[project]\nname = "other"\nversion = "1.0.1"\n'),
+            (project, '[project]\nname = "papercut"\nversion = "1.0.3"\n'),
+            (
+                project,
+                '[project]\nname = "papercut"\nversion = "1.0.1"\n[other]\nversion = "1.0.1"\n',
+            ),
+            (
+                project,
+                '[tool.example]\nversion = "1.0.1"\n[project]\nname = "papercut"\n',
+            ),
+            (project, "[project]\nversion = ???\n"),
+            (
+                project,
+                '[project]\nname = "papercut"\nversion = "1.0.1"\ndynamic = ["version"]\n',
+            ),
+            (
+                project,
+                '[project]\nname = "papercut"\nversion="1.0.1"\n[tool.other]\nversion = "1.0.1"\n',
+            ),
+            (module, '__version__ = "1.0.3"\n'),
+            (module, '"""\n__version__ = "1.0.1"\n"""\nother = "1.0.1"\n'),
+            (module, '__version__ = "1.0.1"\n__version__ = "1.0.2"\n'),
+            (module, '__version__ = "1.0.1"\nraise RuntimeError()\n'),
+            (module, "__version__ = (\n"),
+        ):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as out:
+                original = (self.root / path).read_text()
+                try:
+                    self.put(path, body)
+                    self.base = self.commit()
+                    self.blocked(Path(path).name, plugin="papercut", output=out)
+                    self.assertEqual(list(Path(out).iterdir()), [])
+                finally:
+                    self.put(path, original)
+
+    def test_suite_edit_to_mirror_blocks_the_bundle(self) -> None:
+        self.mirrored_plugin("skill-tuner")
+        self.put(
+            "plugins/skill-tuner/tests/ci.sh",
+            "#!/bin/sh\nprintf changed > plugin.json\n",
+        )
+        self.base = self.commit()
+        folder = self.root / "out"
+        folder.mkdir(mode=0o700)
+        result = self.run_cli("--bundle", plugin="skill-tuner", output="out")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"candidate changed", result.stderr)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(list(folder.iterdir()), [])
+
     def test_saved_patch_carries_the_checked_tree_and_applies_directly(self) -> None:
         folder = self.root / "private output"
         folder.mkdir(mode=0o700)

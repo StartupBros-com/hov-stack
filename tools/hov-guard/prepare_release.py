@@ -1,6 +1,7 @@
 """Prepare a checked plugin bump as a Git patch or bundle. Trusted local repositories only."""
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -74,6 +75,82 @@ def bump(raw: bytes, name: str, old: str, new: str) -> bytes:
     if json.loads(result) != obj | {"version": new}:
         raise ValueError("cannot isolate manifest version")
     return result
+
+
+def bump_project(raw: bytes, name: str, old: str, new: str) -> bytes:
+    try:
+        import tomllib
+    except ModuleNotFoundError as exc:
+        raise ValueError(f"{name} needs Python 3.11+ to check pyproject.toml") from exc
+
+    try:
+        data = tomllib.loads(raw.decode())
+    except ValueError as exc:
+        raise ValueError(f"invalid pyproject.toml: {exc}") from exc
+    project = data.get("project")
+    if (
+        not isinstance(project, dict)
+        or project.get("name") != name
+        or project.get("version") != old
+    ):
+        raise ValueError("pyproject.toml project name or version mismatch")
+    dynamic = project.get("dynamic", [])
+    if not isinstance(dynamic, list) or "version" in dynamic:
+        raise ValueError("expected a static project.version in pyproject.toml")
+    # Preserve formatting. A lookalike in another table or a multiline string
+    # cannot stand in for the actual project.version field.
+    literal = f'version = "{old}"'.encode()
+    if raw.splitlines().count(literal) != 1 or raw.count(literal) != 1:
+        raise ValueError("expected one literal version in pyproject.toml")
+    result = raw.replace(literal, f'version = "{new}"'.encode())
+    project["version"] = new
+    if tomllib.loads(result.decode()) != data:
+        raise ValueError("cannot isolate pyproject.toml project.version")
+    return result
+
+
+def bump_module(raw: bytes, old: str, new: str) -> bytes:
+    # These package initializers contain just a version and an optional docstring.
+    # Never import them to discover the version.
+    try:
+        module = ast.parse(raw)
+    except (SyntaxError, UnicodeError) as exc:
+        raise ValueError(f"invalid __init__.py: {exc}") from exc
+    body = module.body[1:] if ast.get_docstring(module) is not None else module.body
+    literal = f'__version__ = "{old}"'.encode()
+    if (
+        len(body) != 1
+        or not isinstance(body[0], ast.Assign)
+        or len(body[0].targets) != 1
+        or not isinstance(body[0].targets[0], ast.Name)
+        or body[0].targets[0].id != "__version__"
+        or not isinstance(body[0].value, ast.Constant)
+        or body[0].value.value != old
+        or raw.splitlines()[body[0].lineno - 1] != literal
+        or raw.count(literal) != 1
+    ):
+        raise ValueError("expected a single matching __version__ in __init__.py")
+    return raw.replace(literal, f'__version__ = "{new}"'.encode())
+
+
+def manifests(plugin: Path) -> list[Path]:
+    paths = [plugin / ".claude-plugin/plugin.json"]
+    if plugin.name == "skill-tuner":
+        paths.append(plugin / "plugin.json")
+    return paths
+
+
+def version_edits(plugin: Path, old: str, new: str) -> dict[Path, bytes]:
+    name = plugin.name
+    edits = {plugin / "VERSION": (new + "\n").encode()}
+    for path in manifests(plugin):
+        edits[path] = bump(path.read_bytes(), name, old, new)
+    if name in ("memory-dream", "papercut"):
+        project = plugin / "pyproject.toml"
+        module = plugin / name.replace("-", "_") / "__init__.py"
+        edits[project] = bump_project(project.read_bytes(), name, old, new)
+        edits[module] = bump_module(module.read_bytes(), old, new)
+    return edits
 
 
 def listed(root: Path, ref: str, name: str) -> str | None:
@@ -180,8 +257,9 @@ def check_advance(source: Path, prefix: str, base: str, head: str) -> str:
     paths = changed.decode().split("\0")
     if vf in paths:
         raise ValueError("competing plugin version; choose a fresh base")
+    metadata = manifests(Path(prefix))
     for path in filter(None, paths):
-        if path == prefix + "/.claude-plugin/plugin.json" and manifest_identity(
+        if Path(path) in metadata and manifest_identity(
             source, base, path
         ) == manifest_identity(source, head, path):
             continue
@@ -315,7 +393,6 @@ def prepare(
         require_regular_entries(root, prefix)
         plugin = root / prefix
         vf = plugin / "VERSION"
-        mf = plugin / ".claude-plugin/plugin.json"
         folder = plugin / "docs/release-notes"
         notes = folder / f"v{new}.md"
         if vf.read_text().strip() != old:
@@ -330,25 +407,25 @@ def prepare(
             ):
                 raise ValueError("review removed or regressed marketplace listing")
         content = render(folder, old, new, members, highlights)
-        manifest = bump(mf.read_bytes(), name, old, new)
+        updates = version_edits(plugin, old, new)
+        updates[notes] = content.encode()
         folder.mkdir(exist_ok=True, parents=True)
-        with notes.open("x", encoding="utf-8") as out:
-            out.write(content)
-        mf.write_bytes(manifest)
-        vf.write_text(new + "\n")
-        files = [str(p.relative_to(root)) for p in (vf, mf, notes)]
+        for file, data in updates.items():
+            with file.open("xb" if file == notes else "wb") as out:
+                out.write(data)
+        files = {str(p.relative_to(root)): data for p, data in updates.items()}
         git(root, "add", "--", *files)
         if set(
             git(root, "diff", "--cached", "--name-only").decode().splitlines()
         ) != set(files):
-            raise ValueError("expected precisely three release edits")
+            raise ValueError(f"expected exactly {len(files)} release edits for {name}")
         tree = oid(root, "write-tree")
-        for path in files:
+        for path, expected in files.items():
             if (
-                git(root, "cat-file", "blob", f"{tree}:{path}")
-                != (root / path).read_bytes()
+                git(root, "cat-file", "blob", f"{tree}:{path}") != expected
+                or (root / path).read_bytes() != expected
             ):
-                raise ValueError(f"Git changed the stored bytes of {path}")
+                raise ValueError(f"unexpected candidate bytes for {path}")
         candidate = commit_candidate(root, head, tree)
         checked = f"checked parent={head} tree={tree}"
         # Freeze the handoff before running plugin code. Detached HEAD names the
