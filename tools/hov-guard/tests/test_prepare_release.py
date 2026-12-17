@@ -249,6 +249,56 @@ git show HEAD:plugins/lantern/VERSION | grep -Fx 1.0.2
         self.commit()
         self.blocked("marketplace")
 
+    def test_append_with_newline_after_unterminated_bullet(self) -> None:
+        self.put(CARD, (self.root / CARD).read_text().replace("1.0.1", "1.0.0"))
+        prior = "## Highlights\n- " + FIRST
+        self.put(OLD, prior)
+        self.base = self.commit()
+        self.put(OLD, prior + " edit to the original sentence\n")
+        self.commit()
+        self.blocked("review")
+        self.put(OLD, prior + "\n- " + EXTRA + "\n")
+        self.commit()
+        self.apply()
+        self.assertEqual(
+            (self.root / NEW).read_text(),
+            f"## Highlights\n- {FEATURE}\n- {FIRST}\n- {EXTRA}\n",
+        )
+
+    def test_carry_heading_with_trailing_space(self) -> None:
+        self.put(CARD, (self.root / CARD).read_text().replace("1.0.1", "1.0.0"))
+        self.put(OLD, f"## Highlights \n- {FIRST}\n")
+        self.base = self.commit()
+        self.apply()
+        self.assertIn(FIRST, (self.root / NEW).read_text())
+
+    def test_does_not_read_shell_startup_file(self) -> None:
+        self.put("startup", "exit 42\n")
+        self.env["BASH_ENV"] = str(self.root / "startup")
+        result = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertIn(FEATURE.encode(), result.stdout)
+
+    def test_no_lazy_fetch_in_partial_clone(self) -> None:
+        self.git("config", "--local", "uploadpack.allowFilter", "true")
+        self.put(VERSION, "1.0.3\n")
+        self.commit()
+        self.git(
+            "clone",
+            "-q",
+            "--template=",
+            "--filter=blob:none",
+            "--no-checkout",
+            self.root.as_uri(),
+            "client",
+        )
+        self.root /= "client"
+        missing = ("rev-list", "--objects", "--missing=print", "HEAD")
+        before = self.git(*missing)
+        self.assertIn("?", before)
+        self.blocked("no candidate")
+        self.assertEqual(self.git(*missing), before)
+
     def test_transformed_notes_are_not_the_checked_bytes(self) -> None:
         self.put(".gitattributes", "v1.0.2.md text working-tree-encoding=UTF-16LE\n")
         self.base = self.commit()

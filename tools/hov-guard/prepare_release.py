@@ -15,7 +15,9 @@ from typing import Any
 CHECK = "release/scripts/plugin-ci.sh"
 CARD = ".claude-plugin/marketplace.json"
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
-ISOLATED_GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+ISOLATED_GIT_ENV = {
+    k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "BASH_ENV"
+}
 ISOLATED_GIT_ENV.update(
     GIT_NO_REPLACE_OBJECTS="1",
     GIT_CONFIG_GLOBAL=os.devnull,
@@ -28,7 +30,8 @@ def git(root: Path, *args: str, data: bytes = b"") -> bytes:
     return subprocess.run(
         ["git", *args],
         cwd=root,
-        env=ISOLATED_GIT_ENV,
+        # Missing objects in a partial clone must not trigger a promisor fetch.
+        env=ISOLATED_GIT_ENV | {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
         input=data,
         stdout=subprocess.PIPE,
         check=True,
@@ -91,10 +94,15 @@ def listed(root: Path, ref: str, name: str) -> str | None:
 
 def bullets(path: Path) -> list[str]:
     lines = path.read_text(encoding="utf-8").splitlines()
-    if lines.count("## Highlights") != 1:
+    headings = [
+        i
+        for i, line in enumerate(lines)
+        if re.fullmatch(r"##[ \t]*Highlights[ \t]*", line)
+    ]
+    if len(headings) != 1:
         raise ValueError(f"expected one ## Highlights section in {path.name}")
     result = []
-    for line in lines[lines.index("## Highlights") + 1 :]:
+    for line in lines[headings[0] + 1 :]:
         if line.startswith("## "):
             break
         if not line.strip():
@@ -179,7 +187,9 @@ def check_advance(source: Path, prefix: str, base: str, head: str) -> str:
         if path == f"{prefix}/docs/release-notes/v{old}.md":
             prior = git(source, "cat-file", "blob", f"{base}:{path}")
             latest = git(source, "cat-file", "blob", f"{head}:{path}")
-            if prior.endswith(b"\n") and latest.startswith(prior):
+            if latest.startswith(prior) and (
+                prior.endswith(b"\n") or latest.startswith((b"\n", b"\r\n"), len(prior))
+            ):
                 continue
         raise ValueError(
             f"review concurrent change to {path!r} and supply a fresh base"
