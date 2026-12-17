@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Standalone mock CDP browser for engine-level tests: serves /json/version (preflight),
-// /json (one chatgpt.com/c/ tab whose innerText is the contents of the file in argv[1]),
+// /json (one gemini.google.com/app/ tab whose innerText is the contents of the file in argv[1]),
 // the tab's debugger WebSocket, /json/new (scratch tabs, so the salvage's remembered-URL
 // recovery can reach a decisive answer the way a real browser does), and /json/close.
 // Prints the chosen port on stdout.
@@ -16,7 +16,7 @@ const textFile = process.argv[2];
 if (!textFile) { console.error('usage: mock-cdp.mjs <tab-text-file>'); process.exit(2); }
 const stateFile = process.argv[3] || null;
 const scratchTextFile = process.argv[4] || null;
-const PRIMARY_URL = 'https://chatgpt.com/c/mock-conversation';
+const PRIMARY_URL = 'https://gemini.google.com/app/mockconversation';
 const scratchCanonicalUrl = process.argv[5] || PRIMARY_URL;
 const WS_MAGIC = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
@@ -90,18 +90,15 @@ function textForTarget(id) {
   try { return fs.readFileSync(textFile, 'utf8'); } catch { return ''; }
 }
 
-function expectedTitleFromExpression(expression) {
-  const match = expression.match(/^\s*const expected = (.+);$/m);
-  if (!match) return null;
-  try { return JSON.parse(match[1]); } catch { return null; }
-}
-
 // #271 (U5): when the state file carries `dom`, the shipped review-text expression runs against a
-// small ChatGPT-shaped document instead of receiving flat text, so response-scope facts come from
+// small Gemini-shaped document instead of receiving flat text, so response-scope facts come from
 // production code rather than from the fixture. Spec: {href, generating, turns:[{role, text,
-// actions, busy}]}; `busy` renders Oracle's loading-shimmer marker inside that turn. Selectors
-// cover the forms ChatGPT/Oracle use: tag, .class, [attr], [attr="v"], [attr^="v"],
-// [attr*="v" i], :not(...), comma lists and descendant combinators. Anything else throws.
+// actions, busy}]}: a user turn is a <user-query>, an assistant turn a <model-response> whose text
+// sits in message-content .markdown-main-panel; `actions` renders an assistant turn's finished
+// footer (.response-footer.complete with its Copy button), `busy` an aria-busy element inside that
+// turn, and `generating` the composer's Stop button. Selectors cover the forms the reader uses:
+// tag, .class, [attr], [attr="v"], [attr^="v"], [attr*="v" i], :not(...), comma lists and
+// descendant combinators. Anything else throws.
 function splitTop(source, separator) {
   const parts = [];
   let depth = 0; let quote = null; let start = 0;
@@ -197,21 +194,20 @@ class FakeElement {
 }
 
 function fakeDocument(spec) {
-  const button = (testid, label) => new FakeElement('button', { 'data-testid': testid, 'aria-label': label });
-  const articles = (spec.turns ?? []).map((turn, index) => new FakeElement('article', {
-    'data-testid': `conversation-turn-${index + 1}`,
-  }, '', [
-    new FakeElement('div', { 'data-message-author-role': turn.role, 'data-message-id': `mock-${index + 1}` }, turn.text ?? ''),
-    ...(turn.actions ? [new FakeElement('div', {}, '', turn.role === 'assistant'
-      ? [button('copy-turn-action-button', 'Copy'), button('good-response-turn-action-button', 'Good response'),
-        button('bad-response-turn-action-button', 'Bad response')]
-      : [button('copy-turn-action-button', 'Copy')])] : []),
-    ...(turn.busy ? [new FakeElement('span', { class: 'loading-shimmer' }, 'Thinking')] : []),
-  ]));
-  const composer = new FakeElement('form', {}, '', [spec.generating
-    ? button('stop-button', 'Stop streaming')
-    : button('send-button', 'Send prompt')]);
-  const body = new FakeElement('body', {}, '', [new FakeElement('main', {}, '', articles), composer]);
+  const button = (label) => new FakeElement('button', { 'aria-label': label });
+  const turns = (spec.turns ?? []).map((turn) => (turn.role === 'user'
+    ? new FakeElement('user-query', {}, turn.text ?? '')
+    : new FakeElement('model-response', {}, '', [
+      new FakeElement('message-content', {}, '', [
+        new FakeElement('div', { class: 'markdown markdown-main-panel' }, turn.text ?? ''),
+      ]),
+      ...(turn.actions ? [new FakeElement('div', { class: 'response-footer complete' }, '', [button('Copy')])] : []),
+      ...(turn.busy ? [new FakeElement('div', { 'aria-busy': 'true' }, 'Thinking')] : []),
+    ])));
+  const composer = new FakeElement('div', { class: 'input-area' }, '', [spec.generating
+    ? button('Stop response')
+    : button('Send message')]);
+  const body = new FakeElement('body', {}, '', [new FakeElement('main', {}, '', turns), composer]);
   return {
     body,
     location: { href: spec.href ?? PRIMARY_URL },
@@ -301,29 +297,6 @@ server.on('upgrade', (req, socket) => {
       // #162: the modal is an ELEMENT read, distinct from the page text: without an explicit
       // fixture value the evaluator must see no dialog, never the body text.
       value = readState().throttleModal ?? null;
-    } else if (expression.includes('pro-gate-organizer:rename')) {
-      const state = readState();
-      const expected = expectedTitleFromExpression(expression);
-      if (state.renameResult) value = state.renameResult;
-      else if (state.title === expected) value = { status: 'already' };
-      else {
-        state.title = expected;
-        state.events = [...(state.events ?? []), { action: 'rename', tab: (req.url ?? '').split('/').pop() }];
-        writeState(state);
-        console.error('renamed conversation');
-        value = { status: 'renamed' };
-      }
-    } else if (expression.includes('pro-gate-organizer:archive')) {
-      const state = readState();
-      if (state.archiveResult) value = state.archiveResult;
-      else if (state.archived) value = { status: 'already' };
-      else {
-        state.archived = true;
-        state.events = [...(state.events ?? []), { action: 'archive', tab: (req.url ?? '').split('/').pop() }];
-        writeState(state);
-        console.error('archived conversation');
-        value = { status: 'archived' };
-      }
     } else if (targetId === 'tab1' && expression.includes('pro-gate:review-text')) {
       const dom = readState().dom;
       if (dom) value = evaluateReviewText(expression, dom);

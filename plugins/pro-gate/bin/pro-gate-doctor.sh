@@ -7,14 +7,13 @@ for c in "$SELF/lib.sh" "$SELF/../lib/pro-gate-lib.sh" "${PRO_GATE_HOME:-$HOME/.
 done
 type pg_os >/dev/null 2>&1 || { echo "ERROR: lib.sh not found"; exit 1; }
 pg_augment_path; pg_load_env
+pg_require_gemini_provider || exit 1
 OS="$(pg_os)"; MODE="$(pg_browser_mode)"; SVC="$(pg_service_mgr)"; PROVIDER="$(pg_provider)"
 PORT="${ORACLE_BROWSER_PORT:-9222}"
 if [ -n "${PRO_GATE_ORACLE_BIN:-}" ]; then
   ORACLE_BIN="$PRO_GATE_ORACLE_BIN"
-elif [ "$PROVIDER" = gemini ]; then
-  ORACLE_BIN="$(pg_gemini_cdp_bin)"
 else
-  ORACLE_BIN="oracle"
+  ORACLE_BIN="$(pg_gemini_cdp_bin)"
 fi
 TIMEOUT_BIN="${PRO_GATE_TIMEOUT_BIN:-timeout}"
 GH_BIN="${PRO_GATE_GH_BIN:-gh}"
@@ -149,7 +148,7 @@ fi
 # lexically, so sort and tail finish the ordering. Stripping pro-gate--v from
 # the winning tag gives the version.
 #
-# Best-effort like the oracle skew nudge below: gh missing, unauthenticated,
+# Best-effort: gh missing, unauthenticated,
 # or offline all degrade to total silence (no P/W path for "could not
 # check") — this must never block, and the doctor must stay usable offline.
 # The whole lookup runs under the hard timeout in run_hard_bounded.
@@ -173,108 +172,16 @@ fi
 if ! have_bin "$TIMEOUT_BIN"; then
   X "configured timeout command missing: $TIMEOUT_BIN"
 fi
-# One bounded `oracle --version` read feeds the install line, the floor and the release nudge. It
-# takes the engine's limit (pg_oracle_version_timeout: 20 s unless PRO_GATE_ORACLE_VERSION_TIMEOUT
+# One bounded `--version` read of the submit CLI feeds the install line. It takes the engine's limit (pg_oracle_version_timeout: 20 s unless PRO_GATE_ORACLE_VERSION_TIMEOUT
 # says otherwise): under a 5% CPU quota it took 7.4 s (#735), so the doctor's old 5 s reads came
-# back empty, after which the release nudge called the unread build up to date (#772).
-ORACLE_VERSION=""; ORACLE_LOCAL=""
+# back empty (#772).
 ORACLE_VERSION_LIMIT="$(pg_oracle_version_timeout)"
-if [ "$PROVIDER" = gemini ]; then
-  P "provider: gemini (model: ${PRO_GATE_GEMINI_MODEL:-gemini-4-carbon}, thinking: ${PRO_GATE_GEMINI_THINKING:-high}, authuser: ${PRO_GATE_GEMINI_AUTHUSER:-0})"
-  if have_bin "$ORACLE_BIN"; then
-    GEMINI_VER="$(run_bounded "$ORACLE_VERSION_LIMIT" "$ORACLE_BIN" --version </dev/null 2>/dev/null | head -1 || true)"
-    P "gemini-cdp driver installed${GEMINI_VER:+ ($GEMINI_VER)}"
-  else
-    X "gemini-cdp driver missing or not executable: $ORACLE_BIN"
-  fi
-elif have_bin "$ORACLE_BIN"; then
-  ORACLE_VERSION="$(run_bounded "$ORACLE_VERSION_LIMIT" "$ORACLE_BIN" --version </dev/null 2>/dev/null | head -1 || true)"
-  ORACLE_LOCAL="$(printf '%s\n' "$ORACLE_VERSION" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
-  if [ -n "$ORACLE_VERSION" ] || ! have_bin "$TIMEOUT_BIN"; then
-    P "oracle installed${ORACLE_VERSION:+ ($ORACLE_VERSION)}"
-  else
-    W "oracle installed, but $ORACLE_BIN --version printed no version within ${ORACLE_VERSION_LIMIT}s, so the version floor and the release check are skipped (set PRO_GATE_ORACLE_VERSION_TIMEOUT to allow longer)"
-  fi
+P "provider: gemini (model: ${PRO_GATE_GEMINI_MODEL:-gemini-4-carbon}, thinking: ${PRO_GATE_GEMINI_THINKING:-high}, authuser: ${PRO_GATE_GEMINI_AUTHUSER:-0})"
+if have_bin "$ORACLE_BIN"; then
+  GEMINI_VER="$(run_bounded "$ORACLE_VERSION_LIMIT" "$ORACLE_BIN" --version </dev/null 2>/dev/null | head -1 || true)"
+  P "gemini-cdp driver installed${GEMINI_VER:+ ($GEMINI_VER)}"
 else
-  X "configured oracle command missing: $ORACLE_BIN"
-fi
-# Advisory lane record. O_NOFOLLOW closes the symlink race between testing and opening it.
-ORACLE_VERIFIED_RECORD="${ORACLE_UPDATE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/oracle-update}/verified-version.json"
-if [ -L "$ORACLE_VERIFIED_RECORD" ]; then
-  W 'oracle gated bump record is a symlink: ignored'
-elif [ -f "$ORACLE_VERIFIED_RECORD" ] && [ -n "$ORACLE_LOCAL" ] && pg_have python3; then
-  ORACLE_VERIFIED="$(python3 -I -S - "$ORACLE_VERIFIED_RECORD" <<'PY'
-import json, os, re, stat, sys
-try:
-    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd) as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
-            sys.exit(1)
-        record = json.load(stream)
-    # Records before 0.66.0 carry no origin and come only from the gate.
-    origin, version = record.get('origin', 'gate'), record['version']
-    if origin == 'gate':
-        stamp, source = record['verifiedAt'], '-'
-    elif origin == 'rollback':
-        stamp, source = record['restoredAt'], record['previousVersion']
-    else:
-        sys.exit(1)
-    semver = r'[0-9]+\.[0-9]+\.[0-9]+'
-    if not re.fullmatch(semver, version) or not re.fullmatch(r'[0-9T:Z.+-]+', stamp) \
-            or not (source == '-' or re.fullmatch(semver, source)):
-        sys.exit(1)
-    print('\t'.join([origin, version, stamp, source]))
-except (OSError, ValueError, KeyError, TypeError):
-    sys.exit(1)
-PY
-  )" || ORACLE_VERIFIED=''
-  if [ -n "$ORACLE_VERIFIED" ]; then
-    IFS=$'\t' read -r ORACLE_RECORD_ORIGIN ORACLE_GATED_VERSION ORACLE_GATED_AT ORACLE_ROLLED_FROM <<< "$ORACLE_VERIFIED"
-    if [ "$ORACLE_RECORD_ORIGIN" = rollback ]; then
-      if [ "$ORACLE_LOCAL" = "$ORACLE_GATED_VERSION" ]; then
-        W "oracle $ORACLE_LOCAL was restored by --rollback from $ORACLE_ROLLED_FROM ($ORACLE_GATED_AT); the gate did not trial it"
-      else
-        W "oracle $ORACLE_LOCAL differs from the rolled-back record $ORACLE_GATED_VERSION: untested"
-      fi
-    elif [ "$ORACLE_LOCAL" = "$ORACLE_GATED_VERSION" ]; then
-      P "oracle $ORACLE_LOCAL is the last gated bump (verified $ORACLE_GATED_AT)"
-    else
-      W "oracle $ORACLE_LOCAL differs from the last gated bump $ORACLE_GATED_VERSION: untested"
-    fi
-  fi
-fi
-# oracle is NOT pinned: install.sh runs `pnpm add -g @steipete/oracle` (unpinned), so it
-# floats to npm latest at install time and is then never auto-upgraded. Two warn-only,
-# offline-tolerant signals below: a version FLOOR (releases below it are known-broken for
-# pro-gate) and a skew nudge (a newer release than installed often fixes ChatGPT UI drift).
-ORACLE_MIN="${PRO_GATE_ORACLE_MIN_VERSION:-0.16.0}"
-if [ "$PROVIDER" != gemini ] && have_bin "$ORACLE_BIN" && have_bin "$TIMEOUT_BIN"; then
-  # Version floor (no network needed): below 0.16.0 oracle can capture a settled preamble as
-  # the final answer and flag healthy ChatGPT pages as Cloudflare challenges; pro-gate's round
-  # budget and Cloudflare backoff then amplify those into spurious exit-12 blocks and account
-  # cooldowns. 0.16.0 also lands the GPT-5.6/Work-tab picker handling. Tune with
-  # PRO_GATE_ORACLE_MIN_VERSION.
-  # pg_semver_lt is portable (no `sort -V`, which BSD/macOS sort rejects) and returns non-zero
-  # for a non-semver ORACLE_LOCAL or ORACLE_MIN, so a bad value degrades to "no warning".
-  if [ -n "$ORACLE_LOCAL" ] && pg_semver_lt "$ORACLE_LOCAL" "$ORACLE_MIN"; then
-    W "oracle $ORACLE_LOCAL is below the $ORACLE_MIN floor: 0.16.0 fixes preamble-capture double-spends, false Cloudflare detection, and the GPT-5.6/Work-tab picker. Upgrade: pnpm add -g @steipete/oracle"
-  fi
-  # Skew nudge (needs npm): a newer published release than installed often means upstream
-  # fixed ChatGPT UI drift. Upgrade DELIBERATELY when reviews misbehave, never automatically.
-  if pg_have npm; then
-    ORACLE_LATEST="$(run_bounded 10 npm view @steipete/oracle version 2>/dev/null || true)"
-    if [ -n "$ORACLE_LATEST" ] && [ -n "$ORACLE_LOCAL" ] && [ "$ORACLE_LATEST" != "$ORACLE_LOCAL" ]; then
-      ORACLE_UPDATE_BIN="${PRO_GATE_ORACLE_UPDATE_BIN:-$HOME/.claude/scripts/oracle-update.sh}"
-      if [ -x "$ORACLE_UPDATE_BIN" ]; then
-        W "oracle $ORACLE_LOCAL installed, $ORACLE_LATEST published — upgrade deliberately (DRY_RUN=0 $ORACLE_UPDATE_BIN) if reviews misbehave"
-      else
-        W "oracle $ORACLE_LOCAL installed, $ORACLE_LATEST published — upgrade deliberately (pnpm add -g @steipete/oracle) if reviews misbehave"
-      fi
-    elif [ -n "$ORACLE_LATEST" ] && [ -n "$ORACLE_LOCAL" ]; then
-      P "oracle up to date ($ORACLE_LOCAL = npm latest)"
-    fi
-  fi
+  X "gemini-cdp driver missing or not executable: $ORACLE_BIN"
 fi
 # cdp-salvage helper (v0.15): without it the no-think probe cannot distinguish
 # a live run from a dead submission — live runs get killed AND retried
@@ -328,10 +235,8 @@ if [ "$MODE" = remote-chrome ]; then
       X "browser session not reachable on :${PORT} — start Chrome with --remote-debugging-port=${PORT}"
     fi
   fi
-elif [ "$PROVIDER" = gemini ]; then
-  W "PRO_GATE_BROWSER_MODE=native set explicitly under gemini — gemini-cdp requires Chrome CDP on 127.0.0.1:${PORT} (unset PRO_GATE_BROWSER_MODE or set remote-chrome)"
 else
-  W "macOS native mode — cannot pre-check ChatGPT login; ensure Chrome is signed into ChatGPT Pro"
+  W "PRO_GATE_BROWSER_MODE=native set explicitly under gemini — gemini-cdp requires Chrome CDP on 127.0.0.1:${PORT} (unset PRO_GATE_BROWSER_MODE or set remote-chrome)"
 fi
 
 # environment fitness (mirrors the engine's pre-slot health gate, so the doctor predicts a defer)

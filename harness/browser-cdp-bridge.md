@@ -52,7 +52,7 @@ WSL 127.0.0.1:9223 ──wsl-cdp-forward.py──► WIN_IP:9224 ──netsh por
 Every constant is load-bearing:
 
 - **9223/9224, never 9222** — the pro-gate oracle bridge's Chrome owns
-  `127.0.0.1:9222` inside WSL (Xvfb + ChatGPT profile). `wsl-cdp up` refuses any
+  `127.0.0.1:9222` inside WSL (Xvfb + the Google AI Ultra profile). `wsl-cdp up` refuses any
   port that has a foreign listener rather than fighting it. (`WSL_CDP_PORT` /
   `WSL_CDP_PROXY_PORT` override, but the defaults exist for this reason.)
 - **WSL listen port == browser's debug port** — DevTools echoes the request Host
@@ -136,10 +136,10 @@ Every constant is load-bearing:
    harness has. Revisit trigger: a workload that must browse while no WSL box is
    running, or sustained scraping against active bot walls. Kernel had the
    cleanest Claude Code path at evaluation time if that day comes.
-5. **ChatGPT Pro's chat pool (not a browser tool, but shares this territory)** —
-   two separate lanes, neither part of the stack above: pro-gate's oracle
-   bridge owns its own Xvfb Chrome on `127.0.0.1:9222` (never wsl-cdp's
-   9223/9224), and async research fleet-style GitHub-connector threads need no CDP
+5. **The web chat pools (not a browser tool, but share this territory)** —
+   two separate lanes, neither part of the stack above: pro-gate's review
+   bridge (Gemini on gemini.google.com since 0.68.0) owns its own Xvfb Chrome on `127.0.0.1:9222` (never wsl-cdp's
+   9223/9224), and async research fleet-style ChatGPT GitHub-connector threads need no CDP
    bridge at all. Which lane takes which task is routed in [[pro-capacity-lanes]],
    not here.
 

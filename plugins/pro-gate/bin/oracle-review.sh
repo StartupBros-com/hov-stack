@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# oracle-review.sh: run a FINAL-TIER Pro review of a PR (or diff) via oracle.
-# Single source of truth for "how we call oracle for a review" — the /pro-gate skill and the
-# daemon both call this. Cross-platform: macOS drives signed-in Chrome natively; WSL/Linux
-# attaches to the durable Xvfb Chrome over CDP.
+# oracle-review.sh: run a FINAL-TIER review of a PR (or diff) with Gemini, through gemini-cdp.mjs
+# (the submit CLI, which keeps the Oracle CLI contract this engine was built on; the ChatGPT
+# provider and the @steipete/oracle package were retired in #1490). Single source of truth for
+# "how we call the reviewer" — the /pro-gate skill and the daemon both call this. Every platform
+# attaches to the durable review Chrome over CDP.
 #
 # CALLERS — keep in sync IN THE SAME PR whenever the caller contract changes (status file,
 # exit codes, recovery semantics); they have drifted before (v0.18 missed the agent):
@@ -211,6 +212,14 @@ if [ -n "$PREPARE_EVIDENCE_DIR" ]; then
   IFS=$'\t' read -r prep_host prep_owner prep_repo <<<"$prep_identity"
   pg_prepare_pr_evidence "$REPO" "$prep_host" "$prep_owner" "$prep_repo" "$prep_number" "$PREPARE_EVIDENCE_DIR" "$CANDIDATE_HEAD"
   exit $?
+fi
+
+# #1490: an install still configured for the retired ChatGPT provider stops here, before any
+# lifecycle, decision or browser path, with a message naming the removal. The read-only
+# --review-facts and evidence preparation exit above, and --status still answers, so that
+# install can be diagnosed.
+if [ "$STATUS_REQUESTED" != 1 ]; then
+  pg_require_gemini_provider || exit 2
 fi
 
 # Wait sizing (v0.41): one --timeout governs both the fresh oracle wait and every harvest pass.
@@ -1795,12 +1804,7 @@ case "${PRO_GATE_CHAT_ARCHIVE:-1}" in
   *) CHAT_ARCHIVE=0
      echo "[oracle-review] WARNING: invalid PRO_GATE_CHAT_ARCHIVE='${PRO_GATE_CHAT_ARCHIVE}'; conversation archive disabled for safety (use 0 or 1)." >&2 ;;
 esac
-PROVIDER="$(pg_provider)"
-if [ "$PROVIDER" = gemini ]; then
-  MODEL="${PRO_GATE_GEMINI_MODEL:-gemini-4-carbon}"
-else
-  MODEL="${ORACLE_MODEL:-gpt-5.6}"
-fi
+MODEL="${PRO_GATE_GEMINI_MODEL:-gemini-4-carbon}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/pro-review.XXXXXX")" || exit 1
 [ -n "$OUT" ] || OUT="$WORK/findings.md"
 # gate #91 P1 (:192): a caller-supplied relative --out is resolved against whatever directory
@@ -1893,7 +1897,7 @@ fi
 # Callers (the /pro-gate skill, the daemon's headless agent) poll "$OUT.status" — a
 # single-line JSON updated ATOMICALLY at every phase change — instead of scraping the
 # engine's stderr. Phases: preflight, waiting-pr-lock, waiting-slot, launching,
-# watchdog-killed, live-detected, salvaging, retry-wait, throttled, cloudflare, oversized,
+# watchdog-killed, live-detected, salvaging, retry-wait, throttled, oversized,
 # round-capped, deferred, done, failed, in-progress.
 # Terminal phases: done (read $OUT), failed, deferred (no slot spent: retry later),
 # oversized (no slot spent: past the hard ceiling PRO_GATE_DIFF_HARD_MAX; scope the diff — a
@@ -2428,8 +2432,7 @@ pg_organize_chat() {  # rename|finalize [early-lease] [diagnostic-log] [helper-s
     # process returns, so cooldown evidence cannot abandon browser work outside serialization.
     pg_organizer_lock_release
     return 0
-  elif [ "${THROTTLED:-0}" = 1 ] || [ "${CLOUDFLARE:-0}" = 1 ] \
-       || cooldown_reason="$(pg_cooldown_active)"; then
+  elif [ "${THROTTLED:-0}" = 1 ] || cooldown_reason="$(pg_cooldown_active)"; then
     # Browser organization is traffic against the same account surface as salvage. Check every
     # process-local and shared signal under the marker lock: a peer may write the cooldown while
     # this helper waits, and terminal cleanup must still join an early helper before returning.
@@ -2664,15 +2667,12 @@ pg_finish() {  # $1 exit code — settle organization, ramp, and ledger exactly 
     *) outcome=other ;;
   esac
   [ "${THROTTLED:-0}" = 1 ] && outcome=throttle
-  [ "${CLOUDFLARE:-0}" = 1 ] && outcome=cloudflare
   [ "$rc" = 6 ] && [ "${TEMPLATE_VERDICT:-0}" = 1 ] && outcome=template-verdict
-  # Harvests spend no Pro slot and never teach the ramp. Fresh clean/throttle/failure outcomes do;
-  # Cloudflare records its distinct ledger outcome while feeding the same account-level backoff.
+  # Harvests spend no Pro slot and never teach the ramp. Fresh clean/throttle/failure outcomes do.
   if [ "${HARVEST:-0}" != 1 ]; then
     case "$outcome" in
       clean|throttle|failed) pg_ramp_update "$outcome" "${MAX_CONC:-1}" ;;
       template-verdict)      pg_ramp_update failed "${MAX_CONC:-1}" ;;
-      cloudflare)            pg_ramp_update throttle "${MAX_CONC:-1}" ;;
     esac
   fi
 
@@ -2830,8 +2830,8 @@ if [ "$MODE" = "remote-chrome" ]; then
     exit 3
   fi
 else
-  # native (macOS): oracle drives your signed-in Chrome. Nothing to pre-start; oracle errors
-  # clearly if you're not signed into ChatGPT.
+  # native: an explicit PRO_GATE_BROWSER_MODE=native override (tests use it to keep a run off any
+  # browser). gemini-cdp itself needs CDP, so nothing is pre-started here (#1490).
   :
 fi
 
@@ -3437,13 +3437,7 @@ elif [ "$DIFF_LINES" -gt "$DIFF_WARN_LINES" ]; then
   echo "[oracle-review] WARNING: diff is ${DIFF_LINES} lines (> ${DIFF_WARN_LINES}); large diffs risk exceeding the Pro review window: consider scoping with --diff to the unreviewed delta." >&2
 fi
 
-if [ -n "${PRO_GATE_ORACLE_BIN:-}" ]; then
-  ORACLE_BIN="$PRO_GATE_ORACLE_BIN"
-elif [ "$PROVIDER" = gemini ]; then
-  ORACLE_BIN="$SELF/gemini-cdp.mjs"
-else
-  ORACLE_BIN="oracle"
-fi
+ORACLE_BIN="${PRO_GATE_ORACLE_BIN:-$SELF/gemini-cdp.mjs}"
 TIMEOUT_BIN="${PRO_GATE_TIMEOUT_BIN:-timeout}"
 # Internal seam (like the two above): the run-log tee whose clean drain authorizes a transcript
 # proof. Overridable so a regression can inject a FAILING tee — PATH injection cannot reach it,
@@ -3457,7 +3451,7 @@ fi
 if [[ "$ORACLE_BIN" == */* ]]; then
   [ -x "$ORACLE_BIN" ] || { echo "ERROR: configured oracle executable not found: $ORACLE_BIN" >&2; pg_status failed "oracle missing"; pg_finish 3; }
 else
-  pg_have "$ORACLE_BIN" || { echo "ERROR: oracle not installed (pnpm add -g @steipete/oracle)" >&2; pg_status failed "oracle missing"; pg_finish 3; }
+  pg_have "$ORACLE_BIN" || { echo "ERROR: configured oracle command not found on PATH: $ORACLE_BIN" >&2; pg_status failed "oracle missing"; pg_finish 3; }
 fi
 
 # --- build the review prompt (the product) ---
@@ -3497,9 +3491,9 @@ ORACLE_LOG_PROOFS=()
 {
   # (The run-naming title line is PREPENDED after the per-change lock is held — see below.
   # Computing r<N> here raced: a queued same-change run would prebuild a duplicate label.)
-  # Lead with the @GitHub connector tag + an explicit directive (belt-and-suspenders: oracle
-  # pastes the prompt in one shot, so @GitHub is a recognized hint, not a bound mention pill;
-  # ORACLE_CHATGPT_URL can pin a connector-bound Project for true binding).
+  # Lead with the @GitHub connector tag + an explicit directive. Only the connector-enabled input
+  # policy reaches this (the bundle-only default never does). It was written for the retired
+  # ChatGPT provider's GitHub connector (#1490); whether Gemini acts on it is untested.
   if [ "$INPUT" = "connector" ] || [ "$INPUT" = "both" ]; then
     [ -n "$PR_URL" ] && cat <<EOF
 @GitHub — use the GitHub connector for anything GitHub-related in this review. Fetch this pull request and read its full diff plus the surrounding code, callers, tests, and history directly from GitHub via the connector (do not answer from memory): $PR_URL
@@ -3614,23 +3608,12 @@ if [ -n "$CONFIRM_FILE" ]; then
 fi
 FILE_ARGS=(); for f in ${FILES[@]+"${FILES[@]}"}; do [ -n "$f" ] && FILE_ARGS+=(--file "$f"); done
 
-# Route through a connector-bound ChatGPT Project when configured (pre-binds GitHub).
-URL_ARGS=()
-if [ "$PROVIDER" != gemini ] && [ -n "${ORACLE_CHATGPT_URL:-}" ] && [ "${ORACLE_CHATGPT_URL}" != "https://chatgpt.com/" ]; then
-  URL_ARGS+=(--chatgpt-url "$ORACLE_CHATGPT_URL")
-fi
-
-# Platform browser flags: WSL/Linux attaches to the Xvfb Chrome; macOS lets oracle drive Chrome.
-ENGINE_ARGS=(-e browser)
-if [ "$MODE" = "remote-chrome" ] || [ "$PROVIDER" = gemini ]; then
-  ENGINE_ARGS+=(--remote-chrome "127.0.0.1:${PORT}")
-fi
-if [ "$PROVIDER" = gemini ]; then
-  ENGINE_ARGS+=(--thinking "${PRO_GATE_GEMINI_THINKING:-high}")
-  [ -n "${PRO_GATE_GEMINI_AUTHUSER:-}" ] && ENGINE_ARGS+=(--authuser "$PRO_GATE_GEMINI_AUTHUSER")
-  [ "${PRO_GATE_GEMINI_TEMP_CHAT:-0}" = 1 ] && ENGINE_ARGS+=(--temp-chat)
-  [ "${PRO_GATE_GEMINI_USAGE_CHECK:-1}" = 0 ] && ENGINE_ARGS+=(--no-check-usage)
-fi
+# Browser flags: gemini-cdp always attaches to the review Chrome over CDP.
+ENGINE_ARGS=(-e browser --remote-chrome "127.0.0.1:${PORT}")
+ENGINE_ARGS+=(--thinking "${PRO_GATE_GEMINI_THINKING:-high}")
+[ -n "${PRO_GATE_GEMINI_AUTHUSER:-}" ] && ENGINE_ARGS+=(--authuser "$PRO_GATE_GEMINI_AUTHUSER")
+[ "${PRO_GATE_GEMINI_TEMP_CHAT:-0}" = 1 ] && ENGINE_ARGS+=(--temp-chat)
+[ "${PRO_GATE_GEMINI_USAGE_CHECK:-1}" = 0 ] && ENGINE_ARGS+=(--no-check-usage)
 # Keep oracle from auto-archiving the conversation. Its default (auto) archives a "successful"
 # one-shot and navigates the tab off the conversation, which strips the RUN_MARKER from the
 # open tabs and blinds BOTH the pre-retry liveness probe (-> false "dead submission" -> a
@@ -3642,7 +3625,7 @@ ENGINE_ARGS+=(--browser-archive "${PRO_GATE_BROWSER_ARCHIVE:-never}")
 # past its upload cutoff; `always` forces uploads. Pass the configured policy through unchanged.
 ENGINE_ARGS+=(--browser-attachments "${PRO_GATE_BROWSER_ATTACHMENTS:-auto}")
 
-# --- Bound concurrent Pro review runs against the single ChatGPT account ---
+# Bound concurrent review runs against the single provider account.
 # DEFAULT IS SERIALIZED (1). The 2026-07-03 throttle incident showed one account under
 # 3 parallel runs (plus their salvage page-loads) trips ChatGPT's anti-scraping limiter
 # ("temporarily limited access to your conversations"). PRO_GATE_MAX_CONCURRENCY is the
@@ -3806,16 +3789,16 @@ find "${TMPDIR:-/tmp}" -maxdepth 1 -type d \( -name 'pro-review.*' -o -name 'pg-
 ROUND_SWEEP_MIN=$(( $(pg_round_window_secs) / 60 ))
 [ "$ROUND_SWEEP_MIN" -lt 1440 ] && ROUND_SWEEP_MIN=1440
 find "$(pg_rounds_dir)" -maxdepth 1 -type f ! -name '*.seq' -mmin "+${ROUND_SWEEP_MIN}" -delete 2>/dev/null || true
-# Sweep idle chatgpt.com ROOT tabs (leaked by killed pre-submission runs; the marker-based
+# Sweep idle Gemini ROOT tabs (leaked by killed pre-submission runs; the marker-based
 # close can't see them, and each is a renderer eating the review box's memory headroom).
-# Only when NO oracle CLI is <120s old: a younger one may still be pre-navigation on a root
+# Only when NO submit CLI is <120s old: a younger one may still be pre-navigation on a root
 # tab. Age check engine-side (CDP can't see processes). PRO_GATE_TAB_SWEEP=0 disables.
 if [ "$MODE" = remote-chrome ] && [ "${PRO_GATE_TAB_SWEEP:-1}" = 1 ] && command -v node >/dev/null 2>&1; then
   YOUNGEST_ORACLE=999999
   while read -r ORACLE_AGE; do
     case "$ORACLE_AGE" in ''|*[!0-9]*) continue;; esac
     [ "$ORACLE_AGE" -lt "$YOUNGEST_ORACLE" ] && YOUNGEST_ORACLE="$ORACLE_AGE"
-  done < <(pgrep -f 'bin/oracle-cli\.js|gemini-cdp\.mjs' 2>/dev/null | xargs -r -I{} ps -o etimes= -p {} 2>/dev/null | tr -d ' ')
+  done < <(pgrep -f 'gemini-cdp\.mjs' 2>/dev/null | xargs -r -I{} ps -o etimes= -p {} 2>/dev/null | tr -d ' ')
   if [ "$YOUNGEST_ORACLE" -ge 120 ]; then
     timeout 30 node "$SELF/cdp-salvage.mjs" --sweep-root - 25 "$PORT" 2>&1 | sed 's/^/[oracle-review] /' >&2 || true
   fi
@@ -3974,7 +3957,7 @@ if ! { { printf '%s\n\n' "$TITLE_LINE"; cat "$PROMPT_FILE"; } > "$PROMPT_FILE.ti
   echo "[oracle-review] WARNING: could not prepend the canonical conversation title to the prompt." >&2
 fi
 if ! pg_conversation_title_write "$RUN_MARKER" "$TITLE_LINE"; then
-  echo "[oracle-review] WARNING: could not publish the canonical conversation-title memo; browser rename will be skipped safely." >&2
+  echo "[oracle-review] WARNING: could not publish the canonical conversation-title memo; the organizer's rescan of an open tab will be skipped safely." >&2
 fi
 
 echo "[oracle-review] acquiring a review slot (effective ${EFF_CONC} of ceiling ${MAX_CONC}; waits up to ${SLOT_WAIT}s if all busy)..." >&2
@@ -4166,8 +4149,8 @@ LAUNCH_EPOCH="$(date +%s)"
 # double-spend. HARD_SECS, STALL_SECS and NOTHINK_SECS were all resolved before lock sizing so the
 # watchdog and the change-lock budget use one definition of each window.
 
-run_oracle() {  # $1 = browser model strategy (select|current|ignore)
-  local strategy="$1" job started size last_size last_change now last_line prc watchdog_sleep_secs
+run_oracle() {
+  local job started size last_size last_change now last_line prc watchdog_sleep_secs
   local watchdog_slept watchdog_term_drain_secs watchdog_force_settle_secs
   local transcript="$WORK/oracle.${#ORACLE_LOG_TRANSCRIPTS[@]}.log"
   local proof="$WORK/oracle.${#ORACLE_LOG_TRANSCRIPTS[@]}.sha256"
@@ -4193,9 +4176,9 @@ run_oracle() {  # $1 = browser model strategy (select|current|ignore)
                 # `timeout`, Oracle, and the browser client it drives (gate #72 r11 P1).
       stdbuf -oL -eL "$TIMEOUT_BIN" --signal=TERM --kill-after=30 "$HARD_SECS" \
         "$ORACLE_BIN" "${ENGINE_ARGS[@]}" -m "$MODEL" \
-        --browser-model-strategy "$strategy" ${force_args[0]:+"${force_args[@]}"} \
+        ${force_args[0]:+"${force_args[@]}"} \
         --slug "$SLUG_BASE" \
-        ${URL_ARGS[@]+"${URL_ARGS[@]}"} ${FILE_ARGS[@]+"${FILE_ARGS[@]}"} \
+        ${FILE_ARGS[@]+"${FILE_ARGS[@]}"} \
         -p "$(cat "$PROMPT_FILE")" \
         --no-notify --timeout "$TIMEOUT" \
         --write-output "$CAPTURE_OUT" 2>&1 &
@@ -4354,7 +4337,6 @@ SLUG_BASE="$(pg_oracle_slug "$RUN_MARKER")"
 LIVE_CONVERSATION=0
 THROTTLED=0
 PREFLIGHT_THROTTLED=0
-CLOUDFLARE=0
 
 pg_oracle_attempt_meta() { # verified transcript proof -> exact Oracle session metadata for this run
   local transcript="$1" proof="$2" session meta root expected actual
@@ -4574,7 +4556,7 @@ while :; do
   fi
 
   echo "[oracle-review] launching the final-tier Pro review (attempt $((attempt + 1)), oracle timeout $TIMEOUT, hard cap ${HARD_SECS}s, stall/no-think watchdog ${STALL_SECS}s/${NOTHINK_SECS}s)..." >&2
-  pg_status launching "strategy ${PRO_GATE_MODEL_STRATEGY:-current}"
+  pg_status launching "model ${MODEL}"
   [ "${REVIEW_DECISION_EXECUTE:-0}" != 1 ] || pg_active_write submitted "$RUN_SPEND_EPOCH" || {
     PG_PRESERVE_STATE=1
     echo "ERROR: submission handoff state could not be persisted; not submitting." >&2
@@ -4582,36 +4564,11 @@ while :; do
     pg_finish 3
   }
   : > "$RUNLOG"; rm -f "$CAPTURE_OUT"   # clear prior-attempt diagnostics/capture before arming background work
-  # v0.32: capture the URL AND apply the exact canonical title early. One bounded background
-  # organizer shortly after submission proves marker ownership, remembers the conversation URL,
-  # and renames through ChatGPT's rendered UI. It never archives or closes a live/in-progress
-  # conversation. Open-tab scan only in the common case; non-fatal; bounded; remote-chrome only.
-  # PRO_GATE_EARLY_PROBE_SECS retains its existing delay/disable contract.
-  EARLY_PROBE_DELAY="${PRO_GATE_EARLY_PROBE_SECS:-75}"
-  case "$EARLY_PROBE_DELAY" in ''|*[!0-9]*) EARLY_PROBE_DELAY=75;; esac
-  # Armed on EVERY attempt (gate #54 P1): a dead first attempt commonly outlives the probe
-  # window, and a successful retry would otherwise generate with no early pointer at all.
-  if [ "$MODE" = remote-chrome ] && [ "$PROVIDER" != gemini ] && [ "$EARLY_PROBE_DELAY" -gt 0 ] \
-     && command -v node >/dev/null 2>&1; then
-    # Close inherited descriptors FIRST: the subshell inherits every open fd, including the
-    # per-change flock and the account-slot fd — without this, the sleeping probe holds the
-    # lock AND a Pro slot for up to ~165s after the engine exits, blocking the next same-change
-    # run (found the hard way: the whole test suite serialized behind it).
-    # A retry supersedes the previous attempt's sleeping helper. Its subshell may remain asleep,
-    # but the revoked lease prevents any later CDP scan, scratch render, or UI mutation.
-    rm -f "$WORK"/early-organizer.*.lease 2>/dev/null || true
-    EARLY_ORGANIZER_LEASE="$WORK/early-organizer.${attempt}.$$.lease"
-    : > "$EARLY_ORGANIZER_LEASE"
-    ( i=3; while [ "$i" -le 40 ]; do eval "exec $i>&-" 2>/dev/null; i=$((i + 1)); done
-      sleep "$EARLY_PROBE_DELAY"
-      pg_organize_chat rename "$EARLY_ORGANIZER_LEASE" "$WORK/run.log" 90 60
-    ) >/dev/null 2>&1 &
-  fi
   RUN_ORACLE_RC=0
-  run_oracle "${PRO_GATE_MODEL_STRATEGY:-current}" || RUN_ORACLE_RC=$?
+  run_oracle || RUN_ORACLE_RC=$?
   # Gemini usage-limit / rate-limit exit (5): cooldown is already recorded by gemini-cdp.mjs.
   # Never retry or reattach; if the limit hit pre-flight (unsubmitted), refund the round cleanly.
-  if [ "$PROVIDER" = gemini ] && [ "$RUN_ORACLE_RC" -eq 5 ] && ! pg_is_review "$CAPTURE_OUT"; then
+  if [ "$RUN_ORACLE_RC" -eq 5 ] && ! pg_is_review "$CAPTURE_OUT"; then
     THROTTLED=1
     LAST_SEND_OUTCOME="$(pg_oracle_attempt_send_outcome \
       "${ORACLE_LOG_TRANSCRIPTS[${#ORACLE_LOG_TRANSCRIPTS[@]}-1]}" \
@@ -4626,19 +4583,6 @@ while :; do
     fi
     break
   fi
-  # UI fallback: the requested model was not selectable in the picker (select strategy) -> retry
-  # pinned to the account's already-selected model. oracle's wording varies ("model selector",
-  # "model picker", "model switcher", "Unable to find model option matching ..."), so match them
-  # all: without the switcher/option forms a `select` mismatch failed the WHOLE run instead of
-  # falling back (dogfood 2026-07-17, PR #32: `select` + gpt-5.6 emitted "Unable to find model
-  # option matching 'GPT-5.6 Sol' in the model switcher" and released the slot without submitting,
-  # then the engine burned ~32 min on a pointless salvage). Skip when the primary run was already
-  # `current` (a second current pass changes nothing) or under Gemini (where thinking resets to Low).
-  if [ "$PROVIDER" != gemini ] && [ ! -s "$CAPTURE_OUT" ] && [ "${PRO_GATE_MODEL_STRATEGY:-current}" != current ] \
-     && grep -qiE "model selector|model.?picker|model switcher|unable to find model option" "$RUNLOG" 2>/dev/null; then
-    echo "[oracle-review] requested model not selectable in the picker; retrying with --browser-model-strategy current (reviews whichever model your ChatGPT account already has selected)..." >&2
-    run_oracle current || true
-  fi
   # Accept ONLY a real review, not just any non-empty file — a corrupted capture (e.g. a stray "A")
   # must NOT pass as success; it falls through to salvage + retry below.
   if pg_is_review "$CAPTURE_OUT" && pg_check_review_shape "$CAPTURE_OUT"; then
@@ -4646,31 +4590,6 @@ while :; do
   fi
   if [ -s "$CAPTURE_OUT" ]; then
     echo "[oracle-review] discarding a non-review capture ($(wc -c < "$CAPTURE_OUT" 2>/dev/null) bytes, no VERDICT/Pn markers) — will salvage/retry." >&2
-  fi
-
-  # Cloudflare / ChatGPT anti-bot challenge: oracle detects the "Just a moment" interstitial and
-  # logs "Cloudflare anti-bot page detected" / throws stage=cloudflare-challenge. The submission
-  # did NOT land, so a retry only hammers the challenge and deepens the block (the headless,
-  # concurrency-driven trigger that a warm interactive session never hits). Treat it like the
-  # throttle: back off. Write the account cooldown the health gate already honors, drop the ramp
-  # to 1 (concurrency is the real trigger), suppress the retry, and skip salvage (nothing landed).
-  # Match oracle's own Cloudflare emissions ("Cloudflare anti-bot page detected" logger line and
-  # the "Cloudflare challenge detected ..." thrown-error message / cloudflare-challenge stage).
-  # Guarded by `! pg_is_review`, so a successful review that merely discusses Cloudflare (its text
-  # also lands in the log) can never be misread as a block.
-  if ! pg_is_review "$CAPTURE_OUT" \
-     && grep -qiE 'Cloudflare (anti-bot page|challenge) detected|cloudflare-challenge' "$RUNLOG" 2>/dev/null; then
-    echo "[oracle-review] ChatGPT/Cloudflare anti-bot challenge detected; backing off (account cooldown + concurrency drop), NOT retrying (a resubmit only deepens the block)." >&2
-    CLOUDFLARE=1
-    # The challenge PROVES no prompt reached the model: refund this invocation's round so a
-    # few challenge hits inside the window cannot exit-12-block a change that spent nothing
-    # (dogfood gate round-2 P1). Unknown-fate paths (throttle, watchdogs) never refund.
-    pg_fresh_dispatch_refund '{"state":"not-applicable"}' \
-      || echo "[oracle-review] charged marker state could not be proven for refund; preserving it for recovery." >&2
-    pg_status cloudflare "anti-bot challenge; cooldown started"
-    cdf="${PRO_GATE_COOLDOWN_FILE:-$PRO_GATE_HOME/throttle.cooldown}"
-    { printf '%s cloudflare-challenge (pr %s)\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "${PR_NUM:-diff}" > "$cdf"; } 2>/dev/null || true
-    break
   fi
 
   # v0.14: a live conversation means the quota is already spent. Reattach is
@@ -4684,13 +4603,11 @@ while :; do
   fi
 
   # No output. The generation may have COMPLETED server-side after a dropped Chrome connection —
-  # try a bounded salvage (never hangs) before spending another slot. Capture the slug oracle
-  # actually used. Since #164 pinned SLUG_BASE per invocation, and SLUG_BASE survives Oracle's slug
-  # normalization unchanged (#166 gate r1 P2), the fallback now names a session Oracle really
-  # stored — where before it named one Oracle had truncated away. Reading the log stays
-  # authoritative regardless: a SECOND oracle call in this same process (the model-picker re-run,
-  # or a retry) reserves the same name again and Oracle appends its own "-2", so only the log knows
-  # which session this attempt got.
+  # try a bounded salvage (never hangs) before spending another slot. Name the session record this
+  # attempt wrote. #164 pinned SLUG_BASE per invocation and the Gemini driver stores it unchanged
+  # (gemini-cdp.mjs takes --slug verbatim, and a retry rewrites the same record), so SLUG_BASE is
+  # the answer. The log read below is kept for a submit CLI that prints its own
+  # "oracle session <slug>" line, as the retired Oracle CLI did (#1490).
   SLUG="$(grep -oE 'oracle session [A-Za-z0-9._-]+' "$RUNLOG" 2>/dev/null | tail -1 | awk '{print $NF}')"
   [ -n "$SLUG" ] || SLUG="$SLUG_BASE"
   # #230: when Oracle's own verified record of this attempt shows it never reached a conversation
@@ -4701,21 +4618,9 @@ while :; do
     "${ORACLE_LOG_TRANSCRIPTS[${#ORACLE_LOG_TRANSCRIPTS[@]}-1]}" \
     "${ORACLE_LOG_PROOFS[${#ORACLE_LOG_PROOFS[@]}-1]}" 2>/dev/null || true)"
   if [ -n "$LAST_SEND_OUTCOME" ]; then
-    echo "[oracle-review] no output — skipping reattach: Oracle's session record shows no conversation to harvest (${LAST_SEND_OUTCOME})." >&2
-  elif [ "$PROVIDER" = gemini ]; then
-    echo "[oracle-review] no output — skipping Oracle CLI reattach under Gemini provider (CDP salvage handles recovery)." >&2
+    echo "[oracle-review] no output — skipping reattach: the submit CLI's session record shows no conversation to harvest (${LAST_SEND_OUTCOME})." >&2
   else
-    echo "[oracle-review] no output — bounded salvage via reattach (session ${SLUG}, ${REATTACH_TIMEOUT}s)..." >&2
-    pg_status salvaging "reattach ${SLUG}"
-    if pg_reattach_render "$SLUG" "$CAPTURE_OUT" "$REATTACH_TIMEOUT" \
-       && pg_check_review_shape "$CAPTURE_OUT"; then
-      REATTACHED=1   # v0.28: browser-matched capture — subject to the provenance choke below
-      CAPTURE_SOURCE=reattach   # gate #54 r3: reattach ALSO sets SALVAGED, so the memo-
-                                # invalidation guard must discriminate by source, not SALVAGED
-      echo "[oracle-review] salvaged a completed review via reattach." >&2
-      SALVAGED=1
-      break
-    fi
+    echo "[oracle-review] no output — no session reattach (CDP salvage handles recovery)." >&2
   fi
 
   attempt=$((attempt + 1))
@@ -4828,10 +4733,10 @@ MODEL_WARN="$(pg_derive_model_warn "$RESOLVED_MODEL" "$MODEL_STATUS" "$MODEL_EVI
 # cannot cross-contaminate. First seen: widget PR #863, 2026-07-02. This is a first-class
 # capture path, not a rare fallback: whenever oracle's detection lags the live UI it collects
 # essentially every review (100% of clean runs 2026-07-22 → 08-03 landed via salvage/harvest).
-# Skip salvage entirely on a Cloudflare challenge: the submission never landed (nothing to
-# collect), and rendering conversation pages against a challenged account only deepens the block.
+# Skip salvage entirely when a usage limit stopped the run before submission: nothing landed to
+# collect, and rendering conversation pages against a limited account only deepens the block.
 if { ! pg_is_review "$CAPTURE_OUT" || ! pg_check_review_shape "$CAPTURE_OUT"; } \
-   && [ "${CLOUDFLARE:-0}" != 1 ] && [ "${PREFLIGHT_THROTTLED:-0}" != 1 ] \
+   && [ "${PREFLIGHT_THROTTLED:-0}" != 1 ] \
    && command -v node >/dev/null 2>&1; then
   # Live conversation (v0.14 probe hit): the review may still be thinking, so
   # wait with the full hard-cap budget; otherwise a short window suffices.
@@ -4956,7 +4861,7 @@ fi
 # is preserved for --harvest/manual confirmation, never auto-accepted.
 # PRO_GATE_REQUIRE_NONCE=0 restores best-effort acceptance.
 if [ -n "$FINAL_SNAP" ] \
-   && { [ "${SALVAGED:-0}" = 1 ] || [ "${REATTACHED:-0}" = 1 ]; } \
+   && [ "${SALVAGED:-0}" = 1 ] \
    && [ "$REQUIRE_NONCE" = 1 ] \
    && ! pg_capture_nonce_ok "$FINAL_SNAP" "$RUN_MARKER"; then
   # NONCE OR NOTHING for every browser-matched capture (gate #54 r4/r5 P1): reattach is
@@ -4970,7 +4875,7 @@ if [ -n "$FINAL_SNAP" ] \
   SALVAGE_RAN=1; SALVAGE_PRESERVE=1
 fi
 if [ -n "$FINAL_SNAP" ] \
-   && { [ "${SALVAGED:-0}" = 1 ] || [ "${REATTACHED:-0}" = 1 ]; } \
+   && [ "${SALVAGED:-0}" = 1 ] \
    && [ "$REQUIRE_NONCE" = 0 ] \
    && ! pg_capture_nonce_ok "$FINAL_SNAP" "$RUN_MARKER" \
    && ! pg_review_matches_change "$FINAL_SNAP" "$WORK/diff.paths"; then
@@ -5072,7 +4977,7 @@ elif [ "${PREFLIGHT_THROTTLED:-0}" = 1 ]; then
   pg_finish 8
 else
   RETRIES=$(( attempt > 0 ? attempt - 1 : 0 ))
-  echo "ERROR: oracle produced no usable review after salvage + ${RETRIES} retr$([ "${RETRIES}" -eq 1 ] && echo y || echo ies) (reattach: oracle session ${SLUG_BASE})." >&2
+  echo "ERROR: oracle produced no usable review after salvage + ${RETRIES} retr$([ "${RETRIES}" -eq 1 ] && echo y || echo ies) (session record: ${SLUG_BASE})." >&2
   FAIL_DETAIL="no usable review after salvage"
   [ "${SALVAGE_TERMINAL_INFRA:-0}" != 1 ] \
     || FAIL_DETAIL="submitted review ended in an exact-owned ChatGPT infrastructure error; round retained, safe to retry with changed/current evidence"

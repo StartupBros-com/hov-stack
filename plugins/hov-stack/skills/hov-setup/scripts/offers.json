@@ -198,7 +198,7 @@
       "kind": "plugin",
       "group": "code",
       "publisher": "hov-stack",
-      "what": "a last review of your code changes by ChatGPT's Pro model"
+      "what": "a last review of your code changes by Google's Gemini model"
     },
     {
       "name": "harness-vet",

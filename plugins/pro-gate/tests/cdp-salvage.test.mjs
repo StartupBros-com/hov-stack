@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Regression tests for bin/cdp-salvage.mjs against a mock CDP endpoint (no ChatGPT, no
+// Regression tests for bin/cdp-salvage.mjs against a mock CDP endpoint (no live Gemini, no
 // Chrome). Covers the exit-code contract the engine depends on:
 //   0 = review extracted (tab left open; the CALLER closes it after validating the capture)
 //   3 = marker-matched conversation live but no VERDICT at deadline (tab left open)
@@ -20,11 +20,7 @@ import fs from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 import {
-  buildArchiveConversationExpression,
-  buildCancelOrganizerMutationExpression,
-  buildRenameConversationExpression,
   buildThrottleModalExpression,
-  ORGANIZER_MUTATION_LEASE_MS,
   readReviewText,
   renderedReviewKey,
 } from '../bin/cdp-organizer-expressions.mjs';
@@ -59,72 +55,25 @@ function bindCapture(bytes, marker) {
   return { ...result, retained };
 }
 
-// A small rendered control fixture for executing the real independent mutation expression.
-// Drift happens after its first ownership check, when it discovers the sidebar menu control.
-function organizerExpressionFixture(
-  body,
-  { document = null, driftText = null, title = 'unchanged title' } = {},
-) {
-  const events = [];
-  let currentText = body;
-  let sidebarReads = 0;
-  class Element {
-    getBoundingClientRect() {
-      return { width: 20, height: 20, left: 0, top: 0, right: 20 };
-    }
-    getAttribute(name) {
-      return name === 'aria-label' ? 'Open conversation options' : null;
-    }
-    dispatchEvent(event) {
-      events.push(event.type);
-    }
-  }
-  const button = new Element();
-  const row = { querySelectorAll: () => [button] };
-  const link = new Element();
-  link.getAttribute = (name) => (name === 'href' ? '/c/mock-conversation' : null);
-  link.closest = () => row;
-  link.textContent = title;
-  const fixtureDocument = document ?? {
-    body: {
-      get innerText() {
-        return currentText;
-      },
-    },
-  };
-  const priorQuery = fixtureDocument.querySelectorAll?.bind(fixtureDocument);
-  fixtureDocument.querySelectorAll = (selector) => {
-    if (selector === '[data-message-author-role]') return priorQuery?.(selector) ?? [];
-    if (selector === 'a[href]') {
-      sidebarReads += 1;
-      if (driftText !== null) currentText = driftText;
-      return [link];
-    }
-    return [];
-  };
-  fixtureDocument.dispatchEvent = (event) => events.push(event.type);
-  class FixtureEvent {
-    constructor(type) {
-      this.type = type;
-    }
-  }
+// Re-presents a fixture document whose querySelectorAll() returns role-tagged turns (nodes with
+// getAttribute('data-message-author-role')) as the Gemini page shape readReviewText reads:
+// <user-query> prompts and <model-response> answers whose rendered content sits in
+// message-content .markdown-main-panel. The original turn node becomes that content node, so
+// its children/matches/innerText drive the same inline-code, blockquote and pre handling.
+function geminiDocument(source) {
+  const turns = source.querySelectorAll('[data-message-author-role]').map((turn) => (
+    turn.getAttribute('data-message-author-role') === 'user'
+      ? Object.assign(Object.create(turn), { tagName: 'USER-QUERY' })
+      : {
+        tagName: 'MODEL-RESPONSE',
+        children: [],
+        matches: () => false,
+        querySelector: (selector) => (selector === 'message-content .markdown-main-panel' ? turn : null),
+      }
+  ));
   return {
-    events,
-    sidebarReads: () => sidebarReads,
-    context: {
-      document: fixtureDocument,
-      location: { href: 'https://chatgpt.com/c/mock-conversation' },
-      window: { innerWidth: 1200 },
-      URL,
-      setTimeout,
-      HTMLElement: Element,
-      HTMLInputElement: Element,
-      getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
-      MouseEvent: FixtureEvent,
-      KeyboardEvent: FixtureEvent,
-      InputEvent: FixtureEvent,
-      Event: FixtureEvent,
-    },
+    body: source.body,
+    querySelectorAll: (selector) => (selector === 'user-query, model-response' ? turns : []),
   };
 }
 
@@ -172,16 +121,6 @@ function wsClientTextDecoder(onText) {
   };
 }
 
-function expressionJsonValue(expression, name) {
-  const match = expression.match(new RegExp(`^\\s*const ${name} = (.+);$`, 'm'));
-  if (!match) return null;
-  try { return JSON.parse(match[1]); } catch { return null; }
-}
-
-const expectedTitleFromExpression = (expression) => expressionJsonValue(expression, 'expected');
-const mutationTokenFromExpression = (expression) => expressionJsonValue(expression, 'mutationToken');
-const mutationExpiresAtFromExpression = (expression) => expressionJsonValue(expression, 'mutationExpiresAt');
-
 // One mock CDP browser: /json lists a single conversation tab whose DOM text is `tabText`;
 // the tab's debugger WebSocket answers every message with that text. /json/close records.
 // extraTabs (id/url objects) are appended verbatim for tab-hygiene tests.
@@ -194,12 +133,8 @@ function mockCdp(initialText, extraTabs = [], opts = {}) {
   const created = [];              // scratch tabs opened via /json/new
   const pollsByTab = new Map();    // scratch tab id -> how many times its DOM has been read
   const requests = [];
+  const readTabs = [];             // tab ids that answered a review-text read, in order
   const httpRequests = [];         // request-order proof for scratch open/list/close cleanup
-  const ui = opts.ui ?? { title: null, archived: false, events: [] };
-  ui.events ??= [];
-  const mutationTokens = new Map();
-  const mutationExpiries = new Map();
-  const revokedMutationTokens = new Set();
   let primaryPolls = 0;
   let primaryDomPolls = 0;
   let jsonListCalls = 0;   // All /json hits, retained for pass 5's production-vs-fast contrast.
@@ -285,7 +220,7 @@ function mockCdp(initialText, extraTabs = [], opts = {}) {
       const listed = tabText === '__NO_TABS__' || closed.includes('tab1') || primaryDropped
         ? [...extras, ...scratch]
         : [{
-          id: 'tab1', type: 'page', url: 'https://chatgpt.com/c/mock-conversation',
+          id: 'tab1', type: 'page', url: 'https://gemini.google.com/app/mock-conversation',
           webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/tab1`,
         }, ...extras, ...scratch];
       // outerListDelayMs answers each outer list only after that many ms, so a scan that starts
@@ -329,6 +264,7 @@ function mockCdp(initialText, extraTabs = [], opts = {}) {
       let request;
       try { request = JSON.parse(payload); } catch { return; }
       requests.push(request);
+      if ((request.params?.expression ?? '').includes('pro-gate:review-text')) readTabs.push(id);
       // #215 gate r7 P2: a synchronous window INSIDE the child's scan. The hook runs before this
       // evaluate is answered, so anything it does to PRO_GATE_HOME is on disk strictly before the
       // child can act on the response — the only way a test can model another writer touching the
@@ -357,9 +293,6 @@ function mockCdp(initialText, extraTabs = [], opts = {}) {
         pollsByTab.set(id, n);
         value = opts.renderText(scratch.url, n);
       }
-      let delayMs = 0;
-      let armMutation = null;
-      let applyMutation = null;
       if (expression.includes('pro-gate:review-text') && opts.document) {
         value = runInNewContext(expression, { document: opts.document });
       } else if (expression.includes('pro-gate:terminal-infrastructure')) {
@@ -368,68 +301,12 @@ function mockCdp(initialText, extraTabs = [], opts = {}) {
         // #162: an ELEMENT read distinct from the page text. With no fixture value the evaluator
         // sees no dialog — never the body — so quoted throttle copy cannot leak into a match.
         value = typeof opts.throttleModal === 'function'
-          ? (opts.throttleModal(id, scratch?.url ?? extra?.url ?? 'https://chatgpt.com/c/mock-conversation') ?? null)
+          ? (opts.throttleModal(id, scratch?.url ?? extra?.url ?? 'https://gemini.google.com/app/mock-conversation') ?? null)
           : (opts.throttleModal ?? null);
-      } else if (expression.includes('pro-gate-organizer:rename')) {
-        const expected = expectedTitleFromExpression(expression);
-        const token = mutationTokenFromExpression(expression);
-        const expiresAt = mutationExpiresAtFromExpression(expression);
-        armMutation = () => {
-          if (revokedMutationTokens.has(`${id}:${token}`)) return;
-          mutationTokens.set(id, token);
-          mutationExpiries.set(id, expiresAt);
-        };
-        if (ui.renameResult) value = ui.renameResult;
-        else if (ui.title === expected) value = { status: 'already' };
-        else {
-          value = { status: 'renamed' };
-          applyMutation = () => {
-            if (
-              mutationTokens.get(id) !== token ||
-              Date.now() >= mutationExpiries.get(id)
-            ) return;
-            ui.title = expected;
-            ui.events.push({ action: 'rename', id });
-          };
-        }
-        delayMs = Number(ui.renameDelayMs ?? 0);
-      } else if (expression.includes('pro-gate-organizer:archive')) {
-        const token = mutationTokenFromExpression(expression);
-        const expiresAt = mutationExpiresAtFromExpression(expression);
-        armMutation = () => {
-          if (revokedMutationTokens.has(`${id}:${token}`)) return;
-          mutationTokens.set(id, token);
-          mutationExpiries.set(id, expiresAt);
-        };
-        if (ui.archiveResult) value = ui.archiveResult;
-        else if (ui.archived) value = { status: 'already' };
-        else {
-          value = { status: 'archived' };
-          applyMutation = () => {
-            if (
-              mutationTokens.get(id) !== token ||
-              Date.now() >= mutationExpiries.get(id)
-            ) return;
-            ui.archived = true;
-            ui.events.push({ action: 'archive', id });
-          };
-        }
-        delayMs = Number(ui.archiveDelayMs ?? 0);
-      } else if (expression.includes('pro-gate-organizer:cancel')) {
-        const token = expressionJsonValue(expression, 'token') ??
-          expressionJsonValue(expression, 'mutationToken');
-        if (!ui.cancelUnconfirmed && token) {
-          revokedMutationTokens.add(`${id}:${token}`);
-          if (mutationTokens.get(id) === token) mutationTokens.delete(id);
-        }
-        value = ui.cancelUnconfirmed ? false : true;
       }
-      const armLate = ui.armMutationAfterDelay && armMutation;
       const primaryDomPoll = id === 'tab1' && request.method === 'Runtime.evaluate' &&
         expression.includes('pro-gate:review-text');
       const response = () => {
-        if (armLate) armMutation();
-        applyMutation?.();
         socket.write(wsTextFrame(JSON.stringify({
           id: request.id,
           result: { result: { value } },
@@ -450,9 +327,7 @@ function mockCdp(initialText, extraTabs = [], opts = {}) {
           }
         }
       };
-      if (armMutation && !armLate) armMutation();
-      if (delayMs > 0) setTimeout(response, delayMs);
-      else response();
+      response();
     }));
     socket.on('error', () => {});
   });
@@ -461,8 +336,8 @@ function mockCdp(initialText, extraTabs = [], opts = {}) {
     closed,
     created,
     requests,
+    readTabs,
     httpRequests,
-    ui,
     get jsonListCalls() { return jsonListCalls; },
     get successfulJsonListCalls() { return successfulJsonListCalls; },
     get outerJsonListCalls() { return outerJsonListCalls; },
@@ -788,20 +663,24 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   // #262: assistant rationale may precede the labels; user-prompt paths cannot supply it.
   for (const hasRationale of [true, false]) {
     const answer = `${hasRationale ? 'Checked src/review-engine.ts for failure handling.\n\n' : ''}P0: none\nP1: none\nP2: none\nP3: none\nVERDICT: SHIP (run marker: ${MARKER})`;
-    const turn = (role, text) => ({
-      innerText: text,
-      textContent: text,
-      children: [],
-      matches: () => false,
-      getAttribute: (name) => (name === 'data-message-author-role' ? role : null),
-    });
+    const turn = (role, text) => {
+      const content = { innerText: text, textContent: text, children: [], matches: () => false };
+      return role === 'user'
+        ? { tagName: 'USER-QUERY', ...content }
+        : {
+          tagName: 'MODEL-RESPONSE',
+          children: [],
+          matches: () => false,
+          querySelector: (selector) => (selector === 'message-content .markdown-main-panel' ? content : null),
+        };
+    };
     const turns = [
       turn('user', `Review src/review-engine.ts; run marker: ${MARKER}`),
       turn('assistant', answer),
     ];
     const document = {
-      body: { innerText: turns.map((value) => value.innerText).join('\n') },
-      querySelectorAll: () => turns,
+      body: { innerText: `Review src/review-engine.ts; run marker: ${MARKER}\n${answer}` },
+      querySelectorAll: (selector) => (selector === 'user-query, model-response' ? turns : []),
     };
     const cdp = await mockCdp(document.body.innerText, [], { document });
     const result = await runFastPollSalvage([MARKER, '1'], cdp.port);
@@ -877,7 +756,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 
 { // Direct runtime boundary proof for the fresh-render cadence. A four-second deadline leaves
   // startup slack for one production 2,500ms sample; exact fixture mode gets a second 50ms sample.
-  const rememberedUrl = 'https://chatgpt.com/c/render-timing-boundary';
+  const rememberedUrl = 'https://gemini.google.com/app/render-timing-boundary';
   const review = `run marker: ${MARKER}\n[P1] render.ts:1: proof\n  Why: timing boundary\nVERDICT: SHIP: done.`;
   async function renderTimingBoundary(mode) {
     const samples = [];
@@ -921,7 +800,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   cdp.stop();
 }
 
-{ // exact-owned terminal ChatGPT infrastructure UI: charged, but nothing remains to harvest
+{ // exact-owned terminal infrastructure-error UI: charged, but nothing remains to harvest
   const messages = [
     'A network error occurred',
     'Something went wrong while generating the response',
@@ -968,7 +847,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 { // U1: production-shaped divergence. The listed source is readable and marker-owned but stale;
   // the same canonical URL, rendered in a scratch tab, contains the completed server answer.
   // Recovery must never refresh, close, or otherwise mutate the source target.
-  const canonicalUrl = 'https://chatgpt.com/c/mock-conversation';
+  const canonicalUrl = 'https://gemini.google.com/app/mock-conversation';
   const staleSource = `run marker: ${MARKER}\nReasoning about the diff...`;
   const serverReview = [
     `run marker: ${MARKER}`,
@@ -992,9 +871,9 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   cdp.stop();
 }
 
-{ // U1 regression: ChatGPT can hydrate our prompt marker before its completed answer. The readable
+{ // U1 regression: the chat page can hydrate our prompt marker before its completed answer. The readable
   // source is stale, so its one canonical scratch revalidation must sample past marker-only text.
-  const canonicalUrl = 'https://chatgpt.com/c/mock-conversation';
+  const canonicalUrl = 'https://gemini.google.com/app/mock-conversation';
   const staleSource = `run marker: ${MARKER}\nReasoning about the diff...`;
   const markerOnlyScratch = `run marker: ${MARKER}\nAnswer is still hydrating...`;
   const serverReview = [
@@ -1024,7 +903,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 }
 
 { // U1 probe must defer its normal early exit until the same bounded canonical revalidation.
-  const canonicalUrl = 'https://chatgpt.com/c/mock-conversation';
+  const canonicalUrl = 'https://gemini.google.com/app/mock-conversation';
   const staleSource = `run marker: ${MARKER}\nReasoning about the diff...`;
   const serverReview = [
     `run marker: ${MARKER}`,
@@ -1047,7 +926,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 }
 
 { // U1: an owned incomplete scratch remains live and must not consume a second stale render.
-  const canonicalUrl = 'https://chatgpt.com/c/mock-conversation';
+  const canonicalUrl = 'https://gemini.google.com/app/mock-conversation';
   const cdp = await mockCdp(`run marker: ${MARKER}\nstale readable source`, [], {
     renderText: () => `run marker: ${MARKER}\nstill generating on the server`,
   });
@@ -1062,7 +941,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 }
 
 { // U1: an old foreign-marked verdict before our latest prompt is not this run's completion.
-  const canonicalUrl = 'https://chatgpt.com/c/mock-conversation';
+  const canonicalUrl = 'https://gemini.google.com/app/mock-conversation';
   const oldBeforePrompt = [
     'P1: old/source.mjs:1 — old answer',
     'VERDICT: SHIP — old. (run marker: pg-run-old-round-1111111111-1)',
@@ -1099,7 +978,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   // only --probe checked probeComplete; the plain harvest path emitted on kind alone and would
   // report last round's review as this run's, retiring the reservation while the real answer was
   // still generating.
-  const canonicalUrl = 'https://chatgpt.com/c/mock-conversation';
+  const canonicalUrl = 'https://gemini.google.com/app/mock-conversation';
   const staleTerminal = [
     `run marker: ${MARKER}`,
     'Reasoning about the old round...',
@@ -1150,11 +1029,11 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 }
 
 { // U1: scratch transport and hydration failures are inconclusive, never a memo or blacklist mutation.
-  const canonicalUrl = 'https://chatgpt.com/c/mock-conversation';
+  const canonicalUrl = 'https://gemini.google.com/app/mock-conversation';
   const source = `run marker: ${MARKER}\nstale readable source`;
   const login = 'Log in\nSign up\nContinue with Google';
   const cases = [
-    ['canonical URL drift', { scratchTarget: () => ({ url: 'https://chatgpt.com/c/wrong-conversation' }) }],
+    ['canonical URL drift', { scratchTarget: () => ({ url: 'https://gemini.google.com/app/wrong-conversation' }) }],
     ['scratch target disappearance', { scratchTarget: () => null }],
     ['scratch CDP listing failure', { failScratchList: true }],
     ['login wall', { renderText: () => login }],
@@ -1176,7 +1055,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 }
 
 { // U1: throttle and cross-bound scratch outcomes retain their existing safety consequences.
-  const canonicalUrl = 'https://chatgpt.com/c/mock-conversation';
+  const canonicalUrl = 'https://gemini.google.com/app/mock-conversation';
   const source = `run marker: ${MARKER}\nstale readable source`;
   const throttle = "You're making requests too quickly. Temporarily limited access to your conversations.";
   const throttled = await mockCdp(source, [], { renderText: () => throttle });
@@ -1221,7 +1100,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   // v0.59.1: the blacklist is append-only for every writer. Claim fingerprints must outlive their
   // claims, and the shell appends without a lock, so no rewrite may drop an earlier line.
   const earlier = `pg-run-other-repo-42-1111111111-9\t${'a'.repeat(16)}\n` + Array.from({ length: 900 },
-    (_, i) => `pg-run-other-repo-${i}-1111111111-9\thttps://chatgpt.com/c/other-${i}\n`).join('');
+    (_, i) => `pg-run-other-repo-${i}-1111111111-9\thttps://gemini.google.com/app/other-${i}\n`).join('');
   const longList = await mockCdp(source, [], {
     renderText: () => 'run marker: pg-run-other-repo-42-1111111111-9\nVERDICT: SHIP — foreign.',
   });
@@ -1242,7 +1121,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   // permanently suppress the remembered-URL pass, so a completed, PAID review already sitting at
   // A was reported as still generating forever. Evidence must be attributed to the URL actually
   // rendered (A), not the tab that merely triggered the pass (B).
-  const knownUrlA = 'https://chatgpt.com/c/known-conversation-a';
+  const knownUrlA = 'https://gemini.google.com/app/known-conversation-a';
   const duplicateTabB = `run marker: ${MARKER}\nduplicate retry tab, still reasoning...`;
   const terminalReviewA = [
     `run marker: ${MARKER}`,
@@ -1261,7 +1140,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
     terminalCdp.created.length === 1 && terminalCdp.created[0]?.url === knownUrlA,
     `created=${JSON.stringify(terminalCdp.created)}`);
   check('a terminal render of A is emitted and attributed to A', terminalResult.status === 0 &&
-    /^matched-url https:\/\/chatgpt\.com\/c\/known-conversation-a$/m.test(terminalResult.stderr ?? ''),
+    /^matched-url https:\/\/gemini\.google\.com\/app\/known-conversation-a$/m.test(terminalResult.stderr ?? ''),
     `status=${terminalResult.status} stderr=${terminalResult.stderr?.slice(0, 300)}`);
   check('a terminal render of A names its conclusion as terminal',
     /^evidence-kind: terminal$/m.test(terminalResult.stderr ?? ''), `stderr=${terminalResult.stderr?.slice(0, 300)}`);
@@ -1291,7 +1170,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
       (crossBoundResult.blacklist ?? '').includes(`${MARKER}\t${knownUrlA}`),
     `memos=${JSON.stringify(crossBoundResult.memos)} blacklist=${crossBoundResult.blacklist}`);
   check('B is not promoted into A\'s place as the new recovery handle',
-    crossBoundResult.memoUrl !== 'https://chatgpt.com/c/mock-conversation' &&
+    crossBoundResult.memoUrl !== 'https://gemini.google.com/app/mock-conversation' &&
       !(crossBoundResult.blacklist ?? '').includes('mock-conversation'),
     `memoUrl=${crossBoundResult.memoUrl} blacklist=${crossBoundResult.blacklist}`);
   check('the duplicate tab B stays open and unnavigated, and the still-generating exit reflects it',
@@ -1388,7 +1267,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
             ', ' +
             mode +
             ')',
-          result.status === 0 && mutationCdp.ui.events.length === 0 && mutationCdp.closed.length === 0,
+          result.status === 0 && mutationCdp.closed.length === 0,
           'status=' + result.status + ' stdout=' + result.stdout + ' closed=' + mutationCdp.closed,
         );
         mutationCdp.stop();
@@ -1499,7 +1378,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
       body: node('body', turns.map((turn) => turn.innerText).join('\n'), turns),
       querySelectorAll: () => turns,
     };
-    const cdp = await mockCdp(document.body.innerText, [], { document });
+    const cdp = await mockCdp(document.body.innerText, [], { document: geminiDocument(document) });
     const capture = await runSalvage([MARKER, '3'], cdp.port);
     const expected = answer.map((line, index) => (index === 2 ? '> ' + line : line)).join('\n');
     check(
@@ -1525,21 +1404,6 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
       'requests=' + cdp.requests.length,
     );
     cdp.stop();
-    const title = 'unchanged title';
-    const fixture = organizerExpressionFixture(document.body.innerText, { document, title });
-    const expression = buildRenameConversationExpression(title, {
-      marker: MARKER,
-      conversationUrl: 'https://chatgpt.com/c/mock-conversation',
-      mutationToken: 'dom-reference.' + tag,
-      mutationExpiresAt: Date.now() + 10_000,
-      expectedReview: durableReview(capture.stdout, MARKER),
-    });
-    const finalized = await runInNewContext(expression, fixture.context);
-    check(
-      'independent finalization guard accepts the same rendered ' + tag + ' bytes',
-      finalized.status === 'already' && fixture.sidebarReads() > 0 && fixture.events.length === 0,
-      'result=' + JSON.stringify(finalized),
-    );
   }
 
   for (const [kind, code, suffix] of [
@@ -1558,7 +1422,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
       body: node('body', turns.map((turn) => turn.innerText).join('\n'), turns),
       querySelectorAll: () => turns,
     };
-    const cdp = await mockCdp(document.body.innerText, [], { document });
+    const cdp = await mockCdp(document.body.innerText, [], { document: geminiDocument(document) });
     const capture = await runSalvage([MARKER, '3'], cdp.port);
     const expected = (suffix ? lines : lines.slice(0, -1)).join('\n') + '\n';
     const binding = bindCapture(capture.stdout, MARKER);
@@ -1597,7 +1461,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
     const answerNodes = [node('p', 'P0: none\nChecked src/review-engine.ts for failure handling.'), verdictNode(MARKER, 'ours', true)];
     const answer = answerNodes.map((answerNode) => answerNode.innerText).join('\n');
     const document = reviewDocument(answerNodes);
-    const cdp = await mockCdp(document.body.innerText, [], { document });
+    const cdp = await mockCdp(document.body.innerText, [], { document: geminiDocument(document) });
     const capture = await runSalvage([MARKER, '3'], cdp.port);
     check(
       'DOM code-wrapped own marker preserves exact review bytes',
@@ -1617,20 +1481,6 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
       'status=' + probe.status + ' stderr=' + probe.stderr,
     );
     cdp.stop();
-    const fixture = organizerExpressionFixture(document.body.innerText, { document });
-    const expression = buildRenameConversationExpression('unchanged title', {
-      marker: MARKER,
-      conversationUrl: 'https://chatgpt.com/c/mock-conversation',
-      mutationToken: 'dom-code-own.finalize',
-      mutationExpiresAt: Date.now() + 10_000,
-      expectedReview: durableReview(capture.stdout, MARKER),
-    });
-    const finalized = await runInNewContext(expression, fixture.context);
-    check(
-      'independent finalization guard accepts DOM code-wrapped own marker bytes',
-      finalized.status === 'already' && fixture.sidebarReads() > 0 && fixture.events.length === 0,
-      'result=' + JSON.stringify(finalized),
-    );
   }
 
   {
@@ -1646,7 +1496,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
     ]) {
       const answer = answerNodes.map((answerNode) => answerNode.innerText).join('\n');
       const document = reviewDocument(answerNodes);
-      const cdp = await mockCdp(document.body.innerText, [], { document });
+      const cdp = await mockCdp(document.body.innerText, [], { document: geminiDocument(document) });
       const capture = await runSalvage([MARKER, '3'], cdp.port);
       check(
         'DOM code-wrapped foreign marker preserves mixed review bytes (' + layout + ')',
@@ -1668,30 +1518,6 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
         'status=' + probe.status + ' stderr=' + probe.stderr,
       );
       cdp.stop();
-      for (const action of ['rename', 'archive']) {
-        const fixture = organizerExpressionFixture(document.body.innerText, { document });
-        const target = {
-          marker: MARKER,
-          conversationUrl: 'https://chatgpt.com/c/mock-conversation',
-          mutationToken: 'dom-code-mixed.' + action + '.' + layout.replace(' ', '-'),
-          mutationExpiresAt: Date.now() + 10_000,
-          expectedReview: action === 'archive'
-            ? durableReview(ours.map((answerNode) => answerNode.innerText).join('\n'), MARKER)
-            : null,
-        };
-        const expression = action === 'rename'
-          ? buildRenameConversationExpression('unchanged title', target)
-          : buildArchiveConversationExpression(target);
-        const result = await runInNewContext(expression, fixture.context);
-        check(
-          'independent ' + action + ' guard rejects DOM code-wrapped mixed review (' + layout + ')',
-          result.status === 'skipped' &&
-            result.reason === 'target-mixed-review' &&
-            fixture.sidebarReads() === 0 &&
-            fixture.events.length === 0,
-          'result=' + JSON.stringify(result) + ' events=' + fixture.events,
-        );
-      }
     }
   }
 
@@ -1707,7 +1533,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
     body: node('body', turns.map((turn) => turn.innerText).join('\n'), turns),
     querySelectorAll: () => turns,
   };
-  const cdp = await mockCdp(document.body.innerText, [], { document });
+  const cdp = await mockCdp(document.body.innerText, [], { document: geminiDocument(document) });
   const capture = await runSalvage([MARKER, '3'], cdp.port);
   const binding = bindCapture(capture.stdout, MARKER);
   check(
@@ -1716,44 +1542,6 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
     'status=' + capture.status + ' stdout=' + JSON.stringify(capture.stdout) + ' bind=' + binding.status,
   );
   cdp.stop();
-}
-
-{
-  // The live DOM can drift after the collector validated it. Execute the actual renderer guard
-  // and prove neither rename nor archive dispatches even its first event after mixed drift.
-  const foreign = 'pg-run-other-repo-2619-1111111111-9';
-  const ours = completedReview(MARKER);
-  const theirs = 'P0: none\nChecked src/review-engine.ts for failure handling.\nVERDICT: FIX-FIRST (run marker: ' + foreign + ')';
-  for (const [layout, mixed] of [
-    ['foreign first', theirs + '\n' + ours],
-    ['foreign last', ours + '\n' + theirs],
-  ]) {
-    for (const action of ['rename', 'archive']) {
-      const fixture = organizerExpressionFixture('run marker: ' + MARKER + '\n' + ours, {
-        driftText: 'run marker: ' + MARKER + '\n' + mixed,
-      });
-      const target = {
-        marker: MARKER,
-        conversationUrl: 'https://chatgpt.com/c/mock-conversation',
-        mutationToken: 'mixed-drift.' + action,
-        mutationExpiresAt: Date.now() + 10_000,
-        expectedReview: action === 'archive' ? durableReview(ours, MARKER) : null,
-      };
-      const expression =
-        action === 'rename'
-          ? buildRenameConversationExpression('new title', target)
-          : buildArchiveConversationExpression(target);
-      const result = await runInNewContext(expression, fixture.context);
-      check(
-        'independent ' + action + ' guard rejects mixed DOM drift before effect (' + layout + ')',
-        result.status === 'skipped' &&
-          result.reason === 'target-mixed-review' &&
-          fixture.sidebarReads() > 0 &&
-          fixture.events.length === 0,
-        'result=' + JSON.stringify(result) + ' events=' + fixture.events,
-      );
-    }
-  }
 }
 
 {
@@ -1797,7 +1585,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   // these rejections' `continue` (never reached), so probe fell through to the deadline with no
   // positive signal this cycle, exited 4 (absent), and the engine's miss counter could ultimately
   // release a live review for a double-spending retry.
-  const knownUrlA = 'https://chatgpt.com/c/known-conversation-a';
+  const knownUrlA = 'https://gemini.google.com/app/known-conversation-a';
   const duplicateTabB = `run marker: ${MARKER}\nduplicate retry tab, still reasoning...`;
 
   const crossBoundAnswerA = [
@@ -1832,7 +1620,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 { // P1 regression guard: with no remembered conversation, knownUrl is null so revalidateUrl
   // reduces to tab.url — the readable owned-incomplete tab's own URL is revalidated exactly as
   // before this fix.
-  const ownUrl = 'https://chatgpt.com/c/mock-conversation';
+  const ownUrl = 'https://gemini.google.com/app/mock-conversation';
   const staleTabOnly = `run marker: ${MARKER}\nno memo yet, still reasoning...`;
   const cdp = await mockCdp(staleTabOnly, [], {
     renderText: (url) => (url === ownUrl ? staleTabOnly : 'unexpected'),
@@ -1846,7 +1634,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 
 { // P1: an unresponsive scratch-open endpoint is absence of fresh evidence, not permission to
   // overrun the caller deadline or mutate a readable source's prior recovery handle.
-  const priorUrl = 'https://chatgpt.com/c/prior-genuine';
+  const priorUrl = 'https://gemini.google.com/app/prior-genuine';
   const source = `run marker: ${MARKER}\nstale readable source`;
   for (const [label, args, expectedStatus] of [
     ['normal', [MARKER, '3'], 3],
@@ -1875,7 +1663,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   // test existed, opts.hangScratchList was defined in the mock but no test ever set it, so
   // reverting the /json list-poll's fetchJsonBeforeDeadline binding back to a bare fetch() would
   // fail nothing.
-  const priorUrl = 'https://chatgpt.com/c/prior-genuine';
+  const priorUrl = 'https://gemini.google.com/app/prior-genuine';
   const source = `run marker: ${MARKER}\nstale readable source`;
   for (const [label, args, expectedStatus] of [
     ['normal', [MARKER, '3'], 3],
@@ -1902,7 +1690,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   // disappeared tab) so freshRenderText reaches its cleanup finally without ever reading decisive
   // text, keeping this test's second assertion (unchanged recovery state) meaningful the same way
   // the scratch-open and scratch-list variants above are.
-  const priorUrl = 'https://chatgpt.com/c/prior-genuine';
+  const priorUrl = 'https://gemini.google.com/app/prior-genuine';
   const source = `run marker: ${MARKER}\nstale readable source`;
   for (const [label, args, expectedStatus] of [
     ['normal', [MARKER, '3'], 3],
@@ -1943,7 +1731,8 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   const source = `run marker: ${MARKER}\nstill reasoning`;
   for (const [label, args] of [['normal', [MARKER, '3']], ['probe', ['--probe', MARKER, '3']]]) {
     const cdp = await mockCdp(source, [], { hangOuterList: true });
-    const r = await runSalvage(args, cdp.port, null, { PRO_GATE_TEST_CHILD_TIMEOUT_MS: '6000' });
+    const r = await runSalvage(args, cdp.port, null,
+      { PRO_GATE_TEST_CHILD_TIMEOUT_MS: '6000', PRO_GATE_PROVIDER: 'gemini' });
     check(`${label} hung tab list ends as browser-down within its deadline`,
       r.status === 7 && /evidence-kind: browser-down/.test(r.stderr) && r.elapsedMs < 5_500,
       `status=${r.status} elapsed=${r.elapsedMs}ms stderr=${r.stderr}`);
@@ -2010,9 +1799,10 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 { // --sweep-root and --close list first; a list with no reply ends at their deadline.
   for (const args of [['--sweep-root', '-', '3'], ['--close', MARKER, '3']]) {
     const cdp = await mockCdp(`run marker: ${MARKER}\nVERDICT: SHIP — ours. (run marker: ${MARKER})`, [
-      { id: 'root1', type: 'page', url: 'https://chatgpt.com/' },
+      { id: 'root1', type: 'page', url: 'https://gemini.google.com/app' },
     ], { hangOuterList: true });
-    const r = await runSalvage(args, cdp.port, null, { PRO_GATE_TEST_CHILD_TIMEOUT_MS: '6000' });
+    const r = await runSalvage(args, cdp.port, null,
+      { PRO_GATE_TEST_CHILD_TIMEOUT_MS: '6000', PRO_GATE_PROVIDER: 'gemini' });
     check(`${args[0]} with a hung tab list exits 0 within its deadline and closes nothing`,
       r.status === 0 && r.elapsedMs < 5_500 && cdp.closed.length === 0,
       `status=${r.status} elapsed=${r.elapsedMs}ms closed=${cdp.closed} stderr=${r.stderr}`);
@@ -2023,11 +1813,12 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 { // A close that never answers is a FAILED close: it is attempted, it cannot hang the process, and
   // it is never counted or reported as closed.
   const roots = [
-    { id: 'root1', type: 'page', url: 'https://chatgpt.com/' },
-    { id: 'root2', type: 'page', url: 'https://chatgpt.com/' },
+    { id: 'root1', type: 'page', url: 'https://gemini.google.com/app' },
+    { id: 'root2', type: 'page', url: 'https://gemini.google.com/app' },
   ];
   const sweep = await mockCdp(`run marker: ${MARKER}\nstill thinking`, roots, { hangClose: true });
-  const r = await runSalvage(['--sweep-root', '-', '10'], sweep.port, null, { PRO_GATE_TEST_CHILD_TIMEOUT_MS: '12000' });
+  const r = await runSalvage(['--sweep-root', '-', '10'], sweep.port, null,
+    { PRO_GATE_TEST_CHILD_TIMEOUT_MS: '12000', PRO_GATE_PROVIDER: 'gemini' });
   check('sweep-root attempts every hung close, returns, and counts none of them',
     r.status === 0 && r.elapsedMs < 8_000
       && sweep.closed.includes('root1') && sweep.closed.includes('root2')
@@ -2056,9 +1847,9 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
     check(`organizer ${label} hang ends as cdp-list-failed before its watchdog`,
       r.status === 0 && /reason=cdp-list-failed$/.test(r.stdout.trim()) && r.elapsedMs < 9_000,
       `status=${r.status} elapsed=${r.elapsedMs}ms stdout=${r.stdout} stderr=${r.stderr}`);
-    check(`organizer ${label} hang mutates and closes nothing`,
-      cdp.ui.events.length === 0 && cdp.closed.length === 0,
-      `events=${JSON.stringify(cdp.ui.events)} closed=${cdp.closed}`);
+    check(`organizer ${label} hang closes nothing`,
+      cdp.closed.length === 0,
+      `closed=${cdp.closed}`);
     cdp.stop();
   }
 
@@ -2068,7 +1859,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
     seedOrganizer(MARKER, 'pro-gate review: PR #71 r224b [pro-gate]', null, durableReview(accepted, MARKER)),
     { PRO_GATE_TEST_CHILD_TIMEOUT_MS: '12000' });
   check('finalizer reports a close that never answers as failed, not closed',
-    /archive=archived close=failed reason=close-failed$/.test(r.stdout.trim()) && r.elapsedMs < 9_000
+    /archive=skipped close=failed reason=close-failed$/.test(r.stdout.trim()) && r.elapsedMs < 9_000
       && cdp.closed.includes('tab1'),
     `elapsed=${r.elapsedMs}ms stdout=${r.stdout} closed=${cdp.closed}`);
   cdp.stop();
@@ -2086,7 +1877,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   // leaving the engine to report a perfectly intact review as lost.
   check('completed review leaves the tab for the caller to close', !cdp.closed.includes('tab1'), `closed=${cdp.closed}`);
   check('completed review remembers the conversation URL',
-    r.memoUrl === 'https://chatgpt.com/c/mock-conversation', `memoUrl=${r.memoUrl}`);
+    r.memoUrl === 'https://gemini.google.com/app/mock-conversation', `memoUrl=${r.memoUrl}`);
   cdp.stop();
 }
 
@@ -2094,11 +1885,11 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   // remembered URL must re-render it instead of reporting the review lost.
   const review = `run marker: ${MARKER}\n[P0] a.ts:1: boom\n  Why: real\nVERDICT: FIX-FIRST: bad.`;
   const cdp = await mockCdp('__NO_TABS__', [], { renderText: () => review });
-  const r = await runSalvage([MARKER, '30'], cdp.port, seedMemo(MARKER, 'https://chatgpt.com/c/remembered'));
+  const r = await runSalvage([MARKER, '30'], cdp.port, seedMemo(MARKER, 'https://gemini.google.com/app/remembered'));
   check('tabless conversation is recovered from the remembered URL', r.status === 0, `status=${r.status} stderr=${r.stderr?.slice(0, 300)}`);
   check('recovered review is printed', /VERDICT: FIX-FIRST/.test(r.stdout ?? ''), `stdout=${r.stdout?.slice(0, 160)}`);
   check('recovery re-rendered the remembered URL',
-    cdp.created.some((t) => t.url === 'https://chatgpt.com/c/remembered'), `created=${JSON.stringify(cdp.created)}`);
+    cdp.created.some((t) => t.url === 'https://gemini.google.com/app/remembered'), `created=${JSON.stringify(cdp.created)}`);
   cdp.stop();
 }
 
@@ -2106,27 +1897,27 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   // documented pre-v111 GET fallback in freshRenderText's path, not read as scratch-open-failed.
   const review = `run marker: ${MARKER}\n[P0] a.ts:1: boom\n  Why: real\nVERDICT: FIX-FIRST: bad.`;
   const cdp = await mockCdp('__NO_TABS__', [], { renderText: () => review, putNewFails: true });
-  const r = await runSalvage([MARKER, '30'], cdp.port, seedMemo(MARKER, 'https://chatgpt.com/c/remembered'));
+  const r = await runSalvage([MARKER, '30'], cdp.port, seedMemo(MARKER, 'https://gemini.google.com/app/remembered'));
   check('a non-JSON PUT error still reaches the GET fallback and recovers the review', r.status === 0,
     `status=${r.status} stderr=${r.stderr?.slice(0, 300)}`);
   check('the GET-recovered review is printed', /VERDICT: FIX-FIRST/.test(r.stdout ?? ''), `stdout=${r.stdout?.slice(0, 160)}`);
   check('the scratch tab was actually opened (via GET, after PUT failed)',
-    cdp.created.some((t) => t.url === 'https://chatgpt.com/c/remembered'), `created=${JSON.stringify(cdp.created)}`);
+    cdp.created.some((t) => t.url === 'https://gemini.google.com/app/remembered'), `created=${JSON.stringify(cdp.created)}`);
   cdp.stop();
 }
 
 { // probe: same recovery, so reservation reconciliation cannot release a live run's slot (and
   // let the next fresh run double-spend) merely because Chrome restarted.
   const cdp = await mockCdp('__NO_TABS__', [], { renderText: () => `run marker: ${MARKER}\nthinking...` });
-  const r = await runSalvage(['--probe', MARKER, '30'], cdp.port, seedMemo(MARKER, 'https://chatgpt.com/c/remembered'));
+  const r = await runSalvage(['--probe', MARKER, '30'], cdp.port, seedMemo(MARKER, 'https://gemini.google.com/app/remembered'));
   check('probe finds a tabless conversation via the remembered URL', r.status === 0, `status=${r.status} stderr=${r.stderr?.slice(0, 300)}`);
   cdp.stop();
 }
 
-{ // hydration race: the first DOM read returns chatgpt.com's shell + sidebar (well over the old
+{ // hydration race: the first DOM read returns the Gemini app's shell + sidebar (well over the old
   // 200-char "loaded" threshold, carrying none of the conversation). It must not be mistaken for
   // a non-matching page — that false negative burnt the tiny per-URL render budget.
-  const shell = 'Skip to content\nChat history\nChatGPT Pro\nNew chat\nLibrary\nScheduled\nPlugins\nMore\n'
+  const shell = 'Skip to content\nConversations\nGemini\nNew chat\nGems\nExplore\nSettings and help\n'
     + `Pinned\n${'Some earlier conversation title\n'.repeat(40)}`;
   const review = `run marker: ${MARKER}\n[P2] b.ts:2: nit\n  Why: real\nVERDICT: SHIP: fine.`;
   check('shell alone clears the old 200-char gate', shell.length > 200, `len=${shell.length}`);
@@ -2137,7 +1928,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
       return n === 1 ? shell : review;
     },
   });
-  const r = await runScratchSalvage([MARKER, '30'], cdp.port, seedMemo(MARKER, 'https://chatgpt.com/c/remembered'));
+  const r = await runScratchSalvage([MARKER, '30'], cdp.port, seedMemo(MARKER, 'https://gemini.google.com/app/remembered'));
   check('a pre-hydration render is not treated as a miss', r.status === 0, `status=${r.status} stderr=${r.stderr?.slice(0, 300)}`);
   check('shell/sidebar is retained as the first sample until the second sample hydrates the review',
     observations.join(',') === '1,2', `observations=${observations}`);
@@ -2150,8 +1941,8 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   const review = `run marker: ${MARKER}\n[P1] c.ts:3: bug\n  Why: real\nVERDICT: SHIP: ok.`;
   const cdp = await mockCdp('__NO_TABS__', [], { renderText: () => review });
   const r = await runSalvage([MARKER, '30'], cdp.port, (home) => {
-    seedMemo(MARKER, 'https://chatgpt.com/c/remembered')(home);
-    fs.writeFileSync(path.join(home, 'salvage-nonmatching.txt'), 'https://chatgpt.com/c/remembered\n');
+    seedMemo(MARKER, 'https://gemini.google.com/app/remembered')(home);
+    fs.writeFileSync(path.join(home, 'salvage-nonmatching.txt'), 'https://gemini.google.com/app/remembered\n');
   });
   check('a legacy global blacklist entry does not hide our conversation', r.status === 0, `status=${r.status} stderr=${r.stderr?.slice(0, 300)}`);
   cdp.stop();
@@ -2179,7 +1970,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
   const r = await runSalvage([MARKER, '40'], cdp.port);   // NO seeded memo: it must be learned
   check('a URL learned this invocation is used for recovery', r.status === 0, `status=${r.status} stderr=${r.stderr?.slice(0, 300)}`);
   check('the learned URL is the one re-rendered',
-    cdp.created.some((t) => t.url === 'https://chatgpt.com/c/mock-conversation'), `created=${JSON.stringify(cdp.created)}`);
+    cdp.created.some((t) => t.url === 'https://gemini.google.com/app/mock-conversation'), `created=${JSON.stringify(cdp.created)}`);
   cdp.stop();
 }
 
@@ -2231,7 +2022,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 { // gate P1: proven SERVER-SIDE liveness must outlive later empty tab scans. The remembered
   // render proves the conversation is alive but unfinished; subsequent scans see no tabs. The
   // fast test-only cadences leave enough 3s-deadline room to prove both phases, not just exit 3.
-  const rememberedUrl = 'https://chatgpt.com/c/remembered';
+  const rememberedUrl = 'https://gemini.google.com/app/remembered';
   const samples = [];
   const cdp = await mockCdp('__NO_TABS__', [], {
     trackCdpDeadlineEvents: true,
@@ -2260,7 +2051,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 { // gate P1: an INCONCLUSIVE remembered render (shell that never hydrates) must not be laundered
   // into a confirmed absence by a successful tab listing. It consumes the short deadline by
   // repeatedly sampling the undecided shell, so the samples themselves prove the ordered state.
-  const rememberedUrl = 'https://chatgpt.com/c/remembered';
+  const rememberedUrl = 'https://gemini.google.com/app/remembered';
   const shell = `Skip to content\nChat history\nNew chat\n${'Another conversation\n'.repeat(30)}`;
   const samples = [];
   const cdp = await mockCdp('__NO_TABS__', [], {
@@ -2285,7 +2076,7 @@ const MIXED_MARKER = 'pg-run-Test-Case-1234567890-43';
 { // ...but a memo that decisively points at ANOTHER run's conversation IS a real negative. A
   // foreign scratch sample makes that decision promptly; empty outer scans still carry it to the
   // deadline without turning it into a blacklist or a cross-bind conviction.
-  const rememberedUrl = 'https://chatgpt.com/c/remembered';
+  const rememberedUrl = 'https://gemini.google.com/app/remembered';
   const samples = [];
   const cdp = await mockCdp('__NO_TABS__', [], {
     trackCdpDeadlineEvents: true,
@@ -2326,7 +2117,7 @@ const FOREIGN_ANSWER = (m) => [
 { // The cross-bind itself: a remembered URL whose completed answer is another run's must be
   // discarded, not re-memoized — and must NOT be returned as our review. Its first scratch
   // sample is decisive, while later empty scans prove the terminal state lasts to deadline.
-  const rememberedUrl = 'https://chatgpt.com/c/crossbound';
+  const rememberedUrl = 'https://gemini.google.com/app/crossbound';
   const samples = [];
   const cdp = await mockCdp('__NO_TABS__', [], {
     trackCdpDeadlineEvents: true,
@@ -2359,7 +2150,7 @@ const FOREIGN_ANSWER = (m) => [
 
 { // Same page shape, but arriving as an OPEN TAB rather than a memo: also refused. The
   // blacklisted source stays open; repeated fast outer scans must not re-emit or rehabilitate it.
-  const sourceUrl = 'https://chatgpt.com/c/mock-conversation';
+  const sourceUrl = 'https://gemini.google.com/app/mock-conversation';
   const cdp = await mockCdp(FOREIGN_ANSWER(MARKER), [], { trackCdpDeadlineEvents: true });
   const r = await runFastPollSalvage([MARKER, '3'], cdp.port);
   check('an open tab with our marker but another run\'s answer is refused', r.status !== 0, `status=${r.status}`);
@@ -2384,7 +2175,7 @@ const FOREIGN_ANSWER = (m) => [
   // disagree: the append-only blacklist kept hiding the conversation while --status downgraded
   // "STUCK (cross-bound)" to "collect it for FREE", and the sidecar's URL — the only surviving
   // copy, since the conviction deleted conversation-urls/<marker> in the same breath — was gone.
-  const sourceUrl = 'https://chatgpt.com/c/mock-conversation';
+  const sourceUrl = 'https://gemini.google.com/app/mock-conversation';
   const conviction = `2026-01-01T00:00:00.000Z\t${sourceUrl}\tpg-run-other-repo-42-1111111111-9\n`;
   const seedConvicted = (home) => {
     fs.mkdirSync(path.join(home, 'crossbound'), { recursive: true });
@@ -2410,7 +2201,7 @@ const FOREIGN_ANSWER = (m) => [
   // from the exit flush outright. --status ranks a conviction above `complete`, so the operator
   // would be told "STUCK ... retrying cannot bind" about a harvest that would in fact succeed.
   // A probe that PROVED ownership holds exactly the proof the flush requires, so it may now clear.
-  const convictedUrl = 'https://chatgpt.com/c/convicted-duplicate';
+  const convictedUrl = 'https://gemini.google.com/app/convicted-duplicate';
   const conviction = `2026-01-01T00:00:00.000Z\t${convictedUrl}\tpg-run-other-repo-42-1111111111-9\n`;
   const seedConvicted = (home) => {
     fs.mkdirSync(path.join(home, 'crossbound'), { recursive: true });
@@ -2534,7 +2325,7 @@ const FOREIGN_ANSWER = (m) => [
   // These three checks ARE that paragraph's proof. If the first goes red because salvage recovers
   // unaided, the release note is what changes; if either of the others goes red, the documented
   // procedure no longer works and the note is wrong.
-  const CONVICTED_URL = 'https://chatgpt.com/c/mock-conversation';
+  const CONVICTED_URL = 'https://gemini.google.com/app/mock-conversation';
   const convicted = [
     `run marker: ${MIXED_MARKER}`,
     'P0: none\nChecked src/review-engine.ts for failure handling.',
@@ -2545,7 +2336,7 @@ const FOREIGN_ANSWER = (m) => [
   ].join('\n');
   // Another run's conviction, left in place throughout: the documented correction removes ONE
   // line, and the recoveries below must succeed without touching anybody else's.
-  const strangersLine = 'pg-run-other-repo-42-1111111111-9\thttps://chatgpt.com/c/someone-else\n';
+  const strangersLine = 'pg-run-other-repo-42-1111111111-9\thttps://gemini.google.com/app/someone-else\n';
   const writeBlacklist = (lines) => (home) =>
     fs.writeFileSync(path.join(home, 'salvage-nonmatching.txt'), lines);
 
@@ -2583,7 +2374,7 @@ const FOREIGN_ANSWER = (m) => [
   // "live", not be mistaken for a cross-bind: the foreign check only fires on a COMPLETE answer.
   // Its canonical scratch revalidation deliberately keeps sampling owned-incomplete evidence to
   // the deadline, so the shortened child records several ordered samples before exit 3.
-  const sourceUrl = 'https://chatgpt.com/c/mock-conversation';
+  const sourceUrl = 'https://gemini.google.com/app/mock-conversation';
   const samples = [];
   const cdp = await mockCdp(`run marker: ${MARKER}\nthinking hard, no verdict yet`, [], {
     trackCdpDeadlineEvents: true,
@@ -2637,7 +2428,7 @@ const FOREIGN_ANSWER = (m) => [
 { // A convicted cross-bind records a sidecar so --status can distinguish terminally-stuck
   // from merely-ambiguous (#68 gate P2). This separately proves the full deletion/blacklist/
   // sidecar contract under the short deadline rather than relying on the earlier cross-bind case.
-  const rememberedUrl = 'https://chatgpt.com/c/crossbound2';
+  const rememberedUrl = 'https://gemini.google.com/app/crossbound2';
   const samples = [];
   const cdp = await mockCdp('__NO_TABS__', [], {
     trackCdpDeadlineEvents: true,
@@ -2711,7 +2502,7 @@ const FOREIGN_ANSWER = (m) => [
 
 { // #68 gate r2 P2: a conviction is per-CANDIDATE. If another tab turns out to be genuinely
   // ours, the marker must not stay flagged terminally cross-bound.
-  const foreignTab = { id: 'foreign1', url: 'https://chatgpt.com/c/foreign-one' };
+  const foreignTab = { id: 'foreign1', url: 'https://gemini.google.com/app/foreign-one' };
   const ours = [
     `run marker: ${MARKER}`,
     '[P1] lib/y.sh:2 — ours',
@@ -2744,7 +2535,7 @@ const FOREIGN_ANSWER = (m) => [
     // is which flips scan order without changing anything else.
     const first = foreignFirst ? FOREIGN_ANSWER(MARKER) : oursBody;
     const second = foreignFirst ? oursBody : FOREIGN_ANSWER(MARKER);
-    const cdp = await mockCdp(first, [{ id: 't-second', url: 'https://chatgpt.com/c/tab-second' }],
+    const cdp = await mockCdp(first, [{ id: 't-second', url: 'https://gemini.google.com/app/tab-second' }],
       { tabText: () => second });
     const r = await runSalvage([MARKER, '15'], cdp.port);
     check(`cross-bound state is order-independent (foreignFirst=${foreignFirst}): not stuck`,
@@ -2779,7 +2570,7 @@ const FOREIGN_ANSWER = (m) => [
   // re-rendering it proves it carries another run's marker. blacklist() no-ops on a remembered
   // URL, and the seeded branch is skipped while the tab is listed — so staleness has to be
   // recorded here or the reservation sits "inconclusive" forever instead of releasing.
-  const rememberedUrl = 'https://chatgpt.com/c/mock-conversation';
+  const rememberedUrl = 'https://gemini.google.com/app/mock-conversation';
   const samples = [];
   const cdp = await mockCdp('', [], {   // '' => renderer returns nothing => dead tab
     trackCdpDeadlineEvents: true,
@@ -2837,7 +2628,7 @@ const FOREIGN_ANSWER = (m) => [
   cdp.stop();
 }
 
-{ // probe: a FINISHED review still probes as present forever (ChatGPT keeps conversations
+{ // probe: a FINISHED review still probes as present forever (Gemini keeps conversations
   // server-side), which is exactly why presence alone must not hold account capacity (#82).
   const cdp = await mockCdp(`run marker: ${MARKER}\nP0: none\nChecked src/review-engine.ts for failure handling.\n\nVERDICT: SHIP — fine. (run marker: ${MARKER})`);
   const r = await runSalvage(['--probe', MARKER, '10'], cdp.port);
@@ -2859,7 +2650,7 @@ const FOREIGN_ANSWER = (m) => [
 { // latest-scan semantics: the marker is seen, then a healthy /json reports no tabs.
   // The run must NOT claim "still generating" (3) off that stale sighting — that check still
   // holds. But it must not claim "gone" (4) either: v0.25 learned this conversation's URL from
-  // the sighting, and a vanished TAB is not evidence about ChatGPT's server-side state. With no
+  // the sighting, and a vanished TAB is not evidence about Gemini's server-side state. With no
   // budget left to re-render it decisively, the honest answer is inconclusive (7), which keeps
   // the reservation and counts no miss. Pre-v0.25 this asserted 4.
   const cdp = await mockCdp(`run marker: ${MARKER}\nstill thinking`);
@@ -2880,12 +2671,12 @@ const FOREIGN_ANSWER = (m) => [
 
 { // --sweep-root closes idle root tabs, keeps /c/ tabs, never empties Chrome
   const roots = [
-    { id: 'root1', type: 'page', url: 'https://chatgpt.com/' },
-    { id: 'root2', type: 'page', url: 'https://chatgpt.com/?model=gpt-5-5-pro' },
+    { id: 'root1', type: 'page', url: 'https://gemini.google.com/app' },
+    { id: 'root2', type: 'page', url: 'https://gemini.google.com/usage' },
     { id: 'blank1', type: 'page', url: 'about:blank' },
   ];
   const cdp = await mockCdp(`run marker: ${MARKER}\nstill thinking`, roots);
-  const r = await runSalvage(['--sweep-root', '-', '10'], cdp.port);
+  const r = await runSalvage(['--sweep-root', '-', '10'], cdp.port, null, { PRO_GATE_PROVIDER: 'gemini' });
   check('sweep-root exits 0', r.status === 0, `status=${r.status} stderr=${r.stderr?.slice(0, 200)}`);
   check('sweep-root closes only root tabs', cdp.closed.includes('root1') && cdp.closed.includes('root2'), `closed=${cdp.closed}`);
   check('sweep-root keeps conversation and blank tabs', !cdp.closed.includes('tab1') && !cdp.closed.includes('blank1'), `closed=${cdp.closed}`);
@@ -2894,43 +2685,31 @@ const FOREIGN_ANSWER = (m) => [
 
 { // --sweep-root leaves one tab alive when roots are all Chrome has
   const roots = [
-    { id: 'rootA', type: 'page', url: 'https://chatgpt.com/' },
-    { id: 'rootB', type: 'page', url: 'https://chatgpt.com/' },
+    { id: 'rootA', type: 'page', url: 'https://gemini.google.com/app' },
+    { id: 'rootB', type: 'page', url: 'https://gemini.google.com/app' },
   ];
   const cdp = await mockCdp('__NO_TABS__', roots);
-  const r = await runSalvage(['--sweep-root', '-', '10'], cdp.port);
+  const r = await runSalvage(['--sweep-root', '-', '10'], cdp.port, null, { PRO_GATE_PROVIDER: 'gemini' });
   check('sweep-root keeps a survivor tab', r.status === 0 && cdp.closed.length === 1, `status=${r.status} closed=${cdp.closed}`);
   cdp.stop();
 }
 
 // ── v0.32: marker-owned conversation organization. These checks exercise the real CLI/CDP
-// request path while the mock models only the UI's state transitions. A static innerText reply
-// is no longer enough: request ids, rename state, archive state, and action ordering all matter.
+// request path. Rename and archive are always reported skipped (Gemini has no sidebar mutation);
+// ownership, selection, reason strings and the close path are what these checks pin.
 {
   const title = 'pro-gate review: PR #71 r1 [pro-gate]';
   const cdp = await mockCdp(`run marker: ${MARKER}\nstill generating`);
   const r = await runSalvage(['--organize', MARKER, '5'], cdp.port, seedOrganizer(MARKER, title));
-  check('organizer rename exits 0', r.status === 0, `status=${r.status} stderr=${r.stderr}`);
-  check('organizer applies the exact title', cdp.ui.title === title, `title=${cdp.ui.title}`);
-  check('rename-only organizer leaves the owned tab open', cdp.closed.length === 0, `closed=${cdp.closed}`);
-  check('rename-only organizer never archives', !cdp.ui.archived, `ui=${JSON.stringify(cdp.ui)}`);
+  check('organizer exits 0', r.status === 0, `status=${r.status} stderr=${r.stderr}`);
+  check('organizer without finalize leaves the owned tab open', cdp.closed.length === 0, `closed=${cdp.closed}`);
   check('organizer emits one bounded structured result',
     r.stdout.trim().split('\n').length === 1 &&
-      /^organizer source=open rename=renamed archive=disabled close=skipped reason=ok$/.test(r.stdout.trim()),
+      /^organizer source=open rename=skipped archive=disabled close=skipped reason=ok$/.test(r.stdout.trim()),
     `stdout=${r.stdout}`);
   check('CDP mock decoded and echoed nonconstant request ids',
     new Set(cdp.requests.map((request) => request.id)).size > 1,
     `ids=${cdp.requests.map((request) => request.id).join(',')}`);
-  cdp.stop();
-}
-
-{
-  const title = 'pro-gate review: PR #71 r2 [pro-gate]';
-  const ui = { title, archived: false, events: [] };
-  const cdp = await mockCdp(`run marker: ${MARKER}\ncomplete`, [], { ui });
-  const r = await runSalvage(['--organize', MARKER, '5'], cdp.port, seedOrganizer(MARKER, title));
-  check('an exact existing title is reported already', /rename=already/.test(r.stdout), `stdout=${r.stdout}`);
-  check('an exact existing title causes no title mutation', ui.events.length === 0, `events=${JSON.stringify(ui.events)}`);
   cdp.stop();
 }
 
@@ -2951,9 +2730,8 @@ const FOREIGN_ANSWER = (m) => [
   );
   check('nonce-less completed answers never grant organizer mutation authority',
     /reason=answer-marker-missing/.test(r.stdout), `stdout=${r.stdout}`);
-  check('ambiguous completed ownership leaves title archive and tabs untouched',
-    cdp.ui.events.length === 0 && !cdp.ui.archived && cdp.closed.length === 0,
-    `ui=${JSON.stringify(cdp.ui)} closed=${cdp.closed}`);
+  check('ambiguous completed ownership leaves the tab open',
+    cdp.closed.length === 0, `closed=${cdp.closed}`);
   cdp.stop();
 }
 
@@ -2969,40 +2747,36 @@ const FOREIGN_ANSWER = (m) => [
   ].join('\n');
   const cdp = await mockCdp(oldScrollback);
   const r = await runSalvage(['--organize', MARKER, '5'], cdp.port, seedOrganizer(MARKER, title));
-  check('an old nonce-less verdict above the newest prompt does not block safe rename',
-    /rename=renamed archive=disabled close=skipped reason=ok/.test(r.stdout), `stdout=${r.stdout}`);
+  check('an old nonce-less verdict above the newest prompt does not block safe organization',
+    /rename=skipped archive=disabled close=skipped reason=ok/.test(r.stdout), `stdout=${r.stdout}`);
   cdp.stop();
 }
 
 {
   const title = 'pro-gate review: PR #71 r3 [pro-gate]';
-  const ours = { id: 'ours2', url: 'https://chatgpt.com/c/ours-two' };
+  const ours = { id: 'ours2', url: 'https://gemini.google.com/app/ours-two' };
   const cdp = await mockCdp(FOREIGN_ANSWER(MARKER), [ours], {
     tabText: () => `run marker: ${MARKER}\nour model is still generating`,
   });
   const r = await runSalvage(['--organize', MARKER, '5'], cdp.port, seedOrganizer(MARKER, title));
-  check('organizer selects a genuine owned tab beside a cross-bound tab', /rename=renamed/.test(r.stdout), `stdout=${r.stdout}`);
-  check('organizer action targets only the genuine tab',
-    cdp.ui.events.length === 1 && cdp.ui.events[0].id === 'ours2',
-    `events=${JSON.stringify(cdp.ui.events)}`);
+  check('organizer selects a genuine owned tab beside a cross-bound tab', /source=open rename=skipped archive=disabled close=skipped reason=ok/.test(r.stdout), `stdout=${r.stdout}`);
   check('organizer leaves the cross-bound tab open', !cdp.closed.includes('tab1'), `closed=${cdp.closed}`);
   cdp.stop();
 }
 
 {
   const title = 'pro-gate review: PR #71 r4 [pro-gate]';
-  const second = { id: 'oursB', url: 'https://chatgpt.com/c/ours-b' };
+  const second = { id: 'oursB', url: 'https://gemini.google.com/app/ours-b' };
   const body = `run marker: ${MARKER}\nowned conversation`;
   const cdp = await mockCdp(body, [second], { tabText: () => body });
   const r = await runSalvage(['--organize', MARKER, '5'], cdp.port, seedOrganizer(MARKER, title));
   check('two distinct owned URLs fail closed as ambiguous', /reason=ambiguous-owned-targets/.test(r.stdout), `stdout=${r.stdout}`);
-  check('ambiguity performs no UI action', cdp.ui.events.length === 0, `events=${JSON.stringify(cdp.ui.events)}`);
   cdp.stop();
 }
 
 {
   const title = 'pro-gate review: PR #71 r5 [pro-gate]';
-  const remembered = 'https://chatgpt.com/c/remembered-owned';
+  const remembered = 'https://gemini.google.com/app/remembered-owned';
   const second = { id: 'remembered-tab', url: remembered };
   const body = `run marker: ${MARKER}\nowned conversation`;
   const cdp = await mockCdp(body, [second], { tabText: () => body });
@@ -3011,14 +2785,19 @@ const FOREIGN_ANSWER = (m) => [
     cdp.port,
     seedOrganizer(MARKER, title, remembered),
   );
-  check('remembered URL resolves multiple owned targets', /rename=renamed/.test(r.stdout), `stdout=${r.stdout}`);
-  check('remembered URL is preferred exactly', cdp.ui.events[0]?.id === 'remembered-tab', `events=${JSON.stringify(cdp.ui.events)}`);
+  check('remembered URL resolves multiple owned targets',
+    /source=open rename=skipped archive=disabled close=skipped reason=ok/.test(r.stdout), `stdout=${r.stdout}`);
+  // The scan reads both owned tabs; the organizer then revalidates only its selected target
+  // (before and after the rename step), so the trailing reads name the tab it chose.
+  check('remembered URL is preferred exactly',
+    cdp.readTabs.length >= 3 && cdp.readTabs.slice(-2).every((id) => id === 'remembered-tab'),
+    `readTabs=${cdp.readTabs}`);
   cdp.stop();
 }
 
 {
   const title = 'pro-gate review: PR #71 r6 [pro-gate]';
-  const remembered = 'https://chatgpt.com/c/tabless-owned';
+  const remembered = 'https://gemini.google.com/app/tabless-owned';
   const cdp = await mockCdp('__NO_TABS__', [], {
     renderText: () => `run marker: ${MARKER}\nserver-side conversation`,
   });
@@ -3027,7 +2806,7 @@ const FOREIGN_ANSWER = (m) => [
     cdp.port,
     seedOrganizer(MARKER, title, remembered),
   );
-  check('organizer recovers a tabless owned conversation from its memo', /source=memo rename=renamed/.test(r.stdout), `stdout=${r.stdout}`);
+  check('organizer recovers a tabless owned conversation from its memo', /source=memo rename=skipped/.test(r.stdout), `stdout=${r.stdout}`);
   check('rename-only memo recovery keeps its owned scratch renderer open',
     cdp.created.length === 1 && !cdp.closed.includes(cdp.created[0].id),
     `created=${JSON.stringify(cdp.created)} closed=${cdp.closed}`);
@@ -3038,7 +2817,7 @@ const FOREIGN_ANSWER = (m) => [
   // documented pre-v111 GET fallback in openOrganizerScratch's path too, not read as
   // memo-open-failed.
   const title = 'pro-gate review: PR #71 r6c [pro-gate]';
-  const remembered = 'https://chatgpt.com/c/tabless-owned-put-fails';
+  const remembered = 'https://gemini.google.com/app/tabless-owned-put-fails';
   const cdp = await mockCdp('__NO_TABS__', [], {
     renderText: () => `run marker: ${MARKER}\nserver-side conversation`,
     putNewFails: true,
@@ -3049,7 +2828,7 @@ const FOREIGN_ANSWER = (m) => [
     seedOrganizer(MARKER, title, remembered),
   );
   check('a non-JSON PUT error still reaches the GET fallback and opens the memo scratch tab',
-    /source=memo rename=renamed/.test(r.stdout), `stdout=${r.stdout}`);
+    /source=memo rename=skipped/.test(r.stdout), `stdout=${r.stdout}`);
   check('the memo scratch tab was actually opened (via GET, after PUT failed)',
     cdp.created.length === 1 && cdp.created[0]?.url === remembered,
     `created=${JSON.stringify(cdp.created)}`);
@@ -3058,7 +2837,7 @@ const FOREIGN_ANSWER = (m) => [
 
 {
   const title = 'pro-gate review: PR #71 r6b [pro-gate]';
-  const remembered = 'https://chatgpt.com/c/tabless-finalized';
+  const remembered = 'https://gemini.google.com/app/tabless-finalized';
   const body = [
     `run marker: ${MARKER}`,
     'P0: none\nChecked src/review-engine.ts for failure handling.',
@@ -3073,8 +2852,8 @@ const FOREIGN_ANSWER = (m) => [
     cdp.port,
     seedOrganizer(MARKER, title, remembered, durableReview(body, MARKER)),
   );
-  check('authorized memo finalization archives and closes its owned scratch',
-    /source=memo rename=renamed archive=archived close=closed reason=ok/.test(r.stdout),
+  check('authorized memo finalization closes its owned scratch',
+    /source=memo rename=skipped archive=skipped close=closed reason=ok/.test(r.stdout),
     `stdout=${r.stdout}`);
   check('authorized finalization closes the accepted memo scratch exactly once',
     cdp.created.length === 1 && cdp.closed.filter((id) => id === cdp.created[0].id).length === 1,
@@ -3084,7 +2863,7 @@ const FOREIGN_ANSWER = (m) => [
 
 {
   const title = 'pro-gate review: PR #71 r7 [pro-gate]';
-  const remembered = 'https://chatgpt.com/c/stale-owned';
+  const remembered = 'https://gemini.google.com/app/stale-owned';
   const cdp = await mockCdp('__NO_TABS__', [], {
     renderText: () => 'run marker: pg-run-different-1234567890-2\nforeign conversation',
   });
@@ -3093,7 +2872,7 @@ const FOREIGN_ANSWER = (m) => [
     cdp.port,
     seedOrganizer(MARKER, title, remembered),
   );
-  check('stale memo is rejected without mutation', /reason=stale-memo/.test(r.stdout) && cdp.ui.events.length === 0, `stdout=${r.stdout}`);
+  check('stale memo is rejected', /reason=stale-memo/.test(r.stdout), `stdout=${r.stdout}`);
   check('stale memo scratch is closed', cdp.created.length === 1 && cdp.closed.includes(cdp.created[0].id), `closed=${cdp.closed}`);
   cdp.stop();
 }
@@ -3107,12 +2886,9 @@ const FOREIGN_ANSWER = (m) => [
     cdp.port,
     seedOrganizer(MARKER, title, null, durableReview(body, MARKER)),
   );
-  check('finalizer renames then archives then closes',
-    /rename=renamed archive=archived close=closed reason=ok/.test(r.stdout),
+  check('finalizer closes its owned tab',
+    /rename=skipped archive=skipped close=closed reason=ok/.test(r.stdout),
     `stdout=${r.stdout}`);
-  check('finalizer records ordered UI actions',
-    cdp.ui.events.map((event) => event.action).join(',') === 'rename,archive',
-    `events=${JSON.stringify(cdp.ui.events)}`);
   check('finalizer closes only its selected owned tab',
     cdp.closed.length === 1 && cdp.closed[0] === 'tab1',
     `closed=${cdp.closed}`);
@@ -3135,11 +2911,9 @@ const FOREIGN_ANSWER = (m) => [
     organizeCdp.port,
     seedOrganizer(MIXED_MARKER, title),
   );
-  check('organizer grants rename authority on a lowercased self-echo',
-    /rename=renamed/.test(organizeResult.stdout) && /reason=ok/.test(organizeResult.stdout),
+  check('organizer grants authority on a lowercased self-echo',
+    /rename=skipped/.test(organizeResult.stdout) && /reason=ok/.test(organizeResult.stdout),
     `stdout=${organizeResult.stdout}`);
-  check('organizer applies the exact title for a lowercased self-echo',
-    organizeCdp.ui.title === title, `title=${organizeCdp.ui.title}`);
   organizeCdp.stop();
 
   const finalizeTitle = 'pro-gate review: PR #167 r2 [pro-gate]';
@@ -3150,7 +2924,7 @@ const FOREIGN_ANSWER = (m) => [
     seedOrganizer(MIXED_MARKER, finalizeTitle, null, durableReview(lowerEcho, MIXED_MARKER)),
   );
   check('finalizer accepts a lowercased self-echo and agrees with the engine-stripped bytes',
-    /rename=renamed archive=archived close=closed reason=ok/.test(finalizeResult.stdout),
+    /rename=skipped archive=skipped close=closed reason=ok/.test(finalizeResult.stdout),
     `stdout=${finalizeResult.stdout}`);
   finalizeCdp.stop();
 
@@ -3166,8 +2940,8 @@ const FOREIGN_ANSWER = (m) => [
     seedOrganizer(MIXED_MARKER, foreignTitle),
   );
   check('organizer still refuses an uppercased FOREIGN echo',
-    /reason=cross-bound/.test(foreignResult.stdout) && foreignCdp.ui.events.length === 0,
-    `stdout=${foreignResult.stdout} events=${JSON.stringify(foreignCdp.ui.events)}`);
+    /reason=cross-bound/.test(foreignResult.stdout),
+    `stdout=${foreignResult.stdout}`);
   foreignCdp.stop();
 }
 
@@ -3191,9 +2965,8 @@ const FOREIGN_ANSWER = (m) => [
   );
   check('a newer exact run marker after the accepted verdict blocks finalization',
     /reason=newer-run-marker/.test(r.stdout), `stdout=${r.stdout}`);
-  check('newer in-progress work prevents every older-run mutation and local close',
-    cdp.ui.events.length === 0 && !cdp.ui.archived && cdp.closed.length === 0,
-    `events=${JSON.stringify(cdp.ui.events)} closed=${cdp.closed}`);
+  check('newer in-progress work prevents the older-run local close',
+    cdp.closed.length === 0, `closed=${cdp.closed}`);
   cdp.stop();
 }
 
@@ -3208,7 +2981,7 @@ const FOREIGN_ANSWER = (m) => [
     seedOrganizer(MARKER, title, null, durableReview(accepted, MARKER)),
   );
   check('an embedded marker-like substring does not create a false freshness conflict',
-    /archive=archived close=closed reason=ok/.test(r.stdout), `stdout=${r.stdout}`);
+    /archive=skipped close=closed reason=ok/.test(r.stdout), `stdout=${r.stdout}`);
   cdp.stop();
 }
 
@@ -3226,19 +2999,17 @@ const FOREIGN_ANSWER = (m) => [
     cdp.port,
     seedOrganizer(MARKER, title, null, durableReview(accepted, MARKER)),
   );
-  check('a newer marker appearing after rename blocks archive and close',
-    /rename=renamed archive=skipped close=skipped reason=newer-run-marker/.test(r.stdout),
+  check('a newer marker appearing mid-finalization blocks close',
+    /rename=skipped archive=skipped close=skipped reason=newer-run-marker/.test(r.stdout),
     `stdout=${r.stdout}`);
-  check('freshness drift preserves the newer run after the already-dispatched rename',
-    cdp.ui.events.map((event) => event.action).join(',') === 'rename' &&
-      !cdp.ui.archived && cdp.closed.length === 0,
-    `events=${JSON.stringify(cdp.ui.events)} closed=${cdp.closed}`);
+  check('freshness drift preserves the newer run',
+    cdp.closed.length === 0, `closed=${cdp.closed}`);
   cdp.stop();
 }
 
 {
   const title = 'pro-gate review: PR #71 r8b [pro-gate]';
-  const duplicate = { id: 'same-url-duplicate', url: 'https://chatgpt.com/c/mock-conversation' };
+  const duplicate = { id: 'same-url-duplicate', url: 'https://gemini.google.com/app/mock-conversation' };
   const body = [
     `run marker: ${MARKER}`,
     'P0: none\nChecked src/review-engine.ts for failure handling.',
@@ -3254,7 +3025,7 @@ const FOREIGN_ANSWER = (m) => [
     seedOrganizer(MARKER, title, null, durableReview(body, MARKER)),
   );
   check('same-URL owned duplicate tabs finalize successfully',
-    /archive=archived close=closed reason=ok/.test(r.stdout), `stdout=${r.stdout}`);
+    /archive=skipped close=closed reason=ok/.test(r.stdout), `stdout=${r.stdout}`);
   check('finalizer revalidates and closes every owned tab at the selected exact URL',
     cdp.closed.length === 2 && cdp.closed.includes('tab1') && cdp.closed.includes('same-url-duplicate'),
     `closed=${cdp.closed}`);
@@ -3263,7 +3034,7 @@ const FOREIGN_ANSWER = (m) => [
 
 {
   const title = 'pro-gate review: PR #71 r8c [pro-gate]';
-  const duplicate = { id: 'same-url-drifted', url: 'https://chatgpt.com/c/mock-conversation' };
+  const duplicate = { id: 'same-url-drifted', url: 'https://gemini.google.com/app/mock-conversation' };
   const owned = [
     `run marker: ${MARKER}`,
     'P0: none\nChecked src/review-engine.ts for failure handling.',
@@ -3296,37 +3067,15 @@ const FOREIGN_ANSWER = (m) => [
 {
   const title = 'pro-gate review: PR #71 r9 [pro-gate]';
   const body = completedReview(MARKER);
-  const ui = { title: null, archived: true, events: [] };
-  const unrelated = { id: 'root-unrelated', type: 'page', url: 'https://chatgpt.com/' };
-  const cdp = await mockCdp(`run marker: ${MARKER}\n${body}`, [unrelated], { ui });
+  const unrelated = { id: 'root-unrelated', type: 'page', url: 'https://gemini.google.com/app' };
+  const cdp = await mockCdp(`run marker: ${MARKER}\n${body}`, [unrelated]);
   const r = await runSalvage(
     finalizerArgs(MARKER),
     cdp.port,
     seedOrganizer(MARKER, title, null, durableReview(body, MARKER)),
   );
-  check('already-archived state is idempotent', /archive=already close=closed/.test(r.stdout), `stdout=${r.stdout}`);
+  check('finalization closes its owned tab', /archive=skipped close=closed/.test(r.stdout), `stdout=${r.stdout}`);
   check('finalization never closes an unrelated tab', !cdp.closed.includes('root-unrelated'), `closed=${cdp.closed}`);
-  cdp.stop();
-}
-
-{
-  const title = 'pro-gate review: PR #71 r10 [pro-gate]';
-  const body = completedReview(MARKER);
-  const ui = {
-    title: null,
-    archived: false,
-    events: [],
-    archiveResult: { status: 'skipped', reason: 'archive-menu-item-not-found' },
-  };
-  const cdp = await mockCdp(`run marker: ${MARKER}\n${body}`, [], { ui });
-  const r = await runSalvage(
-    finalizerArgs(MARKER),
-    cdp.port,
-    seedOrganizer(MARKER, title, null, durableReview(body, MARKER)),
-  );
-  check('archive selector drift is reported once and remains nonfatal',
-    /archive=skipped close=closed reason=archive-archive-menu-item-not-found/.test(r.stdout),
-    `stdout=${r.stdout}`);
   cdp.stop();
 }
 
@@ -3342,10 +3091,10 @@ const FOREIGN_ANSWER = (m) => [
     cdp.port,
     seedOrganizer(MARKER, title, null, durableReview(completedReview(MARKER), MARKER)),
   );
-  check('ownership drift after rename blocks archive and close',
+  check('ownership drift mid-finalization blocks close',
     /archive=skipped close=skipped reason=answer-incomplete/.test(r.stdout),
     `stdout=${r.stdout}`);
-  check('ownership drift leaves the target recoverable', cdp.closed.length === 0 && !cdp.ui.archived, `closed=${cdp.closed}`);
+  check('ownership drift leaves the target recoverable', cdp.closed.length === 0, `closed=${cdp.closed}`);
   cdp.stop();
 }
 
@@ -3358,12 +3107,9 @@ const FOREIGN_ANSWER = (m) => [
     cdp.port,
     seedOrganizer(MARKER, title, null, durableReview(body, MARKER)),
   );
-  check('rename suppression does not suppress archive or local cleanup',
-    /rename=disabled archive=archived close=closed reason=ok/.test(r.stdout),
+  check('rename suppression does not suppress local cleanup',
+    /rename=disabled archive=skipped close=closed reason=ok/.test(r.stdout),
     `stdout=${r.stdout}`);
-  check('rename suppression performs only the archive UI action',
-    cdp.ui.events.map((event) => event.action).join(',') === 'archive',
-    `events=${JSON.stringify(cdp.ui.events)}`);
   cdp.stop();
 }
 
@@ -3378,8 +3124,8 @@ const FOREIGN_ANSWER = (m) => [
   );
   check('finalization rejects a live same-marker page that rename would accept',
     /reason=answer-incomplete/.test(r.stdout), `stdout=${r.stdout}`);
-  check('live finalization rejection performs no mutation or close',
-    cdp.ui.events.length === 0 && cdp.closed.length === 0, `events=${JSON.stringify(cdp.ui.events)} closed=${cdp.closed}`);
+  check('live finalization rejection performs no close',
+    cdp.closed.length === 0, `closed=${cdp.closed}`);
   cdp.stop();
 }
 
@@ -3394,18 +3140,17 @@ const FOREIGN_ANSWER = (m) => [
     seedOrganizer(MARKER, title, null, durable),
   );
   check('durable byte mismatch blocks finalization', /reason=result-mismatch/.test(r.stdout), `stdout=${r.stdout}`);
-  check('byte mismatch leaves title archive and tab untouched',
-    cdp.ui.events.length === 0 && !cdp.ui.archived && cdp.closed.length === 0,
-    `events=${JSON.stringify(cdp.ui.events)} closed=${cdp.closed}`);
+  check('byte mismatch leaves the tab open',
+    cdp.closed.length === 0, `closed=${cdp.closed}`);
   cdp.stop();
 }
 
-{ // #744: Oracle v0.23.1 finds the page's copy button and saves the answer as markdown, while the
-  // page side of the finalizer's comparison is the rendered text readReviewText reads. Both
-  // checks (the helper's finalizerOwnership and the in-page twin) must compare the two forms.
+{ // #744: the submit CLI saves the answer as markdown, while the page side of the finalizer's
+  // comparison is the rendered text readReviewText reads. finalizerOwnership must compare the two
+  // forms, or a finished review's tab is never closed (and a changed review must still refuse).
   //
-  // The canary fixtures are a REAL pair from the #737 canary (PR #742, 2026-11-18): the result
-  // file Oracle saved, byte for byte, and the answer span readReviewText read from the same
+  // The canary fixtures are a REAL pair from the #737 canary (PR #742, 2026-11-18): the saved
+  // result file, byte for byte, and the answer span readReviewText read from the same
   // conversation. They differ only by the inline-code backticks that rendering drops. Before
   // #744 the finalizer refused this pair as result-mismatch and the review's tab stayed open.
   const fixtureDir = path.join(path.dirname(SALVAGE), '..', 'tests', 'fixtures', 'finalizer-markdown');
@@ -3462,27 +3207,13 @@ const FOREIGN_ANSWER = (m) => [
     const cdp = await mockCdp(`run marker: ${marker}\n${page}`);
     const r = await runSalvage(finalizerArgs(marker), cdp.port, seedOrganizer(marker, title, null, result));
     cdp.stop();
-    const fixture = organizerExpressionFixture(`run marker: ${marker}\n${page}`, { title });
-    const guard = await runInNewContext(buildRenameConversationExpression(title, {
-      marker,
-      conversationUrl: 'https://chatgpt.com/c/mock-conversation',
-      mutationToken: 'finalizer-markdown.744',
-      mutationExpiresAt: Date.now() + 10_000,
-      expectedReview: result,
-    }), fixture.context);
     if (expected === 'owned') {
-      check(`finalizer owns ${label}`,
-        /archive=archived close=closed reason=ok/.test(r.stdout), `stdout=${r.stdout}`);
-      check(`in-page finalization guard owns ${label}`,
-        guard.status === 'already' && fixture.sidebarReads() > 0 && fixture.events.length === 0,
-        `result=${JSON.stringify(guard)} events=${fixture.events.join(',')}`);
+      check(`finalizer owns and closes ${label}`,
+        /close=closed reason=ok/.test(r.stdout) && cdp.closed.length === 1, `stdout=${r.stdout} closed=${cdp.closed}`);
     } else {
       check(`finalizer refuses ${label}`,
-        /reason=result-mismatch/.test(r.stdout) && cdp.closed.length === 0 && !cdp.ui.archived,
+        /reason=result-mismatch/.test(r.stdout) && cdp.closed.length === 0,
         `stdout=${r.stdout} closed=${cdp.closed}`);
-      check(`in-page finalization guard refuses ${label}`,
-        guard.status === 'skipped' && guard.reason === 'target-result-mismatch' && fixture.events.length === 0,
-        `result=${JSON.stringify(guard)}`);
     }
   };
   await finalizeAgainst('the real #737 canary markdown/rendered pair', canaryMarker, canaryPage, canaryResult, 'owned');
@@ -3515,34 +3246,6 @@ const FOREIGN_ANSWER = (m) => [
       !sameKey('```sh\nx\n```', 'Bash\n> x'));
   check('rendered-form key keeps a mid-line rule-like run, case and punctuation',
     renderedReviewKey('a --- b') === 'a --- b' && renderedReviewKey('Line 12.') !== renderedReviewKey('line 12'));
-  { // The rename already-check read the sidebar through /s+/ (an unescaped \s in a plain template),
-    // so a real-shaped title with an "s" never read as renamed and the menu opened on every finalize.
-    const sTitle = 'pro-gate review: StartupBros-com/hov-stack#742 [pro-gate]';
-    const sFixture = organizerExpressionFixture(`run marker: ${canaryMarker}\n${canaryPage}`, { title: sTitle });
-    const sResult = await runInNewContext(buildRenameConversationExpression(sTitle, {
-      marker: canaryMarker,
-      conversationUrl: 'https://chatgpt.com/c/mock-conversation',
-      mutationToken: 'finalizer-markdown.s-title',
-      mutationExpiresAt: Date.now() + 10_000,
-      expectedReview: canaryResult,
-    }), sFixture.context);
-    check('rename reads a sidebar title containing "s" as already renamed without opening the menu',
-      sResult.status === 'already' && sFixture.sidebarReads() > 0 && sFixture.events.length === 0,
-      `result=${JSON.stringify(sResult)} events=${sFixture.events.join(',')}`);
-  }
-  // The in-page twin cannot import, so it embeds the one key function; a fix to one side only
-  // would refuse at runtime with nothing in the helper's own tests to show it.
-  const twin = buildRenameConversationExpression('t', {
-    marker: MARKER,
-    conversationUrl: 'https://chatgpt.com/c/mock-conversation',
-    mutationToken: 'finalizer-markdown.twin',
-    mutationExpiresAt: Date.now() + 10_000,
-    expectedReview: 'x',
-  });
-  check('in-page twin embeds renderedReviewKey and keeps no byte-exact result comparison',
-    twin.includes(`const renderedReviewKey = ${renderedReviewKey.toString()}`) &&
-      /pageKey !== renderedReviewKey\(expectedFinalReview\)/.test(twin) &&
-      !/\)\) !== expectedFinalReview/.test(twin));
   const salvageSource = fs.readFileSync(SALVAGE, 'utf8');
   check('helper finalizer compares rendered forms, not raw bytes',
     /pageKey !== renderedReviewKey\(acceptedReview\)/.test(salvageSource) &&
@@ -3551,7 +3254,7 @@ const FOREIGN_ANSWER = (m) => [
 
 {
   const title = 'pro-gate review: PR #71 r15 [pro-gate]';
-  const accepted = 'https://chatgpt.com/c/accepted-result';
+  const accepted = 'https://gemini.google.com/app/accepted-result';
   const live = `run marker: ${MARKER}\nstill generating`;
   const completed = `run marker: ${MARKER}\n${completedReview(MARKER)}`;
   const cdp = await mockCdp(live, [], { renderText: (url) => url === accepted ? completed : '' });
@@ -3561,7 +3264,7 @@ const FOREIGN_ANSWER = (m) => [
     seedOrganizer(MARKER, title, null, durableReview(completedReview(MARKER), MARKER)),
   );
   check('accepted capture URL outranks a different live same-marker conversation',
-    /source=memo rename=renamed archive=archived close=closed reason=ok/.test(r.stdout), `stdout=${r.stdout}`);
+    /source=memo rename=skipped archive=skipped close=closed reason=ok/.test(r.stdout), `stdout=${r.stdout}`);
   check('accepted URL finalization leaves the unrelated live URL open',
     !cdp.closed.includes('tab1') && cdp.created[0]?.url === accepted, `created=${JSON.stringify(cdp.created)} closed=${cdp.closed}`);
   cdp.stop();
@@ -3569,9 +3272,9 @@ const FOREIGN_ANSWER = (m) => [
 
 {
   const title = 'pro-gate review: PR #71 r16 [pro-gate]';
-  const remembered = 'https://chatgpt.com/c/wrong-remembered-result';
+  const remembered = 'https://gemini.google.com/app/wrong-remembered-result';
   const first = `run marker: ${MARKER}\n${completedReview(MARKER)}`;
-  const second = { id: 'second-result', url: 'https://chatgpt.com/c/second-result' };
+  const second = { id: 'second-result', url: 'https://gemini.google.com/app/second-result' };
   const cdp = await mockCdp(first, [second], { tabText: () => first });
   const r = await runSalvage(
     finalizerArgs(MARKER),
@@ -3580,13 +3283,13 @@ const FOREIGN_ANSWER = (m) => [
   );
   check('remembered URL cannot resolve multiple byte-matching finalizer URLs',
     /reason=ambiguous-owned-targets/.test(r.stdout), `stdout=${r.stdout}`);
-  check('ambiguous finalizer performs no mutation', cdp.ui.events.length === 0, `events=${JSON.stringify(cdp.ui.events)}`);
+  check('ambiguous finalizer closes nothing', cdp.closed.length === 0, `closed=${cdp.closed}`);
   cdp.stop();
 }
 
 {
   const title = 'pro-gate review: PR #71 r17 [pro-gate]';
-  const remembered = 'https://chatgpt.com/c/should-not-open-under-throttle';
+  const remembered = 'https://gemini.google.com/app/should-not-open-under-throttle';
   const throttle = "You're making requests too quickly. Temporarily limited access to your conversations.";
   const cdp = await mockCdp(throttle);
   const r = await runSalvage(
@@ -3597,13 +3300,13 @@ const FOREIGN_ANSWER = (m) => [
   check('organizer stops immediately when any scanned page is a throttle interstitial',
     /reason=throttle/.test(r.stdout), `stdout=${r.stdout}`);
   check('throttle evidence prevents remembered-URL scratch traffic',
-    cdp.created.length === 0 && cdp.ui.events.length === 0, `created=${JSON.stringify(cdp.created)}`);
+    cdp.created.length === 0, `created=${JSON.stringify(cdp.created)}`);
   cdp.stop();
 }
 
 {
   const title = 'pro-gate review: PR #71 r17b [pro-gate]';
-  const remembered = 'https://chatgpt.com/c/throttled-scratch';
+  const remembered = 'https://gemini.google.com/app/throttled-scratch';
   const throttle = "You're making requests too quickly. Temporarily limited access to your conversations.";
   const cdp = await mockCdp('__NO_TABS__', [], { renderText: () => throttle });
   const r = await runSalvage(
@@ -3612,99 +3315,13 @@ const FOREIGN_ANSWER = (m) => [
     seedOrganizer(MARKER, title, remembered),
   );
   check('scratch-render throttle evidence stops organization',
-    /reason=throttle/.test(r.stdout) && cdp.ui.events.length === 0,
-    `stdout=${r.stdout} events=${JSON.stringify(cdp.ui.events)}`);
+    /reason=throttle/.test(r.stdout),
+    `stdout=${r.stdout}`);
   check('scratch-render throttle evidence writes the account cooldown before returning',
     /organizer scratch/.test(r.cooldown ?? ''), `cooldown=${r.cooldown}`);
   check('throttled organizer scratch is closed',
     cdp.created.length === 1 && cdp.closed.includes(cdp.created[0].id),
     `created=${JSON.stringify(cdp.created)} closed=${cdp.closed}`);
-  cdp.stop();
-}
-
-{
-  const title = 'pro-gate review: PR #71 r18 [pro-gate]';
-  const ui = { title: null, archived: false, events: [], renameDelayMs: 300 };
-  const cdp = await mockCdp(`run marker: ${MARKER}\nstill generating`, [], { ui });
-  const startedAt = Date.now();
-  const r = await runSalvage(
-    ['--organize', MARKER, '5'],
-    cdp.port,
-    seedOrganizer(MARKER, title),
-    {
-      PRO_GATE_TEST_MUTATION_EVALUATE_MS: '100',
-      PRO_GATE_TEST_MUTATION_LEASE_MS: '250',
-    },
-  );
-  const elapsedMs = Date.now() - startedAt;
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  check('timed-out UI mutation reports failure after revocation and absolute lease expiry',
-    elapsedMs >= 225 &&
-    /rename=failed.*reason=rename-evaluate-failed/.test(r.stdout) &&
-      cdp.requests.some((request) => request.params?.expression?.includes('pro-gate-organizer:cancel')),
-    `stdout=${r.stdout} requests=${cdp.requests.length}`);
-  check('positively cancelled renderer work cannot mutate after its CDP timeout',
-    ui.events.length === 0 && ui.title === null, `ui=${JSON.stringify(ui)}`);
-  cdp.stop();
-}
-
-{
-  const title = 'pro-gate review: PR #71 r18b [pro-gate]';
-  const ui = {
-    title: null,
-    archived: false,
-    events: [],
-    renameDelayMs: 300,
-    armMutationAfterDelay: true,
-  };
-  const cdp = await mockCdp(`run marker: ${MARKER}\nstill generating`, [], { ui });
-  const startedAt = Date.now();
-  const r = await runSalvage(
-    ['--organize', MARKER, '5'],
-    cdp.port,
-    seedOrganizer(MARKER, title),
-    {
-      PRO_GATE_TEST_MUTATION_EVALUATE_MS: '100',
-      PRO_GATE_TEST_MUTATION_LEASE_MS: '250',
-    },
-  );
-  const elapsedMs = Date.now() - startedAt;
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  check('cancellation-before-arm holds serialization through the absolute lease expiry',
-    elapsedMs >= 225 && /reason=rename-evaluate-failed/.test(r.stdout),
-    `elapsedMs=${elapsedMs} stdout=${r.stdout}`);
-  check('a queued expression cannot arm and mutate after its token was revoked',
-    ui.events.length === 0 && ui.title === null, `ui=${JSON.stringify(ui)}`);
-  cdp.stop();
-}
-
-{
-  const title = 'pro-gate review: PR #71 r19 [pro-gate]';
-  const ui = {
-    title: null,
-    archived: false,
-    events: [],
-    renameDelayMs: 300,
-    cancelUnconfirmed: true,
-  };
-  const cdp = await mockCdp(`run marker: ${MARKER}\nstill generating`, [], { ui });
-  const startedAt = Date.now();
-  const r = await runSalvage(
-    ['--organize', MARKER, '5'],
-    cdp.port,
-    seedOrganizer(MARKER, title),
-    {
-      PRO_GATE_TEST_MUTATION_EVALUATE_MS: '100',
-      PRO_GATE_TEST_MUTATION_LEASE_MS: '250',
-    },
-  );
-  const elapsedMs = Date.now() - startedAt;
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  check('unconfirmed cancellation holds the organizer through absolute lease expiry',
-    elapsedMs >= 225 && /reason=rename-evaluate-failed/.test(r.stdout),
-    `elapsedMs=${elapsedMs} stdout=${r.stdout}`);
-  check('expired renderer work cannot mutate after cancellation acknowledgement is lost',
-    ui.events.length === 0 && ui.title === null, `ui=${JSON.stringify(ui)}`);
   cdp.stop();
 }
 
@@ -3718,106 +3335,20 @@ const FOREIGN_ANSWER = (m) => [
   cdp.stop();
 }
 
-{
-  const dangerousTitle = 'pro-gate review: PR #71 r13 [repo "quoted" \\ literal]';
-  const target = {
-    marker: MARKER,
-    conversationUrl: 'https://chatgpt.com/c/mock-conversation',
-    mutationToken: 'test-token.1',
-    mutationExpiresAt: Date.now() + ORGANIZER_MUTATION_LEASE_MS,
-  };
-  const renameExpression = buildRenameConversationExpression(dangerousTitle, target);
-  const archiveExpression = buildArchiveConversationExpression(target);
-  const cancelExpression = buildCancelOrganizerMutationExpression(
-    MARKER,
-    target.mutationToken,
-    target.mutationExpiresAt,
-  );
-  check('rename expression serializes the exact title as data',
-    expectedTitleFromExpression(renameExpression) === dangerousTitle,
-    `expression=${renameExpression.slice(0, 160)}`);
-  check('organizer expressions contain no ChatGPT backend API path',
-    !/backend-api|XMLHttpRequest|\bfetch\s*\(/i.test(`${renameExpression}\n${archiveExpression}\n${cancelExpression}`));
-  check('UI mutations carry an expiring browser lease and a revocation tombstone',
-    /mutationLeaseActive/.test(renameExpression) &&
-      /guardedDispatch/.test(renameExpression) &&
-      /pro-gate-organizer:cancel/.test(cancelExpression) &&
-      /revocations\[mutationToken\] = mutationExpiresAt/.test(cancelExpression) &&
-      /current\.revoked = true/.test(cancelExpression) &&
-      /revocationRegistry\[mutationToken\]/.test(renameExpression) &&
-      /mutationRevokedBeforeStart/.test(renameExpression) &&
-      /priorMutationLease/.test(renameExpression));
-  check('mutation lease expires before the CDP mutation deadline', ORGANIZER_MUTATION_LEASE_MS < 15_000);
-  check('rename expression uses native input state and exact verification',
-    /HTMLInputElement\.prototype/.test(renameExpression) && /status: 'already'/.test(renameExpression));
-  check('organizer scopes the rendered sidebar menu to the exact conversation URL',
-    /expectedConversationPath/.test(renameExpression) &&
-      /findSidebarConversationLink/.test(renameExpression) &&
-      /new URL\(href, location\.href\)\.pathname === expectedConversationPath/.test(renameExpression) &&
-      /ensureSidebarMenuButton/.test(renameExpression) &&
-      /findOpenSidebarButton/.test(renameExpression));
-  check('inline ChatGPT title editors commit through the rendered keyboard path',
-    /input\[name="title-editor"\]/.test(renameExpression) &&
-      /commitInlineRename/.test(renameExpression) &&
-      /key: 'Enter'/.test(renameExpression));
-  check('exact sidebar title short-circuits a second editor open',
-    /sidebarTitle === expected/.test(renameExpression) &&
-      /editor\.already/.test(renameExpression) &&
-      /verification\.already/.test(renameExpression));
-  check('browser-side ownership rejects a terminal verdict without an exact marker echo',
-    /target-answer-marker-missing/.test(renameExpression) &&
-      /expectedFinalReview === null[\s\S]*verdictAt > ownMarkerAt/.test(renameExpression));
-  check('browser-side finalization rejects any newer exact run marker',
-    /lastExactRunMarkerAt/.test(renameExpression) &&
-      /matchAll\(\/pg-run-\[A-Za-z0-9.-\]\+\/gi\)/.test(renameExpression) &&
-      /target-newer-run-marker/.test(renameExpression));
-  // #167: the browser-side ownership check is a textual TWIN of cdp-salvage.mjs's, inlined into
-  // a String.raw template because the page cannot import. A fix applied to one copy and not the
-  // other is invisible at runtime until the organizer silently refuses to rename a conversation
-  // whose only fault is that the model lowercased its own echo. Assert the fold is present here
-  // AND that no bare case-sensitive comparison survives in the emitted source.
-  check('browser-side marker identity is ASCII-case-folded, not byte-exact',
-    /const asciiFold = /.test(renameExpression) &&
-      /const sameMarker = /.test(renameExpression) &&
-      /sameMarker\(answerMarker, expectedMarker\)/.test(renameExpression) &&
-      !/answerMarker !== expectedMarker/.test(renameExpression));
-  check('browser-side marker search folds the haystack, keeping indexes into the original text',
-    /const haystack = asciiFold\(text\)/.test(renameExpression) &&
-      /const needle = asciiFold\(wanted\)/.test(renameExpression) &&
-      !/text\.indexOf\(wanted, from\)/.test(renameExpression));
-  check('browser-side marker-echo strip folds the lookup but slices the original line',
-    /asciiFold\(line\)\.indexOf\(asciiFold\(token\)\)/.test(renameExpression) &&
-      !/const at = line\.indexOf\(token\)/.test(renameExpression));
-  check('archive expression excludes destructive and reverse actions',
-    /label\.includes\('delete'\)/.test(archiveExpression) &&
-      /label\.includes\('unarchive'\)/.test(archiveExpression) &&
-      /label\.includes\('restore'\)/.test(archiveExpression));
-  check('archive expression verifies confirmation rather than trusting a click',
-    /verifyArchivedStateFromMenu/.test(archiveExpression) && /hasArchiveToast/.test(archiveExpression));
-  const formattedFixture = organizerExpressionFixture(
-    `run marker: ${MARKER}\nP0: none\nChecked src/review-engine.ts for failure handling.\n**VERDICT:** SHIP (run marker: ${MARKER})`,
-    { title: dangerousTitle },
-  );
-  const formattedResult = await runInNewContext(renameExpression, formattedFixture.context);
-  check('UI mutation ownership accepts the same formatted VERDICT labels as salvage',
-    formattedResult.status === 'already' && formattedFixture.sidebarReads() > 0,
-    `result=${JSON.stringify(formattedResult)}`);
-}
-
 { // #76: the exit hook must actually RUN on the early-exit paths, not just leave a 0 status.
   // It was registered above the `const`/`let` state it reads, so --sweep-root and --close died
   // in the temporal dead zone ("Cannot access 'ownershipProven' before initialization") AFTER
   // process.exit had already fixed the status. Both --sweep-root tests above stayed green
   // through it, because the crash only reaches stderr. So assert the flush's EFFECT: a stale
   // conviction from an earlier run must be cleared, which only happens if flushCrossBind ran.
-  const stale = '2026-01-01T00:00:00.000Z\thttps://chatgpt.com/c/other\tpg-run-someone-else\n';
+  const stale = '2026-01-01T00:00:00.000Z\thttps://gemini.google.com/app/other\tpg-run-someone-else\n';
   const seedStale = (home) => {
     fs.mkdirSync(path.join(home, 'crossbound'), { recursive: true });
     fs.writeFileSync(path.join(home, 'crossbound', MARKER), stale);
   };
   for (const mode of ['--sweep-root', '--close']) {
     const cdp = await mockCdp(`run marker: ${MARKER}\nstill thinking`,
-      [{ id: 'root1', type: 'page', url: 'https://chatgpt.com/' }]);
+      [{ id: 'root1', type: 'page', url: 'https://gemini.google.com/app' }]);
     const r = await runSalvage([mode, MARKER, '10'], cdp.port, seedStale);
     check(`${mode} exits without a temporal-dead-zone crash`,
       !/ReferenceError/.test(r.stderr ?? ''), `stderr=${r.stderr?.slice(0, 300)}`);
@@ -3855,7 +3386,7 @@ const FOREIGN_ANSWER = (m) => [
     `length=${latePhrase.length}`);
 }
 
-{ // #162: ChatGPT's "Too many requests" modal shown OVER a real review conversation. The page is
+{ // #162: the chat app's "Too many requests" modal shown OVER a real review conversation. The page is
   // long (far past the interstitial guard's 5,000 characters) and carries this run's marker, so
   // whole-page text shape can never call it a throttle; before this fix --probe read it as
   // `generating` for six hours (PR #148, 2026-09-05) and --harvest exited 9 at its deadline.
@@ -3929,7 +3460,7 @@ const FOREIGN_ANSWER = (m) => [
   // The modal is account-wide, so with several tabs open it covers all of them. Ownership must be
   // decided over the whole scan: a foreign conversation listed FIRST must not hide the proof that
   // the second tab renders this run's marker.
-  const ownUrl = 'https://chatgpt.com/c/ours-under-the-modal';
+  const ownUrl = 'https://gemini.google.com/app/ours-under-the-modal';
   const twoTabs = await mockCdp(`${modal}\nrun marker: pg-run-other-1111111111-1\n${reasoning}`,
     [{ id: 'ours', url: ownUrl }],
     { tabText: (url, id) => (id === 'ours' ? conversation : null), throttleModal: () => modal });
@@ -3950,7 +3481,7 @@ const FOREIGN_ANSWER = (m) => [
 
   // A remembered conversation re-rendered in a scratch tab can come up under the modal too:
   // the render must stop on the element, not fall through to "marker found, still generating".
-  const canonicalUrl = 'https://chatgpt.com/c/mock-conversation';
+  const canonicalUrl = 'https://gemini.google.com/app/mock-conversation';
   const scratchModal = await mockCdp('__NO_TABS__', [], {
     renderText: () => conversation,
     throttleModal: (id) => (id.startsWith('scratch') ? modal : null),
@@ -3989,7 +3520,7 @@ const FOREIGN_ANSWER = (m) => [
   check('#208 (1) first unowned throttle modal sighting writes the cooldown naming the modal',
     /modal over tab/.test(first.cooldown ?? ''), `cooldown=${first.cooldown}`);
   check('#208 (1) first unowned throttle modal sighting records the tab in the seen sidecar',
-    throttleSeenHas(home1, 'https://chatgpt.com/c/mock-conversation', modal),
+    throttleSeenHas(home1, 'https://gemini.google.com/app/mock-conversation', modal),
     `throttleSeen=${fs.existsSync(throttleSeenDir(home1)) ? fs.readdirSync(throttleSeenDir(home1)) : null}`);
   cdp1a.stop();
 
@@ -4007,14 +3538,14 @@ const FOREIGN_ANSWER = (m) => [
   check('#208 (2) a repeat sighting of the same stale tab does not take the throttle exit',
     second.status !== 5, `status=${second.status}`);
   check('#208 (2) a repeat sighting of the same stale tab names the stale tab on stderr',
-    /stale throttle modal on unowned tab https:\/\/chatgpt\.com\/c\/mock-conversation already charged/.test(second.stderr || ''),
+    /stale throttle modal on unowned tab https:\/\/gemini\.google\.com\/app\/mock-conversation already charged/.test(second.stderr || ''),
     `stderr=${second.stderr?.slice(0, 300)}`);
   cdp1b.stop();
 
   // (4) A genuinely new unowned sighting — a DIFFERENT tab carrying the same modal text — is not
   // suppressed by (2)'s dedupe: the cooldown is rewritten and the tab is charged, because the seen
   // key is (url, hash), not the hash alone.
-  const secondForeignUrl = 'https://chatgpt.com/c/another-stale-conversation';
+  const secondForeignUrl = 'https://gemini.google.com/app/another-stale-conversation';
   const secondForeignText = `${modal}\nrun marker: pg-run-other-2222222222-2\n${reasoning}`;
   const cdp1c = await mockCdp('__NO_TABS__', [{ id: 'other2', url: secondForeignUrl }],
     { tabText: () => secondForeignText, throttleModal: () => modal });
@@ -4031,7 +3562,7 @@ const FOREIGN_ANSWER = (m) => [
   // (5) A stale, already-charged tab listed FIRST must not hide a genuinely new foreign modal
   // listed behind it: the whole-scan fallback walks the unowned hits in list order, the dedupe
   // gate skips the stale one (still named on stderr), and the new tab is the one charged.
-  const thirdForeignUrl = 'https://chatgpt.com/c/third-stale-conversation';
+  const thirdForeignUrl = 'https://gemini.google.com/app/third-stale-conversation';
   const thirdForeignText = `${modal}\nrun marker: pg-run-other-3333333333-3\n${reasoning}`;
   const cdp1d = await mockCdp(foreign, [{ id: 'other3', url: thirdForeignUrl }],
     { tabText: (url) => (url === thirdForeignUrl ? thirdForeignText : undefined), throttleModal: () => modal });
@@ -4041,7 +3572,7 @@ const FOREIGN_ANSWER = (m) => [
   check('#208 (5) the new tab behind the stale one is the tab charged in the cooldown',
     (fifth.cooldown ?? '').includes(thirdForeignUrl), `cooldown=${fifth.cooldown}`);
   check('#208 (5) the stale tab listed first is still named as ignored on stderr',
-    /stale throttle modal on unowned tab https:\/\/chatgpt\.com\/c\/mock-conversation already charged/.test(fifth.stderr || ''),
+    /stale throttle modal on unowned tab https:\/\/gemini\.google\.com\/app\/mock-conversation already charged/.test(fifth.stderr || ''),
     `stderr=${fifth.stderr?.slice(0, 300)}`);
   cdp1d.stop();
   fs.rmSync(home1, { recursive: true, force: true });
@@ -4076,7 +3607,7 @@ const FOREIGN_ANSWER = (m) => [
   const cdp5a = await mockCdp(modal);
   const site2First = await runSalvageInHome(home5, [MARKER, '3'], cdp5a.port);
   check('#208 (site 2: isThrottlePage) first unowned interstitial sighting takes the throttle exit',
-    site2First.status === 5 && /tab https:\/\/chatgpt\.com\/c\/mock-conversation/.test(site2First.cooldown ?? ''),
+    site2First.status === 5 && /tab https:\/\/gemini\.google\.com\/app\/mock-conversation/.test(site2First.cooldown ?? ''),
     `status=${site2First.status} cooldown=${site2First.cooldown}`);
   cdp5a.stop();
   const cooldownPath5 = path.join(home5, 'throttle.cooldown');
@@ -4185,7 +3716,7 @@ const FOREIGN_ANSWER = (m) => [
   // the whole-scan-fallback/per-tab pair covered above).
   const modalText3 = "You're making requests too quickly. Temporarily limited access to your conversations.";
   const pageText3 = `ChatGPT\nAccount limits\n${modalText3}\nA scratch render of the remembered conversation.\n`;
-  const canonicalUrl3 = 'https://chatgpt.com/c/mock-conversation';
+  const canonicalUrl3 = 'https://gemini.google.com/app/mock-conversation';
   const oldMtime3 = (p) => { const t = new Date(Date.now() - 3_600_000); fs.utimesSync(p, t, t); };
 
   const home3 = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-salvage-test-'));
@@ -4226,8 +3757,8 @@ const FOREIGN_ANSWER = (m) => [
   // --organize proceeded toward scratch navigation/rename/archive without updating the cooldown.
   // Fixed by walking ALL unowned hits in list order, mirroring the main loop's whole-scan walk.
   const title = 'pro-gate review: PR #208 organizer P2 [pro-gate]';
-  const staleUrl = 'https://chatgpt.com/c/mock-conversation';    // primary tab, listed FIRST
-  const newUrl = 'https://chatgpt.com/c/organizer-new-throttle'; // extra tab, listed SECOND
+  const staleUrl = 'https://gemini.google.com/app/mock-conversation';    // primary tab, listed FIRST
+  const newUrl = 'https://gemini.google.com/app/organizer-new-throttle'; // extra tab, listed SECOND
   const staleModal = "You're making requests too quickly. Temporarily limited access to your conversations.";
   const newModal = staleModal; // same account-wide copy; the dedupe key is (url, hash), not hash alone
   const staleText = 'ChatGPT interstitial (stale tab)';
@@ -4251,8 +3782,6 @@ const FOREIGN_ANSWER = (m) => [
   check('#208 P2 organizer: the new tab behind the stale one is newly recorded in the seen sidecar',
     throttleSeenHas(home, newUrl, newModal),
     `throttleSeen=${fs.existsSync(throttleSeenDir(home)) ? fs.readdirSync(throttleSeenDir(home)) : null}`);
-  check('#208 P2 organizer: no rename/archive mutation happened',
-    cdp.ui.events.length === 0, `events=${JSON.stringify(cdp.ui.events)}`);
   cdp.stop();
   fs.rmSync(home, { recursive: true, force: true });
 
@@ -4306,7 +3835,7 @@ const FOREIGN_ANSWER = (m) => [
   // recovery-miss budget on nothing but the account limiter. A repeat sighting of the SAME
   // markerless tab must retreat to exit 7 (inconclusive), name why on stderr, and must NOT
   // rewrite the cooldown (cooldown dedup is a rate-limit decision, not an ownership one).
-  const interstitialUrl = 'https://chatgpt.com/c/mock-interstitial-tab';
+  const interstitialUrl = 'https://gemini.google.com/app/mock-interstitial-tab';
   const interstitialText = "You're making requests too quickly. Please wait a few minutes before trying again.";
   const oldMtimeI = (p) => { const t = new Date(Date.now() - 3_600_000); fs.utimesSync(p, t, t); };
 
@@ -4345,7 +3874,7 @@ const FOREIGN_ANSWER = (m) => [
   // run's exact marker — positively someone else's conversation, not merely "not proven to
   // belong to us". That is the one case the P1 rule allows to be disregarded when deciding
   // absence: a repeat sighting of it must still correctly reach the confirmed-absent exit 4.
-  const foreignInterstitialUrl = 'https://chatgpt.com/c/mock-foreign-interstitial-tab';
+  const foreignInterstitialUrl = 'https://gemini.google.com/app/mock-foreign-interstitial-tab';
   const reasoningFiller = Array.from({ length: 120 }, (_, i) =>
     `Reviewed concurrency risks in module ${i}: lock ordering, retry budgets, and reservation TTL handling.`).join('\n');
   const foreignModalText = "Too many requests. You're making requests too quickly. We've temporarily limited access to your conversations to protect your data.";
@@ -4384,7 +3913,7 @@ const FOREIGN_ANSWER = (m) => [
   // ever seen: it must keep reporting the inconclusive reason=throttle framing, without writing a
   // NEW cooldown.
   const title = 'pro-gate review: PR #208 organizer P1 [pro-gate]';
-  const orgInterstitialUrl = 'https://chatgpt.com/c/mock-organizer-interstitial';
+  const orgInterstitialUrl = 'https://gemini.google.com/app/mock-organizer-interstitial';
   const orgInterstitialText = "You're making requests too quickly. Please wait a few minutes before trying again.";
   const oldMtimeOP1 = (p) => { const t = new Date(Date.now() - 3_600_000); fs.utimesSync(p, t, t); };
 
@@ -4428,11 +3957,11 @@ const FOREIGN_ANSWER = (m) => [
   // record written DIRECTLY (standing in for a concurrent writer) survives a REAL invocation's
   // own in-flight charge untouched, and a later invocation recognizes that directly-written
   // record as already charged instead of re-admitting it.
-  const recordAUrl = 'https://chatgpt.com/c/mock-race-record-a';
+  const recordAUrl = 'https://gemini.google.com/app/mock-race-record-a';
   const recordAText = "You're making requests too quickly. [race fixture A]";
-  const recordCUrl = 'https://chatgpt.com/c/mock-race-record-c';
+  const recordCUrl = 'https://gemini.google.com/app/mock-race-record-c';
   const recordCText = "You're making requests too quickly. [race fixture C]";
-  const recordBUrl = 'https://chatgpt.com/c/mock-race-record-b';
+  const recordBUrl = 'https://gemini.google.com/app/mock-race-record-b';
   const recordBText = "You're making requests too quickly. [race fixture B]";
 
   const homeRace = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-salvage-test-'));
@@ -4490,7 +4019,7 @@ const FOREIGN_ANSWER = (m) => [
   // newly-admitted hit, so hit #2 was never charged and a later invocation re-admitted it as
   // though it had never been seen (one already-observed batch cost N separate cooldowns, one
   // newly-discovered tab at a time, instead of the ONE this single scan should have charged).
-  const batchUrlTwo = 'https://chatgpt.com/c/mock-batch-tab-two';
+  const batchUrlTwo = 'https://gemini.google.com/app/mock-batch-tab-two';
   const batchModalOne = "You're making requests too quickly. [batch fixture one]";
   const batchModalTwo = "You're making requests too quickly. [batch fixture two]";
   const batchTextOne = `${batchModalOne}\nAccount limits.`;
@@ -4505,7 +4034,7 @@ const FOREIGN_ANSWER = (m) => [
   check('#208 gate r2 P2 batch (main scan): the batch takes the throttle exit (5)',
     batchFirst.status === 5, `status=${batchFirst.status} stderr=${batchFirst.stderr?.slice(0, 200)}`);
   check('#208 gate r2 P2 batch (main scan): the FIRST tab in the batch is recorded in the seen sidecar',
-    throttleSeenHas(homeBatch, 'https://chatgpt.com/c/mock-conversation', batchModalOne),
+    throttleSeenHas(homeBatch, 'https://gemini.google.com/app/mock-conversation', batchModalOne),
     `dir=${fs.existsSync(throttleSeenDir(homeBatch)) ? fs.readdirSync(throttleSeenDir(homeBatch)) : null}`);
   check('#208 gate r2 P2 batch (main scan): the SECOND tab in the same batch is ALSO recorded, not left for a later invocation to rediscover',
     throttleSeenHas(homeBatch, batchUrlTwo, batchModalTwo),
@@ -4537,7 +4066,7 @@ const FOREIGN_ANSWER = (m) => [
   // throttleHits walk — a batch of >=2 distinct new unowned sightings in one organizer scan must
   // record all of them before returning, not merely the first.
   const title = 'pro-gate review: PR #208 organizer P2 batch [pro-gate]';
-  const orgBatchUrlTwo = 'https://chatgpt.com/c/mock-organizer-batch-two';
+  const orgBatchUrlTwo = 'https://gemini.google.com/app/mock-organizer-batch-two';
   const orgBatchTextOne = "You're making requests too quickly. [organizer batch fixture one]";
   const orgBatchTextTwo = "You're making requests too quickly. [organizer batch fixture two]";
 
@@ -4582,8 +4111,8 @@ const FOREIGN_ANSWER = (m) => [
   // marker-less interstitial was still tripped one at a time by the per-tab loop, which called
   // process.exit(5) on the FIRST hit — so the second tab's fingerprint was never even reached,
   // let alone recorded, in the same scan.
-  const interstitialUrlOne = 'https://chatgpt.com/c/mock-interstitial-batch-one';
-  const interstitialUrlTwo = 'https://chatgpt.com/c/mock-interstitial-batch-two';
+  const interstitialUrlOne = 'https://gemini.google.com/app/mock-interstitial-batch-one';
+  const interstitialUrlTwo = 'https://gemini.google.com/app/mock-interstitial-batch-two';
   const interstitialTextOne = "You're making requests too quickly. [r3 interstitial batch one]";
   const interstitialTextTwo = "You're making requests too quickly. [r3 interstitial batch two]";
   const oldMtimeR3a = (p) => { const t = new Date(Date.now() - 3_600_000); fs.utimesSync(p, t, t); };
@@ -4634,8 +4163,8 @@ const FOREIGN_ANSWER = (m) => [
   // process.exit(5) immediately, so the per-tab loop (where the interstitial hit was tripped)
   // never even ran in that same process: the interstitial's fingerprint was never recorded,
   // costing its own separate cooldown on the very next invocation.
-  const mixedModalUrl = 'https://chatgpt.com/c/mock-mixed-modal';
-  const mixedInterstitialUrl = 'https://chatgpt.com/c/mock-mixed-interstitial';
+  const mixedModalUrl = 'https://gemini.google.com/app/mock-mixed-modal';
+  const mixedInterstitialUrl = 'https://gemini.google.com/app/mock-mixed-interstitial';
   const mixedModalText = "You're making requests too quickly. [r3 mixed modal]";
   const mixedInterstitialText = "You're making requests too quickly. [r3 mixed interstitial]";
   const oldMtimeR3b = (p) => { const t = new Date(Date.now() - 3_600_000); fs.utimesSync(p, t, t); };
@@ -4687,10 +4216,10 @@ const FOREIGN_ANSWER = (m) => [
   // (3 is nowhere near the hardcoded 512). Post-fix with the override honored: cap=2 trims the
   // three down to two survivors.
   const homeOverride = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-salvage-test-'));
-  const overrideDummyUrl = (i) => `https://chatgpt.com/c/mock-cap-override-dummy-${i}`;
+  const overrideDummyUrl = (i) => `https://gemini.google.com/app/mock-cap-override-dummy-${i}`;
   const overrideDummyText = (i) => `dummy filler text ${i} unrelated to this scan`;
   for (let i = 0; i < 3; i += 1) seedThrottleSeen(homeOverride, overrideDummyUrl(i), overrideDummyText(i));
-  const overrideTriggerUrl = 'https://chatgpt.com/c/mock-cap-override-trigger';
+  const overrideTriggerUrl = 'https://gemini.google.com/app/mock-cap-override-trigger';
   const overrideTriggerText = "You're making requests too quickly. [r3 cap-override trigger]";
   const cdpOverride = await mockCdp('__NO_TABS__', [{ id: 'override-trigger', url: overrideTriggerUrl }], {
     tabText: () => overrideTriggerText, throttleModal: () => overrideTriggerText,
@@ -4716,9 +4245,9 @@ const FOREIGN_ANSWER = (m) => [
   // batch fingerprints are protected before the prune ever runs, so only the 510 (below-cap)
   // filler records are eligible, nothing is evicted, and the unchanged batch costs no new charge.
   const homeDefault = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-salvage-test-'));
-  const defCapUrlOne = 'https://chatgpt.com/c/mock-cap512-one';
-  const defCapUrlTwo = 'https://chatgpt.com/c/mock-cap512-two';
-  const defCapUrlThree = 'https://chatgpt.com/c/mock-cap512-three';
+  const defCapUrlOne = 'https://gemini.google.com/app/mock-cap512-one';
+  const defCapUrlTwo = 'https://gemini.google.com/app/mock-cap512-two';
+  const defCapUrlThree = 'https://gemini.google.com/app/mock-cap512-three';
   const defCapModalText = "You're making requests too quickly. [r3 cap-512 fixture]";
   const defBatch = [
     [defCapUrlOne, defCapModalText],
@@ -4734,7 +4263,7 @@ const FOREIGN_ANSWER = (m) => [
   // 510 unrelated filler records, seeded with the default (fresh, "now") mtime — newer than the
   // batch above — pushing the sidecar to 513 total (512 default cap + 1).
   for (let i = 0; i < 510; i += 1) {
-    seedThrottleSeen(homeDefault, `https://chatgpt.com/c/mock-cap512-filler-${i}`, `filler text ${i}`);
+    seedThrottleSeen(homeDefault, `https://gemini.google.com/app/mock-cap512-filler-${i}`, `filler text ${i}`);
   }
   const batchMtimesBefore = defBatch.map(([url, text]) => fs.statSync(throttleSeenRecordPath(homeDefault, url, text)).mtimeMs);
 
@@ -4765,7 +4294,7 @@ const FOREIGN_ANSWER = (m) => [
   // ever converging on confirmed-absent (4).
   const modalText1 = "You're making requests too quickly. [r6 P1 remembered-render fixture]";
   const foreignPageText1 = `ChatGPT\npg-run-another-run-777\n${modalText1}\nAnother run's conversation beneath the modal.\n`;
-  const seedUrl1 = 'https://chatgpt.com/c/mock-remembered-foreign-r6';
+  const seedUrl1 = 'https://gemini.google.com/app/mock-remembered-foreign-r6';
 
   const home1 = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-salvage-test-'));
   seedMemo(MARKER, seedUrl1)(home1);
@@ -4793,7 +4322,7 @@ const FOREIGN_ANSWER = (m) => [
   // repeat interstitial is rate-limit noise, not positive proof the memo belongs to someone else.
   const modalText1b = "You're making requests too quickly. [r6 P1 markerless remembered-render fixture]";
   const markerlessPageText1 = `ChatGPT\n${modalText1b}\nNo run marker anywhere on this page.\n`;
-  const seedUrl1b = 'https://chatgpt.com/c/mock-remembered-markerless-r6';
+  const seedUrl1b = 'https://gemini.google.com/app/mock-remembered-markerless-r6';
 
   const home1b = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-salvage-test-'));
   seedMemo(MARKER, seedUrl1b)(home1b);
@@ -4822,7 +4351,7 @@ const FOREIGN_ANSWER = (m) => [
   // fresh cooldown, but the code right after it never routed the evidence into rejectForeign, so
   // the memo kept pointing at the condemned URL forever — permanently wasting the scan's one-shot
   // canonical revalidation on it every later invocation instead of ever forgetting it.
-  const knownUrlSib = 'https://chatgpt.com/c/known-conversation-r6p1-sibling';
+  const knownUrlSib = 'https://gemini.google.com/app/known-conversation-r6p1-sibling';
   const duplicateTabSib = `run marker: ${MARKER}\nduplicate retry tab, still reasoning (r6 P1 sibling)...`;
   const modalTextSib = "You're making requests too quickly. [r6 P1 sibling fixture]";
   const foreignPageTextSib = `ChatGPT\npg-run-another-run-r6sib\n${modalTextSib}\nAnother run's conversation beneath the modal.\n`;
@@ -4875,7 +4404,7 @@ const FOREIGN_ANSWER = (m) => [
   // fingerprint text and ownership back and applying the same central unowned gate every other
   // throttle trip site in this file already uses.
   const title2 = 'pro-gate review: PR #208 organizer scratch r6 [pro-gate]';
-  const recoveryUrl2 = 'https://chatgpt.com/c/organizer-scratch-r6';
+  const recoveryUrl2 = 'https://gemini.google.com/app/organizer-scratch-r6';
   const scratchModalText2 = "You're making requests too quickly. [r6 P2 organizer scratch fixture]";
 
   // (a) Unowned: the scratch render's underlying page carries ANOTHER run's marker, and this
@@ -4921,7 +4450,7 @@ const FOREIGN_ANSWER = (m) => [
   // (independent of uid/permissions) by pointing PRO_GATE_COOLDOWN_FILE at a path that already
   // exists as a DIRECTORY — fs.writeFileSync on it always throws EISDIR — at a path distinct
   // from the real default cooldown file, so a later unblocked scan can still write it for real.
-  const staleUrl3 = 'https://chatgpt.com/c/mock-cooldown-write-fail';
+  const staleUrl3 = 'https://gemini.google.com/app/mock-cooldown-write-fail';
   const modalText3 = "You're making requests too quickly. [r6 P2 cooldown-write-fail fixture]";
   const home3 = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-salvage-test-'));
   const blockedCooldownPath = path.join(home3, 'blocked-cooldown-r6');
@@ -4972,8 +4501,8 @@ const FOREIGN_ANSWER = (m) => [
   // guard exists to preserve. classifyEvidence already held the reference predicate
   // (`foreign: !owned && FOREIGN_MARKER_RE.test(text)`); both batch mappings now match it, while
   // keeping blacklisted URLs excluded from positive ownership.
-  const blSelfUrl = 'https://chatgpt.com/c/mock-blacklisted-self-marked-215';
-  const blForeignUrl = 'https://chatgpt.com/c/mock-blacklisted-foreign-215';
+  const blSelfUrl = 'https://gemini.google.com/app/mock-blacklisted-self-marked-215';
+  const blForeignUrl = 'https://gemini.google.com/app/mock-blacklisted-foreign-215';
   const modalText215 = "You're making requests too quickly. [#215 gate r1 P1 fixture]";
   const selfMarkedPage215 = `ChatGPT\nrun marker: ${MARKER}\n${modalText215}\nOur own conversation beneath the modal.\n`;
   const foreignMarkedPage215 = `ChatGPT\npg-run-another-run-215\n${modalText215}\nAnother run's conversation beneath the modal.\n`;
@@ -5078,7 +4607,7 @@ const FOREIGN_ANSWER = (m) => [
   // one of the four that separates the two worlds, by construction.
   const modalTextR6 = "You're making requests too quickly. [#215 gate r6 bounded-dedupe fixture]";
   const pageTextR6 = `ChatGPT\nAccount limits\n${modalTextR6}\nPlease try again shortly.\n`;
-  const primaryUrlR6 = 'https://chatgpt.com/c/mock-conversation';   // the mock's own primary tab
+  const primaryUrlR6 = 'https://gemini.google.com/app/mock-conversation';   // the mock's own primary tab
   const EIGHT_DAYS_MS_R6 = 8 * 24 * 60 * 60 * 1000;   // past the 7-day THROTTLE_SEEN_TTL default
   const ageRecordR6 = (p, ms) => { const t = new Date(Date.now() - ms); fs.utimesSync(p, t, t); };
   // Tolerant of a MISSING cooldown: the pre-fix (a) writes none, and a throwing statSync here
@@ -5133,7 +4662,7 @@ const FOREIGN_ANSWER = (m) => [
   const capRecordPathR6 = throttleSeenRecordPath(homeCapR6, primaryUrlR6, modalTextR6);
   ageRecordR6(capRecordPathR6, 600_000);   // 10 minutes: well inside the TTL, oldest on disk
   const capMtimeBeforeR6 = recordMtimeR6(capRecordPathR6);
-  const capFillerUrlR6 = (i) => `https://chatgpt.com/c/mock-r6-cap-filler-${i}`;
+  const capFillerUrlR6 = (i) => `https://gemini.google.com/app/mock-r6-cap-filler-${i}`;
   const capFillerTextR6 = (i) => `unrelated filler text ${i}`;
   for (let i = 0; i < 2; i += 1) seedThrottleSeen(homeCapR6, capFillerUrlR6(i), capFillerTextR6(i));
   const cdpR6c = await mockCdp(pageTextR6, [], { throttleModal: modalTextR6 });
@@ -5153,7 +4682,7 @@ const FOREIGN_ANSWER = (m) => [
   // (d) control (pre-existing behaviour): an aged record this scan does NOT observe is expired by
   // the same prune, fired here by an unrelated, genuinely new throttle sighting.
   const homeUnobsR6 = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-salvage-test-'));
-  const unobservedUrlR6 = 'https://chatgpt.com/c/mock-r6-unobserved';
+  const unobservedUrlR6 = 'https://gemini.google.com/app/mock-r6-unobserved';
   const unobservedTextR6 = 'an old sighting from a tab that is no longer open';
   seedThrottleSeen(homeUnobsR6, unobservedUrlR6, unobservedTextR6);
   ageRecordR6(throttleSeenRecordPath(homeUnobsR6, unobservedUrlR6, unobservedTextR6), EIGHT_DAYS_MS_R6);
@@ -5358,7 +4887,7 @@ const FOREIGN_ANSWER = (m) => [
   const modalTriggerR7 = "You're making requests too quickly. [#215 gate r7 trigger]";
   const modalConcurrentR7 = "You're making requests too quickly. [#215 gate r7 concurrent writer]";
   const pageR7 = (modal) => `ChatGPT\nAccount limits\n${modal}\nPlease try again shortly.\n`;
-  const primaryUrlR7 = 'https://chatgpt.com/c/mock-conversation';   // the mock's own primary tab
+  const primaryUrlR7 = 'https://gemini.google.com/app/mock-conversation';   // the mock's own primary tab
 
   // (c1) control, the e1a2195 behaviour: an expired record the scan IS observing still expires
   // and re-charges exactly once, and the swap leaves no temp behind.
@@ -5391,7 +4920,7 @@ const FOREIGN_ANSWER = (m) => [
   // An aged record nobody replaces: its deletion is this test's proof that the child's prune ran
   // at all, and `existedAtReplace` below proves it ran AFTER the replacement landed. Without both
   // the survival check could pass vacuously on a prune that never looked.
-  const unobservedUrlC2 = 'https://chatgpt.com/c/mock-r7-unobserved';
+  const unobservedUrlC2 = 'https://gemini.google.com/app/mock-r7-unobserved';
   const unobservedTextC2 = 'an old sighting from a tab nobody replaced';
   seedThrottleSeen(homeC2, unobservedUrlC2, unobservedTextC2);
   ageRecordR7(throttleSeenRecordPath(homeC2, unobservedUrlC2, unobservedTextC2), EIGHT_DAYS_R7);
@@ -5429,41 +4958,24 @@ const FOREIGN_ANSWER = (m) => [
   fs.rmSync(homeC2, { recursive: true, force: true });
 }
 
-// v0.42 (#109): a synthetic placeholder such as https://chatgpt.com/c/WEB:<uuid> once passed the
+// v0.42 (#109): a synthetic placeholder such as https://gemini.google.com/app/WEB:<uuid> once passed the
 // prefix-only memo check, was remembered as authoritative, and parked its run forever: the page
 // behind it carries no marker, so every later pass was inconclusive and never counted a miss.
 // The memo's conversation id must now be one path segment of letters, digits, and dashes, checked
 // when a URL is remembered AND every time one is read.
 const PLACEHOLDER_URLS = [
-  'https://chatgpt.com/c/WEB:57cc5403-ad61-4ccd-af90-ad28a539081e',
-  'https://chatgpt.com/c/local-chatgpt%3A21abeebd-1f6d-4f77-93f3-6a0e6c081082',
+  'https://gemini.google.com/app/WEB:57cc5403-ad61-4ccd-af90-ad28a539081e',
+  'https://gemini.google.com/app/local-gemini%3A21abeebd-1f6d-4f77-93f3-6a0e6c081082',
   // A well-formed UUID after the prefix must still fail: the check anchors the whole segment.
-  'https://chatgpt.com/c/WEB:b385e15b-9c62-4dca-bec7-0be2f579c0f3',
+  'https://gemini.google.com/app/WEB:b385e15b-9c62-4dca-bec7-0be2f579c0f3',
 ];
-const REAL_ID_URL = 'https://chatgpt.com/c/6a959c8f-c95c-83ea-81b8-85a3ea5d6cbc';
-
-{ // AE1: write time — a placeholder-URL tab that carries our marker is NEVER remembered.
-  const placeholder = PLACEHOLDER_URLS[0];
-  const cdp = await mockCdp('__NO_TABS__', [{ id: 'ph1', type: 'page', url: placeholder }], {
-    tabText: () => `run marker: ${MARKER}\nthinking hard, no verdict yet`,
-  });
-  const r = await runFastPollSalvage([MARKER, '3'], cdp.port);
-  check('placeholder tab still counts as our still-generating conversation (exit 3)', r.status === 3, `status=${r.status} stderr=${r.stderr?.slice(-300)}`);
-  check('placeholder URL is not remembered as a memo', r.memos.length === 0, `memos=${r.memos} memo=${r.memoUrl}`);
-  check('rejection names the marker and the offending id',
-    (r.stderr || '').includes('memo-rejected') && (r.stderr || '').includes(MARKER) && (r.stderr || '').includes('WEB:57cc5403'),
-    `stderr=${r.stderr?.slice(-400)}`);
-  cdp.stop();
-}
+const REAL_ID_URL = 'https://gemini.google.com/app/6a959c8f-c95c-83ea-81b8-85a3ea5d6cbc';
 
 // #258: a readable placeholder may disappear after its canonical scratch redirects. The
 // rejected on-disk memo must not survive as an in-process recovery handle and turn a later
 // clean scan into inconclusive. Real conversation handles remain authoritative through drift.
 for (const { name, sourceUrl, priorUrl = null, absent } of [
-  { name: 'WEB placeholder', sourceUrl: PLACEHOLDER_URLS[0], absent: true },
-  { name: 'local-chatgpt placeholder', sourceUrl: PLACEHOLDER_URLS[1], absent: true },
   { name: 'real-id source', sourceUrl: REAL_ID_URL, absent: false },
-  { name: 'placeholder with prior real-id memo', sourceUrl: PLACEHOLDER_URLS[1], priorUrl: REAL_ID_URL, absent: false },
 ]) {
   const sourceId = 'disappearing-source';
   const sourceTabs = [{ id: sourceId, type: 'page', url: sourceUrl }];
@@ -5474,7 +4986,7 @@ for (const { name, sourceUrl, priorUrl = null, absent } of [
       // Model an independently closed source only AFTER the child observed its prompt and
       // started canonical revalidation. The mock's next outer list successfully shows no tabs.
       sourceTabs.splice(0);
-      return { url: 'https://chatgpt.com/' };
+      return { url: 'https://gemini.google.com/app' };
     },
   });
   const r = await runFastCdpDeadlineSalvage([MARKER, '3'], cdp.port,
@@ -5525,7 +5037,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   // pass parked at exit 7 forever, never counting a miss.
   const cdp = await mockCdp('an unrelated page with no run marker at all');
   const r = await runFastPollSalvage([MARKER, '3'], cdp.port, seedMemo(MARKER, placeholder));
-  const id = placeholder.split('/c/')[1];
+  const id = placeholder.split('/app/')[1];
   check(`placeholder memo ${id.slice(0, 12)} is revoked on read`, r.memos.length === 0, `memos=${r.memos} memo=${r.memoUrl}`);
   check(`revocation names the marker and id (${id.slice(0, 12)})`,
     (r.stderr || '').includes('memo-revoked') && (r.stderr || '').includes(MARKER) && (r.stderr || '').includes(id),
@@ -5540,7 +5052,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   const cdp = await mockCdp(`run marker: ${MARKER}\nthinking hard, no verdict yet`);
   const r = await runFastPollSalvage([MARKER, '3'], cdp.port, seedMemo(MARKER, PLACEHOLDER_URLS[0]));
   check('placeholder revoked when a genuine candidate exists', /memo-revoked/.test(r.stderr || ''), `stderr=${r.stderr?.slice(-300)}`);
-  check('genuine candidate is bound and remembered', r.memoUrl === 'https://chatgpt.com/c/mock-conversation', `memo=${r.memoUrl}`);
+  check('genuine candidate is bound and remembered', r.memoUrl === 'https://gemini.google.com/app/mock-conversation', `memo=${r.memoUrl}`);
   check('genuine still-generating candidate keeps exit 3', r.status === 3, `status=${r.status}`);
   cdp.stop();
 }
@@ -5571,7 +5083,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   // kept. The check that decides this runs where --sweep-root and --close return, which is
   // ABOVE the `nonMatching` declaration — reading that Set from the hook would revive the exact
   // #76 dead-zone crash, so this asserts the retention AND the absence of a ReferenceError.
-  const suppressedUrl = 'https://chatgpt.com/c/other';
+  const suppressedUrl = 'https://gemini.google.com/app/other';
   const stale = `2026-01-01T00:00:00.000Z\t${suppressedUrl}\tpg-run-someone-else\n`;
   const seedSuppressed = (home) => {
     fs.mkdirSync(path.join(home, 'crossbound'), { recursive: true });
@@ -5580,7 +5092,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   };
   for (const mode of ['--sweep-root', '--close']) {
     const cdp = await mockCdp(`run marker: ${MARKER}\nstill thinking`,
-      [{ id: 'root1', type: 'page', url: 'https://chatgpt.com/' }]);
+      [{ id: 'root1', type: 'page', url: 'https://gemini.google.com/app' }]);
     const r = await runSalvage([mode, MARKER, '10'], cdp.port, seedSuppressed);
     check(`${mode} consults the blacklist without a temporal-dead-zone crash`,
       !/ReferenceError/.test(r.stderr ?? ''), `stderr=${r.stderr?.slice(0, 300)}`);
@@ -5602,7 +5114,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
     const resDir = path.join(home, 'in-progress');
     entries.forEach(({ marker: m, protectedMarker }, i) => {
       const f = path.join(dir, m);
-      fs.writeFileSync(f, 'https://chatgpt.com/c/seed-placeholder\n');
+      fs.writeFileSync(f, 'https://gemini.google.com/app/seed-placeholder\n');
       const t = new Date(1700099000000 + i * 1000);
       fs.utimesSync(f, t, t);
       if (protectedMarker) {
@@ -5668,7 +5180,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
     fs.mkdirSync(dir, { recursive: true });
     entries.forEach(({ marker: m, protectedMarker }, i) => {
       const f = path.join(dir, m);
-      fs.writeFileSync(f, 'https://chatgpt.com/c/seed-placeholder\n');
+      fs.writeFileSync(f, 'https://gemini.google.com/app/seed-placeholder\n');
       const t = new Date(1700099000000 + i * 1000);
       fs.utimesSync(f, t, t);
       if (protectedMarker) fs.writeFileSync(path.join(customResDir, m), 'seed-reservation\n');
@@ -5706,7 +5218,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
     const resDir = path.join(home, 'in-progress');
     entries.forEach(({ marker: m, protectedMarker }, i) => {
       const f = path.join(dir, m);
-      fs.writeFileSync(f, 'https://chatgpt.com/c/seed-placeholder\n');
+      fs.writeFileSync(f, 'https://gemini.google.com/app/seed-placeholder\n');
       const t = new Date(1700099000000 + i * 1000);
       fs.utimesSync(f, t, t);
       if (protectedMarker) {
@@ -5756,7 +5268,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
     fs.mkdirSync(bindingDir, { recursive: true });
     [...Object.keys(bindings), ...plain].forEach((m, i) => {
       const f = path.join(dir, m);
-      fs.writeFileSync(f, 'https://chatgpt.com/c/seed-placeholder\n');
+      fs.writeFileSync(f, 'https://gemini.google.com/app/seed-placeholder\n');
       const t = new Date(1700099000000 + i * 1000);
       fs.utimesSync(f, t, t);
       if (bindings[m]) fs.writeFileSync(path.join(bindingDir, m), JSON.stringify({ marker: m, evidence: bindings[m] }));
@@ -5783,7 +5295,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   // cross-bound revokes the memo but, by design, records no crossbound/ sidecar. The memo was
   // that round's review record, so it must survive as a receipt on its own 14-day clock; a
   // metadata-proven binding's memo is revoked exactly as before.
-  const rememberedUrl = 'https://chatgpt.com/c/crossbound-legacy';
+  const rememberedUrl = 'https://gemini.google.com/app/crossbound-legacy';
   const seededAt = new Date(1700099000000);
   const seed = (evidence) => (home) => {
     seedMemo(MARKER, rememberedUrl)(home);
@@ -5854,7 +5366,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   // the exit flush never clears it, neither on an empty scan without a blacklist entry (--close)
   // nor on proven ownership; only the 14-day sweep does. A metadata-proven binding's stale
   // conviction is still cleared, exactly as #76 asserts for an unbound marker.
-  const sidecar = '2026-01-01T00:00:00.000Z\thttps://chatgpt.com/c/other\tpg-run-someone-else-1111111111-9\n';
+  const sidecar = '2026-01-01T00:00:00.000Z\thttps://gemini.google.com/app/other\tpg-run-someone-else-1111111111-9\n';
   const seedSidecar = (evidence) => (home) => {
     fs.mkdirSync(path.join(home, 'crossbound'), { recursive: true });
     fs.writeFileSync(path.join(home, 'crossbound', MARKER), sidecar);
@@ -5865,7 +5377,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   const currentEvidence = { mode: 'full-pr', proof: { base_oid: 'a'.repeat(40), pr_metadata_digest: 'c'.repeat(64) } };
   const owned = [`run marker: ${MARKER}`, 'P1: none\nChecked classifyReview for failure handling.', 'P2: none', 'P3: none', `VERDICT: SHIP — ours. (run marker: ${MARKER})`].join('\n');
   const run = async (args, evidence) => {
-    const cdp = await mockCdp(owned, [{ id: 'root1', type: 'page', url: 'https://chatgpt.com/' }]);
+    const cdp = await mockCdp(owned, [{ id: 'root1', type: 'page', url: 'https://gemini.google.com/app' }]);
     const r = await runSalvage(args, cdp.port, seedSidecar(evidence));
     cdp.stop();
     return r;
@@ -5893,7 +5405,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   // or old.
   const modalTextA1 = "You're making requests too quickly. [#215 gate r8 P2 fixture]";
   const pageTextA1 = `ChatGPT\nAccount limits\n${modalTextA1}\nPlease try again shortly.\n`;
-  const primaryUrlA1 = 'https://chatgpt.com/c/mock-conversation';   // the mock's own primary tab
+  const primaryUrlA1 = 'https://gemini.google.com/app/mock-conversation';   // the mock's own primary tab
   // 90s: short enough for a 2-minute-old temp to be reaped by this scan's own one-shot prune
   // (production's default THROTTLE_SEEN_TTL is 7 days).
   const SHORT_TTL_R8 = { PRO_GATE_THROTTLE_SEEN_TTL: '90000' };
@@ -5934,7 +5446,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   // r1 P1 (classifier/scratch) fixture above: no modal option needed for the positive case, so
   // hashText === the raw text (classifyEvidence's interstitial branch: `throttleModal ?? text`).
   const staleThrottleTextP1 = "You're making requests too quickly. Temporarily limited access to your conversations.";
-  const canonicalUrlP1 = 'https://chatgpt.com/c/mock-conversation';   // the mock's own primary tab
+  const canonicalUrlP1 = 'https://gemini.google.com/app/mock-conversation';   // the mock's own primary tab
 
   // Run 1: no prior memo. The primary tab is owned-incomplete (our marker, no VERDICT), so the
   // scan spends its one canonical revalidation on tab.url itself — and this fingerprint is
@@ -6074,7 +5586,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   // baseline planted negative: with no contention, the first claim on a fingerprint charges it,
   // the second (identical url/hash) sees the record it just created and returns 'already'.
   const dirBaseR10 = seenDirR10();
-  const urlBaseR10 = 'https://chatgpt.com/c/mock-r10-base';
+  const urlBaseR10 = 'https://gemini.google.com/app/mock-r10-base';
   const hashBaseR10 = hashR10('baseline');
   const harnessBaseR10 = buildClaimR10(dirBaseR10);
   const firstBaseR10 = harnessBaseR10.claim?.(urlBaseR10, hashBaseR10, new Set());
@@ -6088,7 +5600,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   // harness cannot make observable ----------------------------------------------------------
   const modalTriggerR10i = "You're making requests too quickly. [#215 gate r10 (i) trigger]";
   const pageR10i = `ChatGPT\nAccount limits\n${modalTriggerR10i}\nPlease try again shortly.\n`;
-  const primaryUrlR10 = 'https://chatgpt.com/c/mock-conversation';   // the mock's own primary tab
+  const primaryUrlR10 = 'https://gemini.google.com/app/mock-conversation';   // the mock's own primary tab
 
   // (i) the round-9/10 interleaving itself, now against the flock lock: another holder ACQUIRES
   // the fingerprint's '.lockf' first (spawnSync flock -x on an fd inherited from fs.openSync, the
@@ -6314,7 +5826,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   const modalTriggerR10d = "You're making requests too quickly. [#215 gate r10 (d) trigger]";
   const pageR10d = `ChatGPT\nAccount limits\n${modalTriggerR10d}\nPlease try again shortly.\n`;
   const homeR10d = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-salvage-test-'));
-  const unrelatedUrlR10d = 'https://chatgpt.com/c/mock-r10d-unrelated';
+  const unrelatedUrlR10d = 'https://gemini.google.com/app/mock-r10d-unrelated';
   const unrelatedTextR10d = 'an old sighting from a tab nobody replaced [#215 gate r10 (d)]';
   seedThrottleSeen(homeR10d, unrelatedUrlR10d, unrelatedTextR10d);
   const agedAtR10d = new Date(Date.now() - EIGHT_DAYS_R10);
@@ -6407,7 +5919,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   // Positive: the race fires — claimThrottleSeen's own 'wx' create must lose, so it must report
   // 'already', never 'charged'.
   const dirRaceV = seenDirR10V();
-  const urlRaceV = 'https://chatgpt.com/c/mock-r10-verify-race';
+  const urlRaceV = 'https://gemini.google.com/app/mock-r10-verify-race';
   const hashRaceV = createHash('sha256').update('#215 gate r10 verify race text').digest('hex');
   const targetRaceV = recordPathR10V(dirRaceV, urlRaceV, hashRaceV);
   const resultRaceV = buildClaimR10V(dirRaceV, raceOnFirstStatR10V(targetRaceV))
@@ -6422,7 +5934,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   // Planted negative: identical setup, no injected race — the ordinary uncontended path must still
   // report 'charged', proving the fix does not just make every claim report 'already'.
   const dirPlainV = seenDirR10V();
-  const urlPlainV = 'https://chatgpt.com/c/mock-r10-verify-plain';
+  const urlPlainV = 'https://gemini.google.com/app/mock-r10-verify-plain';
   const hashPlainV = createHash('sha256').update('#215 gate r10 verify plain text').digest('hex');
   const resultPlainV = buildClaimR10V(dirPlainV, fs).claim?.(urlPlainV, hashPlainV, new Set());
   check("#215 gate r10 verify planted negative: an uncontended claim on a fresh fingerprint still reports 'charged'",
@@ -6481,7 +5993,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   const harnessA = buildR11(dirA);
   let chargedA = 0;
   for (let i = 0; i < N_R11; i++) {
-    const url = `https://chatgpt.com/c/r11-churn-${i}`;
+    const url = `https://gemini.google.com/app/r11-churn-${i}`;
     const hash = createHash('sha256').update(`#215 gate r11 churn text ${i}`).digest('hex');
     if (harnessA.claim?.(url, hash, new Set()) === 'charged') chargedA++;
   }
@@ -6654,7 +6166,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   // Positive: the other writer wins — our create loses with EEXIST, and since our own unlink
   // removed nothing, that EEXIST is the other writer's charge, never ours: 'already'.
   const dirRaceR12 = seenDirR12();
-  const urlRaceR12 = 'https://chatgpt.com/c/mock-r12-enoent-race';
+  const urlRaceR12 = 'https://gemini.google.com/app/mock-r12-enoent-race';
   const hashRaceR12 = createHash('sha256').update('#215 gate r12 race text').digest('hex');
   const targetRaceR12 = recordPathR12(dirRaceR12, urlRaceR12, hashRaceR12);
   seedExpiredR12(targetRaceR12);
@@ -6672,7 +6184,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   // fail-open: the create loses to the stale file we could not remove, and the sighting is still
   // charged — the fix narrows the override to ENOENT, it does not remove it.
   const dirEaccesR12 = seenDirR12();
-  const urlEaccesR12 = 'https://chatgpt.com/c/mock-r12-eacces';
+  const urlEaccesR12 = 'https://gemini.google.com/app/mock-r12-eacces';
   const hashEaccesR12 = createHash('sha256').update('#215 gate r12 eacces text').digest('hex');
   const targetEaccesR12 = recordPathR12(dirEaccesR12, urlEaccesR12, hashEaccesR12);
   seedExpiredR12(targetEaccesR12);
@@ -6685,7 +6197,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
   // Planted negative 2: an ordinary expiry with no racer — our unlink succeeds and our create wins:
   // 'charged', exactly as before the fix.
   const dirPlainR12 = seenDirR12();
-  const urlPlainR12 = 'https://chatgpt.com/c/mock-r12-plain';
+  const urlPlainR12 = 'https://gemini.google.com/app/mock-r12-plain';
   const hashPlainR12 = createHash('sha256').update('#215 gate r12 plain text').digest('hex');
   const targetPlainR12 = recordPathR12(dirPlainR12, urlPlainR12, hashPlainR12);
   seedExpiredR12(targetPlainR12);
@@ -6699,36 +6211,46 @@ for (const placeholder of PLACEHOLDER_URLS) {
 
 {
   // #271: readReviewText's response-scope facts, then salvage's completion proof, over fake
-  // ChatGPT turns run through the real expression. Each document counts its review-text reads
+  // Gemini turns run through the real expression. Each document counts its review-text reads
   // (one querySelectorAll per evaluation) so a fixture can change what a later read sees.
-  const url271 = 'https://chatgpt.com/c/mock-conversation';
+  const url271 = 'https://gemini.google.com/app/mock-conversation';
   const prompt271 = `Review the attached change.\n(run marker: ${MARKER}; echo it on the VERDICT line)`;
   const grounded271 = `P0: none\nP1: none\nP2: none\nP3: none\n\nChecked src/review-engine.ts for failure handling.\n\nVERDICT: SHIP (run marker: ${MARKER})`;
   const skeleton271 = `P0: none\nP1: none\nP2: none\nP3: none\nVERDICT: SHIP (run marker: ${MARKER})`;
-  const turn271 = (role, text, { finished = true, contained = true, busy = false } = {}) => {
-    const container = {
+  const turn271 = (role, text, { finished = true, busy = false } = {}) => {
+    const content = {};
+    Object.defineProperty(content, 'innerText', { get: () => (typeof text === 'function' ? text() : text) });
+    Object.defineProperty(content, 'textContent', { get: () => content.innerText });
+    const node = {
+      tagName: role === 'user' ? 'USER-QUERY' : 'MODEL-RESPONSE',
+      children: [],
+      matches: () => false,
       querySelector: (selector) => {
-        if (finished && selector.includes('copy-turn-action-button')) return { tagName: 'BUTTON' };
+        if (selector === 'message-content .markdown-main-panel') return content;
+        if (finished && selector.includes('.response-footer.complete')) return { tagName: 'DIV' };
         if (busy && selector.includes('[aria-busy="true"]')) return { tagName: 'SPAN' };
         return null;
       },
     };
-    const node = {
-      children: [],
-      matches: () => false,
-      getAttribute: (name) => (name === 'data-message-author-role' ? role : null),
-    };
-    if (contained) node.closest = (selector) => (selector.startsWith('[data-testid^="conversation-turn"]') ? container : null);
-    Object.defineProperty(node, 'innerText', { get: () => (typeof text === 'function' ? text() : text) });
-    Object.defineProperty(node, 'textContent', { get: () => node.innerText });
+    if (role === 'user') {
+      Object.defineProperty(node, 'innerText', { get: () => content.innerText });
+      Object.defineProperty(node, 'textContent', { get: () => content.innerText });
+    }
     return node;
   };
-  const document271 = (turns, { generating = () => false, href = url271, reads = { n: 0 } } = {}) => {
+  const document271 = (turns, { generating = () => false, pending = false, href = url271, reads = { n: 0 } } = {}) => {
     const document = {
       reads,
-      body: { get innerText() { return turns.map((turn) => turn.innerText).join('\n'); } },
-      querySelectorAll: () => { reads.n += 1; return turns; },
-      querySelector: (selector) => (selector.includes('stop-button') && generating(reads.n) ? { tagName: 'BUTTON' } : null),
+      body: { get innerText() { return turns.map((turn) => turn.innerText ?? turn.querySelector('message-content .markdown-main-panel').innerText).join('\n'); } },
+      querySelectorAll: (selector) => {
+        if (selector !== 'user-query, model-response') return [];
+        reads.n += 1;
+        return turns;
+      },
+      querySelector: (selector) => {
+        if (selector === 'pending-response' && pending) return { tagName: 'PENDING-RESPONSE' };
+        return selector.includes('Stop') && generating(reads.n) ? { tagName: 'BUTTON' } : null;
+      },
     };
     if (href !== null) document.location = { href };
     return document;
@@ -6743,9 +6265,9 @@ for (const placeholder of PLACEHOLDER_URLS) {
     proven271(provenScope), JSON.stringify(provenScope));
   for (const [name, turns, opts] of [
     ['a rendered stop control', [user271(), turn271('assistant', grounded271)], { generating: () => true }],
-    ['no finished-turn actions', [user271(), turn271('assistant', grounded271, { finished: false })]],
+    ['no finished-response footer', [user271(), turn271('assistant', grounded271, { finished: false })]],
     ['a busy indicator in the answer turn', [user271(), turn271('assistant', grounded271, { busy: true })]],
-    ['no conversation-turn container', [user271(), turn271('assistant', grounded271, { contained: false })]],
+    ['a pending-response element', [user271(), turn271('assistant', grounded271)], { pending: true }],
     ['a newer user turn after the answer', [user271(), turn271('assistant', grounded271), turn271('user', 'One more thing.')]],
     ['two assistant turns after the prompt', [user271(), turn271('assistant', skeleton271), turn271('assistant', grounded271)]],
     ['a user turn as the only following message', [user271(), turn271('user', 'Follow-up question.')]],
@@ -6789,7 +6311,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
     `status=${generating.status} proofs=${JSON.stringify(generating.proofs)}`);
 
   const foreign = await run271(
-    document271([user271(), turn271('assistant', grounded271)], { href: 'https://chatgpt.com/c/another-conversation' }), [MARKER, '2']);
+    document271([user271(), turn271('assistant', grounded271)], { href: 'https://gemini.google.com/app/another-conversation' }), [MARKER, '2']);
   check('#271 proof: a scope whose page URL is not the tab URL proves nothing',
     foreign.status === 0 && foreign.proofs.length === 0, `status=${foreign.status} proofs=${JSON.stringify(foreign.proofs)}`);
 

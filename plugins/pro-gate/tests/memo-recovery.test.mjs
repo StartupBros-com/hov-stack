@@ -17,9 +17,9 @@ const sourceFile =
   fileURLToPath(new URL("../bin/cdp-salvage.mjs", import.meta.url));
 const source = fs.readFileSync(sourceFile, "utf8");
 const marker = "pg-run-memo-recovery-1700000000-1";
-const foreign = "https://chatgpt.com/c/foreign";
-const genuine = "https://chatgpt.com/c/genuine";
-const newer = "https://chatgpt.com/c/newer";
+const foreign = "https://gemini.google.com/app/foreign";
+const genuine = "https://gemini.google.com/app/genuine";
+const newer = "https://gemini.google.com/app/newer";
 const fail = () =>
   Object.assign(new Error("injected I/O failure"), { code: "EIO" });
 const topLevel = (name) => {
@@ -405,7 +405,7 @@ test("a claim published after recovery's listing keeps the rejection a resolved 
   const f = fixture(t);
   // The listed claim rejects the canonical URL but holds one already blacklisted. After the
   // listing, a revocation of another URL publishes its line, claims the canonical memo and stops.
-  const bystander = "https://chatgpt.com/c/bystander";
+  const bystander = "https://gemini.google.com/app/bystander";
   const late = path.join(
     f.dirs.URL_MEMO_DIR,
     `${marker}.rej.${urlDigest(bystander).slice(0, 16)}.${"1".repeat(16)}`,

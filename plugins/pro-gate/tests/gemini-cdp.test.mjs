@@ -690,7 +690,7 @@ test('e2e mock-CDP: gemini-cdp exits 5 and writes throttle.cooldown when /usage 
   }
 });
 
-test('e2e mock-CDP: cdp-salvage --sweep-root respects PRO_GATE_PROVIDER isolation', async () => {
+test('e2e mock-CDP: cdp-salvage --sweep-root closes only Gemini root tabs, whatever PRO_GATE_PROVIDER says', async () => {
   const cdp = await startMockGeminiCdp({
     seedTabs: [
       { id: 'chat-root', url: 'https://chatgpt.com/' },
@@ -700,8 +700,9 @@ test('e2e mock-CDP: cdp-salvage --sweep-root respects PRO_GATE_PROVIDER isolatio
     ],
   });
   try {
+    // #1490: the provider setting is no longer read here; a stale value must not widen the sweep.
     const res = await runProcess('node', [SALVAGE_BIN, '--sweep-root', '-', '10', String(cdp.port)], {
-      PRO_GATE_PROVIDER: 'gemini',
+      PRO_GATE_PROVIDER: 'chatgpt',
     });
     assert.equal(res.code, 0, res.stderr);
     assert.deepEqual(cdp.log.closedIds, ['gem-root-1', 'gem-usage-1']);
@@ -786,7 +787,6 @@ test('shell integration: pro-gate-lib, doctor, and install.sh wire Gemini provid
       echo "app_url_u1=$(PRO_GATE_GEMINI_AUTHUSER=1 pg_gemini_app_url)"
       pg_os() { echo macos; }
       echo "mac_mode_gemini=$(unset PRO_GATE_BROWSER_MODE; pg_browser_mode)"
-      echo "mac_mode_chatgpt=$(unset PRO_GATE_BROWSER_MODE; PRO_GATE_PROVIDER=chatgpt pg_browser_mode)"
       echo "mac_mode_explicit=$(PRO_GATE_BROWSER_MODE=native pg_browser_mode)"
     `, '_', LIB_SH], { encoding: 'utf8' });
     assert.equal(libOut.status, 0, libOut.stderr);
@@ -797,11 +797,10 @@ test('shell integration: pro-gate-lib, doctor, and install.sh wire Gemini provid
     assert.match(libOut.stdout, /warn_high=$/m);
     assert.match(libOut.stdout, /url_gem_ok=yes/);
     assert.match(libOut.stdout, /url_gem_root=no/);
-    assert.match(libOut.stdout, /url_chat_ok=yes/);
+    assert.match(libOut.stdout, /url_chat_ok=no/);
     assert.match(libOut.stdout, /app_url_default=https:\/\/gemini\.google\.com\/app$/m);
     assert.match(libOut.stdout, /app_url_u1=https:\/\/gemini\.google\.com\/u\/1\/app$/m);
     assert.match(libOut.stdout, /mac_mode_gemini=remote-chrome/);
-    assert.match(libOut.stdout, /mac_mode_chatgpt=native/);
     assert.match(libOut.stdout, /mac_mode_explicit=native/);
 
     // install.sh deploys executable gemini-cdp.mjs
@@ -966,6 +965,65 @@ test('e2e mock-CDP: oracle-review.sh treats Gemini exit-5 usage exhaustion as th
     assert.equal(fs.existsSync(path.join(pgHome, 'throttle.cooldown')), true);
     assert.equal(fs.existsSync(outPath), false);
     assert.match(res.stderr, /Gemini usage limit exhausted pre-flight/);
+  } finally {
+    await cdp.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('e2e mock-CDP: an install that never set PRO_GATE_PROVIDER reviews through Gemini (signed-out hint, nothing sent)', async () => {
+  // pro-gate 0.68.0 (#1490): Gemini is the only provider, so a runtime .env with no provider line
+  // must reach the Gemini driver rather than refuse or fall back to anything else.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gemini-unset-provider-'));
+  const pgHome = path.join(tmp, 'pg-home');
+  const oracleHome = path.join(tmp, 'oracle-home');
+  const diffPath = path.join(tmp, 'sample.diff');
+  const outPath = path.join(tmp, 'review.md');
+  fs.mkdirSync(pgHome, { recursive: true });
+  fs.writeFileSync(diffPath, 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n');
+
+  const cdp = await startMockGeminiCdp({ signedOut: true });
+  try {
+    const env = {
+      ...process.env,
+      HOME: tmp,
+      PRO_GATE_HOME: pgHome,
+      ORACLE_HOME_DIR: oracleHome,
+      PRO_GATE_GEMINI_AUTHUSER: '',
+      PRO_GATE_BROWSER_MODE: 'remote-chrome',
+      ORACLE_BROWSER_PORT: String(cdp.port),
+      PRO_GATE_MIN_UPTIME: '0',
+      PRO_GATE_SELF_HEAL: '0',
+      PRO_GATE_TAB_SWEEP: '0',
+      PRO_GATE_CHROME_HEADROOM: '0',
+      PRO_GATE_MAX_RETRIES: '0',
+      PRO_GATE_SALVAGE_SECS: '2',
+    };
+    delete env.PRO_GATE_PROVIDER;
+    const res = await new Promise((resolve) => {
+      const child = spawn('bash', [
+        path.join(ROOT, 'bin', 'oracle-review.sh'), '--diff', diffPath, '--out', outPath, '--timeout', '2',
+      ], { env });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d.toString(); });
+      child.stderr.on('data', (d) => { stderr += d.toString(); });
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+
+    assert.notEqual(res.code, 0, `a signed-out browser must not pass\nstderr=${res.stderr}`);
+    assert.notEqual(res.code, 2, `an unset provider must not be refused\nstderr=${res.stderr}`);
+    assert.doesNotMatch(res.stderr, /no longer supported/);
+    assert.match(res.stderr, /Sign into gemini\.google\.com/, `expected the driver's sign-in hint\nstderr=${res.stderr}`);
+    assert.match(res.stderr, /refunding this round; zero Pro quota was spent/, `expected the round refund\nstderr=${res.stderr}`);
+    assert.equal(cdp.log.sentPrompts, 0);
+    assert.equal(fs.existsSync(outPath), false);
+    // The Gemini driver ran: its session record says Send never happened and carries the sign-in hint.
+    const sessions = fs.readdirSync(path.join(oracleHome, 'sessions'));
+    assert.equal(sessions.length, 1, `sessions=${sessions.join(',')}`);
+    const meta = JSON.parse(fs.readFileSync(path.join(oracleHome, 'sessions', sessions[0], 'meta.json'), 'utf8'));
+    assert.equal(meta.browser?.runtime?.promptSubmitted, false);
+    assert.match(meta.error?.message ?? '', /Sign into gemini\.google\.com/);
   } finally {
     await cdp.close();
     fs.rmSync(tmp, { recursive: true, force: true });

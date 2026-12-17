@@ -1,12 +1,14 @@
 ---
 name: pro-capacity-lanes
-description: "Routing work to ChatGPT Pro's chat pool — the sync oracle/CDP lane and the async connector-thread lane, and when to use each instead of Claude Max or Codex"
+description: "Routing work to the web chat pools — the sync pro-gate lane (Gemini on gemini.google.com since pro-gate 0.68.0) and the async ChatGPT connector-thread lane, and when to use each instead of Claude Max or Codex"
 metadata:
   node_type: memory
   type: project
 ---
 
-# pro-capacity-lanes — routing work to ChatGPT Pro's chat pool
+# pro-capacity-lanes — routing work to the web chat pools
+
+> **Since pro-gate 0.68.0 (#1490) the sync lane runs on Gemini (Google AI Ultra, gemini.google.com), not ChatGPT.** ChatGPT Pro's allowance is now shared between ChatGPT and Codex (OpenAI help article 20001625), so ChatGPT chat no longer gives pro-gate a separate pool. The async lane below is still ChatGPT, and since that change it draws on the same allowance as Codex. The "separate pool" reasoning in the next section predates it. The measurements below were taken on the ChatGPT-era sync lane and are kept as history.
 
 ## Why lanes
 
@@ -18,8 +20,8 @@ Codex agentic pool is a distinct ChatGPT-subscription allowance that
 The ChatGPT chat pool is separate again: OpenAI's own help article 11369540
 states ordinary ChatGPT chat usage is tracked apart from Codex's agentic
 allowance, which is itself shared with ChatGPT Work/Excel/Workspace Agents,
-not with plain chat. Two harness routes already spend against that third
-pool — pro-gate's oracle bridge and the async research fleet's connector threads — and
+not with plain chat. Two harness routes already spent against that third
+pool — pro-gate's oracle bridge (now Gemini) and the async research fleet's connector threads — and
 neither was named in `browser-cdp-bridge.md`'s tool list, so routing has
 been whatever repo the task started in.
 
@@ -34,10 +36,10 @@ umbrella; the weekly read is step 3's report slice.
 ## The sync lane
 
 pro-gate drives a single logged-in Chrome session (Xvfb, CDP on
-`127.0.0.1:9222`, never wsl-cdp's 9223/9224) through the oracle CLI, one
+`127.0.0.1:9222`, never wsl-cdp's 9223/9224) through the bundled Gemini CDP driver (`gemini-cdp.mjs`), one
 account, one slot: concurrent `/pro-gate` calls queue behind a flock
-rather than run in parallel, and wall time is latency-bound by the Pro
-model itself — p50 ≈ 23 min, p90 ≈ 47 min, measured over 723 runs. A
+rather than run in parallel, and wall time is latency-bound by the model
+itself — p50 ≈ 23 min, p90 ≈ 47 min, measured over 723 ChatGPT-era runs. A
 trajectory governor bounds spend on top of that latency: 3 rounds per
 change per rolling 24h, +1 per shrinking re-review, hard ceiling 8; a run
 that exhausts the budget exits 12 (round budget exhausted) rather than
@@ -115,7 +117,7 @@ private overlay's `env` file.
 | Task shape | Pool |
 |---|---|
 | Interactive judgment (planning, architecture, contested review, synthesis) | Claude Max |
-| Terminal review and one-shot consult | ChatGPT Pro, sync lane |
+| Terminal review and one-shot consult | Gemini (Google AI Ultra), sync lane |
 | Long-horizon research and drafting | ChatGPT Pro, async lane |
 
 Track headroom separately for each lane. Codex uses the local HoV Router pool
@@ -144,7 +146,7 @@ not covered here.
 
 ## Related
 
-[[oracle-pro-extended-setup]] — the sync lane's engine and setup detail.
+[[oracle-pro-extended-setup]] — the retired ChatGPT-era setup, kept as history; current setup is `plugins/pro-gate/README.md`.
 [[browser-cdp-bridge]] — the four browser tools this doc's lanes are not;
 its "Layered browser stack" entry 5 points back here. [[codex-delegation-setup]]
 — the Codex agentic pool this doc is careful not to conflate with either

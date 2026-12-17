@@ -86,7 +86,6 @@ export PRO_GATE_INPUT_POLICY=connector-enabled
 export PRO_GATE_MIN_AVAIL_MB=0 PRO_GATE_MAX_SWAP_PCT=101 PRO_GATE_TIMEOUT_BIN=/usr/bin/timeout
 # v0.28: the early URL-capture probe is off by default in tests (its sleep would slow every
 # fresh-run case); the dedicated early-capture test re-enables it explicitly.
-export PRO_GATE_EARLY_PROBE_SECS=0
 export PRO_GATE_SALVAGE_SECS=2
 
 cat > "$TDIR/bin/oracle-preflight" <<'FAKE_PREFLIGHT'
@@ -453,8 +452,8 @@ run_change_lock_wait_budget_tests() {
   wait "$wait_holder_pid"; wait_holder_rc=$?
   wait "$wait_waiter_pid"; wait_waiter_rc=$?
   check 'gate #148 r1 P2 change-lock-wait-budget: same-change waiter outlives holder slot queue and rechecks' \
-    "$([ "$wait_holder_rc" -eq 0 ] && [ "$wait_waiter_rc" -eq 12 ] && [ "$(grep -c -- '--browser-model-strategy' "$TDIR/wait-sizing-oracle.calls")" -eq 1 ] && grep -Fq 'spent while this run waited on the per-change lock' "$TDIR/wait-sizing-waiter.err"; echo $?)" \
-    "holder_rc=$wait_holder_rc waiter_rc=$wait_waiter_rc oracle_calls=$(grep -c -- '--browser-model-strategy' "$TDIR/wait-sizing-oracle.calls") holder=$(tail -4 "$TDIR/wait-sizing-holder.err") waiter=$(tail -5 "$TDIR/wait-sizing-waiter.err")"
+    "$([ "$wait_holder_rc" -eq 0 ] && [ "$wait_waiter_rc" -eq 12 ] && [ "$(grep -c -- '--slug ' "$TDIR/wait-sizing-oracle.calls")" -eq 1 ] && grep -Fq 'spent while this run waited on the per-change lock' "$TDIR/wait-sizing-waiter.err"; echo $?)" \
+    "holder_rc=$wait_holder_rc waiter_rc=$wait_waiter_rc oracle_calls=$(grep -c -- '--slug ' "$TDIR/wait-sizing-oracle.calls") holder=$(tail -4 "$TDIR/wait-sizing-holder.err") waiter=$(tail -5 "$TDIR/wait-sizing-waiter.err")"
 }
 
 # #221: a feature branch normally tracks itself, not the PR's target branch.
@@ -536,7 +535,7 @@ PR_EVIDENCE_GH
     env HOME="$root/user" PATH="$root/user/.local/bin:$PATH" PRO_GATE_HOME="$home" \
       PRO_GATE_GH_BIN="$root/user/.local/bin/gh" PG_PR_TEST_METADATA="$root/pr.json" PG_PR_TEST_PATCH="$root/endpoint.patch" PG_PR_TEST_STALE_PATCH="$root/stale-pr.patch" \
       PG_PR_TEST_GH_CALLS="$root/gh.calls" PRO_GATE_BROWSER_MODE=native PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 \
-      PRO_GATE_EARLY_PROBE_SECS=0 PRO_GATE_MAX_RETRIES=0 PRO_GATE_INPUT_POLICY=bundle-only \
+      PRO_GATE_MAX_RETRIES=0 PRO_GATE_INPUT_POLICY=bundle-only \
       PRO_GATE_TEST_MODE=ci-fixture \
       PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-preflight" PG_TEST_ORACLE_COMPLETE=1 \
       PG_TEST_ORACLE_SENTINEL="$home.oracle.calls" NODE_OPTIONS= \
@@ -549,7 +548,7 @@ PR_EVIDENCE_GH
     mkdir -p "$home"
     env HOME="$root/user" PATH="$root/user/.local/bin:$PATH" PRO_GATE_HOME="$home" \
       PRO_GATE_GH_BIN="$root/user/.local/bin/gh" PG_PR_TEST_METADATA="$root/pr.json" PG_PR_TEST_PATCH="$root/endpoint.patch" PG_PR_TEST_STALE_PATCH="$root/stale-pr.patch" \
-      PRO_GATE_BROWSER_MODE=native PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 PRO_GATE_EARLY_PROBE_SECS=0 \
+      PRO_GATE_BROWSER_MODE=native PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 \
       PRO_GATE_MAX_RETRIES=0 PRO_GATE_INPUT_POLICY=bundle-only PRO_GATE_TEST_MODE=ci-fixture \
       PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-preflight" \
       PG_TEST_ORACLE_COMPLETE=1 PG_TEST_ORACLE_SENTINEL="$root/oracle-$tracking.calls" PG_TEST_PAYLOAD_CAPTURE="$root/payload-$tracking.diff" NODE_OPTIONS= \
@@ -923,13 +922,13 @@ PR_EVIDENCE_MV
       result-binding) mkdir -p "$home/review-result-bindings"; printf '{}' > "$home/review-result-bindings/$marker" ;;
       conversation)
         mkdir -p "$home/conversation-urls"
-        printf 'https://chatgpt.com/c/legacy-%s\n' "$marker" > "$home/conversation-urls/$marker" ;;
+        printf 'https://gemini.google.com/app/legacy-%s\n' "$marker" > "$home/conversation-urls/$marker" ;;
       crossbound)
         mkdir -p "$home/crossbound"
-        printf '2026-01-01T00:00:00.000Z\thttps://chatgpt.com/c/legacy-%s\tpg-run-other-repo-42-1111111111-9\n' "$marker" > "$home/crossbound/$marker" ;;
+        printf '2026-01-01T00:00:00.000Z\thttps://gemini.google.com/app/legacy-%s\tpg-run-other-repo-42-1111111111-9\n' "$marker" > "$home/crossbound/$marker" ;;
       receipt)
         mkdir -p "$home/legacy-review-receipts"
-        printf 'https://chatgpt.com/c/legacy-%s\n' "$marker" > "$home/legacy-review-receipts/$marker.1.1.1" ;;
+        printf 'https://gemini.google.com/app/legacy-%s\n' "$marker" > "$home/legacy-review-receipts/$marker.1.1.1" ;;
     esac
     PRO_GATE_REVIEW_PR_EVIDENCE="$prep/pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$prep/endpoint.patch" \
       pr_identity_engine --review-decision --json --diff "$prep/endpoint.patch" > "$root/legacy-$residue.json" 2> "$root/legacy-$residue.err"
@@ -944,7 +943,7 @@ PR_EVIDENCE_MV
   # (pro-gate #227 round 3 P2). Both revocation paths run for real here: a probe that convicts the
   # remembered conversation as cross-bound (the mock's one tab carries our prompt and another run's
   # answer), and the shell's provenance rejection. Each keeps the memo as a receipt with its mtime.
-  local revoke receipt memo_url=https://chatgpt.com/c/mock-conversation
+  local revoke receipt memo_url=https://gemini.google.com/app/mockconversation
   printf 'pro-gate review: PR #999 r1 [other-repo]\nrun marker: %s\n\n[P1] apps/other/thing.ts:12 - something in ANOTHER change\nP2: none\nP3: none\nVERDICT: FIX-FIRST - not ours. (run marker: pg-run-other-repo-42-1111111111-9)\n' \
     "$marker" > "$root/crossbound-tab.txt"
   for revoke in probe provenance; do
@@ -1039,10 +1038,10 @@ OLDER_RESTORE_FIRST
         bash "$root/republish-at-claim.sh" "$HERE/../lib/pro-gate-lib.sh" "$home" "$marker" "$memo_url" \
           > "$root/legacy-receipt-$scenario.out" 2> "$root/legacy-receipt-$scenario.err" ;;
       different) # the rejected capture came from another URL, so the claimed memo goes back
-        PRO_GATE_HOME="$home" bash -c ". '$HERE/../lib/pro-gate-lib.sh'; pg_provenance_reject '$marker' 'https://chatgpt.com/c/some-other-conversation'" \
+        PRO_GATE_HOME="$home" bash -c ". '$HERE/../lib/pro-gate-lib.sh'; pg_provenance_reject '$marker' 'https://gemini.google.com/app/some-other-conversation'" \
           > "$root/legacy-receipt-$scenario.out" 2> "$root/legacy-receipt-$scenario.err" ;;
       old-first)
-        bash "$root/older-restore-first.sh" "$HERE/../lib/pro-gate-lib.sh" "$home" "$marker" "$memo_url" 'https://chatgpt.com/c/some-other-conversation' \
+        bash "$root/older-restore-first.sh" "$HERE/../lib/pro-gate-lib.sh" "$home" "$marker" "$memo_url" 'https://gemini.google.com/app/some-other-conversation' \
           > "$root/legacy-receipt-$scenario.out" 2> "$root/legacy-receipt-$scenario.err" ;;
     esac
     PRO_GATE_REVIEW_PR_EVIDENCE="$prep/pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$prep/endpoint.patch" \
@@ -1083,7 +1082,7 @@ HANDOFF_AT_SCAN
     from="${handoff%%:*}"; to="${handoff#*:}"
     home="$root/legacy-handoff-$from-home"
     mkdir -p "$home/$from"
-    printf 'https://chatgpt.com/c/legacy-%s\n' "$marker" > "$home/$from/$marker"
+    printf 'https://gemini.google.com/app/legacy-%s\n' "$marker" > "$home/$from/$marker"
     bash "$root/handoff-at-scan.sh" "$HERE/../lib/pro-gate-lib.sh" "$home" "$marker" "$from" "$to" 2> "$root/legacy-handoff-$from.err"
     rc=$?
     check "a review record handed from $from/ to $to/ during the scan is still seen" \
@@ -1101,7 +1100,7 @@ HANDOFF_AT_SCAN
   home="$root/legacy-late-home"
   mkdir -p "$home/review-input-bindings"
   jq -cS --arg head "$head" '.evidence.proof.base_oid=$head' "$legacy_binding" | tr -d '\n' > "$home/review-input-bindings/$marker"
-  printf 'https://chatgpt.com/c/legacy-late-%s\n' "$marker" > "$root/legacy-late.memo"
+  printf 'https://gemini.google.com/app/legacy-late-%s\n' "$marker" > "$root/legacy-late.memo"
   PRO_GATE_REVIEW_PR_EVIDENCE="$prep/pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$prep/endpoint.patch" \
     pr_identity_engine --review-decision --json --diff "$prep/endpoint.patch" > "$root/legacy-late.json" 2> "$root/legacy-late.err"
   PG_PR_TEST_PLANT_SRC="$root/legacy-late.memo" PG_PR_TEST_PLANT_DST="$home/conversation-urls/$marker" \
@@ -1147,7 +1146,7 @@ HANDOFF_AT_SCAN
   home="$root/legacy-exact-home"
   mkdir -p "$home/review-input-bindings" "$home/conversation-urls"
   jq -cS --arg head "$head" '.evidence.proof.base_oid=$head' "$legacy_binding" | tr -d '\n' > "$home/review-input-bindings/$marker"
-  printf 'https://chatgpt.com/c/legacy-exact-%s\n' "$marker" > "$home/conversation-urls/$marker"
+  printf 'https://gemini.google.com/app/legacy-exact-%s\n' "$marker" > "$home/conversation-urls/$marker"
   cp "$root/legacy-none-home/review-input-bindings/$want" "$home/review-input-bindings/$want"
   PRO_GATE_REVIEW_PR_EVIDENCE="$prep/pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$prep/endpoint.patch" \
     pr_identity_engine --review-decision --json --diff "$prep/endpoint.patch" > "$root/legacy-exact.json" 2> "$root/legacy-exact.err"
@@ -1214,16 +1213,14 @@ if [ "${1:-}" = session ]; then
   [ -z "${PG_TEST_SESSION_CALLS:-}" ] || printf 'session %s\n' "${2:-}" >> "$PG_TEST_SESSION_CALLS"
   exit 1
 fi
-prompt=""; chatgpt_url=""
+prompt=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -p) prompt="$2"; shift 2 ;;
-    --chatgpt-url) chatgpt_url="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
-[ -z "${PG_TEST_CHATGPT_URL_FILE:-}" ] || printf '%s\n' "$chatgpt_url" > "$PG_TEST_CHATGPT_URL_FILE"
-tab_url="${PG_TEST_TAB_URL:-https://chatgpt.com/}"
+tab_url="${PG_TEST_TAB_URL:-https://gemini.google.com/app}"
 count=0
 [ -s "${PG_TEST_ATTEMPTS_FILE:?}" ] && count="$(cat "$PG_TEST_ATTEMPTS_FILE")"
 count=$((count + 1)); printf '%s\n' "$count" > "$PG_TEST_ATTEMPTS_FILE"
@@ -1281,9 +1278,9 @@ case "$mode" in
   assistant-visible) mode_filter='.error.details.commitProbe.assistantVisible = true' ;;
   whitespace-tab-url) mode_filter='.browser.runtime.tabUrl = " \t "' ;;
   malformed-submitted) mode_filter='.browser.runtime.promptSubmitted = false | .error.details.runtime.promptSubmitted = "true"' ;;
-  error-runtime) mode_filter='del(.browser.runtime) | .error.details.runtime = {promptSubmitted: true, tabUrl: "https://chatgpt.com/"}' ;;
+  error-runtime) mode_filter='del(.browser.runtime) | .error.details.runtime = {promptSubmitted: true, tabUrl: "https://gemini.google.com/app"}' ;;
   error-runtime-conversation-id) mode_filter='.error.details.runtime.conversationId = "fake-conversation"' ;;
-  error-runtime-tab-on-conversation) mode_filter='.error.details.runtime.tabUrl = "https://chatgpt.com/c/fake-conversation"' ;;
+  error-runtime-tab-on-conversation) mode_filter='.error.details.runtime.tabUrl = "https://gemini.google.com/app/fakeconversation"' ;;
 esac
 if [ -n "$mode_filter" ]; then
   jq "$mode_filter" \
@@ -1292,7 +1289,7 @@ if [ -n "$mode_filter" ]; then
 fi
 printf 'Session: %s\n' "$slug"
 printf 'Reattach: oracle session %s\n' "$slug"
-printf 'Launching browser mode\nAcquired ChatGPT browser slot\n'
+printf 'Launching browser mode\nAcquired browser slot\n'
 printf 'ERROR: Prompt did not appear in conversation before timeout (send may have failed)\n'
 exit 1
 FAKE_COMMIT_TIMEOUT
@@ -1848,9 +1845,8 @@ run_engine --harvest "$MARKER" --out "$TDIR/o-h1.md" --timeout 5s
 check 'harvest in-progress exits 9' "$([ "$RC" -eq 9 ]; echo $?)" "rc=$RC $(tail -2 "$TDIR/stderr")"
 check 'harvest in-progress phase' "$([ "$(phase_of "$TDIR/o-h1.md.status")" = in-progress ]; echo $?)" "$(cat "$TDIR/o-h1.md.status" 2>/dev/null)"
 check 'harvest keeps the tab' "$(! grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "$(cat "$TDIR/mock.log")"
-check 'exit-9 organizer exact-renames the owned conversation' "$([ "$(jq -r .title "$ORGANIZER_STATE")" = "$ORGANIZER_TITLE" ]; echo $?)" "$(cat "$ORGANIZER_STATE")"
-check 'exit-9 organizer never archives' "$([ "$(jq -r .archived "$ORGANIZER_STATE")" = false ]; echo $?)" "$(cat "$ORGANIZER_STATE")"
-check 'exit-9 organizer performs rename only' "$([ "$(jq -r '[.events[].action] | join(",")' "$ORGANIZER_STATE")" = rename ]; echo $?)" "$(cat "$ORGANIZER_STATE")"
+check 'exit-9 organizer reports rename skipped (a ChatGPT action, #1490)' "$(grep -q 'organizer source=.* rename=skipped ' "$TDIR/stderr"; echo $?)" "$(grep organizer "$TDIR/stderr")"
+check 'exit-9 organizer reports archive disabled' "$(grep -q 'organizer source=.* archive=disabled ' "$TDIR/stderr"; echo $?)" "$(grep organizer "$TDIR/stderr")"
 check 'status carries the marker' "$(grep -qF "\"marker\":\"$MARKER\"" "$TDIR/o-h1.md.status"; echo $?)" "$(cat "$TDIR/o-h1.md.status" 2>/dev/null)"
 check 'in-progress writes durable reservation' "$([ -f "$TDIR/home/in-progress/$MARKER" ]; echo $?)" "reservation missing"
 # v0.42 (#109): every pass records what the salvage helper concluded, so --status can name a stall.
@@ -1985,7 +1981,7 @@ check 'complete probe records the terminal classification' "$(awk -F'\t' 'NR==1{
 check 'completed reservation keeps its out path' "$(awk -F'\t' 'NR==1{exit !($2 != "")}' "$TDIR/home/in-progress/$MARKER"; echo $?)" "$(cat "$TDIR/home/in-progress/$MARKER")"
 check 'completed reservation stops consuming a slot' "$([ "$(PRO_GATE_HOME="$TDIR/home" bash -c ". '$HERE/../lib/pro-gate-lib.sh'; pg_reservation_slot_plan 1" | cut -d'|' -f3)" = 1 ]; echo $?)" "plan=$(PRO_GATE_HOME="$TDIR/home" bash -c ". '$HERE/../lib/pro-gate-lib.sh'; pg_reservation_slot_plan 1")"
 
-# v0.42 (#109): a placeholder conversation memo (https://chatgpt.com/c/WEB:<uuid>) used to park a
+# v0.42 (#109): a placeholder conversation memo (https://gemini.google.com/app/WEB:<uuid>) used to park a
 # run forever: its page rendered no marker, every pass was inconclusive, and inconclusive never
 # counts a miss. Now the memo is revoked on read, the pass rescans, and with nothing carrying the
 # marker it takes the ordinary confirmed-absent path: one miss per probe, release only after the
@@ -1998,11 +1994,11 @@ mkdir -p "$DRAIN_HOME/in-progress" "$DRAIN_HOME/run-meta" "$DRAIN_HOME/rounds" "
 printf '%s\n' "$DRAIN_EPOCH" > "$DRAIN_HOME/rounds/$DRAIN_KEY"
 printf 'github.com\tacme\tdrain\t%s\t98\t/tmp/drain.md\t%s\n' "$DRAIN_KEY" "$DRAIN_EPOCH" > "$DRAIN_HOME/run-meta/$DRAIN_MARKER"
 printf '%s\t/tmp/drain.md\t%s\t0\t\t\t%s\n' "$DRAIN_KEY" "$(( $(date +%s) - 30000 ))" "$DRAIN_EPOCH" > "$DRAIN_HOME/in-progress/$DRAIN_MARKER"
-printf 'https://chatgpt.com/c/WEB:5789ac7a-755a-4385-82db-0c1eb37ccf88\n' > "$DRAIN_HOME/conversation-urls/$DRAIN_MARKER"
+printf 'https://gemini.google.com/app/WEB:5789ac7a-755a-4385-82db-0c1eb37ccf88\n' > "$DRAIN_HOME/conversation-urls/$DRAIN_MARKER"
 printf '%s\n' "$REAL_EPOCH" > "$DRAIN_HOME/rounds/$REAL_KEY"
 printf 'github.com\tacme\tdrain\t%s\t99\t/tmp/drain-real.md\t%s\n' "$REAL_KEY" "$REAL_EPOCH" > "$DRAIN_HOME/run-meta/$REAL_MARKER"
 printf '%s\t/tmp/drain-real.md\t%s\t0\t\t\t%s\n' "$REAL_KEY" "$(( $(date +%s) - 30000 ))" "$REAL_EPOCH" > "$DRAIN_HOME/in-progress/$REAL_MARKER"
-printf 'https://chatgpt.com/c/6a959c8f-c95c-83ea-81b8-85a3ea5d6cbc\n' > "$DRAIN_HOME/conversation-urls/$REAL_MARKER"
+printf 'https://gemini.google.com/app/6a959c8f-c95c-83ea-81b8-85a3ea5d6cbc\n' > "$DRAIN_HOME/conversation-urls/$REAL_MARKER"
 printf 'an unrelated page with no run marker at all\n' > "$TDIR/tab.txt"
 drain_probe() { # [reconcile-interval]
   PRO_GATE_HOME="$DRAIN_HOME" PRO_GATE_RESERVATION_MISSES=3 PRO_GATE_RECONCILE_INTERVAL="${1:-0}" \
@@ -2085,8 +2081,7 @@ check 'harvest done exits 0' "$([ "$RC" -eq 0 ]; echo $?)" "rc=$RC $(tail -2 "$T
 check 'harvest done phase' "$([ "$(phase_of "$TDIR/o-h2.md.status")" = done ]; echo $?)" "$(cat "$TDIR/o-h2.md.status" 2>/dev/null)"
 check 'harvest writes the review' "$(grep -q 'VERDICT: SHIP' "$TDIR/o-h2.md"; echo $?)" "$(head -c 200 "$TDIR/o-h2.md" 2>/dev/null)"
 check 'harvest closes the tab' "$(grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "$(cat "$TDIR/mock.log")"
-check 'durable harvest archives the server conversation' "$([ "$(jq -r .archived "$ORGANIZER_STATE")" = true ]; echo $?)" "$(cat "$ORGANIZER_STATE")"
-check 'durable harvest organizes rename before archive' "$([ "$(jq -r '[.events[].action] | join(",")' "$ORGANIZER_STATE")" = 'rename,archive' ]; echo $?)" "$(cat "$ORGANIZER_STATE")"
+check 'durable harvest reports rename and archive skipped (ChatGPT actions, #1490)' "$(grep -q 'organizer source=.* rename=skipped archive=skipped close=closed' "$TDIR/stderr"; echo $?)" "$(grep organizer "$TDIR/stderr")"
 check 'durable harvest has marker-addressed completed bytes before cleanup' "$([ -s "$TDIR/home/completed/$MARKER" ] && cmp -s "$TDIR/home/completed/$MARKER" "$TDIR/o-h2.md"; echo $?)" "completed=$(ls "$TDIR/home/completed" 2>/dev/null)"
 check 'successful harvest releases reservation' "$([ ! -f "$TDIR/home/in-progress/$MARKER" ]; echo $?)" "reservation leaked"
 # U1 (R1/R3): a harvest never queues for a slot — it reads an existing/in-progress conversation
@@ -2145,7 +2140,7 @@ check 'readable stale harvest leaves the source target untouched' \
 check 'readable stale harvest opens and closes exactly one scratch target' \
   "$([ "$(jq -r '.created | length' "$STALE_STATE")" = 1 ] && [ "$(jq -r '.closed | map(select(. == "scratch1")) | length' "$STALE_STATE")" = 1 ]; echo $?)" "$(cat "$STALE_STATE")"
 check 'readable stale harvest requests the canonical conversation URL' \
-  "$([ "$(jq -r '.created[0].url' "$STALE_STATE")" = 'https://chatgpt.com/c/mock-conversation' ]; echo $?)" "$(cat "$STALE_STATE")"
+  "$([ "$(jq -r '.created[0].url' "$STALE_STATE")" = 'https://gemini.google.com/app/mockconversation' ]; echo $?)" "$(cat "$STALE_STATE")"
 # A second harvest must see the immutable completed artifact rather than race the stale source,
 # write another artifact, or ever reach the fresh-dispatch Oracle binary.
 : > "$STALE_SENTINEL"
@@ -2204,7 +2199,7 @@ run marker: $MSTALE_WRONG_URL
 P2: none
 VERDICT: SHIP — wrong URL artifact. (run marker: $MSTALE_WRONG_URL)
 STALE_WRONG_URL_TEXT
-run_stale_retention_case stale-wrong-url "$MSTALE_WRONG_URL" "$STALE_WRONG_URL" 9 'https://chatgpt.com/c/not-the-source'
+run_stale_retention_case stale-wrong-url "$MSTALE_WRONG_URL" "$STALE_WRONG_URL" 9 'https://gemini.google.com/app/not-the-source'
 
 MSTALE_THROTTLE="pg-run-stale-throttle-77-1700000703-704"
 STALE_THROTTLE="$TDIR/stale-throttle-scratch.txt"
@@ -2473,7 +2468,7 @@ marker="$(printf '%s' "$prompt" | sed -nE 's/.*run marker: (pg-run-[A-Za-z0-9.-]
 printf 'run marker: %s\nReasoning continuously; no verdict yet.\n' "$marker" > "$PG_TEST_TAB_FILE"
 [ -n "${PG_TEST_EVIDENCE:-}" ] && printf '%s\n' "$PG_TEST_EVIDENCE"
 echo 'Launching browser mode'
-echo 'Acquired ChatGPT browser slot'
+echo 'Acquired browser slot'
 echo 'Session: fake-primary-run'
 exec sleep 30
 FAKE_ORACLE
@@ -2561,11 +2556,11 @@ EV_LABEL_NOSTATUS_THEN_THINKING='[browser] Model selection evidence: requestedKe
 EV_NO_LABEL_FIELD='[browser] Model selection evidence: requestedKey=gpt-5.6; target=GPT-5.6 Sol; observedLabel=GPT-5.6 Pro; status=already-selected; strategy=current; verified=no; source=chatgpt-model-picker; capturedAt=2026-11-18T03:00:00.000Z'
 
 
-freshrun() { # $1=home $2=argv-file $3=evidence $4=out [strategy] [legacy browser archive]
+freshrun() { # $1=home $2=argv-file $3=evidence $4=out [unused: the retired model strategy] [legacy browser archive]
   rm -rf "$1"; mkdir -p "$1/in-progress"; : > "$2"; printf 'foreign idle tab\n' > "$TDIR/tab.txt"
   PRO_GATE_HOME="$1" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 \
     PRO_GATE_RAMP=0 PRO_GATE_RECONCILE_INTERVAL=3600 PRO_GATE_MAX_RETRIES=0 \
-    PRO_GATE_MODEL_STRATEGY="${5:-current}" PRO_GATE_BROWSER_ARCHIVE="${6:-never}" \
+    PRO_GATE_BROWSER_ARCHIVE="${6:-never}" \
     PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-evidence" \
     PG_TEST_ARGV_FILE="$2" PG_TEST_EVIDENCE="$3" NODE_OPTIONS= \
     bash "$ENGINE" --diff "$TDIR/small.diff" --repo "$TDIR" --out "$4" --timeout 5s \
@@ -2573,13 +2568,10 @@ freshrun() { # $1=home $2=argv-file $3=evidence $4=out [strategy] [legacy browse
   RC=$?
 }
 
-echo '# U1: selector default is current; select still reachable (R1/R2)'
+echo '# U1: the default run asks the driver for the default Gemini model'
 freshrun "$TDIR/home-u1" "$TDIR/argv-def.txt" "$EV_PRO" "$TDIR/o-u1.md"
 check 'default run exits 0' "$([ "$RC" -eq 0 ]; echo $?)" "rc=$RC $(tail -2 "$TDIR/stderr")"
-check 'default run requests strategy current' "$(grep -q -- '--browser-model-strategy current' "$TDIR/argv-def.txt"; echo $?)" "argv=$(head -1 "$TDIR/argv-def.txt")"
-freshrun "$TDIR/home-u1b" "$TDIR/argv-sel.txt" "$EV_PRO" "$TDIR/o-u1b.md" select
-check 'PRO_GATE_MODEL_STRATEGY=select passes select' "$(grep -q -- '--browser-model-strategy select' "$TDIR/argv-sel.txt"; echo $?)" "argv=$(head -1 "$TDIR/argv-sel.txt")"
-check 'select still passes -m requested hint' "$(grep -q -- '-m gpt-5.6' "$TDIR/argv-sel.txt"; echo $?)" "argv=$(head -1 "$TDIR/argv-sel.txt")"
+check 'default run requests the default Gemini model' "$(grep -q -- '-m gemini-4-carbon' "$TDIR/argv-def.txt"; echo $?)" "argv=$(head -1 "$TDIR/argv-def.txt")"
 freshrun "$TDIR/home-u1c" "$TDIR/argv-archive.txt" "$EV_PRO" "$TDIR/o-u1c.md" current always
 check 'explicit PRO_GATE_BROWSER_ARCHIVE passes through unchanged' "$(grep -q -- '--browser-archive always' "$TDIR/argv-archive.txt"; echo $?)" "argv=$(head -1 "$TDIR/argv-archive.txt")"
 
@@ -2622,38 +2614,6 @@ check 'an empty PRO_GATE_BROWSER_ATTACHMENTS uses auto (#145)' \
   "$([ "$RC" -eq 0 ] && attachment_policy_is "$TDIR/argv-attach-empty.txt.args" auto; echo $?)" \
   "rc=$RC argv=$(head -1 "$TDIR/argv-attach-empty.txt")"
 
-# Fallback: a `select` run whose requested model is not selectable (oracle emits "... in the model
-# switcher") must auto-fall-back to `current` and still produce a review, not fail the whole run
-# (dogfood 2026-07-17, PR #32: `select` + gpt-5.6 -> "Unable to find model option matching
-# 'GPT-5.6 Sol' in the model switcher"). Fake oracle: error out under select, succeed under current.
-cat > "$TDIR/bin/oracle-switcher-fail" <<'FAKE_SW'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "${PG_TEST_ARGV_FILE:-/dev/null}"
-out=""; strat=""; args=("$@"); i=0
-while [ $i -lt ${#args[@]} ]; do
-  case "${args[$i]}" in
-    --write-output) out="${args[$((i+1))]}";;
-    --browser-model-strategy) strat="${args[$((i+1))]}";;
-  esac; i=$((i+1))
-done
-if [ "$strat" = select ]; then
-  echo 'ERROR: Unable to find model option matching "GPT-5.6 Sol" in the model switcher. Available: Instant5.5, Medium, High, Extra High, Pro, GPT-5.6 Sol.'
-  exit 1
-fi
-printf '[P1] a.sh:1 - finding\n  Why: test\nP2: none\nP3: none\nVERDICT: SHIP - fallback.\n' > "$out"
-FAKE_SW
-chmod +x "$TDIR/bin/oracle-switcher-fail"
-rm -rf "$TDIR/home-fb"; mkdir -p "$TDIR/home-fb/in-progress"; : > "$TDIR/argv-fb.txt"
-PRO_GATE_HOME="$TDIR/home-fb" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 \
-  PRO_GATE_RAMP=0 PRO_GATE_RECONCILE_INTERVAL=3600 PRO_GATE_MAX_RETRIES=0 \
-  PRO_GATE_MODEL_STRATEGY=select PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-switcher-fail" \
-  PG_TEST_ARGV_FILE="$TDIR/argv-fb.txt" NODE_OPTIONS= \
-  bash "$ENGINE" --diff "$TDIR/small.diff" --repo "$TDIR" --out "$TDIR/o-fb.md" --timeout 5s \
-  >"$TDIR/stdout-fb" 2>"$TDIR/stderr-fb"
-FB_RC=$?
-check 'select switcher-error falls back to current and exits 0' "$([ "$FB_RC" -eq 0 ]; echo $?)" "rc=$FB_RC $(tail -2 "$TDIR/stderr-fb")"
-check 'fallback re-invoked oracle with strategy current' "$(grep -q -- '--browser-model-strategy current' "$TDIR/argv-fb.txt"; echo $?)" "argv=$(cat "$TDIR/argv-fb.txt")"
-check 'fallback produced a usable review' "$(grep -q 'VERDICT: SHIP' "$TDIR/o-fb.md"; echo $?)" "$(cat "$TDIR/o-fb.md" 2>/dev/null)"
 
 echo '# U2/U3: fresh run captures the resolved model into status + ledger (R4)'
 freshrun "$TDIR/home-cap" "$TDIR/argv-cap.txt" "$EV_PRO" "$TDIR/o-cap.md"
@@ -2819,7 +2779,7 @@ while [ $# -gt 0 ]; do case "$1" in -p) prompt="$2"; shift 2;; --write-output) o
 marker="$(printf '%s' "$prompt" | sed -nE 's/.*run marker: (pg-run-[A-Za-z0-9.-]+).*/\1/p' | tail -1)"
 printf 'run marker: %s\nReasoning continuously; no verdict yet.\n' "$marker" > "$PG_TEST_TAB_FILE"
 echo 'Launching browser mode'
-echo 'Acquired ChatGPT browser slot'
+echo 'Acquired browser slot'
 echo 'Session: fake-lateev'
 exec sleep 30
 # evidence only at completion (the watchdog kills the process long before this line):
@@ -3253,7 +3213,7 @@ check 'refund is named in the status detail' "$(grep -q 'round refunded' "$RHOME
 # when the tab is gone and salvage scans clean (the quota was spent server-side).
 cat > "$TDIR/bin/oracle-landed" <<'FAKE_LANDED'
 #!/usr/bin/env bash
-echo "Acquired ChatGPT browser slot" >&2
+echo "Acquired browser slot" >&2
 exit 1
 FAKE_LANDED
 chmod +x "$TDIR/bin/oracle-landed"
@@ -3279,7 +3239,7 @@ check 'landed-but-lost round STAYS charged' \
 
 # v0.42 (#109 AE6/KTD5): a revoked placeholder removes only the memo negative; never-submitted
 # evidence still decides the refund. Same never-landed shape as oracle-dead above, but the
-# oracle-visible prompt carries a PRE-EXISTING placeholder memo (https://chatgpt.com/c/WEB:<uuid>)
+# oracle-visible prompt carries a PRE-EXISTING placeholder memo (https://gemini.google.com/app/WEB:<uuid>)
 # for this run's marker — the engine's own salvage/marker scan must revoke it (it fails the
 # conversation-id shape gate) on read, and the refund predicate proceeds exactly as if no memo
 # had ever existed: revocation is memo hygiene, not evidence of submission either way.
@@ -3291,7 +3251,7 @@ prompt=""
 while [ $# -gt 0 ]; do case "$1" in -p) prompt="$2"; shift 2;; *) shift;; esac; done
 marker="$(grep -o 'pg-run-[A-Za-z0-9.-]*' <<<"$prompt" | head -1)"
 mkdir -p "${PRO_GATE_HOME:?}/conversation-urls"
-printf 'https://chatgpt.com/c/WEB:57cc5403-ad61-4ccd-af90-ad28a539081e\n' > "$PRO_GATE_HOME/conversation-urls/$marker"
+printf 'https://gemini.google.com/app/WEB:57cc5403-ad61-4ccd-af90-ad28a539081e\n' > "$PRO_GATE_HOME/conversation-urls/$marker"
 slug=fake-dead-ph
 mkdir -p "${ORACLE_HOME_DIR:?}/sessions/$slug"
 jq -cn --arg id "$slug" --arg prompt "$prompt" '{id:$id,status:"error",options:{prompt:$prompt},browser:{runtime:{promptSubmitted:false}}}' \
@@ -3332,8 +3292,8 @@ prompt=""
 while [ $# -gt 0 ]; do case "$1" in -p) prompt="$2"; shift 2;; *) shift;; esac; done
 marker="$(grep -o 'pg-run-[A-Za-z0-9.-]*' <<<"$prompt" | head -1)"
 mkdir -p "${PRO_GATE_HOME:?}/conversation-urls"
-printf 'https://chatgpt.com/c/WEB:57cc5403-ad61-4ccd-af90-ad28a539081e\n' > "$PRO_GATE_HOME/conversation-urls/$marker"
-echo "Acquired ChatGPT browser slot" >&2
+printf 'https://gemini.google.com/app/WEB:57cc5403-ad61-4ccd-af90-ad28a539081e\n' > "$PRO_GATE_HOME/conversation-urls/$marker"
+echo "Acquired browser slot" >&2
 exit 1
 FAKE_LANDED_PH
 chmod +x "$TDIR/bin/oracle-landed-placeholder"
@@ -3365,7 +3325,7 @@ printf 'pre-browser failure\n' > "$LOG_TRANSCRIPT"
 printf '%s\n' "$(bash -c ". '$HERE/../lib/pro-gate-lib.sh'; pg_sha256 '$LOG_TRANSCRIPT'")" > "$LOG_PROOF"
 verified_log_rc() {
   bash -c ". '$HERE/../lib/pro-gate-lib.sh'; pg_verified_log_lacks \"\$1\" \"\$2\" \"\$3\"" \
-    _ "$1" "$2" 'Launching browser mode|Acquired ChatGPT browser slot'
+    _ "$1" "$2" 'Launching browser mode|Acquired browser slot'
 }
 verified_log_rc "$LOG_TRANSCRIPT" "$LOG_PROOF"; LOG_RC=$?
 check 'verified lifecycle-free transcript is accepted' "$([ "$LOG_RC" -eq 0 ]; echo $?)" "rc=$LOG_RC"
@@ -3526,7 +3486,7 @@ check 'watchdog-killed stall never announces a refund' \
 cat > "$TDIR/bin/oracle-stall-landed" <<'FAKE_STALL_LANDED'
 #!/usr/bin/env bash
 [ "${1:-}" = session ] && exit 1
-printf 'Launching browser mode\nAcquired ChatGPT browser slot\n'
+printf 'Launching browser mode\nAcquired browser slot\n'
 sleep 120
 FAKE_STALL_LANDED
 chmod +x "$TDIR/bin/oracle-stall-landed"
@@ -3707,25 +3667,23 @@ check 'force-killed attempt never announces a refund' \
 # must suppress retries and retain the round regardless of metadata completeness or landing URL.
 
 PROOF_HOME="$TDIR/home-prompt-proof"; PROOF_ORACLE="$TDIR/oracle-prompt-proof"
-PROOF_ATTEMPTS="$TDIR/prompt-proof-attempts"; PROOF_URL="$TDIR/prompt-proof-url"
+PROOF_ATTEMPTS="$TDIR/prompt-proof-attempts"
 mkdir -p "$PROOF_HOME" "$PROOF_ORACLE"; : > "$PROOF_ATTEMPTS"
 RKEY_93="$(printf '%s-93' "$(basename "$TDIR")" | tr -c 'A-Za-z0-9.\n-' '-')"
-PROJECT_URL="https://chatgpt.com/g/g-test/project/project-test"
+LANDING_URL="https://gemini.google.com/app"
 printf 'foreign idle tab\n' > "$TDIR/tab.txt"
 env PRO_GATE_HOME="$PROOF_HOME" ORACLE_HOME_DIR="$PROOF_ORACLE" ORACLE_BROWSER_PORT="$PORT" \
-  ORACLE_CHATGPT_URL="$PROJECT_URL" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 \
+  PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 \
   PRO_GATE_RECONCILE_INTERVAL=3600 PRO_GATE_MAX_RETRIES=1 PRO_GATE_RETRY_BACKOFF=0 \
   PRO_GATE_REATTACH_TIMEOUT=1 PRO_GATE_TIMEOUT_GRACE=1 PRO_GATE_TEST_MODE=ci-fixture PRO_GATE_TEST_PRE_RETRY_PROBE_SECS=1 PRO_GATE_SALVAGE_SECS=2 \
   PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-commit-timeout" PG_TEST_ATTEMPTS_FILE="$PROOF_ATTEMPTS" \
-  PG_TEST_CHATGPT_URL_FILE="$PROOF_URL" PG_TEST_TAB_URL="$PROJECT_URL" \
+  PG_TEST_TAB_URL="$LANDING_URL" \
   NODE_OPTIONS= bash "$ENGINE" --pr 93 --repo "$TDIR" --diff "$TDIR/small.diff" \
   --out "$PROOF_HOME/o-proof.md" --timeout 5s >"$TDIR/stdout" 2>"$TDIR/stderr"
 RC=$?
 check 'post-click timeout fails without a duplicate retry' \
   "$([ "$RC" -eq 6 ]; echo $?)" "rc=$RC $(tail -4 "$TDIR/stderr")"
-check 'Project URL is forwarded unchanged to Oracle' \
-  "$([ "$(cat "$PROOF_URL" 2>/dev/null)" = "$PROJECT_URL" ]; echo $?)" "url=$(cat "$PROOF_URL" 2>/dev/null)"
-# #230: this fixture never reached a conversation (project landing URL, inConversation=false), so
+# #230: this fixture never reached a conversation (app landing URL, inConversation=false), so
 # the retry stays suppressed and the round stays charged, but the salvage no longer buys the
 # live-review budget. The in-conversation and conversation-id planted negatives below keep the
 # ambiguous/spent message.
@@ -3983,7 +3941,7 @@ run_noconv() { # pr commit-mode tab-url -> NC_HOME NC_RC NC_MARKER NC_RKEY NC_AT
   NC_RC=$?
   NC_MARKER="$(jq -r .marker "$NC_HOME/o.md.status" 2>/dev/null)"
 }
-run_noconv 96 complete https://chatgpt.com/
+run_noconv 96 complete https://gemini.google.com/app
 NC_DISP="$NC_HOME/attempt-dispositions/$NC_MARKER"
 check '#230 no-conversation send exits 6 after exactly one Oracle attempt' \
   "$([ "$NC_RC" -eq 6 ] && [ "$(cat "$NC_ATTEMPTS")" = 1 ]; echo $?)" \
@@ -4020,7 +3978,7 @@ check '#230 the attempt snapshot reads the released attempt as terminal, not rec
 # reads unsubmitted and the last one decides.
 for NC_CASE in '108 pre-submit,complete 2' '109 error-runtime 1'; do
   read -r NC_PR NC_MODE NC_N <<<"$NC_CASE"
-  run_noconv "$NC_PR" "$NC_MODE" https://chatgpt.com/
+  run_noconv "$NC_PR" "$NC_MODE" https://gemini.google.com/app
   check "#230 no-conversation release ($NC_MODE) after $NC_N Oracle attempt(s) keeps the charge" \
     "$([ "$NC_RC" -eq 6 ] && [ "$(cat "$NC_ATTEMPTS")" = "$NC_N" ] && [ ! -s "$NC_SESSIONS" ] && [ -n "$NC_MARKER" ] \
        && jq -e '.terminal_kind=="recovery-exhausted" and .proof_kind=="no-conversation-after-send"' \
@@ -4030,10 +3988,12 @@ for NC_CASE in '108 pre-submit,complete 2' '109 error-runtime 1'; do
     "rc=$NC_RC attempts=$(cat "$NC_ATTEMPTS") sessions=$(cat "$NC_SESSIONS") disp=$(cat "$NC_HOME/attempt-dispositions/$NC_MARKER" 2>/dev/null) $(grep -E 'reattach|pre-retry|last-resort' "$TDIR/stderr")"
 done
 # A retried run whose second send did reach a conversation keeps today's charged hold. The last
-# attempt gets no pre-retry probe, so the reattach, which reads that attempt's own record, must run.
-run_noconv 110 pre-submit,in-conversation https://chatgpt.com/
+# attempt gets no pre-retry probe; with no CLI session to reattach, the engine says so and leaves
+# recovery to the CDP salvage.
+run_noconv 110 pre-submit,in-conversation https://gemini.google.com/app
 check '#230 a retried run whose second send reached a conversation keeps the charged unknown-fate path' \
-  "$([ "$NC_RC" -eq 6 ] && [ "$(cat "$NC_ATTEMPTS")" = 2 ] && [ -s "$NC_SESSIONS" ] && [ -n "$NC_MARKER" ] \
+  "$([ "$NC_RC" -eq 6 ] && [ "$(cat "$NC_ATTEMPTS")" = 2 ] && [ ! -s "$NC_SESSIONS" ] && [ -n "$NC_MARKER" ] \
+     && grep -q 'no output — no session reattach (CDP salvage handles recovery)' "$TDIR/stderr" \
      && [ ! -e "$NC_HOME/attempt-dispositions/$NC_MARKER" ] \
      && [ -s "$NC_HOME/rounds/$NC_RKEY" ] && [ -e "$NC_HOME/run-meta/$NC_MARKER" ]; echo $?)" \
   "rc=$NC_RC attempts=$(cat "$NC_ATTEMPTS") sessions=$(cat "$NC_SESSIONS") disp=$(cat "$NC_HOME/attempt-dispositions/$NC_MARKER" 2>/dev/null) $(grep -E 'reattach|pre-retry|last-resort' "$TDIR/stderr")"
@@ -4041,20 +4001,21 @@ check '#230 a retried run whose second send reached a conversation keeps the cha
 # Planted negatives, one field each: any sign of a conversation (in either runtime location), a
 # prompt still in the editor (the #66 late-send shape), missing, blank or whitespace-only evidence, a
 # malformed promptSubmitted (which must not buy a --force retry either), or metadata not bound to
-# this run keeps today's charged unknown-fate path — reattach, the live-review salvage budget, and
-# no terminal disposition.
-for NC_CASE in '97 in-conversation https://chatgpt.com/' '98 complete https://chatgpt.com/c/fake-conversation' \
-               '99 conversation-id https://chatgpt.com/' '100 foreign-prompt https://chatgpt.com/' \
-               '101 editor-holds-prompt https://chatgpt.com/' '102 no-editor-length https://chatgpt.com/' \
-               '103 no-tab-url https://chatgpt.com/' '104 blank-tab-url https://chatgpt.com/' \
-               '105 new-turn https://chatgpt.com/' '106 stop-visible https://chatgpt.com/' \
-               '107 assistant-visible https://chatgpt.com/' '111 malformed-submitted,complete https://chatgpt.com/' \
-               '112 whitespace-tab-url https://chatgpt.com/' '113 error-runtime-conversation-id https://chatgpt.com/' \
-               '114 error-runtime-tab-on-conversation https://chatgpt.com/'; do
+# this run keeps today's charged unknown-fate path — the CDP salvage with the live-review budget,
+# and no terminal disposition.
+for NC_CASE in '97 in-conversation https://gemini.google.com/app' '98 complete https://gemini.google.com/app/fakeconversation' \
+               '99 conversation-id https://gemini.google.com/app' '100 foreign-prompt https://gemini.google.com/app' \
+               '101 editor-holds-prompt https://gemini.google.com/app' '102 no-editor-length https://gemini.google.com/app' \
+               '103 no-tab-url https://gemini.google.com/app' '104 blank-tab-url https://gemini.google.com/app' \
+               '105 new-turn https://gemini.google.com/app' '106 stop-visible https://gemini.google.com/app' \
+               '107 assistant-visible https://gemini.google.com/app' '111 malformed-submitted,complete https://gemini.google.com/app' \
+               '112 whitespace-tab-url https://gemini.google.com/app' '113 error-runtime-conversation-id https://gemini.google.com/app' \
+               '114 error-runtime-tab-on-conversation https://gemini.google.com/app'; do
   read -r NC_PR NC_MODE NC_TAB <<<"$NC_CASE"
   run_noconv "$NC_PR" "$NC_MODE" "$NC_TAB"
   check "#230 planted negative ($NC_MODE, $NC_TAB) keeps the charged unknown-fate path" \
-    "$([ "$NC_RC" -eq 6 ] && [ "$(cat "$NC_ATTEMPTS")" = 1 ] && [ -s "$NC_SESSIONS" ] \
+    "$([ "$NC_RC" -eq 6 ] && [ "$(cat "$NC_ATTEMPTS")" = 1 ] && [ ! -s "$NC_SESSIONS" ] \
+       && grep -q 'no output — no session reattach (CDP salvage handles recovery)' "$TDIR/stderr" \
        && [ -n "$NC_MARKER" ] && [ ! -e "$NC_HOME/attempt-dispositions/$NC_MARKER" ] \
        && [ -s "$NC_HOME/rounds/$NC_RKEY" ] && [ -e "$NC_HOME/run-meta/$NC_MARKER" ] \
        && grep -q 'makes its fate ambiguous/spent' "$TDIR/stderr" \
@@ -4293,40 +4254,38 @@ check '--brief on --harvest is a usage error (exit 2)' "$([ "$RC" -eq 2 ]; echo 
 run_engine --recover 123 --brief "$TDIR/brief-src.md"
 check '--brief on --recover is a usage error (exit 2)' "$([ "$RC" -eq 2 ]; echo $?)" "rc=$RC"
 
-echo '# v0.22.1: Cloudflare (provably-unsubmitted) refunds its round'
-CF_REPO="$TDIR/cloudflare-repo"; git init -q "$CF_REPO"
+echo '# v0.22.1: a provably unsubmitted attempt refunds its round; recover reports no review'
+CF_REPO="$TDIR/unsent-repo"; git init -q "$CF_REPO"
 git -C "$CF_REPO" remote add origin https://github.com/acme/widgets.git
 CF_PRIOR='pg-run-acme-widgets-103-1700008500-1'
-mkdir -p "$RHOME/completed" "$RHOME/run-meta"
+mkdir -p "$RHOME/completed" "$RHOME/run-meta" "$TDIR/oracle-unsent-103"
 printf '[P1] src/prior.sh:1 - prior charged review\n  Why: recovery must keep it\nP2: none\nP3: none\nVERDICT: SHIP - prior.\n' > "$RHOME/completed/$CF_PRIOR"
 printf 'github.com\tacme\twidgets\tacme-widgets-103\t103\t%s\t1700008500\n' "$RHOME/prior-103.md" > "$RHOME/run-meta/$CF_PRIOR"
-cat > "$TDIR/bin/oracle-cf" <<'FAKE_CF'
-#!/usr/bin/env bash
-echo 'Cloudflare anti-bot page detected'
-exit 1
-FAKE_CF
-chmod +x "$TDIR/bin/oracle-cf"
-RKEY_103='acme-widgets-103'
 printf 'foreign idle tab\n' > "$TDIR/tab.txt"
-: > "$TDIR/mock.log"
-env PRO_GATE_HOME="$RHOME" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 \
-  PRO_GATE_RAMP=0 PRO_GATE_RECONCILE_INTERVAL=3600 PRO_GATE_MAX_RETRIES=0 \
-  PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-cf" NODE_OPTIONS= \
-  PRO_GATE_TIMEOUT_BIN="$TIMEOUT_LOG_BIN" PG_TEST_NODE_ARGS="$TDIR/node-args-cloudflare.log" \
+: > "$TDIR/mock.log"; : > "$TDIR/unsent-103-attempts"
+env PRO_GATE_HOME="$RHOME" ORACLE_HOME_DIR="$TDIR/oracle-unsent-103" ORACLE_BROWSER_PORT="$PORT" \
+  PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 PRO_GATE_RECONCILE_INTERVAL=3600 \
+  PRO_GATE_MAX_RETRIES=0 PRO_GATE_RETRY_BACKOFF=0 PRO_GATE_REATTACH_TIMEOUT=1 PRO_GATE_SALVAGE_SECS=2 \
+  PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-commit-timeout" PG_TEST_ATTEMPTS_FILE="$TDIR/unsent-103-attempts" \
+  PG_TEST_COMMIT_MODE=pre-submit NODE_OPTIONS= \
+  PRO_GATE_TIMEOUT_BIN="$TIMEOUT_LOG_BIN" PG_TEST_NODE_ARGS="$TDIR/node-args-unsent.log" \
   bash "$ENGINE" --pr 103 --repo "$CF_REPO" --diff "$TDIR/small.diff" --out "$RHOME/o-cf.md" --timeout 5s \
   >"$TDIR/stdout" 2>"$TDIR/stderr"
 RC=$?
-check 'cloudflare run fails without a usable review' "$([ "$RC" -eq 6 ]; echo $?)" "rc=$RC $(tail -3 "$TDIR/stderr")"
-# #143: cloudflare keeps its own `outcome`, so the reason field stays empty — reason is
-# failed-only by construction, and this proves a non-`failed` exit-6 row does not get one.
-CF_ROW="$(grep -F "\"out\":\"$RHOME/o-cf.md\"" "$RHOME/ledger.jsonl" | tail -1)"
-check '#143 cloudflare row keeps outcome=cloudflare with an empty reason' \
-  "$([ "$(printf '%s' "$CF_ROW" | jq -r .outcome)" = cloudflare ] && [ "$(printf '%s' "$CF_ROW" | jq -r '.reason // "MISSING"')" = "" ]; echo $?)" "$CF_ROW"
-check 'cloudflare writes the account cooldown' "$([ -f "$RHOME/throttle.cooldown" ]; echo $?)" 'no cooldown file'
-check 'cloudflare refunds the round (no spend, no budget charge)' "$([ ! -f "$RHOME/rounds/$RKEY_103" ]; echo $?)" "rounds file: $(cat "$RHOME/rounds/$RKEY_103" 2>/dev/null)"
+CF_MARKER="$(jq -r .marker "$RHOME/o-cf.md.status" 2>/dev/null)"
+check 'unsubmitted run fails without a usable review' "$([ "$RC" -eq 6 ]; echo $?)" "rc=$RC $(tail -3 "$TDIR/stderr")"
+check 'unsubmitted run is recorded as proven not submitted' \
+  "$(jq -e '.terminal_kind=="not-submitted"' "$RHOME/attempt-dispositions/$CF_MARKER" >/dev/null 2>&1; echo $?)" \
+  "marker=$CF_MARKER disp=$(cat "$RHOME/attempt-dispositions/$CF_MARKER" 2>/dev/null)"
+CF_DISP="$RHOME/attempt-dispositions/$CF_MARKER"
+CF_KEY="$(jq -r '.round_key // empty' "$CF_DISP" 2>/dev/null)"
+CF_SPEND="$(jq -r '.charged_spend_epoch // empty' "$CF_DISP" 2>/dev/null)"
+check 'unsubmitted run refunds its charged round (no spend, no budget charge)' \
+  "$([ -n "$CF_MARKER" ] && [ -n "$CF_KEY" ] && [ -n "$CF_SPEND" ] && ! grep -qx "$CF_SPEND" "$RHOME/rounds/$CF_KEY" 2>/dev/null; echo $?)" \
+  "key=$CF_KEY spend=$CF_SPEND rounds=$(cat "$RHOME/rounds/$CF_KEY" 2>/dev/null | tr '\n' ' ')"
 CF_META_MATCHES="$(PRO_GATE_HOME="$RHOME" bash -c ". '$HERE/../lib/pro-gate-lib.sh'; pg_run_meta_scan" \
   | awk -F'\t' '$2 == "github.com" && $3 == "acme" && $4 == "widgets" && $6 == "103" {print $1}')"
-check 'cloudflare refund retires the unsubmitted run metadata' \
+check 'unsubmitted refund retires the run metadata' \
   "$([ "$CF_META_MATCHES" = "$CF_PRIOR" ] && [ -f "$RHOME/run-meta/$CF_PRIOR" ]; echo $?)" \
   "canonical metadata=$CF_META_MATCHES"
 env PRO_GATE_HOME="$RHOME" ORACLE_BROWSER_PORT=65530 PRO_GATE_SELF_HEAL=0 NODE_OPTIONS= \
@@ -4336,7 +4295,7 @@ RC=$?
 check 'recover selects the newer refunded attempt instead of returning an older artifact' \
   "$([ "$RC" -eq 6 ] && [ ! -s "$TDIR/stdout" ] && grep -qx 'No review remains' "$TDIR/recover.stderr"; echo $?)" \
   "rc=$RC stderr=$(cat "$TDIR/recover.stderr")"
-check 'cloudflare failure never invokes organizer mode' "$(! grep -q -- '--organize' "$TDIR/node-args-cloudflare.log"; echo $?)" "$(cat "$TDIR/node-args-cloudflare.log" 2>/dev/null)"
+check 'unsubmitted failure never finalizes or closes a tab' "$(! grep -q -- '--finalize' "$TDIR/node-args-unsent.log" && ! grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "$(cat "$TDIR/node-args-unsent.log" 2>/dev/null) log=$(cat "$TDIR/mock.log")"
 rm -f "$RHOME/throttle.cooldown"
 
 echo '# v0.32: throttle evidence suppresses exit-9 organization'
@@ -4344,7 +4303,7 @@ cat > "$TDIR/bin/oracle-throttle" <<'FAKE_THROTTLE'
 #!/usr/bin/env bash
 [ "${1:-}" = session ] && exit 1
 echo 'Launching browser mode'
-echo 'Acquired ChatGPT browser slot'
+echo 'Acquired browser slot'
 exit 1
 FAKE_THROTTLE
 chmod +x "$TDIR/bin/oracle-throttle"
@@ -4410,7 +4369,7 @@ printf '%s\n%s\n' "$(( $(date +%s) - 60 ))" "$(( $(date +%s) - 120 ))" > "$SHOME
 # base-grant assertion below ('2 spent, computed grant 2') undisturbed — it exists only to give
 # the elapsed-wall-clock assertion two real hist rows (2h total) to sum.
 printf '%s\tFIX-FIRST\t0\t5\t0\t0\t3600\n%s\tFIX-FIRST\t0\t5\t0\t0\t3600\n' "$(date +%s)" "$(date +%s)" > "$SHOME/rounds/acme-widgets-42.hist"
-printf 'https://chatgpt.com/c/abc123\n' > "$SHOME/conversation-urls/$SMARKER"
+printf 'https://gemini.google.com/app/abc123\n' > "$SHOME/conversation-urls/$SMARKER"
 # v0.42 (#109): the latest salvage classification rides a sidecar; status names it beside age/misses.
 mkdir -p "$SHOME/salvage-class"; printf 'owned-incomplete\t%s\n' "$(( $(date +%s) - 30 ))" > "$SHOME/salvage-class/$SMARKER"
 printf '{"ts":"2026-01-01T00:00:00+0000","pr":"42","repo":"/tmp/acme","exit":9,"outcome":"in-progress","secs":100,"attempts":0,"conc":1,"ceiling":1,"live":1,"salvaged":0,"diff_lines":10,"out":"%s","model":"m","marker":"%s","round_key":"acme-widgets-42"}\n' "$STATUS_OUT" "$SMARKER" > "$SHOME/ledger.jsonl"
@@ -4474,7 +4433,7 @@ if command -v jq >/dev/null 2>&1; then
     "$(jq -c '.reservations[0]' "$TDIR/st-amb.json" 2>/dev/null)"
 fi
 # Now convict it: cdp-salvage recorded a cross-bind for this marker.
-mkdir -p "$SHOME/crossbound"; printf '2026-01-01T00:00:00Z\thttps://chatgpt.com/c/x\tpg-run-other-9-1-1\n' > "$SHOME/crossbound/$SMARKER"
+mkdir -p "$SHOME/crossbound"; printf '2026-01-01T00:00:00Z\thttps://gemini.google.com/app/x\tpg-run-other-9-1-1\n' > "$SHOME/crossbound/$SMARKER"
 PRO_GATE_HOME="$SHOME" bash "$ENGINE" --status 42 >"$TDIR/st-stuck.out" 2>/dev/null
 check '--status flags a convicted cross-bind as STUCK' "$(grep -q 'STUCK' "$TDIR/st-stuck.out"; echo $?)" "$(cat "$TDIR/st-stuck.out")"
 check '--status warns against REQUIRE_NONCE=0 on a cross-bind' "$(grep -q 'PRO_GATE_REQUIRE_NONCE=0' "$TDIR/st-stuck.out" && grep -q 'Do NOT' "$TDIR/st-stuck.out"; echo $?)" "$(grep -i 'nonce' "$TDIR/st-stuck.out")"
@@ -4601,7 +4560,7 @@ check 'recovery-exhausted snapshot is fresh eligible without refund' \
 PRO_GATE_HOME="$SHOME" bash "$ENGINE" --status 42 --json >"$TDIR/st.json" 2>/dev/null; RC=$?
 check '--status --json exits 0' "$([ "$RC" -eq 0 ]; echo $?)" "rc=$RC"
 check '--status --json reservation marker' "$([ "$(jq -r '.reservations[0].marker' "$TDIR/st.json")" = "$SMARKER" ]; echo $?)" "$(cat "$TDIR/st.json")"
-check '--status --json remembered url' "$([ "$(jq -r '.reservations[0].conversation_url' "$TDIR/st.json")" = "https://chatgpt.com/c/abc123" ]; echo $?)" "$(jq -c .reservations "$TDIR/st.json")"
+check '--status --json remembered url' "$([ "$(jq -r '.reservations[0].conversation_url' "$TDIR/st.json")" = "https://gemini.google.com/app/abc123" ]; echo $?)" "$(jq -c .reservations "$TDIR/st.json")"
 check '--status --json rounds remaining' "$([ "$(jq -r '.rounds[0].remaining' "$TDIR/st.json")" = 0 ] && [ "$(jq -r '.rounds[0].cap' "$TDIR/st.json")" = 2 ]; echo $?)" "$(jq -c .rounds "$TDIR/st.json")"
 check '--status --json reports default round policy as advisory' \
   "$([ "$(jq -r '.rounds[0].policy' "$TDIR/st.json")" = advisory ] && [ "$(jq -r '.rounds[0].policy_source' "$TDIR/st.json")" = default ] && [ "$(jq -r '.rounds[0].enforced' "$TDIR/st.json")" = false ]; echo $?)" \
@@ -4897,7 +4856,7 @@ env PRO_GATE_HOME="$TDIR/home" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0
 RC=$?
 check 'legacy foreign harvest exits 9 with .foreign set-aside' "$([ "$RC" -eq 9 ] && ls "$TDIR/o-prov.md.foreign."* >/dev/null 2>&1; echo $?)" "rc=$RC"
 check 'legacy rejection removes the URL memo' "$([ ! -f "$TDIR/home/conversation-urls/$M3" ]; echo $?)" "$(cat "$TDIR/home/conversation-urls/$M3" 2>/dev/null)"
-check 'legacy rejection blacklists the EXACT matched URL' "$(grep -q "^$M3	https://chatgpt.com/c/mock-conversation" "$TDIR/home/salvage-nonmatching.txt" 2>/dev/null; echo $?)" "$(cat "$TDIR/home/salvage-nonmatching.txt" 2>/dev/null)"
+check 'legacy rejection blacklists the EXACT matched URL' "$(grep -q "^$M3	https://gemini.google.com/app/mockconversation" "$TDIR/home/salvage-nonmatching.txt" 2>/dev/null; echo $?)" "$(cat "$TDIR/home/salvage-nonmatching.txt" 2>/dev/null)"
 # A manifest in its own directory must NOT read as a reservation (gate #54 P1): exactly one
 # reservation is visible for this change.
 PRO_GATE_HOME="$TDIR/home" bash "$ENGINE" --status "$M3" --json >"$TDIR/st-m3.json" 2>/dev/null
@@ -5115,8 +5074,8 @@ crossfeed_case() { # <case-name> <marker> <mode:clean|reference|scrollback|forei
       check "harvest $name pass $i retains charge and reservation despite TTL and repeated refusal" \
         "$(cmp -s "$home/in-progress/$marker" "$home/reservation.before" && cmp -s "$home/rounds/$key" "$home/charge.before" && [ ! -e "$home/attempt-dispositions/$marker" ]; echo $?)" \
         "$(cat "$home/stderr.$i")"
-      check "harvest $name pass $i leaves the shared conversation untouched" \
-        "$(jq -e '.title==null and .archived==false and (.events|length)==0 and ((.closed // [])|length)==0' "$home/browser.json" >/dev/null; echo $?)" "$(cat "$home/browser.json")"
+      check "harvest $name pass $i never closes the shared conversation" \
+        "$(jq -e '((.closed // [])|length)==0' "$home/browser.json" >/dev/null; echo $?)" "$(cat "$home/browser.json")"
       SAME_PR="$(PRO_GATE_HOME="$home" bash -c '. "$1"; pg_reservation_find_pr "$2"' _ "$LIB" "$key")"
       check "harvest $name pass $i still redirects the same change to recovery" \
         "$([ -n "$SAME_PR" ] && [[ "$SAME_PR" == *"$marker"* ]]; echo $?)" "$SAME_PR"
@@ -5187,7 +5146,7 @@ printf '%s\n' "$marker" > "${PG_TEST_MARKER_FILE:?}"
   [ "$PG_TEST_MODE" = foreign-last ] && printf '\n[P0] other/a.ts:1 — foreign\nVERDICT: FIX-FIRST (run marker: %s)\n' "$PG_TEST_FOREIGN"
 } > "$out"
 cp "$out" "${PG_TEST_RAW_FILE:?}"
-printf 'Acquired ChatGPT browser slot\n'
+printf 'Acquired browser slot\n'
 exit 0
 ORACLE_CROSSFEED
 chmod +x "$TDIR/bin/oracle-crossfeed"
@@ -5365,30 +5324,30 @@ run_artifact_organizer_case() { # <case-id> <marker> [NAME=VALUE ...]
 echo '# v0.32: successful organizer controls preserve independent semantics'
 MCFG1='pg-run-config-201-1700000201-21'
 run_artifact_organizer_case archive-off "$MCFG1" PRO_GATE_CHAT_ARCHIVE=0
-check 'CHAT_ARCHIVE=0 keeps exit 0 and exact rename' "$([ "$CASE_RC" -eq 0 ] && [ "$(jq -r .title "$CASE_STATE")" = "$CASE_TITLE" ] && [ "$(jq -r .archived "$CASE_STATE")" = false ]; echo $?)" "rc=$CASE_RC state=$(cat "$CASE_STATE")"
+check 'CHAT_ARCHIVE=0 keeps exit 0 and reports archive disabled' "$([ "$CASE_RC" -eq 0 ] && grep -q 'organizer source=.* rename=skipped archive=disabled ' "$TDIR/stderr"; echo $?)" "rc=$CASE_RC $(grep organizer "$TDIR/stderr")"
 check 'CHAT_ARCHIVE=0 still closes the verified local tab' "$(grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "$(cat "$TDIR/mock.log")"
 check 'artifact finalization has no accepted URL without a validated CDP capture source' "$(! grep -q -- '--accepted-url' "$TDIR/node-args-archive-off.log"; echo $?)" "$(cat "$TDIR/node-args-archive-off.log" 2>/dev/null)"
 check 'finalizer timeout keeps the organizer lock beyond both mutation windows' "$(awk '$1 + 0 >= 75 && /--finalize/ { found=1 } END { exit !found }' "$TDIR/node-args-archive-off.log"; echo $?)" "$(cat "$TDIR/node-args-archive-off.log" 2>/dev/null)"
 
 MCFG2='pg-run-config-202-1700000202-22'
 run_artifact_organizer_case rename-off "$MCFG2" PRO_GATE_CHAT_RENAME=0
-check 'CHAT_RENAME=0 still archives durable success' "$([ "$CASE_RC" -eq 0 ] && [ "$(jq -r .title "$CASE_STATE")" = null ] && [ "$(jq -r .archived "$CASE_STATE")" = true ]; echo $?)" "rc=$CASE_RC state=$(cat "$CASE_STATE")"
-check 'CHAT_RENAME=0 performs archive only, then closes' "$([ "$(jq -r '[.events[].action] | join(",")' "$CASE_STATE")" = archive ] && grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "state=$(cat "$CASE_STATE") log=$(cat "$TDIR/mock.log")"
+check 'CHAT_RENAME=0 keeps exit 0 and reports rename disabled' "$([ "$CASE_RC" -eq 0 ] && grep -q 'organizer source=.* rename=disabled archive=skipped ' "$TDIR/stderr"; echo $?)" "rc=$CASE_RC $(grep organizer "$TDIR/stderr")"
+check 'CHAT_RENAME=0 still closes the verified local tab' "$(grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "log=$(cat "$TDIR/mock.log")"
 
 MCFG3='pg-run-config-203-1700000203-23'
 run_artifact_organizer_case keep-tabs "$MCFG3" PRO_GATE_KEEP_TABS=1
-check 'KEEP_TABS=1 permits exact rename but suppresses archive' "$([ "$CASE_RC" -eq 0 ] && [ "$(jq -r .title "$CASE_STATE")" = "$CASE_TITLE" ] && [ "$(jq -r .archived "$CASE_STATE")" = false ]; echo $?)" "rc=$CASE_RC state=$(cat "$CASE_STATE")"
+check 'KEEP_TABS=1 keeps exit 0 and suppresses archive' "$([ "$CASE_RC" -eq 0 ] && grep -q 'organizer source=.* archive=disabled ' "$TDIR/stderr"; echo $?)" "rc=$CASE_RC $(grep organizer "$TDIR/stderr")"
 check 'KEEP_TABS=1 leaves the local tab open' "$(! grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "$(cat "$TDIR/mock.log")"
 check 'rename-only timeout keeps the organizer lock beyond its mutation lease' "$(awk '$1 + 0 >= 50 && /--organize/ && !/--finalize/ { found=1 } END { exit !found }' "$TDIR/node-args-keep-tabs.log"; echo $?)" "$(cat "$TDIR/node-args-keep-tabs.log" 2>/dev/null)"
 
 MCFG4='pg-run-config-204-1700000204-24'
 run_artifact_organizer_case invalid-bools "$MCFG4" PRO_GATE_CHAT_RENAME=yes PRO_GATE_CHAT_ARCHIVE=yes
-check 'invalid mutation booleans warn and disable both UI mutations' "$([ "$CASE_RC" -eq 0 ] && [ "$(jq -r '.events | length' "$CASE_STATE")" = 0 ] && grep -q 'invalid PRO_GATE_CHAT_RENAME' "$TDIR/stderr" && grep -q 'invalid PRO_GATE_CHAT_ARCHIVE' "$TDIR/stderr"; echo $?)" "rc=$CASE_RC state=$(cat "$CASE_STATE") stderr=$(grep 'invalid PRO_GATE_CHAT' "$TDIR/stderr")"
+check 'invalid mutation booleans warn and fall back to disabled' "$([ "$CASE_RC" -eq 0 ] && grep -q 'organizer source=.* rename=disabled archive=disabled ' "$TDIR/stderr" && grep -q 'invalid PRO_GATE_CHAT_RENAME' "$TDIR/stderr" && grep -q 'invalid PRO_GATE_CHAT_ARCHIVE' "$TDIR/stderr"; echo $?)" "rc=$CASE_RC state=$(cat "$CASE_STATE") stderr=$(grep 'invalid PRO_GATE_CHAT' "$TDIR/stderr")"
 check 'invalid mutation booleans still permit verified local cleanup' "$(grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "$(cat "$TDIR/mock.log")"
 
 MCFG5='pg-run-config-205-1700000205-25'
 run_artifact_organizer_case native "$MCFG5" PRO_GATE_BROWSER_MODE=native
-check 'native artifact recovery performs no CDP organization' "$([ "$CASE_RC" -eq 0 ] && [ "$(jq -r '.events | length' "$CASE_STATE")" = 0 ] && ! grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "rc=$CASE_RC state=$(cat "$CASE_STATE") log=$(cat "$TDIR/mock.log")"
+check 'native artifact recovery performs no CDP organization' "$([ "$CASE_RC" -eq 0 ] && ! grep -q 'organizer source=' "$TDIR/stderr" && ! grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "rc=$CASE_RC state=$(cat "$CASE_STATE") log=$(cat "$TDIR/mock.log")"
 
 echo '# v0.32: pending durability archives; volatile-only success stays recoverable'
 run_harvest_durability_case() { # <case-id> <marker> <block-pending:0|1>
@@ -5420,24 +5379,24 @@ printf 'not-a-directory\n' > "$TDIR/completed-block-pending"
 MPEND='pg-run-config-206-1700000206-26'
 run_harvest_durability_case pending "$MPEND" 0
 check 'pending fallback is a durable exit-0 result' "$([ "$CASE_RC" -eq 0 ] && [ -s "$CASE_HOME/pending/$MPEND" ] && grep -q "RESULT_FILE=$CASE_HOME/pending/$MPEND" "$TDIR/stdout"; echo $?)" "rc=$CASE_RC stdout=$(grep RESULT_FILE "$TDIR/stdout")"
-check 'pending fallback still archives and closes' "$([ "$(jq -r .archived "$CASE_STATE")" = true ] && grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "state=$(cat "$CASE_STATE") log=$(cat "$TDIR/mock.log")"
-check 'validated harvest forwards its exact CDP capture URL to finalization' "$(grep -q -- '--accepted-url https://chatgpt.com/c/mock-conversation' "$TDIR/node-args-pending.log"; echo $?)" "$(cat "$TDIR/node-args-pending.log" 2>/dev/null)"
+check 'pending fallback still finalizes and closes' "$(grep -q -- '--finalize' "$TDIR/node-args-pending.log" && grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "args=$(cat "$TDIR/node-args-pending.log" 2>/dev/null) log=$(cat "$TDIR/mock.log")"
+check 'validated harvest forwards its exact CDP capture URL to finalization' "$(grep -q -- '--accepted-url https://gemini.google.com/app/mockconversation' "$TDIR/node-args-pending.log"; echo $?)" "$(cat "$TDIR/node-args-pending.log" 2>/dev/null)"
 
 printf 'not-a-directory\n' > "$TDIR/completed-block-volatile"
 MVOL='pg-run-config-207-1700000207-27'
 run_harvest_durability_case volatile "$MVOL" 1
 check 'volatile-only persistence still returns exit 0 with explicit warning' "$([ "$CASE_RC" -eq 0 ] && grep -q 'no durable store writable' "$TDIR/stderr"; echo $?)" "rc=$CASE_RC stderr=$(grep 'no durable store' "$TDIR/stderr")"
-check 'volatile-only success exact-renames but never archives' "$([ "$(jq -r .title "$CASE_STATE")" = "$CASE_TITLE" ] && [ "$(jq -r .archived "$CASE_STATE")" = false ]; echo $?)" "state=$(cat "$CASE_STATE")"
+check 'volatile-only success never finalizes' "$(! grep -q -- '--finalize' "$TDIR/node-args-volatile.log"; echo $?)" "args=$(cat "$TDIR/node-args-volatile.log" 2>/dev/null)"
 check 'volatile-only success leaves the local tab open and reservation held' "$(! grep -q 'closed tab1' "$TDIR/mock.log" && [ -f "$CASE_HOME/in-progress/$MVOL" ]; echo $?)" "log=$(cat "$TDIR/mock.log") reservation=$(ls "$CASE_HOME/in-progress" 2>/dev/null)"
 
 echo '# v0.28: provenance rejection blacklists precisely (compare-and-delete memo)'
 mkdir -p "$SHOME/conversation-urls"
 MPR="pg-run-rejtest-1-1700000050-10"
-printf 'https://chatgpt.com/c/genuine-conv\n' > "$SHOME/conversation-urls/$MPR"
-PRO_GATE_HOME="$SHOME" bash -c ". '$HERE/../lib/pro-gate-lib.sh'; pg_provenance_reject '$MPR' 'https://chatgpt.com/c/foreign-conv'"
-check 'explicit-URL rejection blacklists the foreign URL' "$(grep -q "^$MPR	https://chatgpt.com/c/foreign-conv" "$SHOME/salvage-nonmatching.txt" 2>/dev/null; echo $?)" "$(cat "$SHOME/salvage-nonmatching.txt" 2>/dev/null)"
+printf 'https://gemini.google.com/app/genuine-conv\n' > "$SHOME/conversation-urls/$MPR"
+PRO_GATE_HOME="$SHOME" bash -c ". '$HERE/../lib/pro-gate-lib.sh'; pg_provenance_reject '$MPR' 'https://gemini.google.com/app/foreign-conv'"
+check 'explicit-URL rejection blacklists the foreign URL' "$(grep -q "^$MPR	https://gemini.google.com/app/foreign-conv" "$SHOME/salvage-nonmatching.txt" 2>/dev/null; echo $?)" "$(cat "$SHOME/salvage-nonmatching.txt" 2>/dev/null)"
 check 'memo naming a DIFFERENT (genuine) URL survives' "$([ -f "$SHOME/conversation-urls/$MPR" ]; echo $?)" 'memo deleted despite mismatch'
-PRO_GATE_HOME="$SHOME" bash -c ". '$HERE/../lib/pro-gate-lib.sh'; pg_provenance_reject '$MPR' 'https://chatgpt.com/c/genuine-conv'"
+PRO_GATE_HOME="$SHOME" bash -c ". '$HERE/../lib/pro-gate-lib.sh'; pg_provenance_reject '$MPR' 'https://gemini.google.com/app/genuine-conv'"
 check 'memo naming the rejected URL is removed' "$([ ! -f "$SHOME/conversation-urls/$MPR" ]; echo $?)" 'memo survived its own rejection'
 
 
@@ -5559,7 +5518,7 @@ check 'absent reservation without ledger row still exits 6' "$([ "$RC" -eq 6 ]; 
 fi # in_shard 2
 
 if in_shard 3; then
-echo '# v0.28: early URL capture + change manifest on a fresh run'
+echo '# v0.28: URL capture + change manifest on an in-progress fresh run'
 cat > "$TDIR/bin/oracle-early" <<EARLY
 #!/usr/bin/env bash
 M="\$(printf '%s\n' "\$@" | grep -oE 'pg-run-[A-Za-z0-9.-]+' | head -1)"
@@ -5574,22 +5533,21 @@ printf '{"title":null,"archived":false,"events":[]}\n' > "$EARLY_STATE"
 start_mock "$TDIR/tab.txt" "$EARLY_STATE"
 rm -rf "$TDIR/home/conversation-urls"; mkdir -p "$TDIR/home/in-progress"
 env PRO_GATE_HOME="$TDIR/home" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 \
-  PRO_GATE_RAMP=0 PRO_GATE_MAX_RETRIES=0 PRO_GATE_EARLY_PROBE_SECS=1 \
+  PRO_GATE_RAMP=0 PRO_GATE_MAX_RETRIES=0 \
   PRO_GATE_STALL_SECS=5 PRO_GATE_NOTHINK_SECS=30 \
   PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-early" NODE_OPTIONS= \
   bash "$ENGINE" --pr 120 --repo "$TDIR" --diff "$TDIR/small.diff" --out "$TDIR/o-early.md" --timeout 5s \
   >"$TDIR/stdout" 2>"$TDIR/stderr"
 RC=$?
 check 'early-capture run preserves as in-progress (exit 9)' "$([ "$RC" -eq 9 ]; echo $?)" "rc=$RC $(tail -3 "$TDIR/stderr")"
-check 'conversation URL memo written DURING generation' "$(ls "$TDIR/home/conversation-urls/" 2>/dev/null | grep -q 'pg-run-'; echo $?)" "$(ls "$TDIR/home/conversation-urls/" 2>/dev/null)"
+check 'conversation URL memo written for the in-progress run' "$(ls "$TDIR/home/conversation-urls/" 2>/dev/null | grep -q 'pg-run-'; echo $?)" "$(ls "$TDIR/home/conversation-urls/" 2>/dev/null)"
 EARLY_MARKER="$(ls "$TDIR/home/in-progress/" 2>/dev/null | grep -m1 -E 'pg-run-.*-120-')"
-check 'early organizer applies the marker memo title exactly' "$([ -n "$EARLY_MARKER" ] && [ "$(jq -r .title "$EARLY_STATE")" = "$(cat "$TDIR/home/conversation-titles/$EARLY_MARKER" 2>/dev/null)" ]; echo $?)" "state=$(cat "$EARLY_STATE") memo=$(cat "$TDIR/home/conversation-titles/$EARLY_MARKER" 2>/dev/null)"
-check 'early organizer leaves in-progress conversation unarchived' "$([ "$(jq -r .archived "$EARLY_STATE")" = false ] && ! grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "state=$(cat "$EARLY_STATE") log=$(cat "$TDIR/mock.log")"
-check 'early organizer diagnostic is persisted in the run log' "$(grep -Rqs '^\[oracle-review\] organizer source=' "$TDIR/home/logs"; echo $?)" "$(find "$TDIR/home/logs" -maxdepth 1 -type f -print 2>/dev/null)"
+check 'in-progress run leaves its conversation tab open' "$(! grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "state=$(cat "$EARLY_STATE") log=$(cat "$TDIR/mock.log")"
+check 'organizer diagnostic is persisted in the run log' "$(grep -Rqs '^\[oracle-review\] organizer source=' "$TDIR/home/logs"; echo $?)" "$(find "$TDIR/home/logs" -maxdepth 1 -type f -print 2>/dev/null)"
 check 'change manifest written beside the reservation' "$([ -n "$EARLY_MARKER" ] && [ -s "$TDIR/home/manifests/$EARLY_MARKER" ]; echo $?)" "manifests: $(ls "$TDIR/home/manifests" 2>/dev/null)"
 check 'nonce expectation flag recorded' "$([ -n "$EARLY_MARKER" ] && [ -f "$TDIR/home/manifests/$EARLY_MARKER.nonce" ]; echo $?)" "manifests: $(ls "$TDIR/home/manifests" 2>/dev/null)"
 
-echo '# v0.32: a failed owned run stays named, unarchived, and locally untouched'
+echo '# v0.32: a failed owned run stays locally untouched'
 cat > "$TDIR/bin/oracle-early-failed" <<'EARLY_FAIL'
 #!/usr/bin/env bash
 [ "${1:-}" = session ] && exit 1
@@ -5601,14 +5559,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 printf 'still thinking, run marker: %s\n' "$marker" > "${PG_TEST_TAB_FILE:?}"
-printf 'Acquired ChatGPT browser slot\n' >&2
-# Wait until the early organizer has positively owned and named the chat, then model a browser-
-# local loss that final salvage can prove absent. Removing the remembered URL is intentional:
-# without that decisive loss signal the engine correctly preserves as in-progress (exit 9).
-for _ in $(seq 1 60); do
-  grep -q '"title":"pro-gate review:' "${PG_TEST_STATE_FILE:?}" 2>/dev/null && break
-  sleep 0.1
-done
+printf 'Acquired browser slot\n' >&2
+# Model a browser-local loss that final salvage can prove absent. Removing the remembered URL is
+# intentional: without that decisive loss signal the engine correctly preserves as in-progress
+# (exit 9).
 rm -f "${PRO_GATE_HOME:?}/conversation-urls/$marker"
 printf '__NO_TABS__' > "$PG_TEST_TAB_FILE"
 exit 1
@@ -5622,7 +5576,7 @@ printf 'no marker yet\n' > "$TDIR/tab.txt"
 start_mock "$TDIR/tab.txt" "$FAIL_STATE"
 env PRO_GATE_HOME="$FAIL_HOME" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
   PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 PRO_GATE_MAX_RETRIES=0 \
-  PRO_GATE_EARLY_PROBE_SECS=1 PRO_GATE_REATTACH_TIMEOUT=1 PRO_GATE_SALVAGE_SECS=2 \
+  PRO_GATE_REATTACH_TIMEOUT=1 PRO_GATE_SALVAGE_SECS=2 \
   PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-early-failed" PG_TEST_TAB_FILE="$TDIR/tab.txt" \
   PG_TEST_STATE_FILE="$FAIL_STATE" NODE_OPTIONS= \
   bash "$ENGINE" --pr 121 --repo "$TDIR" --diff "$TDIR/small.diff" \
@@ -5630,8 +5584,7 @@ env PRO_GATE_HOME="$FAIL_HOME" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0
 RC=$?
 FAIL_MARKER="$(jq -r .marker "$TDIR/o-organizer-failed.md.status" 2>/dev/null)"
 check 'owned failed run exits 6 after decisive loss' "$([ "$RC" -eq 6 ]; echo $?)" "rc=$RC stderr=$(tail -3 "$TDIR/stderr")"
-check 'owned failed run keeps its exact early title' "$([ -n "$FAIL_MARKER" ] && [ "$(jq -r .title "$FAIL_STATE")" = "$(cat "$FAIL_HOME/conversation-titles/$FAIL_MARKER" 2>/dev/null)" ]; echo $?)" "state=$(cat "$FAIL_STATE") marker=$FAIL_MARKER"
-check 'owned failed run is never archived or locally closed' "$([ "$(jq -r .archived "$FAIL_STATE")" = false ] && [ "$(jq -r '[.events[].action] | join(",")' "$FAIL_STATE")" = rename ] && ! grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "state=$(cat "$FAIL_STATE") log=$(cat "$TDIR/mock.log")"
+check 'owned failed run is never finalized or locally closed' "$([ -n "$FAIL_MARKER" ] && ! grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "state=$(cat "$FAIL_STATE") log=$(cat "$TDIR/mock.log")"
 
 echo '# v0.28: direct capture with an echoed nonce is stripped before output'
 cat > "$TDIR/bin/oracle-nonce" <<'NONCE'
@@ -5662,39 +5615,6 @@ check 'direct nonce capture exits 0' "$([ "$RC" -eq 0 ]; echo $?)" "rc=$RC $(tai
 check 'direct capture nonce stripped' "$(grep -q 'run marker' "$TDIR/o-directnonce.md"; [ $? -ne 0 ]; echo $?)" "$(tail -1 "$TDIR/o-directnonce.md" 2>/dev/null)"
 check 'direct capture finalization never invents accepted URL authority' "$(! grep -q -- '--accepted-url' "$TDIR/node-args-directnonce.log"; echo $?)" "$(cat "$TDIR/node-args-directnonce.log")"
 
-echo '# v0.32: a delayed early organizer cannot wake after terminal archive/close'
-cat > "$TDIR/bin/oracle-organizer-race" <<'RACE'
-#!/usr/bin/env bash
-out=""; marker=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -p) marker="$(printf '%s' "$2" | grep -oE 'pg-run-[A-Za-z0-9.-]+' | head -1)"; shift 2;;
-    --write-output) out="$2"; shift 2;;
-    *) shift;;
-  esac
-done
-printf '[P1] a.sh:1 - finding\n  Why: test\nP2: none\nP3: none\nVERDICT: SHIP - fixture. (run marker: %s)\n' "$marker" > "$out"
-{ printf 'run marker: %s\n' "$marker"; cat "$out"; } > "${PG_TEST_TAB_FILE:?}"
-RACE
-chmod +x "$TDIR/bin/oracle-organizer-race"
-RACE_HOME="$TDIR/home-organizer-race"
-RACE_STATE="$TDIR/state-organizer-race.json"
-mkdir -p "$RACE_HOME"
-printf '{"title":null,"archived":false,"events":[]}\n' > "$RACE_STATE"
-printf 'no marker yet\n' > "$TDIR/tab.txt"
-start_mock "$TDIR/tab.txt" "$RACE_STATE"
-RACE_START="$(date +%s)"
-env PRO_GATE_HOME="$RACE_HOME" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
-  PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 PRO_GATE_MAX_RETRIES=0 \
-  PRO_GATE_EARLY_PROBE_SECS=15 PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-organizer-race" \
-  PG_TEST_TAB_FILE="$TDIR/tab.txt" NODE_OPTIONS= \
-  bash "$ENGINE" --pr 132 --repo "$TDIR" --diff "$TDIR/small.diff" \
-  --out "$TDIR/o-organizer-race.md" --timeout 5s >"$TDIR/stdout" 2>"$TDIR/stderr"
-RC=$?
-RACE_ELAPSED=$(( $(date +%s) - RACE_START ))
-check 'terminal success beats the delayed organizer timer' "$([ "$RC" -eq 0 ] && [ "$RACE_ELAPSED" -lt 15 ] && grep -q 'closed tab1' "$TDIR/mock.log"; echo $?)" "rc=$RC elapsed=$RACE_ELAPSED log=$(cat "$TDIR/mock.log")"
-sleep 6
-check 'revoked early organizer performs no post-finalization render or mutation' "$([ "$(jq -r '[.events[].action] | join(",")' "$RACE_STATE")" = 'rename,archive' ] && ! grep -q '^opened scratch' "$TDIR/mock.log"; echo $?)" "state=$(cat "$RACE_STATE") log=$(cat "$TDIR/mock.log")"
 
 # A helper that already passed lease validation owns the marker lock until its browser work ends.
 # Terminal paths that elect no mutation must still join it: otherwise the helper survives the
@@ -5743,7 +5663,7 @@ run_join_only_case() { # <id> [NAME=VALUE ...]
   start_mock "$TDIR/tab.txt"
   env PRO_GATE_HOME="$JOIN_HOME" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
     PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 PRO_GATE_MAX_RETRIES=0 PRO_GATE_KEEP_TABS=1 \
-    PRO_GATE_EARLY_PROBE_SECS=0 PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-organizer-join" \
+    PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-organizer-join" \
     PG_TEST_JOIN_LOCKED="$JOIN_LOCKED" PG_TEST_JOIN_RELEASED="$JOIN_RELEASED" \
     NODE_OPTIONS= "$@" bash "$ENGINE" --pr 133 --repo "$TDIR" \
       --diff "$TDIR/small.diff" --out "$JOIN_OUT" --timeout 5s \
@@ -5774,7 +5694,7 @@ printf "%s\n" "You're making requests too quickly. Temporarily limited access to
 start_mock "$TDIR/tab.txt"
 env PRO_GATE_HOME="$THROTTLE_HOME" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
   PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=1 PRO_GATE_RAMP_STREAK=5 PRO_GATE_MAX_CONCURRENCY=3 \
-  PRO_GATE_MAX_RETRIES=0 PRO_GATE_EARLY_PROBE_SECS=0 PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-nonce" \
+  PRO_GATE_MAX_RETRIES=0 PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-nonce" \
   NODE_OPTIONS= bash "$ENGINE" --pr 134 --repo "$TDIR" --diff "$TDIR/small.diff" \
     --out "$TDIR/o-organizer-throttle.md" --timeout 5s >"$TDIR/stdout" 2>"$TDIR/stderr"
 RC=$?
@@ -5968,16 +5888,16 @@ check 'harvest row round_key keeps the scoped key' \
 
 echo '# v0.30 (#50 item 4): conversation-urls memos older than 14d are swept, fresh ones stay'
 SWHOME="$TDIR/home-sweep"; mkdir -p "$SWHOME/conversation-urls"
-printf 'https://chatgpt.com/c/old' > "$SWHOME/conversation-urls/pg-run-old-1600000000-1"
-printf 'https://chatgpt.com/c/new' > "$SWHOME/conversation-urls/pg-run-new-1700000000-1"
+printf 'https://gemini.google.com/app/old' > "$SWHOME/conversation-urls/pg-run-old-1600000000-1"
+printf 'https://gemini.google.com/app/new' > "$SWHOME/conversation-urls/pg-run-new-1700000000-1"
 touch -d '20 days ago' "$SWHOME/conversation-urls/pg-run-old-1600000000-1" 2>/dev/null \
   || touch -t "$(date -v-20d +%Y%m%d%H%M 2>/dev/null || echo 202601010000)" "$SWHOME/conversation-urls/pg-run-old-1600000000-1"
 # #170: cross-bind sidecars ride the same 14-day clock. Only proven ownership clears one now,
 # so without this sweep an abandoned marker's conviction would sit in PRO_GATE_HOME forever —
 # and it stands in for the URL memo the conviction deleted, so the two must expire together.
 mkdir -p "$SWHOME/crossbound"
-printf '2026-01-01T00:00:00.000Z\thttps://chatgpt.com/c/old\tpg-run-someone-else\n' > "$SWHOME/crossbound/pg-run-old-1600000000-1"
-printf '2026-01-01T00:00:00.000Z\thttps://chatgpt.com/c/new\tpg-run-someone-else\n' > "$SWHOME/crossbound/pg-run-new-1700000000-1"
+printf '2026-01-01T00:00:00.000Z\thttps://gemini.google.com/app/old\tpg-run-someone-else\n' > "$SWHOME/crossbound/pg-run-old-1600000000-1"
+printf '2026-01-01T00:00:00.000Z\thttps://gemini.google.com/app/new\tpg-run-someone-else\n' > "$SWHOME/crossbound/pg-run-new-1700000000-1"
 touch -d '20 days ago' "$SWHOME/crossbound/pg-run-old-1600000000-1" 2>/dev/null \
   || touch -t "$(date -v-20d +%Y%m%d%H%M 2>/dev/null || echo 202601010000)" "$SWHOME/crossbound/pg-run-old-1600000000-1"
 # gate r2 follow-up P2: a 14-day-old memo whose reservation is STILL RETAINED (superseded,
@@ -5988,7 +5908,7 @@ mkdir -p "$SWHOME/in-progress"
 SWEEP_RETAINED_MARKER='pg-run-old-retained-1600000000-2'
 printf 'acme-widgets-424\t%s\t1600000000\t0\t1\tGPT-X\t5\tsuperseded\n' "$TDIR/retained-audit.md" \
   > "$SWHOME/in-progress/$SWEEP_RETAINED_MARKER"
-printf 'https://chatgpt.com/c/old-retained' > "$SWHOME/conversation-urls/$SWEEP_RETAINED_MARKER"
+printf 'https://gemini.google.com/app/old-retained' > "$SWHOME/conversation-urls/$SWEEP_RETAINED_MARKER"
 touch -d '20 days ago' "$SWHOME/conversation-urls/$SWEEP_RETAINED_MARKER" 2>/dev/null \
   || touch -t "$(date -v-20d +%Y%m%d%H%M 2>/dev/null || echo 202601010000)" "$SWHOME/conversation-urls/$SWEEP_RETAINED_MARKER"
 printf 'foreign idle tab\n' > "$TDIR/tab.txt"
@@ -6037,7 +5957,7 @@ check 'no NOTE when nothing was configured' \
 echo '# v0.30 (#35): --status surfaces a FREE harvest for a failed run with a remembered URL'
 STHOME="$TDIR/home-stfail"; mkdir -p "$STHOME/conversation-urls"
 MFAIL="pg-run-acme-widgets-777-1700000000-88"
-printf 'https://chatgpt.com/c/abc123' > "$STHOME/conversation-urls/$MFAIL"
+printf 'https://gemini.google.com/app/abc123' > "$STHOME/conversation-urls/$MFAIL"
 printf '%s\n' \
   "{\"ts\":\"2026-08-03T00:00:00+0000\",\"pr\":\"777\",\"repo\":\"\",\"exit\":6,\"outcome\":\"failed\",\"secs\":100,\"attempts\":1,\"conc\":1,\"ceiling\":1,\"live\":0,\"salvaged\":0,\"diff_lines\":10,\"out\":\"/tmp/o777.md\",\"model\":\"m\",\"marker\":\"$MFAIL\",\"round_key\":\"acme-widgets-777\",\"sha256\":\"\"}" \
   > "$STHOME/ledger.jsonl"
@@ -8095,7 +8015,7 @@ fresh_effect() {
   local target="${3:-77}"
   env PATH="$TDIR/fresh-bin:$PATH" PRO_GATE_HOME="$FRESH_HOME" PRO_GATE_RUN_LOGS=0 PRO_GATE_GH_BIN="$TDIR/evidence-gh" PRO_GATE_REVIEW_PR_EVIDENCE="$TDIR/fresh-endpoint.patch.pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$TDIR/fresh-endpoint.patch" \
     ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 PRO_GATE_ORACLE_BIN="$TDIR/fresh-bin/oracle" \
-    PG_TEST_FRESH_HOME="$FRESH_HOME" PG_TEST_FRESH_ORACLE="$TDIR/fresh-oracle.calls" PRO_GATE_EARLY_PROBE_SECS=0 \
+    PG_TEST_FRESH_HOME="$FRESH_HOME" PG_TEST_FRESH_ORACLE="$TDIR/fresh-oracle.calls" \
     bash "$ENGINE" --review-decision --review-decision-effect "$1" --repo "$FRESH_REPO" --pr "$target" --diff "$TDIR/fresh-effect.patch" --input bundle --out "$2" --timeout 5s \
     >"$TDIR/fresh.stdout" 2>"$TDIR/fresh.stderr"
   FRESH_RC=$?
@@ -8206,7 +8126,7 @@ undelivered_effect() { # decision-file out [VAR=value ...]
     PRO_GATE_REVIEW_PR_EVIDENCE="$TDIR/fresh-endpoint.patch.pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$TDIR/fresh-endpoint.patch" \
     ORACLE_HOME_DIR="$UNDELIVERED_ORACLE_HOME" ORACLE_BROWSER_PORT="$PORT" \
     PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 PRO_GATE_RECONCILE_INTERVAL=3600 \
-    PRO_GATE_MAX_RETRIES=0 PRO_GATE_RETRY_BACKOFF=0 PRO_GATE_REATTACH_TIMEOUT=1 PRO_GATE_SALVAGE_SECS=2 PRO_GATE_EARLY_PROBE_SECS=0 \
+    PRO_GATE_MAX_RETRIES=0 PRO_GATE_RETRY_BACKOFF=0 PRO_GATE_REATTACH_TIMEOUT=1 PRO_GATE_SALVAGE_SECS=2 \
     PRO_GATE_ORACLE_BIN="$TDIR/fresh-bin/oracle-undelivered" PG_TEST_UNDELIVERED_DELEGATE="$TDIR/bin/oracle-commit-timeout" \
     PG_TEST_ATTEMPTS_FILE="$TDIR/undelivered-attempts" PG_TEST_COMMIT_MODE=pre-submit NODE_OPTIONS= "$@" \
     bash "$ENGINE" --review-decision --review-decision-effect "$decision" --repo "$FRESH_REPO" --pr 77 \
@@ -8263,25 +8183,30 @@ check '#204: the dispatch recheck honours the same override, and the third no-se
   "$([ "$UNDELIVERED_RC" -eq 6 ] && [ "$(undelivered_attempts)" = 3 ] \
      && jq -e '.consecutive==3' <<<"$(PRO_GATE_HOME="$FRESH_HOME" pg_delivery_condition_read "$UNDELIVERED_M3" 2>/dev/null)" >/dev/null 2>&1; echo $?)" \
   "rc=$UNDELIVERED_RC attempts=$(undelivered_attempts) marker=$UNDELIVERED_M3 stderr=$(tail -6 "$TDIR/undelivered.stderr")"
-# A Cloudflare challenge refunds through the same disposition, but it is an account cooldown, not a
-# failed delivery: its explicit not-applicable snapshot breaks the failed-delivery chain.
-cat > "$TDIR/fresh-bin/oracle-cf-typed" <<'CF_TYPED_ORACLE'
+# A Gemini usage limit hit before the prompt was sent refunds through the same disposition, but it is
+# an account cooldown, not a failed delivery: its explicit not-applicable snapshot breaks the
+# failed-delivery chain. (Until #1490 the ChatGPT Cloudflare challenge was this path.)
+cat > "$TDIR/fresh-bin/oracle-limit-typed" <<'LIMIT_TYPED_ORACLE'
 #!/usr/bin/env bash
-echo 'Cloudflare anti-bot page detected'
-exit 1
-CF_TYPED_ORACLE
-chmod +x "$TDIR/fresh-bin/oracle-cf-typed"
-UNDELIVERED_CFQ="$(undelivered_query PRO_GATE_FORCE_ROUND=1)"; printf '%s\n' "$UNDELIVERED_CFQ" > "$TDIR/undelivered-cf-q.json"
-undelivered_effect "$TDIR/undelivered-cf-q.json" "$TDIR/undelivered-cf.md" PRO_GATE_FORCE_ROUND=1 PG_TEST_UNDELIVERED_DELEGATE="$TDIR/fresh-bin/oracle-cf-typed"
-UNDELIVERED_MCF="$(jq -r .marker "$TDIR/undelivered-cf.md.status" 2>/dev/null)"
-check '#204: a Cloudflare refund records not-applicable delivery in its disposition, with no sidecar' \
-  "$([ "$UNDELIVERED_RC" -eq 6 ] && [ -n "$UNDELIVERED_MCF" ] && [ "$UNDELIVERED_MCF" != "$UNDELIVERED_M3" ] \
-     && jq -e '.terminal_kind=="not-submitted" and .record_version==2 and .delivery=={state:"not-applicable"}' "$FRESH_HOME/attempt-dispositions/$UNDELIVERED_MCF" >/dev/null 2>&1 \
-     && [ ! -e "$FRESH_HOME/delivery-conditions/$UNDELIVERED_MCF" ]; echo $?)" \
-  "rc=$UNDELIVERED_RC marker=$UNDELIVERED_MCF records=$(ls "$FRESH_HOME/delivery-conditions" 2>/dev/null | tr '\n' ' ') stderr=$(tail -4 "$TDIR/undelivered.stderr")"
-UNDELIVERED_AFTER_CF="$(undelivered_query)"
-check '#204: after a Cloudflare refund the next query counts no failed delivery (it stops for the cooldown instead)' \
-  "$(jq -e '.reason=="account-cooldown-active" and .facts.delivery=={failed_unchanged:0,override:false,state:"known"}' <<<"$UNDELIVERED_AFTER_CF" >/dev/null 2>&1; echo $?)" "$UNDELIVERED_AFTER_CF"
+# A provably unsent attempt, then what gemini-cdp does on a usage limit: record the account
+# cooldown and exit 5.
+"${PG_TEST_LIMIT_DELEGATE:?}" "$@"
+: > "${PRO_GATE_HOME:?}/throttle.cooldown"
+exit 5
+LIMIT_TYPED_ORACLE
+chmod +x "$TDIR/fresh-bin/oracle-limit-typed"
+UNDELIVERED_LQ="$(undelivered_query PRO_GATE_FORCE_ROUND=1)"; printf '%s\n' "$UNDELIVERED_LQ" > "$TDIR/undelivered-limit-q.json"
+undelivered_effect "$TDIR/undelivered-limit-q.json" "$TDIR/undelivered-limit.md" PRO_GATE_FORCE_ROUND=1 \
+  PG_TEST_UNDELIVERED_DELEGATE="$TDIR/fresh-bin/oracle-limit-typed" PG_TEST_LIMIT_DELEGATE="$TDIR/bin/oracle-commit-timeout"
+UNDELIVERED_MLIM="$(jq -r .marker "$TDIR/undelivered-limit.md.status" 2>/dev/null)"
+check '#204: a pre-submit usage-limit refund records not-applicable delivery in its disposition, with no sidecar' \
+  "$([ "$UNDELIVERED_RC" -eq 8 ] && [ -n "$UNDELIVERED_MLIM" ] && [ "$UNDELIVERED_MLIM" != "$UNDELIVERED_M3" ] \
+     && jq -e '.terminal_kind=="not-submitted" and .record_version==2 and .delivery=={state:"not-applicable"}' "$FRESH_HOME/attempt-dispositions/$UNDELIVERED_MLIM" >/dev/null 2>&1 \
+     && [ ! -e "$FRESH_HOME/delivery-conditions/$UNDELIVERED_MLIM" ]; echo $?)" \
+  "rc=$UNDELIVERED_RC marker=$UNDELIVERED_MLIM disp=$(cat "$FRESH_HOME/attempt-dispositions/$UNDELIVERED_MLIM" 2>/dev/null) stderr=$(tail -4 "$TDIR/undelivered.stderr")"
+UNDELIVERED_AFTER_LIMIT="$(undelivered_query)"
+check '#204: after a usage-limit refund the next query counts no failed delivery (it stops for the cooldown instead)' \
+  "$(jq -e '.reason=="account-cooldown-active" and .facts.delivery=={failed_unchanged:0,override:false,state:"known"}' <<<"$UNDELIVERED_AFTER_LIMIT" >/dev/null 2>&1; echo $?)" "$UNDELIVERED_AFTER_LIMIT"
 rm -f "$FRESH_HOME/throttle.cooldown"
 # #204 gate r2: Oracle upgraded while a failing attempt is still running. The no-send belongs to the
 # build that attempted Send, so the first failure of the replacement build is the first in a row.

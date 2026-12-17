@@ -23,6 +23,20 @@ for c in "$SELF/lib.sh" "$SELF/../lib/pro-gate-lib.sh" "${PRO_GATE_HOME:-$HOME/.
   [ -f "$c" ] && { . "$c"; break; }
 done
 type pg_os >/dev/null 2>&1 || { echo "ERROR: pro-gate lib not found (lib.sh)" >&2; exit 10; }
+# #1490: note whether PRO_GATE_PROVIDER came from the daemon's own environment (a service
+# Environment= line) before .env is loaded, so the retired-provider park below re-reads only what
+# .env supplied and never drops a value only a restart can change. A self-reload (maybe_self_reload,
+# including a 0.67 daemon reloading into this one on upgrade) execs in place with every .env line
+# already exported, so a value equal to what .env supplies right now is .env's, not the service's:
+# otherwise deleting the line would never un-park the daemon until a manual restart.
+PG_PROVIDER_FROM_PROCESS="${PRO_GATE_PROVIDER+set}" PG_PROVIDER_PROCESS_VALUE="${PRO_GATE_PROVIDER-}"
+if [ "$PG_PROVIDER_FROM_PROCESS" = set ] && [ -f "$PRO_GATE_HOME/.env" ]; then
+  PG_PROVIDER_ENV_FILE="$(unset PRO_GATE_PROVIDER; set -a; . "$PRO_GATE_HOME/.env" >/dev/null 2>&1; [ -n "${PRO_GATE_PROVIDER+x}" ] && printf 'set:%s' "$PRO_GATE_PROVIDER")" || true
+  if [ "$PG_PROVIDER_ENV_FILE" = "set:$PG_PROVIDER_PROCESS_VALUE" ]; then
+    unset PRO_GATE_PROVIDER; PG_PROVIDER_FROM_PROCESS="" PG_PROVIDER_PROCESS_VALUE=""
+  fi
+  unset PG_PROVIDER_ENV_FILE
+fi
 pg_augment_path; pg_load_env
 OS="$(pg_os)"; MODE="$(pg_browser_mode)"
 
@@ -583,9 +597,35 @@ if [ -z "$OWNERS" ] && [ "${PRO_GATE_DAEMON_LIB_ONLY:-0}" != 1 ]; then
   log "PRO_REVIEW_OWNERS now set to '$OWNERS' — continuing."
 fi
 
+# #1490: the ChatGPT provider is retired. A box still configured for it parks here instead of
+# exiting (systemd would only restart it into the same refusal), and resumes once .env says gemini
+# or drops the line. pg_load_env lets the process environment win over .env, so each re-read first
+# puts back the value the daemon started with (unset unless its service set one); otherwise a
+# deleted .env line would never be noticed, or a service-set value would be silently dropped.
+if [ "${PRO_GATE_DAEMON_LIB_ONLY:-0}" != 1 ] && ! pg_require_gemini_provider 2>/dev/null; then
+  if [ "$PG_PROVIDER_FROM_PROCESS" = set ]; then
+    PG_PROVIDER_FIX="Remove it (or set it to gemini) in the daemon's service environment and in any PRO_GATE_PROVIDER line left in $ROOT/.env, then restart the daemon: a value carried over from .env across a reload clears only on a restart"
+  else
+    PG_PROVIDER_FIX="Remove the line from $ROOT/.env or set it to gemini"
+  fi
+  log "FATAL: PRO_GATE_PROVIDER=${PRO_GATE_PROVIDER-} is no longer supported: the ChatGPT provider and @steipete/oracle were retired in pro-gate 0.68.0 (#1490). $PG_PROVIDER_FIX. Also sign the review Chrome profile into Google (login-view.sh). Idling."
+  PG_PROVIDER_RECHECK="$(pg_int_or "${PRO_GATE_PROVIDER_RECHECK_SECS:-600}" 600)"
+  while true; do
+    maybe_self_reload; sleep "$PG_PROVIDER_RECHECK"
+    if [ "$PG_PROVIDER_FROM_PROCESS" = set ]; then
+      PRO_GATE_PROVIDER="$PG_PROVIDER_PROCESS_VALUE"
+    else
+      unset PRO_GATE_PROVIDER
+    fi
+    pg_load_env
+    pg_require_gemini_provider 2>/dev/null && break
+  done
+  log "PRO_GATE_PROVIDER accepted (gemini) — continuing."
+fi
+
 # --- guardrails (universal + best-effort) -----------------------------------
 session_up(){
-  [ "$MODE" = remote-chrome ] || return 0   # native (macOS): oracle drives Chrome; errors per-run if not signed in
+  [ "$MODE" = remote-chrome ] || return 0   # native: an explicit override with no CDP browser to check
   pg_cdp_heal || return 1   # v0.19: reachable-or-one-self-heal-attempt (PRO_GATE_SELF_HEAL=0 disables)
   # v0.19.1 (pro-gate self-review P1): a just-healed Chrome must AGE past the engine's
   # min-uptime gate before the daemon dispatches — otherwise process_pr launches into a

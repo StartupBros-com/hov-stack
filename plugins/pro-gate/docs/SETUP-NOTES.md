@@ -7,6 +7,8 @@ metadata:
   originSessionId: d4eee309-7475-4a68-b52d-723f0ba767f0
 ---
 
+> **Historical.** This note documents the retired ChatGPT/Oracle setup (retired in pro-gate 0.68.0, #1490). Reviews now run on Gemini through `bin/gemini-cdp.mjs`; the durable Chrome (`oracle-chrome.service`) is shared. Current setup is in `README.md`.
+
 Will automates ChatGPT **Pro** PR reviews via `@steipete/oracle` (CLI+MCP that drives a logged-in Chrome ChatGPT session; the Pro reasoning tier is web-UI-only, no API). Built 2026-06-29 as the "pro-gate" final-tier reviewer after CE + Cloud review. Plan: `~/.claude/plans/swirling-jumping-tarjan.md`. See [[codex-delegation-setup]] (the codex fixer leg).
 
 **PROVEN working path (WSL2, NAT networking):** own the Chrome, oracle attaches via `--remote-chrome`.

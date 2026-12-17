@@ -1,6 +1,11 @@
 #!/usr/bin/env node
-// Last-resort review salvage: read the finished Pro review
-// straight off the ChatGPT conversation tab's DOM via CDP.
+// Last-resort review salvage: read the finished review straight off the Gemini conversation
+// tab's DOM via CDP.
+//
+// #1490: pro-gate is Gemini-only. The notes below are this file's history and still name the
+// retired ChatGPT provider and the Oracle CLI it ran on; the mechanisms they describe (throttle
+// awareness, render budgets, URL memory, ownership-checked close) apply to Gemini unchanged.
+// A conversation memo left by a ChatGPT-era run is ignored and left in place, never revoked.
 //
 // Why this exists: oracle (historically <=0.15.x) could fail to DETECT the thinking state
 // after a ChatGPT UI change even though the submission landed. The engine's
@@ -95,11 +100,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
-  buildArchiveConversationExpression,
-  buildCancelOrganizerMutationExpression,
-  buildRenameConversationExpression,
   buildThrottleModalExpression,
-  ORGANIZER_MUTATION_LEASE_MS,
   THROTTLE_RE,
   readReviewText,
   renderedReviewKey,
@@ -146,9 +147,8 @@ if (mode !== 'organize' && (finalize || archive || !rename || resultFile || acce
 if (archive && !finalize) usage();
 if (finalize !== !!resultFile || (acceptedUrl && !finalize)) usage();
 const isGeminiConversationUrl = (url) => /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/app\/[A-Za-z0-9_-]+(?:[?#].*)?$/.test(url || '');
-const isCandidateConversationTabUrl = (url) =>
-  /chatgpt\.com\/c\//.test(url || '') || isGeminiConversationUrl(url);
-if (acceptedUrl && !/^https:\/\/chatgpt\.com\/c\//.test(acceptedUrl) && !isGeminiConversationUrl(acceptedUrl)) usage();
+const isCandidateConversationTabUrl = (url) => isGeminiConversationUrl(url);
+if (acceptedUrl && !isGeminiConversationUrl(acceptedUrl)) usage();
 const probe = mode === 'probe';
 const close = mode === 'close';
 const sweepRoot = mode === 'sweep-root';
@@ -215,7 +215,6 @@ const THROTTLE_SEEN_MAX = Number(process.env.PRO_GATE_THROTTLE_SEEN_MAX) || 512;
 // engine's only handle on a conversation whose tab is gone, so it is written on every positive
 // match (probe included) and read before we ever conclude "not found".
 const URL_MEMO_DIR = path.join(PG_HOME, 'conversation-urls');
-const TITLE_MEMO_DIR = path.join(PG_HOME, 'conversation-titles');
 const COMPLETED_DIR = envPath('PRO_GATE_COMPLETED_DIR', PG_HOME, 'completed');
 const PENDING_DIR = path.join(PG_HOME, 'pending');
 // #206 gate r8 P2 finding B: a marker's reservation record (the shell lib's pg_reservation_dir,
@@ -257,20 +256,19 @@ const foldedIncludes = (text, wanted) => asciiFold(text).includes(asciiFold(want
 // Marker identity. Null/empty on either side is NOT a match: an absent echo is "unproven", never
 // "ours" (organizerOwnership and finalizerOwnership both depend on that distinction).
 const sameMarker = (a, b) => !!a && !!b && asciiFold(a) === asciiFold(b);
-// v0.42 (#109): the shape a remembered conversation URL must have. A synthetic placeholder such as
-// https://chatgpt.com/c/WEB:<uuid> passed the old prefix-only check, was remembered as
-// authoritative, and rendered a page with no marker on every later pass — an inconclusive result
-// the engine deliberately never counts as a miss — so its run held a ChatGPT slot for days. The
-// boundary enforced here: the segment after /c/ is one path segment of letters, digits, and
-// dashes, optionally followed by a query or fragment. Every real id observed on the operator's box
-// (36-char hex-and-dash, 196 of 196) passes; the placeholder's colon fails, including one whose
-// body after the prefix is a well-formed UUID, because the whole segment is anchored. This is a
-// shape gate like MARKER_SAFE_RE, not proof the conversation exists; a stricter hex-and-dash
-// shape is deferred until test fixtures stop using named ids such as mock-conversation.
-const CONVERSATION_URL_RE = /^(?:https:\/\/chatgpt\.com\/c\/[A-Za-z0-9-]+|https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/app\/[A-Za-z0-9_-]+)(?:[?#].*)?$/;
+// v0.42 (#109): the shape a remembered conversation URL must have: one path segment of letters,
+// digits, dashes and underscores after /app/, optionally followed by a query or fragment. A
+// synthetic placeholder (the ChatGPT-era WEB:<uuid> class) fails on its colon, because the whole
+// segment is anchored. This is a shape gate like MARKER_SAFE_RE, not proof the conversation
+// exists. Gemini only since #1490.
+const CONVERSATION_URL_RE = /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/app\/[A-Za-z0-9_-]+(?:[?#].*)?$/;
+// #1490: memos written by ChatGPT-era runs name conversations this salvage can no longer render.
+// They are legacy state: recall ignores them and leaves their bytes in place (never revoked,
+// blacklisted or treated as a placeholder). The engine's 14-day memo sweep retires them on its
+// usual terms, which keep a memo while its run still has an in-progress/ reservation.
+const LEGACY_CHATGPT_MEMO_RE = /^https:\/\/chatgpt\.com\/c\//;
 const conversationUrlOk = (url) => CONVERSATION_URL_RE.test(url || '');
 const memoPath = (m) => (MARKER_SAFE_RE.test(m) ? path.join(URL_MEMO_DIR, m) : null);
-const titleMemoPath = (m) => (MARKER_SAFE_RE.test(m) ? path.join(TITLE_MEMO_DIR, m) : null);
 const unresolvedMemos = new Set();
 
 // Recovery bytes are uncertain unless they can be read as a bounded regular file. Open
@@ -559,6 +557,7 @@ function recallUrl(m) {
     return null;
   }
   if (!url) return null;
+  if (LEGACY_CHATGPT_MEMO_RE.test(url)) return null;
   const verdict = memoVerdict(m, url);
   if (verdict === 'trusted') return url;
   // The unreadable record already marked the memo unresolved; leave its bytes where they are.
@@ -593,19 +592,6 @@ function recallUrl(m) {
     return value;
   }
   return null;
-}
-
-function recallTitle(m) {
-  const f = titleMemoPath(m);
-  if (!f) return null;
-  try {
-    const title = fs.readFileSync(f, 'utf8').replace(/\n$/, '');
-    return title && title.length <= 200 && !/[\r\n\0]/.test(title)
-      ? title
-      : null;
-  } catch {
-    return null;
-  }
 }
 
 // #67: drop a memo proven to point at another run's conversation. CLAIM-and-verify, not
@@ -787,12 +773,12 @@ function rememberUrl(m, url) {
   const f = memoPath(m);
   if (!f) return;
   if (!conversationUrlOk(url)) {
-    // v0.42 (#109): a /c/ URL whose id fails the shape gate is the placeholder class; say so once
-    // rather than silently dropping it. Non-conversation URLs (the root page, a login wall) stay
-    // silent exactly as before.
-    if (/^https:\/\/chatgpt\.com\/c\//.test(url || '')) {
+    // v0.42 (#109): an /app/ URL whose id fails the shape gate is the placeholder class; say so
+    // once rather than silently dropping it. Non-conversation URLs (the root page, a login wall)
+    // stay silent exactly as before.
+    if (/^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/app\/[^?#]/.test(url || '')) {
       console.error(
-        `memo-rejected: not remembering ${url} for "${m}": its conversation id is not letters, digits, and dashes`,
+        `memo-rejected: not remembering ${url} for "${m}": its conversation id is not letters, digits, dashes, and underscores`,
       );
     }
     return;
@@ -1331,49 +1317,6 @@ async function evaluateTab(tab, expression, awaitPromise = false, timeoutMs = 5_
   });
 }
 
-const testMutationEvaluateMs = Number(process.env.PRO_GATE_TEST_MUTATION_EVALUATE_MS ?? 0);
-const MUTATION_EVALUATE_MS = Number.isFinite(testMutationEvaluateMs) && testMutationEvaluateMs >= 50
-  ? testMutationEvaluateMs
-  : 15_000;
-const testMutationLeaseMs = Number(process.env.PRO_GATE_TEST_MUTATION_LEASE_MS ?? 0);
-const MUTATION_LEASE_MS = Number.isFinite(testMutationLeaseMs) && testMutationLeaseMs >= 50
-  ? testMutationLeaseMs
-  : ORGANIZER_MUTATION_LEASE_MS;
-let mutationSequence = 0;
-const nextMutation = () => ({
-  mutationToken: `${process.pid}.${++mutationSequence}`,
-  mutationExpiresAt: Date.now() + MUTATION_LEASE_MS,
-});
-
-async function evaluateMutation(tab, buildExpression) {
-  const mutation = nextMutation();
-  const result = await evaluateTab(
-    tab,
-    buildExpression(mutation),
-    true,
-    MUTATION_EVALUATE_MS,
-  );
-  if (result.ok) return result;
-  // Closing the DevTools socket does not cancel Runtime.evaluate. Revoke this token in the renderer
-  // so work that already armed its lease stops immediately. Cancellation acknowledgement alone is
-  // not enough to release serialization: the original expression may still be queued and can arm
-  // after cancellation observes no token, so every timed-out mutation stays locked through the
-  // absolute pre-issued expiry.
-  await evaluateTab(
-    tab,
-    buildCancelOrganizerMutationExpression(
-      marker,
-      mutation.mutationToken,
-      mutation.mutationExpiresAt,
-    ),
-    false,
-    5_000,
-  );
-  const leaseRemainingMs = mutation.mutationExpiresAt - Date.now();
-  if (leaseRemainingMs > 0) await sleep(leaseRemainingMs + 25);
-  return result;
-}
-
 const scopedResponses = new Set();
 async function tabText(tab) {
   const expression =
@@ -1524,23 +1467,18 @@ async function closeTab(id) {
   } catch { return false; }
 }
 
-// --sweep-root: close idle chatgpt.com ROOT tabs (no /c/ path). A run killed before it submits
-// leaves its tab parked at the root, where the marker-based --close can never match it; a week
-// of watchdog/hard-cap kills accumulated 23 such renderers (real memory pressure: the health
-// gate defers reviews below 1GB free). Callers must only invoke this when no oracle CLI is
-// young enough to still be pre-navigation (the engine gates on process age). Never closes
-// conversation (/c/) tabs, and always leaves at least one tab so Chrome itself stays alive.
+// --sweep-root: close idle Gemini ROOT tabs (/app or /usage with no conversation id). A run killed
+// before it submits leaves its tab parked at the root, where the marker-based --close can never
+// match it; a week of watchdog/hard-cap kills accumulated 23 such renderers (real memory pressure:
+// the health gate defers reviews below 1GB free). Callers must only invoke this when no submit CLI
+// is young enough to still be pre-navigation (the engine gates on process age). Never closes
+// conversation tabs, and always leaves at least one tab so Chrome itself stays alive.
 if (sweepRoot) {
   let tabs = [];
   try {
     tabs = (await listTargets(deadline)).filter((t) => t.type === 'page');
   } catch { process.exit(0); }
-  const provider = (process.env.PRO_GATE_PROVIDER || 'chatgpt').toLowerCase();
-  const isRoot = (t) => (
-    provider === 'gemini'
-      ? /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/(?:app|usage)\/?(\?.*)?$/.test(t.url || '')
-      : /^https:\/\/chatgpt\.com\/?(\?.*)?$/.test(t.url || '')
-  );
+  const isRoot = (t) => /^https:\/\/gemini\.google\.com(?:\/u\/\d+)?\/(?:app|usage)\/?(\?.*)?$/.test(t.url || '');
   const roots = tabs.filter(isRoot);
   const keepers = tabs.length - roots.length;
   // Keep one tab alive when root tabs are all Chrome has left.
@@ -1551,14 +1489,14 @@ if (sweepRoot) {
   process.exit(0);
 }
 
-// --close: post-review cleanup. Because we run oracle with --browser-archive=never (so the
+// --close: post-review cleanup. Because we run the submit CLI with --browser-archive=never (so the
 // probe/salvage can always find the conversation by marker), the wrapper must close the tab
-// itself once the review is confirmed, or /c/ tabs would accumulate. Close every conversation
+// itself once the review is confirmed, or conversation tabs would accumulate. Close every conversation
 // tab carrying THIS run's marker. Best-effort, bounded, non-fatal (never fail a finished run).
 // v0.17: renderer-dead-tab fallback. Under Xvfb a background conversation
 // tab's renderer can suspend or crash: Runtime.evaluate then returns nothing
 // (and /json/activate does NOT revive it) even though the finished review
-// exists in ChatGPT server state. Re-render the SAME conversation URL in a
+// exists in the provider's server state. Re-render the SAME conversation URL in a
 // fresh scratch tab (non-destructive; uses the signed-in profile), read the
 // text there, and close the scratch tab.
 const FRESH_RENDERS_PER_CYCLE = 3;
@@ -1573,7 +1511,7 @@ const ourUrls = new Set();       // URLs proven to carry THIS run's marker (exem
 
 // The remembered conversation for THIS marker (see the header note). Proven ours by an earlier
 // invocation, so it joins ourUrls: exempt from the per-URL render cap and from the blacklist.
-// Bounded like every other render source — each one is a real chatgpt.com page load, and
+// Bounded like every other render source — each one is a real conversation page load, and
 // hammering the account is what tripped the 2026-07-03 anti-scraping limiter.
 // MUTABLE: a conversation proven ours THIS invocation must be usable immediately. The tab we
 // just matched is exactly the one that dies mid-salvage when the box runs out of memory — the
@@ -1583,7 +1521,7 @@ let knownUrl = recallUrl(marker);
 const MAX_SEEDED_RENDERS = probe ? 1 : 8;
 let seededRenders = 0;
 // Liveness proven against SERVER-SIDE state, tracked separately from the open-tab scan below.
-// It is evidence about ChatGPT, not about this Chrome's tab list, so a later empty scan must
+// It is evidence about the provider, not about this Chrome's tab list, so a later empty scan must
 // not erase it (gate P1): otherwise a harvest can prove the conversation live over and over,
 // exhaust its render budget, and still report "gone".
 let seededLiveUrl = null;
@@ -1663,7 +1601,7 @@ async function freshRenderText(url, port, outerDeadline, waitForDecisiveEvidence
       // Return only on DECISIVE evidence, never on "looks long enough".
       //
       // The old gate returned as soon as innerText passed 200 chars, but innerText covers the
-      // whole body — chatgpt.com's shell plus the conversation-history SIDEBAR is ~1.2k chars
+      // whole body — the app shell plus the conversation-history SIDEBAR is ~1.2k chars
       // before the conversation itself has hydrated. Measured on a real box: t=2.5s -> 1172
       // chars, no marker, no VERDICT; t=5.0s -> 5766 chars with both. So the very first sample
       // reliably passed the gate carrying none of the content we came for, the URL failed the
@@ -1671,7 +1609,7 @@ async function freshRenderText(url, port, outerDeadline, waitForDecisiveEvidence
       // still loading. Three such invocations in a row is exactly the "conversation gone" storm.
       if (waitForDecisiveEvidence) {
         // A readable source can be a stale snapshot, so this one revalidation must not spend its
-        // only scratch navigation on the prompt marker ChatGPT hydrates before the answer. Reuse
+        // only scratch navigation on the prompt marker the page hydrates before the answer. Reuse
         // the shared classifier: marker-only text remains owned-incomplete through the deadline.
         evidence = classifyEvidence(sample, null, throttleModal);
         if (['terminal', 'terminal-infrastructure', 'foreign', 'cross-bound', 'throttle'].includes(evidence.kind)) {
@@ -1903,17 +1841,6 @@ async function openOrganizerScratch(url) {
   }
 }
 
-function organizerUiStatus(result, action) {
-  if (!result.ok || !result.value || typeof result.value !== 'object') {
-    return { status: 'failed', reason: `${action}-evaluate-failed` };
-  }
-  const status = result.value.status;
-  if (action === 'rename' && ['renamed', 'already'].includes(status)) return { status, reason: 'ok' };
-  if (action === 'archive' && ['archived', 'already'].includes(status)) return { status, reason: 'ok' };
-  if (status === 'skipped') return { status, reason: `${action}-${organizerToken(result.value.reason, 'skipped')}` };
-  return { status: 'failed', reason: `${action}-ui-failed` };
-}
-
 async function validateOrganizerTarget(target, expectedUrl) {
   let tabs;
   try {
@@ -1930,7 +1857,7 @@ async function validateOrganizerTarget(target, expectedUrl) {
   return { ok: true, reason: 'ok', tab: live, text };
 }
 
-async function closeOwnedOrganizerTabs(expectedUrl, authorizedTargetId, allowTargetUrlDrift) {
+async function closeOwnedOrganizerTabs(expectedUrl, authorizedTargetId) {
   let tabs;
   try {
     tabs = await listTargets(Date.now() + LATE_LIST_MS);
@@ -1942,19 +1869,12 @@ async function closeOwnedOrganizerTabs(expectedUrl, authorizedTargetId, allowTar
   const sameUrl = tabs.filter((tab) => tab.type === 'page' && tab.url === expectedUrl);
   const toClose = [];
   for (const tab of sameUrl) {
-    if (allowTargetUrlDrift && tab.id === authorizedTargetId) {
-      toClose.push(tab);
-      continue;
-    }
     const text = await tabText(tab);
     const ownership = mutationOwnership(text);
     if (!ownership.owned) return { status: 'failed', reason: ownership.reason };
     toClose.push(tab);
   }
-  if (selected.url !== expectedUrl) {
-    if (!allowTargetUrlDrift) return { status: 'failed', reason: 'target-url-drift' };
-    toClose.push(selected);
-  }
+  if (selected.url !== expectedUrl) return { status: 'failed', reason: 'target-url-drift' };
   const unique = [...new Map(toClose.map((tab) => [tab.id, tab])).values()];
   if (!unique.length) return { status: 'failed', reason: 'target-disappeared' };
   let closed = 0;
@@ -1996,13 +1916,10 @@ async function organizeConversation() {
   }
 
   const rememberedUrl = recallUrl(marker);
-  const title = recallTitle(marker);
   let tabs;
   try {
     tabs = (await listTargets(deadline))
-      .filter((tab) => tab.type === 'page' && (
-        /^https:\/\/chatgpt\.com\/c\//.test(tab.url || '') || isGeminiConversationUrl(tab.url)
-      ));
+      .filter((tab) => tab.type === 'page' && isGeminiConversationUrl(tab.url));
   } catch { return { ...result, reason: 'cdp-list-failed' }; }
 
   const reads = await Promise.all(tabs.map(async (tab) => {
@@ -2131,29 +2048,9 @@ async function organizeConversation() {
   const before = await validateOrganizerTarget(target, targetUrl);
   if (!before.ok) return { ...result, reason: before.reason };
   target = before.tab;
-  const expressionBinding = finalize ? acceptedReview : null;
-
-  const targetIsGemini = isGeminiConversationUrl(targetUrl);
-  if (rename) {
-    if (targetIsGemini) {
-      result.renameStatus = 'skipped';
-    } else if (!title) {
-      result.renameStatus = 'skipped';
-      result.reason = 'title-memo-missing';
-    } else {
-      const renameOutcome = organizerUiStatus(
-        await evaluateMutation(target, (mutation) => buildRenameConversationExpression(title, {
-          marker,
-          conversationUrl: targetUrl,
-          expectedReview: expressionBinding,
-          ...mutation,
-        })),
-        'rename',
-      );
-      result.renameStatus = renameOutcome.status;
-      if (renameOutcome.reason !== 'ok') result.reason = renameOutcome.reason;
-    }
-  }
+  // Rename and archive were ChatGPT sidebar actions, retired with that provider (#1490). A request
+  // for either reports skipped, exactly as a Gemini conversation always has; close is unchanged.
+  if (rename) result.renameStatus = 'skipped';
 
   const afterRename = await validateOrganizerTarget(target, targetUrl);
   if (!afterRename.ok) {
@@ -2164,24 +2061,7 @@ async function organizeConversation() {
   target = afterRename.tab;
 
   let closeAuthorized = false;
-  if (archive) {
-    if (targetIsGemini) {
-      result.archiveStatus = 'skipped';
-    } else {
-      const archiveOutcome = organizerUiStatus(
-        await evaluateMutation(target, (mutation) => buildArchiveConversationExpression({
-          marker,
-          conversationUrl: targetUrl,
-          expectedReview: expressionBinding,
-          ...mutation,
-        })),
-        'archive',
-      );
-      result.archiveStatus = archiveOutcome.status;
-      if (archiveOutcome.reason !== 'ok' && result.reason === 'ok') result.reason = archiveOutcome.reason;
-      closeAuthorized = ['archived', 'already'].includes(archiveOutcome.status);
-    }
-  }
+  if (archive) result.archiveStatus = 'skipped';
 
   if (finalize && !closeAuthorized) {
     const beforeClose = await validateOrganizerTarget(target, targetUrl);
@@ -2190,11 +2070,7 @@ async function organizeConversation() {
     else if (result.reason === 'ok') result.reason = beforeClose.reason;
   }
   if (finalize && closeAuthorized) {
-    const closeOutcome = await closeOwnedOrganizerTabs(
-      targetUrl,
-      target.id,
-      ['archived', 'already'].includes(result.archiveStatus),
-    );
+    const closeOutcome = await closeOwnedOrganizerTabs(targetUrl, target.id);
     result.closeStatus = closeOutcome.status;
     if (closeOutcome.reason !== 'ok' && result.reason === 'ok') result.reason = closeOutcome.reason;
   }
@@ -2702,7 +2578,7 @@ while (Date.now() < deadline) {
     if (evidence.kind !== 'owned-incomplete') continue;
     stillGeneratingUrl = tab.url;
     lastMatchWasSeeded = false;
-    // A fresh render is a real page load against ChatGPT, so a match here is SERVER-SIDE
+    // A fresh render is a real page load against the provider, so a match here is SERVER-SIDE
     // evidence just like the remembered-URL branch: keep it if this tab later disappears.
     seededLiveUrl = tab.url;
     if (probe) emitEvidence(tab.url, evidence);
@@ -2710,7 +2586,7 @@ while (Date.now() < deadline) {
   }
 
   // v0.25: remembered-conversation recovery. Everything above can only see conversations that
-  // are OPEN TABS. ChatGPT keeps conversations server-side, so a Chrome restart (routine when
+  // are OPEN TABS. Gemini keeps conversations server-side, so a Chrome restart (routine when
   // the box is short on memory), a discarded renderer or a stray close leaves a finished review
   // perfectly intact and completely invisible here — which the engine then reports as
   // "conversation confirmed gone", telling a human a fresh Pro run is justified. If an earlier
