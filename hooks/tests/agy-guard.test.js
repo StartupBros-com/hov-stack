@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { runHook } = require('./lib/harness');
+const { runHook, HOOKS_DIR, buildEnv } = require('./lib/harness');
 
 const JS = 'agy/agy-guard.js';
 const SH = path.resolve(__dirname, '..', 'agy', 'agy-guard.sh');
@@ -46,6 +46,37 @@ async function decide(payload, env = BASE) {
   assert.strictEqual(res.code, 0, res.stderr);
   const out = JSON.parse(res.stdout);
   return out;
+}
+
+// Start the hook the way the harness does (Node, or the compiled binary when the suite runs it),
+// but hold its input until `between` has run. The step in between then happens after the process
+// has started in its folder and before it can read the call, whichever of the two is faster.
+function runHookHeld(payload, { env, cwd }, between) {
+  let exe = process.execPath;
+  let args = [path.join(HOOKS_DIR, JS)];
+  let nativeEnv = null;
+  try {
+    const spec = JSON.parse(process.env.HOV_NATIVE_DISPATCH_MAP || '{}')[JS];
+    if (Array.isArray(spec) && spec.length >= 1) {
+      exe = spec[0];
+      args = spec.slice(1);
+      nativeEnv = { HOV_HOOKS_DIR: HOOKS_DIR, HOV_NODE_BIN: process.execPath };
+    }
+  } catch (_) { /* an invalid map falls back to Node, as in the harness */ }
+  return new Promise((resolve) => {
+    const child = spawn(exe, args, { cwd, env: buildEnv(nativeEnv ? { ...nativeEnv, ...env } : env) });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('close', (code) => resolve({ code, stdout, stderr, started: true }));
+    child.on('error', (e) => resolve({ code: -1, stdout, stderr: String((e && e.stack) || e), started: false }));
+    child.stdin.on('error', () => {});
+    child.once('spawn', () => {
+      between();
+      child.stdin.end(JSON.stringify(payload));
+    });
+  });
 }
 
 test('commands git-guard blocks come back deny through the translation', async () => {
@@ -727,11 +758,20 @@ test('a hook started in a folder that is then shut still walks the written path 
   const typed = [ws, 'k', '..', '..', 'shut', 'project', 'real.json'].join(path.sep);
   const payload = call('write_file', { Path: typed, Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
   for (const env of [BASE, ADAPTER]) {
-    // Start the hook inside the folder, then shut the folder before the hook has read its input.
-    const pending = runHook(JS, payload, { env: { ...env, HOME: home }, cwd: path.join(shut, 'project') });
-    fs.chmodSync(shut, 0o000);
+    // Start the hook inside the folder, then shut the folder, and only then let the hook read
+    // its input: the call is held back until the folder is shut, so the order does not depend on
+    // how fast the hook starts.
+    let shutAt = null;
     let res;
-    try { res = await pending; } finally { fs.chmodSync(shut, 0o755); }
+    try {
+      res = await runHookHeld(payload, { env: { ...env, HOME: home }, cwd: path.join(shut, 'project') }, () => {
+        fs.chmodSync(shut, 0o000);
+        shutAt = fs.statSync(shut).mode & 0o777;
+      });
+    } finally {
+      fs.chmodSync(shut, 0o755);
+    }
+    assert.strictEqual(shutAt, 0, 'the folder was shut before the hook was given the call');
     assert.strictEqual(res.code, 0, res.stderr);
     const out = JSON.parse(res.stdout);
     assert.strictEqual(out.decision, env === ADAPTER ? 'deny' : 'force_ask');
@@ -823,7 +863,7 @@ test('a write that cannot land on the file a name leads to is not refused for th
   assert.deepStrictEqual(await both(ws, ['k', '..', 'nodir', '..', 'README.md', 'x.json']), ['allow', 'allow']);
 });
 
-test('a path through a folder nobody may search is not refused for a name that opens nothing', { skip: process.getuid && process.getuid() === 0 }, async () => {
+test('a name spelled into a folder inside one nobody may search, and back out, opens nothing, and a write beside it is allowed', { skip: process.getuid && process.getuid() === 0 }, async () => {
   const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'through-shut-')));
   const home = path.join(r, 'home');
   const ws = path.join(r, 'ws');
@@ -843,6 +883,52 @@ test('a path through a folder nobody may search is not refused for a name that o
   } finally {
     fs.chmodSync(path.join(ws, 'shut'), 0o755);
   }
+});
+
+test('known limit: a name that steps straight back out of a folder nobody may search still counts as leading somewhere', { skip: process.getuid && process.getuid() === 0 }, async () => {
+  // The system opens nothing by this name: it may not search shut, so it cannot step back out of
+  // it. The guard's walk steps `..` out of any folder it can see is there, so it counts the name
+  // as leading to src/app.json and asks before a write to that file. That errs toward asking.
+  // When the walk learns to stop at such a folder, the first expectation becomes
+  // ['allow', 'allow'], as it is for the spelling in the test above.
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'straight-out-of-shut-')));
+  const home = path.join(r, 'home');
+  const ws = path.join(r, 'ws');
+  for (const d of [path.join(home, '.claude'), path.join(ws, '.claude'), path.join(ws, 'src'), path.join(ws, 'shut')]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(ws, 'src', 'app.json'), '{}');
+  fs.symlinkSync(['..', 'shut', '..', 'src', 'app.json'].join(path.sep), path.join(ws, '.claude', 'settings.local.json'));
+  const both = async (p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+    return [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  };
+  fs.chmodSync(path.join(ws, 'shut'), 0o000);
+  try {
+    assert.deepStrictEqual(await both(path.join(ws, 'src', 'app.json')), ['force_ask', 'deny']);
+    // A file the name does not spell is an ordinary file.
+    assert.deepStrictEqual(await both(path.join(ws, 'src', 'other.json')), ['allow', 'allow']);
+  } finally {
+    fs.chmodSync(path.join(ws, 'shut'), 0o755);
+  }
+});
+
+test('a settings name in a folder the working folder is only spelled through is not followed', async () => {
+  // The working folder is written side/../proj. Flattened, and as the system reads it, that is
+  // proj: side is a folder the spelling passes through, and nothing started in proj reads
+  // settings from it. The file side's settings name leads to is an ordinary file.
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'spelled-through-')));
+  const home = path.join(r, 'home');
+  for (const d of [path.join(home, '.claude'), path.join(r, 'side', '.claude'), path.join(r, 'proj', '.claude'), path.join(r, 'dots')]) fs.mkdirSync(d, { recursive: true });
+  for (const name of ['side.json', 'proj.json']) fs.writeFileSync(path.join(r, 'dots', name), '{}');
+  fs.symlinkSync(path.join(r, 'dots', 'side.json'), path.join(r, 'side', '.claude', 'settings.json'));
+  fs.symlinkSync(path.join(r, 'dots', 'proj.json'), path.join(r, 'proj', '.claude', 'settings.json'));
+  const typed = [r, 'side', '..', 'proj'].join(path.sep);
+  const both = async (p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd: typed, workspacePaths: [typed] });
+    return [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  };
+  assert.deepStrictEqual(await both(path.join(r, 'dots', 'side.json')), ['allow', 'allow']);
+  // The working folder's own settings name is followed, however the folder is spelled.
+  assert.deepStrictEqual(await both(path.join(r, 'dots', 'proj.json')), ['force_ask', 'deny']);
 });
 
 test('what the older rules refuse is refused in the same words, whatever a linked name leads to', async () => {
@@ -1235,7 +1321,7 @@ test('a home folder written with .. after a link is followed as named and where 
   assert.deepStrictEqual(await both(path.join(r, 'dots', 'other.json')), ['allow', 'allow']);
 });
 
-test('a home folder the system cannot reach gives no second place to look for names', { skip: process.getuid && process.getuid() === 0 }, async () => {
+test('a home folder spelled into a folder inside one nobody may search, and back out, gives no second place to look for names', { skip: process.getuid && process.getuid() === 0 }, async () => {
   // Spelled into a folder this user may not search and back out of it, the home folder opens for
   // no tool as typed, so only its flattened name is a place a tool reads settings from.
   const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'home-through-shut-')));
