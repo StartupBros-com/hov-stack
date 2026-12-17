@@ -17,6 +17,8 @@
 #   delete-when — pipx and uv gain a release-age floor and a dependency refresh of
 #                 their own, or the two passes stop existing.
 #
+# A pass may define finish_env, run after a verified upgrade.
+#
 # The caller sets before sourcing or calling: UV (the uv binary), FLOOR, MAJOR_FLOOR,
 # MAJOR_AGE_DAYS, DRY_RUN, and defines say() and apply_env(). A pass sets per tool:
 # name pkg cur reason py meta reqs(array) label promote, then calls process_tool.
@@ -27,6 +29,9 @@
 # console script it declares must exist in the venv, and `uv pip check` must pass if it
 # passed before. A console script is never run: an arbitrary tool's --version is not a
 # safe thing to execute unattended, and importing its entry point can start a model load.
+# Roll-back puts back the venv's packages and the manager's record file. It does not touch
+# the manager's links in the tool bin directory, and it needs every pre-upgrade version to
+# still be on the index (a yanked one fails the sync and is reported as ROLLBACK FAILED).
 
 # The steps share the caller's per-tool variables (see above) by design.
 # shellcheck disable=SC2154
@@ -45,7 +50,13 @@ skipped_in_file() {
   return 1
 }
 
-env_version() { "$1" -I -c 'import importlib.metadata as m, sys; print(m.version(sys.argv[1]))' "$2" 2>&1; }
+# env_version PY PKG: the installed version on stdout. A warning python prints on stderr
+# is dropped when the lookup works and is the message when it does not.
+env_version() {
+  local out
+  out=$("$1" -W ignore -I -c 'import importlib.metadata as m, sys; print(m.version(sys.argv[1]))' "$2" 2>&1) || { printf '%s\n' "$out"; return 1; }
+  printf '%s\n' "$out" | tail -1
+}
 
 # plan_env FLOOR REQ...: ask the resolver what `uv pip install --upgrade` would do in $py
 # under FLOOR. Sets PLAN_CHANGES to "package<TAB>old<TAB>new" lines (old is empty for a
@@ -61,20 +72,53 @@ plan_env() {
     function n(s) { s = tolower(s); gsub(/[-_.]+/, "-", s); return s }
     /^ - [^ =]+==/ { split(substr($0, 4), a, "=="); old[n(a[1])] = a[2]; ord[++k] = n(a[1]); next }
     /^ \+ [^ =]+==/ { split(substr($0, 4), a, "=="); nw[n(a[1])] = a[2]; ord[++k] = n(a[1]); next }
-    END { for (i = 1; i <= k; i++) { p = ord[i]; if (seen[p]++) continue; print p "\t" old[p] "\t" nw[p] } }')
+    END { for (i = 1; i <= k; i++) { p = ord[i]; if (seen[p]++) continue
+          if (old[p] != "" && old[p] == nw[p]) continue   # a reinstall, not a change
+          print p "\t" old[p] "\t" nw[p] } }')
   return 0
 }
 
 # classify_plan: PLAN_MAJOR and PLAN_DOWN hold the changed lines of PLAN_CHANGES that cross
-# a major version or lower a package.
+# a new major version (a lowering is never one) or lower a package. "Lower" is PEP 440 order (1.0.0rc1 is below 1.0.0;
+# `sort -V` ranks it above), judged by the host's python3; a version it cannot parse counts
+# as lowered, so the tool is left alone rather than applied blind.
 classify_plan() {
-  local p o n
+  local p o n down
   PLAN_MAJOR=""; PLAN_DOWN=""
-  while IFS=$'\t' read -r p o n; do
-    [ -n "$p" ] && [ -n "$o" ] && [ -n "$n" ] && [ "$o" != "$n" ] || continue
-    [ "$(major "$o")" != "$(major "$n")" ] && PLAN_MAJOR+="$p"$'\t'"$o"$'\t'"$n"$'\n'
-    [ "$(printf '%s\n%s\n' "$o" "$n" | sort -V | tail -1)" = "$o" ] && PLAN_DOWN+="$p"$'\t'"$o"$'\t'"$n"$'\n'
-  done <<<"$PLAN_CHANGES"
+  while IFS=$'\t' read -r p o n down; do
+    [ -n "$p" ] || continue
+    [ "$down" != 1 ] && [ "$(major "$o")" != "$(major "$n")" ] && PLAN_MAJOR+="$p"$'\t'"$o"$'\t'"$n"$'\n'
+    [ "$down" = 1 ] && PLAN_DOWN+="$p"$'\t'"$o"$'\t'"$n"$'\n'
+  done < <(printf '%s\n' "$PLAN_CHANGES" | python3 -I -c '
+import re, sys
+PRE = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "rc": 2, "pre": 2, "preview": 2}
+RX = re.compile(r"^(?:(\d+)!)?v?(\d+(?:\.\d+)*)(?:[-_.]?(alpha|beta|preview|pre|rc|a|b|c)[-_.]?(\d*))?"
+                r"(?:(?:-(\d+))|(?:[-_.]?(?:post|rev|r)[-_.]?(\d*)))?(?:[-_.]?dev[-_.]?(\d*))?(?:\+.*)?$")
+def key(v):
+    m = RX.match(v.strip().lower())
+    if not m:
+        return None
+    epoch, rel, pre, pren, post_n, post_w, dev = m.groups()
+    nums = [int(x) for x in rel.split(".")]
+    while len(nums) > 1 and nums[-1] == 0:
+        nums.pop()
+    is_post = post_n is not None or post_w is not None
+    post = int(post_n or post_w or 0) if is_post else -1
+    is_dev = dev is not None
+    if pre:
+        pk = (0, PRE[pre], int(pren or 0))
+    elif is_dev and not is_post:
+        pk = (-1, 0, 0)
+    else:
+        pk = (1, 0, 0)
+    return (int(epoch or 0), nums, pk, post, int(dev or 0) if is_dev else float("inf"))
+for line in sys.stdin:
+    f = line.rstrip("\n").split("\t")
+    if len(f) < 3 or not f[0] or not f[1] or not f[2] or f[1] == f[2]:
+        continue
+    a, b = key(f[1]), key(f[2])
+    print(f[0], f[1], f[2], 1 if a is None or b is None or a > b else 0, sep="\t")
+')
   return 0
 }
 
@@ -123,9 +167,28 @@ rollback_env() {
   [ "$after" = "$(cat "$snap/freeze")" ]
 }
 
+# The unit allows 3600 s in all. No tool starts after PY_ENV_DEADLINE (epoch seconds;
+# tool-update.sh sets one for both passes, else 2000 s from now), so the slowest tool still
+# finishes, verify and roll-back included, inside the unit's limit.
+: "${PY_ENV_DEADLINE:=$(( $(date +%s) + ${PY_ENV_BUDGET_SECS:-2000} ))}"
+
+# abort_env: a signal arrived while an upgrade was applying. Roll back, say so, exit 143.
+abort_env() {
+  trap - TERM INT HUP
+  if rollback_env; then
+    echo "  FAIL: $name upgrade interrupted; rolled back to $cur"
+    say "$label upgrade $name was interrupted and rolled back" input
+    rm -rf "${snap:?}"
+  else
+    echo "  FAIL: $name upgrade interrupted; ROLLBACK FAILED, $name is in an unknown state (pre-upgrade freeze: $snap/freeze)"
+    say "$label upgrade $name was interrupted and the rollback failed" input
+  fi
+  exit 143
+}
+
 # process_tool: one tool, start to finish. Sets nothing the caller needs but rc and done_list.
 process_tool() {
-  local tool_floor=$FLOOR held p o n flag="" deps main_new why
+  local tool_floor=$FLOOR held p o n flag="" deps main_new why major_hold=0
   [ -x "$py" ] || { echo "$name: $cur — skipped (no interpreter at $py)"; return 0; }
 
   # Plan exactly what the upgrade would do: the same uv, floor and venv as the apply.
@@ -133,9 +196,10 @@ process_tool() {
   classify_plan
   if [ -n "$PLAN_MAJOR" ]; then
     # A new major, of the tool or of any dependency, waits MAJOR_AGE_DAYS, as Renovate
-    # holds majors: re-plan under the longer floor, which may still move the minors.
+    # holds majors: re-plan under the longer floor, which may still move the minors, unless
+    # that floor would lower a dependency uploaded inside the window (then the tool waits).
     held=$PLAN_MAJOR
-    tool_floor=$MAJOR_FLOOR
+    tool_floor=$MAJOR_FLOOR; major_hold=1
     plan_env "$tool_floor" "${reqs[@]}" || { echo "$name: $cur (target unknown: $PLAN_ERR); leaving in place"; return 0; }
     classify_plan
     while IFS=$'\t' read -r p o n; do
@@ -152,6 +216,8 @@ process_tool() {
       [ -n "$p" ] || continue
       if [ "$p" = "$(norm "$pkg")" ]; then
         echo "$name: $cur (newest outside the floor $n) — ahead of floor, leaving alone"
+      elif [ "$major_hold" = 1 ]; then
+        echo "$name: $cur — a held major widens the floor to $MAJOR_AGE_DAYS days, which would lower dependency $p $o to $n; leaving the whole tool alone until the major ages or $p does"
       else
         echo "$name: $cur — dependency $p $o is newer than the floor allows ($n), leaving alone"
       fi
@@ -175,6 +241,10 @@ process_tool() {
     return 0
   fi
 
+  if [ "$(date +%s)" -ge "$PY_ENV_DEADLINE" ]; then
+    echo "$name: $what — not started, the run's time budget is spent; the next run continues"
+    return 0
+  fi
   echo "$name: $what"
   snap=$(mktemp -d) || { echo "  FAIL: no scratch directory for the rollback snapshot"; rc=1; return 0; }
   "$UV" pip freeze --python "$py" >"$snap/freeze" 2>/dev/null || { echo "  FAIL: could not snapshot $name"; rm -rf "${snap:?}"; rc=1; return 0; }
@@ -183,6 +253,8 @@ process_tool() {
   "$UV" pip check --python "$py" >/dev/null 2>&1 || { check_before=1; echo "  WARN $name already fails uv pip check; not held to it after the upgrade"; }
 
   local out problem
+  # A kill (the unit's timeout, a reboot, ^C) lands mid-apply: put the venv back first.
+  trap 'abort_env' TERM INT HUP
   if ! out=$(apply_env 2>&1); then
     problem="$label upgrade $name: $(printf '%s' "$out" | tail -3)"
   else
@@ -195,6 +267,7 @@ process_tool() {
       [ -n "$problem" ] && problem="verification of $name failed: $problem"
     fi
   fi
+  trap - TERM INT HUP
 
   if [ -n "$problem" ]; then
     if rollback_env; then
@@ -207,6 +280,8 @@ process_tool() {
     fi
     rc=1; rm -rf "${snap:?}"; return 0
   fi
+  # An optional hook: the pass undoes anything the manager recorded that the floor put there.
+  if declare -F finish_env >/dev/null; then finish_env || echo "  WARN $name: could not restore the manager's record after the upgrade"; fi
   rm -rf "${snap:?}"
   echo "  UPGRADED $name $cur -> $new$flag${deps:+ [dependencies: $deps]}"
   if [ -n "$main_new" ]; then done_list+=("$name $cur->$new$flag"); else done_list+=("$name dependencies"); fi

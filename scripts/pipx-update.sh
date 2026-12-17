@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034,SC2154,SC2329
+# (the per-tool variables and apply_env are shared with lib/py-env-upgrade.sh)
 # pipx-update.sh — upgrade pipx-installed tools and their dependencies, held back by a
 # release-age floor.
 # Run by tool-update.sh (so tools-auto-update.timer covers it) and by hand.

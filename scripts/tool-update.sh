@@ -67,6 +67,10 @@ say() { [ -x "$HERE/notify.sh" ] && "$HERE/notify.sh" "$1" "${2:-default}" >/dev
 PIPX_PASS=1
 [ -n "${TOOL_UPDATE_TABLE:-}" ] && PIPX_PASS=0
 
+# uv_tools_here: the uv pass would find a tool. Its exit 2 (receipts unreadable) counts as
+# yes, so the run itself prints the FAIL and exits 1 instead of the gate hiding the fault.
+uv_tools_here() { bash "$HERE/uv-tool-update.sh" --any-installed; local r=$?; [ "$r" -eq 0 ] || [ "$r" -eq 2 ]; }
+
 ANY_INSTALLED=0
 if [ "${1:-}" = --any-installed ]; then ANY_INSTALLED=1; shift; fi
 
@@ -133,7 +137,7 @@ if [ "$ANY_INSTALLED" = 1 ]; then
     [ -n "$(installed_ver "$as")" ] && exit 0
   done <<<"$TOOLS"
   [ "$PIPX_PASS" = 1 ] && bash "$HERE/pipx-update.sh" --any-installed && exit 0
-  [ "$PIPX_PASS" = 1 ] && selected uvtools && bash "$HERE/uv-tool-update.sh" --any-installed && exit 0
+  [ "$PIPX_PASS" = 1 ] && selected uvtools && uv_tools_here && exit 0
   exit 1
 fi
 
@@ -290,6 +294,10 @@ done <<<"$TOOLS"
 # rotation is independent of whether any install this run actually succeeded.
 reap_tool_backups "${all_as[@]}"
 
+# One time budget for both passes, counted from here (see TimeoutStartSec in systemd/tools-auto-update.service):
+# a pass starts no tool after this, so none is killed mid-upgrade.
+export PY_ENV_DEADLINE=${PY_ENV_DEADLINE:-$(( $(date +%s) + ${PY_ENV_BUDGET_SECS:-2000} ))}
+
 # pipx tools: independent of the table's result, and its failure counts toward rc.
 pipx_present=0
 if [ "$PIPX_PASS" = 1 ] && selected pipx; then
@@ -304,7 +312,7 @@ fi
 uvtools_present=0
 if [ "$PIPX_PASS" = 1 ] && selected uvtools; then
   uw=("${want[@]}"); [ "${uw[*]:-}" = uvtools ] && uw=()
-  if bash "$HERE/uv-tool-update.sh" --any-installed; then
+  if uv_tools_here; then
     uvtools_present=1
     bash "$HERE/uv-tool-update.sh" "${uw[@]}" || rc=1
   fi

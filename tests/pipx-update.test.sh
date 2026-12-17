@@ -69,6 +69,12 @@ mv "$S/venv/$v/new" "$S/venv/$v/freeze"
 for m in "$FAKE_TMP/venvs/$v/pipx_metadata.json" "$FAKE_TMP/uvtools/$v/uv-receipt.toml"; do
   [ -f "$m" ] && echo "# upgraded" >>"$m"
 done
+r=$FAKE_TMP/uvtools/$v/uv-receipt.toml
+if [ -f "$r" ]; then   # `uv tool upgrade` records the floor it ran under
+  sed -i -e '/^exclude-newer = /d' -e '/^\[tool.options\]/d' "$r"
+  printf '[tool.options]\nexclude-newer = "%s"\n' "${UV_EXCLUDE_NEWER:-}" >>"$r"
+fi
+[ -e "$S/hang/$v" ] && sleep 4
 [ -e "$S/breakcheck/$v" ] && touch "$S/checkfail/$v"
 exit 0
 EOF
@@ -98,6 +104,7 @@ case "$1 $2" in
     while IFS== read -r p _ c; do
       t=$(cat "$(bash "$FAKE_TMP/bin/visible" "$p")" 2>/dev/null)
       [ -n "$t" ] && [ "$t" != "$c" ] && out="$out $(printf ' - %s==%s\n + %s==%s\n' "$p" "$c" "$p" "$t")"$'\n'
+      [ -e "$S/reinstall/$p" ] && out="$out $(printf ' - %s==%s\n + %s==%s\n' "$p" "$c" "$p" "$c")"$'\n'
     done <"$S/venv/$v/freeze"
     if [ -n "$out" ]; then echo "Would install packages"; printf '%s' "$out" | sed 's/^  */ /'; else echo "Would make no changes"; fi ;;
   "pip freeze") cat "$S/venv/$(venv_of "$4")/freeze" ;;
@@ -171,7 +178,7 @@ reset() {
   VENV_JSON=""
   rm -rf "$TMP/state" "$TMP/venvs" "$TMP/uvtools"
   mkdir -p "$TMP/state/venv" "$TMP/venvs" "$TMP/uvtools"
-  for d in fail noland partial breakcheck checkfail old target; do mkdir -p "$TMP/state/$d"; done
+  for d in fail noland partial breakcheck checkfail old target hang reinstall; do mkdir -p "$TMP/state/$d"; done
   : >"$TMP/state/upgrades.log"; : >"$TMP/state/uv.log"; : >"$TMP/state/syncs.log"; : >"$TMP/state/notify.log"
   printf '{"venvs":{}}' >"$TMP/state/list.json"
 }
@@ -514,6 +521,127 @@ base_set; add_uv failing '{ name = "failing" }' 1.0.0 1.1.0; touch "$TMP/state/f
 out=$(tu); rc=$?
 is "$rc" 1 "uv tool failure not propagated by tool-update.sh"
 has "$out" "UPGRADED ruff" "a uv tool failure stopped the pipx pass"
+
+
+# Fresh-read follow-ups (hov-stack#1498).
+# 20. a pre-release to its final release is an upgrade, not a lowering (sort -V ranks 1.0.0rc1
+#     above 1.0.0); a real lowering, an epoch change and an unparseable version still are
+reset
+add_venv rctool rctool 1.0.0 1.0.0; add_dep rctool rcdep 2.0.0rc1 2.0.0; add_dep rctool devdep 3.0.dev2 3.0a1
+out=$(run); rc=$?
+is "$rc" 0 "pre-release upgrade exit code: $out"
+hasnt "$out" "leaving alone" "a pre-release to final was read as a lowering"
+has "$out" "UPGRADED rctool 1.0.0 -> 1.0.0 [dependencies: rcdep 2.0.0rc1->2.0.0, devdep 3.0.dev2->3.0a1" "pre-release dependency not upgraded"
+reset
+add_venv lowerrc lowerrc 1.0.0 1.0.0; add_dep lowerrc ripe 2.0.0 2.0.0rc3
+out=$(run)
+has "$out" "dependency ripe 2.0.0 is newer than the floor allows (2.0.0rc3), leaving alone" "final to pre-release not read as a lowering"
+
+# 21. a package the resolver proposes to reinstall at the same version is not a change:
+#     the tool is current, nothing runs, nothing is rolled back
+reset
+add_venv reinst reinst 1.0.0 1.0.0; add_dep reinst localwheel 1.0.0 1.0.0; touch "$TMP/state/reinstall/localwheel"
+out=$(run); rc=$?
+is "$rc" 0 "reinstall-only plan exit code: $out"
+has "$out" "reinst: 1.0.0 — current" "a same-version reinstall made the tool look stale"
+[ ! -s "$TMP/state/upgrades.log" ] && ok || bad "a same-version reinstall ran an upgrade"
+# ...and beside a real change it does not appear in the reported dependencies or fail verification
+reset
+add_venv reinst2 reinst2 1.0.0 1.1.0; add_dep reinst2 localwheel 1.0.0 1.0.0; touch "$TMP/state/reinstall/localwheel"
+out=$(run); rc=$?
+is "$rc" 0 "reinstall beside a change exit code: $out"
+has "$out" "UPGRADED reinst2 1.0.0 -> 1.1.0" "a same-version reinstall broke verification of a real upgrade"
+hasnt "$out" "localwheel" "a same-version reinstall was reported as a change"
+
+# 22. a kill during the apply rolls the venv back, reports it and exits 143
+reset
+add_venv sleepy sleepy 1.0.0 1.1.0; add_dep sleepy sleepdep 1.0.0 1.1.0; touch "$TMP/state/hang/sleepy"
+cp "$TMP/state/venv/sleepy/freeze" "$TMP/orig-freeze"
+PATH="$TMP/bin:/usr/bin:/bin" HOME="$TMP/home" PIPX_UPDATE_SKIP_FILE="$SKIP" UV_EXCLUDE_NEWER=2020-01-01T00:00:00Z \
+  DRY_RUN=0 bash "$SCRIPT" sleepy >"$TMP/sig.out" 2>&1 &
+sigpid=$!
+for _ in $(seq 1 60); do [ "$(ver sleepy sleepdep)" = 1.1.0 ] && break; sleep 0.1; done
+is "$(ver sleepy sleepdep)" 1.1.0 "the hung upgrade never moved the dependency"
+kill -TERM "$sigpid"; wait "$sigpid"; rc=$?
+is "$rc" 143 "interrupted upgrade exit code: $(cat "$TMP/sig.out")"
+has "$(cat "$TMP/sig.out")" "sleepy upgrade interrupted; rolled back to 1.0.0" "interruption not reported"
+cmp -s "$TMP/state/venv/sleepy/freeze" "$TMP/orig-freeze" && ok || bad "interrupted upgrade left the venv moved: $(cat "$TMP/state/venv/sleepy/freeze")"
+has "$(cat "$TMP/state/notify.log")" "input|pipx upgrade sleepy was interrupted and rolled back" "interruption not sent to the notify path"
+
+# 23. no tool starts after the run's time budget; the plan form is unaffected
+reset
+add_venv late late 1.0.0 1.1.0
+out=$(PY_ENV_DEADLINE=1 run); rc=$?
+is "$rc" 0 "spent budget exit code: $out"
+has "$out" "late: 1.0.0 -> 1.1.0 — not started, the run's time budget is spent" "spent budget not reported"
+[ ! -s "$TMP/state/upgrades.log" ] && ok || bad "an upgrade started after the budget was spent"
+is "$(ver late late)" 1.0.0 "tool changed after the budget was spent"
+out=$(DRY=1 PY_ENV_DEADLINE=1 run)
+has "$out" "WARN late behind: 1.0.0 -> 1.1.0" "a spent budget hid the plan form"
+
+# 24. a held major beside a dependency uploaded inside the major window: the wider floor
+#     would lower that dependency, so the tool is left alone and the message says why
+reset
+add_venv holdy holdy 1.0.0 1.0.0
+add_dep holdy majd 1.0.0 2.0.0; printf '1.5.0' >"$TMP/state/old/majd"
+add_dep holdy freshdep 3.0.0 3.0.0; printf '2.9.0' >"$TMP/state/old/freshdep"
+add_dep holdy patchd 1.0.0 1.0.1
+out=$(run); rc=$?
+is "$rc" 0 "held major beside a fresh dependency exit code: $out"
+has "$out" "holdy: major majd 2.0.0 held until 14 days old" "the held major was not named"
+has "$out" "a held major widens the floor to 14 days, which would lower dependency freshdep 3.0.0 to 2.9.0" "the reason the tool waits was not given"
+[ ! -s "$TMP/state/upgrades.log" ] && ok || bad "a plan that lowers a dependency was applied"
+
+# 25. a uv receipt with constraints or overrides is skipped: the plan cannot see them
+reset
+add_uv constrained '{ name = "constrained" }' 1.0.0 1.1.0
+printf '[tool]\nrequirements = [{ name = "constrained" }]\nconstraints = [{ name = "dep", specifier = "<2" }]\nentrypoints = []\n' >"$TMP/uvtools/constrained/uv-receipt.toml"
+add_uv overridden '{ name = "overridden" }' 1.0.0 1.1.0
+printf '[tool]\nrequirements = [{ name = "overridden" }]\noverrides = [{ name = "dep", specifier = "<2" }]\nentrypoints = []\n' >"$TMP/uvtools/overridden/uv-receipt.toml"
+add_uv marked '{ name = "marked" }, { name = "six", marker = "python_full_version >= '"'"'3.9'"'"'" }' 1.0.0 1.1.0
+add_uv plaintool '{ name = "plaintool" }' 1.0.0 1.1.0
+out=$(runuv); rc=$?
+is "$rc" 0 "constrained receipts exit code: $out"
+has "$out" "constrained: 1.0.0 — skipped (receipt carries constraints" "constraints receipt not skipped"
+has "$out" "overridden: 1.0.0 — skipped (receipt carries overrides" "overrides receipt not skipped"
+has "$out" "marked: 1.0.0 — skipped (requirement is not a plain PyPI name: marker)" "marker requirement not skipped"
+has "$out" "UPGRADED plaintool" "the plain tool beside them was not upgraded"
+hasnt "$(cat "$TMP/state/upgrades.log")" "constrained" "uv tool upgrade ran for a constrained tool"
+
+# 26. the floor `uv tool upgrade` writes into the receipt is not left there: the receipt's own
+#     exclude-newer comes back (or goes away), so a later plain upgrade is not capped
+reset
+add_uv optless '{ name = "optless" }' 1.0.0 1.1.0
+add_uv optset '{ name = "optset" }' 1.0.0 1.1.0
+printf '\n[tool.options]\nexclude-newer = "2025-01-02T03:04:05Z"\n' >>"$TMP/uvtools/optset/uv-receipt.toml"
+out=$(runuv); rc=$?
+is "$rc" 0 "receipt restore exit code: $out"
+has "$out" "UPGRADED optless" "optless not upgraded"
+hasnt "$(cat "$TMP/uvtools/optless/uv-receipt.toml")" "exclude-newer" "the floor stayed in a receipt that had none"
+has "$(cat "$TMP/uvtools/optset/uv-receipt.toml")" 'exclude-newer = "2025-01-02T03:04:05Z"' "the receipt's own exclude-newer was not restored"
+is "$(grep -c 'exclude-newer' "$TMP/uvtools/optset/uv-receipt.toml")" 1 "exclude-newer appears more than once"
+
+# 27. python3 too old to read receipts: the gate lets the run through, and the run fails loudly
+mkdir -p "$TMP/badpy"; printf '#!/bin/sh\nexit 1\n' >"$TMP/badpy/python3"; chmod +x "$TMP/badpy/python3"
+reset; add_uv needs_py '{ name = "needs_py" }' 1.0.0 1.1.0
+PATH="$TMP/badpy:$TMP/bin:/usr/bin:/bin" HOME="$TMP/home" bash "$UVSCRIPT" --any-installed >/dev/null 2>&1; rc=$?
+is "$rc" 2 "--any-installed with unreadable receipts"
+PATH="$TMP/badpy:$TMP/bin:/usr/bin:/bin" HOME="$TMP/home" TOOL_UPDATE_BIN_DIR="$TMP/emptybin" bash "$TOOLS" --any-installed >/dev/null 2>&1 && ok || bad "tool-update.sh gate hides a uv pass that cannot read its receipts"
+out=$(PATH="$TMP/badpy:$TMP/bin:/usr/bin:/bin" HOME="$TMP/home" TOOL_UPDATE_BIN_DIR="$TMP/emptybin" TOOL_UPDATE_BACKUP_DIR="$TMP/bk" DRY_RUN=0 bash "$TOOLS" uvtools 2>&1); rc=$?
+is "$rc" 1 "tool-update.sh with unreadable receipts exit code: $out"
+has "$out" "FAIL: could not read" "unreadable receipts not reported by the run"
+
+# 28. a warning python prints beside the version is not part of the version
+cat >"$TMP/warnpy" <<'EOF'
+#!/usr/bin/env bash
+echo "DeprecationWarning: something old" >&2
+echo "4.5.6"
+EOF
+chmod +x "$TMP/warnpy"
+is "$(. "$TMP/scripts/lib/py-env-upgrade.sh"; env_version "$TMP/warnpy" anything)" 4.5.6 "a python warning ended up in the version"
+printf '#!/usr/bin/env bash\necho "PackageNotFoundError: nope" >&2\nexit 1\n' >"$TMP/failpy"; chmod +x "$TMP/failpy"
+out=$(. "$TMP/scripts/lib/py-env-upgrade.sh"; env_version "$TMP/failpy" anything); rc=$?
+{ [ $rc -ne 0 ] && has "$out" "PackageNotFoundError" "a failed lookup lost its message"; } || bad "a failed lookup returned success"
 
 echo "pipx-update and uv-tool-update: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

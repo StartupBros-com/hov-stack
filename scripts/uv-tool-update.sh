@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034,SC2154,SC2329
+# (the per-tool variables and apply_env are shared with lib/py-env-upgrade.sh)
 # uv-tool-update.sh — upgrade `uv tool` installs and their dependencies, held back by a
 # release-age floor. Run by tool-update.sh (so tools-auto-update.timer covers it) and by hand.
 #
@@ -24,8 +26,9 @@
 #     (a uv-installed pipx, for example). pipx-update-skip is a separate file for the
 #     pipx pass: a name is skipped in a pass only when listed for that pass.
 #   - any tool whose uv-receipt.toml names a git, path, url or editable source, a version
-#     specifier, or a requirement uv cannot upgrade in place. `uv tool upgrade` would
-#     re-resolve or keep those on terms this pass does not plan for.
+#     specifier, a marker, or a requirement uv cannot upgrade in place, or that carries
+#     constraints, overrides or build constraints. `uv tool upgrade` would re-resolve or
+#     keep those on terms the plan (built from the requirements alone) does not see.
 #   - a tool with no readable receipt.
 #
 # One tool failing never stops the others. Exit 1 only when a real upgrade of a
@@ -35,7 +38,8 @@
 #         DRY_RUN=0 uv-tool-update.sh    upgrade
 #         uv-tool-update.sh --any-installed
 #                                        exit 0 if uv has at least one tool installed,
-#                                        else 1; no network (tool-update.sh's timer gate)
+#                                        1 if none, 2 if the receipts cannot be read (a run
+#                                        would FAIL, so the gate lets it); no network
 # Env:    UV_TOOL_UPDATE_MIN_AGE_DAYS    floor, default 3
 #         UV_TOOL_UPDATE_MAJOR_AGE_DAYS  floor for a new major version, default 14
 #         UV_TOOL_UPDATE_SKIP_FILE       overrides the overlay skip file path
@@ -91,12 +95,16 @@ for name in sorted(os.listdir(root)):
     reason, reqs, pkg = "", [], name
     try:
         with open(receipt, "rb") as f:
-            reqlist = tomllib.load(f)["tool"]["requirements"]
+            tool = tomllib.load(f)["tool"]
+        reqlist = tool["requirements"]
+        for k in ("constraints", "overrides", "build-constraint"):
+            if tool.get(k) and not reason:
+                reason = "receipt carries " + k + ", which the plan does not see"
         for i, r in enumerate(reqlist):
             extra = sorted(set(r) - {"name", "extras"})
             if extra and not reason:
                 # The kind only: a URL can carry a credential, a path names the host.
-                kind = next((k for k in ("git", "url", "path", "directory", "editable") if k in extra), "")
+                kind = next((k for k in ("git", "url", "path", "directory", "editable", "marker") if k in extra), "")
                 reason = "requirement is not a plain PyPI name: " + (kind or "pinned or ranged")
             reqs.append(r["name"] + ("[" + ",".join(r["extras"]) + "]" if r.get("extras") else ""))
             if i == 0:
@@ -108,7 +116,7 @@ for name in sorted(os.listdir(root)):
 ' "$TOOLS_DIR"
 }
 
-tools=$(list_tools) || { echo "FAIL: could not read $TOOLS_DIR (python3 with tomllib, 3.11 or later, is needed)"; exit 1; }
+tools=$(list_tools) || { echo "FAIL: could not read $TOOLS_DIR (python3 with tomllib, 3.11 or later, is needed)"; [ "$ANY_INSTALLED" = 1 ] && exit 2; exit 1; }
 if [ "$ANY_INSTALLED" = 1 ]; then [ -n "$tools" ]; exit; fi
 
 selected() {
@@ -124,6 +132,19 @@ echo "uv tool: release floor $FLOOR ($MIN_AGE_DAYS days; a new major $MAJOR_AGE_
 label="uv tool"
 promote="$HOME/.claude/scripts/uv-tool-update.sh"
 apply_env() { UV_EXCLUDE_NEWER=$tool_floor timeout 600 "$UV" tool upgrade "$name" </dev/null; }
+
+# `uv tool upgrade` records the floor it ran under as the receipt's exclude-newer, and a
+# later plain `uv tool upgrade` (./setup --update, or by hand) would be capped at that
+# date. Put the option back to what the receipt held before the upgrade.
+finish_env() {
+  local orig
+  orig=$(grep -m1 '^exclude-newer = ' "$snap/meta")
+  sed -i '/^exclude-newer = /d' "$meta" || return 1
+  [ -n "$orig" ] || return 0
+  grep -q '^\[tool.options\]' "$meta" || printf '\n[tool.options]\n' >>"$meta"
+  printf '%s\n' "$orig" >"$snap/line"
+  sed -i '/^\[tool.options\]/r '"$snap/line" "$meta"
+}
 
 rc=0
 done_list=()

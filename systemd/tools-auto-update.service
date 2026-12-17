@@ -48,5 +48,7 @@ ExecStart=%h/.claude/scripts/tool-update.sh
 Nice=10
 IOSchedulingClass=idle
 # 3600: the uv tool pass can rebuild a large environment (each upgrade is bounded at 600s), and a
-# kill part way through an upgrade would skip its verify and roll-back.
+# kill part way through an upgrade would skip its verify and roll-back. tool-update.sh also starts no
+# tool after 2000 s (PY_ENV_BUDGET_SECS), so the slowest one still ends inside this limit, and a
+# TERM during an apply rolls the environment back before the process exits.
 TimeoutStartSec=3600
