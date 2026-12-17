@@ -19,7 +19,7 @@ import sys
 import time
 import unittest
 
-from test_record import HERE
+from test_record import HERE, SCRIPT
 from test_tries import DIGITS, FOLDER_SCORER, GATED, TriesCase
 
 ROUND = os.path.join(HERE, "round.py")
@@ -191,6 +191,35 @@ def refused(message):
 
 driver.say = refused
 driver.stop_everything(signal.SIGTERM, None)
+"""
+
+
+# round.py with a worker's own deadline cut from 30 seconds past its time limit to 1.
+SHORT_GRACE = LOADED + """driver.GRACE = 1
+sys.exit(driver.main(sys.argv[2:]))
+"""
+
+# record.py with a slow wait for the lock that registers a scorer, so a signal can land in that wait.
+SLOW_REGISTER = """import importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location("record", sys.argv[1])
+record = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(record)
+real = record.scorers_lock
+
+
+class Slow:
+    def __enter__(self):
+        if not os.path.exists(sys.argv[2]):
+            open(sys.argv[2], "w").write("waiting")
+            time.sleep(5)
+        return real.__enter__()
+
+    def __exit__(self, *left):
+        return real.__exit__(*left)
+
+
+record.scorers_lock = Slow()
+sys.exit(record.main(sys.argv[3:]))
 """
 
 
@@ -735,6 +764,93 @@ class StoppedRounds(RoundCase):
         self.assertEqual((status["attempt"], status.get("adopted")), (1, True))
         self.assertEqual(os.listdir(self.scratch), ["r1w1-1"])
 
+    def test_a_worker_that_finished_while_no_run_was_watching_is_not_run_again(self):
+        touched = os.path.join(self.tmp, "w1.pid")
+        plan = {"*": [["touch", touched], ["sleep", 2], ["try", "n 4\n8\n", "slow"], ["note", "what the worker learned"]]}
+        driver = self.start_round(plan)
+        self.wait_for(touched)
+        worker = int(self.read(self.tmp, "w1.pid"))
+        driver.kill()  # killed outright: the worker is in a session of its own and carries on
+        driver.communicate(timeout=30)
+        self.assertTrue(self.gone(worker))  # it finished by itself, its try and its notes written
+        os.unlink(touched)
+        self.round(plan)
+        self.assertEqual([row["score"] for row in self.tries()], [8])
+        self.assertFalse(os.path.exists(touched), "the worker was started a second time")
+        self.assertEqual(self.status("r1w1")["attempt"], 1)
+
+    def test_a_worker_that_failed_while_no_run_was_watching_is_not_run_again_and_says_how_it_ended(self):
+        touched = os.path.join(self.tmp, "w1.pid")
+        plan = {"*": [["touch", touched], ["sleep", 2], ["exit", 3]]}
+        driver = self.start_round(plan)
+        self.wait_for(touched)
+        worker = int(self.read(self.tmp, "w1.pid"))
+        driver.kill()
+        driver.communicate(timeout=30)
+        self.assertTrue(self.gone(worker))
+        os.unlink(touched)
+        self.round(plan)
+        self.assertFalse(os.path.exists(touched), "the worker was started a second time")
+        self.assertEqual((self.status("r1w1")["attempt"], self.status("r1w1")["exit"]), (1, 3))
+
+    def short_grace_argv(self, plan, **how):
+        return [sys.executable, "-I", self.write(self.tmp, "short_grace.py", SHORT_GRACE), ROUND] + self.argv(plan, **how)[3:]
+
+    def test_a_worker_that_hit_its_own_deadline_while_no_run_was_watching_is_said_to_have_timed_out(self):
+        argv = self.short_grace_argv({}, timeout=2, launcher="sleep 300")
+        driver = subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        logs = os.path.join(self.root, "rounds", "r1", "r1w1")
+        self.wait_for(os.path.join(logs, "started.json"))
+        driver.kill()
+        driver.communicate(timeout=30)
+        self.wait_for(os.path.join(logs, "exited.json"), 30)
+        subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=120, check=True)
+        status = self.status("r1w1")
+        self.assertEqual((status["attempt"], status["exit"], status["timed_out"]), (1, 124, True))
+
+    def test_a_worker_killed_by_a_signal_reads_the_same_whether_or_not_a_run_watched_it(self):
+        self.round({}, launcher="sh -c 'kill -9 $$'")
+        self.assertEqual(self.status("r1w1")["exit"], -9)
+        said = json.loads(self.read(self.root, "rounds/r1/r1w1/exited.json"))
+        self.assertEqual(said["exit"], -9)
+
+    def test_a_stopped_round_leaves_nothing_a_worker_started_and_left_behind(self):
+        orphan = os.path.join(self.tmp, "orphan.pid")
+        self.addCleanup(lambda: os.path.exists(orphan) and alive(int(self.read(self.tmp, "orphan.pid")))
+                        and os.kill(int(self.read(self.tmp, "orphan.pid")), signal.SIGKILL))
+        launcher = "sh -c '(sleep 300 & echo $! > %s); sleep 300'" % orphan
+        driver = self.start_round({}, timeout=120, launcher=launcher)
+        self.wait_for(orphan)
+        time.sleep(0.5)
+        driver.send_signal(signal.SIGTERM)
+        driver.communicate(timeout=30)
+        self.assertTrue(self.gone(int(self.read(self.tmp, "orphan.pid")), 5), "a process the worker left behind is still running")
+
+    def test_a_second_stop_while_the_scorers_are_being_stopped_does_not_wait_on_itself(self):
+        code = ("import importlib.util, sys\n"
+                "spec = importlib.util.spec_from_file_location('record', sys.argv[1])\n"
+                "record = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(record)\n"
+                "with record.scorers_lock:\n"
+                "    record.stop_scorers()\n")
+        try:
+            done = subprocess.run([sys.executable, "-I", "-c", code, SCRIPT], capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail("stop_scorers waited for a lock its own thread holds")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_a_worker_a_stopped_run_killed_is_still_run_again(self):
+        touched = os.path.join(self.tmp, "w1.pid")
+        driver = self.start_round({"*": [["touch", touched], ["sleep", 120]]})
+        self.wait_for(touched)
+        driver.send_signal(signal.SIGTERM)
+        driver.communicate(timeout=30)
+        self.assertTrue(self.gone(int(self.read(self.tmp, "w1.pid"))))
+        os.unlink(touched)
+        self.round({"*": [["touch", touched], ["try", "n 4\n6\n", "again"]]})
+        self.assertTrue(os.path.exists(touched), "a worker that did not finish was not restarted")
+        self.assertEqual(self.status("r1w1")["attempt"], 2)
+
     def test_a_cut_short_workers_notes_reach_the_record_once(self):
         touched = os.path.join(self.tmp, "w1.pid")
         driver = self.start_round({"*": [["try", "n 4\n2\n", "b"], ["note", "FIRST: one number sums to little"],
@@ -880,6 +996,121 @@ class StoppedRounds(RoundCase):
             self.assertLess(time.monotonic(), deadline, self.read(self.tmp, "round.log"))
             time.sleep(0.1)
         self.assertEqual([row["score"] for row in self.tries()], [4])
+
+
+# A scorer that waits for as long as a file exists, with a child of its own in its process group. It writes
+# both process ids where the test can read them, and prints a score once the file is gone.
+SLOW_SCORER = (
+    "import json, os, subprocess, sys, time\n"
+    "if %(only)s:\n"
+    "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
+    "    open(%(begun)r + '.tmp', 'w').write('%%d %%d' %% (os.getpid(), child.pid))\n"
+    "    os.rename(%(begun)r + '.tmp', %(begun)r)\n"
+    "    while os.path.exists(%(slow)r):\n"
+    "        time.sleep(0.1)\n"
+    "print(json.dumps({'score': 1, 'valid': True}))\n")
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+class ScorerLeftRunning(RoundCase):
+    """A try or a round that is stopped leaves no scorer running, nor anything the scorer started."""
+
+    def slow_scorer(self, only_in_the_record=False):
+        self.slow, self.begun = os.path.join(self.tmp, "slow"), os.path.join(self.tmp, "begun")
+        self.write(self.tmp, "slow", "")
+        self.pids = []
+        self.addCleanup(self.clean_up)
+        where = "os.getcwd() == %r" % os.path.realpath(self.root) if only_in_the_record else "True"
+        self.declare(self.root, source=SLOW_SCORER % {"begun": self.begun, "slow": self.slow, "only": where},
+                     pin=None, timeout=100)
+
+    def clean_up(self):
+        if os.path.exists(self.slow):
+            os.unlink(self.slow)
+        for pid in self.pids:
+            if alive(pid):
+                os.kill(pid, signal.SIGKILL)
+
+    def started_pids(self):
+        self.wait_for(self.begun)
+        self.pids = [int(part) for part in self.read(self.tmp, "begun").split()]
+        return self.pids
+
+    def assert_gone(self, what):
+        for pid in self.pids:
+            self.assertTrue(self.gone(pid, 5), "%s: process %d is still running" % (what, pid))
+
+    def stopped_try(self, signum):
+        self.slow_scorer()
+        proc = subprocess.Popen([sys.executable, "-I", SCRIPT, "try", self.root, self.cand("n 4\n3\n")],
+                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.started_pids()
+        proc.send_signal(signum)
+        proc.communicate(timeout=30)
+        self.assert_gone("the scorer and its child outlived a stopped try")
+        self.assertEqual(self.rows(self.root), [])  # a try that was stopped is not written down as a failed one
+
+    def test_a_try_interrupted_leaves_no_scorer(self):
+        self.stopped_try(signal.SIGINT)
+
+    def test_a_try_terminated_leaves_no_scorer(self):
+        self.stopped_try(signal.SIGTERM)
+
+    def test_a_try_hung_up_leaves_no_scorer(self):
+        self.stopped_try(signal.SIGHUP)
+
+    def test_a_folder_try_stopped_leaves_no_copy_behind(self):
+        self.slow_scorer()
+        self.declare(self.root, source=SLOW_SCORER % {"begun": self.begun, "slow": self.slow, "only": "True"},
+                     pin=None, timeout=100, candidate="folder")
+        folder = os.path.join(self.tmp, "cands/folder")
+        self.write(folder, "a.txt", "1\n")
+        proc = subprocess.Popen([sys.executable, "-I", SCRIPT, "try", self.root, folder], env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.started_pids()
+        proc.send_signal(signal.SIGTERM)
+        proc.communicate(timeout=30)
+        self.assert_gone("the scorer outlived a stopped folder try")
+        self.assertEqual([name for name in os.listdir(self.tmp) if name.startswith("record-score-")], [])
+
+    def test_a_try_stopped_while_it_registers_its_scorer_leaves_no_scorer(self):
+        self.slow_scorer()
+        gate = os.path.join(self.tmp, "gate")
+        proc = subprocess.Popen([sys.executable, "-I", self.write(self.tmp, "slow_register.py", SLOW_REGISTER), SCRIPT, gate,
+                                 "try", self.root, self.cand("n 4\n3\n")],
+                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.wait_for(gate)
+        self.started_pids()
+        proc.send_signal(signal.SIGTERM)
+        proc.communicate(timeout=30)
+        self.assert_gone("the scorer outlived a try stopped while it was being registered")
+
+    def test_a_round_stopped_while_a_worker_scores_its_own_try_leaves_no_scorer(self):
+        self.slow_scorer()
+        driver = self.start_round({"*": [["try", "n 4\n3\n", "x"]]}, timeout=120)
+        self.started_pids()
+        driver.send_signal(signal.SIGTERM)
+        driver.communicate(timeout=30)
+        self.assert_gone("the scorer a worker's own try started outlived a stopped round")
+
+    def test_a_round_stopped_while_the_record_scores_leaves_no_scorer(self):
+        # The worker's own try must not wait: the scorer only waits when it runs from the record's folder.
+        self.slow_scorer(only_in_the_record=True)
+        driver = self.start_round({"*": [["try", "n 4\n3\n", "x"]]}, timeout=120)
+        self.started_pids()
+        driver.send_signal(signal.SIGTERM)
+        driver.communicate(timeout=30)
+        self.assertEqual(driver.returncode, 130)
+        self.assert_gone("the record's scorer and its child outlived a stopped round")
+        self.assertEqual(self.tries(), [])  # the stop is not written down as the candidate's result
+        self.assertEqual([row for row in self.rows(self.root) if row.get("kind") == "empty"], [])
 
 
 class AfterTheWorkerEnds(RoundCase):

@@ -64,6 +64,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -1707,6 +1708,30 @@ def keep_copy(source: str, kept: str, kind: str, try_id: str) -> None:
         carry_execute_bits(source, kept)
 
 
+scorers = set()  # process groups of the scorers running now, for a stop that ends the run at once
+scorers_lock = threading.RLock()  # a second stop signal runs stop_scorers again in the thread that holds it
+copies = set()  # folders made to score a folder candidate on, removed by a stop that skips the usual cleanup
+scorers_stopped = False  # set by stop_scorers: a scorer's end after that is the stop's doing, nothing is written
+
+
+def stop_scorers() -> None:
+    """Kill every scorer this process is running, with what each started. For a handler that ends the run.
+
+    Whoever waits for such a scorer is held where it is, so the kill is never written down as a result.
+    """
+    global scorers_stopped
+    scorers_stopped = True
+    with scorers_lock:
+        groups, folders = list(scorers), list(copies)
+    for group in groups:
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except OSError:
+            pass
+    for folder in folders:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def run_scorer(root: str, spec: dict, kept: str) -> dict:
     """Run the declared scorer on the kept copy. A scorer's own failure is a result, not an error.
 
@@ -1726,14 +1751,24 @@ def run_scorer(root: str, spec: dict, kept: str) -> dict:
                     "failure": "%s: %s" % (NOT_STARTED, error)}
         failure = None
         try:
-            proc.wait(timeout=limit)
-        except subprocess.TimeoutExpired:
-            failure = "%s %s seconds" % (STOPPED, limit)
-        try:  # the scorer, when it ran out of time, and whatever it left running in its process group
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        proc.wait()
+            with scorers_lock:
+                scorers.add(proc.pid)
+            try:
+                proc.wait(timeout=limit)
+            except subprocess.TimeoutExpired:
+                failure = "%s %s seconds" % (STOPPED, limit)
+        finally:
+            # On every way out, an interrupt in the wait included: the scorer, when it ran out of time,
+            # and whatever it left running in its process group.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+            with scorers_lock:
+                scorers.discard(proc.pid)
+        while scorers_stopped:  # a stop killed the scorer: what it left is not the candidate's result
+            time.sleep(60)
         seconds = round(time.monotonic() - started, 3)
         out.seek(0)
         err.seek(0)
@@ -1749,6 +1784,8 @@ def run_scorer_on_a_copy(root: str, spec: dict, kept: str) -> dict:
     (under a second scorer, or after a run that ran out of time) is refused as a changed copy.
     """
     scratch = tempfile.mkdtemp(prefix="record-score-")
+    with scorers_lock:
+        copies.add(scratch)
     try:
         copy = os.path.join(scratch, os.path.basename(kept))
         try:
@@ -1759,6 +1796,8 @@ def run_scorer_on_a_copy(root: str, spec: dict, kept: str) -> dict:
         return run_scorer(root, spec, copy)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+        with scorers_lock:
+            copies.discard(scratch)
 
 
 def last_json_object(printed: str):
@@ -2011,6 +2050,13 @@ def cmd_try(args) -> int:
         return 0
     if not args.candidate:
         raise RecordError("name the candidate to score, or pass --none for a run that produced none")
+
+    def leave(signum, _frame):
+        raise SystemExit(128 + signum)  # unwinds through run_scorer, which stops the scorer on the way out
+
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(signum) != signal.SIG_IGN:  # a try started under nohup ignores a hangup
+            signal.signal(signum, leave)
     row, wrote = submit(args.root, args.candidate, scorer=args.scorer, line=args.line or "main",
                         parent=args.parent, **who)
     if args.json:
@@ -2096,6 +2142,8 @@ def main(argv=None) -> int:
     except RecordError as error:
         print("record: " + str(error), file=sys.stderr)
         return error.status
+    except KeyboardInterrupt:
+        return 130
     except subprocess.TimeoutExpired as error:
         print("record: timed out running %s" % " ".join(map(str, error.cmd[:4])), file=sys.stderr)
         return 1
