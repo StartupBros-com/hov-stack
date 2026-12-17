@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { runHook } = require('./lib/harness');
+const { runHook, HOOKS_DIR, buildEnv } = require('./lib/harness');
 
 const JS = 'agy/agy-guard.js';
 const SH = path.resolve(__dirname, '..', 'agy', 'agy-guard.sh');
@@ -46,6 +46,37 @@ async function decide(payload, env = BASE) {
   assert.strictEqual(res.code, 0, res.stderr);
   const out = JSON.parse(res.stdout);
   return out;
+}
+
+// Start the hook the way the harness does (Node, or the compiled binary when the suite runs it),
+// but hold its input until `between` has run. The step in between then happens after the process
+// has started in its folder and before it can read the call, whichever of the two is faster.
+function runHookHeld(payload, { env, cwd }, between) {
+  let exe = process.execPath;
+  let args = [path.join(HOOKS_DIR, JS)];
+  let nativeEnv = null;
+  try {
+    const spec = JSON.parse(process.env.HOV_NATIVE_DISPATCH_MAP || '{}')[JS];
+    if (Array.isArray(spec) && spec.length >= 1) {
+      exe = spec[0];
+      args = spec.slice(1);
+      nativeEnv = { HOV_HOOKS_DIR: HOOKS_DIR, HOV_NODE_BIN: process.execPath };
+    }
+  } catch (_) { /* an invalid map falls back to Node, as in the harness */ }
+  return new Promise((resolve) => {
+    const child = spawn(exe, args, { cwd, env: buildEnv(nativeEnv ? { ...nativeEnv, ...env } : env) });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('close', (code) => resolve({ code, stdout, stderr, started: true }));
+    child.on('error', (e) => resolve({ code: -1, stdout, stderr: String((e && e.stack) || e), started: false }));
+    child.stdin.on('error', () => {});
+    child.once('spawn', () => {
+      between();
+      child.stdin.end(JSON.stringify(payload));
+    });
+  });
 }
 
 test('commands git-guard blocks come back deny through the translation', async () => {
@@ -470,6 +501,910 @@ test('a protected place that is itself a link is protected under its real name t
     assert.strictEqual((await decide(write(p), { ...ADAPTER, HOME: home })).decision, 'deny', p);
   }
   assert.strictEqual((await decide(write(path.join(store, 'notes.md')), { ...ADAPTER, HOME: home })).decision, 'allow');
+});
+
+test('a settings or agent-config name that is a link is protected where it leads', async () => {
+  // A home kept in a dotfiles folder: the settings names are links into it, one config folder is
+  // itself a link, and one name leads to a file that is not there yet.
+  const r = path.join(root, 'linked-names');
+  const home = path.join(r, 'home');
+  const dots = path.join(r, 'dotfiles');
+  const ws = path.join(r, 'ws');
+  for (const d of [path.join(home, '.claude'), path.join(dots, 'claude'), path.join(dots, 'gemini'), path.join(dots, 'chain'),
+    path.join(ws, '.claude'), path.join(ws, '.agents'), path.join(ws, 'shared'), path.join(ws, 'sub', 'deep')]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.writeFileSync(path.join(dots, 'claude', 'settings.json'), '{}');
+  fs.symlinkSync(path.join(dots, 'claude', 'settings.json'), path.join(home, '.claude', 'settings.json'));
+  fs.symlinkSync(path.join('..', '..', 'dotfiles', 'claude', 'local-not-made-yet.json'), path.join(home, '.claude', 'settings.local.json'));
+  fs.symlinkSync(path.join(dots, 'gemini'), path.join(home, '.gemini'));
+  // The CLI keeps its own config folder one level down, inside the home's .gemini folder.
+  fs.mkdirSync(path.join(dots, 'gemini', 'antigravity-cli'));
+  fs.mkdirSync(path.join(dots, 'cli-store'));
+  fs.symlinkSync(path.join(dots, 'cli-store', 'cli-local.json'), path.join(dots, 'gemini', 'antigravity-cli', 'settings.local.json'));
+  // The working folder's own config: one name through two links, one agent-config name.
+  fs.symlinkSync(path.join(dots, 'chain', 'hop'), path.join(ws, '.claude', 'settings.local.json'));
+  fs.symlinkSync(path.join(ws, 'shared', 'project-local.json'), path.join(dots, 'chain', 'hop'));
+  fs.writeFileSync(path.join(ws, 'shared', 'agent-hooks.json'), '{}');
+  fs.symlinkSync(path.join('..', 'shared', 'agent-hooks.json'), path.join(ws, '.agents', 'hooks.json'));
+  // hooks.json is an agent-config name in .agents only: in .claude it is an ordinary file's name.
+  fs.symlinkSync(path.join('..', 'shared', 'not-agent-config.json'), path.join(ws, '.claude', 'hooks.json'));
+
+  const from = (cwd) => (p) => call('write_file', { Path: p, Content: 'x' }, { cwd, workspacePaths: [ws] });
+  const both = async (payload) => [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  for (const cwd of [ws, path.join(ws, 'sub', 'deep')]) {
+    for (const p of [
+      path.join(dots, 'claude', 'settings.json'),
+      path.join(dots, 'claude', 'local-not-made-yet.json'),
+      path.join(dots, 'gemini', 'settings.json'),
+      path.join(dots, 'cli-store', 'cli-local.json'),
+      path.join(ws, 'shared', 'project-local.json'),
+      path.join(ws, 'shared', 'agent-hooks.json'),
+    ]) {
+      assert.deepStrictEqual(await both(from(cwd)(p)), ['force_ask', 'deny'], p + ' from ' + cwd);
+    }
+    // Their neighbours are ordinary files: only what a name leads to is protected.
+    for (const p of [
+      path.join(dots, 'claude', 'notes.md'),
+      path.join(dots, 'claude', 'settings.local.json'),
+      path.join(dots, 'gemini', 'notes.json'),
+      path.join(dots, 'cli-store', 'other.json'),
+      path.join(dots, 'chain', 'other'),
+      path.join(ws, 'shared', 'settings.json'),
+      path.join(ws, 'shared', 'hooks.json'),
+      path.join(ws, 'shared', 'not-agent-config.json'),
+    ]) {
+      assert.deepStrictEqual(await both(from(cwd)(p)), ['allow', 'allow'], p + ' from ' + cwd);
+    }
+  }
+  // The question says which name leads to the file, since the file's own name does not show it.
+  const asked = await decide(from(ws)(path.join(ws, 'shared', 'project-local.json')), { ...BASE, HOME: home });
+  assert.ok(asked.reason.includes(path.join(ws, '.claude', 'settings.local.json')), asked.reason);
+  const direct = await decide(from(ws)(path.join(home, '.claude', 'settings.json')), { ...BASE, HOME: home });
+  assert.strictEqual(direct.decision, 'force_ask');
+  assert.ok(!direct.reason.includes('leads to it'), direct.reason);
+
+  // A working folder reached through a link has two chains of folders above it: the one in its
+  // name and the one the system resolves. A config folder in either is one a tool may read.
+  const real = path.join(r, 'real-project');
+  const byLink = path.join(r, 'links', 'by-link');
+  for (const d of [path.join(real, 'inner', '.claude'), path.join(real, '.claude'), path.join(r, 'links', '.claude'), path.join(r, 'store')]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.symlinkSync(path.join(real, 'inner'), byLink);
+  fs.symlinkSync(path.join(r, 'store', 'inner-settings.json'), path.join(real, 'inner', '.claude', 'settings.json'));
+  fs.symlinkSync(path.join(r, 'store', 'resolved-chain-settings.json'), path.join(real, '.claude', 'settings.json'));
+  fs.symlinkSync(path.join(r, 'store', 'named-chain-settings.json'), path.join(r, 'links', '.claude', 'settings.json'));
+  for (const name of ['inner-settings.json', 'resolved-chain-settings.json', 'named-chain-settings.json']) {
+    assert.deepStrictEqual(await both(from(byLink)(path.join(r, 'store', name))), ['force_ask', 'deny'], name);
+  }
+  assert.deepStrictEqual(await both(from(byLink)(path.join(r, 'store', 'unrelated.json'))), ['allow', 'allow']);
+  // A working folder written with `..` after a link has three: the chain in its flattened name
+  // (climb/n), the chain that name leads to (climb/p1), and the chain the system reaches when it
+  // follows the link before it steps up (climb/p2).
+  const c = path.join(r, 'climb');
+  for (const d of [path.join(c, 'n', '.claude'), path.join(c, 'p1', 'q1'), path.join(c, 'p1', '.claude'),
+    path.join(c, 'p2', 'q2', 'in'), path.join(c, 'p2', '.claude')]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.symlinkSync(path.join(c, 'p1', 'q1'), path.join(c, 'n', 'a'));
+  fs.symlinkSync(path.join(c, 'p2', 'q2', 'in'), path.join(c, 'p1', 'q1', 'hop'));
+  fs.symlinkSync(path.join(r, 'store', 'climb-named.json'), path.join(c, 'n', '.claude', 'settings.json'));
+  fs.symlinkSync(path.join(r, 'store', 'climb-name-leads.json'), path.join(c, 'p1', '.claude', 'settings.json'));
+  fs.symlinkSync(path.join(r, 'store', 'climb-system.json'), path.join(c, 'p2', '.claude', 'settings.json'));
+  const climbed = [c, 'n', 'a', 'hop', '..'].join(path.sep);
+  for (const name of ['climb-named.json', 'climb-name-leads.json', 'climb-system.json']) {
+    assert.deepStrictEqual(await both(from(climbed)(path.join(r, 'store', name))), ['force_ask', 'deny'], name);
+  }
+  assert.deepStrictEqual(await both(from(climbed)(path.join(r, 'store', 'unrelated.json'))), ['allow', 'allow']);
+
+  // A tool may flatten a path before it opens it or hand it to the system as typed, so a write is
+  // judged both ways: the first of these lands on a led-to file only as typed, the second only
+  // flattened.
+  fs.mkdirSync(path.join(dots, 'claude', 'sub'));
+  fs.symlinkSync(path.join(dots, 'claude', 'sub'), path.join(ws, 'k'));
+  for (const typed of [[ws, 'k', '..', 'settings.json'].join(path.sep), [ws, 'k', '..', 'shared', 'project-local.json'].join(path.sep)]) {
+    assert.deepStrictEqual(await both(from(ws)(typed)), ['force_ask', 'deny'], typed);
+  }
+});
+
+test('each settings name is followed in each config folder, and each agent-config name in .agents only', async () => {
+  const r = path.join(root, 'every-name');
+  const home = path.join(r, 'home');
+  const ws = path.join(r, 'ws');
+  const store = path.join(r, 'store');
+  const settings = ['settings.json', 'settings.local.json', 'managed-settings.json'];
+  const agentConfig = ['hooks.json', 'skills.json', 'mcp_config.json', 'plugins.json'];
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(store, { recursive: true });
+  const led = [];
+  const ordinary = [];
+  for (const folder of ['.claude', '.gemini', '.agents', '.antigravity-cli', 'antigravity-cli']) {
+    fs.mkdirSync(path.join(ws, folder), { recursive: true });
+    for (const name of [...settings, ...agentConfig]) {
+      const to = path.join(store, folder.replace('.', 'dot-') + '--' + name);
+      fs.symlinkSync(to, path.join(ws, folder, name));
+      (settings.includes(name) || folder === '.agents' ? led : ordinary).push(to);
+    }
+  }
+  assert.deepStrictEqual([led.length, ordinary.length], [19, 16]);
+  const answer = async (p) => (await decide(call('write_file', { Path: p, Content: 'x' }, { cwd: ws, workspacePaths: [ws] }), { ...ADAPTER, HOME: home })).decision;
+  for (const to of led) assert.strictEqual(await answer(to), 'deny', to);
+  for (const to of ordinary) assert.strictEqual(await answer(to), 'allow', to);
+});
+
+test('a linked settings name is matched where the system opens a write, and named only when the path does not show it', async () => {
+  const r = path.join(root, 'linked-exact');
+  const home = path.join(r, 'home');
+  const ws = path.join(r, 'ws');
+  const out = path.join(r, 'out');
+  for (const d of [path.join(home, '.claude'), path.join(home, '.gemini'), path.join(ws, 'store'), path.join(out, 'a'), path.join(out, 'store')]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.writeFileSync(path.join(ws, 'store', 's.json'), '{}');
+  fs.writeFileSync(path.join(out, 'store', 's.json'), '{}');
+  fs.symlinkSync(path.join(ws, 'store', 's.json'), path.join(home, '.claude', 'settings.json'));
+  // ws/a leads through a folder link and back up. The system opens out/store/s.json, an ordinary
+  // file; Node's own resolver drops the `..` first and names the file the settings name leads to.
+  fs.symlinkSync(path.join(out, 'a'), path.join(ws, 'b'));
+  fs.symlinkSync(['b', '..', 'store', 's.json'].join(path.sep), path.join(ws, 'a'));
+  assert.strictEqual(fs.realpathSync.native(path.join(ws, 'a')), fs.realpathSync.native(path.join(out, 'store', 's.json')));
+  assert.strictEqual(fs.realpathSync(path.join(ws, 'a')), fs.realpathSync(path.join(ws, 'store', 's.json')));
+
+  const from = (p) => call('write_file', { Path: p, Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+  const both = async (payload) => [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  assert.deepStrictEqual(await both(from(path.join(ws, 'a'))), ['allow', 'allow']);
+  assert.deepStrictEqual(await both(from(path.join(ws, 'store', 's.json'))), ['force_ask', 'deny']);
+
+  // A settings name that another name links to is protected by its own name, and the reason
+  // leaves it at that.
+  fs.writeFileSync(path.join(home, '.gemini', 'settings.json'), '{}');
+  fs.symlinkSync('settings.json', path.join(home, '.gemini', 'settings.local.json'));
+  const own = await decide(from(path.join(home, '.gemini', 'settings.json')), { ...BASE, HOME: home });
+  assert.strictEqual(own.decision, 'force_ask');
+  assert.ok(!own.reason.includes('leads to it'), own.reason);
+});
+
+test('a settings name that is a plain file protects no other file of the same name', async () => {
+  const r = path.join(root, 'plain-names');
+  const home = path.join(r, 'home');
+  const ws = path.join(r, 'ws');
+  for (const d of [path.join(home, '.claude'), path.join(ws, '.claude'), path.join(ws, '.vscode'), path.join(r, 'other')]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.writeFileSync(path.join(home, '.claude', 'settings.json'), '{}');
+  fs.writeFileSync(path.join(ws, '.claude', 'settings.json'), '{}');
+  for (const p of [
+    path.join(r, 'other', 'settings.json'),
+    path.join(ws, '.vscode', 'settings.json'),
+    path.join(ws, 'settings.json'),
+    path.join(home, 'settings.json'),
+  ]) {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+    assert.strictEqual((await decide(payload, { ...BASE, HOME: home })).decision, 'allow', p);
+    assert.strictEqual((await decide(payload, { ...ADAPTER, HOME: home })).decision, 'allow', p);
+  }
+});
+
+test('a linked settings name the guard cannot follow costs no other write', { skip: process.getuid && process.getuid() === 0 }, async () => {
+  const r = path.join(root, 'unfollowable-names');
+  const home = path.join(r, 'home');
+  const ws = path.join(r, 'ws');
+  const shut = path.join(r, 'shut');
+  for (const d of [path.join(home, '.claude'), path.join(home, '.gemini'), path.join(ws, '.claude'), path.join(shut, 'project')]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  // A loop, a loop reached by stepping back out of a folder that is not there, and a name that
+  // leads into a folder this user may not search.
+  fs.symlinkSync('settings.local.json', path.join(home, '.claude', 'settings.json'));
+  fs.symlinkSync('settings.json', path.join(home, '.claude', 'settings.local.json'));
+  fs.symlinkSync('loop', path.join(ws, 'loop'));
+  fs.symlinkSync('../nodir/../loop', path.join(ws, '.claude', 'settings.local.json'));
+  fs.symlinkSync(path.join(shut, 'project', 'real.json'), path.join(home, '.gemini', 'settings.json'));
+  fs.chmodSync(shut, 0o000);
+  try {
+    for (const p of [path.join(ws, 'notes.md'), path.join(ws, 'settings.json'), path.join(home, 'notes.md')]) {
+      const payload = call('write_file', { Path: p, Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+      assert.strictEqual((await decide(payload, { ...BASE, HOME: home })).decision, 'allow', p);
+      assert.strictEqual((await decide(payload, { ...ADAPTER, HOME: home })).decision, 'allow', p);
+    }
+    // The names themselves are still protected, as before.
+    const own = call('write_file', { Path: path.join(home, '.claude', 'settings.json'), Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+    assert.strictEqual((await decide(own, { ...ADAPTER, HOME: home })).decision, 'deny');
+    // The name that leads into the shut folder is followed as far as it is written, so the file
+    // it names there is protected should that folder ever open.
+    const inShut = call('write_file', { Path: path.join(shut, 'project', 'real.json'), Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+    assert.strictEqual((await decide(inShut, { ...BASE, HOME: home })).decision, 'force_ask');
+    const inShutAdapter = await decide(inShut, { ...ADAPTER, HOME: home });
+    assert.strictEqual(inShutAdapter.decision, 'deny');
+    assert.ok(inShutAdapter.reason.endsWith(' (' + path.join(home, '.gemini', 'settings.json') + ' leads to it)'), inShutAdapter.reason);
+    const besideIt = call('write_file', { Path: path.join(shut, 'project', 'other.json'), Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+    assert.strictEqual((await decide(besideIt, { ...ADAPTER, HOME: home })).decision, 'allow');
+    // From a working folder behind the shut folder, an ordinary write elsewhere is still an
+    // ordinary write.
+    const behind = call('write_file', { Path: path.join(ws, 'notes.md'), Content: 'x' }, { cwd: path.join(shut, 'project'), workspacePaths: [ws] });
+    assert.strictEqual((await decide(behind, { ...BASE, HOME: home })).decision, 'allow');
+    assert.strictEqual((await decide(behind, { ...ADAPTER, HOME: home })).decision, 'allow');
+  } finally {
+    fs.chmodSync(shut, 0o755);
+  }
+  // The same holds when the only name the guard cannot follow is a loop it reaches by stepping
+  // back out of a folder that is not there: no earlier name has been left out before it.
+  const lone = path.join(r, 'lone');
+  const loneHome = path.join(lone, 'home');
+  const loneWs = path.join(lone, 'ws');
+  fs.mkdirSync(loneHome, { recursive: true });
+  fs.mkdirSync(path.join(loneWs, '.claude'), { recursive: true });
+  fs.symlinkSync('loop', path.join(loneWs, 'loop'));
+  fs.symlinkSync('../nodir/../loop', path.join(loneWs, '.claude', 'settings.local.json'));
+  const ordinary = call('write_file', { Path: path.join(loneWs, 'notes.md'), Content: 'x' }, { cwd: loneWs, workspacePaths: [loneWs] });
+  assert.strictEqual((await decide(ordinary, { ...BASE, HOME: loneHome })).decision, 'allow');
+  assert.strictEqual((await decide(ordinary, { ...ADAPTER, HOME: loneHome })).decision, 'allow');
+});
+
+test('a hook started in a folder that is then shut still walks the written path from the working folder the call names', { skip: process.getuid && process.getuid() === 0 }, async () => {
+  // The hook's own process can sit behind a folder its user may not search while the call names
+  // another working folder. Both walks of the written path start from the call's folder.
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'hook-started-behind-')));
+  const home = path.join(r, 'home');
+  const ws = path.join(r, 'ws');
+  const shut = path.join(r, 'shut');
+  const far = path.join(r, 'far', 'deep', 'dir');
+  for (const d of [path.join(home, '.gemini'), ws, path.join(shut, 'project'), far]) fs.mkdirSync(d, { recursive: true });
+  fs.symlinkSync(path.join(shut, 'project', 'real.json'), path.join(home, '.gemini', 'settings.json'));
+  fs.symlinkSync(far, path.join(ws, 'k'));
+  // Flattened, this path is the file the settings name leads to. As typed, the link is followed
+  // before the `..` after it, and the path is a file under far/ instead.
+  const typed = [ws, 'k', '..', '..', 'shut', 'project', 'real.json'].join(path.sep);
+  const payload = call('write_file', { Path: typed, Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+  for (const env of [BASE, ADAPTER]) {
+    // Start the hook inside the folder, then shut the folder, and only then let the hook read
+    // its input: the call is held back until the folder is shut, so the order does not depend on
+    // how fast the hook starts.
+    let shutAt = null;
+    let res;
+    try {
+      res = await runHookHeld(payload, { env: { ...env, HOME: home }, cwd: path.join(shut, 'project') }, () => {
+        fs.chmodSync(shut, 0o000);
+        shutAt = fs.statSync(shut).mode & 0o777;
+      });
+    } finally {
+      fs.chmodSync(shut, 0o755);
+    }
+    assert.strictEqual(shutAt, 0, 'the folder was shut before the hook was given the call');
+    assert.strictEqual(res.code, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.strictEqual(out.decision, env === ADAPTER ? 'deny' : 'force_ask');
+    assert.ok(out.reason.endsWith(' (' + path.join(home, '.gemini', 'settings.json') + ' leads to it)'), out.reason);
+  }
+});
+
+test('a linked settings name leads to a file only if it does once that write has landed', async () => {
+  // The guard's walk steps `..` back out of a part that is not a folder, which suits a path about
+  // to be written. A name is read: the system opens nothing through a plain file, and nothing
+  // through a missing folder it has to step back out of.
+  const r = path.join(root, 'once-written');
+  const home = path.join(r, 'home');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  const project = (name, target) => {
+    const ws = path.join(r, name);
+    for (const d of [path.join(ws, '.claude'), path.join(ws, 'src'), path.join(ws, 'shared')]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(ws, 'README.md'), 'x');
+    fs.writeFileSync(path.join(ws, 'src', 'app.json'), '{}');
+    fs.writeFileSync(path.join(ws, 'shared', 'real.json'), '{}');
+    fs.symlinkSync(target.join(path.sep), path.join(ws, '.claude', 'settings.local.json'));
+    return ws;
+  };
+  const both = async (ws, rel) => {
+    const payload = call('write_file', { Path: path.join(ws, ...rel), Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+    return [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  };
+  const cases = [
+    // The system cannot open these names, and no write to the file makes it able to.
+    ['over-a-file', ['..', 'README.md', '..', 'src', 'app.json'], ['src', 'app.json'], ['allow', 'allow']],
+    ['over-a-missing-folder', ['..', 'nodir', '..', 'src', 'app.json'], ['src', 'app.json'], ['allow', 'allow']],
+    ['over-a-missing-inner-folder', ['..', 'a', 'b', '..', 'c.json'], ['a', 'c.json'], ['allow', 'allow']],
+    ['over-both', ['..', 'nodir', '..', 'README.md', '..', 'nodir', 'y.json'], ['nodir', 'y.json'], ['allow', 'allow']],
+    ['under-a-file', ['..', 'README.md', 'x.json'], ['README.md', 'x.json'], ['allow', 'allow']],
+    ['over-the-file-itself', ['..', 'self.json', '..', 'self.json'], ['self.json'], ['allow', 'allow']],
+    // A target ending in `/` or `/.` opens a folder or nothing, so no file written there is led to.
+    ['ends-in-a-slash', ['..', 'later', 's.json', ''], ['later', 's.json'], ['allow', 'allow']],
+    ['ends-in-a-dot', ['..', 'later', 's.json', '.'], ['later', 's.json'], ['allow', 'allow']],
+    ['a-file-then-a-slash', ['..', 'shared', 'real.json', ''], ['shared', 'real.json'], ['allow', 'allow']],
+    // These it can: the write makes the missing folder on its way to the file; the target is
+    // simply not there yet; and every folder stepped back out of is there.
+    ['folder-the-write-makes', ['..', 'made', '..', 'made', 'x.json'], ['made', 'x.json'], ['force_ask', 'deny']],
+    ['a-dot-on-the-way', ['..', 'made', '.', 'x.json'], ['made', 'x.json'], ['force_ask', 'deny']],
+    ['not-there-yet', ['..', 'later', 's.json'], ['later', 's.json'], ['force_ask', 'deny']],
+    ['over-real-folders', ['..', 'src', '..', 'shared', 'real.json'], ['shared', 'real.json'], ['force_ask', 'deny']],
+  ];
+  for (const [name, target, rel, want] of cases) {
+    const ws = project(name, target);
+    assert.deepStrictEqual(await both(ws, rel), want, name);
+    assert.deepStrictEqual(await both(ws, ['src', 'other.json']), ['allow', 'allow'], name + ': a neighbour');
+  }
+});
+
+test('a write that cannot land on the file a name leads to is not refused for that name', async () => {
+  // Each name here opens nothing, and no write of the path below makes it open the file written:
+  // the path cannot land as typed, or lands on a file the name still does not open.
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'cannot-land-')));
+  const home = path.join(r, 'home');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  const project = (name, target, more) => {
+    const ws = path.join(r, name, 'ws');
+    for (const d of [path.join(ws, '.claude'), path.join(ws, 'src')]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(ws, 'README.md'), 'x');
+    fs.writeFileSync(path.join(ws, 'src', 'app.json'), '{}');
+    fs.symlinkSync(target.join(path.sep), path.join(ws, '.claude', 'settings.local.json'));
+    if (more) more(ws);
+    return ws;
+  };
+  const both = async (ws, typed) => {
+    const payload = call('write_file', { Path: [ws, ...typed].join(path.sep), Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+    return [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  };
+  const viaMissing = ['..', 'nodir', '..', 'src', 'app.json'];
+  // A plain file where the path needs a folder: nothing is written either way.
+  let ws = project('file-as-folder', ['..', 'nodir', '..', 'README.md', 'x.json']);
+  assert.deepStrictEqual(await both(ws, ['nodir', '..', 'README.md', 'x.json']), ['allow', 'allow']);
+  // The missing folder is named only inside a link's target, which no tool makes.
+  const link = (at) => fs.symlinkSync(['nodir', '..', 'src'].join(path.sep), path.join(at, 'j'));
+  ws = project('inside-a-link-target', viaMissing, link);
+  assert.deepStrictEqual(await both(ws, ['j', 'app.json']), ['allow', 'allow']);
+  assert.deepStrictEqual(await both(ws, ['j', '..', 'src', 'app.json']), ['allow', 'allow']);
+  assert.deepStrictEqual(await both(ws, ['src', 'app.json']), ['allow', 'allow']);
+  // Through a link to a folder elsewhere and back: flattened first it is an ordinary file here.
+  ws = project('beside-a-link', ['..', '..', 'far', 'nodir', '..', 'README.md', 'x.json'], (at) => {
+    fs.mkdirSync(path.join(at, '..', 'far', 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(at, '..', 'far', 'README.md'), 'x');
+    fs.symlinkSync(path.join(at, '..', 'far', 'sub'), path.join(at, 'k'));
+  });
+  assert.deepStrictEqual(await both(ws, ['k', '..', 'nodir', '..', 'README.md', 'x.json']), ['allow', 'allow']);
+});
+
+test('a name spelled into a folder inside one nobody may search, and back out, opens nothing, and a write beside it is allowed', { skip: process.getuid && process.getuid() === 0 }, async () => {
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'through-shut-')));
+  const home = path.join(r, 'home');
+  const ws = path.join(r, 'ws');
+  for (const d of [path.join(home, '.claude'), path.join(ws, '.claude'), path.join(ws, 'src'), path.join(ws, 'shut', 'x')]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(ws, 'src', 'app.json'), '{}');
+  fs.symlinkSync(['..', 'shut', 'x', '..', '..', 'src', 'app.json'].join(path.sep), path.join(ws, '.claude', 'settings.local.json'));
+  const both = async (p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+    return [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  };
+  fs.chmodSync(path.join(ws, 'shut'), 0o000);
+  try {
+    // The system opens neither the name nor the path as typed; flattened first the path is an
+    // ordinary file, which the name does not open.
+    assert.deepStrictEqual(await both([ws, 'shut', 'x', '..', '..', 'src', 'app.json'].join(path.sep)), ['allow', 'allow']);
+    assert.deepStrictEqual(await both(path.join(ws, 'src', 'app.json')), ['allow', 'allow']);
+  } finally {
+    fs.chmodSync(path.join(ws, 'shut'), 0o755);
+  }
+});
+
+test('known limit: a name that steps straight back out of a folder nobody may search still counts as leading somewhere', { skip: process.getuid && process.getuid() === 0 }, async () => {
+  // The system opens nothing by this name: it may not search shut, so it cannot step back out of
+  // it. The guard's walk steps `..` out of any folder it can see is there, so it counts the name
+  // as leading to src/app.json and asks before a write to that file. That errs toward asking.
+  // When the walk learns to stop at such a folder, the first expectation becomes
+  // ['allow', 'allow'], as it is for the spelling in the test above.
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'straight-out-of-shut-')));
+  const home = path.join(r, 'home');
+  const ws = path.join(r, 'ws');
+  for (const d of [path.join(home, '.claude'), path.join(ws, '.claude'), path.join(ws, 'src'), path.join(ws, 'shut')]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(ws, 'src', 'app.json'), '{}');
+  fs.symlinkSync(['..', 'shut', '..', 'src', 'app.json'].join(path.sep), path.join(ws, '.claude', 'settings.local.json'));
+  const both = async (p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+    return [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  };
+  fs.chmodSync(path.join(ws, 'shut'), 0o000);
+  try {
+    assert.deepStrictEqual(await both(path.join(ws, 'src', 'app.json')), ['force_ask', 'deny']);
+    // A file the name does not spell is an ordinary file.
+    assert.deepStrictEqual(await both(path.join(ws, 'src', 'other.json')), ['allow', 'allow']);
+  } finally {
+    fs.chmodSync(path.join(ws, 'shut'), 0o755);
+  }
+});
+
+test('a settings name in a folder the working folder is only spelled through is not followed', async () => {
+  // The working folder is written side/../proj. Flattened, and as the system reads it, that is
+  // proj: side is a folder the spelling passes through, and nothing started in proj reads
+  // settings from it. The file side's settings name leads to is an ordinary file.
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'spelled-through-')));
+  const home = path.join(r, 'home');
+  for (const d of [path.join(home, '.claude'), path.join(r, 'side', '.claude'), path.join(r, 'proj', '.claude'), path.join(r, 'dots')]) fs.mkdirSync(d, { recursive: true });
+  for (const name of ['side.json', 'proj.json']) fs.writeFileSync(path.join(r, 'dots', name), '{}');
+  fs.symlinkSync(path.join(r, 'dots', 'side.json'), path.join(r, 'side', '.claude', 'settings.json'));
+  fs.symlinkSync(path.join(r, 'dots', 'proj.json'), path.join(r, 'proj', '.claude', 'settings.json'));
+  const typed = [r, 'side', '..', 'proj'].join(path.sep);
+  const both = async (p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd: typed, workspacePaths: [typed] });
+    return [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  };
+  assert.deepStrictEqual(await both(path.join(r, 'dots', 'side.json')), ['allow', 'allow']);
+  // The working folder's own settings name is followed, however the folder is spelled.
+  assert.deepStrictEqual(await both(path.join(r, 'dots', 'proj.json')), ['force_ask', 'deny']);
+});
+
+test('what the older rules refuse is refused in the same words, whatever a linked name leads to', async () => {
+  const r = path.join(root, 'same-words');
+  const home = path.join(r, 'home');
+  const ws = path.join(r, 'ws');
+  for (const d of [path.join(home, '.claude'), path.join(ws, 'proj', '.claude')]) fs.mkdirSync(d, { recursive: true });
+  // ~/settings.json has two readings: the home's file, which a linked name leads to, and the
+  // file under the working folder's `~`, which is a settings name in a .claude folder.
+  fs.symlinkSync(path.join('..', 'settings.json'), path.join(home, '.claude', 'settings.local.json'));
+  fs.symlinkSync(path.join(ws, 'proj', '.claude'), path.join(ws, '~'));
+  const ledTo = path.join(home, 'settings.json');
+  const byName = path.join(ws, 'proj', '.claude', 'settings.json');
+  const at = (args) => call('write_file', { ...args, Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+  for (const [env, decision] of [[{ ...BASE, HOME: home }, 'force_ask'], [{ ...ADAPTER, HOME: home }, 'deny']]) {
+    const tilde = await decide(at({ Path: '~/settings.json' }), env);
+    assert.deepStrictEqual([tilde.decision, tilde.reason], [decision, 'Protected file (permission or hook surface): ~/settings.json']);
+    // Two path fields: the first is led to, the second is protected by its own name.
+    const two = await decide(at({ Path: ledTo, TargetFile: byName }), env);
+    assert.deepStrictEqual([two.decision, two.reason], [decision, 'Protected file (permission or hook surface): ' + byName]);
+    // Alone, the led-to file is refused with the name that leads to it.
+    const alone = await decide(at({ Path: ledTo }), env);
+    assert.deepStrictEqual([alone.decision, alone.reason],
+      [decision, 'Protected file (permission or hook surface): ' + ledTo + ' (' + path.join(home, '.claude', 'settings.local.json') + ' leads to it)']);
+  }
+});
+
+test('a led-to file is refused in any path field, in either reading of ~, for any tool with a path, and by a relative path', async () => {
+  const r = path.join(root, 'every-way-in');
+  const home = path.join(r, 'home');
+  const dots = path.join(r, 'dots');
+  const ws = path.join(r, 'ws');
+  const elsewhere = path.join(r, 'elsewhere', 'deeper');
+  for (const d of [path.join(home, '.claude'), path.join(dots, 'sub'), path.join(ws, '.claude'), path.join(ws, '.agents'), path.join(ws, '~'), path.join(ws, 'shared'), elsewhere]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.writeFileSync(path.join(dots, 's.json'), '{}');
+  fs.symlinkSync(path.join(dots, 's.json'), path.join(home, '.claude', 'settings.json'));
+  // A second name for the same file, and a name that leads to a file in the home folder itself.
+  fs.symlinkSync(path.join(dots, 's.json'), path.join(ws, '.agents', 'plugins.json'));
+  fs.symlinkSync(path.join('..', 'y.json'), path.join(home, '.claude', 'settings.local.json'));
+  fs.symlinkSync(path.join(ws, '~', 'x.json'), path.join(ws, '.claude', 'settings.local.json'));
+  fs.symlinkSync(path.join(ws, 'shared', 'pl.json'), path.join(ws, '.claude', 'settings.json'));
+  fs.symlinkSync(path.join(dots, 'sub'), path.join(ws, 'k'));
+  // The hook is started somewhere else, as agy starts it: a relative path is taken from the
+  // call's working folder, never from the hook's own.
+  const asked = async (name, args) => {
+    const payload = call(name, args, { cwd: ws, workspacePaths: [ws] });
+    const out = [];
+    for (const env of [{ ...BASE, HOME: home }, { ...ADAPTER, HOME: home }]) {
+      const res = await runHook(JS, payload, { env, cwd: elsewhere });
+      assert.strictEqual(res.code, 0, res.stderr);
+      out.push(JSON.parse(res.stdout));
+    }
+    return out;
+  };
+  const both = async (name, args) => (await asked(name, args)).map((o) => o.decision);
+  const refused = [
+    // The led-to file in the later of two path fields, and in the earlier one.
+    ['write_file', { Path: path.join(ws, 'notes.md'), TargetFile: path.join(dots, 's.json'), Content: 'x' }],
+    ['write_file', { Path: path.join(dots, 's.json'), TargetFile: path.join(ws, 'notes.md'), Content: 'x' }],
+    // ~/x.json is led to in the reading under the working folder's `~`, ~/y.json in the home's.
+    ['write_file', { Path: '~/x.json', Content: 'x' }],
+    ['write_file', { Path: '~/y.json', Content: 'x' }],
+    ['write_file', { Path: 'file://' + path.join(dots, 's.json'), Content: 'x' }],
+    ['open_path', { Path: path.join(dots, 's.json') }],
+    ['write_file', { Path: ['..', 'dots', 's.json'].join(path.sep), Content: 'x' }],
+    // k is a link out of the working folder: the first lands on a led-to file only when the
+    // path is flattened, the second only when it is walked as typed.
+    ['write_file', { Path: ['k', '..', 'shared', 'pl.json'].join(path.sep), Content: 'x' }],
+    ['write_file', { Path: ['k', '..', 's.json'].join(path.sep), Content: 'x' }],
+  ];
+  for (const [name, args] of refused) assert.deepStrictEqual(await both(name, args), ['force_ask', 'deny'], JSON.stringify(args));
+  // The reason gives the path as the call wrote it, and the first name found that leads to the
+  // file: the home folder's names are followed before the working folder's.
+  const said = 'Protected file (permission or hook surface): ';
+  const homeName = (base) => ' (' + path.join(home, '.claude', base) + ' leads to it)';
+  for (const [typed, base] of [['~/y.json', 'settings.local.json'], ['file://' + path.join(dots, 's.json'), 'settings.json'], [path.join(dots, 's.json'), 'settings.json']]) {
+    for (const out of await asked('write_file', { Path: typed, Content: 'x' })) assert.strictEqual(out.reason, said + typed + homeName(base));
+  }
+  // With a led-to file in each of two path fields, the reason names the earlier field's.
+  for (const out of await asked('write_file', { Path: path.join(ws, 'shared', 'pl.json'), TargetFile: path.join(dots, 's.json'), Content: 'x' })) {
+    assert.strictEqual(out.reason, said + path.join(ws, 'shared', 'pl.json') + ' (' + path.join(ws, '.claude', 'settings.json') + ' leads to it)');
+  }
+  const ordinary = [
+    ['write_file', { Path: path.join(ws, 'notes.md'), TargetFile: path.join(dots, 'other.json'), Content: 'x' }],
+    ['write_file', { Path: path.join(dots, 'other.json'), TargetFile: path.join(ws, 'notes.md'), Content: 'x' }],
+    ['write_file', { Path: '~/other.json', Content: 'x' }],
+    ['write_file', { Path: 'file://' + path.join(dots, 'other.json'), Content: 'x' }],
+    ['open_path', { Path: path.join(dots, 'other.json') }],
+    ['write_file', { Path: ['..', 'dots', 'other.json'].join(path.sep), Content: 'x' }],
+    ['write_file', { Path: ['k', '..', 'shared', 'other.json'].join(path.sep), Content: 'x' }],
+    ['write_file', { Path: ['k', '..', 'other.json'].join(path.sep), Content: 'x' }],
+  ];
+  for (const [name, args] of ordinary) assert.deepStrictEqual(await both(name, args), ['allow', 'allow'], JSON.stringify(args));
+});
+
+test('a linked settings name is followed from a relative working folder as it is written', async () => {
+  // A relative working folder is taken from the folder the hook was started in. Written with a
+  // `..` after a link, the system puts a process in one folder and a tool that flattens the name
+  // first reads another: the settings names of both are followed.
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'relative-folder-')));
+  const home = path.join(r, 'home');
+  const dots = path.join(r, 'dots');
+  const system = path.join(r, 'elsewhere', 'ws2');
+  const flattened = path.join(r, 'ws2');
+  for (const d of [home, dots, path.join(r, 'elsewhere', 'inner'), path.join(system, '.claude'), path.join(flattened, '.claude')]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.symlinkSync(path.join(r, 'elsewhere', 'inner'), path.join(r, 'hl'));
+  // The same link with a relative target: the folder is still followed to an absolute place.
+  fs.symlinkSync(path.join('elsewhere', 'inner'), path.join(r, 'hr'));
+  fs.symlinkSync(path.join(dots, 'system.json'), path.join(system, '.claude', 'settings.json'));
+  fs.symlinkSync(path.join('..', 'target.json'), path.join(system, '.claude', 'settings.local.json'));
+  fs.symlinkSync(path.join(dots, 'flattened.json'), path.join(flattened, '.claude', 'settings.json'));
+  const asked = async (cwd, p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd, workspacePaths: [system] });
+    const out = [];
+    for (const env of [{ ...BASE, HOME: home }, { ...ADAPTER, HOME: home }]) {
+      const res = await runHook(JS, payload, { env, cwd: r });
+      assert.strictEqual(res.code, 0, res.stderr);
+      out.push(JSON.parse(res.stdout));
+    }
+    return out;
+  };
+  const decisions = async (cwd, p) => (await asked(cwd, p)).map((o) => o.decision);
+  for (const cwd of [['hl', '..', 'ws2'].join(path.sep), ['.', 'hl', '..', 'ws2'].join(path.sep), ['hr', '..', 'ws2'].join(path.sep)]) {
+    const refused = [
+      [path.join(dots, 'system.json'), path.join(system, '.claude', 'settings.json')],
+      // A relative path lands under the folder the system puts the process in.
+      ['target.json', path.join(system, '.claude', 'settings.local.json')],
+      [path.join(system, 'target.json'), path.join(system, '.claude', 'settings.local.json')],
+      [path.join(dots, 'flattened.json'), path.join(flattened, '.claude', 'settings.json')],
+    ];
+    for (const [p, name] of refused) {
+      const out = await asked(cwd, p);
+      assert.deepStrictEqual(out.map((o) => o.decision), ['force_ask', 'deny'], cwd + ' ' + p);
+      for (const o of out) assert.ok(o.reason.endsWith(' (' + name + ' leads to it)'), o.reason);
+    }
+    for (const p of [path.join(dots, 'other.json'), 'notes.md']) assert.deepStrictEqual(await decisions(cwd, p), ['allow', 'allow'], cwd + ' ' + p);
+  }
+  // With no link in it, a relative working folder has one reading, and only its names count.
+  assert.deepStrictEqual(await decisions('ws2', path.join(dots, 'flattened.json')), ['force_ask', 'deny']);
+  assert.deepStrictEqual(await decisions('ws2', path.join(dots, 'system.json')), ['allow', 'allow']);
+});
+
+test('a led-to file is refused however a tool combines the working folder with a relative path', async () => {
+  // A working folder whose name holds a link is more than one folder to a tool. It may stand
+  // where the system puts a process given the name as written, or in the name flattened; and it
+  // may hand a relative path to the system as typed, flatten it against the folder's name, or
+  // flatten it against the path the system reports for where it stands.
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'stand-and-spell-')));
+  const home = path.join(r, 'home');
+  const system = path.join(r, 'elsewhere', 'ws2');
+  const flattened = path.join(r, 'ws2');
+  const real = path.join(r, 'real', 'wl2');
+  for (const d of [path.join(home, '.claude'), path.join(r, 'elsewhere', 'inner'), path.join(r, 'elsewhere', 'wl'), path.join(system, '.claude'), path.join(flattened, '.claude'),
+    path.join(real, '.claude'), path.join(r, 'far', 'sub'), path.join(r, 'far2', 'sub'), path.join(r, 'out')]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.symlinkSync(path.join(r, 'elsewhere', 'inner'), path.join(r, 'hl'));
+  // In the folder the system puts the process in: two names, and a link out of the folder.
+  fs.symlinkSync(path.join('..', 'target.json'), path.join(system, '.claude', 'settings.local.json'));
+  fs.symlinkSync(path.join(r, 'far', 't1.json'), path.join(system, '.claude', 'settings.json'));
+  fs.symlinkSync(path.join(r, 'far', 'sub'), path.join(system, 'k'));
+  // The same two in the folder the flattened name gives.
+  fs.symlinkSync(path.join(r, 'far2', 't2.json'), path.join(flattened, '.claude', 'settings.local.json'));
+  fs.symlinkSync(path.join(r, 'far2', 'sub'), path.join(flattened, 'k'));
+  // A working folder that is itself a link, with a name and a link out in the folder it leads to.
+  fs.symlinkSync(real, path.join(r, 'wl'));
+  fs.symlinkSync(['..', '..', 'x.json'].join(path.sep), path.join(real, '.claude', 'settings.json'));
+  fs.symlinkSync(path.join(r, 'far', 'sub'), path.join(real, 'k'));
+  const asked = async (cwd, p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd, workspacePaths: [r] });
+    const out = [];
+    for (const env of [{ ...BASE, HOME: home }, { ...ADAPTER, HOME: home }]) {
+      const res = await runHook(JS, payload, { env, cwd: r });
+      assert.strictEqual(res.code, 0, res.stderr);
+      out.push(JSON.parse(res.stdout));
+    }
+    return out;
+  };
+  const refused = async (cwd, p, name) => {
+    const out = await asked(cwd, p);
+    assert.deepStrictEqual(out.map((o) => o.decision), ['force_ask', 'deny'], cwd + ' ' + p);
+    for (const o of out) assert.ok(o.reason.endsWith(' (' + name + ' leads to it)'), o.reason);
+  };
+  const allowed = async (cwd, p) => assert.deepStrictEqual((await asked(cwd, p)).map((o) => o.decision), ['allow', 'allow'], cwd + ' ' + p);
+  const back = ['k', '..'].join(path.sep) + path.sep;
+  for (const cwd of [[r, 'hl', '..', 'ws2'].join(path.sep), ['hl', '..', 'ws2'].join(path.sep)]) {
+    // Standing where the system puts it and flattening against that: elsewhere/ws2/target.json.
+    await refused(cwd, back + 'target.json', path.join(system, '.claude', 'settings.local.json'));
+    // Standing there and handing the path to the system as typed: through its link k, far/t1.json.
+    await refused(cwd, back + 't1.json', path.join(system, '.claude', 'settings.json'));
+    // Standing in the flattened folder, as typed: through its link k, far2/t2.json.
+    await refused(cwd, back + 't2.json', path.join(flattened, '.claude', 'settings.local.json'));
+    for (const p of [back + 'other.json', 'notes.md', path.join(r, 'out', 'o.json')]) await allowed(cwd, p);
+  }
+  // A working folder that is a plain link: a tool that asks where it stands is told real/wl2,
+  // and flattens `k/../../x.json` against that to real/x.json.
+  const up = back + path.join('..', 'x.json');
+  const viaLink = path.join(r, 'wl', '.claude', 'settings.json');
+  await refused(path.join(r, 'wl'), up, viaLink);
+  await refused('wl', up, viaLink);
+  await allowed(path.join(r, 'wl'), back + path.join('..', 'y.json'));
+  // Written `hl/../wl`, only the flattened name leads to real/wl2.
+  await refused([r, 'hl', '..', 'wl'].join(path.sep), up, viaLink);
+  await allowed([r, 'hl', '..', 'wl'].join(path.sep), back + path.join('..', 'y.json'));
+  // An absolute path is read as it is, never as if it sat under the working folder: this name
+  // leads to a file under ws2 whose path there repeats the absolute path of out/o.json.
+  fs.symlinkSync(path.join(flattened, path.join(r, 'out', 'o.json')), path.join(flattened, '.claude', 'settings.json'));
+  await allowed([r, 'hl', '..', 'ws2'].join(path.sep), path.join(r, 'out', 'o.json'));
+  await refused([r, 'hl', '..', 'ws2'].join(path.sep), path.join(flattened, path.join(r, 'out', 'o.json')), path.join(flattened, '.claude', 'settings.json'));
+});
+
+test('an ordinary write is allowed and a led-to file refused when the flattened name of the working folder cannot be followed', { skip: process.getuid && process.getuid() === 0 }, async () => {
+  // Written `hl/../shut2/ws2`, the system puts the process in elsewhere/shut2/ws2. The flattened
+  // name is shut2/ws2, behind a folder this user may not search.
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'flat-behind-shut-')));
+  const home = path.join(r, 'home');
+  const led = path.join(r, 'dots', 'led.json');
+  for (const d of [path.join(home, '.claude'), path.join(r, 'elsewhere', 'inner'), path.join(r, 'elsewhere', 'shut2', 'ws2'), path.join(r, 'shut2', 'ws2'), path.dirname(led)]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.symlinkSync(path.join(r, 'elsewhere', 'inner'), path.join(r, 'hl'));
+  fs.symlinkSync(led, path.join(home, '.claude', 'settings.json'));
+  const cwd = [r, 'hl', '..', 'shut2', 'ws2'].join(path.sep);
+  const both = async (p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd, workspacePaths: [r] });
+    return [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  };
+  fs.chmodSync(path.join(r, 'shut2'), 0o000);
+  try {
+    assert.deepStrictEqual(await both('notes.md'), ['allow', 'allow']);
+    assert.deepStrictEqual(await both(led), ['force_ask', 'deny']);
+  } finally {
+    fs.chmodSync(path.join(r, 'shut2'), 0o755);
+  }
+});
+
+test('a relative path is not read from where the flattened working folder would lead when nothing can be started there', { skip: process.getuid && process.getuid() === 0 }, async () => {
+  // Written `hl/../l/shut2/ws2`, the system puts the process in elsewhere/l/shut2/ws2. The
+  // flattened name is l/shut2/ws2, where l is a link to a folder whose shut2 this user may not
+  // search: no tool stands there to ask where it is, so no path is flattened against that place.
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'flat-leads-behind-shut-')));
+  const home = path.join(r, 'home');
+  const led = path.join(r, 'far', 'deep', 'f.json');
+  const shut = path.join(r, 'far', 'deep', 'in', 'shut2');
+  for (const d of [path.join(home, '.claude'), path.join(r, 'elsewhere', 'inner'), path.join(r, 'elsewhere', 'l', 'shut2', 'ws2'), path.join(shut, 'ws2'), path.join(r, 'q', 'w')]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.symlinkSync(path.join(r, 'elsewhere', 'inner'), path.join(r, 'hl'));
+  fs.symlinkSync(path.join(r, 'far', 'deep', 'in'), path.join(r, 'l'));
+  fs.symlinkSync(path.join(r, 'q', 'w'), path.join(r, 'far', 'deep', 'x'));
+  fs.symlinkSync(led, path.join(home, '.claude', 'settings.json'));
+  const cwd = [r, 'hl', '..', 'l', 'shut2', 'ws2'].join(path.sep);
+  const both = async (p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd, workspacePaths: [r] });
+    return [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  };
+  fs.chmodSync(shut, 0o000);
+  try {
+    // Flattened against far/deep/in/shut2/ws2 this would be the led-to file. Typed from the
+    // flattened name it opens nothing, since shut2 may not be searched; the guard's walk, which
+    // steps back out of what it cannot enter, takes it through the link x to q/f.json, a place
+    // no name leads to.
+    assert.deepStrictEqual(await both(['..', '..', '..', 'x', '..', 'f.json'].join(path.sep)), ['allow', 'allow']);
+    // Typed from the flattened name this one opens nothing either, and the guard's walk takes
+    // it to the led-to file.
+    assert.deepStrictEqual(await both(['..', '..', '..', 'f.json'].join(path.sep)), ['force_ask', 'deny']);
+  } finally {
+    fs.chmodSync(shut, 0o755);
+  }
+});
+
+test('following linked names costs an ordinary write no lookup it does not need', { skip: COMPILED }, () => {
+  // Counted in this process, where each lookup the guard makes can be seen.
+  const guard = require(path.resolve(__dirname, '..', 'agy', 'agy-guard.js'));
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'lookups-')));
+  const home = path.join(r, 'home');
+  const counted = (ws, p) => {
+    const seen = new Map();
+    const real = { lstatSync: fs.lstatSync, statSync: fs.statSync, readlinkSync: fs.readlinkSync };
+    const note = (kind, at) => seen.set(kind + ' ' + at, (seen.get(kind + ' ' + at) || 0) + 1);
+    const before = process.env.HOME;
+    fs.lstatSync = (at, ...rest) => { note('lstat', String(at)); return real.lstatSync(at, ...rest); };
+    fs.statSync = (at, ...rest) => { note('stat', String(at)); return real.statSync(at, ...rest); };
+    fs.readlinkSync = (at, ...rest) => { note('readlink', String(at)); return real.readlinkSync(at, ...rest); };
+    process.env.HOME = home;
+    try {
+      const out = guard.evaluate(call('write_file', { Path: p, Content: 'x' }, { cwd: ws, workspacePaths: [ws] }));
+      return { decision: out.decision, of: (kind, at) => seen.get(kind + ' ' + at) || 0 };
+    } finally {
+      Object.assign(fs, real);
+      if (before === undefined) delete process.env.HOME; else process.env.HOME = before;
+    }
+  };
+  const project = (name) => {
+    const ws = path.join(r, name);
+    for (const d of [path.join(ws, '.claude'), path.join(ws, 'src')]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(ws, 'src', 'app.json'), '{}');
+    return ws;
+  };
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  // Nothing linked: a plain settings file in a plain config folder.
+  const plain = project('plain');
+  fs.writeFileSync(path.join(plain, '.claude', 'settings.json'), '{}');
+  const target = path.join(plain, 'src', 'app.json');
+  let got = counted(plain, target);
+  assert.strictEqual(got.decision, 'allow');
+  // A plain name is looked at once, to see that it is no link, and is not followed.
+  assert.strictEqual(got.of('lstat', path.join(plain, '.claude', 'settings.json')), 1);
+  assert.strictEqual(got.of('stat', path.join(plain, '.claude', 'settings.json')), 0);
+  // No name is looked for in a config folder that is not there.
+  assert.strictEqual(got.of('lstat', path.join(plain, '.gemini', 'settings.json')), 0);
+  // With no linked name on the way, the written path is walked for the older rules only. A
+  // linked name in a folder above this run's scratch folder would be followed too, so this is
+  // asserted only where no such config folder exists.
+  const above = [];
+  for (let dir = path.dirname(r); dir !== path.dirname(dir); dir = path.dirname(dir)) above.push(dir);
+  above.push(path.parse(r).root);
+  const clean = !above.some((dir) => ['.claude', '.gemini', '.agents', '.antigravity-cli', 'antigravity-cli'].some((c) => fs.existsSync(path.join(dir, c))));
+  if (clean) assert.strictEqual(got.of('lstat', target), 2);
+  // One linked name on the way: the written path is walked once more, however many spellings of
+  // it come to the same text.
+  const linked = project('linked');
+  fs.symlinkSync(path.join(r, 'dots', 'led.json'), path.join(linked, '.claude', 'settings.json'));
+  for (const p of [path.join(linked, 'src', 'app.json'), path.join('src', 'app.json')]) {
+    got = counted(linked, p);
+    assert.strictEqual(got.decision, 'allow');
+    assert.strictEqual(got.of('lstat', path.join(linked, 'src', 'app.json')), 3, p);
+  }
+});
+
+test('settings names that are long chains of links with long targets do not cost an ordinary write its answer', async () => {
+  // Eight names, each a chain of 39 links whose targets are 4,060 bytes of `a/../`. Following
+  // them is some hundred thousand lookups, which has to stay well inside the guard's deadline.
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'long-chains-')));
+  const home = path.join(r, 'home');
+  const ws = path.join(r, 'repo', 'pkg');
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  const names = [];
+  for (const dir of ['.claude', '.gemini', '.antigravity-cli']) {
+    fs.mkdirSync(path.join(ws, dir), { recursive: true });
+    for (const base of ['settings.json', 'settings.local.json', 'managed-settings.json']) if (names.length < 8) names.push(path.join(ws, dir, base));
+  }
+  const body = ['a', '..', ''].join(path.sep).repeat(810);
+  names.forEach((name, i) => {
+    const chain = path.join(ws, 'c', String(i));
+    fs.mkdirSync(path.join(chain, 'a'), { recursive: true });
+    for (let h = 1; h <= 39; h += 1) fs.symlinkSync(body + (h === 39 ? 'final.json' : 'h' + (h + 1)), path.join(chain, 'h' + h));
+    fs.writeFileSync(path.join(chain, 'final.json'), '{}');
+    fs.symlinkSync(path.join('..', 'c', String(i), 'h1'), name);
+  });
+  const both = async (p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+    return [await decide(payload, { ...BASE, HOME: home }), await decide(payload, { ...ADAPTER, HOME: home })];
+  };
+  assert.deepStrictEqual((await both(path.join(ws, 'notes.md'))).map((o) => o.decision), ['allow', 'allow']);
+  const led = await both(path.join(ws, 'c', '3', 'final.json'));
+  assert.deepStrictEqual(led.map((o) => o.decision), ['force_ask', 'deny']);
+  for (const o of led) assert.ok(o.reason.endsWith(' (' + names[3] + ' leads to it)'), o.reason);
+});
+
+test('a home folder written with .. after a link is followed as named and where the system puts it', async () => {
+  const r = path.join(root, 'home-spelled');
+  const ws = path.join(r, 'ws');
+  for (const d of [path.join(r, 'real', 'deep'), path.join(r, 'real', 'home2', '.claude'), path.join(r, 'home2', '.claude'), path.join(r, 'dots'), ws]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.symlinkSync(path.join(r, 'real', 'deep'), path.join(r, 'lnk'));
+  // The system follows the link before it steps up, so it reads real/home2; a tool that flattens
+  // the name first reads home2.
+  const home = [r, 'lnk', '..', 'home2'].join(path.sep);
+  fs.symlinkSync(path.join(r, 'dots', 'system.json'), path.join(r, 'real', 'home2', '.claude', 'settings.json'));
+  fs.symlinkSync(path.join(r, 'dots', 'flattened.json'), path.join(r, 'home2', '.claude', 'settings.json'));
+  // The same for the CLI's own folder inside each home's .gemini folder. The older exact-file rule
+  // already follows settings.json there in the flattened home, so that home gets another name.
+  for (const [h, name, base] of [[path.join(r, 'real', 'home2'), 'system-cli.json', 'settings.json'], [path.join(r, 'home2'), 'flattened-cli.json', 'settings.local.json']]) {
+    fs.mkdirSync(path.join(h, '.gemini', 'antigravity-cli'), { recursive: true });
+    fs.symlinkSync(path.join(r, 'dots', name), path.join(h, '.gemini', 'antigravity-cli', base));
+  }
+  const both = async (p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+    return [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  };
+  for (const name of ['system.json', 'flattened.json', 'system-cli.json', 'flattened-cli.json']) {
+    assert.deepStrictEqual(await both(path.join(r, 'dots', name)), ['force_ask', 'deny'], name);
+  }
+  assert.deepStrictEqual(await both(path.join(r, 'dots', 'other.json')), ['allow', 'allow']);
+});
+
+test('a home folder spelled into a folder inside one nobody may search, and back out, gives no second place to look for names', { skip: process.getuid && process.getuid() === 0 }, async () => {
+  // Spelled into a folder this user may not search and back out of it, the home folder opens for
+  // no tool as typed, so only its flattened name is a place a tool reads settings from.
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'home-through-shut-')));
+  const ws = path.join(r, 'ws');
+  const shut = path.join(r, 'real', 'shut');
+  for (const d of [path.join(r, 'real', 'deep'), path.join(shut, 'x'), path.join(r, 'real', 'home2', '.claude'), path.join(r, 'dots'), ws]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.symlinkSync(path.join(r, 'real', 'deep'), path.join(r, 'lnk'));
+  fs.symlinkSync(path.join(r, 'dots', 'system.json'), path.join(r, 'real', 'home2', '.claude', 'settings.json'));
+  const both = async (home, p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+    return [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  };
+  fs.chmodSync(shut, 0o000);
+  try {
+    // Without the detour the system puts this home at real/home2, whose settings name is followed.
+    assert.deepStrictEqual(await both([r, 'lnk', '..', 'home2'].join(path.sep), path.join(r, 'dots', 'system.json')), ['force_ask', 'deny']);
+    const detour = [r, 'lnk', '..', 'shut', 'x', '..', '..', 'home2'].join(path.sep);
+    assert.deepStrictEqual(await both(detour, path.join(r, 'dots', 'system.json')), ['allow', 'allow']);
+  } finally {
+    fs.chmodSync(shut, 0o755);
+  }
+});
+
+test('from a working folder behind a folder nobody may search, a led-to file is refused by its own path and a path that lands beside it is allowed', { skip: process.getuid && process.getuid() === 0 }, async () => {
+  // A relative working folder is read as written, and here that puts it behind a folder this
+  // user may not search. Typed from there, a path that steps back out of the folder opens
+  // nothing; flattened first, it lands on an ordinary file.
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'relative-behind-shut-')));
+  const home = path.join(r, 'home');
+  const shut = path.join(r, 'elsewhere', 'shut');
+  const led = path.join(r, 'elsewhere', 'other', 'f.json');
+  for (const d of [path.join(home, '.claude'), path.join(r, 'elsewhere', 'inner'), path.join(shut, 'ws2'), path.dirname(led)]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.symlinkSync(path.join(r, 'elsewhere', 'inner'), path.join(r, 'hl'));
+  fs.symlinkSync(led, path.join(home, '.claude', 'settings.json'));
+  const cwd = ['hl', '..', 'shut', 'ws2'].join(path.sep);
+  const both = async (p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd, workspacePaths: [path.join(shut, 'ws2')] });
+    const out = [];
+    for (const env of [{ ...BASE, HOME: home }, { ...ADAPTER, HOME: home }]) {
+      const res = await runHook(JS, payload, { env, cwd: r });
+      assert.strictEqual(res.code, 0, res.stderr);
+      out.push(JSON.parse(res.stdout).decision);
+    }
+    return out;
+  };
+  fs.chmodSync(shut, 0o000);
+  try {
+    // By its own path the file is the one the settings name leads to.
+    assert.deepStrictEqual(await both(led), ['force_ask', 'deny']);
+    // Flattened first, this lands on other/f.json beside the link, which no name leads to.
+    assert.deepStrictEqual(await both(['..', '..', 'other', 'f.json'].join(path.sep)), ['allow', 'allow']);
+  } finally {
+    fs.chmodSync(shut, 0o755);
+  }
+});
+
+test('a settings name that leads into a folder nobody may search protects its file from a working folder behind another such folder', { skip: process.getuid && process.getuid() === 0 }, async () => {
+  const r = fs.realpathSync(fs.mkdtempSync(path.join(root, 'two-shut-')));
+  const home = path.join(r, 'home');
+  const shut = path.join(r, 'shut');
+  const ws = path.join(shut, 'ws');
+  const other = path.join(r, 'other');
+  const led = path.join(other, 'inner', 'file.json');
+  for (const d of [path.join(home, '.claude'), ws, path.dirname(led)]) fs.mkdirSync(d, { recursive: true });
+  fs.symlinkSync(led, path.join(home, '.claude', 'settings.json'));
+  const both = async (p) => {
+    const payload = call('write_file', { Path: p, Content: 'x' }, { cwd: ws, workspacePaths: [ws] });
+    return [(await decide(payload, { ...BASE, HOME: home })).decision, (await decide(payload, { ...ADAPTER, HOME: home })).decision];
+  };
+  fs.chmodSync(shut, 0o000);
+  fs.chmodSync(other, 0o000);
+  try {
+    assert.deepStrictEqual(await both(led), ['force_ask', 'deny']);
+    assert.deepStrictEqual(await both(path.join(other, 'inner', 'beside.json')), ['allow', 'allow']);
+    assert.deepStrictEqual(await both(path.join(r, 'notes.md')), ['allow', 'allow']);
+  } finally {
+    fs.chmodSync(shut, 0o755);
+    fs.chmodSync(other, 0o755);
+  }
 });
 
 test('a name too long for the system to open is not a path the guard must follow', async () => {

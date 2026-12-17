@@ -44,6 +44,10 @@ function emit(obj) {
 const GUARDED_BASENAMES = new Set(['settings.json', 'settings.local.json', 'managed-settings.json']);
 const AGY_AGENT_CONFIG_BASENAMES = new Set(['hooks.json', 'skills.json', 'mcp_config.json', 'plugins.json']);
 const CONFIG_DIRS = new Set(['.claude', '.gemini', '.agents', '.antigravity-cli', 'antigravity-cli']);
+// The names the rules above protect in a config folder, as lists: every config folder holds the
+// settings names, and .agents also holds the agent-config names.
+const SETTINGS_NAMES = [...GUARDED_BASENAMES];
+const AGENTS_FOLDER_NAMES = [...GUARDED_BASENAMES, ...AGY_AGENT_CONFIG_BASENAMES];
 const PATH_KEYS = ['Path', 'TargetFile', 'AbsolutePath', 'FilePath', 'path', 'file_path'];
 // Tools that start work outliving the turn or running beside it, which an adapter run cannot
 // show its client: schedule (one-shot or cron wakeups of the conversation), run_workflow, and
@@ -132,17 +136,26 @@ function tooLongMeans(dir, name) {
  * One walk of an absolute path, for resolveReal(). `wall` is the folder the working folder sits
  * behind: a folder's path, null when there is none, or undefined when that is not known. Returns
  * [path, null]; or [null, folder] when the walk stopped at a folder this user may not search; or
- * [null, null] when it was given up for another reason.
+ * [null, null] when it was given up for another reason. `backed`, when given, collects each place
+ * the path asks to be a folder without naming anything in it: where a `..` steps up from, and
+ * where an empty or `.` part stands (`x/` and `x/.`). The walk's answer does not depend on it.
  */
-function walk(typed, wall) {
+function walk(typed, wall, backed) {
   let cur = path.parse(typed).root;
-  const todo = parts(typed.slice(cur.length));
+  // The parts still to take, the next one last: taking a part, and putting a link's target ahead
+  // of the rest, are then both done at the end of the list, whatever its length. Taken from the
+  // front, each of those is a pass over the list, and a link target can hold a thousand parts.
+  const todo = parts(typed.slice(cur.length)).reverse();
   let hops = 0;
   let gone = null; // the first part found not to be there, while cur is at or under it
   while (todo.length) {
-    const part = todo.shift();
-    if (part === '' || part === '.') continue;
+    const part = todo.pop();
+    if (part === '' || part === '.') {
+      if (backed) backed.push(cur);
+      continue;
+    }
     if (part === '..') {
+      if (backed) backed.push(cur);
       cur = path.dirname(cur);
       if (gone !== null && !within(cur, gone)) gone = null;
       continue;
@@ -167,7 +180,8 @@ function walk(typed, wall) {
     if (hops > MAX_LINK_HOPS) return [null, null];
     const root = path.isAbsolute(target) ? path.parse(target).root : '';
     if (root) cur = root;
-    todo.unshift(...parts(target.slice(root.length)));
+    const ahead = parts(target.slice(root.length));
+    for (let i = ahead.length - 1; i >= 0; i -= 1) todo.push(ahead[i]);
   }
   return [cur, null];
 }
@@ -233,6 +247,156 @@ function resolveNearest(p, cwd) {
 function readings(p, cwd) {
   const lexical = path.resolve(cwd || process.cwd(), p);
   return new Set([lexical, resolveNearest(lexical), resolveReal(lexical, cwd), resolveReal(p, cwd)]);
+}
+
+/** The error the system gives for opening p, following links, or null when it gives none. */
+function statError(p) {
+  try {
+    fs.statSync(p);
+    return null;
+  } catch (e) {
+    return (e && e.code) || 'EIO';
+  }
+}
+
+/**
+ * Whether a settings or agent-config name leads to `to` once a write to `to` has landed. walk()
+ * appends a part that is not there and steps back out of it with `..` as written, which suits a
+ * path about to be written. A name is read, so the system decides: it opens nothing through a
+ * part that is not a folder (ENOTDIR), and nothing through a missing folder it must step back
+ * out of, unless the write itself makes that folder on its way to `to`. A target that ends in `/`
+ * or `/.` asks for a folder in the same way, so it leads to no file a write makes. A name whose
+ * target is simply not there yet does lead to it once it is written.
+ *
+ * `backed` holds the places the name's walk asked to be folders (see walk()).
+ */
+function leadsOnceWritten(name, to, backed) {
+  const code = statError(name);
+  if (code === null) return true;
+  if (code === 'ENOTDIR') return false;
+  for (const dir of backed) {
+    let folder = null; // null: not there now
+    try { folder = fs.lstatSync(dir).isDirectory(); } catch (_) { /* not there, or not to be seen */ }
+    if (folder === false) return false;
+    if (folder === null && (dir === to || !within(to, dir))) return false;
+  }
+  return true;
+}
+
+/**
+ * Where the settings and agent-config names lead, for the names a tool reads on this call. The
+ * name rules in isProtected() go by a file's own name (settings.json in a .claude folder), so
+ * they do not know the file such a name leads to when the name, or the config folder holding it,
+ * is a link: a settings.json kept as a link into a dotfiles folder is one. A pattern cannot be
+ * followed, so this follows the names it stands for here: each one in the config folders of the
+ * home folder, of its .gemini folder (the CLI keeps antigravity-cli inside it), and of the
+ * working folder and every folder above it. The home folder and the working folder are each
+ * taken as named and as the system resolves them. `typed` is the working folder as written, made
+ * absolute (see writtenFrom).
+ *
+ * Returns `led`, a map from the path each name leads to, to that name: a name the guard cannot
+ * follow (the walk gives null), or that leads to no file (see leadsOnceWritten), is left out.
+ * With it, for leadingName(): `there`, where the system puts a process started in the working
+ * folder as written, and `flatLeads`, where it puts one started in that folder's flattened name;
+ * each is null when the guard cannot follow it.
+ */
+function namedPlaces(home, typed) {
+  const led = new Map();
+  // Without a home folder every path is refused before this is consulted.
+  if (!home) return { led, there: null, flatLeads: null };
+  const flat = path.resolve(typed);
+  // One walk of the working folder as written says where the system puts a process started
+  // there, and which folder it sits behind when that walk stops at one nobody may search. These
+  // are resolveReal()'s own two steps, so walk(p, wall) below is resolveReal(p, cwd) for an
+  // absolute p, without walking the working folder again for each name.
+  const [there, behind] = walk(typed, undefined);
+  const wall = there !== null ? null : behind === null ? undefined : behind;
+  const homeLeads = walk(home, undefined)[0];
+  const holders = new Set([home, path.join(home, '.gemini')]);
+  if (homeLeads !== null) {
+    holders.add(homeLeads);
+    holders.add(path.join(homeLeads, '.gemini'));
+  }
+  // Three chains of folders: the working folder as a tool that flattens paths names it; where
+  // that name leads; and where the system puts a process given the folder as written, which
+  // follows a link before the `..` after it.
+  const flatLeads = flat === typed ? there : walk(flat, undefined)[0];
+  for (let dir of [flat, flatLeads, there]) {
+    while (dir !== null) {
+      holders.add(dir);
+      const up = path.dirname(dir);
+      dir = up === dir ? null : up;
+    }
+  }
+  // true for a link, false for anything else that is there, null when nothing is there or it
+  // cannot be looked at. Most of these folders are not there, so a miss is asked for quietly.
+  const isLink = (p) => {
+    try {
+      const st = fs.lstatSync(p, { throwIfNoEntry: false });
+      return st ? st.isSymbolicLink() : null;
+    } catch (_) { return null; }
+  };
+  for (const holder of holders) {
+    for (const dir of CONFIG_DIRS) {
+      const folder = path.join(holder, dir);
+      const folderIsLink = isLink(folder);
+      // Nothing to follow where no such folder is found.
+      if (folderIsLink === null) continue;
+      for (const base of dir === '.agents' ? AGENTS_FOLDER_NAMES : SETTINGS_NAMES) {
+        const name = path.join(folder, base);
+        // A plain name in a plain config folder leads to a file of that same name in a folder of
+        // that same name, which the name rules already cover wherever the folders above it lead.
+        if (!folderIsLink && !isLink(name)) continue;
+        const backed = [];
+        const to = walk(name, wall, backed)[0];
+        if (to === null || led.has(to)) continue;
+        if (leadsOnceWritten(name, to, backed)) led.set(to, name);
+      }
+    }
+  }
+  return { led, there, flatLeads };
+}
+
+/**
+ * The working folder a call names, made absolute as written. A relative one is taken from the
+ * folder the hook was started in, which is where the tool that started it stands. Plain
+ * concatenation: path.resolve would drop a `..` here, before a walk can follow the link before it.
+ */
+function writtenFrom(cwd) {
+  return path.isAbsolute(cwd) ? cwd : process.cwd() + path.sep + cwd;
+}
+
+/**
+ * The settings or agent-config name that leads to the file a write to p lands on, or '' when none
+ * does. `cwd` is the working folder as written, made absolute (see writtenFrom).
+ *
+ * Only walked readings are asked. The places in `named.led` are walked paths, so a write that
+ * lands on one has it as a walked reading; and the reading Node resolves can name a file the
+ * write does not reach (see resolveNearest), which is kept for the older rules only.
+ *
+ * A tool may flatten p before it opens it, or hand it to the system as typed. For a relative p it
+ * also matters where the tool stands and what it flattens against. It may stand in the working
+ * folder as written, or in that folder's flattened name; and it may flatten p against the
+ * folder's name, or against the path the system gives for where it stands, which is what a tool
+ * gets when it asks where it is. Those are one or two spellings when the working folder's name
+ * holds no link and no `..`, and up to five when it does. Each is walked once.
+ */
+function leadingName(p, cwd, named) {
+  if (!named.led.size) return '';
+  const walked = new Set();
+  const asks = (spelled) => {
+    if (walked.has(spelled)) return '';
+    walked.add(spelled);
+    const to = resolveReal(spelled, cwd);
+    const name = to === null ? undefined : named.led.get(to);
+    return typeof name === 'string' ? name : '';
+  };
+  let name = asks(path.resolve(cwd, p)) || asks(path.isAbsolute(p) ? p : cwd + path.sep + p);
+  if (name || path.isAbsolute(p)) return name;
+  if (named.there !== null) name = asks(path.resolve(named.there, p));
+  if (!name) name = asks(path.resolve(cwd) + path.sep + p);
+  if (!name && named.flatLeads !== null) name = asks(path.resolve(named.flatLeads, p));
+  return name;
 }
 
 function isProtected(candidates, home) {
@@ -376,6 +540,9 @@ function evaluate(input) {
   }
   if (!raw.length) return { decision: 'allow' };
 
+  // The rules that go by a path's own names judge every path first, as they always have, so
+  // whatever they refuse is refused in the same words.
+  const allowed = [];
   for (const t of raw) {
     const n = normalisePath(t, home);
     if (n === null) {
@@ -397,6 +564,21 @@ function evaluate(input) {
           reason: 'Protected file (permission or hook surface): ' + t,
         };
       }
+      allowed.push({ typed: t, reading });
+    }
+  }
+  // No path's own names protect it. The settings and agent-config names are followed once for
+  // the call, since the same names stand behind every path it carries, and the reason says which
+  // name leads to the file.
+  const from = writtenFrom(cwd);
+  const named = namedPlaces(home, from);
+  for (const one of allowed) {
+    const leader = leadingName(one.reading, from, named);
+    if (leader) {
+      return {
+        decision: inAdapter ? 'deny' : 'force_ask',
+        reason: 'Protected file (permission or hook surface): ' + one.typed + ' (' + leader + ' leads to it)',
+      };
     }
   }
   return { decision: 'allow' };
