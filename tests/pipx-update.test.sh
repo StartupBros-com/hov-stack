@@ -387,12 +387,24 @@ has "$out" "UPGRADED oldmajor 1.0.0 -> 1.0.0 MAJOR [dependencies: biglib 1.0.0->
 reset   # a major whose first release is old enough enters there; its young patch is not held 14 days
 add_venv majentry majentry 1.0.0 1.0.0; add_dep majentry entrylib 1.0.0 2.0.1; printf '2.0.0' >"$TMP/state/old/entrylib"
 out=$(run)
-has "$out" "majentry: major entrylib 2.0.1 is under 14 days old; the major enters at 2.0.0, and 2.0.1 can follow on the next run" "major entry at an older release not reported as such"
+has "$out" "majentry: major entrylib 2.0.1: under the 14-day floor the plan takes 2.0.0, and 2.0.1 can follow on a later run" "major entry at an older release not reported as such"
 hasnt "$out" "entrylib 2.0.1 held until" "a patch the next run takes was reported held for 14 days"
 is "$(ver majentry entrylib)" 2.0.0 "major did not enter at its newest release past the major floor"
 out=$(run)
 has "$out" "UPGRADED majentry 1.0.0 -> 1.0.0 [dependencies: entrylib 2.0.0->2.0.1" "the next run did not take the patch under the ordinary floor"
 is "$(ver majentry entrylib)" 2.0.1 "patch within the entered major not applied on the next run"
+reset   # the same entry, but the 14-day re-plan would lower another dependency: nothing enters, so the message says held
+add_venv majdown majdown 1.0.0 1.0.0; add_dep majdown entrylib 1.0.0 2.0.1; printf '2.0.0' >"$TMP/state/old/entrylib"
+add_dep majdown newlib 3.0.0 3.0.0; printf '2.9.0' >"$TMP/state/old/newlib"
+out=$(run)
+has "$out" "majdown: major entrylib 2.0.1 held until 14 days old" "an entry the lowering guard cancels was not reported held"
+hasnt "$out" "the plan takes 2.0.0" "an entry was announced for a tool left alone"
+has "$out" "which would lower dependency newlib 3.0.0 to 2.9.0" "the lowering guard did not fire"
+is "$(ver majdown entrylib)" 1.0.0 "a tool left alone moved"
+reset   # the tool's own new major enters at an older release
+add_venv majself majself 1.0.0 2.0.1; printf '2.0.0' >"$TMP/state/old/majself"
+out=$(DRY=1 run)
+has "$out" "majself: major 2.0.1: under the 14-day floor the plan takes 2.0.0, and 2.0.1 can follow on a later run" "the tool's own major entry not reported"
 
 # 14. a dependency newer than the floor allows is never lowered, and holds the tool
 reset

@@ -207,11 +207,11 @@ process_tool() {
       m=$(plan_field "$PLAN_CHANGES" "$p" 3)
       [ "$m" = "$n" ] && continue
       if [ "$p" = "$(norm "$pkg")" ]; then why="major $n"; else why="major $p $n"; fi
-      if [ -n "$m" ] && [ "$(major "$m")" = "$(major "$n")" ]; then
-        # The major itself is old enough: it enters at its newest release past the major
-        # floor, and the rest of that major is then a minor or patch, which the next run
-        # takes under the ordinary floor.
-        echo "$name: $why is under $MAJOR_AGE_DAYS days old; the major enters at $m, and $n can follow on the next run"
+      if [ -z "$PLAN_DOWN" ] && [ -n "$m" ] && [ "$(major "$m")" = "$(major "$n")" ]; then
+        # The re-plan still moves into the new major, at an older release: the rest of
+        # that major is then a minor or patch, which a later run takes under the ordinary
+        # floor. With PLAN_DOWN set the tool is left alone below, so nothing enters.
+        echo "$name: $why: under the $MAJOR_AGE_DAYS-day floor the plan takes $m, and $n can follow on a later run"
       else
         echo "$name: $why held until $MAJOR_AGE_DAYS days old"
       fi
