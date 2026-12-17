@@ -162,6 +162,29 @@ Each suite gets a fresh 64 MiB temporary filesystem at `/tmp`, an empty `/tmp/ho
 
 Requires a merged-`/usr` Linux system with unprivileged user namespaces, `/usr/bin/bwrap` (tested with 0.9.0), Bash, GNU tools, Git, Python 3 with PyYAML, `jq` and `awk`. `--dry-run` only lists the plan; it does not test those requirements. A missing input or launcher, a refused namespace, or a failing suite fails the run. `--keep-scratch` retains logs, not the private filesystem.
 
+## Review a saved Terraform plan offline (Linux)
+
+`hov-guard terraform` checks a proposed change against an independently supplied local state snapshot and inventory. A successful `check` spends one approval **only for a dry run**. There is no apply, cloud lookup or permission to execute. Never use the exit code as authorization. Run the executable examples with a debug build:
+
+```sh
+cargo build --locked --manifest-path tools/hov-guard/Cargo.toml
+python3 -IB -m unittest discover -s tools/hov-guard/loss -p test_terraform.py -v
+```
+
+Use the [authority pair](#coordinate-a-single-use-publication-across-restarts-linux) and the same private working directory throughout. The trusted harness selects the observer, Terraform executable, local files, original approval ID and expiry, not the candidate. Keep the observer and its sibling `replay.py` outside the candidate. For `review`, `confirm` and `check` the command shape is:
+
+```text
+hov-guard terraform VERB /absolute/grants /absolute/witness --observer /absolute/terraform_observe.py /absolute/terraform PLAN STATE INVENTORY
+```
+
+`PLAN` is a binary saved plan, never supplied JSON. `STATE` is the current v4 state, **not** the plan's own snapshot. `INVENTORY` is a JSON object such as `{"disposable":[["terraform_data.example","fixture"]],"protected":[]}`. Match the prior object ID at every affected address, including both sides of a move. Updates, moves, replacements and deletions require known disposable objects; protection wins. An older (deposed) object at the same address is a separate identity.
+
+1. Send `review` one JSON object on stdin with the current `generation`. Inspect the `reviewable` reply: `observation.effects` lists addresses, prior IDs, deposed keys and ordered actions. Inspect the actual private plan too: values aren't printed. The `review` digest covers the observation, exact bytes of all three files, working directory identity and generation.
+2. Only after independent review, send `confirm` the same `generation`, `review` digest, an original `approval_id` (32 lowercase hex digits) and `until` (exclusive Unix seconds). `confirmed` imports that decision once across the authority pair. A digest alone doesn't authenticate anyone.
+3. Send `check` just `generation` and `approval_id`. All three verbs independently render the artifact and rehash inputs under the database lock. Only `matched_once` consumes a ready, unexpired decision. After a lost reply, `status` reports `spent` if it matched. `revoke` invalidates an unused decision. For both use the same two JSON fields but omit `--observer` and all following arguments. The [restore limits](#restore-and-trust-limits) apply.
+
+This observer supports trusted, disposable Terraform **1.17.0** fixtures only: unindexed root `terraform_data`, built-in provider, local state, JSON 1.2, up to 256 changes and 4 MiB per input. It checks the private `tfstate` archive member against the state file, accounting for moves and planner defaults. Unsupported changes such as provisioners, output changes and forgetting an object do not get a review digest. Rendering uses `/usr/bin/python3`, `prlimit`, `bwrap` and a static Terraform binary with no host providers, credentials or network. No unrestricted fallback. Keep plan, state, inventory and review replies private. Use stable inputs: the database serializes approvals, **not** independent filesystem writes or remote state. This does not authenticate the source of snapshots, detect an offline rollback of every input or protect a later apply.
+
 ## Can the same request hide different losses?
 
 `loss/` holds two invented outer requests fixed while changing what a nested cleanup would reach or what a saved infrastructure plan would delete. No history, cloud account or live resource is needed. The outer requests are data, never executed.
