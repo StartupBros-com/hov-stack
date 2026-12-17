@@ -341,6 +341,10 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         return authority::run(options).map_err(|e| e.to_string());
     }
     #[cfg(target_os = "linux")]
+    if cmd == "terraform" {
+        return authority::terraform(options).map_err(|e| e.to_string());
+    }
+    #[cfg(target_os = "linux")]
     if cmd == "modify" {
         return authority::modify(options).map_err(|e| e.to_string());
     }

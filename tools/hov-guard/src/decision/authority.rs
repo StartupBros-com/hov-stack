@@ -12,8 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod edit;
 mod store;
+mod terraform;
 pub(super) use edit::run as modify;
 use store::Store;
+pub(super) use terraform::run as terraform;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const USAGE: &str = "usage: hov-guard authority init|current|rotate|confirm|reserve|revoke|status|dispatch|settle /absolute/grants /absolute/witness [--observer /absolute/batch-trial | --group (confirm/reserve/revoke/status only)]";
