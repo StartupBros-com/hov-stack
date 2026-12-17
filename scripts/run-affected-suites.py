@@ -44,6 +44,7 @@ import concurrent.futures
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -222,7 +223,167 @@ PROTECTED_INPUTS: dict[str, tuple[str, ...]] = {
         "config/supabase-projects.example.json",
     ),
 }
+# Authorize suites by exact name, never by what happens to be in tests/.
+# Directory inputs include new tracked files (not just yesterday's reads).
+GROUPED_INPUTS: dict[str, tuple[str, ...]] = {
+    **dict.fromkeys(
+        (
+            "tests/onfailure-coverage.test.sh",
+            "tests/unit-path-coverage.test.sh",
+            "tests/units-declared.test.sh",
+        ),
+        ("sync.sh", "lib/manifest.sh", "systemd/", "systemd-system/"),
+    ),
+    **dict.fromkeys(
+        (
+            "tests/doctor-instruction-scope.test.sh",
+            "tests/doctor-orphan-hook-retired-stub.test.sh",
+            "tests/doctor-papercut-coverage-and-stray-git.test.sh",
+            "tests/harness-doctor-attribution.test.sh",
+            "tests/harness-doctor-dcg-path.test.sh",
+            "tests/harness-doctor-parked-checkout.test.sh",
+            "tests/harness-doctor-plan-mode-deny.test.sh",
+            "tests/harness-doctor-skill-collision.test.sh",
+            "tests/harness-doctor-skill-overrides.test.sh",
+            "tests/failed-unit-sweep.test.sh",
+        ),
+        (
+            "scripts/harness-doctor.sh",
+            "lib/",
+            "scripts/lib/",
+            "hooks/lib/",
+            "hooks/PostToolUse/",
+        ),
+    ),
+    **dict.fromkeys(
+        (
+            "tests/floor-assert.test.sh",
+            "tests/memory-plan-exclude-parity.test.sh",
+            "tests/migration-apply-version-parse.test.sh",
+            "tests/needs-human.test.sh",
+            "tests/wt-free-space.test.sh",
+        ),
+        (
+            "lib/",
+            "scripts/lib/",
+            "sync.sh",
+            "scripts/dcg-update.sh",
+            "scripts/escalation-exceptions.json",
+            "scripts/memory-audit.py",
+            "scripts/migration-apply.sh",
+            "scripts/needs-human.sh",
+            "scripts/wt-new.sh",
+        ),
+    ),
+}
 BWRAP = "/usr/bin/bwrap"
+
+
+def check_setup(cancelled: threading.Event | None) -> None:
+    if cancelled is not None and cancelled.is_set():
+        raise InterruptedError("cancelled during protected input setup")
+
+
+def tracked_listing(
+    repo: Path, roots: tuple[str, ...], cancelled: threading.Event | None
+) -> bytes:
+    # A partial directory can give an all-clear on a broken new service. Ask
+    # for untracked names too (including ignored files), but never open them.
+    args = [
+        "/usr/bin/git",
+        "--no-optional-locks",
+        "--literal-pathspecs",
+        "ls-files",
+        "-z",
+        "-t",
+        "--stage",
+        "--others",
+        "--exclude=scripts/lib/__pycache__/*.pyc",
+        "--error-unmatch",
+        "--",
+        *roots,
+    ]
+    check_setup(cancelled)
+    with subprocess.Popen(
+        args,
+        cwd=repo,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    ) as proc:
+        assert proc.stdout is not None
+        try:
+            deadline = time.monotonic() + 10
+            poller = select.poll()
+            poller.register(proc.stdout, select.POLLIN)
+            listing = bytearray()
+            while time.monotonic() < deadline:
+                check_setup(cancelled)
+                if not poller.poll(100):
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 16384)
+                if not chunk:
+                    if proc.wait(timeout=1) != 0:
+                        raise OSError(
+                            "cannot enumerate protected inputs in the Git index"
+                        )
+                    return bytes(listing)
+                listing.extend(chunk)
+                if len(listing) > 128 * 1024:
+                    raise OSError("protected input listing exceeds 128 KiB")
+            raise OSError("protected input discovery timed out")
+        except subprocess.TimeoutExpired as exc:
+            raise OSError("protected input discovery timed out") from exc
+        finally:
+            if proc.poll() is None:
+                kill_group(proc)
+
+
+def protected_inputs(
+    repo: Path, suite: str, cancelled: threading.Event | None = None
+) -> tuple[str, ...]:
+    if suite in PROTECTED_INPUTS:
+        return (suite, *PROTECTED_INPUTS[suite])
+    roots = (suite, *GROUPED_INPUTS[suite])
+    listing = tracked_listing(repo, roots, cancelled)
+    files = []
+    for entry in listing.split(b"\0"):
+        if not entry:
+            continue
+        meta, _, name = entry.partition(b"\t")
+        if not re.fullmatch(rb"H 100(?:644|755) [0-9a-f]+ 0", meta):
+            raise OSError(
+                "untracked, linked or unresolved protected input; check git status --ignored"
+            )
+        path = os.fsdecode(name)
+        if set(path.split("/")) & {"", ".", "..", ".git"} or not any(
+            path.startswith(root) if root.endswith("/") else path == root
+            for root in roots
+        ):
+            raise OSError("unexpected protected input path")
+        files.append(path)
+    if not files or len(files) > 256:
+        raise OSError("expected 1 to 256 files in a protected group")
+    return tuple(files)
+
+
+def positive_summary(log: Path) -> bool:
+    # A zero exit can also mean the tool under test was unavailable. Require
+    # the native footer, not a particular case count that would drift over time.
+    last = b""
+    with log.open("rb") as lines:
+        for line in lines:
+            if re.match(rb"\s*SKIP(?:PED)?\b", line, re.IGNORECASE):
+                return False
+            if line.strip():
+                last = line.strip()
+    # This suite reports policy exemptions, not skipped assertions.
+    if last.startswith(b"unit-path-coverage: "):
+        last = last.partition(b"; skipped: ")[0]
+    return bool(
+        re.search(rb": ([1-9][0-9]*)(?:/\1 assertions passed| passed, 0 failed)$", last)
+    )
 
 
 def protected_plan(
@@ -233,7 +394,7 @@ def protected_plan(
     shards = {f"bash tests/run-claude-tests.sh --shard {i}/3" for i in (1, 2, 3)}
     eligible = {cmd for _, cmd, _, _ in plan}
     whole = shards <= eligible
-    direct = {f"bash {path}": path for path in PROTECTED_INPUTS}
+    direct = {f"bash {path}": path for path in (*PROTECTED_INPUTS, *GROUPED_INPUTS)}
     for label, cmd, _, _ in plan:
         if cmd in direct:
             continue
@@ -294,7 +455,14 @@ def open_input(repo: Path, path: str) -> int:
         return fd
 
 
-def start_protected(repo: Path, cmd: str, log: BinaryIO) -> subprocess.Popen[bytes]:
+# Bound simultaneous descriptor setup, not parallel suite execution. Each
+# grouped launch can briefly hold 256 input FDs in the parent.
+_input_slots = threading.BoundedSemaphore(2)
+
+
+def start_protected(
+    repo: Path, cmd: str, log: BinaryIO, cancelled: threading.Event | None = None
+) -> subprocess.Popen[bytes]:
     if sys.platform != "linux":
         raise OSError("--protected requires Linux and bubblewrap")
     suite = cmd.removeprefix("bash ")
@@ -324,15 +492,20 @@ def start_protected(repo: Path, cmd: str, log: BinaryIO) -> subprocess.Popen[byt
     ]
     for name in ("bin", "lib", "lib64"):
         args.extend(["--symlink", f"usr/{name}", f"/{name}"])
-    with ExitStack() as inputs:
+    with _input_slots, ExitStack() as inputs:
+        paths = protected_inputs(repo, suite, cancelled)
         fds = []
-        for path in (suite, *PROTECTED_INPUTS[suite]):
+        for path in paths:
+            check_setup(cancelled)
             fd = open_input(repo, path)
             inputs.callback(os.close, fd)
+            info = os.fstat(fd)
+            if suite in GROUPED_INPUTS and info.st_nlink != 1:
+                raise OSError("protected group input is hard-linked or unlinked")
             fds.append(fd)
             # --file copies before exec. A read-only bind still follows host
             # writes to that inode while the test runs.
-            mode = "0555" if os.fstat(fd).st_mode & 0o111 else "0444"
+            mode = "0555" if info.st_mode & 0o111 else "0444"
             args.extend(["--perms", mode, "--file", str(fd), f"/repo/{path}"])
         args.extend(
             [
@@ -353,6 +526,7 @@ def start_protected(repo: Path, cmd: str, log: BinaryIO) -> subprocess.Popen[byt
                 cmd,
             ]
         )
+        check_setup(cancelled)
         return subprocess.Popen(
             args,
             cwd="/",
@@ -400,6 +574,7 @@ def run_one(
     timeout: int,
     *,
     protected: bool = False,
+    cancelled: threading.Event | None = None,
 ) -> tuple[str, int, float]:
     """Run one suite under CI's shell in its own process group so a timeout
     or an interrupt kills the suite's children too, not only the bash that
@@ -408,7 +583,7 @@ def run_one(
     with open(log_path, "wb") as fh:
         try:
             if protected:
-                proc = start_protected(cwd, cmd, fh)
+                proc = start_protected(cwd, cmd, fh, cancelled)
             else:
                 proc = subprocess.Popen(
                     CI_SHELL + [cmd],
@@ -423,6 +598,9 @@ def run_one(
             return label, 126, time.monotonic() - start
         with _live_lock:
             _live.add(proc)
+            # The signal may have landed between Popen and registration.
+            if cancelled is not None and cancelled.is_set():
+                kill_group(proc)
         try:
             try:
                 rc = proc.wait(timeout=timeout)
@@ -436,6 +614,13 @@ def run_one(
         finally:
             with _live_lock:
                 _live.discard(proc)
+        if protected and rc == 0 and cmd.removeprefix("bash ") in GROUPED_INPUTS:
+            fh.flush()
+            if not positive_summary(log_path):
+                fh.write(
+                    b"\nrun-affected-suites: missing positive assertion summary or explicit skip\n"
+                )
+                rc = 1
     return label, rc, time.monotonic() - start
 
 
@@ -890,28 +1075,30 @@ def execute(
             f"{i:03d}-" + re.sub(r"[^A-Za-z0-9._-]+", "_", label)[:80] + ".log"
         )
     interrupted = False
+    cancelled = threading.Event()
     signal.signal(signal.SIGTERM, _on_term)
 
     def launch(items: Plan, workers: int) -> None:
         nonlocal interrupted
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             futures = []
-            for label, cmd, cwd, env in items:
-                merged = dict(base_env)
-                merged.update({k: str(v) for k, v in env.items()})
-                futures.append(
-                    pool.submit(
-                        run_one,
-                        label,
-                        cmd,
-                        cwd,
-                        merged,
-                        log_names[label],
-                        timeout,
-                        protected=protected,
-                    )
-                )
             try:
+                for label, cmd, cwd, env in items:
+                    merged = dict(base_env)
+                    merged.update({k: str(v) for k, v in env.items()})
+                    futures.append(
+                        pool.submit(
+                            run_one,
+                            label,
+                            cmd,
+                            cwd,
+                            merged,
+                            log_names[label],
+                            timeout,
+                            protected=protected,
+                            cancelled=cancelled,
+                        )
+                    )
                 for fut in concurrent.futures.as_completed(futures):
                     label, rc, secs = fut.result()
                     results.append((label, rc, secs))
@@ -921,6 +1108,7 @@ def execute(
                     )
             except KeyboardInterrupt:
                 interrupted = True
+                cancelled.set()
                 queued = sum(1 for f in futures if f.cancel())
                 killed = kill_live()
                 print(
