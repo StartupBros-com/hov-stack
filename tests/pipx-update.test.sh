@@ -739,13 +739,22 @@ has "$(cat "$TMP/state/pipx.log")" "upgrade --include-injected pininj" "pipx did
 # the hold is the venv's version, not pipx's record, which can lag it (a rollback, a hand
 # install with pipx runpip); a record of 1.0 with 1.2 installed must not ask uv to lower it
 reset
-META_EXTRA=',"injected_packages":{"six":{"package_or_url":"six","package_version":"1.0","pinned":true}}' \
+META_EXTRA=',"injected_packages":{"six":{"package_or_url":"six","package_version":"1.0","pinned":true},"dep":{"package_or_url":"dep[x]","package_version":"3.0","pinned":true}}' \
   add_venv pinlag pinlag 1.0.0 1.1.0
-add_dep pinlag six 1.2
+add_dep pinlag six 1.2; add_dep pinlag dep 3.0
 out=$(run pinlag); rc=$?
 is "$rc" 0 "lagging pin record exit code: $out"
 has "$out" "UPGRADED pinlag 1.0.0 -> 1.1.0" "a pin record behind the venv held back the tool"
-has "$(cat "$TMP/state/uv.log")" "pinlag six==1.2 exclude=" "the pin was held at pipx's record instead of the installed version"
+has "$(cat "$TMP/state/uv.log")" "pinlag six==1.2 dep[x]==3.0 exclude=" "the pin was held at pipx's record instead of the installed version, or a second pin or its extras were lost"
+
+# with no interpreter the tool is reported as that, not as an unread pin
+reset
+META_EXTRA=',"injected_packages":{"six":{"package_or_url":"six","package_version":"1.0","pinned":true}}' \
+  add_venv pinnopy pinnopy 1.0.0 1.1.0
+add_dep pinnopy six 1.0
+rm "$TMP/venvs/pinnopy/bin/python"
+out=$(run pinnopy); rc=$?
+has "$out" "pinnopy: 1.0.0 — skipped (no interpreter at" "a missing interpreter was reported as an unread pin"
 
 # a pinned injected package whose version cannot be read leaves the whole tool alone
 reset

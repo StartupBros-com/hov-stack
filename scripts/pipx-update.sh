@@ -88,11 +88,13 @@ if [ -z "$PIPX" ]; then
   echo "pipx: not installed — skipped"; exit 0
 fi
 
-# name<TAB>package<TAB>version<TAB>requirements<TAB>reason. reason is empty when the tool can be
-# upgraded; it comes last because read collapses an empty tab-separated field. package is the
-# PyPI project name (the venv name differs under a pipx --suffix). requirements, space
-# separated, are what the plan and the apply resolve together: the tool's spec with its
-# extras, then each injected package, as pipx upgrade --include-injected would.
+# name<TAB>package<TAB>version<TAB>requirements<TAB>pinned<TAB>reason. reason is empty when the
+# tool can be upgraded; it comes last because read collapses an empty tab-separated field, and
+# pinned is "-" when empty for the same reason. package is the PyPI project name (the venv name
+# differs under a pipx --suffix). requirements, space separated, are what the plan and the
+# apply resolve together: the tool's spec with its extras, then each injected package not
+# pinned with pipx pin, as pipx upgrade --include-injected would. pinned lists the injected
+# specs that are; the loop adds each at its installed version.
 list_venvs() {
   "$PIPX" list --json | python3 -I -c '
 import json, re, sys
@@ -183,7 +185,8 @@ while IFS=$'\t' read -r name pkg cur reqline pinned reason; do
   if [ -x "$py" ] && installed=$(env_version "$py" "$pkg"); then cur=$installed; fi
   read -r -a reqs <<<"$reqline"
   unread=""
-  if [ "$pinned" != - ]; then
+  # Without an interpreter process_tool reports that, which says more than an unread pin.
+  if [ "$pinned" != - ] && [ -x "$py" ]; then
     read -r -a pins <<<"$pinned"
     for spec in "${pins[@]}"; do
       if v=$(env_version "$py" "${spec%%\[*}"); then reqs+=("$spec==$v"); else unread=${spec%%\[*}; break; fi
