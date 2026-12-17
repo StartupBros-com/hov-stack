@@ -1,4 +1,4 @@
-"""Prepare a checked plugin bump as a Git patch. For trusted local repositories only."""
+"""Prepare a checked plugin bump as a Git patch or bundle. Trusted local repositories only."""
 
 import argparse
 import json
@@ -198,9 +198,7 @@ def check_advance(source: Path, prefix: str, base: str, head: str) -> str:
     return old
 
 
-def commit_and_validate_candidate(
-    root: Path, prefix: str, parent: str, tree: str
-) -> None:
+def commit_candidate(root: Path, parent: str, tree: str) -> str:
     git(
         root,
         "-c",
@@ -216,6 +214,12 @@ def commit_and_validate_candidate(
     ).splitlines()
     if actual_tree != tree or actual_parent != parent:
         raise ValueError("unexpected candidate tree or parent")
+    return candidate
+
+
+def validate_candidate(
+    root: Path, prefix: str, parent: str, tree: str, candidate: str
+) -> None:
     marker = f"ok - {Path(prefix).name} bump release notes pass".encode()
     with (
         tempfile.TemporaryFile() as log,
@@ -274,8 +278,8 @@ def require_regular_entries(root: Path, prefix: str) -> None:
 
 
 def prepare(
-    name: str, new: str, base: str, highlights: list[str]
-) -> tuple[str, str, bytes]:
+    name: str, new: str, base: str, highlights: list[str], *, bundle: bool
+) -> tuple[str, bytes]:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
         raise ValueError("invalid plugin name")
     version(new)
@@ -339,24 +343,33 @@ def prepare(
         ) != set(files):
             raise ValueError("expected precisely three release edits")
         tree = oid(root, "write-tree")
-        patch = git(
-            root,
-            "diff",
-            "--cached",
-            "--full-index",
-            "--binary",
-            "--no-ext-diff",
-            "--no-textconv",
-        )
         for path in files:
             if (
                 git(root, "cat-file", "blob", f"{tree}:{path}")
                 != (root / path).read_bytes()
             ):
                 raise ValueError(f"Git changed the stored bytes of {path}")
-        commit_and_validate_candidate(root, prefix, head, tree)
+        candidate = commit_candidate(root, head, tree)
+        checked = f"checked parent={head} tree={tree}"
+        # Freeze the handoff before running plugin code. Detached HEAD names the
+        # only new commit; the receiver must already have its checked parent.
+        if bundle:
+            payload = git(root, "bundle", "create", "-", f"{head}..HEAD")
+            checked += f" commit={candidate}"
+        else:
+            payload = git(
+                root,
+                "diff",
+                "--full-index",
+                "--binary",
+                "--no-ext-diff",
+                "--no-textconv",
+                head,
+                candidate,
+            )
+        validate_candidate(root, prefix, head, tree, candidate)
     verify_source(source, head, tag)
-    return head, tree, patch
+    return checked, payload
 
 
 @contextmanager
@@ -383,13 +396,17 @@ def private_directory(path: Path) -> Iterator[int]:
 
 
 def save_patch(directory: Path, fd: int, tag: str, checked: str, patch: bytes) -> Path:
+    return save_output(
+        directory, fd, tag + ".patch", checked.encode("ascii") + b"\n\n", patch
+    )
+
+
+def save_output(directory: Path, fd: int, name: str, *parts: bytes) -> Path:
     # No temporary name to leak on interruption. The link is the only operation
     # that makes the bytes visible and it never replaces an existing entry.
-    name = tag + ".patch"
     tmp = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o600, dir_fd=fd)
     with os.fdopen(tmp, "wb") as out:
-        out.write(checked.encode("ascii") + b"\n\n")
-        out.write(patch)
+        out.writelines(parts)
         out.flush()
         os.fchmod(tmp, 0o600)
         os.fsync(tmp)
@@ -401,7 +418,7 @@ def save_patch(directory: Path, fd: int, tag: str, checked: str, patch: bytes) -
         except FileExistsError as exc:
             raise ValueError(f"output already exists: {directory / name}") from exc
         # A concurrent replacement of the directory cannot redirect the link,
-        # but it can make the printable path name a different writer's patch.
+        # but it can make the printable path name a different writer's file.
         try:
             with private_directory(directory) as current:
                 linked = os.stat(name, dir_fd=current, follow_symlinks=False)
@@ -411,13 +428,13 @@ def save_patch(directory: Path, fd: int, tag: str, checked: str, patch: bytes) -
                     raise ValueError("published path changed")
         except (OSError, ValueError) as exc:
             raise PublicationUncertain(
-                f"patch linked but cannot verify {directory / name}: {exc}"
+                f"output linked but cannot verify {directory / name}: {exc}"
             ) from exc
     return directory / name
 
 
 class PublicationUncertain(Exception):
-    """The patch exists but its path cannot safely be reported as a success."""
+    """The file exists but its path cannot safely be reported as a success."""
 
 
 def main() -> int:
@@ -425,7 +442,10 @@ def main() -> int:
     parser.add_argument("plugin")
     parser.add_argument("version")
     parser.add_argument(
-        "--base", required=True, help="full commit ID read before preparing this change"
+        "--base",
+        "--b",
+        required=True,
+        help="full commit ID read before preparing this change",
     )
     parser.add_argument(
         "--highlight",
@@ -438,20 +458,29 @@ def main() -> int:
         metavar="DIR",
         help="save a new PLUGIN--vVERSION.patch with checked parent and tree in an existing private directory; print its path instead of the patch",
     )
+    parser.add_argument(
+        "--bundle",
+        action="store_true",
+        help="save the checked commit as an incremental .bundle instead of a patch (requires --output-dir)",
+    )
     args = parser.parse_args()
+    if args.bundle and args.output_dir is None:
+        parser.error("--bundle requires --output-dir")
     if args.output_dir == "":
         parser.error("--output-dir requires a nonempty directory name")
     directory = Path(args.output_dir) if args.output_dir is not None else None
     try:
         with private_directory(directory) if directory else nullcontext() as fd:
-            head, tree, patch = prepare(
-                args.plugin, args.version, args.base, args.highlight
+            checked, payload = prepare(
+                args.plugin, args.version, args.base, args.highlight, bundle=args.bundle
             )
-            checked = f"checked parent={head} tree={tree}"
             if directory is not None and fd is not None:
                 tag = f"{args.plugin}--v{args.version}"
-                saved = save_patch(directory, fd, tag, checked, patch)
-                patch = os.fsencode(saved) + b"\n"
+                if args.bundle:
+                    saved = save_output(directory, fd, tag + ".bundle", payload)
+                else:
+                    saved = save_patch(directory, fd, tag, checked, payload)
+                payload = os.fsencode(saved) + b"\n"
     except PublicationUncertain as exc:
         print(exc, file=sys.stderr)
         return 1
@@ -459,7 +488,7 @@ def main() -> int:
         print(f"no candidate: {exc}", file=sys.stderr)
         return 1
     print(checked, file=sys.stderr)
-    sys.stdout.buffer.write(patch)
+    sys.stdout.buffer.write(payload)
     return 0
 
 

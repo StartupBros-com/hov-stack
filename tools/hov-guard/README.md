@@ -20,6 +20,19 @@ To save a patch without redirecting stdout, add `--output-dir DIR`. Use an exist
 
 Without `--output-dir`, stdout is the original raw patch. Stderr in both modes ends with `checked parent=<commit> tree=<tree>` on success. Check the exit status. Before using the patch, review it, check the parent against a clean worktree's `HEAD` and apply with `git apply --index`; `git write-tree` must match the reported tree. If the parent or tree differs, the result is **not** the tested candidate. Reconcile before proceeding. A preparation conflict exits nonzero without emitting a patch.
 
+To keep the **exact commit** the suite tested, add `--bundle --output-dir DIR` instead. The same create-only rules apply. This writes `DIR/lantern--v1.0.2.bundle`, prints its path and adds `commit=<id>` to the checked line on stderr. It does not import the commit into your checkout. Keep the receipt separately. The draft uses a local placeholder author, not an authenticated identity.
+
+This is an incremental bundle, not a backup. The receiver needs the **checked parent**, which may be newer than `--base`. To inspect a trusted bundle in a disposable repository containing that parent:
+
+```sh
+git bundle verify DIR/lantern--v1.0.2.bundle
+git bundle unbundle DIR/lantern--v1.0.2.bundle
+git show -s --format='%H %P %T' CHECKED_COMMIT_ID
+git diff CHECKED_PARENT_ID CHECKED_COMMIT_ID
+```
+
+`unbundle` imports objects without moving a branch or changing files. Require one `HEAD` matching the checked commit, then compare the commit, its sole parent and tree with the receipt. Review the diff before integrating. Rebasing, amending or combining with another change creates a different candidate; test that result again.
+
 Only local `HEAD` and tag absence are checked together, at the start and end of preparation. The command neither checks remote tags nor reserves the version. It never publishes, changes marketplace pins or replaces checks at merge and release time.
 
 Run the disposable repository tests with `python3 -IB tools/hov-guard/tests/test_prepare_release.py -v`.

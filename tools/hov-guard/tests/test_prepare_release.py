@@ -77,6 +77,8 @@ class CandidateTests(unittest.TestCase):
 
     def run_cli(
         self,
+        *extra: str,
+        base_flag: str = "--base",
         version: str = "1.0.2",
         highlight: str = FEATURE,
         plugin: str = "lantern",
@@ -89,11 +91,12 @@ class CandidateTests(unittest.TestCase):
                 str(SCRIPT),
                 plugin,
                 version,
-                "--base",
+                base_flag,
                 self.base,
                 "--highlight",
                 highlight,
                 *([] if output is None else ["--output-dir", output]),
+                *extra,
             ],
             cwd=self.root,
             env=self.env,
@@ -143,6 +146,106 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(
             check.decode(), f"checked parent={self.base} tree={self.git('write-tree')}"
         )
+
+    def test_bundle_flag_keeps_the_existing_base_abbreviation(self) -> None:
+        result = self.run_cli(base_flag="--b")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, self.run_cli().stdout)
+
+    def test_bundle_imports_the_exact_commit_seen_by_ci(self) -> None:
+        self.put(SUITE, '#!/bin/sh\nprintf "tested="\ngit rev-parse HEAD\n')
+        self.base = self.commit()
+        self.put("other", "peer commit\n")
+        parent = self.commit()
+        self.put(MANIFEST, "staged")
+        self.git("add", MANIFEST)
+        self.put(MANIFEST, "unstaged")
+        self.put(NEW, "untracked")
+        refs = self.git("show-ref")
+        index = self.root / ".git/index"
+        before = index.read_bytes()
+        objects = self.git("cat-file", "--batch-all-objects", "--batch-check")
+        dest = self.root / "private output"
+        dest.mkdir(mode=0o700)
+        result = self.run_cli("--bundle", output=str(dest))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bundle = dest / "lantern--v1.0.2.bundle"
+        self.assertEqual(result.stdout, os.fsencode(bundle) + b"\n")
+        self.assertEqual(list(dest.iterdir()), [bundle])
+        self.assertEqual(bundle.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(index.read_bytes(), before)
+        self.assertEqual(self.git("show-ref"), refs)
+        self.assertEqual(
+            self.git("cat-file", "--batch-all-objects", "--batch-check"), objects
+        )
+        self.assertEqual((self.root / MANIFEST).read_text(), "unstaged")
+        self.assertEqual((self.root / NEW).read_text(), "untracked")
+
+        # This receiver initially lacks even the parent. No producer alternates.
+        self.git("init", "-q", "--template=", "receiver")
+        self.root /= "receiver"
+        missing = subprocess.run(
+            ["git", "bundle", "verify", str(bundle)],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn(parent.encode(), missing.stderr)
+        self.git("fetch", "-q", "--no-tags", "..", parent)
+        self.git("bundle", "verify", str(bundle))
+        log = result.stderr.decode().splitlines()
+        (commit,) = [
+            line.removeprefix("tested=") for line in log if line.startswith("tested=")
+        ]
+        self.assertEqual(self.git("bundle", "unbundle", str(bundle)), f"{commit} HEAD")
+        self.assertEqual(
+            self.git("rev-list", "--parents", "-1", commit), f"{commit} {parent}"
+        )
+        tree = self.git("rev-parse", f"{commit}^{{tree}}")
+        self.assertEqual(
+            log[-1], f"checked parent={parent} tree={tree} commit={commit}"
+        )
+        self.assertEqual(
+            set(self.git("diff", "--name-only", parent, commit).splitlines()),
+            {VERSION, MANIFEST, NEW},
+        )
+        self.assertEqual(
+            self.git("show", f"{commit}:{NEW}"), "## Highlights\n- " + FEATURE
+        )
+        self.assertEqual(self.git("show", f"{commit}:other"), "peer commit")
+
+    def test_bundle_requires_private_output_and_never_replaces_it(self) -> None:
+        result = self.run_cli("--bundle")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"--bundle requires --output-dir", result.stderr)
+        self.assertEqual(result.stdout, b"")
+        dest = self.root / "out"
+        dest.mkdir(mode=0o700)
+        path = dest / "lantern--v1.0.2.bundle"
+        path.write_bytes(b"peer")
+        result = self.run_cli("--bundle", output="out")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"exists", result.stderr)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(path.read_bytes(), b"peer")
+
+    def test_no_bundle_after_failed_checks_or_late_tag(self) -> None:
+        dest = self.root / "out"
+        dest.mkdir(mode=0o700)
+        for command, reason in (
+            ("exit 42", b"tests/ci.sh failed"),
+            (f'git -C "{self.root}" tag lantern--v1.0.2', b"absence of tag"),
+        ):
+            with self.subTest(command=command):
+                self.put(SUITE, f"#!/bin/sh\n{command}\n")
+                self.base = self.commit()
+                result = self.run_cli("--bundle", output="out")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(list(dest.iterdir()), [])
 
     def test_output_rejects_occupied_names(self) -> None:
         for name in ("file", "directory", "link", "dangling"):
