@@ -188,7 +188,7 @@ abort_env() {
 
 # process_tool: one tool, start to finish. Sets nothing the caller needs but rc and done_list.
 process_tool() {
-  local tool_floor=$FLOOR held p o n flag="" deps main_new why major_hold=0
+  local tool_floor=$FLOOR held p o n m flag="" deps main_new why major_hold=0
   [ -x "$py" ] || { echo "$name: $cur — skipped (no interpreter at $py)"; return 0; }
 
   # Plan exactly what the upgrade would do: the same uv, floor and venv as the apply.
@@ -204,9 +204,17 @@ process_tool() {
     classify_plan
     while IFS=$'\t' read -r p o n; do
       [ -n "$p" ] || continue
-      [ "$(plan_field "$PLAN_CHANGES" "$p" 3)" = "$n" ] && continue
+      m=$(plan_field "$PLAN_CHANGES" "$p" 3)
+      [ "$m" = "$n" ] && continue
       if [ "$p" = "$(norm "$pkg")" ]; then why="major $n"; else why="major $p $n"; fi
-      echo "$name: $why held until $MAJOR_AGE_DAYS days old"
+      if [ -z "$PLAN_DOWN" ] && [ -n "$m" ] && [ "$(major "$m")" = "$(major "$n")" ]; then
+        # The re-plan still moves into the new major, at an older release: the rest of
+        # that major is then a minor or patch, which a later run takes under the ordinary
+        # floor. With PLAN_DOWN set the tool is left alone below, so nothing enters.
+        echo "$name: $why: under the $MAJOR_AGE_DAYS-day floor the plan takes $m, and $n can follow on a later run"
+      else
+        echo "$name: $why held until $MAJOR_AGE_DAYS days old"
+      fi
     done <<<"$held"
   fi
 
