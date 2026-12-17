@@ -1,5 +1,5 @@
 # TEMPLATE: Checksum-verified auto-update of upstream tool binaries (xf, csctf, ru) with rollback,
-# plus a release-age-floored upgrade of pipx-installed tools.
+# plus a release-age-floored upgrade of pipx-installed and uv-installed tools.
 # Replace before enabling:
 #   nothing; the defaults are generic.
 # See systemd/README.md.
@@ -18,7 +18,9 @@
 # pipx tools: pipx-update.sh upgrades each one to the newest release at least 3 days old
 # (the uv backend's UV_EXCLUDE_NEWER), skips names in the overlay's pipx-update-skip and
 # any venv installed from a git URL, path or pinned spec, and exits 1 only when an upgrade
-# of a non-skipped tool fails.
+# of a non-skipped tool fails. It upgrades the tool's dependencies too, and puts the venv back
+# to its pre-upgrade freeze when the check afterwards fails. uv-tool-update.sh does the same for
+# `uv tool` installs, with the overlay's uv-tool-update-skip.
 Description=Verified auto-update for upstream tool binaries
 
 OnFailure=harness-unit-failure-alert@%n.service
@@ -36,13 +38,17 @@ Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/sbin:/usr/l
 # tool-update.sh asks first (gh api .../releases/latest per tool). The
 # leading - keeps the script's own contract on the deadline: offline, each
 # installed tool is reported "latest unknown" and left in place, and the run
-# exits 0. ExecStartPre time counts against TimeoutStartSec, which is 1200s
-# so tool-update.sh keeps the 900s it had before the probe existed even when
+# exits 0. ExecStartPre time counts against TimeoutStartSec, which was 1200s
+# so tool-update.sh kept the 900s it had before the probe existed even when
 # the whole wait is spent (each tool may take 30s to ask and 300s to download).
-# The pipx pass (pipx-update.sh, run by tool-update.sh) asks pypi.org and files.pythonhosted.org
+# The pipx and uv tool passes (pipx-update.sh and uv-tool-update.sh, run by tool-update.sh) ask pypi.org and files.pythonhosted.org
 # instead; offline it reports each target unknown and leaves the tool alone.
 ExecStartPre=-%h/.claude/scripts/net-ready.sh --wait 300 --url https://api.github.com/
 ExecStart=%h/.claude/scripts/tool-update.sh
 Nice=10
 IOSchedulingClass=idle
-TimeoutStartSec=1200
+# 3600: the uv tool pass can rebuild a large environment (each upgrade is bounded at 600s), and a
+# kill part way through an upgrade would skip its verify and roll-back. tool-update.sh also starts no
+# tool after 2000 s (PY_ENV_BUDGET_SECS), so the slowest one still ends inside this limit, and a
+# TERM during an apply rolls the environment back before the process exits.
+TimeoutStartSec=3600
