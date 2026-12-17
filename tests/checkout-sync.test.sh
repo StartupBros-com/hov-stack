@@ -98,7 +98,7 @@ run() {
     UV_LOG="$UV_LOG" CHECKOUT_SYNC_PROC_ROOT="$PROC" "$@" bash "$SCRIPT" >"$TMP/out" 2>&1
 }
 
-# -- 1. no list file: no extra work, exit status unchanged ---------------------
+# -- 1. no list file: no extra work, exit status unchanged
 rm -f "$LIST"
 run
 is_eq "$?" 0 "no list file: exit 0"
@@ -128,7 +128,7 @@ is_eq "$?" 0 "no uv.lock: exit 0"
 is_eq "$(subject "$TMP/nolock")" B "no uv.lock: fast-forwarded"
 omits "$(cat "$UV_LOG")" "$TMP/nolock" "no uv.lock: uv was not run for it"
 
-# -- 4. ~/ entries resolve against HOME ---------------------------------------
+# -- 4. ~/ entries resolve against HOME
 make_fixture tilde lock
 mkdir -p "$HOME_T/live"
 mv "$TMP/tilde" "$HOME_T/live/tilde"
@@ -201,7 +201,7 @@ is_eq "$(subject "$TMP/sibling")" B "sibling-prefix process does not block a che
 is_eq "$(grep -c -E "dirty|offbranch|inuse_" "$UV_LOG")" 0 "skips: uv sync never ran for a skipped checkout"
 contains "$OUT" "MCP update completed successfully" "skips: the run still completes"
 
-# -- 6. an unreadable process table counts as in use --------------------------
+# -- 6. an unreadable process table counts as in use
 make_fixture blind lock
 echo "$TMP/blind" >"$LIST"
 rm -rf "$PROC" && mkdir -p "$PROC"
@@ -211,7 +211,7 @@ contains "$(cat "$TMP/out")" "SKIP $TMP/blind: in use (cannot inspect running pr
 is_eq "$(subject "$TMP/blind")" A "empty /proc: HEAD unchanged"
 make_proc "$PROC"
 
-# -- 7. dry run reports and changes nothing -----------------------------------
+# -- 7. dry run reports and changes nothing
 make_fixture dry lock
 echo "$TMP/dry" >"$LIST"
 dry_before=$(tree_state "$TMP/dry")
@@ -222,7 +222,7 @@ is_eq "$(subject "$TMP/dry")" A "dry run: HEAD unchanged"
 is_eq "$(tree_state "$TMP/dry")" "$dry_before" "dry run: tree unchanged"
 is_eq "$(grep -c . "$UV_LOG")" 0 "dry run: no uv call, not even for the MCP target"
 
-# -- 8. a real failure still fails the run ------------------------------------
+# -- 8. a real failure still fails the run
 make_fixture badsync lock
 echo "$TMP/badsync" >"$LIST"
 run UV_STATUS=1
