@@ -6226,8 +6226,9 @@ for (const placeholder of PLACEHOLDER_URLS) {
     const content = {};
     Object.defineProperty(content, 'innerText', { get: () => (typeof text === 'function' ? text() : text) });
     Object.defineProperty(content, 'textContent', { get: () => content.innerText });
+    const noticeNow = () => (typeof notice === 'function' ? notice() : notice);
     const failureMessage = {};
-    Object.defineProperty(failureMessage, 'innerText', { get: () => notice ?? '' });
+    Object.defineProperty(failureMessage, 'innerText', { get: () => noticeNow() ?? '' });
     Object.defineProperty(failureMessage, 'textContent', { get: () => failureMessage.innerText });
     const failureNotice = {
       tagName: 'RESPONSE-FAILURE-NOTICE',
@@ -6240,7 +6241,7 @@ for (const placeholder of PLACEHOLDER_URLS) {
       matches: () => false,
       querySelector: (selector) => {
         if (selector === 'message-content .markdown-main-panel') return content;
-        if (selector === 'response-failure-notice') return notice === null ? null : failureNotice;
+        if (selector === 'response-failure-notice') return noticeNow() === null ? null : failureNotice;
         const copyOnlyNow = typeof copyOnly === 'function' ? copyOnly() : copyOnly;
         if (finished && !copyOnlyNow && selector.includes('.response-footer.complete')) return { tagName: 'DIV' };
         if (finished && copyOnlyNow && selector.includes('button[aria-label="Copy"]')) return { tagName: 'BUTTON' };
@@ -6514,6 +6515,9 @@ for (const placeholder of PLACEHOLDER_URLS) {
       { scratchDocument: serverEmpty('Reviewing the change now') }, '30', 3],
     ['a fresh load that never reaches this conversation',
       { scratchTarget: () => ({ url: 'https://gemini.google.com/app/wrong-conversation' }) }, '8', 3],
+    ['a fresh load whose empty turn has no completed footer',
+      { scratchDocument: document271([user271(), turn271('assistant', '', { finished: false })], { generating: () => true }) },
+      '30', 3],
   ]) {
     const live = noticeLive();
     const result = await run1488(live, [MARKER, secs], cdpOpts);
@@ -6540,11 +6544,25 @@ for (const placeholder of PLACEHOLDER_URLS) {
     ['the notice shows without the completion footer, beside a Copy button',
       document271([user271(), turn271('assistant', '', { notice: notice326, copyOnly: true })])],
   ]) {
-    const unfinished = await run1488(document, [MARKER, '2'], { scratchDocument: serverEmpty() });
+    // Past the fresh load's 25 s window, so the sending tab is read again after it.
+    const unfinished = await run1488(document, [MARKER, '30'], { scratchDocument: serverEmpty() });
     check(`#326: nothing is terminal while ${name} (still generating, exit 3)`,
-      unfinished.status === 3 && !unfinished.stderr.includes('evidence-kind: terminal-infrastructure'),
-      `status=${unfinished.status} stderr=${unfinished.stderr.slice(-300)}`);
+      unfinished.status === 3 && !unfinished.stderr.includes('evidence-kind: terminal-infrastructure')
+        && unfinished.reads >= 3,
+      `status=${unfinished.status} reads=${unfinished.reads} stderr=${unfinished.stderr.slice(-300)}`);
   }
+
+  // A fresh load spent while the sending tab was still generating says nothing about a notice
+  // that appears afterwards: a healthy turn looks the same in a fresh load before its first text.
+  const lateReads = { n: 0 };
+  const late = await run1488(document271([
+    user271(),
+    turn271('assistant', '', { notice: () => (lateReads.n <= 1 ? null : notice326) }),
+  ], { generating: (n) => n <= 1, reads: lateReads }), [MARKER, '40'], { scratchDocument: serverEmpty() });
+  check('#326: a fresh load taken before the notice appeared never ends the run (exit 3)',
+    late.status === 3 && late.scratches === 1 && late.reads >= 3
+      && !late.stderr.includes('evidence-kind: terminal-infrastructure'),
+    `status=${late.status} scratches=${late.scratches} reads=${late.reads} stderr=${late.stderr.slice(-300)}`);
 
   // A notice seen once on the live tab while the fresh load shows the painted review: the review wins.
   const paintedReads = { n: 0 };
