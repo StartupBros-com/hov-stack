@@ -79,7 +79,7 @@ class RealReadme(unittest.TestCase):
         self.assertIn("pgrep-self-match-guard", FACTS["pre_tool_names"])
         self.assertNotIn("dcg", FACTS["pre_tool_names"])
         self.assertEqual(FACTS["pre_tool"], 11)
-        self.assertEqual(FACTS["hook_scripts"], 18)
+        self.assertEqual(FACTS["hook_scripts"], 19)
 
 
 class PlantedFailures(unittest.TestCase):
