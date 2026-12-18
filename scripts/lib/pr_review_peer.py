@@ -9,6 +9,10 @@ import tempfile
 import time
 from pathlib import Path
 
+CLAUDE_MODEL = 'claude-fable-5-2'
+CODEX_PREFIX = 'claude-bccf-route-codex-'
+BLOCKING_SEVERITIES = ('P0', 'P1')
+
 
 class Blocked(Exception):
     pass
@@ -86,11 +90,11 @@ use incomplete. Return only one JSON object exactly as follows (arrays can be em
 def choose(team):
     involved = team.split(',')
     if 'claude' not in involved:
-        return 'claude-fable-5-2'
+        return CLAUDE_MODEL
     catalog = Path.home() / '.claude/cache/gateway-models.json'
     if 'codex' not in involved and catalog.is_file():
         for route in decode(catalog.read_text())['models']:
-            if route['id'].startswith('claude-bccf-route-codex-'):
+            if route['id'].startswith(CODEX_PREFIX):
                 return route['id']
     raise Blocked('no independent family available; no peer started')
 
@@ -178,11 +182,23 @@ def receipt_dir(home, slug, pr, head):
     return home / 'independent-reviews' / digest([slug, pr, head])
 
 
-def read_receipt(directory, team):
+def model_family(model):
+    if model == CLAUDE_MODEL:
+        return 'claude'
+    if model.startswith(CODEX_PREFIX):
+        return 'codex'
+    raise Blocked('unrecognized reviewer')
+
+
+def load_receipt(directory):
     receipt = directory / 'review.json'
     require(not directory.is_symlink() and receipt.is_file() and not receipt.is_symlink(),
             'peer attempt missing, running or failed; no retry')
-    record = decode(receipt.read_text())
+    return decode(receipt.read_text())
+
+
+def read_receipt(directory, team):
+    record = load_receipt(directory)
     require(record['team'] == team, 'independent review team changed')
     require(record['model'] == choose(team), 'independent review route changed')
     return record
@@ -209,18 +225,24 @@ def review(home, data, team, launch):
     validate(data, reply)
     for finding in reply['findings']:
         print(json.dumps(finding), file=sys.stderr)
-    require(not any(f['severity'] in ('P0', 'P1') for f in reply['findings']),
+    require(not any(f['severity'] in BLOCKING_SEVERITIES for f in reply['findings']),
             'open independent findings; fix, test and use --pro-fixed')
     return digest(record)
+
+
+def review_heads(repo, base, head, *, first_parent=True):
+    path = ['--first-parent'] if first_parent else []
+    ancestors = subprocess.check_output(['git', '--no-replace-objects', '-C', str(repo), 'rev-list',
+                                         *path, '--max-count=251', head, '^' + base],
+                                        text=True, timeout=30).splitlines()
+    require(ancestors and ancestors[0] == head and len(ancestors) <= 250, 'cannot establish fix history')
+    return ancestors
 
 
 def prior_peer(home, repo, slug, pr, base, head, marker, team, root=None):
     # Reconstruct each fix request in order. A verification may resolve the previous
     # findings but introduce its own; only those new blockers need the next proof.
-    ancestors = subprocess.check_output(['git', '--no-replace-objects', '-C', str(repo), 'rev-list',
-                                         '--first-parent', '--max-count=251', head, '^' + base],
-                                        text=True, timeout=30).splitlines()
-    require(ancestors and ancestors[0] == head and len(ancestors) <= 250, 'cannot establish fix history')
+    ancestors = review_heads(repo, base, head)
     if root:
         require(root[1] in ancestors, 'original review not on first-parent history')
         ancestors = ancestors[:ancestors.index(root[1])]
@@ -238,7 +260,7 @@ def prior_peer(home, repo, slug, pr, base, head, marker, team, root=None):
         require(rec['request'] == digest(original) and rec['base'] == base and rec['source'] == root[0],
                 'prior independent review mismatch')
         validate(original, rec['reply'])
-        items = [f for f in rec['reply']['findings'] if f['severity'] in ('P0', 'P1')]
+        items = [f for f in rec['reply']['findings'] if f['severity'] in BLOCKING_SEVERITIES]
         require(items, 'prior peer did not report blockers')
         root = ('peer-fix:' + digest(rec), old, json.dumps(items), len(items))
     require(root, 'no prior independent findings on this branch')

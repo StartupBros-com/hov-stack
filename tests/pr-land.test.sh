@@ -49,8 +49,8 @@ case "$*" in
   "repo set-default --view") printf '%s' "${STUB_GH_DEFAULT:-}" ;;
   "repo view https://github.com/$R.git --json nameWithOwner") printf '{"nameWithOwner":"%s"}\n' "$R" >"$FIX/repo.json"; serve "$FIX/repo.json" ;;
   "pr list --repo $R --head pr-land --state all --json number,state") serve "$FIX/list.json" ;;
-  "pr view $P --repo $R --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,isCrossRepository")
-    jq --arg h "$(head_now)" '.headRefOid = $h' "$FIX/pr.json" >"$FIX/pr.now.json"; serve "$FIX/pr.now.json" ;;
+  "pr view $P --repo $R --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,isCrossRepository,baseRefOid")
+    jq --arg h "$(head_now)" --arg b "$M" '.headRefOid = $h | .baseRefOid //= $b' "$FIX/pr.json" >"$FIX/pr.now.json"; serve "$FIX/pr.now.json" ;;
   "api --paginate repos/$R/pulls/$P/files?per_page=100") serve "$FIX/files.json" ;;
   "api --paginate repos/$R/pulls/$P/commits?per_page=100") serve "$FIX/commits.json" ;;
   "api repos/$R/compare/"*"?per_page=1")
@@ -265,11 +265,13 @@ durable_case() {
   mkdir -p "$PRO_GATE_HOME" "$FIX/scripts/lib" "$plugin/.claude-plugin" "$plugin/skills/pro-gate/scripts"
   cp "$SCRIPT_SRC" "$SCRIPT"
   cp "$ROOT/scripts/merge-freeze.sh" "$ROOT/scripts/pr-land-review-substitutions.json" "$FIX/scripts/"
-  cp "$ROOT/scripts/lib/gh-repo-helpers.sh" "$ROOT/scripts/lib/pr_review_peer.py" "$FIX/scripts/lib/"
+  cp "$ROOT/scripts/lib/gh-repo-helpers.sh" "$ROOT/scripts/lib/pr_review_peer.py" "$ROOT/scripts/lib/pr_review_decision.py" "$FIX/scripts/lib/"
   cp "$ROOT/plugins/pro-gate/.claude-plugin/plugin.json" "$plugin/.claude-plugin/"
   cp "$ROOT/plugins/pro-gate/skills/pro-gate/review-decision-v1.json" "$plugin/skills/pro-gate/"
   cp "$ROOT/plugins/pro-gate/skills/pro-gate/scripts/resolve-identity.sh" "$plugin/skills/pro-gate/scripts/"
   cp "$ROOT/plugins/pro-gate/lib/pro-gate-lib.sh" "$PRO_GATE_HOME/lib.sh"
+  mkdir -p "$plugin/lib"
+  cp "$ROOT/plugins/pro-gate/lib/pro-gate-lib.sh" "$plugin/lib/"
   cp "$ROOT/plugins/pro-gate/skills/pro-gate/review-decision-v1.json" "$PRO_GATE_HOME/review-decision-v1.json"
   jq -r .version "$ROOT/plugins/pro-gate/.claude-plugin/plugin.json" >"$PRO_GATE_HOME/VERSION"
   cat >"$PRO_GATE_HOME/oracle-review.sh" <<'STUB'
@@ -799,7 +801,7 @@ refund_case() {
   delivery=$(jq -cn --arg rel "$REL" '{state:"known",consecutive:1,condition:{input:"bundle",attachments:"auto",oracle:"gemini",relation:$rel}}')
   ( . "$PRO_GATE_HOME/lib.sh"; pg_attempt_disposition_write github.com StartupBros-com hov-stack 7 "$KEY" "$MARKER" 1795000000 not-submitted proven-no-submit "$delivery" ) || bad 'refund fixture'
 }
-peer_args=(7 --repo "$R" --pro --review-team codex,codex)
+peer_args=(7 --repo "$R" --pro --review-team 'codex,codex')
 peer_case
 refused 'missing verdict alone never starts peer' 1 'no proven delivery' "${peer_args[@]}"
 check 'no peer on missing evidence' test ! -e "$FIX/peer.calls"
@@ -808,6 +810,30 @@ refused 'clean peer after proven no-send cannot authorize a merge' 1 'advisory o
 check 'one peer across both reads' test "$(wc -l <"$FIX/peer.calls")" = 1
 check 'peer verdict explicitly not Pro' has "$OUT" 'not a Pro pass'
 check 'reviewer gets an output schema' grep -qF -- '--json-schema' "$FIX/peer.calls"
+check 'peer shadow can evaluate the candidate without changing the verdict' has "$ERR" 'review shadow: needs-review; if qualified: eligible'
+check 'the advisory reader is not promoted by its own result' has "$OUT" 'no qualified independent reviewer'
+refund_case
+jq '.findings=[{file:"amount.py",severity:"P1",concern:"drops units",probe:"order two"}]' "$FIX/reply.json" >"$FIX/open.json"
+cp "$FIX/open.json" "$FIX/reply.json"
+refused 'shadow also sees peer blockers' 1 'open independent findings' "${peer_args[@]}"
+check 'peer blocker survives a delivery failure' has "$ERR" 'review shadow: open-findings'
+check 'shadow does not launch another reader' test "$(wc -l <"$FIX/peer.calls")" = 1
+refund_case
+jq --arg b "$H2" '.baseRefOid=$b' "$FIX/pr.json" >"$FIX/initial.json"
+cp "$FIX/initial.json" "$FIX/pr.json"
+refused 'base moved before retained proof' 1 'advisory only' "${peer_args[@]}"
+check 'shadow uses the retained proof base' has "$ERR" 'if qualified: eligible'
+refund_case
+jq --arg wrong "$H2" '.head=$wrong | .state="product-choice"' "$FIX/reply.json" >"$FIX/wrong.json"
+cp "$FIX/wrong.json" "$FIX/reply.json"
+refused 'mismatched product choice' 1 'mismatched' "${peer_args[@]}"
+check 'wrong-head choice is not a decision' has "$ERR" 'review shadow: unknown-history'
+refund_case
+export PRO_GATE_REVIEW_RESULT_BINDING_DIR="$FIX/unreadable-store"
+touch "$PRO_GATE_REVIEW_RESULT_BINDING_DIR"
+refused 'overridden evidence store cannot be read' 1 'advisory only' "${peer_args[@]}"
+check 'an unreadable store is not empty' has "$ERR" 'review shadow: unknown-history'
+unset PRO_GATE_REVIEW_RESULT_BINDING_DIR
 refund_case; touch "$FIX/conflict"
 refused 'conflicting structured reply' 1 'conflicting structured review' "${peer_args[@]}"
 refused 'a rejected reply is not retried' 1 'no retry' "${peer_args[@]}"
