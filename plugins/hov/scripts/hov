@@ -5056,10 +5056,21 @@ def cmd_link(a: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- main
 
+def cmd_observe(a: argparse.Namespace) -> int:
+    import runpy
+    observe = runpy.run_path(str(Path(__file__).resolve().with_name("observe.py")))
+    return observe["main"](a.rest, state_dir)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hov", description="fleet mailbox for coding agents")
     p.add_argument("--version", action="version", version=f"hov {VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    observe = sub.add_parser("observe", help="capture and explain a local agent trace (opt-in)",
+                             description="Run observe listen, run, verify, list, failures, explain or export. Each accepts --help.")
+    observe.add_argument("rest", nargs=argparse.REMAINDER)
+    observe.set_defaults(fn=cmd_observe)
 
     s = sub.add_parser("send", help="send a message",
                        epilog="A session on this host that has finished and has no running process is restarted to read the "
