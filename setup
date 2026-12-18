@@ -2024,17 +2024,21 @@ sync_rules_text='' sync_rules_failed=0
 sync_rules() {
   local out rc=0
   sync_rules_text='' sync_rules_failed=0
+  # --no-pull is settings-apply's foreground sync, inside a 15 s hook budget: it pulled nothing,
+  # so the next pulling sync refreshes the file instead.
+  [ "$no_pull" = 0 ] || return 0
   command -v claude > /dev/null 2>&1 || return 0
   # A hung claude would hold the sync lock: each of the generator's two claude calls stops at
   # 12 s (spawnSync's own limit, which also stops claude, and needs no `timeout` command).
-  # --sync: Claude Code's PATH can be narrower than a terminal's, so a tool it misses keeps the
-  # file as it is (kept:) rather than losing its line until the next ./setup.
+  # --sync: Claude Code's PATH can be narrower than a terminal's, so the generator writes what a
+  # terminal's PATH would, and a tool this PATH misses keeps its line.
   out=$(HOV_SETUP_CLAUDE_TIMEOUT_MS=12000 node "$HOV_STACK/plugins/hov-stack/skills/hov-setup/scripts/instructions.mjs" \
     --config-dir "$CFG" --sync 2>&1 < /dev/null) || rc=$?
   out=${out//$'\n'/ }
-  # An update and a kept stale file are said (kept until ./setup rewrites it); a failed plugin
-  # read is a warning. Current, a symlinked rules/ (3) and a rules path that is the user's own
-  # (blocked: rules/...) are quiet: those are the user's layout, which ./setup --check names.
+  # An update is said, and so is a file kept because no tool is found here (--sync never
+  # removes it; ./setup does); a failed plugin read is a warning. Current, a symlinked rules/ (3)
+  # and a rules path that is the user's own (blocked: rules/...) are quiet: those are the user's
+  # layout, which ./setup --check names.
   case "$rc:$out" in
     "0:ok: rules/hov-stack-tools.md updated;"*) sync_rules_text="tool instructions updated (rules/hov-stack-tools.md)" ;;
     "0:kept: "*) sync_rules_text="tool instructions not refreshed here: ${out#kept: }" ;;

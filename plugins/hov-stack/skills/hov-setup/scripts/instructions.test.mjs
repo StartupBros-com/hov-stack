@@ -472,7 +472,7 @@ test("--sync rewrites a stale file when every installed tool is on PATH", () =>
     assert.equal(readFileSync(target, "utf8"), `${HEADER_SINCE_427}\n\n${source("gh")}\n`);
     assert.equal(cli("--sync").stdout, "ok: rules/hov-stack-tools.md is current; mentions gh\n");
   }));
-test("--sync keeps the file when an installed tool is off PATH, and never removes it", () =>
+test("--sync keeps a tool off this PATH only while the file has its line, quietly, and never adds it", () =>
   withFake(({ dir, target, cli, env, bin, tool }) => {
     tool();
     const off = join(dir, "off");
@@ -482,27 +482,40 @@ test("--sync keeps the file when an installed tool is off PATH, and never remove
     const before = readFileSync(target, "utf8"),
       mtime = statSync(target).mtimeMs;
     assert.ok(before.includes(source("ast-grep")));
-    // Claude Code's PATH lacks the folder a terminal has: the line stays.
+    // Claude Code's PATH lacks the folder a terminal has: the file is current, not kept, so a
+    // sync on this host says nothing about it.
     env.PATH = dir;
     env.HOV_SETUP_EXTRA_BIN_DIRS = off;
     let r = cli("--sync", "--json");
     assert.equal(r.status, 0, r.stderr);
     let out = JSON.parse(r.stdout);
-    assert.equal(out.state, "kept");
-    assert.deepEqual(out.leftOut, [
-      { name: "ast-grep", why: `${join(off, "ast-grep")} is not on PATH` },
-    ]);
-    assert.equal(readFileSync(target, "utf8"), before);
+    assert.equal(out.state, "ok");
+    assert.equal(out.reason, "rules/hov-stack-tools.md is current; mentions gh, ast-grep");
+    assert.deepEqual(out.leftOut, []);
     assert.equal(statSync(target).mtimeMs, mtime);
-    // A plain run is the one that settles it.
-    assert.equal(cli().status, 0);
-    assert.ok(!readFileSync(target, "utf8").includes(source("ast-grep")));
-    // Nothing found at all: --sync keeps the file a plain run would remove.
-    rmSync(join(dir, "gh"));
-    env.HOV_SETUP_EXTRA_BIN_DIRS = "";
+    // A merged change to gh's line still reaches the file, and ast-grep's line stays.
+    writeFileSync(target, before.replace(source("gh"), "- gh's line before the merge"));
     r = cli("--sync");
+    assert.equal(
+      r.stdout,
+      "ok: rules/hov-stack-tools.md updated; mentions gh, ast-grep (kept for ast-grep: not on PATH here)\n",
+    );
+    assert.equal(readFileSync(target, "utf8"), before);
+    // A plain run, with this PATH, leaves it out, and --sync does not put it back: the two agree.
+    assert.equal(cli().status, 0);
+    const plain = readFileSync(target, "utf8");
+    assert.ok(!plain.includes(source("ast-grep")));
+    r = cli("--sync");
+    assert.match(r.stdout, /^ok: rules\/hov-stack-tools\.md is current; mentions gh; left out: ast-grep/);
+    assert.equal(readFileSync(target, "utf8"), plain);
+  }));
+test("--sync never removes the file: with no tool found and no line it knows, it is kept for ./setup", () =>
+  withFake(({ target, cli }) => {
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, `${HEADER_SINCE_427}\n\n- a line from before the merge\n`);
+    const r = cli("--sync");
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /^kept: rules\/hov-stack-tools\.md is left as it is: no installed tool is on PATH here/);
+    assert.match(r.stdout, /^kept: rules\/hov-stack-tools\.md is left as it is: no installed tool is found here/);
     assert.ok(existsSync(target));
     assert.equal(cli().status, 0);
     assert.equal(existsSync(target), false);
@@ -518,23 +531,48 @@ test("--sync keeps a tool's line when its folder is on no PATH it can see; a rem
     assert.equal(cli().status, 0);
     const written = readFileSync(target, "utf8");
     assert.ok(written.includes(source("ast-grep")));
-    // Claude Code's PATH lacks that folder: ast-grep reads as absent, not left out.
+    // Claude Code's PATH lacks that folder: ast-grep reads as absent, and its line stays.
     env.PATH = dir;
     let r = cli("--sync", "--json");
     assert.equal(r.status, 0, r.stderr);
     let out = JSON.parse(r.stdout);
-    assert.equal(out.state, "kept");
+    assert.equal(out.state, "ok");
+    assert.deepEqual(out.tools, ["gh", "ast-grep", "pro-gate"]);
     assert.deepEqual(out.leftOut, []);
-    assert.match(out.reason, /left as it is: ast-grep not found on PATH here/);
     assert.equal(readFileSync(target, "utf8"), written);
-    // A plugin is read from claude, not PATH: with the folder back, its removal goes through.
-    env.PATH = `${dir}:${cargo}`;
+    // A plugin is read from claude, not PATH: its removal goes through, ast-grep's line stays.
     plugins([]);
     r = cli("--sync", "--json");
     out = JSON.parse(r.stdout);
     assert.equal(out.state, "ok");
     assert.deepEqual(out.tools, ["gh", "ast-grep"]);
-    assert.ok(!readFileSync(target, "utf8").includes(source("pro-gate")));
+    const now = readFileSync(target, "utf8");
+    assert.ok(!now.includes(source("pro-gate")));
+    assert.ok(now.includes(source("ast-grep")));
+  }));
+test("--sync keeps the data commands the file lists when this PATH does not reach them, and adds none", () =>
+  withFake(({ dir, cfg, target, cli, env, tool }) => {
+    tool();
+    const links = dataCommands(dir, cfg, ["gsc", "ga4", "vastai"], ["gsc", "ga4"]);
+    env.PATH = `${dir}:${links}`;
+    assert.equal(cli().status, 0);
+    const before = readFileSync(target, "utf8");
+    assert.ok(before.includes(": `gsc`, `ga4`. Their sends"), before);
+    // vastai gets its link now, but only on a PATH this sync cannot see: it is not added.
+    symlinkSync(join(cfg, "bin", "vastai"), join(links, "vastai"));
+    env.PATH = dir;
+    env.HOV_SETUP_EXTRA_BIN_DIRS = links;
+    let r = cli("--sync");
+    assert.match(r.stdout, /^ok: rules\/hov-stack-tools\.md is current; mentions gh, data-commands; left out: data-commands \(vastai: /);
+    assert.equal(readFileSync(target, "utf8"), before);
+    // A plain run with this PATH drops the line, and --sync leaves it dropped.
+    env.HOV_SETUP_EXTRA_BIN_DIRS = "";
+    assert.equal(cli().status, 0);
+    const plain = readFileSync(target, "utf8");
+    assert.ok(!plain.includes("Data sources"), plain);
+    r = cli("--sync");
+    assert.match(r.stdout, /^ok: rules\/hov-stack-tools\.md is current; mentions gh;/);
+    assert.equal(readFileSync(target, "utf8"), plain);
   }));
 test("--sync writes a missing file", () =>
   withFake(({ target, cli, tool }) => {

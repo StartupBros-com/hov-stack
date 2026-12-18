@@ -776,15 +776,32 @@ run_clean "$H" PATH="$RPATH" HOV_SETUP_EXTRA_BIN_DIRS= node "$GEN" --config-dir 
 # Nothing changed since: nothing to say.
 sy PATH="$RPATH" HOV_SETUP_EXTRA_BIN_DIRS= --sync
 if grep -q 'tool instructions' <<<"$OUT"; then echo "$OUT"; fail "rules: an unchanged file was reported"; fi
-# An installed tool this PATH misses (a terminal's PATH may have it): the stale file is kept,
-# and the result says so without making the sync a warning.
-printf '%s\n\n- a stale line kept\n' "$HDR" > "$RULES"
-sum=$(cksum < "$RULES")
+# --no-pull is settings-apply's foreground sync (a 15 s hook budget): it leaves the file alone.
+printf '%s\n\n- a stale line\n' "$HDR" > "$RULES"
+sy PATH="$RPATH" HOV_SETUP_EXTRA_BIN_DIRS= --sync --no-pull
+[ "$RC" = 0 ] || { echo "$OUT"; fail "rules: --no-pull is rc $RC"; }
+if grep -q 'tool instructions' <<<"$OUT"; then echo "$OUT"; fail "rules: --no-pull ran the rules step"; fi
+grep -Fqx -- '- a stale line' "$RULES" || { cat "$RULES"; fail "rules: --no-pull changed the file"; }
+# An installed tool this PATH misses (a terminal's PATH that last wrote the file may have it)
+# keeps the line the file has for it, while a merged line for gh still lands; then quiet.
+AST_LINE=$(cat "$C/plugins/hov-stack/skills/hov-setup/instructions/ast-grep.md")
+printf '%s\n\n- an old gh line\n%s\n' "$HDR" "$AST_LINE" > "$RULES"
 sy PATH="$RPATH" HOV_SETUP_EXTRA_BIN_DIRS="$S/off" --sync
 [ "$RC" = 0 ] && [ "$(result_state)" = current ] || { echo "$OUT"; fail "rules: a tool off PATH is rc $RC, $(result_state)"; }
-grep -Fq 'tool instructions not refreshed here: rules/hov-stack-tools.md is left as it is' <<<"$OUT" \
-  || { echo "$OUT"; fail "rules: a kept file was not named"; }
-[ "$(cksum < "$RULES")" = "$sum" ] || fail "rules: a tool off PATH changed the file"
+grep -Fq 'tool instructions updated' <<<"$OUT" || { echo "$OUT"; fail "rules: a tool off PATH did not update the file"; }
+grep -Fqx -- "$AST_LINE" "$RULES" || { cat "$RULES"; fail "rules: a tool off PATH lost its line"; }
+grep -Fqx -- "$GH_LINE" "$RULES" || { cat "$RULES"; fail "rules: gh's line did not land beside a tool off PATH"; }
+if grep -Fq -- '- an old gh line' "$RULES"; then fail "rules: the old line stayed"; fi
+sy PATH="$RPATH" HOV_SETUP_EXTRA_BIN_DIRS="$S/off" --sync
+if grep -q 'tool instructions' <<<"$OUT"; then echo "$OUT"; fail "rules: a current file with a tool off PATH was reported"; fi
+# A tool off PATH whose line the file lacks is never added: a plain run (./setup's) leaves it
+# out, and the next --sync agrees.
+run_clean "$H" PATH="$RPATH" HOV_SETUP_EXTRA_BIN_DIRS="$S/off" node "$GEN" --config-dir "$H/.claude" > /dev/null \
+  || fail "rules: the plain generator run failed"
+if grep -Fqx -- "$AST_LINE" "$RULES"; then fail "rules: the plain run kept a tool off PATH"; fi
+sy PATH="$RPATH" HOV_SETUP_EXTRA_BIN_DIRS="$S/off" --sync
+if grep -q 'tool instructions' <<<"$OUT"; then echo "$OUT"; fail "rules: a file without the off-PATH tool was reported"; fi
+if grep -Fqx -- "$AST_LINE" "$RULES"; then fail "rules: --sync added a tool off PATH"; fi
 # A rules file the user wrote, or a symlink there, is theirs: left alone, and quiet at every sync.
 printf -- '- my own rules\n' > "$RULES"
 sy PATH="$RPATH" HOV_SETUP_EXTRA_BIN_DIRS= --sync
@@ -815,7 +832,7 @@ sy PATH="$S/claude-bad:$S/tools:$H/.local/bin:$BASE_PATH" HOV_SETUP_EXTRA_BIN_DI
 grep -Fq 'tool instructions not refreshed' <<<"$OUT" || { echo "$OUT"; fail "rules: the warning does not say what failed"; }
 [ "$(cksum < "$RULES")" = "$sum" ] || fail "rules: a failed read changed the file"
 no_lock rules
-ok "rules: --sync rewrites a stale rules/hov-stack-tools.md when claude is on PATH and says so once, and a merged instruction line reaches it; it changes nothing without claude, keeps (and names) a stale file when a tool is off PATH, is quiet over the user's own file or a symlink, and a failed plugin read is a warning that changes nothing"
+ok "rules: --sync rewrites a stale rules/hov-stack-tools.md when claude is on PATH and says so once, and a merged instruction line reaches it; it changes nothing without claude, keeps (never adds) a tool off PATH, skips --no-pull, is quiet over the user's own file or a symlink, and a failed plugin read is a warning that changes nothing"
 
 # ---- no detached sync outlived the run --------------------------------------------------------
 if pgrep -f "$WORK/.*/setup --sync" > /dev/null 2>&1; then
