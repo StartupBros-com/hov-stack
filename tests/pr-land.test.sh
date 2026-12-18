@@ -933,6 +933,7 @@ pg_round() {   # head spend-epoch review-text: write a full-PR round of <head> t
   local marker="pg-run-StartupBros-com-hov-stack-7-$2-1"
   printf '%s' "$3" >"$FIX/review-$2.md"
   ( export PRO_GATE_HOME="$FIX/pg"; mkdir -p "$PRO_GATE_HOME"; : >"$PRO_GATE_ROUNDS_DIR/StartupBros-com-hov-stack-7"
+    # shellcheck source=plugins/pro-gate/lib/pro-gate-lib.sh
     . "$PG_LIB"
     pg_review_input_binding_write "$marker" "$(jq -cnS --arg cd "$PG_CONTRACT_DIGEST" --arg h "$1" --arg m "$marker" --argjson e "$2" \
       '{charged_spend_epoch:$e,contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,
@@ -944,7 +945,13 @@ pg_round() {   # head spend-epoch review-text: write a full-PR round of <head> t
         target:{head_oid:$h,kind:"pull-request",pr:7}}')" >/dev/null 2>&1
     pg_round_note_severity StartupBros-com-hov-stack-7 "$FIX/review-$2.md" "$2" "$marker" )
 }
-pg_streak() { ( export PRO_GATE_HOME="$FIX/pg"; . "$PG_LIB"; pg_round_score StartupBros-com-hov-stack-7; echo "$PG_ROUND_STREAK" ); }
+pg_streak() (
+  export PRO_GATE_HOME="$FIX/pg"
+  # shellcheck source=plugins/pro-gate/lib/pro-gate-lib.sh
+  . "$PG_LIB"
+  pg_round_score StartupBros-com-hov-stack-7
+  echo "$PG_ROUND_STREAK"
+)
 pg_at() { H=$1; echo "$H" >"$FIX/head"; }
 T0=$(($(date +%s) - 600))
 REVIEW_P1=$'[P1] tools/observe.py:144 - the size guard trusts the archive header\n  Why it\'s a real problem: a crafted archive decompresses past the cap.\nP2: none\nP3: none\n**VERDICT:** FIX-FIRST - one open P1.\n'
