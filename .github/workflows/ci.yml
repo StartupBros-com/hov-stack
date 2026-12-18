@@ -93,7 +93,7 @@ jobs:
           node scripts/run-native-hook-suites.mjs "$HOV_NATIVE_TEST_BIN"
 
   hov-search:
-    name: hov-search Rust tests and clippy
+    name: Rust tests and lock checks (hov-search, hov-skills, hov-guard)
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -114,6 +114,66 @@ jobs:
           fi
           cargo test --locked --manifest-path tools/hov-search/Cargo.toml
           cargo clippy --locked --manifest-path tools/hov-search/Cargo.toml --all-targets -- -D warnings
+      # Every other Cargo.lock in the repo is installed with --locked too, so a manifest
+      # edit that leaves its lock stale fails here instead of resolving silently.
+      # The later steps run after an earlier failure so each crate reports its own result.
+      - name: Rust tests (tools/hov-skills, tools/hov-guard)
+        if: ${{ !cancelled() }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --locked --manifest-path tools/hov-skills/Cargo.toml
+          cargo test --locked --manifest-path tools/hov-guard/Cargo.toml
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ !cancelled() }}
+        with:
+          go-version-file: tools/hov-guard/batch/go.mod
+          cache-dependency-path: tools/hov-guard/batch/go.sum
+      # The cross-binary tests drive the release hov-guard and the Go batch-trial
+      # binary, built as tools/hov-guard/README.md documents.
+      - name: Python tests (tools/hov-guard)
+        if: ${{ !cancelled() }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --release --locked --manifest-path tools/hov-guard/Cargo.toml
+          go -C tools/hov-guard/batch build -o ../target/batch-trial .
+          python3 -IB -m unittest discover -s tools/hov-guard/batch -p 'test_*.py'
+          python3 -IB -m unittest discover -s tools/hov-guard/loss -p 'test_*.py'
+          python3 -IB tools/hov-guard/tests/test_prepare_release.py
+      # session-index-tantivy has no tests: --locked metadata refuses a stale lock
+      # without compiling the crate.
+      - name: Lock check (scripts/session-index-tantivy)
+        if: ${{ !cancelled() }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo metadata --locked --format-version 1 --manifest-path scripts/session-index-tantivy/Cargo.toml >/dev/null
+
+  # Go builds default to -mod=readonly, so a go.sum that lacks an entry fails the build.
+  hov-guard-go:
+    name: hov-guard Go vet and tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tools/hov-guard/batch/go.mod
+          cache-dependency-path: tools/hov-guard/batch/go.sum
+      - name: Vet and test (tools/hov-guard/batch)
+        working-directory: tools/hov-guard/batch
+        run: |
+          go vet ./...
+          go test ./...
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tools/hov-guard/redirects/go.mod
+          cache-dependency-path: tools/hov-guard/redirects/go.sum
+      - name: Vet and test (tools/hov-guard/redirects)
+        working-directory: tools/hov-guard/redirects
+        run: |
+          go vet ./...
+          go test ./...
 
   suites-1:
     name: suites (1/3) and secrets scan
@@ -201,7 +261,7 @@ jobs:
   # cancels the parts, and they fail it too.
   test:
     name: setup, hooks, suites, secrets
-    needs: [setup, hooks, native-hooks, hov-search, suites-1, suites-2, suites-3]
+    needs: [setup, hooks, native-hooks, hov-search, hov-guard-go, suites-1, suites-2, suites-3]
     if: always()
     runs-on: ubuntu-26.04
     timeout-minutes: 10
