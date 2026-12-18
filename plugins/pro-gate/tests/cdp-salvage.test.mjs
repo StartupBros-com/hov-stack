@@ -6497,11 +6497,44 @@ for (const placeholder of PLACEHOLDER_URLS) {
       && reason1488(noticeRun.stderr) === noticeReason
       && !noticeRun.stderr.includes('delivery-proof: stock-reply'),
     `status=${noticeRun.status} scratches=${noticeRun.scratches} stderr=${noticeRun.stderr.slice(-400)}`);
+  check('a confirmed sending-tab outage has its own delivery proof',
+    noticeRun.stderr.includes('delivery-proof: failure-notice'), noticeRun.stderr.slice(-400));
+  for (const [notice, provesLoss] of [
+    ['Can’t complete this request (1). Try again later.', true],
+    ['Please review your request.', false],
+    [notice326 + ' Partial result: [P1] lost output', false],
+  ]) {
+    const result = await run1488(document271([user271(), turn271('assistant', '', { notice })]), [MARKER, '5']);
+    check(`only known complete provider messages prove delivery loss: ${notice}`,
+      result.status === 10 && result.stderr.includes('delivery-proof: failure-notice') === provesLoss
+        && !result.stderr.includes('delivery-proof: stock-reply'), result.stderr.slice(-400));
+  }
   const noticeEverywhere = await run1488(noticeLive(), [MARKER, '5']);
   check('#326: a notice that a fresh load also shows ends the run the same way',
     noticeEverywhere.status === 10 && reason1488(noticeEverywhere.stderr) === noticeReason
       && !noticeEverywhere.stderr.includes('delivery-proof: stock-reply'),
     `status=${noticeEverywhere.status} stderr=${noticeEverywhere.stderr.slice(-400)}`);
+  const remembered = 'https://gemini.google.com/app/notice-original';
+  const duplicate = noticeLive();
+  const original = document271([user271(), turn271('assistant', 'Still working')],
+    { href: remembered, generating: () => true });
+  const duplicateCdp = await mockCdp(duplicate.body.innerText, [], { document: duplicate, scratchDocument: original });
+  const other = await runFastCdpDeadlineSalvage([MARKER, '30'], duplicateCdp.port, seedMemo(MARKER, remembered));
+  await duplicateCdp.stop();
+  check('a duplicate conversation cannot prove a failure for the remembered turn',
+    other.status === 3 && other.memoUrl === remembered && duplicate.reads.n >= 2
+      && !other.stderr.includes('delivery-proof:'), `status=${other.status} stderr=${other.stderr.slice(-400)}`);
+  // A dead renderer is reloaded directly, not through the readable-tab revalidation.
+  // Replay its persisted URL in a second process, as if settlement were interrupted.
+  const reloaded = noticeLive();
+  const deadCdp = await mockCdp('', [], { scratchDocument: reloaded });
+  const firstPass = await runFastCdpDeadlineSalvage([MARKER, '4'], deadCdp.port, seedMemo(MARKER, remembered));
+  const secondPass = await runFastCdpDeadlineSalvage([MARKER, '4'], deadCdp.port, seedMemo(MARKER, firstPass.memoUrl));
+  await deadCdp.stop();
+  check('a reloaded duplicate must not replace the remembered URL or prove loss after restart',
+    reloaded.reads.n >= 4 && [firstPass, secondPass].every((r) => r.memoUrl === remembered
+      && [3, 7].includes(r.status) && !r.stderr.includes('delivery-proof:')),
+    [firstPass, secondPass].map((r) => `${r.status} ${r.memoUrl} ${r.stderr.slice(-240)}`).join('\n'));
   const noticeProbe = await run1488(noticeLive(), ['--probe', MARKER, '5'], { scratchDocument: serverEmpty() });
   check('#326: the pre-retry probe on such a turn finds a live conversation (exit 0), so the wrapper suppresses its retry',
     noticeProbe.status === 0 && noticeProbe.stderr.includes('probe-state: generating'),
@@ -6533,7 +6566,8 @@ for (const placeholder of PLACEHOLDER_URLS) {
   check('#326: the notice\'s words in the reply body are not Gemini\'s failure notice (no stock-reply proof)',
     noticeWords.status === 10
       && reason1488(noticeWords.stderr) === `terminal-infrastructure: Gemini finished the turn without a review (${notice326.length}-character answer)`
-      && !noticeWords.stderr.includes('delivery-proof: stock-reply'),
+      && !noticeWords.stderr.includes('delivery-proof: stock-reply')
+      && !noticeWords.stderr.includes('delivery-proof: failure-notice'),
     `status=${noticeWords.status} stderr=${noticeWords.stderr.slice(-300)}`);
 
   for (const [name, document] of [

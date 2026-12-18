@@ -379,9 +379,17 @@ delivery_source() (
   binding=$(pg_review_input_binding_read "$marker") || return 1
   [ "$(pg_review_relation_identity "$binding")" = "$relation" ] || return 1
   ledger="${PRO_GATE_LEDGER:-$RUNTIME/ledger.jsonl}"
-  jq -ne --arg m "$marker" '[inputs | select(.marker==$m)] | last |
-    .stock_reply==true and .reason=="infra-error" and .exit==6 and .outcome=="failed" and .body_bytes==0' "$ledger" >/dev/null || return 1
-  printf 'stock-reply:%s\n' "$marker"
+  # A harvest may follow progress rows. Require a single final result and
+  # one unambiguous proof; never infer delivery loss from a missing verdict.
+  jq -ner --arg m "$marker" '
+    [inputs | select(.marker==$m)] | select(length>0 and all(.[:-1][];
+      (.outcome=="in-progress" or (.outcome=="throttle" and .exit==8)) and
+      .stock_reply==null and .failure_notice==null and
+      (.body_bytes==null or .body_bytes==0) and .adapter_output_seen!=true)) | last |
+    select(.reason=="infra-error" and .exit==6 and .outcome=="failed" and .body_bytes==0) |
+    if .stock_reply==true and .failure_notice==null then "stock-reply:"+$m
+    elif .failure_notice==true and .stock_reply==null then "failure-notice:"+$m
+    else empty end' "$ledger"
 )
 
 check_peer() {
@@ -477,6 +485,9 @@ check_retained_review() {
       .facts.active_index.state=="none" and .facts.reservation.state=="none" and
       (.facts.open_blocking==null or .facts.open_blocking==0)' "$decision" >/dev/null; then
     loss=$(delivery_source "$decision") || refuse 'no proven delivery failure for this revision; missing or partial review is not approval'
+    if [[ "$loss" == failure-notice:* ]]; then
+      refuse 'confirmed Gemini failure notice for this revision; no review delivered, no qualified fallback; nothing merged'
+    fi
     [ "$PRO_FIXED" = 0 ] || mode=peer-fix
     check_peer "$mode" "$loss" "$(jq -r .metadata.target.base_oid "$proof/pr-evidence.json")"
   elif [ -n "$PEER_DIGEST" ] || ! jq -e '.action == "allow-existing-merge-workflow" and
