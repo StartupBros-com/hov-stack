@@ -240,7 +240,15 @@ pass 'the plugin, syntax and pinned-sources jobs run on a merge group; the fork-
 # checks against the default branch it checked out itself.
 yq -o=json '.' .github/workflows/release-pins-refresh.yml >"$TMP/release-pins-refresh.yml.json"
 jq -e --arg main '${{ github.event.repository.default_branch }}' '
-  .permissions == {"contents":"read"} and (.jobs | keys == ["land","refresh"])
+  .permissions == {"contents":"read"} and (.jobs | keys == ["candidates","land","refresh"])
+  and .jobs.candidates.permissions == {"contents":"read"}
+  and (.jobs.candidates | has("environment") or has("outputs") or has("needs") | not)
+  and (.jobs.candidates | tostring | contains("secrets.") | not)
+  and .jobs.candidates.steps[0].with["fetch-depth"] == 0
+  and any(.jobs.candidates.steps[]; (.run // "") | contains("release/scripts/prepare-overdue.py --output-dir"))
+  and any(.jobs.candidates.steps[]; ((.uses // "") | startswith("actions/upload-artifact@"))
+    and .with.path == "${{ runner.temp }}/previews/*.patch" and .with["retention-days"] == 7)
+  and (.jobs.refresh | has("needs") | not)
   and .jobs.refresh.permissions == {"contents":"read"} and (.jobs.refresh | has("environment") | not)
   and (.jobs.refresh | tostring | contains("secrets.") | not)
   and (.jobs.refresh.outputs | keys == ["rows"])
@@ -248,7 +256,7 @@ jq -e --arg main '${{ github.event.repository.default_branch }}' '
   and all(.jobs[].steps[] | select((.uses // "") | startswith("actions/checkout"));
     .uses == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
     and .with.ref == $main and .with["persist-credentials"] == false)
-  and ([.jobs[] | .steps[] | select((.uses // "") | startswith("actions/checkout"))] | length == 2)
+  and all(.jobs[]; [.steps[] | select((.uses // "") | startswith("actions/checkout"))] | length == 1)
   and all(.jobs.land.steps[] | select(has("uses"));
     .uses == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
     or .uses == "actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1")

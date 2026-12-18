@@ -2080,13 +2080,39 @@ expected_update_calls() {  # the only update calls a full run may make, sorted
     default_names | while read -r p; do echo "plugin update $p@hov --scope user"; done
   } | LC_ALL=C sort
 }
+# This adapter only changes the fake's installed inventory. Its update text is
+# deliberately unchanged, so a report based on command output cannot pass.
+mkdir -p "$UP/upgrade-claude"
+cat > "$UP/upgrade-claude/claude" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  'plugin update sign-it@hov --scope user')
+    "$UPD_BASE_CLAUDE" "$@"
+    if [ -f "$FAKE/upgrade-sign-it" ]; then
+      sed 's/^sign-it@hov 0\.2\.0 user$/sign-it@hov 0.2.2 user/' "$FAKE/plugins" > "$FAKE/plugins.next"
+      mv "$FAKE/plugins.next" "$FAKE/plugins"
+    fi
+    if [ -f "$FAKE/lose-version-list" ]; then touch "$FAKE/after-update"; fi
+    ;;
+  'plugin list --json')
+    if [ -f "$FAKE/after-update" ]; then
+      echo 'fake: install inventory unavailable' >&2
+      exit 1
+    fi
+    exec "$UPD_BASE_CLAUDE" "$@" ;;
+  *) exec "$UPD_BASE_CLAUDE" "$@" ;;
+esac
+EOF
+chmod +x "$UP/upgrade-claude/claude"
 UPD_TABLE=
 UPD_PATH=
 upd_run() {  # upd_run <checkout> <home> <claude state dir> <uv state dir> <log> [setup args]: the checkout's setup --update
   local c=$1 h=$2 f=$3 u=$4 log=$5
   shift 5
   FAKE=$f FAKE_UV=$u HOME=$h HOV_SETUP_PLATFORM=${UPD_PLATFORM-linux-x86_64} HOV_SETUP_RELEASE_TABLE=$UPD_TABLE \
-    PATH=${UPD_PATH:+$UPD_PATH:}$WORK/file-curl:$WORK/fake-bin:$PATH bash "$c/setup" --update --no-dcg "$@" > "$log" 2>&1
+    UPD_BASE_CLAUDE=$WORK/fake-bin/claude PATH=${UPD_PATH:+$UPD_PATH:}$WORK/file-curl:$UP/upgrade-claude:$WORK/fake-bin:$PATH \
+    bash "$c/setup" --update --no-dcg "$@" > "$log" 2>&1
 }
 
 # --update and --check together are a usage error and change nothing.
@@ -2105,6 +2131,19 @@ mkdir -p "$SEED"
 (cd "$ROOT" && git ls-files -z | grep -z -v -E '^(tests|docs|release)/' | tar --null -T - -cf -) | tar -xf - -C "$SEED"
 git init -q "$SEED"
 git -C "$SEED" symbolic-ref HEAD refs/heads/main
+[ -f "$SEED/scripts/plugin-upgrades.py" ] || cp "$ROOT/scripts/plugin-upgrades.py" "$SEED/scripts/plugin-upgrades.py"
+fixture_sign_it_pin() {
+  node -e '
+    const fs = require("fs");
+    const [path, version] = process.argv.slice(1);
+    const manifest = JSON.parse(fs.readFileSync(path, "utf8"));
+    const row = manifest.plugins.find(r => r.name === "sign-it");
+    row.metadata = {version};
+    row.source = "./plugins/sign-it";
+    fs.writeFileSync(path, JSON.stringify(manifest));
+  ' "$SEED/.claude-plugin/marketplace.json" "$1"
+}
+fixture_sign_it_pin 0.2.0
 gitc -C "$SEED" add -A
 gitc -C "$SEED" commit -q -m seed
 git -C "$SEED" remote add origin "$UPSTREAM"
@@ -2118,7 +2157,11 @@ git clone -q --depth 1 "file://$UPSTREAM" "$UP/clone-sh"
 awk '{ print } /^set -euo pipefail$/ && !d { print "echo NEWER-SETUP-MARKER"; d = 1 }' "$SEED/setup" > "$SEED/setup.new"
 mv "$SEED/setup.new" "$SEED/setup"
 chmod +x "$SEED/setup"
-gitc -C "$SEED" commit -q -am "newer setup"
+fixture_sign_it_pin 0.2.1
+mkdir -p "$SEED/plugins/sign-it/docs/release-notes"
+printf '## Upgrade\n\nMove the old fixture config.\n' > "$SEED/plugins/sign-it/docs/release-notes/v0.2.1.md"
+gitc -C "$SEED" add -A
+gitc -C "$SEED" commit -q -m "newer setup"
 git -C "$SEED" push -q origin main
 C1=$(git -C "$SEED" rev-parse HEAD)
 [ "$C0" != "$C1" ] || fail "the upstream did not move"
@@ -2129,6 +2172,7 @@ HA=$UP/home-a
 FA=$UP/fake-a
 UA=$UP/uv-a
 new_update_fake "$FA"
+touch "$FA/upgrade-sign-it"
 new_uvstate "$UA" old-rev
 mkdir -p "$HA/.local/bin"
 seed_programs "$HA"
@@ -2148,8 +2192,13 @@ got=$(grep -E '^plugin (marketplace )?update ' "$FA/calls" | LC_ALL=C sort)
 ! grep -q -E ' -y|--accept-command|-y$' "$FA/calls" || fail "a claude call carried -y or --accept-command"
 ! grep -q -x -E 'plugin marketplace update' "$FA/calls" || fail "the bare marketplace update was called"
 grep -q -x -F 'plugin install papercut@hov --scope user' "$FA/calls" || fail "the normal steps did not run under --update"
-grep -q -E '^  refresh +ok +refreshed 3 marketplaces, updated 6 plugins$' "$WORK/upd-a.log" || fail "no refresh row naming 3 marketplaces and 6 plugins"
-grep -q -x -F 'hov-stack: Claude Code sessions started from now on load the new plugin versions.' "$WORK/upd-a.log" || fail "the ending does not say new sessions load the new plugin versions"
+grep -q -E '^  refresh +ok +refreshed 3 marketplaces, 6 plugin update commands completed$' "$WORK/upd-a.log" || fail "no refresh row naming 3 marketplaces and 6 plugin commands"
+grep -q -F -- "--history $C0 $C1" "$WORK/upd-a.log" || fail "no checkout-only comparison command"
+grep -q -x -F '  Installed sign-it@hov: 0.2.0 -> 0.2.2' "$WORK/upd-a.log" || fail "report did not use observed installed versions"
+grep -q -x -F '  0.2.1: Move the old fixture config.' "$WORK/upd-a.log" || fail "missing migration from an intermediate pin"
+grep -q -x -F '  New Claude Code sessions can load the installed plugin changes above.' "$WORK/upd-a.log" || fail "no restart guidance for a verified install change"
+grep -q -F 'No local marketplace pin evidence for 0.2.2' "$WORK/upd-a.log" || fail "missing warning about the differing installed target"
+! grep -q -F -- '-> 0.2.1' "$WORK/upd-a.log" || fail "the checkout pin was presented as installed"
 ok "marketplace and plugin updates are exactly hov, the two offered marketplaces that are added (not the user's own, not compound-engineering) and the 6 installed offered plugins, with no -y"
 grep -q -E '^  gh +ok +gh: 1\.0\.0 -> 2\.0\.0$' "$WORK/upd-a.log" || fail "gh was not updated 1.0.0 -> 2.0.0"
 [ "$("$HA/.local/bin/gh")" = "gh 2.0.0" ] || fail "the gh at ~/.local/bin is not 2.0.0"
@@ -2173,6 +2222,7 @@ rc=0; upd_run "$UP/clone-a" "$HA" "$FA" "$UA" "$WORK/upd-a2.log" || rc=$?
 grep -q -E "^  checkout +ok +up to date at ${C1:0:7}\$" "$WORK/upd-a2.log" || { cat "$WORK/upd-a2.log"; fail "a second run did not report the checkout up to date"; }
 grep -q -E '^  gh +ok +gh: 2\.0\.0, current$' "$WORK/upd-a2.log" || fail "a second run did not find gh current"
 ! grep -q '^tool install ' "$UA/calls" || fail "a second run re-installed a uv tool that is at the offer's tag"
+! grep -q -E 'Installed (plugin version comparison|[^ ]+@)|Move the old fixture config|New Claude Code sessions|Checkout changes:' "$WORK/upd-a2.log" || fail "a no-op update reported a change or unavailable data"
 ok "a second --update finds the checkout up to date, gh current and the uv tool at its tag, and installs nothing"
 
 # 1b. A shallow clone (the README's `git clone --depth 1`) fast-forwards the same way.
@@ -2255,8 +2305,12 @@ git init -q "$UP/outer"
 mkdir -p "$UP/outer/inner"
 cp -R "$SEED/." "$UP/outer/inner/"
 rm -rf "$UP/outer/inner/.git"
+touch "$UP/fake-ng/lose-version-list"
 UPD_TABLE=$T_NEW UPD_PATH='' upd_run "$UP/outer/inner" "$UP/home-ng2" "$UP/fake-ng" "$UP/uv-ng" "$WORK/upd-ng2.log" || { cat "$WORK/upd-ng2.log"; fail "setup --update inside another repository exited non-zero"; }
 grep -q -E "^  checkout +skipped +$UP/outer/inner is not the top of a git checkout" "$WORK/upd-ng2.log" || { cat "$WORK/upd-ng2.log"; fail "a copy inside another repository would pull that repository"; }
+grep -q -F 'fake: install inventory unavailable' "$WORK/upd-ng2.log" || fail "did not attempt the after inventory"
+grep -q -x -F '  Installed plugin version comparison unavailable: could not compare Claude Code lists.' "$WORK/upd-ng2.log" || fail "no fail-soft inventory warning"
+! grep -q -F 'New Claude Code sessions can load' "$WORK/upd-ng2.log" || fail "claimed new versions without an after inventory"
 ok "a directory that is not a git checkout, or sits inside another repository, is a skip row (setup never pulls the wrong repository)"
 
 # 4. A refusal by Claude Code is relayed and the other updates go on; a program that fails is
@@ -2266,6 +2320,7 @@ FF=$UP/fake-f
 UF=$UP/uv-f
 HFX=$UP/home-f
 new_update_fake "$FF"
+touch "$FF/upgrade-sign-it"
 echo 'papercut@hov' > "$FF/update-refuse"
 new_uvstate "$UF" same-rev
 mkdir -p "$HFX/.local/bin"
@@ -2279,7 +2334,9 @@ for t in uv jsm; do grep -q -E "^  $t +(ok|skipped) " "$WORK/upd-f.log" || fail 
 grep -q -E '^  uvtools ' "$WORK/upd-f.log" || fail "the uv tools did not run after gh failed"
 ok "a program whose update fails is a failed row and exit 1, the copy you had is untouched, and the rest still runs"
 grep -q -F 'Error: papercut@hov declares a command and needs --accept-command to update' "$WORK/upd-f.log" || { cat "$WORK/upd-f.log"; fail "Claude Code's refusal was not relayed"; }
-grep -q -E '^  refresh +skipped +refreshed 3 marketplaces, updated 5 plugins; 0 marketplace and 1 plugin commands did not finish' "$WORK/upd-f.log" || { cat "$WORK/upd-f.log"; fail "the refresh row does not count the refused update"; }
+grep -q -E '^  refresh +skipped +refreshed 3 marketplaces, 5 plugin update commands completed; 0 marketplace and 1 plugin commands did not finish' "$WORK/upd-f.log" || { cat "$WORK/upd-f.log"; fail "the refresh row does not count the refused update"; }
+grep -q -F '0.2.1: Move the old fixture config.' "$WORK/upd-f.log" || fail "a refusal hid guidance for a successful upgrade"
+! grep -q -F 'Installed papercut@hov:' "$WORK/upd-f.log" || fail "reported a refused update as an installed change"
 [ "$(grep -c -x -E 'plugin update .* --scope user' "$FF/calls")" = 6 ] || { cat "$FF/calls"; fail "the updates after the refused one did not go on"; }
 ! grep -q -E ' -y|--accept-command' "$FF/calls" || fail "setup retried a refused update with -y or --accept-command"
 ok "a plugin update Claude Code refuses is relayed, never forced with -y, and the other 5 updates go on"

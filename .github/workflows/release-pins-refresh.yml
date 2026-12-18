@@ -17,9 +17,9 @@ name: Release pins refresh
 # archives must also pass `gh attestation verify`. Anything short of all of that fails
 # the whole run and changes nothing: it is all or nothing.
 #
-# Two jobs, because GitHub grants permissions and secrets per job and a hosted runner
-# gives every step sudo: any program a job runs can read every token that job holds.
-# `refresh` is the only job that downloads and runs a program (verify runs each pinned
+# The pins path uses two jobs because GitHub grants permissions and secrets per job
+# and a hosted runner gives every step sudo. On that path only `refresh` downloads
+# and runs a program (verify runs each pinned
 # tool, refresh runs jsm's own update check), so it holds a read-only token and no
 # secret, and hands `land` nothing but the new table rows. `land` holds the bot's key and
 # runs no downloaded program: it checks out the default branch itself (a commit named
@@ -69,6 +69,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Plugin suites run code from main. No release environment, write token or
+  # link to the pins jobs: these patches are for editorial review, never apply.
+  candidates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Provision pinned CI tools
+        run: release/scripts/provision-ci-tools.sh
+      - name: Check overdue plugin changes on main
+        timeout-minutes: 35
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/previews"
+          python3 -IB release/scripts/prepare-overdue.py --output-dir "$RUNNER_TEMP/previews"
+      - name: Retain successful previews even if a different suite failed
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plugin-previews-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/previews/*.patch
+          if-no-files-found: ignore
+          retention-days: 7
+
   refresh:
     runs-on: ubuntu-24.04
     permissions:

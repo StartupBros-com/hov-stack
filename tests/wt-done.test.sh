@@ -74,7 +74,11 @@ case "${1:-}" in
        base=""; prev=""
        for a in "$@"; do [ "$prev" = --base ] && base="$a"; prev="$a"; done
        [ -n "${STUB_GH_PR_BASE:-}" ] && [ -n "$base" ] && [ "$base" != "$STUB_GH_PR_BASE" ] && exit 0
-       printf '%s' "${STUB_GH_OUT:-}" ;;
+       if [ "${4:-}" = demo-second ] && [ -n "${STUB_SECOND_PR:-}" ]; then
+         printf '%s' "$STUB_SECOND_PR"
+       else
+         printf '%s' "${STUB_GH_OUT:-}"
+       fi ;;
 esac
 STUB
 chmod +x "$TMP/bin/git" "$TMP/bin/gh"
@@ -1113,6 +1117,43 @@ out=$(runordinary)
 has "already-contained merge reports exact identity" "$out" "activation: checkout current ($C at $CURRENT; includes $S)"
 chk "already-contained merge never invokes the helper" "" "$(cat "$FRESHEN_CALLS")"
 chk "already-current HEAD is unchanged" "$CURRENT" "$(git -C "$C" rev-parse HEAD)"
+
+# Delivery is scoped to the proved merge, even after a later commit. Only the
+# installed reader runs, never a script supplied by the target checkout.
+ordinaryfix ordinary-delivery
+git -C "$C" merge --ff-only -q origin/main
+mkdir -p "$C/plugins/demo" "$C/.claude-plugin" "$C/scripts"
+cp "$HERE/../scripts/plugin-delivery-report.py" "$INSTALLED/"
+echo 'raise RuntimeError("ran checkout report")' >>"$C/scripts/plugin-delivery-report.py"
+echo first >>"$C/plugins/demo/run"
+echo 0.1.0 >"$C/plugins/demo/VERSION"
+git -C "$C" add plugins scripts && git -C "$C" commit -qm 'plugin base'
+pin=$(git -C "$C" rev-parse HEAD)
+printf '{"plugins":[{"name":"demo","source":{"source":"git-subdir","url":"%s","sha":"%s","path":"plugins/demo"}}]}\n' \
+  "$(git -C "$C" remote get-url origin)" "$pin" >>"$C/.claude-plugin/marketplace.json"
+echo next >>"$C/plugins/demo/run"
+git -C "$C" add plugins .claude-plugin && git -C "$C" commit -qm 'fix(demo): update run'
+merge=$(git -C "$C" rev-parse HEAD)
+git -C "$C" commit --allow-empty -qm 'unrelated tip'
+git -C "$C" push -q origin main
+export STUB_GH_OUT="7 $merge $TIP"
+out=$(runordinary); rc=$?
+chk 'pending plugin delivery never fails closeout' 0 "$rc"
+has 'closeout compares the PR merge against the latest pin' "$out" "plugin delivery: demo: pin excludes ${merge:0:8}"
+hasnot 'never runs the checkout report' "$out" 'RuntimeError'
+has 'an author gets a candidate without waiting a day' "$out" 'prepare_release.py demo 0.1.1'
+echo later >>"$C/plugins/demo/run"
+git -C "$C" commit -qam 'perf(demo): improve run'
+second=$(git -C "$C" rev-parse HEAD)
+git -C "$C" push -q origin main
+git -C "$C" worktree add -q -b demo-second "$TMP/ordinary-delivery/second" "$second"
+out=$(STUB_SECOND_PR="8 $second $second" runordinary "$W" "$TMP/ordinary-delivery/second")
+has 'first merge keeps its own delivery result' "$out" "plugin delivery: demo: pin excludes ${merge:0:8}"
+has 'second merge gets its own delivery result in the same checkout' "$out" "plugin delivery: demo: pin excludes ${second:0:8}"
+has 'the next author sees both changes since the pin' "$out" "git diff $pin..$second -- plugins/demo/"
+export STUB_GH_OUT="7 $S $TIP"
+out=$(runordinary)
+hasnot 'unrelated PR has no delivery chatter' "$out" 'plugin delivery:'
 
 ordinaryfix ordinary-descendant
 PRHEAD=$(git -C "$C" commit-tree "$TIP^{tree}" -p "$TIP" -m 'follow-up on same PR')

@@ -40,22 +40,26 @@ card_source() {
 }
 
 list_releases() {
-  local repo="$1" tmp status=0
-  tmp="$(mktemp)" || return 1
+  local repo="$1" pages
   # Check the complete paginated read before parsing, including failures on later pages.
-  if ! gh api --paginate "repos/$repo/releases?per_page=100" >"$tmp"; then
-    printf 'error: listing releases of %s failed\n' "$repo" >&2
-    rm -f -- "$tmp"
-    return 1
-  fi
-  jq -s 'if all(.[]; type == "array") then add // [] else error("release list page is not an array") end' "$tmp" || status=1
-  rm -f -- "$tmp"
-  return "$status"
+  pages="$(gh api --paginate "repos/$repo/releases?per_page=100")" \
+    || { printf 'error: listing releases of %s failed\n' "$repo" >&2; return 1; }
+  jq -ces '
+    if length == 0 then error("release list returned no pages")
+    elif all(.[]; type == "array") then add
+    else error("release list page is not an array") end
+  ' <<<"$pages"
 }
 
 newest_release() {
   local repo="$1" prefix="$2" releases
   releases="$(list_releases "$repo")" || return 1
+  newest_release_from_list "$prefix" <<<"$releases"
+}
+
+# Read the flattened, validated array from list_releases on stdin.
+newest_release_from_list() {
+  local prefix="$1"
   # Drafts need pinning before publication; prereleases are never distributed.
   jq -r --arg prefix "$prefix" '
     [ .[] | select(type == "object")
@@ -65,7 +69,7 @@ newest_release() {
           | select((.id | type) == "number" and .id > 0 and (.id | floor) == .id) ]
     | sort_by(.created_at) | reverse | first // empty
     | [.tag_name, .id, (.draft == true)] | @tsv
-  ' <<<"$releases"
+  '
 }
 
 tag_commit() {

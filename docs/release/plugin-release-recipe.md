@@ -16,6 +16,77 @@ lost that race by seconds and skipped, and the recovery re-fires collided with
 the announce service's global verification gate (issue #56). Draft-first
 dissolves the race: a draft release has an id but fires no announce.
 
+## Prepare a routine bump
+
+For an already listed plugin, start in a clean, trusted Linux worktree with
+its changes committed. Check the diff from the pin, choose a compatible version
+and write the Markdown once, outside the checkout. For example:
+
+```sh
+python3 -IB scripts/plugin-delivery-report.py --ref HEAD --plugin hov
+git rev-parse HEAD
+python3 -IB tools/hov-guard/prepare_release.py hov 0.1.32 --base FULL_COMMIT_ID --notes-file NOTES.md --output-dir PRIVATE_DIR
+```
+
+Use the actual next version and the full commit you inspected. `PRIVATE_DIR`
+must already exist, owned by you and mode 0700. The helper updates the
+version mirrors, carries forward pending Highlights, and runs the plugin's
+checks **including its code** in a temporary repository. A small release can
+use `--highlight 'One reader-facing sentence.'` instead of a file. Use
+`--notes-file` for Details, Upgrade instructions or a longer list; the card
+shows only the first three bullets. Put any still-required migrations from
+an unpublished version in the new Upgrade section too.
+
+Review the emitted patch, confirm that `HEAD` still equals the checked parent,
+apply with `git apply --index PATCH` and compare `git write-tree` to the checked
+tree before committing. If they differ, reconcile and retest. Preparation
+neither reserves the version nor publishes anything. See the [helper's
+instructions](../../tools/hov-guard/README.md#prepare-a-plugin-release-patch-local-linux)
+for dependencies, the supported mirrors and how to retain the exact tested commit.
+
+## Trace delivery
+
+`python3 -IB scripts/plugin-delivery-report.py` compares with `origin/main`
+as of the last fetch (otherwise `HEAD`). It exits 0 for matching shipped
+files, 1 for differences, 2 for unknown. `--json` includes full commit IDs.
+
+- `--change MERGE_SHA` limits the comparison to the plugins changed by that
+  merge. Closeout uses `--age-hours 0` so the agent can review the diff and
+  prepare a release immediately. The range includes earlier unprepared work
+  on that plugin, even if its author is gone. Ancestry tells you whether the
+  pin includes the merge, not whether later edits preserved it or anyone installed it.
+- A matching version and plugin manifest at a bump indicate a pending pin,
+  **not** successful CI. Check the release run if the pin stalls. The report
+  compares again from that bump so a later fix doesn't disappear behind it.
+- The on-demand weekly report groups unprepared `feat`, `fix` and `perf`
+  changes on files still different into one patch suggestion per plugin when
+  the oldest qualifying commit is at least 24 hours old. `--age-hours 0`
+  shows immediate suggestions. The report never runs a suite or opens a PR.
+- `--history OLD NEW` shows first-parent checkout changes except routine
+  repin-only commits. Add `--plugin NAME` to use that card's **source pins**
+  at the two revisions instead. Both queries require local history.
+
+The daily **Release pins refresh** workflow runs the same selection on main in
+an independent read-only job. Download `plugin-previews-ATTEMPT` from the run
+within seven days. Each patch names the checked parent and tree. A failed
+suite leaves no patch for that plugin; other successes remain available.
+If nothing qualifies, there is no artifact. No preview opens a PR, reserves
+a version, or goes to the release or announcement jobs.
+
+For an urgent change, run the same checks now in a trusted worktree:
+
+```sh
+python3 -IB release/scripts/prepare-overdue.py --plugin hov --age-hours 0 --output-dir PRIVATE_DIR
+```
+
+Previews describe files and link changes by commit ID. **Don't ship a preview
+as written.** Review the full diff for held work and breaking changes, then
+use the routine bump above with the intended version and editorial notes.
+Always rerun preparation on the final input, especially if main has advanced.
+
+Reconciliation shares one complete paginated release list per source repository
+within a single planning run. Publication still checks live state separately.
+
 ## The chain
 
 Merging the version bump is the ship moment. No step after it is a human step;
