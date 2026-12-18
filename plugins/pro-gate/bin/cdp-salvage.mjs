@@ -1423,9 +1423,11 @@ function finishedWithoutReview(text) {
   const finished = finishedNonReviewAnswer(text);
   if (!finished || finished.sightings < 2 || finished.freshSightings < 1) return null;
   const folded = finished.answer.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ');
-  return GEMINI_STOCK_FAILURE_REPLIES.has(folded)
+  const stockReply = GEMINI_STOCK_FAILURE_REPLIES.has(folded);
+  const reason = stockReply
     ? `Gemini finished the turn without a review (stock failure reply: "${folded}")`
     : `Gemini finished the turn without a review (${finished.answer.length}-character answer)`;
+  return { reason, stockReply };
 }
 // A scratch render that has seen such a turn once keeps sampling for the confirming read.
 const awaitingFinishedConfirm = (text) => finishedNonReviewAnswer(text) !== null && !finishedWithoutReview(text);
@@ -2261,7 +2263,7 @@ function classifyEvidence(text, structuredError = null, throttleModal = null) {
   if (!review) {
     templateReview = null;
     const finishedWithout = finishedWithoutReview(text);
-    if (finishedWithout) return { kind: 'terminal-infrastructure', reason: finishedWithout };
+    if (finishedWithout) return { kind: 'terminal-infrastructure', ...finishedWithout };
     return { kind: 'owned-incomplete' };
   }
   const verdict = ownedVerdict(text);
@@ -2356,6 +2358,7 @@ function emitEvidence(url, evidence, proof = null) {
   }
   if (evidence.kind === 'terminal-infrastructure') {
     console.error('evidence-kind: terminal-infrastructure');
+    if (evidence.stockReply) console.error('delivery-proof: stock-reply');
     console.error(`terminal-infrastructure: ${evidence.reason}`);
     process.exit(10);
   }

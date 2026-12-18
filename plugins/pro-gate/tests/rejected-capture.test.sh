@@ -348,6 +348,7 @@ RENDER_SAMPLE_MS=100 harvest t1488
 check '#1488: a finished stock error reply ends the harvest (exit 6), not "still generating"' "$([ "$HARVEST_RC" = 6 ]; echo $?)"
 check '#1488: terminal proof written, reservation released, round kept, nothing published' "$(terminal_ok t1488; echo $?)"
 check '#1488: the ledger row says infra-error and carries none of the reply' "$(jq -se 'any(.[]; .reason=="infra-error")' "$HOME_DIR.ledger.jsonl" >/dev/null && ! grep -qF 'hard time' "$HOME_DIR.ledger.jsonl"; echo $?)"
+check 'only a confirmed stock reply carries positive delivery failure evidence' "$(jq -se --arg m "$MARKER" 'any(.[]; .marker==$m and .stock_reply==true)' "$HOME_DIR.ledger.jsonl" >/dev/null; echo $?)"
 check '#1488: the harvest names the outcome' "$(grep -qF 'the conversation ended without a review; recovery released' "$TDIR/t1488.harvest.err"; echo $?)"
 decide t1488
 # The merge side reads this decision: pr-land.sh lands a due round only on
@@ -362,6 +363,11 @@ DOM_SCRATCH=true page false "$CONVERSATION" "$(completed_page 'The change looks 
 RENDER_SAMPLE_MS=100 harvest t1488-prose
 check '#1488: a finished prose answer with no VERDICT ends the same way' "$([ "$HARVEST_RC" = 6 ] && terminal_ok t1488-prose; echo $?)"
 check '#1488: the prose answer never reaches the ledger' "$(! grep -qF 'looks reasonable' "$HOME_DIR.ledger.jsonl"; echo $?)"
+
+attempt "$TDIR/home-partial-review" 33
+DOM_SCRATCH=true page false "$CONVERSATION" "$(completed_page '[P1] example.js:4 — lost update without locking')"
+RENDER_SAMPLE_MS=100 harvest partial-review
+check 'an answer with a P1 but no verdict never attests a stock reply' "$([ "$HARVEST_RC" = 6 ] && terminal_ok partial-review && jq -se 'all(.[]; .stock_reply != true)' "$HOME_DIR.ledger.jsonl" >/dev/null; echo $?)"
 
 # Control: the open tab alone is one read. Without a fresh load showing the same finished turn
 # (a hidden tab can render a partial turn as finished, #1457), the attempt stays recoverable.

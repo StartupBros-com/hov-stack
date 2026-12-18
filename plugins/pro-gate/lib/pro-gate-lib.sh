@@ -3200,18 +3200,25 @@ pg_round_note_severity() {
   [ -s "$out" ] || return 0
   counts="$(pg_review_open_severity "$out")" || return 0
   IFS=$'\t' read -r p0 p1 <<<"$counts"
-  if [ -n "$marker" ]; then
+  verdict="$(pg_extract_verdict "$out")"; [ -n "$verdict" ] || verdict=UNKNOWN
+  # A product decision is not a clean review, even if there are no severity lines.
+  # Leave it to the retained decision reducer rather than minting a head shortcut.
+  if [ -n "$marker" ] && { [ "$verdict" = SHIP ] || [ "$verdict" = FIX-FIRST ]; }; then
     head="$(pg_review_input_binding_read "$marker" 2>/dev/null \
       | jq -r 'select(.target.kind == "pull-request" and (.evidence.mode | IN("full-pr", "scoped-delta")))
         | .target.head_oid // empty' 2>/dev/null)" || head=''
     [[ "$head" =~ ^[0-9a-f]{40}$ ]] || head=''
   fi
-  { { printf '%s\t%s\t%s\n' "$(date +%s)" "$p0" "$p1"; [ -z "$head" ] || printf 'head\t%s\n' "$head"; } > "$dir/$key.last.tmp" \
+  { { printf '%s\t%s\t%s\n' "$(date +%s)" "$p0" "$p1"
+      if [ -n "$head" ]; then
+        printf 'head\t%s\n' "$head"
+        if [ "$p0:$p1" = 0:0 ]; then printf 'verdict\t%s\n' "$verdict"; fi
+      fi
+    } > "$dir/$key.last.tmp" \
       && mv -f "$dir/$key.last.tmp" "$dir/$key.last"; } 2>/dev/null || true
   # v0.31 trajectory history for the round governor. Verdict word from the review's own
   # terminal line; RESOLVED/STILL-PRESENT tallies use the same status-position anchor as the
   # open-count filter above (P0+P1 lines only — the governor scores blocking severities).
-  verdict="$(pg_extract_verdict "$out")"; [ -n "$verdict" ] || verdict=UNKNOWN
   res="$(grep -icE '^[[:space:]]*\[P[01]\][[:space:]]+[^[:space:]]+[[:space:]]+(—|--|-)[[:space:]]+RESOLVED([^_[:alnum:]]|$)' "$out" 2>/dev/null)"; [ -n "$res" ] || res=0
   sp="$(grep -icE '^[[:space:]]*\[P[01]\][[:space:]]+[^[:space:]]+[[:space:]]+(—|--|-)[[:space:]]+STILL-PRESENT([^_[:alnum:]]|$)' "$out" 2>/dev/null)"; [ -n "$sp" ] || sp=0
   now="$(date +%s)"; win="$(pg_round_window_secs)"

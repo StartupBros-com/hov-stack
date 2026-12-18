@@ -129,7 +129,7 @@ def _repo_from_marker(marker):
     return stem
 
 
-_REMOTE_CACHE = {}
+_REMOTE_CACHE: dict[str, str | None] = {}
 
 
 def _repo_from_remote(path):
@@ -197,6 +197,40 @@ def percentile(values, pct):
     return ordered[idx]
 
 
+def review_outcomes(fresh):
+    """First fresh result per PR in the window; a delivered review is not approval."""
+    first: dict[str, str | None] = {}
+    delivered = blocking = choices = clear = losses = unknown = 0
+    seconds = []
+    for row in sorted(fresh, key=lambda r: parse_ts(r['ts'])):
+        key = row.get('round_key')
+        if isinstance(key, str) and re.search(r'-[1-9][0-9]*$', key):
+            first.setdefault(key, row.get('outcome'))
+        if row.get('outcome') != 'clean':
+            if row.get('reason') == 'refunded-unsubmitted' or row.get('stock_reply') is True:
+                losses += 1
+            continue
+        delivered += 1
+        if type(row.get('secs')) is int and row['secs'] >= 0:
+            seconds.append(row['secs'])
+        counts = (row.get('open_p0'), row.get('open_p1'))
+        choice = row.get('verdict') == 'NEEDS-DISCUSSION'
+        choices += int(choice)
+        if not all(type(n) is int and n >= 0 for n in counts):
+            unknown += 1
+        elif sum(counts):
+            blocking += 1
+        elif row.get('verdict') in ('SHIP', 'FIX-FIRST'):
+            clear += 1
+        elif not choice:
+            unknown += 1
+    return {'prs': len(first), 'first_delivered': sum(result == 'clean' for result in first.values()),
+            'delivered': delivered, 'blocking': blocking, 'choices': choices, 'clear': clear,
+            'unknown': unknown, 'losses': losses,
+            'seconds_p50': statistics.median(seconds) if seconds else None,
+            'seconds_p90': percentile(seconds, 90) if seconds else None}
+
+
 def summarize(rows, now, days, end=None):
     """Rows with cutoff <= ts (< end when end is given). The current window has
     no upper bound; the prior window passes end=cutoff of the current one."""
@@ -209,20 +243,20 @@ def summarize(rows, now, days, end=None):
         window.append(row)
     fresh = [r for r in window if r.get("kind") == "fresh"]
     harvests = [r for r in window if r.get("kind") == "harvest"]
-    outcomes = {}
+    outcomes: dict[str, int] = {}
     for row in fresh:
         key = row.get("outcome") or "?"
         outcomes[key] = outcomes.get(key, 0) + 1
     # pro-gate#143: failed rows carry a closed-enum `reason` from v0.40. Rows written before
     # the field existed have no key at all; label them rather than fold them into one bucket.
-    reasons = {}
+    reasons: dict[str, int] = {}
     for row in fresh:
         if row.get("outcome") != "failed":
             continue
         key = row.get("reason") if "reason" in row else "(pre-v0.40, unclassified)"
         key = key or "(empty)"
         reasons[key] = reasons.get(key, 0) + 1
-    per_repo = {}
+    per_repo: dict[str, int] = {}
     for row in fresh:
         key = repo_name(row)
         per_repo[key] = per_repo.get(key, 0) + 1
@@ -230,7 +264,7 @@ def summarize(rows, now, days, end=None):
     oracle = [int(r.get("post_slot_secs") or 0) for r in fresh if r.get("outcome") != "lock-timeout"]
     ceilings = [r.get("ceiling") for r in fresh if isinstance(r.get("ceiling"), int)]
     concs = [r.get("conc") for r in fresh if isinstance(r.get("conc"), int)]
-    models = {}
+    models: dict[str, int] = {}
     for row in window:
         label = (row.get("model") or "").strip()
         if label:
@@ -241,6 +275,7 @@ def summarize(rows, now, days, end=None):
         "fresh": len(fresh),
         "harvests": len(harvests),
         "outcomes": outcomes,
+        "reviews": review_outcomes(fresh),
         "reasons": dict(sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0]))),
         "per_repo": dict(sorted(per_repo.items(), key=lambda kv: -kv[1])),
         "wait_p50": statistics.median(waits) if waits else 0,
@@ -381,7 +416,7 @@ def headroom(home, ledger_ceiling, now):
     stale_after = os.environ.get("PRO_LANE_STALE_RESERVATION_HOURS", "6")
     stale_hours = float(stale_after) if re.match(r"^\d+(\.\d+)?$", stale_after) else 6.0
     stale = sum(1 for age in ages if age > stale_hours * 3600)
-    if source == "engine":
+    if complete is not None and superseded is not None:
         past = ("; %d past the generation ceiling (owner gone, no capacity)" % past_ceiling
                 if past_ceiling else "")
         line = ("sync-lane headroom: %d of %d slot(s) free — %d live reservation(s) pin a slot%s; "
@@ -441,6 +476,13 @@ def render(summary, head, asy, malformed, ledger_path):
     lines.append("sync lane (pro-gate oracle bridge) — last %d day(s), ledger %s" % (summary["days"], ledger_path))
     lines.append("fresh runs: %d (harvests: %d; ledger rows in window: %d; malformed lines: %d)"
                  % (summary["fresh"], summary["harvests"], summary["window_rows"], malformed))
+    reviews = summary['reviews']
+    if reviews['prs']:
+        lines.append('first fresh delivery: {first_delivered}/{prs} PRs in window; known delivery losses: {losses} runs'.format(**reviews))
+    lines.append('fresh reviews delivered: {delivered}; open P0/P1: {blocking}; product choices: {choices}; '
+                 'no blockers: {clear}; unknown: {unknown} (delivery is not approval)'.format(**reviews))
+    if reviews['seconds_p50'] is not None:
+        lines.append('delivery time p50 {seconds_p50:g}s, p90 {seconds_p90:g}s (fresh, including queue)'.format(**reviews))
     if summary["outcomes"]:
         lines.append("outcomes: " + ", ".join("%s=%d" % kv for kv in sorted(summary["outcomes"].items(), key=lambda kv: -kv[1])))
     if summary.get("reasons"):

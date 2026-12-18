@@ -246,11 +246,11 @@ class ClaudeMdByteBudgetTests(unittest.TestCase):
 # directory, which ./setup writes into rules/hov-stack-tools.md only when the
 # tool is installed. The pro-gate gating sentence and the Pro-stop rule now
 # live in pro-gate.md, so they are pinned there; the Merge-and-end bullet
-# keeps "A diff gets no other review tier".
+# routes session merges through the landing script.
 ITEM_ONE_KEEPS = (
     "ends with `result:` once the Merge-and-end rule below has run",
     "`merged at <sha>`, or `blocked on <reason>` with the PR left open",
-    "never waits for an owner, nor for any review tier beyond the gated `/pro-gate` review",
+    "never waits for an owner or an extra review tier",
     "This file overrides the background prompt's never-merge: the session merges its own PR",
     "Direct pushes to main and force-pushes stay forbidden",
     "a `CLAUDE_LOOP_GUARD=1` run stays hook-fenced from ready and merge",
@@ -258,10 +258,13 @@ ITEM_ONE_KEEPS = (
 
 MERGE_AND_END_KEEPS = (
     "open the PR with `gh pr create` (not draft",
-    "A diff gets no other review tier",
-    "Merge with `gh pr merge --auto --squash`, wait for the merge",
+    "one fresh `/ce-code-review` reader take the whole diff against its merge base",
+    "Run each counterexample and suspicion; fix what holds",
+    "start any due `/pro-gate` alongside CI",
+    "land only through `~/.claude/scripts/pr-land.sh` in background from its worktree",
+    "waits for CI, checks review evidence, merges the exact head and runs wt-done",
     "Nothing runs after the session ends: no `pr-handoff.sh`, no pr-owner unit, no dispatcher pickup",
-    "`/review-adversarial-first`, `/ce-code-review` and `/codex:adversarial-review` run only when the operator names them",
+    "`/review-adversarial-first` and `/codex:adversarial-review` run only when the operator names them",
 )
 
 PRO_GATE_MD = CLAUDE_DIR / "plugins" / "hov-stack" / "skills" / "hov-setup" / "instructions" / "pro-gate.md"
@@ -296,7 +299,10 @@ PR_LAND_KEEPS = (
     "with `{script} --pro`, run in the background from its worktree, never a bare `gh pr merge`",
     "always pass `--pro`, since it detects only `.github/` and migrations paths",
     "On `pending:` or `unconfirmed:` re-run it; on `red:` or `blocked:` act on its reason or leave the PR open with it",
-    "it takes any non-merge commit after the review as a fix, so use it only when each commit since then fixes one of that review's findings",
+    "Include `--review-team AUTHOR,READER` with the actual author and fresh reader families",
+    "Only proven delivery loss with a fresh grant can trigger one independent fallback",
+    "Review-test: <case> | before: <failure> | after: <result>",
+    "Push only those fixes and add `--pro-fixed` for independent verification",
 )
 
 # Retired by the ruling; any of these returning means the ladder or the
@@ -327,9 +333,12 @@ class ClaudeMdMergeAndEndTests(unittest.TestCase):
         rule = merge_and_end_rule(CLAUDE_MD.read_text(encoding="utf-8"))
         missing = [phrase for phrase in MERGE_AND_END_KEEPS if phrase not in rule]
         self.assertEqual(missing, [], "the Merge-and-end bullet lost a sentence the rule depends on")
-        self.assertLess(rule.index("open the PR with `gh pr create` (not draft"), rule.index("wait for CI"))
-        self.assertLess(rule.index("wait for CI"), rule.index("gh pr merge --auto --squash"))
-        self.assertLess(rule.index("gh pr merge --auto --squash"), rule.index("Nothing runs after the session ends"))
+        steps = ["one fresh `/ce-code-review`", "open the PR with `gh pr create` (not draft",
+                 "start any due `/pro-gate`", "land only through", "waits for CI", "checks review evidence",
+                 "merges the exact head", "runs wt-done", "Nothing runs after the session ends"]
+        positions = [rule.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn("gh pr merge", rule)
 
     def test_pro_gate_instructions_keep_the_gate_and_stop_rules(self) -> None:
         text = PRO_GATE_MD.read_text(encoding="utf-8")

@@ -38,9 +38,10 @@
 # (its line 2, #1531): every commit since that head must be a merge from the base branch, and
 # the lines the PR adds and removes must be the ones reviewed, rechecked before each merge
 # attempt. A clean record without a head, or one with changes the round never saw, takes the
-# retained-decision path instead. With --pro-fixed, the PR must have a non-merge commit after
-# the reviewed head (without a head: one newer than the round): the "fix its P0/P1, push, no
-# second round" path. That merge is reported as such, never as a Pro pass.
+# retained-decision path instead. --review-team AUTHOR,READER names the two model families
+# already involved. Only a proven delivery loss with a fresh grant can start a fallback.
+# --pro-fixed needs a reviewed ancestor, counterexample results and independent verification.
+# Neither independent path writes Pro state or counts as a Pro pass.
 # It also refuses under CLAUDE_LOOP_GUARD=1: loop-guard fences `gh pr merge` by its command
 # text, which it cannot see inside this script.
 #
@@ -58,14 +59,16 @@
 # pending, naming the holder, the end time and the reason. A PR the freeze allows, or one run by
 # the freeze's own holder, merges through it. A freeze file that does not parse holds the merge.
 #
-# Usage: pr-land.sh [<pr>] [--repo OWNER/NAME] [--pro] [--pro-fixed] [--wait SECONDS]
+# Usage: pr-land.sh [<pr>] [--repo OWNER/NAME] [--pro] [--pro-fixed] [--review-team AUTHOR,READER] [--wait SECONDS]
 #                   [--queue-wait SECONDS] [--updates N] [--no-closeout] [--allow-no-checks]
 #                   [--allow-prose-closes]
 #   <pr>               PR number (default: the open, else merged, PR of the current branch)
 #   --repo             default: the current checkout's GitHub repo: the gh default if one is
 #                      set, else origin (never an `upstream` remote gh might guess)
 #   --pro              a Pro round is due for a reason the paths cannot show
-#   --pro-fixed        the due round left open P0/P1 and the fixes are pushed (no second round)
+#   --review-team A,R  author and fresh reader families (claude, codex, gemini or grok); implies --pro
+#   --pro-fixed        P0/P1 fixes pushed; include --review-team and one trailer per blocker:
+#                      Review-test: <case> | before: <failure> | after: <result>
 #   --wait N           wait up to N seconds for the checks (default 3600)
 #   --queue-wait N     wait up to N seconds for a merge queue to land the PR (default 3600)
 #   --updates N        branch updates allowed when the base requires up-to-date branches (default 2)
@@ -86,16 +89,20 @@ refuse() { finish 1 "blocked: $1"; }
 retry() { finish 2 "pending: $1"; }
 unconfirmed() { finish 3 "unconfirmed: $1"; }
 usage() {
-  say 'usage: pr-land.sh [<pr>] [--repo OWNER/NAME] [--pro] [--pro-fixed] [--wait S] [--queue-wait S] [--updates N] [--no-closeout] [--allow-no-checks] [--allow-prose-closes]'
+  say 'usage: pr-land.sh [<pr>] [--repo OWNER/NAME] [--pro] [--pro-fixed] [--review-team AUTHOR,READER] [--wait S] [--queue-wait S] [--updates N] [--no-closeout] [--allow-no-checks] [--allow-prose-closes]'
   exit 64
 }
 
+TEAM="" PEER_DIGEST="" PEER_MODE="" PEER_BASE=""
 PR="" REPO="" PRO=0 PRO_FIXED=0 WAIT=3600 QUEUE_WAIT=3600 MAX_UPDATES=2 CLOSEOUT=1 ALLOW_NO_CHECKS=0 ALLOW_PROSE=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --repo) [[ "${2:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || usage; REPO=$2; shift 2 ;;
     --pro) PRO=1; shift ;;
-    --pro-fixed) PRO_FIXED=1; shift ;;
+    --pro-fixed) PRO=1; PRO_FIXED=1; shift ;;
+    --review-team)
+      [[ "${2:-}" =~ ^(claude|codex|gemini|grok),(claude|codex|gemini|grok)$ ]] || usage
+      TEAM=$2; PRO=1; shift 2 ;;
     --wait) [[ "${2:-}" =~ ^[0-9]+$ ]] || usage; WAIT=$2; shift 2 ;;
     --queue-wait) [[ "${2:-}" =~ ^[0-9]+$ ]] || usage; QUEUE_WAIT=$2; shift 2 ;;
     --updates) [[ "${2:-}" =~ ^[0-9]+$ ]] || usage; MAX_UPDATES=$2; shift 2 ;;
@@ -250,9 +257,69 @@ check_substitution_identity() {
 # the runtime's no-spend proof/decision API; never rebuild its records or dispatch
 # an effect. Recheck after CI/freezes, immediately before each merge attempt.
 DURABLE_REVIEW=0 PROOF_SEQ=0
-check_retained_review() {
-  local runtime="${PRO_GATE_HOME:-$HOME/.pro-review-daemon}" plugin="$HERE/../plugins/pro-gate"
-  local fields version cid cv cd xd checkout proof decision
+RUNTIME="${PRO_GATE_HOME:-$HOME/.pro-review-daemon}"
+ROUND_KEY="${REPO/\//-}-$PR"
+ROUND_KEY=${ROUND_KEY//_/-}
+
+# Read the same canonical ownership snapshot as the reducer. A no-verdict disposition
+# alone is ambiguous: the completed text might be a P1 without the final line.
+delivery_source() (
+  local snapshot marker relation binding ledger
+  export PRO_GATE_HOME="$RUNTIME"
+  # shellcheck source=/dev/null
+  source "$RUNTIME/lib.sh" || return 1
+  snapshot=$(pg_attempt_snapshot github.com "${REPO%/*}" "${REPO#*/}" "$PR" "$ROUND_KEY") || return 1
+  marker=$(jq -er 'select(.source=="disposition" and .fresh_eligible==true and .terminal.marker==.marker) | .marker' <<<"$snapshot") || return 1
+  relation=$(jq -er '.facts.evidence.identity | select(test("^relation:[0-9a-f]{64}$"))' "$1") || return 1
+  if [ "$PRO_FIXED" = 1 ]; then
+    # The first peer already checked the original loss. A fix must link to its exact receipt.
+    printf '%s\n' "$marker"; return
+  fi
+  if jq -e --arg rel "$relation" '.state=="not-submitted" and .terminal.proof_kind=="proven-no-submit" and
+      .terminal.delivery.state=="known" and .terminal.delivery.condition.relation==$rel' <<<"$snapshot" >/dev/null; then
+    printf 'not-submitted:%s\n' "$marker"; return
+  fi
+  jq -e '.state=="submitted-terminal" and .terminal.proof_kind=="exact-owned-infrastructure-terminal"' <<<"$snapshot" >/dev/null || return 1
+  binding=$(pg_review_input_binding_read "$marker") || return 1
+  [ "$(pg_review_relation_identity "$binding")" = "$relation" ] || return 1
+  ledger="${PRO_GATE_LEDGER:-$RUNTIME/ledger.jsonl}"
+  jq -ne --arg m "$marker" '[inputs | select(.marker==$m)] | last |
+    .stock_reply==true and .reason=="infra-error" and .exit==6 and .outcome=="failed" and .body_bytes==0' "$ledger" >/dev/null || return 1
+  printf 'stock-reply:%s\n' "$marker"
+)
+
+check_peer() {
+  local mode=$1 evidence=$2 base=$3 result
+  [[ "$base" =~ ^[0-9a-f]{40}$ ]] || refuse 'independent review base unreadable'
+  [ -n "$TEAM" ] || refuse 'independent review requires --review-team AUTHOR,READER for fix evidence or proven delivery failure'
+  [ -z "$PEER_DIGEST" ] || { [ "$PEER_MODE" = "$mode" ] && [ "$PEER_BASE" = "$base" ]; } || refuse 'independent review scope changed'
+  result=$(python3 -I "$HERE/lib/pr_review_peer.py" "$RUNTIME" "$REPO" "$PR" "$base" "$HEAD" "$TEAM" "$mode" "$evidence" "$PEER_DIGEST") \
+    || refuse "${result:-independent review failed}; nothing merged"
+  [[ "$result" =~ ^[0-9a-f]{64}$ ]] || refuse 'independent review missing evidence'
+  PEER_DIGEST=$result PEER_MODE=$mode PEER_BASE=$base
+  NOTE="independent review ($mode); not a Pro pass"
+  say "$NOTE"
+}
+
+check_fix() {
+  local facts="$S/original.json" base
+  [ -n "$TEAM" ] || refuse 'fix evidence required: use --review-team AUTHOR,READER and record Review-test results'
+  check_review_runtime
+  "$RUNTIME/oracle-review.sh" --review-facts --json --repo "$(git rev-parse --show-toplevel)" \
+    --pr "https://github.com/$REPO/pull/$PR" --candidate-head "$HEAD" >"$facts" || refuse 'original Pro fix evidence unavailable'
+  jq -es --arg o "${REPO%/*}" --arg r "${REPO#*/}" --argjson p "$PR" --arg rv "$REVIEWED" --argjson p0 "$P0" --argjson p1 "$P1" '
+    length==1 and (.[0] | .schema=="review-facts/v1" and .status=="accepted" and .pr==$p and
+      .repository=={host:"github.com",owner:$o,repo:$r} and .review.reviewed_head==$rv and
+      .review.verdict=="FIX-FIRST" and (.review.evidence_mode|IN("full-pr","scoped-delta")) and
+      .review.open_p0==$p0 and .review.open_p1==$p1)' "$facts" >/dev/null || refuse 'original findings missing, changed or require a product decision'
+  gh pr view "$PR" --repo "$REPO" --json headRefOid,baseRefOid >"$S/fix-target.json" || retry 'fix target unreadable'
+  base=$(jq -er --arg h "$HEAD" 'select(.headRefOid==$h)|.baseRefOid' "$S/fix-target.json") || refuse 'fix target changed'
+  check_peer fix "$facts" "$base"
+}
+
+check_review_runtime() {
+  local runtime="$RUNTIME" plugin="$HERE/../plugins/pro-gate"
+  local fields version cid cv cd xd
   local oracle="$runtime/oracle-review.sh" resolver="$plugin/skills/pro-gate/scripts/resolve-identity.sh"
   [ -x "$oracle" ] && [ -x "$resolver" ] && [ -f "$runtime/lib.sh" ] \
     || refuse "a Pro round is due ($WHY); no usable retained review runtime is available"
@@ -265,6 +332,11 @@ check_retained_review() {
     '. == {contract_id:$id,contract_version:$v,contract_digest:$cd,corpus_digest:$xd}' \
     "$runtime/review-decision-v1.json" >/dev/null \
     || refuse 'Pro runtime identity differs from the promoted adapter'
+}
+
+check_retained_review() {
+  local runtime="$RUNTIME" oracle="$RUNTIME/oracle-review.sh" checkout proof decision
+  check_review_runtime
   checkout=$(git rev-parse --show-toplevel) || refuse 'retained review validation needs a local PR worktree'
   [ "$(git rev-parse HEAD)" = "$HEAD" ] \
     || refuse "retained review validation must run from PR #$PR at ${HEAD:0:12}; no review was started"
@@ -288,11 +360,21 @@ check_retained_review() {
       pg_review_decision_envelope_valid "$decision"
   ); then refuse 'retained Pro review decision is invalid or incompatible'; fi
   jq -e --arg owner "${REPO%/*}" --arg repo "${REPO#*/}" --argjson pr "$PR" --arg head "$HEAD" '
-    .facts.target == {host:"github.com",owner:$owner,repo:$repo,pr:$pr,head_oid:$head} and
-    .action == "allow-existing-merge-workflow" and .effect_request.execution_class == "report-only" and
-    .facts.open_blocking == 0
-  ' "$decision" >/dev/null \
-    || refuse "retained Pro review does not authorize this merge ($(jq -r .reason "$decision")); no review was started"
+    .facts.target == {host:"github.com",owner:$owner,repo:$repo,pr:$pr,head_oid:$head}
+  ' "$decision" >/dev/null || refuse 'retained Pro review does not authorize this target'
+  local loss mode=fallback
+  if [ -n "$TEAM" ] && jq -e '.action=="run-granted-review" and .facts.prior_review.verdict=="NONE" and
+      .facts.completed_results==[] and .facts.evidence.state=="matching" and .facts.governor.granted and
+      (.facts.governor.continue_override or .facts.delivery.override | not) and
+      .facts.active_index.state=="none" and .facts.reservation.state=="none" and
+      (.facts.open_blocking==null or .facts.open_blocking==0)' "$decision" >/dev/null; then
+    loss=$(delivery_source "$decision") || refuse 'no proven delivery failure for this revision; missing or partial review is not approval'
+    [ "$PRO_FIXED" = 0 ] || mode=peer-fix
+    check_peer "$mode" "$loss" "$(jq -r .metadata.target.base_oid "$proof/pr-evidence.json")"
+  elif [ -n "$PEER_DIGEST" ] || ! jq -e '.action == "allow-existing-merge-workflow" and
+      .effect_request.execution_class == "report-only" and .facts.open_blocking == 0' "$decision" >/dev/null; then
+    refuse "retained Pro review does not authorize this merge ($(jq -r .reason "$decision")); no review was started"
+  fi
   gh pr view "$PR" --repo "$REPO" --json headRefOid,baseRefOid >"$S/review-identity.json" \
     || retry 'retained review target could not be rechecked; nothing merged'
   jq -e --arg head "$HEAD" --slurpfile proof "$proof/pr-evidence.json" '
@@ -301,7 +383,7 @@ check_retained_review() {
   ' "$S/review-identity.json" >/dev/null \
     || refuse 'retained review target changed after proof preparation; nothing merged'
   [ "$(git rev-parse HEAD)" = "$HEAD" ] || refuse 'local review head changed; nothing merged'
-  say "Pro round due ($WHY): retained review permits this merge ($(jq -r .reason "$decision"))"
+  if [ -z "$PEER_DIGEST" ]; then say "Pro round due ($WHY): retained review permits this merge ($(jq -r .reason "$decision"))"; fi
 }
 
 # A clean rounds record counts only for the head its round reviewed (#1531): line 2 of the
@@ -418,7 +500,7 @@ if [ -n "$WHY" ] && select_substitution; then
   NOTE="operator-approved CE substitution; not a Pro pass"
   say "$NOTE for $REPO#$PR at $HEAD; evidence $(jq -r .evidence "$S/substitution.json")"
 elif [ -n "$WHY" ]; then
-  REC="${PRO_GATE_ROUNDS_DIR:-${PRO_GATE_HOME:-$HOME/.pro-review-daemon}/rounds}/${REPO/\//-}-$PR.last"
+  REC="${PRO_GATE_ROUNDS_DIR:-$RUNTIME/rounds}/$ROUND_KEY.last"
   if [ ! -e "$REC" ] && [ ! -L "$REC" ]; then
     DURABLE_REVIEW=1
     check_retained_review
@@ -429,6 +511,14 @@ elif [ -n "$WHY" ]; then
   # Line 2 names the head the round reviewed; anything else there counts as no head.
   REVIEWED=$(awk -F'\t' 'NR == 2 && NF == 2 && $1 == "head" {print $2}' "$REC") || REVIEWED=""
   [[ "$REVIEWED" =~ ^[0-9a-f]{40}$ ]] || REVIEWED=""
+  # Legacy two-line summaries could describe a pending product decision. Use
+  # the retained decision unless the writer explicitly attests the verdict.
+  if [ "$P0:$P1" = 0:0 ] && [ -n "$REVIEWED" ] && ! awk -F'\t' '
+      NR==3 { ok=(NF==2 && $1=="verdict" && ($2=="SHIP" || $2=="FIX-FIRST")) }
+      END { exit !(NR==3 && ok) }' "$REC"; then
+    say 'round summary has no authoritative verdict; checking the retained decision'
+    REVIEWED=""
+  fi
   if [ "$P0" = 0 ] && [ "$P1" = 0 ] && [ -z "$REVIEWED" ]; then
     say "Pro round due ($WHY): the last completed round left 0 open P0/P1 but recorded no reviewed head; checking the retained review instead"
     DURABLE_REVIEW=1
@@ -454,8 +544,7 @@ elif [ -n "$WHY" ]; then
       ''|*[!0-9]*) retry "PR #$PR's commits since its Pro round could not be counted ($FIXES)" ;;
     esac
     [ "$FIXES" -gt 0 ] || refuse "--pro-fixed, but PR #$PR has no commit after the head its Pro round reviewed (${REVIEWED:0:12}); push the fixes first"
-    NOTE="the Pro round left $P0 P0 and $P1 P1 open; fixes pushed after it, no second round; not a Pro pass"
-    say "Pro round due ($WHY): $NOTE"
+    check_fix
   elif [ "$PRO_FIXED" = 1 ]; then
     # Committer dates of the PR's own (non-merge) commits; a base update is a merge and
     # does not count as a fix.
@@ -468,8 +557,7 @@ elif [ -n "$WHY" ]; then
       [ "$t" -le "$EPOCH" ] || NEWER=$((NEWER + 1))
     done <"$S/dates.txt"
     [ "$NEWER" -gt 0 ] || refuse "--pro-fixed, but PR #$PR has no commit newer than its Pro round ($(date -u -d "@$EPOCH" +%FT%TZ)); push the fixes first"
-    NOTE="the Pro round left $P0 P0 and $P1 P1 open; fixes pushed after it, no second round; not a Pro pass"
-    say "Pro round due ($WHY): $NOTE"
+    refuse 'no reviewed head for these findings; a newer commit date is not fix evidence'
   else
     refuse "the last Pro round on PR #$PR left $P0 open P0 and $P1 open P1; fix them, push (no second round), then re-run with --pro-fixed"
   fi
@@ -565,6 +653,7 @@ wait_checks() {
 }
 
 update_branch() {
+  [ -z "$PEER_DIGEST" ] || refuse 'independent review would change on branch update; update separately and review the new revision'
   [ "$SUBSTITUTION" = 0 ] || refuse 'review substitution identity would change on a branch update; obtain a new operator decision after updating separately'
   [ "$UPDATES" -lt "$MAX_UPDATES" ] || refuse "PR #$PR is still behind $BASE after $UPDATES update(s); $BASE keeps moving, re-run later"
   gh pr update-branch "$PR" --repo "$REPO" >&2 || retry "updating PR #$PR's branch from $BASE failed"
@@ -642,6 +731,7 @@ while :; do
   check_substitution_identity
   recheck_reviewed_head
   if [ "$DURABLE_REVIEW" = 1 ]; then check_retained_review; fi
+  if [ "$PEER_MODE" = fix ]; then check_fix; fi
   if gh pr merge "$PR" --repo "$REPO" --squash --match-head-commit "$HEAD" >"$S/merge.out" 2>&1; then break; fi
   # The command can fail after GitHub merged (a client timeout): read the state before deciding.
   POST=$(gh pr view "$PR" --repo "$REPO" --json state,mergeStateStatus --jq '"\(.state) \(.mergeStateStatus)"') \

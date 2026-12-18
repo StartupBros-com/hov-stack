@@ -133,6 +133,18 @@ cat >"$TMP/bin/git" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GIT_LOG"
 case "$*" in
+  "--no-replace-objects -C "*)
+    shift 3
+    case "$*" in
+      'rev-parse HEAD') printf '%s\n' "$H" ;;
+      'rev-list '*) printf '%s\n' "$H" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
+      'merge-base --all '*) printf '%s\n' "$M" ;;
+      'merge-base '*) printf '%s\n' "$2" ;;
+      'diff '*--name-only*) printf 'amount.py\0' ;;
+      'diff '*) printf 'diff --git a/amount.py b/amount.py\n@@ -1 +1 @@\n-old\n+new\n' ;;
+      'log '*) printf 'Review-test: test_price | before: 1 != 2 | after: 2 == 2\n' ;;
+      *) exit 92 ;;
+    esac ;;
   "rev-parse --abbrev-ref HEAD") echo "${STUB_GIT_BRANCH:-main}" ;;
   "remote get-url origin") echo "https://github.com/$R.git" ;;
   "rev-parse HEAD") echo "${STUB_GIT_TIP:-$H}" ;;
@@ -154,7 +166,7 @@ printf '#!/usr/bin/env bash\nif [ -n "${STUB_THAW_AFTER:-}" ] && [ "$(cat "$FIX/
   "$(command -v sleep)" >"$TMP/bin/sleep"
 chmod +x "$TMP/bin/gh" "$TMP/bin/git" "$TMP/bin/wt-done" "$TMP/bin/sleep"
 # Closed PATH: only the tools the script and the stubs use.
-for name in bash jq mktemp rm cat touch grep tr cut dirname date python3 sha256sum wc mkdir awk; do
+for name in bash jq mktemp rm cat head touch grep tr cut dirname date python3 sha256sum wc mkdir awk; do
   ln -s "$(command -v "$name")" "$TMP/bin/$name"
 done
 cp "$SCRIPT_SRC" "$TMP/pr-land.sh"
@@ -248,7 +260,7 @@ durable_case() {
   mkdir -p "$PRO_GATE_HOME" "$FIX/scripts/lib" "$plugin/.claude-plugin" "$plugin/skills/pro-gate/scripts"
   cp "$SCRIPT_SRC" "$SCRIPT"
   cp "$ROOT/scripts/merge-freeze.sh" "$ROOT/scripts/pr-land-review-substitutions.json" "$FIX/scripts/"
-  cp "$ROOT/scripts/lib/gh-repo-helpers.sh" "$FIX/scripts/lib/"
+  cp "$ROOT/scripts/lib/gh-repo-helpers.sh" "$ROOT/scripts/lib/pr_review_peer.py" "$FIX/scripts/lib/"
   cp "$ROOT/plugins/pro-gate/.claude-plugin/plugin.json" "$plugin/.claude-plugin/"
   cp "$ROOT/plugins/pro-gate/skills/pro-gate/review-decision-v1.json" "$plugin/skills/pro-gate/"
   cp "$ROOT/plugins/pro-gate/skills/pro-gate/scripts/resolve-identity.sh" "$plugin/skills/pro-gate/scripts/"
@@ -265,6 +277,7 @@ case "$1" in
     printf 'fixture patch\n' >"$2/endpoint.patch"
     jq -n --arg h "$H" --arg b "$M" '{metadata:{target:{head_oid:$h,base_oid:$b}}}' >"$2/pr-evidence.json"
     ;;
+  --review-facts) cat "$FIX/original.json" ;;
   --review-decision)
     [ "${STUB_PRO_QUERY_FAIL:-0}" = 0 ] || exit 1
     [ -f "$PRO_GATE_REVIEW_ENDPOINT_PATCH" ] && [ -f "$PRO_GATE_REVIEW_PR_EVIDENCE" ] || exit 1
@@ -508,7 +521,7 @@ unset STUB_GH_GUESS
 
 # A rounds record names the head its round reviewed on line 2 (#1531). Helpers: clean_at writes a
 # clean record for one head; commit prints one entry of GitHub's PR commit list (sha, parents).
-clean_at() { printf '1795000000\t0\t0\nhead\t%s\n' "$1" >"$FIX/rounds/StartupBros-com-hov-stack-7.last"; }
+clean_at() { printf '1795000000\t0\t0\nhead\t%s\nverdict\tSHIP\n' "$1" >"$FIX/rounds/StartupBros-com-hov-stack-7.last"; }
 commit() {
   local sha=$1; shift
   jq -nc --arg s "$sha" '{sha: $s, parents: [$ARGS.positional[] | {sha: .}],
@@ -542,7 +555,11 @@ BT=cccccccccccccccccccccccccccccccccccccccc FB=ddddddddddddddddddddddddddddddddd
 reviewed_case() {   # [p0] [p1]: Pro due by .github/; the round reviewed RV
   reset_case; echo '[{"filename":".github/workflows/ci.yml"}]' >"$FIX/files.json"
   export PRO_GATE_HOME="$FIX/no-runtime"
-  printf '1795000000\t%s\t%s\nhead\t%s\n' "${1:-0}" "${2:-0}" "$RV" >"$FIX/rounds/StartupBros-com-hov-stack-7.last"
+  if [ "${1:-0}:${2:-0}" = 0:0 ]; then
+    clean_at "$RV"
+  else
+    printf '1795000000\t%s\t%s\nhead\t%s\n' "${1:-0}" "${2:-0}" "$RV" >"$FIX/rounds/StartupBros-com-hov-stack-7.last"
+  fi
 }
 strict_behind() {
   jq '.[1].parameters.strict_required_status_checks_policy = true' "$FIX/rules.json" >"$FIX/r.json" && mv "$FIX/r.json" "$FIX/rules.json"
@@ -615,6 +632,12 @@ refused 'clean round, commit list never shows the head' 1 'no usable retained re
 check 'head missing: re-read twice' test "$(grep -c -F 'pulls/7/commits' "$GH_LOG")" = 3
 check 'head missing: named' has "$ERR" 'does not show head'
 
+reviewed_case; printf '1795000000\t0\t0\nhead\t%s\n' "$H" >"$FIX/rounds/StartupBros-com-hov-stack-7.last"
+refused 'legacy head without verdict may hide a product choice' 1 'no usable retained review' 7 --repo "$R"
+reviewed_case 0 1
+mv "$FIX/rounds/StartupBros-com-hov-stack-7.last" "$FIX/rounds/acme-pay-api-7.last"
+R=acme/pay_api refused 'underscore repository uses canonical round key' 1 'left 0 open P0 and 1 open P1' 7 --repo acme/pay_api --pro
+
 # A clean record without a head line (written before #1531), or with a malformed one, takes the
 # retained-decision path.
 reviewed_case; printf '1795000000\t0\t0\n' >"$FIX/rounds/StartupBros-com-hov-stack-7.last"
@@ -664,11 +687,96 @@ run 7 --repo "$R"
 check "behind at merge, then not a base merge: exit 1 (got $RC; $OUT)" test "$RC" -eq 1
 check 'behind at merge, then not a base merge: never merged the new head' test "$(merges_at "$H2")" = 0
 
-# --pro-fixed against the reviewed head (#1531): a fix is a commit after it, not a newer date.
+# Exercise the actual reducer and one-shot peer, stubbing only the model and repository transports.
+cat >"$TMP/bin/claude" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FIX/peer.calls"
+jq -c --arg conflict "$([ -f "$FIX/conflict" ] && printf yes)" '
+  {type:"result",subtype:"success",is_error:false,stop_reason:"tool_use",modelUsage:{"claude-fable-5-2":{}},
+   structured_output:(if $conflict=="yes" then .state="product-choice" else . end),result:tojson}' "$FIX/reply.json"
+STUB
+chmod +x "$TMP/bin/claude"
+peer_case() {
+  durable_case
+  KEY=StartupBros-com-hov-stack-7
+  MARKER="pg-run-$KEY-1795000000-77"
+  REL="relation:$(printf '%064d' 1)"
+  jq --arg rel "$REL" --slurpfile d "$PG_TEST_DECISION" '.base_facts | .target=$d[0].facts.target | .contract=$d[0].facts.contract | .evidence.identity=$rel' \
+    "$ROOT/plugins/pro-gate/tests/fixtures/review-decision/v1/corpus.json" >"$FIX/facts.json"
+  regenerate_decision
+  jq -n --arg head "$H" '{head:$head,state:"complete",checks:[{file:"amount.py",line:"+new",scenario:"two units",observed:"total is doubled"}],findings:[],resolutions:[]}' >"$FIX/reply.json"
+}
+refund_case() {
+  peer_case
+  local delivery
+  delivery=$(jq -cn --arg rel "$REL" '{state:"known",consecutive:1,condition:{input:"bundle",attachments:"auto",oracle:"gemini",relation:$rel}}')
+  ( . "$PRO_GATE_HOME/lib.sh"; pg_attempt_disposition_write github.com StartupBros-com hov-stack 7 "$KEY" "$MARKER" 1795000000 not-submitted proven-no-submit "$delivery" ) || bad 'refund fixture'
+}
+peer_args=(7 --repo "$R" --pro --review-team codex,codex)
+peer_case
+refused 'missing verdict alone never starts peer' 1 'no proven delivery' "${peer_args[@]}"
+check 'no peer on missing evidence' test ! -e "$FIX/peer.calls"
+refund_case
+run "${peer_args[@]}"
+landed 'current never-sent proof and independent review'
+check 'one peer across both reads' test "$(wc -l <"$FIX/peer.calls")" = 1
+check 'peer verdict explicitly not Pro' has "$OUT" 'not a Pro pass'
+check 'reviewer gets an output schema' grep -qF -- '--json-schema' "$FIX/peer.calls"
+refund_case; touch "$FIX/conflict"
+refused 'conflicting structured reply' 1 'conflicting structured review' "${peer_args[@]}"
+refused 'a rejected reply is not retried' 1 'no retry' "${peer_args[@]}"
+check 'rejected attempt did not dispatch again' test "$(wc -l <"$FIX/peer.calls")" = 1
+stock_case() {
+  peer_case
+  (
+    . "$PRO_GATE_HOME/lib.sh"
+    local binding rel
+    binding=$(jq -cnS --arg cd "$(pg_review_decision_contract_digest)" --arg m "$MARKER" --arg b "$M" --arg h "$H" --arg raw "${REL#relation:}" '
+      {charged_spend_epoch:1795000000,contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,
+       evidence:{identity:("full-pr:"+$b+":"+$h),mode:"full-pr",proof:{base_oid:$b,head_oid:$h,endpoint_digest:$raw,raw_patch_digest:$raw,pr_metadata_digest:$raw}},
+       marker:$m,record_type:"review-input-binding/v1",record_version:1,repository:{host:"github.com",owner:"StartupBros-com",repo:"hov-stack"},target:{head_oid:$h,kind:"pull-request",pr:7}}')
+    pg_review_input_binding_write "$MARKER" "$binding" || exit 1
+    pg_attempt_disposition_write github.com StartupBros-com hov-stack 7 "$KEY" "$MARKER" 1795000000 submitted-terminal exact-owned-infrastructure-terminal || exit 1
+    rel=$(pg_review_relation_identity "$binding") || exit 1
+    mutate_facts ".evidence.identity=\"$rel\""
+  ) || bad 'stock fixture'
+  jq -cn --arg marker "$MARKER" --argjson stock "$1" '{marker:$marker,stock_reply:$stock,reason:"infra-error",exit:6,outcome:"failed",body_bytes:0}' >"$PRO_GATE_HOME/ledger.jsonl"
+}
+stock_case true
+run "${peer_args[@]}"
+landed 'bound exact stock failure and independent review'
+stock_case false
+refused 'partial review with same exit and proof kind' 1 'no proven delivery' "${peer_args[@]}"
+check 'no peer on partial review' test ! -e "$FIX/peer.calls"
+refund_case; mutate_facts '.evidence.identity="relation:0000000000000000000000000000000000000000000000000000000000000002"'
+refused 'refund for other evidence' 1 'no proven delivery' "${peer_args[@]}"
+refund_case; mutate_facts '.governor.granted = false'
+refused 'a governor stop never starts a peer' 1 'does not authorize' "${peer_args[@]}"
+check 'governor refused before peer' test ! -e "$FIX/peer.calls"
+refund_case; export STUB_BASE_MOVED=1
+refused 'peer result invalid after base moves' 1 'target changed' "${peer_args[@]}"
+refund_case; green | jq '.statusCheckRollup[0].conclusion="FAILURE"' >"$FIX/checks.json"
+refused 'peer never waives red CI' 1 'red:' "${peer_args[@]}"
+peer_case
+printf '1795000000\t0\t1\nhead\t%s\n' "$RV" >"$FIX/rounds/$KEY.last"
+{ commit "$RV" "$BX"; commit "$H" "$RV"; } | pr_commits
+mkdir -p "$PRO_GATE_HOME/completed"
+printf '[P1] amount.py:1 — ignores quantity\nVERDICT: FIX-FIRST\n' >"$PRO_GATE_HOME/completed/$MARKER"
+jq -n --arg rv "$RV" --arg m "$MARKER" --arg digest "$(sha256sum "$PRO_GATE_HOME/completed/$MARKER" | cut -d' ' -f1)" \
+  '{schema:"review-facts/v1",status:"accepted",pr:7,repository:{host:"github.com",owner:"StartupBros-com",repo:"hov-stack"},selected_marker:$m,
+    review:{verdict:"FIX-FIRST",open_p0:0,open_p1:1,reviewed_head:$rv,evidence_mode:"full-pr",canonical_identity:"fixture",artifact_digest:$digest}}' >"$FIX/original.json"
+jq '.resolutions=[{index:1,proof:"The quantity now multiplies the price."}]' "$FIX/reply.json" >"$FIX/new.json" && mv "$FIX/new.json" "$FIX/reply.json"
+printf '0.0.1\n' >"$PRO_GATE_HOME/VERSION"
+refused 'fix verification needs a matching runtime' 1 'runtime version differs' "${peer_args[@]}" --pro-fixed
+check 'no fix peer with incompatible runtime' test ! -e "$FIX/peer.calls"
+jq -r .version "$ROOT/plugins/pro-gate/.claude-plugin/plugin.json" >"$PRO_GATE_HOME/VERSION"
+run "${peer_args[@]}" --pro-fixed
+landed 'fix linked to the original review, differential test and independent resolution'
+check 'resolution explicitly not a Pro pass' has "$OUT" 'not a Pro pass'
+
+# --pro-fixed against the reviewed head (#1531): a later commit is necessary but not sufficient.
 reviewed_case 0 1; { commit "$RV" "$BX"; commit "$H" "$RV"; } | pr_commits
-run 7 --repo "$R" --pro-fixed
-landed '--pro-fixed, a fix after the reviewed head'
-check '--pro-fixed after the reviewed head: not a Pro pass' has "$OUT" 'not a Pro pass'
+refused '--pro-fixed, a commit alone cannot prove a fix' 1 'fix evidence' 7 --repo "$R" --pro-fixed
 # PLANTED NEGATIVE: only a base merge after the reviewed head is no fix.
 reviewed_case 0 1; { commit "$RV" "$BX"; commit "$H" "$RV" "$BT"; } | pr_commits
 refused '--pro-fixed, only a base merge after the reviewed head' 1 'no commit after the head its Pro round reviewed' 7 --repo "$R" --pro-fixed
@@ -677,14 +785,14 @@ refused '--pro-fixed, only a base merge after the reviewed head' 1 'no commit af
 reviewed_case 0 1; commit "$H" "$BX" | pr_commits
 refused '--pro-fixed, reviewed head rebased away' 1 'no longer in its history' 7 --repo "$R" --pro-fixed
 
-# Pro round left a P1; the fix was pushed after it; --pro-fixed lands it, never as a Pro pass.
+# An old timestamp without the reviewed revision is not fix evidence.
 reset_case; echo '[{"filename":".github/workflows/ci.yml"}]' >"$FIX/files.json"
 printf '1795000000\t0\t1\n' >"$FIX/rounds/StartupBros-com-hov-stack-7.last"
 echo '[{"parents":[{}],"commit":{"committer":{"date":"2026-11-18T00:00:00Z"}}},
        {"parents":[{}],"commit":{"committer":{"date":"2026-11-19T12:00:00Z"}}}]' >"$FIX/commits.json"
-run 7 --repo "$R" --pro-fixed
-landed 'Pro P1 fixed and pushed, --pro-fixed'
-check '--pro-fixed: verdict says not a Pro pass' has "$OUT" 'not a Pro pass'
+refused 'a later commit date cannot prove resolution' 1 'no reviewed head' 7 --repo "$R" --pro-fixed
+reset_case
+refused '--pro-fixed implies review even outside auto-detected paths' 1 'no usable retained review' 7 --repo "$R" --pro-fixed
 
 # Closing references (#821): read right before the merge, printed, and passed only when a
 # body line starting with a closing keyword names each one.
@@ -888,7 +996,7 @@ check 'production policy has no active substitutions' jq -e '.version == 1 and .
 refused 'retired grant: historical tuple still requires Pro' 1 'no usable retained review' "$P" --repo "$R"
 check 'retired grant: no CE decision reported' test "${OUT#*operator-approved CE substitution}" = "$OUT"
 historical_router_case
-printf '1795000000\t0\t0\nhead\t%s\n' "$H" >"$FIX/rounds/StartupBros-com-hov-router-1060.last"
+printf '1795000000\t0\t0\nhead\t%s\nverdict\tSHIP\n' "$H" >"$FIX/rounds/StartupBros-com-hov-router-1060.last"
 run "$P" --repo "$R" --no-closeout
 landed 'retired grant: historical tuple may use normal completed Pro'
 check 'retired grant: normal Pro decision used' has "$ERR" 'last completed round left 0 open P0/P1'
@@ -912,7 +1020,7 @@ refused 'substitution: wrong head' 1 'no usable retained review' "$P" --repo "$R
 substitution_case; echo "$H2" >"$FIX/base"
 refused 'substitution: wrong base without Pro' 1 'no usable retained review' "$P" --repo "$R"
 substitution_case; echo "$H2" >"$FIX/base"
-printf '1795000000\t0\t0\nhead\t%s\n' "$H" >"$FIX/rounds/StartupBros-com-hov-router-1060.last"
+printf '1795000000\t0\t0\nhead\t%s\nverdict\tSHIP\n' "$H" >"$FIX/rounds/StartupBros-com-hov-router-1060.last"
 run "$P" --repo "$R" --no-closeout
 landed 'substitution: wrong base falls back to valid Pro'
 check 'wrong base: normal Pro decision used' has "$ERR" 'last completed round left 0 open P0/P1'
