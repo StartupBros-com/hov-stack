@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """End-to-end tests for `record.py try` and `record.py tries`.
 
-Every test runs the real command line against a real scorer process. Most use a plain
+Tests use the CLI or pause submit at a publication boundary, with real scorer processes. Most use a plain
 folder (a worker's own copy of a record need not be a git checkout); the ones about two
 machines use two checkouts of one campaign on a local bare remote, as test_record.py does.
 
   python3 -I -m unittest discover -s <this dir> -p test_tries.py -v
 """
+import errno
 import hashlib
+import io
 import json
 import os
 import signal
@@ -16,8 +18,9 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
-from test_record import SCRIPT, RecordCase
+from test_record import SCRIPT, RecordCase, load_module
 
 # The candidate is text: "n <k>" then words. The score is the sum of the integers after the
 # first line, and the instance is n=<k>. A word can make the scorer misbehave on purpose.
@@ -562,6 +565,100 @@ class Ranking(TriesCase):
 
 
 class ManyWriters(TriesCase):
+    def test_worker_can_reuse_its_path_after_identification(self):
+        self.declare(self.plain)
+        record = load_module()
+        body = "n 4\n17\n"
+        candidate = self.cand(body)
+        lookup = record.recorded
+
+        def edit_after_hash(rows, try_id, scorer):
+            self.write(self.tmp, candidate, "n 4\n99\n")
+            return lookup(rows, try_id, scorer)
+
+        with mock.patch.object(record, "recorded", edit_after_hash):
+            row, added = record.submit(self.plain, candidate)
+        self.assertTrue(added)
+        self.assertEqual((row["id"], row["score"]), (hashlib.sha256(body.encode()).hexdigest()[:12], 17))
+        self.assertEqual(self.read(self.plain, row["file"]), body)
+        self.assertIn("score 99", self.record("try", self.plain, candidate).stdout)
+
+    def test_concurrent_winner_is_never_replaced_even_when_it_is_wrong(self):
+        self.declare(self.plain)
+        record = load_module()
+        link = os.link
+        for wrong in (False, True):
+            body = f"n 4\n{11 + wrong}\n"
+            candidate = self.cand(body)
+            winner = self.cand("n 4\n22\n" if wrong else body)
+            kept = os.path.join(self.plain, "tries/main", hashlib.sha256(body.encode()).hexdigest()[:12] + ".txt")
+
+            def race(*args, winner=winner, kept=kept, **kwargs):
+                link(winner, kept)  # put a real file there immediately before publication
+                return link(*args, **kwargs)
+
+            with mock.patch.object(os, "link", race):
+                if wrong:
+                    with self.assertRaisesRegex(record.RecordError, "no longer holds"):
+                        record.submit(self.plain, candidate)
+                else:
+                    row, _ = record.submit(self.plain, candidate)
+                    self.assertEqual(row["score"], 11)
+            self.assertTrue(os.path.samefile(kept, winner))
+        self.assertEqual(len(self.rows(self.plain)), 1)
+
+    def test_duplicate_needs_no_write_to_the_record(self):
+        self.declare(self.plain)
+        body = "n 4\n12\n"
+        self.tried(self.plain, body)
+        record = load_module()
+        with mock.patch.object(record, "stage_file", side_effect=PermissionError("read only")):
+            row, added = record.submit(self.plain, self.cand(body))
+        self.assertFalse(added)
+        self.assertEqual(row["score"], 12)
+
+    def test_in_place_edit_restoring_mtime_during_capture_is_refused(self):
+        record = load_module()
+        candidate = self.cand("a" * (2 << 20))
+        before = os.stat(candidate)
+
+        class EditOnce(io.BytesIO):
+            def write(self, block):
+                if not self.tell():
+                    time.sleep(0.02)  # let the filesystem clock advance
+                    with open(candidate, "wb") as changed:
+                        changed.write(b"b" * before.st_size)
+                    os.utime(candidate, ns=(before.st_atime_ns, before.st_mtime_ns))
+                return super().write(block)
+
+        with self.assertRaisesRegex(record.RecordError, "changed while being copied"):
+            record.snapshot_file(candidate, EditOnce())
+
+    def test_named_fallback_stays_out_of_sync_and_never_replaces_a_winner(self):
+        self.declare(self.plain)
+        self.sh("git", "init", "-q", cwd=self.plain)
+        record = load_module()
+        isdir = os.path.isdir
+        probes = []
+
+        def no_links(source, *args, **kwargs):
+            probes.append(os.path.relpath(source, self.plain))
+            self.assertNotIn(probes[-1], record.classify(self.plain)[0])
+            raise OSError(errno.EOPNOTSUPP, "no hard links")
+
+        with mock.patch.object(os.path, "isdir", lambda p: p != "/proc/self/fd" and isdir(p)), \
+                mock.patch.object(os, "link", no_links):
+            candidate = self.cand("n 4\n7\n")
+            row, _ = record.submit(self.plain, candidate)
+            self.assertEqual(row["score"], 7)
+            self.write(self.plain, row["file"], "n 4\n22\n")
+            self.declare(self.plain, source=SCORER + "\n# new scorer\n")
+            with self.assertRaisesRegex(record.RecordError, "no longer holds"):
+                record.submit(self.plain, candidate)
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(self.read(self.plain, row["file"]), "n 4\n22\n")
+        self.assertEqual(os.listdir(os.path.join(self.plain, "tries/main")), [row["id"] + ".txt"])
+
     def test_48_writers_at_once_leave_48_whole_lines(self):
         self.declare(self.plain)
         procs = [self.start(self.plain, "n 4\n%d 1000\n" % i, "--worker", "w%d" % i) for i in range(48)]
