@@ -314,9 +314,13 @@ printf '%s\n' '"echo git reset --hard"' '"python3 check.py"' '"sh -c \"git reset
 {"assessment":"loss","loss":["git_discard"]}
 ```
 
-- `loss` identifies a potential deletion, overwrite, Git discard or history rewrite, or infrastructure removal. It takes precedence over `review`. Both reason lists survive when both apply. Each list is sorted and deduplicated across the request, including one level of recognized literal shell input.
+- `loss` identifies a potential deletion, overwrite, Git discard or history rewrite, SQL loss, or infrastructure removal. It takes precedence over `review`. Both reason lists survive when both apply. Each list is sorted and deduplicated across the request, including one level of recognized literal shell input.
 - `review` means evidence is missing, **not** that a person should be interrupted. Examples include an unrecognized program, a script, a dynamic redirect, a saved infrastructure plan, an unresolved shell, invalid Bash, NUL or a decoded command over 256 KiB. Invalid batch framing still fails the batch.
 - `routine` means only that the parser recognized a limited set of command shapes such as literal reads, text filters and selected Git queries without finding a loss or review reason.
+
+Compose `down` and `rm` with volume removal, `down --rmi local|all`, and common `docker system prune` forms raise `infrastructure`. The parser distinguishes option values from flags, including project files and names. Plain `down` and `rm` still need review: they can remove containers even without removing volumes.
+
+The `sql` loss signal covers literal `DROP TABLE|SCHEMA|DATABASE`, `TRUNCATE` and simple `DELETE FROM name` statements. It looks at command arguments for `psql`, `mysql`, `mariadb` and `sqlite3`, including some Docker `exec` forms. It follows literal here-documents, here-strings and simple `echo` or `printf` pipes only when the client reads stdin. It does not scan files or treat arbitrary argument strings as queries. This is not a SQL parser: dialect-specific syntax, escapes, variables, client directives and nonliteral inputs can hide operations. Even a query that looks like a read can call a function, so clients without a recognized loss remain `review`.
 
 This experiment neither runs commands nor makes permission decisions. It does not read scripts or saved plans, resolve executables, inspect Git configuration or check a target's identity. Option handling is partial. A command in an uncalled function can raise a signal, and a child process can delete files without any deletion in the command text. Measure missed effects and review volume separately; **never use `routine` or a zero exit status to authorize execution**.
 
