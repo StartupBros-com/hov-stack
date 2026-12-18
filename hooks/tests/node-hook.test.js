@@ -357,14 +357,17 @@ test('auto-format gate drift: the launcher endings are the JS regex, the argv is
   assert.strictEqual((sh.match(/\[ -z "\$_hn_stdin" \] \|\| \{ printf '%s' "\$_hn_buf" \| /g) || []).length, 2);
 });
 
-test('auto-format gate: only post:edit:format is registered on PostToolUse Edit|Write|MultiEdit (the only post-phase hook there)', () => {
+test('auto-format gate: only post:edit:format and outside-read-deliver match PostToolUse Edit|Write|MultiEdit', () => {
   const settings = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'settings.json'), 'utf8'));
   const onEdit = [];
   for (const g of settings.hooks.PostToolUse) {
     const ms = !g.matcher ? ['*'] : g.matcher.split('|');
     if (ms.includes('*') || ms.includes('Edit') || ms.includes('Write') || ms.includes('MultiEdit')) for (const h of g.hooks) onEdit.push([g.matcher, h.command]);
   }
-  assert.deepStrictEqual(onEdit, [['Edit|Write|MultiEdit', '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/run-with-flags.js" "post:edit:format" "PostToolUse/auto-format.js" "standard,strict"']]);
+  assert.deepStrictEqual(onEdit, [
+    ['Edit|Write|MultiEdit', '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/run-with-flags.js" "post:edit:format" "PostToolUse/auto-format.js" "standard,strict"'],
+    ['*', '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/PostToolUse/outside-read-deliver.js"'],
+  ]);
 });
 
 test('auto-format gate: the predicate never skips a payload whose DECODED file_path matches the JS regex (randomised spellings)', () => {
