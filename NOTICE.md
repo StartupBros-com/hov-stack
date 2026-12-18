@@ -18,6 +18,10 @@ material listed here. Each item carries its own licence file.
   [`skills-patches/de-slopify/scripts/facts.LICENSE`](skills-patches/de-slopify/scripts/facts.LICENSE).
   The pin is in [`skills-patches/de-slopify/scripts/UPSTREAM.md`](skills-patches/de-slopify/scripts/UPSTREAM.md).
 
+- **Torn-line recovery** in `scripts/session-search.py` and `tools/hov-search/src/evidence.rs`,
+  adapted from [franken_agent_detection 0.4.1](https://github.com/Dicklesworthstone/franken_agent_detection/blob/0aa31157d399370a2fa19faa0341dc1725324880/src/connectors/jsonl.rs).
+  MIT, Copyright (c) 2026 Jeff Emanuel: [license](tools/hov-search/franken_agent_detection.LICENSE).
+
 ## What is not here
 
 The author's other overlays, including the de-slopify `SKILL.md`, replace or patch

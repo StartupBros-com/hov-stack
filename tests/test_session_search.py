@@ -1616,6 +1616,68 @@ class OffsetTests(Case):
 
 
 class RunTests(Case):
+    def test_torn_line_keeps_complete_messages_at_their_physical_line(self):
+        key = U1 + ".jsonl"
+        file = claude_file(key)
+        torn = b'{"text":"lost' + say("first").rstrip() + say("second", "assistant")
+        self.put("proj/" + key, say("before") + torn[:-1])
+        self.capture()
+        self.run_index()
+        self.assertEqual(self.ledger(), {file + ":1:0": "before"})
+        self.add("proj/" + key, b"\n" + say("after"))
+        self.capture()
+        self.assertEqual(self.run_index()["bad_lines"], 1)
+        self.assertEqual(
+            self.ledger(),
+            {
+                file + ":1:0": "before",
+                file + ":2:0": "first",
+                file + ":2:1": "second",
+                file + ":3:0": "after",
+            },
+        )
+        self.assertEqual(self.cursor(file)[2:], (3, 4, b""))
+        self.assertEqual(self.run_index()["docs"], 0)
+        code, out, err = self.cli("show", file + ":2", "--context", "0")
+        self.assertEqual(code, 0, err)
+        self.assertIn("> 2:1 assistant_text assistant", out)
+        self.assertNotIn("lost", out)
+        hit = {"agent": "claude", "preview": "second", "block": 1}
+        cut, trouble = S.block_excerpt(hit, torn, [], str, 100)
+        self.assertEqual(trouble, "")
+        self.assertEqual(cut["snippet"], "second")
+
+    def test_torn_records_must_be_readable_by_both_parsers(self):
+        key = U1 + ".jsonl"
+        invalid = say([{"type": "text", "text": 1}])
+        overflow = say("first").rstrip().replace(b"{", b'{"num":1e999,', 1)
+        self.put(
+            "proj/" + key,
+            b"torn" + invalid + b"torn" + overflow + say("second") + say("after"),
+        )
+        self.capture()
+        self.assertEqual(self.run_index()["bad_lines"], 2)
+        file = claude_file(key)
+        self.assertEqual(self.ledger(), {file + ":2:0": "second", file + ":3:0": "after"})
+        # Private request bodies are never parsed for conversation history.
+        self.assertFalse(S.line_records("claude", b'{"type":"api-request","body":"' + say("no")))
+
+    def test_recovery_rejects_nested_unknown_dirty_and_over_budget_records(self):
+        msg = say("not evidence").rstrip()
+        bad = [
+            b'{"body":   ' + msg,
+            b"[ " + msg,
+            b"[1, " + msg,
+            b"tear" + msg + b"junk",
+            b'tear{"type":"text","text":"x"}',
+            b'{"' * 64 + msg,
+            msg * 1025,
+        ]
+        self.put("proj/" + U1 + ".jsonl", b"\n".join(bad) + b"\n")
+        self.capture()
+        self.assertEqual(self.run_index()["bad_lines"], len(bad))
+        self.assertEqual(self.ledger(), {})
+
     def test_first_run_indexes_every_whole_line_once_with_its_line_number(self):
         key = U1 + ".jsonl"
         data = (

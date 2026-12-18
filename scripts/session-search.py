@@ -152,6 +152,7 @@ import importlib.util
 import io
 import json
 import logging
+import math
 import os
 import re
 import selectors
@@ -722,13 +723,15 @@ def runs_search(command: str) -> bool:
     quotes respected: grepping, editing, echoing or naming the script is not running it."""
     # Sound C-speed prefilter: posix shlex only strips quotes/backslashes when joining word parts,
     # so any command invoking a SEARCH_PROGRAMS binary must contain its stem after stripping "'\\.
-    if SEARCH_PROGRAMS == _DEFAULT_SEARCH_PROGRAMS and not _SEARCH_NEEDLE_RE.search(command):
-        if (
-            "'" not in command
-            and '"' not in command
-            and "\\" not in command
-        ) or not _SEARCH_NEEDLE_RE.search(command.translate(_QUOTE_ESC_TRANS)):
-            return False
+    if (
+        SEARCH_PROGRAMS == _DEFAULT_SEARCH_PROGRAMS
+        and not _SEARCH_NEEDLE_RE.search(command)
+        and (
+            ("'" not in command and '"' not in command and "\\" not in command)
+            or not _SEARCH_NEEDLE_RE.search(command.translate(_QUOTE_ESC_TRANS))
+        )
+    ):
+        return False
     for line in command.splitlines():
         lexer = shlex.shlex(line, posix=True, punctuation_chars=SHELL_OPERATORS)
         lexer.whitespace_split = True
@@ -960,7 +963,9 @@ def doc_links(agent: str, record: dict) -> list[tuple]:
                 out.append((kind, None, None, False))
         return out
     message = record.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(message, dict):
+        message = {}
+    content = message.get("content")
     if not isinstance(content, list) or (base in ("pi", "omp") and message.get("role") == "toolResult"):
         out = []
         for _role, kind, _text in parse(record):
@@ -990,23 +995,112 @@ def omp_title_of(record: dict) -> str | None:
     return None
 
 
-def card_line(accumulator, agent: str, line: bytes) -> None:
-    """Use the lexical readers for both committed lines and the EOF projection."""
+def recoverable(base: str, record: dict) -> bool:
+    """Require a provider envelope, not just a nested text or tool block."""
+    def strings(obj, *keys):
+        return all(isinstance(obj.get(key, ""), str) for key in keys)
+
+    kind = record.get("type")
+    if base == "codex":
+        payload = record.get("payload")
+        return (
+            kind == "response_item"
+            and isinstance(record.get("timestamp"), str)
+            and isinstance(payload, dict)
+            and isinstance(payload.get("type"), str)
+            and strings(payload, "name", "role", "call_id")
+        )
+    message = record.get("message")
+    if not isinstance(message, dict) or not strings(message, "toolCallId"):
+        return False
+    content = message.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict) or not strings(
+                block, "type", "text", "thinking", "name", "id", "tool_use_id"
+            ):
+                return False
+    elif not isinstance(content, str):
+        return False
+    role = message.get("role")
+    if base == "claude":
+        return kind in ("user", "assistant") and role == kind
+    return (
+        base in ("pi", "omp", "factory")
+        and kind == "message"
+        and isinstance(record.get("id"), str)
+        and bool(record["id"])
+        and role in ("user", "assistant", "toolResult")
+    )
+
+
+def line_records(base: str, line: bytes, counts=None) -> tuple[dict, ...] | list[dict]:
+    """One intact record, or the leftmost complete suffix after a tear.
+
+    Adapted from franken_agent_detection (see NOTICE.md). Keep the bounds and
+    envelope checks in sync with tools/hov-search/src/evidence.rs.
+    """
+    if base == "claude" and line.startswith(b'{"type":"api-request'):
+        return ()
     try:
         record = json.loads(line)
-    except ValueError:
-        return
+        return (record,) if isinstance(record, dict) else ()
+    except (ValueError, RecursionError):
+        if counts is not None:
+            counts["bad_lines"] += 1
+    if len(line) > EVIDENCE.LINE_CAP:
+        return ()
+    # serde_json rejects non-finite numbers even in unused fields. Accepting
+    # them here would shift every later block relative to the Rust reader.
+    def finite(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("non-finite JSON number")
+        return value
+
+    decoder = json.JSONDecoder(parse_float=finite, parse_constant=finite)
+    attempts, budget = 64, 16 << 20
+    for match in re.finditer(rb'\{(?=[ \t\r\n]*")', line):
+        start = match.start()
+        prev = start - 1
+        while prev >= 0 and line[prev] in b" \t\r\n":
+            prev -= 1
+        if prev >= 0 and line[prev] in b":[,":  # ambiguous nested value
+            continue
+        attempts -= 1
+        budget -= len(line) - start
+        if attempts < 0 or budget < 0:
+            break
+        try:
+            text = line[start:].decode("utf-8")
+            records: list[dict] = []
+            pos = 0
+            while pos < len(text):
+                record, pos = decoder.raw_decode(text, pos)
+                if not isinstance(record, dict) or not recoverable(base, record):
+                    break
+                if len(records) == 1024:
+                    return ()
+                records.append(record)
+                while pos < len(text) and text[pos] in " \t\r\n":
+                    pos += 1
+            else:
+                return records
+        except (ValueError, RecursionError):
+            continue
+    return ()
+
+
+def card_line(accumulator, agent: str, line: bytes) -> None:
+    """Use the lexical readers for both committed lines and the EOF projection."""
     base = base_agent(agent)
-    if not isinstance(record, dict) or (
-        base == "claude" and record.get("type") == "api-request"
-    ):
-        return
-    if base == "omp" and accumulator.first is None:
-        title = omp_title_of(record)
-        if title:
-            accumulator.add("user", "user_prompt", title, base)
-    for role, kind, text in PARSERS[base](record):
-        accumulator.add(role, kind, text, base)
+    for record in line_records(base, line):
+        if base == "omp" and accumulator.first is None:
+            title = omp_title_of(record)
+            if title:
+                accumulator.add("user", "user_prompt", title, base)
+        for role, kind, text in PARSERS[base](record):
+            accumulator.add(role, kind, text, base)
 
 def projected_card(accumulator, cursor):
     projected = CARDS.Accumulator.loads(accumulator.dumps())
@@ -1114,23 +1208,16 @@ def decode_from(archive, path: str, start: int, end: int) -> Iterator[bytes]:
     """
     if end <= start:
         return
-    if getattr(archive, "use_libzstd", None) and archive.use_libzstd():
-        try:
-            fh = open(path, "rb")
-        except OSError as error:
-            raise archive.StoreError(f"cannot open {path}: {error}") from error
-        try:
-            yield from archive.decode_stream_libzstd(
-                fh, path, start, end, f"zstd cannot decode {path} from byte {start}"
-            )
-        finally:
-            fh.close()
-        return
     with contextlib.ExitStack() as resources:
         try:
             fh = resources.enter_context(open(path, "rb"))
         except OSError as error:
             raise archive.StoreError(f"cannot open {path}: {error}") from error
+        if getattr(archive, "use_libzstd", None) and archive.use_libzstd():
+            yield from archive.decode_stream_libzstd(
+                fh, path, start, end, f"zstd cannot decode {path} from byte {start}"
+            )
+            return
         try:
             fh.seek(start)
             proc = subprocess.Popen(
@@ -1881,24 +1968,18 @@ class Indexer:
         self.n["indexed"] += 1
 
     def one_line(self, cursor: Cursor, line: bytes) -> None:
-        if base_agent(cursor.agent) == "claude" and line.startswith(
-            b'{"type":"api-request'
-        ):
-            return
         if not line.strip():
             return
-        try:
-            record = json.loads(line)
-        except ValueError:
-            self.n["bad_lines"] += 1
-            return
-        if not isinstance(record, dict):
-            return
+        base = base_agent(cursor.agent)
+        before = cursor.docs
+        for record in line_records(base, line, self.n):
+            self.index_record(cursor, base, record, cursor.docs - before)
+
+    def index_record(self, cursor: Cursor, base: str, record: dict, offset: int) -> None:
         ts = parse_ts(record.get("timestamp") or record.get("created_at")) or cursor.last_ts
         cursor.last_ts = ts or cursor.last_ts
         if ts and not cursor.first_ts:
             cursor.first_ts = ts
-        base = base_agent(cursor.agent)
         if cursor.cwd is None:
             cursor.cwd = workdir_of(record)
         if cursor.cwd is None and base == "antigravity":
@@ -1909,7 +1990,7 @@ class Indexer:
                 self.active_card.add("user", "user_prompt", title, base)
         if PARSERS[base] is _DEFAULT_PARSERS.get(base):
             parsed_items = parse_with_links(base, record)
-            for block_idx, (role, kind, text, call_id, answers, is_search) in enumerate(parsed_items):
+            for block_idx, (role, kind, text, call_id, answers, is_search) in enumerate(parsed_items, offset):
                 if kind == "tool_input" and is_search:
                     if call_id:
                         self.active_echo_calls.add(call_id)
@@ -1945,7 +2026,7 @@ class Indexer:
         if any(k in ("tool_input", "tool_output") for _r, k, _t in blocks):
             links = doc_links(cursor.agent, record)
             if len(links) == len(blocks):
-                for block_idx, (lkind, call_id, answers, is_search) in enumerate(links):
+                for block_idx, (lkind, call_id, answers, is_search) in enumerate(links, offset):
                     if lkind == "tool_input" and is_search:
                         if call_id:
                             self.active_echo_calls.add(call_id)
@@ -1957,7 +2038,7 @@ class Indexer:
                         and answers in self.active_echo_calls
                     ):
                         self.active_echo_blocks.append((cursor.lines, block_idx))
-        for block, (role, kind, text) in enumerate(blocks):
+        for block, (role, kind, text) in enumerate(blocks, offset):
             if self.active_card is not None:
                 self.active_card.add(role, kind, text, base)
             doc = {
@@ -3041,12 +3122,11 @@ def block_excerpt(
     if data is None:
         return None, "large"
     try:
-        record = json.loads(data)
-        blocks = (
-            list(PARSERS[base_agent(hit["agent"])](record))
-            if isinstance(record, dict)
-            else []
-        )
+        base = base_agent(hit["agent"])
+        records = line_records(base, data)
+        if not records:
+            return None, "unreadable"
+        blocks = [block for record in records for block in PARSERS[base](record)]
     except (ValueError, RecursionError):
         return None, "unreadable"
     preview = hit.get("preview") or ""
@@ -3121,12 +3201,12 @@ class OwnEcho:
                 self.counts["dropped" if echo else "kept"] += 1
                 self.seen[block] = echo
                 return echo
-        echo = self.read(hit, cursor)
+        result = self.read(hit, cursor)
         self.counts[
-            "dropped" if echo else "kept" if echo is False else "kept unread"
+            "dropped" if result else "kept" if result is False else "kept unread"
         ] += 1
-        self.seen[block] = bool(echo)
-        return bool(echo)
+        self.seen[block] = bool(result)
+        return bool(result)
 
     def close(self) -> None:
         if self.reader is not None:
@@ -3136,7 +3216,7 @@ class OwnEcho:
     def read(self, hit: dict, cursor) -> bool | None:
         """Whether the hit is an echo; None when its line could not be read and matched."""
         archive = self.archive
-        if archive.ZSTD is None or time.monotonic() >= self.stop:
+        if archive.ZSTD is None or self.stop is None or time.monotonic() >= self.stop:
             return None
         try:
             if self.reader is None:
@@ -3169,21 +3249,17 @@ class OwnEcho:
             )
         ) as found:
             for _job, number, data in found:
-                try:
-                    record = json.loads(data) if data is not None else None
-                except (ValueError, RecursionError):
-                    record = None
-                if not isinstance(record, dict):
-                    if number == line:
-                        return None
-                    continue
-                links = doc_links(hit["agent"], record)
+                base = base_agent(hit["agent"])
+                records = line_records(base, data) if data is not None else ()
+                links = [link for record in records for link in doc_links(base, record)]
+                for idx, (kind, call, _answers, search) in enumerate(links):
+                    if number == line and idx >= hit["block"]:
+                        break
+                    if kind == "tool_input" and call:
+                        searches[call] = search
                 if number < line:
-                    for kind, call, _answers, search in links:
-                        if kind == "tool_input" and call:
-                            searches[call] = search
                     continue
-                blocks = list(PARSERS[base_agent(hit["agent"])](record))
+                blocks = [block for record in records for block in PARSERS[base](record)]
                 preview = hit.get("preview") or ""
                 if (
                     hit["block"] >= len(blocks)
@@ -3850,36 +3926,28 @@ def show(
                     return 0 if saw_target else 1
                 if number < ts_lookback:
                     continue
-                if base_agent(agent) == "claude" and line.startswith(
-                    b'{"type":"api-request'
-                ):
-                    continue
-                try:
-                    record = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                last_ts = parse_ts(record.get("timestamp") or record.get("created_at")) or last_ts
-                if number < low:
-                    continue
-                for block, (role, kind, text) in enumerate(
-                    PARSERS[base_agent(agent)](record)
-                ):
-                    if not no_redact:
-                        text = redact(text)
-                    if number == target and block == required_block:
-                        saw_target = True
-                    mark = ">" if number == target else " "
-                    print(
-                        f"{mark} {number}:{block} {kind} {role} {iso(last_ts) or '-'}",
-                        file=out,
-                    )
-                    print(
-                        text if len(text) <= max_chars else text[:max_chars] + " [...]",
-                        file=out,
-                    )
-                    print(file=out)
+                base = base_agent(agent)
+                block = 0
+                for record in line_records(base, line):
+                    last_ts = parse_ts(record.get("timestamp") or record.get("created_at")) or last_ts
+                    if number < low:
+                        continue
+                    for role, kind, text in PARSERS[base](record):
+                        if not no_redact:
+                            text = redact(text)
+                        if number == target and block == required_block:
+                            saw_target = True
+                        mark = ">" if number == target else " "
+                        print(
+                            f"{mark} {number}:{block} {kind} {role} {iso(last_ts) or '-'}",
+                            file=out,
+                        )
+                        print(
+                            text if len(text) <= max_chars else text[:max_chars] + " [...]",
+                            file=out,
+                        )
+                        print(file=out)
+                        block += 1
     finally:
         reader.close()
     return 0 if saw_target else 1
@@ -3921,8 +3989,7 @@ def list_sessions(index: Index, args) -> int:
                 entry["docs"] += docs
                 if first_ts and (not entry["first_ts"] or first_ts < entry["first_ts"]):
                     entry["first_ts"] = first_ts
-                if last_ts > entry["last_ts"]:
-                    entry["last_ts"] = last_ts
+                entry["last_ts"] = max(entry["last_ts"], last_ts)
                 if not entry["workspace"] and cwd:
                     entry["workspace"] = cwd
                 entry["_files"].append(file)
