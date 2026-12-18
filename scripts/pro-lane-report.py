@@ -209,7 +209,8 @@ def review_outcomes(fresh):
         if isinstance(key, str) and re.search(r'-[1-9][0-9]*$', key):
             first.setdefault(key, row.get('outcome'))
         if row.get('outcome') != 'clean':
-            if row.get('reason') == 'refunded-unsubmitted' or row.get('stock_reply') is True:
+            if (row.get('reason') == 'refunded-unsubmitted' or row.get('stock_reply') is True
+                    or row.get('failure_notice') is True):
                 losses += 1
             continue
         delivered += 1

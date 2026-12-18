@@ -876,6 +876,29 @@ check 'confirmed stock failure starts the peer once' test "$(wc -l <"$FIX/peer.c
 stock_case false
 refused 'partial review with same exit and proof kind' 1 'no proven delivery' "${peer_args[@]}"
 check 'no peer on partial review' test ! -e "$FIX/peer.calls"
+notice_row() {
+  jq -cn --arg m "$MARKER" "{marker:\$m,reason:\"infra-error\",exit:6,outcome:\"failed\",body_bytes:0,failure_notice:true} | $1" >"$PRO_GATE_HOME/ledger.jsonl"
+}
+notice_row '.'
+refused 'bound failure notice is not a stock reply' 1 'confirmed Gemini failure notice' "${peer_args[@]}"
+check 'notice does not spend an advisory read' test ! -e "$FIX/peer.calls"
+notice_row '({marker:.marker,outcome:"in-progress"}), .'
+refused 'notice after an in-progress row' 1 'confirmed Gemini failure notice' "${peer_args[@]}"
+notice_row '({marker:.marker,outcome:"in-progress"}), ({marker:.marker,outcome:"throttle",exit:8}), .'
+refused 'a throttled harvest can later confirm a notice' 1 'confirmed Gemini failure notice' "${peer_args[@]}"
+notice_row '({marker:.marker,outcome:"in-progress",adapter_output_seen:true}), .'
+refused 'a prior partial capture contradicts a later failure notice' 1 'no proven delivery' "${peer_args[@]}"
+notice_row '.stock_reply=true'
+refused 'conflicting proofs cannot start a peer' 1 'no proven delivery' "${peer_args[@]}"
+check 'conflicting proof did not dispatch' test ! -e "$FIX/peer.calls"
+notice_row '., (del(.failure_notice) | .stock_reply=true)'
+refused 'two conflicting rows for one attempt' 1 'no proven delivery' "${peer_args[@]}"
+check 'multiple rows did not dispatch' test ! -e "$FIX/peer.calls"
+notice_row '.body_bytes=21'
+refused 'body contradicts an empty notice' 1 'no proven delivery' "${peer_args[@]}"
+notice_row '.'
+mutate_facts '.evidence.identity="relation:0000000000000000000000000000000000000000000000000000000000000002"'
+refused 'notice for other evidence does not count' 1 'no proven delivery' "${peer_args[@]}"
 refund_case; mutate_facts '.evidence.identity="relation:0000000000000000000000000000000000000000000000000000000000000002"'
 refused 'refund for other evidence' 1 'no proven delivery' "${peer_args[@]}"
 refund_case; mutate_facts '.governor.granted = false'

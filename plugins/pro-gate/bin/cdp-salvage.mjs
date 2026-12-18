@@ -1434,6 +1434,10 @@ const GEMINI_STOCK_FAILURE_REPLIES = new Set([
   'I seem to be encountering an error. Can I try something else for you?',
   "I'm having a hard time fulfilling your request. Can I help you with something else instead?",
 ]);
+const GEMINI_FAILURE_NOTICES = new Set([
+  "Can't reach Gemini.",
+  "Can't complete this request (1). Try again later.",
+]);
 const answerAfterHeader = (text) => {
   const newline = text.indexOf('\n');
   return newline < 0 ? '' : text.slice(newline + 1).trim();
@@ -1452,6 +1456,7 @@ function finishedNonReviewAnswer(text) {
   if (/\bverdict\b/i.test(answer)) return null;
   return {
     answer,
+    href: turn.href,
     sightings: turn.sightings,
     freshSightings: turn.freshSightings,
     failureNotice: turn.failureNotice === true,
@@ -1465,11 +1470,12 @@ function finishedWithoutReview(text) {
   if (!confirmed) return null;
   const folded = finished.answer.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ');
   if (finished.failureNotice) {
-    // Not a stock reply: whether this proof may start the fallback reviewer (#1559) is that
-    // design's call, so the run ends as an ordinary delivery failure.
+    // A new or localized notice can still end the wait. Only a known outage
+    // on the matching conversation gets the separate delivery classification.
     return {
       reason: `Gemini finished the turn without a review (failure notice: "${folded.slice(0, 200)}")`,
-      stockReply: false,
+      noticeUrl: finished.href,
+      confirmedOutage: GEMINI_FAILURE_NOTICES.has(folded),
     };
   }
   const stockReply = GEMINI_STOCK_FAILURE_REPLIES.has(folded);
@@ -1645,7 +1651,10 @@ const ourUrls = new Set();       // URLs proven to carry THIS run's marker (exem
 // just matched is exactly the one that dies mid-salvage when the box runs out of memory — the
 // failure this file exists for — so a snapshot read once at startup would leave the recovery
 // branch blind for the whole run and only help the NEXT invocation (gate P1).
-let knownUrl = recallUrl(marker);
+// onOurConversation can replace knownUrl before emission. Keep the original
+// binding so a second tab cannot establish delivery loss for the first.
+const priorConversation = recallUrl(marker);
+let knownUrl = priorConversation;
 const MAX_SEEDED_RENDERS = probe ? 1 : 8;
 let seededRenders = 0;
 // Liveness proven against SERVER-SIDE state, tracked separately from the open-tab scan below.
@@ -1739,7 +1748,7 @@ async function freshRenderText(url, port, outerDeadline, waitForDecisiveEvidence
         // A readable source can be a stale snapshot, so this one revalidation must not spend its
         // only scratch navigation on the prompt marker the page hydrates before the answer. Reuse
         // the shared classifier: marker-only text remains owned-incomplete through the deadline.
-        evidence = classifyEvidence(sample, null, throttleModal);
+        evidence = classifyEvidence(sample, url, null, throttleModal);
         if (['terminal', 'terminal-infrastructure', 'foreign', 'cross-bound', 'throttle'].includes(evidence.kind)) {
           return { text, reason: `${evidence.kind}-evidence`, evidence };
         }
@@ -1747,7 +1756,7 @@ async function freshRenderText(url, port, outerDeadline, waitForDecisiveEvidence
         // Throttle first: the modal sits OVER a marker-bearing page, so a marker test taken
         // first would report a limited account as an ordinary hydrated conversation.
         if (isThrottlePage(sample) || throttleModal) {
-          evidence = classifyEvidence(sample, null, throttleModal);
+          evidence = classifyEvidence(sample, url, null, throttleModal);
           return { text, reason: 'throttle', evidence }; // interstitial or modal — done
         }
         if (hasExactMarker(sample, marker)) {
@@ -2263,7 +2272,7 @@ function terminalInfrastructureAfterPrompt(text, structuredError = null) {
 
 let templateReview = null;
 let templateSource = null;   // #271: { tab, text, review } of the live tab behind templateReview
-function classifyEvidence(text, structuredError = null, throttleModal = null) {
+function classifyEvidence(text, url, structuredError = null, throttleModal = null) {
   if (!text || !text.trim()) return { kind: 'inconclusive', reason: 'empty-text' };
   // hashText (#208) is what an unowned trip fingerprints to recognize a repeat sighting of the
   // SAME stale tab: the modal's own short text when one is present (stable across re-renders),
@@ -2312,6 +2321,11 @@ function classifyEvidence(text, structuredError = null, throttleModal = null) {
   if (!review) {
     templateReview = null;
     const finishedWithout = finishedWithoutReview(text);
+    // Check before onOurConversation persists the URL: otherwise an interrupted
+    // recovery makes a retry's duplicate tab authoritative on the next run.
+    if (finishedWithout?.noticeUrl && (finishedWithout.noticeUrl !== url || (knownUrl && url !== knownUrl))) {
+      return { kind: 'inconclusive', reason: 'notice-conversation-mismatch' };
+    }
     if (finishedWithout) return { kind: 'terminal-infrastructure', ...finishedWithout };
     return { kind: 'owned-incomplete' };
   }
@@ -2408,6 +2422,9 @@ function emitEvidence(url, evidence, proof = null) {
   if (evidence.kind === 'terminal-infrastructure') {
     console.error('evidence-kind: terminal-infrastructure');
     if (evidence.stockReply) console.error('delivery-proof: stock-reply');
+    if (evidence.confirmedOutage && conversationUrlOk(url) && (!priorConversation || priorConversation === url)) {
+      console.error('delivery-proof: failure-notice');
+    }
     console.error(`terminal-infrastructure: ${evidence.reason}`);
     process.exit(10);
   }
@@ -2442,7 +2459,7 @@ async function revalidateReadableStaleSource(url) {
     return { kind: 'inconclusive', reason: rendered.reason };
   }
   noteServerEmptyTurn(rendered.text, noticeTurnsBefore);
-  return rendered.evidence ?? classifyEvidence(rendered.text);
+  return rendered.evidence ?? classifyEvidence(rendered.text, url);
 }
 
 function discardForeignUrl(url) {
@@ -2579,7 +2596,7 @@ while (Date.now() < deadline) {
       if (tab.url === knownUrl && FOREIGN_MARKER_RE.test(text)) memoStale = true;
       continue;
     }
-    const evidence = classifyEvidence(text, infrastructureError);
+    const evidence = classifyEvidence(text, tab.url, infrastructureError);
     // #271: the live tab whose text produced the current template bytes, for the deadline proof.
     templateSource = evidence.reason === 'template-verdict' ? { tab, text, review: templateReview } : null;
     if (evidence.kind === 'cross-bound') {
@@ -2707,7 +2724,7 @@ while (Date.now() < deadline) {
       }
       continue;
     }
-    const evidence = onOurConversation(tab.url, classifyEvidence(text));
+    const evidence = onOurConversation(tab.url, classifyEvidence(text, tab.url));
     if (evidence.kind === 'cross-bound') {
       rejectCrossBound(tab.url, evidence.foreignMarker, 're-rendered');
       continue;
@@ -2740,7 +2757,7 @@ while (Date.now() < deadline) {
     console.error(`no open tab carries "${marker}" — re-rendering the remembered conversation ${seedUrl} (${seededRenders}/${MAX_SEEDED_RENDERS})...`);
     const { text, evidence: renderEvidence } = await freshRenderText(seedUrl, port, deadline);
     if (text) {
-      const evidence = renderEvidence ?? classifyEvidence(text);
+      const evidence = renderEvidence ?? classifyEvidence(text, seedUrl);
       if (evidence.kind === 'throttle') tripThrottleEvidence(seedUrl, evidence, `remembered render ${seedUrl}`);
       if (evidence.kind === 'cross-bound') {
         // The memo itself is cross-bound. Evict it with claim-and-verify, but preserve a

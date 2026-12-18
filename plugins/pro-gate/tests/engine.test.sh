@@ -1901,6 +1901,9 @@ printf '%s\t%s\t%s\t0\t\n' "$PR_KEY_77" "$TDIR/o-h1.md" "$(date +%s)" > "$TDIR/h
 run_engine --pr 77 --repo "$TDIR" --diff "$TDIR/small.diff" --out "$TDIR/o-redirect.md" --timeout 5m
 check 'same-PR reservation blocks fresh spend' "$([ "$RC" -eq 9 ]; echo $?)" "rc=$RC $(tail -2 "$TDIR/stderr")"
 check 'same-PR redirect exposes original marker' "$(grep -qF "$MARKER" "$TDIR/stderr"; echo $?)" "$(cat "$TDIR/stderr")"
+check 'redirect without a submission cannot attest empty adapter output' \
+  "$(jq -se --arg m "$MARKER" 'last | .marker==$m and .exit==9 and .kind=="fresh" and (has("adapter_output_seen")|not)' "$TDIR/home/ledger.jsonl" >/dev/null; echo $?)" \
+  "$(tail -1 "$TDIR/home/ledger.jsonl")"
 check 'redirect status publishes RESERVED marker' "$(grep -qF "\"marker\":\"$MARKER\"" "$TDIR/o-redirect.md.status"; echo $?)" "$(cat "$TDIR/o-redirect.md.status" 2>/dev/null)"
 
 # Cross-repo isolation: the same PR NUMBER in a different checkout must not be redirected to
@@ -4000,11 +4003,14 @@ printf 'attempt\n' >> "${PG_TEST_ATTEMPTS_FILE:?}"
 reply='I encountered an error doing what you asked. Could you try again?'
 user="Review the attached change.
 (run marker: ${BASH_REMATCH[1]} — internal correlation id; echo it on the VERDICT line)"
+notice=''
+if [ -n "${PG_TEST_NOTICE:-}" ]; then reply=''; notice="Can't reach Gemini."; fi
 printf '%s\n\n%s\n' "$user" "$reply" > "${PG_TEST_TAB_FILE:?}"
-jq -n --arg u "$user" --arg r "$reply" \
-  '{domScratch:true,dom:{generating:false,href:"https://gemini.google.com/app/mockconversation",turns:[{role:"user",text:$u,actions:true},{role:"assistant",text:$r,actions:true}]}}' \
+jq -n --arg u "$user" --arg r "$reply" --arg n "$notice" \
+  '{domScratch:true,dom:{generating:false,href:"https://gemini.google.com/app/mockconversation",turns:[{role:"user",text:$u,actions:true},{role:"assistant",text:$r,notice:$n,actions:true}]}}' \
   > "${PG_TEST_STATE_FILE:?}"
-[ -z "$out" ] || printf '%s\n' "$reply" > "$out"
+if [ "${PG_TEST_NOTICE:-}" = partial ]; then reply='[P1] dropped order'; fi
+[ -z "$out" ] || [ -z "$reply" ] || printf '%s\n' "$reply" > "$out"
 exit 0
 FAKE_GEMINI_STOCK
 chmod +x "$TDIR/bin/oracle-gemini-stock"
@@ -4013,7 +4019,8 @@ GS_HOME="$TDIR/home-gemstock"; GS_RKEY='acme-gemstock.git-97'; GS_ATTEMPTS="$TDI
 mkdir -p "$GS_HOME"; : > "$GS_ATTEMPTS"; printf '{}\n' > "$GS_STATE"
 printf 'waiting for fake submission\n' > "$TDIR/tab.txt"
 start_mock "$TDIR/tab.txt" "$GS_STATE"
-env PRO_GATE_HOME="$GS_HOME" ORACLE_HOME_DIR="$TDIR/oracle-gemstock" ORACLE_BROWSER_PORT="$PORT" \
+run_provider_error() {
+  env PG_TEST_NOTICE="$1" PRO_GATE_HOME="$GS_HOME" ORACLE_HOME_DIR="$TDIR/oracle-gemstock-$1" ORACLE_BROWSER_PORT="$PORT" \
   PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 PRO_GATE_RECONCILE_INTERVAL=3600 \
   PRO_GATE_MAX_RETRIES=1 PRO_GATE_RETRY_BACKOFF=0 PRO_GATE_REATTACH_TIMEOUT=1 PRO_GATE_TIMEOUT_GRACE=1 \
   PRO_GATE_TEST_MODE=ci-fixture PRO_GATE_TEST_PRE_RETRY_PROBE_SECS=10 PRO_GATE_SALVAGE_SECS=10 \
@@ -4021,7 +4028,9 @@ env PRO_GATE_HOME="$GS_HOME" ORACLE_HOME_DIR="$TDIR/oracle-gemstock" ORACLE_BROW
   PG_TEST_TAB_FILE="$TDIR/tab.txt" PG_TEST_STATE_FILE="$GS_STATE" \
   NODE_OPTIONS= bash "$ENGINE" --pr 97 --repo "$GS_REPO" --diff "$TDIR/small.diff" \
   --out "$GS_HOME/o.md" --timeout 30s >"$TDIR/stdout" 2>"$TDIR/stderr"
-GS_RC=$?
+  GS_RC=$?
+}
+run_provider_error ''
 GS_MARKER="$(jq -r .marker "$GS_HOME/o.md.status" 2>/dev/null)"
 GS_KEPT="$(find "$GS_HOME" -maxdepth 1 -name 'o.md.rejected.*' -print -quit)"
 check '#1488 fresh run: the stock line ends the run (exit 6) after one send, no duplicate' \
@@ -4041,6 +4050,18 @@ GS_ROW="$(grep -F "\"out\":\"$GS_HOME/o.md\"" "$GS_HOME/ledger.jsonl" 2>/dev/nul
 check '#1488 fresh run: ledger says infra-error and carries none of the reply' \
   "$(jq -e '.reason=="infra-error" and .stock_reply==true' <<<"$GS_ROW" >/dev/null 2>&1 && ! grep -qF 'encountered an error' "$GS_HOME/ledger.jsonl"; echo $?)" \
   "row=$GS_ROW"
+for variant in empty partial; do
+  GS_HOME="$TDIR/home-notice-$variant"; mkdir -p "$GS_HOME"
+  : > "$GS_ATTEMPTS"; printf '{}\n' > "$GS_STATE"
+  printf 'waiting for fake submission\n' > "$TDIR/tab.txt"
+  run_provider_error "$variant"
+  check "fresh notice ($variant): one send and no accepted review" \
+    "$([ "$GS_RC" -eq 6 ] && [ "$(wc -l < "$GS_ATTEMPTS")" -eq 1 ] && [ ! -s "$GS_HOME/o.md" ]; echo $?)" \
+    "rc=$GS_RC $(tail -6 "$TDIR/stderr")"
+  check "fresh notice ($variant): prior adapter output excludes empty-delivery proof" \
+    "$(jq -se --arg v "$variant" 'length==1 and (.[0] | .reason=="infra-error" and .stock_reply==null and
+       (if $v=="empty" then .failure_notice==true else .failure_notice==null end))' "$GS_HOME/ledger.jsonl" >/dev/null; echo $?)"
+done
 start_mock "$TDIR/tab.txt"
 
 echo '# #230: a send that produced no ChatGPT conversation releases recovery, charge retained'

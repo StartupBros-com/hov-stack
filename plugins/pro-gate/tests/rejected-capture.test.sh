@@ -358,6 +358,24 @@ decide t1488
 check '#1488: the next decision grants a fresh review, never a merge or a recovery loop' "$([ "$DECISION_RC" = 0 ] && jq -e '.action == "run-granted-review" and .reason == "round-granted-for-changed-input"' "$TDIR/t1488.decision.json" >/dev/null; echo $?)" \
   "$(jq -c '{action,reason}' "$TDIR/t1488.decision.json" 2>/dev/null)"
 
+harvest_notice() {
+  DOM_SCRATCH=true page false "$CONVERSATION" "$(completed_page '' | jq --arg n "Can't reach Gemini." '.[1].notice=$n')"
+  RENDER_SAMPLE_MS=100 harvest notice
+}
+attempt "$TDIR/home-notice" 34
+jq -cn --arg m "$MARKER" '{marker:$m,kind:"fresh",outcome:"in-progress",exit:9,body_bytes:0,adapter_output_seen:false}' > "$HOME_DIR.ledger.jsonl"
+harvest_notice
+check 'harvest separates confirmed failure notices from stock replies without logging text' \
+  "$([ "$HARVEST_RC" = 6 ] && terminal_ok notice && jq -se --arg m "$MARKER" 'any(.[]; .marker==$m and .reason=="infra-error" and .body_bytes==0 and .failure_notice==true and .stock_reply==null)' "$HOME_DIR.ledger.jsonl" >/dev/null && ! grep -qF 'reach Gemini' "$HOME_DIR.ledger.jsonl"; echo $?)"
+
+for prior in true null; do
+  attempt "$TDIR/home-notice-$prior" 35
+  jq -cn --arg m "$MARKER" --argjson seen "$prior" '{marker:$m,kind:"fresh",outcome:"in-progress",exit:9,body_bytes:0,adapter_output_seen:$seen}' > "$HOME_DIR.ledger.jsonl"
+  harvest_notice
+  check "harvest with partial or unknown adapter output ($prior) cannot attest empty delivery" \
+    "$([ "$HARVEST_RC" = 6 ] && terminal_ok notice && jq -se 'last | .reason=="infra-error" and .failure_notice==null and .stock_reply==null' "$HOME_DIR.ledger.jsonl" >/dev/null; echo $?)"
+done
+
 attempt "$TDIR/home-1488-prose" 31
 DOM_SCRATCH=true page false "$CONVERSATION" "$(completed_page 'The change looks reasonable to me overall.')"
 RENDER_SAMPLE_MS=100 harvest t1488-prose

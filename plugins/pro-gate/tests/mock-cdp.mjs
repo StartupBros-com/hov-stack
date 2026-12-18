@@ -201,6 +201,7 @@ function fakeDocument(spec) {
       new FakeElement('message-content', {}, '', [
         new FakeElement('div', { class: 'markdown markdown-main-panel' }, turn.text ?? ''),
       ]),
+      ...(turn.notice ? [new FakeElement('response-failure-notice', {}, turn.notice)] : []),
       ...(turn.actions ? [new FakeElement('div', { class: 'response-footer complete' }, '', [button('Copy')])] : []),
       ...(turn.busy ? [new FakeElement('div', { 'aria-busy': 'true' }, 'Thinking')] : []),
     ])));
