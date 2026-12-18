@@ -3267,12 +3267,14 @@ def _normalize_omp_model(provider: object, model: object) -> tuple[str | None, s
     return None, mod, mod
 
 
-def _omp_transcripts():
-    """Session files live at the root or one project directory below it."""
+def _omp_transcripts(unreadable: set[str]):
+    """Don't treat a previously unreadable project's files as new if access changes."""
     root = str(omp_sessions_dir())
     dirs = [root]
     while dirs:
         directory = dirs.pop()
+        if directory in unreadable:
+            continue
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
@@ -3283,38 +3285,26 @@ def _omp_transcripts():
                             yield entry.path, entry.stat(follow_symlinks=False)
         except FileNotFoundError:
             continue
+        except OSError:
+            unreadable.add(directory)
 
 
-def _snapshot_omp_transcripts() -> dict[str, os.stat_result] | None:
-    # An older file can become the newest, including a file matched only by header.
-    try:
-        return dict(_omp_transcripts())
-    except OSError:
-        return None  # A partial baseline cannot distinguish old replies from new ones.
+def _omp_session_paths(sid: str, files):
+    import heapq
 
-
-def _find_omp_session_jsonl(session_id: str, before: dict[str, os.stat_result]) -> str | None:
-    """Locate the most recent transcript created or extended during this launch."""
-    sid = str(session_id or "").strip()
     if not sid:
-        return None
-    name_matches: list[tuple[int, str]] = []
-    other_files: list[tuple[int, str]] = []
-    suffix = f"_{sid}.jsonl"
-    exact = f"{sid}.jsonl"
-    for path, st in _omp_transcripts():
-        if path in before and st.st_size <= before[path].st_size:
-            continue
+        return
+    named: list[tuple[int, str]] = []
+    others: list[tuple[int, str]] = []
+    for path, st in files:
         name = os.path.basename(path)
-        matches = name_matches if name.endswith(suffix) or name == exact else other_files
+        matches = named if name.endswith(f"_{sid}.jsonl") or name == f"{sid}.jsonl" else others
         matches.append((st.st_mtime_ns, path))
+    for _, path in sorted(named, reverse=True):
+        yield path
 
-    if name_matches:
-        return max(name_matches)[1]
-
-    # Fallback: scan newest files' header lines for {"type":"session","id":sid}.
-    other_files.sort(key=lambda item: item[0], reverse=True)
-    for _mtime, path in other_files[:200]:
+    # Older OMP layouts identify the session only in the header.
+    for _, path in heapq.nlargest(200, others, key=lambda pair: pair[0]):
         try:
             with open(path, encoding="utf-8", errors="replace") as fh:
                 for _ in range(4):
@@ -3326,25 +3316,52 @@ def _find_omp_session_jsonl(session_id: str, before: dict[str, os.stat_result]) 
                     except ValueError:
                         continue
                     if isinstance(rec, dict) and rec.get("type") == "session" and rec.get("id") == sid:
-                        return path
+                        yield path
+                        break
         except OSError:
             continue
-    return None
 
 
-def _omp_launch_offset(path: str, st: os.stat_result, before: dict[str, os.stat_result]) -> int | None:
-    previous = before.get(path)
-    if previous is not None:
-        # Atomic repair can replay earlier messages at new offsets.
-        return previous.st_size if os.path.samestat(previous, st) else None
-    if any(os.path.samestat(old, st) for old in before.values()):
-        return None  # A renamed transcript is not a new session.
-    return 0
+def _omp_boundary(fh, size: int) -> bytes:
+    # A repair in place can move earlier replies past the old EOF without changing the inode.
+    start = max(0, size - 256)
+    fh.seek(start)
+    return fh.read(size - start)
 
 
-def read_omp_session_models(
-    session_id: str, requested_model: str | None, before: dict[str, os.stat_result] | None,
-) -> dict:
+class _OmpLaunch:
+    def __init__(self, sid: str, resume: bool):
+        self.sid = sid.strip()
+        self.unreadable: set[str] = set()
+        self.before: dict[str, os.stat_result] = {}
+        self.boundaries: dict[str, bytes] = {}
+        if resume:
+            self.before = dict(_omp_transcripts(self.unreadable))
+            for path in _omp_session_paths(self.sid, self.before.items()):
+                with contextlib.suppress(OSError), open(path, "rb") as fh:
+                    self.boundaries[path] = _omp_boundary(fh, self.before[path].st_size)
+
+    def changed(self):
+        for path, st in _omp_transcripts(self.unreadable):
+            old = self.before.get(path)
+            if old is None or (os.path.samestat(old, st) and st.st_size > old.st_size):
+                yield path, st
+
+    def lines(self):
+        for path in _omp_session_paths(self.sid, self.changed()):
+            with open(path, "rb") as fh:
+                st = os.fstat(fh.fileno())
+                old = self.before.get(path)
+                if old is not None:
+                    if not os.path.samestat(old, st) or _omp_boundary(fh, old.st_size) != self.boundaries.get(path):
+                        continue
+                elif any(os.path.samestat(prev, st) for prev in self.before.values()):
+                    continue  # Renamed history is not a new transcript.
+                yield from fh
+                return
+
+
+def read_omp_session_models(launch: _OmpLaunch, requested_model: str | None) -> dict:
     """Read actual provider/model evidence written during this launch.
 
     Never substitutes `requested_model` when no assistant turn is observed.
@@ -3359,48 +3376,37 @@ def read_omp_session_models(
         "fallback_used": None,
         "model_evidence_source": "none",
     }
-    if before is None:
-        return empty
-
     observed: list[str] = []
     last_any: tuple[str | None, str | None, str] | None = None
     last_ok: tuple[str | None, str | None, str] | None = None
     saw_fallback_flag = False
     try:
-        path = _find_omp_session_jsonl(session_id, before)
-        if path is None:
-            return empty
-        with open(path, "rb") as fh:
-            offset = _omp_launch_offset(path, os.fstat(fh.fileno()), before)
-            if offset is None:
-                return empty
-            fh.seek(offset)
-            for raw in fh:
-                line = raw.decode("utf-8", errors="replace").strip()
-                if not line:
+        for raw in launch.lines():
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rtype = rec.get("type")
+            if rtype == "model_change":
+                if rec.get("resolvedModelIsFallback") is True:
+                    saw_fallback_flag = True
+            elif rtype == "message":
+                msg = rec.get("message")
+                if not isinstance(msg, dict) or msg.get("role") != "assistant":
                     continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
+                prov, mod, full = _normalize_omp_model(msg.get("provider"), msg.get("model"))
+                if full is None:
                     continue
-                if not isinstance(rec, dict):
-                    continue
-                rtype = rec.get("type")
-                if rtype == "model_change":
-                    if rec.get("resolvedModelIsFallback") is True:
-                        saw_fallback_flag = True
-                elif rtype == "message":
-                    msg = rec.get("message")
-                    if not isinstance(msg, dict) or msg.get("role") != "assistant":
-                        continue
-                    prov, mod, full = _normalize_omp_model(msg.get("provider"), msg.get("model"))
-                    if full is None:
-                        continue
-                    if full not in observed:
-                        observed.append(full)
-                    last_any = (prov, mod, full)
-                    if msg.get("stopReason") != "error":
-                        last_ok = (prov, mod, full)
+                if full not in observed:
+                    observed.append(full)
+                last_any = (prov, mod, full)
+                if msg.get("stopReason") != "error":
+                    last_ok = (prov, mod, full)
     except OSError:
         return empty
 
@@ -5569,7 +5575,8 @@ def cmd_launch(a: argparse.Namespace) -> int:
             rc = 0
             vpath = omp_stop_verdict_path(sid)
             # Both attempts belong to this launch. Only explicit IDs can resume a session.
-            before = _snapshot_omp_transcripts() if a.json and a.session_id else {}
+            if a.json:
+                launch = _OmpLaunch(sid, resume=bool(a.session_id))
 
             for attempt in range(2):
                 if attempt > 0:
@@ -5626,7 +5633,7 @@ def cmd_launch(a: argparse.Namespace) -> int:
                 break
             assert outcome is not None
             if a.json:
-                evidence = read_omp_session_models(sid, a.model, before)
+                evidence = read_omp_session_models(launch, a.model)
                 print(json.dumps({
                     "outcome": outcome,
                     "harness": "omp",
