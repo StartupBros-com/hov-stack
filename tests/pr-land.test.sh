@@ -49,7 +49,7 @@ case "$*" in
   "repo set-default --view") printf '%s' "${STUB_GH_DEFAULT:-}" ;;
   "repo view https://github.com/$R.git --json nameWithOwner") printf '{"nameWithOwner":"%s"}\n' "$R" >"$FIX/repo.json"; serve "$FIX/repo.json" ;;
   "pr list --repo $R --head pr-land --state all --json number,state") serve "$FIX/list.json" ;;
-  "pr view $P --repo $R --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit")
+  "pr view $P --repo $R --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,isCrossRepository")
     jq --arg h "$(head_now)" '.headRefOid = $h' "$FIX/pr.json" >"$FIX/pr.now.json"; serve "$FIX/pr.now.json" ;;
   "api --paginate repos/$R/pulls/$P/files?per_page=100") serve "$FIX/files.json" ;;
   "api --paginate repos/$R/pulls/$P/commits?per_page=100") serve "$FIX/commits.json" ;;
@@ -139,6 +139,8 @@ case "$*" in
   "rev-parse HEAD") if [ -f "$FIX/git-tip" ]; then cat "$FIX/git-tip"; else echo "${STUB_GIT_TIP:-$H}"; fi ;;
   "rev-parse --show-toplevel") echo "$FIX/checkout" ;;
   "fetch -q origin refs/pull/7/head") exit "${STUB_GIT_FETCH_RC:-0}" ;;
+  # STUB_GIT_OBJ_RC: the fetch succeeded but did not bring the head (a trailing refs/pull/N/head).
+  "cat-file -e "[0-9a-f]*"^{commit}") exit "${STUB_GIT_OBJ_RC:-0}" ;;
   "merge -q --ff-only --no-autostash "[0-9a-f]*)
     [ "${STUB_GIT_FF_RC:-0}" = 0 ] || exit "$STUB_GIT_FF_RC"
     all="$*"; [ "${STUB_GIT_FF_STUCK:-0}" = 1 ] || echo "${all##* }" >"$FIX/git-tip" ;;
@@ -187,14 +189,14 @@ reset_case() {
   cp "$ROOT/scripts/pr-land-review-substitutions.json" "$TMP/pr-land-review-substitutions.json"
   rm -rf "$FIX"; mkdir -p "$FIX"; : >"$GH_LOG"; : >"$GIT_LOG"; : >"$WT_LOG"
   unset STUB_RULES STUB_CLASSIC STUB_HEAD_MOVED STUB_MERGE_RC STUB_MERGE_LANDED STUB_MERGE_STATE STUB_QUEUE_READS STUB_QUEUE_THEN
-  unset STUB_GIT_BRANCH STUB_GIT_TIP STUB_GIT_FF_RC STUB_GIT_FF_STUCK STUB_GIT_FETCH_RC STUB_WTDONE_RC STUB_CLOSES_FAIL CLAUDE_LOOP_GUARD STUB_THAW_AFTER
+  unset STUB_GIT_BRANCH STUB_GIT_TIP STUB_GIT_FF_RC STUB_GIT_FF_STUCK STUB_GIT_FETCH_RC STUB_GIT_OBJ_RC STUB_WTDONE_RC STUB_CLOSES_FAIL CLAUDE_LOOP_GUARD STUB_THAW_AFTER
   export PR_LAND_POLL_SECONDS=0 PR_LAND_WT_DONE="$TMP/bin/wt-done" PRO_GATE_ROUNDS_DIR="$FIX/rounds"
   # Merge freezes live under the case's own folder, never the operator's, and this run is one session.
   export MERGE_FREEZE_DIR="$FIX/freeze" CLAUDE_CODE_SESSION_ID=pr-land-test-self
   mkdir -p "$FIX/rounds"
   echo "$H" >"$FIX/head"
   jq -n '{state: "OPEN", isDraft: false, baseRefName: "main", headRefName: "pr-land", headRefOid: "x",
-    mergeStateStatus: "CLEAN", mergeCommit: null}' >"$FIX/pr.json"
+    mergeStateStatus: "CLEAN", mergeCommit: null, isCrossRepository: false}' >"$FIX/pr.json"
   echo '[{"filename":"scripts/pr-land.sh"},{"filename":"tests/pr-land.test.sh"}]' >"$FIX/files.json"
   jq -n '[{type: "deletion"}, {type: "required_status_checks", parameters: {strict_required_status_checks_policy: false,
     required_status_checks: [{context: "Trusted syntax and policy"}, {context: "Pinned sources"}]}}]' >"$FIX/rules.json"
@@ -366,33 +368,66 @@ refused 'retained review: unavailable blocker count is not zero' 1 'does not aut
 # the new head, so the PR's own worktree is fast-forwarded to it first. Each case: the retained
 # review passes at H, the update moves the PR to H2, and the runtime holds a decision for H2
 # from the real reducer unless the case says otherwise.
+decision_for_h2() {
+  jq --arg h "$H2" '.target.head_oid = $h' "$FIX/facts.json" >"$FIX/facts.h2.json"
+  ( . "$PRO_GATE_HOME/lib.sh"; pg_review_decision_reduce "$(cat "$FIX/facts.h2.json")" ) >"$PG_TEST_DECISION.$H2"
+}
 behind_durable_case() {
   durable_case
   export STUB_GIT_BRANCH=pr-land
   jq '.[1].parameters.strict_required_status_checks_policy = true' "$FIX/rules.json" >"$FIX/r.json" && mv "$FIX/r.json" "$FIX/rules.json"
   jq '.mergeStateStatus = "BEHIND"' "$FIX/pr.json" >"$FIX/p.json" && mv "$FIX/p.json" "$FIX/pr.json"
-  jq --arg h "$H2" '.target.head_oid = $h' "$FIX/facts.json" >"$FIX/facts.h2.json"
-  ( . "$PRO_GATE_HOME/lib.sh"; pg_review_decision_reduce "$(cat "$FIX/facts.h2.json")" ) >"$PG_TEST_DECISION.$H2"
+  decision_for_h2
 }
 ff_calls() { grep -c -F -- 'merge -q --ff-only' "$GIT_LOG" || true; }
+ff_to() { grep -q -x -F "merge -q --ff-only --no-autostash $1" "$GIT_LOG"; }
 behind_durable_case
 run 7 --repo "$R" --pro --no-closeout
 landed 'retained review after its own branch update' "$H2"
-check 'own update: fast-forwarded the worktree to the new head' grep -q -x -F "merge -q --ff-only --no-autostash $H2" "$GIT_LOG"
+check 'own update: fast-forwarded the worktree to the new head' ff_to "$H2"
 check 'own update: one fast-forward' test "$(ff_calls)" = 1
 check 'own update: proof prepared for the new head' grep -q -F -- "--candidate-head $H2" "$FIX/pro.calls"
 check 'own update: never merged the old head' test "$(merges_at "$H")" = 0
+# The same, with closeout: the tip is already the merged head, so no second fast-forward.
+behind_durable_case
+run 7 --repo "$R" --pro
+landed 'own update, then closeout' "$H2"
+check 'own update, then closeout: one fast-forward in all' test "$(ff_calls)" = 1
+check 'own update, then closeout: wt-done ran' test "$(cat "$WT_LOG")" = 'DRY_RUN=0'
+# GitHub says BEHIND only at the merge: the in-loop update moves the head, and the retained
+# check fast-forwards again before the second merge attempt.
+durable_case; export STUB_GIT_BRANCH=pr-land; touch "$FIX/behind"; decision_for_h2
+run 7 --repo "$R" --pro --no-closeout
+check 'behind at merge, retained: exit 0' test "$RC" -eq 0
+check 'behind at merge, retained: merged the new head' test "$(merges_at "$H2")" = 1
+check 'behind at merge, retained: fast-forwarded to it' ff_to "$H2"
 behind_durable_case; rm -f "$PG_TEST_DECISION.$H2"
 refused 'own update: a decision for the old head only' 1 'does not authorize' 7 --repo "$R" --pro --no-closeout
 behind_durable_case; export STUB_GIT_FF_RC=1
 refused 'own update: worktree cannot fast-forward' 1 'cannot fast-forward' 7 --repo "$R" --pro --no-closeout
 behind_durable_case; export STUB_GIT_FF_STUCK=1
 refused 'own update: fast-forward left the tip behind' 1 'must run from PR' 7 --repo "$R" --pro --no-closeout
+check 'tip left behind: the fast-forward named the new head' ff_to "$H2"
 behind_durable_case; export STUB_GIT_FETCH_RC=1
-refused 'own update: fetch failed' 2 'fetching PR #7' 7 --repo "$R" --pro --no-closeout
+refused 'own update: fetch failed' 2 'could not fetch PR #7' 7 --repo "$R" --pro --no-closeout
+behind_durable_case; export STUB_GIT_OBJ_RC=1
+refused 'own update: the fetch did not bring the head' 2 'could not fetch PR #7' 7 --repo "$R" --pro --no-closeout
+check 'head not fetched: never fast-forwarded' test "$(ff_calls)" = 0
 behind_durable_case; export STUB_GIT_BRANCH=main
 refused 'own update: not the PR worktree' 1 'must run from PR' 7 --repo "$R" --pro --no-closeout
 check 'not the PR worktree: never fast-forwarded' test "$(ff_calls)" = 0
+# A fork's head branch named like the local one: not this worktree's branch.
+behind_durable_case
+jq '.isCrossRepository = true' "$FIX/pr.json" >"$FIX/p.json" && mv "$FIX/p.json" "$FIX/pr.json"
+refused 'own update: a fork PR' 1 'must run from PR' 7 --repo "$R" --pro --no-closeout
+check 'fork PR: never fast-forwarded' test "$(ff_calls)" = 0
+behind_durable_case; jq 'del(.isCrossRepository)' "$FIX/pr.json" >"$FIX/p.json" && mv "$FIX/p.json" "$FIX/pr.json"
+refused 'own update: fork field missing counts as a fork' 1 'must run from PR' 7 --repo "$R" --pro --no-closeout
+# --pro-fixed's note belongs to a missing record only, never to one without a head.
+durable_case; mutate_facts '.prior_review.verdict = "FIX-FIRST" | .open_blocking = 1'
+printf '1795000000\t0\t0\n' >"$FIX/rounds/StartupBros-com-hov-stack-7.last"
+refused 'record without a head, --pro-fixed' 1 'does not authorize' 7 --repo "$R" --pro-fixed --pro
+check 'record without a head: no missing-record note' bash -c '[[ "$1" != *"no Pro rounds record"* ]]' _ "$OUT"
 
 # --- Landing cases.
 reset_case; run 7 --repo "$R"
@@ -450,6 +485,13 @@ reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2 STUB_GIT_FF_RC=1; ru
 check 'tip cannot fast-forward: exit 4' test "$RC" -eq 4
 check 'tip cannot fast-forward: still says merged' has "$OUT" "merged $M"
 check 'tip cannot fast-forward: wt-done not run' test ! -s "$WT_LOG"
+
+# A tip past the merged head: the fast-forward says "already up to date" and exits 0.
+reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2 STUB_GIT_FF_STUCK=1; run 7 --repo "$R"
+check 'tip past the head: exit 4' test "$RC" -eq 4
+check 'tip past the head: still says merged' has "$OUT" "merged $M"
+check 'tip past the head: says why' has "$ERR" 'is past PR #7'"'"'s merged head'
+check 'tip past the head: wt-done not run' test ! -s "$WT_LOG"
 
 reset_case; export STUB_GIT_BRANCH=pr-land STUB_WTDONE_RC=3; run 7 --repo "$R"
 check 'wt-done fails: exit 4' test "$RC" -eq 4

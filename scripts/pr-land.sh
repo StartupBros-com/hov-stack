@@ -129,26 +129,32 @@ if [ -z "$PR" ]; then
 fi
 
 # 1. The PR itself.
-gh pr view "$PR" --repo "$REPO" --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit \
+gh pr view "$PR" --repo "$REPO" --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,isCrossRepository \
   >"$S/pr.json" || retry "PR #$PR read failed"
 STATE=$(jq -r .state "$S/pr.json") BASE=$(jq -r .baseRefName "$S/pr.json")
 HEAD_BRANCH=$(jq -r .headRefName "$S/pr.json") HEAD=$(jq -r .headRefOid "$S/pr.json")
+# Anything but a plain false (a fork's head, or a field gh did not return) counts as a fork.
+CROSS_REPO=$(jq -r 'if .isCrossRepository == false then "false" else "true" end' "$S/pr.json")
 MERGED="" NOTE="" UPDATES=0
 
-# PR #N's own worktree: its head branch checked out, origin at $REPO. pr-land moves a local tip
-# only there, never in another checkout (from main, a fast-forward would move main to the PR).
+# PR #N's own worktree: its head branch checked out, origin at $REPO, and the head branch in
+# $REPO itself. pr-land moves a local tip only there, never in another checkout: from main, a
+# fast-forward would move main to the PR, and a fork's head branch is often named main too.
 in_pr_worktree() {
   local cur origin
+  [ "$CROSS_REPO" = false ] || return 1
   cur=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
   origin=$(git remote get-url origin 2>/dev/null || true)
   [ "$cur" = "$HEAD_BRANCH" ] && [[ "$origin" == *"$REPO" || "$origin" == *"$REPO.git" ]]
 }
 # Fast-forward the local tip to $HEAD, the head GitHub reports: the branch moves on GitHub when
 # pr-land updates it from the base (#1552) or a base merge is pushed from elsewhere. Exit 2: the
-# fetch failed; 1: no fast-forward (local commits not on the PR, or local changes in its way);
-# 3: the tip is still not $HEAD ("already up to date" on a tip ahead of it exits 0 too).
+# fetch failed or did not bring $HEAD (GitHub's refs/pull/N/head can trail the head it reports
+# for a moment); 1: no fast-forward (local commits not on the PR, or local changes in its way);
+# 3: the tip is past $HEAD ("already up to date" on a tip ahead of it exits 0 too).
 ff_to_pr_head() {
   git fetch -q origin "refs/pull/$PR/head" >&2 || return 2
+  git cat-file -e "$HEAD^{commit}" 2>/dev/null || return 2
   git merge -q --ff-only --no-autostash "$HEAD" >&2 || return 1
   [ "$(git rev-parse HEAD)" = "$HEAD" ] || return 3
 }
@@ -160,10 +166,16 @@ closeout() {
     say "closeout skipped: not run from PR #$PR's worktree (branch $HEAD_BRANCH); run wt-done there"
     return 0
   fi
-  # wt-done proves "merged this exact tip" only once the local tip is the head that merged.
-  if [ "$(git rev-parse HEAD)" != "$HEAD" ] && ! ff_to_pr_head; then
-    say "closeout: the local tip is not PR #$PR's merged head ${HEAD:0:12} and cannot fast-forward to it"
-    return 1
+  # wt-done proves "merged this exact tip" only once the local tip is the head that merged; a tip
+  # past it holds commits the merge does not, so wt-done is not run on it.
+  if [ "$(git rev-parse HEAD)" != "$HEAD" ]; then
+    local ff=0
+    ff_to_pr_head || ff=$?
+    case "$ff" in
+      0) ;;
+      3) say "closeout: the local tip is past PR #$PR's merged head ${HEAD:0:12} (commits the merge does not hold); wt-done not run"; return 1 ;;
+      *) say "closeout: the local tip is not PR #$PR's merged head ${HEAD:0:12} and cannot fast-forward to it"; return 1 ;;
+    esac
   fi
   DRY_RUN=0 "$WT_DONE" >&2
 }
@@ -288,7 +300,7 @@ check_retained_review() {
     local ff=0
     ff_to_pr_head || ff=$?
     case "$ff" in
-      2) retry "fetching PR #$PR's head ${HEAD:0:12} into this worktree failed; nothing merged" ;;
+      2) retry "could not fetch PR #$PR's head ${HEAD:0:12} into this worktree (the fetch failed, or GitHub has not published it yet); nothing merged, re-run" ;;
       1) refuse "this worktree cannot fast-forward to PR #$PR's head ${HEAD:0:12} (local commits not on the PR, or local changes in the way); push or set them aside, then re-run" ;;
     esac
   fi
