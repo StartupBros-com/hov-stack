@@ -7,6 +7,8 @@ lease` drops only omp rows — never Claude Code rows. With no omp presence fold
 sessions on `--all`), adds nothing. Stdlib only.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import shlex
