@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import decimal
+import errno
 import fcntl
 import gzip
 import hashlib
@@ -69,6 +70,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from contextlib import ExitStack
 
 PREFIX = "campaign/"
 MAX_BYTES = int(os.environ.get("CAMPAIGN_RECORD_MAX_BYTES", "50000000"))
@@ -1679,33 +1681,116 @@ def mend_kept_program(root: str, row: dict, candidate: str, try_id: str) -> None
     carry_execute_bits(candidate, kept)
 
 
-def keep_copy(source: str, kept: str, kind: str, try_id: str) -> None:
-    """Copy the candidate to the path named by its content. The copy is what gets scored."""
-    there_already = os.path.lexists(kept)
-    if not there_already:
+def snapshot_file(source: str, snapshot) -> tuple[str, int]:
+    """Hash exactly the bytes captured, before creating anything in the record."""
+    digest = hashlib.sha256()
+    with open(source, "rb") as worker:
+        before = os.fstat(worker.fileno())
+        for block in iter(lambda: worker.read(1 << 20), b""):
+            digest.update(block)
+            snapshot.write(block)
+        after = os.fstat(worker.fileno())
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise RecordError(f"{source} changed while being copied. Nothing was scored. Try again.")
+    return digest.hexdigest()[:12], before.st_mode & 0o111
+
+
+def stage_file(snapshot, bits: int, root: str, directory: str, staging: ExitStack, named=False) -> str:
+    """Keep no writable handle when scoring starts."""
+    os.makedirs(directory, exist_ok=True)
+    fd = None
+    if not named and hasattr(os, "O_TMPFILE") and os.path.isdir("/proc/self/fd"):
+        try:
+            fd = os.open(directory, os.O_TMPFILE | os.O_WRONLY, 0o666)
+        except OSError as error:
+            if error.errno not in (errno.EOPNOTSUPP, errno.EINVAL, errno.EISDIR, errno.ENOENT):
+                raise
+    named = fd is None
+    if fd is None:  # macOS and filesystems without unnamed files
+        scratch = os.path.join(root, "off-git")  # sync never stages scratch here
+        os.makedirs(scratch, exist_ok=True)
+        private = staging.enter_context(tempfile.TemporaryDirectory(dir=scratch))
+        path = os.path.join(private, "candidate")
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+    with os.fdopen(fd, "wb") as writer:
+        snapshot.seek(0)
+        shutil.copyfileobj(snapshot, writer)
+        if bits:
+            os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) | bits)
+        if not named:
+            # A competing scorer can execute the file as soon as it is linked. A writer would cause ETXTBSY.
+            reader = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY)
+            staging.callback(os.close, reader)
+            path = f"/proc/self/fd/{reader}"
+    return path
+
+
+def rename_exclusive(source: str, kept: str) -> None:
+    """Some volumes have no hard links. Never fall back to a replacing rename."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(source), os.fsencode(kept)
+    if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
+    else:
+        raise RecordError(f"Cannot publish {kept} without hard links or exclusive rename")
+    if result:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), kept)
+
+
+def keep_file(root: str, kept: str, try_id: str, snapshot, bits: int, staging: ExitStack) -> None:
+    """Keep the first complete copy. A concurrent winner must still match before we score it."""
+    directory = os.path.dirname(kept)
+
+    def prepare(named=False):
+        path = stage_file(snapshot, bits, root, directory, staging, named)
+        if candidate_id(path, "file") != try_id:
+            raise RecordError(f"{kept} was not copied correctly. Nothing was scored.")
+        return path
+
+    source = prepare()
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    staging.callback(os.close, parent)
+    try:
+        os.link(source, os.path.basename(kept), dst_dir_fd=parent, follow_symlinks=True)
+    except OSError as error:
+        if error.errno in (errno.EOPNOTSUPP, errno.EPERM):
+            if source.startswith("/proc/self/fd/"):
+                source = prepare(named=True)
+            try:
+                rename_exclusive(source, kept)
+            except FileExistsError:
+                pass
+        elif error.errno != errno.EEXIST:
+            raise
+    check_kept(kept, "file", try_id)
+    if not os.path.islink(kept):
+        carry_execute_bits(source, kept)
+
+
+def keep_folder(source: str, kept: str, try_id: str) -> None:
+    if not os.path.lexists(kept):
         os.makedirs(os.path.dirname(kept), exist_ok=True)
         scratch = "%s.part-%d-%s" % (kept, os.getpid(), os.urandom(4).hex())  # one per writer, threads included
         try:
-            if kind == "folder":
-                shutil.copytree(source, scratch, symlinks=True)
-            else:
-                shutil.copyfile(source, scratch)
-                carry_execute_bits(source, scratch)
+            shutil.copytree(source, scratch, symlinks=True)
             os.rename(scratch, kept)
         except OSError:
-            if kind == "folder":
-                shutil.rmtree(scratch, ignore_errors=True)
-            elif os.path.lexists(scratch):
-                os.unlink(scratch)
+            shutil.rmtree(scratch, ignore_errors=True)
             if not os.path.lexists(kept):  # no other writer made the same copy first
                 raise
+    check_kept(kept, "folder", try_id)
+
+
+def check_kept(kept: str, kind: str, try_id: str) -> None:
     if candidate_id(kept, kind) != try_id:
         raise RecordError("%s no longer holds the candidate it is named after: someone changed a kept copy. "
                           "Nothing was scored and nothing was written." % kept)
-    # A copy kept without its execute bits is mended once it is known to hold this candidate. A link is
-    # left as it is: a record can come from elsewhere, and what a link leads to is not the record's to change.
-    if there_already and kind == "file" and not os.path.islink(kept):
-        carry_execute_bits(source, kept)
 
 
 scorers = set()  # process groups of the scorers running now, for a stop that ends the run at once
@@ -1918,20 +2003,29 @@ def submit(root: str, candidate: str, scorer=None, line="main", parent=None, **w
     if kind == "folder" and not os.path.isdir(candidate):
         raise RecordError("%s is not a folder, and scorer %s takes a folder. Nothing was scored and nothing was "
                           "written." % (candidate, name))
-    scorer_mark, try_id = scorer_id(root, spec), candidate_id(candidate, kind)
+    scorer_mark = scorer_id(root, spec)
     rows = read_tries(root)
     if parent is not None and not any(by_try_command(row) and row["id"] == parent for row in rows):
         raise RecordError("refused: --parent %s is not a try in %s. Nothing was scored and nothing was written. "
                           "`record.py tries %s` lists the ids." % (parent, root, root))
-    already = recorded(rows, try_id, scorer_mark)
-    if already:
+    with ExitStack() as staging:
         if kind == "file":
-            mend_kept_program(root, already, candidate, try_id)
-        return already, False
-    ending = os.path.splitext(candidate)[1] if kind == "file" else ""
-    rel = "tries/%s/%s%s" % (line, try_id, ending if re.fullmatch(r"\.[A-Za-z0-9]{1,12}", ending) else "")
-    kept = os.path.join(root, rel)
-    keep_copy(candidate, kept, kind, try_id)
+            snapshot = staging.enter_context(tempfile.SpooledTemporaryFile(max_size=8 << 20))
+            try_id, bits = snapshot_file(candidate, snapshot)
+        else:
+            try_id = candidate_id(candidate, kind)
+        already = recorded(rows, try_id, scorer_mark)
+        if already:
+            if kind == "file" and bits:
+                mend_kept_program(root, already, candidate, try_id)
+            return already, False
+        ending = os.path.splitext(candidate)[1] if kind == "file" else ""
+        rel = "tries/%s/%s%s" % (line, try_id, ending if re.fullmatch(r"\.[A-Za-z0-9]{1,12}", ending) else "")
+        kept = os.path.join(root, rel)
+        if kind == "file":
+            keep_file(root, kept, try_id, snapshot, bits, staging)
+        else:
+            keep_folder(candidate, kept, try_id)
     if is_record_top(root) and git(root, "check-ignore", "-q", rel, check=False).returncode == 0:
         print("record: %s matches the record's ignore rules, so the kept copy stays on this machine and is "
               "listed under off-git/. Pick another --line name or file ending to have it recorded." % rel,
