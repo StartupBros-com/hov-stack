@@ -371,6 +371,9 @@ durable_case; export STUB_QUEUE_READS=2
 jq '. + [{type:"merge_queue"}]' "$FIX/rules.json" >"$FIX/new"; mv "$FIX/new" "$FIX/rules.json"
 run 7 --repo "$R" --pro
 landed 'retained review preserves ordinary merge queue support'
+durable_case; mutate_facts '.prior_review.verdict = "FIX-FIRST"'
+printf '1795000000\t0\t0\nhead\t%s\nverdict\tFIX-FIRST\n' "$H" >"$FIX/rounds/StartupBros-com-hov-stack-7.last"
+refused 'FIX-FIRST with zero counts but no deferred findings' 1 'fix-first-without-findings' 7 --repo "$R" --pro
 durable_case; mutate_facts '.prior_review.verdict = "FIX-FIRST" | .deferred_count = 1 | .deferred_findings = [{severity:"P2",text:"Optional follow-up"}]'
 run 7 --repo "$R" --pro
 landed 'retained FIX-FIRST with proven zero blockers and only deferred findings'
@@ -801,8 +804,7 @@ peer_case
 refused 'missing verdict alone never starts peer' 1 'no proven delivery' "${peer_args[@]}"
 check 'no peer on missing evidence' test ! -e "$FIX/peer.calls"
 refund_case
-run "${peer_args[@]}"
-landed 'current never-sent proof and independent review'
+refused 'clean peer after proven no-send cannot authorize a merge' 1 'advisory only' "${peer_args[@]}"
 check 'one peer across both reads' test "$(wc -l <"$FIX/peer.calls")" = 1
 check 'peer verdict explicitly not Pro' has "$OUT" 'not a Pro pass'
 check 'reviewer gets an output schema' grep -qF -- '--json-schema' "$FIX/peer.calls"
@@ -827,8 +829,8 @@ stock_case() {
   jq -cn --arg marker "$MARKER" --argjson stock "$1" '{marker:$marker,stock_reply:$stock,reason:"infra-error",exit:6,outcome:"failed",body_bytes:0}' >"$PRO_GATE_HOME/ledger.jsonl"
 }
 stock_case true
-run "${peer_args[@]}"
-landed 'bound exact stock failure and independent review'
+refused 'bound stock failure gets one advisory review, never a merge' 1 'advisory only' "${peer_args[@]}"
+check 'confirmed stock failure starts the peer once' test "$(wc -l <"$FIX/peer.calls")" = 1
 stock_case false
 refused 'partial review with same exit and proof kind' 1 'no proven delivery' "${peer_args[@]}"
 check 'no peer on partial review' test ! -e "$FIX/peer.calls"
@@ -854,8 +856,8 @@ printf '0.0.1\n' >"$PRO_GATE_HOME/VERSION"
 refused 'fix verification needs a matching runtime' 1 'runtime version differs' "${peer_args[@]}" --pro-fixed
 check 'no fix peer with incompatible runtime' test ! -e "$FIX/peer.calls"
 jq -r .version "$ROOT/plugins/pro-gate/.claude-plugin/plugin.json" >"$PRO_GATE_HOME/VERSION"
-run "${peer_args[@]}" --pro-fixed
-landed 'fix linked to the original review, differential test and independent resolution'
+refused 'fix linked to the original review remains advisory' 1 'advisory only' "${peer_args[@]}" --pro-fixed
+check 'independent fix verification ran exactly once' test "$(wc -l <"$FIX/peer.calls")" = 1
 check 'resolution explicitly not a Pro pass' has "$OUT" 'not a Pro pass'
 
 # --pro-fixed against the reviewed head (#1531): a later commit is necessary but not sufficient.

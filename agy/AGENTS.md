@@ -87,7 +87,8 @@ Choose the next move by what the work has shown and what still stands between th
   product choices and governor stops open. Never force or repeat Pro for a stop.
   Fix each P0/P1, run its counterexample on both revisions, include one line per blocker
   in the fix commit (`Review-test: <case> | before: <failure> | after: <result>`),
-  push only those fixes and add `--pro-fixed` for independent verification.
+  push only those fixes and add `--pro-fixed` for independent verification. Both peer
+  paths are advisory only. Report the findings; a peer cannot clear the PR.
 
 ## Ask first
 

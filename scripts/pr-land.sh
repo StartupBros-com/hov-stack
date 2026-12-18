@@ -42,7 +42,7 @@
 # retained-decision path instead. --review-team AUTHOR,READER names the two model families
 # already involved. Only a proven delivery loss with a fresh grant can start a fallback.
 # --pro-fixed needs a reviewed ancestor, counterexample results and independent verification.
-# Neither independent path writes Pro state or counts as a Pro pass.
+# Both peer paths are advisory: neither authorizes merging or writes a Pro result.
 # It also refuses under CLAUDE_LOOP_GUARD=1: loop-guard fences `gh pr merge` by its command
 # text, which it cannot see inside this script.
 #
@@ -554,12 +554,12 @@ elif [ -n "$WHY" ]; then
   # Line 2 names the head the round reviewed; anything else there counts as no head.
   REVIEWED=$(awk -F'\t' 'NR == 2 && NF == 2 && $1 == "head" {print $2}' "$REC") || REVIEWED=""
   [[ "$REVIEWED" =~ ^[0-9a-f]{40}$ ]] || REVIEWED=""
-  # Legacy two-line summaries could describe a pending product decision. Use
-  # the retained decision unless the writer explicitly attests the verdict.
+  # Legacy summaries can hide a product choice. A zero-count FIX-FIRST also
+  # needs the reducer to distinguish deferred findings from no findings at all.
   if [ "$P0:$P1" = 0:0 ] && [ -n "$REVIEWED" ] && ! awk -F'\t' '
-      NR==3 { ok=(NF==2 && $1=="verdict" && ($2=="SHIP" || $2=="FIX-FIRST")) }
+      NR==3 { ok=(NF==2 && $1=="verdict" && $2=="SHIP") }
       END { exit !(NR==3 && ok) }' "$REC"; then
-    say 'round summary has no authoritative verdict; checking the retained decision'
+    say 'round summary does not attest SHIP; checking the retained decision'
     REVIEWED=""
   fi
   if [ "$P0" = 0 ] && [ "$P1" = 0 ] && [ -z "$REVIEWED" ]; then
@@ -775,6 +775,9 @@ while :; do
   recheck_reviewed_head
   if [ "$DURABLE_REVIEW" = 1 ]; then check_retained_review; fi
   if [ "$PEER_MODE" = fix ]; then check_fix; fi
+  # No independent route passed both historical controls (#1553). Keep the
+  # full evidence and CI rechecks, but never let a peer receipt authorize landing.
+  [ -z "$PEER_DIGEST" ] || refuse "$NOTE; advisory only, no qualified independent reviewer; nothing merged"
   if gh pr merge "$PR" --repo "$REPO" --squash --match-head-commit "$HEAD" >"$S/merge.out" 2>&1; then break; fi
   # The command can fail after GitHub merged (a client timeout): read the state before deciding.
   POST=$(gh pr view "$PR" --repo "$REPO" --json state,mergeStateStatus --jq '"\(.state) \(.mergeStateStatus)"') \

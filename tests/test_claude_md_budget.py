@@ -303,6 +303,7 @@ PR_LAND_KEEPS = (
     "Only proven delivery loss with a fresh grant can trigger one independent fallback",
     "Review-test: <case> | before: <failure> | after: <result>",
     "Push only those fixes and add `--pro-fixed` for independent verification",
+    "Peer reviews are advisory only, including fix verification",
 )
 
 # Retired by the ruling; any of these returning means the ladder or the

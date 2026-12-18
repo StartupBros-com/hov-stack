@@ -54,6 +54,8 @@ PRO_LANE_ASYNC_ROOT (async-lane freshness via scripts/fleet_status.py under
 the configured root; unset or a missing script prints a skipped line, never faked).
 """
 
+from __future__ import annotations
+
 import argparse
 import datetime as _dt
 import json
