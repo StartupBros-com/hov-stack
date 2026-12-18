@@ -1,0 +1,62 @@
+name: Plugin release previews
+
+# Reuse the daily wake-up, not the pins lock, result, artifacts or checkout.
+# For workflow_run, github.sha is the default branch commit at trigger time.
+on:
+  workflow_run:
+    workflows: [Release pins refresh]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plugin-previews
+  cancel-in-progress: false
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      plugins: ${{ steps.plan.outputs.plugins }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - id: plan
+        run: python3 -IB release/scripts/prepare-overdue.py --matrix >> "$GITHUB_OUTPUT"
+
+  preview:
+    needs: select
+    # An unreadable card makes selection red but doesn't discard healthy siblings.
+    if: ${{ !cancelled() && needs.select.outputs.plugins != '' && needs.select.outputs.plugins != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: ${{ fromJSON(needs.select.outputs.plugins) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Provision pinned CI tools
+        run: release/scripts/provision-ci-tools.sh
+      - name: Check one overdue plugin
+        timeout-minutes: 35
+        env:
+          PLUGIN: ${{ matrix.plugin }}
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/previews"
+          python3 -IB release/scripts/prepare-overdue.py --plugin "$PLUGIN" --output-dir "$RUNNER_TEMP/previews"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plugin-previews-${{ matrix.plugin }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/previews/*.patch
+          if-no-files-found: error
+          retention-days: 7

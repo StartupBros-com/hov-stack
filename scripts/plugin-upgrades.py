@@ -76,25 +76,30 @@ def iter_local_pins_newest_first(repo, wanted):
         if not isinstance(rows, list):
             return
         for row in rows:
-            if not isinstance(row, dict) or row.get('name') not in wanted:
+            name = row.get('name') if isinstance(row, dict) else None
+            if not isinstance(name, str) or name not in wanted:
                 continue
-            name = row['name']
             metadata = row.get('metadata')
             raw_version = metadata.get('version') if isinstance(metadata, dict) else None
             raw_version = raw_version or row.get('version')
-            key = version(raw_version)
-            if key is None:
-                continue
-            yield name, key, commit, local_source(row, name)
+            yield name, version(raw_version), commit, local_source(row, name)
 
 
 def collect_pins(repo, ranges):
-    found = {name: {} for name in ranges}
+    if not ranges:
+        return {}, set()
+    found: dict[str, dict[tuple[int, ...], tuple[str, str | None]]] = {name: {} for name in ranges}
     wanted = set(ranges)
-    newer = {}
+    newer: dict[str, tuple[int, ...]] = {}
+    gaps = set()
     for name, key, commit, source in iter_local_pins_newest_first(repo, wanted):
         lower, upper = ranges[name]
         history = found[name]
+        if key is None:
+            # An unreadable card between the observed endpoints could hide a release.
+            if upper in history and lower not in history:
+                gaps.add(name)
+            continue
         # Read one version past the lower bound. A rollback to that version
         # otherwise looks like an uninterrupted upgrade that skipped migrations.
         if source == '' or (name in newer and key > newer[name]):
@@ -107,20 +112,39 @@ def collect_pins(repo, ranges):
         newer[name] = key
         if not wanted:
             break
-    return found
+    return found, gaps
 
 
 def safe_text(text):
     return ''.join(c for c in text.expandtabs(4) if c == '\n' or not unicodedata.category(c).startswith('C'))
 
 
+def strip_comments(line, in_comment):
+    visible = []
+    while line:
+        if in_comment:
+            _, end, line = line.partition('-->')
+            in_comment = not end
+        else:
+            text, start, line = line.partition('<!--')
+            visible.append(text)
+            in_comment = bool(start)
+    return ''.join(visible), in_comment
+
+
 def note_sections(note):
-    sections = []
-    highlights = []
-    section = None
+    sections: list[list[str]] = []
+    highlights: list[str] = []
+    section: list[str] | None = None
     fence = None
+    in_comment = False
     for line in safe_text(note).split('\n'):
         delimiter = FENCE.match(line)
+        if not fence and (in_comment or (not delimiter and '<!--' in line)):
+            line, in_comment = strip_comments(line, in_comment)
+            if not line.strip():
+                continue
+            delimiter = FENCE.match(line)
         if fence:
             if delimiter and delimiter[1].startswith(fence) and not delimiter[2].strip():
                 fence = None
@@ -131,7 +155,7 @@ def note_sections(note):
             if heading and len(heading[1]) <= 2:
                 section = None
                 title = heading[2].rstrip(' #').strip().casefold()
-                if len(heading[1]) == 2 and title in {'upgrade', 'migration', 'migrations'}:
+                if len(heading[1]) == 2 and re.match(r'(?:upgrade|upgrading|migrations?|migrating)\b', title):
                     section = []
                     sections.append(section)
                 elif len(heading[1]) == 2 and title == 'highlights':
@@ -147,7 +171,7 @@ def note_sections(note):
     return highlights, guidance
 
 
-def report(repo, name, before, after, history):
+def report(repo, name, before, after, history, *, pin_gap=False):
     result = {'plugin': name, 'from': before, 'to': after, 'status': 'upgrade', 'releases': [], 'warnings': []}
     lower, upper = version(before), version(after)
     if lower == upper:
@@ -161,6 +185,8 @@ def report(repo, name, before, after, history):
     if lower not in history or upper not in history:
         missing = ', '.join(v for k, v in ((lower, before), (upper, after)) if k not in history)
         warnings.append(f'No local marketplace pin evidence for {missing}; guidance may be incomplete.')
+    if pin_gap:
+        warnings.append(f'A local marketplace pin for {name} has an unreadable version in this range.')
     for key, (commit, source) in sorted(history.items()):
         if not lower < key <= upper:
             continue
@@ -199,7 +225,7 @@ def installed(path, ids):
     rows = json.loads(Path(path).read_text(encoding='utf-8'))
     if not isinstance(rows, list):
         raise TypeError('plugin list is not an array')
-    versions = {}
+    versions: dict[str, object] = {}
     for row in rows:
         if not isinstance(row, dict) or row.get('scope') != 'user' or row.get('id') not in ids:
             continue
@@ -232,12 +258,12 @@ def report_installed(repo, args):
         ident.removesuffix('@hov'): (version(a), version(b))
         for ident, (a, b) in changes.items() if ident.endswith('@hov') and version(a) < version(b)
     }
-    history = collect_pins(repo, ranges) if ranges else {}
+    history, gaps = collect_pins(repo, ranges)
     for ident, (a, b) in changes.items():
         print(f'  Installed {ident}: {a} -> {b}')
         name, market = ident.split('@')
         if market == 'hov':
-            render(report(repo, name, a, b, history.get(name, {})), compact=True)
+            render(report(repo, name, a, b, history.get(name, {}), pin_gap=name in gaps), compact=True)
     if changes:
         print('  New Claude Code sessions can load the installed plugin changes above.')
     if unknown:
@@ -261,8 +287,9 @@ def main():
     name, a, b = args.plugin, args.before, args.after
     if not name or not NAME.fullmatch(name) or version(a) is None or version(b) is None:
         parser.error('expected PLUGIN FROM TO (use a plugin name and x.y.z versions)')
-    history = collect_pins(args.repo, {name: (version(a), version(b))}) if version(a) < version(b) else {}
-    result = report(args.repo, name, a, b, history.get(name, {}))
+    ranges = {name: (version(a), version(b))} if version(a) < version(b) else {}
+    history, gaps = collect_pins(args.repo, ranges)
+    result = report(args.repo, name, a, b, history.get(name, {}), pin_gap=name in gaps)
     if args.json:
         print(json.dumps(result))
     else:

@@ -82,8 +82,57 @@ class OverdueTests(unittest.TestCase):
         body = self.git('show', ':plugins/good/docs/release-notes/v1.0.1.md')
         self.assertIn(change, body)
         self.assertIn(head, body)
+        self.assertIn('Check which edits survived', body)
         self.assertNotIn('fix:', body)
         self.assertEqual(self.git('show', ':plugins/good/VERSION'), '1.0.1')
+
+    def matrix(self, *args):
+        result = subprocess.run([sys.executable, '-IB', str(SCRIPT), '--matrix', *args],
+                                cwd=self.repo, env=self.env, capture_output=True, text=True, check=False)
+        key, _, value = result.stdout.strip().partition('=')
+        self.assertEqual(key, 'plugins', result.stderr)
+        return result, json.loads(value)
+
+    def test_matrix_selects_without_running_suites_and_each_job_checks_only_its_plugin(self):
+        self.write('plugins/broken/run', 'changed')
+        self.write('plugins/broken/tests/ci.sh', '#!/bin/sh\nexit 42\n', executable=True)
+        self.write('plugins/good/run', 'changed')
+        self.commit('fix: adjust commands')
+        result, names = self.matrix()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(names, [])
+        result, names = self.matrix('--age-hours', '0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(names, ['broken', 'good'])
+        self.assertEqual(list(self.out.iterdir()), [])
+        result = self.prepare('--age-hours', '0', '--plugin', names[1])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.out.iterdir()), [self.out / 'good--v1.0.1.patch'])
+
+    def test_matrix_never_schedules_the_same_name_twice(self):
+        path = '.claude-plugin/marketplace.json'
+        data = json.loads((self.repo / path).read_text())
+        data['plugins'].append(data['plugins'][0])
+        self.write(path, json.dumps(data))
+        self.write('plugins/broken/run', 'changed')
+        self.write('plugins/good/run', 'changed')
+        self.commit('fix: adjust commands')
+        result, names = self.matrix('--age-hours', '0')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Duplicate', result.stderr)
+        self.assertEqual(names, ['good'])
+
+    def test_incomplete_selection_reports_error_but_emits_healthy_siblings(self):
+        path = '.claude-plugin/marketplace.json'
+        data = json.loads((self.repo / path).read_text())
+        data['plugins'][0]['source']['sha'] = 'bad-pin'
+        self.write(path, json.dumps(data))
+        self.write('plugins/good/run', 'changed')
+        self.commit('fix: adjust commands')
+        result, names = self.matrix('--age-hours', '0')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Cannot compare 'broken'", result.stderr)
+        self.assertEqual(names, ['good'])
 
     def test_unreadable_pin_is_not_a_clean_run(self):
         self.write('.claude-plugin/marketplace.json', 'not json')

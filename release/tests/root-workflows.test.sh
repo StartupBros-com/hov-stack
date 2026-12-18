@@ -69,12 +69,12 @@ jq -e '.jobs.publish.steps[0].with.ref == "${{ github.event.repository.default_b
   and .jobs.publish.steps[-1].env.GH_TOKEN == "${{ steps.mint.outputs.token }}"
   and .jobs.publish.steps[-1].env.MARKETPLACE_TOKEN == "${{ github.token }}"' "$TMP/publish-staged-release.yml.json" >/dev/null || die 'publish checkout/token contract'
 pass 'publish reads default branch and uses App token for publication'
-for file in "${files[@]}" repin-reconcile.yml release-pins-refresh.yml; do
+for file in "${files[@]}" repin-reconcile.yml release-pins-refresh.yml plugin-previews.yml; do
   if grep -Eq -- 'RELEASE_PAT|--latest|--generate-notes|raw\.githubusercontent\.com' ".github/workflows/$file"; then die "forbidden workflow text: $file"; fi
   yq -o=json '.' ".github/workflows/$file" | jq -e '[.jobs[] | select(any(.steps[]?; (.uses // "") | startswith("actions/create-github-app-token")))
     | (.environment | if type == "object" then .name else . end)] | all(. == "release")' >/dev/null || die "mint environment $file"
 done
-pass 'seven workflows have no forbidden release shortcuts and mint only in release'
+pass 'release workflows have no forbidden shortcuts and mint only in release'
 for file in auto-release.yml publish-staged-release.yml repin-reconcile.yml release-pins-refresh.yml; do
   yq -o=json '.' ".github/workflows/$file" | jq -e '[.jobs[] | select(any(.steps[]?; (.uses // "") | startswith("actions/create-github-app-token")))] | length >= 1' >/dev/null || die "no minting job: $file"
 done
@@ -235,19 +235,36 @@ jq '.jobs["public-pr-syntax"].if = "github.event_name != '\''push'\''"' "$TMP/va
 if trusted_jobs_contract "$TMP/plugins-ci.yml.json" "$TMP/trusted-mutant.json"; then die 'accepted the fork-only job running on a merge group'; fi
 pass 'the plugin, syntax and pinned-sources jobs run on a merge group; the fork-only job stays on pull requests'
 
+# The completed pins run is only a wake-up. Each preview uses the same trusted
+# default-branch commit, never an upstream artifact or the pins lock.
+yq -o=json '.' .github/workflows/plugin-previews.yml >"$TMP/previews.json"
+jq -e --arg trigger "$(yq '.name' .github/workflows/release-pins-refresh.yml)" '
+  .on == {"workflow_run":{"workflows":[$trigger],"types":["completed"]}}
+  and .concurrency.group == "plugin-previews"
+  and .permissions == {"contents":"read"} and (.jobs | keys == ["preview","select"])
+  and (.jobs | tostring | contains("secrets.") | not)
+  and all(.jobs[]; (has("permissions") or has("environment") | not)
+    and .steps[0].uses == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+    and .steps[0].with == {"ref":"${{ github.sha }}","fetch-depth":0,"persist-credentials":false})
+  and any(.jobs.select.steps[]; .id == "plan" and (.run | contains("prepare-overdue.py --matrix")))
+  and .jobs.select.outputs.plugins == "${{ steps.plan.outputs.plugins }}"
+  and .jobs.preview.needs == "select" and (.jobs.preview | has("outputs") | not)
+  and .jobs.preview.strategy == {"fail-fast":false,"matrix":{"plugin":"${{ fromJSON(needs.select.outputs.plugins) }}"}}
+  and any(.jobs.preview.steps[]; .env.PLUGIN == "${{ matrix.plugin }}" and .["timeout-minutes"] == 35
+    and (.run | contains("prepare-overdue.py --plugin \"$PLUGIN\" --output-dir")))
+  and any(.jobs.preview.steps[]; .uses == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    and .with.name == "plugin-previews-${{ matrix.plugin }}-${{ github.run_attempt }}"
+    and .with.path == "${{ runner.temp }}/previews/*.patch" and .with["retention-days"] == 7)' \
+  "$TMP/previews.json" >/dev/null || die 'preview trigger, isolation or per-plugin budget'
+pass 'review-only previews have their own lock, independent timeouts and distinct artifacts'
+
 # The pins refresh runs downloaded programs, so only a read-only job with no secret may
 # run them, and the job holding the bot's key takes nothing from it but rows that apply
 # checks against the default branch it checked out itself.
 yq -o=json '.' .github/workflows/release-pins-refresh.yml >"$TMP/release-pins-refresh.yml.json"
 jq -e --arg main '${{ github.event.repository.default_branch }}' '
-  .permissions == {"contents":"read"} and (.jobs | keys == ["candidates","land","refresh"])
-  and .jobs.candidates.permissions == {"contents":"read"}
-  and (.jobs.candidates | has("environment") or has("outputs") or has("needs") | not)
-  and (.jobs.candidates | tostring | contains("secrets.") | not)
-  and .jobs.candidates.steps[0].with["fetch-depth"] == 0
-  and any(.jobs.candidates.steps[]; (.run // "") | contains("release/scripts/prepare-overdue.py --output-dir"))
-  and any(.jobs.candidates.steps[]; ((.uses // "") | startswith("actions/upload-artifact@"))
-    and .with.path == "${{ runner.temp }}/previews/*.patch" and .with["retention-days"] == 7)
+  .permissions == {"contents":"read"} and (.jobs | keys == ["land","refresh"])
+  and .concurrency == {"group":"release-pins-refresh","cancel-in-progress":false}
   and (.jobs.refresh | has("needs") | not)
   and .jobs.refresh.permissions == {"contents":"read"} and (.jobs.refresh | has("environment") | not)
   and (.jobs.refresh | tostring | contains("secrets.") | not)
@@ -380,9 +397,9 @@ pass 'every workflow pins actions and reusable workflows to a commit SHA and no 
 
 if command -v actionlint >/dev/null; then
   workflows=()
-  for file in "${files[@]}" release-pins-refresh.yml; do workflows+=(".github/workflows/$file"); done
+  for file in "${files[@]}" release-pins-refresh.yml plugin-previews.yml; do workflows+=(".github/workflows/$file"); done
   actionlint -config-file .github/actionlint.yaml "${workflows[@]}" || die 'actionlint root workflows'
-  pass 'actionlint accepts the five root workflows and the pins refresh'
+  pass 'actionlint accepts the root release workflows, pins refresh and previews'
 fi
 
 printf '%s root-workflows checks passed\n' "$PASS"

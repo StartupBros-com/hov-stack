@@ -44,6 +44,12 @@ neither reserves the version nor publishes anything. See the [helper's
 instructions](../../tools/hov-guard/README.md#prepare-a-plugin-release-patch-local-linux)
 for dependencies, the supported mirrors and how to retain the exact tested commit.
 
+If the change is ready to ship, include the bump in the **same PR**. For a PR
+that changes several plugins, prepare and commit each patch in turn, using
+the new `HEAD` as the next checked parent. A single merge can trigger several
+releases. CI tests every changed plugin, but auto-release selects only the
+ones whose `VERSION` changed. Leave a version alone to hold that plugin back.
+
 ## Trace delivery
 
 `python3 -IB scripts/plugin-delivery-report.py` compares with `origin/main`
@@ -61,16 +67,21 @@ files, 1 for differences, 2 for unknown. `--json` includes full commit IDs.
 - The on-demand weekly report groups unprepared `feat`, `fix` and `perf`
   changes on files still different into one patch suggestion per plugin when
   the oldest qualifying commit is at least 24 hours old. `--age-hours 0`
-  shows immediate suggestions. The report never runs a suite or opens a PR.
+  shows immediate suggestions. Age tracks a file until it matches the pin or
+  prepared version again. A rewrite can replace the original fix without
+  restoring the file, so inspect the final diff before describing the change.
+  The report never runs a suite or opens a PR.
 - `--history OLD NEW` shows first-parent checkout changes except routine
   repin-only commits. Add `--plugin NAME` to use that card's **source pins**
   at the two revisions instead. Both queries require local history.
 
-The daily **Release pins refresh** workflow runs the same selection on main in
-an independent read-only job. Download `plugin-previews-ATTEMPT` from the run
-within seven days. Each patch names the checked parent and tree. A failed
-suite leaves no patch for that plugin; other successes remain available.
-If nothing qualifies, there is no artifact. No preview opens a PR, reserves
+When **Release pins refresh** finishes, the separate, read-only **Plugin release
+previews** workflow checks the default branch. Each eligible plugin gets its own
+35-minute preparation step, including a **10-minute limit on validation** inside
+the helper. A failed or slow suite cannot cancel another plugin, hold the pins
+lock, or block release staging. Download `plugin-previews-PLUGIN-ATTEMPT`
+from the previews run within seven days. Each patch names the checked parent and
+tree. If nothing qualifies, there is no artifact. No preview opens a PR, reserves
 a version, or goes to the release or announcement jobs.
 
 For an urgent change, run the same checks now in a trusted worktree:

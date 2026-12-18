@@ -6,7 +6,8 @@ repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"; branch="${DEFAULT_BR
 ci="${CI_WORKFLOW:-plugins-ci.yml}"; required="${REQUIRED_CHECKS:-release/required-checks.tsv}"
 # The marketplace validate workflow is deliberately absent: its job is a required row,
 # and without that row a red validation run must trip the gate, never pass as plumbing.
-plumbing="${PLUMBING_WORKFLOWS:-auto-release.yml release.yml publish-staged-release.yml release-train.yml repin-reconcile.yml ci.yml}"
+# Review-only previews never stage or publish. Their upstream pins job is NOT plumbing.
+plumbing="${PLUMBING_WORKFLOWS:-auto-release.yml release.yml publish-staged-release.yml release-train.yml repin-reconcile.yml plugin-previews.yml ci.yml}"
 poll="${GATE_POLL_SECS:-30}"; deadline=$((SECONDS + ${GATE_DEADLINE_SECS:-1800}))
 fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
 [ -f "$required" ] || fail "required checks file $required does not exist"

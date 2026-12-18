@@ -183,7 +183,9 @@ def listed(root: Path, ref: str, name: str) -> str | None:
         raise ValueError(f"cannot establish marketplace version: {exc}") from exc
 
 
-def highlight_block(lines: list[str], label: str) -> tuple[list[str], int]:
+def highlight_block(
+    lines: list[str], label: str, *, allow_legacy_heading: bool = False
+) -> tuple[list[str], int]:
     """Return the card's bullets and the insertion point after the last one."""
     headings = []
     fence = ""
@@ -193,11 +195,10 @@ def highlight_block(lines: list[str], label: str) -> tuple[list[str], int]:
         # The downstream extractor also sees headings inside code and comments.
         # Refuse those lookalikes rather than validating or carrying the wrong list.
         if re.match(r"^##[ \t]*Highlights", line):
-            if (
-                fence
-                or comment
-                or not re.fullmatch(r"##[ \t]+Highlights(?:[ \t]+#+)?[ \t]*", line)
-            ):
+            canonical = re.fullmatch(r"##[ \t]+Highlights(?:[ \t]+#+)?[ \t]*", line)
+            # Older release notes could omit the space after ##.
+            legacy = allow_legacy_heading and line.rstrip(" \t") == "##Highlights"
+            if fence or comment or not (canonical or legacy):
                 raise ValueError(f"expected one ## Highlights section in {label}")
             headings.append(i)
         elif not (fence or comment) and re.fullmatch(
@@ -208,12 +209,12 @@ def highlight_block(lines: list[str], label: str) -> tuple[list[str], int]:
             closing = re.fullmatch(r" {0,3}(" + fence[0] + r"+)[ \t]*", line)
             if closing and len(closing[1]) >= len(fence):
                 fence = ""
-        elif comment:
-            comment = "-->" not in line
-        elif line.lstrip().startswith("<!--"):
-            comment = "-->" not in line.split("<!--", 1)[1]
-        elif opening := re.match(r" {0,3}(```+|~~~+)", line):
+        elif not comment and (opening := re.match(r" {0,3}(```+|~~~+)", line)):
             fence = opening[1]
+        else:
+            # A comment may open after visible text, or reopen on the same line.
+            for marker in re.findall(r"<!--|-->", line):
+                comment = marker == "<!--"
     if len(headings) != 1:
         raise ValueError(f"expected one ## Highlights section in {label}")
     bullets = []
@@ -274,7 +275,9 @@ def render(
         for path in sorted(folder.glob("v*.md")):
             v = path.stem[1:]
             if VERSION.fullmatch(v) and current < version(v) < target:
-                bullets, _ = highlight_block(notes_lines(path), path.name)
+                bullets, _ = highlight_block(
+                    notes_lines(path), path.name, allow_legacy_heading=True
+                )
                 pending.extend(bullets)
     distinct = list(dict.fromkeys(lines + pending))
     if notes_file is not None:

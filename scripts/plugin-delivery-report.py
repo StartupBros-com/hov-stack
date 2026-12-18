@@ -130,8 +130,11 @@ def changes(repo: Path, start: str, end: str, path: str) -> list[str]:
     return sorted(f[len(path)+1:] for f in diff.split("\0") if f.startswith(path + "/") and shipped(f[len(path)+1:]))
 
 
-def commits(repo: Path, start: str, end: str, *paths: str, first_parent: bool = True) -> list[dict]:
+def commits(repo: Path, start: str, end: str, *paths: str, first_parent: bool = True,
+            full_history: bool = False) -> list[dict]:
     walk = ['--first-parent'] if first_parent else ['--topo-order']
+    if full_history:
+        walk.append('--full-history')
     raw = read(repo, 'log', *walk, '-z', '--format=%H%x00%ct%x00%s', f'{start}..{end}', '--', *paths)
     fields = raw.removesuffix("\0").split("\0") if raw else []
     if len(fields) % 3:
@@ -183,19 +186,44 @@ def pending_bump(repo: Path, path: str, sha: str, tip: str, current: str) -> str
     raise ValueError("cannot locate the VERSION bump on the first-parent line")
 
 
-def candidate_changes(repo: Path, base: str, path: str, files: list[str], log: list[dict]) -> list[dict]:
-    """Walk backwards until each file last matched its distributed or prepared state."""
-    active = set(files)
+def candidate_changes(repo: Path, base: str, tip: str, path: str, files: list[str], log: list[dict]) -> list[dict]:
+    """Follow each file backwards until it matches its distributed or prepared state."""
+    graph = [line.split() for line in read(repo, 'rev-list', '--topo-order', '--parents', f'{base}..{tip}').splitlines()]
+    if any(len(node) > 2 for node in graph):
+        # The display log may hide one side of a merge that matches a parent.
+        log = commits(repo, base, tip, *(path + '/' + f for f in files), first_parent=False, full_history=True)
+    by_sha = {item['sha']: item for item in log}
+    pending = {tip: set(files)}
     result = []
-    for i, item in enumerate(log):
+    for sha, *parents in graph:
+        active = pending.pop(sha, None)
         if not active:
-            break
-        sha = item['sha']
-        if i:
+            continue
+        item = by_sha.get(sha)
+        if sha != tip and (item or len(parents) > 1):
             active.intersection_update(changes(repo, base, sha, path))
-        if active and RELEASE_CHANGE.match(item['subject']) and (
-                len(files) == 1 or active.intersection(changes(repo, sha + '^1', sha, path))):
-            result.append(item)
+        if not active:
+            continue
+        qualifying = item if item is not None and RELEASE_CHANGE.match(item['subject']) else None
+        if len(parents) == 1:
+            if qualifying and (len(files) == 1 or active.intersection(changes(repo, parents[0], sha, path))):
+                result.append(qualifying)
+            pending.setdefault(parents[0], set()).update(active)
+        elif parents:
+            # Inherited files follow the parent whose content survived (first
+            # parent breaks ties). A new resolution can draw from every parent.
+            novel = active.copy()
+            for parent in parents:
+                inherited = novel.difference(changes(repo, parent, sha, path))
+                pending.setdefault(parent, set()).update(inherited)
+                novel.difference_update(inherited)
+                if not novel:
+                    break
+            if novel:
+                if qualifying:
+                    result.append(qualifying)
+                for parent in parents:
+                    pending.setdefault(parent, set()).update(novel)
     return result
 
 
@@ -217,7 +245,7 @@ def compare_card(repo: Path, tip: str, ref: str, here: str, card, change: str | 
     if row["unprepared"] and VERSION.fullmatch(current) and path == f"plugins/{card.get('name')}":
         tail = row["commits"] if not row["pending"] else commits(
             repo, row["pending"], tip, *(path + "/" + f for f in row["unprepared"]), first_parent=False)
-        relevant = candidate_changes(repo, row['pending'] or sha, path, row['unprepared'], tail)
+        relevant = candidate_changes(repo, row['pending'] or sha, tip, path, row['unprepared'], tail)
         if relevant and min(c["time"] for c in relevant) <= cutoff:
             major, minor, patch = current.split(".")
             row["candidate"] = {"version": f"{major}.{minor}.{int(patch)+1}",

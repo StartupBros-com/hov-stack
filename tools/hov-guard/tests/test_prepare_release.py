@@ -598,6 +598,15 @@ class CandidateTests(unittest.TestCase):
             f"## Highlights\n- {FEATURE}\n- {FIRST}\n- {EXTRA}\n",
         )
 
+    def test_highlight_cli_carries_prior_heading_without_space(self) -> None:
+        self.put(CARD, (self.root / CARD).read_text().replace("1.0.1", "1.0.0"))
+        self.put(OLD, f"##Highlights\n- {FIRST}\n")
+        self.base = self.commit()
+        self.apply()
+        self.assertEqual(
+            (self.root / NEW).read_text(), f"## Highlights\n- {FEATURE}\n- {FIRST}\n"
+        )
+
     def test_uncommitted_work_is_neither_used_nor_touched(self) -> None:
         self.put(MANIFEST, "staged")
         self.git("add", MANIFEST)
@@ -711,9 +720,15 @@ class CandidateTests(unittest.TestCase):
         for body, reason in (
             ("", "one ## Highlights"),
             (valid + "\n" + valid, "one ## Highlights"),
+            (f"##Highlights\n- {FEATURE}\n", "one ## Highlights"),
             ("## Highlights preview\n- " + FEATURE + "\n", "one ## Highlights"),
             ("```markdown\n" + valid + "```\n", "one ## Highlights"),
             ("<!--\n" + valid + "-->\n", "one ## Highlights"),
+            ("Draft follows <!--\n" + valid + "## Details\n-->\n", "one ## Highlights"),
+            (
+                "<!-- closed --> <!--\n" + valid + "## Details\n-->\n",
+                "one ## Highlights",
+            ),
             ("## Highlights\n\n## Details\n- Not a Highlight\n", "empty Highlights"),
             (valid + "  continued here\n", "single-line bullet"),
             ("## Highlights\n- feat: developer subject\n", "raw commit subject"),

@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,14 +37,17 @@ class UpgradeTests(unittest.TestCase):
         return path
 
     def pin(self, version):
+        self.pin_rows({'name': 'demo', 'metadata': {'version': version}})
+
+    def pin_rows(self, *rows):
         path = self.repo / '.claude-plugin/marketplace.json'
         path.parent.mkdir(exist_ok=True)
-        path.write_text(json.dumps({'plugins': [{'name': 'demo', 'metadata': {'version': version}}]}))
+        path.write_text(json.dumps({'plugins': rows}))
         self.git('add', '.')
-        self.git('commit', '-qm', f'Pin {version}')
+        self.git('commit', '-qm', 'Pin marketplace cards')
 
     def run_cli(self, *args, repo=None):
-        return subprocess.check_output(['python3', str(SCRIPT), *args], cwd=repo or self.repo, text=True)
+        return subprocess.check_output([sys.executable, '-IB', str(SCRIPT), *args], cwd=repo or self.repo, text=True)
 
     def test_skipped_pinned_release_keeps_action_and_ignores_draft_and_dirty_notes(self):
         self.note('1.2.0', 'Dirty change: do not show this.')
@@ -54,6 +58,95 @@ class UpgradeTests(unittest.TestCase):
         self.assertIn('Move the old config.', plain)
         for unwanted in ('Never pinned', 'Dirty change', 'Not an action', '\x1b', '\u202e'):
             self.assertNotIn(unwanted, plain)
+
+    def test_upgrade_comments_hide_headings_and_actions_but_not_fenced_examples(self):
+        self.note('1.4.0', (
+            'Move the config.<!-- Hidden inline action. -->\n'
+            '<!--\n'
+            '## Details\n'
+            '```\n'
+            'Hidden multiline action.\n'
+            '-->\n'
+            'Restart the service. <!-- Hidden again. -->Verify it.\n'
+            '~~~html\n'
+            '<!-- A literal fenced example.\n'
+            '## Example heading\n'
+            '~~~\n'
+            'Check the logs.\n'
+            '<!-- Keep this hidden to EOF.'
+        ))
+        self.pin('1.4.0')
+        data = json.loads(self.run_cli('demo', '1.3.0', '1.4.0', '--json'))
+        release, = data['releases']
+        self.assertEqual(release['guidance'], (
+            'Move the config.\n'
+            'Restart the service. Verify it.\n'
+            '~~~html\n'
+            '<!-- A literal fenced example.\n'
+            '## Example heading\n'
+            '~~~\n'
+            'Check the logs.'
+        ))
+
+    def test_unreadable_intermediate_card_warns_and_keeps_readable_guidance(self):
+        self.pin_rows({'name': 'demo', 'version': '1.4.0-rc.1'})
+        self.note('1.4.0', 'Nothing to do.')
+        self.pin('1.4.0')
+        self.pin_rows({'name': 'demo', 'metadata': {}})
+        note = self.note('1.5.0', 'Nothing to do.')
+        note.write_text(note.read_text().replace('Not upgrade guidance.', '- First highlight.\n- Second highlight.'))
+        self.pin('1.5.0')
+        data = json.loads(self.run_cli('demo', '1.0.0', '1.5.0', '--json'))
+        self.assertEqual(data['status'], 'incomplete')
+        self.assertIn('unreadable version', data['warnings'][0])
+        self.assertEqual([r['version'] for r in data['releases']], ['1.2.0', '1.3.0', '1.4.0', '1.5.0'])
+        self.assertIn('Move the old config.', data['releases'][0]['guidance'])
+        for lower, upper in (('1.3.0', '1.4.0'), ('1.4.0', '1.5.0')):
+            with self.subTest(lower=lower, upper=upper):
+                plain = self.run_cli('demo', lower, upper)
+                self.assertIn('incomplete', plain)
+                self.assertIn('unreadable version', plain)
+                self.assertNotIn('No upgrade actions', plain)
+
+        before = self.repo / 'before.json'
+        after = self.repo / 'after.json'
+        for path, version in ((before, '1.0.0'), (after, '1.5.0')):
+            path.write_text(json.dumps([{'id': 'demo@hov', 'scope': 'user', 'version': version}]))
+        compact = self.run_cli('--installed', str(before), str(after), 'demo@hov')
+        self.assertIn('Installed demo@hov: 1.0.0 -> 1.5.0', compact)
+        self.assertIn('Move the old config.', compact)
+        self.assertIn('First highlight.', compact)
+        self.assertNotIn('Second highlight.', compact)
+        self.assertIn('unreadable version', compact)
+
+    def test_unreadable_cards_outside_interval_or_for_other_plugins_do_not_warn(self):
+        self.pin_rows({'name': 'demo'})
+        self.note('1.5.0', 'Run the new config check.')
+        self.pin('1.5.0')
+        self.note('1.5.1', 'Nothing to do.')
+        self.pin_rows({'name': 'demo', 'version': '1.5.1'}, {'name': 'other'})
+        self.note('1.6.0', 'Nothing to do.')
+        self.pin('1.6.0')
+        self.pin_rows({'name': 'demo', 'version': '1.7.0-rc.1'})
+        data = json.loads(self.run_cli('demo', '1.5.0', '1.6.0', '--json'))
+        self.assertEqual(data['status'], 'upgrade')
+        self.assertEqual(data['warnings'], [])
+        self.assertEqual([r['version'] for r in data['releases']], ['1.5.1', '1.6.0'])
+
+    def test_descriptive_upgrade_headings_keep_instructions(self):
+        path = self.note('1.4.0', 'Move the existing config.')
+        path.write_text(path.read_text().replace('## Upgrade', '## Upgrade instructions')
+                        + '\n## Migrating from earlier versions\nRestart the service.\n')
+        self.pin('1.4.0')
+        plain = self.run_cli('demo', '1.3.0', '1.4.0')
+        self.assertIn('Move the existing config.', plain)
+        self.assertIn('Restart the service.', plain)
+        self.assertNotIn('No upgrade actions', plain)
+
+    def test_unrelated_malformed_card_cannot_suppress_a_readable_upgrade(self):
+        self.note('1.4.0', 'Back up the old config.')
+        self.pin_rows({'name': []}, {'name': 'demo', 'version': '1.4.0'})
+        self.assertIn('Back up the old config.', self.run_cli('demo', '1.3.0', '1.4.0'))
 
     def test_noop_and_unpinned_target(self):
         self.assertEqual(json.loads(self.run_cli('demo', '1.0.0', '1.0.0', '--json'))['status'], 'unchanged')
