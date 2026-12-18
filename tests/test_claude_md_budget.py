@@ -274,6 +274,10 @@ PRO_GATE_KEEPS = (
     "or changes code that moves real money or paid credits",
     "or that deletes or overwrites user or operator data",
     "worktrees that may hold uncommitted work; not caches or build output",
+    # #1545: a clean review counts only for the commits it read (pr-land checks that since
+    # #1540); in a sample of 18 reviewed, review-due merges, 7 were made by hand around pr-land.
+    "land a PR that owes one with `~/.claude/scripts/pr-land.sh` from its worktree, never a bare `gh pr merge`",
+    "Pass `--pro` when the reason is billing, auth, money or data",
     "A Pro stop (governor, delivery failure, loop cap) is reported, never re-queried",
     "never report that merge as a Pro pass",
     "`PRO_GATE_ROUNDS_CONTINUE=1` and `PRO_GATE_FORCE_ROUND=1` are operator-only",
