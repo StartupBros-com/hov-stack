@@ -7367,6 +7367,35 @@ PRO_GATE_HOME="$BIND_HOME" pg_review_input_binding_write 'pg-run-acme-widgets-19
 INPUT_READ="$(PRO_GATE_HOME="$BIND_HOME" pg_review_input_binding_read 'pg-run-acme-widgets-1983-1700000700-1')"
 check 'input binding is marker-addressed, validated, canonical, and readable' \
   "$([ "$BIND_RC" -eq 0 ] && [ "$INPUT_READ" = "$INPUT_BINDING" ]; echo $?)" "rc=$BIND_RC read=$INPUT_READ"
+# #1531: .last line 2 names the head the completed run's own input binding reviewed, so
+# scripts/pr-land.sh can bind a clean record to it. Line 1 and its readers stay unchanged.
+# Its own home: the shared one is checked below to hold only the two binding folders.
+SEV_HOME="$TDIR/home-1531-severity"
+PRO_GATE_HOME="$SEV_HOME" pg_review_input_binding_write 'pg-run-acme-widgets-1983-1700000700-1' "$INPUT_BINDING"
+mkdir -p "$SEV_HOME/rounds" && : > "$SEV_HOME/rounds/acme-widgets-1983"
+printf '[P1] a.sh:1 - finding\n  Why: test\nP2: none\nP3: none\n**VERDICT:** FIX-FIRST - one open P1.\n' > "$SEV_HOME/sev-1531.md"
+PRO_GATE_HOME="$SEV_HOME" pg_round_note_severity acme-widgets-1983 "$SEV_HOME/sev-1531.md" '' 'pg-run-acme-widgets-1983-1700000700-1'
+check 'severity record line 2 names the head from the run'"'"'s own input binding (#1531)' \
+  "$(awk -F'\t' 'NR==1{ok=(NF==3 && $2==0 && $3==1)} NR==2{ok=ok && ($0=="head\t1111111111111111111111111111111111111111")} END{exit !(ok && NR==2)}' "$SEV_HOME/rounds/acme-widgets-1983.last"; echo $?)" \
+  "last: $(cat "$SEV_HOME/rounds/acme-widgets-1983.last" 2>/dev/null)"
+check 'runtime line-1 reader keeps the P1 count with a head line present (#1531)' \
+  "$([ "$(PRO_GATE_HOME="$SEV_HOME" pg_round_last_severity acme-widgets-1983)" = '0 1' ]; echo $?)" \
+  "read: $(PRO_GATE_HOME="$SEV_HOME" pg_round_last_severity acme-widgets-1983)"
+PRO_GATE_HOME="$SEV_HOME" pg_round_note_severity acme-widgets-1983 "$SEV_HOME/sev-1531.md" ''
+check 'severity record without a marker has no head line (#1531)' \
+  "$([ "$(wc -l < "$SEV_HOME/rounds/acme-widgets-1983.last")" = 1 ]; echo $?)" "last: $(cat "$SEV_HOME/rounds/acme-widgets-1983.last" 2>/dev/null)"
+PRO_GATE_HOME="$SEV_HOME" pg_round_note_severity acme-widgets-1983 "$SEV_HOME/sev-1531.md" '' 'pg-run-acme-widgets-1983-1700000999-1'
+check 'severity record whose marker has no binding has no head line (#1531)' \
+  "$([ "$(wc -l < "$SEV_HOME/rounds/acme-widgets-1983.last")" = 1 ]; echo $?)" "last: $(cat "$SEV_HOME/rounds/acme-widgets-1983.last" 2>/dev/null)"
+# A connector review never had its diff bytes proven against the PR: no head line, so pr-land
+# cannot merge on it without the strict check (#1531).
+CONNECTOR_BINDING="$(jq -cS '.charged_spend_epoch=1700000800 | .marker="pg-run-acme-widgets-1983-1700000800-1"
+  | .evidence={identity:"evidence-connector",mode:"connector",proof:{commit_target:.target.head_oid,endpoint_digest:null,raw_diff_digest:null,repository_target:"github.com/acme/widgets"}}' <<<"$INPUT_BINDING")"
+PRO_GATE_HOME="$SEV_HOME" pg_review_input_binding_write 'pg-run-acme-widgets-1983-1700000800-1' "$CONNECTOR_BINDING"; CONNECTOR_RC=$?
+PRO_GATE_HOME="$SEV_HOME" pg_round_note_severity acme-widgets-1983 "$SEV_HOME/sev-1531.md" '' 'pg-run-acme-widgets-1983-1700000800-1'
+check 'severity record from a connector review has no head line (#1531)' \
+  "$([ "$CONNECTOR_RC" -eq 0 ] && [ "$(wc -l < "$SEV_HOME/rounds/acme-widgets-1983.last")" = 1 ]; echo $?)" \
+  "rc=$CONNECTOR_RC last: $(cat "$SEV_HOME/rounds/acme-widgets-1983.last" 2>/dev/null)"
 INPUT_OTHER="$(jq -cS '.evidence.identity="other"' <<<"$INPUT_BINDING")"
 PRO_GATE_HOME="$BIND_HOME" pg_review_input_binding_write 'pg-run-acme-widgets-1983-1700000700-1' "$INPUT_OTHER" >/dev/null 2>&1; BIND_REPLACE_RC=$?
 check 'input binding is immutable but byte-identical replay is idempotent' \

@@ -3177,24 +3177,36 @@ pg_review_deferred_findings() {
   jq -cS .deferred_findings <<<"$summary"
 }
 
-# pg_round_note_severity <key> <review-file>: record the P0/P1 counts of a change's most
-# recent COMPLETED review in a sidecar ($rounds/<key>.last), and append the full per-round
-# line (epoch, verdict word, open P0, open P1, resolved, still-present, wall-clock secs) to
-# the trajectory history ($rounds/<key>.hist) the v0.31 round governor scores. .last is read
+# pg_round_note_severity <key> <review-file> [spend-epoch] [marker]: record the P0/P1 counts of
+# a change's most recent COMPLETED review in a sidecar ($rounds/<key>.last), and append the full
+# per-round line (epoch, verdict word, open P0, open P1, resolved, still-present, wall-clock secs)
+# to the trajectory history ($rounds/<key>.hist) the v0.31 round governor scores. .last is read
 # back at round-cap time so a capped gate can say "you are stopping WITH an open P0" (the one
 # case a human may want PRO_GATE_FORCE_ROUND=1 for). Best-effort: only keys that have recorded
 # rounds get sidecars (this also skips legacy "diff" markers on the harvest path). A lost
 # hist line (concurrent harvest completions race the rewrite) only UNDER-counts earned
 # rounds — the governor degrades toward the base grant, never past the ceiling.
+# .last line 2 (#1531), "head<TAB><oid>", names the PR head this review read, taken from the
+# run's own input binding: never the PR's head at collection time, which a harvest reads hours
+# later. scripts/pr-land.sh binds a clean record to it. Line-1 readers are unaffected; with no
+# marker or no readable pull-request binding the line is left out and pr-land checks strictly.
+# Only full-pr and scoped-delta reviews get the line: connector and caller-patch runs never had
+# their diff bytes proven against the PR, so they carry no merge proof (#147, #161).
 pg_round_note_severity() {
-  local key="$1" out="$2" spend_epoch="${3:-}" dir p0 p1 counts verdict res sp now win t rest stamp dur
+  local key="$1" out="$2" spend_epoch="${3:-}" marker="${4:-}" dir p0 p1 counts head='' verdict res sp now win t rest stamp dur
   pg_round_key_ok "$key" || return 0
   dir="$(pg_rounds_dir)"
   [ -f "$dir/$key" ] || return 0
   [ -s "$out" ] || return 0
   counts="$(pg_review_open_severity "$out")" || return 0
   IFS=$'\t' read -r p0 p1 <<<"$counts"
-  { printf '%s\t%s\t%s\n' "$(date +%s)" "$p0" "$p1" > "$dir/$key.last.tmp" \
+  if [ -n "$marker" ]; then
+    head="$(pg_review_input_binding_read "$marker" 2>/dev/null \
+      | jq -r 'select(.target.kind == "pull-request" and (.evidence.mode | IN("full-pr", "scoped-delta")))
+        | .target.head_oid // empty' 2>/dev/null)" || head=''
+    [[ "$head" =~ ^[0-9a-f]{40}$ ]] || head=''
+  fi
+  { { printf '%s\t%s\t%s\n' "$(date +%s)" "$p0" "$p1"; [ -z "$head" ] || printf 'head\t%s\n' "$head"; } > "$dir/$key.last.tmp" \
       && mv -f "$dir/$key.last.tmp" "$dir/$key.last"; } 2>/dev/null || true
   # v0.31 trajectory history for the round governor. Verdict word from the review's own
   # terminal line; RESOLVED/STILL-PRESENT tallies use the same status-position anchor as the

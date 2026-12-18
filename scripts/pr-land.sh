@@ -34,9 +34,13 @@
 # when the diff touches .github/ or a migrations directory, or when --pro says so (billing,
 # auth, real money or user data: paths alone cannot show those). An expired rounds record
 # uses the runtime's retained decision with fresh proof, never a new review or fabricated
-# record. Otherwise the record must show 0 open P0 and 0 open P1, or,
-# with --pro-fixed, the PR must have a non-merge commit newer than that round: the "fix its
-# P0/P1, push, no second round" path. That merge is reported as such, never as a Pro pass.
+# record. Otherwise the record must show 0 open P0 and 0 open P1 for the head it reviewed
+# (its line 2, #1531): every commit since that head must be a merge from the base branch, and
+# the lines the PR adds and removes must be the ones reviewed, rechecked before each merge
+# attempt. A clean record without a head, or one with changes the round never saw, takes the
+# retained-decision path instead. With --pro-fixed, the PR must have a non-merge commit after
+# the reviewed head (without a head: one newer than the round): the "fix its P0/P1, push, no
+# second round" path. That merge is reported as such, never as a Pro pass.
 # It also refuses under CLAUDE_LOOP_GUARD=1: loop-guard fences `gh pr merge` by its command
 # text, which it cannot see inside this script.
 #
@@ -300,6 +304,107 @@ check_retained_review() {
   say "Pro round due ($WHY): retained review permits this merge ($(jq -r .reason "$decision"))"
 }
 
+# A clean rounds record counts only for the head its round reviewed (#1531): line 2 of the
+# record, "head<TAB><oid>", written from that run's own input binding. GitHub lists a PR's own
+# commits (base commits left out, merges in) with their parents, at most 250 of them.
+HEAD_BOUND=0 REVIEWED="" VOUCH_WHY="" FIXES=""
+read_pr_commits() {
+  gh api --paginate "repos/$REPO/pulls/$PR/commits?per_page=100" \
+    --jq '.[] | {sha: .sha, parents: [.parents[].sha]}' >"$S/pr-commits.raw" \
+    || retry "PR #$PR commit list unreadable"
+  jq -s -c . "$S/pr-commits.raw" >"$S/pr-commits.json" || retry "PR #$PR commit list unparseable"
+}
+# The PR's change at one head as GitHub's compare shows it against a base commit: per file its
+# status, old name and added and removed lines without positions or context (a patch-id), or
+# its blob where GitHub shows no patch (binary). A merge from the base that only moves the
+# PR's hunks keeps it; a merge that carries edits of its own, or resolves a conflict in the
+# PR's lines, changes it. The compare lists at most 300 files; a Pro-due PR changes at least
+# one, so an empty list reads as unknown.
+CHANGE_SIG='if ((.files // []) | length) >= 300 then "too-many-files"
+  elif ((.files // []) | length) == 0 then "no-files" else
+  [(.files // [])[] | {f: .filename, o: .previous_filename, s: .status,
+    c: (if .patch then [.patch | splits("\n") | select(test("^[-+]"))] else .sha end)}]
+  | sort_by(.f) | tojson end'
+pr_change() { gh api "repos/$REPO/compare/$1...$2?per_page=1" --jq "$CHANGE_SIG"; }
+# 0 when HEAD is the reviewed head, or reaches it along first parents through merges whose
+# second parent is not one of the PR's own commits (merges from the base branch, as `gh pr
+# update-branch` makes) and the PR's change is still the one reviewed. Anything else sets
+# VOUCH_WHY. A head the list does not show yet (it can trail a branch update) is re-read briefly.
+reviewed_head_vouches() {
+  local tries=0 tip was now
+  [ "$HEAD" != "$REVIEWED" ] || return 0
+  while :; do
+    read_pr_commits
+    VOUCH_WHY=$(jq -r --arg r "$REVIEWED" --arg h "$HEAD" '
+      (map({key: .sha, value: .parents}) | from_entries) as $p
+      | def walk($at; $n):
+          if $at == $r then "ok"
+          elif $n <= 0 then "unreachable"
+          elif ($p | has($at)) | not then (if $at == $h then "head-missing" else "not-in-history" end)
+          elif ($p[$at] | length) != 2 then "new-commit \($at)"
+          elif ($p | has($p[$at][1])) then "merge-of-pr-commits \($at)"
+          else walk($p[$at][0]; $n - 1) end;
+        if length >= 250 then "too-many-commits"
+        elif ($p | has($r)) | not then "not-in-history"
+        else walk($h; length) end
+    ' "$S/pr-commits.json") || retry "PR #$PR commit list unparseable"
+    [ "$VOUCH_WHY" != ok ] || break
+    [ "$VOUCH_WHY" = head-missing ] && [ "$tries" -lt 2 ] || return 1
+    tries=$((tries + 1))
+    sleep "$((POLL / 10 + 1))"
+  done
+  # Both compares run against HEAD's second parent, the newest base commit merged in: the PR's
+  # change at HEAD, and the reviewed head's change against its own fork point (the base commit
+  # only descends from it). The PR's own base oid can trail the base branch.
+  tip=$(jq -r --arg h "$HEAD" 'first(.[] | select(.sha == $h) | .parents[1]) // empty' "$S/pr-commits.json")
+  [[ "$tip" =~ ^[0-9a-f]{40}$ ]] || retry "PR #$PR's last merge from $BASE unreadable"
+  was=$(pr_change "$tip" "$REVIEWED") || retry "the change PR #$PR's Pro round reviewed (${REVIEWED:0:12}) is unreadable"
+  now=$(pr_change "$tip" "$HEAD") || retry "PR #$PR's change at ${HEAD:0:12} is unreadable"
+  if [ "$was" = too-many-files ] || [ "$now" = too-many-files ]; then VOUCH_WHY=too-many-files; return 1; fi
+  if [ "$was" = no-files ] || [ "$now" = no-files ]; then VOUCH_WHY=no-files; return 1; fi
+  [ -n "$now" ] && [ "$was" = "$now" ] || { VOUCH_WHY=change-differs; return 1; }
+}
+vouch_text() {
+  local sha=${VOUCH_WHY#* }
+  case "$VOUCH_WHY" in
+    new-commit\ *) printf 'commit %s is not a merge from %s' "${sha:0:12}" "$BASE" ;;
+    merge-of-pr-commits\ *) printf 'merge %s brings in commits that are not from %s' "${sha:0:12}" "$BASE" ;;
+    not-in-history|unreachable) printf 'that head is no longer in the PR'"'"'s history (rebased or force-pushed)' ;;
+    head-missing) printf 'GitHub'"'"'s commit list for the PR does not show head %s yet' "${HEAD:0:12}" ;;
+    too-many-commits) printf 'the PR has 250 or more commits, more than GitHub lists' ;;
+    change-differs) printf 'the lines the PR adds and removes against %s differ from the ones reviewed (a merge carried edits of its own or resolved a conflict)' "$BASE" ;;
+    too-many-files) printf 'the PR changes 300 or more files, more than GitHub'"'"'s compare lists' ;;
+    no-files) printf 'GitHub'"'"'s compare shows the PR changing no files' ;;
+    *) printf 'the commits since it could not be read (%s)' "$VOUCH_WHY" ;;
+  esac
+}
+# --pro-fixed with a reviewed head: FIXES is the count of the PR's non-merge commits that are
+# neither the reviewed head nor its ancestors, or a reason word when that cannot be told.
+pro_fixed_after_reviewed() {
+  read_pr_commits
+  FIXES=$(jq -r --arg r "$REVIEWED" '
+    . as $all | (map({key: .sha, value: .parents}) | from_entries) as $p
+    | if length >= 250 then "too-many-commits"
+      elif ($p | has($r)) | not then "not-in-history"
+      else
+        ({seen: {($r): true}, todo: [$r]}
+         | until(.todo | length == 0;
+             .todo[0] as $c | .todo = .todo[1:]
+             | reduce ($p[$c][] | select(. as $q | $p | has($q))) as $q (.;
+                 if .seen[$q] then . else .seen[$q] = true | .todo += [$q] end))
+         | .seen) as $anc
+        | [$all[] | .sha as $s | select((.parents | length) == 1 and (($anc | has($s)) | not))] | length | tostring
+      end' "$S/pr-commits.json") || retry "PR #$PR commit list unparseable"
+}
+# Before each merge attempt: the head may have moved (pr-land's own branch update). A head the
+# record can no longer vouch for drops to the retained-decision path.
+recheck_reviewed_head() {
+  [ "$HEAD_BOUND" = 1 ] || return 0
+  reviewed_head_vouches && return 0
+  say "PR #$PR's head ${HEAD:0:12} is past the clean round's reviewed head ${REVIEWED:0:12}: $(vouch_text); checking the retained review instead"
+  HEAD_BOUND=0 DURABLE_REVIEW=1
+}
+
 # 2. A due Pro round must have finished, unless this exact identity has a
 # separately reviewed operator-approved substitute. Neither path skips CI.
 gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[].filename' >"$S/files.txt" \
@@ -321,8 +426,36 @@ elif [ -n "$WHY" ]; then
   EPOCH="" P0="" P1=""
   IFS=$'\t' read -r EPOCH P0 P1 <"$REC" || true
   [[ "$EPOCH" =~ ^[0-9]+$ && "$P0" =~ ^[0-9]+$ && "$P1" =~ ^[0-9]+$ ]] || refuse "the Pro rounds record $REC is unreadable"
-  if [ "$P0" = 0 ] && [ "$P1" = 0 ]; then
-    say "Pro round due ($WHY): the last completed round left 0 open P0/P1"
+  # Line 2 names the head the round reviewed; anything else there counts as no head.
+  REVIEWED=$(awk -F'\t' 'NR == 2 && NF == 2 && $1 == "head" {print $2}' "$REC") || REVIEWED=""
+  [[ "$REVIEWED" =~ ^[0-9a-f]{40}$ ]] || REVIEWED=""
+  if [ "$P0" = 0 ] && [ "$P1" = 0 ] && [ -z "$REVIEWED" ]; then
+    say "Pro round due ($WHY): the last completed round left 0 open P0/P1 but recorded no reviewed head; checking the retained review instead"
+    DURABLE_REVIEW=1
+    check_retained_review
+  elif [ "$P0" = 0 ] && [ "$P1" = 0 ]; then
+    if reviewed_head_vouches; then
+      HEAD_BOUND=1
+      if [ "$HEAD" = "$REVIEWED" ]; then
+        say "Pro round due ($WHY): the last completed round left 0 open P0/P1 at this head"
+      else
+        say "Pro round due ($WHY): the last completed round left 0 open P0/P1 at ${REVIEWED:0:12}; only merges from $BASE since"
+      fi
+    else
+      say "Pro round due ($WHY): the clean round reviewed ${REVIEWED:0:12}, but $(vouch_text); checking the retained review instead"
+      DURABLE_REVIEW=1
+      check_retained_review
+    fi
+  elif [ "$PRO_FIXED" = 1 ] && [ -n "$REVIEWED" ]; then
+    pro_fixed_after_reviewed
+    case "$FIXES" in
+      not-in-history) refuse "--pro-fixed, but the head PR #$PR's Pro round reviewed (${REVIEWED:0:12}) is no longer in its history (rebased or force-pushed), so fixes cannot be told from reviewed work" ;;
+      too-many-commits) refuse "--pro-fixed, but PR #$PR has 250 or more commits, more than GitHub lists; fixes cannot be told from reviewed work" ;;
+      ''|*[!0-9]*) retry "PR #$PR's commits since its Pro round could not be counted ($FIXES)" ;;
+    esac
+    [ "$FIXES" -gt 0 ] || refuse "--pro-fixed, but PR #$PR has no commit after the head its Pro round reviewed (${REVIEWED:0:12}); push the fixes first"
+    NOTE="the Pro round left $P0 P0 and $P1 P1 open; fixes pushed after it, no second round; not a Pro pass"
+    say "Pro round due ($WHY): $NOTE"
   elif [ "$PRO_FIXED" = 1 ]; then
     # Committer dates of the PR's own (non-merge) commits; a base update is a merge and
     # does not count as a fix.
@@ -507,6 +640,7 @@ while :; do
   check_closes
   if wait_freeze; then continue; fi
   check_substitution_identity
+  recheck_reviewed_head
   if [ "$DURABLE_REVIEW" = 1 ]; then check_retained_review; fi
   if gh pr merge "$PR" --repo "$REPO" --squash --match-head-commit "$HEAD" >"$S/merge.out" 2>&1; then break; fi
   # The command can fail after GitHub merged (a client timeout): read the state before deciding.

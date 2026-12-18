@@ -3093,7 +3093,7 @@ if [ -n "$HARVEST_MARKER" ]; then
     # ("pg-run-<key>-<epoch>-<pid>") for PR and --diff runs alike; legacy markers resolve to
     # keys with no recorded rounds and are skipped inside the helper (best-effort, advisory).
     HARVEST_KEY="${RUN_MARKER#pg-run-}"; HARVEST_KEY="${HARVEST_KEY%-*-*}"
-    pg_round_note_severity "$HARVEST_KEY" "$PG_FINAL_SRC" "$HARVEST_SPEND_EPOCH"
+    pg_round_note_severity "$HARVEST_KEY" "$PG_FINAL_SRC" "$HARVEST_SPEND_EPOCH" "$RUN_MARKER"
     SALVAGED=1
     echo "[oracle-review] harvest recovered the completed review ($(wc -c < "$PG_FINAL_SRC" 2>/dev/null) bytes)." >&2
     echo "RESULT_FILE=$RESULT_PATH"
@@ -4975,7 +4975,7 @@ if [ -n "$FINAL_SNAP" ]; then
   # Same spend-identity rule as the harvest path: stamp with the epoch pg_round_record CHARGED
   # this round at, not the minutes-to-an-hour-later moment the review finished, and not the
   # marker's pre-queue launch time — otherwise the row outlives (or predates) its own spend.
-  pg_round_note_severity "$ROUND_KEY" "$PG_FINAL_SRC" "${RUN_SPEND_EPOCH:-}"
+  pg_round_note_severity "$ROUND_KEY" "$PG_FINAL_SRC" "${RUN_SPEND_EPOCH:-}" "${RUN_MARKER:-}"
   # Verified publication (gate #54 r8/r9): "done" PROMISES a readable --out; a failed publish
   # must not report clean, and the durability of what WAS captured decides the message.
   pg_publish_out "$PG_FINAL_SRC" || pg_publish_fail "$PG_FINAL_SRC"
