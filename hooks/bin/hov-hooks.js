@@ -60,6 +60,7 @@ const getSettingsGuard = lazy(() => require('../PreToolUse/settings-guard.js'));
 const getPeerLoopGuard = lazy(() => require('../PreToolUse/peer-loop-guard.js'));
 const getLoopGuard = lazy(() => require('../PreToolUse/loop-guard.js'));
 const getAutoFormat = lazy(() => require('../PostToolUse/auto-format.js'));
+const getOutsideReadDeliver = lazy(() => require('../PostToolUse/outside-read-deliver.js'));
 const getPapercutLog = lazy(() => require('../PostToolUseFailure/papercut-log.js'));
 const getSkillMentionResolver = lazy(() => require('../UserPromptSubmit/skill-mention-resolver.js'));
 const getGatewayModelsRefresh = lazy(() => require('../SessionStart/gateway-models-refresh.js'));
@@ -282,6 +283,9 @@ const ROUTES = {
   },
   'auto-format-raw': {
     run: (raw) => getAutoFormat().run(raw),
+  },
+  'outside-read-deliver': {
+    run: (raw) => getOutsideReadDeliver().run(raw),
   },
   'papercut-log': {
     run: (raw) => getPapercutLog().run(raw),

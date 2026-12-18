@@ -380,8 +380,16 @@ node -e '
   const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
   for (const groups of Object.values(s.hooks)) for (const g of groups) for (const h of g.hooks)
     if (/\/dcg\b/.test(h.command)) { console.log(h.command); process.exit(1); }
-' "$S" || fail "dcg hook kept although dcg is not installed"
-ok "settings.json parses and carries no machine-bound keys"
+  if (s.env?.CLAUDE_CODE_DISABLE_ADVISOR_TOOL !== "1") {
+    console.log("CLAUDE_CODE_DISABLE_ADVISOR_TOOL:", s.env?.CLAUDE_CODE_DISABLE_ADVISOR_TOOL);
+    process.exit(1);
+  }
+  if ("advisorModel" in s) {
+    console.log("unexpected advisorModel:", s.advisorModel);
+    process.exit(1);
+  }
+' "$S" || fail "dcg hook kept or advisor settings drifted in member seed"
+ok "settings.json parses, carries no machine-bound keys, and disables advisor tool"
 # No overlay (both variables are cleared above, and this HOME has no ~/.config): the seed is
 # exactly lib/settings-seed.js's without one, and no rules file is written.
 node "$ROOT/lib/settings-seed.js" "$ROOT/settings.json" "$WORK/seed-direct.json" "$HOME/.claude" "$HOME" "" > /dev/null

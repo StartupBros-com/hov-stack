@@ -609,7 +609,9 @@ fresh_out=$(CLAUDE_HOME="$fresh_runtime_home" "$SYNC" reconcile-runtime-env 2>&1
 if [ "$fresh_status" -eq 0 ]; then ok; else bad "fresh reconcile-runtime-env exited $fresh_status:"$'\n'"$fresh_out"; fi
 if jq -e --arg home "$fresh_runtime_home" --arg repo "$REPO" --arg realhome "$HOME" '
     .env.CLAUDE_CODE_TOOL_MEMORY_LIMIT == "4G"
+    and .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "1"
     and .env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP == "1"
+    and (has("advisorModel") | not)
     and .env.CLAUDE_ENV_FILE == ($home + "/claude-env.sh")
     and .env.WACLI_STORE_DIR == ($realhome + "/.local/state/wacli")
     and .env.PRO_GATE_ROUND_GUARD == "1"
@@ -855,8 +857,8 @@ sn_reset
 sn_edit '(.hooks.PreToolUse[0].hooks[0].command) |= . + " --planted"'
 sn_expect_drift "a changed hook command" hooks
 sn_reset
-sn_edit '.advisorModel = "planted-model"'
-sn_expect_drift "a changed live advisorModel" advisorModel
+sn_edit '.effortLevel = "planted-effort"'
+sn_expect_drift "a changed live effortLevel" effortLevel
 sn_reset
 sn_bad_ov=$TMP/settings-normal-bad-overlay
 mkdir -p "$sn_bad_ov"
@@ -1091,21 +1093,22 @@ else
   bad "canonical settings without the EnterPlanMode deny broke reconcile or still changed live deny:"$'\n'"$removed_out"
 fi
 
-# -- a canonical file that loses the reap opt-out fails closed ---------------
-# reconcile_runtime_env projects the key and validates it as a non-empty
-# string, so a canonical copy that dropped it must refuse to touch live
-# (dotfiles#1442). Same contract as PRO_GATE_ROUND_GUARD; this is the first
-# fixture that exercises that branch for any of the portable env keys.
-jq 'del(.env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP)' "$TMP/canonical-settings-with-plan-deny.json" >"$REPO/settings.json"
-noreap_home=$(plan_mode_home noreap '{"env":{"SYNC_SMOKE_KEEP":"present"},"permissions":{"deny":["Bash(a:*)"]}}')
-cp "$noreap_home/settings.json" "$TMP/noreap-before.json"
-noreap_out=$(CLAUDE_HOME="$noreap_home" "$SYNC" reconcile-runtime-env 2>&1); noreap_status=$?
-cp "$TMP/canonical-settings-with-plan-deny.json" "$REPO/settings.json"
-if [ "$noreap_status" -ne 0 ] && cmp -s "$noreap_home/settings.json" "$TMP/noreap-before.json"; then
-  ok
-else
-  bad "canonical settings without CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP did not fail closed (status $noreap_status):"$'\n'"$noreap_out"
-fi
+# -- a canonical file that loses a required portable env opt-out fails closed -
+# reconcile_runtime_env projects these keys and validates each as a non-empty
+# string, so a canonical copy that dropped one must refuse to touch live
+# (dotfiles#1442, #1588). Same contract as PRO_GATE_ROUND_GUARD.
+for required_env_key in CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP CLAUDE_CODE_DISABLE_ADVISOR_TOOL; do
+  jq --arg k "$required_env_key" 'del(.env[$k])' "$TMP/canonical-settings-with-plan-deny.json" >"$REPO/settings.json"
+  missing_env_home=$(plan_mode_home "missing-$required_env_key" '{"env":{"SYNC_SMOKE_KEEP":"present"},"permissions":{"deny":["Bash(a:*)"]}}')
+  cp "$missing_env_home/settings.json" "$TMP/missing-$required_env_key-before.json"
+  missing_env_out=$(CLAUDE_HOME="$missing_env_home" "$SYNC" reconcile-runtime-env 2>&1); missing_env_status=$?
+  cp "$TMP/canonical-settings-with-plan-deny.json" "$REPO/settings.json"
+  if [ "$missing_env_status" -ne 0 ] && cmp -s "$missing_env_home/settings.json" "$TMP/missing-$required_env_key-before.json"; then
+    ok
+  else
+    bad "canonical settings without $required_env_key did not fail closed (status $missing_env_status):"$'\n'"$missing_env_out"
+  fi
+done
 
 # -- Windows break-glass settings carry the same EnterPlanMode deny ----------
 # Auto mode already off must not short-circuit the deny union; Windows-local
@@ -1894,7 +1897,9 @@ fi
 # -- Claude Bash OOM defenses are present in the seeded volatile config ------
 if jq -e --arg home "$CLAUDE_HOME" --arg realhome "$HOME" '
     .env.CLAUDE_CODE_TOOL_MEMORY_LIMIT == "4G"
+    and .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "1"
     and .env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP == "1"
+    and (has("advisorModel") | not)
     and .env.CLAUDE_ENV_FILE == ($home + "/claude-env.sh")
     and .env.WACLI_STORE_DIR == ($realhome + "/.local/state/wacli")
     and .env.PRO_GATE_ROUND_GUARD == "1"
@@ -1962,7 +1967,8 @@ settings_tmp="$TMP/settings-test.tmp"
 jq '
   del(.env.CLAUDE_CODE_TOOL_MEMORY_LIMIT, .env.CLAUDE_ENV_FILE, .env.WACLI_STORE_DIR, .env.PRO_GATE_ROUND_GUARD, .env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS, .env.CLAUDE_CODE_PLUGIN_DIRS, .permissions.disableAutoMode)
   # Present but wrong, not absent: a merge that only fills missing keys would leave the
-  # reap enabled and pass every other assertion here (dotfiles#1442 planted negative).
+  # reap/advisor enabled and pass every other assertion here (dotfiles#1442, #1588 planted negatives).
+  | .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = "0"
   | .env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = "0"
   | .permissions.deny = (
       [.permissions.deny[] | select(. != "EnterPlanMode")] as $deny
@@ -1987,6 +1993,7 @@ if [ "$env_status" -eq 0 ]; then ok; else bad "reconcile-runtime-env exited $env
 if jq -e --arg home "$CLAUDE_HOME" --arg realhome "$HOME" '
     .env.SYNC_SMOKE_KEEP == "present"
     and .env.CLAUDE_CODE_TOOL_MEMORY_LIMIT == "4G"
+    and .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "1"
     and .env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP == "1"
     and .env.CLAUDE_ENV_FILE == ($home + "/claude-env.sh")
     and .env.WACLI_STORE_DIR == ($realhome + "/.local/state/wacli")

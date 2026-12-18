@@ -347,6 +347,29 @@ for (const tool of ['Edit', 'Write', 'MultiEdit']) {
 add(AF, 'auto-format: markdown file untouched', 'quiet', { payload: () => ({ tool_name: 'Edit', tool_input: { file_path: '/tmp/readme.md' } }) });
 add(AF, 'auto-format: malformed input passes', 'quiet', { payload: () => 'not-json{{{' });
 
+const OR = 'PostToolUse/outside-read-deliver.js';
+const outsideReadHome = (home) => {
+  const dir = path.join(home, '.claude', 'run', 'outside-read', 'golden-or-0001');
+  fs.mkdirSync(dir, { recursive: true });
+  const note = path.join(dir, '20261218T220000Z.md');
+  fs.writeFileSync(note, 'Outside read of this session, written 2026-12-18 22:00 UTC by a separate reader.\n\nI asked for tests.\n\nRun pytest?\n');
+  fs.writeFileSync(path.join(dir, 'pending.json'), JSON.stringify({ note, at: new Date().toISOString(), session: 'golden-or-0001', state: 'gap', raised: 1 }));
+};
+add(OR, 'outside-read-deliver: no pending note is quiet', 'quiet', {
+  env: (_fx, home) => ({ CLAUDE_CONFIG_DIR: path.join(home, '.claude') }),
+  payload: () => ({ session_id: 'golden-or-empty', tool_name: 'Bash', tool_input: { command: 'ls' } }),
+});
+add(OR, 'outside-read-deliver: pending note emits additionalContext', 'emit', {
+  home: outsideReadHome,
+  env: (_fx, home) => ({ CLAUDE_CONFIG_DIR: path.join(home, '.claude') }),
+  payload: () => ({ session_id: 'golden-or-0001', tool_name: 'Bash', tool_input: { command: 'ls' } }),
+});
+add(OR, 'outside-read-deliver: subagent skips delivery', 'quiet', {
+  home: outsideReadHome,
+  env: (_fx, home) => ({ CLAUDE_CONFIG_DIR: path.join(home, '.claude') }),
+  payload: () => ({ session_id: 'golden-or-0001', agent_id: 'sub-1', tool_name: 'Bash', tool_input: { command: 'ls' } }),
+});
+
 // Other events --------------------------------------------------------------
 const CP = 'PreCompact/compact-preserve.js';
 add(CP, 'compact-preserve: auto trigger emits the preserve list', 'emit', { payload: () => ({ hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' }) });

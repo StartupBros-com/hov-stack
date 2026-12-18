@@ -19,6 +19,7 @@
     "FORCE_AUTOUPDATE_PLUGINS": "1",
     "PRO_GATE_ROUND_GUARD": "1",
     "CLAUDE_CODE_TOOL_MEMORY_LIMIT": "4G",
+    "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1",
     "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP": "1",
     "CLAUDE_ENV_FILE": "$HOME/.claude/claude-env.sh",
     "WACLI_STORE_DIR": "$HOME/.local/state/wacli",
@@ -521,6 +522,16 @@
             "timeout": 30
           }
         ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/PostToolUse/outside-read-deliver.js\"",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "PreToolUse": [
@@ -758,7 +769,6 @@
   "autoCompactEnabled": true,
   "switchModelsOnFlag": false,
   "autoCompactWindow": 300000,
-  "advisorModel": "fable",
   "isolatePeerMachines": true,
   "crossSessionInbound": "accept",
   "agentPushNotifEnabled": true,
