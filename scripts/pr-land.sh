@@ -41,6 +41,8 @@
 # attempt. A clean record without a head, or one with changes the round never saw, takes the
 # retained-decision path instead. --review-team AUTHOR,READER names the two model families
 # already involved. Only a proven delivery loss with a fresh grant can start a fallback.
+# Pushed P0/P1 fixes clear only through a follow-up review (pro-gate --confirm, #1550), whose
+# clean record at the fixed head lands as above.
 # --pro-fixed needs a reviewed ancestor, counterexample results and independent verification.
 # Both peer paths are advisory: neither authorizes merging or writes a Pro result.
 # It also refuses under CLAUDE_LOOP_GUARD=1: loop-guard fences `gh pr merge` by its command
@@ -602,7 +604,7 @@ elif [ -n "$WHY" ]; then
     [ "$NEWER" -gt 0 ] || refuse "--pro-fixed, but PR #$PR has no commit newer than its Pro round ($(date -u -d "@$EPOCH" +%FT%TZ)); push the fixes first"
     refuse 'no reviewed head for these findings; a newer commit date is not fix evidence'
   else
-    refuse "the last Pro round on PR #$PR left $P0 open P0 and $P1 open P1; fix them, push (no second round), then re-run with --pro-fixed"
+    refuse "the last Pro round on PR #$PR left $P0 open P0 and $P1 open P1; fix them, push, run the follow-up review (/pro-gate with --confirm <that review's file>), then re-run once it leaves none open"
   fi
   fi
 fi

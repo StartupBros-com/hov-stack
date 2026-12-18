@@ -281,9 +281,12 @@ PRO_GATE_KEEPS = (
     # #1540). A replay of recent merges: a review that left only P2s never vouches for later
     # commits, so P2s wait rather than forcing a second round.
     "run it before landing, fix its P0 and P1 findings (P2s can wait)",
+    # #1550: pushed P0/P1 fixes get a follow-up review that checks each earlier finding;
+    # since #1559 --pro-fixed never merges, so this follow-up is the only way they land.
+    "then send the fixes back through `/pro-gate` as a follow-up review of the whole PR with `--confirm <that review's file>`",
+    "which marks each earlier finding RESOLVED or STILL-PRESENT",
     "A review vouches only for the commits it read (the `head` line of `$PRO_GATE_HOME/rounds/<key>.last`)",
-    "any later commit of your own goes back through `/pro-gate`",
-    "except the fixes for that review's P0 and P1 findings (fixes for a review that left only P2s go back too)",
+    "any later commit of your own goes back through `/pro-gate`, fixes included",
     "a merge from the base counts only if it changes the PR's own lines",
     "A Pro stop (governor, delivery failure, loop cap) is reported, never re-queried",
     "an absent record is unknown, not zero",
@@ -304,6 +307,13 @@ PR_LAND_KEEPS = (
     "Review-test: <case> | before: <failure> | after: <result>",
     "Push only those fixes and add `--pro-fixed` for independent verification",
     "Peer reviews are advisory only, including fix verification",
+    "A follow-up `/pro-gate` review of the fixes that leaves no open P0 or P1 clears it: land that with `--pro`, not `--pro-fixed`",
+)
+
+# #1550 retired the unreviewed-fix rule; either phrase returning puts it back in every session.
+PRO_GATE_RETIRED = (
+    "no second round for those fixes",
+    "except the fixes for that review's P0 and P1 findings",
 )
 
 # Retired by the ruling; any of these returning means the ladder or the
@@ -345,6 +355,8 @@ class ClaudeMdMergeAndEndTests(unittest.TestCase):
         text = PRO_GATE_MD.read_text(encoding="utf-8")
         missing = [phrase for phrase in PRO_GATE_KEEPS if phrase not in text]
         self.assertEqual(missing, [], "pro-gate.md lost a sentence the merge-and-end rule depends on")
+        returned = [phrase for phrase in PRO_GATE_RETIRED if phrase in text + PR_LAND_MD.read_text(encoding="utf-8")]
+        self.assertEqual(returned, [], "the rule that pushed P0/P1 fixes land unreviewed came back")
 
     def test_pr_land_instructions_keep_the_landing_rule(self) -> None:
         text = PR_LAND_MD.read_text(encoding="utf-8")
