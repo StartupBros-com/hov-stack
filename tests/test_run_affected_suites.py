@@ -900,6 +900,206 @@ class ProtectedSuitesTests(unittest.TestCase):
         if probe.returncode:
             self.skipTest(f"user namespaces unavailable: {probe.stderr}")
 
+    def test_job_runs_committed_direct_and_sharded_work_without_host_writes(
+        self,
+    ) -> None:
+        self.require_namespaces()
+        root = self.repo.root
+        self.repo.keep_steps()
+        self.repo.append_steps("""\
+            - run: bash tests/alpha.test.sh
+              env:
+                ALPHA_MARK: from-step-env
+            - run: bash tests/run-claude-tests.sh --shard 1/1
+        """)
+        shutil.copyfile(
+            TESTS_DIR / "run-claude-tests.sh", root / "tests/run-claude-tests.sh"
+        )
+        # Both the direct step and a real dispatcher child must do useful work.
+        # The parent has the same filenames; only the committed copies may change.
+        for name in ("alpha", "beta", "gamma", "delta", "multi", "update-skills"):
+            write(
+                root / f"tests/{name}.test.sh",
+                f"""set -eu
+[[ $PWD == /repo && ! -e {root} && ! -v HOST_SENTINEL ]]
+[[ $(git show HEAD:README.md) == "fixture readme" ]]
+[[ ! -e untracked && -d $HOME ]]
+[[ $(id -un) == worker && $(id -gn) == worker ]]
+if [[ -v ALPHA_MARK ]]; then
+    [[ $ALPHA_MARK == from-step-env ]]
+    printf direct > direct.txt
+else
+    printf child > {name}.txt
+fi
+printf checked > "$HOME/marker"
+[[ $(<"$HOME/marker") == checked ]]
+""",
+            )
+        write(root / "direct.txt", "owner")
+        write(root / "beta.txt", "peer")
+        self.repo.init_git()
+        write(root / "untracked", "local only")
+        write(root / "tests/alpha.test.sh", "exit 97\n")
+        write(root / ".github/workflows/ci.yml", "not a workflow\n")
+        with mock.patch.dict(os.environ, {"HOST_SENTINEL": "not for suites"}):
+            planned = self.repo.run("--disposable", "--dry-run")
+            self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
+            self.assertEqual(planned.stdout.count("would run:"), 2)
+            self.assertIn("uncommitted test-tree changes excluded", planned.stdout)
+            proc = self.repo.run("--disposable")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("2 pass / 0 fail", proc.stdout)
+        self.assertIn("--shard 1/1", proc.stdout)
+        self.assertNotIn("local result recorded:", proc.stdout)
+        self.assertEqual((root / "direct.txt").read_text(), "owner")
+        self.assertEqual((root / "beta.txt").read_text(), "peer")
+        self.assertFalse((root / "gamma.txt").exists())
+
+    def test_job_reports_dispatcher_child_failure_and_direct_timeout(self) -> None:
+        self.require_namespaces()
+        root = self.repo.root
+        self.repo.append_steps(
+            "- run: bash tests/run-claude-tests.sh -j 1 tests/beta.test.sh\n"
+        )
+        shutil.copyfile(
+            TESTS_DIR / "run-claude-tests.sh", root / "tests/run-claude-tests.sh"
+        )
+        write(self.suite, "sleep 30 & wait\n")
+        write(root / "tests/beta.test.sh", "echo 'child failure'; exit 17\n")
+        self.repo.init_git()
+        proc = self.repo.run("--disposable", "--timeout", "3")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("0 pass / 2 fail", proc.stdout)
+        self.assertIn("exit 124", proc.stdout)
+        self.assertIn("child failure", proc.stdout)
+
+    def test_timed_out_shard_cannot_write_into_the_next_step(self) -> None:
+        self.require_namespaces()
+        root = self.repo.root
+        self.repo.keep_steps()
+        self.repo.append_steps("""\
+            - run: bash tests/run-claude-tests.sh -j 1 tests/beta.test.sh
+            - run: bash tests/alpha.test.sh
+        """)
+        shutil.copyfile(
+            TESTS_DIR / "run-claude-tests.sh", root / "tests/run-claude-tests.sh"
+        )
+        write(root / "tests/beta.test.sh", "touch started; sleep 2.3; touch late\n")
+        write(
+            root / "tests/alpha.test.sh",
+            "test -f started || exit 8; sleep 1; test ! -e late || exit 9\n",
+        )
+        self.repo.init_git()
+        proc = self.repo.run("--disposable", "--jobs", "1", "--timeout", "2")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("exit 124", proc.stdout)
+        self.assertIn("1 pass / 1 fail", proc.stdout)
+
+    def test_successful_job_step_reaps_detached_workers(self) -> None:
+        self.require_namespaces()
+        root = self.repo.root
+        self.repo.keep_steps()
+        self.repo.append_steps("""\
+            - run: bash tests/alpha.test.sh
+            - run: bash tests/beta.test.sh
+        """)
+        write(
+            root / "tests/alpha.test.sh",
+            "setsid sleep 30 & printf '%s' $! > worker.pid\n",
+        )
+        write(
+            root / "tests/beta.test.sh",
+            'test -s worker.pid && ! kill -0 "$(<worker.pid)"\n',
+        )
+        self.repo.init_git()
+        proc = self.repo.run("--disposable", "--jobs", "1", "--timeout", "4")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("2 pass / 0 fail", proc.stdout)
+
+    def test_job_interrupt_stops_the_pool(self) -> None:
+        self.require_namespaces()
+        write(self.suite, "sleep 30 & wait\n")
+        self.repo.init_git()
+        with subprocess.Popen(
+            self.repo.args("--disposable"),
+            cwd=self.repo.root,
+            env=self.repo.env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        ) as proc:
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    if line.startswith("running "):
+                        break
+                else:
+                    self.fail("the disposable pool did not start")
+                proc.terminate()
+                out, _ = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 130, out)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    def test_disposable_job_explains_shallow_history(self) -> None:
+        self.require_namespaces()
+        self.repo.init_git()
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "second",
+            ],
+            cwd=self.repo.root,
+            check=True,
+        )
+        with tempfile.TemporaryDirectory() as dest:
+            subprocess.run(
+                ["git", "clone", "-q", "--depth=1", self.repo.root.as_uri(), dest],
+                check=True,
+            )
+            proc = self.repo.run("--disposable", "--dry-run", "--repo", dest)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("shallow", proc.stderr)
+            self.assertNotIn("would run:", proc.stdout)
+
+    def test_job_fails_without_host_retry_or_draft_evidence(self) -> None:
+        self.require_namespaces()
+        proc = self.repo.run("--disposable")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertFalse(self.repo.calls.exists())
+        write(
+            self.suite,
+            "if [[ $PWD == /repo ]]; then echo 'job error'; exit 17; fi\necho retried > calls.log\n",
+        )
+        self.repo.init_git()
+        nested = self.repo.run("--disposable", "--repo", str(self.repo.root / "tests"))
+        self.assertEqual(nested.returncode, 2, nested.stdout + nested.stderr)
+        self.assertNotIn("job error", nested.stdout)
+        for mode in (
+            "--protected",
+            "--keep-scratch",
+            "--read=HEAD",
+            "--workflow=other.yml",
+            "--min-free-mb=999999999",
+        ):
+            with self.subTest(mode=mode):
+                proc = self.repo.run("--disposable", mode)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        proc = self.repo.run("--disposable")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("job error", proc.stdout)
+        self.assertIn("exit 17", proc.stdout)
+        self.assertFalse(self.repo.calls.exists())
+
     def unit_fixture(self, script: str) -> Path:
         self.require_namespaces()
         self.repo.keep_steps()
@@ -979,7 +1179,7 @@ exit 17
             root / "tests/harness-doctor-attribution.test.sh",
             """set -eu
 [[ -f scripts/lib/helper && ! -e scripts/lib/__pycache__ ]]
-echo 'fixture: 1 passed, 0 failed'
+echo 'harness-doctor-attribution: 1 passed, 0 failed'
 """,
         )
         self.repo.init_git()
@@ -1036,11 +1236,14 @@ echo 'fixture: 1 passed, 0 failed'
         suite = self.repo.root / "tests/onfailure-coverage.test.sh"
         for output, code in [
             ("note: live verdicts NOT verified", 1),
-            ("fixture: 0 passed, 0 failed", 1),
-            ("fixture: 1/2 assertions passed", 1),
-            ("SKIP: optional command missing\\nfixture: 1/1 assertions passed", 1),
-            ("fixture: 2/2 assertions passed", 0),
-            ("fixture: 4 passed, 0 failed", 0),
+            ("OnFailure coverage: 0 passed, 0 failed", 1),
+            ("OnFailure coverage: 1/2 assertions passed", 1),
+            (
+                "SKIP: optional command missing\\nOnFailure coverage: 1/1 assertions passed",
+                1,
+            ),
+            ("OnFailure coverage: 2/2 assertions passed", 0),
+            ("OnFailure coverage: 4 passed, 0 failed", 0),
         ]:
             with self.subTest(output=output):
                 write(suite, f"printf '%b\\n' '{output}'\n")
@@ -1049,8 +1252,69 @@ echo 'fixture: 1 passed, 0 failed'
                 if code:
                     self.assertIn("assertion summary", proc.stdout)
 
+    def test_protected_direct_suite_must_finish_its_checks(self) -> None:
+        self.require_namespaces()
+        footer = "ok — update-skills: 11/11 assertions passed"
+        for output in (
+            "",
+            "ok — update-skills: 1/1 assertions passed",
+            "SKIP: no space",
+            "0/0 passed",
+            "1/1 passed",
+            "helper: 1 passed, 0 failed",
+            f"Skipped: no space\n{footer}",
+        ):
+            with self.subTest(output=output):
+                write(self.suite, f"printf '%s\\n' '{output}'\n")
+                proc = self.repo.run("--protected")
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("assertion summary", proc.stdout)
+        shutil.copyfile(TESTS_DIR / self.suite.name, self.suite)
+        shutil.copyfile(REPO_ROOT / "scripts" / self.source.name, self.source)
+        proc = self.repo.run("--protected")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_suite_specific_footers_do_not_count_partial_runs(self) -> None:
+        log = self.repo.root / "log"
+        for suite, good, bad in (
+            ("group-timeout", "70/70 passed", "1/1 passed"),
+            ("group-timeout", "67/67 passed", "1/2 passed"),
+            (
+                "papers-no-pycache",
+                "ok — papers no-pycache: 7/7 assertions passed (floor 7)",
+                "ok — papers no-pycache: 6/6 assertions passed (floor 7)",
+            ),
+            (
+                "vastai",
+                "vastai.test.sh: 3 passed, 0 failed",
+                "helper: 3 passed, 0 failed",
+            ),
+            (
+                "system-unit-render",
+                "ok — system unit templates: render for this account, unrender on push",
+                "ok — system unit templates: render for this account",
+            ),
+        ):
+            with self.subTest(suite=suite):
+                name = f"tests/{suite}.test.sh"
+                write(log, good + "\n")
+                self.assertTrue(RUNNER_MODULE["positive_summary"](log, name))
+                for incomplete in (bad, "SKIP\n" + good, "FAILED: setup\n" + good):
+                    write(log, incomplete + "\n")
+                    self.assertFalse(RUNNER_MODULE["positive_summary"](log, name))
+
+    def select_storage_fixture(self) -> None:
+        # Use a single-input suite with no assertion floor for the synthetic
+        # filesystem probes. Actual update-skills coverage runs separately.
+        self.repo.keep_steps()
+        self.repo.append_steps("- run: bash tests/marketplace-repin-merge.test.sh\n")
+        self.suite = self.suite.with_name("marketplace-repin-merge.test.sh")
+        self.source = self.source.with_name("marketplace-repin-merge.sh")
+        write(self.source, "1 0\n", 0o755)
+
     def test_parallel_children_have_private_scratch_and_read_only_inputs(self) -> None:
         self.require_namespaces()
+        self.select_storage_fixture()
         self.repo.append_steps(
             "- run: bash tests/doctor-sites-symlink-dedupe.test.sh\n"
         )
@@ -1081,6 +1345,7 @@ for op in (lambda: p.write_text('unexpected'), lambda: p.chmod(0o600), p.unlink)
         assert exc.errno == errno.EROFS, exc
     else:
         raise AssertionError('input was writable')
+print('{suite.name.removesuffix(".test.sh")}: 3 passed, 0 failed')
 PY
 """,
             )
@@ -1106,13 +1371,14 @@ printf 'retried on host' > calls.log
 
     def test_full_private_tmp_cannot_spill_into_checkout(self) -> None:
         self.require_namespaces()
+        self.select_storage_fixture()
         write(
             self.suite,
             """set -eu
 python3 - <<'PY'
 import errno, os
 from pathlib import Path
-p = Path('scripts/update-skills.sh')
+p = Path('scripts/marketplace-repin-merge.sh')
 assert Path.cwd() == Path('/repo') and os.statvfs(p).f_flag & os.ST_RDONLY
 fs = os.statvfs('/tmp')
 assert 0 < fs.f_blocks * fs.f_frsize <= 64 * 1024 * 1024
@@ -1131,6 +1397,7 @@ with open('/tmp/full', 'xb') as f:
         assert exc.errno == errno.EROFS, exc
     else:
         raise AssertionError('checkout became writable')
+print('marketplace-repin-merge: 2 passed, 0 failed')
 PY
 """,
         )
@@ -1384,11 +1651,29 @@ class LocalResultRecordTests(unittest.TestCase):
         partial = self.run_runner("--protected", "--read", sha)
         self.assertEqual(partial.returncode, 0, partial.stderr)
         self.assertEqual(json.loads(partial.stdout)["outcome"], "partial")
+        self.assertEqual(
+            json.loads(partial.stdout)["completion_policy"], "suite-footer"
+        )
+        self.assertNotIn("historical protected record", partial.stderr)
         self.assertEqual(self.run_runner().returncode, 0)
         self.assertEqual(self.record(sha)["outcome"], "pass")
         self.assertEqual(
             self.run_runner("--protected", "--read", sha).stdout, partial.stdout
         )
+
+    def test_historical_protected_read_does_not_claim_completion(self) -> None:
+        import json
+
+        sha = self.git("rev-parse", "HEAD")
+        root = self.record_dir.parent.parent / "protected-suites" / self.record_dir.name
+        root.mkdir(parents=True)
+        legacy = {"schema": 1, "sha": sha, "outcome": "pass"}
+        write(root / f"{sha}.json", json.dumps(legacy))
+        read = self.run_runner("--protected", "--read", sha)
+        self.assertEqual(read.returncode, 0, read.stderr)
+        self.assertEqual(json.loads(read.stdout), legacy)
+        self.assertIn("completion was not verified", read.stderr)
+        self.assertEqual(self.run_runner("--read", sha).returncode, 4)
 
     def test_a_failed_record_write_keeps_the_suite_scratch(self) -> None:
         # PR #1808 review: when the record cannot be written, the scratch logs
