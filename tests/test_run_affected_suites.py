@@ -995,6 +995,26 @@ printf checked > "$HOME/marker"
         self.assertIn("exit 124", proc.stdout)
         self.assertIn("1 pass / 1 fail", proc.stdout)
 
+    def test_disposable_step_can_wait_for_an_orphan_to_disappear(self) -> None:
+        self.require_namespaces()
+        # A group-draining caller cannot finish until its orphan is reaped.
+        write(
+            self.suite,
+            """\
+set -eu
+( (sleep 0.1; exit 23) & printf '%s' "$!" > worker.pid )
+worker=$(<worker.pid)
+while kill -0 "$worker" 2>/dev/null; do sleep 0.02; done
+printf 'drained before shell exit\\n'
+exit 17
+""",
+        )
+        self.repo.init_git()
+        proc = self.repo.run("--disposable", "--timeout", "4")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("drained before shell exit", proc.stdout)
+        self.assertIn("exit 17", proc.stdout)
+
     def test_successful_job_step_reaps_detached_workers(self) -> None:
         self.require_namespaces()
         root = self.repo.root
