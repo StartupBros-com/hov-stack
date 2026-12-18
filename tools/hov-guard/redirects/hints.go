@@ -36,6 +36,15 @@ func noteLoop(loop *syntax.ForClause, hints map[*syntax.Redirect]string) {
 	}
 }
 
+// Indexes, defaults, replacements and indirection all add source bytes.
+func plainParam(p *syntax.ParamExp, name string) bool {
+	width := len(name) + 1
+	if !p.Short {
+		width += 2
+	}
+	return p.Param != nil && p.Param.Value == name && int(p.End().Offset()-p.Pos().Offset()) == width
+}
+
 // Exactly one plain $name or ${name} in the last component, with the
 // entire word optionally in double quotes. Other expansions stay unmarked.
 func loopLeaf(parts []syntax.WordPart, name string) (string, bool) {
@@ -50,16 +59,7 @@ func loopLeaf(parts []syntax.WordPart, name string) (string, bool) {
 		if !ok {
 			continue
 		}
-		if p.Param == nil || p.Param.Value != name {
-			return "", false
-		}
-		// Longer forms (index, default, replacement, indirection, etc.)
-		// aren't a plain reference, even when the parameter name matches.
-		width := len(name) + 1
-		if !p.Short {
-			width += 2
-		}
-		if int(p.End().Offset()-p.Pos().Offset()) != width {
+		if !plainParam(p, name) {
 			return "", false
 		}
 		prefix, before := literal(parts[:i], quoted)

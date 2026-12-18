@@ -127,6 +127,42 @@ func TestAssessment(t *testing.T) {
 	}
 }
 
+func TestProtectedDestinations(t *testing.T) {
+	for _, src := range []string{
+		`cp defaults /etc/example.conf`, `sudo -n mv -- draft /etc`,
+		`cp -a source .git/config`, `cp -- -file "$HOME/.gitconfig"`,
+		`echo x > "$HOME/.bashrc"`, `echo x >> ${HOME}/.ssh/config`,
+		`echo x > "$HOME"/.profile`, `echo x > ~/.zshrc`,
+		`bash -c 'echo x > "$HOME/.netrc"'`,
+		`cp source /etc/example.conf -v`, `cp source -v /etc/example.conf`,
+		`cp source /etc/example.conf --`, `sudo -n cp draft "$HOME/.gitconfig" -v`,
+		`cp draft "$HOME/.ssh"`, `cp draft "$HOME/.ssh/"`, `cp draft .ssh`,
+		`echo x > ~/".bashrc"`, `cp draft ~/".bashrc"`, `cp draft ~/.git`,
+		`mv sample /dev/null`, `cp draft /etc/../tmp/review-output`,
+	} {
+		if got := assess(src); !slices.Contains(got.Loss, "protected_write") {
+			t.Errorf("%q: missing protected_write: %+v", src, got)
+		}
+	}
+	for _, src := range []string{
+		`cp /etc/example.conf backup`, `mv "$HOME/.bashrc" backup`,
+		`cp -t backup /etc/example.conf`, `cp --target-directory=backup /etc/example.conf`,
+		`cp -n draft /etc/example.conf`, `cp draft /dev/null`, `cp -- /etc/example.conf`,
+		`cp draft "$out"`, `echo x > "$HOME/etc/example"`, `echo x > "$dir/.bashrc"`,
+		`echo x > "${HOME:-tmp}/.bashrc"`, `echo x > "$HOME/$name"`,
+		`cp source /etc/example.conf -n`, `cp source /etc/example.conf -- out`,
+		`cp /etc/example.conf backup -v`, `cp draft ~/"$name"`, `echo x > ~/".bashrc".save`,
+	} {
+		if got := assess(src); got.Assessment != "review" {
+			t.Errorf("%q: want review: %+v", src, got)
+		}
+	}
+	got := assess(`echo x > "$HOME/.bashrc"`)
+	if !slices.Contains(got.Review, "dynamic_output") {
+		t.Fatalf("lost expansion uncertainty: %+v", got)
+	}
+}
+
 func TestAllSignalsSurvive(t *testing.T) {
 	got := assess(`unknown_tool; git reset --hard; rm sample; git reset --hard; cat > "$target"`)
 	if got.Assessment != "loss" || !slices.Equal(got.Loss, []string{"git_discard", "removal"}) || !slices.Equal(got.Review, []string{"dynamic_output", "unmodeled"}) {
