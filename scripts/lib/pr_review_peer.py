@@ -185,6 +185,24 @@ def receipt_dir(home, slug, pr, head):
     return home / 'independent-reviews' / digest([slug, pr, head])
 
 
+def fresh_topic(home, slug, branch):
+    return home / 'fresh-reviews' / 'topics' / digest([slug.lower(), branch])
+
+
+def fresh_heads(home, slug, branch, ancestors):
+    # A rebase can remove an earlier finding from ancestry. The branch index only
+    # locates receipts: it never substitutes for the original revision and inputs.
+    heads = {h for h in ancestors if receipt_dir(home, slug, 0, h).exists()}
+    topic = fresh_topic(home, slug, branch)
+    if branch and topic.exists():
+        require(topic.is_dir() and not topic.is_symlink(), 'invalid review topic')
+        for entry in topic.iterdir():
+            require(re.fullmatch('[0-9a-f]{40}', entry.name), 'invalid review topic revision')
+            heads.add(entry.name)
+            require(len(heads) <= 250, 'cannot establish review history')
+    return heads
+
+
 def model_family(model):
     if model == CLAUDE_MODEL:
         return 'claude'
@@ -207,11 +225,16 @@ def read_receipt(directory, team):
     return record
 
 
-def review(home, data, team, launch):
+def review(home, data, team, launch, *, branch=''):
     directory = receipt_dir(home, data['repo'], data['pr'], data['head'])
     receipt = directory / 'review.json'
-    if not directory.exists() and launch:
+    dispatch = launch and not directory.exists()
+    if dispatch:
         model = choose(team)
+    if branch and launch:
+        topic = fresh_topic(home, data['repo'], branch)
+        (topic / data['head']).mkdir(mode=0o700, parents=True, exist_ok=True)
+    if dispatch:
         # mkdir is the single dispatch claim. A crash, timeout or rejected answer spends it too.
         directory.mkdir(mode=0o700, parents=True)
         start = time.monotonic()
@@ -274,16 +297,18 @@ def prior_peer(home, repo, slug, pr, base, head, marker, team, root=None):
 
 def main(args):
     if args[0] == '--has-fresh':
-        _, runtime, slug, base, head = args
+        _, runtime, slug, base, head, branch = args
         require(all(re.fullmatch('[0-9a-f]{40}', oid) for oid in (base, head)), 'invalid target')
         heads = review_heads(Path.cwd(), base, head, first_parent=False)
-        sys.exit(0 if any(receipt_dir(Path(runtime), slug, 0, h).exists() for h in heads) else 1)
+        sys.exit(0 if fresh_heads(Path(runtime), slug, branch, heads) else 1)
     if args[0] == '--fresh':
         _, runtime, slug, base, head, author = args
         require(author in ('claude', 'codex', 'gemini', 'grok'), 'unknown author family')
         # PR numbers are positive. The reserved zero slot never consumes the fallback claim.
+        ref = subprocess.check_output(['git', 'symbolic-ref', '--quiet', 'HEAD'], text=True, timeout=30).strip()
+        require(ref.startswith('refs/heads/'), 'check out the topic branch first')
         data = packet(Path.cwd(), slug.lower(), 0, base, head, 'fresh')
-        review(Path(runtime), data, author, True)
+        review(Path(runtime), data, author, True, branch=ref.removeprefix('refs/heads/'))
         require(subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, timeout=30).strip() == head,
                 'candidate changed during review')
         print(f'advisory read at {head}; not merge authority')

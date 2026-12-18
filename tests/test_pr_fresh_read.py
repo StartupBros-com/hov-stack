@@ -128,6 +128,38 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,stop_reason
         self.assertEqual(len(self.calls.read_text().splitlines()), 1)
         self.assertEqual(policy.shadow(self.home / 'store', self.repo, self.target, 'codex', []), 'open-findings')
 
+    def test_rebase_keeps_findings_but_not_approvals(self):
+        branch = self.git('rev-parse', '--abbrev-ref', 'HEAD')
+        store = self.home / 'store'
+        self.response['findings'] = [{'file': 'total.py', 'severity': 'P1', 'concern': 'quantity', 'probe': 'buy two'}]
+        self.assertEqual(self.run_reader('codex').returncode, 1)
+        self.git('branch', '-m', 'continued')
+        self.assertEqual(self.run_reader('codex').returncode, 1)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 1)
+
+        # Recreate the exact patch on a new base, without the original head in its ancestry.
+        def rewrite(oid, parent):
+            return self.git('-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit-tree',
+                            self.git('rev-parse', oid + '^{tree}'), '-p', parent, '-m', 'replay')
+
+        base = rewrite(self.target.base, self.target.base)
+        head = rewrite(self.target.head, base)
+        self.git('update-ref', 'refs/remotes/origin/main', base)
+        self.git('update-ref', 'HEAD', head)
+        candidate = self.target._replace(base=base, head=head)
+        self.assertNotIn(self.target.head, policy.peer.review_heads(self.repo, base, head))
+        for topic in (branch, 'continued'):
+            self.assertEqual(policy.shadow(store, self.repo, candidate, 'codex', [], branch=topic), 'open-findings')
+        self.response.update(findings=[], head=head)
+        self.assertEqual(self.run_reader('codex').returncode, 0)
+        self.assertEqual(policy.shadow(store, self.repo, candidate, 'codex', [], branch=branch), 'open-findings')
+        self.assertEqual(policy.shadow(store, self.repo, candidate, 'codex', [], branch='elsewhere'),
+                         'needs-review; if qualified: eligible')
+        different = candidate._replace(repo='other/widgets')
+        self.assertEqual(policy.shadow(store, self.repo, different, 'codex', [], branch=branch), 'needs-review')
+        stale = candidate._replace(head=rewrite(head, base + '^'))
+        self.assertEqual(policy.shadow(store, self.repo, stale, 'codex', [], branch='elsewhere'), 'needs-review')
+
     def test_incomplete_delivery_does_not_turn_into_another_read(self):
         self.response['state'] = 'incomplete'
         self.assertEqual(self.run_reader('codex').returncode, 1)

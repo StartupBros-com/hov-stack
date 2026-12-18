@@ -353,7 +353,7 @@ review_shadow() (
   elif [ -f "$S/fix-target.json" ]; then identity="$S/fix-target.json"; fi
   base=$(jq -er --arg head "$HEAD" 'select(.headRefOid==$head) | .baseRefOid' "$identity") || base=''
   if ! result=$(review_history | python3 -IB "$HERE/lib/pr_review_decision.py" "$RUNTIME" "$REPO" "$PR" \
-      "$base" "$HEAD" "${TEAM%,*}" "$1"); then result=unknown-history; fi
+      "$base" "$HEAD" "${TEAM%,*}" "$1" "$HEAD_BRANCH"); then result=unknown-history; fi
   say "review shadow: $result (not merge authority)"
 )
 
@@ -613,7 +613,7 @@ elif [ -n "$WHY" ]; then
     if [ "${PR_LAND_REVIEW_SHADOW:-0}" = 1 ]; then
       SHADOW_DUE=1
     elif [ -d "$RUNTIME/fresh-reviews" ]; then
-      if python3 -IB "$HERE/lib/pr_review_peer.py" --has-fresh "$RUNTIME" "$REPO" "$(jq -r .baseRefOid "$S/pr.json")" "$HEAD" >&2; then
+      if python3 -IB "$HERE/lib/pr_review_peer.py" --has-fresh "$RUNTIME" "$REPO" "$(jq -r .baseRefOid "$S/pr.json")" "$HEAD" "$HEAD_BRANCH" >&2; then
         SHADOW_DUE=1
       fi
     fi

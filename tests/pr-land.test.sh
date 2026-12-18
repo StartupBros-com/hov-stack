@@ -137,7 +137,9 @@ case "$*" in
     shift 3
     case "$*" in
       'rev-parse HEAD') printf '%s\n' "$H" ;;
-      'rev-list '*) printf '%s\n' "$H" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
+      'rev-list '*)
+        printf '%s\n' "$H"
+        if [ "${STUB_REBASED:-0}" != 1 ]; then printf '%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; fi ;;
       'merge-base --all '*) printf '%s\n' "$M" ;;
       'merge-base '*) printf '%s\n' "$2" ;;
       'diff '*--name-only*) printf 'amount.py\0' ;;
@@ -146,6 +148,7 @@ case "$*" in
       *) exit 92 ;;
     esac ;;
   "rev-parse --abbrev-ref HEAD") echo "${STUB_GIT_BRANCH:-main}" ;;
+  "symbolic-ref --quiet HEAD") printf 'refs/heads/%s\n' "${STUB_GIT_BRANCH:-pr-land}" ;;
   "remote get-url origin") echo "https://github.com/$R.git" ;;
   # The local tip moves only when a fast-forward runs (STUB_GIT_FF_STUCK: it exits 0 and stays).
   "rev-parse HEAD") if [ -f "$FIX/git-tip" ]; then cat "$FIX/git-tip"; else echo "${STUB_GIT_TIP:-$H}"; fi ;;
@@ -816,6 +819,8 @@ cp "$FIX/earlier.json" "$FIX/reply.json"
 H="$parent" PATH="$TMP/bin" python3 -IB "$FIX/scripts/lib/pr_review_peer.py" --fresh "$PRO_GATE_HOME" "$R" "$M" "$parent" codex && bad 'earlier P1 was accepted'
 refused 'earlier fresh blocker remains visible' 1 'no proven delivery' "${peer_args[@]}"
 check 'ancestor-only fresh review triggers comparison' has "$ERR" 'review shadow: open-findings'
+STUB_REBASED=1 refused 'rewritten fresh review still cannot grant a merge' 1 'no proven delivery' "${peer_args[@]}"
+check 'rebase preserves fresh findings outside ancestry' has "$ERR" 'review shadow: open-findings'
 refund_case
 refused 'clean peer after proven no-send cannot authorize a merge' 1 'advisory only' "${peer_args[@]}"
 check 'one peer across both reads' test "$(wc -l <"$FIX/peer.calls")" = 1

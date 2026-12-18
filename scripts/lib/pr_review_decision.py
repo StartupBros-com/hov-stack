@@ -78,11 +78,13 @@ def accepted_review(target, facts):
     return Review(reviewed, reader, facts['canonical_identity'], sum(counts), verdict == 'NEEDS-DISCUSSION')
 
 
-def peer_reviews(home, repo, target):
-    for head in peer.review_heads(repo, target.base, target.head, first_parent=False):
-        for slot in (target.pr, 0):
+def peer_reviews(home, repo, target, branch):
+    ancestors = peer.review_heads(repo, target.base, target.head, first_parent=False)
+    fresh = peer.fresh_heads(home, target.repo, branch, ancestors)
+    for slot, heads in ((target.pr, ancestors), (0, fresh)):
+        for head in heads:
             directory = peer.receipt_dir(home, target.repo, slot, head)
-            if directory.exists() or directory.is_symlink():
+            if slot == 0 or directory.exists() or directory.is_symlink():
                 record = peer.load_receipt(directory)
                 reviewed = target._replace(head=head, base=record['base'])
                 yield peer_review(repo, reviewed, record, slot)
@@ -113,9 +115,9 @@ def peer_review(repo, reviewed, record, slot):
     return Review(reviewed, reader, identity, count)
 
 
-def shadow(home, repo, target, author, accepted, *, incumbent_valid=False):
+def shadow(home, repo, target, author, accepted, *, incumbent_valid=False, branch=''):
     reviews = [accepted_review(target, facts) for facts in accepted]
-    reviews.extend(peer_reviews(home, repo, target))
+    reviews.extend(peer_reviews(home, repo, target, branch))
     qualified = {INCUMBENT} if incumbent_valid else set()
     result = decide(target, reviews, author=author, qualified=qualified, history_known=True)
     if result == 'needs-review':
@@ -128,10 +130,11 @@ def shadow(home, repo, target, author, accepted, *, incumbent_valid=False):
 
 if __name__ == '__main__':
     try:
-        runtime, slug, number, base, head, author, incumbent = sys.argv[1:]
+        runtime, slug, number, base, head, author, incumbent, *topic = sys.argv[1:]
         candidate = Target(slug, int(number), base, head)
-        peer.require(all(re.fullmatch('[0-9a-f]{40}', oid) for oid in (base, head)), 'unknown revision')
-        print(shadow(Path(runtime), Path.cwd(), candidate, author,
-                     [peer.decode(line) for line in sys.stdin], incumbent_valid=incumbent == 'current'))
+        peer.require(len(topic) <= 1 and all(re.fullmatch('[0-9a-f]{40}', oid) for oid in (base, head)),
+                     'unknown revision')
+        print(shadow(Path(runtime), Path.cwd(), candidate, author, [peer.decode(line) for line in sys.stdin],
+                     incumbent_valid=incumbent == 'current', branch=topic[0] if topic else ''))
     except (peer.Blocked, OSError, ValueError, TypeError, KeyError, IndexError, subprocess.SubprocessError):
         print('unknown-history')
