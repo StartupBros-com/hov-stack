@@ -1336,6 +1336,7 @@ async function tabText(tab, fresh = false) {
   if (typeof result.value?.text !== 'string') return null;
   if (result.value.promptAt === 0) scopedResponses.add(result.value.text);
   noteResponseScope(result.value.text, result.value.scope, fresh);
+  if (fresh) lastFreshRead = { text: result.value.text, scope: result.value.scope };
   return result.value.text;
 }
 
@@ -1368,21 +1369,52 @@ function noteResponseScope(text, scope, fresh = false) {
 // URL disable the check for the invocation. A read with more than one response after the prompt
 // is never complete (the scope needs exactly one), and its text joins every response, so it never
 // touches a one-answer count either.
-const finishedTurns = new Map();   // sha256(text) -> { conflict, href, sightings, freshSightings }
+// #326: `failureNotice` holds only while every complete read of those bytes came from Gemini's
+// own failure notice (readReviewText's scope), not from the reply body.
+const finishedTurns = new Map();   // sha256(text) -> { conflict, href, sightings, freshSightings, failureNotice, serverEmpty }
 function noteFinishedTurn(key, scope, fresh) {
   const turn = finishedTurns.get(key);
   const complete = responseScopeProven(scope) && scope.footerComplete === true;
   if (!complete) {
-    if (turn && !turn.conflict) Object.assign(turn, { sightings: 0, freshSightings: 0 });
+    if (turn && !turn.conflict) Object.assign(turn, { sightings: 0, freshSightings: 0, serverEmpty: false });
     return;
   }
+  const failureNotice = scope.failureNotice === true;
   if (!turn) {
-    finishedTurns.set(key, { conflict: false, href: scope.href, sightings: 1, freshSightings: fresh ? 1 : 0 });
+    finishedTurns.set(key, {
+      conflict: false, href: scope.href, sightings: 1, freshSightings: fresh ? 1 : 0, failureNotice, serverEmpty: false,
+    });
   } else if (turn.href !== scope.href) {
-    Object.assign(turn, { conflict: true, sightings: 0, freshSightings: 0 });
+    Object.assign(turn, { conflict: true, sightings: 0, freshSightings: 0, serverEmpty: false });
   } else if (!turn.conflict) {
     turn.sightings += 1;
     if (fresh) turn.freshSightings += 1;
+    if (!failureNotice) Object.assign(turn, { failureNotice: false, serverEmpty: false });
+  }
+}
+
+// #326: Gemini's failure notice is drawn only in the tab that sent the prompt. A fresh load of the
+// same conversation, hours later, still shows that turn with an empty reply body, a completed
+// footer and the Stop control (two live stalls, both read 2026-12-18), so the notice's bytes never
+// get the fresh sighting #1457 asks for. The notice is the evidence that the turn failed. A fresh
+// load cannot tell a failed turn from one still being written, since before its first text a
+// healthy turn also shows an empty reply and the Stop control. What a fresh load can show is that
+// the server's copy holds no reply text, so a review that reached the server but not the sending
+// tab is collected rather than discarded. It counts only when the one canonical scratch
+// revalidation began after the sending tab had already shown the notice, and its last sample shows
+// this run's prompt followed by exactly one assistant turn with an empty body under a completed
+// footer. A fresh load that shows any reply text, the review included, never counts.
+let lastFreshRead = null; // { text, scope } of the latest scratch-tab review-text read
+const sightedNoticeTurns = () => [...finishedTurns.values()]
+  .filter((turn) => !turn.conflict && turn.failureNotice && turn.sightings >= 1);
+function noteServerEmptyTurn(text, noticeTurnsBefore) {
+  if (!noticeTurnsBefore.length) return;
+  if (typeof text !== 'string' || lastFreshRead?.text !== text || !scopedResponses.has(text)) return;
+  const { scope } = lastFreshRead;
+  if (scope?.following !== 1 || scope.assistantLast !== true || scope.failureNotice === true) return;
+  if (scope.footerComplete !== true || typeof scope.href !== 'string' || answerAfterHeader(text) !== '') return;
+  for (const turn of noticeTurnsBefore) {
+    if (turn.href === scope.href && !turn.conflict && turn.failureNotice && turn.sightings >= 1) turn.serverEmpty = true;
   }
 }
 
@@ -1395,7 +1427,8 @@ function noteFinishedTurn(key, scope, fresh) {
 // URL with no incomplete read of them in between, at least one of the two a fresh scratch load
 // (counted by noteFinishedTurn above). A hidden tab can show a finished-looking turn whose
 // text is not fully painted (#1457); a fresh load reads the server's copy. The reason is a fixed
-// label plus a length, never the answer bytes (beyond the stock replies listed here).
+// label plus a length, never the answer bytes (beyond the stock replies listed here, and Gemini's
+// own failure notice from #326, which is page text Gemini shows in place of an answer).
 const GEMINI_STOCK_FAILURE_REPLIES = new Set([
   'I encountered an error doing what you asked. Could you try again?',
   'I seem to be encountering an error. Can I try something else for you?',
@@ -1417,12 +1450,28 @@ function finishedNonReviewAnswer(text) {
   // (a VERDICT inside a code block, blockquote or list item, or an unrecognised verdict word).
   // Never discard that as "no review": it keeps the recoverable path and stays readable.
   if (/\bverdict\b/i.test(answer)) return null;
-  return { answer, sightings: turn.sightings, freshSightings: turn.freshSightings };
+  return {
+    answer,
+    sightings: turn.sightings,
+    freshSightings: turn.freshSightings,
+    failureNotice: turn.failureNotice === true,
+    serverEmpty: turn.serverEmpty === true,
+  };
 }
 function finishedWithoutReview(text) {
   const finished = finishedNonReviewAnswer(text);
-  if (!finished || finished.sightings < 2 || finished.freshSightings < 1) return null;
+  if (!finished || finished.sightings < 2) return null;
+  const confirmed = finished.freshSightings >= 1 || (finished.failureNotice && finished.serverEmpty);
+  if (!confirmed) return null;
   const folded = finished.answer.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ');
+  if (finished.failureNotice) {
+    // Not a stock reply: whether this proof may start the fallback reviewer (#1559) is that
+    // design's call, so the run ends as an ordinary delivery failure.
+    return {
+      reason: `Gemini finished the turn without a review (failure notice: "${folded.slice(0, 200)}")`,
+      stockReply: false,
+    };
+  }
   const stockReply = GEMINI_STOCK_FAILURE_REPLIES.has(folded);
   const reason = stockReply
     ? `Gemini finished the turn without a review (stock failure reply: "${folded}")`
@@ -2384,6 +2433,7 @@ async function revalidateReadableStaleSource(url) {
   seededRenders += 1;
   nextRenderAt.set(url, Date.now() + RENDER_INTERVAL_MS);
   console.error(`readable conversation ${url} has no terminal verdict — re-rendering its canonical URL once in a scratch tab...`);
+  const noticeTurnsBefore = sightedNoticeTurns();
   const rendered = await freshRenderText(url, port, deadline, true);
   if (!rendered.text) {
     // URL drift, target loss, login/hydration and CDP failures are absence of fresh evidence.
@@ -2391,6 +2441,7 @@ async function revalidateReadableStaleSource(url) {
     console.error(`canonical scratch revalidation was inconclusive (${rendered.reason})`);
     return { kind: 'inconclusive', reason: rendered.reason };
   }
+  noteServerEmptyTurn(rendered.text, noticeTurnsBefore);
   return rendered.evidence ?? classifyEvidence(rendered.text);
 }
 

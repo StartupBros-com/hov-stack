@@ -293,8 +293,11 @@ function mockCdp(initialText, extraTabs = [], opts = {}) {
         pollsByTab.set(id, n);
         value = opts.renderText(scratch.url, n);
       }
-      if (expression.includes('pro-gate:review-text') && opts.document) {
-        value = runInNewContext(expression, { document: opts.document });
+      // opts.scratchDocument (#326) gives scratch tabs their own page, as a fresh load can differ
+      // from the tab that sent the prompt.
+      const pageDocument = scratch && opts.scratchDocument ? opts.scratchDocument : opts.document;
+      if (expression.includes('pro-gate:review-text') && pageDocument) {
+        value = runInNewContext(expression, { document: pageDocument });
       } else if (expression.includes('pro-gate:terminal-infrastructure')) {
         value = opts.infrastructureError ?? null;
       } else if (expression.includes('pro-gate:throttle-modal')) {
@@ -6217,16 +6220,28 @@ for (const placeholder of PLACEHOLDER_URLS) {
   const prompt271 = `Review the attached change.\n(run marker: ${MARKER}; echo it on the VERDICT line)`;
   const grounded271 = `P0: none\nP1: none\nP2: none\nP3: none\n\nChecked src/review-engine.ts for failure handling.\n\nVERDICT: SHIP (run marker: ${MARKER})`;
   const skeleton271 = `P0: none\nP1: none\nP2: none\nP3: none\nVERDICT: SHIP (run marker: ${MARKER})`;
-  const turn271 = (role, text, { finished = true, busy = false, copyOnly = false } = {}) => {
+  // `notice` (#326) renders Gemini's <response-failure-notice> beside the reply body, or inside it
+  // with `noticeInBody`.
+  const turn271 = (role, text, { finished = true, busy = false, copyOnly = false, notice = null, noticeInBody = false } = {}) => {
     const content = {};
     Object.defineProperty(content, 'innerText', { get: () => (typeof text === 'function' ? text() : text) });
     Object.defineProperty(content, 'textContent', { get: () => content.innerText });
+    const noticeNow = () => (typeof notice === 'function' ? notice() : notice);
+    const failureMessage = {};
+    Object.defineProperty(failureMessage, 'innerText', { get: () => noticeNow() ?? '' });
+    Object.defineProperty(failureMessage, 'textContent', { get: () => failureMessage.innerText });
+    const failureNotice = {
+      tagName: 'RESPONSE-FAILURE-NOTICE',
+      closest: (selector) => (noticeInBody && selector === 'message-content' ? content : null),
+      querySelector: (selector) => (selector === '.failure-message' ? failureMessage : null),
+    };
     const node = {
       tagName: role === 'user' ? 'USER-QUERY' : 'MODEL-RESPONSE',
       children: [],
       matches: () => false,
       querySelector: (selector) => {
         if (selector === 'message-content .markdown-main-panel') return content;
+        if (selector === 'response-failure-notice') return noticeNow() === null ? null : failureNotice;
         const copyOnlyNow = typeof copyOnly === 'function' ? copyOnly() : copyOnly;
         if (finished && !copyOnlyNow && selector.includes('.response-footer.complete')) return { tagName: 'DIV' };
         if (finished && copyOnlyNow && selector.includes('button[aria-label="Copy"]')) return { tagName: 'BUTTON' };
@@ -6447,6 +6462,117 @@ for (const placeholder of PLACEHOLDER_URLS) {
   check('#1488: repeated live-tab reads without a fresh scratch load never end the run',
     liveOnly.status === 3 && liveOnly.reads >= 2 && !liveOnly.stderr.includes('evidence-kind: terminal-infrastructure'),
     `status=${liveOnly.status} reads=${liveOnly.reads} stderr=${liveOnly.stderr.slice(-300)}`);
+
+  // #326: when Gemini cannot answer it leaves the reply body empty and shows its own failure notice
+  // beside it under a completed footer. The live stalls showed "Can't reach Gemini." and
+  // "Can't complete this request (1). Try again later."; read as an empty answer, both runs
+  // waited out their salvage budget.
+  const notice326 = "Can't reach Gemini.";
+  const noticeRead = readReviewText(document271([user271(), turn271('assistant', '', { notice: notice326 })]), MARKER);
+  check('#326 reader: an empty reply beside a failure notice reads as the notice, flagged in scope',
+    noticeRead.text === `run marker: ${MARKER}\n${notice326}` && noticeRead.scope.failureNotice === true
+      && proven271(noticeRead.scope),
+    JSON.stringify(noticeRead));
+  for (const [name, turn, text] of [
+    ['a notice inside the reply body', turn271('assistant', '', { notice: notice326, noticeInBody: true }), ''],
+    ['a reply body beside a notice', turn271('assistant', grounded271, { notice: notice326 }), grounded271],
+  ]) {
+    const read = readReviewText(document271([user271(), turn]), MARKER);
+    check(`#326 reader: ${name} is read from the body, not flagged as a failure notice`,
+      read.text === `run marker: ${MARKER}\n${text}` && read.scope.failureNotice === false,
+      JSON.stringify(read));
+  }
+
+  const noticeReason = `terminal-infrastructure: Gemini finished the turn without a review (failure notice: "${notice326}")`;
+  const noticeLive = () => document271([user271(), turn271('assistant', '', { notice: notice326 })]);
+  // What a fresh load of both stalled conversations showed: the turn with an empty reply body,
+  // a completed footer and the Stop control still drawn; no notice.
+  const serverEmpty = (text = '') => document271([user271(), turn271('assistant', text)], { generating: () => true });
+
+  // The one canonical revalidation samples for its full 25 s window before it reports an empty
+  // turn, so the confirming second read of the sending tab needs a deadline past that window.
+  const noticeRun = await run1488(noticeLive(), [MARKER, '30'], { scratchDocument: serverEmpty() });
+  check('#326: the sending tab\'s failure notice, twice, plus a fresh load holding no reply text ends salvage as terminal-infrastructure (exit 10), without the stock-reply proof',
+    noticeRun.status === 10 && noticeRun.stdout === '' && noticeRun.scratches === 1
+      && reason1488(noticeRun.stderr) === noticeReason
+      && !noticeRun.stderr.includes('delivery-proof: stock-reply'),
+    `status=${noticeRun.status} scratches=${noticeRun.scratches} stderr=${noticeRun.stderr.slice(-400)}`);
+  const noticeEverywhere = await run1488(noticeLive(), [MARKER, '5']);
+  check('#326: a notice that a fresh load also shows ends the run the same way',
+    noticeEverywhere.status === 10 && reason1488(noticeEverywhere.stderr) === noticeReason
+      && !noticeEverywhere.stderr.includes('delivery-proof: stock-reply'),
+    `status=${noticeEverywhere.status} stderr=${noticeEverywhere.stderr.slice(-400)}`);
+  const noticeProbe = await run1488(noticeLive(), ['--probe', MARKER, '5'], { scratchDocument: serverEmpty() });
+  check('#326: the pre-retry probe on such a turn finds a live conversation (exit 0), so the wrapper suppresses its retry',
+    noticeProbe.status === 0 && noticeProbe.stderr.includes('probe-state: generating'),
+    `status=${noticeProbe.status} stderr=${noticeProbe.stderr.slice(-400)}`);
+
+  // Each negative reads the sending tab at least three times, so the rule had its chance to fire.
+  for (const [name, cdpOpts, secs, status] of [
+    ['a fresh load that shows the painted review (the review is collected)',
+      { scratchDocument: document271([user271(), turn271('assistant', grounded271)]) }, '5', 0],
+    ['a fresh load that shows reply text still being written',
+      { scratchDocument: serverEmpty('Reviewing the change now') }, '30', 3],
+    ['a fresh load that never reaches this conversation',
+      { scratchTarget: () => ({ url: 'https://gemini.google.com/app/wrong-conversation' }) }, '8', 3],
+    ['a fresh load whose empty turn has no completed footer',
+      { scratchDocument: document271([user271(), turn271('assistant', '', { finished: false })], { generating: () => true }) },
+      '30', 3],
+  ]) {
+    const live = noticeLive();
+    const result = await run1488(live, [MARKER, secs], cdpOpts);
+    check(`#326: the notice is not terminal with ${name}`,
+      result.status === status && !result.stderr.includes('evidence-kind: terminal-infrastructure')
+        && (status === 0 || live.reads.n >= 3),
+      `status=${result.status} liveReads=${live.reads.n} stderr=${result.stderr.slice(-300)}`);
+  }
+
+  // The same words written in the reply body are an ordinary short answer: terminal, labelled by
+  // length, and never the stock-reply proof that lets a fallback reviewer start.
+  const noticeWords = await run1488(document271([user271(), turn271('assistant', notice326)]), [MARKER, '5']);
+  check('#326: the notice\'s words in the reply body are not Gemini\'s failure notice (no stock-reply proof)',
+    noticeWords.status === 10
+      && reason1488(noticeWords.stderr) === `terminal-infrastructure: Gemini finished the turn without a review (${notice326.length}-character answer)`
+      && !noticeWords.stderr.includes('delivery-proof: stock-reply'),
+    `status=${noticeWords.status} stderr=${noticeWords.stderr.slice(-300)}`);
+
+  for (const [name, document] of [
+    ['a stop control is still rendered beside the notice',
+      document271([user271(), turn271('assistant', '', { notice: notice326 })], { generating: () => true })],
+    ['the notice shows without the completion footer',
+      document271([user271(), turn271('assistant', '', { notice: notice326, finished: false })])],
+    ['the notice shows without the completion footer, beside a Copy button',
+      document271([user271(), turn271('assistant', '', { notice: notice326, copyOnly: true })])],
+  ]) {
+    // Past the fresh load's 25 s window, so the sending tab is read again after it.
+    const unfinished = await run1488(document, [MARKER, '30'], { scratchDocument: serverEmpty() });
+    check(`#326: nothing is terminal while ${name} (still generating, exit 3)`,
+      unfinished.status === 3 && !unfinished.stderr.includes('evidence-kind: terminal-infrastructure')
+        && unfinished.reads >= 3,
+      `status=${unfinished.status} reads=${unfinished.reads} stderr=${unfinished.stderr.slice(-300)}`);
+  }
+
+  // A fresh load spent while the sending tab was still generating says nothing about a notice
+  // that appears afterwards: a healthy turn looks the same in a fresh load before its first text.
+  const lateReads = { n: 0 };
+  const late = await run1488(document271([
+    user271(),
+    turn271('assistant', '', { notice: () => (lateReads.n <= 1 ? null : notice326) }),
+  ], { generating: (n) => n <= 1, reads: lateReads }), [MARKER, '40'], { scratchDocument: serverEmpty() });
+  check('#326: a fresh load taken before the notice appeared never ends the run (exit 3)',
+    late.status === 3 && late.scratches === 1 && late.reads >= 3
+      && !late.stderr.includes('evidence-kind: terminal-infrastructure'),
+    `status=${late.status} scratches=${late.scratches} reads=${late.reads} stderr=${late.stderr.slice(-300)}`);
+
+  // A notice seen once on the live tab while the fresh load shows the painted review: the review wins.
+  const paintedReads = { n: 0 };
+  const painted = await run1488(document271([
+    user271(),
+    turn271('assistant', () => (paintedReads.n <= 1 ? '' : grounded271), { notice: notice326 }),
+  ], { reads: paintedReads }), [MARKER, '5']);
+  check('#326: a notice seen before the review paints is not terminal; the review is collected',
+    painted.status === 0 && painted.stdout.includes('VERDICT: SHIP') && painted.reads >= 2,
+    `status=${painted.status} reads=${painted.reads} stderr=${painted.stderr.slice(-300)}`);
 }
 
 process.exit(failures === 0 ? 0 : 1);
