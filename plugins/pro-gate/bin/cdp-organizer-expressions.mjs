@@ -95,12 +95,25 @@ export function readReviewText(document, marker) {
       };
       return block(node);
     };
+    // #326: when Gemini cannot answer, it leaves the reply body empty and renders its own failure
+    // notice ("Can't reach Gemini.") in a <response-failure-notice> beside message-content, never
+    // inside it. That notice is the turn's text: read as an empty answer, a finished failed turn
+    // looked like one still generating until the salvage budget ran out.
+    const noticeTurns = new Set();
     const readTurn = (turn) => {
       if (turn.tagName?.toLowerCase() === 'model-response') {
         const content = turn.querySelector?.('message-content .markdown-main-panel')
           ?? turn.querySelector?.('message-content')
           ?? turn;
-        return readGeminiDom(content);
+        const body = readGeminiDom(content);
+        if (body.trim()) return body;
+        const notice = turn.querySelector?.('response-failure-notice');
+        if (!notice || notice.closest?.('message-content')) return body;
+        const noticeText = readGeminiDom(notice.querySelector?.('.failure-message') ?? notice)
+          .replace(/\s+/g, ' ').trim();
+        if (!noticeText) return body;
+        noticeTurns.add(turn);
+        return noticeText;
       }
       return read(turn);
     };
@@ -120,7 +133,8 @@ export function readReviewText(document, marker) {
         || document.querySelector('button[aria-label*="Stop" i]') !== null
         || (assistantLast && (answer.querySelector?.('[aria-busy="true"], [role="progressbar"]') ?? null) !== null);
       const href = typeof document.location?.href === 'string' ? document.location.href : null;
-      scope = { following: following.length, assistantLast, finished, footerComplete, generating, href };
+      const failureNotice = assistantLast && noticeTurns.has(answer);
+      scope = { following: following.length, assistantLast, finished, footerComplete, generating, href, failureNotice };
     } catch {
       // Unproven: defaults above fail closed.
     }
