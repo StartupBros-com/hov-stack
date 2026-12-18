@@ -179,6 +179,9 @@ def validate(data, reply):
 
 
 def receipt_dir(home, slug, pr, head):
+    if pr == 0:
+        require(re.fullmatch('[a-f0-9]{40}', head), 'invalid fresh review revision')
+        return home / 'fresh-reviews' / head / digest(slug.lower())
     return home / 'independent-reviews' / digest([slug, pr, head])
 
 
@@ -212,7 +215,8 @@ def review(home, data, team, launch):
         # mkdir is the single dispatch claim. A crash, timeout or rejected answer spends it too.
         directory.mkdir(mode=0o700, parents=True)
         start = time.monotonic()
-        reply = ask(data, model)
+        # The repository name binds the local request, not the model's input.
+        reply = ask({**data, 'repo': ''} if data['source'] == 'fresh' else data, model)
         record = {'request': digest(data), 'team': team, 'model': model, 'seconds': round(time.monotonic() - start),
                       'base': data['base'], 'source': data['source'], 'reply': reply}
         with receipt.open('x') as stream:
@@ -226,7 +230,8 @@ def review(home, data, team, launch):
     for finding in reply['findings']:
         print(json.dumps(finding), file=sys.stderr)
     require(not any(f['severity'] in BLOCKING_SEVERITIES for f in reply['findings']),
-            'open independent findings; fix, test and use --pro-fixed')
+            'open independent findings; fix and test before reviewing the new commit' if data['source'] == 'fresh'
+            else 'open independent findings; fix, test and use --pro-fixed')
     return digest(record)
 
 
@@ -268,6 +273,21 @@ def prior_peer(home, repo, slug, pr, base, head, marker, team, root=None):
 
 
 def main(args):
+    if args[0] == '--has-fresh':
+        _, runtime, slug, base, head = args
+        require(all(re.fullmatch('[0-9a-f]{40}', oid) for oid in (base, head)), 'invalid target')
+        heads = review_heads(Path.cwd(), base, head, first_parent=False)
+        sys.exit(0 if any(receipt_dir(Path(runtime), slug, 0, h).exists() for h in heads) else 1)
+    if args[0] == '--fresh':
+        _, runtime, slug, base, head, author = args
+        require(author in ('claude', 'codex', 'gemini', 'grok'), 'unknown author family')
+        # PR numbers are positive. The reserved zero slot never consumes the fallback claim.
+        data = packet(Path.cwd(), slug.lower(), 0, base, head, 'fresh')
+        review(Path(runtime), data, author, True)
+        require(subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, timeout=30).strip() == head,
+                'candidate changed during review')
+        print(f'advisory read at {head}; not merge authority')
+        return
     runtime, slug, pr, base, head, team, mode, source, expected = args
     home = Path(runtime)
     repo = Path.cwd()

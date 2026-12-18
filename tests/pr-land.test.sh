@@ -805,6 +805,17 @@ peer_args=(7 --repo "$R" --pro --review-team 'codex,codex')
 peer_case
 refused 'missing verdict alone never starts peer' 1 'no proven delivery' "${peer_args[@]}"
 check 'no peer on missing evidence' test ! -e "$FIX/peer.calls"
+PATH="$TMP/bin" python3 -IB "$FIX/scripts/lib/pr_review_peer.py" --fresh "$PRO_GATE_HOME" "$R" "$M" "$H" codex || bad 'advisory fresh read failed'
+refused 'fresh read never substitutes for missing Pro evidence' 1 'no proven delivery' "${peer_args[@]}"
+check 'landing discovers the matching pre-push read' has "$ERR" 'review shadow: needs-review; if qualified: eligible'
+check 'landing does not dispatch a duplicate fresh read' test "$(wc -l <"$FIX/peer.calls")" = 1
+peer_case
+parent=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+jq --arg h "$parent" '.head=$h | .findings=[{severity:"P1",file:"amount.py",concern:"undercharge",probe:"two units"}]' "$FIX/reply.json" >"$FIX/earlier.json"
+cp "$FIX/earlier.json" "$FIX/reply.json"
+H="$parent" PATH="$TMP/bin" python3 -IB "$FIX/scripts/lib/pr_review_peer.py" --fresh "$PRO_GATE_HOME" "$R" "$M" "$parent" codex && bad 'earlier P1 was accepted'
+refused 'earlier fresh blocker remains visible' 1 'no proven delivery' "${peer_args[@]}"
+check 'ancestor-only fresh review triggers comparison' has "$ERR" 'review shadow: open-findings'
 refund_case
 refused 'clean peer after proven no-send cannot authorize a merge' 1 'advisory only' "${peer_args[@]}"
 check 'one peer across both reads' test "$(wc -l <"$FIX/peer.calls")" = 1

@@ -80,32 +80,37 @@ def accepted_review(target, facts):
 
 def peer_reviews(home, repo, target):
     for head in peer.review_heads(repo, target.base, target.head, first_parent=False):
-        directory = peer.receipt_dir(home, target.repo, target.pr, head)
-        if not directory.exists() and not directory.is_symlink():
-            continue
-        record = peer.load_receipt(directory)
-        reviewed = target._replace(head=head, base=record['base'])
-        source, reply = record['source'], record['reply']
-        identity = peer.digest(record)
-        model = record['model']
-        reader = Reader(peer.model_family(model), model)
-        peer.require(reply['head'] == head and reader.family not in record['team'].split(','),
-                     'invalid review identity')
-        # A fix is not an independent full-read grant. Keep its new blockers as well
-        # as the old ones until we can prove resolution, never infer it from a trailer.
-        if source.startswith(('pro-fix:', 'peer-fix:')):
-            peer.require(reply['state'] == 'complete', 'unknown fix review')
-            reader = Reader('', '')
-        else:
-            peer.require(source.startswith(('not-submitted:', 'stock-reply:')), 'unknown peer source')
-            data = peer.packet(repo, *reviewed, source, historical=True)
-            peer.require(record['request'] == peer.digest(data), 'stale peer input')
-            if reply['state'] == 'product-choice':
-                yield Review(reviewed, reader, identity, product_choice=True)
-                continue
-            peer.validate(data, reply)
-        count = sum(f['severity'] in peer.BLOCKING_SEVERITIES for f in reply['findings'])
-        yield Review(reviewed, reader, identity, count)
+        for slot in (target.pr, 0):
+            directory = peer.receipt_dir(home, target.repo, slot, head)
+            if directory.exists() or directory.is_symlink():
+                record = peer.load_receipt(directory)
+                reviewed = target._replace(head=head, base=record['base'])
+                yield peer_review(repo, reviewed, record, slot)
+
+
+def peer_review(repo, reviewed, record, slot):
+    source, reply = record['source'], record['reply']
+    identity = peer.digest(record)
+    model = record['model']
+    reader = Reader(peer.model_family(model), model)
+    peer.require(reply['head'] == reviewed.head and reader.family not in record['team'].split(','),
+                 'invalid review identity')
+    peer.require((source == 'fresh') == (slot == 0), 'wrong review slot')
+    # A fix is not an independent full-read grant. Keep its new blockers as well
+    # as the old ones until we can prove resolution, never infer it from a trailer.
+    if source.startswith(('pro-fix:', 'peer-fix:')):
+        peer.require(reply['state'] == 'complete', 'unknown fix review')
+        reader = Reader('', '')
+    else:
+        peer.require(source == 'fresh' or source.startswith(('not-submitted:', 'stock-reply:')), 'unknown peer source')
+        request = reviewed._replace(repo=reviewed.repo.lower(), pr=0) if slot == 0 else reviewed
+        data = peer.packet(repo, *request, source, historical=True)
+        peer.require(record['request'] == peer.digest(data), 'stale peer input')
+        if reply['state'] == 'product-choice':
+            return Review(reviewed, reader, identity, product_choice=True)
+        peer.validate(data, reply)
+    count = sum(f['severity'] in peer.BLOCKING_SEVERITIES for f in reply['findings'])
+    return Review(reviewed, reader, identity, count)
 
 
 def shadow(home, repo, target, author, accepted, *, incumbent_valid=False):

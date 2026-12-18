@@ -65,6 +65,12 @@
 # pending, naming the holder, the end time and the reason. A PR the freeze allows, or one run by
 # the freeze's own holder, merges through it. A freeze file that does not parse holds the merge.
 #
+# Usage: pr-land.sh --review-only AUTHOR
+#   Advisory pre-push review. Sends the committed diff from the origin default branch's
+#   merge base to the configured independent model. No GitHub call, merge or Pro grant.
+#   Commit changes first; do not send secrets or code not approved for that provider.
+#   AUTHOR is the author family (claude, codex, gemini or grok), not a model override.
+#   Exit 0: complete without open blockers; 1: blocked or unavailable; 64: usage.
 # Usage: pr-land.sh [<pr>] [--repo OWNER/NAME] [--pro] [--pro-fixed] [--review-team AUTHOR,READER] [--wait SECONDS]
 #                   [--queue-wait SECONDS] [--updates N] [--no-closeout] [--allow-no-checks]
 #                   [--allow-prose-closes]
@@ -98,11 +104,36 @@ refuse() {
 retry() { finish 2 "pending: $1"; }
 unconfirmed() { finish 3 "unconfirmed: $1"; }
 usage() {
+  say 'usage: pr-land.sh --review-only AUTHOR (advisory; committed changes only)'
   say 'usage: pr-land.sh [<pr>] [--repo OWNER/NAME] [--pro] [--pro-fixed] [--review-team AUTHOR,READER] [--wait S] [--queue-wait S] [--updates N] [--no-closeout] [--allow-no-checks] [--allow-prose-closes]'
   exit 64
 }
 
 SHADOW_DUE=0
+# Explicit pre-push read, never a landing attempt. No PR or Pro runtime is needed.
+if [ "${1:-}" = --review-only ]; then
+  [ "$#" = 2 ] && [[ "$2" =~ ^(claude|codex|gemini|grok)$ ]] || usage
+  # shellcheck source=SCRIPTDIR/lib/gh-repo-helpers.sh
+  . "$HERE/lib/gh-repo-helpers.sh" || refuse 'cannot load repository helpers'
+  slug=$(owner_repo_of .)
+  [[ "$slug" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || refuse 'cannot identify origin'
+  base_ref=$(git symbolic-ref --quiet refs/remotes/origin/HEAD) || {
+    case $(def_of .) in
+      main) base_ref=refs/remotes/origin/main ;;
+      master) base_ref=refs/remotes/origin/master ;;
+      *) refuse 'cannot determine origin default branch; no review started' ;;
+    esac
+  }
+  [[ "$base_ref" == refs/remotes/origin/* ]] || refuse 'invalid default branch'
+  base=$(git rev-parse --verify "$base_ref^{commit}") || refuse 'fetch the default branch first'
+  head=$(git rev-parse --verify 'HEAD^{commit}') || refuse 'commit the candidate first'
+  if result=$(python3 -IB "$HERE/lib/pr_review_peer.py" --fresh "${PRO_GATE_HOME:-$HOME/.pro-review-daemon}" "$slug" "$base" "$head" "$2"); then
+    [ "$(git rev-parse --verify "$base_ref^{commit}")" = "$base" ] || refuse 'base changed during review'
+    finish 0 "$result"
+  else
+    refuse "${result:-fresh review unavailable}"
+  fi
+fi
 TEAM="" PEER_DIGEST="" PEER_MODE="" PEER_BASE=""
 PR="" REPO="" PRO=0 PRO_FIXED=0 WAIT=3600 QUEUE_WAIT=3600 MAX_UPDATES=2 CLOSEOUT=1 ALLOW_NO_CHECKS=0 ALLOW_PROSE=0
 while [ "$#" -gt 0 ]; do
@@ -578,7 +609,15 @@ if [ -n "$WHY" ] && select_substitution; then
   say "$NOTE for $REPO#$PR at $HEAD; evidence $(jq -r .evidence "$S/substitution.json")"
 elif [ -n "$WHY" ]; then
   REC="${PRO_GATE_ROUNDS_DIR:-$RUNTIME/rounds}/$ROUND_KEY.last"
-  if [ -n "$TEAM" ] && [ "${PR_LAND_REVIEW_SHADOW:-0}" = 1 ]; then SHADOW_DUE=1; fi
+  if [ -n "$TEAM" ]; then
+    if [ "${PR_LAND_REVIEW_SHADOW:-0}" = 1 ]; then
+      SHADOW_DUE=1
+    elif [ -d "$RUNTIME/fresh-reviews" ]; then
+      if python3 -IB "$HERE/lib/pr_review_peer.py" --has-fresh "$RUNTIME" "$REPO" "$(jq -r .baseRefOid "$S/pr.json")" "$HEAD" >&2; then
+        SHADOW_DUE=1
+      fi
+    fi
+  fi
   if [ ! -e "$REC" ] && [ ! -L "$REC" ]; then
     DURABLE_REVIEW=1
     # --pro-fixed tells fixes from reviewed work by the record; with none (never written, or
