@@ -13,10 +13,15 @@
   is a symlink (its rules files are read for the lines instead), over a symlink, or over a
   file without this file's header. A failed detection changes nothing.
 
-  Usage: node instructions.mjs [--config-dir DIR] [--check] [--json]
+  Usage: node instructions.mjs [--config-dir DIR] [--check] [--sync] [--json]
   Config dir: $CLAUDE_CONFIG_DIR, else ~/.claude. --check never writes.
+  --sync is `./setup --sync`'s refresh, which runs after a merge and at session start in
+  Claude Code's environment, whose PATH can be narrower than a terminal's. It writes only
+  when no installed tool is left out and no tool's line in the file would go, and never
+  removes the file; otherwise it prints "kept:" and changes nothing, and a plain run
+  (./setup, /hov-setup) settles it. HOV_SETUP_CLAUDE_TIMEOUT_MS bounds each claude call.
   Prints "<state>: <reason>", or with --json {code, state, path, reason, tools, leftOut}.
-  Exit: 0 ok; 3 missing or stale (in --check, or lines a symlinked rules/ lacks);
+  Exit: 0 ok or kept; 3 missing or stale (in --check, or lines a symlinked rules/ lacks);
   1 blocked; 2 bad usage.
 */
 import {
@@ -217,7 +222,27 @@ function wanted(report, cfg) {
   return { blocks, leftOut };
 }
 
-function run(cfg, check) {
+// Under --sync: tools whose line is in the file word for word but not in the new text. Their
+// program was not found on this PATH, nor in searchDirs' fixed folders, yet the file was
+// written where it was found (a folder such as ~/.cargo/bin that a terminal's PATH has), so
+// this is no evidence they are gone. Plugins are read from claude, not PATH, and can go.
+function droppedTools(report, before, desired) {
+  const out = [];
+  for (const offer of report.plugins) {
+    if (offer.kind !== "tool") continue;
+    let text;
+    try {
+      text = readFileSync(join(SOURCES, `${offer.name}.md`), "utf8").trim();
+    } catch (e) {
+      if (e.code === "ENOENT") continue;
+      throw e;
+    }
+    if (text && before.includes(text) && !(desired || "").includes(text)) out.push(offer.name);
+  }
+  return out;
+}
+
+function run(cfg, check, sync = false) {
   const path = join(cfg, "rules", "hov-stack-tools.md");
   let tools = [],
     leftOut = [];
@@ -227,7 +252,7 @@ function run(cfg, check) {
         ? `; left out: ${leftOut.map((l) => `${l.name} (${l.why})`).join(", ")}`
         : "";
     return {
-      code: state === "ok" ? 0 : state === "blocked" ? 1 : 3,
+      code: state === "ok" || state === "kept" ? 0 : state === "blocked" ? 1 : 3,
       state,
       path,
       reason: reason + note,
@@ -238,7 +263,8 @@ function run(cfg, check) {
   try {
     // Pass the same config dir to Claude and the detector's settings reads.
     process.env.CLAUDE_CONFIG_DIR = cfg;
-    const w = wanted(detect(), cfg);
+    const report = detect();
+    const w = wanted(report, cfg);
     leftOut = w.leftOut;
     tools = w.blocks.map((b) => b.name);
     const mentions = tools.length
@@ -315,6 +341,19 @@ function run(cfg, check) {
             ? `${FILE} names tools that are no longer installed: run ./setup`
             : `${FILE} is out of date with the installed tools: run ./setup`,
       );
+    // A tool this PATH misses may be on the terminal's PATH, so --sync never drops a line on
+    // that evidence: a tool left out, a tool whose line the new text would drop, or none found
+    // at all keeps the file for a plain run.
+    const dropped = sync && before !== null ? droppedTools(report, before, desired) : [];
+    if (sync && (leftOut.length || dropped.length || desired === null))
+      return result(
+        "kept",
+        desired === null
+          ? `${FILE} is left as it is: no installed tool is on PATH here, and only ./setup removes it`
+          : dropped.length
+            ? `${FILE} is left as it is: ${dropped.join(", ")} not found on PATH here, and ./setup rewrites it`
+            : `${FILE} is left as it is: an installed tool is not on PATH here, and ./setup rewrites it`,
+      );
     if (desired === null) unlinkSync(path);
     else {
       mkdirSync(rules, { recursive: true });
@@ -344,10 +383,12 @@ function run(cfg, check) {
 function main(argv) {
   let cfg = configDir(),
     check = false,
+    sync = false,
     json = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--check") check = true;
+    else if (a === "--sync") sync = true;
     else if (a === "--json") json = true;
     else if (
       a === "--config-dir" &&
@@ -357,12 +398,12 @@ function main(argv) {
       cfg = argv[++i];
     else {
       process.stderr.write(
-        `hov-setup: invalid argument ${a}\nusage: node instructions.mjs [--config-dir DIR] [--check] [--json]\n`,
+        `hov-setup: invalid argument ${a}\nusage: node instructions.mjs [--config-dir DIR] [--check] [--sync] [--json]\n`,
       );
       return 2;
     }
   }
-  const r = run(cfg, check);
+  const r = run(cfg, check, sync);
   process.stdout.write(
     (json ? JSON.stringify(r, null, 2) : `${r.state}: ${r.reason}`) + "\n",
   );

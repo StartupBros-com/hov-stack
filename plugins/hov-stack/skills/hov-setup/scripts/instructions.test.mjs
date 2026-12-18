@@ -461,6 +461,109 @@ test("check reports missing stale and ok without writing", () =>
     assert.deepEqual(readFileSync(target), before);
     assert.equal(statSync(target).mtimeMs, mtime);
   }));
+test("--sync rewrites a stale file when every installed tool is on PATH", () =>
+  withFake(({ target, cli, tool }) => {
+    tool();
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, `${HEADER_SINCE_427}\n\n- a line from before the merge\n`);
+    const r = cli("--sync");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "ok: rules/hov-stack-tools.md updated; mentions gh\n");
+    assert.equal(readFileSync(target, "utf8"), `${HEADER_SINCE_427}\n\n${source("gh")}\n`);
+    assert.equal(cli("--sync").stdout, "ok: rules/hov-stack-tools.md is current; mentions gh\n");
+  }));
+test("--sync keeps the file when an installed tool is off PATH, and never removes it", () =>
+  withFake(({ dir, target, cli, env, bin, tool }) => {
+    tool();
+    const off = join(dir, "off");
+    bin("ast-grep", off);
+    env.PATH = `${dir}:${off}`;
+    assert.equal(cli().status, 0);
+    const before = readFileSync(target, "utf8"),
+      mtime = statSync(target).mtimeMs;
+    assert.ok(before.includes(source("ast-grep")));
+    // Claude Code's PATH lacks the folder a terminal has: the line stays.
+    env.PATH = dir;
+    env.HOV_SETUP_EXTRA_BIN_DIRS = off;
+    let r = cli("--sync", "--json");
+    assert.equal(r.status, 0, r.stderr);
+    let out = JSON.parse(r.stdout);
+    assert.equal(out.state, "kept");
+    assert.deepEqual(out.leftOut, [
+      { name: "ast-grep", why: `${join(off, "ast-grep")} is not on PATH` },
+    ]);
+    assert.equal(readFileSync(target, "utf8"), before);
+    assert.equal(statSync(target).mtimeMs, mtime);
+    // A plain run is the one that settles it.
+    assert.equal(cli().status, 0);
+    assert.ok(!readFileSync(target, "utf8").includes(source("ast-grep")));
+    // Nothing found at all: --sync keeps the file a plain run would remove.
+    rmSync(join(dir, "gh"));
+    env.HOV_SETUP_EXTRA_BIN_DIRS = "";
+    r = cli("--sync");
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^kept: rules\/hov-stack-tools\.md is left as it is: no installed tool is on PATH here/);
+    assert.ok(existsSync(target));
+    assert.equal(cli().status, 0);
+    assert.equal(existsSync(target), false);
+  }));
+test("--sync keeps a tool's line when its folder is on no PATH it can see; a removed plugin's line still goes", () =>
+  withFake(({ dir, target, cli, env, bin, tool, plugins }) => {
+    tool();
+    // ast-grep in a folder a terminal's PATH has (~/.cargo/bin, say) but no fixed search folder.
+    const cargo = join(dir, "cargo");
+    bin("ast-grep", cargo);
+    plugins([{ id: "pro-gate@hov", scope: "user" }]);
+    env.PATH = `${dir}:${cargo}`;
+    assert.equal(cli().status, 0);
+    const written = readFileSync(target, "utf8");
+    assert.ok(written.includes(source("ast-grep")));
+    // Claude Code's PATH lacks that folder: ast-grep reads as absent, not left out.
+    env.PATH = dir;
+    let r = cli("--sync", "--json");
+    assert.equal(r.status, 0, r.stderr);
+    let out = JSON.parse(r.stdout);
+    assert.equal(out.state, "kept");
+    assert.deepEqual(out.leftOut, []);
+    assert.match(out.reason, /left as it is: ast-grep not found on PATH here/);
+    assert.equal(readFileSync(target, "utf8"), written);
+    // A plugin is read from claude, not PATH: with the folder back, its removal goes through.
+    env.PATH = `${dir}:${cargo}`;
+    plugins([]);
+    r = cli("--sync", "--json");
+    out = JSON.parse(r.stdout);
+    assert.equal(out.state, "ok");
+    assert.deepEqual(out.tools, ["gh", "ast-grep"]);
+    assert.ok(!readFileSync(target, "utf8").includes(source("pro-gate")));
+  }));
+test("--sync writes a missing file", () =>
+  withFake(({ target, cli, tool }) => {
+    tool();
+    const r = cli("--sync");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "ok: rules/hov-stack-tools.md updated; mentions gh\n");
+    assert.equal(readFileSync(target, "utf8"), `${HEADER_SINCE_427}\n\n${source("gh")}\n`);
+  }));
+test("HOV_SETUP_CLAUDE_TIMEOUT_MS stops a claude that hangs, and the file stays as it was", () =>
+  withFake(({ dir, target, cli, env, tool }) => {
+    tool();
+    assert.equal(cli().status, 0);
+    const before = readFileSync(target);
+    writeFileSync(
+      join(dir, "claude"),
+      `#!/bin/sh\necho $$ > "$FAKE_DIR/claude.pid"\nexec /bin/sleep 30\n`,
+    );
+    env.HOV_SETUP_CLAUDE_TIMEOUT_MS = "300";
+    const started = Date.now();
+    const r = cli("--sync");
+    assert.ok(Date.now() - started < 10_000, "the limit did not stop claude");
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /^blocked: could not run 'claude plugin marketplace list --json': .*ETIMEDOUT/);
+    assert.deepEqual(readFileSync(target), before);
+    // spawnSync stopped claude itself, not only the wait for it.
+    const pid = Number(readFileSync(join(dir, "claude.pid"), "utf8"));
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  }));
 test("failed detection leaves the existing file untouched", () =>
   withFake(({ dir, target, cli, tool }) => {
     tool();
@@ -468,7 +571,7 @@ test("failed detection leaves the existing file untouched", () =>
     const before = readFileSync(target),
       mtime = statSync(target).mtimeMs;
     writeFileSync(join(dir, "fail"), "");
-    for (const args of [[], ["--check"]]) {
+    for (const args of [[], ["--check"], ["--sync"]]) {
       const r = cli(...args);
       assert.equal(r.status, 1);
       assert.match(r.stdout, /^blocked: .*exited 7: claude: not logged in/);

@@ -2014,6 +2014,35 @@ sync_merge() {
   esac
 }
 
+# Claude's tool instructions (instructions_row above): a merged change to an instructions/*.md
+# line, or a plugin installed or removed, reaches rules/hov-stack-tools.md at the next sync, not
+# only at the next full ./setup (the pr-land line of #1547 waited for a hand run). The generator
+# writes only when the file differs, atomically, and changes nothing when it cannot read the
+# installed plugins, so that failure keeps the old file and is a warning, never a failed sync.
+# It reads the plugins through claude, which --sync does not probe: no claude on PATH, no step.
+sync_rules_text='' sync_rules_failed=0
+sync_rules() {
+  local out rc=0
+  sync_rules_text='' sync_rules_failed=0
+  command -v claude > /dev/null 2>&1 || return 0
+  # A hung claude would hold the sync lock: each of the generator's two claude calls stops at
+  # 12 s (spawnSync's own limit, which also stops claude, and needs no `timeout` command).
+  # --sync: Claude Code's PATH can be narrower than a terminal's, so a tool it misses keeps the
+  # file as it is (kept:) rather than losing its line until the next ./setup.
+  out=$(HOV_SETUP_CLAUDE_TIMEOUT_MS=12000 node "$HOV_STACK/plugins/hov-stack/skills/hov-setup/scripts/instructions.mjs" \
+    --config-dir "$CFG" --sync 2>&1 < /dev/null) || rc=$?
+  out=${out//$'\n'/ }
+  # An update and a kept stale file are said (kept until ./setup rewrites it); a failed plugin
+  # read is a warning. Current, a symlinked rules/ (3) and a rules path that is the user's own
+  # (blocked: rules/...) are quiet: those are the user's layout, which ./setup --check names.
+  case "$rc:$out" in
+    "0:ok: rules/hov-stack-tools.md updated;"*) sync_rules_text="tool instructions updated (rules/hov-stack-tools.md)" ;;
+    "0:kept: "*) sync_rules_text="tool instructions not refreshed here: ${out#kept: }" ;;
+    0:*|3:*|"1:blocked: rules/"*) ;;
+    *) sync_rules_failed=1; sync_rules_text="tool instructions not refreshed: ${out#*: }" ;;
+  esac
+}
+
 # sync_main: 0 or 1, the exit status of the run.
 sync_main() {
   local hooks_real lock_rc=0 moved=0 from= to= n pulled=0 text head mv_text=
@@ -2116,6 +2145,8 @@ sync_main() {
     3) ;;
     *) omp_refresh_failed=1; text="$text; omp link warning: $omp_text" ;;
   esac
+  sync_rules
+  [ -z "$sync_rules_text" ] || text="$text; $sync_rules_text"
   [ "$sync_kept" = 0 ] || text="$text; $sync_kept path(s) left alone"
   if [ "$moved" = 1 ]; then
     n=$(git_in rev-list --count "$from..$to" 2>/dev/null) || n="?"
@@ -2136,7 +2167,7 @@ sync_main() {
     local hint
     hint=$(checkout_history_hint "${from:0:12}" "${to:0:12}")
     if [ -n "$hint" ]; then text="$text; $hint"; fi
-    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ] || [ "$agy_refresh_failed" = 1 ] || [ "$omp_refresh_failed" = 1 ]; then sync_finish warning "$mv_text; $text"
+    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ] || [ "$agy_refresh_failed" = 1 ] || [ "$omp_refresh_failed" = 1 ] || [ "$sync_rules_failed" = 1 ]; then sync_finish warning "$mv_text; $text"
     else sync_finish moved "$mv_text; $text"
     fi
   else
@@ -2144,7 +2175,7 @@ sync_main() {
     if [ "$pulled" = 1 ]; then text="hov-stack is up to date at ${head:0:7}; $text"
     else text="hov-stack is at ${head:0:7} (no pull); $text"
     fi
-    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ] || [ "$agy_refresh_failed" = 1 ] || [ "$omp_refresh_failed" = 1 ]; then sync_finish warning "$text"
+    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ] || [ "$agy_refresh_failed" = 1 ] || [ "$omp_refresh_failed" = 1 ] || [ "$sync_rules_failed" = 1 ]; then sync_finish warning "$text"
     else sync_finish current "$text"
     fi
   fi
