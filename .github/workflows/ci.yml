@@ -117,11 +117,15 @@ jobs:
       # Every other Cargo.lock in the repo is installed with --locked too, so a manifest
       # edit that leaves its lock stale fails here instead of resolving silently.
       # The later steps run after an earlier failure so each crate reports its own result.
-      - name: Rust tests (tools/hov-skills, tools/hov-guard)
+      - name: Rust tests (tools/hov-skills)
         if: ${{ !cancelled() }}
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo test --locked --manifest-path tools/hov-skills/Cargo.toml
+      - name: Rust tests (tools/hov-guard)
+        if: ${{ !cancelled() }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
           cargo test --locked --manifest-path tools/hov-guard/Cargo.toml
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: ${{ !cancelled() }}
@@ -156,20 +160,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # One cache for both modules: a second cache-enabled setup-go in the same job
+      # restores into the paths the first one filled and its tar fails on every file.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: tools/hov-guard/batch/go.mod
-          cache-dependency-path: tools/hov-guard/batch/go.sum
+          cache-dependency-path: |
+            tools/hov-guard/batch/go.sum
+            tools/hov-guard/redirects/go.sum
       - name: Vet and test (tools/hov-guard/batch)
         working-directory: tools/hov-guard/batch
         run: |
           go vet ./...
           go test ./...
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ !cancelled() }}
         with:
           go-version-file: tools/hov-guard/redirects/go.mod
-          cache-dependency-path: tools/hov-guard/redirects/go.sum
+          cache: false
       - name: Vet and test (tools/hov-guard/redirects)
+        if: ${{ !cancelled() }}
         working-directory: tools/hov-guard/redirects
         run: |
           go vet ./...
