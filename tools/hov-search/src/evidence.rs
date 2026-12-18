@@ -436,10 +436,96 @@ fn agy_unwrap(raw: &str) -> String {
     meta_re.replace_all(raw, "").trim().to_string()
 }
 
+fn recoverable(agent: &str, record: &Value) -> bool {
+    fn strings(obj: &Value, keys: &[&str]) -> bool {
+        keys.iter().all(|k| obj.get(*k).is_none_or(Value::is_string))
+    }
+    let kind = record["type"].as_str();
+    if agent == "codex" {
+        let payload = &record["payload"];
+        return kind == Some("response_item")
+            && record["timestamp"].is_string()
+            && payload["type"].is_string()
+            && strings(payload, &["name", "role", "call_id"]);
+    }
+    let msg = &record["message"];
+    let keys = ["type", "text", "thinking", "name", "id", "tool_use_id"];
+    if !strings(msg, &["toolCallId"]) {
+        return false;
+    }
+    match &msg["content"] {
+        Value::String(_) => (),
+        Value::Array(items) if items.iter().all(|b| b.is_object() && strings(b, &keys)) => (),
+        _ => return false,
+    }
+    let role = msg["role"].as_str();
+    match agent {
+        "claude" => matches!(kind, Some("user" | "assistant")) && role == kind,
+        "pi" | "omp" | "factory" => {
+            kind == Some("message")
+                && record["id"].as_str().is_some_and(|id| !id.is_empty())
+                && matches!(role, Some("user" | "assistant" | "toolResult"))
+        }
+        _ => false,
+    }
+}
+
+/// Adapted from franken_agent_detection (see NOTICE.md). Match line_records in
+/// session-search.py: start before the error column, never at a nested value.
+fn recover_suffix(agent: &str, line: &[u8]) -> Option<Vec<Value>> {
+    if line.len() > LINE_CAP || (agent == "claude" && line.starts_with(br#"{"type":"api-request"#))
+    {
+        return None;
+    }
+    let mut budget = 16usize << 20;
+    let mut attempts = 64usize;
+    let mut previous = None;
+    'candidate: for (offset, &byte) in line.iter().enumerate() {
+        if matches!(byte, b' ' | b'\r' | b'\n' | b'\t') {
+            continue;
+        }
+        let prev = previous.replace(byte);
+        if byte != b'{' || matches!(prev, Some(b':' | b'[' | b',')) {
+            continue;
+        }
+        let suffix = &line[offset..];
+        if suffix[1..].iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'"') {
+            continue;
+        }
+        budget = budget.checked_sub(suffix.len())?;
+        attempts = attempts.checked_sub(1)?;
+        let mut records = Vec::new();
+        for parsed in serde_json::Deserializer::from_slice(suffix).into_iter::<Value>() {
+            let Ok(record) = parsed else {
+                continue 'candidate;
+            };
+            if !recoverable(agent, &record) {
+                continue 'candidate;
+            }
+            if records.len() == 1024 {
+                return None;
+            }
+            records.push(record);
+        }
+        return Some(records);
+    }
+    None
+}
+
 /// Parse one raw JSONL line from the archive into `(role, kind, text)` blocks matching
 /// `scripts/session-search.py` block ordinals 1-for-1.
 pub fn parse_record_blocks(parser_agent: &str, raw_line: &[u8]) -> Option<Vec<TranscriptBlock>> {
-    let val: Value = serde_json::from_slice(raw_line).ok()?;
+    if let Ok(val) = serde_json::from_slice(raw_line) {
+        return record_blocks(parser_agent, &val);
+    }
+    let mut blocks = Vec::new();
+    for val in recover_suffix(parser_agent, raw_line)? {
+        blocks.extend(record_blocks(parser_agent, &val)?);
+    }
+    Some(blocks)
+}
+
+fn record_blocks(parser_agent: &str, val: &Value) -> Option<Vec<TranscriptBlock>> {
     let rec = val.as_object()?;
     let mut out = Vec::new();
     match parser_agent {
@@ -978,6 +1064,30 @@ mod tests {
         let (ucut, ucnt) = excerpt(&unicode_text, &uwords, 80);
         assert_eq!(ucnt, 3);
         assert!(ucut.contains("Stripe_V2 WebHook SIGNATURES"));
+    }
+
+    #[test]
+    fn torn_line_recovers_only_complete_top_level_messages_in_order() {
+        let msg = r#"{"type":"user","message":{"role":"user","content":"first"}}"#;
+        let reply = r#"{"type":"assistant","message":{"role":"assistant","content":"second"}}"#;
+        let parse = |s: &str| parse_record_blocks("claude", s.as_bytes());
+        let blocks = parse(&format!("{{\"text\":\"lost{msg} {reply}")).unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "first");
+        assert_eq!(blocks[1].text, "second");
+        for prefix in ["{\"body\":  ", "[ ", "[1, "] {
+            assert!(parse(&format!("{prefix}{msg}")).is_none());
+        }
+        assert!(parse(&format!("torn{msg}junk")).is_none());
+        let overflow = msg.replacen('{', r#"{"num":1e999,"#, 1);
+        let recovered = parse(&format!("torn{overflow}{reply}")).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].text, "second");
+        let invalid = msg.replace(r#""first""#, r#"[{"type":"text","text":1}]"#);
+        assert!(parse(&format!("torn{invalid}")).is_none());
+        assert!(parse(&format!(r#"{{"type":"api-request","body":"{msg}"#)).is_none());
+        assert!(parse(&msg.repeat(1025)).is_none());
+        assert!(parse(&format!("{}{msg}", "{\"".repeat(64))).is_none());
     }
 
     #[test]
