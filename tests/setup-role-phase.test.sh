@@ -169,7 +169,7 @@ for role in workstation satellite; do
   [ -f "$second/.config/systemd/user/wt-sweep.service.d/50-hygiene-posture.conf" ] || fail "$role posture service drop-in missing"
   [ -f "$second/.config/systemd/user/wt-sweep.timer.d/50-hygiene-posture.conf" ] || fail "$role posture timer drop-in missing"
   grep -q '^--user enable --now wt-sweep.timer$' "$second/systemctl.log" || fail "$role posture timer not enabled"
-  for entry in '.local/bin/papercut|bin/papercut.py' '.local/bin/open-deliverable|bin/open-deliverable' \
+  for entry in '.local/bin/papercut|bin/papercut.py' '.local/bin/open-deliverable|bin/open-deliverable' '.local/bin/hov-advise|bin/hov-advise' \
     '.local/bin/wsl-watchdog.sh|bin/wsl-watchdog.sh' '.config/statusline-stack/local-statusline.mjs|statusline-stack/local-statusline.mjs' \
     '.claude/config/repo-routes.json|config/repo-routes.json'; do
     [ "$(readlink "$HOME/${entry%%|*}")" = "$REPO/${entry#*|}" ] || fail "$role link differs: $entry"

@@ -147,6 +147,7 @@ unset _data_cli
 HELPER_CLIS=(
   "papercut|papercut.py"
   "open-deliverable|open-deliverable"
+  "hov-advise|hov-advise"
 )
 for _helper in "${HELPER_CLIS[@]}"; do
   DOTFILES_LINKS+=("bin/${_helper#*|}|.local/bin/${_helper%%|*}")
