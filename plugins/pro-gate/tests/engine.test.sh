@@ -102,6 +102,7 @@ if [ "${PG_TEST_ORACLE_COMPLETE:-0}" = 1 ]; then
           cp "$2" "$PG_TEST_PAYLOAD_CAPTURE" || exit 99
           captured=1
         fi
+        if [ -n "${PG_TEST_ATTACH_CAPTURE:-}" ]; then cp "$2" "$PG_TEST_ATTACH_CAPTURE/${2##*/}" || exit 99; fi
         shift 2 ;;
       *) shift ;;
     esac
@@ -885,6 +886,43 @@ PR_EVIDENCE_MV
   check 'typed scoped effect sends its exact reviewed payload, including explicitly selected lockfiles' \
     "$(cmp -s "$root/scoped-payload.diff" "$root/reviewed-scope.patch" && jq -e --arg actual "$(sha256sum "$root/scoped-payload.diff" | cut -d' ' -f1)" '.evidence.proof.reviewed_payload_digest==$actual' "$home/review-input-bindings/$marker" >/dev/null; echo $?)" \
     "delivered=$(cat "$root/scoped-payload.diff")"
+
+  # #1550: the follow-up review of pushed P0/P1 fixes is a full-PR round with --confirm and no
+  # filter manifest. It keeps full-PR authority and adds the prior review and the confirming
+  # prompt. PLANTED NEGATIVE: the earlier full-PR effect, run without --confirm, sent neither.
+  home="$root/confirm-home"
+  PRO_GATE_REVIEW_PR_EVIDENCE="$prep/pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$prep/endpoint.patch" \
+    pr_identity_engine --review-decision --json --diff "$prep/endpoint.patch" --confirm "$root/confirmation.md" \
+    > "$root/confirm.json" 2> "$root/confirm.err"
+  rc=$?
+  check 'a full-PR follow-up query with --confirm and no manifest is granted a full-PR round' \
+    "$([ "$rc" -eq 0 ] && jq -e '.action=="run-granted-review" and .facts.input.proven' "$root/confirm.json" >/dev/null; echo $?)" \
+    "rc=$rc decision=$(cat "$root/confirm.json") stderr=$(cat "$root/confirm.err")"
+  mkdir -p "$root/confirm-files"
+  PRO_GATE_REVIEW_PR_EVIDENCE="$prep/pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$prep/endpoint.patch" \
+    PG_TEST_PAYLOAD_CAPTURE="$root/confirm-payload.diff" PG_TEST_ATTACH_CAPTURE="$root/confirm-files" \
+    PG_TEST_PROMPT_CAPTURE="$root/confirm-prompt.txt" pr_identity_engine --review-decision-effect "$root/confirm.json" \
+    --diff "$prep/endpoint.patch" --confirm "$root/confirmation.md" --out "$root/confirm.md" --timeout 10s \
+    > "$root/confirm-effect.out" 2> "$root/confirm-effect.err"
+  rc=$?
+  marker="$(jq -r '.marker // empty' "$root/confirm.md.status" 2>/dev/null)"
+  # The prompt names "prior-review.md" itself, so the attachment is checked by its bytes.
+  check 'the full-PR follow-up sends the whole PR, the prior review and the confirming prompt, bound as full-PR' \
+    "$([ "$rc" -eq 0 ] && cmp -s "$root/confirm-payload.diff" "$prep/endpoint.patch" && \
+      cmp -s "$root/confirm-files/prior-review.md" "$root/confirmation.md" && \
+      grep -qF 'THIS IS A CONFIRMING PASS' "$root/confirm-prompt.txt" && \
+      jq -e '.evidence.mode=="full-pr"' "$home/review-input-bindings/$marker" >/dev/null; echo $?)" \
+    "rc=$rc marker=$marker attached=$(ls "$root/confirm-files" 2>&1) stderr=$(tail -4 "$root/confirm-effect.err")"
+  # pr-land lands a fixed PR only on a record bound to its head, so the follow-up must write one.
+  confirm_head="$(jq -r '.target.head_oid // empty' "$home/review-input-bindings/$marker" 2>/dev/null)"
+  check 'the full-PR follow-up writes the head-bound review record that pr-land reads' \
+    "$([[ "$confirm_head" =~ ^[0-9a-f]{40}$ ]] && \
+      sed -n 2p "$home/rounds/acme-widgets-221.last" 2>/dev/null | grep -qxF "head	$confirm_head"; echo $?)" \
+    "head=$confirm_head record=$(cat "$home/rounds/acme-widgets-221.last" 2>&1)"
+  check 'a full-PR round without --confirm sends no confirming prompt or prior-review attachment' \
+    "$([ -s "$root/query-home.oracle.calls" ] && ! grep -qF 'THIS IS A CONFIRMING PASS' "$root/query-home.oracle.calls" && \
+      ! grep -qF '/prior-review.md' "$root/query-home.oracle.calls" && grep -qF '/prior-review.md' "$home.oracle.calls"; echo $?)" \
+    "calls=$(head -c 400 "$root/query-home.oracle.calls" 2>&1)"
 
   # A legacy record remains readable but its missing PR metadata must not turn a
   # schema upgrade into an automatic replacement spend at the same code head.

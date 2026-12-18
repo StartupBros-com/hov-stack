@@ -880,6 +880,65 @@ refused 'a later commit date cannot prove resolution' 1 'no reviewed head' 7 --r
 reset_case
 refused '--pro-fixed implies review even outside auto-detected paths' 1 'no usable retained review' 7 --repo "$R" --pro-fixed
 
+# #1550: pushed P0/P1 fixes go back through a follow-up review (pro-gate --confirm) instead of
+# landing unread. Each record below comes from pro-gate's own writer fed the review's text, so
+# pr-land reads exactly what pro-gate writes. RV is the reviewed head, F1 a "fix" that only
+# added a comment, F2 the real fix.
+PG_LIB="$ROOT/plugins/pro-gate/lib/pro-gate-lib.sh"
+PG_CONTRACT_DIGEST=$(sha256sum "$ROOT/plugins/pro-gate/tests/fixtures/review-decision/v1/contract.json" | cut -d' ' -f1)
+F1=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee F2=ffffffffffffffffffffffffffffffffffffffff
+pg_round() {   # head spend-epoch review-text: write a full-PR round of <head> through pro-gate's writer
+  local marker="pg-run-StartupBros-com-hov-stack-7-$2-1"
+  printf '%s' "$3" >"$FIX/review-$2.md"
+  ( export PRO_GATE_HOME="$FIX/pg"; mkdir -p "$PRO_GATE_HOME"; : >"$PRO_GATE_ROUNDS_DIR/StartupBros-com-hov-stack-7"
+    . "$PG_LIB"
+    pg_review_input_binding_write "$marker" "$(jq -cnS --arg cd "$PG_CONTRACT_DIGEST" --arg h "$1" --arg m "$marker" --argjson e "$2" \
+      '{charged_spend_epoch:$e,contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,
+        evidence:{identity:"evidence-current",mode:"full-pr",proof:{base_oid:"2222222222222222222222222222222222222222",
+          endpoint_digest:"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",head_oid:$h,
+          raw_patch_digest:"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}},
+        marker:$m,record_type:"review-input-binding/v1",record_version:1,
+        repository:{host:"github.com",owner:"StartupBros-com",repo:"hov-stack"},
+        target:{head_oid:$h,kind:"pull-request",pr:7}}')" >/dev/null 2>&1
+    pg_round_note_severity StartupBros-com-hov-stack-7 "$FIX/review-$2.md" "$2" "$marker" )
+}
+pg_streak() { ( export PRO_GATE_HOME="$FIX/pg"; . "$PG_LIB"; pg_round_score StartupBros-com-hov-stack-7; echo "$PG_ROUND_STREAK" ); }
+pg_at() { H=$1; echo "$H" >"$FIX/head"; }
+T0=$(($(date +%s) - 600))
+REVIEW_P1=$'[P1] tools/observe.py:144 - the size guard trusts the archive header\n  Why it\'s a real problem: a crafted archive decompresses past the cap.\nP2: none\nP3: none\n**VERDICT:** FIX-FIRST - one open P1.\n'
+REVIEW_STILL=$'[P1] tools/observe.py:144 — STILL-PRESENT: only a comment was added; the read is still unbounded.\n  Why it\'s a real problem: a crafted archive decompresses past the cap.\nP2: none\nP3: none\n**VERDICT:** FIX-FIRST - the earlier P1 is still present.\n'
+REVIEW_RESOLVED=$'[P1] tools/observe.py:144 — RESOLVED (tools/observe.py:150 caps each read)\nP2: none\nP3: none\n**VERDICT:** SHIP - the earlier P1 is resolved.\n'
+
+reviewed_case 0 1; { commit "$RV" "$BX"; commit "$F1" "$RV"; commit "$F2" "$F1"; } | pr_commits
+pg_round "$RV" "$T0" "$REVIEW_P1"
+check 'follow-up: the first review records its P1 at the reviewed head' \
+  test "$(cut -f2,3 "$FIX/rounds/StartupBros-com-hov-stack-7.last" | head -1)$(sed -n 2p "$FIX/rounds/StartupBros-com-hov-stack-7.last")" = $'0\t1'"head	$RV"
+pg_at "$F1"
+refused 'follow-up: a pushed fix before its follow-up review' 1 'left 0 open P0 and 1 open P1' 7 --repo "$R"
+check 'follow-up: the refusal names the follow-up review' has "$OUT" 'run the follow-up review (/pro-gate with --confirm'
+pg_round "$F1" "$((T0 + 100))" "$REVIEW_STILL"
+check 'follow-up: STILL-PRESENT keeps the P1 open at the fix head' \
+  test "$(cut -f2,3 "$FIX/rounds/StartupBros-com-hov-stack-7.last" | head -1)$(sed -n 2p "$FIX/rounds/StartupBros-com-hov-stack-7.last")" = $'0\t1'"head	$F1"
+refused 'follow-up: STILL-PRESENT does not land' 1 'left 0 open P0 and 1 open P1' 7 --repo "$R"
+check 'follow-up: one unshrunk round is not yet churn (a third round is still granted)' test "$(pg_streak)" = 1
+pg_at "$F2"
+pg_round "$F2" "$((T0 + 200))" "$REVIEW_RESOLVED"
+check 'follow-up: RESOLVED clears the record at the real fix' \
+  test "$(cut -f2,3 "$FIX/rounds/StartupBros-com-hov-stack-7.last" | head -1)$(sed -n 2p "$FIX/rounds/StartupBros-com-hov-stack-7.last")" = $'0\t0'"head	$F2"
+run 7 --repo "$R"
+landed 'follow-up: a clean follow-up lands with plain --pro' "$F2"
+check 'follow-up: clean at this head' has "$ERR" 'left 0 open P0/P1 at this head'
+check 'follow-up: a confirmed fix is a Pro pass' bash -c '[[ "$1" != *"not a Pro pass"* ]]' _ "$OUT"
+# Two unshrunk rounds are the churn stop: pro-gate refuses the next round, and the PR stays
+# open with the P1 on record. PLANTED NEGATIVE: --pro-fixed cannot wave through a follow-up
+# that still reports the P1 at this head.
+reviewed_case 0 1; { commit "$RV" "$BX"; commit "$F1" "$RV"; commit "$F2" "$F1"; } | pr_commits
+pg_round "$RV" "$T0" "$REVIEW_P1"; pg_round "$F1" "$((T0 + 100))" "$REVIEW_STILL"; pg_round "$F2" "$((T0 + 200))" "$REVIEW_STILL"
+pg_at "$F2"
+check 'follow-up: two unshrunk rounds are the churn stop' test "$(pg_streak)" = 2
+refused 'follow-up: churn stop leaves the PR open' 1 'left 0 open P0 and 1 open P1' 7 --repo "$R"
+refused 'follow-up: still present at this head, --pro-fixed' 1 'no commit after the head its Pro round reviewed' 7 --repo "$R" --pro-fixed
+
 # Closing references (#821): read right before the merge, printed, and passed only when a
 # body line starting with a closing keyword names each one.
 read_before_merge() { [[ "$(grep -B1 -F -- 'pr merge' "$GH_LOG" | head -1)" == *body,closingIssuesReferences* ]]; }

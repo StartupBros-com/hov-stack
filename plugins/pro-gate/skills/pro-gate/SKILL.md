@@ -108,7 +108,7 @@ QUERY_ARGS=(--review-decision --json --pr "$PR" --repo "$REPO" "${INPUT_ARGS[@]}
 # export PRO_GATE_REVIEW_ENDPOINT_PATCH="$RAW_ENDPOINT_PATCH"
 # export PRO_GATE_REVIEW_PR_EVIDENCE="$PR_EVIDENCE"
 # export PRO_GATE_REVIEW_FILTER_MANIFEST="$FILTER_MANIFEST"   # scoped delta only
-# QUERY_ARGS+=(--confirm "$PRIOR_REVIEW")                     # scoped delta only
+# QUERY_ARGS+=(--confirm "$PRIOR_REVIEW")                     # follow-up review of pushed fixes (full PR or scoped delta)
 
 "$PG" "${QUERY_ARGS[@]}" > "$DECISION"
 jq -e --arg id "$CONTRACT_ID" --argjson version "$CONTRACT_VERSION" \

@@ -88,7 +88,10 @@ Choose the next move by what the work has shown and what still stands between th
   Fix each P0/P1, run its counterexample on both revisions, include one line per blocker
   in the fix commit (`Review-test: <case> | before: <failure> | after: <result>`),
   push only those fixes and add `--pro-fixed` for independent verification. Both peer
-  paths are advisory only. Report the findings; a peer cannot clear the PR.
+  paths are advisory only. Report the findings; a peer cannot clear the PR. What clears
+  it is one follow-up review of the whole PR with `--confirm <that review's file>`,
+  which marks each earlier finding RESOLVED or STILL-PRESENT; land with `--pro` once it
+  leaves no P0 or P1 open.
 
 ## Ask first
 
