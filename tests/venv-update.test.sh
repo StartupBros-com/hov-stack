@@ -39,7 +39,7 @@ has() { case $1 in *"$2"*) ok ;; *) bad "$3 (wanted '$2' in: $1)" ;; esac; }
 hasnt() { case $1 in *"$2"*) bad "$3 (found '$2' in: $1)" ;; *) ok ;; esac; }
 is() { [ "$1" = "$2" ] && ok || bad "$3 (wanted '$2', got '$1')"; }
 
-# ── fakes ────────────────────────────────────────────────────────────────────
+# fakes
 cat >"$TMP/bin/uv" <<'EOF'
 #!/usr/bin/env bash
 S=$FAKE_TMP/state
@@ -135,7 +135,7 @@ run() {
   DRY_RUN="${DRY:-0}" bash "$@" 2>&1
 }
 
-# ── 0. the pins this pass holds are venv-install.sh's, read through `show` ───
+# 0. the pins this pass holds are venv-install.sh's, read through `show`
 reset
 out=$(VENV_INSTALL_TEST_MODE=1 VENV_INSTALL_TEST_ROOT="$ROOT" HOME="$TMP/home" bash "$TMP/$INSTALLER_REL/venv-install.sh" gsc show 2>&1); rc=$?
 is "$rc" 0 "show exit code: $out"
@@ -145,7 +145,7 @@ has "$out" "vastai==" "vastai show line"
 out=$(VENV_INSTALL_TEST_MODE=1 VENV_INSTALL_TEST_ROOT="$ROOT" HOME="$TMP/home" bash "$TMP/$INSTALLER_REL/venv-install.sh" gsc show install 2>&1); rc=$?
 is "$rc" 64 "show with install is a usage error"
 
-# ── 1. plan: names the dependency moves, changes nothing ─────────────────────
+# 1. plan: names the dependency moves, changes nothing
 reset
 before=$(vers "$GSC")
 out=$(DRY=1 run "$SCRIPT" gsc); rc=$?
@@ -157,7 +157,7 @@ is "$(vers "$GSC")" "$before" "a plan changed the venv"
 has "$(cat "$TMP/state/uv.log")" "dry=1" "plan went through the resolver's dry run"
 hasnt "$(cat "$TMP/state/uv.log")" "dry=0" "plan applied something"
 
-# ── 2. upgrade: pins held, the rest moves, under the floor, smoke ran ────────
+# 2. upgrade: pins held, the rest moves, under the floor, smoke ran
 reset
 printf 2.99.0 >"$TMP/state/target/google-auth"            # the registry has a newer release of a pin
 printf 2.300.0 >"$TMP/state/target/google-api-python-client"
@@ -179,7 +179,7 @@ is "$(cat "$TMP/state/syncs.log")" "" "a good upgrade rolled back"
 out=$(run "$SCRIPT" gsc); has "$out" "current" "a second run finds nothing left"
 VENV_INSTALL_TEST_MODE=1 VENV_INSTALL_TEST_ROOT="$ROOT" HOME="$TMP/home" bash "$TMP/$INSTALLER_REL/venv-install.sh" gsc check >/dev/null 2>&1 && ok || bad "the upgraded gsc venv no longer holds its pins"
 
-# ── 3. the release-age floor: a version newer than the floor is not taken ────
+# 3. the release-age floor: a version newer than the floor is not taken
 # The fake registry shows state/old/<pkg> only when the floor is over 7 days back.
 reset
 printf 0.7.0 >"$TMP/state/target/pyasn1"; printf 0.6.1 >"$TMP/state/old/pyasn1"
@@ -192,7 +192,7 @@ out=$(PIPX_UPDATE_MIN_AGE_DAYS=30 run "$SCRIPT" gsc); rc=$?
 is "$rc" 0 "30-day floor exit code: $out"
 has "$(vers "$GSC")" "pyasn1==0.6.1" "PIPX_UPDATE_MIN_AGE_DAYS did not reach the resolver: $out"
 
-# ── 4. planted smoke failure: the venv is rolled back and the run fails ──────
+# 4. planted smoke failure: the venv is rolled back and the run fails
 reset
 before=$(vers "$GSC")
 touch "$TMP/state/break-google-api-python-client"          # the upgrade removes a module the tool imports
@@ -219,7 +219,7 @@ out=$(run "$SCRIPT" gsc); rc=$?
 is "$rc" 0 "an already-broken venv is not held to the check: $out"
 has "$out" "already fails its smoke check" "no warning for a venv that was broken before"
 
-# ── 5. skips and edges ───────────────────────────────────────────────────────
+# 5. skips and edges
 reset; rm -rf "$VAST"
 out=$(run "$SCRIPT"); rc=$?
 is "$rc" 0 "a missing vastai venv exit code: $out"
@@ -257,7 +257,7 @@ printf 'gsc %s/bin/python -I -c "import sys; sys.exit(3)"\n' "$GSC" >"$TMP/smoke
 out=$(SMOKEFILE=$TMP/smoke run "$SCRIPT" gsc); rc=$?
 has "$out" "already fails its smoke check" "the overlay smoke line did not replace the built-in"
 
-# ── 6. tool-update.sh runs the pass, carries its exit code, gates on it ──────
+# 6. tool-update.sh runs the pass, carries its exit code, gates on it
 tu() {
   PATH="$TMP/bin:/usr/bin:/bin" HOME="$TMP/home" VENV_INSTALL_TEST_MODE=1 VENV_INSTALL_TEST_ROOT="$ROOT" \
   TOOL_UPDATE_BIN_DIR="$TMP/emptybin" TOOL_UPDATE_BACKUP_DIR="$TMP/bk" UV_EXCLUDE_NEWER=2020-01-01T00:00:00Z \
