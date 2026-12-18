@@ -97,6 +97,9 @@ const NEUTRALIZE = [
   'CLAUDE_CODE_USE_BEDROCK',
   'CLAUDE_CODE_USE_VERTEX',
   'CLAUDE_CODE_USE_FOUNDRY',
+  // Outside-read overrides: keep golden and hook tests hermetic against ambient state dirs.
+  'CLAUDE_OUTSIDE_READ_DIR',
+  'CLAUDE_OUTSIDE_READ_CHILD',
   // Native hook dispatch overrides: keep test runs hermetic against any host build.
   'HOV_NATIVE_HOOKS',
   'HOV_NATIVE_BIN',

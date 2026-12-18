@@ -520,6 +520,16 @@
             "timeout": 30
           }
         ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/PostToolUse/outside-read-deliver.js\"",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "PreToolUse": [
