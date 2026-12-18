@@ -1957,7 +1957,7 @@ RUN_START="$(date +%s)"
 # run's whole life as pre_slot_secs with post_slot_secs 0.
 LAUNCH_EPOCH=""
 SALVAGED=0
-ADAPTER_OUTPUT_SEEN=0
+ADAPTER_OUTPUT_SEEN=''  # Unknown until this process actually runs the adapter.
 DELIVERY_PROOF=''
 # Exit 10 includes ordinary prose. Only one explicit salvage signal on an
 # empty capture distinguishes provider failures from a possible partial review.
@@ -1969,7 +1969,6 @@ read_delivery_proof() {
   case "$proof" in
     'delivery-proof: stock-reply') DELIVERY_PROOF=stock-reply ;;
     'delivery-proof: failure-notice')
-      [ "$ADAPTER_OUTPUT_SEEN" = 0 ] || return 0
       if [ "${HARVEST:-0}" = 1 ]; then
         # A new process cannot infer an empty adapter response from the empty
         # browser turn. Require the original attempt's observation, not silence.
@@ -1978,6 +1977,8 @@ read_delivery_proof() {
           length==1 and (first | .outcome=="in-progress" and .exit==9 and
             .body_bytes==0 and .adapter_output_seen==false)' \
           "${PRO_GATE_LEDGER:-$PRO_GATE_HOME/ledger.jsonl}" >/dev/null || return 0
+      else
+        [ "$ADAPTER_OUTPUT_SEEN" = 0 ] || return 0
       fi
       DELIVERY_PROOF=failure-notice ;;
   esac
@@ -2779,10 +2780,10 @@ pg_finish() {  # $1 exit code — settle organization, ramp, and ledger exactly 
       "$OUT_SHA" "$reason" \
       "$(printf '%s' "$fail_detail" | tr -d '"\\' | tr '\n' ' ')")"
   fi
-  if [ "$kind" = fresh ] && [ "$outcome" = in-progress ] && pg_have jq; then
+  if [ "$kind" = fresh ] && [ "$outcome" = in-progress ] && [[ ${ADAPTER_OUTPUT_SEEN:-} == [01] ]] && pg_have jq; then
     line="$(jq -c --argjson seen "$ADAPTER_OUTPUT_SEEN" '.adapter_output_seen=($seen==1)' <<<"$line")"
   elif [ "$reason" = infra-error ] && [ "$rc" = 6 ] && [ "${PG_BODY_BYTES:-0}" = 0 ]; then
-    case "$DELIVERY_PROOF" in
+    case "${DELIVERY_PROOF:-}" in
       stock-reply) line="$(jq -c '.stock_reply=true' <<<"$line")" ;;
       failure-notice) line="$(jq -c '.failure_notice=true' <<<"$line")" ;;
     esac
@@ -4648,6 +4649,12 @@ while :; do
   : > "$RUNLOG"; rm -f "$CAPTURE_OUT"   # clear prior-attempt diagnostics/capture before arming background work
   RUN_ORACLE_RC=0
   run_oracle || RUN_ORACLE_RC=$?
+  # A later empty attempt or DOM cannot rule out earlier partial findings.
+  if [ -s "$CAPTURE_OUT" ]; then
+    ADAPTER_OUTPUT_SEEN=1
+  elif [ -z "$ADAPTER_OUTPUT_SEEN" ]; then
+    ADAPTER_OUTPUT_SEEN=0
+  fi
   # Gemini usage-limit / rate-limit exit (5): cooldown is already recorded by gemini-cdp.mjs.
   # Never retry or reattach; if the limit hit pre-flight (unsubmitted), refund the round cleanly.
   if [ "$RUN_ORACLE_RC" -eq 5 ] && ! pg_is_review "$CAPTURE_OUT"; then
@@ -4687,7 +4694,6 @@ while :; do
     echo "[oracle-review] findings written ($(wc -c < "$CAPTURE_OUT" 2>/dev/null) bytes)." >&2; break
   fi
   if [ -s "$CAPTURE_OUT" ]; then
-    ADAPTER_OUTPUT_SEEN=1  # A later empty DOM cannot rule out partial findings.
     echo "[oracle-review] discarding a non-review capture ($(wc -c < "$CAPTURE_OUT" 2>/dev/null) bytes, no VERDICT/Pn markers) — will salvage/retry." >&2
     # #1488: the bytes were the only record of what the model said instead (a Gemini error reply,
     # a refusal, a truncated answer). Keep them beside --out; the ledger gets none of them. Soft:

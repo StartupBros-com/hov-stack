@@ -1901,6 +1901,9 @@ printf '%s\t%s\t%s\t0\t\n' "$PR_KEY_77" "$TDIR/o-h1.md" "$(date +%s)" > "$TDIR/h
 run_engine --pr 77 --repo "$TDIR" --diff "$TDIR/small.diff" --out "$TDIR/o-redirect.md" --timeout 5m
 check 'same-PR reservation blocks fresh spend' "$([ "$RC" -eq 9 ]; echo $?)" "rc=$RC $(tail -2 "$TDIR/stderr")"
 check 'same-PR redirect exposes original marker' "$(grep -qF "$MARKER" "$TDIR/stderr"; echo $?)" "$(cat "$TDIR/stderr")"
+check 'redirect without a submission cannot attest empty adapter output' \
+  "$(jq -se --arg m "$MARKER" 'last | .marker==$m and .exit==9 and .kind=="fresh" and (has("adapter_output_seen")|not)' "$TDIR/home/ledger.jsonl" >/dev/null; echo $?)" \
+  "$(tail -1 "$TDIR/home/ledger.jsonl")"
 check 'redirect status publishes RESERVED marker' "$(grep -qF "\"marker\":\"$MARKER\"" "$TDIR/o-redirect.md.status"; echo $?)" "$(cat "$TDIR/o-redirect.md.status" 2>/dev/null)"
 
 # Cross-repo isolation: the same PR NUMBER in a different checkout must not be redirected to
