@@ -997,14 +997,27 @@ printf checked > "$HOME/marker"
 
     def test_disposable_step_can_wait_for_an_orphan_to_disappear(self) -> None:
         self.require_namespaces()
-        # A group-draining caller cannot finish until its orphan is reaped.
+        # Keep both workers alive until their group leader has exited.
+        write(
+            self.repo.root / "group.sh",
+            """\
+set -eu
+(read -r _ < first; exit 23) &
+(read -r _ < second; exit 24) &
+printf '%s' "$$" > group.pid
+""",
+        )
         write(
             self.suite,
             """\
 set -eu
-( (sleep 0.1; exit 23) & printf '%s' "$!" > worker.pid )
-worker=$(<worker.pid)
-while kill -0 "$worker" 2>/dev/null; do sleep 0.02; done
+mkfifo first second
+setsid bash group.sh
+group=$(<group.pid)
+kill -0 -- "-$group"
+echo release > first
+echo release > second
+while kill -0 -- "-$group" 2>/dev/null; do sleep 0.02; done
 printf 'drained before shell exit\\n'
 exit 17
 """,
@@ -1014,6 +1027,17 @@ exit 17
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("drained before shell exit", proc.stdout)
         self.assertIn("exit 17", proc.stdout)
+
+    def test_disposable_shell_restores_file_and_pipe_signals(self) -> None:
+        self.require_namespaces()
+        write(
+            self.suite,
+            "trap -p XFSZ PIPE > signals; test ! -s signals || { cat signals; exit 1; }\n",
+        )
+        self.repo.init_git()
+        proc = self.repo.run("--disposable")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("1 pass / 0 fail", proc.stdout)
 
     def test_successful_job_step_reaps_detached_workers(self) -> None:
         self.require_namespaces()

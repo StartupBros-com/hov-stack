@@ -643,7 +643,7 @@ def job_step(cmd: str, deadline: float) -> int:
             CI_SHELL + [cmd],
             os.environ,
             setsigmask=previous,
-            setsigdef=(signal.SIGPIPE,),
+            setsigdef=(signal.SIGPIPE, signal.SIGXFSZ),
         )
         while True:
             pid, status = os.waitpid(-1, os.WNOHANG)
