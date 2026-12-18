@@ -115,7 +115,7 @@ cat >"$TMP/public-ci.jq" <<'PUBLICCI'
   (.on | keys == ["merge_group","pull_request","push"])
   and .on.pull_request == null and .on.merge_group == null and .on.push == {"branches":["main"]}
   and .permissions == {"contents":"read"}
-  and (.jobs | keys == ["hooks","hov-search","native-hooks","public-safety","setup","suites-1","suites-2","suites-3","test"])
+  and (.jobs | keys == ["hooks","hov-guard-go","hov-search","native-hooks","public-safety","setup","suites-1","suites-2","suites-3","test"])
   and .jobs.test.name == "setup, hooks, suites, secrets"
   and .jobs["public-safety"].name == "public-safety scan"
   and any(.jobs["suites-1"].steps[]; .run? == "bash tests/run-claude-tests.sh --shard 1/3")
