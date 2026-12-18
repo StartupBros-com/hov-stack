@@ -44,7 +44,9 @@
 # table below (its header has the release-age floor and the skip rules). `tool-update.sh pipx`
 # runs only that pass. uv-tool-update.sh does the same for `uv tool` installs, after the pipx
 # pass (pipx can itself be a uv tool); `tool-update.sh uvtools` runs only that one. The
-# TOOL_UPDATE_TABLE test override turns both off.
+# TOOL_UPDATE_TABLE test override turns both off. venv-update.sh runs after them and upgrades
+# everything except the pins in the gsc and vastai venvs (venv-install.sh's PINS), under the same
+# floor; `tool-update.sh venvs` runs only that pass, and the override turns it off too.
 #
 # Usage:  tool-update.sh [tool...]      report only (default)
 #         DRY_RUN=0 tool-update.sh      download, verify, install, smoke-check
@@ -138,6 +140,7 @@ if [ "$ANY_INSTALLED" = 1 ]; then
   done <<<"$TOOLS"
   [ "$PIPX_PASS" = 1 ] && bash "$HERE/pipx-update.sh" --any-installed && exit 0
   [ "$PIPX_PASS" = 1 ] && selected uvtools && uv_tools_here && exit 0
+  [ "$PIPX_PASS" = 1 ] && selected venvs && bash "$HERE/venv-update.sh" --any-installed && exit 0
   exit 1
 fi
 
@@ -318,13 +321,23 @@ if [ "$PIPX_PASS" = 1 ] && selected uvtools; then
   fi
 fi
 
+# gsc and vastai venvs: after the others, same independence, same exit code rule.
+venvs_present=0
+if [ "$PIPX_PASS" = 1 ] && selected venvs; then
+  vw=("${want[@]}"); [ "${vw[*]:-}" = venvs ] && vw=()
+  if bash "$HERE/venv-update.sh" --any-installed; then
+    venvs_present=1
+    bash "$HERE/venv-update.sh" "${vw[@]}" || rc=1
+  fi
+fi
+
 if [ ${#promoted[@]} -gt 0 ]; then
   say "tools auto-updated: ${promoted[*]}" complete
 fi
 
 # Every tool missing means the environment is wrong, not that the box has no tools.
 # Exiting 0 here is how the first live systemd run looked healthy while doing nothing.
-if [ "$seen" -gt 0 ] && [ "$skipped" -eq "$seen" ] && [ "$pipx_present" = 0 ] && [ "$uvtools_present" = 0 ]; then
+if [ "$seen" -gt 0 ] && [ "$skipped" -eq "$seen" ] && [ "$pipx_present" = 0 ] && [ "$uvtools_present" = 0 ] && [ "$venvs_present" = 0 ]; then
   echo "FAIL: none of the $seen tools were found under $BIN_DIR or on PATH."
   echo "      PATH=$PATH"
   echo "      This is an environment fault (systemd units get a minimal PATH), not an"
