@@ -53,6 +53,12 @@ def combine(ref: str, pending: Path, notes: list[Path], members: str) -> bytes:
         lines = markdown_lines(note, blob(ref, note))
         if not lines or lines[0].strip() != "## Highlights":
             raise ValueError(f"start {note} with ## Highlights (no version title)")
+        # Reference definitions are document-wide: another author's [guide]
+        # can silently redirect an upgrade link after concatenation.
+        if any("]:" in line for line in lines):
+            raise ValueError(
+                f"use inline links instead of reference definitions in {note}"
+            )
         items, end = highlight_block(lines, note.name, fragment=True)
         bullets.extend(items)
         if tail := "".join(lines[end:]).strip():

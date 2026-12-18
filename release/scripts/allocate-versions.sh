@@ -13,12 +13,10 @@ if [ "${1:-}" = --list ]; then
 fi
 
 if [ "$#" -eq 0 ]; then
-  # Isolate failures by plugin, including after a push but before PR creation.
-  failed=0
-  while IFS= read -r name; do
-    bash "$0" "$name" || failed=1
-  done < "${RUNNER_TEMP:?}/release-plugins"
-  exit "$failed"
+  # Each plugin has its own budget. One slow remote must not prevent the
+  # last name in the catalog from ever getting a turn.
+  xargs -r -d '\n' -P 4 -n 1 timeout -k 5s 120s bash "$0" < "${RUNNER_TEMP:?}/release-plugins"
+  exit
 fi
 
 name=$1
@@ -33,6 +31,17 @@ if [ "$main" != "$current" ]; then
 fi
 if [ -n "$plan" ]; then
   read -r version tree <<<"$plan"
+  # A pinned draft can still be waiting for assets. A newer card would strand
+  # that draft: the publisher deliberately skips a version no longer pinned.
+  prior=$(git show HEAD:.claude-plugin/marketplace.json | jq -ce --arg name "$name" '.plugins[] | select(.name == $name) | .metadata')
+  id=$(jq -er '.releaseId | select(type == "number")' <<<"$prior")
+  [[ "$id" =~ ^[0-9]+$ ]] || exit 1
+  release=$(gh api "repos/${GITHUB_REPOSITORY:?}/releases/$id")
+  if ! jq -e --arg tag "$name--v$(jq -er .version <<<"$prior")" \
+    '.tag_name == $tag and .draft == false and .prerelease == false' <<<"$release" >/dev/null; then
+    printf 'waiting for publication of %s release %s\n' "$name" "$id"
+    exit 0
+  fi
   EXPECTED_DELTA=$(git diff-tree --no-renames --raw --no-abbrev -r -z HEAD "$tree" | git hash-object --stdin)
   DESIRED_BRANCH="$BRANCH_PREFIX$EXPECTED_DELTA"
   open=$(gh pr list --state open --head "$DESIRED_BRANCH" --json number --jq '.[0].number // empty')

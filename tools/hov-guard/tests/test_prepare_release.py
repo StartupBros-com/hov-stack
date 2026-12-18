@@ -259,6 +259,25 @@ class CandidateTests(unittest.TestCase):
         )
         return result.stderr
 
+    def test_queued_migration_links_are_local_to_their_own_note(self) -> None:
+        self.queued_repo()
+        for name in ("a", "b"):
+            self.put(
+                NOTES + f"pending/{name}.patch.md",
+                f"## Highlights\n- {FEATURE}\n\n## Upgrade\nSee [help][guide].\n\n[guide]: https://example.invalid/{name}\n",
+            )
+        self.commit()
+        self.assertIn("inline links", self.plan(success=False))
+        for name in ("a", "b"):
+            self.put(
+                NOTES + f"pending/{name}.patch.md",
+                f"## Highlights\n- {FEATURE}\n\n## Upgrade\nSee [help](https://example.invalid/{name}).\n",
+            )
+        self.commit()
+        body = self.git("show", f"{self.plan().split()[1]}:{NEW}")
+        for name in ("a", "b"):
+            self.assertIn(f"[help](https://example.invalid/{name})", body)
+
     def test_withdrawn_note_or_unclosed_fence_cannot_hide_an_upgrade(self) -> None:
         self.queued_repo()
         name = NOTES + "pending/a.patch.md"

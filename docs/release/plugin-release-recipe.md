@@ -34,14 +34,18 @@ Read `requested_model` for the model you asked for. A null `model` means
 there was no new reply with reliable model information.
 ```
 
-Keep Highlights first. Omit Upgrade if nothing needs doing; include Details
-when useful. Check each claim against the behavior, then run
+Keep Highlights first. Use inline links: reference definitions are shared
+across a combined document. Omit Upgrade if nothing needs doing; include Details
+when useful. Compare the note with the whole PR diff before merging. One note
+counts for the whole squash commit: if a PR adds a command and changes an
+existing JSON field, describe both and include the migration. The allocator
+can't infer missing guidance from the code. Check the note with
 `release/scripts/check-release-notes.sh PATH_TO_NOTE`. Internal work that
 needs no release needs no note. Don't queue work that isn't ready to go out.
 
 After merge, **Repin reconcile → versions** reads current `main` and opens
 one generated PR per plugin. It waits for the previous version's marketplace
-pin. A minor request wins over patches. Notes sort by filename; identical
+pin **and publication**. A minor request wins over patches. Notes sort by filename; identical
 Highlights appear once. Only the first three appear on the card; all bullets,
 Upgrade and Details sections stay in the versioned notes. The PR consumes
 those pending files and updates the same version mirrors as manual preparation.

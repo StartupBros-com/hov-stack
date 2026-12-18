@@ -165,7 +165,7 @@ if [ -n "$DESIRED_BRANCH" ]; then
     # No path-list truncation or mode ambiguity: prove every old and new blob,
     # path and mode against the locally generated release, deletions included.
     [ "$(jq -r '.baseRefName' <<<"$pr")" = main ] || fail 'expected a release PR to main'
-    git fetch --quiet --no-tags origin "$head"
+    git fetch --quiet --no-tags --no-write-fetch-head origin "$head"
     base=$(git merge-base HEAD "$head")
     actual=$(git diff-tree --no-renames --raw --no-abbrev -r -z "$base" "$head" | git hash-object --stdin)
     [ "$actual" = "$EXPECTED_DELTA" ] || fail "#$desired_pr does not match the generated release delta"
