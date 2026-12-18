@@ -43,6 +43,9 @@
 # already involved. Only a proven delivery loss with a fresh grant can start a fallback.
 # --pro-fixed needs a reviewed ancestor, counterexample results and independent verification.
 # Both peer paths are advisory: neither authorizes merging or writes a Pro result.
+# With --review-team, compare peer evidence against the candidate in stderr only.
+# PR_LAND_REVIEW_SHADOW=1 also compares ordinary Pro decisions (extra local history read).
+# Neither the diagnostic nor an error collecting it supplies merge authority.
 # It also refuses under CLAUDE_LOOP_GUARD=1: loop-guard fences `gh pr merge` by its command
 # text, which it cannot see inside this script.
 #
@@ -86,7 +89,10 @@ WT_DONE=${PR_LAND_WT_DONE:-$HERE/wt-done.sh}
 FREEZE=${PR_LAND_MERGE_FREEZE:-$HERE/merge-freeze.sh}
 say() { printf 'pr-land: %s\n' "$1" >&2; }
 finish() { local rc=$1; shift; printf '%s\n' "$*"; exit "$rc"; }
-refuse() { finish 1 "blocked: $1"; }
+refuse() {
+  if [ "${SHADOW_DUE:-0}" = 1 ]; then review_shadow blocked; fi
+  finish 1 "blocked: $1"
+}
 retry() { finish 2 "pending: $1"; }
 unconfirmed() { finish 3 "unconfirmed: $1"; }
 usage() {
@@ -94,6 +100,7 @@ usage() {
   exit 64
 }
 
+SHADOW_DUE=0
 TEAM="" PEER_DIGEST="" PEER_MODE="" PEER_BASE=""
 PR="" REPO="" PRO=0 PRO_FIXED=0 WAIT=3600 QUEUE_WAIT=3600 MAX_UPDATES=2 CLOSEOUT=1 ALLOW_NO_CHECKS=0 ALLOW_PROSE=0
 while [ "$#" -gt 0 ]; do
@@ -136,7 +143,7 @@ if [ -z "$PR" ]; then
 fi
 
 # 1. The PR itself.
-gh pr view "$PR" --repo "$REPO" --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,isCrossRepository \
+gh pr view "$PR" --repo "$REPO" --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,isCrossRepository,baseRefOid \
   >"$S/pr.json" || retry "PR #$PR read failed"
 STATE=$(jq -r .state "$S/pr.json") BASE=$(jq -r .baseRefName "$S/pr.json")
 HEAD_BRANCH=$(jq -r .headRefName "$S/pr.json") HEAD=$(jq -r .headRefOid "$S/pr.json")
@@ -288,6 +295,35 @@ RUNTIME="${PRO_GATE_HOME:-$HOME/.pro-review-daemon}"
 ROUND_KEY="${REPO/\//-}-$PR"
 ROUND_KEY=${ROUND_KEY//_/-}
 
+# Compare the candidate-bound policy with the live verdict. Never dispatch a review,
+# write evidence or use a shadow result as the exit status of the live gate.
+review_history() (
+  local candidates markers marker PRO_GATE_HOME="$RUNTIME"
+  # shellcheck source=/dev/null
+  source "$HERE/../plugins/pro-gate/lib/pro-gate-lib.sh" || return 1
+  if [ ! -e "$(pg_completed_dir)" ] && [ ! -e "$(pg_review_result_binding_dir)" ] &&
+      [ ! -e "$RUNTIME/pending" ] && [ ! -e "$RUNTIME/recovered" ]; then
+    [ ! -e "$REC" ] && [ ! -L "$REC" ]; return
+  fi
+  candidates=$(pg_review_facts_candidates github.com "${REPO%/*}" "${REPO#*/}" "$PR") || return 1
+  markers=$(jq -r 'if type=="array" and all(.[]; .conflict==false and .canonical_identity!=null)
+    then .[].marker else error("unknown review history") end' <<<"$candidates") || return 1
+  if [ -z "$markers" ]; then [ ! -e "$REC" ] && [ ! -L "$REC" ]; return; fi
+  while IFS= read -r marker; do
+    pg_review_accepted_artifact_read "$marker" || return 1
+  done <<<"$markers"
+)
+review_shadow() (
+  local base result
+  local identity="$S/pr.json"
+  if [ -f "$S/review-identity.json" ]; then identity="$S/review-identity.json"
+  elif [ -f "$S/fix-target.json" ]; then identity="$S/fix-target.json"; fi
+  base=$(jq -er --arg head "$HEAD" 'select(.headRefOid==$head) | .baseRefOid' "$identity") || base=''
+  if ! result=$(review_history | python3 -IB "$HERE/lib/pr_review_decision.py" "$RUNTIME" "$REPO" "$PR" \
+      "$base" "$HEAD" "${TEAM%,*}" "$1"); then result=unknown-history; fi
+  say "review shadow: $result (not merge authority)"
+)
+
 # Read the same canonical ownership snapshot as the reducer. A no-verdict disposition
 # alone is ambiguous: the completed text might be a P1 without the final line.
 delivery_source() (
@@ -320,6 +356,7 @@ check_peer() {
   [[ "$base" =~ ^[0-9a-f]{40}$ ]] || refuse 'independent review base unreadable'
   [ -n "$TEAM" ] || refuse 'independent review requires --review-team AUTHOR,READER for fix evidence or proven delivery failure'
   [ -z "$PEER_DIGEST" ] || { [ "$PEER_MODE" = "$mode" ] && [ "$PEER_BASE" = "$base" ]; } || refuse 'independent review scope changed'
+  SHADOW_DUE=1
   result=$(python3 -I "$HERE/lib/pr_review_peer.py" "$RUNTIME" "$REPO" "$PR" "$base" "$HEAD" "$TEAM" "$mode" "$evidence" "$PEER_DIGEST") \
     || refuse "${result:-independent review failed}; nothing merged"
   [[ "$result" =~ ^[0-9a-f]{64}$ ]] || refuse 'independent review missing evidence'
@@ -539,6 +576,7 @@ if [ -n "$WHY" ] && select_substitution; then
   say "$NOTE for $REPO#$PR at $HEAD; evidence $(jq -r .evidence "$S/substitution.json")"
 elif [ -n "$WHY" ]; then
   REC="${PRO_GATE_ROUNDS_DIR:-$RUNTIME/rounds}/$ROUND_KEY.last"
+  if [ -n "$TEAM" ] && [ "${PR_LAND_REVIEW_SHADOW:-0}" = 1 ]; then SHADOW_DUE=1; fi
   if [ ! -e "$REC" ] && [ ! -L "$REC" ]; then
     DURABLE_REVIEW=1
     # --pro-fixed tells fixes from reviewed work by the record; with none (never written, or
@@ -605,6 +643,11 @@ elif [ -n "$WHY" ]; then
     refuse "the last Pro round on PR #$PR left $P0 open P0 and $P1 open P1; fix them, push (no second round), then re-run with --pro-fixed"
   fi
   fi
+fi
+
+if [ "$SHADOW_DUE" = 1 ]; then
+  if [ -n "$PEER_DIGEST" ]; then review_shadow blocked; else review_shadow current; fi
+  SHADOW_DUE=0
 fi
 
 # 3. What the base branch requires: rulesets and classic protection, unioned (either alone
