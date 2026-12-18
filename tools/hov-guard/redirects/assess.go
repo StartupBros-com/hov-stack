@@ -99,7 +99,7 @@ func protected(name string) bool {
 	return strings.Contains("/"+name, "/.ssh/") || strings.Contains("/"+name, "/.git/")
 }
 
-func (a *assessment) statement(st *syntax.Stmt, shell bool, body *report) {
+func (a *assessment) statement(st *syntax.Stmt, shell bool, body *report, pipe *syntax.Stmt) {
 	if st.Background || st.Coprocess {
 		a.review("control")
 	}
@@ -132,7 +132,7 @@ func (a *assessment) statement(st *syntax.Stmt, shell bool, body *report) {
 			return
 		}
 		if len(call.Args) > 0 {
-			a.command(call.Args)
+			a.command(call.Args, shellInputData{st.Redirs, pipe})
 		}
 	default:
 		a.review("control")
@@ -143,7 +143,7 @@ func (a *assessment) statement(st *syntax.Stmt, shell bool, body *report) {
 // later words cannot silently become a subcommand or option value.
 const dynamic = "\x00"
 
-func (a *assessment) command(words []*syntax.Word) {
+func (a *assessment) command(words []*syntax.Word, input shellInputData) {
 	argv := make([]string, len(words))
 	for i, w := range words {
 		value, fixed := literal(w.Parts, false)
@@ -208,7 +208,11 @@ func (a *assessment) command(words []*syntax.Word) {
 			} else {
 				a.review("output")
 			}
-		case "terraform", "tofu", "hcloud", "kubectl", "docker", "helm", "aws":
+		case "docker", "docker-compose":
+			a.docker(tool, args, input)
+		case "psql", "mysql", "mariadb", "sqlite3":
+			a.sql(tool, args, input)
+		case "terraform", "tofu", "hcloud", "kubectl", "helm", "aws":
 			a.infrastructure(tool, args)
 		case "sh", "bash", "dash", "zsh", "ksh", "eval", "source", ".", "xargs", "python", "python3", "node", "perl", "ruby", "php":
 			a.review("interpreter")
@@ -410,8 +414,6 @@ func infrastructureRemoval(tool string, args []string) bool {
 		return verb == "delete" && !slices.Contains(opts, "--dry-run=client") && !slices.Contains(opts, "--dry-run=server")
 	case "helm":
 		return (verb == "uninstall" || verb == "delete") && !slices.Contains(opts, "--dry-run")
-	case "docker":
-		return verb == "volume" && len(opts) > 0 && (opts[0] == "rm" || opts[0] == "remove" || opts[0] == "prune")
 	case "aws":
 		return verb == "s3" && len(opts) > 0 && (opts[0] == "rb" || opts[0] == "rm") && !slices.Contains(opts, "--dryrun")
 	}

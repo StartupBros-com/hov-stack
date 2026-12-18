@@ -134,9 +134,16 @@ func inspect(cmd string, lang syntax.LangVariant, descend bool, signals *assessm
 	}
 	r := report{Shape: "other", Outputs: []output{}}
 	hints := make(map[*syntax.Redirect]string)
+	pipes := make(map[*syntax.Stmt]*syntax.Stmt)
 	n := 0
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch x := node.(type) {
+		case *syntax.BinaryCmd:
+			// Walk visits the pipe before either endpoint. Only its immediate
+			// right-hand command can consume the left-hand command's stdout.
+			if signals != nil && x.Op == syntax.Pipe {
+				pipes[x.Y] = x.X
+			}
 		case *syntax.Stmt:
 			n++
 			shell, isShell := directShell(x, descend, signals)
@@ -144,7 +151,7 @@ func inspect(cmd string, lang syntax.LangVariant, descend bool, signals *assessm
 				r.Shells = append(r.Shells, shell)
 			}
 			if signals != nil {
-				signals.statement(x, isShell, shell.Body)
+				signals.statement(x, isShell, shell.Body, pipes[x])
 			}
 		case *syntax.ForClause:
 			noteLoop(x, hints)
