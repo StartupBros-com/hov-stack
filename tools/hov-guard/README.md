@@ -300,6 +300,26 @@ The program reads **one JSON string per line**, not shell input. It does not run
 
 Count a request as unresolved if **any** output is dynamic or ambiguous, any recognized shell input is unresolved, or parsing fails. Even a completely literal inventory is not an allow decision. It misses effects in programs, wrappers, generated code and unrecognized interpreters. It cannot establish which branches run, how often an open occurs, or which inode it reaches. Never use exit status or absence of a finding as permission.
 
+### Offline Bash assessment
+
+Pass `--assess` to classify each request instead of listing redirects. Input is still one JSON string per line. For example, the first line below prints words as data; the last line passes the same words to another shell.
+
+```sh
+printf '%s\n' '"echo git reset --hard"' '"python3 check.py"' '"sh -c \"git reset --hard\""' | go -C tools/hov-guard/redirects run . --assess
+```
+
+```jsonl
+{"assessment":"routine"}
+{"assessment":"review","review":["interpreter"]}
+{"assessment":"loss","loss":["git_discard"]}
+```
+
+- `loss` identifies a potential deletion, overwrite, Git discard or history rewrite, or infrastructure removal. It takes precedence over `review`. Both reason lists survive when both apply. Each list is sorted and deduplicated across the request, including one level of recognized literal shell input.
+- `review` means evidence is missing, **not** that a person should be interrupted. Examples include an unrecognized program, a script, a dynamic redirect, a saved infrastructure plan, an unresolved shell, invalid Bash, NUL or a decoded command over 256 KiB. Invalid batch framing still fails the batch.
+- `routine` means only that the parser recognized a limited set of command shapes such as literal reads, text filters and selected Git queries without finding a loss or review reason.
+
+This experiment neither runs commands nor makes permission decisions. It does not read scripts or saved plans, resolve executables, inspect Git configuration or check a target's identity. Option handling is partial. A command in an uncalled function can raise a signal, and a child process can delete files without any deletion in the command text. Measure missed effects and review volume separately; **never use `routine` or a zero exit status to authorize execution**.
+
 ## Transactional batch trial (Linux)
 
 Can a reader see exactly one complete batch under a **new** directory name, even if a producer fails or several writers compete? Run from the repository root with Go 1.26+, Python 3.10+, Bash, GNU coreutils (`mv -nT --no-copy`), DCG 0.18.1 and a local filesystem supporting `RENAME_NOREPLACE`:

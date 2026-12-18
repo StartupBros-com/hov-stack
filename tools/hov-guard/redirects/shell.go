@@ -10,7 +10,7 @@ type shellInput struct {
 
 // Distinguish data from a direct shell handoff. Never merge a second
 // interpreter's offsets into the outer script's coordinate system.
-func directShell(st *syntax.Stmt, descend bool) (shellInput, bool) {
+func directShell(st *syntax.Stmt, descend bool, signals *assessment) (shellInput, bool) {
 	call, ok := st.Cmd.(*syntax.CallExpr)
 	if !ok || len(call.Args) == 0 {
 		return shellInput{}, false
@@ -30,16 +30,23 @@ func directShell(st *syntax.Stmt, descend bool) (shellInput, bool) {
 		return shell, true
 	}
 	args := call.Args[1:]
-	var code string
+	var code, option string
+	if len(args) > 0 {
+		option = args[0].Lit()
+		if signals != nil {
+			// Recognize quoted flags without changing the legacy inventory.
+			option, _ = literal(args[0].Parts, false)
+		}
+	}
 	switch {
-	case len(args) >= 2 && args[0].Lit() == "-c":
+	case len(args) >= 2 && option == "-c":
 		var fixed bool
 		code, fixed = literal(args[1].Parts, false)
 		if !fixed {
 			return shell, true
 		}
 		shell.Source = "command"
-	case len(args) == 0 || (len(args) == 1 && args[0].Lit() == "-s"):
+	case len(args) == 0 || (len(args) == 1 && option == "-s"):
 		if len(st.Redirs) != 1 {
 			return shell, true
 		}
@@ -69,7 +76,7 @@ func directShell(st *syntax.Stmt, descend bool) (shellInput, bool) {
 	default:
 		return shell, true
 	}
-	body := inspect(code, lang, false)
+	body := inspect(code, lang, false, signals)
 	shell.Body = &body
 	return shell, true
 }
