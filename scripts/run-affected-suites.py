@@ -23,6 +23,11 @@ The default runs trusted suites with the real $HOME and host tools. Suites
 writing shared host state (~/.claude, user units, docker, fixed /tmp paths)
 can collide; run those with --jobs 1. CI remains the gate on every run.
 
+--disposable runs the normal plan offline in one temporary Linux job, from
+committed HEAD only (including its history, never local edits). Direct steps
+and shard workers share a writable copy. No host retry or saved result; only
+console diagnostics survive. Requires /usr/bin/bwrap and user namespaces.
+
 --protected runs only the supported offline Bash suites. Each gets a private
 64 MiB /tmp, empty HOME, read-only copies of declared inputs and no network.
 Requires Linux user namespaces and /usr/bin/bwrap. A failed launch or suite is
@@ -368,18 +373,54 @@ def protected_inputs(
     return tuple(files)
 
 
-def positive_summary(log: Path) -> bool:
-    # A zero exit can also mean the tool under test was unavailable. Require
-    # the native footer, not a particular case count that would drift over time.
+# These two scripts announce completion without reporting assertion counts.
+COMPLETION_LINES = {
+    "tests/system-unit-render.test.sh": "ok — system unit templates: render for this account, unrender on push",
+    "tests/migration-targets.test.sh": (
+        "ok — migration targets: default + 4 mappings + 12 exact legacy identities + "
+        "unknown rejection + missing/malformed map fails closed + overlay then XDG resolution + example parses"
+    ),
+}
+
+
+def positive_summary(log: Path, suite: str) -> bool:
+    # Check the final nonempty line: a helper's earlier success is not enough.
     last = b""
     with log.open("rb") as lines:
         for line in lines:
-            if re.match(rb"\s*SKIP(?:PED)?\b", line, re.IGNORECASE):
+            if re.match(rb"\s*(?:skip(?:ped)?|fail(?:ed)?)\b", line, re.IGNORECASE):
                 return False
             if line.strip():
                 last = line.strip()
+    if suite in COMPLETION_LINES:
+        return last == COMPLETION_LINES[suite].encode()
+    if suite == "tests/group-timeout.test.sh":
+        return bool(re.fullmatch(rb"([1-9][0-9]*)/\1 passed", last))
+    if suite == "tests/papers-no-pycache.test.sh":
+        counts = re.fullmatch(
+            r"ok — papers no-pycache: ([1-9][0-9]*)/\1 assertions passed \(floor ([1-9][0-9]*)\)".encode(),
+            last,
+        )
+        return bool(
+            counts
+            and max(map(len, counts.groups())) <= 9
+            and int(counts[1]) >= int(counts[2]) >= 7
+        )
+    # Reject a positive count belonging to a helper instead of the suite.
+    name = Path(suite).name.removesuffix(".test.sh")
+    title = last.partition(b": ")[0].decode(errors="replace").removeprefix("ok — ")
+    aliases = {
+        "vastai": "vastai.test.sh",
+        "needs-human": "needs-human.sh",
+        "memory-plan-exclude-parity": "memory plan/push exclude parity",
+        "doctor-papercut-coverage-and-stray-git": "doctor papercut coverage + stray .git",
+    }
+    if title.lower().replace(" ", "-") != aliases.get(name, name).replace(" ", "-"):
+        return False
     # This suite reports policy exemptions, not skipped assertions.
-    if last.startswith(b"unit-path-coverage: "):
+    if suite == "tests/unit-path-coverage.test.sh" and last.startswith(
+        b"unit-path-coverage: "
+    ):
         last = last.partition(b"; skipped: ")[0]
     return bool(
         re.search(rb": ([1-9][0-9]*)(?:/\1 assertions passed| passed, 0 failed)$", last)
@@ -460,17 +501,15 @@ def open_input(repo: Path, path: str) -> int:
 _input_slots = threading.BoundedSemaphore(2)
 
 
-def start_protected(
-    repo: Path, cmd: str, log: BinaryIO, cancelled: threading.Event | None = None
-) -> subprocess.Popen[bytes]:
+def offline_view(*, nested: bool = False) -> list[str]:
     if sys.platform != "linux":
-        raise OSError("--protected requires Linux and bubblewrap")
-    suite = cmd.removeprefix("bash ")
+        raise OSError("offline execution requires Linux and bubblewrap")
+    # Whole jobs can themselves test --protected. Leaf suites never need this.
     args = [
         BWRAP,
         "--unshare-all",
         "--unshare-user",
-        "--disable-userns",
+        *([] if nested else ["--disable-userns"]),
         "--die-with-parent",
         "--new-session",
         "--cap-drop",
@@ -492,6 +531,14 @@ def start_protected(
     ]
     for name in ("bin", "lib", "lib64"):
         args.extend(["--symlink", f"usr/{name}", f"/{name}"])
+    return args
+
+
+def start_protected(
+    repo: Path, cmd: str, log: BinaryIO, cancelled: threading.Event | None = None
+) -> subprocess.Popen[bytes]:
+    suite = cmd.removeprefix("bash ")
+    args = offline_view()
     with _input_slots, ExitStack() as inputs:
         paths = protected_inputs(repo, suite, cancelled)
         fds = []
@@ -574,6 +621,7 @@ def run_one(
     timeout: int,
     *,
     protected: bool = False,
+    inside_job: bool = False,
     cancelled: threading.Event | None = None,
 ) -> tuple[str, int, float]:
     """Run one suite under CI's shell in its own process group so a timeout
@@ -585,8 +633,21 @@ def run_one(
             if protected:
                 proc = start_protected(cwd, cmd, fh, cancelled)
             else:
+                # A sharded step starts timeout(1) groups of its own. A PID
+                # namespace dies with the step, including detached descendants.
+                prefix = (
+                    [
+                        "/usr/bin/unshare",
+                        "--map-current-user",
+                        "--pid",
+                        "--mount-proc",
+                        "--kill-child",
+                    ]
+                    if inside_job
+                    else []
+                )
                 proc = subprocess.Popen(
-                    CI_SHELL + [cmd],
+                    prefix + CI_SHELL + [cmd],
                     cwd=cwd,
                     env=env,
                     stdout=fh,
@@ -614,11 +675,11 @@ def run_one(
         finally:
             with _live_lock:
                 _live.discard(proc)
-        if protected and rc == 0 and cmd.removeprefix("bash ") in GROUPED_INPUTS:
+        if protected and rc == 0:
             fh.flush()
-            if not positive_summary(log_path):
+            if not positive_summary(log_path, cmd.removeprefix("bash ")):
                 fh.write(
-                    b"\nrun-affected-suites: missing positive assertion summary or explicit skip\n"
+                    b"\nrun-affected-suites: missing positive assertion summary or completion, or explicit skip/failure\n"
                 )
                 rc = 1
     return label, rc, time.monotonic() - start
@@ -915,6 +976,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="seconds per suite (default: %(default)s)",
     )
     parser.add_argument(
+        "--disposable",
+        action="store_true",
+        help="run the normal plan offline from committed HEAD in one temporary job; no records",
+    )
+    parser.add_argument(
         "--protected",
         action="store_true",
         help="only run supported offline suites with private scratch; separate --read records",
@@ -1058,7 +1124,13 @@ def _on_term(signum, frame) -> None:
 
 
 def execute(
-    plan: Plan, jobs: int, timeout: int, scratch: Path, *, protected: bool = False
+    plan: Plan,
+    jobs: int,
+    timeout: int,
+    scratch: Path,
+    *,
+    protected: bool = False,
+    inside_job: bool = False,
 ) -> tuple[list[tuple[str, int, float]], dict[str, Path], bool]:
     """Run the plan; (results, log paths, interrupted). On Ctrl-C or SIGTERM
     the queued suites are cancelled, the running ones' process groups killed,
@@ -1096,6 +1168,7 @@ def execute(
                             log_names[label],
                             timeout,
                             protected=protected,
+                            inside_job=inside_job,
                             cancelled=cancelled,
                         )
                     )
@@ -1156,14 +1229,167 @@ def short_on_disk(repo: Path, min_free_mb: int) -> str | None:
     return None
 
 
-def main(argv: list[str] | None = None) -> int:
+def disposable_job(repo: Path, args: argparse.Namespace) -> int:
+    """Stream HEAD into the job. No host checkout, object store or writable bind."""
+    if (
+        args.protected
+        or args.keep_scratch
+        or any(v is not None for v in (args.read, args.applies, args.workflow))
+    ):
+        raise UsageError(
+            "--disposable uses the committed workflow, with no --protected, --workflow, --keep-scratch, --read or --applies"
+        )
+    # The snapshot streams through a pipe. Apply the disk floor inside the
+    # job to the filesystems that actually take the writes, before launch.
+    cmd = offline_view(nested=True)
+    cmd += ["--symlink", "usr/sbin", "/sbin"]
+    for name in ("cc", "editor", "sh"):
+        link = Path("/etc/alternatives") / name
+        if link.is_symlink() and link.resolve().is_relative_to("/usr"):
+            cmd += ["--symlink", str(link.resolve()), str(link)]
+    for name in ("uv", "gitleaks", "ast-grep", "yq"):
+        tool = shutil.which(name)
+        if tool and Path(tool).is_file():
+            cmd += ["--ro-bind", str(Path(tool).resolve()), f"/opt/bin/{name}"]
+    # These are ceilings, not reservations. Leave space above the runner's own
+    # 2 GiB floor for nested runner tests and checkout materialization.
+    for path, mib in (
+        ("/tmp", 4096),
+        ("/job-home", 3072),
+        ("/repo", 4096),
+        ("/input", 512),
+    ):
+        cmd += ["--size", str(mib * 1024 * 1024), "--tmpfs", path]
+    cmd += [
+        "--chmod",
+        "0700",
+        "/job-home",
+        "--file",
+        "0",
+        "/input/HEAD.bundle",
+        "--ro-bind",
+        str(Path(__file__).resolve()),
+        "/input/runner.py",
+        "--remount-ro",
+        "/input",
+        "--remount-ro",
+        "/",
+        "--chdir",
+        "/repo",
+        "--",
+        "/usr/bin/python3",
+        "-IB",
+        "-c",
+        "import runpy, sys; sys.exit(runpy.run_path('/input/runner.py')['main'](inside_job=True))",
+        "--repo",
+        "/repo",
+        "--jobs",
+        str(args.jobs),
+        "--timeout",
+        str(args.timeout),
+        "--min-free-mb",
+        str(args.min_free_mb),
+    ]
+    if args.dry_run:
+        cmd.append("--dry-run")
+    if args.no_lint:
+        cmd.append("--no-lint")
+    env = {
+        "PATH": "/opt/bin:/usr/bin:/bin",
+        "HOME": "/job-home",
+        "USER": "worker",
+        "TMPDIR": "/tmp",
+        "LC_ALL": "C.UTF-8",
+        "UV_OFFLINE": "1",
+        "OMP_THREAD_LIMIT": str(max(1, args.jobs)),
+    }
+    # Git must not inherit another checkout, filters or remote credentials.
+    source_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/nonexistent",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_NO_LAZY_FETCH": "1",
+    }
+    signal.signal(signal.SIGTERM, _on_term)
+    with (
+        ExitStack() as inputs,
+        subprocess.Popen(
+            [
+                "/usr/bin/git",
+                "--no-replace-objects",
+                "--git-dir=.git",
+                "bundle",
+                "create",
+                "-q",
+                "-",
+                "HEAD",
+            ],
+            cwd=repo,
+            env=source_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+        ) as source,
+    ):
+        # Account lookups (including Node's os.userInfo) need a name, not the
+        # host account database. Supply just this worker via anonymous files.
+        fds = []
+        for name, text in {
+            "passwd": f"worker:x:{os.getuid()}:{os.getgid()}:worker:/job-home:/bin/bash\n",
+            "group": f"worker:x:{os.getgid()}:\n",
+            "hosts": "127.0.0.1 localhost\n::1 localhost\n",
+        }.items():
+            fd = os.memfd_create(name)
+            inputs.callback(os.close, fd)
+            os.write(fd, text.encode())
+            os.lseek(fd, 0, os.SEEK_SET)
+            fds.append(fd)
+            cmd[1:1] = ["--file", str(fd), f"/etc/{name}"]
+        assert source.stdout is not None
+        with source.stdout:
+            rc = subprocess.run(
+                cmd, cwd="/", env=env, stdin=source.stdout, pass_fds=fds, check=False
+            ).returncode
+        if source.wait():
+            raise UsageError("could not transfer committed HEAD to disposable job")
+        return rc
+
+
+def main(argv: list[str] | None = None, *, inside_job: bool = False) -> int:
     args = parse_args(argv)
     repo = Path(args.repo).resolve()
+    try:
+        if args.disposable:
+            return disposable_job(repo, args)
+        if inside_job:
+            # Fetch a single bundled ref, not host refs, config, hooks or remotes.
+            subprocess.run(
+                ["git", "init", "-q", "--template=", "-b", "job"], check=True
+            )
+            fetched = subprocess.run(
+                ["git", "fetch", "-q", "/input/HEAD.bundle", "HEAD"], check=False
+            )
+            if fetched.returncode:
+                raise UsageError(
+                    "cannot import committed HEAD; use a complete history, not a shallow clone"
+                )
+            subprocess.run(
+                ["git", "checkout", "-q", "--detach", "FETCH_HEAD"], check=True
+            )
+            print(
+                f"disposable job: workflow and suites from HEAD {resolve_commit(repo, 'HEAD')}; invoking runner; logs disappear on exit",
+                flush=True,
+            )
+    except (OSError, UsageError, subprocess.CalledProcessError) as exc:
+        print(f"affected-suites: disposable job setup failed: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
     if args.applies:
         return 0 if gate_applies(Path(args.applies).resolve(), args.base_ref) else 1
     if args.read:
         return read_record(repo, args.read, args.protected)
-    recorder = None if args.dry_run else Recorder(repo, args)
+    recorder = None if args.dry_run or inside_job else Recorder(repo, args)
     workflow_path = (
         Path(args.workflow) if args.workflow else repo / ".github/workflows/ci.yml"
     )
@@ -1236,7 +1462,12 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
     results, log_names, interrupted = execute(
-        plan, args.jobs, args.timeout, scratch, protected=args.protected
+        plan,
+        args.jobs,
+        args.timeout,
+        scratch,
+        protected=args.protected,
+        inside_job=inside_job,
     )
 
     failed = sorted((label, rc) for label, rc, _ in results if rc != 0)
