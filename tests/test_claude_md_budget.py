@@ -274,9 +274,29 @@ PRO_GATE_KEEPS = (
     "or changes code that moves real money or paid credits",
     "or that deletes or overwrites user or operator data",
     "worktrees that may hold uncommitted work; not caches or build output",
+    # #1545: a clean review counts only for the commits it read (pr-land checks that since
+    # #1540). A replay of recent merges: a review that left only P2s never vouches for later
+    # commits, so P2s wait rather than forcing a second round.
+    "run it before landing, fix its P0 and P1 findings (P2s can wait)",
+    "A review vouches only for the commits it read (the `head` line of `$PRO_GATE_HOME/rounds/<key>.last`)",
+    "any later commit of your own goes back through `/pro-gate`",
+    "except the fixes for that review's P0 and P1 findings (fixes for a review that left only P2s go back too)",
+    "a merge from the base counts only if it changes the PR's own lines",
     "A Pro stop (governor, delivery failure, loop cap) is reported, never re-queried",
+    "an absent record is unknown, not zero",
     "never report that merge as a Pro pass",
     "`PRO_GATE_ROUNDS_CONTINUE=1` and `PRO_GATE_FORCE_ROUND=1` are operator-only",
+)
+
+# pr-land's landing line, written after pro-gate's where the config dir holds the script
+# (a plugin-only install has none). #1545: of 26 recent review-due merges, 14 were made by
+# hand around pr-land; one --pro-fixed landing carried new CI work beyond its fix.
+PR_LAND_MD = PRO_GATE_MD.with_name("pr-land.md")
+PR_LAND_KEEPS = (
+    "with `{script} --pro`, run in the background from its worktree, never a bare `gh pr merge`",
+    "always pass `--pro`, since it detects only `.github/` and migrations paths",
+    "On `pending:` or `unconfirmed:` re-run it; on `red:` or `blocked:` act on its reason or leave the PR open with it",
+    "it takes any non-merge commit after the review as a fix, so use it only when each commit since then fixes one of that review's findings",
 )
 
 # Retired by the ruling; any of these returning means the ladder or the
@@ -315,6 +335,11 @@ class ClaudeMdMergeAndEndTests(unittest.TestCase):
         text = PRO_GATE_MD.read_text(encoding="utf-8")
         missing = [phrase for phrase in PRO_GATE_KEEPS if phrase not in text]
         self.assertEqual(missing, [], "pro-gate.md lost a sentence the merge-and-end rule depends on")
+
+    def test_pr_land_instructions_keep_the_landing_rule(self) -> None:
+        text = PR_LAND_MD.read_text(encoding="utf-8")
+        missing = [phrase for phrase in PR_LAND_KEEPS if phrase not in text]
+        self.assertEqual(missing, [], "pr-land.md lost a sentence the merge-and-end rule depends on")
 
     def test_retired_ladder_and_handoff_text_does_not_return(self) -> None:
         text = CLAUDE_MD.read_text(encoding="utf-8")
