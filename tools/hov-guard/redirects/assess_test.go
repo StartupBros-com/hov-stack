@@ -163,6 +163,53 @@ func TestProtectedDestinations(t *testing.T) {
 	}
 }
 
+func TestAdjacentRedirectAssignment(t *testing.T) {
+	for _, src := range []string{
+		`root=/etc; echo sample > "$root/example.conf"`,
+		`root='/var/lib' && printf sample >> "${root}"/example 2>&1`,
+		`out="project files/.env"
+: > "${out}"`,
+		`out=.git/config; > "$out"`,
+		`root=/etc; printf sample &> ${root}/example`,
+		`bash -c 'out=.profile; echo sample > "$out"'`,
+	} {
+		got := assess(src)
+		if got.Assessment != "loss" || !slices.Contains(got.Loss, "protected_write") ||
+			!slices.Contains(got.Review, "dynamic_output") || !slices.Contains(got.Review, "assignment") {
+			t.Errorf("%q: missing protection or uncertainty: %+v", src, got)
+		}
+	}
+	for _, src := range []string{
+		`root=/tmp; echo sample > "$root/report"`,
+		`out=.env; echo sample > "${out}.backup"`,
+		`out=/dev/null; echo sample > "$out"`,
+		`out=.env; cat < "$out" > backup`,
+		`out=.env; echo sample >&"$out"`,
+		`out=.env; echo sample > "$other"`,
+		`out=.env; out=report; echo sample > "$out"`,
+		`out=.env; unset out; echo sample > "$out"`,
+		`out=.env echo sample > "$out"`,
+		`out=.env & echo sample > "$out"`,
+		`out=.env || echo sample > "$out"`,
+		`out=.env | echo sample > "$out"`,
+		`out=.env; bash -c 'echo sample > "$out"'`,
+		`out+=.env; echo sample > "$out"`,
+		`out[0]=.env; echo sample > "$out"`,
+		`out=.env; echo sample > "${out:-report}"`,
+		`out=.env; echo sample > "$out$suffix"`,
+		`out=.env; echo "${out:=report}" > "$out"`,
+		`out=.env; echo sample > '$out'`,
+		`LINENO=.env; printf sample > "$LINENO"`,
+		`RANDOM=.env; printf sample > "$RANDOM"`,
+		`out='project files/.env'; printf sample > $out`,
+		`out='project*/.env'; printf sample > ${out}`,
+	} {
+		if got := assess(src); got.Assessment != "review" {
+			t.Errorf("%q: want review, got %+v", src, got)
+		}
+	}
+}
+
 func TestAllSignalsSurvive(t *testing.T) {
 	got := assess(`unknown_tool; git reset --hard; rm sample; git reset --hard; cat > "$target"`)
 	if got.Assessment != "loss" || !slices.Equal(got.Loss, []string{"git_discard", "removal"}) || !slices.Equal(got.Review, []string{"dynamic_output", "unmodeled"}) {
