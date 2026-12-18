@@ -18,7 +18,49 @@ dissolves the race: a draft release has an id but fires no announce.
 
 ## Prepare a routine bump
 
-For an already listed plugin, start in a clean, trusted Linux worktree with
+**For a listed plugin, include one note in the feature PR, not a version.**
+For example, add `plugins/hov/docs/release-notes/pending/1569-resume.patch.md`.
+Choose a unique slug (issue plus a short name works) and use `.minor.md` for
+a minor release. No version title or front matter:
+
+```markdown
+## Highlights
+
+- When you resume a session, earlier replies no longer count as a model switch.
+
+## Upgrade
+
+Read `requested_model` for the model you asked for. A null `model` means
+there was no new reply with reliable model information.
+```
+
+Keep Highlights first. Omit Upgrade if nothing needs doing; include Details
+when useful. Check each claim against the behavior, then run
+`release/scripts/check-release-notes.sh PATH_TO_NOTE`. Internal work that
+needs no release needs no note. Don't queue work that isn't ready to go out.
+
+After merge, **Repin reconcile → versions** reads current `main` and opens
+one generated PR per plugin. It waits for the previous version's marketplace
+pin. A minor request wins over patches. Notes sort by filename; identical
+Highlights appear once. Only the first three appear on the card; all bullets,
+Upgrade and Details sections stay in the versioned notes. The PR consumes
+those pending files and updates the same version mirrors as manual preparation.
+The queue checks the generated plugin against its actual base. A later note
+invalidates a stale bump, not the feature PR. Only merging the bump starts tagging.
+
+- `python3 -IB tools/hov-guard/allocate_release.py plan hov` prints the version
+  and Git tree for committed `HEAD` without changing files or running a plugin.
+  Inspect it with `git diff HEAD TREE -- plugins/hov`. This is not CI proof.
+- If an earlier `feat`, `fix` or `perf` on still-changed runtime files has no
+  note, the bot stops for that plugin. Review the diff and add the missing
+  note using the full commit ID as its slug, as printed by the delivery report.
+  This detects omissions, not inaccurate prose or arbitrary commit titles.
+- To retry after a failed run, dispatch **Repin reconcile** on main without
+  inputs. The same release diff reuses its PR; unrelated merges don't reset it.
+
+### Explicit versions and major releases
+
+With no pending notes, the explicit path still works. For an already listed plugin, start in a clean, trusted Linux worktree with
 its changes committed. Check the diff from the pin, choose a compatible version
 and write the Markdown once, outside the checkout. For example:
 

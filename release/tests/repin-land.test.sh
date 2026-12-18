@@ -419,4 +419,35 @@ grep -q 'could not merge main into #10' "$TMP/err" || die "the failed refresh wa
 pass 'a refresh GitHub refuses fails the run'
 passing_checks
 
+# A release changes several files. Prove the exact base-to-head delta, not
+# just the file list, even after unrelated main commits or an interrupted run.
+(
+  git init -q -b main "$TMP/release"; cd "$TMP/release"
+  git remote add origin "$TMP/release"
+  commit() { git add -A; git -c user.name=t -c user.email=t@example.invalid commit -qm fixture; }
+  printf 'prior\n' >VERSION; printf 'body\n' >pending; commit
+  base=$(git rev-parse HEAD)
+  git switch -qc generated
+  printf 'next\n' >VERSION; mv pending notes; commit
+  HEAD_SHA=$(git rev-parse HEAD)
+  tree=$(git rev-parse 'HEAD^{tree}')
+  git switch -q main
+  printf 'unrelated\n' >other; commit
+  passing_checks
+  release_pr() {
+    { pr 77 versions/alpha/auto-new "$BOT" false false; pr 78 versions/beta/auto-old "$BOT" false false; } | jq -s . > "$FIX/prs.json"
+    run_land BRANCH_PREFIX=versions/alpha/auto- DESIRED_BRANCH=versions/alpha/auto-new EXPECTED_DELTA="$delta"
+  }
+  delta=$(git diff-tree --no-renames --raw --no-abbrev -r -z "$base" "$tree" | git hash-object --stdin)
+  release_pr || die "refused exact multi-file release: $(cat "$TMP/err")"
+  [ "$(cat "$CALLS")" = "merge 77 $HEAD_SHA" ] || die 'wrong head or crossed release families'
+  git switch -q generated
+  printf 'unreviewed\n' >notes; commit
+  HEAD_SHA=$(git rev-parse HEAD); git switch -q main
+  if release_pr; then die 'queued an altered release'; fi
+  [ ! -s "$CALLS" ] || die 'wrote before proving release bytes'
+  grep -Fq 'release delta' "$TMP/err" || die 'missing delta mismatch'
+) || exit 1
+pass 'version PRs require the exact generated delta including removals; unrelated changes do not replace them'
+
 printf '%s repin land checks passed\n' "$PASS"

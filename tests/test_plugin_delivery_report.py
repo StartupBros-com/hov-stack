@@ -117,6 +117,26 @@ class TestDeliveryReport(unittest.TestCase):
         rc, out = run(self.repo)
         self.assertEqual((rc, warns(out)), (0, []), out)
 
+    def test_queued_notes_replace_patch_suggestions_and_surface_uncovered_fixes(self):
+        self.repo.write('plugins/alpha/bin/run.sh', 'echo 2\n')
+        missed = self.repo.commit('fix(alpha): show prior model')
+        self.repo.write('plugins/alpha/bin/new.sh', 'echo 3\n')
+        folder = 'plugins/alpha/docs/release-notes/pending/'
+        self.repo.write(folder + 'new.patch.md', '## Highlights\n- Show recent models.\n')
+        self.repo.commit('feat(alpha): show recent models')
+        self.repo.manifest([card('alpha', self.pin)])
+        self.repo.commit('chore: cards')
+        rc, out = run(self.repo)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('1 queued note', out)
+        self.assertIn(f'{missed}.patch.md', out)
+        self.assertNotIn('prepare_release.py', out)
+        self.repo.write(folder + missed + '.patch.md', '## Highlights\n- Show prior models.\n')
+        self.repo.commit('docs: recover the missed change')
+        rc, out = run(self.repo)
+        self.assertIn('2 queued notes', out)
+        self.assertNotIn(f'{missed}.patch.md', out)
+
     def test_a_test_named_file_outside_a_test_directory_still_ships(self):
         self.repo.write("plugins/alpha/src/contracts.test.ts", "it()\n")
         self.repo.commit("test(alpha): colocated test")

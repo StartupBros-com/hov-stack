@@ -9,7 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any, NoReturn
@@ -32,12 +32,15 @@ ISOLATED_GIT_ENV.update(
 )
 
 
-def git(root: Path, *args: str, data: bytes = b"") -> bytes:
+def git(root: Path, *args: str, data: bytes = b"", index: Path | None = None) -> bytes:
+    env = ISOLATED_GIT_ENV | {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
     return subprocess.run(
         ["git", *args],
         cwd=root,
         # Missing objects in a partial clone must not trigger a promisor fetch.
-        env=ISOLATED_GIT_ENV | {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+        env=env,
         input=data,
         stdout=subprocess.PIPE,
         check=True,
@@ -147,22 +150,24 @@ def manifests(plugin: Path) -> list[Path]:
     return paths
 
 
-def version_edits(plugin: Path, old: str, new: str) -> dict[Path, bytes]:
+def version_edits(
+    plugin: Path, old: str, new: str, read: Callable[[Path], bytes] = Path.read_bytes
+) -> dict[Path, bytes]:
     name = plugin.name
     edits = {plugin / "VERSION": (new + "\n").encode()}
     for path in manifests(plugin):
-        edits[path] = bump(path.read_bytes(), name, old, new)
+        edits[path] = bump(read(path), name, old, new)
     if name in NODE_PACKAGES:
         package = plugin / "package.json"
         try:
-            edits[package] = bump(package.read_bytes(), NODE_PACKAGES[name], old, new)
+            edits[package] = bump(read(package), NODE_PACKAGES[name], old, new)
         except ValueError as exc:
             raise ValueError(f"{package.name}: {exc}") from exc
     if name in ("memory-dream", "papercut"):
         project = plugin / "pyproject.toml"
         module = plugin / name.replace("-", "_") / "__init__.py"
-        edits[project] = bump_project(project.read_bytes(), name, old, new)
-        edits[module] = bump_module(module.read_bytes(), old, new)
+        edits[project] = bump_project(read(project), name, old, new)
+        edits[module] = bump_module(read(module), old, new)
     return edits
 
 
@@ -184,7 +189,11 @@ def listed(root: Path, ref: str, name: str) -> str | None:
 
 
 def highlight_block(
-    lines: list[str], label: str, *, allow_legacy_heading: bool = False
+    lines: list[str],
+    label: str,
+    *,
+    allow_legacy_heading: bool = False,
+    fragment: bool = False,
 ) -> tuple[list[str], int]:
     """Return the card's bullets and the insertion point after the last one."""
     headings = []
@@ -215,6 +224,10 @@ def highlight_block(
             # A comment may open after visible text, or reopen on the same line.
             for marker in re.findall(r"<!--|--!?>", line):
                 comment = marker == "<!--"
+    if fragment and (fence or comment):
+        raise ValueError(
+            f"unclosed fence or comment would hide the next note after {label}"
+        )
     if len(headings) != 1:
         raise ValueError(f"expected one ## Highlights section in {label}")
     bullets = []
@@ -238,7 +251,11 @@ def highlight_block(
 def notes_lines(path: Path) -> list[str]:
     if not path.is_file():
         raise ValueError(f"not a Markdown file: {path}")
-    text = path.read_bytes().decode("utf-8")
+    return markdown_lines(path, path.read_bytes())
+
+
+def markdown_lines(path: Path, data: bytes) -> list[str]:
+    text = data.decode("utf-8")
     if "\0" in text or "\r" in text.replace("\r\n", ""):
         raise ValueError(f"expected UTF-8 Markdown with LF or CRLF in {path.name}")
     *terminated, tail = text.split("\n")
