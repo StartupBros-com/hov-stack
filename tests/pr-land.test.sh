@@ -53,6 +53,8 @@ case "$*" in
     jq --arg h "$(head_now)" '.headRefOid = $h' "$FIX/pr.json" >"$FIX/pr.now.json"; serve "$FIX/pr.now.json" ;;
   "api --paginate repos/$R/pulls/$P/files?per_page=100") serve "$FIX/files.json" ;;
   "api --paginate repos/$R/pulls/$P/commits?per_page=100") serve "$FIX/commits.json" ;;
+  "api repos/$R/compare/"*"?per_page=1")
+    all="$*"; sha=${all##*...}; serve "$FIX/compare-${sha%%\?*}.json" ;;
   "api repos/$R/commits/$(head_now)") serve "$FIX/cutoff.json" ;;
   "api --paginate repos/$R/issues/$P/comments?per_page=100") serve "$FIX/issue.json" ;;
   "api --paginate repos/$R/pulls/$P/reviews?per_page=100") serve "$FIX/review.json" ;;
@@ -513,6 +515,15 @@ commit() {
     commit: {committer: {date: "2026-11-19T12:00:00Z"}}}' --args "$@"
 }
 pr_commits() { jq -s . >"$FIX/commits.json"; }
+# compare_at <sha> [hunk header] [extra added line] [binary blob]: GitHub's compare of the PR at
+# <sha> against the base tip: one text file (positions and context vary with the base) and one
+# binary file, which has no patch.
+compare_at() {
+  jq -n --arg hh "${2:-@@ -1,2 +1,3 @@}" --arg extra "${3:-}" --arg blob "${4:-b10b}" '{files: [
+    {filename: "scripts/x.sh", status: "modified", sha: "5e5e",
+     patch: ($hh + "\n a\n+b\n c" + (if $extra == "" then "" else "\n+" + $extra end))},
+    {filename: "docs/x.png", status: "modified", sha: $blob}]}' >"$FIX/compare-$1.json"
+}
 
 # Pro round due (.github/) and finished clean at this exact head: no commit list read.
 reset_case; echo '[{"filename":".github/workflows/ci.yml"}]' >"$FIX/files.json"
@@ -539,9 +550,41 @@ strict_behind() {
 }
 
 reviewed_case; { commit "$RV" "$BX"; commit "$H" "$RV" "$BT"; } | pr_commits
+compare_at "$RV"; compare_at "$H" '@@ -40,2 +44,3 @@'
 run 7 --repo "$R"
 landed 'clean round, only a base merge since'
 check 'base merge since: says so' has "$ERR" 'only merges from main since'
+check 'base merge since: both compares against the merged base commit' \
+  bash -c 'grep -q -F "compare/$1...$2?" "$3" && grep -q -F "compare/$1...$4?" "$3"' _ "$BT" "$RV" "$GH_LOG" "$H"
+
+# PLANTED NEGATIVE: an empty compare (both sides) is unknown, never "the same change".
+reviewed_case; { commit "$RV" "$BX"; commit "$H" "$RV" "$BT"; } | pr_commits
+echo '{}' >"$FIX/compare-$RV.json"; echo '{}' >"$FIX/compare-$H.json"
+refused 'clean round, compare shows no files' 1 'no usable retained review' 7 --repo "$R"
+check 'no files: named' has "$ERR" 'changing no files'
+# PLANTED NEGATIVE: a merge of an old base commit (behind the reviewed head's fork point) that
+# carries an edit: both compares run against that commit, and the edit still shows.
+reviewed_case; { commit "$RV" "$BT"; commit "$H" "$RV" "$BX"; } | pr_commits
+compare_at "$RV" '@@ -1,2 +1,3 @@' 'base-commits-between'; compare_at "$H" '@@ -1,2 +1,3 @@' 'base-commits-between'
+jq '.files[0].patch += "\n+unreviewed_line=1"' "$FIX/compare-$H.json" >"$FIX/c.json" && mv "$FIX/c.json" "$FIX/compare-$H.json"
+refused 'clean round, old base merged with an edit' 1 'no usable retained review' 7 --repo "$R"
+check 'old base merge: compared against that commit' grep -q -F "compare/$BX...$H?" "$GH_LOG"
+
+# PLANTED NEGATIVE: a merge from the base that carries an edit of its own (an evil merge, or a
+# conflict resolved in the PR's lines) changes what the PR adds.
+reviewed_case; { commit "$RV" "$BX"; commit "$H" "$RV" "$BT"; } | pr_commits
+compare_at "$RV"; compare_at "$H" '@@ -40,2 +44,4 @@' 'unreviewed_line=1'
+refused 'clean round, base merge with an edit of its own' 1 'no usable retained review' 7 --repo "$R"
+check 'edit inside a base merge: named' has "$ERR" 'differ from the ones reviewed'
+# PLANTED NEGATIVE: a binary file has no patch; its blob must be the reviewed one.
+reviewed_case; { commit "$RV" "$BX"; commit "$H" "$RV" "$BT"; } | pr_commits
+compare_at "$RV"; compare_at "$H" '' '' 'b10c'
+refused 'clean round, binary file changed in a base merge' 1 'no usable retained review' 7 --repo "$R"
+# PLANTED NEGATIVE: the compare lists at most 300 files, so a full list cannot vouch.
+reviewed_case; { commit "$RV" "$BX"; commit "$H" "$RV" "$BT"; } | pr_commits
+compare_at "$RV"; jq -n '{files: [range(300) | {filename: "f\(.)", status: "added", sha: "5e5e", patch: "@@ -0,0 +1 @@\n+x"}]}' >"$FIX/compare-$H.json"
+refused 'clean round, 300 files' 1 'no usable retained review' 7 --repo "$R"
+check '300 files: named' has "$ERR" '300 or more files'
 
 # PLANTED NEGATIVE (#1531): a commit pushed after the clean round is work the round never saw.
 reviewed_case; { commit "$RV" "$BX"; commit "$H" "$RV"; } | pr_commits
@@ -566,6 +609,12 @@ jq -n --arg rv "$RV" '[range(249) | tostring | ([range(40 - length)] | map("e") 
 refused 'clean round, 250 commits' 1 'no usable retained review' 7 --repo "$R"
 check '250 commits: named' has "$ERR" '250 or more commits'
 
+# GitHub's commit list can trail a branch update: re-read twice, then the strict path.
+reviewed_case; commit "$RV" "$BX" | pr_commits
+refused 'clean round, commit list never shows the head' 1 'no usable retained review' 7 --repo "$R"
+check 'head missing: re-read twice' test "$(grep -c -F 'pulls/7/commits' "$GH_LOG")" = 3
+check 'head missing: named' has "$ERR" 'does not show head'
+
 # A clean record without a head line (written before #1531), or with a malformed one, takes the
 # retained-decision path.
 reviewed_case; printf '1795000000\t0\t0\n' >"$FIX/rounds/StartupBros-com-hov-stack-7.last"
@@ -583,6 +632,7 @@ check 'headless record: retained decision read' grep -q -F -- --review-decision 
 # record still vouches for the new head, rechecked right before the merge.
 reviewed_case; clean_at "$H"; strict_behind
 { commit "$H" "$BX"; commit "$H2" "$H" "$BT"; } | pr_commits
+compare_at "$H"; compare_at "$H2"
 run 7 --repo "$R"
 landed "clean round, then pr-land's own branch update" "$H2"
 check 'branch update: commit list read once, for the new head' test "$(grep -c -F 'pulls/7/commits' "$GH_LOG")" = 1
@@ -604,6 +654,7 @@ check 'head pushed during CI: never merged the new head' test "$(merges_at "$H2"
 # GitHub says BEHIND only at the merge: the branch update is rechecked before the next attempt.
 reviewed_case; clean_at "$H"; touch "$FIX/behind"
 { commit "$H" "$BX"; commit "$H2" "$H" "$BT"; } | pr_commits
+compare_at "$H"; compare_at "$H2"
 run 7 --repo "$R"
 check "behind at merge after a clean round: exit 0 (got $RC; $OUT)" test "$RC" -eq 0
 check 'behind at merge after a clean round: lands the new head' test "$(merges_at "$H2")" = 1

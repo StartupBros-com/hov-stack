@@ -3190,6 +3190,8 @@ pg_review_deferred_findings() {
 # run's own input binding: never the PR's head at collection time, which a harvest reads hours
 # later. scripts/pr-land.sh binds a clean record to it. Line-1 readers are unaffected; with no
 # marker or no readable pull-request binding the line is left out and pr-land checks strictly.
+# Only full-pr and scoped-delta reviews get the line: connector and caller-patch runs never had
+# their diff bytes proven against the PR, so they carry no merge proof (#147, #161).
 pg_round_note_severity() {
   local key="$1" out="$2" spend_epoch="${3:-}" marker="${4:-}" dir p0 p1 counts head='' verdict res sp now win t rest stamp dur
   pg_round_key_ok "$key" || return 0
@@ -3200,7 +3202,8 @@ pg_round_note_severity() {
   IFS=$'\t' read -r p0 p1 <<<"$counts"
   if [ -n "$marker" ]; then
     head="$(pg_review_input_binding_read "$marker" 2>/dev/null \
-      | jq -r 'select(.target.kind == "pull-request") | .target.head_oid // empty' 2>/dev/null)" || head=''
+      | jq -r 'select(.target.kind == "pull-request" and (.evidence.mode | IN("full-pr", "scoped-delta")))
+        | .target.head_oid // empty' 2>/dev/null)" || head=''
     [[ "$head" =~ ^[0-9a-f]{40}$ ]] || head=''
   fi
   { { printf '%s\t%s\t%s\n' "$(date +%s)" "$p0" "$p1"; [ -z "$head" ] || printf 'head\t%s\n' "$head"; } > "$dir/$key.last.tmp" \
