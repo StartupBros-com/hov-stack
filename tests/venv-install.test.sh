@@ -86,6 +86,38 @@ mkdir -p "$TMP/home"
 wrap_pin=$(sed -n 's/^PINNED_VERSION = "\(.*\)"$/\1/p' "$REPO/bin/vastai_wrap.py")
 inst_pin=$(sed -n 's/^ *PINS=(vastai==\(.*\))$/\1/p' "$INSTALLER")
 [ -n "$wrap_pin" ] && [ "$wrap_pin" = "$inst_pin" ] && ok || bad "venv-install.sh pins vastai '$inst_pin' but bin/vastai_wrap.py pins '$wrap_pin'"
+# renovate.json's custom managers must read every pin here and the wrapper's, as Renovate does
+# (recursive regex strategy; verified against Renovate itself with --platform=local --dry-run=extract).
+extracted=$(python3 -I - "$REPO" <<'PY'
+import json, re, sys
+repo = sys.argv[1]
+cfg = json.load(open(repo + "/renovate.json"))
+installer = "plugins/hov-stack/skills/hov-setup/scripts/venv-install.sh"
+for mgr in cfg["customManagers"]:
+    for pattern in mgr["managerFilePatterns"]:
+        for path in (installer, "bin/vastai_wrap.py"):
+            if not re.search(pattern.strip("/"), path):
+                continue
+            chunks = [open(repo + "/" + path).read()]
+            strings = mgr["matchStrings"]
+            if mgr.get("matchStringsStrategy") == "recursive":
+                for rx in strings[:-1]:
+                    chunks = [m.group(0) for c in chunks for m in re.finditer(rx, c, re.M)]
+                strings = strings[-1:]
+            for rx in strings:
+                for c in chunks:
+                    for m in re.finditer(rx.replace("(?<", "(?P<"), c, re.M):
+                        g = m.groupdict()
+                        print(path.rsplit("/", 1)[-1], g.get("depName") or mgr.get("depNameTemplate"), g["currentValue"], mgr["datasourceTemplate"])
+PY
+)
+want_extracted='venv-install.sh google-api-python-client 2.201.0 pypi
+venv-install.sh google-auth 2.62.0 pypi
+venv-install.sh vastai 1.8.3 pypi
+vastai_wrap.py vastai 1.8.3 pypi'
+[ "$extracted" = "$want_extracted" ] && ok || bad "renovate.json's custom managers extract '$extracted'; expected '$want_extracted'"
+pin_count=$(grep -E '^ *PINS=\(' "$INSTALLER" | grep -o '==' | wc -l)
+[ "$pin_count" -eq 3 ] && ok || bad "venv-install.sh holds $pin_count pins; renovate.json's expected list above needs updating with it"
 has "$(cat "$REPO/bin/vastai_wrap.py")" "venv-install.sh vastai" && ok || bad "bin/vastai_wrap.py's recreate text should name venv-install.sh vastai"
 has "$(cat "$REPO/bin/gsc")" "venv-install.sh gsc" && ok || bad "bin/gsc's recreate text should name venv-install.sh gsc"
 has "$(cat "$REPO/bin/ga4")" "venv-install.sh gsc" && ok || bad "bin/ga4's header should name venv-install.sh gsc"

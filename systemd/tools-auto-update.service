@@ -23,6 +23,7 @@
 # console scripts are present, `uv pip check` passes, and the tool's own smoke command passes when
 # the overlay's tool-smoke lists one: no console script runs otherwise). uv-tool-update.sh does the
 # same for `uv tool` installs, with the overlay's uv-tool-update-skip.
+# venv-update.sh does it for the gsc and vastai venvs, everything except their pins.
 Description=Verified auto-update for upstream tool binaries
 
 OnFailure=harness-unit-failure-alert@%n.service
