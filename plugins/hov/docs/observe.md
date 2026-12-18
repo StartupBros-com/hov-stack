@@ -31,6 +31,28 @@ hov observe run -- claude -p 'Reply with OK'
 
 The child uses its own model configuration and normal billing. The raw native export can carry sensitive data even with content logging disabled. Send it only to this local receiver, not to a public endpoint or a persistent queue. Only `export` prints the filtered OTLP/HTTP JSON for another viewer. It sends nothing. Export a settled trace once; downstream systems may not deduplicate repeated spans.
 
+## Recover without a viewer
+
+The local SQLite store is the execution journal. The receiver acknowledges accepted spans after the batch commits. `run` and `verify` commit their own exits separately. Neither path waits for a remote viewer or a backup. A stopped viewer does not lose these records. A lost recorder disk does, unless you kept a separate copy.
+
+```sh
+# Run with the producer's HOV_STATE_DIR. Choose a new filename each time.
+hov observe snapshot /private/backups/pilot-01.jsonl
+# Keep the printed sha256 separately in a trusted place. Copy the file off the producer.
+# On the recovery host, start with a fresh private state directory.
+export HOV_STATE_DIR=/private/recovered-pilot
+hov observe replay /private/backups/pilot-01.jsonl --sha256 DIGEST_FROM_SNAPSHOT
+hov observe list
+hov observe failures
+hov observe explain TRACE_ID
+```
+
+`snapshot` takes one consistent cut, including incomplete traces, failed checks and late records already committed. It returns `traces`, `spans` and `sha256`. An empty journal is an error. Writes can restart the copy. If `snapshot` reports a busy journal, retry when writes slow down. The destination directory must already exist and support hard links and directory sync. A private file is synced before publication; an existing file is never replaced. Keep only copies with a successful receipt. Nothing schedules or uploads copies. Anything committed after the cut needs the next snapshot. Keep these files private and apply your own retention policy.
+
+Use only snapshots you trust: SHA-256 checks bytes against the receipt, not who wrote them. Unlike the HTTP receiver, `replay` can restore local verdicts. It checks the digest and schema, adds missing rows in one transaction and reports `inserted`. Identical spans are no-ops. A malformed row, conflicting ID or full destination rolls back the batch. Replay into an offline directory, not an active listener: a long restore can hold the writer lock. SQLite can use more pages for identical rows in a different order. Only offline replay allows up to 128 MiB for this reason. A restored journal above 64 MiB remains readable but cannot record new spans. Use a fresh directory for new recordings. Check `orphans` and `unlinked_calls` before treating a trace as complete. Replaying the same file cannot fill a gap already present at capture.
+
+The version 1 checkpoint is JSON Lines: a `hov.journal` version and `spans` count, then rows ordered by trace ID and span ID. Each row is `[trace_id, span_id, parent_id_or_null, name, start_ns, end_ns, fields]`. Keep nanoseconds as exact integers. `export` is still the per-trace viewer format; a viewer export or a provider accounting record is not a recovery copy.
+
 ## Reading schema 1
 
 IDs, not clocks, link `hov.run` → `claude_code.interaction` → `claude_code.llm_request` → `hov.router.request` → `hov.router.attempt`. Client retries may produce multiple requests under one call. A gateway retry gets a fresh attempt under the same request. `headers` is not stream completion. A request can end with `error` even after HTTP 200. `request_errors` counts failed requests, whereas `stream_errors` requires explicit `hov.stream` evidence. `failures` includes failed attempts even if a retry worked, cancellations, model failure flags, failed process exits and failed checks. Look at `execution` and `verification` separately.

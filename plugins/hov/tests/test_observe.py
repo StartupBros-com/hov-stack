@@ -121,6 +121,187 @@ class ObserveCase(HovFixture):
         self.assertNotIn('sys.exit', json.dumps(self.explain(tid)))
         self.assertIn(tid, self.hov('observe', 'failures').stdout)
 
+    def test_snapshot_recovers_all_acknowledged_spans_and_local_verdicts(self):
+        import hashlib
+
+        run = self.hov('observe', 'run', '--', sys.executable, '-c', 'import os; print(os.environ["TRACEPARENT"])')
+        _, tid, parent, _ = run.stdout.strip().split('-')
+        turn = span('claude_code.interaction', '1', trace=tid, prompt=SECRET)
+        turn['parentSpanId'] = parent
+        self.post(batch(turn, span('claude_code.llm_request', '2', '1', tid, success=True),
+                        span('hov.router.request', '3', '2', tid, **{'hov.schema': 1, 'hov.terminal': 'completed'}),
+                        span('hov.router.attempt', '4', '3', tid, **{'hov.schema': 1, 'hov.provider': 'codex'}),
+                        span('claude_code.tool', '1', '2', trace=TRACE)))
+        self.assertEqual(self.hov('observe', 'verify', tid, '--', sys.executable, '-c',
+                                 'raise SystemExit(1)', check=False).returncode, 1)
+        # OTLP cannot create a local verdict, even when it knows a real trace ID.
+        rejected = self.post(batch(span('hov.verify', '5', trace=tid, exit=0)))
+        self.assertEqual(int(rejected['partialSuccess']['rejectedSpans']), 1)
+        path = self.state.parent / 'copy'
+        receipt = json.loads(self.hov('observe', 'snapshot', str(path)).stdout)
+        self.assertEqual((receipt['traces'], receipt['spans']), (2, 7))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(SECRET.encode(), path.read_bytes())
+        self.assertEqual(receipt['sha256'], hashlib.sha256(path.read_bytes()).hexdigest())
+        expected = {t: self.explain(t) for t in (tid, TRACE)}
+        self.post(batch(span('claude_code.interaction', '2')))
+        self.assertNotEqual(self.hov('observe', 'snapshot', str(path), check=False).returncode, 0)
+        dest = {'HOV_STATE_DIR': str(self.state.parent / 'independent')}
+        for inserted in (7, 0):
+            replay = self.hov('observe', 'replay', str(path), '--sha256', receipt['sha256'], env_extra=dest)
+            self.assertEqual(json.loads(replay.stdout)['inserted'], inserted)
+            for t, view in expected.items():
+                self.assertEqual(json.loads(self.hov('observe', 'explain', t, env_extra=dest).stdout), view)
+        failures = json.loads(self.hov('observe', 'failures', env_extra=dest).stdout)
+        self.assertEqual([(f['execution'], f['verification']) for f in failures], [('completed', 'failed')])
+        late = self.state.parent / 'later'
+        sha = json.loads(self.hov('observe', 'snapshot', str(late)).stdout)['sha256']
+        self.assertEqual(json.loads(self.hov('observe', 'replay', str(late), '--sha256', sha,
+                                            env_extra=dest).stdout)['inserted'], 1)
+        self.assertEqual(json.loads(self.hov('observe', 'explain', TRACE, env_extra=dest).stdout)['orphans'], 0)
+
+    def test_replay_allows_for_sqlite_repacking_but_recording_stays_capped(self):
+        import random
+        import runpy
+        import sqlite3
+        from contextlib import closing
+
+        observe = runpy.run_path(str(HOV.with_name('observe.py')))
+        rng = random.Random(0)
+        keys = sorted(observe['NUMERIC'])
+        rows = [(TRACE, f'{i:016x}', None, 'claude_code.tool', 1, 2,
+                 json.dumps({k: 2**63-1 for k in rng.sample(keys, rng.randrange(9))}, sort_keys=True))
+                for i in range(1, 3001)]
+        path = self.state.parent / 'near-full'
+        with closing(observe['open_store'](lambda: self.state)) as db:
+            observe['record'](db, rows[::2] + rows[1::2])
+            page_size = db.execute('PRAGMA page_size').fetchone()[0]
+            size = page_size * db.execute('PRAGMA page_count').fetchone()[0]
+            receipt = observe['snapshot'](db, path)
+        # The recorder is full. In key order the same spans can occupy more pages.
+        observe['open_store'].__globals__['MAX_BYTES'] = size
+        dest = self.state.parent / 'restore'
+        dest.mkdir()
+        with closing(observe['open_store'](lambda: dest, restore=True)) as db:
+            for added in (len(rows), 0):
+                self.assertEqual(observe['replay'](db, path, receipt['sha256'])['inserted'], added)
+            self.assertEqual(db.execute('SELECT * FROM spans ORDER BY trace,id').fetchall(), rows)
+        with closing(observe['open_store'](lambda: dest)) as db:
+            self.assertEqual(observe['snapshot'](db, self.state.parent / 'again'), receipt)
+            with self.assertRaises(sqlite3.OperationalError):
+                observe['record'](db, [(TRACE, f'{i:016x}', *rows[0][2:]) for i in range(4000, 5000)])
+            self.assertEqual(db.execute('SELECT count(*) FROM spans').fetchone()[0], len(rows))
+
+    def test_snapshot_yields_to_concurrent_writes(self):
+        import runpy
+        import sqlite3
+        from contextlib import closing
+
+        observe = runpy.run_path(str(HOV.with_name('observe.py')))
+        path = self.state.parent / 'during-write'
+        with closing(observe['open_store'](lambda: self.state)) as writer:
+            rows, _ = observe['normalize'](batch(span('claude_code.tool', 'a')))
+            observe['record'](writer, ((TRACE, f'{i:016x}', *rows[0][2:]) for i in range(1, 5001)))
+            late = (TRACE, 'f'*16, None, 'hov.verify', 3, 4, '{"exit": 7}')
+
+            class Reader(sqlite3.Connection):
+                def backup(self, target, *, progress, **kwargs):
+                    def after_step(status, remaining, total):
+                        if remaining and writer.total_changes == 5000:
+                            observe['record'](writer, [late])
+                        progress(status, remaining, total)
+                    super().backup(target, progress=after_step, **kwargs)
+
+            with closing(sqlite3.connect(self.state / 'observe-v1.db', factory=Reader)) as reader:
+                receipt = observe['snapshot'](reader, path)
+            self.assertEqual(receipt['spans'], 5001)
+            self.assertEqual(receipt, observe['snapshot'](writer, self.state.parent / 'settled'))
+
+    def test_snapshot_stops_retrying_when_a_writer_holds_the_store(self):
+        import sqlite3
+        from contextlib import closing
+
+        self.post(batch(span('claude_code.interaction', '1')))
+        path = self.state.parent / 'busy'
+        # Open the reader first: a lock during open_store won't exercise backup retries.
+        reader = '''
+import pathlib, runpy, sys
+observe = runpy.run_path(sys.argv[1])
+db = observe['open_store'](lambda: pathlib.Path(sys.argv[2]))
+print('ready', flush=True)
+sys.stdin.readline()
+try:
+    observe['snapshot'](db, pathlib.Path(sys.argv[3]))
+except ValueError as exc:
+    print(exc)
+'''
+        proc = subprocess.Popen([sys.executable, '-I', '-c', reader, str(HOV.with_name('observe.py')),
+                                 str(self.state), str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                env=self.env, text=True)
+        try:
+            self.assertTrue(select.select([proc.stdout], [], [], 6)[0])
+            self.assertEqual(proc.stdout.readline(), 'ready\n')
+            with closing(sqlite3.connect(self.state / 'observe-v1.db')) as writer:
+                writer.execute('BEGIN EXCLUSIVE')
+                output, _ = proc.communicate('\n', timeout=7)
+                self.assertEqual(proc.returncode, 0)
+                self.assertIn('journal busy', output)
+                self.assertFalse(path.exists())
+        finally:
+            proc.kill()
+            proc.communicate(timeout=4)
+        self.assertEqual(json.loads(self.hov('observe', 'snapshot', str(path)).stdout)['spans'], 1)
+
+    def test_acknowledged_batch_survives_receiver_crash(self):
+        self.post(batch(span('claude_code.interaction', '1'), span('claude_code.tool', '2', '1')))
+        self.server.kill()
+        self.server.wait(timeout=4)
+        path = self.state.parent / 'after-crash'
+        receipt = json.loads(self.hov('observe', 'snapshot', str(path)).stdout)
+        dest = {'HOV_STATE_DIR': str(self.state.parent / 'empty')}
+        self.hov('observe', 'replay', str(path), '--sha256', receipt['sha256'], env_extra=dest)
+        restored = json.loads(self.hov('observe', 'explain', TRACE, env_extra=dest).stdout)
+        self.assertEqual([(s['id'], s['parent']) for s in restored['spans']],
+                         [('1' * 16, None), ('2' * 16, '1' * 16)])
+        self.assertEqual(restored['verification'], 'unknown')
+
+    def test_replay_rejects_damage_unsafe_fields_and_conflicts_atomically(self):
+        import hashlib
+
+        self.post(batch(span('claude_code.tool', '1'), span('claude_code.tool', '2', success=True)))
+        path = self.state.parent / 'copy'
+        digest = json.loads(self.hov('observe', 'snapshot', str(path)).stdout)['sha256']
+        original = path.read_bytes()
+        dest = {'HOV_STATE_DIR': str(self.state.parent / 'recovered')}
+        def reject(content, sha=None):
+            bad = self.state.parent / 'invalid'
+            bad.write_bytes(content)
+            err = self.hov('observe', 'replay', str(bad), '--sha256', sha or hashlib.sha256(content).hexdigest(),
+                           env_extra=dest, check=False)
+            self.assertNotEqual(err.returncode, 0)
+            self.assertNotIn(SECRET, err.stderr)
+            self.assertNotIn('Traceback', err.stderr)
+            self.assertEqual(json.loads(self.hov('observe', 'list', env_extra=dest).stdout), [])
+        reject(original, '0' * 64)
+        reject(original[:original.rfind(b'\n', 0, -1)+1], digest)
+        reject(original[:-4])
+        reject(original.replace(b'"success"', b'"' + SECRET.encode() + b'"'))
+        reject(original.replace(b'true', b'1'))
+        reject(original + original)
+        self.post(batch(span('claude_code.tool', '3')))
+        other = self.state.parent / 'other'
+        second = self.hov('observe', 'snapshot', str(other))
+        self.assertEqual(json.loads(second.stdout)['spans'], 3)
+        # Put a different last row in the target and ensure earlier inserts roll back.
+        import sqlite3
+        with sqlite3.connect(self.state.parent / 'recovered/observe-v1.db') as db:
+            db.execute('INSERT INTO spans VALUES(?,?,?,?,?,?,?)', (TRACE, '2'*16, None, 'claude_code.tool', 1, 2, '{}'))
+        err = self.hov('observe', 'replay', str(path), '--sha256', digest, env_extra=dest, check=False)
+        self.assertNotEqual(err.returncode, 0)
+        self.assertIn('conflict', err.stderr.lower())
+        kept = json.loads(self.hov('observe', 'explain', TRACE, env_extra=dest).stdout)['spans']
+        self.assertEqual([(r['id'], r['start_ns']) for r in kept], [('2'*16, 1)])
+
     def test_overlapping_traces_export_and_failed_attempts(self):
         from concurrent.futures import ThreadPoolExecutor
 
