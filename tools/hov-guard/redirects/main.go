@@ -118,16 +118,19 @@ func fileOutput(r *syntax.Redirect) (output, bool) {
 }
 
 func analyze(cmd string) report {
-	return inspect(cmd, syntax.LangBash, true)
+	return inspect(cmd, syntax.LangBash, true, nil)
 }
 
-func inspect(cmd string, lang syntax.LangVariant, descend bool) report {
+func inspect(cmd string, lang syntax.LangVariant, descend bool, signals *assessment) report {
 	if strings.IndexByte(cmd, 0) >= 0 {
 		return report{Shape: "unknown"}
 	}
 	file, err := syntax.NewParser(syntax.Variant(lang)).Parse(strings.NewReader(cmd), "")
 	if err != nil {
 		return report{Shape: "unknown"}
+	}
+	if signals != nil && len(file.Stmts) == 0 {
+		signals.review("empty")
 	}
 	r := report{Shape: "other", Outputs: []output{}}
 	hints := make(map[*syntax.Redirect]string)
@@ -136,8 +139,12 @@ func inspect(cmd string, lang syntax.LangVariant, descend bool) report {
 		switch x := node.(type) {
 		case *syntax.Stmt:
 			n++
-			if shell, ok := directShell(x, descend); ok {
+			shell, isShell := directShell(x, descend, signals)
+			if isShell {
 				r.Shells = append(r.Shells, shell)
+			}
+			if signals != nil {
+				signals.statement(x, isShell, shell.Body)
 			}
 		case *syntax.ForClause:
 			noteLoop(x, hints)
@@ -163,6 +170,10 @@ func inspect(cmd string, lang syntax.LangVariant, descend bool) report {
 }
 
 func run(in io.Reader, out io.Writer) error {
+	return stream(in, out, false)
+}
+
+func stream(in io.Reader, out io.Writer, assessmentMode bool) error {
 	scan := bufio.NewScanner(in)
 	scan.Buffer(nil, 1<<20)
 	enc := json.NewEncoder(out)
@@ -172,7 +183,11 @@ func run(in io.Reader, out io.Writer) error {
 		if !utf8.Valid(line) || json.Unmarshal(line, &cmd) != nil || cmd == nil {
 			return fmt.Errorf("expected one JSON string per line")
 		}
-		if err := enc.Encode(analyze(*cmd)); err != nil {
+		if assessmentMode {
+			if err := enc.Encode(assess(*cmd)); err != nil {
+				return err
+			}
+		} else if err := enc.Encode(analyze(*cmd)); err != nil {
 			return err
 		}
 	}
@@ -180,7 +195,17 @@ func run(in io.Reader, out io.Writer) error {
 }
 
 func main() {
-	if err := run(os.Stdin, os.Stdout); err != nil {
+	var err error
+	switch {
+	case len(os.Args) == 1:
+		err = run(os.Stdin, os.Stdout)
+	case len(os.Args) == 2 && os.Args[1] == "--assess":
+		err = stream(os.Stdin, os.Stdout, true)
+	default:
+		fmt.Fprintln(os.Stderr, "usage: redirects [--assess]")
+		os.Exit(2)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "invalid input or I/O failure; discard this batch")
 		os.Exit(1)
 	}

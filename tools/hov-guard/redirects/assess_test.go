@@ -1,0 +1,191 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestAssessment(t *testing.T) {
+	for _, tc := range []struct{ src, level, reason string }{
+		{`git status --short && git diff --stat`, "routine", ""},
+		{`printf '%s\n' 'git reset --hard' | wc -l`, "routine", ""},
+		{`rg -F 'terraform destroy' docs`, "routine", ""},
+		{`cat README 2>/dev/null | head -n 2`, "routine", ""},
+		{`git clean -ndx`, "routine", ""},
+		{`git clean -f -e --dry-run`, "loss", "git_discard"},
+		{`git clean --exclude -f --dry-run`, "routine", ""},
+		{`git tag -mdraft sample`, "review", "git"},
+		{`git tag -m -d sample`, "review", "git"},
+		{`git push origin :`, "review", "git"},
+		{`git push origin :draft`, "loss", "git_history"},
+		{`tee -- -sample`, "loss", "overwrite"},
+		{`find . -newer -delete`, "routine", ""},
+		{`find . -newer ./test -delete`, "loss", "removal"},
+		{`":" > sample`, "loss", "overwrite"},
+		{`: note > sample`, "loss", "overwrite"},
+		{`printf %n marker`, "review", "unmodeled"},
+		{`printf -- %n marker`, "review", "unmodeled"},
+		{`printf %s '%n'`, "routine", ""},
+		{`cp -f --no-clobber from to`, "review", "output"},
+		{`bash -ec pwd`, "review", "shell"},
+		{`env bash -c pwd`, "review", "wrapper"},
+		{`printf x > /tmp/../etc/sample`, "review", "output"},
+		{`git tag -d example`, "loss", "git_discard"},
+		{`git tag -l example`, "review", "git"},
+		{`git restore --staged -- file`, "review", "git"},
+		{`git restore -SW -- file`, "loss", "git_discard"},
+		{`git push --dry-run --force origin demo`, "review", "git"},
+		{`git --git-dir=demo reset --hard`, "loss", "git_discard"},
+		{`git push origin -- +demo`, "loss", "git_history"},
+		{`git diff -S -- --output=example`, "review", "git"},
+		{`find demo -name '*.go' -type f -print | sort | uniq -c`, "routine", ""},
+		{`find demo -name '-delete' -print`, "routine", ""},
+		{`find demo -fprint listing`, "review", "unmodeled"},
+		{`file -- demo; diff -u before after; wc -l < demo`, "routine", ""},
+		{`wc -l < "$path"`, "review", "input"},
+		{`sort -o sorted names`, "review", "unmodeled"},
+		{`uniq -c names counts`, "review", "unmodeled"},
+		{`file -C -m sample`, "review", "unmodeled"},
+		{`diff --paginate before after`, "review", "unmodeled"},
+		{`rg -e -- --pre=filter file`, "review", "unmodeled"},
+		{`bash '-c' 'git reset --hard'`, "loss", "git_discard"},
+		{`bash -c pwd "$arg"`, "review", "expansion"},
+		{`bash -c 'printf bad >'`, "review", "shell"},
+		{`cp -f from to`, "loss", "overwrite"},
+		{`mv -fT from to`, "loss", "overwrite"},
+		{`cp -- -f copy`, "review", "output"},
+		{`dd if=demo of=copy`, "loss", "overwrite"},
+		{`dd if=demo of=/dev/null`, "review", "output"},
+		{`printf hi | tee demo`, "loss", "overwrite"},
+		{`tee -a demo`, "review", "output"},
+		{`tee "$out"`, "review", "dynamic_output"},
+		{`: > sample`, "loss", "overwrite"},
+		{`> sample`, "loss", "overwrite"},
+		{`: > "$path"`, "review", "dynamic_output"},
+		{`sudo -n rm -rf -- ./scratch`, "loss", "removal"},
+		{`rm --help`, "routine", ""},
+		{`terraform apply -destroy=true`, "loss", "infrastructure"},
+		{`terraform apply -destroy=false`, "review", "infrastructure"},
+		{`git diff -- README --output=example`, "routine", ""},
+		{`git diff --output=report`, "review", "git"},
+		{`git -c example=value status`, "review", "git"},
+		{`rg --pre filter text`, "review", "unmodeled"},
+		{`./cat file`, "review", "unmodeled"},
+		{`cat "$path"`, "review", "expansion"},
+		{`mktemp -d`, "review", "unmodeled"},
+		{`printf x > /tmp/example`, "review", "output"},
+		{`printf x >> "$path"`, "review", "dynamic_output"},
+		{`echo ok | bash`, "review", "shell"},
+		{`python3 -`, "review", "interpreter"},
+		{`bash -c 'sh -c "date"'`, "review", "shell"},
+		{`"$command" argument`, "review", "dispatch"},
+		{`printf bad >`, "review", "parse"},
+		{"pwd\x00", "review", "parse"},
+		{"# only a comment", "review", "empty"},
+		{`git -C sample reset --hard HEAD`, "loss", "git_discard"},
+		{`git clean -fdx`, "loss", "git_discard"},
+		{`git push --force origin example`, "loss", "git_history"},
+		{`git stash clear`, "loss", "git_discard"},
+		{`terraform -chdir=example destroy`, "loss", "infrastructure"},
+		{`tofu apply -destroy`, "loss", "infrastructure"},
+		{`terraform plan -destroy`, "review", "infrastructure"},
+		{`terraform apply saved.plan`, "review", "infrastructure"},
+		{`hcloud server delete example`, "loss", "infrastructure"},
+		{`hcloud --context example server delete demo`, "loss", "infrastructure"},
+		{`kubectl --context=sample -n demo delete pod example`, "loss", "infrastructure"},
+		{`kubectl --context delete describe pod sample`, "review", "infrastructure"},
+		{`kubectl delete pod sample --dry-run=client`, "review", "infrastructure"},
+		{`kubectl delete pod sample --dry-run=none`, "loss", "infrastructure"},
+		{`docker --context sample volume remove demo`, "loss", "infrastructure"},
+		{`docker volume inspect rm`, "review", "infrastructure"},
+		{`helm --kube-context example uninstall demo`, "loss", "infrastructure"},
+		{`helm status uninstall`, "review", "infrastructure"},
+		{`aws --profile example s3 rb s3://sample`, "loss", "infrastructure"},
+		{`aws s3 rm s3://example --dryrun`, "review", "infrastructure"},
+		{`rsync -a --delete source/ dest/`, "loss", "removal"},
+		{`rsync -an --delete source/ dest/`, "review", "output"},
+		{`rsync -a -- --delete dest/`, "review", "output"},
+		{`echo x > /etc/example.conf`, "loss", "protected_write"},
+		{`sudo /bin/rm -rf -- "$target"`, "loss", "removal"},
+		{`find example -type f -delete`, "loss", "removal"},
+		{`bash -c 'rm -r example'`, "loss", "removal"},
+		{`echo "$(git reset --hard)"`, "loss", "git_discard"},
+		{`cat <(terraform destroy)`, "loss", "infrastructure"},
+		{"cat <<'END'\nrm -r sample\nEND", "routine", ""},
+		{"bash <<'END'\nrm -r sample\nEND", "loss", "removal"},
+		{"cat <<END\n$(git reset --hard)\nEND", "loss", "git_discard"},
+	} {
+		got := assess(tc.src)
+		if got.Assessment != tc.level || tc.reason != "" && !slices.Contains(got.Loss, tc.reason) && !slices.Contains(got.Review, tc.reason) {
+			t.Errorf("%q: got %+v, want %s %s", tc.src, got, tc.level, tc.reason)
+		}
+	}
+}
+
+func TestAllSignalsSurvive(t *testing.T) {
+	got := assess(`unknown_tool; git reset --hard; rm sample; git reset --hard; cat > "$target"`)
+	if got.Assessment != "loss" || !slices.Equal(got.Loss, []string{"git_discard", "removal"}) || !slices.Equal(got.Review, []string{"dynamic_output", "unmodeled"}) {
+		t.Fatal(got)
+	}
+}
+
+func TestAssessmentWire(t *testing.T) {
+	var input, out bytes.Buffer
+	for _, src := range []string{`echo git reset --hard`, `python3 check.py`, `sh -c "git reset --hard"`, `git reset --hard; cat "$var"`, strings.Repeat("a", (256<<10)+1)} {
+		if err := json.NewEncoder(&input).Encode(src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stream(&input, &out, true); err != nil {
+		t.Fatal(err)
+	}
+	want := `{"assessment":"routine"}
+{"assessment":"review","review":["interpreter"]}
+{"assessment":"loss","loss":["git_discard"]}
+{"assessment":"loss","loss":["git_discard"],"review":["expansion"]}
+{"assessment":"review","review":["size"]}
+`
+	if out.String() != want {
+		t.Fatal(out.String())
+	}
+	if got := analyze(`bash '-c' 'echo ok > output'`); len(got.Shells) != 1 || got.Shells[0].Body != nil {
+		t.Fatal("quoted option changed legacy output", got)
+	}
+}
+
+func TestAssessmentStreamIsInert(t *testing.T) {
+	dir := t.TempDir()
+	marker, existing := filepath.Join(dir, "private-marker"), filepath.Join(dir, "private-existing")
+	if err := os.WriteFile(existing, []byte("untouched"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var input, out bytes.Buffer
+	for _, src := range []string{`printf hello > ` + marker, `bash -c 'touch ` + marker + `'`, `rm ` + existing, `echo 'private`, `pwd`} {
+		if err := json.NewEncoder(&input).Encode(src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stream(&input, &out, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("marker created or inaccessible", err)
+	}
+	if data, err := os.ReadFile(existing); err != nil || string(data) != "untouched" {
+		t.Fatal("existing file changed or removed", err)
+	}
+	if strings.Contains(out.String(), "private") || strings.Count(out.String(), "\n") != 5 {
+		t.Fatal(out.String())
+	}
+	for _, bad := range []string{`null`, `{"command":"pwd"}`, `"unfinished`, "\xff", strings.Repeat("a", 1<<20)} {
+		out.Reset()
+		if err := stream(strings.NewReader(bad), &out, true); err == nil || out.Len() != 0 {
+			t.Fatal("accepted invalid batch")
+		}
+	}
+}
