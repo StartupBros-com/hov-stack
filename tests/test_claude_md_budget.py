@@ -276,8 +276,11 @@ PRO_GATE_KEEPS = (
     "worktrees that may hold uncommitted work; not caches or build output",
     # #1545: a clean review counts only for the commits it read (pr-land checks that since
     # #1540); in a sample of 18 reviewed, review-due merges, 7 were made by hand around pr-land.
-    "land a PR that owes one with `~/.claude/scripts/pr-land.sh` from its worktree, never a bare `gh pr merge`",
-    "Pass `--pro` when the reason is billing, auth, money or data",
+    "land a PR that owes one with `~/.claude/scripts/pr-land.sh --pro` from its worktree, never a bare `gh pr merge`",
+    "always pass `--pro`, since it detects only `.github/` and migrations paths",
+    "with `--pro-fixed`, fixes pushed after a review that found some",
+    # A replay of recent merges: one --pro-fixed landing carried new CI work beyond its fix.
+    "it counts every commit after the review as a fix, so use it only when nothing else was pushed",
     "A Pro stop (governor, delivery failure, loop cap) is reported, never re-queried",
     "never report that merge as a Pro pass",
     "`PRO_GATE_ROUNDS_CONTINUE=1` and `PRO_GATE_FORCE_ROUND=1` are operator-only",
