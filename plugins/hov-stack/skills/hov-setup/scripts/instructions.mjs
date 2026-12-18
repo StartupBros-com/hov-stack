@@ -13,10 +13,16 @@
   is a symlink (its rules files are read for the lines instead), over a symlink, or over a
   file without this file's header. A failed detection changes nothing.
 
-  Usage: node instructions.mjs [--config-dir DIR] [--check] [--json]
+  Usage: node instructions.mjs [--config-dir DIR] [--check] [--sync] [--json]
   Config dir: $CLAUDE_CONFIG_DIR, else ~/.claude. --check never writes.
+  --sync is `./setup --sync`'s refresh, which runs after a merge and at session start in
+  Claude Code's environment, whose PATH can be narrower than the terminal's that last wrote
+  the file: a tool or data command this PATH does not reach keeps the line the file already
+  has for it, and never gains one. It never removes the file: with nothing to write it
+  prints "kept:" and a plain run (./setup, /hov-setup) removes it.
+  HOV_SETUP_CLAUDE_TIMEOUT_MS bounds each claude call.
   Prints "<state>: <reason>", or with --json {code, state, path, reason, tools, leftOut}.
-  Exit: 0 ok; 3 missing or stale (in --check, or lines a symlinked rules/ lacks);
+  Exit: 0 ok or kept; 3 missing or stale (in --check, or lines a symlinked rules/ lacks);
   1 blocked; 2 bad usage.
 */
 import {
@@ -115,8 +121,13 @@ function realOrNull(p) {
 
 // The data-commands block, or null when no command is listed; what is left out is pushed
 // onto leftOut as one entry per reason. A command the config dir's bin/ lacks is silent:
-// that is a plugin-only install, not a missing link.
-function dataBlock(cfg, search, leftOut) {
+// that is a plugin-only install, not a missing link. keepLines (--sync: the file's lines)
+// keeps a command this PATH does not reach when the file's data line already lists it.
+function dataBlock(cfg, search, leftOut, keepLines = null) {
+  const template = readFileSync(join(SOURCES, `${DATA}.md`), "utf8").trim();
+  const lead = template.slice(0, template.indexOf("{commands}"));
+  const old = (keepLines && [...keepLines].find((l) => l.startsWith(lead))) || "";
+  const listedBefore = (name) => old.slice(lead.length).includes(`\`${name}\``);
   const listed = [],
     absent = [],
     notOurs = [],
@@ -127,12 +138,15 @@ function dataBlock(cfg, search, leftOut) {
     if (!ours) continue;
     held++;
     const found = findBin(name, search);
-    if (!found.path) absent.push(name);
-    else if (realOrNull(found.path) !== ours) notOurs.push(name);
-    else if (!found.onPath) {
+    const line = note ? `\`${name}\` (${note})` : `\`${name}\``;
+    if (!found.path) {
+      if (listedBefore(name)) listed.push(line);
+      else absent.push(name);
+    } else if (realOrNull(found.path) !== ours) notOurs.push(name);
+    else if (!found.onPath && !listedBefore(name)) {
       const dir = dirname(found.path);
       offPath.set(dir, [...(offPath.get(dir) || []), name]);
-    } else listed.push(note ? `\`${name}\` (${note})` : `\`${name}\``);
+    } else listed.push(line);
   }
   // A reason every held command shares names none of them: ./setup links all or none.
   const who = (names) => (names.length === held ? "" : `${names.join(", ")}: `);
@@ -145,7 +159,6 @@ function dataBlock(cfg, search, leftOut) {
       why: `${who(notOurs)}what PATH runs first is not hov-stack's`,
     });
   if (!listed.length) return null;
-  const template = readFileSync(join(SOURCES, `${DATA}.md`), "utf8").trim();
   return { name: DATA, text: template.replace("{commands}", listed.join(", ")) };
 }
 
@@ -182,12 +195,26 @@ function prLandBlock(cfg) {
 }
 
 // The blocks this config dir should get, and the installed offers left out, with why.
-function wanted(report, cfg) {
+// keep (--sync: the file's current text) is for Claude Code's PATH, which can be narrower
+// than the terminal's that last wrote the file: a tool this PATH does not reach (found off it,
+// or nowhere here, as in ~/.cargo/bin) keeps the lines the file already has for it, line for
+// line, and never gains one, so ./setup and --sync agree. Plugins are read from claude, not
+// PATH, so a removed plugin's line still goes.
+function wanted(report, cfg, keep = null) {
   const blocks = [],
     leftOut = [],
     search = searchDirs();
+  const keepLines = keep === null ? null : new Set(keep.split(/\r?\n/).map((l) => l.trim()));
+  const inFile = (text) =>
+    keepLines !== null &&
+    text
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .every((l) => keepLines.has(l));
   for (const offer of report.plugins) {
-    if (offer.state !== "installed") continue;
+    const installed = offer.state === "installed";
+    if (!installed && !(keep !== null && offer.kind === "tool")) continue;
     let text;
     try {
       text = readFileSync(join(SOURCES, `${offer.name}.md`), "utf8").trim();
@@ -196,7 +223,11 @@ function wanted(report, cfg) {
       throw e;
     }
     if (!text) continue;
-    if (offer.onPath === false) {
+    if (!installed) {
+      if (inFile(text)) blocks.push({ name: offer.name, text });
+      continue;
+    }
+    if (offer.onPath === false && !inFile(text)) {
       leftOut.push({ name: offer.name, why: `${offer.path} is not on PATH` });
       continue;
     }
@@ -212,12 +243,12 @@ function wanted(report, cfg) {
     const ss = sessionSearchBlock(cfg, leftOut);
     if (ss) blocks.push(ss);
   }
-  const data = dataBlock(cfg, search, leftOut);
+  const data = dataBlock(cfg, search, leftOut, keepLines);
   if (data) blocks.push(data);
   return { blocks, leftOut };
 }
 
-function run(cfg, check) {
+function run(cfg, check, sync = false) {
   const path = join(cfg, "rules", "hov-stack-tools.md");
   let tools = [],
     leftOut = [];
@@ -227,7 +258,7 @@ function run(cfg, check) {
         ? `; left out: ${leftOut.map((l) => `${l.name} (${l.why})`).join(", ")}`
         : "";
     return {
-      code: state === "ok" ? 0 : state === "blocked" ? 1 : 3,
+      code: state === "ok" || state === "kept" ? 0 : state === "blocked" ? 1 : 3,
       state,
       path,
       reason: reason + note,
@@ -238,15 +269,16 @@ function run(cfg, check) {
   try {
     // Pass the same config dir to Claude and the detector's settings reads.
     process.env.CLAUDE_CONFIG_DIR = cfg;
-    const w = wanted(detect(), cfg);
+    const report = detect();
+    const w = wanted(report, cfg);
     leftOut = w.leftOut;
     tools = w.blocks.map((b) => b.name);
-    const mentions = tools.length
-      ? `mentions ${tools.join(", ")}`
-      : "no installed tool needs instruction lines";
-    const desired = w.blocks.length
-      ? HEADER + "\n" + w.blocks.map((b) => b.text).join("\n") + "\n"
-      : null;
+    const mentionOf = (names) =>
+      names.length ? `mentions ${names.join(", ")}` : "no installed tool needs instruction lines";
+    const textOf = (blocks) =>
+      blocks.length ? HEADER + "\n" + blocks.map((b) => b.text).join("\n") + "\n" : null;
+    let mentions = mentionOf(tools),
+      desired = textOf(w.blocks);
     const rules = dirname(path),
       parent = stat(rules);
     if (parent && parent.isSymbolicLink()) {
@@ -304,6 +336,19 @@ function run(cfg, check) {
         "blocked",
         `${FILE} was not written by ./setup, so it is left as it is: move it aside and run ./setup again`,
       );
+    // --sync keeps the lines of tools this PATH does not reach (wanted's keep); kept names those
+    // this PATH alone would drop.
+    let kept = [];
+    if (sync && !check) {
+      const wide = wanted(report, cfg, before ?? "");
+      kept = wide.blocks
+        .filter((b) => !w.blocks.some((n) => n.name === b.name && n.text === b.text))
+        .map((b) => b.name);
+      leftOut = wide.leftOut;
+      tools = wide.blocks.map((b) => b.name);
+      mentions = mentionOf(tools);
+      desired = textOf(wide.blocks);
+    }
     if (before === desired)
       return result("ok", desired ? `${FILE} is current; ${mentions}` : mentions);
     if (check)
@@ -314,6 +359,12 @@ function run(cfg, check) {
           : desired === null
             ? `${FILE} names tools that are no longer installed: run ./setup`
             : `${FILE} is out of date with the installed tools: run ./setup`,
+      );
+    // --sync never removes the file: a plain run does that, with a terminal's PATH.
+    if (sync && desired === null)
+      return result(
+        "kept",
+        `${FILE} is left as it is: no installed tool is found here, and only ./setup removes it`,
       );
     if (desired === null) unlinkSync(path);
     else {
@@ -335,7 +386,9 @@ function run(cfg, check) {
     }
     return result(
       "ok",
-      desired === null ? `${FILE} removed; ${mentions}` : `${FILE} updated; ${mentions}`,
+      desired === null
+        ? `${FILE} removed; ${mentions}`
+        : `${FILE} updated; ${mentions}${kept.length ? ` (kept for ${kept.join(", ")}: not on PATH here)` : ""}`,
     );
   } catch (e) {
     return result("blocked", String(e.message).replace(/\s*\n\s*/g, " "));
@@ -344,10 +397,12 @@ function run(cfg, check) {
 function main(argv) {
   let cfg = configDir(),
     check = false,
+    sync = false,
     json = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--check") check = true;
+    else if (a === "--sync") sync = true;
     else if (a === "--json") json = true;
     else if (
       a === "--config-dir" &&
@@ -357,12 +412,12 @@ function main(argv) {
       cfg = argv[++i];
     else {
       process.stderr.write(
-        `hov-setup: invalid argument ${a}\nusage: node instructions.mjs [--config-dir DIR] [--check] [--json]\n`,
+        `hov-setup: invalid argument ${a}\nusage: node instructions.mjs [--config-dir DIR] [--check] [--sync] [--json]\n`,
       );
       return 2;
     }
   }
-  const r = run(cfg, check);
+  const r = run(cfg, check, sync);
   process.stdout.write(
     (json ? JSON.stringify(r, null, 2) : `${r.state}: ${r.reason}`) + "\n",
   );

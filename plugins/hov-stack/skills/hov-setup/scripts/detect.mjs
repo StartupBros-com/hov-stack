@@ -74,8 +74,15 @@ const NOT_WSL = "WSL2 only; on macOS or native Windows, use the Claude in Chrome
 
 class ReadError extends Error {}
 
+// HOV_SETUP_CLAUDE_TIMEOUT_MS bounds each claude call (./setup --sync sets it, since it holds the
+// sync lock; there may be no `timeout` command on macOS). spawnSync stops claude itself at the
+// limit and reports ETIMEDOUT. Unset, a call waits as long as claude takes.
 function readClaudeJson(args) {
-  const r = spawnSync("claude", args, { encoding: "utf8" });
+  const limit = Number(process.env.HOV_SETUP_CLAUDE_TIMEOUT_MS);
+  const r = spawnSync("claude", args, {
+    encoding: "utf8",
+    ...(limit > 0 ? { timeout: limit, killSignal: "SIGKILL" } : {}),
+  });
   const cmd = `claude ${args.join(" ")}`;
   if (r.error) throw new ReadError(`could not run '${cmd}': ${r.error.message}`);
   if (r.status !== 0) {
