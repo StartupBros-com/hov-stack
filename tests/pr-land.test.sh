@@ -135,10 +135,13 @@ printf '%s\n' "$*" >>"$GIT_LOG"
 case "$*" in
   "rev-parse --abbrev-ref HEAD") echo "${STUB_GIT_BRANCH:-main}" ;;
   "remote get-url origin") echo "https://github.com/$R.git" ;;
-  "rev-parse HEAD") echo "${STUB_GIT_TIP:-$H}" ;;
+  # The local tip moves only when a fast-forward runs (STUB_GIT_FF_STUCK: it exits 0 and stays).
+  "rev-parse HEAD") if [ -f "$FIX/git-tip" ]; then cat "$FIX/git-tip"; else echo "${STUB_GIT_TIP:-$H}"; fi ;;
   "rev-parse --show-toplevel") echo "$FIX/checkout" ;;
-  "fetch -q origin refs/pull/7/head") exit 0 ;;
-  "merge -q --ff-only --no-autostash FETCH_HEAD") exit "${STUB_GIT_FF_RC:-0}" ;;
+  "fetch -q origin refs/pull/7/head") exit "${STUB_GIT_FETCH_RC:-0}" ;;
+  "merge -q --ff-only --no-autostash "[0-9a-f]*)
+    [ "${STUB_GIT_FF_RC:-0}" = 0 ] || exit "$STUB_GIT_FF_RC"
+    all="$*"; [ "${STUB_GIT_FF_STUCK:-0}" = 1 ] || echo "${all##* }" >"$FIX/git-tip" ;;
   *) echo "unexpected git call: $*" >&2; exit 92 ;;
 esac
 STUB
@@ -184,7 +187,7 @@ reset_case() {
   cp "$ROOT/scripts/pr-land-review-substitutions.json" "$TMP/pr-land-review-substitutions.json"
   rm -rf "$FIX"; mkdir -p "$FIX"; : >"$GH_LOG"; : >"$GIT_LOG"; : >"$WT_LOG"
   unset STUB_RULES STUB_CLASSIC STUB_HEAD_MOVED STUB_MERGE_RC STUB_MERGE_LANDED STUB_MERGE_STATE STUB_QUEUE_READS STUB_QUEUE_THEN
-  unset STUB_GIT_BRANCH STUB_GIT_TIP STUB_GIT_FF_RC STUB_WTDONE_RC STUB_CLOSES_FAIL CLAUDE_LOOP_GUARD STUB_THAW_AFTER
+  unset STUB_GIT_BRANCH STUB_GIT_TIP STUB_GIT_FF_RC STUB_GIT_FF_STUCK STUB_GIT_FETCH_RC STUB_WTDONE_RC STUB_CLOSES_FAIL CLAUDE_LOOP_GUARD STUB_THAW_AFTER
   export PR_LAND_POLL_SECONDS=0 PR_LAND_WT_DONE="$TMP/bin/wt-done" PRO_GATE_ROUNDS_DIR="$FIX/rounds"
   # Merge freezes live under the case's own folder, never the operator's, and this run is one session.
   export MERGE_FREEZE_DIR="$FIX/freeze" CLAUDE_CODE_SESSION_ID=pr-land-test-self
@@ -263,12 +266,15 @@ case "$1" in
     [ "${STUB_PRO_PREPARE_FAIL:-0}" = 0 ] || exit 1
     mkdir "$2" || exit 1
     printf 'fixture patch\n' >"$2/endpoint.patch"
-    jq -n --arg h "$H" --arg b "$M" '{metadata:{target:{head_oid:$h,base_oid:$b}}}' >"$2/pr-evidence.json"
+    # Evidence for the head pr-land names (its last argument, --candidate-head's value).
+    jq -n --arg h "${@: -1}" --arg b "$M" '{metadata:{target:{head_oid:$h,base_oid:$b}}}' >"$2/pr-evidence.json"
     ;;
   --review-decision)
     [ "${STUB_PRO_QUERY_FAIL:-0}" = 0 ] || exit 1
     [ -f "$PRO_GATE_REVIEW_ENDPOINT_PATCH" ] && [ -f "$PRO_GATE_REVIEW_PR_EVIDENCE" ] || exit 1
-    cat "$PG_TEST_DECISION"
+    # A decision kept for the evidence's head (PG_TEST_DECISION.<oid>) wins over the default one.
+    h=$(jq -r .metadata.target.head_oid "$PRO_GATE_REVIEW_PR_EVIDENCE")
+    if [ -f "$PG_TEST_DECISION.$h" ]; then cat "$PG_TEST_DECISION.$h"; else cat "$PG_TEST_DECISION"; fi
     ;;
   *) exit 99 ;;
 esac
@@ -329,6 +335,10 @@ durable_case; mutate_facts '.prior_review.applicable = false | .governor.granted
 refused 'retained review: typed stop' 1 'does not authorize' 7 --repo "$R" --pro
 durable_case; mutate_facts '.prior_review.verdict = "FIX-FIRST" | .open_blocking = 1'
 refused 'retained review: open blocker' 1 'does not authorize' 7 --repo "$R" --pro-fixed --pro
+check 'no record, --pro-fixed: says it was not applied and why' has "$OUT" '--pro-fixed was not applied: PR #7 has no Pro rounds record'
+durable_case; mutate_facts '.prior_review.verdict = "FIX-FIRST" | .open_blocking = 1'
+refused 'retained review: open blocker, no --pro-fixed' 1 'does not authorize' 7 --repo "$R" --pro
+check 'no record, no --pro-fixed: no --pro-fixed note' bash -c '[[ "$1" != *pro-fixed* ]]' _ "$OUT"
 durable_case; mutate_facts '.prior_review.verdict = "FIX-FIRST" | .open_blocking = 1'
 mutate_decision '.action = "allow-existing-merge-workflow" | .effect_request.action = .action | .effect_request.effect = .action | .effect_request.execution_class = "report-only"'
 refused 'retained review: fabricated outer allow fails reducer replay' 1 'invalid or incompatible' 7 --repo "$R" --pro
@@ -351,6 +361,38 @@ run 7 --repo "$R" --pro
 landed 'retained FIX-FIRST with proven zero blockers and only deferred findings'
 durable_case; mutate_facts '.open_blocking = null'
 refused 'retained review: unavailable blocker count is not zero' 1 'does not authorize' 7 --repo "$R" --pro
+
+# #1552: on a strict base pr-land updates a behind PR itself; the retained check then runs at
+# the new head, so the PR's own worktree is fast-forwarded to it first. Each case: the retained
+# review passes at H, the update moves the PR to H2, and the runtime holds a decision for H2
+# from the real reducer unless the case says otherwise.
+behind_durable_case() {
+  durable_case
+  export STUB_GIT_BRANCH=pr-land
+  jq '.[1].parameters.strict_required_status_checks_policy = true' "$FIX/rules.json" >"$FIX/r.json" && mv "$FIX/r.json" "$FIX/rules.json"
+  jq '.mergeStateStatus = "BEHIND"' "$FIX/pr.json" >"$FIX/p.json" && mv "$FIX/p.json" "$FIX/pr.json"
+  jq --arg h "$H2" '.target.head_oid = $h' "$FIX/facts.json" >"$FIX/facts.h2.json"
+  ( . "$PRO_GATE_HOME/lib.sh"; pg_review_decision_reduce "$(cat "$FIX/facts.h2.json")" ) >"$PG_TEST_DECISION.$H2"
+}
+ff_calls() { grep -c -F -- 'merge -q --ff-only' "$GIT_LOG" || true; }
+behind_durable_case
+run 7 --repo "$R" --pro --no-closeout
+landed 'retained review after its own branch update' "$H2"
+check 'own update: fast-forwarded the worktree to the new head' grep -q -x -F "merge -q --ff-only --no-autostash $H2" "$GIT_LOG"
+check 'own update: one fast-forward' test "$(ff_calls)" = 1
+check 'own update: proof prepared for the new head' grep -q -F -- "--candidate-head $H2" "$FIX/pro.calls"
+check 'own update: never merged the old head' test "$(merges_at "$H")" = 0
+behind_durable_case; rm -f "$PG_TEST_DECISION.$H2"
+refused 'own update: a decision for the old head only' 1 'does not authorize' 7 --repo "$R" --pro --no-closeout
+behind_durable_case; export STUB_GIT_FF_RC=1
+refused 'own update: worktree cannot fast-forward' 1 'cannot fast-forward' 7 --repo "$R" --pro --no-closeout
+behind_durable_case; export STUB_GIT_FF_STUCK=1
+refused 'own update: fast-forward left the tip behind' 1 'must run from PR' 7 --repo "$R" --pro --no-closeout
+behind_durable_case; export STUB_GIT_FETCH_RC=1
+refused 'own update: fetch failed' 2 'fetching PR #7' 7 --repo "$R" --pro --no-closeout
+behind_durable_case; export STUB_GIT_BRANCH=main
+refused 'own update: not the PR worktree' 1 'must run from PR' 7 --repo "$R" --pro --no-closeout
+check 'not the PR worktree: never fast-forwarded' test "$(ff_calls)" = 0
 
 # --- Landing cases.
 reset_case; run 7 --repo "$R"
@@ -401,7 +443,7 @@ check 'worktree: tip already the head, no fetch' bash -c '! grep -q -F fetch "$1
 
 reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2; run 7 --repo "$R"
 landed 'worktree tip behind the merged head'
-check 'tip behind: fast-forwarded to the PR head' grep -q -F 'merge -q --ff-only --no-autostash FETCH_HEAD' "$GIT_LOG"
+check 'tip behind: fast-forwarded to the PR head' grep -q -x -F "merge -q --ff-only --no-autostash $H" "$GIT_LOG"
 check 'tip behind: then wt-done' test "$(cat "$WT_LOG")" = 'DRY_RUN=0'
 
 reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2 STUB_GIT_FF_RC=1; run 7 --repo "$R"
