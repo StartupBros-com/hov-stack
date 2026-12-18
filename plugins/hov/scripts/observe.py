@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import os
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -89,12 +93,16 @@ def normalize(batch: dict) -> tuple[list, int]:
     return rows, skipped
 
 
-def open_store(root: Callable[[], Path]) -> sqlite3.Connection:
+def open_store(root: Callable[[], Path], *, restore: bool = False) -> sqlite3.Connection:
     path = root() / 'observe-v1.db'
     os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
     db = sqlite3.connect(path, timeout=0.25)
     size = db.execute('PRAGMA page_size').fetchone()[0]
-    db.execute(f'PRAGMA max_page_count={MAX_BYTES // size}')
+    # SQLite can pack identical rows less densely in checkpoint order than in arrival order.
+    limit = (2 * MAX_BYTES if restore else MAX_BYTES) // size
+    actual = db.execute(f'PRAGMA max_page_count={limit}').fetchone()[0]
+    if actual > limit:
+        db.execute('PRAGMA query_only=ON')
     db.execute('''CREATE TABLE IF NOT EXISTS spans(
         trace TEXT NOT NULL, id TEXT NOT NULL, parent TEXT, name TEXT NOT NULL,
         start_ns INTEGER NOT NULL, end_ns INTEGER NOT NULL, fields TEXT NOT NULL,
@@ -102,7 +110,7 @@ def open_store(root: Callable[[], Path]) -> sqlite3.Connection:
     return db
 
 
-def record(db: sqlite3.Connection, rows: list) -> None:
+def record(db: sqlite3.Connection, rows: Iterable[tuple]) -> None:
     with db:
         for row in rows:
             if not db.execute('INSERT OR IGNORE INTO spans VALUES(?,?,?,?,?,?,?)', row).rowcount:
@@ -251,19 +259,122 @@ def summaries(db: sqlite3.Connection, failures: bool, limit: int) -> list:
     return results
 
 
+def attributes(fields: dict) -> list:
+    attrs = []
+    for key, value in fields.items():
+        kind = {int: 'intValue', str: 'stringValue', bool: 'boolValue'}[type(value)]
+        attrs.append({'key': key, 'value': {kind: str(value) if type(value) is int else value}})
+    return attrs
+
+
 def export(view: dict) -> dict:
     spans = []
     for row in view['spans']:
-        attrs = []
-        for key, value in row['fields'].items():
-            kind = {int: 'intValue', str: 'stringValue', bool: 'boolValue'}[type(value)]
-            attrs.append({'key': key, 'value': {kind: str(value) if type(value) is int else value}})
+        attrs = attributes(row['fields'])
         s = {'traceId': view['trace'], 'spanId': row['id'], 'name': row['name'], 'attributes': attrs,
                  'startTimeUnixNano': str(row['start_ns']), 'endTimeUnixNano': str(row['end_ns'])}
         if row['parent']:
             s['parentSpanId'] = row['parent']
         spans.append(s)
     return {'resourceSpans': [{'scopeSpans': [{'scope': {'name': 'hov.observe', 'version': '1'}, 'spans': spans}]}]}
+
+
+MAX_SNAPSHOT = 3 * MAX_BYTES
+JOURNAL_PREFIX = b'{"hov.journal":1,"spans":'
+
+
+def validate_row(values: list) -> None:
+    tid, sid, parent, name, start, end, fields = values
+    if (identity(tid) != tid or identity(sid, 16) != sid or parent == sid or
+            (parent is not None and identity(parent, 16) != parent) or
+            type(start) is not int or type(end) is not int or number(start) > number(end) or
+            not isinstance(fields, dict)):
+        raise ValueError('invalid journal row')
+    if name in ('hov.run', 'hov.verify'):
+        if parent is not None or set(fields) != {'exit'} or type(fields['exit']) is not int or not -2**31 <= fields['exit'] < 2**32:
+            raise ValueError('invalid local outcome')
+    elif name not in NAMES or safe_fields({'name': name, 'attributes': attributes(fields)}) != fields:
+        raise ValueError('invalid journal attributes')
+
+
+def snapshot(db: sqlite3.Connection, path: Path) -> dict:
+    digest = hashlib.sha256()
+    started = time.monotonic()
+
+    def check_busy(status: int, remaining: int, total: int) -> None:
+        # SQLite retries BUSY/LOCKED beyond the connection timeout and restarts after writes.
+        elapsed = time.monotonic() - started
+        if (status in (5, 6) and elapsed >= 2) or (remaining and elapsed >= 10):
+            raise ValueError('journal busy; retry snapshot')
+
+    # Short steps release SQLite's read lock between page batches so writers can commit.
+    with closing(sqlite3.connect(':memory:')) as copy:
+        db.backup(copy, pages=16, progress=check_busy, sleep=0.05)
+        if copy.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+            raise ValueError('journal integrity check failed')
+        count, traces = copy.execute('SELECT sum(n), count(*) FROM (SELECT count(*) n FROM spans GROUP BY trace)').fetchone()
+        if not count:
+            raise ValueError('no spans to snapshot; check HOV_STATE_DIR')
+        with tempfile.NamedTemporaryFile(dir=path.parent) as out:
+            header = JOURNAL_PREFIX + str(count).encode() + b'}\n'
+            out.write(header)
+            digest.update(header)
+            rows = copy.execute('SELECT trace,id,parent,name,start_ns,end_ns,fields FROM spans ORDER BY trace,id')
+            for *keys, raw in rows:
+                values = [*keys, json.loads(raw)]
+                validate_row(values)
+                line = (json.dumps(values, sort_keys=True, separators=(',', ':')) + '\n').encode()
+                out.write(line)
+                digest.update(line)
+            if out.tell() > MAX_SNAPSHOT:
+                raise ValueError('snapshot too large')
+            out.flush()
+            os.fsync(out.fileno())
+            os.link(out.name, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    return {'traces': traces, 'spans': count, 'sha256': digest.hexdigest()}
+
+
+def journal_rows(source: io.BytesIO) -> Iterator[tuple]:
+    header = re.fullmatch(re.escape(JOURNAL_PREFIX) + rb'([1-9][0-9]*)\}\n', source.readline(64))
+    if not header:
+        raise ValueError('invalid journal header')
+    previous = ('', '')
+    for _ in range(int(header[1])):
+        line = source.readline(4096)
+        if not line.endswith(b'\n'):
+            raise ValueError('missing or oversized journal row')
+        values = json.loads(line)
+        validate_row(values)
+        key = (values[0], values[1])
+        if key <= previous:
+            raise ValueError('duplicate or unordered journal row')
+        previous = key
+        yield (*values[:-1], json.dumps(values[-1], sort_keys=True))
+    if source.read(1):
+        raise ValueError('trailing journal data')
+
+
+def replay(db: sqlite3.Connection, path: Path, expected: str) -> dict:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as inp:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError('expected a regular snapshot file')
+        data = inp.read(MAX_SNAPSHOT + 1)
+    if len(data) > MAX_SNAPSHOT or hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError('snapshot too large or SHA-256 mismatch')
+    before = db.total_changes
+    try:
+        record(db, journal_rows(io.BytesIO(data)))
+    except Conflict:
+        raise ValueError('snapshot conflicts with stored span; no rows replayed') from None
+    except (KeyError, TypeError, AttributeError, RecursionError, ValueError):
+        raise ValueError('invalid snapshot; no rows replayed') from None
+    return {'inserted': db.total_changes - before, 'sha256': expected}
 
 
 def run(a: argparse.Namespace, root: Callable[[], Path]) -> int:
@@ -318,17 +429,26 @@ def main(argv: list[str], root: Callable[[], Path]) -> int:
         sub.add_parser(name).add_argument('trace')
     for name in ('list', 'failures'):
         sub.add_parser(name).add_argument('--limit', type=int, default=20)
+    snap = sub.add_parser('snapshot', help='write a new private checkpoint of every recorded span')
+    snap.add_argument('file', type=Path)
+    restore = sub.add_parser('replay', help='merge a trusted checkpoint atomically, without replacing any spans')
+    restore.add_argument('file', type=Path)
+    restore.add_argument('--sha256', required=True, help='digest from the trusted snapshot receipt')
     a = p.parse_args(argv)
     try:
         if a.action in ('run', 'verify'):
             return run(a, root)
-        with closing(open_store(root)) as db:
+        with closing(open_store(root, restore=a.action == 'replay')) as db:
             if a.action == 'listen':
                 if not 0 <= a.port <= 65535:
                     p.error('invalid port')
                 with Receiver(db, a.port) as server:
                     print(json.dumps({'endpoint': f'http://127.0.0.1:{server.server_port}/v1/traces'}), flush=True)
                     server.serve_forever()
+            elif a.action == 'snapshot':
+                print(json.dumps(snapshot(db, a.file)))
+            elif a.action == 'replay':
+                print(json.dumps(replay(db, a.file, a.sha256)))
             elif a.action in ('explain', 'export'):
                 view = explain(db, identity(a.trace))
                 print(json.dumps(view if a.action == 'explain' else export(view)))
