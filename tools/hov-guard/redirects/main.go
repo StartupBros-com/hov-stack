@@ -129,8 +129,13 @@ func inspect(cmd string, lang syntax.LangVariant, descend bool, signals *assessm
 	if err != nil {
 		return report{Shape: "unknown"}
 	}
-	if signals != nil && len(file.Stmts) == 0 {
-		signals.review("empty")
+	if signals != nil {
+		if len(file.Stmts) == 0 {
+			signals.review("empty")
+		}
+		for i := 1; i < len(file.Stmts); i++ {
+			signals.assignedWrite(file.Stmts[i-1], file.Stmts[i])
+		}
 	}
 	r := report{Shape: "other", Outputs: []output{}}
 	hints := make(map[*syntax.Redirect]string)
@@ -141,8 +146,13 @@ func inspect(cmd string, lang syntax.LangVariant, descend bool, signals *assessm
 		case *syntax.BinaryCmd:
 			// Walk visits the pipe before either endpoint. Only its immediate
 			// right-hand command can consume the left-hand command's stdout.
-			if signals != nil && x.Op == syntax.Pipe {
-				pipes[x.Y] = x.X
+			if signals != nil {
+				switch x.Op {
+				case syntax.Pipe:
+					pipes[x.Y] = x.X
+				case syntax.AndStmt:
+					signals.assignedWrite(x.X, x.Y)
+				}
 			}
 		case *syntax.Stmt:
 			n++
