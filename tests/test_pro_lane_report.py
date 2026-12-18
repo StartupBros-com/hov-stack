@@ -118,6 +118,24 @@ class ProLaneReportTests(unittest.TestCase):
         # Count descending, then name ascending, so a tie never reorders the line between runs.
         self.assertIn("failed by reason: salvage-empty=2, (pre-v0.40, unclassified)=1, refunded-unsubmitted=1", out)
 
+    def test_review_delivery_is_not_an_approval_count(self):
+        self.append(row(round_key='acme-a-1', ts=ts(2), outcome='failed', reason='infra-error', stock_reply=True),
+                    row(round_key='acme-a-1', secs=100, open_p0=0, open_p1=1, verdict='FIX-FIRST'),
+                    row(round_key='acme-a-2', secs=200, open_p0=0, open_p1=0, verdict='NEEDS-DISCUSSION'),
+                    row(round_key='acme-a-3', secs=300, open_p0=0, open_p1=0, verdict='SHIP'),
+                    row(round_key='acme-a-4', outcome='in-progress'),
+                    row(round_key='acme-a-branch-diff', outcome='in-progress'),
+                    row(round_key='acme-a-5', outcome='failed', reason='refunded-unsubmitted'))
+        output = self.run_script()
+        self.assertIn('first fresh delivery: 2/5', output)
+        self.assertIn('delivered: 5; open P0/P1: 1; product choices: 1; no blockers: 1; unknown: 2', output)
+        self.assertIn('known delivery losses: 2', output)
+        self.assertIn('delivery time p50 200s', output)
+
+    def test_product_choice_can_also_have_blockers(self):
+        self.append(row(round_key='acme-a-1', open_p0=0, open_p1=1, verdict='NEEDS-DISCUSSION'))
+        self.assertIn('open P0/P1: 1; product choices: 1; no blockers: 0; unknown: 2', self.run_script())
+
     def test_no_failed_rows_prints_no_reason_line(self):
         out = self.run_script()
         self.assertNotIn("failed by reason:", out)

@@ -68,7 +68,10 @@ Choose the next move by what the work has shown and what still stands between th
   `rescue/<slug>-<date>` branch.
 - Never force-push a pushed branch. Bring main in with `gh pr update-branch`.
 - Commit prefixes: feat, fix, perf, chore, docs. Stage files by name.
-- Landing your own PR: once the PR is open and not a draft, run
+- Before first push of a behavior change, have a fresh reader review the whole diff
+  against its merge base. Run each counterexample and suspicion; fix what holds.
+- Landing your own PR: once the PR is open and not a draft, start any due review
+  alongside CI, then run
   `~/.claude/scripts/pr-land.sh` from the worktree in the same turn and let it run in
   the background: it waits for CI, which can take an hour, then merges, runs
   `wt-done.sh` and prints one verdict line; report that line. Never end a turn asking
@@ -78,12 +81,14 @@ Choose the next move by what the work has shown and what still stands between th
   credits, or deletes or overwrites user or operator data gets one Pro review before it
   lands, in place of a go. The steps are in
   `~/.claude/scripts/../plugins/pro-gate/skills/pro-gate/SKILL.md`; set
-  `PRO_GATE_SKILL_ROOT` to that file's folder first. Fix the review's P0 and P1
-  findings, push (no second round), then land. `pr-land.sh` never starts a review, and
-  it refuses to merge a diff it knows needs one until a finished review is on record.
-  It knows only from `.github/` and migrations paths, so pass `--pro` for every other
-  diff on that list. Pass `--pro-fixed` only after pushing fixes for P0 or P1 findings
-  the review left open.
+  `PRO_GATE_SKILL_ROOT` to that file's folder first. Always land those PRs with
+  `--pro --review-team AUTHOR,READER` (model families: gemini, claude, codex or grok).
+  On delivery loss the script can run one independent read. Leave ambiguous evidence,
+  product choices and governor stops open. Never force or repeat Pro for a stop.
+  Fix each P0/P1, run its counterexample on both revisions, include one line per blocker
+  in the fix commit (`Review-test: <case> | before: <failure> | after: <result>`),
+  push only those fixes and add `--pro-fixed` for independent verification. Both peer
+  paths are advisory only. Report the findings; a peer cannot clear the PR.
 
 ## Ask first
 

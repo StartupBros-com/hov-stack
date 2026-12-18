@@ -4001,7 +4001,7 @@ check '#1488 fresh run: terminal proof written, recovery released, round kept ch
   "marker=$GS_MARKER disp=$(cat "$GS_HOME/attempt-dispositions/$GS_MARKER" 2>/dev/null) rounds=$(cat "$GS_HOME/rounds/$GS_RKEY" 2>/dev/null)"
 GS_ROW="$(grep -F "\"out\":\"$GS_HOME/o.md\"" "$GS_HOME/ledger.jsonl" 2>/dev/null | tail -1)"
 check '#1488 fresh run: ledger says infra-error and carries none of the reply' \
-  "$(jq -e '.reason=="infra-error"' <<<"$GS_ROW" >/dev/null 2>&1 && ! grep -qF 'encountered an error' "$GS_HOME/ledger.jsonl"; echo $?)" \
+  "$(jq -e '.reason=="infra-error" and .stock_reply==true' <<<"$GS_ROW" >/dev/null 2>&1 && ! grep -qF 'encountered an error' "$GS_HOME/ledger.jsonl"; echo $?)" \
   "row=$GS_ROW"
 start_mock "$TDIR/tab.txt"
 
@@ -7387,6 +7387,14 @@ check 'severity record without a marker has no head line (#1531)' \
 PRO_GATE_HOME="$SEV_HOME" pg_round_note_severity acme-widgets-1983 "$SEV_HOME/sev-1531.md" '' 'pg-run-acme-widgets-1983-1700000999-1'
 check 'severity record whose marker has no binding has no head line (#1531)' \
   "$([ "$(wc -l < "$SEV_HOME/rounds/acme-widgets-1983.last")" = 1 ]; echo $?)" "last: $(cat "$SEV_HOME/rounds/acme-widgets-1983.last" 2>/dev/null)"
+printf 'P0: none\nP1: none\nVERDICT: SHIP - ready.\n' > "$SEV_HOME/ship.md"
+PRO_GATE_HOME="$SEV_HOME" pg_round_note_severity acme-widgets-1983 "$SEV_HOME/ship.md" '' 'pg-run-acme-widgets-1983-1700000700-1'
+check 'a clean head has explicit verdict evidence' \
+  "$(grep -Fxq $'verdict\tSHIP' "$SEV_HOME/rounds/acme-widgets-1983.last"; echo $?)" 'missing clean verdict'
+printf 'P0: none\nP1: none\nVERDICT: NEEDS-DISCUSSION - choose a policy.\n' > "$SEV_HOME/choice.md"
+PRO_GATE_HOME="$SEV_HOME" pg_round_note_severity acme-widgets-1983 "$SEV_HOME/choice.md" '' 'pg-run-acme-widgets-1983-1700000700-1'
+check 'a product choice with zero P0/P1 must use the retained decision, not the clean-head shortcut' \
+  "$([ "$(wc -l < "$SEV_HOME/rounds/acme-widgets-1983.last")" = 1 ]; echo $?)" 'unexpected merge proof for a product choice'
 # A connector review never had its diff bytes proven against the PR: no head line, so pr-land
 # cannot merge on it without the strict check (#1531).
 CONNECTOR_BINDING="$(jq -cS '.charged_spend_epoch=1700000800 | .marker="pg-run-acme-widgets-1983-1700000800-1"

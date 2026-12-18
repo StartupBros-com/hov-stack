@@ -2686,6 +2686,13 @@ pg_finish() {  # $1 exit code — settle organization, ramp, and ledger exactly 
     esac
   fi
 
+  # Delivery and verdict are different facts. Only record closed labels and numeric counts.
+  local review_counts='' review_verdict='' p0='' p1=''
+  if [ "$outcome" = clean ] && [ -s "$fsrc" ]; then
+    review_counts="$(pg_review_open_severity "$fsrc")" || review_counts=''
+    IFS=$'\t' read -r p0 p1 <<<"$review_counts"
+    review_verdict="$(pg_extract_verdict "$fsrc")" || review_verdict=''
+  fi
   [ -n "${PG_FINAL_SRC:-}" ] && [ "$PG_FINAL_SRC" != "$OUT" ] && [ "${PG_KEEP_FINAL:-0}" != 1 ] \
     && rm -f "$PG_FINAL_SRC" 2>/dev/null
   # #143: classify a failed row from flags the run already set. `reason` is a CLOSED enum derived
@@ -2739,6 +2746,14 @@ pg_finish() {  # $1 exit code — settle organization, ramp, and ledger exactly 
       "$(printf '%s' "${ROUND_KEY:-}" | tr -d '"\\' | tr '\n' ' ')" \
       "$OUT_SHA" "$reason" \
       "$(printf '%s' "$fail_detail" | tr -d '"\\' | tr '\n' ' ')")"
+  fi
+  # Exit 10 also covers prose containing real findings without a verdict. Record only the
+  # exact stock response classification from this salvage, never the response itself.
+  if [ "$reason" = infra-error ] && [ "${STOCK_REPLY:-false}" = true ]; then
+    line="$(jq -c '.stock_reply=true' <<<"$line")"
+  elif [[ "$review_verdict" =~ ^(SHIP|FIX-FIRST|NEEDS-DISCUSSION)$ && "$p0" =~ ^[0-9]+$ && "$p1" =~ ^[0-9]+$ ]]; then
+    line="$(jq -c --arg v "$review_verdict" --argjson p0 "$p0" --argjson p1 "$p1" \
+      '. + {verdict:$v,open_p0:$p0,open_p1:$p1}' <<<"$line")"
   fi
   pg_ledger_append "$line"
   [ "${PG_PRESERVE_STATE:-0}" = 1 ] || pg_active_clear "$rc"
@@ -3019,6 +3034,8 @@ if [ -n "$HARVEST_MARKER" ]; then
   HARVEST_KIND="$(sed -n 's/^evidence-kind: //p' "$HARVEST_TMP.err" 2>/dev/null | tail -1)"
   [ -z "$HARVEST_KIND" ] || pg_salvage_class_write "$RUN_MARKER" "$HARVEST_KIND" 2>/dev/null || true
   HARVEST_PROOF="$(harvest_completion_proof "$HARVEST_TMP.err" 2>/dev/null || true)"
+  STOCK_REPLY=false
+  if [ "$HARVEST_RC" -eq 10 ] && grep -Fxq 'delivery-proof: stock-reply' "$HARVEST_TMP.err"; then STOCK_REPLY=true; fi
   rm -f "$HARVEST_TMP.err"
   if [ "$HARVEST_RC" -eq 0 ] && pg_is_review "$HARVEST_TMP"; then
     # v0.28 (#48/#55): provenance before acceptance, positive binding first. A capture whose
@@ -4818,7 +4835,10 @@ if { ! pg_is_review "$CAPTURE_OUT" || ! pg_check_review_shape "$CAPTURE_OUT"; } 
   SALVAGE_RC=0
   SALVAGE_RAN=1
   SALVAGE_TMP="$WORK/salvage.capture"
-  node "$SELF/cdp-salvage.mjs" "$RUN_MARKER" "$SALVAGE_SECS" "$PORT" > "$SALVAGE_TMP" 2>>"$RUNLOG" || SALVAGE_RC=$?
+  node "$SELF/cdp-salvage.mjs" "$RUN_MARKER" "$SALVAGE_SECS" "$PORT" > "$SALVAGE_TMP" 2>"$SALVAGE_TMP.err" || SALVAGE_RC=$?
+  cat "$SALVAGE_TMP.err" >>"$RUNLOG"
+  STOCK_REPLY=false
+  if [ "$SALVAGE_RC" -eq 10 ] && grep -Fxq 'delivery-proof: stock-reply' "$SALVAGE_TMP.err"; then STOCK_REPLY=true; fi
   if [ "$SALVAGE_RC" -eq 6 ] && [ -s "$SALVAGE_TMP" ]; then
     pg_check_review_shape "$SALVAGE_TMP" || true
   fi
