@@ -213,7 +213,7 @@ def highlight_block(
             fence = opening[1]
         else:
             # A comment may open after visible text, or reopen on the same line.
-            for marker in re.findall(r"<!--|-->", line):
+            for marker in re.findall(r"<!--|--!?>", line):
                 comment = marker == "<!--"
     if len(headings) != 1:
         raise ValueError(f"expected one ## Highlights section in {label}")

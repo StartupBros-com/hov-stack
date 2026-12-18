@@ -123,8 +123,11 @@ def strip_comments(line, in_comment):
     visible = []
     while line:
         if in_comment:
-            _, end, line = line.partition('-->')
-            in_comment = not end
+            end = re.search(r'--!?>', line)
+            if not end:
+                break
+            line = line[end.end():]
+            in_comment = False
         else:
             text, start, line = line.partition('<!--')
             visible.append(text)

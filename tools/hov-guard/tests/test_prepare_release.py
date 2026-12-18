@@ -712,6 +712,12 @@ class CandidateTests(unittest.TestCase):
         self.git("apply", "--index", "-", data=result.stdout)
         self.assertEqual((self.root / NEW).read_bytes(), authored.encode())
 
+    def test_highlights_after_alternate_html_comment_end_are_visible(self) -> None:
+        self.put("notes.md", f"<!-- Draft --!>\n## Highlights\n- {FEATURE}\n")
+        result = self.run_cli("--notes-file", "notes.md", highlight=None)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertIn(FEATURE.encode(), result.stdout)
+
     def test_bad_editorial_input_never_exposes_candidate(self) -> None:
         dest = self.root / "out"
         dest.mkdir(mode=0o700)

@@ -88,6 +88,13 @@ class UpgradeTests(unittest.TestCase):
             'Check the logs.'
         ))
 
+    def test_alternate_html_comment_end_preserves_visible_migration(self):
+        self.note('1.4.0', '<!-- Draft --!>Move the existing config.')
+        self.pin('1.4.0')
+        plain = self.run_cli('demo', '1.3.0', '1.4.0')
+        self.assertIn('Move the existing config.', plain)
+        self.assertNotIn('Draft', plain)
+
     def test_unreadable_intermediate_card_warns_and_keeps_readable_guidance(self):
         self.pin_rows({'name': 'demo', 'version': '1.4.0-rc.1'})
         self.note('1.4.0', 'Nothing to do.')
