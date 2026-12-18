@@ -239,10 +239,13 @@ def router_error(fields: dict) -> bool:
 def failure(name: str, fields: dict) -> str | None:
     # A fixed reason built from stored fields only, never provider text; None when the span did not fail.
     if name in ROUTER:
+        terminal = fields.get('hov.terminal')
+        if terminal == 'client_cancelled':
+            return None  # the router ranks a cancellation above the HTTP status it had already sent
         status = fields.get('http.response.status_code', 0)
         if status >= 400:
             return f'http {status}'
-        return 'terminal error' if fields.get('hov.terminal') == 'error' else None
+        return 'terminal error' if terminal == 'error' else None
     if name in ('hov.run', 'hov.verify'):
         return f"exit {fields['exit']}" if fields['exit'] != 0 else None
     return 'success=false' if fields.get('success') is False else None

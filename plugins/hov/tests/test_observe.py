@@ -131,7 +131,9 @@ class ObserveCase(HovFixture):
         turn['parentSpanId'] = parent
         self.post(batch(turn, span('claude_code.llm_request', '2', '1', tid, success=False, error=SECRET),
                         span('claude_code.llm_request', '6', '1', tid, success=True),
-                        span('hov.router.request', '3', '2', tid, **{'hov.schema': 1, 'hov.terminal': 'client_cancelled'}),
+                        # The router records the status it had sent with a cancellation, and ranks the cancellation.
+                        span('hov.router.request', '3', '2', tid, **{'hov.schema': 1, 'hov.terminal': 'client_cancelled',
+                                                                      'http.response.status_code': 499}),
                         span('hov.router.attempt', '4', '3', tid, **{'hov.schema': 1, 'http.response.status_code': 503}),
                         span('hov.router.request', '5', '6', tid, **{'hov.schema': 1, 'hov.terminal': 'error'}),
                         span('hov.router.attempt', '7', '5', tid, **{'hov.schema': 1, 'http.response.status_code': 200})))
