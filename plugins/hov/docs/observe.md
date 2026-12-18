@@ -14,6 +14,8 @@ hov observe export TRACE_ID
 
 `run` creates a sampled W3C `TRACEPARENT` for its child. Use one invocation per task. A successful exit is `execution: completed`, not proof the answer was good. `verification` is the exit of the checks you chose: `unknown` without a check, `passed` for zero, `failed` for nonzero, `mixed` for both. We store neither the check's identity nor its output. Pick an independent check that can fail. A missing exit record stays unknown, even if all the model spans say `success: true`. A storage failure after execution warns on stderr and preserves the child's status.
 
+`export` prints the filtered trace as OTLP/HTTP JSON for any OTLP backend. A span that failed gets the OTel status ERROR (`code` 2) and a fixed message built from stored fields: `exit N` for a nonzero `run` or `verify`, `http N` or `terminal error` for a gateway request or attempt, `success=false` for a model call. Viewers that map span status to a level, such as Langfuse, show those spans as errors, so a failed check can be found by level without knowing its trace ID. A cancelled request is not an error, though `failures` still lists its trace. Status is derived on export and never stored.
+
 ## Add model calls and gateway attempts
 
 1. Start `hov observe listen --port 4318` in another terminal on the same trusted host. Stop with Ctrl-C. The receiver only listens on `127.0.0.1`. Port 0 chooses an available port and prints the endpoint. Local processes can submit spans; this isn't authenticated evidence or a service to expose to a network.
