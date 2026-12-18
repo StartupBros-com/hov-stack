@@ -68,12 +68,18 @@ Choose the next move by what the work has shown and what still stands between th
   `rescue/<slug>-<date>` branch.
 - Never force-push a pushed branch. Bring main in with `gh pr update-branch`.
 - Commit prefixes: feat, fix, perf, chore, docs. Stage files by name.
-- Landing your own PR: when CI is green and the operator has seen the change, run
-  `~/.claude/scripts/pr-land.sh` from the worktree. It waits for CI, merges, runs
-  `wt-done.sh` and prints one verdict line; report that line. A red check your diff
-  caused is fixed and pushed; one it didn't cause gets one rerun, then is reported.
+- Landing your own PR: once the PR is open and not a draft, run
+  `~/.claude/scripts/pr-land.sh` from the worktree in the same turn. It waits for CI,
+  merges, runs `wt-done.sh` and prints one verdict line; report that line. Never end a
+  turn asking for a go to merge a green PR. A red check your diff caused is fixed and
+  pushed; one it didn't cause gets one rerun, then is reported.
 - A diff that touches billing, auth, migrations, CI config, code that moves real money
-  or code that deletes user data needs the operator's explicit go before it merges.
+  or code that deletes user data gets one Pro review before it lands, in place of a
+  go: follow `plugins/pro-gate/skills/pro-gate/SKILL.md` in the hov-stack checkout, fix
+  its P0 and P1 findings, push (no second round), then land. `pr-land.sh` refuses to
+  merge while that review is due. It tells a due review only from `.github/` and
+  migrations paths, so pass `--pro` for the other kinds, and `--pro-fixed` once the
+  fixes for a round's P0 and P1 findings are pushed.
 
 ## Ask first
 
