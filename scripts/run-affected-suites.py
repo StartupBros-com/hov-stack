@@ -635,17 +635,30 @@ def run_one(
             else:
                 # A sharded step starts timeout(1) groups of its own. A PID
                 # namespace dies with the step, including detached descendants.
-                prefix = (
-                    [
-                        "/usr/bin/unshare",
-                        "--map-current-user",
-                        "--pid",
-                        "--mount-proc",
-                        "--kill-child",
+                prefix = []
+                if inside_job:
+                    # This is the already-private job root. Share only its
+                    # writable resources, not a new checkout per worker.
+                    prefix = [
+                        BWRAP,
+                        "--unshare-user",
+                        "--unshare-pid",
+                        "--die-with-parent",
+                        "--ro-bind",
+                        "/",
+                        "/",
                     ]
-                    if inside_job
-                    else []
-                )
+                    for path in ("/repo", "/tmp", "/job-home"):
+                        prefix += ["--bind", path, path]
+                    prefix += [
+                        "--proc",
+                        "/proc",
+                        "--dev",
+                        "/dev",
+                        "--chdir",
+                        str(cwd),
+                        "--",
+                    ]
                 proc = subprocess.Popen(
                     prefix + CI_SHELL + [cmd],
                     cwd=cwd,
@@ -1377,7 +1390,8 @@ def main(argv: list[str] | None = None, *, inside_job: bool = False) -> int:
                 ["git", "checkout", "-q", "--detach", "FETCH_HEAD"], check=True
             )
             print(
-                f"disposable job: workflow and suites from HEAD {resolve_commit(repo, 'HEAD')}; invoking runner; logs disappear on exit",
+                f"disposable job: workflow and suites from HEAD {resolve_commit(repo, 'HEAD')} only; "
+                "uncommitted test-tree changes excluded; invoking runner; logs disappear on exit",
                 flush=True,
             )
     except (OSError, UsageError, subprocess.CalledProcessError) as exc:

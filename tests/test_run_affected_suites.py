@@ -945,6 +945,7 @@ printf checked > "$HOME/marker"
             planned = self.repo.run("--disposable", "--dry-run")
             self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
             self.assertEqual(planned.stdout.count("would run:"), 2)
+            self.assertIn("uncommitted test-tree changes excluded", planned.stdout)
             proc = self.repo.run("--disposable")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("2 pass / 0 fail", proc.stdout)
