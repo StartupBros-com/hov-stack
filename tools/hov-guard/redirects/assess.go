@@ -71,6 +71,9 @@ func (a *assessment) redirect(r *syntax.Redirect, truncateOnly bool) {
 	switch {
 	case out.Target == "dynamic" || out.Mode == "ambiguous":
 		a.review("dynamic_output")
+		if out.Mode != "ambiguous" && protected(homePath(r.Word.Parts)) {
+			a.loss("protected_write")
+		}
 	case out.Target == "null":
 		return
 	default:
@@ -84,6 +87,37 @@ func (a *assessment) redirect(r *syntax.Redirect, truncateOnly bool) {
 			a.review("output")
 		}
 	}
+}
+
+// Recognize a home spelling without resolving it. Keep the suffix relative:
+// $HOME/etc is not /etc. Other variables and computed leaves stay unknown.
+func homePath(parts []syntax.WordPart) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	first, rest, quoted := parts[0], parts[1:], false
+	if lit, ok := first.(*syntax.Lit); ok && strings.HasPrefix(lit.Value, "~/") {
+		// Strip only the unquoted tilde. Check the rest, including any
+		// quoted parts, with the same literal rules as other destinations.
+		rest = append([]syntax.WordPart{&syntax.Lit{Value: lit.Value[1:]}}, rest...)
+	} else {
+		if q, ok := first.(*syntax.DblQuoted); ok && !q.Dollar && len(q.Parts) > 0 {
+			if len(rest) == 0 {
+				first, rest, quoted = q.Parts[0], q.Parts[1:], true
+			} else if len(q.Parts) == 1 {
+				first = q.Parts[0]
+			}
+		}
+		p, ok := first.(*syntax.ParamExp)
+		if !ok || !plainParam(p, "HOME") {
+			return ""
+		}
+	}
+	suffix, fixed := literal(rest, quoted)
+	if !fixed || !strings.HasPrefix(suffix, "/") {
+		return ""
+	}
+	return "." + suffix
 }
 
 func protected(name string) bool {
@@ -192,7 +226,7 @@ func (a *assessment) command(words []*syntax.Word, input shellInputData) {
 			}
 			a.find(args)
 		case "cp", "mv", "dd", "tee":
-			a.destination(tool, args)
+			a.destination(tool, args, words[len(words)-len(args):])
 		case "git":
 			if !standard(name) {
 				a.review("dispatch")
@@ -249,24 +283,48 @@ func (a *assessment) find(args []string) {
 	}
 }
 
-// Named output consumers do not all truncate. Keep append, unresolved names
-// and copies without a recognized overwrite flag in the review bucket.
-func (a *assessment) destination(tool string, args []string) {
+// Named output consumers do not all truncate. Only infer a positional copy
+// target when the options are understood: cp -t DIR ends in a source.
+func (a *assessment) destination(tool string, args []string, words []*syntax.Word) {
 	switch tool {
 	case "cp", "mv":
-		force, noClobber := false, false
-		for _, arg := range options(args) {
-			switch {
-			case arg == "--force", arg == "--remove-destination":
-				force = true
-			case arg == "--no-clobber", arg == "--update=none":
-				noClobber = true
-			case strings.HasPrefix(arg, "-") && strings.Trim(arg[1:], "afnprRTv") == "":
-				force = force || strings.Contains(arg, "f")
-				noClobber = noClobber || strings.Contains(arg, "n")
+		force, noClobber, positional := false, false, true
+		operands, dest, afterDash := 0, "", false
+		for i, arg := range args {
+			if !afterDash && len(arg) > 1 && arg[0] == '-' {
+				switch {
+				case arg == "--":
+					afterDash = true
+				case arg == "--force", arg == "--remove-destination":
+					force = true
+				case arg == "--no-clobber", arg == "--update=none":
+					noClobber = true
+				case strings.Trim(arg[1:], "afnprRTv") == "":
+					force = force || strings.Contains(arg, "f")
+					noClobber = noClobber || strings.Contains(arg, "n")
+				default:
+					positional = false
+				}
+				continue
+			}
+			operands++
+			dest = arg
+			if arg == dynamic {
+				dest = homePath(words[i].Parts)
+				if !afterDash && dest == "" {
+					positional = false // Could expand to an option.
+				}
 			}
 		}
-		if force && !noClobber {
+		if noClobber {
+			break
+		}
+		// A directory like /etc can receive a file. Moving onto the null
+		// device can replace it rather than just discarding the bytes.
+		if positional && operands >= 2 && !(tool == "cp" && dest == "/dev/null") && protected(dest+"/") {
+			a.loss("protected_write")
+		}
+		if force {
 			a.loss("overwrite")
 			return
 		}
