@@ -148,7 +148,7 @@ elif [ -x "$HOME/.cargo/bin/cargo" ]; then
 fi
 
 if [ -n "$CARGO_BIN" ] && "$CARGO_BIN" --version >/dev/null 2>&1; then
-  if "$CARGO_BIN" test --manifest-path "$REPO/tools/hov-skills/Cargo.toml" --quiet; then
+  if "$CARGO_BIN" test --locked --manifest-path "$REPO/tools/hov-skills/Cargo.toml" --quiet; then
     ok
   else
     bad "cargo test failed for tools/hov-skills"
