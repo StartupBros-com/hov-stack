@@ -72,6 +72,7 @@
       "Bash(hov-search explain:*)",
       "Bash(hov-search --version)",
       "Bash(hov-search --help)",
+      "Bash(hov-advise:*)",
       "Bash(hov-skills probe:*)",
       "Bash(hov-skills check:*)",
       "Bash(hov-skills doctor:*)",

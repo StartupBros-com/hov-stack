@@ -122,8 +122,8 @@
 #      ours still runs as ~/.claude/bin/<name>. Nothing turns this off: a link you remove is
 #      reported missing by --check. setup installs none of their Python packages; gsc, ga4
 #      and vastai each say how to add theirs when it is missing.
-#      The same way, a "helpers" row links papercut (bin/papercut.py) and open-deliverable,
-#      the commands CLAUDE.md tells agents to run by name (lib/manifest.sh's HELPER_CLIS).
+#      The same way, a "helpers" row links papercut (bin/papercut.py), open-deliverable,
+#      and hov-advise, the harness helper commands agents run by name (lib/manifest.sh's HELPER_CLIS).
 #   2. Installs dcg, the destructive-command guard, with dcg/install.sh: one pinned release,
 #      checked against its checksum and a minisign signature before it lands. Its licence
 #      is shown first. A platform with no build, a missing tool or no network is a skip; a
@@ -1346,7 +1346,7 @@ link_cmds_row() {
 commands_row() {  # commands_row run|check
   link_cmds_row commands "data command" "$1" "${DATA_CLIS[@]}"
 }
-# The helper commands CLAUDE.md names (papercut, open-deliverable): HELPER_CLIS in lib/manifest.sh.
+# The harness helper commands (papercut, open-deliverable, hov-advise): HELPER_CLIS in lib/manifest.sh.
 helpers_row() {  # helpers_row run|check
   link_cmds_row helpers "helper command" "$1" "${HELPER_CLIS[@]}"
 }
