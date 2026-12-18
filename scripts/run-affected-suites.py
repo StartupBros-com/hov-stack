@@ -395,7 +395,16 @@ def positive_summary(log: Path, suite: str) -> bool:
     if suite in COMPLETION_LINES:
         return last == COMPLETION_LINES[suite].encode()
     if suite == "tests/group-timeout.test.sh":
-        return bool(re.fullmatch(rb"([1-9][0-9]*)/\1 passed", last))
+        # The three timer-failure checks depend on setsid; 67 are unconditional.
+        counts = re.fullmatch(rb"([1-9][0-9]*)/\1 passed", last)
+        return bool(counts and len(counts[1]) <= 9 and int(counts[1]) >= 67)
+    if suite == "tests/update-skills.test.sh":
+        # Three checks per rejected argument, plus two for an actual invocation.
+        counts = re.fullmatch(
+            "ok — update-skills: ".encode() + rb"([1-9][0-9]*)/\1 assertions passed",
+            last,
+        )
+        return bool(counts and len(counts[1]) <= 9 and int(counts[1]) >= 11)
     if suite == "tests/papers-no-pycache.test.sh":
         counts = re.fullmatch(
             r"ok — papers no-pycache: ([1-9][0-9]*)/\1 assertions passed \(floor ([1-9][0-9]*)\)".encode(),
@@ -612,6 +621,38 @@ def kill_live() -> int:
     return len(procs)
 
 
+def job_step(cmd: str, deadline: float) -> int:
+    """Supervise just one step inside the job, including orphaned shard workers."""
+    import ctypes
+
+    # timeout(1) and setsid create new process groups. Adopt their orphans in
+    # this single-threaded process, never in the pool shared with other steps.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+        raise OSError(ctypes.get_errno(), "cannot supervise disposable step")
+    children = Path("/proc/thread-self/children")
+    children.read_text()  # Require child enumeration before starting the suite.
+    try:
+        return subprocess.run(
+            CI_SHELL + [cmd], timeout=max(0, deadline - time.monotonic()), check=False
+        ).returncode
+    except subprocess.TimeoutExpired:
+        print("run-affected-suites: step timed out", file=sys.stderr)
+        return 124
+    finally:
+        # Reap each generation before looking for newly adopted children.
+        # No other thread reaps them, so an observed PID cannot be reused.
+        while True:
+            try:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if pid == 0:
+                for child in children.read_text().split():
+                    os.kill(int(child), signal.SIGKILL)
+                os.waitpid(-1, 0)
+
+
 def run_one(
     label: str,
     cmd: str,
@@ -633,34 +674,18 @@ def run_one(
             if protected:
                 proc = start_protected(cwd, cmd, fh, cancelled)
             else:
-                # A sharded step starts timeout(1) groups of its own. A PID
-                # namespace dies with the step, including detached descendants.
-                prefix = []
+                argv = CI_SHELL + [cmd]
                 if inside_job:
-                    # This is the already-private job root. Share only its
-                    # writable resources, not a new checkout per worker.
-                    prefix = [
-                        BWRAP,
-                        "--unshare-user",
-                        "--unshare-pid",
-                        "--die-with-parent",
-                        "--ro-bind",
-                        "/",
-                        "/",
-                    ]
-                    for path in ("/repo", "/tmp", "/job-home"):
-                        prefix += ["--bind", path, path]
-                    prefix += [
-                        "--proc",
-                        "/proc",
-                        "--dev",
-                        "/dev",
-                        "--chdir",
-                        str(cwd),
-                        "--",
+                    argv = [
+                        sys.executable,
+                        "-IB",
+                        "-c",
+                        "import runpy, sys; sys.exit(runpy.run_path('/input/runner.py')['job_step'](sys.argv[1], float(sys.argv[2])))",
+                        cmd,
+                        str(start + timeout),
                     ]
                 proc = subprocess.Popen(
-                    prefix + CI_SHELL + [cmd],
+                    argv,
                     cwd=cwd,
                     env=env,
                     stdout=fh,
@@ -677,8 +702,17 @@ def run_one(
                 kill_group(proc)
         try:
             try:
-                rc = proc.wait(timeout=timeout)
+                # The step enforces its original deadline. Give its supervisor
+                # a bounded interval to reap children before reusing the job.
+                rc = proc.wait(timeout=timeout + 2 if inside_job else timeout)
             except subprocess.TimeoutExpired:
+                if inside_job:
+                    print(
+                        "affected-suites: step cleanup stalled; abandoning disposable job",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    os._exit(124)  # End the outer PID namespace, not just one group.
                 kill_group(proc)
                 proc.wait()
                 fh.write(
@@ -852,6 +886,8 @@ class Recorder:
             "not_run": [{"suite": key, "reason": why} for key, why in not_run],
             "outcome": outcome,
         }
+        if self.args.protected:
+            record["completion_policy"] = "suite-footer"
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         log_path = self.dir / f"{self.sha}.log"
         record["log"] = str(log_path)
@@ -919,6 +955,14 @@ def read_record(repo: Path, rev: str, protected: bool = False) -> int:
     except (OSError, ValueError) as exc:
         print(f"affected-suites: unreadable record {path}: {exc}", file=sys.stderr)
         return 2
+    if protected and (
+        not isinstance(record, dict)
+        or record.get("completion_policy") != "suite-footer"
+    ):
+        print(
+            "affected-suites: historical protected record; suite completion was not verified",
+            file=sys.stderr,
+        )
     print(json.dumps(record))
     return 0
 

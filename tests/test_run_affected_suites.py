@@ -995,6 +995,27 @@ printf checked > "$HOME/marker"
         self.assertIn("exit 124", proc.stdout)
         self.assertIn("1 pass / 1 fail", proc.stdout)
 
+    def test_successful_job_step_reaps_detached_workers(self) -> None:
+        self.require_namespaces()
+        root = self.repo.root
+        self.repo.keep_steps()
+        self.repo.append_steps("""\
+            - run: bash tests/alpha.test.sh
+            - run: bash tests/beta.test.sh
+        """)
+        write(
+            root / "tests/alpha.test.sh",
+            "setsid sleep 30 & printf '%s' $! > worker.pid\n",
+        )
+        write(
+            root / "tests/beta.test.sh",
+            'test -s worker.pid && ! kill -0 "$(<worker.pid)"\n',
+        )
+        self.repo.init_git()
+        proc = self.repo.run("--disposable", "--jobs", "1", "--timeout", "4")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("2 pass / 0 fail", proc.stdout)
+
     def test_job_interrupt_stops_the_pool(self) -> None:
         self.require_namespaces()
         write(self.suite, "sleep 30 & wait\n")
@@ -1022,6 +1043,7 @@ printf checked > "$HOME/marker"
                     proc.kill()
 
     def test_disposable_job_explains_shallow_history(self) -> None:
+        self.require_namespaces()
         self.repo.init_git()
         subprocess.run(
             [
@@ -1232,9 +1254,10 @@ echo 'harness-doctor-attribution: 1 passed, 0 failed'
 
     def test_protected_direct_suite_must_finish_its_checks(self) -> None:
         self.require_namespaces()
-        footer = "ok — update-skills: 1/1 assertions passed"
+        footer = "ok — update-skills: 11/11 assertions passed"
         for output in (
             "",
+            "ok — update-skills: 1/1 assertions passed",
             "SKIP: no space",
             "0/0 passed",
             "1/1 passed",
@@ -1246,14 +1269,16 @@ echo 'harness-doctor-attribution: 1 passed, 0 failed'
                 proc = self.repo.run("--protected")
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertIn("assertion summary", proc.stdout)
-        write(self.suite, f"test -x scripts/update-skills.sh && echo '{footer}'\n")
+        shutil.copyfile(TESTS_DIR / self.suite.name, self.suite)
+        shutil.copyfile(REPO_ROOT / "scripts" / self.source.name, self.source)
         proc = self.repo.run("--protected")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_suite_specific_footers_do_not_count_partial_runs(self) -> None:
         log = self.repo.root / "log"
         for suite, good, bad in (
-            ("group-timeout", "2/2 passed", "1/2 passed"),
+            ("group-timeout", "70/70 passed", "1/1 passed"),
+            ("group-timeout", "67/67 passed", "1/2 passed"),
             (
                 "papers-no-pycache",
                 "ok — papers no-pycache: 7/7 assertions passed (floor 7)",
@@ -1278,8 +1303,18 @@ echo 'harness-doctor-attribution: 1 passed, 0 failed'
                     write(log, incomplete + "\n")
                     self.assertFalse(RUNNER_MODULE["positive_summary"](log, name))
 
+    def select_storage_fixture(self) -> None:
+        # Use a single-input suite with no assertion floor for the synthetic
+        # filesystem probes. Actual update-skills coverage runs separately.
+        self.repo.keep_steps()
+        self.repo.append_steps("- run: bash tests/marketplace-repin-merge.test.sh\n")
+        self.suite = self.suite.with_name("marketplace-repin-merge.test.sh")
+        self.source = self.source.with_name("marketplace-repin-merge.sh")
+        write(self.source, "1 0\n", 0o755)
+
     def test_parallel_children_have_private_scratch_and_read_only_inputs(self) -> None:
         self.require_namespaces()
+        self.select_storage_fixture()
         self.repo.append_steps(
             "- run: bash tests/doctor-sites-symlink-dedupe.test.sh\n"
         )
@@ -1336,13 +1371,14 @@ printf 'retried on host' > calls.log
 
     def test_full_private_tmp_cannot_spill_into_checkout(self) -> None:
         self.require_namespaces()
+        self.select_storage_fixture()
         write(
             self.suite,
             """set -eu
 python3 - <<'PY'
 import errno, os
 from pathlib import Path
-p = Path('scripts/update-skills.sh')
+p = Path('scripts/marketplace-repin-merge.sh')
 assert Path.cwd() == Path('/repo') and os.statvfs(p).f_flag & os.ST_RDONLY
 fs = os.statvfs('/tmp')
 assert 0 < fs.f_blocks * fs.f_frsize <= 64 * 1024 * 1024
@@ -1361,7 +1397,7 @@ with open('/tmp/full', 'xb') as f:
         assert exc.errno == errno.EROFS, exc
     else:
         raise AssertionError('checkout became writable')
-print('update-skills: 2 passed, 0 failed')
+print('marketplace-repin-merge: 2 passed, 0 failed')
 PY
 """,
         )
@@ -1615,11 +1651,29 @@ class LocalResultRecordTests(unittest.TestCase):
         partial = self.run_runner("--protected", "--read", sha)
         self.assertEqual(partial.returncode, 0, partial.stderr)
         self.assertEqual(json.loads(partial.stdout)["outcome"], "partial")
+        self.assertEqual(
+            json.loads(partial.stdout)["completion_policy"], "suite-footer"
+        )
+        self.assertNotIn("historical protected record", partial.stderr)
         self.assertEqual(self.run_runner().returncode, 0)
         self.assertEqual(self.record(sha)["outcome"], "pass")
         self.assertEqual(
             self.run_runner("--protected", "--read", sha).stdout, partial.stdout
         )
+
+    def test_historical_protected_read_does_not_claim_completion(self) -> None:
+        import json
+
+        sha = self.git("rev-parse", "HEAD")
+        root = self.record_dir.parent.parent / "protected-suites" / self.record_dir.name
+        root.mkdir(parents=True)
+        legacy = {"schema": 1, "sha": sha, "outcome": "pass"}
+        write(root / f"{sha}.json", json.dumps(legacy))
+        read = self.run_runner("--protected", "--read", sha)
+        self.assertEqual(read.returncode, 0, read.stderr)
+        self.assertEqual(json.loads(read.stdout), legacy)
+        self.assertIn("completion was not verified", read.stderr)
+        self.assertEqual(self.run_runner("--read", sha).returncode, 4)
 
     def test_a_failed_record_write_keeps_the_suite_scratch(self) -> None:
         # PR #1808 review: when the record cannot be written, the scratch logs
