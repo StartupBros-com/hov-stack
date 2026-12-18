@@ -495,7 +495,7 @@ else:
   # deliberate, so this reports and never fails anything. A crash prints a
   # traceback on stderr, which is surfaced below.
   _pd_err=$(mktemp) || exit 1
-  python3 "$SCRIPTS/plugin-delivery-report.py" 2>"$_pd_err"
+  python3 -IB "$SCRIPTS/plugin-delivery-report.py" 2>"$_pd_err"
   _pd_rc=$?
   [ "$_pd_rc" -le 2 ] || echo "WARN plugin delivery report did not finish (exit $_pd_rc)"
   if [ -s "$_pd_err" ]; then

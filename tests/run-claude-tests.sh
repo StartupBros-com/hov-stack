@@ -5,7 +5,8 @@
 # Discovery, relative to the repo root, sorted by path:
 #   tests/*.test.sh, scripts/tests/*.test.sh   bash <file>
 #   tests/*.test.py                                    python3 <file>
-#   tests/test_*.py    python3 -m unittest discover -s tests -p <name> -v
+#   tests/test_*.py, tools/hov-guard/tests/test_prepare_release.py
+#                             python3 -m unittest discover -s <dir> -p <name> -v
 #                             (top-level import; a run that
 #                             collects 0 tests is a failure, since three suites
 #                             carry no __main__ guard and would pass vacuously)
@@ -238,7 +239,7 @@ discover() {
     for f in tests/*.test.py; do
       [ -e "$f" ] && printf 'pys\t%s\n' "$f"
     done
-    for f in tests/test_*.py; do
+    for f in tests/test_*.py tools/hov-guard/tests/test_prepare_release.py; do
       [ -e "$f" ] && printf 'py\t%s\n' "$f"
     done
     [ -d plugins/hov-stack/skills ] && find plugins/hov-stack/skills -type f -name '*.test.mjs' | while IFS= read -r f; do

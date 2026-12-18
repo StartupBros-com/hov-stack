@@ -155,6 +155,8 @@ grep -q '^sync: moved: hov-stack updated ' <<<"$OUT" || { echo "$OUT"; fail "mov
 grep -q 'successor-hook.js' "$H/.claude/settings.json" || fail "moved: the registration did not merge"
 [ -f "$H/.claude/hooks/SessionStart/successor-hook.js" ] || fail "moved: the hook file is not reachable through ~/.claude/hooks"
 [ "$(result_state)" = moved ] || fail "moved: result file says $(result_state)"
+after=$(head_of)
+grep -Fq -- "--history ${before:0:12} ${after:0:12}" "$H/.claude/.hov-stack/sync-result" || fail "moved: next session has no checkout history range"
 no_lock moved
 stamp=$(cat "$H/.claude/.hov-stack/settings-apply.stamp")
 want=$(run_clean "$H" CLAUDE_HOME="$H/.claude" node -e '

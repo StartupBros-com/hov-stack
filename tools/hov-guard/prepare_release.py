@@ -12,11 +12,15 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 CHECK = "release/scripts/plugin-ci.sh"
 CARD = ".claude-plugin/marketplace.json"
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+NODE_PACKAGES = {
+    "design-rails": "design-rails",
+    "product-video": "@startupbros/product-video",
+}
 ISOLATED_GIT_ENV = {
     k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "BASH_ENV"
 }
@@ -58,8 +62,12 @@ def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def invalid_constant(value: str) -> NoReturn:
+    raise ValueError(f"invalid JSON value: {value}")
+
+
 def bump(raw: bytes, name: str, old: str, new: str) -> bytes:
-    obj = json.loads(raw, object_pairs_hook=unique)
+    obj = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
     if (
         not isinstance(obj, dict)
         or obj.get("name") != name
@@ -67,14 +75,13 @@ def bump(raw: bytes, name: str, old: str, new: str) -> bytes:
     ):
         raise ValueError("plugin identity or manifest version mismatch")
     literal = json.dumps(old).encode()
-    matches = list(re.finditer(rb'"version"\s*:\s*' + re.escape(literal), raw))
-    if len(matches) != 1:
-        raise ValueError("ambiguous manifest version")
-    end = matches[0].end()
-    result = raw[: end - len(literal)] + json.dumps(new).encode() + raw[end:]
-    if json.loads(result) != obj | {"version": new}:
-        raise ValueError("cannot isolate manifest version")
-    return result
+    expected = obj | {"version": new}
+    for match in re.finditer(rb'"version"\s*:\s*' + re.escape(literal), raw):
+        end = match.end()
+        result = raw[: end - len(literal)] + json.dumps(new).encode() + raw[end:]
+        if json.loads(result) == expected:
+            return result
+    raise ValueError("cannot isolate manifest version")
 
 
 def bump_project(raw: bytes, name: str, old: str, new: str) -> bytes:
@@ -145,6 +152,12 @@ def version_edits(plugin: Path, old: str, new: str) -> dict[Path, bytes]:
     edits = {plugin / "VERSION": (new + "\n").encode()}
     for path in manifests(plugin):
         edits[path] = bump(path.read_bytes(), name, old, new)
+    if name in NODE_PACKAGES:
+        package = plugin / "package.json"
+        try:
+            edits[package] = bump(package.read_bytes(), NODE_PACKAGES[name], old, new)
+        except ValueError as exc:
+            raise ValueError(f"{package.name}: {exc}") from exc
     if name in ("memory-dream", "papercut"):
         project = plugin / "pyproject.toml"
         module = plugin / name.replace("-", "_") / "__init__.py"
@@ -170,39 +183,89 @@ def listed(root: Path, ref: str, name: str) -> str | None:
         raise ValueError(f"cannot establish marketplace version: {exc}") from exc
 
 
-def bullets(path: Path) -> list[str]:
-    lines = path.read_text(encoding="utf-8").splitlines()
-    headings = [
-        i
-        for i, line in enumerate(lines)
-        if re.fullmatch(r"##[ \t]*Highlights[ \t]*", line)
-    ]
+def highlight_block(
+    lines: list[str], label: str, *, allow_legacy_heading: bool = False
+) -> tuple[list[str], int]:
+    """Return the card's bullets and the insertion point after the last one."""
+    headings = []
+    fence = ""
+    comment = False
+    for i, raw in enumerate(lines):
+        line = raw.rstrip("\r\n")
+        # The downstream extractor also sees headings inside code and comments.
+        # Refuse those lookalikes rather than validating or carrying the wrong list.
+        if re.match(r"^##[ \t]*Highlights", line):
+            canonical = re.fullmatch(r"##[ \t]+Highlights(?:[ \t]+#+)?[ \t]*", line)
+            # Older release notes could omit the space after ##.
+            legacy = allow_legacy_heading and line.rstrip(" \t") == "##Highlights"
+            if fence or comment or not (canonical or legacy):
+                raise ValueError(f"expected one ## Highlights section in {label}")
+            headings.append(i)
+        elif not (fence or comment) and re.fullmatch(
+            r" {1,3}##[ \t]+Highlights(?:[ \t]+#+)?[ \t]*", line
+        ):
+            raise ValueError(f"write ## Highlights at the start of the line in {label}")
+        if fence:
+            closing = re.fullmatch(r" {0,3}(" + fence[0] + r"+)[ \t]*", line)
+            if closing and len(closing[1]) >= len(fence):
+                fence = ""
+        elif not comment and (opening := re.match(r" {0,3}(```+|~~~+)", line)):
+            fence = opening[1]
+        else:
+            # A comment may open after visible text, or reopen on the same line.
+            for marker in re.findall(r"<!--|--!?>", line):
+                comment = marker == "<!--"
     if len(headings) != 1:
-        raise ValueError(f"expected one ## Highlights section in {path.name}")
-    result = []
-    for line in lines[headings[0] + 1 :]:
+        raise ValueError(f"expected one ## Highlights section in {label}")
+    bullets = []
+    end = headings[0] + 1
+    for i in range(end, len(lines)):
+        line = lines[i].rstrip("\r\n")
         if line.startswith("## "):
             break
         if not line.strip():
             continue
-        match = re.fullmatch(r"[-*•]\s+(.+)", line)
-        if not match:
-            raise ValueError(f"cannot carry a non-bullet in {path.name}")
-        result.append(match[1].strip())
-    if not result:
-        raise ValueError(f"empty Highlights in {path.name}")
-    return result
+        match = re.fullmatch(r"[-*•][ \t]+(.+)", line)
+        if not match or not match[1].strip() or len(line.splitlines()) != 1:
+            raise ValueError(f"expected a single-line bullet in Highlights in {label}")
+        bullets.append(match[1].strip())
+        end = i + 1
+    if not bullets:
+        raise ValueError(f"empty Highlights in {label}")
+    return bullets, end
+
+
+def notes_lines(path: Path) -> list[str]:
+    if not path.is_file():
+        raise ValueError(f"not a Markdown file: {path}")
+    text = path.read_bytes().decode("utf-8")
+    if "\0" in text or "\r" in text.replace("\r\n", ""):
+        raise ValueError(f"expected UTF-8 Markdown with LF or CRLF in {path.name}")
+    *terminated, tail = text.split("\n")
+    return [line + "\n" for line in terminated] + ([tail] if tail else [])
 
 
 def render(
-    folder: Path, old: str, new: str, members: str | None, highlights: list[str]
+    folder: Path,
+    old: str,
+    new: str,
+    members: str | None,
+    highlights: list[str],
+    notes_file: Path | None,
 ) -> str:
-    lines = list(highlights)
+    body = []
+    end = 0
+    if notes_file is not None:
+        body = notes_lines(notes_file)
+        lines, end = highlight_block(body, notes_file.name)
+    else:
+        lines = list(highlights)
     if any(
         not line.strip() or len(line.splitlines()) != 1 or line != line.strip()
         for line in lines
     ):
         raise ValueError("each Highlight must be a single nonempty line")
+    pending = []
     if members is not None:
         current, prior, target = version(members), version(old), version(new)
         if current > prior:
@@ -212,8 +275,22 @@ def render(
         for path in sorted(folder.glob("v*.md")):
             v = path.stem[1:]
             if VERSION.fullmatch(v) and current < version(v) < target:
-                lines.extend(bullets(path))
-    distinct = list(dict.fromkeys(lines))
+                bullets, _ = highlight_block(
+                    notes_lines(path), path.name, allow_legacy_heading=True
+                )
+                pending.extend(bullets)
+    distinct = list(dict.fromkeys(lines + pending))
+    if notes_file is not None:
+        # plugin-ci warns if the card will only show the first three. Keep the
+        # entire body and insert only missing bullets before the next section.
+        additions = [line for line in distinct if line not in lines]
+        if additions:
+            last = body[end - 1]
+            eol = "\r\n" if last.endswith("\r\n") else "\n"
+            if not last.endswith("\n"):
+                body[end - 1] += eol
+            body[end:end] = [f"- {line}{eol}" for line in additions]
+        return "".join(body)
     if len(distinct) > 3:
         raise ValueError(
             "more than three Highlights; review the announcement before preparing a bump"
@@ -356,7 +433,13 @@ def require_regular_entries(root: Path, prefix: str) -> None:
 
 
 def prepare(
-    name: str, new: str, base: str, highlights: list[str], *, bundle: bool
+    name: str,
+    new: str,
+    base: str,
+    highlights: list[str],
+    *,
+    bundle: bool,
+    notes_file: Path | None,
 ) -> tuple[str, bytes]:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
         raise ValueError("invalid plugin name")
@@ -406,7 +489,7 @@ def prepare(
                 members is None or version(members) < version(previous)
             ):
                 raise ValueError("review removed or regressed marketplace listing")
-        content = render(folder, old, new, members, highlights)
+        content = render(folder, old, new, members, highlights, notes_file)
         updates = version_edits(plugin, old, new)
         updates[notes] = content.encode()
         folder.mkdir(exist_ok=True, parents=True)
@@ -524,11 +607,17 @@ def main() -> int:
         required=True,
         help="full commit ID read before preparing this change",
     )
-    parser.add_argument(
+    notes = parser.add_mutually_exclusive_group(required=True)
+    notes.add_argument(
         "--highlight",
         action="append",
-        required=True,
         help="one new customer-facing sentence; repeat for another",
+    )
+    notes.add_argument(
+        "--notes-file",
+        type=Path,
+        metavar="PATH",
+        help="UTF-8 editorial Markdown with one ## Highlights section",
     )
     parser.add_argument(
         "--output-dir",
@@ -549,7 +638,12 @@ def main() -> int:
     try:
         with private_directory(directory) if directory else nullcontext() as fd:
             checked, payload = prepare(
-                args.plugin, args.version, args.base, args.highlight, bundle=args.bundle
+                args.plugin,
+                args.version,
+                args.base,
+                args.highlight or [],
+                bundle=args.bundle,
+                notes_file=args.notes_file,
             )
             if directory is not None and fd is not None:
                 tag = f"{args.plugin}--v{args.version}"

@@ -66,6 +66,10 @@ plugins="$(jq -r '.plugins[] | select(type == "object") | .name' "$MANIFEST")" \
 : > "$PLAN_FILE"
 drift=0
 checked=0
+# Indexed arrays keep Bash 3 compatibility and treat repo names as data, not subscripts.
+release_repos=()
+release_lists=()
+repo_count=0
 
 while IFS= read -r name; do
   [ -n "$name" ] || continue
@@ -83,7 +87,21 @@ while IFS= read -r name; do
   # A non-whitespace separator preserves the empty path of a url entry.
   IFS=$'\x1f' read -r _shape repo _path prefix _url <<<"${source_fields//$'\t'/$'\x1f'}"
 
-  rel="$(newest_release "$repo" "$prefix")" || fail "could not read releases for $repo"
+  repo_key="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$repo")" \
+    || fail "could not normalize repository $repo"
+  for ((i=0; i<repo_count; i++)); do
+    if [ "${release_repos[$i]}" = "$repo_key" ]; then
+      break
+    fi
+  done
+  if [ "$i" -eq "$repo_count" ]; then
+    release_lists[i]="$(list_releases "$repo" | jq -c 'map(select(type == "object") | {id,tag_name,created_at,prerelease,draft})')" \
+      || fail "could not read releases for $repo"
+    release_repos[i]="$repo_key"
+    repo_count=$((repo_count + 1))
+  fi
+  rel="$(newest_release_from_list "$prefix" <<<"${release_lists[$i]}")" \
+    || fail "could not select releases for $repo"
   if [ -z "$rel" ]; then
     printf 'skip %s: no non-prerelease release yet\n' "$name" >&2
     continue

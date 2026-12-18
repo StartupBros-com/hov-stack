@@ -154,6 +154,9 @@ run "$T" --list
 has '^sh    run    tests/good.test.sh' "--list did not list the suite"
 ok "--list prints the discovered suites and runs none"
 
+bash "$RUNNER" --list | grep -Fx 'py    run    tools/hov-guard/tests/test_prepare_release.py' || fail 'release preparation suite absent or excluded'
+ok 'CI discovers release preparation as a required unittest suite'
+
 echo "== 10: positional arguments select suites; an unknown one exits 2 =="
 T=$(plant pick)
 suite "$T" a "touch '$T/a-ran'; exit 0"

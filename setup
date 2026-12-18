@@ -454,6 +454,12 @@ checkout_advance() {  # checkout_advance update|sync
   pull_new=$new
   pull_status=moved
 }
+checkout_history_hint() {
+  if command -v python3 >/dev/null 2>&1 && [ -f "$HOV_STACK/scripts/plugin-delivery-report.py" ]; then
+    printf 'Checkout changes: python3 -IB %q --history %s %s\n' "$HOV_STACK/scripts/plugin-delivery-report.py" "$1" "$2"
+  fi
+  return 0
+}
 update_checkout() {
   local head ahead
   checkout_advance update
@@ -465,7 +471,8 @@ update_checkout() {
       urow checkout skipped "$HOV_STACK has no commits, so there is nothing to pull" ;;
     handoff)
       echo "hov-stack: ${pull_old:0:7} -> ${head:0:7}"
-      urow checkout ok "updated ${pull_old:0:7} -> ${head:0:7}" ;;
+      urow checkout ok "updated ${pull_old:0:7} -> ${head:0:7}"
+      checkout_history_hint "$pull_old" "$head" ;;
     detached)
       urow checkout skipped "HEAD is detached, so there is no branch to pull: git -C $HOV_STACK switch <your branch>, then re-run ./setup --update" ;;
     noupstream)
@@ -750,7 +757,8 @@ const a = ver(ref), b = ver(want);
 console.log(a && b && (a[0] - b[0] || a[1] - b[1] || a[2] - b[2]) < 0 ? "older-tag" : "other-rev");'
 
 update_plugins() {  # marketplaces and plugins; needs the hov marketplace listed
-  local mjson pjson plan line name id m_ok=0 m_fail=0 p_ok=0 p_fail=0 out marks="" plugs="" detail
+  local mjson pjson after plan line name id m_ok=0 m_fail=0 p_ok=0 p_fail=0 out marks="" detail
+  local plugs=()
   echo "hov-stack: refreshing the marketplaces hov-stack offers plugins from"
   if ! mjson=$(claude plugin marketplace list --json) || ! pjson=$(claude plugin list --json); then
     urow refresh skipped "could not read what Claude Code lists: re-run ./setup --update"
@@ -763,7 +771,7 @@ update_plugins() {  # marketplaces and plugins; needs the hov marketplace listed
   while IFS= read -r line; do
     case "$line" in
       'M '*) marks="$marks ${line#M }" ;;
-      'P '*) plugs="$plugs ${line#P }" ;;
+      'P '*) plugs+=("${line#P }") ;;
     esac
   done <<EOF
 $plan
@@ -775,18 +783,31 @@ EOF
     if out=$(claude plugin marketplace update "$name" 2>&1 < /dev/null); then m_ok=$((m_ok + 1)); else m_fail=$((m_fail + 1)); fi
     [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/  /'
   done
-  [ -z "$plugs" ] || echo "hov-stack: updating the plugins hov-stack offers that you have installed"
-  for id in $plugs; do
+  if [ -n "${plugs[0]:-}" ]; then
+    echo "hov-stack: updating the plugins hov-stack offers that you have installed"
+  fi
+  for id in ${plugs[@]+"${plugs[@]}"}; do
     if out=$(claude plugin update "$id" --scope user 2>&1 < /dev/null); then p_ok=$((p_ok + 1)); else p_fail=$((p_fail + 1)); fi
     [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/  /'
   done
-  detail="refreshed $m_ok marketplaces, updated $p_ok plugins"
+  detail="refreshed $m_ok marketplaces, $p_ok plugin update commands completed"
   if [ $((m_fail + p_fail)) -gt 0 ]; then
     urow refresh skipped "$detail; $m_fail marketplace and $p_fail plugin commands did not finish (their lines are above; offline? re-run ./setup --update)"
   else
     urow refresh ok "$detail"
   fi
-  if [ "$p_ok" -gt 0 ]; then echo "hov-stack: Claude Code sessions started from now on load the new plugin versions."; fi
+  if [ $((p_ok + p_fail)) -eq 0 ]; then return 0; fi
+  # Reuse the list that planned the updates; take one more only when there were attempts.
+  # A successful command can be a no-op, and an error can leave a partial update.
+  if command -v python3 >/dev/null 2>&1 && [ -r "$HOV_STACK/scripts/plugin-upgrades.py" ]; then
+    if after=$(claude plugin list --json) && python3 -IB "$HOV_STACK/scripts/plugin-upgrades.py" --repo "$HOV_STACK" \
+      --installed <(printf '%s' "$pjson") <(printf '%s' "$after") ${plugs[@]+"${plugs[@]}"}; then
+      return 0
+    fi
+    echo "  Installed plugin version comparison unavailable: could not compare Claude Code lists."
+  else
+    echo "  Installed plugin version comparison unavailable: needs Python 3.9+ and the checkout's plugin-upgrades.py."
+  fi
 }
 
 update_programs() {  # gh, uv, jsm through install-release.sh --update
@@ -2109,8 +2130,12 @@ sync_main() {
     return 1
   fi
   [ -z "$sync_merge_warn" ] || text="$text; the merge left something for you: $sync_merge_warn"
-  # 6. Result.
+  # 6. Store the checkout range in the one result the next session sees, not
+  # just on the background process's stdout. Never include commit subjects.
   if [ "$moved" = 1 ]; then
+    local hint
+    hint=$(checkout_history_hint "${from:0:12}" "${to:0:12}")
+    if [ -n "$hint" ]; then text="$text; $hint"; fi
     if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ] || [ "$agy_refresh_failed" = 1 ] || [ "$omp_refresh_failed" = 1 ]; then sync_finish warning "$mv_text; $text"
     else sync_finish moved "$mv_text; $text"
     fi

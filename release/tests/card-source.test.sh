@@ -83,11 +83,19 @@ pass 'list_releases flattens two array pages'
 if TMPDIR="$TMP/temps" FAKE_GH_FAIL_AT_PAGE=2 list_releases acme/mono >"$TMP/out" 2>"$TMP/err"; then die 'partial page read succeeded'; fi
 [ ! -s "$TMP/out" ] || die 'partial read printed releases'
 [ -z "$(ls -A "$TMP/temps")" ] || die 'failed list leaked its temp file'
-pass 'page-two gh failure returns no partial releases and removes its temp file'
+pass 'page-two gh failure returns no partial releases and leaves no temp files'
 printf '{}\n' > "$FIX/acme/mono/page-2.json"
 if TMPDIR="$TMP/temps" list_releases acme/mono >"$TMP/out" 2>"$TMP/err"; then die 'object page accepted'; fi
 [ -z "$(ls -A "$TMP/temps")" ] || die 'invalid page leaked its temp file'
-pass 'a non-array page is refused and its temp file removed'
+pass 'a non-array page is refused and leaves no temp files'
+: > "$FIX/acme/mono/page-1.json"
+: > "$FIX/acme/mono/page-2.json"
+if list_releases acme/mono >"$TMP/out" 2>"$TMP/err"; then die 'no pages reported as an empty release listing'; fi
+[ ! -s "$TMP/out" ] || die 'missing pages printed a release listing'
+pass 'successful transport with no JSON pages is a read failure'
+printf '[]\n' > "$FIX/acme/mono/page-1.json"
+[ "$(list_releases acme/mono)" = '[]' ] || die 'an empty array page was not accepted'
+pass 'an explicit empty release page is a valid listing'
 jq -n '[
   {id:1,tag_name:"gadget--v1.0.0",draft:false,prerelease:false,created_at:"2026-01-01"},
   {id:2,tag_name:"gadgets--v9.0.0",draft:false,prerelease:false,created_at:"2026-02-01"},

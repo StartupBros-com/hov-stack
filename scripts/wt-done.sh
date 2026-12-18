@@ -892,12 +892,18 @@ activate_checkout() {
 
 activate() {
   local repo="$1" mc="$2"
-  [ -n "${_activated[$repo]:-}" ] && return 0
-  _activated[$repo]=1
-  # Said once per repo rather than left silent: the closing session is told to report
-  # the activation line, and its absence read as a skipped step (seven papercuts
-  # from five repos, 2026-09).
-  activate_checkout "$repo" "$mc"
+  if [ -z "${_activated[$repo]:-}" ]; then
+    _activated[$repo]=1
+    activate_checkout "$repo" "$mc"
+  fi
+  # Use the installed reader, not executable code from the repo being closed.
+  # Compare with the fetched main even when freshening the checkout failed.
+  local reader="${_lib%/lib/*}/plugin-delivery-report.py" rc=0
+  if [ "$DRY_RUN" != 1 ] && [ -f "$repo/.claude-plugin/marketplace.json" ] &&
+    [ -f "$repo/scripts/plugin-delivery-report.py" ] && [ -f "$reader" ]; then
+    timeout --kill-after=2 10 python3 -IB "$reader" --repo "$repo" --ref origin/main --age-hours 0 --change "$mc" || rc=$?
+    if [ "$rc" -gt 2 ]; then echo "      plugin delivery: unavailable (rc=$rc)"; fi
+  fi
   return 0
 }
 

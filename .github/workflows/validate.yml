@@ -149,7 +149,7 @@ jobs:
       - name: Run pins PR title tests
         run: bash ./release/tests/pins-pr-title.test.sh
       - name: Lint root workflows
-        run: actionlint -config-file .github/actionlint.yaml .github/workflows/plugins-ci.yml .github/workflows/auto-release.yml .github/workflows/release.yml .github/workflows/publish-staged-release.yml .github/workflows/release-train.yml .github/workflows/release-pins-refresh.yml .github/workflows/ci.yml .github/workflows/hov-tool-drop-announce.yml .github/workflows/validate.yml .github/workflows/repin-reconcile.yml
+        run: actionlint -config-file .github/actionlint.yaml .github/workflows/plugins-ci.yml .github/workflows/auto-release.yml .github/workflows/release.yml .github/workflows/publish-staged-release.yml .github/workflows/release-train.yml .github/workflows/release-pins-refresh.yml .github/workflows/plugin-previews.yml .github/workflows/ci.yml .github/workflows/hov-tool-drop-announce.yml .github/workflows/validate.yml .github/workflows/repin-reconcile.yml
 
   public-pr-syntax:
     name: Public PR data check

@@ -5,6 +5,8 @@ commits of that repository, then moves main and checks what the report says.
 No git call is mocked: the report's answer is only as good as its reading of a
 real history.
 """
+from __future__ import annotations
+
 import importlib.util
 import io
 import json
@@ -17,6 +19,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location(
     "plugin_delivery_report", REPO_ROOT / "scripts" / "plugin-delivery-report.py")
+assert _spec is not None and _spec.loader is not None
 PDR = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(PDR)
 
@@ -34,9 +37,12 @@ class Repo:
         self.git("init", "-q", "-b", "main")
         self.git("remote", "add", "origin", "git@github.com:acme/stack.git")
 
-    def git(self, *args: str) -> str:
+    def git(self, *args: str, date: str | None = None) -> str:
+        env = {**os.environ, **GIT_ENV}
+        if date:
+            env.update(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
         r = subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True,
-                           env={**os.environ, **GIT_ENV}, check=True)
+                           env=env, check=True)
         return r.stdout.strip()
 
     def write(self, rel: str, text: str) -> None:
@@ -44,9 +50,9 @@ class Repo:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
 
-    def commit(self, msg: str) -> str:
+    def commit(self, msg: str, *, date: str | None = None) -> str:
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", msg)
+        self.git("commit", "-q", "-m", msg, date=date)
         return self.git("rev-parse", "HEAD")
 
     def manifest(self, cards: list) -> None:
@@ -267,6 +273,175 @@ class TestDeliveryReport(unittest.TestCase):
         self.assertEqual(len(warns(out)), 1, out)
         self.assertIn("UNKNOWN for beta", warns(out)[0])
         self.assertIn("1 current, 0 ahead of their pin, 1 could not be compared", out)
+
+    def cli(self, *args, rc=0):
+        r = subprocess.run(["python3", str(REPO_ROOT / "scripts/plugin-delivery-report.py"),
+                            "--repo", str(self.repo.root), *args], capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        self.assertEqual(r.stderr, "")
+        return r.stdout
+
+    def test_pending_bump_does_not_cover_later_work(self):
+        self.repo.manifest([card("alpha", self.pin)])
+        self.repo.write("plugins/alpha/VERSION", "0.1.1\n")
+        self.repo.write("plugins/alpha/.claude-plugin/plugin.json",
+                        json.dumps({"name": "alpha", "version": "0.1.1"}))
+        self.repo.write("plugins/alpha/bin/run.sh", "echo 2\n")
+        bump = self.repo.commit("fix(alpha): prepare v0.1.1")
+        row = json.loads(self.cli("--json", "--age-hours", "0", rc=1))["cards"][0]
+        self.assertEqual(row["pending"], bump)
+        self.assertEqual(row["unprepared"], [])
+        self.assertIsNone(row["candidate"])
+        self.repo.write("plugins/alpha/bin/run.sh", "echo 3\n")
+        later = self.repo.commit("fix(alpha): handle empty files (#42)")
+        self.repo.write("plugins/alpha/lib/y", "new")
+        self.repo.commit("perf: avoid copying (#43)")
+        row = json.loads(self.cli("--json", "--age-hours", "0", rc=1))["cards"][0]
+        self.assertEqual(row["pending"], bump)
+        self.assertEqual(row["unprepared"], ["bin/run.sh", "lib/y"])
+        self.assertEqual(row["candidate"]["version"], "0.1.2")
+        self.assertEqual(row["candidate"]["changes"][-1], later)
+        self.assertEqual(len(row["candidate"]["changes"]), 2)
+        self.assertNotIn("prepare_release.py", self.cli(rc=1))
+        out = self.cli("--age-hours", "0", rc=1)
+        self.assertEqual(out.count("prepare_release.py alpha 0.1.2"), 1)
+        self.assertIn("pending pin", out)
+
+    def test_mismatched_bump_is_not_promotion_evidence(self):
+        self.repo.manifest([card("alpha", self.pin)])
+        self.repo.write("plugins/alpha/VERSION", "0.1.1\n")
+        self.repo.commit("fix: incomplete release")
+        row = json.loads(self.cli("--json", rc=2))["cards"][0]
+        self.assertEqual(row["state"], "unknown")
+        self.assertIn("manifest", row["reason"])
+
+    def test_change_scopes_each_target_and_does_not_call_an_ancestor_installed(self):
+        self.repo.write("plugins/alpha/bin/run.sh", "echo 2\n")
+        self.repo.write("plugins/beta/lib/x.py", "x = 2\n")
+        mixed = self.repo.commit("perf: two targets")
+        self.repo.manifest([card("alpha", mixed), card("beta", self.pin)])
+        self.repo.commit("chore: repin alpha only")
+        out = self.cli("--change", mixed, rc=1)
+        self.assertIn("alpha: pin includes", out)
+        self.assertIn("beta: pin excludes", out)
+        self.assertNotIn("installed", out)
+        self.repo.write("plugins/alpha/docs/foo.md", "doc")
+        self.repo.write("README.md", "readme")
+        self.assertEqual(self.cli("--change", self.repo.commit("docs: unrelated")), "")
+        self.repo.write("plugins/alpha/LICENSE", "license")
+        single = self.repo.commit("chore: licensing")
+        self.assertNotIn("beta", self.cli("--change", single, rc=1))
+        self.assertNotIn("prepare_release.py", self.cli("--age-hours", "0", "--plugin", "alpha", rc=1))
+        self.assertIn("UNKNOWN", self.cli("--change", "missing", rc=2))
+
+    def test_a_restored_file_does_not_age_an_unrelated_later_edit(self):
+        self.repo.manifest([card('alpha', self.pin)])
+        self.repo.write('plugins/alpha/bin/run.sh', 'echo 2\n')
+        self.repo.commit('fix: temporary change')
+        self.repo.write('plugins/alpha/bin/run.sh', 'echo 1\n')
+        self.repo.commit('Revert temporary change')
+        self.repo.write('plugins/alpha/bin/run.sh', 'echo 1 # explain\n')
+        self.repo.commit('chore: annotate')
+        data = json.loads(self.cli('--age-hours', '0', '--json', rc=1))
+        self.assertIsNone(data['cards'][0]['candidate'])
+
+    def test_regular_merge_retains_the_qualifying_branch_commit(self):
+        self.repo.manifest([card('alpha', self.pin)])
+        self.repo.commit('chore: cards')
+        self.repo.git('switch', '-c', 'feature')
+        self.repo.write('plugins/alpha/bin/run.sh', 'echo 2\n')
+        fix = self.repo.commit('fix: handle empty data')
+        self.repo.git('switch', 'main')
+        self.repo.git('merge', '--no-ff', '-m', 'Merge pull request', 'feature')
+        data = json.loads(self.cli('--age-hours', '0', '--json', rc=1))
+        self.assertEqual(data['cards'][0]['candidate']['changes'], [fix])
+
+    def test_disjoint_merge_keeps_release_changes_from_both_parents(self):
+        self.repo.manifest([card('alpha', self.pin)])
+        self.repo.commit('chore: cards')
+        self.repo.git('switch', '-c', 'feature')
+        self.repo.write('plugins/alpha/lib/side', 'side\n')
+        side = self.repo.commit('fix: side change')
+        self.repo.git('switch', 'main')
+        self.repo.write('plugins/alpha/bin/run.sh', 'echo 2\n')
+        main = self.repo.commit('fix: main change')
+        self.repo.git('merge', '--no-ff', '-m', 'Merge pull request', 'feature')
+
+        row = json.loads(self.cli('--age-hours', '0', '--json', rc=1))['cards'][0]
+        self.assertCountEqual(row['candidate']['changes'], [main, side])
+
+    def test_old_fix_still_ages_a_candidate_after_disjoint_chore(self):
+        for fix_on_side in (False, True):
+            with self.subTest(fix_on_side=fix_on_side):
+                self.repo.git('switch', '-c', f'base-{fix_on_side}', self.pin)
+                self.repo.manifest([card('alpha', self.pin)])
+                self.repo.commit('chore: cards')
+                self.repo.git('branch', f'feature-{fix_on_side}')
+                if fix_on_side:
+                    self.repo.git('switch', f'feature-{fix_on_side}')
+                self.repo.write('plugins/alpha/bin/run.sh', 'echo 2\n')
+                fix = self.repo.commit('fix: old change', date='2001-01-01T00:00:00Z')
+                self.repo.git('switch', f'base-{fix_on_side}' if fix_on_side else f'feature-{fix_on_side}')
+                self.repo.write('plugins/alpha/lib/side', 'side\n')
+                self.repo.commit('chore: recent change')
+                self.repo.git('switch', f'base-{fix_on_side}')
+                self.repo.git('merge', '--no-ff', '-m', 'Merge pull request', f'feature-{fix_on_side}')
+
+                row = json.loads(self.cli('--json', rc=1))['cards'][0]
+                self.assertIsNotNone(row['candidate'])
+                self.assertEqual(row['candidate']['changes'], [fix])
+
+    def test_merge_that_takes_restored_file_does_not_age_later_edit(self):
+        self.repo.manifest([card('alpha', self.pin)])
+        self.repo.write('plugins/alpha/bin/run.sh', 'echo 2\n')
+        self.repo.commit('fix: temporary change')
+        self.repo.git('switch', '-c', 'restore')
+        self.repo.write('plugins/alpha/bin/run.sh', 'echo 1\n')
+        self.repo.commit('Revert temporary change')
+        self.repo.git('switch', 'main')
+        self.repo.write('plugins/alpha/lib/main', 'main\n')
+        self.repo.commit('chore: unrelated file')
+        self.repo.git('merge', '--no-ff', '-m', 'Merge restore', 'restore')
+        self.repo.write('plugins/alpha/bin/run.sh', 'echo 1 # explain\n')
+        self.repo.commit('chore: annotate')
+
+        row = json.loads(self.cli('--age-hours', '0', '--json', rc=1))['cards'][0]
+        self.assertIsNone(row['candidate'])
+
+    def test_merge_does_not_credit_a_fix_from_the_parent_it_overwrites(self):
+        self.repo.manifest([card('alpha', self.pin)])
+        self.repo.commit('chore: cards')
+        self.repo.git('switch', '-c', 'feature')
+        self.repo.write('plugins/alpha/bin/run.sh', 'echo side\n')
+        self.repo.commit('fix: side change')
+        self.repo.write('plugins/alpha/lib/side', 'side\n')
+        self.repo.commit('chore: add side file')
+        self.repo.git('switch', 'main')
+        self.repo.write('plugins/alpha/bin/run.sh', 'echo main\n')
+        self.repo.commit('chore: use main value')
+        self.repo.git('merge', '--no-ff', '-X', 'ours', '-m', 'Merge feature', 'feature')
+
+        row = json.loads(self.cli('--age-hours', '0', '--json', rc=1))['cards'][0]
+        self.assertEqual(row['unprepared'], ['bin/run.sh', 'lib/side'])
+        self.assertIsNone(row['candidate'])
+
+    def test_history_can_follow_distributed_sources_not_unpinned_main(self):
+        self.repo.manifest([card("alpha", self.pin)])
+        start = self.repo.commit("chore: first pin")
+        self.repo.write("plugins/alpha/bin/run.sh", "echo 2\n")
+        shipped = self.repo.commit("fix: should appear (#12)")
+        self.repo.write("plugins/alpha/bin/run.sh", "echo 3\n")
+        self.repo.commit("feat: not pinned")
+        self.repo.manifest([card("alpha", shipped)])
+        end = self.repo.commit("chore(marketplace): repin cards")
+        full = self.cli("--history", start, end)
+        self.assertIn("not pinned", full)
+        self.assertNotIn("repin cards", full)
+        dist = json.loads(self.cli("--history", start, end, "--plugin", "alpha", "--json"))
+        self.assertEqual((dist["from"], dist["to"]), (self.pin, shipped))
+        self.assertEqual([c["sha"] for c in dist["commits"]], [shipped])
+        self.assertIn("UNKNOWN", self.cli("--history", end, start, rc=2))
+        self.assertIn("UNKNOWN", self.cli("--history", start, end, "--plugin", "missing", rc=2))
 
     def test_the_command_line_compares_the_named_repository(self):
         self.repo.write("plugins/alpha/bin/run.sh", "echo 2\n")

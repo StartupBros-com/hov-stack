@@ -55,6 +55,23 @@ Run `./setup --update` in the checkout. It fast-forwards the checkout to the lat
 
 It leaves alone a `settings.json` setup has no record of creating, anything you installed some other way, a program that changed since `/hov-setup` installed it (jsm updates itself), and a checkout with commits or changes of yours that a fast-forward would lose, and says what it left and why. Plugin updates reach sessions started after it. Claude Code updates itself, and `jsm upgrade` updates the jeffreys-skills skills: setup prints that line rather than running it, since those skills come from your own subscription.
 
+### What changed?
+
+`./setup --update` compares the plugin versions Claude Code reports before and after the update. With Python 3.9+ and local marketplace history, it shows the first highlight and all upgrade instructions for each version you crossed. The first command below shows all highlights. `--sync` moves the checkout, not your installed plugins.
+
+From the checkout, use these read-only commands to look back. Add `--json` to any of them for an agent.
+
+```sh
+# Upgrade instructions between two installed versions
+python3 -IB scripts/plugin-upgrades.py pro-gate 0.67.0 0.69.1
+# Engineering history between two checkout revisions (replace OLD and NEW)
+python3 -IB scripts/plugin-delivery-report.py --history OLD NEW
+# Only changes between the two revisions selected by one plugin's marketplace card
+python3 -IB scripts/plugin-delivery-report.py --history OLD NEW --plugin pro-gate
+```
+
+Missing history is reported rather than treated as proof that no action is needed. For changes still waiting for a release, see [Trace delivery](docs/release/plugin-release-recipe.md#trace-delivery).
+
 ### Staying current without typing it
 
 On an install whose `settings.json` setup has a record of creating, hov-stack keeps itself current: a new Claude Code session starts `./setup --sync` in the background about once a day. It fetches, fast-forwards the checkout, links any new files, and merges the template into `settings.json`, under one lock, so a hook's file and the line that registers it arrive together. It moves the checkout only when it could also merge `settings.json`, and it says what it did at the start of your next session, once. `./setup --sync --no-pull` merges without pulling (for a checkout you moved by hand), and `HOV_UPDATE=notice` only reports how far behind the checkout is. `HOV_UPDATE=off` stops the background pull; the merge into a template you pulled yourself still runs. An install with no record of setup creating its `settings.json` is never moved or merged by itself: a session start tells you, at most once a day, to run `./setup --adopt` to see the merge and `./setup --adopt --yes` to make it.

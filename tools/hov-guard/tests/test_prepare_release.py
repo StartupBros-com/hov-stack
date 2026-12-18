@@ -80,7 +80,7 @@ class CandidateTests(unittest.TestCase):
         *extra: str,
         base_flag: str = "--base",
         version: str = "1.0.2",
-        highlight: str = FEATURE,
+        highlight: str | None = FEATURE,
         plugin: str = "lantern",
         output: str | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
@@ -93,8 +93,7 @@ class CandidateTests(unittest.TestCase):
                 version,
                 base_flag,
                 self.base,
-                "--highlight",
-                highlight,
+                *([] if highlight is None else ["--highlight", highlight]),
                 *([] if output is None else ["--output-dir", output]),
                 *extra,
             ],
@@ -135,6 +134,14 @@ class CandidateTests(unittest.TestCase):
         originals = {"VERSION": "1.0.1\n", ".claude-plugin/plugin.json": manifest}
         if name == "skill-tuner":
             originals["plugin.json"] = manifest.replace("Version", "Mirror")
+        elif name in ("product-video", "design-rails"):
+            package = "@startupbros/product-video" if name == "product-video" else name
+            originals["package.json"] = (
+                f'{{\n  "name": "{package}",\n  "version" : "1.0.1",\n'
+                '  "scripts": {"test": "node test-1.0.1.js"},\n'
+                '  "description": "Keep 1.0.1",\n'
+                '  "tool": {"version": "1.0.1"}\n}\n'
+            )
         else:
             originals["pyproject.toml"] = (
                 '[tool.sample]\nversion = "2.3.4"\n\n[project]\n'
@@ -152,7 +159,7 @@ class CandidateTests(unittest.TestCase):
         (self.root / prefix / "tests/ci.sh").chmod(0o755)
         self.base = self.commit()
         expected = {
-            prefix + path: content.replace('"1.0.1"', '"1.0.2"')
+            prefix + path: content.replace('"1.0.1"', '"1.0.2"', 1)
             for path, content in originals.items()
         }
         expected[prefix + "VERSION"] = "1.0.2\n"
@@ -194,6 +201,35 @@ class CandidateTests(unittest.TestCase):
 
     def test_skill_tuner_root_manifest(self) -> None:
         self.check_mirrors("skill-tuner")
+
+    def test_product_video_package_mirror(self) -> None:
+        self.check_mirrors("product-video")
+
+    def test_design_rails_package_mirror(self) -> None:
+        self.check_mirrors("design-rails")
+
+    def test_node_package_mirror_refuses_bad_or_changed_metadata(self) -> None:
+        self.mirrored_plugin("product-video")
+        key = "plugins/product-video/package.json"
+        original = (self.root / key).read_text()
+        destination = self.root / "out"
+        destination.mkdir(mode=0o700)
+        self.put(key, original.replace("node test", "node other-test"))
+        self.commit()
+        self.blocked("review concurrent change", plugin="product-video", output="out")
+        for body in (
+            original.replace("@startupbros/product-video", "product-video"),
+            original.replace('"1.0.1"', '"1.0.0"'),
+            original.replace('"1.0.1"', "1"),
+            original.replace("{", '{"version":"1.0.1",', 1),
+            original.replace("{", '{"private":NaN,', 1),
+            original[:-3],
+        ):
+            with self.subTest(body=body):
+                self.put(key, body)
+                self.base = self.commit()
+                self.blocked("package.json", plugin="product-video", output="out")
+                self.assertEqual(list(destination.iterdir()), [])
 
     def test_root_manifest_preserves_peer_description(self) -> None:
         self.mirrored_plugin("skill-tuner")
@@ -562,6 +598,15 @@ class CandidateTests(unittest.TestCase):
             f"## Highlights\n- {FEATURE}\n- {FIRST}\n- {EXTRA}\n",
         )
 
+    def test_highlight_cli_carries_prior_heading_without_space(self) -> None:
+        self.put(CARD, (self.root / CARD).read_text().replace("1.0.1", "1.0.0"))
+        self.put(OLD, f"##Highlights\n- {FIRST}\n")
+        self.base = self.commit()
+        self.apply()
+        self.assertEqual(
+            (self.root / NEW).read_text(), f"## Highlights\n- {FEATURE}\n- {FIRST}\n"
+        )
+
     def test_uncommitted_work_is_neither_used_nor_touched(self) -> None:
         self.put(MANIFEST, "staged")
         self.git("add", MANIFEST)
@@ -620,6 +665,96 @@ class CandidateTests(unittest.TestCase):
         self.put(SUITE, "#!/bin/sh\nexit 0\n")
         self.commit()
         self.blocked("review")
+
+    def test_editorial_notes_add_pending_bullets_without_changing_other_bytes(
+        self,
+    ) -> None:
+        self.put(CARD, (self.root / CARD).read_text().replace("1.0.1", "1.0.0"))
+        self.put(
+            OLD,
+            f"## Highlights\n- {FIRST}\n* {EXTRA}\n- {EXTRA}\n\n## Details\n- Older private detail.\n",
+        )
+        self.base = self.commit()
+        authored = (
+            "# Lantern 1.0.2\n\nChanges since v1.0.0\n\n## Highlights\n\n"
+            f"* {FEATURE}\n- {FIRST}\n- Reopen a collection from the home view.\n"
+            "- Pin frequently used views to the sidebar.\n"
+        )
+        tail = (
+            "\n## Upgrade\n\nRun `lantern update`.\n\n## Details\n\n"
+            "### Limits\n\nSaved searches are local to this device."
+        )
+        draft = self.root / "release draft.md"
+        draft.write_bytes((authored + tail).replace("\n", "\r\n").encode())
+        original = draft.read_bytes()
+        result = self.run_cli("--notes-file", draft.name, highlight=None)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertIn(b"only the first 3", result.stderr)
+        self.assertIn(b"bump release notes pass", result.stderr)
+        self.git(
+            "-c",
+            "core.whitespace=cr-at-eol",
+            "apply",
+            "--index",
+            "-",
+            data=result.stdout,
+        )
+        expected = (authored + f"- {EXTRA}\n" + tail).replace("\n", "\r\n").encode()
+        self.assertEqual((self.root / NEW).read_bytes(), expected)
+        self.assertEqual(draft.read_bytes(), original)
+
+    def test_editorial_notes_without_pending_bullets_are_copied_verbatim(self) -> None:
+        authored = f"## Highlights\n- {FEATURE}\n\n## Details\n\n```sh\necho hello\n```"
+        self.put("notes.md", authored)
+        result = self.run_cli("--notes-file", "notes.md", highlight=None)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertNotIn(b"only the first 3", result.stderr)
+        self.git("apply", "--index", "-", data=result.stdout)
+        self.assertEqual((self.root / NEW).read_bytes(), authored.encode())
+
+    def test_highlights_after_alternate_html_comment_end_are_visible(self) -> None:
+        self.put("notes.md", f"<!-- Draft --!>\n## Highlights\n- {FEATURE}\n")
+        result = self.run_cli("--notes-file", "notes.md", highlight=None)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertIn(FEATURE.encode(), result.stdout)
+
+    def test_bad_editorial_input_never_exposes_candidate(self) -> None:
+        dest = self.root / "out"
+        dest.mkdir(mode=0o700)
+        draft = "notes.md"
+        valid = f"## Highlights\n- {FEATURE}\n"
+        for body, reason in (
+            ("", "one ## Highlights"),
+            (valid + "\n" + valid, "one ## Highlights"),
+            (f"##Highlights\n- {FEATURE}\n", "one ## Highlights"),
+            ("## Highlights preview\n- " + FEATURE + "\n", "one ## Highlights"),
+            ("```markdown\n" + valid + "```\n", "one ## Highlights"),
+            ("<!--\n" + valid + "-->\n", "one ## Highlights"),
+            ("Draft follows <!--\n" + valid + "## Details\n-->\n", "one ## Highlights"),
+            (
+                "<!-- closed --> <!--\n" + valid + "## Details\n-->\n",
+                "one ## Highlights",
+            ),
+            ("## Highlights\n\n## Details\n- Not a Highlight\n", "empty Highlights"),
+            (valid + "  continued here\n", "single-line bullet"),
+            ("## Highlights\n- feat: developer subject\n", "raw commit subject"),
+            ("## Highlights\n- " + "😀" * 91 + "\n", "UTF-16 units"),
+            (valid + "\n## Details\n\nChanges since v1.0.2\n", "members do not have"),
+        ):
+            with self.subTest(body=body):
+                self.put(draft, body)
+                result = self.run_cli(
+                    "--notes-file", draft, highlight=None, output="out"
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(reason, result.stderr.decode())
+                self.assertEqual(list(dest.iterdir()), [])
+        result = self.run_cli("--notes-file", draft, output="out")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"not allowed with argument", result.stderr)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(list(dest.iterdir()), [])
 
     def test_excess_highlights_and_missing_history(self) -> None:
         self.put(CARD, (self.root / CARD).read_text().replace("1.0.1", "1.0.0"))
