@@ -49,7 +49,8 @@ stubs() {
   case $1 in
     google-api-python-client) mkdir -p "$2/googleapiclient"; : >"$2/googleapiclient/__init__.py"; : >"$2/googleapiclient/discovery.py" ;;
     google-auth) mkdir -p "$2/google/oauth2"; : >"$2/google/oauth2/__init__.py"; : >"$2/google/oauth2/service_account.py" ;;
-    vastai) printf '#!/bin/sh\nexit 0\n' >"$3/vastai"; chmod +x "$3/vastai" ;;
+    vastai) printf '#!/bin/sh\nexit 0\n' >"$3/vastai"; chmod +x "$3/vastai"
+      mkdir -p "$2/vastai/cli"; : >"$2/vastai/__init__.py"; : >"$2/vastai/cli/__init__.py"; : >"$2/vastai/cli/main.py" ;;
   esac
 }
 setver() {   # setver SITE NAME VER
@@ -90,6 +91,7 @@ case "$1 $2" in
       case ${b##*/break-} in
         google-api-python-client) rm -rf "$site/googleapiclient" ;;
         vastai) rm -f "$bindir/vastai" ;;
+        vastai-dep) echo 'raise ImportError("a dependency of vastai broke")' >"$site/vastai/cli/main.py" ;;
       esac
     done
     exit 0 ;;
@@ -213,6 +215,13 @@ reset; touch "$TMP/state/break-vastai"
 out=$(run "$SCRIPT" vastai); rc=$?
 is "$rc" 1 "vastai break exit code: $out"
 [ -x "$VAST/bin/vastai" ] && ok || bad "bin/vastai was not put back by the rollback"
+# a vastai upgrade that makes the vendor module fail to import (what a broken requests does) is caught too
+reset; touch "$TMP/state/break-vastai-dep"
+out=$(run "$SCRIPT" vastai); rc=$?
+is "$rc" 1 "a vastai dependency that breaks the import must exit 1: $out"
+has "$out" "smoke check failed: vastai" "the broken vastai import was not caught by the smoke check"
+has "$out" "rolled back to" "no rollback reported for the broken vastai import"
+VENV_INSTALL_TEST_MODE=1 VENV_INSTALL_TEST_ROOT="$ROOT" HOME="$TMP/home" bash "$TMP/$INSTALLER_REL/venv-install.sh" vastai check >/dev/null 2>&1 && ok || bad "the rolled-back vastai venv does not pass its check"
 # a venv that already fails its smoke check is not blamed on the upgrade
 reset; rm -rf "$(ls -d "$GSC"/lib/python*/site-packages)/googleapiclient"
 out=$(run "$SCRIPT" gsc); rc=$?

@@ -63,7 +63,11 @@ case "$1 ${2:-}" in
       case $name in
         google-api-python-client) mkdir -p "$site/googleapiclient"; : >"$site/googleapiclient/__init__.py"; : >"$site/googleapiclient/discovery.py" ;;
         google-auth) mkdir -p "$site/google/oauth2"; : >"$site/google/oauth2/__init__.py"; : >"$site/google/oauth2/service_account.py" ;;
-        vastai) [ -f "$F/no-bin" ] || { printf '#!/bin/sh\necho fake-vastai-ran >>"%s/ran"\n' "$F" >"$bindir/vastai"; chmod +x "$bindir/vastai"; } ;;
+        vastai)
+          mkdir -p "$site/vastai/cli"; : >"$site/vastai/__init__.py"; : >"$site/vastai/cli/__init__.py"
+          : >"$site/vastai/cli/main.py"
+          [ -f "$F/no-bin" ] || { printf '#!/bin/sh\necho fake-vastai-ran >>"%s/ran"\n' "$F" >"$bindir/vastai"; chmod +x "$bindir/vastai"; }
+          ;;
       esac
     done
     ;;
@@ -86,8 +90,11 @@ mkdir -p "$TMP/home"
 wrap_pin=$(sed -n 's/^PINNED_VERSION = "\(.*\)"$/\1/p' "$REPO/bin/vastai_wrap.py")
 inst_pin=$(sed -n 's/^ *PINS=(vastai==\(.*\))$/\1/p' "$INSTALLER")
 [ -n "$wrap_pin" ] && [ "$wrap_pin" = "$inst_pin" ] && ok || bad "venv-install.sh pins vastai '$inst_pin' but bin/vastai_wrap.py pins '$wrap_pin'"
-# renovate.json's custom managers must read every pin here and the wrapper's, as Renovate does
-# (recursive regex strategy; verified against Renovate itself with --platform=local --dry-run=extract).
+# renovate.json's custom managers must read every pin here and the wrapper's. This runs the
+# managers' regexes with Python's re, not Renovate's RE2, so it is a consistency check only; the
+# real extraction was verified by hand with `renovate --platform=local --dry-run=extract`.
+# Versions are not hard-coded here (Renovate bumps them without editing tests): each extracted
+# version must equal the one written at its own site.
 extracted=$(python3 -I - "$REPO" <<'PY'
 import json, re, sys
 repo = sys.argv[1]
@@ -111,13 +118,18 @@ for mgr in cfg["customManagers"]:
                         print(path.rsplit("/", 1)[-1], g.get("depName") or mgr.get("depNameTemplate"), g["currentValue"], mgr["datasourceTemplate"])
 PY
 )
-want_extracted='venv-install.sh google-api-python-client 2.201.0 pypi
-venv-install.sh google-auth 2.62.0 pypi
-venv-install.sh vastai 1.8.3 pypi
-vastai_wrap.py vastai 1.8.3 pypi'
-[ "$extracted" = "$want_extracted" ] && ok || bad "renovate.json's custom managers extract '$extracted'; expected '$want_extracted'"
+# What each site writes: PINS=(name==ver ...) lines in the installer, PINNED_VERSION in the wrapper.
+want_extracted=$(
+  grep -E '^ *PINS=\(' "$INSTALLER" | grep -oE '[A-Za-z0-9._-]+==[A-Za-z0-9._+!-]+' | while IFS= read -r pin; do
+    printf 'venv-install.sh %s %s pypi\n' "${pin%%==*}" "${pin#*==}"
+  done
+  [ -n "$wrap_pin" ] && printf 'vastai_wrap.py vastai %s pypi\n' "$wrap_pin"
+)
+[ -n "$want_extracted" ] && [ "$extracted" = "$want_extracted" ] && ok || bad "renovate.json's custom managers extract '$extracted'; the pins written in the sources are '$want_extracted'"
+extracted_names=$(printf '%s\n' "$extracted" | awk '{print $2}' | tr '\n' ' ')
+[ "$extracted_names" = "google-api-python-client google-auth vastai vastai " ] && ok || bad "renovate.json's managers extract dependencies '$extracted_names'; expected google-api-python-client, google-auth, vastai (installer) and vastai (wrapper)"
 pin_count=$(grep -E '^ *PINS=\(' "$INSTALLER" | grep -o '==' | wc -l)
-[ "$pin_count" -eq 3 ] && ok || bad "venv-install.sh holds $pin_count pins; renovate.json's expected list above needs updating with it"
+[ "$pin_count" -eq "$(printf '%s\n' "$extracted" | grep -c '^venv-install.sh ')" ] && ok || bad "venv-install.sh holds $pin_count pins; renovate.json's managers extract a different number"
 has "$(cat "$REPO/bin/vastai_wrap.py")" "venv-install.sh vastai" && ok || bad "bin/vastai_wrap.py's recreate text should name venv-install.sh vastai"
 has "$(cat "$REPO/bin/gsc")" "venv-install.sh gsc" && ok || bad "bin/gsc's recreate text should name venv-install.sh gsc"
 has "$(cat "$REPO/bin/ga4")" "venv-install.sh gsc" && ok || bad "bin/ga4's header should name venv-install.sh gsc"
@@ -226,6 +238,14 @@ ROOT=$TMP/root8
 run "$ROOT" "$TMP/fake8" vastai install
 [ "$status" -eq 0 ] && has "$out" "installed vastai==$wrap_pin into the vastai venv at $ROOT/.local/share/vastai-cli/venv" && ok || bad "vastai install should succeed ($status): $out"
 [ ! -e "$TMP/fake8/ran" ] && ok || bad "the installer must never run the vendor vastai binary"
+# the check must import the vendor module, so a dependency that breaks it fails the check
+vast_modules=$(sed -n '/^  vastai)/,/^esac/p' "$INSTALLER" | sed -n 's/^ *MODULES=(\(.*\))$/\1/p')
+[ -n "$vast_modules" ] && ok || bad "venv-install.sh must list importable modules for vastai in MODULES (an empty list lets a broken dependency pass the check)"
+run "$TMP/root8f" "$TMP/fake8f" vastai install; [ "$status" -eq 0 ] && ok || bad "vastai install for the broken-import case ($status): $out"
+run "$TMP/root8f" "$TMP/fake8f" vastai check; [ "$status" -eq 0 ] && ok || bad "a clean vastai venv should pass its check ($status): $out"
+echo 'raise ImportError("fake broken dependency")' >"$TMP/root8f/.local/share/vastai-cli/venv"/lib/python*/site-packages/vastai/cli/main.py
+run "$TMP/root8f" "$TMP/fake8f" vastai check
+[ "$status" -eq 1 ] && ok || bad "vastai check must fail when the vendor module cannot import ($status): $out"
 rm "$ROOT/.local/share/vastai-cli/venv/bin/vastai"
 run "$ROOT" "$TMP/fake8" vastai check
 [ "$status" -eq 1 ] && ok || bad "vastai check should fail when bin/vastai is missing ($status): $out"

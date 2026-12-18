@@ -44,7 +44,7 @@ Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/sbin:/usr/l
 # exits 0. ExecStartPre time counts against TimeoutStartSec, which was 1200s
 # so tool-update.sh kept the 900s it had before the probe existed even when
 # the whole wait is spent (each tool may take 30s to ask and 300s to download).
-# The pipx and uv tool passes (pipx-update.sh and uv-tool-update.sh, run by tool-update.sh) ask pypi.org and files.pythonhosted.org
+# The pipx, uv tool and venv passes (pipx-update.sh, uv-tool-update.sh and venv-update.sh, run by tool-update.sh) ask pypi.org and files.pythonhosted.org
 # instead; offline it reports each target unknown and leaves the tool alone.
 ExecStartPre=-%h/.claude/scripts/net-ready.sh --wait 300 --url https://api.github.com/
 ExecStart=%h/.claude/scripts/tool-update.sh

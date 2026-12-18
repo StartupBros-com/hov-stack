@@ -85,6 +85,10 @@ case $NAME in
   vastai)
     VENV=${VASTAI_VENV:-$ROOT/.local/share/vastai-cli/venv}
     PINS=(vastai==1.8.3)
+    # vastai.cli.main is the vendor entry point's module: importing it loads requests and the
+    # rest of vastai's dependencies, with no network and no key, so a dependency upgrade that
+    # breaks vastai fails the check. Running the binary would contact console.vast.ai.
+    MODULES=(vastai.cli.main)
     BIN_CHECK=bin/vastai
     ;;
 esac
