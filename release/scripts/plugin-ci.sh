@@ -31,6 +31,15 @@ base="${BASE_SHA:-}"
 if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null \
    && previous="$(git show "$base:$dir/VERSION" 2>/dev/null)"; then
   previous="$(jq -Rrs 'gsub("^\\s+|\\s+$"; "")' <<<"$previous")"
+  pending="$dir/docs/release-notes/pending"
+  if [ -e "$pending" ] || [ -L "$pending" ] || git cat-file -e "$base:$pending" 2>/dev/null ||
+     { [ "$previous" != "$version" ] && is_release_semver "$version" &&
+       [ -f "$dir/docs/release-notes/v$version.md" ] &&
+       grep -Fxq '<!-- queued plugin release -->' "$dir/docs/release-notes/v$version.md"; }; then
+    if python3 -IB "$SCRIPT_DIR/../../tools/hov-guard/allocate_release.py" check "$name" --base "$base"; then
+      ok "$name queued notes match the release interval"
+    else problem "$name queued release check failed"; fi
+  fi
   if [ "$previous" != "$version" ] && ! git rev-parse -q --verify "refs/tags/$name--v$version" >/dev/null; then
     notes="$dir/docs/release-notes/v$version.md"
     # What members have is the version the marketplace lists at the base; only the
