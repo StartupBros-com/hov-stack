@@ -34,7 +34,8 @@
 # when the diff touches .github/ or a migrations directory, or when --pro says so (billing,
 # auth, real money or user data: paths alone cannot show those). An expired rounds record
 # uses the runtime's retained decision with fresh proof, never a new review or fabricated
-# record. Otherwise the record must show 0 open P0 and 0 open P1 for the head it reviewed
+# record; that proof binds the local tip, so a PR worktree left behind by a branch update is
+# fast-forwarded to the head first (#1552), and any other checkout is refused. Otherwise the record must show 0 open P0 and 0 open P1 for the head it reviewed
 # (its line 2, #1531): every commit since that head must be a merge from the base branch, and
 # the lines the PR adds and removes must be the ones reviewed, rechecked before each merge
 # attempt. A clean record without a head, or one with changes the round never saw, takes the
@@ -135,27 +136,53 @@ if [ -z "$PR" ]; then
 fi
 
 # 1. The PR itself.
-gh pr view "$PR" --repo "$REPO" --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit \
+gh pr view "$PR" --repo "$REPO" --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,isCrossRepository \
   >"$S/pr.json" || retry "PR #$PR read failed"
 STATE=$(jq -r .state "$S/pr.json") BASE=$(jq -r .baseRefName "$S/pr.json")
 HEAD_BRANCH=$(jq -r .headRefName "$S/pr.json") HEAD=$(jq -r .headRefOid "$S/pr.json")
+# Anything but a plain false (a fork's head, or a field gh did not return) counts as a fork.
+CROSS_REPO=$(jq -r 'if .isCrossRepository == false then "false" else "true" end' "$S/pr.json")
 MERGED="" NOTE="" UPDATES=0
+
+# PR #N's own worktree: its head branch checked out, origin at $REPO, and the head branch in
+# $REPO itself. pr-land moves a local tip only there, never in another checkout: from main, a
+# fast-forward would move main to the PR, and a fork's head branch is often named main too.
+in_pr_worktree() {
+  local cur origin
+  [ "$CROSS_REPO" = false ] || return 1
+  cur=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  origin=$(git remote get-url origin 2>/dev/null || true)
+  [ "$cur" = "$HEAD_BRANCH" ] && [[ "$origin" == *"$REPO" || "$origin" == *"$REPO.git" ]]
+}
+# Fast-forward the local tip to $HEAD, the head GitHub reports: the branch moves on GitHub when
+# pr-land updates it from the base (#1552) or a base merge is pushed from elsewhere. Exit 2: the
+# fetch failed or did not bring $HEAD (GitHub's refs/pull/N/head can trail the head it reports
+# for a moment); 1: no fast-forward (local commits not on the PR, or local changes in its way);
+# 3: the tip is past $HEAD ("already up to date" on a tip ahead of it exits 0 too).
+ff_to_pr_head() {
+  git fetch -q origin "refs/pull/$PR/head" >&2 || return 2
+  git cat-file -e "$HEAD^{commit}" 2>/dev/null || return 2
+  git merge -q --ff-only --no-autostash "$HEAD" >&2 || return 1
+  [ "$(git rev-parse HEAD)" = "$HEAD" ] || return 3
+}
 
 closeout() {
   # wt-done only from the PR's own worktree: it closes out the branch it is run on.
   if [ "$CLOSEOUT" = 0 ]; then say 'closeout skipped (--no-closeout)'; return 0; fi
-  local cur origin
-  cur=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-  origin=$(git remote get-url origin 2>/dev/null || true)
-  if [ "$cur" != "$HEAD_BRANCH" ] || [[ "$origin" != *"$REPO" && "$origin" != *"$REPO.git" ]]; then
+  if ! in_pr_worktree; then
     say "closeout skipped: not run from PR #$PR's worktree (branch $HEAD_BRANCH); run wt-done there"
     return 0
   fi
+  # wt-done proves "merged this exact tip" only once the local tip is the head that merged; a tip
+  # past it holds commits the merge does not, so wt-done is not run on it.
   if [ "$(git rev-parse HEAD)" != "$HEAD" ]; then
-    # The branch moved on GitHub (an update from the base): wt-done proves "merged this exact
-    # tip" only once the local tip is the head that merged.
-    git fetch -q origin "refs/pull/$PR/head" >&2 && git merge -q --ff-only --no-autostash FETCH_HEAD >&2 \
-      || { say "closeout: the local tip is not PR #$PR's merged head ${HEAD:0:12} and cannot fast-forward to it"; return 1; }
+    local ff=0
+    ff_to_pr_head || ff=$?
+    case "$ff" in
+      0) ;;
+      3) say "closeout: the local tip is past PR #$PR's merged head ${HEAD:0:12} (commits the merge does not hold); wt-done not run"; return 1 ;;
+      *) say "closeout: the local tip is not PR #$PR's merged head ${HEAD:0:12} and cannot fast-forward to it"; return 1 ;;
+    esac
   fi
   DRY_RUN=0 "$WT_DONE" >&2
 }
@@ -256,7 +283,7 @@ check_substitution_identity() {
 # An expired round-budget summary is not a missing review. Recover only through
 # the runtime's no-spend proof/decision API; never rebuild its records or dispatch
 # an effect. Recheck after CI/freezes, immediately before each merge attempt.
-DURABLE_REVIEW=0 PROOF_SEQ=0
+DURABLE_REVIEW=0 PROOF_SEQ=0 RETAINED_HINT=""
 RUNTIME="${PRO_GATE_HOME:-$HOME/.pro-review-daemon}"
 ROUND_KEY="${REPO/\//-}-$PR"
 ROUND_KEY=${ROUND_KEY//_/-}
@@ -338,6 +365,17 @@ check_retained_review() {
   local runtime="$RUNTIME" oracle="$RUNTIME/oracle-review.sh" checkout proof decision
   check_review_runtime
   checkout=$(git rev-parse --show-toplevel) || refuse 'retained review validation needs a local PR worktree'
+  # The proof binds the local tip, so a PR worktree left behind by a branch update (#1552) is
+  # brought up to the head first; any other checkout is refused as before.
+  if [ "$(git rev-parse HEAD)" != "$HEAD" ] && in_pr_worktree; then
+    say "this worktree's tip is not PR #$PR's head ${HEAD:0:12}; fast-forwarding it"
+    local ff=0
+    ff_to_pr_head || ff=$?
+    case "$ff" in
+      2) retry "could not fetch PR #$PR's head ${HEAD:0:12} into this worktree (the fetch failed, or GitHub has not published it yet); nothing merged, re-run" ;;
+      1) refuse "this worktree cannot fast-forward to PR #$PR's head ${HEAD:0:12} (local commits not on the PR, or local changes in the way); push or set them aside, then re-run" ;;
+    esac
+  fi
   [ "$(git rev-parse HEAD)" = "$HEAD" ] \
     || refuse "retained review validation must run from PR #$PR at ${HEAD:0:12}; no review was started"
   PROOF_SEQ=$((PROOF_SEQ + 1))
@@ -373,7 +411,7 @@ check_retained_review() {
     check_peer "$mode" "$loss" "$(jq -r .metadata.target.base_oid "$proof/pr-evidence.json")"
   elif [ -n "$PEER_DIGEST" ] || ! jq -e '.action == "allow-existing-merge-workflow" and
       .effect_request.execution_class == "report-only" and .facts.open_blocking == 0' "$decision" >/dev/null; then
-    refuse "retained Pro review does not authorize this merge ($(jq -r .reason "$decision")); no review was started"
+    refuse "retained Pro review does not authorize this merge ($(jq -r .reason "$decision")); no review was started$RETAINED_HINT"
   fi
   gh pr view "$PR" --repo "$REPO" --json headRefOid,baseRefOid >"$S/review-identity.json" \
     || retry 'retained review target could not be rechecked; nothing merged'
@@ -503,6 +541,11 @@ elif [ -n "$WHY" ]; then
   REC="${PRO_GATE_ROUNDS_DIR:-$RUNTIME/rounds}/$ROUND_KEY.last"
   if [ ! -e "$REC" ] && [ ! -L "$REC" ]; then
     DURABLE_REVIEW=1
+    # --pro-fixed tells fixes from reviewed work by the record; with none (never written, or
+    # removed after pro-gate's retention window) it has nothing to apply to.
+    if [ "$PRO_FIXED" = 1 ]; then
+      RETAINED_HINT="; --pro-fixed was not applied: PR #$PR has no Pro rounds record to tell its fixes from reviewed work (pro-gate removes records after its retention window), so run /pro-gate for a new review of this head"
+    fi
     check_retained_review
   else
   EPOCH="" P0="" P1=""
