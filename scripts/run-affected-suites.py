@@ -632,13 +632,29 @@ def job_step(cmd: str, deadline: float) -> int:
         raise OSError(ctypes.get_errno(), "cannot supervise disposable step")
     children = Path("/proc/thread-self/children")
     children.read_text()  # Require child enumeration before starting the suite.
+    # A suite can wait for a process group to disappear before exiting. Reap
+    # orphans as they exit, not only after the suite finishes. Block SIGCHLD
+    # before spawning so no exit is lost between waitpid and sigtimedwait.
+    exited = {signal.SIGCHLD}
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, exited)
     try:
-        return subprocess.run(
-            CI_SHELL + [cmd], timeout=max(0, deadline - time.monotonic()), check=False
-        ).returncode
-    except subprocess.TimeoutExpired:
-        print("run-affected-suites: step timed out", file=sys.stderr)
-        return 124
+        shell = os.posix_spawnp(
+            CI_SHELL[0],
+            CI_SHELL + [cmd],
+            os.environ,
+            setsigmask=previous,
+            setsigdef=(signal.SIGPIPE, signal.SIGXFSZ),
+        )
+        while True:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+            if pid == shell:
+                return os.waitstatus_to_exitcode(status)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print("run-affected-suites: step timed out", file=sys.stderr)
+                return 124
+            if pid == 0:
+                signal.sigtimedwait(exited, remaining)
     finally:
         # Reap each generation before looking for newly adopted children.
         # No other thread reaps them, so an observed PID cannot be reused.
