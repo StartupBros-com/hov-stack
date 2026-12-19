@@ -38,13 +38,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/pro-gate",
-        "sha": "ec2b4759db669421011e76cc17c8a98e730e78ba"
+        "sha": "0990d44653afd2f5618c6e87d3b473da854980c8"
       },
       "description": "Run a final pull request review using your Gemini Ultra web chat pool, with guided runtime setup and no automatic merge.",
       "metadata": {
-        "version": "0.69.5",
-        "releaseId": 487819794,
-        "releaseTag": "pro-gate--v0.69.5"
+        "version": "0.69.6",
+        "releaseId": 488649837,
+        "releaseTag": "pro-gate--v0.69.6"
       },
       "card": {
         "rows": [
