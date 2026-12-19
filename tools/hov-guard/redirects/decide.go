@@ -84,6 +84,7 @@ type decider struct {
 
 	purpose  []string       // HOV_GUARD_REMOVE values written in the command
 	homeless bool           // the script sets HOME itself, so ~ and $HOME are not known
+	cdpath   bool           // CDPATH is set, so a cd to a plain name may go somewhere else
 	unread   string         // the scripts nobody could read, "" when all were read
 	unseen   bool           // one of them runs where the stand-in is not on PATH
 	jobs     []job          // judgements that search the disk, put off until the command is read
@@ -112,15 +113,26 @@ func newDecider() *decider {
 // shell is what a script's shell knows when it reaches a command.
 type shell struct {
 	cwd   string // the folder relative paths start from, "" once nobody can say
+	named string // that folder as the shell names it ($PWD), a link in the name kept
 	moved int    // how many times the script has changed folder
 	skip  string // why an rm found from here is not the stand-in, "" when it is
 	depth int
 	src   string // the script being read
 }
 
+// lost forgets where the script is.
+func (sh *shell) lost() { sh.cwd, sh.named = "", "" }
+
 // Spellings that only this check covers. A command the parser cannot read is refused
 // when it holds one of them, since the stand-in will not see what it does.
 var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|wsl|dd|gh)\b|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
+
+// uncoveredIn reports one of those spellings, as written or with the backslashes
+// dropped: the shell runs s\udo as sudo.
+func uncoveredIn(text string) bool {
+	return uncovered.MatchString(text) ||
+		(strings.Contains(text, `\`) && uncovered.MatchString(strings.ReplaceAll(text, `\`, "")))
+}
 
 // decide judges one command. A refusal found before the time ran out stands. Past
 // that, doubt allows a command whose removals the stand-in checks when they run, and
@@ -128,13 +140,16 @@ var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|t
 func (d *decider) decide(req request) answer {
 	if len(req.Command) > maxCommand {
 		// Judged as text, like a script the parser could not read.
-		if uncovered.MatchString(req.Command) {
+		if uncoveredIn(req.Command) {
 			return answer{Decision: "deny", Rule: ruleUnread, Message: strings.Join([]string{refused,
 				fmt.Sprintf("This command is longer than hov-guard reads (%d bytes), and it holds a spelling the check at run time does not cover, such as sudo, find, a full path to rm or a tool that destroys a disk or a server.", maxCommand),
 				"Run the step that needs it as a short command of its own."}, "\n")}
 		}
 		return answer{Decision: "allow", Rule: ruleUnread}
 	}
+	// The shell that runs the command is started from the same environment as this
+	// check, so a CDPATH set here is set there.
+	d.cdpath = d.cdpath || os.Getenv("CDPATH") != ""
 	d.open.Store(true)
 	done := make(chan struct{})
 	var fault atomic.Bool
@@ -146,11 +161,16 @@ func (d *decider) decide(req request) answer {
 			}
 		}()
 		sh := &shell{}
-		if filepath.IsAbs(req.Cwd) {
-			sh.cwd = filepath.Clean(req.Cwd)
+		// The folder the command starts in, by the name it was given and as the folder
+		// that name leads to.
+		if name := filepath.Clean(req.Cwd); filepath.IsAbs(req.Cwd) && !ofTheRun("", name) {
+			sh.cwd, sh.named = name, name
+			if real, err := filepath.EvalSymlinks(name); err == nil {
+				sh.cwd = real
+			}
 		}
 		d.script(req.Command, sh)
-		if d.unread != "" && (d.unseen || uncovered.MatchString(d.unread)) {
+		if d.unread != "" && (d.unseen || uncoveredIn(d.unread)) {
 			d.refuse(answer{Rule: ruleUnread}, refused,
 				"hov-guard could not read part of this command as shell, and that part holds a spelling the check at run time does not cover, such as sudo, find, a full path to rm or a tool that destroys a disk or a server.",
 				"Run that step as a command of its own, written plainly.")
@@ -265,17 +285,34 @@ func (d *decider) script(text string, sh *shell) {
 			switch x.Name.Value {
 			case "HOME":
 				d.homeless = true
+			case "CDPATH":
+				d.cdpath = true
 			case keep.Named:
 				if x.Value != nil {
 					named = append(named, x.Value)
 				}
 			}
 		case *syntax.Word:
-			// Any word that could hand a program another HOME leaves ~ unknown. A folder
-			// to remove on purpose counts only where it is set: here as an assignment,
-			// or as a word env or sudo takes as one (see call).
-			if name, _, ok := assignment(x); ok && name == "HOME" {
-				d.homeless = true
+			// Any bare word that could hand a program another HOME leaves ~ unknown. A
+			// folder to remove on purpose counts only where it is set: here as an
+			// assignment, or as a word env or sudo takes as one (see call).
+			if len(x.Parts) > 0 {
+				if lit, ok := x.Parts[0].(*syntax.Lit); ok {
+					d.homeless = d.homeless || strings.HasPrefix(lit.Value, "HOME=")
+					d.cdpath = d.cdpath || strings.HasPrefix(lit.Value, "CDPATH=")
+				}
+			}
+		case *syntax.CallExpr:
+			// In quotes the same word is a setting where something takes settings, and
+			// only text anywhere else: echo "HOME=$HOME" sets nothing.
+			if slices.ContainsFunc(x.Args, setter) {
+				d.homeless = d.homeless || slices.ContainsFunc(x.Args, homeSetting)
+			}
+		case *syntax.DeclClause:
+			for _, a := range x.Args {
+				if a.Name == nil && a.Value != nil && homeSetting(a.Value) {
+					d.homeless = true
+				}
 			}
 		}
 		return true
@@ -307,7 +344,8 @@ func (d *decider) branch(sh *shell, run func(*shell)) {
 	in := *sh
 	run(&in)
 	if in.moved != sh.moved {
-		sh.cwd, sh.moved = "", in.moved
+		sh.lost()
+		sh.moved = in.moved
 	}
 	if sh.skip == "" {
 		sh.skip = in.skip
@@ -393,7 +431,7 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 			d.stmt(c.X, sh)
 			d.branch(sh, func(in *shell) {
 				if in.moved != was {
-					in.cwd = ""
+					in.lost()
 				}
 				d.stmt(c.Y, in)
 			})
@@ -416,7 +454,7 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 			d.stmts(c.Cond, in)
 			if c.Until && in.moved != was {
 				// The body of `until cd x` runs while the cd does not work.
-				in.cwd = ""
+				in.lost()
 			}
 			d.stmts(c.Do, in)
 		})
@@ -429,7 +467,7 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 	case *syntax.FuncDecl:
 		// The body runs wherever the function is called, from a folder nobody knows here.
 		d.branch(sh, func(in *shell) {
-			in.cwd = ""
+			in.lost()
 			d.stmt(c.Body, in)
 		})
 	case *syntax.TimeClause:
@@ -454,8 +492,66 @@ func (d *decider) read(w *syntax.Word) word {
 	return got
 }
 
+// Characters a backslash in front of changes nothing about: the shell removes the
+// backslash and keeps the character.
+const ordinary = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.,:@%+=/ "
+
+// unslash removes the backslashes from text written outside quotes, when each one
+// stands in front of an ordinary character.
+func unslash(s string) (string, bool) {
+	if !strings.Contains(s, `\`) {
+		return "", false
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' {
+			b.WriteByte(s[i])
+			continue
+		}
+		if i+1 >= len(s) || strings.IndexByte(ordinary, s[i+1]) < 0 {
+			return "", false
+		}
+	}
+	return b.String(), true
+}
+
+// unslashed gives the parts of a word as the shell leaves them where that takes no
+// guessing: \rm is rm, and $'rm' with no backslash inside is rm. Every other part is
+// handed back as it was written.
+func unslashed(parts []syntax.WordPart) []syntax.WordPart {
+	var out []syntax.WordPart
+	for i, part := range parts {
+		var plain syntax.WordPart
+		switch p := part.(type) {
+		case *syntax.Lit:
+			if s, ok := unslash(p.Value); ok {
+				held := *p
+				held.Value = s
+				plain = &held
+			}
+		case *syntax.SglQuoted:
+			if p.Dollar && !strings.Contains(p.Value, `\`) {
+				held := *p
+				held.Dollar = false
+				plain = &held
+			}
+		}
+		if plain == nil {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(parts)
+		}
+		out[i] = plain
+	}
+	if out == nil {
+		return parts
+	}
+	return out
+}
+
 func (d *decider) reads(w *syntax.Word) word {
-	parts := w.Parts
+	parts := unslashed(w.Parts)
 	if len(parts) == 0 {
 		return word{known: true}
 	}
@@ -520,22 +616,141 @@ func (d *decider) path(parts []syntax.WordPart) (string, bool) {
 var assigns = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 
 // assignment reads a word of the form NAME=value, as env and sudo take before the
-// program they run. The value is the rest of the word, read or not.
+// program they run: bare, or with quotes around the whole word ("NAME=$value",
+// 'NAME=value'). The value is the rest of the word, read or not.
 func assignment(w *syntax.Word) (name string, value *syntax.Word, ok bool) {
 	if len(w.Parts) == 0 {
 		return "", nil, false
 	}
-	lit, isLit := w.Parts[0].(*syntax.Lit)
+	inner := w.Parts
+	double, _ := w.Parts[0].(*syntax.DblQuoted)
+	switch first := w.Parts[0].(type) {
+	case *syntax.SglQuoted:
+		if first.Dollar || !assigns.MatchString(first.Value) {
+			return "", nil, false
+		}
+		name, rest, _ := strings.Cut(first.Value, "=")
+		held := *first
+		held.Value = rest
+		return name, &syntax.Word{Parts: append([]syntax.WordPart{&held}, w.Parts[1:]...)}, true
+	case *syntax.DblQuoted:
+		if first.Dollar || len(first.Parts) == 0 {
+			return "", nil, false
+		}
+		inner = first.Parts
+	}
+	lit, isLit := inner[0].(*syntax.Lit)
 	if !isLit || !assigns.MatchString(lit.Value) {
 		return "", nil, false
 	}
 	name, rest, _ := strings.Cut(lit.Value, "=")
-	parts := slices.Clone(w.Parts[1:])
+	parts := slices.Clone(inner[1:])
 	if rest != "" {
 		parts = append([]syntax.WordPart{&syntax.Lit{Value: rest}}, parts...)
 	}
+	if double != nil {
+		held := *double
+		held.Parts = parts
+		parts = append([]syntax.WordPart{&held}, w.Parts[1:]...)
+	}
 	return name, &syntax.Word{Parts: parts}, true
 }
+
+// setters are the programs and builtins that take NAME=value words as settings.
+var setters = map[string]bool{"env": true, "sudo": true, "doas": true, "export": true,
+	"declare": true, "typeset": true, "local": true, "readonly": true}
+
+// setter reads the name as the shell leaves it: \env and "env" are env.
+func setter(w *syntax.Word) bool {
+	name, ok := literal(unslashed(w.Parts), false)
+	return ok && setters[filepath.Base(name)]
+}
+
+// setting reads a word that env and sudo take as NAME=value: one written as an
+// assignment, or one that reads as an assignment once its quotes are taken off
+// ("NAME"=value, NA'ME'=value).
+func setting(a word, raw *syntax.Word) (name string, value *syntax.Word, ok bool) {
+	if name, value, ok := assignment(raw); ok {
+		return name, value, true
+	}
+	if !a.known || a.all || !assigns.MatchString(a.text) {
+		return "", nil, false
+	}
+	name, rest, _ := strings.Cut(a.text, "=")
+	return name, &syntax.Word{Parts: []syntax.WordPart{&syntax.SglQuoted{Value: rest}}}, true
+}
+
+// lead writes the text a word starts with, its quotes and backslashes taken off, as
+// far as that text is written out.
+func lead(parts []syntax.WordPart, b *strings.Builder) bool {
+	for _, part := range parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			b.WriteString(strings.ReplaceAll(p.Value, `\`, ""))
+		case *syntax.SglQuoted:
+			if p.Dollar {
+				return false
+			}
+			b.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			if p.Dollar || !lead(p.Parts, b) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func homeSetting(w *syntax.Word) bool {
+	var b strings.Builder
+	lead(w.Parts, &b)
+	return strings.HasPrefix(b.String(), "HOME=")
+}
+
+// variable reports a word the shell may turn into no word at all, or into several: one
+// variable and nothing else outside quotes ($X, ${X}), or every item of a list inside
+// them ("${X[@]}", "$@").
+func variable(w *syntax.Word) bool {
+	if len(w.Parts) != 1 {
+		return false
+	}
+	part := w.Parts[0]
+	quoted, isQuoted := part.(*syntax.DblQuoted)
+	if isQuoted {
+		if quoted.Dollar || len(quoted.Parts) != 1 {
+			return false
+		}
+		part = quoted.Parts[0]
+	}
+	p, ok := part.(*syntax.ParamExp)
+	if !ok || p.Param == nil {
+		return false
+	}
+	if !isQuoted || p.Param.Value == "@" {
+		return true
+	}
+	index, ok := p.Index.(*syntax.Word)
+	return ok && index.Lit() == "@"
+}
+
+// dashed reports a word whose text starts with a dash, whatever follows it, in double
+// quotes or out of them.
+func dashed(w *syntax.Word) bool {
+	if len(w.Parts) == 0 {
+		return false
+	}
+	first := w.Parts[0]
+	if quoted, ok := first.(*syntax.DblQuoted); ok && !quoted.Dollar && len(quoted.Parts) > 0 {
+		first = quoted.Parts[0]
+	}
+	lit, ok := first.(*syntax.Lit)
+	return ok && len(lit.Value) > 1 && lit.Value[0] == '-'
+}
+
+// Wrappers with an option that takes the stand-in off PATH for the program they run.
+var emptying = map[string]string{"env": "-i", "exec": "-c", "command": "-p"}
 
 const (
 	whyPath = "PATH is replaced before it runs"
@@ -625,6 +840,11 @@ type running struct {
 // not written out, or when the wrapper runs no program.
 func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 	for hops := 0; hops < 16; hops++ {
+		// Between a wrapper and the program it runs, a word that is one variable is
+		// taken for nothing: `sudo -- $X rm` is read as far as the rm.
+		for hops > 0 && len(words) > 1 && !words[0].known && variable(raw[0]) {
+			words, raw = words[1:], raw[1:]
+		}
 		if len(words) == 0 || !words[0].known || words[0].all {
 			return false
 		}
@@ -653,8 +873,26 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 		i := 1
 		for ; i < len(words); i++ {
 			a := words[i]
+			if w.sets {
+				if _, _, sets := setting(a, raw[i]); sets {
+					break
+				}
+			}
 			if !a.known {
-				return false
+				// An option whose value is not written out is passed over. So is a
+				// word that is one variable, which is taken for options: `env $FLAGS
+				// sudo rm` is read as far as the sudo. Anything else is the word the
+				// wrapper takes first, or the program.
+				if dashed(raw[i]) {
+					continue
+				}
+				if w.lead == 0 && variable(raw[i]) {
+					if flag := emptying[base]; flag != "" {
+						note("it runs under " + base + " with options that are not written out, and " + flag + " among them takes the stand-in off PATH")
+					}
+					continue
+				}
+				break
 			}
 			if a.text == "--" {
 				i++
@@ -725,7 +963,7 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 		}
 		words, raw = words[i:], raw[i:]
 		for w.sets && len(raw) > 0 {
-			name, value, ok := assignment(raw[0])
+			name, value, ok := setting(words[0], raw[0])
 			if !ok {
 				break
 			}
@@ -848,22 +1086,42 @@ func hasWord(args []word, texts ...string) bool {
 // move follows a change of folder. The script is somewhere known afterwards only when
 // the folder is written out and is there now: a cd that fails leaves the script where
 // it was.
+//
+// Out of a link there are two answers. The shell takes `..` out of its own name for
+// the folder, so `cd ..` goes to the folder the link is in; the system goes to the
+// folder above what the link points at. A shell follows its name unless it is told not
+// to (-P, `set -P`) or was handed none (under sudo, `env -i`), and nothing here reads
+// which. So the script is placed only where both answers are the same folder.
 func (d *decider) move(run running, sh *shell) {
-	sh.moved++
-	sh.cwd = ""
-	if run.name == "popd" {
-		return
+	named := sh.named
+	if run.cwd != sh.cwd {
+		named = run.cwd
 	}
 	var to []word
+	physical := false
 	for i, a := range run.args {
 		if a.known && a.text == "--" {
 			to = append(to, run.args[i+1:]...)
 			break
 		}
 		if a.known && len(a.text) > 1 && a.text[0] == '-' {
+			if run.name != "cd" && a.text == "-n" {
+				// pushd -n and popd -n change the list of folders and leave the shell
+				// where it is.
+				return
+			}
+			// Of -L and -P, the last one written counts.
+			if k := strings.LastIndexAny(a.text, "LP"); k >= 0 && run.name == "cd" {
+				physical = a.text[k] == 'P'
+			}
 			continue
 		}
 		to = append(to, a)
+	}
+	sh.moved++
+	sh.lost()
+	if run.name == "popd" {
+		return
 	}
 	target := d.homeVar
 	switch {
@@ -874,18 +1132,51 @@ func (d *decider) move(run running, sh *shell) {
 			return
 		}
 		target = to[0].text
+		// With CDPATH set, a name that does not start with /, ./ or ../ is looked up
+		// on that list first, and nothing here reads the list.
+		if first, _, _ := strings.Cut(target, "/"); d.cdpath && first != "" && first != "." && first != ".." {
+			return
+		}
 	}
-	if !filepath.IsAbs(target) {
+	if ofTheRun(run.cwd, target) {
+		return
+	}
+	folder := func(path string) (string, bool) {
+		real, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return "", false
+		}
+		info, err := os.Stat(real)
+		return real, err == nil && info.IsDir()
+	}
+	// The system's answer. Every folder on the way has to be there, which the shell's
+	// cd needs too: `cd missing/..` fails.
+	at := target
+	if !filepath.IsAbs(at) {
 		if run.cwd == "" {
 			return
 		}
-		target = run.cwd + "/" + target
+		at = run.cwd + "/" + at
 	}
-	if real, err := filepath.EvalSymlinks(target); err == nil {
-		if info, err := os.Stat(real); err == nil && info.IsDir() {
-			sh.cwd = real
+	real, ok := folder(at)
+	if !ok {
+		return
+	}
+	name := real
+	if !physical {
+		name = target
+		if !filepath.IsAbs(name) {
+			if named == "" {
+				return
+			}
+			name = named + "/" + name
+		}
+		name = filepath.Clean(name)
+		if other, ok := folder(name); !ok || other != real {
+			return
 		}
 	}
+	sh.cwd, sh.named = real, name
 }
 
 // eval reads the words it is given as a script of this shell.
@@ -1075,7 +1366,13 @@ func (d *decider) nested(st *syntax.Stmt, run running, sh *shell) {
 	if run.other {
 		d.homeless = true
 	}
-	in := shell{cwd: run.cwd, skip: run.skip, depth: sh.depth + 1}
+	// The inner shell starts in the same folder. Whether it is handed the outer one's
+	// name for it (bash -c) or asks the system (under sudo, env -i) is not read: move
+	// places a cd only where both give the same folder.
+	in := shell{cwd: run.cwd, named: run.cwd, skip: run.skip, depth: sh.depth + 1}
+	if run.cwd == sh.cwd {
+		in.named = sh.named
+	}
 	d.script(code, &in)
 	d.homeless = outer
 }
@@ -1097,6 +1394,35 @@ func spot(cwd, text string) (string, bool) {
 		return real, err == nil
 	}
 	return text, true
+}
+
+// ofTheRun reports a path under /proc/self or /proc/thread-self, or under /dev/fd,
+// which is a link into the first. It names something of the process that opens it (the
+// folder it runs in, its root, a file it has open), so it is not a path the check can
+// place: it counts as one that is not written out.
+//
+// The path is looked at twice: as written, because `..` after a link in it does not
+// lead back to where the text says (/dev/fd/.. is /proc/self, /proc/self/cwd/../.. is
+// not /proc), and with its `..` taken out, for a path that only gets there that way.
+func ofTheRun(cwd, text string) bool {
+	if !filepath.IsAbs(text) {
+		text = cwd + "/" + text
+	}
+	under := func(path string) bool {
+		parts := strings.FieldsFunc(path, func(r rune) bool { return r == '/' })
+		parts = slices.DeleteFunc(parts, func(part string) bool { return part == "." })
+		if len(parts) < 2 {
+			return false
+		}
+		switch parts[0] {
+		case "proc":
+			return parts[1] == "self" || parts[1] == "thread-self"
+		case "dev":
+			return parts[1] == "fd"
+		}
+		return false
+	}
+	return under(text) || under(filepath.Clean(text))
 }
 
 // dotted reports a path whose last part is "." or "..". The root is not one.
@@ -1128,7 +1454,7 @@ func (d *decider) judge(run running, placed []string, extra ...string) bool {
 func place(run running, operands []word, dots bool) (placed []string, unknown int) {
 	for _, o := range operands {
 		full, ok := "", false
-		if o.known {
+		if o.known && !ofTheRun(run.cwd, o.text) {
 			full, ok = spot(run.cwd, o.text)
 		}
 		switch {
@@ -1218,6 +1544,9 @@ var picks = map[string]bool{
 	"-links": true, "-used": true, "-fstype": true,
 }
 
+// -readable and -writable are left out: they are true of nearly every file a person
+// owns, so a find with only one of them deletes the folder like a find with no test.
+// -executable is left out too, and read both ways (see findExpr.exec).
 var picksAlone = map[string]bool{"-empty": true, "-nouser": true, "-nogroup": true}
 
 // Words of find that pick nothing and take a value.
@@ -1236,6 +1565,10 @@ type findExpr struct {
 	i     int
 	fires bool // -delete runs on the file no test picks
 	lost  bool // a word that had to be read is not written out
+	// exec is what -executable answers for that file. It is true of every folder (and
+	// of every file on a Windows drive under WSL) and false of most other files, so
+	// neither it nor its opposite picks: the expression is read once with each answer.
+	exec bool
 }
 
 func (e *findExpr) is(texts ...string) bool {
@@ -1305,6 +1638,8 @@ func (e *findExpr) primary(live bool) bool {
 		return true
 	case a.text == "-false":
 		return false
+	case a.text == "-executable":
+		return e.exec
 	case executes[a.text]:
 		// What the program answers is a test. The form that ends in + is always true.
 		for e.i < len(e.args) {
@@ -1400,9 +1735,16 @@ func (d *decider) find(run running, sh *shell) {
 			return
 		}
 	}
-	e := findExpr{args: args}
-	e.list(true)
-	if e.lost || e.i < len(args) || !e.fires {
+	fires := false
+	for _, exec := range []bool{true, false} {
+		e := findExpr{args: args, exec: exec}
+		e.list(true)
+		if e.lost || e.i < len(args) {
+			return
+		}
+		fires = fires || e.fires
+	}
+	if !fires {
 		return
 	}
 	if len(roots) == 0 {
@@ -1424,14 +1766,40 @@ func (d *decider) find(run running, sh *shell) {
 // machine now. An image file, and a device that is not there, are left alone.
 func (d *decider) disk(run running) {
 	if run.name == "wipefs" {
-		erases := false
+		erases, tries := false, false
+		// A long option counts written in full or cut short, as far as it is still
+		// the only one that fits.
+		short := func(written, option string, least int) bool {
+			return len(written) >= least && strings.HasPrefix(option, written)
+		}
 		for _, a := range run.args {
-			if a.known && (a.text == "--all" || strings.HasPrefix(a.text, "--offset") ||
-				(len(a.text) > 1 && a.text[0] == '-' && a.text[1] != '-' && strings.ContainsAny(a.text, "ao"))) {
+			if a.known && a.text == "--" {
+				break // what follows names devices, whatever it looks like
+			}
+			if !a.known || len(a.text) < 2 || a.text[0] != '-' {
+				continue
+			}
+			if long, isLong := strings.CutPrefix(a.text, "--"); isLong {
+				long, _, _ = strings.Cut(long, "=")
+				erases = erases || short(long, "all", 1) || short(long, "offset", 2)
+				tries = tries || short(long, "no-act", 3)
+				continue
+			}
+			if strings.ContainsAny(a.text, "ao") {
 				erases = true
 			}
+			// The letters of a cluster end at the first one that takes a value (-o, -O,
+			// -t): what follows it in the word is that value.
+			letters := a.text[1:]
+			if k := strings.IndexAny(letters, "oOt"); k >= 0 {
+				letters = letters[:k]
+			}
+			if strings.Contains(letters, "n") {
+				tries = true
+			}
 		}
-		if !erases {
+		// With -n it says what it would erase and writes nothing.
+		if !erases || tries {
 			return
 		}
 	}

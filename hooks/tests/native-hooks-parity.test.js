@@ -887,6 +887,10 @@ test('compiled native binary: byte-identical differential matrix across all 8 gu
     { name: 'hov-guard: missing checker, an uncovered spelling is refused', ...viaAll, stdin: bash('terraform destroy -auto-approve'), env: { ...hgOn, HOV_GUARD_DECIDE: '/nonexistent/hov-guard/decide' } },
     { name: 'hov-guard: unreadable answer, an uncovered spelling is refused', ...viaAll, stdin: bash('sudo rm -rf /var/lib/thing'), env: { ...hgOn, HOV_GUARD_DECIDE: hgGarbage } },
     { name: 'hov-guard: deny beats a later ask', ...viaAll, stdin: bash('rm -rf /home/user && discord-cli send --channel 123456 --text hi'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
+    { name: 'hov-guard: `repo` and then `delete` reaches the checker', ...viaAll, stdin: bash('gh pr list --repo owner/repo && gh repo delete owner/repo --yes'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
+    { name: 'hov-guard: `delete` and then `repo` never asks', ...viaAll, stdin: bash('gh pr merge 12 --delete-branch --repo owner/repo'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
+    { name: 'hov-guard: a backslashed program reaches the checker', ...viaAll, stdin: bash('sudo r\\m -rf /var/lib/thing'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
+    { name: 'hov-guard: missing checker, an uncovered spelling split by a backslash is refused', ...viaAll, stdin: bash('s\\udo rm -rf /var/lib/thing'), env: { ...hgOn, HOV_GUARD_DECIDE: '/nonexistent/hov-guard/decide' } },
   ];
 
   if (wacliFx) {

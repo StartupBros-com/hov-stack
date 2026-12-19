@@ -136,8 +136,10 @@ trap cleanup EXIT
 # the installer. GOAMD64 exists only on an amd64 host.
 BUILD_ENV=(-u GOFLAGS -u GOOS -u GOARCH GOEXPERIMENT= CGO_ENABLED=0)
 case $(uname -m) in x86_64|amd64) BUILD_ENV+=(GOAMD64=v1) ;; esac
-(cd "$SRC" && env "${BUILD_ENV[@]}" "$GO_BIN" build -trimpath -buildvcs=false -ldflags '-s -w' -o "$WORK/rm" ./cmd/hov-rm)
-(cd "$SRC" && env "${BUILD_ENV[@]}" "$GO_BIN" build -trimpath -buildvcs=false -ldflags '-s -w' -o "$WORK/decide" .)
+build() {
+  (cd "$SRC" && env "${BUILD_ENV[@]}" "$GO_BIN" build -trimpath -buildvcs=false -ldflags '-s -w' -o "$1" "$2")
+}
+build "$WORK/rm" ./cmd/hov-rm
 
 # settle NAME BUILT INSTALLED: say where one file stands and, unless this is a check,
 # install it when it differs. Returns 1 when a check finds it missing or stale.
@@ -170,7 +172,14 @@ settle() {
   echo "hov-guard $name: installed ($installed)"
 }
 
+# The stand-in is settled before the command check is built: it is live on its own, and
+# a command check that does not build must not hold its update back.
 rc=0
 settle rm "$WORK/rm" "$DEST/rm" || rc=1
-settle decide "$WORK/decide" "$DECIDE" || rc=1
+if build "$WORK/decide" .; then
+  settle decide "$WORK/decide" "$DECIDE" || rc=1
+else
+  echo "install-hov-guard-rm: the command check did not build; $DECIDE is unchanged" >&2
+  rc=1
+fi
 exit "$rc"

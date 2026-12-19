@@ -184,8 +184,43 @@ test('every family it refuses reaches the checker', () => {
     'gh repo delete owner/repo --yes',
     'bash -c "rm -rf ~"',
     'cd /tmp && sudo rm -rf --no-preserve-root /',
+    'gh pr list --repo owner/repo && gh repo delete owner/repo',
+    'gh repo\ndelete owner/repo',
+    // A backslash the shell drops does not hide the program.
+    'sudo \\rm -rf /srv/data',
+    'sudo r\\m -rf /srv/data',
+    '\\find /home/user -delete',
+    '\\terraform destr\\oy',
   ];
   for (const command of reach) assert.strictEqual(hovGuard.shaped(command), true, command);
+});
+
+test('the gh test wants `repo` and then `delete`, as whole words', () => {
+  for (const command of [
+    'gh pr merge 12 --delete-branch --repo owner/repo',
+    'gh repodelete owner/repo',
+    'gh api repos/owner/repo -X DELETE',
+  ]) assert.strictEqual(hovGuard.shaped(command), false, command);
+});
+
+test('a long command is answered in a time that grows with its length, not its square', () => {
+  const line = 'gh pr view 12 --repo owner/repo --json state; ';
+  const command = line.repeat(Math.ceil((512 * 1024) / line.length));
+  const began = process.hrtime.bigint();
+  assert.strictEqual(hovGuard.shaped(command), false);
+  const ms = Number(process.hrtime.bigint() - began) / 1e6;
+  // One pattern for `repo ... delete` took over a second here; two steps take a few ms.
+  assert.ok(ms < 250, `shaped() took ${ms.toFixed(0)} ms on ${command.length} characters`);
+});
+
+test('the spellings only this layer covers are the same list in the hook and in the checker', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', '..', 'tools', 'hov-guard', 'redirects', 'decide.go'), 'utf8');
+  const opens = 'var uncovered = regexp.MustCompile(`';
+  const at = source.indexOf(opens);
+  assert.ok(at >= 0, 'decide.go declares `uncovered` as one raw-string pattern');
+  const rest = source.slice(at + opens.length);
+  const pattern = rest.slice(0, rest.indexOf('`'));
+  assert.strictEqual(hovGuard.UNCOVERED.source.replace(/\\\//g, '/'), pattern);
 });
 
 test('only a Bash call with a command is read', async (t) => {
@@ -218,6 +253,14 @@ const COVERED_NOWHERE_ELSE = [
   'mkfs.ext4 /dev/sdb1',
   'wsl --unregister Ubuntu',
 ];
+// The shell drops a backslash in front of an ordinary character, so these run the
+// same programs as the list above.
+const SPLIT_BY_A_BACKSLASH = [
+  's\\udo rm -rf /var/lib/thing',
+  '/bin/r\\m -rf build',
+  'fi\\nd . -name "*.o" -delete',
+  'ter\\raform destroy -auto-approve',
+];
 
 test('a checker that is missing, stops, or answers nonsense: run-time-checked removals pass with a note', async (t) => {
   const w = world(t);
@@ -247,8 +290,8 @@ test('a checker that is missing, stops, or answers nonsense: a spelling nothing 
     [w.garbage.program, /its checker gave an answer that could not be read/],
   ];
   for (const [program, why] of broken) {
-    for (const command of COVERED_NOWHERE_ELSE) {
-      assert.match(command, hovGuard.UNCOVERED, command);
+    for (const command of [...COVERED_NOWHERE_ELSE, ...SPLIT_BY_A_BACKSLASH]) {
+      assert.match(command.replace(/\\/g, ''), hovGuard.UNCOVERED, command);
       const res = await runHook(HOOK, bash(command), { env: { ...ON, HOV_GUARD_DECIDE: program } });
       assertPreToolUseDeny(res, command);
       const reason = reasonOf(res);

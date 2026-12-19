@@ -48,6 +48,7 @@ while [ \$# -gt 0 ]; do
   pkg=\$1
   shift
 done
+[ "\${GO_TEST:-ok}" != no-check ] || [ "\$pkg" != . ] || { echo 'fake go: the command check did not build' >&2; exit 1; }
 if [ "\$pkg" = . ]; then cat main.go >"\$out"; else cat cmd/hov-rm/main.go >"\$out"; fi
 EOF
 chmod +x "$FAKE_GO"
@@ -127,6 +128,19 @@ chk 'check does not install' 'v1' "$(cat "$DEST/rm")"
 rc=0; out=$(GO_TEST=broken run --dir "$DEST") || rc=$?
 [ "$rc" -ne 0 ] && ok || bad 'a failed build exited 0'
 chk 'a failed build leaves the installed file' 'v1' "$(cat "$DEST/rm")"
+
+# The stand-in is live on its own. A command check that does not build is reported and
+# fails the run, and the stand-in is still brought up to date.
+check_before=$(cat "$DECIDE")
+rc=0; out=$(GO_TEST=no-check run --dir "$TMP/standin-only/bin" --decide "$DECIDE") || rc=$?
+chk 'a command check that does not build exits 1' 1 "$rc"
+has 'the stand-in is installed all the same' "$out" "hov-guard rm: installed ($TMP/standin-only/bin/rm)"
+has 'the failed build is named' "$out" "install-hov-guard-rm: the command check did not build; $DECIDE is unchanged"
+chk 'the stand-in holds its build' 'v2' "$(cat "$TMP/standin-only/bin/rm")"
+chk 'the command check is as it was' "$check_before" "$(cat "$DECIDE")"
+rc=0; out=$(GO_TEST=no-check run --check --dir "$TMP/standin-only/bin" --decide "$DECIDE") || rc=$?
+chk 'a check with a command check that does not build exits 1' 1 "$rc"
+has 'a check still reports the stand-in' "$out" "hov-guard rm: up-to-date ($TMP/standin-only/bin/rm)"
 
 rc=0; out=$(run --dir "$DEST") || rc=$?
 has 'a changed source is installed' "$out" "hov-guard rm: installed ($DEST/rm)"

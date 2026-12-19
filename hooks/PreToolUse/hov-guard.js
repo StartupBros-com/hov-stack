@@ -42,7 +42,7 @@ const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|m
  * Written out one test at a time: the native build cannot compile a table that
  * mixes patterns with "no second pattern".
  */
-function shaped(command) {
+function shapes(command) {
   return (/\brm\b/.test(command) && /-[a-zA-Z]*[rR]/.test(command))
     || (/\bfind\b/.test(command) && /-delete\b/.test(command))
     || (/\bdd\b/.test(command) && /\bof=/.test(command))
@@ -50,7 +50,28 @@ function shaped(command) {
     || (/\bwsl(\.exe)?\b/.test(command) && /--unregister\b/.test(command))
     || (/\b(terraform|tofu)\b/.test(command) && /destroy/.test(command))
     || (/\bhcloud\b/.test(command) && /\b(delete|rebuild|disable-protection)\b/.test(command))
-    || (/\bgh\b/.test(command) && /\brepo\b[\s\S]*\bdelete\b/.test(command));
+    || (/\bgh\b/.test(command) && repoThenDelete(command));
+}
+
+/**
+ * The word `repo` and, somewhere after it, the word `delete`. Looked for in two
+ * steps: one pattern for both walks the rest of the command again for every `repo`
+ * in it, which took seconds on a long command, switched on or not.
+ */
+function repoThenDelete(command) {
+  const repo = /\brepo\b/.exec(command);
+  return repo !== null && /\bdelete\b/.test(command.slice(repo.index + repo[0].length));
+}
+
+function shaped(command) {
+  if (shapes(command)) return true;
+  // The shell drops a backslash in front of an ordinary character: r\m runs rm.
+  return command.includes('\\') && shapes(command.replace(/\\/g, ''));
+}
+
+/** A spelling only this layer covers, as written or with its backslashes dropped. */
+function uncovered(command) {
+  return UNCOVERED.test(command) || (command.includes('\\') && UNCOVERED.test(command.replace(/\\/g, '')));
 }
 
 function homeOf(env) {
@@ -133,7 +154,7 @@ function ask(command, cwd, env = process.env) {
  */
 function unanswered(command, why) {
   const repair = 'Repair it with `scripts/install-hov-guard-rm.sh` from the hov-stack checkout, or tell the person you work for.';
-  if (!UNCOVERED.test(command)) {
+  if (!uncovered(command)) {
     process.stderr.write(`[hov-guard] the command was not checked before it ran: ${why}. ${repair}\n`);
     return null;
   }

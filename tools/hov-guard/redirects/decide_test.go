@@ -206,6 +206,228 @@ func TestDecideRemovalsNothingElseChecks(t *testing.T) {
 	})
 }
 
+// A word of a wrapper that is not written out is a setting, an option or the word the
+// wrapper takes first. None of them hides the program that comes after it.
+func TestDecideWrapperWordsNotWrittenOut(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"sudo hands PATH on", "", "sudo PATH=$PATH rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"sudo env hands PATH on", "", `sudo env PATH="$PATH" rm -rf {repo}`, keep.Checkout, "{repo}", ""},
+		{"a setting from a variable", "", "sudo FOO=$BAR rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"a setting in double quotes", "", `sudo env "FOO=$X" rm -rf {repo}`, keep.Checkout, "{repo}", ""},
+		{"a setting in single quotes", "", "sudo 'FOO=bar' rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"a setting from a substitution", "", "sudo FOO=$(id -u) rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"a setting with a space in it", "", `sudo FOO="a $B" BAR=c rm -rf {repo}`, keep.Checkout, "{repo}", ""},
+		{"a setting with its name in quotes", "", `sudo "FOO"=bar rm -rf {repo}`, keep.Checkout, "{repo}", ""},
+		{"a setting with quotes inside its name", "", `env F'OO'=1 sudo rm -rf {repo}`, keep.Checkout, "{repo}", ""},
+		{"two settings after an option", "", "sudo -E PATH=$PATH HOME=$HOME rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"env with a setting, rm by its full path", "", "env FOO=$BAR /bin/rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"a time limit from a variable", "", `sudo timeout "$T" rm -rf {repo}`, keep.Checkout, "{repo}", ""},
+		{"a time limit before sudo", "", "timeout $T sudo rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"options from a variable", "", "sudo ${SUDO_OPTS} rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"options from a bare variable", "", "sudo $FLAGS rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"an option whose value is a variable", "", `sudo --user="$U" rm -rf {repo}`, keep.Checkout, "{repo}", ""},
+		{"a setting, then a folder nobody can read", "", `sudo FOO=$BAR rm -rf "$DIR"`, ruleUnchecked, "", ""},
+		{"a quoted setting that replaces PATH", "", `env "PATH=/usr/bin" rm -rf $X`, ruleUnchecked, "", ""},
+		// The same spellings on what may be removed, or on another program, still pass.
+		{"PATH handed on, scratch", "", "sudo PATH=$PATH rm -rf {root}/tmp/job", "", "", ""},
+		{"PATH handed on, another program", "", "sudo PATH=$PATH apt-get install -y jq", "", "", ""},
+		{"options from a variable, another program", "", "sudo ${SUDO_OPTS} systemctl restart nginx", "", "", ""},
+		{"a time limit, plain rm", "", `timeout "$T" rm -rf "$DIR"`, "", "", ""},
+		{"a setting, a build folder", "", "env FOO=$BAR rm -rf {repo}/node_modules", "", "", ""},
+		{"a quoted setting, plain rm", "", `env "FOO=$X" rm -rf $DIR`, "", "", ""},
+		// A variable in front of sudo is taken for options of the wrapper before it.
+		{"env options from a variable, then sudo", "", "env $FLAGS sudo rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"nice options from a variable, then sudo", "", "nice $X sudo rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"xargs options from a variable, then sudo", "", "xargs $X sudo rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"a program from a variable, then a plain rm", "", `nohup $RUNNER rm -rf "$DIR"`, "", "", ""},
+		{"a program from a variable and nothing else", "", `exec "$@"`, "", "", ""},
+		// So is a variable anywhere else between a wrapper and the program it runs.
+		{"a variable after a setting, then sudo", "", "env FOO=1 $X sudo rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"a variable after sudo's setting", "", "sudo FOO=1 $X rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"a variable after the end of sudo's options", "", "sudo -- $X rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"a variable after the end of env's options", "", "env -- $X sudo rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"an option in quotes with a variable in it", "", `sudo "-u$W" rm -rf {repo}`, keep.Checkout, "{repo}", ""},
+		{"a variable after a setting, another program", "", "sudo FOO=1 $X systemctl restart nginx", "", "", ""},
+		{"a quoted program after a setting", "", `env FOO=1 "$BIN" --clean`, "", "", ""},
+		// Options of env that are one variable may be -i, which empties PATH, so the rm
+		// it runs may not be the stand-in.
+		{"env options nobody can read, a folder nobody can read", "", `env $FLAGS rm -rf "$DIR"`, ruleUnchecked, "", ""},
+		{"env options nobody can read, the checkout", "", "env $FLAGS rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"env options nobody can read, a build folder", "", "env $FLAGS rm -rf {repo}/node_modules", "", "", ""},
+		// A program held in a variable is not read (README, "What it does not see").
+		{"the program in a variable", "", `sudo "$CMD" -rf {repo}`, "", "", ""},
+	})
+}
+
+// Outside quotes, a backslash in front of an ordinary character is that character: the
+// shell removes the backslash before it looks the program up.
+func TestDecideBackslashedWords(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"rm past an alias, under sudo", "", `sudo \rm -rf {repo}`, keep.Checkout, "{repo}", ""},
+		{"a backslash inside the name", "", `sudo r\m -rf {repo}`, keep.Checkout, "{repo}", ""},
+		{"sudo past an alias", "", `\sudo rm -rf $DIR`, ruleUnchecked, "", ""},
+		{"a full path with one", "", `/bin/\rm -rf $DIR`, ruleUnchecked, "", ""},
+		{"an option with one", "", `sudo rm -r\f {repo}`, keep.Checkout, "{repo}", ""},
+		{"a name in dollar quotes", "", `sudo $'rm' -rf {repo}`, keep.Checkout, "{repo}", ""},
+		{"find past an alias", "", `\find {repo} -delete`, keep.Checkout, "{repo}", ""},
+		{"terraform past an alias", "", `\terraform destroy -auto-approve`, ruleCloud, "", "fixed"},
+		{"a folder with one", "", `sudo rm -rf {home}/SITES/repo\-a`, keep.Checkout, "{repo}", ""},
+		// The same spellings on what may be removed still pass.
+		{"rm past an alias, a build folder", "", `\rm -rf {repo}/node_modules`, "", "", ""},
+		{"rm past an alias, under sudo, scratch", "", `sudo \rm -rf {root}/tmp/job`, "", "", ""},
+		{"a space kept by a backslash", "", `sudo rm -rf {root}/tmp/job/a\ b`, "", "", ""},
+		{"a pattern kept from the shell", "", `find . -name \*.tmp -delete`, "", "", ""},
+		{"rm past an alias, a folder nobody can read", "", `\rm -rf "$DIR"`, "", "", ""},
+	})
+}
+
+// A path under /proc/self names whatever the process that opens it is doing, so the
+// check cannot say what it is. Where nothing looks again, that is refused.
+func TestDecidePathsOnlyTheRunCanName(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"the folder sudo runs in", "{repo}", "sudo rm -rf /proc/self/cwd", ruleUnchecked, "", ""},
+		{"a path through it", "{repo}", "sudo rm -rf /proc/self/cwd/../repo-a", ruleUnchecked, "", ""},
+		{"with a doubled slash", "{repo}", "sudo rm -rf /proc//self/cwd", ruleUnchecked, "", ""},
+		{"find from it", "{repo}", "sudo find /proc/thread-self/cwd -delete", ruleUnchecked, "", ""},
+		{"with a dot in the path", "{repo}", "sudo rm -rf /proc/./self/cwd", ruleUnchecked, "", ""},
+		{"with a way round in the path", "{repo}", "sudo rm -rf /proc/../proc/self/cwd", ruleUnchecked, "", ""},
+		{"a cd into it", "{repo}", "cd /proc/self/cwd && sudo rm -rf x", ruleUnchecked, "", ""},
+		{"a cd through it", "{repo}", "cd /proc/self/cwd/.. && sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"started in it", "/proc/self/cwd", "sudo rm -rf x", ruleUnchecked, "", ""},
+		// /dev/fd is a link into /proc/self, so `..` out of it is /proc/self.
+		{"through the list of open files", "{home}/SITES", "sudo rm -rf /dev/fd/../cwd/repo-a", ruleUnchecked, "", ""},
+		{"find through the list of open files", "{home}/SITES", "sudo find /dev/fd/../cwd/repo-a -delete", ruleUnchecked, "", ""},
+		{"two steps out of the folder it runs in", "{repo}", "sudo rm -rf /proc/self/cwd/../../SITES/repo-a", ruleUnchecked, "", ""},
+		{"a plain rm is checked when it runs", "{repo}", "rm -rf /proc/self/cwd", "", "", ""},
+	})
+}
+
+// Out of a link, the shell's `cd ..` goes to the folder the link is in and the
+// system's goes to the folder above what the link points at. Which one a script gets
+// depends on -P, on `set -P` and on whether its shell was handed a name for the folder
+// (under `env -i` and sudo it is not). So the script is placed only where both lead to
+// the same folder.
+func TestDecideFoldersReachedThroughALink(t *testing.T) {
+	l := newLab(t)
+	// A link next to the checkout that points into scratch, and one in scratch that
+	// points at the checkout.
+	if err := os.Symlink(l.root+"/tmp/job", l.home+"/SITES/scratch"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(l.repo, l.root+"/tmp/toRepo"); err != nil {
+		t.Fatal(err)
+	}
+	l.check(t, []decideCase{
+		{"back out of a link", "", "cd {home}/SITES/scratch && cd .. && sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"back out of a link, in one step", "", "cd {home}/SITES/scratch/.. && sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"back out of a link, started inside it", "{home}/SITES/scratch", "cd .. && sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"cd -L after -P counts", "{home}/SITES/scratch", "cd -P -L .. && sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"a sub-shell", "{home}/SITES/scratch", "(cd .. && sudo rm -rf repo-a)", ruleUnchecked, "", ""},
+		{"an inner shell", "{home}/SITES/scratch", "bash -c 'cd .. && sudo rm -rf repo-a'", ruleUnchecked, "", ""},
+		{"an inner shell under sudo", "{home}/SITES/scratch", "sudo bash -c 'cd .. && rm -rf job'", ruleUnchecked, "", ""},
+		// The other way round: the name leads to scratch and the folder to the checkout.
+		{"out of a link to the checkout", "", "cd {root}/tmp/toRepo && cd .. && sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"started in a link to the checkout", "{root}/tmp/toRepo", "cd .. && sudo rm -rf repo-a/src", ruleUnchecked, "", ""},
+		{"an inner shell with no name for the folder", "", "cd {root}/tmp/toRepo && env -i bash -c 'cd .. && rm -rf repo-a'", ruleUnchecked, "", ""},
+		{"an inner shell under sudo, link to the checkout", "{root}/tmp/toRepo", "sudo bash -c 'cd .. && rm -rf repo-a'", ruleUnchecked, "", ""},
+		{"set -P", "{root}/tmp", "set -P; cd toRepo && cd .. && sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		// Inside the link there is one answer, and a program's own `..` is the system's.
+		{"inside the link", "", "cd {home}/SITES/scratch && sudo rm -rf x.txt", "", "", ""},
+		{"the program's own ..", "", "cd {home}/SITES/scratch && sudo rm -rf ../job", "", "", ""},
+		{"the program's own .., started inside it", "{root}/tmp/toRepo", "sudo rm -rf ../repo-a", keep.Checkout, "{repo}", ""},
+		{"inside a link to the checkout", "", "cd {root}/tmp/toRepo && sudo rm -rf *", keep.Checkout, "{repo}", ""},
+		// With -P there is one answer too.
+		{"cd -P goes to the real folder", "", "cd -P {home}/SITES/scratch && cd .. && sudo rm -rf job", "", "", ""},
+		{"cd -P, then a name beside the link", "", "cd -P {home}/SITES/scratch && cd .. && sudo rm -rf repo-a", "", "", ""},
+		{"cd -P .. from inside the link", "{home}/SITES/scratch", "cd -P .. && sudo rm -rf repo-a", "", "", ""},
+		{"cd -P into a link to the checkout", "", "cd -P {root}/tmp/toRepo && cd .. && sudo rm -rf repo-a", keep.Checkout, "{repo}", ""},
+		// No link in the way: both answers are the same folder.
+		{"up and down with no link", "{repo}/src", "cd .. && sudo rm -rf node_modules", "", "", ""},
+		{"up twice with no link", "{repo}/src", "cd ../.. && sudo rm -rf repo-a", keep.Checkout, "{repo}", ""},
+	})
+}
+
+// A cd through a folder that is not there fails in the shell, whatever the path comes
+// to once its `..` is taken out, and the script stays where it was.
+func TestDecideFoldersACdCannotReach(t *testing.T) {
+	l := newLab(t)
+	if err := os.Symlink(l.root+"/tmp/nowhere", l.root+"/tmp/dangling"); err != nil {
+		t.Fatal(err)
+	}
+	l.check(t, []decideCase{
+		{"through a missing folder", "{home}/SITES", "cd {root}/tmp/nope/.. ; sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"through a file", "{home}/SITES", "cd {root}/tmp/job/x.txt/.. ; sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"through a link to nothing", "{home}/SITES", "cd {root}/tmp/dangling/.. ; sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"through a missing folder, by a relative path", "{repo}", "cd nope/.. ; sudo rm -rf ../repo-a", ruleUnchecked, "", ""},
+		{"through a missing folder, with -P", "{home}/SITES", "cd -P {root}/tmp/nope/.. ; sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"through a folder that is there", "{home}/SITES", "cd {root}/tmp/job/.. ; sudo rm -rf repo-a", "", "", ""},
+	})
+}
+
+// pushd -n and popd -n change the list of folders and leave the shell where it is.
+func TestDecideFolderListsThatDoNotMove(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"pushd -n", "{home}/SITES", "pushd -n {root}/tmp/job && sudo rm -rf repo-a", keep.Checkout, "{repo}", ""},
+		{"popd -n", "{home}/SITES", "popd -n; sudo rm -rf repo-a", keep.Checkout, "{repo}", ""},
+		{"pushd moves", "{home}/SITES", "pushd {root}/tmp && sudo rm -rf job", "", "", ""},
+		{"popd goes somewhere nobody knows", "{home}/SITES", "popd; sudo rm -rf repo-a", ruleUnchecked, "", ""},
+	})
+}
+
+// A word that reads HOME=... leaves ~ unknown where something takes it as a setting.
+// In quotes that is a word handed to env, sudo, export and the like; the same text
+// handed to echo or grep is only text.
+func TestDecideWordsThatLookLikeAHomeSetting(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"echo of the setting", "", `echo "HOME=$HOME"; sudo rm -rf ~/build`, "", "", ""},
+		{"echo in single quotes", "", `echo 'HOME=/x'; sudo rm -rf ~/build`, "", "", ""},
+		{"printf of the setting", "", `printf "HOME=%s\n" "$HOME"; sudo rm -rf ~/build`, "", "", ""},
+		{"grep for the setting", "", `grep "HOME=" ~/.bashrc; sudo rm -rf ~/build`, "", "", ""},
+		{"export in quotes", "", `export "HOME=/x"; sudo rm -rf ~/SITES/repo-a`, ruleUnchecked, "", ""},
+		{"env in quotes", "", `env "HOME=/x" bash -c 'sudo rm -rf ~/SITES/repo-a'`, ruleUnchecked, "", ""},
+		{"sudo in quotes", "", `sudo "HOME=/x" bash -c 'rm -rf ~/SITES/repo-a'`, ruleUnchecked, "", ""},
+		{"env behind another wrapper", "", `nice env 'HOME=/x' bash -c 'sudo rm -rf ~/SITES/repo-a'`, ruleUnchecked, "", ""},
+		{"env past an alias", "", `\env "HOME=/x" bash -c 'sudo rm -rf ~/SITES/repo-a'`, ruleUnchecked, "", ""},
+		{"env in quotes of its own", "", `"env" "HOME=/x" bash -c 'sudo rm -rf ~/SITES/repo-a'`, ruleUnchecked, "", ""},
+		{"the name in quotes", "", `env 'HOME'=/x bash -c 'sudo rm -rf ~/SITES/repo-a'`, ruleUnchecked, "", ""},
+		{"the name and the value in quotes", "", `env "HOME"="/x" bash -c 'sudo rm -rf ~/SITES/repo-a'`, ruleUnchecked, "", ""},
+		{"quotes inside the name", "", `env HO"ME=/x" bash -c 'sudo rm -rf ~/SITES/repo-a'`, ruleUnchecked, "", ""},
+		{"export with the name in quotes", "", `export "HOME"=/x; sudo rm -rf ~/SITES/repo-a`, ruleUnchecked, "", ""},
+		{"echo with the name in quotes", "", `echo "HOME"=/x; sudo rm -rf ~/build`, "", "", ""},
+		{"no setting at all", "", "sudo rm -rf ~/SITES/repo-a", keep.Checkout, "{repo}", ""},
+	})
+}
+
+// With CDPATH set, a cd to a plain name goes to the first folder on that list that
+// holds the name, which may not be the one below where the script is.
+func TestDecideFoldersCDPATHMayChoose(t *testing.T) {
+	l := newLab(t)
+	// The same name in scratch, where the script starts, and beside the checkout.
+	if err := os.MkdirAll(l.root+"/tmp/repo-a/src", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	l.check(t, []decideCase{
+		{"set in the command", "{root}/tmp", "export CDPATH={home}/SITES; cd repo-a && sudo rm -rf *", ruleUnchecked, "", ""},
+		{"set for one command", "{root}/tmp", "CDPATH={home}/SITES; cd repo-a && sudo rm -rf *", ruleUnchecked, "", ""},
+		{"handed to an inner shell", "{root}/tmp", "env CDPATH={home}/SITES bash -c 'cd repo-a && sudo rm -rf *'", ruleUnchecked, "", ""},
+		// A name that starts with a dot or a slash is not looked up on the list.
+		{"a name led by a dot", "{root}/tmp", "export CDPATH={home}/SITES; cd ./repo-a && sudo rm -rf *", "", "", ""},
+		{"a path written out in full", "{root}/tmp", "export CDPATH={home}/SITES; cd {root}/tmp/repo-a && sudo rm -rf *", "", "", ""},
+		{"up one", "{root}/tmp/repo-a", "export CDPATH={home}/SITES; cd .. && sudo rm -rf job", "", "", ""},
+		{"not set at all", "{root}/tmp", "cd repo-a && sudo rm -rf *", "", "", ""},
+	})
+	t.Setenv("CDPATH", l.home+"/SITES")
+	l.check(t, []decideCase{
+		{"set where the check runs", "{root}/tmp", "cd repo-a && sudo rm -rf *", ruleUnchecked, "", ""},
+		{"set where the check runs, a name led by a dot", "{root}/tmp", "cd ./repo-a && sudo rm -rf *", "", "", ""},
+	})
+}
+
 // A cd that may not run leaves the script in a folder nobody can name, so a removal
 // after it is never placed in the folder the cd names.
 func TestDecideFoldersThatMayNotBeEntered(t *testing.T) {
@@ -246,6 +468,12 @@ func TestDecideWhatRunsWhenACdFails(t *testing.T) {
 		{"an until that stays", "{repo}/src", "until false; do sudo rm -rf build; break; done", "", "", ""},
 		{"a test turned around", "{repo}/src", "! test -d nope && sudo rm -rf build", "", "", ""},
 		{"a plain rm for when the cd fails is the stand-in's", "{home}/SITES", "cd {root}/tmp || rm -rf repo-a", "", "", ""},
+		// A cd that follows one that failed starts from a folder nobody can name.
+		{"a cd after the one that failed", "{repo}", "cd {root}/tmp/job || { cd ..; sudo rm -rf repo-a; }", ruleUnchecked, "", ""},
+		{"a cd after the one that failed, in a sub-shell", "{repo}", "cd {root}/tmp/job || (cd .. && sudo rm -rf repo-a)", ruleUnchecked, "", ""},
+		{"a cd in the body of an until", "{repo}", "until cd {root}/tmp/job; do cd ..; sudo rm -rf repo-a; done", ruleUnchecked, "", ""},
+		{"a cd in a function", "{root}/tmp/job", "f() { cd ..; sudo rm -rf repo-a; }; cd {home}/SITES/repo-a && f", ruleUnchecked, "", ""},
+		{"a cd in a function nobody calls here", "{root}/tmp/job", "f() { cd ..; sudo rm -rf repo-a; }", ruleUnchecked, "", ""},
 	})
 }
 
@@ -382,6 +610,21 @@ func TestDecideFind(t *testing.T) {
 		{"tests in a variable that may be empty", "", `find {repo} $TESTS -delete`, keep.Checkout, "{repo}", ""},
 		{"a test nobody can read, among others", "", `find {repo} -type f $TESTS -delete`, "", "", ""},
 		{"a program whose answer picks", "", `find {repo} -exec grep -q x {} \; -delete`, "", "", ""},
+		// True of nearly every file a person owns, so these pick nothing out. -executable
+		// is true of every folder, and of every file on a Windows drive under WSL.
+		{"what can be run is too much of it", "", "find {repo} -executable -delete", keep.Checkout, "{repo}", ""},
+		{"what can be run, files only", "", "find {repo} -executable -type f -delete", keep.Checkout, "{repo}", ""},
+		{"what can be run, in scratch", "", "find {root}/tmp/job -executable -delete", "", "", ""},
+		{"what can be written is all of it", "", "find {repo} -type f -writable -delete", keep.Checkout, "{repo}", ""},
+		{"what can be read is all of it", "", "find {repo} -readable -delete", keep.Checkout, "{repo}", ""},
+		{"what can be read, in scratch", "", "find {root}/tmp/job -readable -delete", "", "", ""},
+		{"all but what can be run", "", "find {repo} ! -executable -delete", keep.Checkout, "{repo}", ""},
+		{"all but all but what can be run", "", "find {repo} ! ! -executable -delete", keep.Checkout, "{repo}", ""},
+		{"-not twice", "", "find {repo} -not -not -executable -delete", keep.Checkout, "{repo}", ""},
+		{"all but what can be run, in brackets", "", `find {repo} ! \( -executable \) -delete`, keep.Checkout, "{repo}", ""},
+		{"what can be run, or a name", "", `find {repo} \( -executable -o -name '*.o' \) -delete`, keep.Checkout, "{repo}", ""},
+		{"what can be run and has a name", "", "find {repo} -executable -name '*.sh' -delete", "", "", ""},
+		{"all but what can be run, with a name", "", "find {repo} ! -executable -name '*.o' -delete", "", "", ""},
 	})
 }
 
@@ -400,6 +643,17 @@ func TestDecideDisks(t *testing.T) {
 		{"mkfs on an image file", "", "mkfs.ext4 {root}/tmp/disk.img", "", "", ""},
 		{"wipefs that only lists", "", "wipefs /dev/fake1", "", "", ""},
 		{"wipefs that erases", "", "wipefs -a /dev/fake1", ruleDisk, "/dev/fake1", ""},
+		{"wipefs that only says what it would erase", "", "wipefs -n -a /dev/fake1", "", "", ""},
+		{"wipefs --no-act", "", "wipefs --no-act --all /dev/fake1", "", "", ""},
+		{"wipefs with both letters in one word", "", "wipefs -an /dev/fake1", "", "", ""},
+		{"wipefs that erases one kind", "", "wipefs -a -t ntfs /dev/fake1", ruleDisk, "/dev/fake1", ""},
+		{"wipefs whose kind holds the letter n", "", "wipefs -a -tntfs /dev/fake1", ruleDisk, "/dev/fake1", ""},
+		{"wipefs with -n after the options end", "", "wipefs -a -- -n /dev/fake1", ruleDisk, "/dev/fake1", ""},
+		{"wipefs with --no-act after the options end", "", "wipefs --all -- --no-act /dev/fake1", ruleDisk, "/dev/fake1", ""},
+		{"wipefs with a long option cut short", "", "wipefs --al /dev/fake1", ruleDisk, "/dev/fake1", ""},
+		{"wipefs with --offset cut short", "", "wipefs --of 0 /dev/fake1", ruleDisk, "/dev/fake1", ""},
+		{"wipefs with --no-act cut short", "", "wipefs --all --no-a /dev/fake1", "", "", ""},
+		{"wipefs with -n beside a backup", "", "wipefs -a -bn /dev/fake1", "", "", ""},
 		{"blkdiscard", "", "blkdiscard /dev/fake1", ruleDisk, "/dev/fake1", ""},
 		{"a WSL distribution", "", "wsl --unregister Ubuntu", ruleWSL, "", "fixed"},
 		{"a WSL distribution, by the Windows name", "", "wsl.exe --unregister Ubuntu", ruleWSL, "", "fixed"},
@@ -477,6 +731,9 @@ func TestDecideOnPurpose(t *testing.T) {
 		{"named through env", "", "env HOV_GUARD_REMOVE={repo} rm -rf {repo}", "", "", ""},
 		{"named through sudo", "", "sudo HOV_GUARD_REMOVE={repo} rm -rf {repo}", "", "", ""},
 		{"named through sudo, another folder", "", "sudo HOV_GUARD_REMOVE={home}/plain rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		// Set anywhere in the command, it names the folder for the whole command.
+		{"named on another command", "", "HOV_GUARD_REMOVE={repo} true; sudo rm -rf {repo}", "", "", ""},
+		{"named on another command, another folder", "", "HOV_GUARD_REMOVE={home}/plain true; sudo rm -rf {repo}", keep.Checkout, "{repo}", ""},
 		// A word that only looks like the setting sets nothing.
 		{"only printed", "", "echo HOV_GUARD_REMOVE={repo}; sudo rm -rf {repo}", keep.Checkout, "{repo}", ""},
 		{"only an operand", "", "sudo rm -rf {repo} HOV_GUARD_REMOVE={repo}", keep.Checkout, "{repo}", ""},
@@ -542,6 +799,7 @@ func TestDecideUnreadCommands(t *testing.T) {
 		// A script nobody can rebuild is judged by its own text, not its neighbours'.
 		{"bash -c $'rm -rf build\\n'; gh pr list", "allow"},
 		{"bash -c $'sudo rm -rf build\\n'", "deny"},
+		{"bash -c $'s\\\\udo rm -rf build\\n'", "deny"},
 		{"eval $'echo hi\\n'; find . -name x", "allow"},
 	} {
 		a := l.decider().decide(request{Command: l.fill(c.command), Cwd: l.root})
@@ -619,6 +877,11 @@ func TestDecideLongCommands(t *testing.T) {
 	a = l.decider().decide(request{Command: "sudo rm -rf ~" + long, Cwd: l.root})
 	if a.Decision != "deny" || a.Rule != ruleUnread || !strings.Contains(a.Message, "longer than hov-guard reads") {
 		t.Errorf("a sudo rm past the size limit gave %s %q: %s", a.Decision, a.Rule, a.Message)
+	}
+	// The shell drops the backslash, so this runs sudo too.
+	a = l.decider().decide(request{Command: `s\udo rm -rf ~` + long, Cwd: l.root})
+	if a.Decision != "deny" || a.Rule != ruleUnread {
+		t.Errorf("a sudo split by a backslash past the size limit gave %s %q", a.Decision, a.Rule)
 	}
 }
 
