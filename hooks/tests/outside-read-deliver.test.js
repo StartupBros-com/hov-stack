@@ -241,6 +241,126 @@ test('ignores outside-read child env and malformed stdin silently', async () => 
     const rBad = await runHook(HOOK, 'not-json{{{', { env: fx.env });
     assert.strictEqual(rBad.code, 0);
     assert.strictEqual(rBad.stdout, '');
+    assert.strictEqual(rBad.stderr, '');
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('rejects symlinked session dir, directory-at-pending.json (without leaking .claimed), future pending.at, corrupt pending, and missing note', async () => {
+  const tmp = mkTmp();
+  try {
+    const stateRoot = path.join(tmp, 'state');
+    fs.mkdirSync(stateRoot, { recursive: true });
+    const env = { CLAUDE_OUTSIDE_READ_DIR: stateRoot };
+
+    // 1. Symlinked session dir pointing outside stateRoot
+    const extDir = path.join(tmp, 'external-session');
+    fs.mkdirSync(extDir, { recursive: true });
+    const extNote = path.join(extDir, '20261218T220000Z.md');
+    fs.writeFileSync(extNote, outsideRead.readNote('I asked for x.\n\nOutside.', '2026-12-18T22:00:00Z'));
+    const symSessDir = path.join(stateRoot, 's-sym-dir');
+    fs.symlinkSync(extDir, symSessDir);
+    fs.writeFileSync(path.join(extDir, outsideRead.PENDING_FILE), JSON.stringify({ note: path.join(symSessDir, '20261218T220000Z.md'), at: new Date().toISOString() }));
+    const rSymDir = await runHook(HOOK, { session_id: 's-sym-dir', tool_name: 'Bash' }, { env });
+    assert.strictEqual(rSymDir.code, 0);
+    assert.strictEqual(rSymDir.stdout, '');
+    assert.strictEqual(rSymDir.stderr, '');
+    assert.strictEqual(fs.existsSync(path.join(extDir, outsideRead.PENDING_FILE)), true, 'symlinked session dir untouched');
+
+    // 2. Directory at pending.json must not be renamed to orphaned .claimed dir
+    const dirAtPending = path.join(stateRoot, 's-dir-pending');
+    fs.mkdirSync(path.join(dirAtPending, outsideRead.PENDING_FILE), { recursive: true });
+    const rDirPending = await runHook(HOOK, { session_id: 's-dir-pending', tool_name: 'Bash' }, { env });
+    assert.strictEqual(rDirPending.code, 0);
+    assert.strictEqual(rDirPending.stdout, '');
+    assert.strictEqual(rDirPending.stderr, '');
+    assert.deepStrictEqual(fs.readdirSync(dirAtPending).filter((f) => f.endsWith('.claimed')), []);
+
+    // 3. Far-future pending.at (>5m ahead) rejected fail-closed
+    const futureAt = new Date(Date.now() + deliver.MAX_FUTURE_SKEW_MS + 60_000).toISOString();
+    const fxFuture = seedPending(tmp, { session: 's-future', at: futureAt });
+    const rFuture = await runHook(HOOK, { session_id: 's-future', tool_name: 'Bash' }, { env: fxFuture.env });
+    assert.strictEqual(rFuture.stdout, '');
+    assert.strictEqual(rFuture.stderr, '');
+    assert.strictEqual(fs.existsSync(fxFuture.pendingPath), false);
+
+    // 4. Corrupt JSON pending.json and missing note file fail closed cleanly
+    const fxCorrupt = seedPending(tmp, { session: 's-corrupt', skipPendingWrite: true });
+    fs.writeFileSync(fxCorrupt.pendingPath, '{bad json');
+    const rCorrupt = await runHook(HOOK, { session_id: 's-corrupt', tool_name: 'Bash' }, { env: fxCorrupt.env });
+    assert.strictEqual(rCorrupt.stdout, '');
+    assert.strictEqual(rCorrupt.stderr, '');
+    assert.strictEqual(fs.existsSync(fxCorrupt.pendingPath), false);
+
+    const fxMissing = seedPending(tmp, { session: 's-missing-note', skipNoteWrite: true });
+    const rMissing = await runHook(HOOK, { session_id: 's-missing-note', tool_name: 'Bash' }, { env: fxMissing.env });
+    assert.strictEqual(rMissing.stdout, '');
+    assert.strictEqual(rMissing.stderr, '');
+    assert.strictEqual(fs.existsSync(fxMissing.pendingPath), false);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('fails closed on >1 MiB truncated PostToolUse payload (preserving pending for next normal call), supports transcript fallback and partial/unrelated Read', async () => {
+  const tmp = mkTmp();
+  try {
+    // 1. >1 MiB PostToolUse payload truncated past 1 MiB must fail closed and preserve pending.json
+    // (protects against subagent payloads whose agent_id falls past the 1 MiB truncation cut).
+    const fxBig = seedPending(tmp, { session: 's-big-payload' });
+    const huge = 'x'.repeat(1_200_000);
+    const bigPayload = JSON.stringify({
+      session_id: 's-big-payload',
+      transcript_path: '/tmp/proj/s-big-payload.jsonl',
+      tool_name: 'Read',
+      tool_input: { file_path: '/tmp/other.txt' },
+      tool_response: { content: huge },
+      agent_id: 'sub-after-response',
+    });
+    const rBig = await runHook(HOOK, bigPayload, { env: fxBig.env });
+    assert.strictEqual(rBig.code, 0);
+    assert.strictEqual(rBig.stdout, '');
+    assert.strictEqual(rBig.stderr, '');
+    assert.strictEqual(fs.existsSync(fxBig.pendingPath), true, 'pending preserved after >1 MiB truncated payload');
+
+    // Subsequent normal lead tool call still receives the preserved note
+    const rNext = await runHook(
+      HOOK,
+      { session_id: 's-big-payload', tool_name: 'Bash', tool_input: { command: 'ls' } },
+      { env: fxBig.env }
+    );
+    assert.strictEqual(rNext.stderr, '');
+    assert.ok(JSON.parse(rNext.stdout).hookSpecificOutput.additionalContext.includes('Run pytest?'));
+
+    // 3. Session ID falls back to transcript_path basename when session_id is omitted
+    const fxFallback = seedPending(tmp, { session: 's-transcript-fb' });
+    const rFallback = await runHook(
+      HOOK,
+      { transcript_path: '/tmp/proj/s-transcript-fb.jsonl', tool_name: 'Bash', tool_input: { command: 'ls' } },
+      { env: fxFallback.env }
+    );
+    assert.strictEqual(rFallback.stderr, '');
+    assert.ok(JSON.parse(rFallback.stdout).hookSpecificOutput.additionalContext.includes('Run pytest?'));
+
+    // 4. Partial Read (with limit) of the note still delivers; Read of unrelated file still delivers
+    const fxPartial = seedPending(tmp, { session: 's-partial-read' });
+    const rPartial = await runHook(
+      HOOK,
+      { session_id: 's-partial-read', tool_name: 'Read', tool_input: { file_path: fxPartial.notePath, limit: 2 } },
+      { env: fxPartial.env }
+    );
+    assert.strictEqual(rPartial.stderr, '');
+    assert.ok(JSON.parse(rPartial.stdout).hookSpecificOutput.additionalContext.includes('Run pytest?'));
+
+    const fxOther = seedPending(tmp, { session: 's-other-read' });
+    const rOther = await runHook(
+      HOOK,
+      { session_id: 's-other-read', tool_name: 'Read', tool_input: { file_path: path.join(tmp, 'other.md') } },
+      { env: fxOther.env }
+    );
+    assert.strictEqual(rOther.stderr, '');
+    assert.ok(JSON.parse(rOther.stdout).hookSpecificOutput.additionalContext.includes('Run pytest?'));
   } finally {
     rmTmp(tmp);
   }

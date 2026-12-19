@@ -171,6 +171,23 @@ case $_hn_arm in
       exit 0
     fi
     ;;
+  */PostToolUse/outside-read-deliver.js)
+    _hn_or_skip=
+    if [ -n "$CLAUDE_OUTSIDE_READ_CHILD" ]; then
+      _hn_or_skip=1
+    else
+      _hn_or_dir=
+      if [ -n "$CLAUDE_OUTSIDE_READ_DIR" ]; then _hn_or_dir=$CLAUDE_OUTSIDE_READ_DIR
+      elif [ -n "$CLAUDE_CONFIG_DIR" ]; then _hn_or_dir=$CLAUDE_CONFIG_DIR/run/outside-read
+      elif [ -n "$HOME" ]; then _hn_or_dir=$HOME/.claude/run/outside-read
+      fi
+      [ -n "$_hn_or_dir" ] && [ ! -d "$_hn_or_dir" ] && _hn_or_skip=1
+    fi
+    if [ -n "$_hn_or_skip" ] && command -v cat >/dev/null 2>&1; then
+      command exec cat >/dev/null 2>&1
+      exit 0
+    fi
+    ;;
   */PreToolUse/settings-guard.js)
     if _hn_read; then
       case $_hn_buf in

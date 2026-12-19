@@ -2081,6 +2081,8 @@ const FO_CASES = [
   { key: PSG, name: 'pgrep-self-match-guard on ls', payload: () => bash('ls'), nodeOnly: 'quiet' },
   { key: AF, name: 'auto-format on a .ts write', payload: (fx) => ({ session_id: 'golden-fo-01', tool_name: 'Write', tool_input: { file_path: path.join(fx.cwd, 'zz.ts'), content: 'x' } }) },
   { key: AF, name: 'auto-format on a .md write', payload: () => ({ session_id: 'golden-fo-01', tool_name: 'Write', tool_input: { file_path: '/a/b.md', content: 'x' } }), nodeOnly: 'quiet' },
+  { key: OR, name: 'outside-read-deliver without state dir', env: (_fx, home) => ({ CLAUDE_CONFIG_DIR: path.join(home, '.claude') }), payload: () => ({ session_id: 'golden-fo-empty', tool_name: 'Bash', tool_input: { command: 'ls' } }), nodeOnly: 'quiet' },
+  { key: OR, name: 'outside-read-deliver with pending note', home: outsideReadHome, env: (_fx, home) => ({ CLAUDE_CONFIG_DIR: path.join(home, '.claude') }), payload: () => ({ session_id: 'golden-or-0001', tool_name: 'Bash', tool_input: { command: 'ls' } }), nodeOnly: 'emit' },
 ];
 
 /** mode 'closed': fd 0 closed, full PATH minus the shim. mode 'node-only': PATH is the counting node's dir alone. */
@@ -2093,7 +2095,7 @@ async function foCompare(mode) {
   try {
     return await mapPool(FO_CASES, GOLDEN_JOBS, async (c) => {
       const reg = gateCommandFor(hooks, c.key);
-      const spec = { hook: c.key, env: c.env || {}, payload: mode === 'closed' ? () => '' : c.payload };
+      const spec = { hook: c.key, home: c.home, env: c.env || {}, payload: mode === 'closed' ? () => '' : c.payload };
       const fxOld = plainFx();
       const fxNew = plainFx();
       try {
@@ -2110,7 +2112,7 @@ async function foCompare(mode) {
 }
 
 test('fail open: every gated registration has a case here, and nothing else does', () => {
-  const gated = [LG, SGG, RG, AF, PLG, PSG];
+  const gated = [LG, SGG, RG, AF, PLG, PSG, OR];
   assert.deepStrictEqual([...new Set(FO_CASES.map((c) => c.key))].sort(), [...gated].sort());
   for (const k of gated) gateCommandFor(seedHooks(), k);
 });
