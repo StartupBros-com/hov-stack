@@ -437,9 +437,10 @@ done < "$WORK/cmds"
 ok "$n_cmds hook commands run on a clean HOME (no missing module or file)"
 
 # The `{}` run above does not start node for a gated hook: loop-guard skips unless
-# CLAUDE_LOOP_GUARD=1 (env gate), settings-guard and auto-format skip unless stdin holds one of
-# their literals or a JSON \uXXXX escape prefix of them (hooks/bin/node-hook). A missing module in
-# those hooks would pass unseen. So run every command again ARMED: CLAUDE_LOOP_GUARD=1 and a
+# CLAUDE_LOOP_GUARD=1 (env gate), outside-read-deliver skips unless its state dir exists, and
+# settings-guard and auto-format skip unless stdin holds one of their literals or a JSON \uXXXX
+# escape prefix of them (hooks/bin/node-hook). A missing module in those hooks would pass unseen.
+# So run every command again ARMED: CLAUDE_LOOP_GUARD=1, an existing CLAUDE_OUTSIDE_READ_DIR, and a
 # payload that opens every stdin gate (it holds \u002 and \u006, valid JSON, no file_path), with a
 # counting `node` first on PATH, and require that every node hook really started node. A future
 # gate this payload does not open turns this red instead of silently dropping the module check.
@@ -448,7 +449,7 @@ armed_payload="{\"a\":\"${bs}u0020${bs}u0061\"}"
 [ "$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0, "utf8")).a)' <<<"$armed_payload")" = " a" ] \
   || fail "the armed payload is not the JSON it should be: $armed_payload"
 real_node=$(command -v node)
-mkdir -p "$WORK/countbin"
+mkdir -p "$WORK/countbin" "$WORK/armed-outside-read"
 printf '#!/bin/sh\necho start >> "%s"\nexec "%s" "$@"\n' "$WORK/node-starts" "$real_node" > "$WORK/countbin/node"
 chmod +x "$WORK/countbin/node"
 : > "$WORK/node-starts"
@@ -459,7 +460,7 @@ while IFS= read -r cmd; do
   n_armed=$((n_armed + 1))
   starts_before=$(wc -l < "$WORK/node-starts")
   set +e
-  out=$(cd "$HOME" && printf '%s' "$armed_payload" | PATH="$WORK/countbin:$PATH" CLAUDE_LOOP_GUARD=1 HOV_UPDATE=off timeout 120 bash -c "$cmd" 2>&1)
+  out=$(cd "$HOME" && printf '%s' "$armed_payload" | PATH="$WORK/countbin:$PATH" CLAUDE_LOOP_GUARD=1 CLAUDE_OUTSIDE_READ_DIR="$WORK/armed-outside-read" HOV_UPDATE=off timeout 120 bash -c "$cmd" 2>&1)
   rc=$?
   set -e
   if grep -q -E "$MISSING" <<<"$out"; then
