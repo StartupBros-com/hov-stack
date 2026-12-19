@@ -87,7 +87,7 @@ export function refusedText(tool: string, seen: number): string {
     `loop-breaker refused this ${tool} call: it has failed ${seen} times in a row ` +
     `with identical arguments. Do not retry it unchanged. State what you tried and what ` +
     `the error said, then take a different approach: different arguments, a different ` +
-    `tool, a cross-family sanity check (\`hov-advise --mode stuck\`), or ask the user.`
+    `tool, a cross-family sanity check (\`hov-advise --mode stuck --question "..."\`), or ask the user.`
   )
 }
 

@@ -59,7 +59,7 @@ Under `~/.claude/run/outside-read/` (`CLAUDE_OUTSIDE_READ_DIR` overrides it):
 - `<session id>/<UTC time>.md` is one note per read. A read that could not be made leaves a one-line note saying so.
 - `<session id>/pending.json` is written when a real note lands and atomically claimed and removed on first `PostToolUse` delivery by `hooks/PostToolUse/outside-read-deliver.js`.
 - `<session id>/state.json` is the state kept from the newest read whose last line the script could read: when, which note, the session's working folder, `on course` or `gap`, and the count.
-- `reads.log` has one JSON line when a read starts and one when it ends: `written`, `failed` or `skipped`, the reason, seconds, the model that served it, its tokens, how many earlier notes the reader was shown, and the state and count kept from it (`"state": null` when the answer had no last line the script could read).
+- `reads.log` has one JSON line when a read starts and one when it ends: `written`, `failed` or `skipped`, the reason, seconds, the model that served it, its tokens, how many earlier notes the reader was shown, and the state and count kept from it (`"state": null` when the answer had no last line the script could read). On-demand `bin/hov-advise` consults also append single-line completion entries tagged with `"kind": "advise"` (filter on `.kind != "advise"` when querying passive `outside-read` rows only).
 
 A summary line that names a note with no `started` line in the log means the hook never ran; a `started` line with no ending means the reader died.
 

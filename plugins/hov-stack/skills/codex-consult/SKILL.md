@@ -43,8 +43,8 @@ Get an independent read from another model family via **`hov-advise`** (default:
      --diff
    ```
 
-   - **Lanes:** `--lane auto` (default cross-family via HoV Router gateway, falling back to direct `codex exec`), `--lane astra`, `--lane neon` (Gemini 4 Neon), `--lane fable` (for Codex callers), or `--lane deep-think` (Gemini 4 Ultra browser lane for the hardest design/research questions).
-   - **Shared session memory:** `hov-advise` automatically packs mechanical workspace/check anchors, recent trajectory when a session transcript is available, and prior `outside-read`/`hov-advise` notes so it does not repeat already-raised critiques.
+   - **Lanes:** `--lane auto` (default cross-family via HoV Router gateway, falling back to direct `codex exec`), `--lane astra`, `--lane neon` (Gemini 4 Neon), `--lane fable` (for Codex callers), or `--lane deep-think` (ask-gated Gemini 4 Ultra browser lane for the hardest design/research questions).
+   - **Session context & prior notes:** `hov-advise` automatically packs mechanical workspace/check anchors, recent trajectory when a session transcript is available, and prior `outside-read`/`hov-advise` notes (one-way: `hov-advise` reads `outside-read` notes so it does not repeat already-raised critiques, while passive `outside-read` counts only its own notes). Guardrail override flags (`--force`, `--cap`, `--allow-same-family`, `--allow-outside-cwd`, `--session`, `--transcript`, `--caller-family`, `--model`, `--lane deep-think`) require operator approval (`permissions.ask`).
    - **Provenance & failure handling:** `hov-advise` verifies that the served model belongs to another family (exit 5 on same-family mismatch, exit 3 if unavailable, exit 4 at session cap). If `hov-advise` is not installed on this host, prepend a text-only advisory guardrail line (*"You are a senior engineer giving a TEXT-ONLY advisory second opinion. Do not modify files, create branches, or open PRs. Approve nothing."*) to `/tmp/<unique-dir>/advise-brief.md` and fall back to direct read-only Codex:
 
      ```bash
