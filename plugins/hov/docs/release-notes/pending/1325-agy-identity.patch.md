@@ -1,5 +1,3 @@
-# hov v0.1.35
-
 ## Highlights
 
 - A Claude Code session that hov-router sends to Antigravity now gets its own hov address, not the shared shell one, so replies to its mail come back to it.
