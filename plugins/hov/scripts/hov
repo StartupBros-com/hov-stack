@@ -1046,6 +1046,42 @@ def whoami(con: sqlite3.Connection, as_name: str | None = None, session_id: str 
     return me
 
 
+def agy_adapter_session() -> str | None:
+    """The Claude Code session a command serves when hov-router's agy-adapter routed that session to Antigravity.
+
+    On that route the session's tools run inside Antigravity, and the adapter keeps one Antigravity process per
+    project folder for every session using it, so neither CLAUDE_CODE_SESSION_ID nor HOV_SESSION_ID reaches the
+    command and hov used to answer `shell (fallback)` (hov-router#1325). Antigravity gives each command its own
+    conversation ids, and the adapter's sessions.json names the Claude Code session each conversation serves. A
+    command in an Antigravity subagent carries the subagent's conversation id and the root's, so the root is tried
+    when the subagent's own id is not bound. Only one binding for the id counts; none, two, or an unreadable file
+    is no answer, and the caller falls back as before rather than guessing.
+    """
+    if os.environ.get("HOV_AGY_ADAPTER") != "1":
+        return None
+    ids = [os.environ.get(k, "").strip() for k in ("ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID")]
+    ids = [i for i in ids if i]
+    if not ids:
+        return None
+    folder = os.environ.get("HOV_AGY_ADAPTER_STATE_DIR") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"),
+        "hov-router", "agy-adapter")
+    try:
+        with open(os.path.join(folder, "sessions.json"), encoding="utf-8") as f:
+            bindings = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(bindings, dict):
+        return None
+    for conversation in ids:
+        keys = [k for k, b in bindings.items() if isinstance(b, dict) and b.get("acpId") == conversation]
+        if len(keys) > 1:
+            return None
+        if keys:
+            return keys[0] if SESSION_ID_RE.match(keys[0]) else None
+    return None
+
+
 def identify(con: sqlite3.Connection, as_name: str | None, session_id: str | None, cwd: str | None, force: bool,
              lazy: bool = False) -> Me:
     host = local_host()
@@ -1054,7 +1090,8 @@ def identify(con: sqlite3.Connection, as_name: str | None, session_id: str | Non
     env_as = os.environ.get("HOV_AS")
     if env_as:
         return Me(host, env_as, session_id, "HOV_AS")
-    sid = session_id or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("HOV_SESSION_ID")
+    sid = (session_id or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("HOV_SESSION_ID")
+           or agy_adapter_session())
     if sid:
         name = resolve_session(con, sid, cwd, force, lazy)
         if name and ident_error(name, "name") is None:
