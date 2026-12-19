@@ -76,7 +76,7 @@ describe('register', () => {
     const fourth = await $.tool.call(CALL)
     expect(fourth.deny).toContain('loop-breaker refused this Bash call')
     expect(fourth.deny).toContain('failed 3 times')
-    expect(fourth.deny).toContain('hov-advise --mode stuck')
+    expect(fourth.deny).toContain('hov-advise --mode stuck --question')
   })
 
   test('different arguments and different agents are counted apart', async ($, on) => {
