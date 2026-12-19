@@ -2612,6 +2612,19 @@ if [ "$update" = 1 ]; then
     fi
     unset _hs_rc _hs_out
   fi
+  # hov-guard's rm stand-in: rebuilt where it is already installed, never installed here.
+  if [ -x "${HOV_GUARD_RM_DIR:-$HOME/.local/lib/hov-guard/bin}/rm" ] && [ -f "$HOV_STACK/scripts/install-hov-guard-rm.sh" ]; then
+    _hg_out=$(bash "$HOV_STACK/scripts/install-hov-guard-rm.sh" --if-stale --best-effort 2>&1 < /dev/null) || _hg_rc=$?
+    if [ "${_hg_rc:-0}" -eq 0 ]; then
+      case $_hg_out in
+        *"skipped ("*) urow hov-guard-rm skipped "$_hg_out" ;;
+        *) urow hov-guard-rm ok "$_hg_out" ;;
+      esac
+    else
+      urow hov-guard-rm warning "rebuild failed (exit ${_hg_rc}): ${_hg_out}"
+    fi
+    unset _hg_rc _hg_out
+  fi
   if [ -x "$HOME/.local/bin/hov-skills" ] && [ -f "$HOV_STACK/scripts/install-hov-skills.sh" ]; then
     _hsk_out=$(bash "$HOV_STACK/scripts/install-hov-skills.sh" --if-stale --best-effort 2>&1) || _hsk_rc=$?
     if [ "${_hsk_rc:-0}" -eq 0 ]; then

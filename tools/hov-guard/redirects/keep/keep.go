@@ -1,0 +1,587 @@
+// Package keep says whether removing a directory tree would destroy something this
+// machine cannot get back: the home folder and what holds it, a Git checkout and its
+// history, a linked worktree, a folder of checkouts, or a folder of keys and settings.
+// It judges what is on disk at the moment it is asked, never the text of a command, so
+// a path built from an empty variable is judged as the path it became.
+package keep
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// Reasons a removal is refused.
+const (
+	Home       = "home"       // the home folder, or a folder that holds it
+	System     = "system"     // the root folder, or a folder the system or another account lives in
+	Drive      = "drive"      // a Windows drive seen from WSL: its top folders and its home folders
+	Account    = "account"    // keys, logins or tool settings at the top of the home folder
+	Checkout   = "checkout"   // a Git checkout that owns its history
+	Worktree   = "worktree"   // a linked Git worktree that holds uncommitted work
+	History    = "history"    // the Git history inside a checkout, or a bare repository
+	Checkouts  = "checkouts"  // a folder that holds checkouts or linked worktrees
+	Unsearched = "unsearched" // a folder with too many folders in it to search for checkouts
+)
+
+// A Verdict with an empty Reason lets the removal go ahead.
+type Verdict struct {
+	Reason string
+	Path   string   // the resolved folder the reason is about
+	Holds  []string // for Checkouts: some of the checkouts inside
+	All    bool     // the removal named everything in Path, not Path itself
+	Fixed  bool     // true when no override clears it
+}
+
+// Where describes the machine. Here builds it from the running process; tests build
+// one by hand, because every test folder is under a scratch root.
+type Where struct {
+	Home    string   // the account's home folder with links resolved, "" when unknown
+	Scratch []string // roots whose contents are temporary files
+	// Clean reports a linked worktree with nothing in it that Git does not already
+	// hold. Nil means nobody can say, and every linked worktree is kept.
+	Clean func(worktree string) bool
+}
+
+// Every folder directly inside one of these is the system's, another account's, or a
+// whole mounted disk.
+var systemHolders = set("/usr", "/var", "/home", "/mnt", "/Users", "/Volumes", "/private", "/System", "/Library")
+
+// Folders at the top of the home folder that hold keys, logins, or the settings and
+// records of the tools agents run. Nothing routine removes one whole.
+var accountTop = set(".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config", ".local", ".claude", ".codex")
+
+// Below the home folder, what sits inside a folder with one of these names is scratch.
+// Test suites and tools leave throwaway checkouts there by the hundred.
+var scratchNames = set("tmp", ".tmp", "temp", "cache", ".cache", "Caches", "Trash", ".Trash")
+
+// Most folders read in one search for checkouts. The removal itself would read every
+// one of them, so the search costs no more than the removal does; past this many the
+// removal is refused, because an unfinished search has not shown the folder is safe.
+var scanBudget = 250000
+
+func set(names ...string) map[string]bool {
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
+// Here describes the machine this process runs on.
+func Here() Where {
+	w := Where{Clean: gitClean}
+	for _, root := range []string{"/tmp", "/var/tmp", "/dev/shm", "/private/tmp", "/private/var/tmp", "/private/var/folders"} {
+		if dir, ok := realDir(root); ok {
+			w.Scratch = append(w.Scratch, dir)
+		}
+	}
+	// The account's own record, not $HOME: a test or a sandbox often points HOME at a
+	// folder it then deletes, and that folder is not the home this check protects.
+	// $HOME is used only where the record cannot be read.
+	account := os.Getenv("HOME")
+	if u, err := user.Current(); err == nil {
+		account = u.HomeDir
+	}
+	if home, ok := realDir(account); ok && home != "/" && !w.scratch(home) {
+		w.Home = home
+	}
+	// A root named by the environment counts only outside the home folder, so a wrong
+	// TMPDIR cannot switch the check off for the projects in it.
+	for _, name := range []string{"TMPDIR", "XDG_RUNTIME_DIR"} {
+		dir, ok := realDir(os.Getenv(name))
+		if ok && !system(dir) && !w.holdsHome(dir) && (w.Home == "" || !under(dir, w.Home)) {
+			w.Scratch = append(w.Scratch, dir)
+		}
+	}
+	return w
+}
+
+func realDir(path string) (string, bool) {
+	if !filepath.IsAbs(path) {
+		return "", false
+	}
+	dir, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false
+	}
+	info, err := os.Stat(dir)
+	return dir, err == nil && info.IsDir()
+}
+
+func system(path string) bool {
+	parent := filepath.Dir(path)
+	return path == "/" || parent == "/" || systemHolders[parent]
+}
+
+func (w Where) holdsHome(dir string) bool {
+	return w.Home != "" && (dir == w.Home || under(w.Home, dir))
+}
+
+func under(path, root string) bool {
+	if root == "/" {
+		return path != "/"
+	}
+	return strings.HasPrefix(path, root+"/")
+}
+
+// scratch reports a path inside a scratch root, or below the home folder inside a
+// folder with a scratch name. The scratch folder itself is not scratch.
+func (w Where) scratch(path string) bool {
+	for _, root := range w.Scratch {
+		if under(path, root) {
+			return true
+		}
+	}
+	if w.Home == "" || !under(path, w.Home) {
+		return false
+	}
+	for up := filepath.Dir(path); up != w.Home; up = filepath.Dir(up) {
+		if scratchNames[filepath.Base(up)] {
+			return true
+		}
+	}
+	return false
+}
+
+// What a folder is to Git.
+const (
+	plain  = iota // nothing, or a .git this check does not take for a repository
+	main          // .git is a directory with a HEAD: a checkout that owns its history
+	linked        // .git is a file that points into a checkout's worktrees folder
+	bare          // no .git, but the HEAD, objects and refs of a repository with no checkout
+)
+
+func kind(dir string) int {
+	info, err := os.Lstat(dir + "/.git")
+	switch {
+	case err != nil:
+		// The .git of a checkout looks bare itself, and is judged as that checkout's.
+		if filepath.Base(dir) != ".git" && isFile(dir+"/HEAD") && isDir(dir+"/objects") && isDir(dir+"/refs") {
+			return bare
+		}
+	case info.IsDir():
+		if isFile(dir + "/.git/HEAD") {
+			return main
+		}
+	case info.Mode().IsRegular() && info.Size() <= 4096:
+		text, err := os.ReadFile(dir + "/.git")
+		if err == nil && strings.HasPrefix(string(text), "gitdir:") && strings.Contains(string(text), "/worktrees/") {
+			return linked
+		}
+	}
+	return plain
+}
+
+func isFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func isDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+// above finds the nearest checkout or linked worktree at or above dir, below the home
+// folder, and says whether it is a checkout that owns its history. A stray .git on the
+// way up is not a checkout, and does not hide the ones below it.
+func (w Where) above(dir string) (root string, owns bool) {
+	for up := dir; up != "/" && up != "." && !w.holdsHome(up); up = filepath.Dir(up) {
+		if k := kind(up); k == main || k == linked {
+			return up, k == main
+		}
+	}
+	return "", false
+}
+
+// kept reports a checkout that owns its history, outside scratch and not inside
+// another checkout. A clone inside a checkout is that project's build input or test
+// fixture; a clone in scratch is a throwaway.
+func (w Where) kept(dir string) bool {
+	if kind(dir) != main || w.scratch(dir) {
+		return false
+	}
+	up, _ := w.above(filepath.Dir(dir))
+	return up == ""
+}
+
+// call is one judgement, with what it has already read from disk.
+type call struct {
+	Where
+	trees map[string][]string // checkout -> folders of its linked worktrees, links resolved
+}
+
+// Removal judges one recursive removal: its operands as written, from cwd. onPurpose
+// lists folders the caller asked to remove by their resolved path, separated like
+// PATH: a refusal about one of them is dropped, unless it is Fixed. Of the refusals
+// left, one that is Fixed wins, then the first.
+func (w Where) Removal(cwd string, operands []string, onPurpose string) Verdict {
+	c := &call{Where: w}
+	var first Verdict
+	fixed := func(v Verdict) bool {
+		if v.Reason == "" || asked(v, onPurpose) {
+			return false
+		}
+		if v.Fixed || first.Reason == "" {
+			first = v
+		}
+		return v.Fixed
+	}
+	names := map[string]map[string]bool{}
+	var parents, search []string
+	for _, operand := range operands {
+		full, dir, ok := locate(cwd, operand)
+		if !ok {
+			continue
+		}
+		if dir {
+			v, deeper := c.tree(full)
+			if fixed(v) {
+				return first
+			}
+			if deeper {
+				search = append(search, full)
+			}
+		}
+		parent := filepath.Dir(full)
+		if names[parent] == nil {
+			names[parent] = map[string]bool{}
+			parents = append(parents, parent)
+		}
+		names[parent][filepath.Base(full)] = true
+	}
+	// A glob run from inside a project names everything in it without naming it.
+	for _, parent := range parents {
+		if fixed(c.everything(parent, names[parent])) {
+			return first
+		}
+	}
+	if first.Reason != "" {
+		return first
+	}
+	return c.holding(search, onPurpose)
+}
+
+// tree applies every rule that needs no search below path, and reports whether such a
+// search is still owed: it is when path is in no checkout.
+func (c *call) tree(path string) (Verdict, bool) {
+	drive, fixed := windows(path)
+	switch {
+	case path == c.Home:
+		return Verdict{Reason: Home, Path: path, Fixed: true}, false
+	case system(path):
+		return Verdict{Reason: System, Path: path, Fixed: true}, false
+	case c.holdsHome(path):
+		return Verdict{Reason: Home, Path: path, Fixed: true}, false
+	case drive:
+		return Verdict{Reason: Drive, Path: path, Fixed: fixed}, false
+	case c.Home != "" && filepath.Dir(path) == c.Home && accountTop[filepath.Base(path)]:
+		return Verdict{Reason: Account, Path: path}, false
+	case c.scratch(path):
+		return Verdict{}, false
+	case c.history(path):
+		return Verdict{Reason: History, Path: path}, false
+	}
+	own := kind(path)
+	up, owns := c.above(filepath.Dir(path))
+	switch {
+	case own == main && up == "":
+		return Verdict{Reason: Checkout, Path: path}, false
+	case own == bare && up == "":
+		return Verdict{Reason: History, Path: path}, false
+	case own == linked:
+		// Its commits live in the checkout it is linked from. What only it holds is
+		// uncommitted work, and Git is asked whether there is any.
+		if c.clean(path) {
+			return Verdict{}, false
+		}
+		return Verdict{Reason: Worktree, Path: path}, false
+	case up == "":
+		return Verdict{}, true
+	}
+	// Inside a checkout, only that checkout's own linked worktrees are at stake, and
+	// Git records where each one is.
+	if owns {
+		if holds := c.worktreesUnder(up, path); len(holds) > 0 {
+			return Verdict{Reason: Checkouts, Path: path, Holds: sample(holds)}, false
+		}
+	}
+	return Verdict{}, false
+}
+
+// history reports the part of a kept checkout's .git that holds its commits, its
+// branches and tags, and the record of where each branch has been. Hooks, locks,
+// remote branches and the leftovers of a stopped rebase are not that.
+func (c *call) history(path string) bool {
+	cut := strings.LastIndex(path+"/", "/.git/")
+	if cut < 0 {
+		return false
+	}
+	part := strings.Split(strings.TrimPrefix(path[cut+len("/.git"):], "/"), "/")
+	switch {
+	case part[0] == "", part[0] == "objects", part[0] == "logs":
+	case part[0] == "refs" && (len(part) == 1 || part[1] == "heads" || part[1] == "tags"):
+	case part[0] == "worktrees" && len(part) == 1:
+	default:
+		return false
+	}
+	return c.kept(path[:cut])
+}
+
+// everything refuses a removal that names every visible entry of the home folder, a
+// kept checkout or a linked worktree.
+func (c *call) everything(dir string, named map[string]bool) Verdict {
+	if len(named) < 2 {
+		return Verdict{}
+	}
+	var v Verdict
+	switch {
+	case dir == c.Home:
+		v = Verdict{Reason: Home, Path: dir, All: true, Fixed: true}
+	case c.scratch(dir):
+		return Verdict{}
+	case c.kept(dir):
+		v = Verdict{Reason: Checkout, Path: dir, All: true}
+	case kind(dir) == linked:
+		v = Verdict{Reason: Worktree, Path: dir, All: true}
+	default:
+		return Verdict{}
+	}
+	entries, _ := os.ReadDir(dir)
+	visible := 0
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		if !named[entry.Name()] {
+			return Verdict{}
+		}
+		visible++
+	}
+	if visible < 2 || (v.Reason == Worktree && c.clean(dir)) {
+		return Verdict{}
+	}
+	return v
+}
+
+// holding searches below each folder for checkouts, linked worktrees and bare
+// repositories, the nearest level of every folder first, and stops at the first one.
+// It does not look inside a checkout or inside scratch, and it leaves alone a folder
+// that was asked for by path. A search it cannot finish refuses the folder it was in.
+func (c *call) holding(seeds []string, onPurpose string) Verdict {
+	type folder struct{ seed, path string }
+	queue := make([]folder, 0, len(seeds))
+	for _, seed := range seeds {
+		queue = append(queue, folder{seed, seed})
+	}
+	settled := map[string]bool{}
+	refused := func(v Verdict) bool {
+		settled[v.Path] = true
+		return !asked(v, onPurpose)
+	}
+	for read := 0; len(queue) > 0; {
+		at := queue[0]
+		queue = queue[1:]
+		if settled[at.seed] || c.scratch(at.path+"/-") {
+			continue
+		}
+		if read++; read > scanBudget {
+			if v := (Verdict{Reason: Unsearched, Path: at.seed}); refused(v) {
+				return v
+			}
+			continue
+		}
+		names, repo := folders(at.path)
+		if repo && at.path != at.seed && kind(at.path) != plain {
+			if v := (Verdict{Reason: Checkouts, Path: at.seed, Holds: []string{at.path[len(at.seed)+1:]}}); refused(v) {
+				return v
+			}
+			continue
+		}
+		for _, name := range names {
+			queue = append(queue, folder{at.seed, at.path + "/" + name})
+		}
+	}
+	return Verdict{}
+}
+
+// folders reads a folder and returns the folders in it, and whether its entries are
+// those of a repository: a .git, or the HEAD, objects and refs of a bare one. The
+// names come from the one read the search has to make anyway.
+func folders(dir string) (names []string, repo bool) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	marks := 0
+	for len(names) <= scanBudget {
+		entries, err := f.ReadDir(1024)
+		for _, entry := range entries {
+			switch entry.Name() {
+			case ".git":
+				repo = true
+			case "HEAD", "objects", "refs":
+				marks++
+			}
+			if entry.IsDir() {
+				names = append(names, entry.Name())
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return names, repo || marks == 3
+}
+
+// worktreesUnder lists the linked worktrees of the checkout at root that live below
+// path, at any depth. Git records each one's folder in .git/worktrees/<name>/gitdir.
+func (c *call) worktreesUnder(root, path string) []string {
+	trees, read := c.trees[root]
+	if !read {
+		admin := root + "/.git/worktrees"
+		entries, _ := os.ReadDir(admin)
+		for _, entry := range entries {
+			text, err := os.ReadFile(filepath.Join(admin, entry.Name(), "gitdir"))
+			if err != nil {
+				continue
+			}
+			link := strings.TrimSpace(string(text))
+			if !filepath.IsAbs(link) {
+				link = filepath.Join(admin, entry.Name(), link)
+			}
+			// A record whose worktree is gone does not resolve, and does not count.
+			if tree, err := filepath.EvalSymlinks(filepath.Dir(link)); err == nil {
+				trees = append(trees, tree)
+			}
+		}
+		if c.trees == nil {
+			c.trees = map[string][]string{}
+		}
+		c.trees[root] = trees
+	}
+	var below []string
+	for _, tree := range trees {
+		if under(tree, path) && !c.scratch(tree) {
+			below = append(below, tree[len(path)+1:])
+		}
+	}
+	return below
+}
+
+// windows reports a folder on a Windows drive, seen from WSL at /mnt/<letter>, that
+// nothing routine removes whole: a folder at the top of the drive, a home folder, or a
+// folder at the top of a home folder. The folder of home folders and each home folder
+// are fixed. The drive itself is a system folder.
+func windows(path string) (kept, fixed bool) {
+	parts := strings.Split(path, "/")
+	if len(parts) < 4 || len(parts) > 6 || parts[1] != "mnt" || len(parts[2]) != 1 {
+		return false, false
+	}
+	users := strings.EqualFold(parts[3], "users")
+	return len(parts) == 4 || users, users && len(parts) < 6
+}
+
+// clean reports a linked worktree that Git says has no changed, staged or untracked
+// file. Any doubt counts as not clean.
+func (w Where) clean(worktree string) bool {
+	return w.Clean != nil && w.Clean(worktree)
+}
+
+// gitClean asks Git. It answers false when git is missing, fails or takes too long.
+// The caller's GIT_ variables are dropped, so the answer is about this folder and not
+// about a repository the caller was pointed at.
+func gitClean(worktree string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "--no-optional-locks", "-C", worktree,
+		"status", "--porcelain", "--untracked-files=normal")
+	for _, pair := range os.Environ() {
+		if !strings.HasPrefix(pair, "GIT_") {
+			cmd.Env = append(cmd.Env, pair)
+		}
+	}
+	out, err := cmd.Output()
+	return err == nil && len(out) == 0
+}
+
+// locate resolves the folders above an operand and reports the entry rm would act on,
+// and whether rm would descend into it. It reports false for a missing path and for
+// "." and "..", which rm itself refuses. A link is the entry itself unless the operand
+// ends in a slash: then rm empties the folder the link points to.
+func locate(cwd, operand string) (full string, dir, ok bool) {
+	if operand == "" {
+		return "", false, false
+	}
+	path := operand
+	if !filepath.IsAbs(path) {
+		if !filepath.IsAbs(cwd) {
+			return "", false, false
+		}
+		// Not filepath.Join: it folds ".." before the links are resolved.
+		path = cwd + "/" + path
+	}
+	slash := strings.HasSuffix(path, "/")
+	path = strings.TrimRight(path, "/")
+	if path == "" {
+		return "/", true, true
+	}
+	cut := strings.LastIndexByte(path, '/')
+	base := path[cut+1:]
+	if base == "." || base == ".." {
+		return "", false, false
+	}
+	parent, err := filepath.EvalSymlinks(path[:cut+1])
+	if err != nil {
+		return "", false, false
+	}
+	full = filepath.Join(parent, base)
+	info, err := os.Lstat(full)
+	if err != nil {
+		return "", false, false
+	}
+	if info.Mode()&os.ModeSymlink != 0 && slash {
+		if full, err = filepath.EvalSymlinks(full); err != nil {
+			return "", false, false
+		}
+		if info, err = os.Lstat(full); err != nil {
+			return "", false, false
+		}
+	}
+	return full, info.IsDir(), true
+}
+
+func sample(names []string) []string {
+	if len(names) > 3 {
+		return names[:3]
+	}
+	return names
+}
+
+// asked reports whether the folder a refusal is about was asked for by path. list
+// holds absolute paths separated like PATH, and one of them must be the folder the
+// removal resolved to. A refusal prints that folder, so the override is typed from
+// what the removal would really do and not from the variable that produced it.
+func asked(v Verdict, list string) bool {
+	if v.Fixed || v.Reason == "" || list == "" {
+		return false
+	}
+	for _, item := range filepath.SplitList(list) {
+		if !filepath.IsAbs(item) {
+			continue
+		}
+		if filepath.Clean(item) == v.Path {
+			return true
+		}
+		if real, err := filepath.EvalSymlinks(item); err == nil && real == v.Path {
+			return true
+		}
+	}
+	return false
+}

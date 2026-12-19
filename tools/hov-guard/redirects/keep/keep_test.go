@@ -1,0 +1,334 @@
+package keep
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// machine builds an invented home with real Git checkouts and worktrees in it, and
+// returns the Where that describes it. Git writes every .git entry, so the shapes are
+// the ones the check meets on a real machine.
+func machine(t *testing.T) (Where, string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := root + "/home/user"
+	git := func(dir string, args ...string) { t.Helper(); gitRun(t, dir, args...) }
+	file := func(path string) { t.Helper(); writeFile(t, path, "work\n") }
+	checkout := func(dir string) { t.Helper(); newCheckout(t, dir) }
+
+	a := home + "/SITES/repo-a"
+	checkout(a)
+	file(a + "/src/main.c")
+	file(a + "/node_modules/pkg/index.js")
+	git(a, "worktree", "add", "-q", "-b", "one", a+"/.claude/worktrees/w1")
+	git(a, "worktree", "add", "-q", "-b", "two", a+"/.claude/worktrees/w2")
+	file(a + "/.claude/worktrees/w1/src/x.c")
+	checkout(a + "/vendor/dep") // a clone inside a checkout: a build input
+	checkout(home + "/SITES/repo-b")
+	checkout(home + "/SITES/group/deep/repo-c")
+	checkout(home + "/work/tmp/clone") // below a folder named tmp
+	checkout(root + "/tmp/job/repo")   // below a scratch root
+	file(home + "/notes.txt")
+	file(home + "/.ssh/id")
+	file(home + "/scratch/build/out.o")
+	file(home + "/plain/a/b/c.txt")
+	// Shapes a reviewer found the first version missed.
+	git(a, "worktree", "add", "-q", "-b", "three", a+"/.claude/worktrees/w3")
+	writeFile(t, a+"/.claude/worktrees/w3/README.md", "changed\n")
+	checkout(home + "/far/a/b/c/d/repo-far") // five levels below far
+	mkdir(t, home+"/bares")
+	git(home+"/bares", "init", "-q", "--bare", "x.git")
+	mkdir(t, home+"/stray/.git") // a .git that is no repository
+	checkout(home + "/stray/repo-s")
+	writeFile(t, home+"/strayfile/.git", "junk\n")
+	checkout(home + "/strayfile/repo-t")
+	mkdir(t, a+"/.git/rebase-merge")
+	mkdir(t, a+"/.git/refs/remotes/origin")
+	if err := os.Symlink(home+"/SITES", home+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	return Where{Home: home, Scratch: []string{root + "/tmp"}, Clean: gitClean}, root
+}
+
+func gitRun(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "HOME=/nonexistent", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func mkdir(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeFile(t *testing.T, path, text string) {
+	t.Helper()
+	mkdir(t, filepath.Dir(path))
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newCheckout(t *testing.T, dir string) {
+	t.Helper()
+	writeFile(t, dir+"/README.md", "work\n")
+	gitRun(t, dir, "init", "-q", "-b", "main")
+	gitRun(t, dir, "add", "README.md")
+	gitRun(t, dir, "commit", "-q", "-m", "first")
+}
+
+func TestRemoval(t *testing.T) {
+	w, root := machine(t)
+	home := w.Home
+	a := home + "/SITES/repo-a"
+	w1 := a + "/.claude/worktrees/w1"
+
+	cases := []struct {
+		name      string
+		cwd       string
+		operands  []string
+		onPurpose string
+		reason    string // "" lets the removal run
+		path      string // the folder the refusal is about
+		all       bool
+	}{
+		// The home folder and what holds it.
+		{name: "home", operands: []string{home}, reason: Home, path: home},
+		{name: "home with a slash", operands: []string{home + "/"}, reason: Home, path: home},
+		{name: "folder above home", operands: []string{root + "/home"}, reason: Home, path: root + "/home"},
+		{name: "everything in home", cwd: home, operands: []string{"SITES", "bares", "far", "link", "notes.txt", "plain", "scratch", "stray", "strayfile", "work"}, reason: Home, path: home, all: true},
+		{name: "home has no override", operands: []string{home}, onPurpose: home, reason: Home, path: home},
+		{name: "the system", operands: []string{"/"}, reason: System, path: "/"},
+		{name: "a system folder", operands: []string{"/usr"}, reason: System, path: "/usr"},
+		{name: "keys", operands: []string{home + "/.ssh"}, reason: Account, path: home + "/.ssh"},
+
+		// Checkouts, their history, and the folders that hold them.
+		{name: "every project", operands: []string{home + "/SITES"}, reason: Checkouts, path: home + "/SITES"},
+		{name: "every project through a link", operands: []string{home + "/link/"}, reason: Checkouts, path: home + "/SITES"},
+		{name: "a checkout", operands: []string{a}, reason: Checkout, path: a},
+		{name: "a checkout, empty last part", operands: []string{a + "/"}, reason: Checkout, path: a},
+		{name: "a checkout through ..", cwd: a + "/src", operands: []string{"../../repo-b"}, reason: Checkout, path: home + "/SITES/repo-b"},
+		{name: "history", operands: []string{a + "/.git"}, reason: History, path: a + "/.git"},
+		{name: "objects", operands: []string{a + "/.git/objects"}, reason: History, path: a + "/.git/objects"},
+		{name: "branches", cwd: a, operands: []string{".git/refs"}, reason: History, path: a + "/.git/refs"},
+		{name: "everything in a checkout", cwd: a, operands: []string{"README.md", "node_modules", "src", "vendor"}, reason: Checkout, path: a, all: true},
+		{name: "everything and the dot folders", cwd: a, operands: []string{"README.md", "node_modules", "src", "vendor", ".claude", ".git"}, reason: Checkouts, path: a + "/.claude"},
+		{name: "checkouts two levels down", operands: []string{home + "/SITES/group"}, reason: Checkouts, path: home + "/SITES/group"},
+		{name: "second folder is the protected one", operands: []string{home + "/scratch", home + "/SITES/repo-b"}, reason: Checkout, path: home + "/SITES/repo-b"},
+
+		// Linked worktrees.
+		{name: "one worktree", operands: []string{w1}, reason: Worktree, path: w1},
+		{name: "every worktree", operands: []string{a + "/.claude/worktrees"}, reason: Checkouts, path: a + "/.claude/worktrees"},
+		{name: "every worktree, empty last part", operands: []string{a + "/.claude/worktrees/"}, reason: Checkouts, path: a + "/.claude/worktrees"},
+		{name: "folder above the worktrees", operands: []string{a + "/.claude"}, reason: Checkouts, path: a + "/.claude"},
+		{name: "everything in a worktree", cwd: w1, operands: []string{"README.md", "src"}, reason: Worktree, path: w1, all: true},
+
+		{name: "a worktree with a changed file", operands: []string{a + "/.claude/worktrees/w3"}, reason: Worktree, path: a + "/.claude/worktrees/w3"},
+		{name: "a clean worktree", operands: []string{a + "/.claude/worktrees/w2"}},
+
+		// What the first version missed.
+		{name: "a checkout five levels down", operands: []string{home + "/far"}, reason: Checkouts, path: home + "/far"},
+		{name: "a bare repository", operands: []string{home + "/bares/x.git"}, reason: History, path: home + "/bares/x.git"},
+		{name: "a folder of bare repositories", operands: []string{home + "/bares"}, reason: Checkouts, path: home + "/bares"},
+		{name: "a checkout below a stray .git folder", operands: []string{home + "/stray/repo-s"}, reason: Checkout, path: home + "/stray/repo-s"},
+		{name: "the folder with the stray .git folder", operands: []string{home + "/stray"}, reason: Checkouts, path: home + "/stray"},
+		{name: "a checkout below a stray .git file", operands: []string{home + "/strayfile/repo-t"}, reason: Checkout, path: home + "/strayfile/repo-t"},
+		{name: "the folder with the stray .git file", operands: []string{home + "/strayfile"}, reason: Checkouts, path: home + "/strayfile"},
+		{name: "tags", operands: []string{a + "/.git/refs/tags"}, reason: History, path: a + "/.git/refs/tags"},
+		{name: "the record of where each branch was", operands: []string{a + "/.git/logs"}, reason: History, path: a + "/.git/logs"},
+
+		// Routine removals.
+		{name: "a stopped rebase", operands: []string{a + "/.git/rebase-merge"}},
+		{name: "remote branches", operands: []string{a + "/.git/refs/remotes/origin"}},
+		{name: "dependencies", cwd: a, operands: []string{"node_modules"}},
+		{name: "a source folder", operands: []string{a + "/src"}},
+		{name: "two folders of four", cwd: a, operands: []string{"src", "node_modules"}},
+		{name: "a folder inside a worktree", cwd: w1, operands: []string{"src"}},
+		{name: "a clone inside a checkout", operands: []string{a + "/vendor/dep"}},
+		{name: "the folder of that clone", operands: []string{a + "/vendor"}},
+		{name: "hooks", operands: []string{a + "/.git/hooks"}},
+		{name: "a build folder", operands: []string{home + "/scratch/build"}},
+		{name: "a folder with no checkout in it", operands: []string{home + "/plain"}},
+		{name: "a checkout below a scratch root", operands: []string{root + "/tmp/job/repo"}},
+		{name: "the folder above it", operands: []string{root + "/tmp/job"}},
+		{name: "a checkout below a folder named tmp", operands: []string{home + "/work/tmp/clone"}},
+		{name: "the folder named tmp", operands: []string{home + "/work/tmp"}},
+		{name: "the folder above the one named tmp", operands: []string{home + "/work"}},
+		{name: "a link itself", operands: []string{home + "/link"}},
+		{name: "one file", operands: []string{home + "/notes.txt"}},
+		{name: "a missing path", operands: []string{home + "/SITES/nothing-here"}},
+		{name: "dot and dot-dot", cwd: a, operands: []string{".", ".."}},
+
+		// Asked for by path.
+		{name: "a checkout on purpose", operands: []string{a}, onPurpose: a},
+		{name: "a worktree on purpose", operands: []string{w1}, onPurpose: "/nowhere:" + w1},
+		{name: "a folder of checkouts on purpose", operands: []string{home + "/SITES/group"}, onPurpose: home + "/SITES/group"},
+		{name: "another folder was the one asked for", operands: []string{a}, onPurpose: home + "/SITES/repo-b", reason: Checkout, path: a},
+		{name: "asking for one does not clear the other", operands: []string{a, home + "/SITES/repo-b"}, onPurpose: a, reason: Checkout, path: home + "/SITES/repo-b"},
+		{name: "nor the folder that holds it", operands: []string{home + "/SITES"}, onPurpose: a, reason: Checkouts, path: home + "/SITES"},
+		{name: "a relative path asks for nothing", cwd: home + "/SITES", operands: []string{"repo-a"}, onPurpose: "repo-a", reason: Checkout, path: a},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cwd := c.cwd
+			if cwd == "" {
+				cwd = root
+			}
+			v := w.Removal(cwd, c.operands, c.onPurpose)
+			if v.Reason != c.reason || v.Path != c.path || v.All != c.all {
+				t.Fatalf("got reason=%q path=%q all=%v, want reason=%q path=%q all=%v",
+					v.Reason, v.Path, v.All, c.reason, c.path, c.all)
+			}
+			if fixed := c.reason == Home || c.reason == System; v.Fixed != fixed {
+				t.Fatalf("Fixed=%v for %q", v.Fixed, v.Reason)
+			}
+		})
+	}
+}
+
+// A worktree Git still lists but whose folder is gone is not something to protect.
+func TestRemovedWorktreesDoNotCount(t *testing.T) {
+	w, _ := machine(t)
+	trees := w.Home + "/SITES/repo-a/.claude/worktrees"
+	if v := w.Removal("/", []string{trees}, ""); v.Reason != Checkouts {
+		t.Fatalf("before: %+v", v)
+	}
+	for _, name := range []string{"w1", "w2", "w3"} {
+		if err := os.RemoveAll(trees + "/" + name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if v := w.Removal("/", []string{trees}, ""); v.Reason != "" {
+		t.Fatalf("after: %+v", v)
+	}
+}
+
+// With no home folder known, the rules that do not need one still hold.
+func TestWithoutAHome(t *testing.T) {
+	w, _ := machine(t)
+	home := w.Home
+	w.Home = ""
+	if v := w.Removal("/", []string{home + "/SITES/repo-a"}, ""); v.Reason != Checkout {
+		t.Fatalf("checkout: %+v", v)
+	}
+	if v := w.Removal("/", []string{home + "/SITES"}, ""); v.Reason != Checkouts {
+		t.Fatalf("checkouts: %+v", v)
+	}
+	if v := w.Removal("/", []string{home + "/.ssh"}, ""); v.Reason != "" {
+		t.Fatalf("keys need the home folder: %+v", v)
+	}
+}
+
+func TestWindows(t *testing.T) {
+	for path, want := range map[string][2]bool{
+		"/mnt/c/Users": {true, true}, "/mnt/c/users/name": {true, true}, "/mnt/d/Users": {true, true},
+		"/mnt/c/Users/name/Documents": {true, false}, "/mnt/c/Windows": {true, false}, "/mnt/c/Work": {true, false},
+		"/mnt/c/Users/name/Documents/report": {}, "/mnt/c/Work/build": {}, "/mnt/c/Work/a/b": {},
+		"/mnt/nas/Users": {}, "/srv/Users": {}, "/mnt/c": {},
+	} {
+		if kept, fixed := windows(path); kept != want[0] || fixed != want[1] {
+			t.Errorf("windows(%q) = %v, %v, want %v", path, kept, fixed, want)
+		}
+	}
+}
+
+// With nobody to say a linked worktree is clean, each one is kept.
+func TestAWorktreeNobodyCanVouchForIsKept(t *testing.T) {
+	w, _ := machine(t)
+	w2 := w.Home + "/SITES/repo-a/.claude/worktrees/w2"
+	if v := w.Removal("/", []string{w2}, ""); v.Reason != "" {
+		t.Fatalf("clean, with git: %+v", v)
+	}
+	w.Clean = nil
+	if v := w.Removal("/", []string{w2}, ""); v.Reason != Worktree {
+		t.Fatalf("clean, with nobody to ask: %+v", v)
+	}
+	t.Setenv("PATH", t.TempDir())
+	if gitClean(w2) {
+		t.Fatal("gitClean said clean with no git on PATH")
+	}
+}
+
+// A caller's GIT_DIR must not make another repository answer for the worktree.
+func TestCleanIsAboutTheFolderAsked(t *testing.T) {
+	w, _ := machine(t)
+	trees := w.Home + "/SITES/repo-a/.claude/worktrees"
+	t.Setenv("GIT_DIR", w.Home+"/SITES/repo-b/.git")
+	t.Setenv("GIT_WORK_TREE", w.Home+"/SITES/repo-b")
+	if gitClean(trees + "/w1") {
+		t.Fatal("a worktree with an untracked file was called clean")
+	}
+	if !gitClean(trees + "/w2") {
+		t.Fatal("a clean worktree was called dirty")
+	}
+}
+
+// Here must never call the home folder, or a folder that holds it, scratch.
+func TestHereKeepsHomeOutOfScratch(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home folder")
+	}
+	for _, tmp := range []string{home, filepath.Dir(home), "/", home + "/SITES"} {
+		t.Setenv("TMPDIR", tmp)
+		w := Here()
+		for _, root := range w.Scratch {
+			if root == w.Home || strings.HasPrefix(w.Home, root+"/") || (w.Home != "" && strings.HasPrefix(root, w.Home+"/")) {
+				t.Errorf("TMPDIR=%s: scratch root %s is the home folder, holds it, or is inside it", tmp, root)
+			}
+		}
+	}
+}
+
+// A folder with more subfolders than the first version read is searched to the end,
+// whether it is named itself or through every entry in it.
+func TestAWideFolderIsSearchedToTheEnd(t *testing.T) {
+	w, _ := machine(t)
+	wide := w.Home + "/wide"
+	// Made in the middle, so it is past the 4,096th entry whether the filesystem lists
+	// the oldest entry first or the newest.
+	var all []string
+	for i := 0; i < 9000; i++ {
+		if i == 4500 {
+			newCheckout(t, wide+"/z/inner/repo")
+		}
+		name := "d" + strconv.Itoa(10000+i)
+		mkdir(t, wide+"/"+name+"/sub")
+		all = append(all, name)
+	}
+	if v := w.Removal("/", []string{wide}, ""); v.Reason != Checkouts || v.Path != wide {
+		t.Fatalf("the folder: %+v", v)
+	}
+	if v := w.Removal(wide, append(all, "z"), ""); v.Reason != Checkouts || v.Path != wide+"/z" {
+		t.Fatalf("every entry in it: %+v", v)
+	}
+
+	// A search that cannot finish refuses, and the folder can still be asked for by path.
+	defer func(n int) { scanBudget = n }(scanBudget)
+	scanBudget = 100
+	if v := w.Removal("/", []string{wide}, ""); v.Reason != Unsearched || v.Path != wide || v.Fixed {
+		t.Fatalf("cut short: %+v", v)
+	}
+	if v := w.Removal("/", []string{wide}, wide); v.Reason != "" {
+		t.Fatalf("cut short, asked for by path: %+v", v)
+	}
+	if v := w.Removal("/", []string{w.Home + "/plain"}, ""); v.Reason != "" {
+		t.Fatalf("a small folder under the same limit: %+v", v)
+	}
+}

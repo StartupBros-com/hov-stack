@@ -178,9 +178,22 @@ jobs:
         with:
           go-version-file: tools/hov-guard/redirects/go.mod
           cache: false
+      # The rm stand-in's end-to-end run (cmd/hov-rm, TestIncidentInAThrowawayRoot) removes
+      # real files, so it runs only inside a root bubblewrap builds from nothing. Where
+      # the image stops an unprivileged program from making that root, lift the limit for
+      # this job's machine. HOV_GUARD_TEST_NEEDS_ROOT=1 below turns "could not build the
+      # root" from a skip into a failure, so this run is never a pass that did not happen.
+      - name: bubblewrap for the rm stand-in's throwaway root
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y --no-install-recommends bubblewrap
+          bwrap --unshare-all --ro-bind / / /usr/bin/true ||
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Vet and test (tools/hov-guard/redirects)
         if: ${{ !cancelled() }}
         working-directory: tools/hov-guard/redirects
+        env:
+          HOV_GUARD_TEST_NEEDS_ROOT: "1"
         run: |
           go vet ./...
           go test ./...

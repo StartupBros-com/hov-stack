@@ -1,6 +1,76 @@
 # hov-guard: offline decisions and experiments
 
-Nothing here installs a hook, grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories.
+Nothing here installs a hook, grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories. One part can act while a command runs, and only after it is installed and switched on: [the rm stand-in](#the-rm-stand-in-linux-off-by-default).
+
+## The rm stand-in (Linux, off by default)
+
+`redirects/cmd/hov-rm` is a program that takes `rm`'s place on `PATH`. The loss it stops does not appear in any command an agent types. This project's worst one was a test script that ran a recursive `rm` on `"$TMP/home"` after a failed `mktemp` had left `TMP` empty, two scripts below the command the agent ran (`tests/mktemp-checked-guard.test.sh` records it). A check that reads command text never sees that line. A program named `rm` is reached by every one of those scripts, and it judges the folder the path turned out to be, as it is on disk at that moment.
+
+It refuses a recursive removal when the resolved path is:
+
+| What the path turned out to be | Can be removed on purpose |
+| --- | --- |
+| The home folder or a folder that holds it; `/` or a folder directly under it; a folder directly under `/usr`, `/var`, `/home`, `/mnt`, `/Users`, `/Volumes`, `/private`, `/System` or `/Library`; a Windows drive's `Users` folder or a home folder in it, seen from WSL | no |
+| Every entry in the home folder, as `*` there or `"$EMPTY"/*` names them | no |
+| A Git checkout that is not inside another checkout, or a bare repository | yes |
+| The history in a checkout's `.git`: the folder itself, its objects, branches, tags, reflogs and worktree records | yes |
+| A linked worktree that holds uncommitted work, or one Git cannot vouch for | yes |
+| Every entry in a checkout, or in a linked worktree that holds uncommitted work | yes |
+| A folder that holds checkouts, worktrees or bare repositories at any depth | yes |
+| A folder with more than 250,000 folders in it, which is too many to search for checkouts | yes |
+| A folder at the top of a Windows drive (`/mnt/c/Work`) or of a Windows home folder (`/mnt/c/Users/name/Documents`) | yes |
+| `.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.config`, `.local`, `.claude` or `.codex` at the top of the home folder | yes |
+
+Every other call goes to the next `rm` on `PATH` with its arguments unchanged: one file, a removal without `-r`, a folder inside a checkout (build output, installed dependencies, a clone made there), a checkout's hooks, remote branches or stopped rebase, and anything under `/tmp`, `/var/tmp`, `/dev/shm`, or below the home folder inside a folder named `tmp`, `.tmp`, `temp`, `cache`, `.cache`, `Caches`, `Trash` or `.Trash`. A checkout in one of those places is scratch and is not protected.
+
+A linked worktree is judged by what only it holds. Its commits live in the checkout it is linked from, so the check runs `git status` in it. With no changed, staged or untracked file the removal goes ahead, as `git worktree remove` would let it; ignored files count for neither. When `git` is missing, fails or takes more than five seconds, the worktree is kept.
+
+The search for checkouts reads the folders below the one named, nearest level first, and stops at the first checkout. `rm` has to read the same folders to remove them. On one workstation (ext4, second run) the search read 200,501 folders in 0.7 s, and removing them took 1.9 s. If the check itself fails on a recursive removal, the call is refused and says so, with `HOV_GUARD_RM=off` as the way through.
+
+A refusal removes nothing, exits 1 and says what the path is:
+
+```text
+rm: hov-guard refused this rm. Nothing was removed.
+rm: /home/user/SITES/repo-a is a Git checkout: the project's files, its history, and any work in it that was never pushed.
+rm: If a variable was empty or a path came out wrong, print the path and name the folder you meant.
+rm: To remove it on purpose, set HOV_GUARD_REMOVE=/home/user/SITES/repo-a on the command you ran: it reaches an rm inside a script too. Several folders are separated by ':'.
+```
+
+`HOV_GUARD_REMOVE` takes resolved absolute paths, separated like `PATH`. It clears the named folder and nothing else: not the folder that holds it and not another checkout. Set on the command the agent ran, it reaches the `rm` inside a script that command starts. For a linked worktree the message names `git worktree remove` first, since that refuses while the worktree holds uncommitted work. The rows marked "no" have no override, and their message tells the agent to stop and ask instead of reaching for another tool.
+
+**Install and switch on.** Both steps are the operator's. Neither `./setup` nor a merge does them; once the stand-in is installed, `./setup --update` and `wt-done` rebuild it when its source changes.
+
+```sh
+bash scripts/install-hov-guard-rm.sh          # builds with Go, installs ~/.local/lib/hov-guard/bin/rm
+bash scripts/install-hov-guard-rm.sh --check  # exit 1 when missing or built from other source
+```
+
+`claude-env.sh` puts that folder first on the `PATH` of a Claude Code tool shell when `HOV_GUARD_RM=on`, so a line `HOV_GUARD_RM=on` in the overlay's `env` file switches it on for every new tool call on the machine, and removing the line switches it off. `HOV_GUARD_RM_DIR` names another folder for both the installer and the switch; it must be an absolute path. Claude Code ships an `rm` stand-in of its own and puts it ahead; the two chain, and each call passes through both. For one command, `HOV_GUARD_RM=off` hands the call straight on.
+
+A call costs 1 to 2 ms more than `rm` alone (300 calls each on one workstation: 3.7 ms against 1.7 ms to make and remove a folder, 2.0 ms against 0.9 ms for a missing file). Removing a linked worktree adds one `git status` in it, 9 ms in this repository.
+
+**Ask without removing.** Built under the name `hov-rm`, the same program only answers and never removes anything, so real paths can be tried safely. Keep that name: under any other name it is the stand-in, and a call it allows reaches the real `rm`.
+
+```sh
+(cd tools/hov-guard/redirects && go build -o /tmp/hov-rm-ask/hov-rm ./cmd/hov-rm)
+/tmp/hov-rm-ask/hov-rm -rf ~/SITES     # prints the refusal it would give, exit 1
+/tmp/hov-rm-ask/hov-rm -rf ./build     # "hov-guard would let this rm run."
+```
+
+**What it does not see.** Only a program that finds `rm` through `PATH` reaches it. These remove files without doing that: `/bin/rm` and `/usr/bin/rm` called by full path, `command -p rm` and, where sudo sets a `PATH` of its own, `sudo rm`, a script that resets `PATH` or runs under `env -i`, a shell alias or function named `rm`, `find -delete`, `rsync --delete`, `git clean`, and a program that removes files itself, as Python's `shutil.rmtree` does. It runs for Claude Code tool shells only. It knows nothing of cloud resources: a `terraform destroy` or a provider's delete call is outside it. DCG stays in place for the commands it reads.
+
+Among the calls that do reach it, these go through:
+
+- a removal without `-r`, so single files are never judged;
+- a clone or checkout nested inside another checkout, which it takes for that checkout's own content (a fixture, a vendored copy);
+- a checkout inside a scratch-named folder such as `~/work/tmp/`, since the name is the owner's own label;
+- the working folder of a checkout whose history lives elsewhere (`git init --separate-git-dir`; the history folder itself is kept, as a bare repository), and repositories of other tools (`.hg`, `.jj`);
+- a folder of documents, photos or data that is none of the rows above;
+- a linked worktree whose only unsaved state is commits on a detached `HEAD`, which `git worktree remove` lets go too.
+
+**Refusal record.** Each refusal appends one line (time, reason, resolved path, whether the call named everything in it, working directory) to `${XDG_STATE_HOME:-~/.local/state}/hov-guard/rm-refusals.jsonl`. A refusal two scripts down is often printed where nobody reads it; this file is how the operator counts what the switch stopped before deciding whether to keep it on. Nothing reads it back, and deleting it loses only that count.
+
+**Tests.** `go test ./...` in `tools/hov-guard/redirects`. `TestIncidentInAThrowawayRoot` builds an empty root with bubblewrap, makes an invented home with real checkouts and worktrees in it, and runs 19 destructive commands and 10 routine ones against the stand-in, once first on `PATH` and once behind another stand-in. Each destructive command is run twice: with the check on it must leave the files and print the refusal, and with `HOV_GUARD_RM=off` the same command must destroy them, so a case that would have been harmless anyway fails. The second run is left out for one case, the removal of `/`, which GNU `rm` refuses by itself. Without bubblewrap the test is skipped and says so; `HOV_GUARD_TEST_NEEDS_ROOT=1`, which CI sets, makes that a failure. The script it runs, `cmd/hov-rm/testdata/incident.sh`, deletes for real and refuses to start outside that root.
 
 ## Prepare a worker brief from a commit (optional, Linux)
 
