@@ -64,6 +64,7 @@ test('allows `git add -A` / `--all` limited to plain relative paths', async () =
     'git add -A a.txt 2>&1',
     'git add -A a.txt > /tmp/add.log',
     'git add -A a.txt>/tmp/add.log',
+    'git add -A a.txt # staged for the fix',
     'git add -A a.txt && git status',
   ]) {
     assertQuietPassThrough(await runHook(HOOK, cmd(c)));
@@ -88,6 +89,7 @@ test('keeps blocking `git add -A` when a pathspec is not plain', async () => {
     'git add -A "a b.txt"',
     'git add -A --pathspec-from-file=list.txt',
     'git add -A --',
+    'git add -A # a.txt',
     'git add --all 2>&1',
     'git add -A a.txt && git add .',
   ]) {
@@ -165,6 +167,8 @@ test('blocks checkout and switch forms that discard uncommitted work', async () 
       'git checkout HEAD ./src',
       'git status && git checkout HEAD~1 -- src/app.js',
       '(cd repo && git checkout -f)',
+      'git checkout -f main # start clean',
+      'git checkout HEAD -- src/app.js # restore it',
     ]) {
       assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: noRepo })), 'block', c);
     }
@@ -191,6 +195,10 @@ test('passes checkout and switch forms that only move HEAD or create a branch', 
       'git checkout main --',
       'git checkout main -- 2>&1',
       'git checkout main 2>/dev/null',
+      // A shell comment is not an argument.
+      'git checkout main # not -f',
+      'git checkout main -- # switch only',
+      'git switch main # --force later',
       'git switch main',
       'git switch -',
       'git switch -c feature',
@@ -237,8 +245,39 @@ test('mid-rebase, the path forms of checkout are allowed and a forced switch is 
     fs.mkdirSync(path.join(repo, '.git', 'rebase-merge'), { recursive: true });
     assertPreToolUseAllow(await runHook(HOOK, cmd('git checkout --theirs -- somefile'), { cwd: repo }));
     assertPreToolUseAllow(await runHook(HOOK, cmd('git checkout ORIG_HEAD -- somefile'), { cwd: repo }));
+    assertPreToolUseAllow(await runHook(HOOK, cmd('git checkout HEAD .'), { cwd: repo }));
     assert.strictEqual(decisionOf(await runHook(HOOK, cmd('git checkout -f main'), { cwd: repo })), 'block');
     assert.strictEqual(decisionOf(await runHook(HOOK, cmd('git switch -f main'), { cwd: repo })), 'block');
+  } finally {
+    rmTmp(repo);
+  }
+});
+
+// The mid-rebase allow answers for the whole command, so it is given only after
+// every later segment has passed the same rules it would meet run alone.
+test('mid-rebase, a recovery command does not carry a later destructive segment through', async () => {
+  const repo = mkTmp('gg-rebase-chain-');
+  try {
+    const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'pipe', env: gitEnv });
+    fs.mkdirSync(path.join(repo, '.git', 'rebase-merge'), { recursive: true });
+    for (const c of [
+      'git checkout --theirs -- somefile && git add somefile',
+      'git checkout -- somefile && git add somefile && git status',
+      'git status && git restore somefile',
+    ]) {
+      assertPreToolUseAllow(await runHook(HOOK, cmd(c), { cwd: repo }));
+    }
+    for (const c of [
+      'git checkout -- somefile && git reset --hard',
+      'git checkout ORIG_HEAD -- somefile && git reset --hard',
+      'git checkout -- somefile; git clean -f',
+      'git restore somefile && git branch -D other',
+      'git checkout -- somefile && git add -A',
+      'git reset --hard && git checkout -- somefile',
+    ]) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo })), 'block', c);
+    }
   } finally {
     rmTmp(repo);
   }

@@ -13,7 +13,8 @@
  *      drop/clear — each answered with a safer alternative (escape:
  *      ALLOW_DESTRUCTIVE_GIT=1). While a rebase is in progress the documented
  *      recovery commands (the path forms of checkout, restore) are allowed
- *      automatically so the agent isn't trapped mid-rebase.
+ *      automatically so the agent isn't trapped mid-rebase; the rest of the
+ *      same command line is still checked.
  *   4. `git config` writes that install code execution / persistence —
  *      core.hooksPath, core.fsmonitor, and `!`-shell aliases, plus their
  *      inline `git -c ...` equivalents (escape: ALLOW_GIT_CONFIG_EXEC=1).
@@ -96,12 +97,15 @@ const isPlainPathspec = (p) => {
   return n !== '.' && n !== './' && n !== '..' && !n.startsWith('../');
 };
 // The words after a git subcommand, with redirections (`2>&1`, `> log`) and a
-// trailing `&` dropped. A quoted span arrives as one placeholder word.
+// trailing `&` dropped, up to a shell comment (`git checkout main # not -f`).
+// A quoted span arrives as one placeholder word, so a `#` that starts a word
+// here is never quoted text.
 const argWords = (rest) => {
   const tokens = rest.split(/\s+/).filter(Boolean);
   const words = [];
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
+    if (t.startsWith('#')) break;
     if (t === '&') continue;
     const at = t.search(/[<>]/);
     if (at === -1) {
@@ -176,8 +180,12 @@ const abbreviates = (word, full, min) => word.length >= min && full.startsWith(w
 //            `checkout --theirs -- a.js`) or a `.` / `./x` pathspec without it
 //            (`checkout HEAD .`). `git checkout <branch> --`, with nothing after
 //            the separator, only switches.
-// A single bare word (`git checkout src/a.js`) is a path only when no branch has
-// that name, which the command text cannot show; it stays out of reach here.
+// Not covered: path mode written without the separator, other than the `.` forms
+// above. `git checkout src/a.js` is a path only when no branch has that name,
+// which the command text cannot show. `git checkout HEAD src/a.js`,
+// `git checkout --ours a.js` and `--pathspec-from-file` would need the words
+// that are option values or command substitutions told apart from pathspecs,
+// which takes a shell parse this guard does not do.
 const checkoutLoss = (c) => {
   const m = reGit(String.raw`(checkout|switch)(?:\s|$)`).exec(c);
   if (!m) return '';
@@ -616,6 +624,11 @@ function run(rawInput, ctx) {
     }
 
 
+    // A recovery command allowed mid-rebase (2, below). The answer waits until
+    // every later segment has been checked, so the second half of
+    // `git checkout -- a.txt && git reset --hard` is still refused.
+    let recovery = '';
+
     for (const { command: gitCommand, cwd: segmentCwd, expand } of hits) {
       // 1. Block: git add . / git add -A / git add --all (-C-aware). The deny
       // names the actual changed files (capped) so the very next command can be
@@ -669,10 +682,11 @@ function run(rawInput, ctx) {
         for (const rule of DESTRUCTIVE_GIT) {
           if (rule.danger(gitCommand)) {
             if (rule.recoverable && rebaseInProgress(extractCwd(gitCommand, segmentCwd, expand))) {
-              return allow(
+              recovery =
+                recovery ||
                 'Rebase in progress — allowing `' + rule.label +
-                  '` as the documented recovery path.'
-              );
+                  '` as the documented recovery path.';
+              break;
             }
             // ALLOW_DESTRUCTIVE_GIT=1 clears THIS guard and nothing else. dcg is
             // registered on the same PreToolUse/Bash matcher, never sees this env
@@ -759,6 +773,8 @@ function run(rawInput, ctx) {
         // Not in a git repo or git not available -- allow silently
       }
     }
+
+    if (recovery) return allow(recovery);
   } catch {
     // Invalid JSON -- pass through
   }
