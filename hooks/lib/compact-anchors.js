@@ -481,7 +481,7 @@ function extractTailWindowAnchors(fd, fileSize, cwd, refScores, secretPatterns) 
   return { activeFiles, checks };
 }
 
-function extractTranscriptAnchors(transcriptPath, cwd, env = process.env) {
+function extractTranscriptAnchors(transcriptPath, cwd, env = process.env, opts = null) {
   if (typeof transcriptPath !== 'string' || !path.isAbsolute(transcriptPath) || !transcriptPath.endsWith('.jsonl')) {
     return null;
   }
@@ -493,6 +493,9 @@ function extractTranscriptAnchors(transcriptPath, cwd, env = process.env) {
     fileSize = stat.size;
   } catch {
     return null;
+  }
+  if (opts && typeof opts === 'object' && Number.isFinite(opts.maxBytes) && opts.maxBytes >= 0) {
+    fileSize = Math.min(fileSize, Math.floor(opts.maxBytes));
   }
   if (fileSize === 0) return null;
 

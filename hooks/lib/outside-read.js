@@ -501,17 +501,22 @@ async function buildInput(transcript, opts = {}) {
  * items cleanly with `(+N more)` instead of slicing mid-token or starving
  * higher-priority lines.
  */
-function fitListLine(prefix, items, sep, suffix, baseOverflow, maxChars) {
+function fitListLine(prefix, items, sep, suffix, baseOverflow, maxChars, keepTail = false) {
   if (!items.length || maxChars <= points(prefix) + points(suffix) + 4) return '';
   let kept = items.slice();
   let extra = baseOverflow || 0;
   const render = () => {
+    if (keepTail) {
+      const more = extra > 0 ? `+${extra} earlier${kept.length ? sep : ''}` : '';
+      return `${prefix}${more}${kept.join(sep)}${suffix}`;
+    }
     const more = extra > 0 ? `${kept.length ? sep : ''}+${extra} more` : '';
     return `${prefix}${kept.join(sep)}${more}${suffix}`;
   };
   let line = render();
   while (points(line) > maxChars && kept.length > 0) {
-    kept.pop();
+    if (keepTail) kept.shift();
+    else kept.pop();
     extra += 1;
     line = render();
   }
@@ -532,13 +537,16 @@ function buildAnchorsSection(transcript, cwd, env = process.env, opts = {}) {
     const dropAgentLines = opts.dropAgentLines || [];
     const skip = Array.isArray(opts.skip) ? opts.skip : [];
     const budget = opts.anchorsBudget || ANCHORS_BUDGET;
+    const maxBytes = Number.isFinite(opts.maxBytes) && opts.maxBytes >= 0 ? opts.maxBytes : undefined;
     const keepItem = (s) => typeof s === 'string' && s !== ''
       && !dropAgentLines.some((re) => re.test(s))
       && !skip.some((part) => part && s.includes(part));
     const redact = (s) => s.replace(MAIL, '[address]');
 
     const git = cwd ? compactAnchors.extractGitAnchor(cwd) : null;
-    const tr = transcript ? compactAnchors.extractTranscriptAnchors(transcript, cwd || '', env) : null;
+    const tr = transcript
+      ? compactAnchors.extractTranscriptAnchors(transcript, cwd || '', env, maxBytes !== undefined ? { maxBytes } : undefined)
+      : null;
     if (!git && !tr) return '';
 
     const header = '# Part 2b. Mechanical workspace and check anchors (read-only facts from git and tool results)\n\n';
@@ -547,7 +555,7 @@ function buildAnchorsSection(transcript, cwd, env = process.env, opts = {}) {
     const room = () => Math.max(0, budget - points(section) - 2);
     const append = (line) => {
       if (!line) return;
-      if (points(line) + 1 <= room()) {
+      if (points(line) <= room()) {
         section += line + '\n';
         added += 1;
       }
@@ -562,7 +570,7 @@ function buildAnchorsSection(transcript, cwd, env = process.env, opts = {}) {
     if (tr) {
       const checks = (tr.checks || []).filter((c) => c && keepItem(c.cmd)).map((c) => `[${c.status}] ${redact(c.cmd)}`);
       if (checks.length) {
-        append(fitListLine('- recent_checks (tool exit status only, not proof tests passed): ', checks, '; ', '', 0, room()));
+        append(fitListLine('- recent_checks (tool exit status only, not proof tests passed): ', checks, '; ', '', 0, room(), true));
       }
       const refs = (tr.refs || []).filter(keepItem);
       if (refs.length) {
@@ -623,9 +631,18 @@ function callReader(prompt, env, cwd, model = null) {
 }
 
 function writeNote(note, body) {
-  const tmp = `${note}.tmp`;
-  fs.writeFileSync(tmp, body, { mode: 0o600 });
-  fs.renameSync(tmp, note);
+  const tmp = `${note}.${process.pid}.${Date.now()}.${Math.floor(Math.random() * 1e9)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, body, { mode: 0o600 });
+    fs.renameSync(tmp, note);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // Best-effort cleanup of failed temp write.
+    }
+    throw err;
+  }
 }
 
 /**
@@ -735,7 +752,10 @@ async function run(job, env = process.env) {
       writeNote(job.note, noReadNote('this session has no operator messages'));
       return;
     }
-    const anchors = buildAnchorsSection(job.transcript, job.cwd, env, config);
+    const anchorOpts = Number.isFinite(job.size) && job.size >= 0
+      ? { ...config, maxBytes: job.size }
+      : config;
+    const anchors = buildAnchorsSection(job.transcript, job.cwd, env, anchorOpts);
     const earlier = earlierNotes(path.dirname(job.note), job.note);
     entry.earlier_notes = earlier.count;
     const res = await callReader(ASK + built.text + anchors + earlier.text, env, path.dirname(job.note), config.model);

@@ -994,3 +994,93 @@ test('buildAnchorsSection: many long dirty files shrink cleanly and never starve
     rmTmp(tmp);
   }
 });
+
+test('run: caps Part 2b anchors at job.size so post-PreCompact compact_boundary + reads never drop pre-compaction checks', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, 'I asked for tests.\n\nThe pre-compaction check failed.\n\nFix test_pre.py?\n\nState: new gap');
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+    const transcript = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Fix #1598 and run pytest.', { origin: { kind: 'human' }, promptSource: 'typed' }),
+      agent('2026-01-05T10:01:00.000Z', [
+        say('Running pytest.'),
+        { type: 'tool_use', id: 'pre1', name: 'Bash', input: { command: 'pytest tests/pre_compact.py' } },
+      ]),
+      {
+        type: 'user',
+        timestamp: '2026-01-05T10:02:00.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'pre1', is_error: true, content: 'FAILED' }] },
+      },
+    ]);
+    const planned = outsideRead.plan(payload(transcript, { cwd: tmp }), env);
+    assert.ok(planned && planned.job && planned.job.size > 0);
+
+    // Simulate automatic compaction completing and turn 1 issuing 3 quick Read calls before detached run() reads anchors.
+    const postCompaction = [
+      { type: 'system', subtype: 'compact_boundary', timestamp: '2026-01-05T10:03:00.000Z' },
+      agent('2026-01-05T10:03:05.000Z', [
+        { type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: path.join(tmp, 'a.js') } },
+        { type: 'tool_use', id: 'r2', name: 'Read', input: { file_path: path.join(tmp, 'b.js') } },
+        { type: 'tool_use', id: 'r3', name: 'Read', input: { file_path: path.join(tmp, 'c.js') } },
+      ]),
+    ];
+    fs.appendFileSync(transcript, postCompaction.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+    await outsideRead.run(planned.job, env);
+    const promptSent = fs.readFileSync(path.join(stub.dir, 'stdin.txt'), 'utf8');
+    assert.ok(promptSent.includes('[tool-error] pytest tests/pre_compact.py'), 'pre-compaction failing check preserved across post-PreCompact boundary');
+    assert.ok(!promptSent.includes('a.js'), 'post-compaction reads excluded by job.size cap');
+
+    // Without maxBytes, compact-anchors must NOT bleed pre-boundary checks when the post-boundary window already has >=3 active files.
+    const compactAnchors = require('../lib/compact-anchors');
+    const uncapped = compactAnchors.extractTranscriptAnchors(transcript, tmp, env);
+    assert.ok(uncapped && !uncapped.checks.some((c) => c.cmd === 'pytest tests/pre_compact.py'));
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('buildAnchorsSection: preserves exact-fit lines, keeps newest recent_checks under tight budget, and filters skip paths & emails', () => {
+  const tmp = mkTmp();
+  try {
+    const transcript = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Check alice@example.com secret-client/file.js', { origin: { kind: 'human' }, promptSource: 'typed' }),
+      agent('2026-01-05T10:01:00.000Z', [
+        { type: 'tool_use', id: 'c1', name: 'Bash', input: { command: 'pytest tests/oldest_pass.py' } },
+        { type: 'tool_use', id: 'c2', name: 'Bash', input: { command: 'pytest tests/newest_fail.py' } },
+        { type: 'tool_use', id: 'c3', name: 'Bash', input: { command: 'pytest secret-client/skip_me.py' } },
+        { type: 'tool_use', id: 'c4', name: 'Read', input: { file_path: '/work/secret-client/hidden.js' } },
+        { type: 'tool_use', id: 'c5', name: 'Read', input: { file_path: '/work/bob@example.com/notes.js' } },
+      ]),
+      {
+        type: 'user',
+        timestamp: '2026-01-05T10:02:00.000Z',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'c1', is_error: false, content: 'ok' },
+            { type: 'tool_result', tool_use_id: 'c2', is_error: true, content: 'fail' },
+            { type: 'tool_result', tool_use_id: 'c3', is_error: false, content: 'ok' },
+          ],
+        },
+      },
+    ]);
+
+    // Full budget: skip path removed and email redacted.
+    const full = outsideRead.buildAnchorsSection(transcript, null, {}, { skip: ['secret-client'] });
+    assert.ok(!full.includes('secret-client'), 'skip path filtered from checks and active_files');
+    assert.ok(!full.includes('bob@example.com'), 'email redacted in anchors');
+    assert.ok(full.includes('[address]'));
+
+    // Exact-fit budget: header (97 chars) + checksLine + 2 trailing newlines must NOT drop the line.
+    const headerLen = '# Part 2b. Mechanical workspace and check anchors (read-only facts from git and tool results)\n\n'.length;
+    const onlyNewestLine = '- recent_checks (tool exit status only, not proof tests passed): +1 earlier; [tool-error] pytest tests/newest_fail.py';
+    const exactBudget = headerLen + onlyNewestLine.length + 2;
+    const tight = outsideRead.buildAnchorsSection(transcript, null, {}, { skip: ['secret-client'], anchorsBudget: exactBudget });
+    assert.ok(tight.includes(onlyNewestLine), `expected exact-fit newest check line in:\n${tight}`);
+    assert.ok(!tight.includes('oldest_pass.py'), 'older check dropped first so newest failure survives');
+    assert.ok(tight.length <= exactBudget, `stayed within exact budget (${tight.length} <= ${exactBudget})`);
+  } finally {
+    rmTmp(tmp);
+  }
+});

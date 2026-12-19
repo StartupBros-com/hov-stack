@@ -31,9 +31,73 @@ const { writeHookOutput } = require('../lib/hook-output');
 const { CHILD_MARKER, NOTE_HEAD, PENDING_FILE, SESSION_ID, stateDir } = require('../lib/outside-read-paths');
 
 const MAX_PENDING_AGE_MS = 2 * 60 * 60 * 1000;
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 const MAX_PENDING_BYTES = 4 * 1024;
-const MAX_NOTE_BYTES = 16 * 1024;
+const MAX_NOTE_BYTES = 8 * 1024;
 const NOTE_NAME_RE = /^\d{8}T\d{6}Z\.md$/;
+
+function isRegularDir(p) {
+  try {
+    const st = fs.lstatSync(p);
+    return st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isRegularFile(p) {
+  try {
+    const st = fs.lstatSync(p);
+    return st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function readSmallRegularFile(filePath, maxBytes) {
+  let flags = fs.constants.O_RDONLY;
+  if (fs.constants.O_NOFOLLOW) flags |= fs.constants.O_NOFOLLOW;
+  if (fs.constants.O_NONBLOCK) flags |= fs.constants.O_NONBLOCK;
+  let fd = -1;
+  try {
+    fd = fs.openSync(filePath, flags);
+    let ok = false;
+    {
+      // ScriptC 0.5.2 throws SC1101 if a Stats object escapes into an untyped local.
+      const st = fs.fstatSync(fd);
+      ok = st.isFile() && st.size > 0 && st.size <= maxBytes;
+    }
+    if (!ok) return null;
+    const buf = Buffer.alloc(maxBytes + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const n = fs.readSync(fd, buf, total, buf.length - total, null);
+      if (n <= 0) break;
+      total += n;
+    }
+    if (total === 0 || total > maxBytes) return null;
+    return buf.toString('utf8', 0, total);
+  } catch {
+    return null;
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}
+
+function sameResolvedPath(a, b) {
+  try {
+    if (fs.realpathSync(a) === fs.realpathSync(b)) return true;
+  } catch {
+    // Fall back to lexical resolution.
+  }
+  return path.resolve(a) === path.resolve(b);
+}
 
 function readPendingAndDeliver(input, env, now) {
   if (env[CHILD_MARKER]) return null;
@@ -43,12 +107,16 @@ function readPendingAndDeliver(input, env, now) {
   const transcript = typeof input.transcript_path === 'string' ? input.transcript_path : '';
   if (transcript && transcript.split(path.sep).includes('subagents')) return null;
 
-  const session = typeof input.session_id === 'string' ? input.session_id : '';
+  let session = typeof input.session_id === 'string' ? input.session_id : '';
+  if (!session && transcript) {
+    session = path.basename(transcript, '.jsonl');
+  }
   if (!SESSION_ID.test(session)) return null;
 
   const dir = path.join(stateDir(env), session);
+  if (!isRegularDir(dir)) return null;
   const pendingFile = path.join(dir, PENDING_FILE);
-  if (!fs.existsSync(pendingFile)) return null;
+  if (!isRegularFile(pendingFile)) return null;
 
   const claimed = path.join(dir, `pending.${process.pid}.${now}.${Math.floor(Math.random() * 1e9)}.claimed`);
   try {
@@ -59,52 +127,39 @@ function readPendingAndDeliver(input, env, now) {
   }
 
   try {
-    // Verify claimed marker is a small regular file, not a symlink or FIFO.
-    let okPending = false;
-    try {
-      const pStat = fs.lstatSync(claimed);
-      okPending = pStat.isFile() && pStat.size > 0 && pStat.size <= MAX_PENDING_BYTES;
-    } catch {
-      return null;
-    }
-    if (!okPending) return null;
+    const rawPending = readSmallRegularFile(claimed, MAX_PENDING_BYTES);
+    if (!rawPending) return null;
 
     let pending;
     try {
-      pending = JSON.parse(fs.readFileSync(claimed, 'utf8'));
+      pending = JSON.parse(rawPending);
     } catch {
       return null;
     }
     if (!pending || typeof pending !== 'object' || typeof pending.note !== 'string') return null;
 
-    // Fail closed on missing, unparseable, or stale (>2h) timestamps.
+    // Fail closed on missing, unparseable, stale (>2h), or far-future timestamps.
     if (typeof pending.at !== 'string') return null;
     const parsedAt = Date.parse(pending.at);
-    if (!Number.isFinite(parsedAt) || now - parsedAt > MAX_PENDING_AGE_MS) return null;
+    if (!Number.isFinite(parsedAt) || now - parsedAt > MAX_PENDING_AGE_MS || parsedAt > now + MAX_FUTURE_SKEW_MS) {
+      return null;
+    }
 
     // Containment: note must live directly inside this session's state dir with a timestamp filename.
     const notePath = pending.note;
     if (path.dirname(notePath) !== dir || !NOTE_NAME_RE.test(path.basename(notePath))) return null;
 
-    // If this very tool call was Read on the note file itself, no need to duplicate it.
+    // If this very tool call was a full Read on the note file itself, no need to duplicate it.
     if (input.tool_name === 'Read') {
-      const readTarget = input.tool_input && typeof input.tool_input.file_path === 'string'
-        ? input.tool_input.file_path
-        : '';
-      if (readTarget && path.resolve(readTarget) === path.resolve(notePath)) return null;
+      const inp = input.tool_input && typeof input.tool_input === 'object' ? input.tool_input : null;
+      const readTarget = inp && typeof inp.file_path === 'string' ? inp.file_path : '';
+      const isPartial = inp && ((typeof inp.offset === 'number' && inp.offset > 1) || typeof inp.limit === 'number');
+      if (readTarget && !isPartial && sameResolvedPath(readTarget, notePath)) return null;
     }
 
-    let okSize = false;
-    try {
-      // ScriptC 0.5.2 throws SC1101 if a Stats object escapes into an untyped local.
-      const stat = fs.lstatSync(notePath);
-      okSize = stat.isFile() && stat.size > 0 && stat.size <= MAX_NOTE_BYTES;
-    } catch {
-      return null;
-    }
-    if (!okSize) return null;
-
-    const body = fs.readFileSync(notePath, 'utf8').trim();
+    const rawBody = readSmallRegularFile(notePath, MAX_NOTE_BYTES);
+    if (!rawBody) return null;
+    const body = rawBody.trim();
     if (!body.startsWith(NOTE_HEAD)) return null;
 
     return JSON.stringify({
@@ -123,7 +178,12 @@ function readPendingAndDeliver(input, env, now) {
 }
 
 function run(rawInput, env = process.env, now = Date.now()) {
+  if (env[CHILD_MARKER]) return rawInput;
+  if (!fs.existsSync(stateDir(env))) return rawInput;
   try {
+    // Fail closed on truncated/malformed JSON (>1 MiB tool_response): pending.json stays
+    // unclaimed for the next normal tool call so a subagent whose agent_id fell past the
+    // 1 MiB cut can never claim and consume the lead session's note.
     const input = JSON.parse(rawInput);
     const out = readPendingAndDeliver(input, env, now);
     return out || rawInput;
@@ -137,4 +197,4 @@ if (require.main === module) {
   writeHookOutput(run(raw, process.env), raw);
 }
 
-module.exports = { MAX_NOTE_BYTES, MAX_PENDING_AGE_MS, MAX_PENDING_BYTES, run };
+module.exports = { MAX_FUTURE_SKEW_MS, MAX_NOTE_BYTES, MAX_PENDING_AGE_MS, MAX_PENDING_BYTES, run };
