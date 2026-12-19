@@ -10,7 +10,9 @@
  *      forms of checkout, checkout -f, switch -f / --discard-changes,
  *      restore <path>, push --force, push --delete/-d/:ref (remote branch
  *      deletion), push +refspec (bare force), clean -f, branch -D, stash
- *      drop/clear — each answered with a safer alternative (escape:
+ *      drop/clear, `show <commit>:<path>` redirected onto that path,
+ *      update-ref -d, rm -f, reflog expire --expire=now, gc --prune=now,
+ *      read-tree --reset -u — each answered with a safer alternative (escape:
  *      ALLOW_DESTRUCTIVE_GIT=1). While a rebase is in progress the documented
  *      recovery commands (the path forms of checkout, restore) are allowed
  *      automatically so the agent isn't trapped mid-rebase; the rest of the
@@ -205,6 +207,69 @@ const checkoutLoss = (c) => {
   return head.some((w) => w === '.' || w.startsWith('./')) ? 'paths' : '';
 };
 
+// The argument words of a `git <sub> ...` segment (redirections dropped), or
+// null when the segment runs another subcommand. A `)` that closes a subshell
+// or a command substitution is not part of the last word.
+const subWords = (c, sub) => {
+  const m = reGit(sub + String.raw`(?:\s|$)`).exec(c);
+  if (!m) return null;
+  return argWords(c.slice(m[0].length))
+    .map((w) => w.replace(/\)+$/, ''))
+    .filter(Boolean);
+};
+// The words before a `--` separator: where the options are.
+const optionWords = (words) => {
+  const sep = words.indexOf('--');
+  return sep === -1 ? words : words.slice(0, sep);
+};
+// A short-option word that carries the letter: `-n`, `-rn`.
+const hasShortFlag = (word, letter) => /^-[A-Za-z]+$/.test(word) && word.includes(letter);
+
+// `git show <commit>:<path> > <path>`: the shell empties the working copy of
+// that file before git writes the older version into it, so uncommitted changes
+// to it are gone. `>>` appends and loses nothing. The two paths are compared as
+// written, a leading `./` aside, with quoted text and same-command variables
+// restored. Not covered: a `-C` or a `cd` that makes one text name two files or
+// two texts one file, and a pipe into `tee` (that is the next segment).
+const showOverwritesSource = (c, expand = (s) => s) => {
+  const m = reGit(String.raw`show(?:\s|$)`).exec(c);
+  if (!m) return false;
+  const plain = (w) => expand(w.replace(/["']/g, '')).replace(/^(?:\.\/)+/, '');
+  const sources = [];
+  const targets = [];
+  const tokens = c.slice(m[0].length).split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.startsWith('#')) break;
+    let word = t;
+    const r = /^(.*?)(>>?)(.*)$/.exec(t);
+    if (r) {
+      // What stands before the `>` is the redirection's own descriptor (`2>`,
+      // `&>`) or a word of its own (`HEAD:a.js>a.js`).
+      const fd = /^(?:\d+|&)$/.test(r[1]) ? r[1] : '';
+      word = fd ? '' : r[1];
+      let target = r[3];
+      if (!target) {
+        i++;
+        target = tokens[i] || '';
+      }
+      const emptiesForStdout = r[2] === '>' && (fd === '' || fd === '1' || fd === '&');
+      if (emptiesForStdout && target && !target.startsWith('&')) targets.push(plain(target));
+    }
+    if (!word || word.startsWith('-')) continue;
+    // `<commit>:<path>`, and `:<stage>:<path>` for an index stage.
+    const object = plain(word);
+    const first = object.indexOf(':');
+    const last = object.lastIndexOf(':');
+    if (first !== -1 && first < object.length - 1) sources.push(object.slice(first + 1).replace(/^(?:\.\/)+/, ''));
+    if (last > first && last < object.length - 1) sources.push(object.slice(last + 1).replace(/^(?:\.\/)+/, ''));
+  }
+  for (const target of targets) {
+    if (target && sources.includes(target)) return true;
+  }
+  return false;
+};
+
 // Destructive commands that discard work/history, each mapped to a safer form.
 // `recoverable: true` marks the documented mid-rebase recovery path
 // (the path forms of checkout, restore), which is allowed while a rebase is in
@@ -306,6 +371,68 @@ const DESTRUCTIVE_GIT = [
     danger: (c) => reGit(String.raw`stash\s+(?:drop|clear)\b`).test(c),
     why: 'permanently drops stashed changes',
     safe: 'git stash list (verify first)',
+  },
+  {
+    label: 'git show <commit>:<path> > <path>',
+    danger: (c, expand) => showOverwritesSource(c, expand),
+    why: 'the redirect empties the working copy of that file before git writes the older version into it, so uncommitted changes to it are lost',
+    safe: 'git stash push <path> first (preserves changes), or write the older version somewhere else: `git show <commit>:<path> > /tmp/<name>`',
+  },
+  {
+    label: 'git update-ref -d',
+    danger: (c) => {
+      const words = subWords(c, 'update-ref');
+      return !!words && optionWords(words).includes('-d');
+    },
+    why: 'deletes the ref with no merged check: on a branch that is `git branch -D`, and on `refs/stash` it drops every stash',
+    safe: 'for a merged branch, gh pr merge --delete-branch or wt-sweep.sh; to retire a branch and keep its commits reachable, rename it (`git branch -m <name> <name>-old`)',
+  },
+  {
+    label: 'git rm -f',
+    danger: (c) => {
+      const words = subWords(c, 'rm');
+      if (!words) return false;
+      const opts = optionWords(words);
+      if (!opts.some((w) => forcesInCluster(w, '') || abbreviates(w, '--force', 3))) return false;
+      // --cached leaves the files in place; -n / --dry-run removes nothing.
+      return !opts.some((w) => w === '--cached' || hasShortFlag(w, 'n') || abbreviates(w, '--dry-run', 3));
+    },
+    why: 'deletes the files even when they hold uncommitted changes',
+    safe: '`git rm <path>` (refuses when the file has uncommitted changes), or `git rm --cached <path>` to untrack it and keep the file',
+  },
+  {
+    label: 'git reflog expire --expire=now',
+    danger: (c) => {
+      const words = subWords(c, 'reflog');
+      if (!words || words[0] !== 'expire') return false;
+      for (let i = 1; i < words.length; i++) {
+        if (/^--expire(?:-unreachable)?=(?:now|all)$/.test(words[i])) return true;
+        if (/^--expire(?:-unreachable)?$/.test(words[i]) && /^(?:now|all)$/.test(words[i + 1] || '')) return true;
+      }
+      return false;
+    },
+    why: 'erases the reflog entries that make dropped commits, hard resets and stashes recoverable',
+    safe: 'leave the reflog alone: git expires old entries on its own schedule',
+  },
+  {
+    label: 'git gc --prune=now',
+    danger: (c) => {
+      const words = subWords(c, 'gc');
+      return !!words && words.some((w) => /^--prune=(?:now|all)$/.test(w));
+    },
+    why: 'deletes unreachable objects at once: the last copy of anything dropped, reset away, or staged and never committed',
+    safe: '`git gc` (keeps the two-week grace period)',
+  },
+  {
+    label: 'git read-tree --reset -u',
+    danger: (c) => {
+      const words = subWords(c, 'read-tree');
+      if (!words || !words.includes('--reset')) return false;
+      if (words.some((w) => w === '--dry-run' || hasShortFlag(w, 'n'))) return false;
+      return words.some((w) => hasShortFlag(w, 'u'));
+    },
+    why: 'overwrites the index and the working tree from that commit, discarding uncommitted changes the way `git reset --hard` does',
+    safe: 'git stash (recoverable)',
   },
 ];
 
@@ -680,7 +807,7 @@ function run(rawInput, ctx) {
       const escapedDestructive = escapeLeads(command, 'ALLOW_DESTRUCTIVE_GIT');
       if (!escapedDestructive) {
         for (const rule of DESTRUCTIVE_GIT) {
-          if (rule.danger(gitCommand)) {
+          if (rule.danger(gitCommand, expand)) {
             if (rule.recoverable && rebaseInProgress(extractCwd(gitCommand, segmentCwd, expand))) {
               recovery =
                 recovery ||

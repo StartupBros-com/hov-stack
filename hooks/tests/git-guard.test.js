@@ -283,6 +283,109 @@ test('mid-rebase, a recovery command does not carry a later destructive segment 
   }
 });
 
+// Forms that reach the same losses by another spelling: an older version of a
+// file redirected onto the file, a ref deleted by plumbing, a forced `git rm`,
+// and the two commands that erase what recovery depends on (the reflog, the
+// unreachable objects). Run outside a repo so no rebase can be in progress.
+test('blocks the history forms that lose uncommitted work or the means to recover it', async () => {
+  const noRepo = mkTmp('gg-history-');
+  try {
+    for (const c of [
+      'git show HEAD~1:src/app.js > src/app.js',
+      'git show HEAD:src/app.js >src/app.js',
+      'git show HEAD:./src/app.js > src/app.js',
+      'git show HEAD:src/app.js > ./src/app.js',
+      'git show HEAD:"my file.txt" > "my file.txt"',
+      'git show :2:src/app.js > src/app.js',
+      'git --no-pager show HEAD:a.txt 1> a.txt',
+      'f=src/app.js; git show HEAD:$f > $f',
+      'git show HEAD:src/app.js > src/app.js 2>/dev/null',
+      'git status && git show origin/main:README.md > README.md',
+      'git update-ref -d refs/heads/topic',
+      'git update-ref -d refs/stash',
+      'git update-ref -m cleanup -d refs/heads/topic',
+      'git rm -f a.txt',
+      'git rm -rf build',
+      'git rm --force a.txt',
+      'git rm -q -f -- a.txt',
+      'git reflog expire --expire=now --all',
+      'git reflog expire --expire-unreachable=now --all',
+      'git reflog expire --expire now --all',
+      'git gc --prune=now',
+      'git gc --aggressive --prune=now',
+      'git read-tree --reset -u HEAD',
+      'git read-tree -u --reset HEAD',
+      '(cd sub && git gc --prune=now)',
+    ]) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: noRepo })), 'block', c);
+    }
+  } finally {
+    rmTmp(noRepo);
+  }
+});
+
+test('passes the history forms that lose nothing', async () => {
+  const noRepo = mkTmp('gg-history-ok-');
+  try {
+    for (const c of [
+      'git show HEAD~1:src/app.js',
+      'git show HEAD~1:src/app.js > /tmp/app.js.old',
+      'git show HEAD~1:src/app.js > src/app.js.orig',
+      'git show HEAD~1:src/app.js >> src/app.js',
+      'git show HEAD~1:src/app.js 2> src/app.js.err',
+      'git show HEAD:a.txt > b.txt && git show HEAD:b.txt > c.txt',
+      'git show --stat HEAD > summary.txt',
+      'git log --oneline > log.txt',
+      'git update-ref refs/heads/topic HEAD',
+      'git update-ref --stdin',
+      'git rm a.txt',
+      'git rm -r build',
+      'git rm --cached -f a.txt',
+      'git rm -n -f a.txt',
+      'git rm --dry-run -f a.txt',
+      'git rm -- -f',
+      'git reflog expire --all',
+      'git reflog expire --expire=90.days --all',
+      'git reflog show',
+      'git gc',
+      'git gc --auto',
+      'git gc --prune=2.weeks.ago',
+      'git read-tree -m -u HEAD',
+      'git read-tree --reset HEAD',
+      'git read-tree -n --reset -u HEAD',
+      'git commit -m "notes: git rm -f and git gc --prune=now are refused"',
+      // A shell comment is not part of the command.
+      'git show HEAD:src/app.js > /tmp/app.js # then: git show HEAD:x > x',
+    ]) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: noRepo }));
+    }
+  } finally {
+    rmTmp(noRepo);
+  }
+});
+
+test('ALLOW_DESTRUCTIVE_GIT=1 clears the history rules, and a rebase in progress does not', async () => {
+  const repo = mkTmp('gg-history-rebase-');
+  try {
+    for (const c of [
+      'ALLOW_DESTRUCTIVE_GIT=1 git show HEAD:a.txt > a.txt',
+      'ALLOW_DESTRUCTIVE_GIT=1 git update-ref -d refs/heads/topic',
+      'ALLOW_DESTRUCTIVE_GIT=1 git rm -f a.txt',
+      'ALLOW_DESTRUCTIVE_GIT=1 git gc --prune=now',
+    ]) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo }));
+    }
+    const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'pipe', env: gitEnv });
+    fs.mkdirSync(path.join(repo, '.git', 'rebase-merge'), { recursive: true });
+    for (const c of ['git show HEAD:a.txt > a.txt', 'git rm -f a.txt', 'git checkout -- a.txt && git gc --prune=now']) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo })), 'block', c);
+    }
+  } finally {
+    rmTmp(repo);
+  }
+});
+
 test('env-var prefix cannot smuggle a destructive command past the guard', async () => {
   assert.strictEqual(decisionOf(await runHook(HOOK, cmd('GIT_PAGER=cat git reset --hard'))), 'block');
 });
