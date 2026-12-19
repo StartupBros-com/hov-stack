@@ -236,13 +236,26 @@ def router_error(fields: dict) -> bool:
     return fields.get('hov.terminal') == 'error' or fields.get('http.response.status_code', 0) >= 400
 
 
+def failure(name: str, fields: dict) -> str | None:
+    # A fixed reason built from stored fields only, never provider text; None when the span did not fail.
+    if name in ROUTER:
+        terminal = fields.get('hov.terminal')
+        if terminal == 'client_cancelled':
+            return None  # the router ranks a cancellation above the HTTP status it had already sent
+        status = fields.get('http.response.status_code', 0)
+        if status >= 400:
+            return f'http {status}'
+        return 'terminal error' if terminal == 'error' else None
+    if name in ('hov.run', 'hov.verify'):
+        return f"exit {fields['exit']}" if fields['exit'] != 0 else None
+    return 'success=false' if fields.get('success') is False else None
+
+
 def failed_span(name: str, raw: str) -> bool:
     fields = json.loads(raw)
-    if name in ROUTER:
-        return router_error(fields) or fields.get('hov.terminal') == 'client_cancelled'
-    if name in ('hov.run', 'hov.verify'):
-        return fields['exit'] != 0
-    return fields.get('success') is False
+    # A cancelled request is not an error, but it still lists the trace among failures.
+    cancelled = name in ROUTER and fields.get('hov.terminal') == 'client_cancelled'
+    return failure(name, fields) is not None or cancelled
 
 
 def summaries(db: sqlite3.Connection, failures: bool, limit: int) -> list:
@@ -275,6 +288,9 @@ def export(view: dict) -> dict:
                  'startTimeUnixNano': str(row['start_ns']), 'endTimeUnixNano': str(row['end_ns'])}
         if row['parent']:
             s['parentSpanId'] = row['parent']
+        reason = failure(row['name'], row['fields'])
+        if reason:
+            s['status'] = {'code': 2, 'message': reason}  # STATUS_CODE_ERROR; viewers map it to an error level
         spans.append(s)
     return {'resourceSpans': [{'scopeSpans': [{'scope': {'name': 'hov.observe', 'version': '1'}, 'spans': spans}]}]}
 
