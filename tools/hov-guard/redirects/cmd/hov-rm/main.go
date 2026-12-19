@@ -12,7 +12,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -20,14 +19,13 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 
 const (
 	switchVar = "HOV_GUARD_RM"       // "off" hands every call straight to the next rm
-	namedVar  = "HOV_GUARD_REMOVE"   // folders to remove on purpose, separated like PATH
+	namedVar  = keep.Named           // folders to remove on purpose, separated like PATH
 	depthVar  = "HOV_GUARD_RM_DEPTH" // how many times this stand-in has passed one call on
 	maxDepth  = 16
 	askName   = "hov-rm" // the name under which this program only answers
@@ -52,11 +50,17 @@ func main() {
 		os.Exit(1)
 	}
 	if os.Getenv(switchVar) != "off" {
-		if v := judge(args); v.Reason != "" {
+		v := judge(args)
+		if v.Reason != "" {
 			// Printed first: nothing that goes wrong with the record may hold it back.
 			fmt.Fprint(os.Stderr, message(v, "rm: hov-guard refused this rm. Nothing was removed."))
-			record(v)
+			record(v, "")
 			os.Exit(1)
+		}
+		// A folder removed on purpose is counted too: a refusal that is overridden
+		// every time it fires protects nothing.
+		for _, cleared := range v.Cleared {
+			record(cleared, "override")
 		}
 	}
 	next(args)
@@ -115,18 +119,6 @@ func parse(args []string) (recursive bool, operands []string) {
 	return recursive, operands
 }
 
-var what = map[string]string{
-	keep.Home:       "is the home folder, or a folder that holds it",
-	keep.System:     "is the root folder, or a folder the system or another account lives in",
-	keep.Drive:      "is on a Windows drive: a folder at the top of the drive, a home folder, or a folder at the top of one",
-	keep.Account:    "is where this account keeps keys, logins or the settings and records of its tools",
-	keep.Checkout:   "is a Git checkout: the project's files, its history, and any work in it that was never pushed",
-	keep.Worktree:   "is a linked Git worktree with uncommitted work in it, or one Git could not vouch for",
-	keep.History:    "is Git history: every commit and branch of a repository, pushed or not",
-	keep.Checkouts:  "is a folder that holds Git checkouts or worktrees",
-	keep.Unsearched: "has too many folders in it to search for Git checkouts before removing it",
-}
-
 func message(v keep.Verdict, first string) string {
 	var b strings.Builder
 	line := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
@@ -142,60 +134,21 @@ func message(v keep.Verdict, first string) string {
 		line("rm: Then set %s=off on the command you ran to run it unchecked, and report the fault.", switchVar)
 		return b.String()
 	}
-	is := what[v.Reason]
-	if len(v.Holds) > 0 {
-		is += ": " + strings.Join(v.Holds, ", ") + " and maybe more"
-	}
-	if v.All {
-		line("rm: It names everything in %s, which %s.", v.Path, is)
-	} else {
-		line("rm: %s %s.", v.Path, is)
-	}
-	line("rm: If a variable was empty or a path came out wrong, print the path and name the folder you meant.")
-	switch {
-	case v.Fixed:
-		line("rm: This one has no override. If it really is meant, stop and ask the person you work for; do not reach for another rm or another tool.")
-	case v.Reason == keep.Worktree:
-		line("rm: `git worktree remove %s` removes it, and refuses while it holds uncommitted work.", v.Path)
-		fallthrough
-	default:
-		line("rm: To remove it on purpose, set %s=%s on the command you ran: it reaches an rm inside a script too. Several folders are separated by ':'.", namedVar, v.Path)
+	for _, sentence := range keep.Explain(v) {
+		line("rm: %s", sentence)
 	}
 	return b.String()
 }
 
-// record appends the refusal to a file on this machine. A refusal inside a script is
-// often printed where nobody reads it; this file is where they can be counted.
-func record(v keep.Verdict) {
-	dir := os.Getenv("XDG_STATE_HOME")
-	if !filepath.IsAbs(dir) {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return
-		}
-		dir = filepath.Join(home, ".local", "state")
-	}
-	dir = filepath.Join(dir, "hov-guard")
-	if os.MkdirAll(dir, 0o700) != nil {
-		return
-	}
-	// Opened so that neither the open nor the write can wait: a pipe or a device where
-	// the file should be gets no record.
-	f, err := os.OpenFile(filepath.Join(dir, "rm-refusals.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY|syscall.O_NONBLOCK, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
-		return
-	}
+// record notes a refusal in the file keep.Record writes. With a way through named, the
+// row is about a refusal that was cleared, and what was refused goes in "cleared".
+func record(v keep.Verdict, through string) {
 	cwd, _ := os.Getwd()
-	entry, err := json.Marshal(map[string]any{
-		"time": time.Now().UTC().Format(time.RFC3339), "reason": v.Reason, "path": v.Path, "all": v.All, "cwd": cwd,
-	})
-	if err == nil {
-		f.Write(append(entry, '\n'))
+	row := map[string]any{"via": "rm", "reason": v.Reason, "path": v.Path, "all": v.All, "cwd": cwd}
+	if through != "" {
+		row["reason"], row["cleared"] = through, v.Reason
 	}
+	keep.Record(row)
 }
 
 // next replaces this process with the next rm: the first one on PATH after this file's

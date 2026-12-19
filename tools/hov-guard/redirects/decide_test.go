@@ -1,0 +1,544 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
+)
+
+// lab is an invented machine: a home folder with a real Git checkout in it, a scratch
+// root, and two disks that exist only as answers. Nothing in it is run or removed; the
+// decide mode only answers.
+type lab struct {
+	root, home, repo string
+	where            keep.Where
+}
+
+func newLab(t *testing.T) lab {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := lab{root: root, home: root + "/home/user"}
+	l.repo = l.home + "/SITES/repo-a"
+	for _, file := range []string{
+		l.repo + "/README.md", l.repo + "/src/main.c", l.repo + "/node_modules/pkg/index.js",
+		l.home + "/notes.txt", l.home + "/.ssh/id", l.home + "/plain/a/b.txt", l.home + "/build/out.o",
+		root + "/tmp/job/x.txt", root + "/data/keep.txt",
+	} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("work\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"add", "README.md"}, {"commit", "-q", "-m", "first"}} {
+		cmd := exec.Command("git", append([]string{"-C", l.repo}, args...)...)
+		cmd.Env = append(os.Environ(), "HOME=/nonexistent", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	l.where = keep.Where{Home: l.home, Scratch: []string{root + "/tmp"}}
+	return l
+}
+
+// The two disks: one mounted, one not.
+func fakeDevice(path string) (bool, string) {
+	switch path {
+	case "/dev/fake0":
+		return true, "/"
+	case "/dev/fake1":
+		return true, ""
+	}
+	return false, ""
+}
+
+func (l lab) decider() *decider {
+	d := &decider{where: l.where, homeVar: l.home, device: fakeDevice}
+	d.removal = l.where.Removal
+	return d
+}
+
+func (l lab) fill(text string) string {
+	return strings.NewReplacer("{root}", l.root, "{home}", l.home, "{repo}", l.repo).Replace(text)
+}
+
+type decideCase struct {
+	name    string
+	cwd     string // "" is the lab's root
+	command string
+	rule    string // "" lets the command run
+	target  string // the folder a refusal is about, "" when it names none
+	fixed   string // "fixed", "override", or "" for either
+}
+
+func (l lab) check(t *testing.T, cases []decideCase) {
+	t.Helper()
+	for _, c := range cases {
+		cwd := l.root
+		if c.cwd != "" {
+			cwd = l.fill(c.cwd)
+		}
+		a := l.decider().decide(request{Command: l.fill(c.command), Cwd: cwd})
+		want := "allow"
+		if c.rule != "" {
+			want = "deny"
+		}
+		switch {
+		case a.Decision != want || a.Rule != c.rule:
+			t.Errorf("%s: %q gave %s %q, want %s %q\n%s", c.name, c.command, a.Decision, a.Rule, want, c.rule, a.Message)
+		case a.Target != l.fill(c.target):
+			t.Errorf("%s: %q is about %q, want %q", c.name, c.command, a.Target, l.fill(c.target))
+		case c.fixed == "fixed" && !a.Fixed, c.fixed == "override" && a.Fixed:
+			t.Errorf("%s: %q gave fixed=%v, want %s", c.name, c.command, a.Fixed, c.fixed)
+		case want == "deny" && !strings.HasPrefix(a.Message, "hov-guard refused this command before it ran."):
+			t.Errorf("%s: the refusal opens with %q", c.name, a.Message)
+		}
+	}
+}
+
+func TestDecideRemovalsWrittenOut(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"home by tilde", "", "rm -rf ~", keep.Home, "{home}", "fixed"},
+		{"home by variable", "", `rm -rf "$HOME"`, keep.Home, "{home}", "fixed"},
+		{"home with a slash", "", "rm -rf ${HOME}/", keep.Home, "{home}", "fixed"},
+		{"a checkout", "", "rm -rf {repo}", keep.Checkout, "{repo}", "override"},
+		{"a checkout below home", "", "rm -fr $HOME/SITES/repo-a", keep.Checkout, "{repo}", "override"},
+		{"a checkout by a relative path", "{repo}/src", "rm -r ../../repo-a", keep.Checkout, "{repo}", ""},
+		{"its history", "{repo}", "rm -rf .git", keep.History, "{repo}/.git", ""},
+		{"a folder of checkouts", "", "rm --recursive {home}/SITES", keep.Checkouts, "{home}/SITES", ""},
+		{"keys", "", "rm -rf ~/.ssh", keep.Account, "{home}/.ssh", ""},
+		{"the root", "", "rm -rf /", keep.System, "/", "fixed"},
+		{"a system folder", "", "rm -rf /usr", keep.System, "/usr", "fixed"},
+		{"a build folder", "", "rm -r -f {repo}/node_modules", "", "", ""},
+		{"a build folder from inside", "{repo}", "rm -rf node_modules", "", "", ""},
+		{"scratch", "", "rm -rf {root}/tmp/job", "", "", ""},
+		{"a plain folder", "", "rm -rf ~/plain ~/build", "", "", ""},
+		{"not recursive", "{home}", "rm notes.txt", "", "", ""},
+		{"a folder that is not there", "", "rm -rf {home}/gone", "", "", ""},
+		{"rm refuses a dot itself", "{repo}", "rm -rf .", "", "", ""},
+		// A path nobody can read here is judged when it has become a path.
+		{"a variable is left to the run", "", `rm -rf "$TARGET"`, "", "", ""},
+		{"a substitution is left to the run", "", "rm -rf $(cat list)", "", "", ""},
+		// Words that only mention a removal run nothing.
+		{"an argument that mentions rm", "", `git commit -m "rm -rf ~ fixed"`, "", "", ""},
+		{"a search for it", "", "grep -r 'rm -rf /' .", "", "", ""},
+		{"an echo", "", `echo "terraform destroy"`, "", "", ""},
+	})
+}
+
+func TestDecideEverythingInAFolder(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"star in a checkout", "{repo}", "rm -rf *", keep.Checkout, "{repo}", ""},
+		{"dot star in a checkout", "{repo}", "rm -rf ./*", keep.Checkout, "{repo}", ""},
+		{"star after cd", "", "cd {repo} && rm -rf *", keep.Checkout, "{repo}", ""},
+		{"star in a subshell", "", "(cd {repo} && rm -rf *)", keep.Checkout, "{repo}", ""},
+		{"star at home", "{home}", "rm -rf *", keep.Home, "{home}", "fixed"},
+		{"home star", "", "rm -rf ~/*", keep.Home, "{home}", "fixed"},
+		{"home variable star", "", `rm -rf "$HOME"/*`, keep.Home, "{home}", "fixed"},
+		{"star in a build folder", "", "rm -rf {repo}/node_modules/*", "", "", ""},
+		{"star after two cds", "", "cd {repo} && cd node_modules && rm -rf ./*", "", "", ""},
+		{"star in scratch", "{root}/tmp/job", "rm -rf *", "", "", ""},
+		// From a folder nobody can name, a plain rm is still checked when it runs.
+		{"star after a cd that cannot be read", "{repo}", `cd "$X" && rm -rf *`, "", "", ""},
+		{"a path written out after it", "", `cd "$X"; rm -rf {repo}`, keep.Checkout, "{repo}", ""},
+	})
+}
+
+func TestDecideRemovalsNothingElseChecks(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"sudo, written out", "", "sudo rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"sudo, home", "", "sudo rm -rf ~", keep.Home, "{home}", "fixed"},
+		{"sudo, a variable", "", `sudo rm -rf "$TARGET"`, ruleUnchecked, "", "override"},
+		{"sudo with a user", "", "sudo -u root rm -rf $DIR", ruleUnchecked, "", ""},
+		{"sudo with a user attached", "", "sudo -udeploy rm -rf $DIR", ruleUnchecked, "", ""},
+		{"sudo, scratch", "", "sudo -n rm -rf {root}/tmp/job", "", "", ""},
+		{"sudo, a build folder", "", "sudo rm -rf {repo}/node_modules", "", "", ""},
+		{"sudo, star from an unknown folder", "", `cd "$X" && sudo rm -rf *`, ruleUnchecked, "", ""},
+		{"doas", "", "doas rm -rf $DIR", ruleUnchecked, "", ""},
+		{"a full path to rm", "", `/bin/rm -rf "$X"`, ruleUnchecked, "", ""},
+		{"a full path, written out", "", "/bin/rm -rf {repo}/node_modules", "", "", ""},
+		{"command -p", "", "command -p rm -rf $X", ruleUnchecked, "", ""},
+		{"command alone still uses PATH", "", "command rm -rf $X", "", "", ""},
+		{"env -i", "", "env -i rm -rf $X", ruleUnchecked, "", ""},
+		{"env with a setting", "", "env FOO=1 rm -rf $X", "", "", ""},
+		{"env that replaces PATH", "", "env PATH=/usr/bin rm -rf $X", ruleUnchecked, "", ""},
+		{"exec -c", "", "exec -c rm -rf $X", ruleUnchecked, "", ""},
+		{"the switch, off", "", "HOV_GUARD_RM=off rm -rf $X", ruleUnchecked, "", ""},
+		{"the switch, off, written out", "", "HOV_GUARD_RM=off rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"PATH replaced for one command", "", "PATH=/usr/bin:/bin rm -rf $X", ruleUnchecked, "", ""},
+		{"PATH added to", "", `PATH="/opt/x:$PATH" rm -rf $X`, "", "", ""},
+		{"PATH replaced for the rest", "", "export PATH=/usr/bin; rm -rf $X", ruleUnchecked, "", ""},
+		{"PATH replaced with no export", "", "PATH=/usr/bin\nrm -rf $X", ruleUnchecked, "", ""},
+		{"busybox", "", "busybox rm -rf $X", ruleUnchecked, "", ""},
+		{"xargs", "", "printf x | xargs rm -rf", "", "", ""},
+		{"xargs under sudo", "", "printf x | sudo xargs rm -rf", ruleUnchecked, "", ""},
+		{"xargs with a mark under sudo", "", "printf x | sudo xargs -I{} rm -rf {}", ruleUnchecked, "", ""},
+		{"timeout and nice", "", "timeout 5 nice -n 10 sudo rm -rf $X", ruleUnchecked, "", ""},
+		{"a loop", "", `for d in a b; do sudo rm -rf "$d"; done`, ruleUnchecked, "", ""},
+		{"sudo that only lists", "", "sudo -l rm -rf $X", "", "", ""},
+	})
+}
+
+func TestDecideShellsInsideShells(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"bash -c", "", "bash -c 'rm -rf ~'", keep.Home, "{home}", "fixed"},
+		{"sh -c under sudo", "", "sudo sh -c 'rm -rf /usr/lib'", keep.System, "/usr/lib", "fixed"},
+		{"under sudo, home is another account's", "", "sudo bash -c 'rm -rf ~/x'", ruleUnchecked, "", ""},
+		{"after sudo, home is this account's again", "", "sudo bash -c 'true'; rm -rf ~", keep.Home, "{home}", "fixed"},
+		{"eval", "", `eval "rm -rf ~"`, keep.Home, "{home}", "fixed"},
+		{"a here-document", "", "bash <<'EOF'\nrm -rf ~\nEOF", keep.Home, "{home}", "fixed"},
+		{"a here-string with -s", "", "sh -s <<< 'sudo rm -rf $X'", ruleUnchecked, "", ""},
+		{"a script that sets HOME", "", "HOME=/srv/x; rm -rf ~/SITES/repo-a", "", "", ""},
+		{"a script file is not read", "", "bash ./cleanup.sh", "", "", ""},
+		{"a condition", "", "if true; then rm -rf ~; fi", keep.Home, "{home}", "fixed"},
+		{"an alternative", "", "true || rm -rf ~", keep.Home, "{home}", "fixed"},
+		{"a function", "", "f() { rm -rf ~; }; f", keep.Home, "{home}", "fixed"},
+		{"a substitution", "", "echo $(rm -rf ~)", keep.Home, "{home}", "fixed"},
+		{"in the background", "", "rm -rf ~ &", keep.Home, "{home}", "fixed"},
+		{"a pipeline", "", "yes | rm -rf {repo}", keep.Checkout, "{repo}", ""},
+	})
+}
+
+// A script in double quotes, or in a here-document with a bare end word, is filled in
+// by the outer shell before the inner one reads it.
+func TestDecideScriptsTheOuterShellFillsIn(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"escaped quotes around a checkout", "", `sudo sh -c "rm -rf \"{repo}\""`, keep.Checkout, "{repo}", "override"},
+		{"escaped quotes around scratch", "", `sudo sh -c "rm -rf \"{root}/tmp/job\""`, "", "", ""},
+		{"a variable under sudo", "", `sudo sh -c "rm -rf \"$DIR\""`, ruleUnchecked, "", ""},
+		{"a variable inside the inner single quotes", "", `sudo bash -c "rm -rf '$DIR'"`, ruleUnchecked, "", ""},
+		{"a variable and a plain rm", "", `bash -c "rm -rf \"$DIR\""`, "", "", ""},
+		{"the outer home, under sudo", "", `sudo bash -c "rm -rf $HOME/SITES/repo-a"`, keep.Checkout, "{repo}", "override"},
+		{"the outer home, a build folder", "", `sudo bash -c "rm -rf $HOME/build"`, "", "", ""},
+		{"the inner home, under sudo", "", `sudo bash -c "rm -rf \$HOME/x"`, ruleUnchecked, "", ""},
+		{"terraform beside a variable", "", `bash -c "cd infra && terraform destroy -var \"region=$REGION\""`, ruleCloud, "", "fixed"},
+		{"only words", "", `bash -c "echo \"terraform destroy is refused\""`, "", "", ""},
+		{"a commit message", "{repo}", `git commit -m "fix: handle \"rm -rf\" in $NAME"`, "", "", ""},
+		{"routine work under sudo", "", `sudo bash -c "apt-get update && apt-get install -y \"$PKG\""`, "", "", ""},
+		{"PATH kept, set before", "", `PATH=$PATH:/opt/bin bash -c "rm -rf \"$DIR\""`, "", "", ""},
+		{"PATH kept, set inside", "", `bash -c "PATH=$PATH:/opt/bin; rm -rf \"$DIR\""`, "", "", ""},
+		{"a here-document under sudo", "", "sudo bash <<EOF\nrm -rf $DIR/cache\nEOF", ruleUnchecked, "", ""},
+		{"a here-document and a plain rm", "", "bash <<EOF\nrm -rf $DIR/cache\nEOF", "", "", ""},
+		{"a here-document that names a checkout", "", "sudo bash <<EOF\nrm -rf {repo}\nEOF", keep.Checkout, "{repo}", ""},
+		{"a quoted here-document under sudo", "", "sudo bash <<'EOF'\nrm -rf \"$DIR\"\nEOF", ruleUnchecked, "", ""},
+		{"a here-string", "", `bash <<< "rm -rf $HOME/SITES/repo-a"`, keep.Checkout, "{repo}", ""},
+		{"four shells deep", "", `sh -c "sh -c \"sh -c 'sh -c \\\"rm -rf {repo}\\\"'\""`, keep.Checkout, "{repo}", ""},
+		{"xargs fills the script in, under sudo", "", `echo x | sudo xargs -I{} sh -c 'rm -rf {}'`, ruleUnchecked, "", ""},
+		{"xargs fills the script in", "", `echo x | xargs -I{} sh -c 'rm -rf {}'`, "", "", ""},
+		{"eval of a variable under sudo", "", `eval "sudo rm -rf \"$DIR\""`, ruleUnchecked, "", ""},
+		{"eval of the outer home", "", `eval "rm -rf $HOME/SITES/repo-a"`, keep.Checkout, "{repo}", ""},
+		{"eval of what a program printed", "", `eval "$(ssh-agent -s)"`, "", "", ""},
+		{"eval of a variable and a plain rm", "", `eval "rm -rf $DIR"`, "", "", ""},
+	})
+	// A script nobody can rebuild is judged by what the command around it spells.
+	for command, decision := range map[string]string{
+		`sudo bash -c $'rm -rf /x\n'`: "deny",
+		`bash -c $'echo hi\n'`:        "allow",
+	} {
+		a := l.decider().decide(request{Command: command, Cwd: l.root})
+		if a.Decision != decision || a.Rule != ruleUnread {
+			t.Errorf("%q gave %s %q, want %s %q", command, a.Decision, a.Rule, decision, ruleUnread)
+		}
+	}
+}
+
+// Git vouches for a linked worktree with nothing uncommitted in it, as it would for
+// `git worktree remove`.
+func TestDecideLinkedWorktrees(t *testing.T) {
+	l := newLab(t)
+	l.where.Clean = keep.Here().Clean
+	for _, name := range []string{"dirty", "clean"} {
+		cmd := exec.Command("git", "-C", l.repo, "worktree", "add", "-q", "-b", name, l.home+"/SITES/wt-"+name)
+		cmd.Env = append(os.Environ(), "HOME=/nonexistent", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git worktree add: %v\n%s", err, out)
+		}
+	}
+	if err := os.WriteFile(l.home+"/SITES/wt-dirty/new.txt", []byte("work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l.check(t, []decideCase{
+		{"work nobody committed", "", "rm -rf {home}/SITES/wt-dirty", keep.Worktree, "{home}/SITES/wt-dirty", "override"},
+		{"nothing uncommitted", "", "rm -rf {home}/SITES/wt-clean", "", "", ""},
+		{"nothing uncommitted, under sudo", "", "sudo rm -rf {home}/SITES/wt-clean", "", "", ""},
+	})
+}
+
+func TestDecideFind(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"everything below a checkout", "", "find {repo} -delete", keep.Checkout, "{repo}", ""},
+		{"every file below it", "", "find {repo} -type f -delete", keep.Checkout, "{repo}", ""},
+		{"from the folder it runs in", "{home}", "find . -delete", keep.Home, "{home}", "fixed"},
+		{"with no folder named", "{home}", "find -mindepth 1 -delete", keep.Home, "{home}", "fixed"},
+		{"a folder nobody can read", "", `find "$DIR" -delete`, ruleUnchecked, "", ""},
+		{"picked by name", "", "find {repo} -name '*.o' -delete", "", "", ""},
+		{"picked by age", "", "find {home} -mtime +30 -delete", "", "", ""},
+		{"picked in a group", "", `find {repo} \( -name a -o -name b \) -delete`, "", "", ""},
+		{"a build folder", "", "find {repo}/node_modules -delete", "", "", ""},
+		{"scratch", "", "find {root}/tmp/job -delete", "", "", ""},
+		{"only lists", "", "find {repo} -print", "", "", ""},
+		{"runs rm on what it finds", "", `find {repo} -name node_modules -exec rm -rf {} +`, "", "", ""},
+		{"runs rm under sudo", "", `sudo find {root} -name x -exec rm -rf {} \;`, ruleUnchecked, "", ""},
+		{"runs a plain rm under sudo", "", `sudo find {root} -name x -exec rm {} \;`, "", "", ""},
+		{"runs rm by its full path", "", `find {repo} -name x -exec /bin/rm -r {} \;`, ruleUnchecked, "", ""},
+		{"runs rm under a sudo of its own", "", `find {repo} -exec sudo rm -r {} +`, ruleUnchecked, "", ""},
+		{"runs rm with an emptied PATH", "", `find {repo} -name x -exec env -i rm -r {} \;`, ruleUnchecked, "", ""},
+		{"runs a plain rm by its full path", "", `find {repo} -name x -exec /bin/rm {} \;`, "", "", ""},
+		{"runs grep", "", `find {repo} -name x -exec grep -r rm {} +`, "", "", ""},
+		{"runs a shell under sudo", "", `sudo find {root} -exec sh -c 'rm -rf "$1"' _ {} \;`, ruleUnchecked, "", ""},
+		{"runs a shell on what it found, under sudo", "", `sudo find {root} -exec sh -c 'rm -rf {}' \;`, ruleUnchecked, "", ""},
+		{"runs a shell", "", `find {repo} -exec sh -c 'rm -rf "$1"' _ {} \;`, "", "", ""},
+		{"runs a shell that zips", "", `find {repo} -name '*.log' -exec sh -c 'gzip "$1"' _ {} \;`, "", "", ""},
+		{"runs a shell that names a checkout", "", `find {root}/tmp -name x -exec sh -c 'rm -rf {repo}' \;`, keep.Checkout, "{repo}", ""},
+		{"only a depth", "", "find {repo} -maxdepth 1 -delete", keep.Checkout, "{repo}", ""},
+	})
+}
+
+func TestDecideDisks(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"dd onto a disk in use", "", "dd if=/dev/zero of=/dev/fake0", ruleDisk, "/dev/fake0", "fixed"},
+		{"dd onto a spare disk", "", "dd if=/dev/zero of=/dev/fake1 bs=1M", ruleDisk, "/dev/fake1", "override"},
+		{"dd onto a spare disk on purpose", "", "HOV_GUARD_REMOVE=/dev/fake1 dd if=/dev/zero of=/dev/fake1", "", "", ""},
+		{"dd onto a disk in use on purpose", "", "HOV_GUARD_REMOVE=/dev/fake0 dd if=/dev/zero of=/dev/fake0", ruleDisk, "/dev/fake0", "fixed"},
+		{"dd into an image file", "", "dd if=/dev/zero of={root}/tmp/disk.img bs=1M count=8", "", "", ""},
+		{"dd from a disk", "", "dd if=/dev/fake0 of={root}/tmp/copy.img", "", "", ""},
+		{"dd onto a variable", "", "dd if=/dev/zero of=$DEV", "", "", ""},
+		{"mkfs on a disk", "", "mkfs.ext4 /dev/fake1", ruleDisk, "/dev/fake1", "override"},
+		{"mkfs under sudo", "", "sudo mkfs -t ext4 /dev/fake0", ruleDisk, "/dev/fake0", "fixed"},
+		{"mkfs on an image file", "", "mkfs.ext4 {root}/tmp/disk.img", "", "", ""},
+		{"wipefs that only lists", "", "wipefs /dev/fake1", "", "", ""},
+		{"wipefs that erases", "", "wipefs -a /dev/fake1", ruleDisk, "/dev/fake1", ""},
+		{"blkdiscard", "", "blkdiscard /dev/fake1", ruleDisk, "/dev/fake1", ""},
+		{"a WSL distribution", "", "wsl --unregister Ubuntu", ruleWSL, "", "fixed"},
+		{"a WSL distribution, by the Windows name", "", "wsl.exe --unregister Ubuntu", ruleWSL, "", "fixed"},
+		{"a WSL list", "", "wsl --list --verbose", "", "", ""},
+	})
+}
+
+func TestDecideInfrastructure(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"terraform destroy", "", "terraform destroy", ruleCloud, "", "fixed"},
+		{"with a folder and a yes", "", "terraform -chdir=infra destroy -auto-approve", ruleCloud, "", "fixed"},
+		{"apply -destroy", "", "terraform apply -destroy", ruleCloud, "", "fixed"},
+		{"tofu", "", "tofu destroy", ruleCloud, "", "fixed"},
+		{"after a cd", "", "cd infra && terraform destroy -target=hcloud_server.web", ruleCloud, "", "fixed"},
+		{"a plan of a destroy", "", "terraform plan -destroy -out=plan.out", "", "", ""},
+		{"applying a saved plan", "", "terraform apply plan.out", "", "", ""},
+		{"an ordinary apply", "", "terraform apply -auto-approve", "", "", ""},
+		{"its help", "", "terraform destroy -help", "", "", ""},
+		{"a server delete", "", "hcloud server delete web1", ruleCloud, "", "fixed"},
+		{"a rebuild in a named context", "", "hcloud --context prod server rebuild web1 --image debian-12", ruleCloud, "", "fixed"},
+		{"a volume delete", "", "hcloud volume delete data1", ruleCloud, "", "fixed"},
+		{"a snapshot delete", "", "hcloud image delete 12345", ruleCloud, "", "fixed"},
+		{"protection off", "", "hcloud server disable-protection web1 delete rebuild", ruleCloud, "", "fixed"},
+		{"a server list", "", "hcloud server list -o json", "", "", ""},
+		{"protection on", "", "hcloud server enable-protection web1 delete", "", "", ""},
+		{"a repository", "", "gh repo delete example/site --yes", ruleRepo, "", "fixed"},
+		{"a repository view", "", "gh repo view example/site", "", "", ""},
+		{"help for a repository delete", "", "gh repo delete --help", "", "", ""},
+		{"help for a server delete", "", "hcloud server delete -h", "", "", ""},
+		{"a destroy in a named folder, tofu", "", "tofu -chdir=infra apply -destroy -auto-approve", ruleCloud, "", "fixed"},
+		{"a pull request list", "", "gh pr list", "", "", ""},
+	})
+}
+
+func TestDecideOnPurpose(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"named on the command", "", "HOV_GUARD_REMOVE={repo} rm -rf {repo}", "", "", ""},
+		{"named for the rest of the script", "", "export HOV_GUARD_REMOVE={repo}; sudo rm -rf {repo}", "", "", ""},
+		{"named through env", "", "env HOV_GUARD_REMOVE={repo} rm -rf {repo}", "", "", ""},
+		{"another folder named", "", "HOV_GUARD_REMOVE={home}/plain rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"home has no override", "", "HOV_GUARD_REMOVE={home} rm -rf ~", keep.Home, "{home}", "fixed"},
+	})
+	d := l.decider()
+	if a := d.decide(request{Command: l.fill("HOV_GUARD_REMOVE={repo} rm -rf {repo}"), Cwd: l.root}); a.Decision != "allow" {
+		t.Fatalf("the override did not clear the refusal: %+v", a)
+	}
+	if len(d.cleared) != 1 || d.cleared[0].Reason != keep.Checkout || d.cleared[0].Path != l.repo {
+		t.Errorf("the override is noted as %+v, want one checkout at %s", d.cleared, l.repo)
+	}
+}
+
+func TestDecideSaysWhatToDo(t *testing.T) {
+	l := newLab(t)
+	for _, c := range []struct {
+		command string
+		has     []string
+		hasNo   []string
+	}{
+		{"rm -rf {repo}", []string{"{repo} is a Git checkout", "set HOV_GUARD_REMOVE={repo} on the command you ran"}, []string{"no override"}},
+		{"rm -rf ~", []string{"{home} is the home folder", "no override", "stop and ask"}, []string{"HOV_GUARD_REMOVE"}},
+		{`sudo rm -rf "$X"`, []string{"it runs under sudo", "not written out in full", "call plain `rm`"}, nil},
+		{"find {repo} -delete", []string{"has no test that picks files", "{repo} is a Git checkout"}, nil},
+		{"dd if=/dev/zero of=/dev/fake1", []string{"Nothing was written.", "/dev/fake1 is a disk or a partition", "set HOV_GUARD_REMOVE=/dev/fake1"}, nil},
+		{"dd if=/dev/zero of=/dev/fake0", []string{"It is mounted at /", "no override"}, []string{"HOV_GUARD_REMOVE"}},
+		{"terraform destroy", []string{"`terraform destroy` deletes every resource", "no override", "a terminal of their own"}, nil},
+	} {
+		a := l.decider().decide(request{Command: l.fill(c.command), Cwd: l.root})
+		for _, want := range c.has {
+			if !strings.Contains(a.Message, l.fill(want)) {
+				t.Errorf("%q: the refusal is missing %q:\n%s", c.command, l.fill(want), a.Message)
+			}
+		}
+		for _, not := range c.hasNo {
+			if strings.Contains(a.Message, not) {
+				t.Errorf("%q: the refusal should not say %q:\n%s", c.command, not, a.Message)
+			}
+		}
+	}
+}
+
+// A command the parser cannot read is refused only when it holds a spelling nothing
+// else covers.
+func TestDecideUnreadCommands(t *testing.T) {
+	l := newLab(t)
+	for _, c := range []struct {
+		command  string
+		decision string
+	}{
+		{`sudo rm -rf "`, "deny"},
+		{`find . -delete "`, "deny"},
+		{`/bin/rm -rf x "`, "deny"},
+		{`terraform destroy "`, "deny"},
+		{`rm -rf build "`, "allow"},
+		{`echo "half a quote`, "allow"},
+		{`bash -c 'echo "'; rm -rf {repo}/node_modules`, "allow"},
+		// Under sudo the stand-in sees nothing the script does.
+		{`sudo bash -c 'echo "'`, "deny"},
+		{"sudo bash -c $'apt-get update\\n'", "deny"},
+		// A script nobody can rebuild is judged by its own text, not its neighbours'.
+		{"bash -c $'rm -rf build\\n'; gh pr list", "allow"},
+		{"bash -c $'sudo rm -rf build\\n'", "deny"},
+		{"eval $'echo hi\\n'; find . -name x", "allow"},
+	} {
+		a := l.decider().decide(request{Command: l.fill(c.command), Cwd: l.root})
+		if a.Decision != c.decision || a.Rule != ruleUnread {
+			t.Errorf("%q gave %s %q, want %s %q", c.command, a.Decision, a.Rule, c.decision, ruleUnread)
+		}
+	}
+	// A refusal found in the part that was read still stands.
+	a := l.decider().decide(request{Command: l.fill(`bash -c 'echo "'; rm -rf {repo}`), Cwd: l.root})
+	if a.Decision != "deny" || a.Rule != keep.Checkout {
+		t.Errorf("a checkout beside an unread script gave %s %q", a.Decision, a.Rule)
+	}
+}
+
+// A check that runs out of time, or fails, lets a removal through only when the
+// stand-in will check it again when it runs.
+func TestDecideUnfinishedChecks(t *testing.T) {
+	l := newLab(t)
+	defer func(was time.Duration) { patience = was }(patience)
+	patience = 50 * time.Millisecond
+	release := make(chan struct{})
+	defer close(release)
+	slow := func(string, []string, string) keep.Verdict { <-release; return keep.Verdict{} }
+	broken := func(string, []string, string) keep.Verdict { panic("a fault in the check") }
+	for _, c := range []struct {
+		name     string
+		removal  func(string, []string, string) keep.Verdict
+		command  string
+		decision string
+		rule     string
+	}{
+		{"slow, plain rm", slow, "rm -rf {repo}", "allow", ruleSlow},
+		{"slow, sudo rm", slow, "sudo rm -rf {repo}", "deny", ruleSlow},
+		{"slow, find", slow, "find {repo} -delete", "deny", ruleSlow},
+		{"slow, plain rm beside a sudo rm", slow, "rm -rf {repo}; sudo rm -rf {repo}/src", "deny", ruleSlow},
+		{"broken, plain rm", broken, "rm -rf {repo}", "allow", ruleFault},
+		{"broken, sudo rm", broken, "sudo rm -rf {repo}", "deny", ruleFault},
+		{"slow, but already refused", slow, "terraform destroy; rm -rf {repo}", "deny", ruleCloud},
+	} {
+		d := l.decider()
+		d.removal = c.removal
+		a := d.decide(request{Command: l.fill(c.command), Cwd: l.root})
+		if a.Decision != c.decision || a.Rule != c.rule {
+			t.Errorf("%s: gave %s %q, want %s %q", c.name, a.Decision, a.Rule, c.decision, c.rule)
+		}
+		if a.Decision == "deny" && c.rule != ruleCloud && !strings.Contains(a.Message, "could not finish checking") {
+			t.Errorf("%s: the refusal does not say the check did not finish:\n%s", c.name, a.Message)
+		}
+	}
+	// The unchecked removals are judged first, so a slow search for a plain rm cannot
+	// hide a refusal about one of them.
+	d := l.decider()
+	d.removal = func(cwd string, operands []string, onPurpose string) keep.Verdict {
+		if len(operands) == 1 && operands[0] == l.repo+"/src" {
+			<-release
+			return keep.Verdict{}
+		}
+		return l.where.Removal(cwd, operands, onPurpose)
+	}
+	a := d.decide(request{Command: l.fill("rm -rf {repo}/src; sudo rm -rf {repo}"), Cwd: l.root})
+	if a.Decision != "deny" || a.Rule != keep.Checkout {
+		t.Errorf("a sudo rm after a slow plain rm gave %s %q, want deny %q", a.Decision, a.Rule, keep.Checkout)
+	}
+}
+
+func TestDecideLeavesLongCommandsAlone(t *testing.T) {
+	l := newLab(t)
+	a := l.decider().decide(request{Command: "rm -rf ~ #" + strings.Repeat("x", maxCommand), Cwd: l.root})
+	if a.Decision != "allow" || a.Rule != ruleUnread {
+		t.Errorf("a command past the size limit gave %s %q", a.Decision, a.Rule)
+	}
+}
+
+// The stream answers one request a line and writes a refusal down. It runs on the
+// real machine, so it is given only commands no folder check is asked about.
+func TestDecisionsStream(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	in := strings.NewReader(`{"command":"terraform destroy","cwd":"/nonexistent"}` + "\n" + `{"command":"ls -la","cwd":"/nonexistent"}` + "\n")
+	var out bytes.Buffer
+	if err := decisions(in, &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d answers, want 2:\n%s", len(lines), out.String())
+	}
+	var first, second answer
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatal(err)
+	}
+	if first.Decision != "deny" || first.Rule != ruleCloud || !first.Fixed || second != (answer{Decision: "allow"}) {
+		t.Errorf("got %+v and %+v", first, second)
+	}
+	record, err := os.ReadFile(filepath.Join(state, "hov-guard", "rm-refusals.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows := strings.Split(strings.TrimSpace(string(record)), "\n"); len(rows) != 1 ||
+		!strings.Contains(rows[0], `"via":"hook"`) || !strings.Contains(rows[0], `"reason":"infrastructure"`) {
+		t.Errorf("the record holds:\n%s", record)
+	}
+	if err := decisions(strings.NewReader("not json\n"), &out); err == nil {
+		t.Error("a line that is not JSON was accepted")
+	}
+}

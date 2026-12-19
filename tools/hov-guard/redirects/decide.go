@@ -1,0 +1,1415 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
+)
+
+// The --decide mode answers a guard that runs before a command does: would this
+// command, as written, destroy something this machine cannot get back? It runs nothing
+// and removes nothing. It reads the command with a shell parser, places the folders
+// that are written out in it, and asks the keep package about them as they are on disk
+// now, which is the question the rm stand-in asks when a removal runs.
+//
+// The stand-in sees every rm that is found through PATH, whatever script calls it, so
+// this mode leaves to it what it cannot read: a path held in a variable is judged when
+// it has become a path. What the stand-in never sees is refused here when in doubt: an
+// rm run in a way that goes around PATH, and a find that deletes all it finds. So are
+// a few commands no folder check covers: writing over a disk, and destroying cloud
+// servers or a repository.
+
+// request is one command a guard is about to let run, and the folder it would run in.
+type request struct {
+	Command string `json:"command"`
+	Cwd     string `json:"cwd"`
+}
+
+// answer is what the guard is told. Only a refusal carries more than Decision, except
+// that Rule on an allow says the check did not finish and why.
+type answer struct {
+	Decision string `json:"decision"` // "allow" or "deny"
+	Rule     string `json:"rule,omitempty"`
+	Target   string `json:"target,omitempty"`
+	Fixed    bool   `json:"fixed,omitempty"` // true when no override clears it
+	Message  string `json:"message,omitempty"`
+}
+
+// Rules a command is refused under, besides the reasons of the keep package.
+const (
+	ruleUnchecked = "unchecked"      // a removal nothing checks, of a folder that is not written out
+	ruleDisk      = "disk"           // writing over a disk or a partition of this machine
+	ruleWSL       = "distribution"   // deleting a whole WSL distribution
+	ruleCloud     = "infrastructure" // destroying cloud servers and their disks
+	ruleRepo      = "repository"     // deleting a repository on GitHub
+	ruleSlow      = "slow"           // the check ran out of time
+	ruleFault     = "fault"          // the check itself failed
+	ruleUnread    = "unread"         // the parser could not read the command
+)
+
+const (
+	refused   = "hov-guard refused this command before it ran. Nothing was removed."
+	unwritten = "hov-guard refused this command before it ran. Nothing was written."
+	askFirst  = "This one has no override. If it really is meant, stop and ask the person you work for: they can run it in a terminal of their own."
+)
+
+// How long one command may take to judge. A search below a very large folder can take
+// longer; what happens then depends on whether anything else will check the removal.
+var patience = 3 * time.Second
+
+// Shells inside shells are read this deep.
+const maxDepth = 6
+
+// Above this size a command is not read: no command an agent types is this long, and
+// the parser's time grows with it.
+const maxCommand = 1 << 20
+
+type decider struct {
+	where   keep.Where
+	homeVar string // what ~ and $HOME stand for in the command's shell, "" when unknown
+	device  func(path string) (block bool, mount string)
+	removal func(cwd string, operands []string, onPurpose string) keep.Verdict
+
+	purpose  []string       // HOV_GUARD_REMOVE values written in the command
+	homeless bool           // the script sets HOME itself, so ~ and $HOME are not known
+	unread   string         // the scripts nobody could read, "" when all were read
+	unseen   bool           // one of them runs where the stand-in is not on PATH
+	jobs     []job          // judgements that search the disk, put off until the command is read
+	cleared  []keep.Verdict // refusals an override in the command let through
+	refusal  atomic.Pointer[answer]
+	// open is true until everything the stand-in will not check again has been judged.
+	open atomic.Bool
+}
+
+// job is one judgement that may take a while: a search below the folders a removal
+// names.
+type job struct {
+	unchecked bool // nothing checks this removal when it runs
+	run       func()
+}
+
+func newDecider() *decider {
+	d := &decider{where: keep.Here(), device: blockDevice}
+	d.removal = d.where.Removal
+	if home := os.Getenv("HOME"); filepath.IsAbs(home) {
+		d.homeVar = filepath.Clean(home)
+	}
+	return d
+}
+
+// shell is what a script's shell knows when it reaches a command.
+type shell struct {
+	cwd   string // the folder relative paths start from, "" once nobody can say
+	moved int    // how many times the script has changed folder
+	skip  string // why an rm found from here is not the stand-in, "" when it is
+	depth int
+	src   string // the script being read
+}
+
+// Spellings that only this check covers. A command the parser cannot read is refused
+// when it holds one of them, since the stand-in will not see what it does.
+var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|wsl|dd|gh)\b|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
+
+// decide judges one command. A refusal found before the time ran out stands. Past
+// that, doubt allows a command whose removals the stand-in checks when they run, and
+// refuses one that nothing else checks.
+func (d *decider) decide(req request) answer {
+	if len(req.Command) > maxCommand {
+		return answer{Decision: "allow", Rule: ruleUnread}
+	}
+	d.open.Store(true)
+	done := make(chan struct{})
+	var fault atomic.Bool
+	go func() {
+		defer close(done)
+		defer func() {
+			if recover() != nil {
+				fault.Store(true)
+			}
+		}()
+		sh := &shell{}
+		if filepath.IsAbs(req.Cwd) {
+			sh.cwd = filepath.Clean(req.Cwd)
+		}
+		d.script(req.Command, sh)
+		if d.unread != "" && (d.unseen || uncovered.MatchString(d.unread)) {
+			d.refuse(answer{Rule: ruleUnread}, refused,
+				"hov-guard could not read part of this command as shell, and that part holds a spelling the check at run time does not cover, such as sudo, find, a full path to rm or a tool that destroys a disk or a server.",
+				"Run that step as a command of its own, written plainly.")
+		}
+		// The judgements nothing repeats go first, so running out of time on the
+		// others can allow the command.
+		slices.SortStableFunc(d.jobs, func(a, b job) int {
+			switch {
+			case a.unchecked == b.unchecked:
+				return 0
+			case a.unchecked:
+				return -1
+			}
+			return 1
+		})
+		for _, j := range d.jobs {
+			if d.settled() {
+				break
+			}
+			if !j.unchecked {
+				d.open.Store(false)
+			}
+			j.run()
+		}
+		d.open.Store(false)
+	}()
+	late := false
+	select {
+	case <-done:
+	case <-time.After(patience):
+		late = true
+	}
+	if r := d.refusal.Load(); r != nil {
+		return *r
+	}
+	rule, how := "", ""
+	switch {
+	case late:
+		rule, how = ruleSlow, "in time"
+	case fault.Load():
+		rule, how = ruleFault, "because of a fault in hov-guard, not in the command; report it"
+	case d.unread != "":
+		// Nothing in the part that could not be read needs this check: a plain rm in
+		// it is checked when it runs.
+		return answer{Decision: "allow", Rule: ruleUnread}
+	default:
+		return answer{Decision: "allow"}
+	}
+	if !d.open.Load() {
+		return answer{Decision: "allow", Rule: rule}
+	}
+	return answer{Decision: "deny", Rule: rule, Message: strings.Join([]string{refused,
+		"hov-guard could not finish checking this command " + how + ", so it cannot say that everything the command removes is checked when it runs.",
+		"Run the removal as a plain `rm -r` command of its own, which is checked when it runs, or ask the person you work for."}, "\n")}
+}
+
+func (d *decider) refuse(a answer, lines ...string) {
+	a.Decision = "deny"
+	a.Message = strings.Join(lines, "\n")
+	if cur := d.refusal.Load(); cur == nil || (a.Fixed && !cur.Fixed) {
+		d.refusal.Store(&a)
+	}
+}
+
+// settled reports a refusal nothing later in the command can outrank.
+func (d *decider) settled() bool {
+	r := d.refusal.Load()
+	return r != nil && r.Fixed
+}
+
+// lose keeps a script nobody could read for decide to look at as text. One that runs
+// where the stand-in is not on PATH is refused whatever it says.
+func (d *decider) lose(text, skip string) {
+	d.unread += text + "\n"
+	if skip != "" {
+		d.unseen = true
+	}
+}
+
+// written gives the text a word was written as in the script being read.
+func written(sh *shell, w *syntax.Word) string {
+	from, to := int(w.Pos().Offset()), int(w.End().Offset())
+	if !w.Pos().IsValid() || from > to || to > len(sh.src) {
+		return sh.src
+	}
+	return sh.src[from:to]
+}
+
+// script reads one shell script: the command itself, or one handed to a shell inside
+// it. A script the parser cannot read is kept for decide to look at as text.
+func (d *decider) script(text string, sh *shell) {
+	if sh.depth > maxDepth || strings.IndexByte(text, 0) >= 0 {
+		return
+	}
+	outer := sh.src
+	sh.src = text
+	defer func() { sh.src = outer }()
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(text), "")
+	if err != nil {
+		d.lose(text, sh.skip)
+		return
+	}
+	// What the whole script says about HOME and about folders to remove on purpose is
+	// read first, because both change how a word earlier in it is judged.
+	var named []*syntax.Word
+	syntax.Walk(file, func(node syntax.Node) bool {
+		switch x := node.(type) {
+		case *syntax.Assign:
+			if x.Name == nil {
+				break
+			}
+			switch x.Name.Value {
+			case "HOME":
+				d.homeless = true
+			case keep.Named:
+				if x.Value != nil {
+					named = append(named, x.Value)
+				}
+			}
+		case *syntax.Word:
+			name, value, ok := assignment(x)
+			switch {
+			case !ok:
+			case name == "HOME":
+				d.homeless = true
+			case name == keep.Named:
+				named = append(named, value)
+			}
+		}
+		return true
+	})
+	for _, w := range named {
+		if list, ok := d.path(w.Parts); ok {
+			d.purpose = append(d.purpose, list)
+		}
+	}
+	d.stmts(file.Stmts, sh)
+}
+
+func (d *decider) stmts(list []*syntax.Stmt, sh *shell) {
+	for _, st := range list {
+		d.stmt(st, sh)
+	}
+}
+
+// inside runs part of a script that has a shell of its own: what it changes ends with
+// it.
+func (d *decider) inside(sh *shell, run func(*shell)) {
+	in := *sh
+	run(&in)
+}
+
+// branch runs part of a script that may or may not run. If it changes folder, nobody
+// can say afterwards where the script is.
+func (d *decider) branch(sh *shell, run func(*shell)) {
+	in := *sh
+	run(&in)
+	if in.moved != sh.moved {
+		sh.cwd, sh.moved = "", in.moved
+	}
+	if sh.skip == "" {
+		sh.skip = in.skip
+	}
+}
+
+func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
+	if st == nil || d.settled() {
+		return
+	}
+	if st.Background || st.Coprocess {
+		copied := *st
+		copied.Background, copied.Coprocess = false, false
+		d.inside(sh, func(in *shell) { d.stmt(&copied, in) })
+		return
+	}
+	// Commands inside this statement's own words run too: $(...), `...`, <(...).
+	syntax.Walk(st, func(node syntax.Node) bool {
+		switch x := node.(type) {
+		case *syntax.Stmt:
+			return x == st
+		case *syntax.CmdSubst:
+			d.inside(sh, func(in *shell) { d.stmts(x.Stmts, in) })
+			return false
+		case *syntax.ProcSubst:
+			d.inside(sh, func(in *shell) { d.stmts(x.Stmts, in) })
+			return false
+		}
+		return true
+	})
+	switch c := st.Cmd.(type) {
+	case *syntax.CallExpr:
+		d.call(st, c, sh)
+	case *syntax.DeclClause:
+		for _, a := range c.Args {
+			if why := unhooked(a); why != "" && sh.skip == "" {
+				sh.skip = why
+			}
+		}
+	case *syntax.BinaryCmd:
+		switch c.Op {
+		case syntax.Pipe, syntax.PipeAll:
+			d.inside(sh, func(in *shell) { d.stmt(c.X, in) })
+			d.inside(sh, func(in *shell) { d.stmt(c.Y, in) })
+		case syntax.AndStmt:
+			d.stmt(c.X, sh)
+			d.stmt(c.Y, sh)
+		default:
+			d.stmt(c.X, sh)
+			d.branch(sh, func(in *shell) { d.stmt(c.Y, in) })
+		}
+	case *syntax.Subshell:
+		d.inside(sh, func(in *shell) { d.stmts(c.Stmts, in) })
+	case *syntax.Block:
+		d.stmts(c.Stmts, sh)
+	case *syntax.IfClause:
+		for clause := c; clause != nil; clause = clause.Else {
+			d.branch(sh, func(in *shell) { d.stmts(clause.Cond, in) })
+			d.branch(sh, func(in *shell) { d.stmts(clause.Then, in) })
+		}
+	case *syntax.WhileClause:
+		d.branch(sh, func(in *shell) { d.stmts(c.Cond, in) })
+		d.branch(sh, func(in *shell) { d.stmts(c.Do, in) })
+	case *syntax.ForClause:
+		d.branch(sh, func(in *shell) { d.stmts(c.Do, in) })
+	case *syntax.CaseClause:
+		for _, item := range c.Items {
+			d.branch(sh, func(in *shell) { d.stmts(item.Stmts, in) })
+		}
+	case *syntax.FuncDecl:
+		// The body runs wherever the function is called, from a folder nobody knows here.
+		d.branch(sh, func(in *shell) {
+			in.cwd = ""
+			d.stmt(c.Body, in)
+		})
+	case *syntax.TimeClause:
+		d.stmt(c.Stmt, sh)
+	case *syntax.CoprocClause:
+		d.inside(sh, func(in *shell) { d.stmt(c.Stmt, in) })
+	}
+}
+
+// A word as far as it can be read without running anything.
+type word struct {
+	text  string
+	known bool
+	all   bool // the word was <text>/*: everything in the folder, not the folder itself
+}
+
+func (d *decider) read(w *syntax.Word) word {
+	got := d.reads(w)
+	if strings.ContainsRune(got.text, elsewhere) {
+		return word{}
+	}
+	return got
+}
+
+func (d *decider) reads(w *syntax.Word) word {
+	parts := w.Parts
+	if len(parts) == 0 {
+		return word{known: true}
+	}
+	if s, ok := literal(parts, false); ok {
+		return word{text: s, known: true}
+	}
+	// What find and xargs take as punctuation: \( \) \; \! and {}, which no shell
+	// expands.
+	if lit, ok := parts[0].(*syntax.Lit); ok && len(parts) == 1 {
+		switch lit.Value {
+		case `\(`, `\)`, `\;`, `\!`, `\,`, `\+`:
+			return word{text: lit.Value[1:], known: true}
+		}
+		if strings.Contains(lit.Value, "{}") {
+			held := *lit
+			held.Value = strings.ReplaceAll(lit.Value, "{}", "\x00")
+			if s, ok := literal([]syntax.WordPart{&held}, false); ok {
+				return word{text: strings.ReplaceAll(s, "\x00", "{}"), known: true}
+			}
+		}
+	}
+	all := false
+	if last, ok := parts[len(parts)-1].(*syntax.Lit); ok {
+		switch {
+		case len(parts) == 1 && last.Value == "*":
+			return word{text: ".", known: true, all: true}
+		case strings.HasSuffix(last.Value, "/*"):
+			cut := *last
+			cut.Value = strings.TrimSuffix(last.Value, "/*")
+			parts = append(slices.Clone(parts[:len(parts)-1]), &cut)
+			all = true
+		}
+	}
+	text, ok := d.path(parts)
+	if ok && all && text == "" {
+		text = "/"
+	}
+	return word{text: text, known: ok, all: all}
+}
+
+// path reads a word that is written out, or that starts at the home folder: ~, ~/x,
+// $HOME/x, ${HOME}/x, "$HOME/x" or "$HOME"/x. Any other expansion leaves it unknown,
+// and so does a home folder the command sets itself.
+func (d *decider) path(parts []syntax.WordPart) (string, bool) {
+	if s, ok := literal(parts, false); ok {
+		return s, true
+	}
+	if d.homeVar == "" || d.homeless || len(parts) == 0 {
+		return "", false
+	}
+	if lit, ok := parts[0].(*syntax.Lit); ok && (lit.Value == "~" || strings.HasPrefix(lit.Value, "~/")) {
+		rest := append([]syntax.WordPart{&syntax.Lit{Value: lit.Value[1:]}}, parts[1:]...)
+		s, ok := literal(rest, false)
+		return d.homeVar + s, ok
+	}
+	if rest, ok := leadingParamSuffix(parts, "HOME"); ok && (rest == "" || strings.HasPrefix(rest, "/")) {
+		return d.homeVar + rest, true
+	}
+	return "", false
+}
+
+var assigns = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
+
+// assignment reads a word of the form NAME=value, as env and sudo take before the
+// program they run. The value is the rest of the word, read or not.
+func assignment(w *syntax.Word) (name string, value *syntax.Word, ok bool) {
+	if len(w.Parts) == 0 {
+		return "", nil, false
+	}
+	lit, isLit := w.Parts[0].(*syntax.Lit)
+	if !isLit || !assigns.MatchString(lit.Value) {
+		return "", nil, false
+	}
+	name, rest, _ := strings.Cut(lit.Value, "=")
+	parts := slices.Clone(w.Parts[1:])
+	if rest != "" {
+		parts = append([]syntax.WordPart{&syntax.Lit{Value: rest}}, parts...)
+	}
+	return name, &syntax.Word{Parts: parts}, true
+}
+
+const (
+	whyPath = "PATH is replaced before it runs"
+	whyOff  = "HOV_GUARD_RM=off switches the check off for it"
+)
+
+// unhooked says why an assignment takes the stand-in out of the way of the commands
+// it reaches: a PATH that does not carry the old one along, or the stand-in's switch.
+func unhooked(a *syntax.Assign) string {
+	if a.Name == nil {
+		return ""
+	}
+	return unhooks(a.Name.Value, a.Value)
+}
+
+func unhooks(name string, value *syntax.Word) string {
+	switch name {
+	case "PATH":
+		keeps := false
+		if value != nil {
+			syntax.Walk(value, func(node syntax.Node) bool {
+				if p, ok := node.(*syntax.ParamExp); ok && p.Param != nil && p.Param.Value == "PATH" {
+					keeps = true
+				}
+				return true
+			})
+		}
+		if !keeps {
+			return whyPath
+		}
+	case "HOV_GUARD_RM":
+		if value != nil {
+			if s, ok := literal(value.Parts, false); ok && s == "off" {
+				return whyOff
+			}
+		}
+	}
+	return ""
+}
+
+// wrapper is a program that only runs another program.
+type wrapper struct {
+	short string   // one-letter options whose value is the next word
+	long  []string // long options whose value is the next word
+	lead  int      // words before the program that are not options
+	skip  string   // why an rm it runs is not the stand-in
+	sets  bool     // takes NAME=value words before the program
+	same  bool     // runs the program in this shell, as a builtin would
+	other bool     // runs the program as another user, whose home is not this one
+}
+
+var wrappers = map[string]wrapper{
+	"sudo": {short: "ugCDRThprtU", sets: true, other: true, skip: "it runs under sudo, which finds rm on a PATH of its own",
+		long: []string{"--user", "--group", "--close-from", "--chdir", "--chroot", "--command-timeout", "--host", "--prompt", "--other-user", "--role", "--type"}},
+	"doas":    {short: "uC", other: true, skip: "it runs under doas, which finds rm on a PATH of its own"},
+	"env":     {short: "uC", long: []string{"--unset", "--chdir"}, sets: true},
+	"command": {same: true},
+	"builtin": {same: true},
+	"exec":    {short: "a"},
+	"nohup":   {},
+	"nice":    {short: "n", long: []string{"--adjustment"}},
+	"ionice":  {short: "cn", long: []string{"--class", "--classdata"}},
+	"timeout": {short: "sk", long: []string{"--signal", "--kill-after"}, lead: 1},
+	"stdbuf":  {short: "ioe", long: []string{"--input", "--output", "--error"}},
+	"setsid":  {},
+	"time":    {short: "fo", long: []string{"--format", "--output"}},
+	"xargs": {short: "IELnPsda",
+		long: []string{"--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter", "--arg-file", "--eof", "--process-slot-var"}},
+	"busybox": {skip: "busybox runs an rm of its own"},
+	"toybox":  {skip: "toybox runs an rm of its own"},
+}
+
+// running is the program a command ends up running, past the wrappers.
+type running struct {
+	name   string
+	args   []word
+	raw    []*syntax.Word // the words args was read from, one for one
+	cwd    string         // "" when unknown
+	skip   string
+	piped  bool // more arguments arrive on standard input
+	inside bool // runs in a process of its own, so it cannot move this shell
+	other  bool // runs as another user
+}
+
+// unwrap reads past the wrappers. It reports false when a word it must understand is
+// not written out, or when the wrapper runs no program.
+func unwrap(words []word, raw []*syntax.Word, run *running) bool {
+	for hops := 0; hops < 16; hops++ {
+		if len(words) == 0 || !words[0].known || words[0].all {
+			return false
+		}
+		name := words[0].text
+		base := filepath.Base(name)
+		w, wraps := wrappers[base]
+		if !wraps {
+			if base == "rm" && strings.Contains(name, "/") && run.skip == "" {
+				run.skip = "it names rm by a full path, which goes around the one on PATH"
+			}
+			run.name, run.args, run.raw = base, words[1:], raw[1:]
+			return true
+		}
+		note := func(why string) {
+			if run.skip == "" {
+				run.skip = why
+			}
+		}
+		note(w.skip)
+		if !w.same {
+			run.inside = true
+		}
+		if w.other {
+			run.other = true
+		}
+		i := 1
+		for ; i < len(words); i++ {
+			a := words[i]
+			if !a.known {
+				return false
+			}
+			if a.text == "--" {
+				i++
+				break
+			}
+			if len(a.text) < 2 || a.text[0] != '-' {
+				break
+			}
+			flag, _, attached := strings.Cut(a.text, "=")
+			long := strings.HasPrefix(a.text, "--")
+			// The letters of a short cluster end at the first one that takes a value:
+			// what follows it in the word is that value, or the next word is.
+			letters, takes := "", false
+			if long {
+				takes = !attached && slices.Contains(w.long, flag)
+			} else {
+				letters = a.text[1:]
+				if k := strings.IndexAny(letters, w.short); k >= 0 {
+					takes = k == len(letters)-1
+					letters = letters[:k+1]
+				}
+			}
+			has := func(set string) bool { return strings.ContainsAny(letters, set) }
+			switch base {
+			case "env":
+				switch {
+				case a.text == "-" || flag == "--ignore-environment" || has("i"):
+					note("it runs under env -i, which empties PATH")
+				case flag == "--split-string" || has("S"):
+					return false
+				case flag == "--chdir" || has("C"):
+					run.cwd = ""
+				}
+			case "sudo":
+				switch {
+				case flag == "--list" || flag == "--edit" || flag == "--validate" || has("lev"):
+					return false
+				case flag == "--chdir" || flag == "--chroot" || has("DR"):
+					run.cwd = ""
+				}
+			case "command":
+				switch {
+				case has("vV"):
+					return false
+				case has("p"):
+					note("command -p finds rm on the system's own PATH")
+				}
+			case "exec":
+				if has("c") {
+					note("exec -c empties the environment, PATH with it")
+				}
+			case "ionice":
+				if flag == "--pid" || has("p") {
+					return false
+				}
+			}
+			if takes {
+				i++
+			}
+		}
+		if i > len(words) {
+			return false
+		}
+		words, raw = words[i:], raw[i:]
+		for w.sets && len(raw) > 0 {
+			name, value, ok := assignment(raw[0])
+			if !ok {
+				break
+			}
+			note(unhooks(name, value))
+			words, raw = words[1:], raw[1:]
+		}
+		if len(words) < w.lead {
+			return false
+		}
+		words, raw = words[w.lead:], raw[w.lead:]
+		if base == "xargs" {
+			run.piped = true
+		}
+	}
+	return false
+}
+
+var shells = map[string]bool{"bash": true, "sh": true, "dash": true, "zsh": true, "ksh": true, "ash": true}
+
+var diskTools = map[string]bool{"mkfs": true, "mke2fs": true, "mkswap": true, "wipefs": true, "blkdiscard": true}
+
+func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
+	if len(c.Args) == 0 {
+		// An assignment with no command changes this shell for everything after it.
+		for _, a := range c.Assigns {
+			if why := unhooked(a); why != "" && sh.skip == "" {
+				sh.skip = why
+			}
+		}
+		return
+	}
+	run := running{cwd: sh.cwd, skip: sh.skip}
+	for _, a := range c.Assigns {
+		if why := unhooked(a); why != "" && run.skip == "" {
+			run.skip = why
+		}
+	}
+	words := make([]word, len(c.Args))
+	for i, w := range c.Args {
+		words[i] = d.read(w)
+	}
+	if !unwrap(words, c.Args, &run) {
+		return
+	}
+	switch {
+	case run.name == "cd" || run.name == "pushd" || run.name == "popd":
+		if !run.inside {
+			d.move(run, sh)
+		}
+	case run.name == "eval":
+		if !run.inside {
+			d.eval(run, sh)
+		}
+	case shells[run.name]:
+		if run.piped {
+			// xargs -I{} puts a name it read into the script.
+			run.args = slices.Clone(run.args)
+			for k, w := range run.args {
+				run.args[k].text = strings.ReplaceAll(w.text, "{}", string(elsewhere))
+			}
+		}
+		d.nested(st, run, sh)
+	case run.name == "rm":
+		d.remove(run)
+	case run.name == "find":
+		d.find(run, sh)
+	case run.name == "dd" || diskTools[run.name] || strings.HasPrefix(run.name, "mkfs."):
+		d.disk(run)
+	case run.name == "wsl" || run.name == "wsl.exe":
+		if hasWord(run.args, "--unregister") {
+			d.refuse(answer{Rule: ruleWSL, Fixed: true}, refused,
+				"`wsl --unregister` deletes a whole WSL distribution and every file in it.", askFirst)
+		}
+	case run.name == "terraform" || run.name == "tofu":
+		d.terraform(run)
+	case run.name == "hcloud":
+		d.hcloud(run)
+	case run.name == "gh":
+		if len(run.args) >= 2 && run.args[0].known && run.args[0].text == "repo" && run.args[1].known && run.args[1].text == "delete" && !hasWord(run.args, "--help", "-h") {
+			d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused,
+				"`gh repo delete` deletes a repository on GitHub with its issues, pull requests and releases.", askFirst)
+		}
+	}
+}
+
+func hasWord(args []word, texts ...string) bool {
+	for _, a := range args {
+		if a.known && slices.Contains(texts, a.text) {
+			return true
+		}
+	}
+	return false
+}
+
+// move follows a change of folder. The script is somewhere known afterwards only when
+// the folder is written out and is there now: a cd that fails leaves the script where
+// it was.
+func (d *decider) move(run running, sh *shell) {
+	sh.moved++
+	sh.cwd = ""
+	if run.name == "popd" {
+		return
+	}
+	var to []word
+	for i, a := range run.args {
+		if a.known && a.text == "--" {
+			to = append(to, run.args[i+1:]...)
+			break
+		}
+		if a.known && len(a.text) > 1 && a.text[0] == '-' {
+			continue
+		}
+		to = append(to, a)
+	}
+	target := d.homeVar
+	switch {
+	case len(to) > 1 || (len(to) == 0 && (run.name == "pushd" || d.homeless || d.homeVar == "")):
+		return
+	case len(to) == 1:
+		if !to[0].known || to[0].all || to[0].text == "-" || to[0].text == "" {
+			return
+		}
+		target = to[0].text
+	}
+	if !filepath.IsAbs(target) {
+		if run.cwd == "" {
+			return
+		}
+		target = run.cwd + "/" + target
+	}
+	if real, err := filepath.EvalSymlinks(target); err == nil {
+		if info, err := os.Stat(real); err == nil && info.IsDir() {
+			sh.cwd = real
+		}
+	}
+}
+
+// eval reads the words it is given as a script of this shell.
+func (d *decider) eval(run running, sh *shell) {
+	var text []string
+	for i, a := range run.args {
+		if a.known && !a.all {
+			text = append(text, a.text)
+			continue
+		}
+		if i >= len(run.raw) {
+			return
+		}
+		// A word the outer shell fills in is rebuilt as eval gets it.
+		rebuilt, ok := d.handed(run.raw[i].Parts, "")
+		if !ok {
+			d.lose(written(sh, run.raw[i]), sh.skip)
+			return
+		}
+		text = append(text, rebuilt)
+	}
+	d.branch(sh, func(in *shell) {
+		in.depth++
+		d.script(strings.Join(text, " "), in)
+	})
+}
+
+// elsewhere stands in a rebuilt script for text only the outer shell knows: the value
+// of a variable, or what a command printed. A word that holds it is not written out.
+const elsewhere = '\x01'
+
+// unescape removes the backslashes a shell removes: before any character outside
+// quotes, and only before the characters in special inside double quotes or a
+// here-document.
+func unescape(s, special string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			next := s[i+1]
+			if next == '\n' {
+				i++
+				continue
+			}
+			if special == "" || strings.IndexByte(special, next) >= 0 {
+				i++
+				b.WriteByte(next)
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// handed rebuilds the script a word hands to a shell, as that shell gets it: the
+// quotes and backslashes the outer shell removes are gone, $HOME is the folder it
+// names, and anything else the outer shell fills in is a mark that leaves its word
+// unknown. `sudo sh -c "rm -r \"$DIR\""` is then read as an rm of a folder nobody
+// can name.
+func (d *decider) handed(parts []syntax.WordPart, special string) (string, bool) {
+	var b strings.Builder
+	for _, part := range parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			b.WriteString(unescape(p.Value, special))
+		case *syntax.SglQuoted:
+			if p.Dollar {
+				return "", false
+			}
+			b.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			s, ok := d.handed(p.Parts, "$`\"\\")
+			if p.Dollar || !ok {
+				return "", false
+			}
+			b.WriteString(s)
+		case *syntax.ParamExp:
+			switch {
+			case plainParam(p, "HOME") && d.homeVar != "" && !d.homeless:
+				b.WriteString(d.homeVar)
+			case plainParam(p, "PATH"):
+				b.WriteString("$PATH")
+			default:
+				b.WriteRune(elsewhere)
+			}
+		case *syntax.CmdSubst, *syntax.ArithmExp:
+			b.WriteRune(elsewhere)
+		default:
+			return "", false
+		}
+	}
+	return b.String(), true
+}
+
+// bare reports a here-document whose end word is written with no quoting, so the
+// shell fills in the variables in its body.
+func bare(w *syntax.Word) bool {
+	if w == nil {
+		return false
+	}
+	for _, part := range w.Parts {
+		if lit, ok := part.(*syntax.Lit); !ok || strings.Contains(lit.Value, `\`) {
+			return false
+		}
+	}
+	return true
+}
+
+// nested reads the script a shell is handed: after -c, or on a here-document or a
+// here-string when the shell reads its script from standard input.
+func (d *decider) nested(st *syntax.Stmt, run running, sh *shell) {
+	command, stdin, i := false, false, 0
+	for ; i < len(run.args); i++ {
+		a := run.args[i]
+		if !a.known {
+			if command {
+				break // the script itself, with something in it the outer shell fills in
+			}
+			return
+		}
+		if a.text == "--" {
+			i++
+			break
+		}
+		if len(a.text) < 2 || (a.text[0] != '-' && a.text[0] != '+') {
+			break
+		}
+		switch {
+		case a.text == "--rcfile" || a.text == "--init-file":
+			i++
+		case strings.HasPrefix(a.text, "--"):
+		default:
+			if strings.Contains(a.text, "c") && a.text[0] == '-' {
+				command = true
+			}
+			if strings.Contains(a.text, "s") {
+				stdin = true
+			}
+			if strings.ContainsAny(a.text, "oO") {
+				i++
+			}
+		}
+	}
+	code, found := "", false
+	var rebuilt *syntax.Word // the word a script was rebuilt from
+	switch {
+	case command:
+		switch {
+		case i >= len(run.args):
+		case run.args[i].known && !run.args[i].all:
+			code, found = run.args[i].text, true
+		case i < len(run.raw):
+			rebuilt = run.raw[i]
+			code, found = d.handed(rebuilt.Parts, "")
+		}
+	case stdin || i >= len(run.args):
+		for _, r := range st.Redirs {
+			switch r.Op {
+			case syntax.Hdoc, syntax.DashHdoc:
+				switch {
+				case r.Hdoc == nil:
+				case bare(r.Word):
+					rebuilt = r.Hdoc
+					code, found = d.handed(rebuilt.Parts, "$`\\")
+				default:
+					code, found = r.Hdoc.Lit(), true
+				}
+			case syntax.WordHdoc:
+				rebuilt = r.Word
+				code, found = d.handed(rebuilt.Parts, "")
+			}
+		}
+	}
+	if rebuilt != nil && !found {
+		// A script nobody can rebuild is judged like one the parser could not read.
+		d.lose(written(sh, rebuilt), run.skip)
+	}
+	if !found || code == "" {
+		return
+	}
+	// What the inner shell does to HOME ends with it, and under another user ~ and
+	// $HOME are that user's.
+	outer := d.homeless
+	if run.other {
+		d.homeless = true
+	}
+	in := shell{cwd: run.cwd, skip: run.skip, depth: sh.depth + 1}
+	d.script(code, &in)
+	d.homeless = outer
+}
+
+// spot gives a written-out path in full. A path that ends in "." or ".." is resolved,
+// since those name a folder and not an entry in one.
+func spot(cwd, text string) (string, bool) {
+	if text == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(text) {
+		if cwd == "" {
+			return "", false
+		}
+		text = cwd + "/" + text
+	}
+	if dotted(text) {
+		real, err := filepath.EvalSymlinks(text)
+		return real, err == nil
+	}
+	return text, true
+}
+
+// dotted reports a path whose last part is "." or "..". The root is not one.
+func dotted(text string) bool {
+	last := filepath.Base(strings.TrimRight(text, "/"))
+	return strings.Trim(text, "/") != "" && (last == "." || last == "..")
+}
+
+// judge asks keep about folders written out in the command, and refuses the command
+// when keep refuses one. extra is said after the first line of the refusal.
+func (d *decider) judge(run running, placed []string, extra ...string) bool {
+	if len(placed) == 0 {
+		return false
+	}
+	v := d.removal(run.cwd, placed, strings.Join(d.purpose, string(filepath.ListSeparator)))
+	d.cleared = append(d.cleared, v.Cleared...)
+	if v.Reason == "" {
+		return false
+	}
+	lines := append([]string{refused}, extra...)
+	d.refuse(answer{Rule: v.Reason, Target: v.Path, Fixed: v.Fixed}, append(lines, keep.Explain(v)...)...)
+	return true
+}
+
+// place sorts operands into the ones written out in full and a count of the rest. A
+// trailing * is filled in as the shell would: the entries of the folder that do not
+// start with a dot. dots says whether a path that ends in "." or ".." counts; rm
+// refuses those itself.
+func place(run running, operands []word, dots bool) (placed []string, unknown int) {
+	for _, o := range operands {
+		full, ok := "", false
+		if o.known {
+			full, ok = spot(run.cwd, o.text)
+		}
+		switch {
+		case !ok && (!o.known || o.text != ""):
+			unknown++
+		case !ok:
+		case o.all:
+			real, err := filepath.EvalSymlinks(full)
+			if err != nil {
+				continue
+			}
+			entries, _ := os.ReadDir(real)
+			for _, entry := range entries {
+				if !strings.HasPrefix(entry.Name(), ".") {
+					placed = append(placed, filepath.Join(real, entry.Name()))
+				}
+			}
+		default:
+			if !dots && dotted(o.text) {
+				continue
+			}
+			placed = append(placed, full)
+		}
+	}
+	return placed, unknown
+}
+
+// removes reads the words after rm as GNU rm reads them, as the stand-in does: whether
+// the removal is recursive, and what it names.
+func removes(args []word) (recursive bool, operands []word) {
+	for i, a := range args {
+		if a.known && !a.all {
+			if a.text == "--" {
+				operands = append(operands, args[i+1:]...)
+				break
+			}
+			if strings.HasPrefix(a.text, "--") {
+				if name, _, _ := strings.Cut(a.text, "="); len(name) > 2 && strings.HasPrefix("--recursive", name) {
+					recursive = true
+				}
+				continue
+			}
+			if len(a.text) > 1 && a.text[0] == '-' {
+				if strings.ContainsAny(a.text, "rR") {
+					recursive = true
+				}
+				continue
+			}
+		}
+		operands = append(operands, a)
+	}
+	return recursive, operands
+}
+
+// remove judges a recursive rm.
+func (d *decider) remove(run running) {
+	recursive, operands := removes(run.args)
+	if !recursive {
+		return
+	}
+	placed, unknown := place(run, operands, false)
+	if run.piped {
+		unknown++
+	}
+	blind := run.skip != "" && unknown > 0
+	if len(placed) == 0 && !blind {
+		return
+	}
+	d.jobs = append(d.jobs, job{unchecked: run.skip != "", run: func() {
+		if d.judge(run, placed) || !blind {
+			return
+		}
+		d.refuse(answer{Rule: ruleUnchecked}, refused,
+			"Its recursive rm is not checked when it runs, because "+run.skip+", and a folder it removes is not written out in full in the command, so nothing can say what that folder is.",
+			"Write the path out in full, or call plain `rm`, which hov-guard checks when it runs.")
+	}})
+}
+
+// Tests of find that pick files by something other than where they are, and the
+// actions whose result find uses as a test.
+var selective = map[string]bool{
+	"-name": true, "-iname": true, "-path": true, "-ipath": true, "-wholename": true, "-iwholename": true,
+	"-regex": true, "-iregex": true, "-lname": true, "-ilname": true, "-newer": true, "-anewer": true,
+	"-cnewer": true, "-mtime": true, "-mmin": true, "-atime": true, "-amin": true, "-ctime": true,
+	"-cmin": true, "-size": true, "-empty": true, "-user": true, "-group": true, "-uid": true,
+	"-gid": true, "-nouser": true, "-nogroup": true, "-perm": true, "-samefile": true, "-inum": true,
+	"-links": true, "-used": true, "-fstype": true, "-xtype": true,
+	"-exec": true, "-execdir": true, "-ok": true, "-okdir": true,
+}
+
+// Actions of find that run a program on what it finds.
+var executes = map[string]bool{"-exec": true, "-execdir": true, "-ok": true, "-okdir": true}
+
+// find judges a find that deletes everything below where it starts. One that picks
+// files by a test is left alone, and so is one whose tests cannot all be read.
+func (d *decider) find(run running, sh *shell) {
+	args := run.args
+	for len(args) > 0 && args[0].known && !args[0].all {
+		switch a := args[0].text; {
+		case a == "-H" || a == "-L" || a == "-P" || strings.HasPrefix(a, "-O"):
+			args = args[1:]
+			continue
+		case a == "-D" && len(args) > 1:
+			args = args[2:]
+			continue
+		}
+		break
+	}
+	var roots []word
+	for len(args) > 0 {
+		if a := args[0]; a.known && !a.all && (strings.HasPrefix(a.text, "-") || a.text == "(" || a.text == "!" || a.text == ",") {
+			break
+		}
+		roots = append(roots, args[0])
+		args = args[1:]
+	}
+	// An rm that find runs is checked when it runs, like any other, unless it runs
+	// where the stand-in is not on PATH: find itself does (`sudo find`), or the rm is
+	// spelled past it (`-exec sudo rm`, `-exec /bin/rm`). What that rm removes is
+	// whatever find hands it, which nothing here can place.
+	raw := run.raw[len(run.raw)-len(args):]
+	for i, a := range args {
+		if !a.known || !executes[a.text] {
+			continue
+		}
+		end := i + 1
+		for end < len(args) && !(args[end].known && (args[end].text == ";" || (args[end].text == "+" && args[end-1].text == "{}"))) {
+			end++
+		}
+		ran := running{cwd: run.cwd, skip: run.skip, inside: true, other: run.other}
+		if a.text == "-execdir" || a.text == "-okdir" {
+			ran.cwd = ""
+		}
+		if !unwrap(args[i+1:end], raw[i+1:end], &ran) {
+			continue
+		}
+		if shells[ran.name] {
+			// In the script, {} is whatever find found.
+			ran.args = slices.Clone(ran.args)
+			for k, w := range ran.args {
+				ran.args[k].text = strings.ReplaceAll(w.text, "{}", string(elsewhere))
+			}
+			d.nested(&syntax.Stmt{}, ran, sh)
+			continue
+		}
+		if ran.name != "rm" || ran.skip == "" {
+			continue
+		}
+		if recursive, _ := removes(ran.args); recursive {
+			d.refuse(answer{Rule: ruleUnchecked}, refused,
+				"Its find runs a recursive rm that is not checked when it runs, because "+ran.skip+", and that rm removes whatever find hands it.",
+				"Run the find without that, read what it lists, and remove the folders you meant with plain `rm -r`, which hov-guard checks when it runs.")
+			return
+		}
+	}
+	deletes := false
+	for _, a := range args {
+		if !a.known || selective[a.text] {
+			return
+		}
+		if a.text == "-delete" {
+			deletes = true
+		}
+	}
+	if !deletes {
+		return
+	}
+	if len(roots) == 0 {
+		roots = []word{{text: ".", known: true}}
+	}
+	placed, unknown := place(run, roots, true)
+	what := "Its `find ... -delete` has no test that picks files, so it deletes everything below where it starts."
+	d.jobs = append(d.jobs, job{unchecked: true, run: func() {
+		if d.judge(run, placed, what) || unknown == 0 {
+			return
+		}
+		d.refuse(answer{Rule: ruleUnchecked}, refused,
+			what+" That folder is not written out in full in the command, so nothing can say what it is.",
+			"Use `rm -r` on the folder, which hov-guard checks when it runs, or write the path out in full.")
+	}})
+}
+
+// disk refuses a command that would write over a disk or a partition that is on this
+// machine now. An image file, and a device that is not there, are left alone.
+func (d *decider) disk(run running) {
+	if run.name == "wipefs" {
+		erases := false
+		for _, a := range run.args {
+			if a.known && (a.text == "--all" || strings.HasPrefix(a.text, "--offset") ||
+				(len(a.text) > 1 && a.text[0] == '-' && a.text[1] != '-' && strings.ContainsAny(a.text, "ao"))) {
+				erases = true
+			}
+		}
+		if !erases {
+			return
+		}
+	}
+	for _, a := range run.args {
+		if !a.known || a.all {
+			continue
+		}
+		path := a.text
+		if run.name == "dd" {
+			rest, isOut := strings.CutPrefix(path, "of=")
+			if !isOut {
+				continue
+			}
+			path = rest
+		}
+		if !filepath.IsAbs(path) {
+			continue
+		}
+		block, mount := d.device(path)
+		if !block {
+			continue
+		}
+		lines := []string{unwritten, fmt.Sprintf("%s is a disk or a partition on this machine, and %s would write over what is on it.", path, run.name)}
+		a := answer{Rule: ruleDisk, Target: path}
+		switch {
+		case mount != "":
+			a.Fixed = true
+			lines = append(lines, fmt.Sprintf("It is mounted at %s, so it is in use.", mount), askFirst)
+		case d.onPurpose(path):
+			d.cleared = append(d.cleared, keep.Verdict{Reason: ruleDisk, Path: path})
+			continue
+		default:
+			lines = append(lines, fmt.Sprintf("To do it on purpose, set %s=%s on the command you ran.", keep.Named, path))
+		}
+		d.refuse(a, lines...)
+	}
+}
+
+// onPurpose reports a path the command itself lists in HOV_GUARD_REMOVE.
+func (d *decider) onPurpose(path string) bool {
+	real, _ := filepath.EvalSymlinks(path)
+	for _, list := range d.purpose {
+		for _, item := range filepath.SplitList(list) {
+			if !filepath.IsAbs(item) {
+				continue
+			}
+			if filepath.Clean(item) == filepath.Clean(path) {
+				return true
+			}
+			if other, err := filepath.EvalSymlinks(item); err == nil && real != "" && other == real {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// blockDevice reports whether path is a disk or a partition, and where it or one of
+// its partitions is mounted.
+func blockDevice(path string) (block bool, mount string) {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false, ""
+	}
+	info, err := os.Stat(real)
+	if err != nil || info.Mode()&os.ModeDevice == 0 || info.Mode()&os.ModeCharDevice != 0 {
+		return false, ""
+	}
+	text, _ := os.ReadFile("/proc/mounts")
+	for _, line := range strings.Split(string(text), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !strings.HasPrefix(fields[0], "/") {
+			continue
+		}
+		source := fields[0]
+		if resolved, err := filepath.EvalSymlinks(source); err == nil {
+			source = resolved
+		}
+		if rest, below := strings.CutPrefix(source, real); below && strings.Trim(strings.TrimPrefix(rest, "p"), "0123456789") == "" {
+			return true, fields[1]
+		}
+	}
+	return true, ""
+}
+
+// verb skips the options a tool takes before its subcommand and returns the words
+// from the subcommand on. valued lists the options whose value is the next word.
+func verb(args []word, valued ...string) []word {
+	for len(args) > 0 && args[0].known && strings.HasPrefix(args[0].text, "-") {
+		skip := 1
+		if slices.Contains(valued, args[0].text) {
+			skip = 2
+		}
+		if len(args) < skip {
+			return nil
+		}
+		args = args[skip:]
+	}
+	return args
+}
+
+func (d *decider) terraform(run running) {
+	args := verb(run.args)
+	if len(args) == 0 || !args[0].known || hasWord(args, "-help", "--help", "-h") {
+		return
+	}
+	sub := args[0].text
+	if sub == "apply" && hasWord(args[1:], "-destroy", "--destroy", "-destroy=true", "--destroy=true") {
+		sub = "apply -destroy"
+	}
+	if sub == "destroy" || sub == "apply -destroy" {
+		d.refuse(answer{Rule: ruleCloud, Fixed: true}, refused,
+			fmt.Sprintf("`%s %s` deletes every resource this configuration manages: servers, their disks and the data on them. Nothing brings them back.", run.name, sub),
+			askFirst)
+	}
+}
+
+func (d *decider) hcloud(run running) {
+	args := verb(run.args, "--context", "--config", "--endpoint", "--poll-interval", "--debug-file")
+	if len(args) < 2 || !args[0].known || !args[1].known || hasWord(args, "--help", "-h") {
+		return
+	}
+	resource, action := args[0].text, args[1].text
+	does := ""
+	switch {
+	case action == "disable-protection":
+		does = "switches off the protection that stops a delete or a rebuild"
+	case resource == "server" && action == "delete":
+		does = "deletes a cloud server and the disk in it; nothing brings it back"
+	case resource == "server" && action == "rebuild":
+		does = "wipes a cloud server's disk and installs it again; nothing brings the old disk back"
+	case resource == "volume" && action == "delete":
+		does = "deletes a cloud volume and the data on it; nothing brings it back"
+	case resource == "image" && action == "delete":
+		does = "deletes a snapshot or a backup of a cloud server; nothing brings it back"
+	default:
+		return
+	}
+	d.refuse(answer{Rule: ruleCloud, Fixed: true}, refused,
+		fmt.Sprintf("`hcloud %s %s` %s.", resource, action, does), askFirst)
+}
+
+// decisions answers one request a line, and notes each refusal and each override in
+// the record keep.Record writes.
+func decisions(in io.Reader, out io.Writer) error {
+	scan := bufio.NewScanner(in)
+	scan.Buffer(nil, 8<<20)
+	enc := json.NewEncoder(out)
+	enc.SetEscapeHTML(false)
+	for scan.Scan() {
+		var req request
+		if err := json.Unmarshal(scan.Bytes(), &req); err != nil {
+			return fmt.Errorf("expected one JSON object per line")
+		}
+		d := newDecider()
+		a := d.decide(req)
+		switch {
+		case a.Decision == "deny":
+			keep.Record(map[string]any{"via": "hook", "reason": a.Rule, "path": a.Target, "fixed": a.Fixed, "cwd": req.Cwd})
+		case a.Rule == ruleSlow || a.Rule == ruleFault:
+			// The check did not finish and the command went ahead. While the search may
+			// still be running, what it cleared is not read.
+			keep.Record(map[string]any{"via": "hook", "reason": "unfinished", "why": a.Rule, "cwd": req.Cwd})
+		default:
+			for _, v := range d.cleared {
+				keep.Record(map[string]any{"via": "hook", "reason": "override", "cleared": v.Reason, "path": v.Path, "cwd": req.Cwd})
+			}
+		}
+		if err := enc.Encode(a); err != nil {
+			return err
+		}
+	}
+	return scan.Err()
+}

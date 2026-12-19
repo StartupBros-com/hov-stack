@@ -1,6 +1,6 @@
 # hov-guard: offline decisions and experiments
 
-Nothing here installs a hook, grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories. One part can act while a command runs, and only after it is installed and switched on: [the rm stand-in](#the-rm-stand-in-linux-off-by-default).
+Nothing here grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories. Two parts can act on a live command, and only after they are installed and switched on: [the rm stand-in](#the-rm-stand-in-linux-off-by-default), which judges a removal while it runs, and [the command check](#the-command-check-linux-off-by-default), which the `bash-all` hook asks before a command runs.
 
 ## The rm stand-in (Linux, off by default)
 
@@ -45,8 +45,8 @@ rm: To remove it on purpose, set HOV_GUARD_REMOVE=/home/user/SITES/repo-a on the
 **Install and switch on.** Both steps are the operator's. Neither `./setup` nor a merge does them; once the stand-in is installed, `./setup --update` and `wt-done` rebuild it when its source changes.
 
 ```sh
-bash scripts/install-hov-guard-rm.sh          # builds with Go, installs ~/.local/lib/hov-guard/bin/rm
-bash scripts/install-hov-guard-rm.sh --check  # exit 1 when missing or built from other source
+bash scripts/install-hov-guard-rm.sh          # builds with Go, installs ~/.local/lib/hov-guard/bin/rm and, beside that folder, the command check's decide
+bash scripts/install-hov-guard-rm.sh --check  # exit 1 when either is missing or built from other source
 ```
 
 `claude-env.sh` puts that folder first on the `PATH` of a Claude Code tool shell when `HOV_GUARD_RM=on`, so a line `HOV_GUARD_RM=on` in the overlay's `env` file switches it on for every new tool call on the machine, and removing the line switches it off. `HOV_GUARD_RM_DIR` names another folder for both the installer and the switch; it must be an absolute path. Claude Code ships an `rm` stand-in of its own and puts it ahead; the two chain, and each call passes through both. For one command, `HOV_GUARD_RM=off` hands the call straight on.
@@ -61,7 +61,7 @@ A call costs 1 to 2 ms more than `rm` alone (300 calls each on one workstation: 
 /tmp/hov-rm-ask/hov-rm -rf ./build     # "hov-guard would let this rm run."
 ```
 
-**What it does not see.** Only a program that finds `rm` through `PATH` reaches it. These remove files without doing that: `/bin/rm` and `/usr/bin/rm` called by full path, `command -p rm` and, where sudo sets a `PATH` of its own, `sudo rm`, a script that resets `PATH` or runs under `env -i`, a shell alias or function named `rm`, `find -delete`, `rsync --delete`, `git clean`, and a program that removes files itself, as Python's `shutil.rmtree` does. It runs for Claude Code tool shells only. It knows nothing of cloud resources: a `terraform destroy` or a provider's delete call is outside it. DCG stays in place for the commands it reads.
+**What it does not see.** Only a program that finds `rm` through `PATH` reaches it. These remove files without doing that: `/bin/rm` and `/usr/bin/rm` called by full path, `command -p rm` and, where sudo sets a `PATH` of its own, `sudo rm`, a script that resets `PATH` or runs under `env -i`, a shell alias or function named `rm`, `find -delete`, `rsync --delete`, `git clean`, and a program that removes files itself, as Python's `shutil.rmtree` does. It runs for Claude Code tool shells only. It knows nothing of cloud resources: a `terraform destroy` or a provider's delete call is outside it. [The command check](#the-command-check-linux-off-by-default) covers the spellings in this list that a command writes out; DCG stays in place for the rest of what it reads.
 
 Among the calls that do reach it, these go through:
 
@@ -74,9 +74,61 @@ Among the calls that do reach it, these go through:
 - the account folders (`.ssh` and the rest) when the account has no passwd record and `HOME` points into scratch, since the home folder is then unknown;
 - a linked worktree whose only unsaved state is commits on a detached `HEAD`, which `git worktree remove` lets go too.
 
-**Refusal record.** Each refusal appends one line (time, reason, resolved path, whether the call named everything in it, working directory) to `${XDG_STATE_HOME:-~/.local/state}/hov-guard/rm-refusals.jsonl`. A refusal two scripts down is often printed where nobody reads it; this file is how the operator counts what the switch stopped before deciding whether to keep it on. Nothing reads it back, and deleting it loses only that count.
+**Refusal record.** Each refusal appends one line (time, reason, resolved path, whether the call named everything in it, working directory) to `${XDG_STATE_HOME:-~/.local/state}/hov-guard/rm-refusals.jsonl`. A refusal two scripts down is often printed where nobody reads it; this file is how the operator counts what the switch stopped before deciding whether to keep it on. A removal let through by `HOV_GUARD_REMOVE` adds a line too (`reason: "override"`, with the reason it cleared), because a check whose refusals are overridden as a matter of course is friction and not protection. `via` says which part wrote the line: `rm` for the stand-in, `hook` for the command check. Nothing reads it back, and deleting it loses only that count.
 
 **Tests.** `go test ./...` in `tools/hov-guard/redirects`. `TestIncidentInAThrowawayRoot` builds an empty root with bubblewrap, makes an invented home with real checkouts and worktrees in it, and runs 26 destructive commands and 10 routine ones against the stand-in, once first on `PATH` and once behind another stand-in. Each destructive command is run twice: with the check on it must leave the files and print the refusal, and with `HOV_GUARD_RM=off` the same command must destroy them, so a case that would have been harmless anyway fails. The second run is left out for one case, the removal of `/`, which GNU `rm` refuses by itself. Without bubblewrap the test is skipped and says so; `HOV_GUARD_TEST_NEEDS_ROOT=1`, which CI sets, makes that a failure. The script it runs, `cmd/hov-rm/testdata/incident.sh`, deletes for real and refuses to start outside that root.
+
+## The command check (Linux, off by default)
+
+`hooks/PreToolUse/hov-guard.js` is a guard inside the `bash-all` hook. Before a Bash command runs, it hands the command and the folder it would run in to `redirects --decide`, which answers allow or deny. That program runs nothing and removes nothing. It reads the command with the same shell parser as the experiments below, places the folders that are written out in it, and asks the stand-in's policy about them as they are on disk at that moment.
+
+It exists for what the stand-in cannot see. The stand-in judges every `rm` that is found through `PATH`, whatever script calls it, so the check leaves to it any removal whose path is still in a variable. What never reaches the stand-in is judged here: an `rm` run in a way that goes around `PATH`, a `find` that deletes all it finds, a command that writes over a disk, and a command that destroys a server or a repository.
+
+| The command | Refused when | Can be done on purpose |
+| --- | --- | --- |
+| A recursive `rm`, also inside `sh -c`, a here-document handed to a shell, `eval`, `xargs`, `timeout`, `nice` and the like, six shells deep | a path written out in it is one [the stand-in's table](#the-rm-stand-in-linux-off-by-default) refuses | as that table says |
+| A recursive `rm` the stand-in will not see: under `sudo` or `doas`, `command -p`, `env -i`, `exec -c`, `busybox rm` or `toybox rm`, an `rm` named by a path (`/bin/rm`), `HOV_GUARD_RM=off`, or a `PATH=` that does not carry the old `PATH` along | the same, and also when a folder it removes is not written out in full (a variable, a substitution, names piped to `xargs`) | write the path out, or call plain `rm` |
+| `find ... -delete` with no test that picks files (`-name`, `-mtime`, `-size` and the like) | the folder it starts from is one that table refuses, or is not written out | as that table says, or use `rm -r` |
+| `find ... -exec rm -r` with one of the spellings in the second row on the `find` or on the `rm` (`sudo find ... -exec rm -r`, `find ... -exec /bin/rm -r`) | always | run the `find` alone, then plain `rm -r` |
+| `mkfs`, `mkfs.*`, `mke2fs`, `mkswap`, `blkdiscard`, `wipefs` with `-a` or `-o`, `dd of=` | the target written out is a disk or a partition on this machine now | mounted, or with a mounted partition: no. Otherwise `HOV_GUARD_REMOVE=<device>` |
+| `wsl --unregister` | always | no |
+| `terraform destroy`, `tofu destroy`, and `apply -destroy` of either | always | no |
+| `hcloud server delete`, `hcloud server rebuild`, `hcloud volume delete`, `hcloud image delete`, and any `hcloud ... disable-protection` | always | no |
+| `gh repo delete` | always | no |
+
+Everything else is allowed without a word: a plain `rm -rf "$DIR"` (the stand-in judges it when `DIR` has become a path), a `find` with a test, `mkfs` on an image file, `terraform plan -destroy`, `terraform apply plan.out`, `hcloud server list`. `~`, `$HOME` and `${HOME}` at the start of a path count as written out. `folder/*` is filled in as the shell would fill it, from the entries on disk. A relative path starts from the folder the hook reports, which follows a `cd` in an earlier command (measured on Claude Code 2.1.352), and from each `cd` in the command itself when that folder is written out and exists.
+
+How the edges are read:
+
+- **Only what runs is judged.** Words in a quoted string, a comment, a commit message, or a here-document handed to a program that is not a shell are text, and no row applies to them.
+- **A script the outer shell fills in.** In `sh -c "..."`, `eval "..."` and a here-document whose end word is not quoted, the outer shell replaces its variables before the inner shell reads the script. The check reads the script as the inner shell gets it: escaped quotes are plain quotes, a leading `$HOME` is the home folder, and any other variable or substitution leaves its path not written out, which the second row refuses and the first leaves to the stand-in.
+- **A part the check cannot read.** The shell parser can give up on a command or on a script inside it, and a script written as `$'...'` is not rebuilt. That part is refused when it runs under one of the second row's spellings (`sudo bash -c $'...'`) or names one in its own text (`sudo`, `find`, a full path to `rm`, a disk or server tool). Otherwise the command runs, since a plain `rm` in it is judged when it runs.
+- **`find`.** `-type`, `-maxdepth` and `-mindepth` are not tests that pick files. A plain `rm` that `find -exec` or `xargs` runs is left to the stand-in. A shell that `find -exec` or `xargs -I{}` runs is read like any other, with `{}` standing for a name nobody knows yet.
+- **`rm -r .` and `rm -r ..`** are left alone: `rm` refuses both by itself. `rm -r ./*` is judged.
+- **Flags before the verb** (`terraform -chdir=infra destroy`, `hcloud --context prod server delete`) are read past. A call for help (`-h`, `--help`, `-help`) is allowed.
+- **A path that is not written out has no override.** `HOV_GUARD_REMOVE` names a folder, so it cannot clear a refusal about a folder nobody can name. Write the path out.
+- **`gh repo delete` has no override either**, which also stops the routine delete of a fork whose pull requests have closed. The operator runs that one.
+
+A refusal names what the path is and what to do instead, in the stand-in's words, and it reaches the agent as the hook's deny reason:
+
+```text
+hov-guard refused this command before it ran. Nothing was removed.
+/home/user/SITES/repo-a is a Git checkout: the project's files, its history, and any work in it that was never pushed.
+If a variable was empty or a path came out wrong, print the path and name the folder you meant.
+To remove it on purpose, set HOV_GUARD_REMOVE=/home/user/SITES/repo-a on the command you ran: it reaches an rm inside a script too. Several folders are separated by ':'.
+```
+
+`HOV_GUARD_REMOVE=<path>` written in the command clears the same refusals it clears for the stand-in, and each use is recorded. The rows marked "no" have no override an agent can set: the hook reads its own environment and not the command's, so nothing typed in a command switches the check off. Those messages tell the agent to stop and ask. The operator runs such a command in a terminal of their own, or takes the switch out of the overlay.
+
+**Install and switch on.** Both steps are the operator's. `scripts/install-hov-guard-rm.sh` builds the checker along with the stand-in and installs it as `~/.local/lib/hov-guard/decide`, next to the stand-in's `PATH` folder and never in it (`--decide PATH` or `HOV_GUARD_DECIDE` names another file). Installing it switches nothing on. The guard asks it only when `HOV_GUARD_COMMANDS=on`, read from the hook's own environment or, since a hook does not load the overlay, from the last `HOV_GUARD_COMMANDS=` line of the overlay's `env` file. Removing the line switches the guard off for the next command.
+
+Switch it on only where the installer has run. With the switch on and the checker missing, broken or slower than five seconds, a command spelled in a way only this check covers (`sudo`, `find`, `dd`, `gh`, a `PATH=` assignment and the rest of the list in `hov-guard.js`) is refused with the line that repairs it, and any other command runs with a note on stderr, since the stand-in still judges its removals. Use it together with `HOV_GUARD_RM=on`: the check allows a plain `rm` of a path it cannot read on the understanding that the stand-in will judge it.
+
+**What it costs.** A command that names none of these programs never starts the checker: the guard tests the text against one necessary condition for each row first. The check has three seconds to answer. When a search below a very large folder runs out of time, a removal the stand-in will judge anyway is allowed, and one that nothing else judges is refused.
+
+**What it does not see.** It reads the command an agent typed, not the scripts that command starts. It does not read `rsync --delete`, `mv`, a redirect that truncates a file or writes to a device, `chmod -R` or `chown -R`, `shred`, partition editors, container, database, `kubectl`, `helm` or `aws` commands, `gh api -X DELETE`, `terraform state rm` or `workspace delete`, a program other than `rm` or a shell that `find -exec` runs, a command run on another host through `ssh`, or a program inside `docker run`, `chroot`, `flock` or `unshare`. A program that deletes files itself (`python -c`, a script piped into a shell from the network) is outside it, and so is a flag or a program name held in a variable. Git discards stay with `git-guard.js`. It catches mistakes, not a deliberate attempt to get around it. It runs for Claude Code Bash calls only.
+
+**Tests.** `go test -run 'Decide|Decisions' .` in `tools/hov-guard/redirects` judges invented folders under a scratch root; no destructive command is run, because the mode only answers. `hooks/tests/hov-guard.test.js` drives the hook with stand-in checkers, and `hooks/tests/native-hooks-parity.test.js` holds the compiled hook to the same bytes as the Node one.
 
 ## Prepare a worker brief from a commit (optional, Linux)
 
