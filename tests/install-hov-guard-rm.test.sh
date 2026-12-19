@@ -215,6 +215,24 @@ rc=0; out=$(PATH="$TMP/nogo-bin" HOME="$TMP/nogo-home" "$BASH" "$SCRIPT" --repo 
 chk 'no go anywhere without --best-effort exits 1' 1 "$rc"
 chk 'no go anywhere without --best-effort says so' 'install-hov-guard-rm: go not found on PATH' "$out"
 
+# A copy that fails installs nothing: the exit says so, what was there stays as it
+# was, and no staging file is left behind.
+mkdir -p "$TMP/shim" "$TMP/failed/bin"
+printf '#!/bin/sh\necho "cp: no space left on device" >&2\nexit 1\n' >"$TMP/shim/cp"
+chmod +x "$TMP/shim/cp"
+echo 'old' >"$TMP/failed/bin/rm"
+echo 'old-check' >"$TMP/failed/decide"
+chmod +x "$TMP/failed/bin/rm" "$TMP/failed/decide"
+rc=0; out=$(PATH="$TMP/shim:$PATH" run --dir "$TMP/failed/bin") || rc=$?
+chk 'a failed copy exits 1' 1 "$rc"
+case "$out" in *installed*) bad 'a failed copy was reported installed' ;; *) ok ;; esac
+has 'a failed copy says the stand-in stays' "$out" "could not install $TMP/failed/bin/rm; what was there is unchanged"
+has 'a failed copy says the command check stays' "$out" "could not install $TMP/failed/decide; what was there is unchanged"
+chk 'a failed copy leaves the stand-in as it was' 'old' "$(cat "$TMP/failed/bin/rm")"
+chk 'a failed copy leaves the command check as it was' 'old-check' "$(cat "$TMP/failed/decide")"
+chk 'a failed copy leaves no staging file next to rm' 'rm' "$(ls -A "$TMP/failed/bin")"
+chk 'a failed copy leaves no staging file next to the command check' 'bin decide' "$(ls -A "$TMP/failed" | tr '\n' ' ' | sed 's/ $//')"
+
 if [ "$fail" -eq 0 ]; then
   echo "ok — install-hov-guard-rm: $pass/$((pass + fail)) assertions passed"
 else

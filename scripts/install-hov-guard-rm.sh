@@ -155,12 +155,17 @@ settle() {
     fi
     return 1
   fi
+  # Every step is checked by hand: this function is called as `settle ... || rc=1`,
+  # and bash switches errexit off inside a function called that way.
   folder=$(dirname "$installed")
-  mkdir -p "$folder"
-  STAGED=$(mktemp "$folder/.$(basename "$installed").XXXXXX") || exit 1
-  cp "$built" "$STAGED"
-  chmod 0755 "$STAGED"
-  mv -f "$STAGED" "$installed"
+  mkdir -p "$folder" || return 1
+  STAGED=$(mktemp "$folder/.$(basename "$installed").XXXXXX") || return 1
+  if ! { cp "$built" "$STAGED" && chmod 0755 "$STAGED" && mv -f "$STAGED" "$installed"; }; then
+    rm -f "$STAGED"
+    STAGED=""
+    echo "install-hov-guard-rm: could not install $installed; what was there is unchanged" >&2
+    return 1
+  fi
   STAGED=""
   echo "hov-guard $name: installed ($installed)"
 }

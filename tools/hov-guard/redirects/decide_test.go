@@ -24,6 +24,10 @@ type lab struct {
 func newLab(t *testing.T) lab {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
+		// CI sets this where a skipped test would read as a passed one.
+		if os.Getenv("HOV_GUARD_TEST_NEEDS_ROOT") == "1" {
+			t.Fatal("git is not installed, and this run may not skip")
+		}
 		t.Skip("git is not installed")
 	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -60,7 +64,7 @@ func newLab(t *testing.T) lab {
 func fakeDevice(path string) (bool, string) {
 	switch path {
 	case "/dev/fake0":
-		return true, "/"
+		return true, "It is mounted at /, so it is in use."
 	case "/dev/fake1":
 		return true, ""
 	}
@@ -194,6 +198,32 @@ func TestDecideRemovalsNothingElseChecks(t *testing.T) {
 		{"timeout and nice", "", "timeout 5 nice -n 10 sudo rm -rf $X", ruleUnchecked, "", ""},
 		{"a loop", "", `for d in a b; do sudo rm -rf "$d"; done`, ruleUnchecked, "", ""},
 		{"sudo that only lists", "", "sudo -l rm -rf $X", "", "", ""},
+		{"env with a bare dash", "", "env - rm -rf $X", ruleUnchecked, "", ""},
+		{"env with a bare dash, written out", "", "env - rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"sudo from the folder it runs in", "{repo}", "sudo rm -rf node_modules", "", "", ""},
+		{"sudo as a login shell starts elsewhere", "{repo}", "sudo -i rm -rf node_modules", ruleUnchecked, "", ""},
+		{"sudo --login starts elsewhere", "{repo}", "sudo --login rm -rf node_modules", ruleUnchecked, "", ""},
+	})
+}
+
+// A cd that may not run leaves the script in a folder nobody can name, so a removal
+// after it is never placed in the folder the cd names.
+func TestDecideFoldersThatMayNotBeEntered(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"a cd behind a test", "{home}/SITES", "[ -d nope ] && cd {root}/tmp; sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"a cd behind a sourced file", "{home}/SITES", ". ./env.sh && cd {root}/tmp; sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"a cd in an if", "{home}/SITES", "if [ -d nope ]; then cd {root}/tmp; fi; sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"a cd behind an or", "{home}/SITES", "[ -d here ] || cd {root}/tmp; sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"no cd at all", "{home}/SITES", "[ -d nope ] && echo hi; sudo rm -rf repo-a", keep.Checkout, "{repo}", ""},
+		{"a cd that leads the chain", "", "cd {repo} && sudo rm -rf node_modules", "", "", ""},
+		{"a cd that leads the chain, then everything", "", "cd {repo} && sudo rm -rf *", keep.Checkout, "{repo}", ""},
+		{"a cd later in the chain", "", "true && cd {repo} && sudo rm -rf *", keep.Checkout, "{repo}", ""},
+		{"a cd later in the chain, then a build folder", "", "make && cd {repo} && sudo rm -rf node_modules", "", "", ""},
+		{"a cd as the condition of an if", "", "if cd {repo}; then sudo rm -rf *; fi", keep.Checkout, "{repo}", ""},
+		{"a cd as the condition of a while", "", "while cd {repo}; do sudo rm -rf *; break; done", keep.Checkout, "{repo}", ""},
+		{"a loop that climbs", "{repo}/src", "for n in 1 2 3; do sudo rm -rf build; cd ..; done", ruleUnchecked, "", ""},
+		{"a loop that stays", "{repo}/src", "for n in 1 2 3; do sudo rm -rf build; done", "", "", ""},
 	})
 }
 
@@ -312,6 +342,24 @@ func TestDecideFind(t *testing.T) {
 		{"runs a shell that zips", "", `find {repo} -name '*.log' -exec sh -c 'gzip "$1"' _ {} \;`, "", "", ""},
 		{"runs a shell that names a checkout", "", `find {root}/tmp -name x -exec sh -c 'rm -rf {repo}' \;`, keep.Checkout, "{repo}", ""},
 		{"only a depth", "", "find {repo} -maxdepth 1 -delete", keep.Checkout, "{repo}", ""},
+		// A test only picks when -delete runs on what it matched.
+		{"all but one name", "", "find {repo} ! -name keep -delete", keep.Checkout, "{repo}", ""},
+		{"all but one name, spelled -not", "", "find {repo} -not -name keep -delete", keep.Checkout, "{repo}", ""},
+		{"a name, or else everything", "", "find {repo} -name a -o -delete", keep.Checkout, "{repo}", ""},
+		{"all but a pruned folder", "", "find {repo} -path {repo}/keep -prune -o -type f -delete", keep.Checkout, "{repo}", ""},
+		{"delete before the test", "", "find {repo} -delete -name '*.o'", keep.Checkout, "{repo}", ""},
+		{"a program that always says yes", "", "find {repo} -exec touch {} + -delete", keep.Checkout, "{repo}", ""},
+		{"a depth nobody can read", "", `find {repo} -maxdepth "$N" -delete`, keep.Checkout, "{repo}", ""},
+		{"not one path, and a name", "", "find {repo} -not -path '*/.git/*' -name '*.tmp' -delete", "", "", ""},
+		{"a name or a name, then both", "", `find {repo} \( -name a -o -name b \) -type f -delete`, "", "", ""},
+		{"only links", "", "find {repo} -type l -delete", "", "", ""},
+		{"only empty folders", "", "find {repo} -type d -empty -delete", "", "", ""},
+		{"newer than a date", "", "find {repo} -newermt 2020-01-01 -delete", "", "", ""},
+		{"a name nobody can read", "", `find {repo} -name "$PATTERN" -delete`, "", "", ""},
+		// Right after the folders, a variable may be one more folder, or nothing at all.
+		{"tests in a variable that may be empty", "", `find {repo} $TESTS -delete`, keep.Checkout, "{repo}", ""},
+		{"a test nobody can read, among others", "", `find {repo} -type f $TESTS -delete`, "", "", ""},
+		{"a program whose answer picks", "", `find {repo} -exec grep -q x {} \; -delete`, "", "", ""},
 	})
 }
 
@@ -334,7 +382,39 @@ func TestDecideDisks(t *testing.T) {
 		{"a WSL distribution", "", "wsl --unregister Ubuntu", ruleWSL, "", "fixed"},
 		{"a WSL distribution, by the Windows name", "", "wsl.exe --unregister Ubuntu", ruleWSL, "", "fixed"},
 		{"a WSL list", "", "wsl --list --verbose", "", "", ""},
+		{"a WSL distribution, through PowerShell", "", `powershell.exe -Command "wsl --unregister Ubuntu"`, ruleWSL, "", "fixed"},
+		{"a WSL distribution, through cmd", "", "cmd.exe /c wsl.exe --unregister Ubuntu", ruleWSL, "", "fixed"},
+		{"a WSL list, through PowerShell", "", `powershell.exe -Command "wsl --list"`, "", "", ""},
+		{"dd onto a disk named from its folder", "/dev", "dd if=/dev/zero of=fake0", ruleDisk, "/dev/fake0", "fixed"},
+		{"mkfs on a disk named from its folder", "/dev", "mkfs.ext4 fake1", ruleDisk, "/dev/fake1", "override"},
+		{"dd onto a name from a folder nobody knows", "/dev", `cd "$X" && dd if=/dev/zero of=fake0`, "", "", ""},
 	})
+}
+
+// The tables are invented: no disk on the machine that runs the test has these names.
+func TestInUse(t *testing.T) {
+	mounts := "/dev/fkc / ext4 rw 0 0\n/dev/fkb1 /data ext4 rw 0 0\n/dev/fk0n1p2 /boot ext4 rw 0 0\n" +
+		"tmpfs /tmp tmpfs rw 0 0\n/dev/fka11 /far ext4 rw 0 0\n"
+	swaps := "Filename\tType\tSize\tUsed\tPriority\n/dev/fkz0 partition 8388604 0 100\n/swapfile file 1024 0 -2\n"
+	for _, c := range []struct{ disk, says string }{
+		{"/dev/fkc", "mounted at /,"},
+		{"/dev/fkb", "mounted at /data,"},
+		{"/dev/fkb1", "mounted at /data,"},
+		{"/dev/fkb2", ""},
+		{"/dev/fk0n1", "mounted at /boot,"},
+		{"/dev/fk0n", ""},
+		{"/dev/fk0n12", ""},
+		{"/dev/fka", "mounted at /far,"},
+		{"/dev/fka1", ""},
+		{"/dev/fkz0", "swap space"},
+		{"/dev/fkd", ""},
+		{"/swap", ""},
+	} {
+		got := inUse(c.disk, mounts, swaps)
+		if (c.says == "") != (got == "") || !strings.Contains(got, c.says) {
+			t.Errorf("%s: got %q, want it to say %q", c.disk, got, c.says)
+		}
+	}
 }
 
 func TestDecideInfrastructure(t *testing.T) {
@@ -351,6 +431,8 @@ func TestDecideInfrastructure(t *testing.T) {
 		{"its help", "", "terraform destroy -help", "", "", ""},
 		{"a server delete", "", "hcloud server delete web1", ruleCloud, "", "fixed"},
 		{"a rebuild in a named context", "", "hcloud --context prod server rebuild web1 --image debian-12", ruleCloud, "", "fixed"},
+		{"a delete after a timeout", "", "hcloud --http-timeout 30s server delete web1", ruleCloud, "", "fixed"},
+		{"a delete at another endpoint", "", "hcloud --hetzner-endpoint https://api.example.com/v1 volume delete data1", ruleCloud, "", "fixed"},
 		{"a volume delete", "", "hcloud volume delete data1", ruleCloud, "", "fixed"},
 		{"a snapshot delete", "", "hcloud image delete 12345", ruleCloud, "", "fixed"},
 		{"protection off", "", "hcloud server disable-protection web1 delete rebuild", ruleCloud, "", "fixed"},
@@ -371,6 +453,11 @@ func TestDecideOnPurpose(t *testing.T) {
 		{"named on the command", "", "HOV_GUARD_REMOVE={repo} rm -rf {repo}", "", "", ""},
 		{"named for the rest of the script", "", "export HOV_GUARD_REMOVE={repo}; sudo rm -rf {repo}", "", "", ""},
 		{"named through env", "", "env HOV_GUARD_REMOVE={repo} rm -rf {repo}", "", "", ""},
+		{"named through sudo", "", "sudo HOV_GUARD_REMOVE={repo} rm -rf {repo}", "", "", ""},
+		{"named through sudo, another folder", "", "sudo HOV_GUARD_REMOVE={home}/plain rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		// A word that only looks like the setting sets nothing.
+		{"only printed", "", "echo HOV_GUARD_REMOVE={repo}; sudo rm -rf {repo}", keep.Checkout, "{repo}", ""},
+		{"only an operand", "", "sudo rm -rf {repo} HOV_GUARD_REMOVE={repo}", keep.Checkout, "{repo}", ""},
 		{"another folder named", "", "HOV_GUARD_REMOVE={home}/plain rm -rf {repo}", keep.Checkout, "{repo}", ""},
 		{"home has no override", "", "HOV_GUARD_REMOVE={home} rm -rf ~", keep.Home, "{home}", "fixed"},
 	})
@@ -393,7 +480,7 @@ func TestDecideSaysWhatToDo(t *testing.T) {
 		{"rm -rf {repo}", []string{"{repo} is a Git checkout", "set HOV_GUARD_REMOVE={repo} on the command you ran"}, []string{"no override"}},
 		{"rm -rf ~", []string{"{home} is the home folder", "no override", "stop and ask"}, []string{"HOV_GUARD_REMOVE"}},
 		{`sudo rm -rf "$X"`, []string{"it runs under sudo", "not written out in full", "call plain `rm`"}, nil},
-		{"find {repo} -delete", []string{"has no test that picks files", "{repo} is a Git checkout"}, nil},
+		{"find {repo} -delete", []string{"runs on files that none of its tests pick", "{repo} is a Git checkout"}, nil},
 		{"dd if=/dev/zero of=/dev/fake1", []string{"Nothing was written.", "/dev/fake1 is a disk or a partition", "set HOV_GUARD_REMOVE=/dev/fake1"}, nil},
 		{"dd if=/dev/zero of=/dev/fake0", []string{"It is mounted at /", "no override"}, []string{"HOV_GUARD_REMOVE"}},
 		{"terraform destroy", []string{"`terraform destroy` deletes every resource", "no override", "a terminal of their own"}, nil},
@@ -498,11 +585,18 @@ func TestDecideUnfinishedChecks(t *testing.T) {
 	}
 }
 
-func TestDecideLeavesLongCommandsAlone(t *testing.T) {
+// A command too long to read is judged like one the parser cannot read: by whether its
+// text holds a spelling nothing else covers.
+func TestDecideLongCommands(t *testing.T) {
 	l := newLab(t)
-	a := l.decider().decide(request{Command: "rm -rf ~ #" + strings.Repeat("x", maxCommand), Cwd: l.root})
+	long := " #" + strings.Repeat("x", maxCommand)
+	a := l.decider().decide(request{Command: "rm -rf ~" + long, Cwd: l.root})
 	if a.Decision != "allow" || a.Rule != ruleUnread {
-		t.Errorf("a command past the size limit gave %s %q", a.Decision, a.Rule)
+		t.Errorf("a plain rm past the size limit gave %s %q", a.Decision, a.Rule)
+	}
+	a = l.decider().decide(request{Command: "sudo rm -rf ~" + long, Cwd: l.root})
+	if a.Decision != "deny" || a.Rule != ruleUnread || !strings.Contains(a.Message, "longer than hov-guard reads") {
+		t.Errorf("a sudo rm past the size limit gave %s %q: %s", a.Decision, a.Rule, a.Message)
 	}
 }
 

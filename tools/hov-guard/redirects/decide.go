@@ -79,7 +79,7 @@ const maxCommand = 1 << 20
 type decider struct {
 	where   keep.Where
 	homeVar string // what ~ and $HOME stand for in the command's shell, "" when unknown
-	device  func(path string) (block bool, mount string)
+	device  func(path string) (block bool, busy string)
 	removal func(cwd string, operands []string, onPurpose string) keep.Verdict
 
 	purpose  []string       // HOV_GUARD_REMOVE values written in the command
@@ -127,6 +127,12 @@ var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|t
 // refuses one that nothing else checks.
 func (d *decider) decide(req request) answer {
 	if len(req.Command) > maxCommand {
+		// Judged as text, like a script the parser could not read.
+		if uncovered.MatchString(req.Command) {
+			return answer{Decision: "deny", Rule: ruleUnread, Message: strings.Join([]string{refused,
+				fmt.Sprintf("This command is longer than hov-guard reads (%d bytes), and it holds a spelling the check at run time does not cover, such as sudo, find, a full path to rm or a tool that destroys a disk or a server.", maxCommand),
+				"Run the step that needs it as a short command of its own."}, "\n")}
+		}
 		return answer{Decision: "allow", Rule: ruleUnread}
 	}
 	d.open.Store(true)
@@ -265,13 +271,11 @@ func (d *decider) script(text string, sh *shell) {
 				}
 			}
 		case *syntax.Word:
-			name, value, ok := assignment(x)
-			switch {
-			case !ok:
-			case name == "HOME":
+			// Any word that could hand a program another HOME leaves ~ unknown. A folder
+			// to remove on purpose counts only where it is set: here as an assignment,
+			// or as a word env or sudo takes as one (see call).
+			if name, _, ok := assignment(x); ok && name == "HOME" {
 				d.homeless = true
-			case name == keep.Named:
-				named = append(named, value)
 			}
 		}
 		return true
@@ -308,6 +312,24 @@ func (d *decider) branch(sh *shell, run func(*shell)) {
 	if sh.skip == "" {
 		sh.skip = in.skip
 	}
+}
+
+// loop reads the body of a loop. A body that changes folder starts its next pass from
+// somewhere else, so it is read once more from a folder nobody knows.
+func (d *decider) loop(sh *shell, run func(*shell)) {
+	was := sh.moved
+	d.branch(sh, run)
+	if sh.moved != was {
+		d.branch(sh, run)
+	}
+}
+
+// chain lists the parts of `a && b && c` in the order they run.
+func chain(st *syntax.Stmt) []*syntax.Stmt {
+	if b, ok := st.Cmd.(*syntax.BinaryCmd); ok && b.Op == syntax.AndStmt && !st.Negated && !st.Background && !st.Coprocess && len(st.Redirs) == 0 {
+		return append(chain(b.X), b.Y)
+	}
+	return []*syntax.Stmt{st}
 }
 
 func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
@@ -349,8 +371,12 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 			d.inside(sh, func(in *shell) { d.stmt(c.X, in) })
 			d.inside(sh, func(in *shell) { d.stmt(c.Y, in) })
 		case syntax.AndStmt:
-			d.stmt(c.X, sh)
-			d.stmt(c.Y, sh)
+			// Only the first part is sure to run. Each later part runs from where the
+			// ones before it leave the script, and only if they all worked: after
+			// `test -d x && cd /tmp`, nobody can say where the script is.
+			parts := append(chain(c.X), c.Y)
+			d.stmt(parts[0], sh)
+			d.branch(sh, func(in *shell) { d.stmts(parts[1:], in) })
 		default:
 			d.stmt(c.X, sh)
 			d.branch(sh, func(in *shell) { d.stmt(c.Y, in) })
@@ -360,15 +386,20 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 	case *syntax.Block:
 		d.stmts(c.Stmts, sh)
 	case *syntax.IfClause:
+		// The body runs from where its condition leaves the script.
 		for clause := c; clause != nil; clause = clause.Else {
-			d.branch(sh, func(in *shell) { d.stmts(clause.Cond, in) })
-			d.branch(sh, func(in *shell) { d.stmts(clause.Then, in) })
+			d.branch(sh, func(in *shell) {
+				d.stmts(clause.Cond, in)
+				d.stmts(clause.Then, in)
+			})
 		}
 	case *syntax.WhileClause:
-		d.branch(sh, func(in *shell) { d.stmts(c.Cond, in) })
-		d.branch(sh, func(in *shell) { d.stmts(c.Do, in) })
+		d.loop(sh, func(in *shell) {
+			d.stmts(c.Cond, in)
+			d.stmts(c.Do, in)
+		})
 	case *syntax.ForClause:
-		d.branch(sh, func(in *shell) { d.stmts(c.Do, in) })
+		d.loop(sh, func(in *shell) { d.stmts(c.Do, in) })
 	case *syntax.CaseClause:
 		for _, item := range c.Items {
 			d.branch(sh, func(in *shell) { d.stmts(item.Stmts, in) })
@@ -562,9 +593,10 @@ type running struct {
 	raw    []*syntax.Word // the words args was read from, one for one
 	cwd    string         // "" when unknown
 	skip   string
-	piped  bool // more arguments arrive on standard input
-	inside bool // runs in a process of its own, so it cannot move this shell
-	other  bool // runs as another user
+	piped  bool           // more arguments arrive on standard input
+	inside bool           // runs in a process of its own, so it cannot move this shell
+	other  bool           // runs as another user
+	named  []*syntax.Word // HOV_GUARD_REMOVE values a wrapper sets for the program
 }
 
 // unwrap reads past the wrappers. It reports false when a word it must understand is
@@ -606,6 +638,10 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 				i++
 				break
 			}
+			if base == "env" && a.text == "-" {
+				note("it runs under env -, which empties PATH")
+				continue
+			}
 			if len(a.text) < 2 || a.text[0] != '-' {
 				break
 			}
@@ -627,7 +663,7 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 			switch base {
 			case "env":
 				switch {
-				case a.text == "-" || flag == "--ignore-environment" || has("i"):
+				case flag == "--ignore-environment" || has("i"):
 					note("it runs under env -i, which empties PATH")
 				case flag == "--split-string" || has("S"):
 					return false
@@ -638,7 +674,8 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 				switch {
 				case flag == "--list" || flag == "--edit" || flag == "--validate" || has("lev"):
 					return false
-				case flag == "--chdir" || flag == "--chroot" || has("DR"):
+				case flag == "--chdir" || flag == "--chroot" || flag == "--login" || has("DRi"):
+					// A login shell starts in the other user's home folder.
 					run.cwd = ""
 				}
 			case "command":
@@ -671,6 +708,9 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 				break
 			}
 			note(unhooks(name, value))
+			if name == keep.Named {
+				run.named = append(run.named, value)
+			}
 			words, raw = words[1:], raw[1:]
 		}
 		if len(words) < w.lead {
@@ -687,6 +727,12 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 var shells = map[string]bool{"bash": true, "sh": true, "dash": true, "zsh": true, "ksh": true, "ash": true}
 
 var diskTools = map[string]bool{"mkfs": true, "mke2fs": true, "mkswap": true, "wipefs": true, "blkdiscard": true}
+
+// The Windows shells a WSL session can start, and the one command read in what they
+// are handed.
+var winShells = map[string]bool{"powershell.exe": true, "powershell": true, "pwsh.exe": true, "pwsh": true, "cmd.exe": true, "cmd": true}
+
+var wslUnregister = regexp.MustCompile(`(?s)\bwsl(\.exe)?\b.*--unregister\b`)
 
 func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	if len(c.Args) == 0 {
@@ -710,6 +756,11 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	}
 	if !unwrap(words, c.Args, &run) {
 		return
+	}
+	for _, w := range run.named {
+		if list, ok := d.path(w.Parts); ok {
+			d.purpose = append(d.purpose, list)
+		}
 	}
 	switch {
 	case run.name == "cd" || run.name == "pushd" || run.name == "popd":
@@ -735,8 +786,19 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		d.find(run, sh)
 	case run.name == "dd" || diskTools[run.name] || strings.HasPrefix(run.name, "mkfs."):
 		d.disk(run)
-	case run.name == "wsl" || run.name == "wsl.exe":
-		if hasWord(run.args, "--unregister") {
+	case run.name == "wsl" || run.name == "wsl.exe" || winShells[run.name]:
+		// A Windows shell is handed the command as text: `powershell.exe -c "wsl ..."`.
+		unregisters := hasWord(run.args, "--unregister")
+		if winShells[run.name] {
+			var text []string
+			for _, a := range run.args {
+				if a.known {
+					text = append(text, a.text)
+				}
+			}
+			unregisters = wslUnregister.MatchString(strings.Join(text, " "))
+		}
+		if unregisters {
 			d.refuse(answer{Rule: ruleWSL, Fixed: true}, refused,
 				"`wsl --unregister` deletes a whole WSL distribution and every file in it.", askFirst)
 		}
@@ -1123,23 +1185,139 @@ func (d *decider) remove(run running) {
 	}})
 }
 
-// Tests of find that pick files by something other than where they are, and the
-// actions whose result find uses as a test.
-var selective = map[string]bool{
+// Tests of find that pick files by something other than where they are. Each takes one
+// word, except the ones in picksAlone.
+var picks = map[string]bool{
 	"-name": true, "-iname": true, "-path": true, "-ipath": true, "-wholename": true, "-iwholename": true,
-	"-regex": true, "-iregex": true, "-lname": true, "-ilname": true, "-newer": true, "-anewer": true,
+	"-regex": true, "-iregex": true, "-lname": true, "-ilname": true, "-anewer": true,
 	"-cnewer": true, "-mtime": true, "-mmin": true, "-atime": true, "-amin": true, "-ctime": true,
-	"-cmin": true, "-size": true, "-empty": true, "-user": true, "-group": true, "-uid": true,
-	"-gid": true, "-nouser": true, "-nogroup": true, "-perm": true, "-samefile": true, "-inum": true,
-	"-links": true, "-used": true, "-fstype": true, "-xtype": true,
-	"-exec": true, "-execdir": true, "-ok": true, "-okdir": true,
+	"-cmin": true, "-size": true, "-user": true, "-group": true, "-uid": true,
+	"-gid": true, "-perm": true, "-samefile": true, "-inum": true,
+	"-links": true, "-used": true, "-fstype": true,
 }
+
+var picksAlone = map[string]bool{"-empty": true, "-nouser": true, "-nogroup": true}
+
+// Words of find that pick nothing and take a value.
+var findValued = map[string]int{"-maxdepth": 1, "-mindepth": 1, "-regextype": 1, "-printf": 1,
+	"-fprint": 1, "-fprint0": 1, "-fls": 1, "-context": 1, "-fprintf": 2}
 
 // Actions of find that run a program on what it finds.
 var executes = map[string]bool{"-exec": true, "-execdir": true, "-ok": true, "-okdir": true}
 
-// find judges a find that deletes everything below where it starts. One that picks
-// files by a test is left alone, and so is one whose tests cannot all be read.
+// findExpr reads a find expression for one question: would -delete run on a file that
+// none of the picking tests match? For that file a picking test is false and every
+// other test is true, so `-name x -delete` leaves it, and `! -name x -delete` or
+// `-name x -o -delete` deletes it.
+type findExpr struct {
+	args  []word
+	i     int
+	fires bool // -delete runs on the file no test picks
+	lost  bool // a word that had to be read is not written out
+}
+
+func (e *findExpr) is(texts ...string) bool {
+	return e.i < len(e.args) && e.args[e.i].known && !e.args[e.i].all && slices.Contains(texts, e.args[e.i].text)
+}
+
+// list, or, and, not and primary follow find's grammar. live says whether find gets as
+// far as this part for that file.
+func (e *findExpr) list(live bool) bool {
+	v := e.or(live)
+	for e.is(",") {
+		e.i++
+		v = e.or(live)
+	}
+	return v
+}
+
+func (e *findExpr) or(live bool) bool {
+	v := e.and(live)
+	for e.is("-o", "-or") {
+		e.i++
+		r := e.and(live && !v)
+		v = v || r
+	}
+	return v
+}
+
+func (e *findExpr) and(live bool) bool {
+	v := e.not(live)
+	for e.i < len(e.args) && !e.is("-o", "-or", ",", ")") {
+		if e.is("-a", "-and") {
+			e.i++
+		}
+		r := e.not(live && v)
+		v = v && r
+	}
+	return v
+}
+
+func (e *findExpr) not(live bool) bool {
+	if e.is("!", "-not") {
+		e.i++
+		return !e.not(live)
+	}
+	return e.primary(live)
+}
+
+func (e *findExpr) primary(live bool) bool {
+	if e.i >= len(e.args) {
+		return true
+	}
+	a := e.args[e.i]
+	e.i++
+	if !a.known || a.all {
+		e.lost = true
+		return true
+	}
+	switch {
+	case a.text == "(":
+		v := e.list(live)
+		if e.is(")") {
+			e.i++
+		}
+		return v
+	case a.text == "-delete":
+		e.fires = e.fires || live
+		return true
+	case a.text == "-false":
+		return false
+	case executes[a.text]:
+		// What the program answers is a test. The form that ends in + is always true.
+		for e.i < len(e.args) {
+			w, before := e.args[e.i], e.args[e.i-1]
+			e.i++
+			if w.known && w.text == ";" {
+				return false
+			}
+			if w.known && w.text == "+" && before.known && before.text == "{}" {
+				return true
+			}
+		}
+		return false
+	case a.text == "-type" || a.text == "-xtype":
+		// Files and folders are all a folder holds that matters; the other kinds are a
+		// pick.
+		kinds := word{}
+		if e.i < len(e.args) {
+			kinds = e.args[e.i]
+			e.i++
+		}
+		return !kinds.known || strings.ContainsAny(kinds.text, "fd")
+	case picksAlone[a.text]:
+		return false
+	case picks[a.text] || strings.HasPrefix(a.text, "-newer"):
+		e.i++
+		return false
+	}
+	e.i += findValued[a.text]
+	return true
+}
+
+// find judges a find whose -delete runs on files that none of its tests pick: it
+// deletes everything, or nearly everything, below where it starts. One whose tests
+// cannot all be read is left alone.
 func (d *decider) find(run running, sh *shell) {
 	args := run.args
 	for len(args) > 0 && args[0].known && !args[0].all {
@@ -1200,23 +1378,16 @@ func (d *decider) find(run running, sh *shell) {
 			return
 		}
 	}
-	deletes := false
-	for _, a := range args {
-		if !a.known || selective[a.text] {
-			return
-		}
-		if a.text == "-delete" {
-			deletes = true
-		}
-	}
-	if !deletes {
+	e := findExpr{args: args}
+	e.list(true)
+	if e.lost || e.i < len(args) || !e.fires {
 		return
 	}
 	if len(roots) == 0 {
 		roots = []word{{text: ".", known: true}}
 	}
 	placed, unknown := place(run, roots, true)
-	what := "Its `find ... -delete` has no test that picks files, so it deletes everything below where it starts."
+	what := "Its `find ... -delete` runs on files that none of its tests pick, so it deletes everything, or nearly everything, below where it starts."
 	d.jobs = append(d.jobs, job{unchecked: true, run: func() {
 		if d.judge(run, placed, what) || unknown == 0 {
 			return
@@ -1255,18 +1426,21 @@ func (d *decider) disk(run running) {
 			path = rest
 		}
 		if !filepath.IsAbs(path) {
-			continue
+			if run.cwd == "" {
+				continue
+			}
+			path = filepath.Join(run.cwd, path)
 		}
-		block, mount := d.device(path)
+		block, busy := d.device(path)
 		if !block {
 			continue
 		}
 		lines := []string{unwritten, fmt.Sprintf("%s is a disk or a partition on this machine, and %s would write over what is on it.", path, run.name)}
 		a := answer{Rule: ruleDisk, Target: path}
 		switch {
-		case mount != "":
+		case busy != "":
 			a.Fixed = true
-			lines = append(lines, fmt.Sprintf("It is mounted at %s, so it is in use.", mount), askFirst)
+			lines = append(lines, busy, askFirst)
 		case d.onPurpose(path):
 			d.cleared = append(d.cleared, keep.Verdict{Reason: ruleDisk, Path: path})
 			continue
@@ -1296,9 +1470,9 @@ func (d *decider) onPurpose(path string) bool {
 	return false
 }
 
-// blockDevice reports whether path is a disk or a partition, and where it or one of
-// its partitions is mounted.
-func blockDevice(path string) (block bool, mount string) {
+// blockDevice reports whether path is a disk or a partition and, when it is in use, a
+// sentence that says how. Where the mounts cannot be read, no disk counts as spare.
+func blockDevice(path string) (block bool, busy string) {
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return false, ""
@@ -1307,21 +1481,52 @@ func blockDevice(path string) (block bool, mount string) {
 	if err != nil || info.Mode()&os.ModeDevice == 0 || info.Mode()&os.ModeCharDevice != 0 {
 		return false, ""
 	}
-	text, _ := os.ReadFile("/proc/mounts")
-	for _, line := range strings.Split(string(text), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 || !strings.HasPrefix(fields[0], "/") {
-			continue
-		}
-		source := fields[0]
-		if resolved, err := filepath.EvalSymlinks(source); err == nil {
-			source = resolved
-		}
-		if rest, below := strings.CutPrefix(source, real); below && strings.Trim(strings.TrimPrefix(rest, "p"), "0123456789") == "" {
-			return true, fields[1]
+	mounts, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return true, "hov-guard cannot read this machine's mounts (/proc/mounts), so it cannot say the disk is spare."
+	}
+	swaps, _ := os.ReadFile("/proc/swaps")
+	return true, inUse(real, string(mounts), string(swaps))
+}
+
+// inUse looks for a disk, or a partition of it, in the tables of mounts and of swap
+// space that is switched on.
+func inUse(disk, mounts, swaps string) string {
+	for n, table := range []string{mounts, swaps} {
+		for _, line := range strings.Split(table, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 || !strings.HasPrefix(fields[0], "/") {
+				continue
+			}
+			source := fields[0]
+			if resolved, err := filepath.EvalSymlinks(source); err == nil {
+				source = resolved
+			}
+			switch {
+			case !partOf(disk, source):
+			case n == 1:
+				return "It holds swap space that is switched on, so it is in use."
+			default:
+				return fmt.Sprintf("It is mounted at %s, so it is in use.", fields[1])
+			}
 		}
 	}
-	return true, ""
+	return ""
+}
+
+// partOf reports whether source is the disk itself or one of its partitions: sda1 of
+// sda, and nvme0n1p2 of nvme0n1, where the disk's own name ends in a digit.
+func partOf(disk, source string) bool {
+	rest, below := strings.CutPrefix(source, disk)
+	if !below || rest == "" || disk == "" {
+		return below && disk != ""
+	}
+	if last := disk[len(disk)-1]; last >= '0' && last <= '9' {
+		if rest, below = strings.CutPrefix(rest, "p"); !below {
+			return false
+		}
+	}
+	return rest != "" && strings.Trim(rest, "0123456789") == ""
 }
 
 // verb skips the options a tool takes before its subcommand and returns the words
@@ -1357,7 +1562,8 @@ func (d *decider) terraform(run running) {
 }
 
 func (d *decider) hcloud(run running) {
-	args := verb(run.args, "--context", "--config", "--endpoint", "--poll-interval", "--debug-file")
+	// The options hcloud 1.72 takes before its subcommand with a value in the next word.
+	args := verb(run.args, "--context", "--config", "--endpoint", "--hetzner-endpoint", "--poll-interval", "--http-timeout", "--debug-file")
 	if len(args) < 2 || !args[0].known || !args[1].known || hasWord(args, "--help", "-h") {
 		return
 	}
