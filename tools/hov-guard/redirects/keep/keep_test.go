@@ -54,6 +54,11 @@ func machine(t *testing.T) (Where, string) {
 	checkout(home + "/strayfile/repo-t")
 	mkdir(t, a+"/.git/rebase-merge")
 	mkdir(t, a+"/.git/refs/remotes/origin")
+	// Shapes a second reader found.
+	mkdir(t, home+"/bares/x.git/hooks")
+	mkdir(t, a+"/.git/modules")
+	git(a+"/.git/modules", "init", "-q", "--bare", "sub") // the history of a submodule
+	git(a+"/vendor", "init", "-q", "--bare", "fix.git")   // a fixture inside a checkout
 	if err := os.Symlink(home+"/SITES", home+"/link"); err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +158,16 @@ func TestRemoval(t *testing.T) {
 		{name: "tags", operands: []string{a + "/.git/refs/tags"}, reason: History, path: a + "/.git/refs/tags"},
 		{name: "the record of where each branch was", operands: []string{a + "/.git/logs"}, reason: History, path: a + "/.git/logs"},
 
+		// What a second reader found.
+		{name: "the objects of a bare repository", operands: []string{home + "/bares/x.git/objects"}, reason: History, path: home + "/bares/x.git/objects"},
+		{name: "the branches of a bare repository", operands: []string{home + "/bares/x.git/refs/heads"}, reason: History, path: home + "/bares/x.git/refs/heads"},
+		{name: "the history of every submodule", operands: []string{a + "/.git/modules"}, reason: History, path: a + "/.git/modules"},
+		{name: "the history of one submodule", operands: []string{a + "/.git/modules/sub"}, reason: History, path: a + "/.git/modules/sub"},
+
 		// Routine removals.
+		{name: "the hooks of a bare repository", operands: []string{home + "/bares/x.git/hooks"}},
+		{name: "a bare repository inside a checkout", operands: []string{a + "/vendor/fix.git"}},
+		{name: "the objects of that one", operands: []string{a + "/vendor/fix.git/objects"}},
 		{name: "a stopped rebase", operands: []string{a + "/.git/rebase-merge"}},
 		{name: "remote branches", operands: []string{a + "/.git/refs/remotes/origin"}},
 		{name: "dependencies", cwd: a, operands: []string{"node_modules"}},

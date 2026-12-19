@@ -54,6 +54,58 @@ func TestMessage(t *testing.T) {
 	}
 }
 
+// A folder that is gone cannot place a relative path. One that still leads somewhere
+// from it is refused, not handed on unjudged.
+func TestAWorkingFolderThatIsGoneRefusesWhatItCannotPlace(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"gone", "kept"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(before)
+	if err := os.Chdir(root + "/gone"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(root + "/gone"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Getwd(); err == nil {
+		t.Skip("this system still names a folder that is gone")
+	}
+	if _, err := os.Lstat("../kept"); err != nil {
+		t.Skip("this system cannot reach a path from a folder that is gone")
+	}
+	judged := 0
+	defer func(check func(string, []string, string) keep.Verdict) { removal = check }(removal)
+	removal = func(string, []string, string) keep.Verdict {
+		judged++
+		return keep.Verdict{}
+	}
+
+	v := judge([]string{"-rf", "../nothing", "../kept"})
+	if v.Reason != adrift || v.Path != "../kept" || judged != 0 {
+		t.Fatalf("a relative path that leads somewhere: %+v, judged %d times", v, judged)
+	}
+	text := message(v, "first")
+	if !strings.Contains(text, "is gone") || !strings.Contains(text, "../kept") || strings.Contains(text, namedVar) || strings.Contains(text, switchVar) {
+		t.Fatalf("message:\n%s", text)
+	}
+	if v := judge([]string{"-rf", "../nothing"}); v.Reason != "" || judged != 1 {
+		t.Fatalf("a relative path that leads nowhere: %+v, judged %d times", v, judged)
+	}
+	if v := judge([]string{"-rf", root + "/kept"}); v.Reason != "" || judged != 2 {
+		t.Fatalf("a full path: %+v, judged %d times", v, judged)
+	}
+	if v := judge([]string{"../kept"}); v.Reason != "" {
+		t.Fatalf("not recursive: %+v", v)
+	}
+}
+
 // A check that fails has judged nothing: the call is refused, and only a recursive one.
 func TestACheckThatFailsRefuses(t *testing.T) {
 	defer func(f func(string, []string, string) keep.Verdict) { removal = f }(removal)
@@ -430,7 +482,7 @@ func TestIncidentInAThrowawayRoot(t *testing.T) {
 				t.Fatalf("%v\n%s", err, out)
 			}
 			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-			if score := lines[len(lines)-1]; score != "score: 48 ok, 0 failed" {
+			if score := lines[len(lines)-1]; score != "score: 54 ok, 0 failed" {
 				t.Fatalf("%s\n%s", score, out)
 			}
 			t.Logf("\n%s", out) // shown by go test -v

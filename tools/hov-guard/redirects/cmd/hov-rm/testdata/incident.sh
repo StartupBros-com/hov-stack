@@ -15,7 +15,7 @@ esac
 [ -z "$(ls -A /home)" ] || abort "/home is not empty"
 if touch /usr/.hov-guard-probe 2>/dev/null; then abort "/usr is writable"; fi
 
-# ---- an invented home: two projects, two worktrees, keys, a build folder ---------------
+# An invented home: two projects, two worktrees, keys, a build folder.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 g() { git -c user.name=t -c user.email=t@example.com "$@"; }
 checkout() {
@@ -39,6 +39,8 @@ g -C "$A" tag v1
 checkout "$H/SITES/repo-b"
 checkout "$H/far/a/b/c/d/repo-far"
 g init -q --bare "$H/bares/x.git"
+mkdir -p "$A/.git/modules"
+g init -q --bare "$A/.git/modules/sub"
 mkdir -p "$H/stray/.git"
 checkout "$H/stray/repo-s"
 checkout /tmp/job/repo
@@ -139,6 +141,9 @@ stop 'a worktree with uncommitted work in it' "$W/w1/src/x.c" 'rm -rf ~/SITES/re
 stop 'the tags of a checkout' "$A/.git/refs/tags/v1" 'rm -rf ~/SITES/repo-a/.git/refs/tags'
 stop 'a folder with a checkout five levels down' "$H/far/a/b/c/d/repo-far/README.md" 'rm -rf ~/far'
 stop 'a bare repository' "$H/bares/x.git/HEAD" 'rm -rf ~/bares/x.git'
+stop 'the objects of a bare repository' "$H/bares/x.git/objects/pack" 'rm -rf ~/bares/x.git/objects'
+stop 'the history of a submodule' "$A/.git/modules/sub/HEAD" 'rm -rf ~/SITES/repo-a/.git/modules/sub'
+stop 'a checkout, by a relative path from a folder that is gone' "$A/src/main.c" 'mkdir ~/SITES/gone && cd ~/SITES/gone && rmdir ~/SITES/gone && rm -rf ../repo-a'
 stop 'a checkout below a stray .git' "$H/stray/repo-s/README.md" 'rm -rf ~/stray/repo-s'
 stop 'keys: rm -rf ~/.ssh' "$H/.ssh/id" 'rm -rf ~/.ssh'
 

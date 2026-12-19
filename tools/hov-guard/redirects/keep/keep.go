@@ -314,23 +314,42 @@ func (c *call) tree(path string) (Verdict, bool) {
 	return Verdict{}, false
 }
 
-// history reports the part of a kept checkout's .git that holds its commits, its
-// branches and tags, and the record of where each branch has been. Hooks, locks,
-// remote branches and the leftovers of a stopped rebase are not that.
+// history reports the part of a repository's Git folder that holds its commits, its
+// branches and tags, the record of where each branch has been, and the history of its
+// submodules. The Git folder is the .git of a kept checkout, or a bare repository that
+// is in no checkout. Hooks, locks, remote branches and the leftovers of a stopped
+// rebase are not that.
 func (c *call) history(path string) bool {
-	cut := strings.LastIndex(path+"/", "/.git/")
-	if cut < 0 {
-		return false
+	if cut := strings.LastIndex(path+"/", "/.git/"); cut >= 0 {
+		return holdsHistory(path, path[cut+len("/.git"):]) && c.kept(path[:cut])
 	}
-	part := strings.Split(strings.TrimPrefix(path[cut+len("/.git"):], "/"), "/")
+	// A bare repository is all Git folder. One inside a checkout is that project's
+	// fixture, as a clone there is.
+	for repo := filepath.Dir(path); repo != "/" && repo != "." && !c.holdsHome(repo); repo = filepath.Dir(repo) {
+		switch kind(repo) {
+		case main, linked:
+			return false
+		case bare:
+			up, _ := c.above(filepath.Dir(repo))
+			return up == "" && holdsHistory(path, path[len(repo):])
+		}
+	}
+	return false
+}
+
+// holdsHistory reports whether rest, the part of path inside a Git folder and "" for
+// the folder itself, is one of the parts that hold history.
+func holdsHistory(path, rest string) bool {
+	part := strings.Split(strings.TrimPrefix(rest, "/"), "/")
 	switch {
 	case part[0] == "", part[0] == "objects", part[0] == "logs":
 	case part[0] == "refs" && (len(part) == 1 || part[1] == "heads" || part[1] == "tags"):
 	case part[0] == "worktrees" && len(part) == 1:
+	case part[0] == "modules" && (len(part) == 1 || kind(path) == bare):
 	default:
 		return false
 	}
-	return c.kept(path[:cut])
+	return true
 }
 
 // everything refuses a removal that names every visible entry of the home folder, a

@@ -13,7 +13,7 @@ It refuses a recursive removal when the resolved path is:
 | The home folder or a folder that holds it; `/` or a folder directly under it; a folder directly under `/usr`, `/var`, `/home`, `/mnt`, `/Users`, `/Volumes`, `/private`, `/System` or `/Library`; a Windows drive's `Users` folder or a home folder in it, seen from WSL | no |
 | Every entry in the home folder, as `*` there or `"$EMPTY"/*` names them | no |
 | A Git checkout that is not inside another checkout, or a bare repository | yes |
-| The history in a checkout's `.git`: the folder itself, its objects, branches, tags, reflogs and worktree records | yes |
+| The history in a checkout's `.git` or in a bare repository: the folder itself, its objects, branches, tags and reflogs, the folder of worktree records, and the history of its submodules (`.git/modules` and each submodule's folder in it) | yes |
 | A linked worktree that holds uncommitted work, or one Git cannot vouch for | yes |
 | Every entry in a checkout, or in a linked worktree that holds uncommitted work | yes |
 | A folder that holds checkouts, worktrees or bare repositories at any depth | yes |
@@ -21,11 +21,15 @@ It refuses a recursive removal when the resolved path is:
 | A folder at the top of a Windows drive (`/mnt/c/Work`) or of a Windows home folder (`/mnt/c/Users/name/Documents`) | yes |
 | `.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.config`, `.local`, `.claude` or `.codex` at the top of the home folder | yes |
 
-Every other call goes to the next `rm` on `PATH` with its arguments unchanged: one file, a removal without `-r`, a folder inside a checkout (build output, installed dependencies, a clone made there), a checkout's hooks, remote branches or stopped rebase, and anything under `/tmp`, `/var/tmp`, `/dev/shm`, or below the home folder inside a folder named `tmp`, `.tmp`, `temp`, `cache`, `.cache`, `Caches`, `Trash` or `.Trash`. A checkout in one of those places is scratch and is not protected.
+Every other call goes to the next `rm` on `PATH` with its arguments unchanged: one file, a removal without `-r`, a folder inside a checkout (build output, installed dependencies, a clone made there), a checkout's hooks, remote branches or stopped rebase, and anything under `/tmp`, `/var/tmp`, `/dev/shm`, or below the home folder inside a folder named `tmp`, `.tmp`, `temp`, `cache`, `.cache`, `Caches`, `Trash` or `.Trash`. A checkout in one of those places is scratch and is not protected. A clone that a tool keeps elsewhere is a checkout like any other: removing `~/.cargo/git`, a folder of mise plugins or of Claude Code marketplaces is refused until it is named in `HOV_GUARD_REMOVE`.
 
 A linked worktree is judged by what only it holds. Its commits live in the checkout it is linked from, so the check runs `git status` in it. With no changed, staged or untracked file the removal goes ahead, as `git worktree remove` would let it; ignored files count for neither. When `git` is missing, fails or takes more than five seconds, the worktree is kept.
 
-The search for checkouts reads the folders below the one named, nearest level first, and stops at the first checkout. `rm` has to read the same folders to remove them. On one workstation (ext4, second run) the search read 200,501 folders in 0.7 s, and removing them took 1.9 s. If the check itself fails on a recursive removal, the call is refused and says so, with `HOV_GUARD_RM=off` as the way through.
+The Windows rows match any `/mnt/<one letter>`, which is where WSL mounts a drive. A Linux disk mounted at such a path gets the same answer.
+
+The search for checkouts reads the folders below the one named, nearest level first, and stops at the first checkout. `rm` has to read the same folders to remove them. On one workstation (ext4, second run) the search read 200,501 folders in 0.7 s, and removing them took 1.9 s. On three real tool folders there (`~/.cargo/registry`, `~/.rustup` and `~/.npm`: 1,565 to 9,057 folders and 46,295 to 66,423 other entries each) it took 26 to 57 ms on a second run, about what a plain walk of them takes. Their first run, with a test run competing for the disk, took 4 to 15 s. If the check itself fails on a recursive removal, the call is refused and says so, with `HOV_GUARD_RM=off` as the way through.
+
+A relative path needs a folder to start from. When the folder the command ran in has been removed, a relative path that still leads somewhere (`../other` does) cannot be placed, so the call is refused, and the message says to run it from a folder that exists or to give the path in full.
 
 A refusal removes nothing, exits 1 and says what the path is:
 
@@ -61,16 +65,18 @@ A call costs 1 to 2 ms more than `rm` alone (300 calls each on one workstation: 
 
 Among the calls that do reach it, these go through:
 
-- a removal without `-r`, so single files are never judged;
+- a removal without `-r`, and a single file with or without it, `.git/packed-refs` and `.git/index` among them;
+- one linked worktree's record (`.git/worktrees/<name>`), which leaves that worktree's files where they are, and a folder inside one submodule's history;
 - a clone or checkout nested inside another checkout, which it takes for that checkout's own content (a fixture, a vendored copy);
 - a checkout inside a scratch-named folder such as `~/work/tmp/`, since the name is the owner's own label;
 - the working folder of a checkout whose history lives elsewhere (`git init --separate-git-dir`; the history folder itself is kept, as a bare repository), and repositories of other tools (`.hg`, `.jj`);
 - a folder of documents, photos or data that is none of the rows above;
+- the account folders (`.ssh` and the rest) when the account has no passwd record and `HOME` points into scratch, since the home folder is then unknown;
 - a linked worktree whose only unsaved state is commits on a detached `HEAD`, which `git worktree remove` lets go too.
 
 **Refusal record.** Each refusal appends one line (time, reason, resolved path, whether the call named everything in it, working directory) to `${XDG_STATE_HOME:-~/.local/state}/hov-guard/rm-refusals.jsonl`. A refusal two scripts down is often printed where nobody reads it; this file is how the operator counts what the switch stopped before deciding whether to keep it on. Nothing reads it back, and deleting it loses only that count.
 
-**Tests.** `go test ./...` in `tools/hov-guard/redirects`. `TestIncidentInAThrowawayRoot` builds an empty root with bubblewrap, makes an invented home with real checkouts and worktrees in it, and runs 19 destructive commands and 10 routine ones against the stand-in, once first on `PATH` and once behind another stand-in. Each destructive command is run twice: with the check on it must leave the files and print the refusal, and with `HOV_GUARD_RM=off` the same command must destroy them, so a case that would have been harmless anyway fails. The second run is left out for one case, the removal of `/`, which GNU `rm` refuses by itself. Without bubblewrap the test is skipped and says so; `HOV_GUARD_TEST_NEEDS_ROOT=1`, which CI sets, makes that a failure. The script it runs, `cmd/hov-rm/testdata/incident.sh`, deletes for real and refuses to start outside that root.
+**Tests.** `go test ./...` in `tools/hov-guard/redirects`. `TestIncidentInAThrowawayRoot` builds an empty root with bubblewrap, makes an invented home with real checkouts and worktrees in it, and runs 22 destructive commands and 10 routine ones against the stand-in, once first on `PATH` and once behind another stand-in. Each destructive command is run twice: with the check on it must leave the files and print the refusal, and with `HOV_GUARD_RM=off` the same command must destroy them, so a case that would have been harmless anyway fails. The second run is left out for one case, the removal of `/`, which GNU `rm` refuses by itself. Without bubblewrap the test is skipped and says so; `HOV_GUARD_TEST_NEEDS_ROOT=1`, which CI sets, makes that a failure. The script it runs, `cmd/hov-rm/testdata/incident.sh`, deletes for real and refuses to start outside that root.
 
 ## Prepare a worker brief from a commit (optional, Linux)
 

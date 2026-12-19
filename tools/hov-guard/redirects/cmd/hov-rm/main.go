@@ -32,6 +32,7 @@ const (
 	maxDepth  = 16
 	askName   = "hov-rm" // the name under which this program only answers
 	fault     = "fault"  // the reason given when the check itself failed
+	adrift    = "adrift" // the reason given when a relative path has no folder to start from
 )
 
 // removal is the check. A variable so a test can make it fail.
@@ -73,7 +74,20 @@ func judge(args []string) (v keep.Verdict) {
 			v = keep.Verdict{Reason: fault, Path: strings.Join(operands, " ")}
 		}
 	}()
-	cwd, _ := os.Getwd()
+	cwd, err := os.Getwd()
+	if err != nil {
+		// The folder this call runs in is gone or cannot be named, so a relative path
+		// cannot be placed. One that still leads somewhere would go by unjudged.
+		var unplaced []string
+		for _, operand := range operands {
+			if _, err := os.Lstat(operand); err == nil && !filepath.IsAbs(operand) {
+				unplaced = append(unplaced, operand)
+			}
+		}
+		if len(unplaced) > 0 {
+			return keep.Verdict{Reason: adrift, Path: strings.Join(unplaced, " ")}
+		}
+	}
 	return removal(cwd, operands, os.Getenv(namedVar))
 }
 
@@ -117,6 +131,11 @@ func message(v keep.Verdict, first string) string {
 	var b strings.Builder
 	line := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	line("%s", first)
+	if v.Reason == adrift {
+		line("rm: The folder this command ran in is gone, so these paths could not be placed and were not checked: %s", v.Path)
+		line("rm: Run it again from a folder that exists, or give each path in full.")
+		return b.String()
+	}
 	if v.Reason == fault {
 		line("rm: Its own check failed before it could judge these paths: %s", v.Path)
 		line("rm: That is a fault in hov-guard, not in the command. Print each path and check it is the folder you meant.")

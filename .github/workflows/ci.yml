@@ -187,7 +187,11 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           sudo apt-get update -q && sudo apt-get install -y --no-install-recommends bubblewrap
-          bwrap --unshare-all --ro-bind / / /usr/bin/true ||
+          # The same mounts the test asks for: a root that binds / alone can pass where
+          # mounting /proc is refused.
+          bwrap --unshare-all --ro-bind /usr /usr --symlink usr/bin /bin \
+            --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+            --proc /proc --dev /dev --tmpfs /tmp --tmpfs /home /usr/bin/true ||
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Vet and test (tools/hov-guard/redirects)
         if: ${{ !cancelled() }}
