@@ -130,7 +130,9 @@ func under(path, root string) bool {
 }
 
 // scratch reports a path inside a scratch root, or below the home folder inside a
-// folder with a scratch name. The scratch folder itself is not scratch.
+// folder with a scratch name. The scratch folder itself is not scratch, and neither is
+// the inside of a repository that only has a scratch name: a checkout named cache is a
+// checkout.
 func (w Where) scratch(path string) bool {
 	for _, root := range w.Scratch {
 		if under(path, root) {
@@ -141,7 +143,7 @@ func (w Where) scratch(path string) bool {
 		return false
 	}
 	for up := filepath.Dir(path); up != w.Home; up = filepath.Dir(up) {
-		if scratchNames[filepath.Base(up)] {
+		if scratchNames[filepath.Base(up)] && kind(up) == plain {
 			return true
 		}
 	}
@@ -188,15 +190,15 @@ func isDir(path string) bool {
 }
 
 // above finds the nearest checkout or linked worktree at or above dir, below the home
-// folder, and says whether it is a checkout that owns its history. A stray .git on the
-// way up is not a checkout, and does not hide the ones below it.
-func (w Where) above(dir string) (root string, owns bool) {
+// folder. A stray .git on the way up is not a checkout, and does not hide the ones
+// below it.
+func (w Where) above(dir string) string {
 	for up := dir; up != "/" && up != "." && !w.holdsHome(up); up = filepath.Dir(up) {
 		if k := kind(up); k == main || k == linked {
-			return up, k == main
+			return up
 		}
 	}
-	return "", false
+	return ""
 }
 
 // kept reports a checkout that owns its history, outside scratch and not inside
@@ -206,14 +208,13 @@ func (w Where) kept(dir string) bool {
 	if kind(dir) != main || w.scratch(dir) {
 		return false
 	}
-	up, _ := w.above(filepath.Dir(dir))
-	return up == ""
+	return w.above(filepath.Dir(dir)) == ""
 }
 
 // call is one judgement, with what it has already read from disk.
 type call struct {
 	Where
-	trees map[string][]string // checkout -> folders of its linked worktrees, links resolved
+	trees map[string][]string // Git's folder of worktree records -> the worktrees, links resolved
 }
 
 // Removal judges one recursive removal: its operands as written, from cwd. onPurpose
@@ -288,13 +289,18 @@ func (c *call) tree(path string) (Verdict, bool) {
 		return Verdict{Reason: History, Path: path}, false
 	}
 	own := kind(path)
-	up, owns := c.above(filepath.Dir(path))
+	up := c.above(filepath.Dir(path))
 	switch {
 	case own == main && up == "":
 		return Verdict{Reason: Checkout, Path: path}, false
 	case own == bare && up == "":
 		return Verdict{Reason: History, Path: path}, false
 	case own == linked:
+		// A worktree made inside this one is not in Git's answer about this one, so
+		// those are looked for first, and the refusal names them.
+		if v := c.holdsWorktrees(path, path); v.Reason != "" {
+			return v, false
+		}
 		// Its commits live in the checkout it is linked from. What only it holds is
 		// uncommitted work, and Git is asked whether there is any.
 		if c.clean(path) {
@@ -304,14 +310,18 @@ func (c *call) tree(path string) (Verdict, bool) {
 	case up == "":
 		return Verdict{}, true
 	}
-	// Inside a checkout, only that checkout's own linked worktrees are at stake, and
-	// Git records where each one is.
-	if owns {
-		if holds := c.worktreesUnder(up, path); len(holds) > 0 {
-			return Verdict{Reason: Checkouts, Path: path, Holds: sample(holds)}, false
-		}
+	// Inside a checkout or a linked worktree, only the linked worktrees of that
+	// repository are at stake, and Git records where each one is.
+	return c.holdsWorktrees(up, path), false
+}
+
+// holdsWorktrees refuses path when a linked worktree of the repository at root lives
+// below it.
+func (c *call) holdsWorktrees(root, path string) Verdict {
+	if holds := c.worktreesUnder(root, path); len(holds) > 0 {
+		return Verdict{Reason: Checkouts, Path: path, Holds: sample(holds)}
 	}
-	return Verdict{}, false
+	return Verdict{}
 }
 
 // history reports the part of a repository's Git folder that holds its commits, its
@@ -330,8 +340,7 @@ func (c *call) history(path string) bool {
 		case main, linked:
 			return false
 		case bare:
-			up, _ := c.above(filepath.Dir(repo))
-			return up == "" && holdsHistory(path, path[len(repo):])
+			return c.above(filepath.Dir(repo)) == "" && holdsHistory(path, path[len(repo):])
 		}
 	}
 	return false
@@ -459,12 +468,27 @@ func folders(dir string) (names []string, repo bool) {
 	return names, repo || marks == 3
 }
 
-// worktreesUnder lists the linked worktrees of the checkout at root that live below
-// path, at any depth. Git records each one's folder in .git/worktrees/<name>/gitdir.
+// records returns the folder where Git keeps one record for each linked worktree of
+// the repository root belongs to. For a checkout that is its .git/worktrees. A linked
+// worktree's .git names its own record, and the others sit beside it.
+func records(root string) string {
+	text, err := os.ReadFile(root + "/.git")
+	if err != nil {
+		return root + "/.git/worktrees"
+	}
+	own := strings.TrimSpace(strings.TrimPrefix(string(text), "gitdir:"))
+	if !filepath.IsAbs(own) {
+		own = filepath.Join(root, own)
+	}
+	return filepath.Dir(own)
+}
+
+// worktreesUnder lists the linked worktrees of the repository root belongs to that
+// live below path, at any depth. Git records each one's folder in <name>/gitdir.
 func (c *call) worktreesUnder(root, path string) []string {
-	trees, read := c.trees[root]
+	admin := records(root)
+	trees, read := c.trees[admin]
 	if !read {
-		admin := root + "/.git/worktrees"
 		entries, _ := os.ReadDir(admin)
 		for _, entry := range entries {
 			text, err := os.ReadFile(filepath.Join(admin, entry.Name(), "gitdir"))
@@ -483,7 +507,7 @@ func (c *call) worktreesUnder(root, path string) []string {
 		if c.trees == nil {
 			c.trees = map[string][]string{}
 		}
-		c.trees[root] = trees
+		c.trees[admin] = trees
 	}
 	var below []string
 	for _, tree := range trees {

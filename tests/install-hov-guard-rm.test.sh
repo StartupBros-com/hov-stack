@@ -95,7 +95,7 @@ has 'HOV_GUARD_RM_DIR names the folder' "$out" "hov-guard rm: installed ($TMP/fr
 
 rc=0; out=$(bash "$SCRIPT" --repo "$FAKE_REPO" --go "$TMP/no-go" --best-effort --dir "$DEST" 2>&1) || rc=$?
 chk 'no go with --best-effort exits 0' 0 "$rc"
-has 'no go with --best-effort says skipped' "$out" 'hov-guard rm: skipped (go not on PATH)'
+has 'no go with --best-effort says skipped' "$out" "hov-guard rm: skipped (no go binary at $TMP/no-go)"
 rc=0; out=$(bash "$SCRIPT" --repo "$FAKE_REPO" --go "$TMP/no-go" --dir "$DEST" 2>&1) || rc=$?
 chk 'no go without --best-effort exits 1' 1 "$rc"
 
@@ -128,6 +128,47 @@ rc=0; out=$(run --frobnicate) || rc=$?
 chk 'an unknown option exits 2' 2 "$rc"
 rc=0; out=$(bash "$SCRIPT" --repo "$TMP/not-a-checkout" --go "$FAKE_GO" --dir "$DEST" 2>&1) || rc=$?
 chk 'a checkout without the source exits 1' 1 "$rc"
+
+# The go binary may be a command name or a path relative to the caller's folder. The
+# build runs from the source folder, so both are settled before it, and only a file counts.
+mkdir -p "$TMP/gobin" "$TMP/caller"
+cp "$FAKE_GO" "$TMP/gobin/go"
+rc=0; out=$(cd "$TMP/caller" && GO=go PATH="$TMP/gobin:$PATH" bash "$SCRIPT" --repo "$FAKE_REPO" --best-effort --dir "$TMP/by-name" 2>&1) || rc=$?
+has 'GO=go is looked up on PATH' "$out" "hov-guard rm: installed ($TMP/by-name/rm)"
+rc=0; out=$(cd "$TMP/caller" && bash "$SCRIPT" --repo "$FAKE_REPO" --go ../gobin/go --dir "$TMP/by-relative" 2>&1) || rc=$?
+chk 'a relative --go exits 0' 0 "$rc"
+has 'a relative --go builds' "$out" "hov-guard rm: installed ($TMP/by-relative/rm)"
+: >"$CALLS"
+rc=0; out=$(bash "$SCRIPT" --repo "$FAKE_REPO" --go "$TMP/gobin" --dir "$TMP/by-folder" 2>&1) || rc=$?
+chk 'a folder given as --go exits 1' 1 "$rc"
+has 'a folder given as --go is not a go' "$out" "install-hov-guard-rm: no go binary at $TMP/gobin"
+rc=0; out=$(bash "$SCRIPT" --repo "$FAKE_REPO" --go "$TMP/gobin" --best-effort --dir "$TMP/by-folder" 2>&1) || rc=$?
+chk 'a folder given as --go with --best-effort exits 0' 0 "$rc"
+has 'a folder given as --go with --best-effort says skipped' "$out" "hov-guard rm: skipped (no go binary at $TMP/gobin)"
+rc=0; out=$(cd "$TMP/caller" && GO=no-such-go-command bash "$SCRIPT" --repo "$FAKE_REPO" --best-effort --dir "$TMP/by-folder" 2>&1) || rc=$?
+has 'a command name that is not on PATH says skipped' "$out" 'hov-guard rm: skipped (no go binary at no-such-go-command)'
+chk 'nothing was built without a usable go' '' "$(cat "$CALLS")"
+[ ! -e "$TMP/by-folder" ] && ok || bad 'an unusable go created the folder'
+
+# An exported CDPATH does not send a relative --go to another folder's go.
+mkdir -p "$TMP/decoy/gobin"
+printf '#!/bin/sh\necho decoy >>"%s"\nexit 1\n' "$TMP/decoy.calls" >"$TMP/decoy/gobin/go"
+chmod +x "$TMP/decoy/gobin/go"
+rc=0; out=$(cd "$TMP" && CDPATH="$TMP/decoy" bash "$SCRIPT" --repo "$FAKE_REPO" --go gobin/go --dir "$TMP/by-cdpath" 2>&1) || rc=$?
+chk 'a relative --go under CDPATH exits 0' 0 "$rc"
+has 'a relative --go under CDPATH builds' "$out" "hov-guard rm: installed ($TMP/by-cdpath/rm)"
+[ ! -e "$TMP/decoy.calls" ] && ok || bad 'CDPATH sent the build to another go'
+
+# With no go anywhere, --best-effort says so; a go that was named and is not there is
+# named in the message, so a mistyped setting does not read as a machine without go.
+mkdir -p "$TMP/nogo-bin" "$TMP/nogo-home"
+ln -s "$(command -v dirname)" "$TMP/nogo-bin/dirname"
+rc=0; out=$(PATH="$TMP/nogo-bin" HOME="$TMP/nogo-home" "$BASH" "$SCRIPT" --repo "$FAKE_REPO" --best-effort --dir "$TMP/by-nogo" 2>&1) || rc=$?
+chk 'no go anywhere with --best-effort exits 0' 0 "$rc"
+chk 'no go anywhere with --best-effort says so' 'hov-guard rm: skipped (go not on PATH)' "$out"
+rc=0; out=$(PATH="$TMP/nogo-bin" HOME="$TMP/nogo-home" "$BASH" "$SCRIPT" --repo "$FAKE_REPO" --dir "$TMP/by-nogo" 2>&1) || rc=$?
+chk 'no go anywhere without --best-effort exits 1' 1 "$rc"
+chk 'no go anywhere without --best-effort says so' 'install-hov-guard-rm: go not found on PATH' "$out"
 
 if [ "$fail" -eq 0 ]; then
   echo "ok — install-hov-guard-rm: $pass/$((pass + fail)) assertions passed"

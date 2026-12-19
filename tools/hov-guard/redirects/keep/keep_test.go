@@ -59,6 +59,15 @@ func machine(t *testing.T) (Where, string) {
 	mkdir(t, a+"/.git/modules")
 	git(a+"/.git/modules", "init", "-q", "--bare", "sub") // the history of a submodule
 	git(a+"/vendor", "init", "-q", "--bare", "fix.git")   // a fixture inside a checkout
+	// Shapes the final review found: a worktree made from inside a worktree, in a folder
+	// Git is told to ignore, and a checkout whose own name is a scratch name.
+	writeFile(t, a+"/.git/info/exclude", ".claude/\n")
+	w4 := a + "/.claude/worktrees/w4"
+	git(a, "worktree", "add", "-q", "-b", "four", w4)
+	git(w4, "worktree", "add", "-q", "-b", "five", w4+"/.claude/worktrees/n1")
+	file(w4 + "/.claude/worktrees/n1/src/y.c")
+	checkout(home + "/odd/cache")
+	file(home + "/odd/cache/build/out.o")
 	if err := os.Symlink(home+"/SITES", home+"/link"); err != nil {
 		t.Fatal(err)
 	}
@@ -103,6 +112,7 @@ func TestRemoval(t *testing.T) {
 	home := w.Home
 	a := home + "/SITES/repo-a"
 	w1 := a + "/.claude/worktrees/w1"
+	w4 := a + "/.claude/worktrees/w4"
 
 	cases := []struct {
 		name      string
@@ -117,7 +127,7 @@ func TestRemoval(t *testing.T) {
 		{name: "home", operands: []string{home}, reason: Home, path: home},
 		{name: "home with a slash", operands: []string{home + "/"}, reason: Home, path: home},
 		{name: "folder above home", operands: []string{root + "/home"}, reason: Home, path: root + "/home"},
-		{name: "everything in home", cwd: home, operands: []string{"SITES", "bares", "far", "link", "notes.txt", "plain", "scratch", "stray", "strayfile", "work"}, reason: Home, path: home, all: true},
+		{name: "everything in home", cwd: home, operands: []string{"SITES", "bares", "far", "link", "notes.txt", "odd", "plain", "scratch", "stray", "strayfile", "work"}, reason: Home, path: home, all: true},
 		{name: "home has no override", operands: []string{home}, onPurpose: home, reason: Home, path: home},
 		{name: "the system", operands: []string{"/"}, reason: System, path: "/"},
 		{name: "a system folder", operands: []string{"/usr"}, reason: System, path: "/usr"},
@@ -164,8 +174,18 @@ func TestRemoval(t *testing.T) {
 		{name: "the history of every submodule", operands: []string{a + "/.git/modules"}, reason: History, path: a + "/.git/modules"},
 		{name: "the history of one submodule", operands: []string{a + "/.git/modules/sub"}, reason: History, path: a + "/.git/modules/sub"},
 
+		// What the final review found.
+		{name: "worktrees made inside a worktree", operands: []string{w4 + "/.claude/worktrees"}, reason: Checkouts, path: w4 + "/.claude/worktrees"},
+		{name: "the folder above those", operands: []string{w4 + "/.claude"}, reason: Checkouts, path: w4 + "/.claude"},
+		{name: "a clean worktree that holds worktrees", operands: []string{w4}, reason: Checkouts, path: w4},
+		{name: "one worktree made inside a worktree", operands: []string{w4 + "/.claude/worktrees/n1"}, reason: Worktree, path: w4 + "/.claude/worktrees/n1"},
+		{name: "a checkout with a scratch name", operands: []string{home + "/odd/cache"}, reason: Checkout, path: home + "/odd/cache"},
+		{name: "the folder above a checkout with a scratch name", operands: []string{home + "/odd"}, reason: Checkouts, path: home + "/odd"},
+		{name: "the history of a checkout with a scratch name", operands: []string{home + "/odd/cache/.git"}, reason: History, path: home + "/odd/cache/.git"},
+
 		// Routine removals.
 		{name: "the hooks of a bare repository", operands: []string{home + "/bares/x.git/hooks"}},
+		{name: "a build folder in a checkout with a scratch name", operands: []string{home + "/odd/cache/build"}},
 		{name: "a bare repository inside a checkout", operands: []string{a + "/vendor/fix.git"}},
 		{name: "the objects of that one", operands: []string{a + "/vendor/fix.git/objects"}},
 		{name: "a stopped rebase", operands: []string{a + "/.git/rebase-merge"}},
@@ -223,13 +243,43 @@ func TestRemovedWorktreesDoNotCount(t *testing.T) {
 	if v := w.Removal("/", []string{trees}, ""); v.Reason != Checkouts {
 		t.Fatalf("before: %+v", v)
 	}
-	for _, name := range []string{"w1", "w2", "w3"} {
+	for _, name := range []string{"w1", "w2", "w3", "w4"} {
 		if err := os.RemoveAll(trees + "/" + name); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if v := w.Removal("/", []string{trees}, ""); v.Reason != "" {
 		t.Fatalf("after: %+v", v)
+	}
+}
+
+// Newer Git can write a worktree's two pointers as relative paths. A worktree made
+// inside a worktree is found through them all the same.
+func TestWorktreePointersMayBeRelative(t *testing.T) {
+	w, _ := machine(t)
+	a := w.Home + "/SITES/repo-a"
+	w4 := a + "/.claude/worktrees/w4"
+	writeFile(t, w4+"/.git", "gitdir: ../../../.git/worktrees/w4\n")
+	writeFile(t, a+"/.git/worktrees/n1/gitdir", "../../../.claude/worktrees/w4/.claude/worktrees/n1/.git\n")
+	for _, path := range []string{w4, w4 + "/.claude", w4 + "/.claude/worktrees"} {
+		if v := w.Removal("/", []string{path}, ""); v.Reason != Checkouts || v.Path != path {
+			t.Errorf("%s: %+v", path, v)
+		}
+	}
+	if v := w.Removal("/", []string{w4 + "/.claude/worktrees/n1"}, ""); v.Reason != Worktree {
+		t.Errorf("the worktree inside: %+v", v)
+	}
+}
+
+// A worktree with work of its own that also holds a worktree is refused for what it
+// holds, so the message names the other worktree too.
+func TestADirtyWorktreeThatHoldsWorktrees(t *testing.T) {
+	w, _ := machine(t)
+	w4 := w.Home + "/SITES/repo-a/.claude/worktrees/w4"
+	writeFile(t, w4+"/src/z.c", "work\n")
+	v := w.Removal("/", []string{w4}, "")
+	if v.Reason != Checkouts || len(v.Holds) != 1 || v.Holds[0] != ".claude/worktrees/n1" {
+		t.Fatalf("%+v", v)
 	}
 }
 

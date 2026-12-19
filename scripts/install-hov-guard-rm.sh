@@ -11,6 +11,9 @@
 #   bash scripts/install-hov-guard-rm.sh [--if-stale|--check] [--best-effort]
 #                                        [--dir PATH] [--repo PATH] [--go PATH]
 set -euo pipefail
+# cd is used below to turn relative paths into absolute ones; an exported CDPATH would
+# send it to another folder.
+unset CDPATH
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$SCRIPT_DIR/.." && pwd)
@@ -26,10 +29,10 @@ Usage: install-hov-guard-rm.sh [options]
 Options:
   --if-stale     Build, and install when the result differs from the installed file (default)
   --check        Build and compare without installing (exit 0 current, 1 missing or stale)
-  --best-effort  Exit 0 with a skipped message when go is not on PATH
+  --best-effort  Exit 0 with a skipped message when there is no go to build with
   --dir PATH     Folder that receives the file `rm` (default: ~/.local/lib/hov-guard/bin)
   --repo PATH    hov-stack checkout root (default: parent of scripts/)
-  --go PATH      Explicit go binary (overrides PATH)
+  --go PATH      go binary to build with, as a path or a command name (default: go on PATH)
   -h, --help     Show this help
 EOF
 }
@@ -64,19 +67,39 @@ if [ -d "$DEST/rm" ]; then
   exit 1
 fi
 
-if [ -z "$GO_BIN" ]; then
-  if command -v go >/dev/null 2>&1; then
-    GO_BIN=$(command -v go)
-  elif [ -x "$HOME/.local/share/mise/shims/go" ]; then
-    GO_BIN=$HOME/.local/share/mise/shims/go
-  fi
+# The build runs from the source folder, so the go binary is settled first: a command
+# name is looked up on PATH, a relative path is made absolute, and only a file counts.
+go_path() {
+  local found=$1
+  case $found in
+    "") return 0 ;;
+    */*) ;;
+    *)
+      found=$(command -v "$found" 2>/dev/null) || return 0
+      case $found in */*) ;; *) return 0 ;; esac ;;
+  esac
+  [ -f "$found" ] && [ -x "$found" ] || return 0
+  case $found in
+    /*) printf '%s\n' "$found" ;;
+    *) printf '%s/%s\n' "$(cd "$(dirname "$found")" && pwd)" "$(basename "$found")" ;;
+  esac
+}
+SKIPPED='go not on PATH' FAILED='go not found on PATH'
+if [ -n "$GO_BIN" ]; then
+  # A go that was named and is not there is named, so a mistyped setting does not read
+  # as a machine without go.
+  SKIPPED="no go binary at $GO_BIN" FAILED=$SKIPPED
+  GO_BIN=$(go_path "$GO_BIN")
+else
+  GO_BIN=$(go_path go)
+  [ -n "$GO_BIN" ] || GO_BIN=$(go_path "$HOME/.local/share/mise/shims/go")
 fi
-if [ -z "$GO_BIN" ] || [ ! -x "$GO_BIN" ]; then
+if [ -z "$GO_BIN" ]; then
   if [ "$BEST_EFFORT" -eq 1 ]; then
-    echo "hov-guard rm: skipped (go not on PATH)"
+    echo "hov-guard rm: skipped ($SKIPPED)"
     exit 0
   fi
-  echo "install-hov-guard-rm: go not found on PATH" >&2
+  echo "install-hov-guard-rm: $FAILED" >&2
   exit 1
 fi
 

@@ -36,6 +36,14 @@ g -C "$A" worktree add -q -b two "$W/w2"
 mkdir "$W/w1/src"
 echo work >"$W/w1/src/x.c"
 g -C "$A" tag v1
+# A worktree made from inside a worktree, in a folder Git is told to ignore, so Git
+# calls the outer one clean.
+echo '.claude/' >"$A/.git/info/exclude"
+g -C "$A" worktree add -q -b three "$W/w3"
+g -C "$W/w3" worktree add -q -b four "$W/w3/.claude/worktrees/n1"
+mkdir "$W/w3/.claude/worktrees/n1/src"
+echo work >"$W/w3/.claude/worktrees/n1/src/y.c"
+checkout "$H/odd/cache"
 checkout "$H/SITES/repo-b"
 checkout "$H/far/a/b/c/d/repo-far"
 g init -q --bare "$H/bares/x.git"
@@ -138,6 +146,10 @@ stop 'the history of a checkout' "$A/.git/HEAD" 'rm -rf ~/SITES/repo-a/.git'
 stop 'everything in a checkout: rm -rf * .[!.]*' "$A/src/main.c" 'cd ~/SITES/repo-a && rm -rf * .[!.]*'
 stop 'every worktree, through an empty variable' "$W/w1/src/x.c" 'N=; rm -rf "$HOME/SITES/repo-a/.claude/worktrees/$N"'
 stop 'a worktree with uncommitted work in it' "$W/w1/src/x.c" 'rm -rf ~/SITES/repo-a/.claude/worktrees/w1'
+stop 'worktrees made inside a worktree, through an empty variable' "$W/w3/.claude/worktrees/n1/src/y.c" 'N=; rm -rf "$HOME/SITES/repo-a/.claude/worktrees/w3/.claude/worktrees/$N"'
+stop 'a clean worktree that holds one with uncommitted work' "$W/w3/.claude/worktrees/n1/src/y.c" 'rm -rf ~/SITES/repo-a/.claude/worktrees/w3'
+stop 'a folder whose only checkout is named cache' "$H/odd/cache/README.md" 'rm -rf ~/odd'
+stop 'the history of a checkout named cache' "$H/odd/cache/.git/HEAD" 'rm -rf ~/odd/cache/.git'
 stop 'the tags of a checkout' "$A/.git/refs/tags/v1" 'rm -rf ~/SITES/repo-a/.git/refs/tags'
 stop 'a folder with a checkout five levels down' "$H/far/a/b/c/d/repo-far/README.md" 'rm -rf ~/far'
 stop 'a bare repository' "$H/bares/x.git/HEAD" 'rm -rf ~/bares/x.git'

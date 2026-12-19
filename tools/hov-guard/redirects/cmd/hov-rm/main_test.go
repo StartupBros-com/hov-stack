@@ -482,7 +482,7 @@ func TestIncidentInAThrowawayRoot(t *testing.T) {
 				t.Fatalf("%v\n%s", err, out)
 			}
 			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-			if score := lines[len(lines)-1]; score != "score: 54 ok, 0 failed" {
+			if score := lines[len(lines)-1]; score != "score: 62 ok, 0 failed" {
 				t.Fatalf("%s\n%s", score, out)
 			}
 			t.Logf("\n%s", out) // shown by go test -v
