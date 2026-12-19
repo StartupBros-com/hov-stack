@@ -283,6 +283,35 @@ test('mid-rebase, a recovery command does not carry a later destructive segment 
   }
 });
 
+// A `cd` whose target cannot be read (a variable, a command substitution)
+// leaves the folder unknown. The rules still apply there. The compiled hook
+// once let every one of these through, so this runs against it as well.
+test('keeps refusing after a cd into a folder it cannot read', async () => {
+  const noRepo = mkTmp('gg-unknown-cd-');
+  try {
+    for (const c of [
+      'cd "$DIR" && git reset --hard',
+      'cd $DIR && git checkout -f',
+      'cd "$HOME/project" && git clean -fd',
+      'cd "$(pwd)" && git reset --hard',
+      'cd "$DIR"; git branch -D topic',
+      'cd "$DIR" && cd sub && git reset --hard',
+      'cd "$DIR" && git add .',
+      'cd "$DIR" && git checkout -- a.txt',
+      'cd "$DIR" && git -C sub checkout -- a.txt',
+      'cd "$DIR" && git -C sub commit -m note && git reset --hard',
+      'cd "$DIR" && git gc --prune=now',
+    ]) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: noRepo })), 'block', c);
+    }
+    for (const c of ['cd "$DIR" && git status', 'cd "$DIR" && git commit -m note', 'cd "$DIR" && git show HEAD:a.js > b.js']) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: noRepo }), c);
+    }
+  } finally {
+    rmTmp(noRepo);
+  }
+});
+
 // Forms that reach the same losses by another spelling: an older version of a
 // file redirected onto the file, a ref deleted by plumbing, a forced `git rm`,
 // and the two commands that erase what recovery depends on (the reflog, the
@@ -332,6 +361,21 @@ test('blocks the history forms that lose uncommitted work or the means to recove
       'git gc --prune=now',
       'git gc --aggressive --prune=now',
       'git gc --prun=now',
+      // git takes these shortened or clustered options.
+      'git reset --me',
+      'git reflog expire --expire-u=now --all',
+      'git update-ref -dm note refs/heads/topic',
+      // git opens the --output file for writing before it reads the source.
+      'git show --output=a.js HEAD:a.js',
+      'git show --output a.js HEAD:a.js',
+      // A subshell's closing parenthesis right after the subcommand or a value.
+      '(cd repo && git prune)',
+      '(cd repo && git reflog expire --all --expire=now)',
+      // The folder is not known after a cd into a variable.
+      'cd "$DIR" && git show HEAD:src/app.js > src/app.js',
+      'git -c gc.reflogExpire=now gc',
+      'git -c gc.reflogExpire=90.days -c gc.reflogExpireUnreachable=now gc',
+      'git -c gc.reflogExpire=now reflog expire --all',
       // git reads an age of `0` as this moment.
       'git gc --prune=0',
       'git -c gc.pruneExpire=now gc',
@@ -391,6 +435,11 @@ test('passes the history forms that lose nothing', async () => {
       'git gc',
       'git gc --auto',
       'git gc --prune=2.weeks.ago',
+      'git reflog expire --dry-run --expire=now --all',
+      'git update-ref -md refs/heads/topic HEAD',
+      'git show --output=b.js HEAD:a.js',
+      'git -c gc.reflogExpire=90.days gc',
+      'git -c gc.reflogExpire=now reflog expire --dry-run --all',
       'git -c gc.pruneExpire=2.weeks.ago gc',
       'git -c gc.auto=0 gc',
       'git prune -n',
