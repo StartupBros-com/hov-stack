@@ -95,7 +95,10 @@ if [ "${HOV_GUARD_RM-}" = on ]; then
           "$guard_rm" | "$guard_rm":*) ;;
           *)
             guard_rest=:$PATH:
-            guard_rest=${guard_rest//":$guard_rm:"/:}
+            # Until none is left: one pass leaves every second of several copies in a row.
+            while [[ $guard_rest == *":$guard_rm:"* ]]; do
+              guard_rest=${guard_rest//":$guard_rm:"/:}
+            done
             guard_rest=${guard_rest#:}
             guard_rest=${guard_rest%:}
             export PATH="$guard_rm${guard_rest:+:$guard_rest}"

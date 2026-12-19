@@ -63,7 +63,7 @@ A call costs 1 to 2 ms more than `rm` alone (300 calls each on one workstation: 
 /tmp/hov-rm-ask/hov-rm -rf ./build     # "hov-guard would let this rm run."
 ```
 
-**What it does not see.** Only a program that finds `rm` through `PATH` reaches it. These remove files without doing that: `/bin/rm` and `/usr/bin/rm` called by full path, `command -p rm` and, where sudo sets a `PATH` of its own, `sudo rm`, a script that resets `PATH` or runs under `env -i`, a shell alias or function named `rm`, `find -delete`, `rsync --delete`, `git clean`, and a program that removes files itself, as Python's `shutil.rmtree` does. It runs for Claude Code tool shells only. It knows nothing of cloud resources: a `terraform destroy` or a provider's delete call is outside it. DCG stays in place for the commands it reads.
+**What it does not see.** Only a program that finds `rm` through `PATH` reaches it. These remove files without doing that: `/bin/rm` and `/usr/bin/rm` called by full path, `command -p rm` and, where sudo sets a `PATH` of its own, `sudo rm`, a script that resets `PATH` or runs under `env -i`, a shell alias or function named `rm`, `find -delete`, `rsync --delete`, `git clean`, and a program that removes files itself, as Python's `shutil.rmtree` does. It runs for Claude Code tool shells and for omp started through `bin/hov-omp`, nowhere else. It knows nothing of cloud resources: a `terraform destroy` or a provider's delete call is outside it. DCG stays in place for the commands it reads.
 
 Among the calls that do reach it, these go through:
 
