@@ -364,6 +364,12 @@ func TestDecideFoldersACdCannotReach(t *testing.T) {
 		{"through a missing folder, by a relative path", "{repo}", "cd nope/.. ; sudo rm -rf ../repo-a", ruleUnchecked, "", ""},
 		{"through a missing folder, with -P", "{home}/SITES", "cd -P {root}/tmp/nope/.. ; sudo rm -rf repo-a", ruleUnchecked, "", ""},
 		{"through a folder that is there", "{home}/SITES", "cd {root}/tmp/job/.. ; sudo rm -rf repo-a", "", "", ""},
+		// bash refuses an option cd does not have and stays where it was.
+		{"an option cd does not have", "{home}/SITES", "cd -n {root}/tmp/job; sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"a slip for -P", "{home}/SITES", "cd -p {root}/tmp/job; sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"one it has among them", "{home}/SITES", "cd -Px {root}/tmp/job; sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"the options it has", "{home}/SITES", "cd -Pe {root}/tmp/job; sudo rm -rf repo-a", "", "", ""},
+		{"-L and then the folder", "{home}/SITES", "cd -L {root}/tmp/job; sudo rm -rf x.txt", "", "", ""},
 	})
 }
 

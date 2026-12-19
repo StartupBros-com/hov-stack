@@ -1110,6 +1110,14 @@ func (d *decider) move(run running, sh *shell) {
 				// where it is.
 				return
 			}
+			if run.name == "cd" && strings.Trim(a.text[1:], "LPe@") != "" {
+				// An option cd does not have (`cd -p x` for `cd -P x`): the shell refuses
+				// it and stays where it was, so the folder it names is not where what
+				// follows runs.
+				sh.moved++
+				sh.lost()
+				return
+			}
 			// Of -L and -P, the last one written counts.
 			if k := strings.LastIndexAny(a.text, "LP"); k >= 0 && run.name == "cd" {
 				physical = a.text[k] == 'P'
