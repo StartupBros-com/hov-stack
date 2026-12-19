@@ -10,7 +10,10 @@
  *      forms of checkout, checkout -f, switch -f / --discard-changes,
  *      restore <path>, push --force, push --delete/-d/:ref (remote branch
  *      deletion), push +refspec (bare force), clean -f, branch -D, stash
- *      drop/clear — each answered with a safer alternative (escape:
+ *      drop/clear, `show <commit>:<path>` redirected onto that path,
+ *      reset --merge, update-ref -d, rm -f, reflog expire --expire=now,
+ *      gc --prune=now, prune, read-tree --reset -u — each answered with a
+ *      safer alternative (escape:
  *      ALLOW_DESTRUCTIVE_GIT=1). While a rebase is in progress the documented
  *      recovery commands (the path forms of checkout, restore) are allowed
  *      automatically so the agent isn't trapped mid-rebase; the rest of the
@@ -205,6 +208,123 @@ const checkoutLoss = (c) => {
   return head.some((w) => w === '.' || w.startsWith('./')) ? 'paths' : '';
 };
 
+// The argument words of a `git <sub> ...` segment (redirections dropped), or
+// null when the segment runs another subcommand. A `)` that closes a subshell
+// or a command substitution is not part of the last word.
+const subWords = (c, sub) => {
+  const m = reGit(sub + String.raw`(?:\s|\)|$)`).exec(c);
+  if (!m) return null;
+  return argWords(c.slice(m[0].length))
+    .map((w) => w.replace(/\)+$/, ''))
+    .filter(Boolean);
+};
+// The words before a `--` separator: where the options are.
+const optionWords = (words) => {
+  const sep = words.indexOf('--');
+  return sep === -1 ? words : words.slice(0, sep);
+};
+// A short-option word that carries the letter: `-n`, `-rn`.
+const hasShortFlag = (word, letter) => /^-[A-Za-z]+$/.test(word) && word.includes(letter);
+// An expiry age that spares nothing. git reads `0` as this moment, so it acts
+// as `now` does.
+const expiresEverything = (age) => /^(?:now|all|0)$/.test(age.replace(/["']/g, ''));
+// Whether a `-c <name>=<age>` option gives one of the named settings (written
+// in lower case) an age that spares nothing, for this one run.
+const oneRunAgeSparesNothing = (c, expand, names) => {
+  const words = expand(c).replace(/["']/g, '').split(/\s+/);
+  for (let i = 0; i < words.length - 1; i++) {
+    if (words[i] !== '-c') continue;
+    const eq = words[i + 1].indexOf('=');
+    if (eq === -1) continue;
+    if (names.includes(words[i + 1].slice(0, eq).toLowerCase()) && expiresEverything(words[i + 1].slice(eq + 1))) {
+      return true;
+    }
+  }
+  return false;
+};
+
+// `git show <commit>:<path> > <path>` (also `git cat-file -p`): the shell
+// empties the working copy of that file before git writes the older version
+// into it, so uncommitted changes to it are gone. `>>` appends and loses
+// nothing. The target is matched against the source path as written, and
+// under `-C <dir>` also against `<dir>/<path>`: with `-C` git reads another
+// checkout, but the redirect still empties the file of that name in the
+// folder the command runs in. Both sides are resolved from the segment's
+// folder; where that folder is not known, or a path holds a variable the
+// command does not set, they are compared as tidied text. Quoted text and
+// same-command variables are restored first. `--output <file>` counts as a
+// redirect to that file. Not covered: a pipe into another program that writes
+// the file (`| tee <path>`). Read wrongly: a source named from a subfolder of
+// its repository without `./`. git reads that from the repository root, and
+// the guard, which does not ask git where the root is, reads it from the
+// subfolder: it passes a redirect onto the root's file and refuses one onto
+// the subfolder's file of the same name.
+const showOverwritesSource = (c, expand = (s) => s, cwd = '') => {
+  const m = reGit(String.raw`(?:show|cat-file)(?:\s|$)`).exec(c);
+  if (!m) return false;
+  // A word as the shell hands it over: without a `)` or `&` that ends the
+  // command right after it, quotes off, quoted text and variables restored.
+  const plain = (w) => expand(w.replace(/[)&]+$/, '').replace(/["']/g, ''));
+  const sources = [];
+  const targets = [];
+  const tokens = c.slice(m[0].length).split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.startsWith('#')) break;
+    // `--output <file>` makes git open the file for writing, which empties it
+    // as a redirect does.
+    if (t === '--output' || t.startsWith('--output=')) {
+      let named = t.slice(9);
+      if (t === '--output') {
+        i++;
+        named = tokens[i] || '';
+      }
+      if (plain(named)) targets.push(plain(named));
+      continue;
+    }
+    let word = t;
+    const r = /^(.*?)(>>?)(.*)$/.exec(t);
+    if (r) {
+      // What stands before the `>` is the redirection's own descriptor (`2>`,
+      // `&>`) or a word of its own (`HEAD:a.js>a.js`).
+      word = /^(?:\d+|&)$/.test(r[1]) ? '' : r[1];
+      const viaAmpersand = r[3].startsWith('&');
+      let target = viaAmpersand ? r[3].slice(1) : r[3];
+      if (!target) {
+        i++;
+        target = tokens[i] || '';
+      }
+      target = plain(target);
+      // `>&2` and `>&-` copy or close a descriptor; `>&file` writes the file.
+      // Any descriptor opened with `>` empties its file, `2>` included.
+      const descriptor = viaAmpersand && /^(?:\d+|-)$/.test(target);
+      if (r[2] === '>' && target && !descriptor) targets.push(target);
+    }
+    if (!word || word.startsWith('-')) continue;
+    // `<commit>:<path>`, and `:<stage>:<path>` for an index stage.
+    const object = plain(word);
+    const first = object.indexOf(':');
+    const last = object.lastIndexOf(':');
+    if (first !== -1 && first < object.length - 1) sources.push(object.slice(first + 1));
+    if (last > first && last < object.length - 1) sources.push(object.slice(last + 1));
+  }
+  if (!sources.length || !targets.length) return false;
+  // One spelling per file: from the segment's folder when that is known and
+  // the path holds no unexpanded variable, else the tidied text.
+  const key = (p) => (cwd && !p.includes('$') ? path.resolve(cwd, p) : path.normalize(p));
+  const dashC = EXTRACT_CWD_RE.exec(c);
+  const gitDir = dashC ? expand(unquote(dashC[1])) : '';
+  const written = [];
+  for (const source of sources) {
+    written.push(key(source));
+    if (gitDir) written.push(key(path.join(gitDir, source)));
+  }
+  for (const target of targets) {
+    if (written.includes(key(target))) return true;
+  }
+  return false;
+};
+
 // Destructive commands that discard work/history, each mapped to a safer form.
 // `recoverable: true` marks the documented mid-rebase recovery path
 // (the path forms of checkout, restore), which is allowed while a rebase is in
@@ -306,6 +426,126 @@ const DESTRUCTIVE_GIT = [
     danger: (c) => reGit(String.raw`stash\s+(?:drop|clear)\b`).test(c),
     why: 'permanently drops stashed changes',
     safe: 'git stash list (verify first)',
+  },
+  {
+    label: 'git show <commit>:<path> > <path>',
+    danger: (c, expand, cwd) => showOverwritesSource(c, expand, cwd),
+    why: 'the redirect empties the working copy of that file before git writes the older version into it, so uncommitted changes to it are lost',
+    safe: 'git stash push <path> first (preserves changes), or write the older version somewhere else: `git show <commit>:<path> > /tmp/<name>`',
+  },
+  {
+    label: 'git reset --merge',
+    danger: (c) => {
+      const words = subWords(c, 'reset');
+      // git takes any prefix that is not also one of `--mixed`: `--me`, `--mer`.
+      return !!words && optionWords(words).some((w) => abbreviates(w, '--merge', 4));
+    },
+    why: 'discards staged changes: a file changed in the index is reset in the working tree as well',
+    safe: 'git stash (recoverable); to back out of a merge, `git merge --abort`',
+  },
+  {
+    label: 'git update-ref -d',
+    danger: (c) => {
+      const words = subWords(c, 'update-ref');
+      if (!words) return false;
+      const opts = optionWords(words);
+      for (let i = 0; i < opts.length; i++) {
+        const w = opts[i];
+        if (!/^-[A-Za-z]/.test(w)) continue;
+        // A cluster of short flags. `-m` takes the rest of its word, or else
+        // the next word, as the reflog message: `-dm note` deletes, `-md` does
+        // not, and in `-m -d` the `-d` is the message.
+        const d = w.indexOf('d');
+        const m = w.indexOf('m');
+        if (d !== -1 && (m === -1 || d < m)) return true;
+        if (m !== -1 && m === w.length - 1) i++;
+      }
+      return false;
+    },
+    why: 'deletes the ref with no merged check: on a branch that is `git branch -D`, and on `refs/stash` it drops every stash',
+    safe: 'for a merged branch, gh pr merge --delete-branch or wt-sweep.sh; to retire a branch, rename it (`git branch -m <name> <name>-old`); for any other ref, point a second ref at the same commit first (`git update-ref refs/backup/<name> <ref>`) so it stays reachable',
+  },
+  {
+    label: 'git rm -f',
+    danger: (c) => {
+      const words = subWords(c, 'rm');
+      if (!words) return false;
+      const opts = optionWords(words);
+      if (!opts.some((w) => forcesInCluster(w, '') || abbreviates(w, '--force', 3))) return false;
+      // --cached leaves the files in place; -n / --dry-run removes nothing.
+      return !opts.some(
+        (w) => abbreviates(w, '--cached', 3) || hasShortFlag(w, 'n') || abbreviates(w, '--dry-run', 3)
+      );
+    },
+    why: 'deletes the files even when they hold uncommitted changes',
+    safe: '`git rm <path>` (refuses when the file has uncommitted changes), or `git rm --cached <path>` to untrack it and keep the file',
+  },
+  {
+    label: 'git reflog expire --expire=now',
+    danger: (c, expand) => {
+      // `git gc` expires the reflog too.
+      const isGc = !!subWords(c, 'gc');
+      const words = subWords(c, 'reflog');
+      if (!isGc && (!words || words[0] !== 'expire')) return false;
+      // --dry-run only lists what would go.
+      if (words && words.some((w) => abbreviates(w, '--dry-run', 3))) return false;
+      // Both commands take the age as configuration for this one run.
+      if (oneRunAgeSparesNothing(c, expand, ['gc.reflogexpire', 'gc.reflogexpireunreachable'])) return true;
+      if (!words) return false;
+      for (let i = 1; i < words.length; i++) {
+        const eq = words[i].indexOf('=');
+        // git takes `--expire` and any longer prefix of `--expire-unreachable`.
+        if (!abbreviates(eq === -1 ? words[i] : words[i].slice(0, eq), '--expire-unreachable', 8)) continue;
+        if (expiresEverything(expand(eq === -1 ? words[i + 1] || '' : words[i].slice(eq + 1)))) return true;
+      }
+      return false;
+    },
+    why: 'erases the reflog entries that make dropped commits, hard resets and stashes recoverable',
+    safe: 'leave the reflog alone: git expires old entries on its own schedule',
+  },
+  {
+    label: 'git gc --prune=now',
+    danger: (c, expand) => {
+      const words = subWords(c, 'gc');
+      if (!words) return false;
+      // The same age given as configuration for this one run.
+      if (oneRunAgeSparesNothing(c, expand, ['gc.pruneexpire'])) return true;
+      return words.some((w) => {
+        const eq = w.indexOf('=');
+        return eq !== -1 && abbreviates(w.slice(0, eq), '--prune', 3) && expiresEverything(expand(w.slice(eq + 1)));
+      });
+    },
+    why: 'deletes unreachable objects at once: the last copy of anything dropped, reset away, or staged and never committed',
+    safe: '`git gc` (keeps the two-week grace period)',
+  },
+  {
+    label: 'git prune',
+    danger: (c, expand) => {
+      const words = subWords(c, 'prune');
+      if (!words) return false;
+      const opts = optionWords(words);
+      if (opts.some((w) => hasShortFlag(w, 'n') || abbreviates(w, '--dry-run', 3))) return false;
+      for (let i = 0; i < opts.length; i++) {
+        const eq = opts[i].indexOf('=');
+        if (!abbreviates(eq === -1 ? opts[i] : opts[i].slice(0, eq), '--expire', 3)) continue;
+        // An age keeps what is newer than it; `now` keeps nothing.
+        return expiresEverything(expand(eq === -1 ? opts[i + 1] || '' : opts[i].slice(eq + 1)));
+      }
+      return true; // no --expire: every unreachable object goes
+    },
+    why: 'deletes every unreachable object at once: the last copy of anything dropped, reset away, or staged and never committed',
+    safe: '`git prune -n` lists what would go; `git gc` keeps the two-week grace period',
+  },
+  {
+    label: 'git read-tree --reset -u',
+    danger: (c) => {
+      const words = subWords(c, 'read-tree');
+      if (!words || !words.some((w) => abbreviates(w, '--reset', 5))) return false;
+      if (words.some((w) => abbreviates(w, '--dry-run', 3) || hasShortFlag(w, 'n'))) return false;
+      return words.some((w) => hasShortFlag(w, 'u'));
+    },
+    why: 'overwrites the index and the working tree from that commit, discarding uncommitted changes the way `git reset --hard` does',
+    safe: 'git stash (recoverable)',
   },
 ];
 
@@ -455,8 +695,12 @@ function unquote(value) {
 // feature cwd (the same one-line bug in both directions, fixed 2026-08-07).
 // Restored content is only ever treated as a PATH STRING, never re-parsed as
 // commands, so the prose immunity above is preserved. A path that still holds
-// an unexpandable `$VAR` resolves to null = "repo unknowable", and branch
-// checks stay silent exactly like the existing not-a-git-repo posture.
+// an unexpandable `$VAR` resolves to '' = "repo unknowable", and branch
+// checks stay silent exactly like the existing not-a-git-repo posture. The
+// unknown folder is the empty string and never null: the compiled build types
+// a segment's folder as a string and throws when one with a null folder is
+// added to the list, and run() turns a throw into a pass-through, so
+// `cd "$DIR" && git reset --hard` passed the compiled hook.
 function gitCommands(command, baseCwd = process.cwd()) {
   const quoted = [];
   const scrub = command
@@ -471,7 +715,10 @@ function gitCommands(command, baseCwd = process.cwd()) {
     .replace(/"([^"]*)"/g, (_, s) => {
       quoted.push(s);
       return '"\x01' + (quoted.length - 1) + '"';
-    });
+    })
+    // `>|` is a redirect (write even under noclobber), not a pipe: left as it
+    // is, the split below cuts the command there and loses the redirect target.
+    .replace(/>\|/g, '>');
 
   const restoreQuoted = (s) =>
     s.replace(/\x01(\d+)/g, (_, i) => (quoted[+i] !== undefined ? quoted[+i] : ''));
@@ -497,11 +744,11 @@ function gitCommands(command, baseCwd = process.cwd()) {
     if (cd) {
       const target = expand(unquote(cd[1]));
       if (target && !target.includes('$')) {
-        cwd = cwd === null ? (path.isAbsolute(target) ? target : null) : path.resolve(cwd, target);
+        cwd = cwd === '' ? (path.isAbsolute(target) ? target : '') : path.resolve(cwd, target);
       } else {
         // Unresolvable cd target: everything after it runs somewhere we cannot
         // name. Mark unknown rather than mis-attributing the session cwd.
-        cwd = null;
+        cwd = '';
       }
       continue;
     }
@@ -512,9 +759,9 @@ function gitCommands(command, baseCwd = process.cwd()) {
 }
 
 // Extract the `-C <dir>` target from a git command, else the command segment's
-// cwd. Returns null when the repo is unknowable (unexpandable variable in the
-// path, or a relative -C under an already-unknown segment cwd) — callers must
-// treat null as "cannot attribute", not as the session cwd.
+// cwd. Returns null or '' when the repo is unknowable (unexpandable variable in
+// the path, or a relative -C under an already-unknown segment cwd) — callers
+// must treat either as "cannot attribute", not as the session cwd.
 function extractCwd(command, fallbackCwd = process.cwd(), expand = (s) => s) {
   // `-C` may sit after other global options (`git -c x=y -C dir commit`).
   const m = EXTRACT_CWD_RE.exec(command);
@@ -680,7 +927,7 @@ function run(rawInput, ctx) {
       const escapedDestructive = escapeLeads(command, 'ALLOW_DESTRUCTIVE_GIT');
       if (!escapedDestructive) {
         for (const rule of DESTRUCTIVE_GIT) {
-          if (rule.danger(gitCommand)) {
+          if (rule.danger(gitCommand, expand, segmentCwd)) {
             if (rule.recoverable && rebaseInProgress(extractCwd(gitCommand, segmentCwd, expand))) {
               recovery =
                 recovery ||
