@@ -38,13 +38,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/pro-gate",
-        "sha": "ec2b4759db669421011e76cc17c8a98e730e78ba"
+        "sha": "0990d44653afd2f5618c6e87d3b473da854980c8"
       },
       "description": "Run a final pull request review using your Gemini Ultra web chat pool, with guided runtime setup and no automatic merge.",
       "metadata": {
-        "version": "0.69.5",
-        "releaseId": 487819794,
-        "releaseTag": "pro-gate--v0.69.5"
+        "version": "0.69.6",
+        "releaseId": 488649837,
+        "releaseTag": "pro-gate--v0.69.6"
       },
       "card": {
         "rows": [
@@ -293,13 +293,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov",
-        "sha": "219b68a70e44db310ab28aa6da266e9af740218a"
+        "sha": "b29e813f15e2b8833cb7d971e84e79481238bc94"
       },
       "description": "Fleet mailbox for coding agents. A per-host SQLite mailbox with FTS5 search, a stdlib-only CLI (send, inbox, thread, search, ls), hooks that deliver mail into Claude Code sessions as hook context text at the next prompt or tool call and wake a session idle at its prompt when direct mail arrives, an outbound ssh link that carries mail between hosts store-and-forward, and an MCP server plus a count-only notifier for agents without a Claude Code hook (Codex, oh-my-pi). Mail changes what a session reads, never what it may do.",
       "metadata": {
-        "version": "0.1.34",
-        "releaseId": 487771546,
-        "releaseTag": "hov--v0.1.34"
+        "version": "0.1.35",
+        "releaseId": 488662157,
+        "releaseTag": "hov--v0.1.35"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 macOS, Linux, WSL \u00b7 needs Python 3.9+ \u00b7 auto-updates",
