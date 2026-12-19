@@ -23,6 +23,10 @@
 #     (on a relative PATH entry too), when no bun answers with a version, and when there is no
 #     bun at all; a bun in a folder with a colon is passed over; a bun that never answers is
 #     given 5 s; mise is asked with auto-install off
+#   - hov-guard's rm stand-in: with HOV_GUARD_RM=on, from the environment or the overlay's env
+#     file, its folder goes first on PATH, ahead of a bun folder the launcher moved up, for a
+#     subcommand too; a later copy of the folder is dropped; PATH is untouched when the switch is
+#     unset or off, when the folder holds no rm, and when its name is relative or holds a colon
 #   - omp/plugin/.mcp.json passes omp no ${VAR} argument, which omp would not expand
 #   - omp/hov-omp.yml keeps antigravity-cli disabled
 set -euo pipefail
@@ -48,7 +52,8 @@ EOF
 chmod +x "$WORK/bin/omp"
 export PATH=$WORK/bin:/usr/bin:/bin OMP_REC=$REC
 unset CLAUDE_CONFIG_DIR XDG_CONFIG_HOME XDG_DATA_HOME HOV_OMP_VERSION_FILE HOV_STACK_OVERLAY PI_CONFIG_FILES PI_CODING_AGENT_DIR \
-  HOV_ROUTER_KEY HOV_AS HOV_SESSION_ID HOV_OMP_BIN CLAUDE_CODE_PLUGIN_DIRS BUN_INSTALL
+  HOV_ROUTER_KEY HOV_AS HOV_SESSION_ID HOV_OMP_BIN CLAUDE_CODE_PLUGIN_DIRS BUN_INSTALL \
+  HOV_GUARD_RM HOV_GUARD_RM_DIR
 
 H=$WORK/home
 P=$WORK/plug
@@ -245,6 +250,48 @@ PATH=$WORK/oldbun:$TEST_PATH BUN_INSTALL=$WORK/co:lon launch "$WORK"
 [ "$(envv PATH)" = "$WORK/oldbun:$TEST_PATH" ] || fail "a bun in a folder with a colon went on PATH: $(envv PATH)"
 rm -rf "$H/.bun"
 ok "omp gets the newest bun first on PATH (PATH's, mise's, BUN_INSTALL's or ~/.bun's), subcommands too; PATH is left alone when that one is already first or none answers; a bun that never answers holds the launch at most 5 s; mise installs nothing"
+
+# The rm stand-in. A stub stands in for it: the launcher only asks whether the folder holds an rm
+# it can run, and nothing here calls it.
+G=$WORK/guard
+mkdir -p "$G" "$WORK/norm" "$WORK/gu:ard" "$H/.local/lib/hov-guard/bin"
+printf '#!/bin/sh\nexit 0\n' > "$G/rm"
+chmod +x "$G/rm"
+cp "$G/rm" "$WORK/gu:ard/rm"
+HOV_GUARD_RM_DIR=$G launch "$WORK"
+[ "$(envv PATH)" = "$TEST_PATH" ] || fail "the stand-in went on PATH with the switch unset: $(envv PATH)"
+HOV_GUARD_RM=off HOV_GUARD_RM_DIR=$G launch "$WORK"
+[ "$(envv PATH)" = "$TEST_PATH" ] || fail "the stand-in went on PATH with the switch off: $(envv PATH)"
+HOV_GUARD_RM=on HOV_GUARD_RM_DIR=$G launch "$WORK"
+[ "$(envv PATH)" = "$G:$TEST_PATH" ] || fail "the stand-in folder is not first on PATH: $(envv PATH)"
+HOV_GUARD_RM=on HOV_GUARD_RM_DIR=$G/ launch "$WORK" models
+[ "$(argv)" = models ] && [ "$(envv PATH)" = "$G:$TEST_PATH" ] || fail "a subcommand did not get the stand-in: $(envv PATH)"
+stub_bun "$WORK/oldbun/bun" 1.4.2
+stub_bun "$H/.bun/bin/bun" 1.4.5
+PATH=$WORK/oldbun:$TEST_PATH HOV_GUARD_RM=on HOV_GUARD_RM_DIR=$G launch "$WORK"
+[ "$(envv PATH)" = "$G:$H/.bun/bin:$WORK/oldbun:$TEST_PATH" ] || fail "the stand-in is not ahead of the bun folder the launcher moved up: $(envv PATH)"
+rm -rf "$H/.bun"
+PATH=$WORK/bin:$G:/usr/bin:$G:/bin HOV_GUARD_RM=on HOV_GUARD_RM_DIR=$G launch "$WORK"
+[ "$(envv PATH)" = "$G:$WORK/bin:/usr/bin:/bin" ] || fail "a later copy of the stand-in folder was kept, or the folder is not first: $(envv PATH)"
+PATH=$G:$TEST_PATH HOV_GUARD_RM=on HOV_GUARD_RM_DIR=$G launch "$WORK"
+[ "$(envv PATH)" = "$G:$TEST_PATH" ] || fail "the stand-in was already first, yet PATH changed: $(envv PATH)"
+HOV_GUARD_RM=on launch "$WORK"
+[ "$(envv PATH)" = "$TEST_PATH" ] || fail "a default folder with no rm went on PATH: $(envv PATH)"
+cp "$G/rm" "$H/.local/lib/hov-guard/bin/rm"
+HOV_GUARD_RM=on launch "$WORK"
+[ "$(envv PATH)" = "$H/.local/lib/hov-guard/bin:$TEST_PATH" ] || fail "the default stand-in folder is not first on PATH: $(envv PATH)"
+printf 'HOV_GUARD_RM=on\n' > "$O/env"
+launch "$WORK"
+[ "$(envv PATH)" = "$H/.local/lib/hov-guard/bin:$TEST_PATH" ] && [ "$(envv HOV_GUARD_RM)" = on ] \
+  || fail "the overlay's env file did not switch the stand-in on: $(envv PATH)"
+rm -f "$O/env" "$H/.local/lib/hov-guard/bin/rm"
+HOV_GUARD_RM=on HOV_GUARD_RM_DIR=$WORK/norm launch "$WORK"
+[ "$(envv PATH)" = "$TEST_PATH" ] || fail "a folder with no rm went on PATH: $(envv PATH)"
+HOV_GUARD_RM=on HOV_GUARD_RM_DIR=guard launch "$WORK"
+[ "$(envv PATH)" = "$TEST_PATH" ] || fail "a relative stand-in folder went on PATH: $(envv PATH)"
+HOV_GUARD_RM=on HOV_GUARD_RM_DIR=$WORK/gu:ard launch "$WORK"
+[ "$(envv PATH)" = "$TEST_PATH" ] || fail "a stand-in folder with a colon went on PATH: $(envv PATH)"
+ok "hov-guard's rm stand-in goes first on PATH with HOV_GUARD_RM=on (environment or overlay env file), ahead of a moved bun, subcommands too; a later copy is dropped; unset, off, no rm, a relative folder and a folder with a colon leave PATH alone"
 
 python3 - "$ROOT/omp/plugin/.mcp.json" <<'PY' || fail "omp/plugin/.mcp.json passes omp an argument it would not expand"
 import json, sys

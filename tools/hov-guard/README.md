@@ -51,6 +51,8 @@ bash scripts/install-hov-guard-rm.sh --check  # exit 1 when missing or built fro
 
 `claude-env.sh` puts that folder first on the `PATH` of a Claude Code tool shell when `HOV_GUARD_RM=on`, so a line `HOV_GUARD_RM=on` in the overlay's `env` file switches it on for every new tool call on the machine, and removing the line switches it off. `HOV_GUARD_RM_DIR` names another folder for both the installer and the switch; it must be an absolute path. Claude Code ships an `rm` stand-in of its own and puts it ahead; the two chain, and each call passes through both. For one command, `HOV_GUARD_RM=off` hands the call straight on.
 
+`bin/hov-omp` does the same for omp: with `HOV_GUARD_RM=on` (it exports the overlay's `env` file too) the folder goes first on the `PATH` omp starts with, ahead of the bun folder the launcher may have moved up, so omp's shell tool and every script it starts find the stand-in. The switch does not reach Codex or agy shells: nothing here sets a Codex run's `PATH`, and agy's shell takes its `PATH` from the adapter unit alone.
+
 A call costs 1 to 2 ms more than `rm` alone (300 calls each on one workstation: 3.7 ms against 1.7 ms to make and remove a folder, 2.0 ms against 0.9 ms for a missing file). Removing a linked worktree adds one `git status` in it, 9 ms in this repository.
 
 **Ask without removing.** Built under the name `hov-rm`, the same program only answers and never removes anything, so real paths can be tried safely. Keep that name: under any other name it is the stand-in, and a call it allows reaches the real `rm`.
