@@ -6,12 +6,15 @@
  *   1. Indiscriminate staging (git add . / -A / --all).
  *   2. commit/push directly on main/master (escape: ALLOW_MAIN_COMMIT=1).
  *   3. Destructive git commands that lose work or history — reset --hard,
- *      checkout -- <path>, restore <path>, push --force, push --delete/-d/:ref
- *      (remote branch deletion), push +refspec (bare force), clean -f,
- *      branch -D, stash drop/clear — each answered with a safer alternative
- *      (escape: ALLOW_DESTRUCTIVE_GIT=1). While a rebase is in progress the
- *      documented recovery commands (checkout -- / restore) are allowed
- *      automatically so the agent isn't trapped mid-rebase.
+ *      checkout -- <path>, checkout <commit> -- <path> and the other path
+ *      forms of checkout, checkout -f, switch -f / --discard-changes,
+ *      restore <path>, push --force, push --delete/-d/:ref (remote branch
+ *      deletion), push +refspec (bare force), clean -f, branch -D, stash
+ *      drop/clear — each answered with a safer alternative (escape:
+ *      ALLOW_DESTRUCTIVE_GIT=1). While a rebase is in progress the documented
+ *      recovery commands (the path forms of checkout, restore) are allowed
+ *      automatically so the agent isn't trapped mid-rebase; the rest of the
+ *      same command line is still checked.
  *   4. `git config` writes that install code execution / persistence —
  *      core.hooksPath, core.fsmonitor, and `!`-shell aliases, plus their
  *      inline `git -c ...` equivalents (escape: ALLOW_GIT_CONFIG_EXEC=1).
@@ -93,19 +96,36 @@ const isPlainPathspec = (p) => {
   const n = path.posix.normalize(p);
   return n !== '.' && n !== './' && n !== '..' && !n.startsWith('../');
 };
+// The words after a git subcommand, with redirections (`2>&1`, `> log`) and a
+// trailing `&` dropped, up to a shell comment (`git checkout main # not -f`).
+// A quoted span arrives as one placeholder word, so a `#` that starts a word
+// here is never quoted text.
+const argWords = (rest) => {
+  const tokens = rest.split(/\s+/).filter(Boolean);
+  const words = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.startsWith('#')) break;
+    if (t === '&') continue;
+    const at = t.search(/[<>]/);
+    if (at === -1) {
+      words.push(t);
+      continue;
+    }
+    if (/[<>]$/.test(t)) i++; // `>` or `2>` alone: its target is the next token
+    // What stands before a redirection is a word of its own (`a.txt>log`), unless
+    // it is the redirection's own descriptor number or `&` (`2>&1`, `&>log`).
+    const before = t.slice(0, at);
+    if (before && !/^(?:\d+|&)$/.test(before)) words.push(before);
+  }
+  return words;
+};
 // The pathspecs of a `git add` segment, or null when they can't be known.
 const addPathspecs = (c) => {
   const m = reGit(String.raw`add(?:\s|$)`).exec(c);
-  const tokens = c.slice(m[0].length).split(/\s+/).filter(Boolean);
   const specs = [];
   let opts = true;
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i];
-    if (t === '&') continue;
-    if (/[<>]/.test(t)) {
-      if (/[<>]$/.test(t)) i++; // `>` or `2>` alone: its target is the next token
-      continue;
-    }
+  for (const t of argWords(c.slice(m[0].length))) {
     if (opts && t === '--') { opts = false; continue; }
     if (opts && t.startsWith('-')) {
       if (t.startsWith('--pathspec-from-file')) return null;
@@ -137,9 +157,58 @@ function pushArgTokens(command) {
     .filter((t) => !t.startsWith('-'));
 }
 
+// A short-option word that carries `f` (force): `-f`, `-qf`. A letter that takes
+// the rest of the word as its value ends the scan, so `-bfix` (a new branch
+// named `fix`) is not a force.
+const forcesInCluster = (word, valueLetters) => {
+  if (!/^-[A-Za-z0-9]+$/.test(word)) return false;
+  for (let i = 1; i < word.length; i++) {
+    if (word[i] === 'f') return true;
+    if (valueLetters.includes(word[i])) return false;
+  }
+  return false;
+};
+// `word` is `full` or a prefix of it at least `min` long: git accepts an
+// unambiguous abbreviation of a long option.
+const abbreviates = (word, full, min) => word.length >= min && full.startsWith(word);
+
+// How a `git checkout` / `git switch` segment loses uncommitted work, or ''.
+//   'force': -f / --force (switch: also --discard-changes) throws local changes
+//            away to complete the switch.
+//   'paths': checkout in path mode overwrites the named files from the index or
+//            a commit: a pathspec after `--` (`checkout HEAD~1 -- a.js`,
+//            `checkout --theirs -- a.js`) or a `.` / `./x` pathspec without it
+//            (`checkout HEAD .`). `git checkout <branch> --`, with nothing after
+//            the separator, only switches.
+// Not covered: path mode written without the separator, other than the `.` forms
+// above. `git checkout src/a.js` is a path only when no branch has that name,
+// which the command text cannot show. `git checkout HEAD src/a.js`,
+// `git checkout --ours a.js` and `--pathspec-from-file` would need the words
+// that are option values or command substitutions told apart from pathspecs,
+// which takes a shell parse this guard does not do.
+const checkoutLoss = (c) => {
+  const m = reGit(String.raw`(checkout|switch)(?:\s|$)`).exec(c);
+  if (!m) return '';
+  const isSwitch = m[1] === 'switch';
+  // A segment that closes a subshell ends in `)`: `(cd repo && git checkout -f)`.
+  const words = argWords(c.slice(m[0].length)).map((w) => w.replace(/\)+$/, '')).filter(Boolean);
+  const sep = words.indexOf('--');
+  const head = sep === -1 ? words : words.slice(0, sep);
+  for (const w of head) {
+    if (forcesInCluster(w, isSwitch ? 'cC' : 'bBU')) return 'force';
+    if (isSwitch ? w === '--force' || abbreviates(w, '--discard-changes', 4) : abbreviates(w, '--force', 3)) {
+      return 'force';
+    }
+  }
+  if (isSwitch) return '';
+  if (sep !== -1 && sep < words.length - 1) return 'paths';
+  return head.some((w) => w === '.' || w.startsWith('./')) ? 'paths' : '';
+};
+
 // Destructive commands that discard work/history, each mapped to a safer form.
 // `recoverable: true` marks the documented mid-rebase recovery path
-// (checkout -- / restore), which is allowed while a rebase is in progress.
+// (the path forms of checkout, restore), which is allowed while a rebase is in
+// progress.
 const DESTRUCTIVE_GIT = [
   {
     label: 'git reset --hard',
@@ -152,6 +221,25 @@ const DESTRUCTIVE_GIT = [
     danger: (c) => reGit(String.raw`checkout\s+(?:--(?:\s|$)|\.(?:\s|$))`).test(c),
     why: 'discards uncommitted changes to those files',
     safe: 'git stash push [path] (preserves changes)',
+    recoverable: true,
+  },
+  {
+    label: 'git checkout -f',
+    danger: (c) => reGit(String.raw`checkout(?:\s|$)`).test(c) && checkoutLoss(c) === 'force',
+    why: 'throws away uncommitted changes to tracked files to complete the checkout',
+    safe: 'commit the work or `git stash push -m <tag>` first, then check out without -f; for a clean copy of another branch, `git worktree add <dir> <branch>`',
+  },
+  {
+    label: 'git switch -f / --discard-changes',
+    danger: (c) => reGit(String.raw`switch(?:\s|$)`).test(c) && checkoutLoss(c) === 'force',
+    why: 'throws away uncommitted changes to tracked files to complete the switch',
+    safe: 'commit the work or `git stash push -m <tag>` first, then switch without the flag; for a clean copy of another branch, `git worktree add <dir> <branch>`',
+  },
+  {
+    label: 'git checkout [<commit>] -- <path>',
+    danger: (c) => checkoutLoss(c) === 'paths',
+    why: 'overwrites those files from the index or that commit, discarding uncommitted changes to them',
+    safe: 'git stash push <path> first (preserves changes); to read an older version without touching the file, `git show <commit>:<path>`',
     recoverable: true,
   },
   {
@@ -536,6 +624,11 @@ function run(rawInput, ctx) {
     }
 
 
+    // A recovery command allowed mid-rebase (2, below). The answer waits until
+    // every later segment has been checked, so the second half of
+    // `git checkout -- a.txt && git reset --hard` is still refused.
+    let recovery = '';
+
     for (const { command: gitCommand, cwd: segmentCwd, expand } of hits) {
       // 1. Block: git add . / git add -A / git add --all (-C-aware). The deny
       // names the actual changed files (capped) so the very next command can be
@@ -589,10 +682,11 @@ function run(rawInput, ctx) {
         for (const rule of DESTRUCTIVE_GIT) {
           if (rule.danger(gitCommand)) {
             if (rule.recoverable && rebaseInProgress(extractCwd(gitCommand, segmentCwd, expand))) {
-              return allow(
+              recovery =
+                recovery ||
                 'Rebase in progress — allowing `' + rule.label +
-                  '` as the documented recovery path.'
-              );
+                  '` as the documented recovery path.';
+              break;
             }
             // ALLOW_DESTRUCTIVE_GIT=1 clears THIS guard and nothing else. dcg is
             // registered on the same PreToolUse/Bash matcher, never sees this env
@@ -679,6 +773,8 @@ function run(rawInput, ctx) {
         // Not in a git repo or git not available -- allow silently
       }
     }
+
+    if (recovery) return allow(recovery);
   } catch {
     // Invalid JSON -- pass through
   }

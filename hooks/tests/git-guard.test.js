@@ -63,6 +63,8 @@ test('allows `git add -A` / `--all` limited to plain relative paths', async () =
     'git -C /tmp add -A a.txt',
     'git add -A a.txt 2>&1',
     'git add -A a.txt > /tmp/add.log',
+    'git add -A a.txt>/tmp/add.log',
+    'git add -A a.txt # staged for the fix',
     'git add -A a.txt && git status',
   ]) {
     assertQuietPassThrough(await runHook(HOOK, cmd(c)));
@@ -87,6 +89,7 @@ test('keeps blocking `git add -A` when a pathspec is not plain', async () => {
     'git add -A "a b.txt"',
     'git add -A --pathspec-from-file=list.txt',
     'git add -A --',
+    'git add -A # a.txt',
     'git add --all 2>&1',
     'git add -A a.txt && git add .',
   ]) {
@@ -133,6 +136,151 @@ test('blocks other destructive commands (clean -f, branch -D, stash drop)', asyn
   assert.strictEqual(decisionOf(await runHook(HOOK, cmd('git clean -f'))), 'block');
   assert.strictEqual(decisionOf(await runHook(HOOK, cmd('git branch -D feature/x'))), 'block');
   assert.strictEqual(decisionOf(await runHook(HOOK, cmd('git stash drop'))), 'block');
+});
+
+// The checkout and switch forms that throw uncommitted work away: a forced
+// switch, and checkout in path mode (files overwritten from the index or a
+// commit). Run outside a repo so no rebase can be in progress.
+test('blocks checkout and switch forms that discard uncommitted work', async () => {
+  const noRepo = mkTmp('gg-discard-');
+  try {
+    for (const c of [
+      'git checkout -f main',
+      'git checkout --force main',
+      'git checkout --for main',
+      'git checkout -qf main',
+      'git checkout -f',
+      'git -C repo checkout -f main',
+      'git switch -f main',
+      'git switch --force main',
+      'git switch --discard-changes main',
+      'git switch --disc main',
+      'git switch -qf main',
+      'git checkout HEAD~1 -- src/app.js',
+      'git checkout origin/main -- src/app.js docs/a.md',
+      'git checkout -q origin/main -- src/app.js',
+      'git checkout --theirs -- src/app.js',
+      'git checkout "$base" -- src/app.js',
+      'git checkout HEAD -- src/app.js 2>&1',
+      'git checkout HEAD -- src/app.js>log',
+      'git checkout HEAD .',
+      'git checkout HEAD ./src',
+      'git status && git checkout HEAD~1 -- src/app.js',
+      '(cd repo && git checkout -f)',
+      'git checkout -f main # start clean',
+      'git checkout HEAD -- src/app.js # restore it',
+    ]) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: noRepo })), 'block', c);
+    }
+    assertPreToolUseDeny(await runHook(HOOK, cmd('git checkout HEAD~1 -- src/app.js'), { cwd: noRepo }));
+  } finally {
+    rmTmp(noRepo);
+  }
+});
+
+test('passes checkout and switch forms that only move HEAD or create a branch', async () => {
+  const noRepo = mkTmp('gg-switch-');
+  try {
+    for (const c of [
+      'git checkout main',
+      'git checkout -',
+      'git checkout -q main',
+      'git checkout -b feature',
+      'git checkout -bfix',
+      'git checkout -B feature origin/main',
+      'git checkout -t origin/feature',
+      'git checkout --detach origin/main',
+      'git checkout feature-f',
+      'git checkout fix/-f-flag',
+      'git checkout main --',
+      'git checkout main -- 2>&1',
+      'git checkout main 2>/dev/null',
+      // A shell comment is not an argument.
+      'git checkout main # not -f',
+      'git checkout main -- # switch only',
+      'git switch main # --force later',
+      'git switch main',
+      'git switch -',
+      'git switch -c feature',
+      'git switch -cfix',
+      'git switch --force-create feature',
+      'git switch --detach origin/main',
+      'git log --oneline -- src/app.js',
+      'git diff main -- src/app.js',
+      'git show HEAD~1:src/app.js',
+      'git commit -m "docs: say why checkout -f is refused"',
+      'echo "git checkout -f main"',
+      'sh -c "git checkout HEAD~1 -- src/app.js"',
+    ]) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: noRepo }));
+    }
+  } finally {
+    rmTmp(noRepo);
+  }
+});
+
+test('ALLOW_DESTRUCTIVE_GIT=1 clears the checkout and switch discard rules', async () => {
+  const noRepo = mkTmp('gg-escape-');
+  try {
+    for (const c of [
+      'ALLOW_DESTRUCTIVE_GIT=1 git checkout -f main',
+      'ALLOW_DESTRUCTIVE_GIT=1 git switch --discard-changes main',
+      'ALLOW_DESTRUCTIVE_GIT=1 git checkout HEAD~1 -- src/app.js',
+    ]) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: noRepo }));
+    }
+    // The token inside quoted text is not an escape.
+    const quoted = 'echo "ALLOW_DESTRUCTIVE_GIT=1" && git checkout -f main';
+    assert.strictEqual(decisionOf(await runHook(HOOK, cmd(quoted), { cwd: noRepo })), 'block');
+  } finally {
+    rmTmp(noRepo);
+  }
+});
+
+test('mid-rebase, the path forms of checkout are allowed and a forced switch is still blocked', async () => {
+  const repo = mkTmp('gg-rebase-paths-');
+  try {
+    const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'pipe', env: gitEnv });
+    fs.mkdirSync(path.join(repo, '.git', 'rebase-merge'), { recursive: true });
+    assertPreToolUseAllow(await runHook(HOOK, cmd('git checkout --theirs -- somefile'), { cwd: repo }));
+    assertPreToolUseAllow(await runHook(HOOK, cmd('git checkout ORIG_HEAD -- somefile'), { cwd: repo }));
+    assertPreToolUseAllow(await runHook(HOOK, cmd('git checkout HEAD .'), { cwd: repo }));
+    assert.strictEqual(decisionOf(await runHook(HOOK, cmd('git checkout -f main'), { cwd: repo })), 'block');
+    assert.strictEqual(decisionOf(await runHook(HOOK, cmd('git switch -f main'), { cwd: repo })), 'block');
+  } finally {
+    rmTmp(repo);
+  }
+});
+
+// The mid-rebase allow answers for the whole command, so it is given only after
+// every later segment has passed the same rules it would meet run alone.
+test('mid-rebase, a recovery command does not carry a later destructive segment through', async () => {
+  const repo = mkTmp('gg-rebase-chain-');
+  try {
+    const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'pipe', env: gitEnv });
+    fs.mkdirSync(path.join(repo, '.git', 'rebase-merge'), { recursive: true });
+    for (const c of [
+      'git checkout --theirs -- somefile && git add somefile',
+      'git checkout -- somefile && git add somefile && git status',
+      'git status && git restore somefile',
+    ]) {
+      assertPreToolUseAllow(await runHook(HOOK, cmd(c), { cwd: repo }));
+    }
+    for (const c of [
+      'git checkout -- somefile && git reset --hard',
+      'git checkout ORIG_HEAD -- somefile && git reset --hard',
+      'git checkout -- somefile; git clean -f',
+      'git restore somefile && git branch -D other',
+      'git checkout -- somefile && git add -A',
+      'git reset --hard && git checkout -- somefile',
+    ]) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo })), 'block', c);
+    }
+  } finally {
+    rmTmp(repo);
+  }
 });
 
 test('env-var prefix cannot smuggle a destructive command past the guard', async () => {
