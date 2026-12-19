@@ -227,6 +227,28 @@ func TestDecideFoldersThatMayNotBeEntered(t *testing.T) {
 	})
 }
 
+// What a script does when its cd did not work runs in the folder it was in before, not
+// in the one the cd names.
+func TestDecideWhatRunsWhenACdFails(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"an rm for when the cd fails", "{home}/SITES", "cd {root}/tmp || sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"an rm for when the cd or the build fails", "{home}/SITES", "cd {root}/tmp && true || sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"a block for when the cd fails", "{home}/SITES", "cd {root}/tmp || { echo no; sudo rm -rf repo-a; }", ruleUnchecked, "", ""},
+		{"a find for when the cd fails", "{repo}", "cd {root}/tmp || find . -delete", ruleUnchecked, "", ""},
+		{"a cd turned around", "{home}/SITES", "! cd {root}/tmp && sudo rm -rf repo-a", ruleUnchecked, "", ""},
+		{"an if on a cd turned around", "{home}/SITES", "if ! cd {root}/tmp; then sudo rm -rf repo-a; fi", ruleUnchecked, "", ""},
+		{"a while on a cd turned around", "{home}/SITES", "while ! cd {root}/tmp; do sudo rm -rf repo-a; done", ruleUnchecked, "", ""},
+		{"an until on a cd", "{home}/SITES", "until cd {root}/tmp; do sudo rm -rf repo-a; done", ruleUnchecked, "", ""},
+		{"the else of an if on a cd", "{home}/SITES", "if cd {root}/tmp; then :; else sudo rm -rf repo-a; fi", ruleUnchecked, "", ""},
+		{"cd or stop, then a build folder", "{root}/tmp/job", "cd {repo} || exit 1; sudo rm -rf node_modules", "", "", ""},
+		{"cd or stop, then everything", "{root}/tmp/job", "cd {repo} || exit 1; sudo rm -rf *", keep.Checkout, "{repo}", ""},
+		{"an until that stays", "{repo}/src", "until false; do sudo rm -rf build; break; done", "", "", ""},
+		{"a test turned around", "{repo}/src", "! test -d nope && sudo rm -rf build", "", "", ""},
+		{"a plain rm for when the cd fails is the stand-in's", "{home}/SITES", "cd {root}/tmp || rm -rf repo-a", "", "", ""},
+	})
+}
+
 func TestDecideShellsInsideShells(t *testing.T) {
 	l := newLab(t)
 	l.check(t, []decideCase{

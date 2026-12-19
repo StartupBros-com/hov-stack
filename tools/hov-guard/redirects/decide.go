@@ -342,6 +342,14 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 		d.inside(sh, func(in *shell) { d.stmt(&copied, in) })
 		return
 	}
+	if st.Negated {
+		// What hangs on `! cd x` runs when the cd did not work: if the statement
+		// changes folder, nobody can say where the script is after it.
+		plain := *st
+		plain.Negated = false
+		d.branch(sh, func(in *shell) { d.stmt(&plain, in) })
+		return
+	}
 	// Commands inside this statement's own words run too: $(...), `...`, <(...).
 	syntax.Walk(st, func(node syntax.Node) bool {
 		switch x := node.(type) {
@@ -378,8 +386,17 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 			d.stmt(parts[0], sh)
 			d.branch(sh, func(in *shell) { d.stmts(parts[1:], in) })
 		default:
+			// The second part runs only when the first did not work. If the first
+			// changes folder, that is from wherever it stopped: `cd /tmp || rm -r x`
+			// removes x from the folder the script was in, not from /tmp.
+			was := sh.moved
 			d.stmt(c.X, sh)
-			d.branch(sh, func(in *shell) { d.stmt(c.Y, in) })
+			d.branch(sh, func(in *shell) {
+				if in.moved != was {
+					in.cwd = ""
+				}
+				d.stmt(c.Y, in)
+			})
 		}
 	case *syntax.Subshell:
 		d.inside(sh, func(in *shell) { d.stmts(c.Stmts, in) })
@@ -395,7 +412,12 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 		}
 	case *syntax.WhileClause:
 		d.loop(sh, func(in *shell) {
+			was := in.moved
 			d.stmts(c.Cond, in)
+			if c.Until && in.moved != was {
+				// The body of `until cd x` runs while the cd does not work.
+				in.cwd = ""
+			}
 			d.stmts(c.Do, in)
 		})
 	case *syntax.ForClause:
