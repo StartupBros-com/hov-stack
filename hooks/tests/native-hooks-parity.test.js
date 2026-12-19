@@ -877,7 +877,7 @@ test('compiled native binary: byte-identical differential matrix across all 8 gu
     { name: 'bash-all: ask beats rewrite', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('grep -E "$PAT" a.txt && discord-cli send --channel 123456 --text hi') },
     { name: 'bash-all: deny beats ask', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('git push --force origin main && discord-cli send --channel 123456 --text hi') },
 
-    // --- hov-guard (inside bash-all only: it has no route of its own) ---
+    // hov-guard runs inside bash-all only: it has no route of its own.
     { name: 'hov-guard: off by default', ...viaAll, stdin: bash('rm -rf /home/user'), env: { HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: deny from the checker', ...viaAll, stdin: bash('rm -rf /home/user'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: switch read from the overlay env file', ...viaAll, stdin: bash('sudo find / -delete'), env: { HOV_STACK_OVERLAY: hgOverlay, HOV_GUARD_DECIDE: hgRefuses } },
