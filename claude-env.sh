@@ -302,3 +302,35 @@ if [ -n "${BASH_VERSION-}" ] && [ -n "${CLAUDE_CODE_SESSION_ID-}" ] &&
       ;;
   esac
 fi
+
+# hov-guard's rm stand-in (tools/hov-guard/README.md, "The rm stand-in"). Off unless
+# HOV_GUARD_RM=on, which the overlay's env file above can set for every tool shell. On,
+# rm in a tool shell and in every script that shell starts refuses a recursive removal
+# of the home folder, a Git checkout, a linked worktree or a folder that holds them.
+# scripts/install-hov-guard-rm.sh puts the stand-in in the folder named here.
+if [ -n "${BASH_VERSION-}" ] && [ -n "${CLAUDE_CODE_SESSION_ID-}" ] &&
+    [ "${HOV_GUARD_RM-}" = on ]; then
+  _hov_guard_rm=${HOV_GUARD_RM_DIR:-$HOME/.local/lib/hov-guard/bin}
+  _hov_guard_rm=${_hov_guard_rm%/}
+  case $_hov_guard_rm in
+    *:*) ;;
+    /*)
+      if [ -x "$_hov_guard_rm/rm" ]; then
+        # In place means first on PATH: behind the real rm it does nothing. Any later
+        # copy of the folder is dropped and the folder goes to the front.
+        case ${PATH-} in
+          "$_hov_guard_rm"|"$_hov_guard_rm":*) ;;
+          *)
+            _hov_guard_path=:${PATH-}:
+            _hov_guard_path=${_hov_guard_path//":$_hov_guard_rm:"/:}
+            _hov_guard_path=${_hov_guard_path#:}
+            _hov_guard_path=${_hov_guard_path%:}
+            export PATH="$_hov_guard_rm${_hov_guard_path:+:$_hov_guard_path}"
+            unset _hov_guard_path
+            ;;
+        esac
+      fi
+      ;;
+  esac
+  unset _hov_guard_rm
+fi

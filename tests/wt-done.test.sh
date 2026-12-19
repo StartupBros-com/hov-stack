@@ -1524,6 +1524,40 @@ out=$(HOV_SEARCH_BIN="$TMP/hov-search-refresh/bin/missing-hov-search" runordinar
 hasnot 'uninstalled hov-search skips without building' "$out" 'activation: hov-search'
 unset CLAUDE_HOME SETTINGS_CALLS HS_BIN
 
+# hov-guard's rm stand-in is rebuilt the same way, and only where it is already installed:
+# closeout never installs it or switches it on.
+settingsfix hov-guard-rm-refresh
+mkdir -p "$C/scripts" "$TMP/hov-guard-rm-refresh/bin"
+HG_DIR="$TMP/hov-guard-rm-refresh/bin"
+printf '#!/bin/sh\nexit 0\n' >"$HG_DIR/rm"
+chmod +x "$HG_DIR/rm"
+cat >"$C/scripts/install-hov-guard-rm.sh" <<'HG_FIXTURE'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${HG_TEST:-ok}" in
+  slow) sleep 5 ;;
+  skip) echo 'hov-guard rm: skipped (go not on PATH)' ;;
+  *) echo "hov-guard rm: up-to-date ($*)" ;;
+esac
+HG_FIXTURE
+chmod +x "$C/scripts/install-hov-guard-rm.sh"
+unset WT_DONE_SKIP_HOV_GUARD_RM WT_DONE_HOV_GUARD_RM_TIMEOUT
+out=$(HOV_GUARD_RM_DIR="$HG_DIR" runordinary)
+has 'hov-guard rm activation reports up-to-date' "$out" "activation: hov-guard rm (hov-guard rm: up-to-date (--if-stale --best-effort --dir $HG_DIR)"
+out=$(HOV_GUARD_RM_DIR="$HG_DIR" HG_TEST=skip runordinary); rc=$?
+chk 'missing go never fails closeout' 0 "$rc"
+has 'missing go warns instead of claiming success' "$out" '!! activation: hov-guard rm: skipped (go not on PATH)'
+out=$(HOV_GUARD_RM_DIR="$HG_DIR" WT_DONE_HOV_GUARD_RM_TIMEOUT=0.2 HG_TEST=slow runordinary); rc=$?
+chk 'hov-guard rm timeout never fails closeout' 0 "$rc"
+has 'hov-guard rm timeout honors the override' "$out" '!! activation: hov-guard rm rebuild failed (rc=124;'
+out=$(cd "$W" && HOV_GUARD_RM_DIR="$HG_DIR" DRY_RUN=1 bash "$ORDINARY_SCRIPT" 2>&1)
+has 'hov-guard rm preview names the rebuild' "$out" "install-hov-guard-rm.sh' --if-stale --best-effort --dir '$HG_DIR'"
+out=$(HOV_GUARD_RM_DIR="$HG_DIR" WT_DONE_SKIP_HOV_GUARD_RM=1 runordinary)
+hasnot 'hov-guard rm opt-out skips the build' "$out" 'activation: hov-guard rm'
+out=$(HOV_GUARD_RM_DIR="$TMP/hov-guard-rm-refresh/not-installed" runordinary)
+hasnot 'a stand-in that was never installed is not built' "$out" 'hov-guard rm'
+unset CLAUDE_HOME SETTINGS_CALLS HG_DIR
+
 # --- 53b. skills activation: once the merge is current in a checkout that holds a
 #          skills-localize input, the installed copy's `apply` runs; any other
 #          checkout gets nothing. Until 2026-11-14 nothing on the merge path ran it,
