@@ -31,6 +31,7 @@ const { executedPieces } = require('../lib/heredoc-scan');
 
 // Always-loaded hot-path guards for `bash-all`.
 const gitGuard = require('../PreToolUse/git-guard.js');
+const hovGuard = require('../PreToolUse/hov-guard.js');
 const grepCostGuard = require('../PreToolUse/grep-cost-guard.js');
 const heavyJobAdmission = require('../PreToolUse/heavy-job-admission.js');
 const whatsappGuard = require('../PreToolUse/whatsapp-guard.js');
@@ -81,6 +82,7 @@ const PGREP_RAW_HINT = /pgrep|pkill|pidwait|\\u00[67]/;
  */
 const BASH_ALL_SCRIPTS = [
   'PreToolUse/git-guard.js',
+  'PreToolUse/hov-guard.js',
   'PreToolUse/grep-cost-guard.js',
   'PreToolUse/heavy-job-admission.js',
   'PreToolUse/whatsapp-guard.js',
@@ -119,7 +121,7 @@ function classifyOutput(output, raw) {
 }
 
 /**
- * Run all 7 Bash-only PreToolUse guards in deterministic order and return
+ * Run all 8 Bash-only PreToolUse guards in deterministic order and return
  * the highest-precedence verdict (short-circuiting on deny / hardStop).
  *
  * Clears `pretooluse-decision`'s process-level `denyContext` between guards so
@@ -184,6 +186,11 @@ function runBashAll(raw) {
     considerCtx(gitGuard.run);
     if (best.rank >= 4) return best.output;
   }
+  // Off unless HOV_GUARD_COMMANDS=on; it reads the switch only for a command that
+  // could be one it refuses.
+  considerCtx(hovGuard.run);
+  if (best.rank >= 4) return best.output;
+
   considerCtx(grepCostGuard.run);
   if (best.rank >= 4) return best.output;
 

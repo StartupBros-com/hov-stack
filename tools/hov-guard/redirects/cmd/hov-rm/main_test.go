@@ -303,6 +303,31 @@ func TestRefusesAndWritesItDown(t *testing.T) {
 	}
 }
 
+// An override that let a removal through is written down as one, with the refusal it
+// cleared, so overrides can be counted against refusals.
+func TestAnOverrideIsWrittenDownAsOne(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	record(keep.Verdict{Reason: keep.Checkout, Path: "/work/project"}, "override")
+	record(keep.Verdict{Reason: keep.Home, Path: "/home/user"}, "")
+	written, err := os.ReadFile(state + "/hov-guard/rm-refusals.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := strings.Split(strings.TrimSpace(string(written)), "\n")
+	if len(rows) != 2 {
+		t.Fatalf("want two rows, got %q", rows)
+	}
+	for _, want := range []string{`"via":"rm"`, `"reason":"override"`, fmt.Sprintf(`"cleared":%q`, keep.Checkout), `"path":"/work/project"`} {
+		if !strings.Contains(rows[0], want) {
+			t.Errorf("the override row is missing %s: %s", want, rows[0])
+		}
+	}
+	if !strings.Contains(rows[1], fmt.Sprintf(`"reason":%q`, keep.Home)) || strings.Contains(rows[1], "cleared") {
+		t.Errorf("the refusal row: %s", rows[1])
+	}
+}
+
 // The record is written after the refusal is printed, and a record that cannot take a
 // write (here a pipe nobody reads) must not hold the refusal or the exit back.
 func TestARecordThatCannotBeWrittenHoldsNothingBack(t *testing.T) {

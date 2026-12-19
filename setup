@@ -2615,6 +2615,7 @@ if [ "$update" = 1 ]; then
   # hov-guard's rm stand-in: rebuilt where it is already installed, never installed here.
   if [ -x "${HOV_GUARD_RM_DIR:-$HOME/.local/lib/hov-guard/bin}/rm" ] && [ -f "$HOV_STACK/scripts/install-hov-guard-rm.sh" ]; then
     _hg_out=$(bash "$HOV_STACK/scripts/install-hov-guard-rm.sh" --if-stale --best-effort 2>&1 < /dev/null) || _hg_rc=$?
+    _hg_out=${_hg_out//$'\n'/; }  # one line for the stand-in, one for the command check
     if [ "${_hg_rc:-0}" -eq 0 ]; then
       case $_hg_out in
         *"skipped ("*) urow hov-guard-rm skipped "$_hg_out" ;;

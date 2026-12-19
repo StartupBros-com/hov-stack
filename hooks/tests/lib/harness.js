@@ -83,6 +83,10 @@ const NEUTRALIZE = [
   'DOTFILES_ROLE_FILE',
   'HOV_STACK_OVERLAY',
   'XDG_CONFIG_HOME',
+  // PreToolUse/hov-guard.js: a tool shell that sourced the overlay carries the
+  // switch, and a fixture must never ask the installed checker about its commands.
+  'HOV_GUARD_COMMANDS',
+  'HOV_GUARD_DECIDE',
   // lib/permission-rule-overlap reads project settings from here; a runner
   // launched inside a Claude session would otherwise lend fixtures its rules.
   'CLAUDE_PROJECT_DIR',

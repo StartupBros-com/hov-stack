@@ -15,7 +15,7 @@ In the 60 days to 2026-10-19: 4,302 pull requests merged across 17 repos. Everyt
 
 <!-- ![GitHub contributions, 2026](docs/images/github-2026.png) -->
 
-**What nobody else publishes:** the permission lists. 296 allow, 91 ask and 70 deny entries, grown from refusals through `/denial-triage`, plus 11 hooks that run before a tool call lands. The other public stacks hand you skills; this one hands you the part that decides what an agent may run.
+**What nobody else publishes:** the permission lists. 296 allow, 91 ask and 70 deny entries, grown from refusals through `/denial-triage`, plus 12 hooks that run before a tool call lands. The other public stacks hand you skills; this one hands you the part that decides what an agent may run.
 
 ## Who this is for
 
@@ -88,7 +88,7 @@ On an install whose `settings.json` setup has a record of creating, hov-stack ke
 ## What's here
 
 - `CLAUDE.md`, the global rules file every session and subagent loads (16 KB), and `HARNESS.md` with 38 detail docs in `harness/` explaining the decisions behind it
-- `hooks/`: 19 hook scripts that `settings.json` registers across 6 hook events; 11 of them run before a tool call (`git-guard`, `settings-guard`, `loop-guard`, `runner-guard`, `peer-loop-guard`, `pgrep-self-match-guard` and the rest), and `dcg` runs beside them when it is installed. The papercut plugin registers its own on top: failure capture, the Read ceiling guard and the StructuredOutput unwrap. The hook suite is the 55 test files in `hooks/tests/`.
+- `hooks/`: 20 hook scripts that `settings.json` registers across 6 hook events; 12 of them run before a tool call (`git-guard`, `settings-guard`, `loop-guard`, `runner-guard`, `peer-loop-guard`, `pgrep-self-match-guard` and the rest), and `dcg` runs beside them when it is installed. The papercut plugin registers its own on top: failure capture, the Read ceiling guard and the StructuredOutput unwrap. The hook suite is the 56 test files in `hooks/tests/`.
 - `settings.json`: the allow / ask / deny lists I run under bypass-permissions mode (296 / 91 / 70 entries)
 - `bin/accounts/` makes `gws`, `gcloud` and `aws` in Claude Code tool shells name the other signed-in accounts when the default one finds nothing or is refused, and adds `gws --account` and `gws auth list`. See [the account stand-ins](harness/multi-account-standins.md).
 - `bin/procps/` corrects local `pgrep -f`, `pkill -f`, and `pidwait -f` self-matches in Claude Code tool shells. Run `:` once to activate in a new session. See [activation and supported forms](harness/pgrep-standins.md).
