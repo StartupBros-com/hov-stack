@@ -64,18 +64,18 @@ umask 022
 # tool|version|platform|url|sha256|members
 # members: comma-separated paths inside the archive; each is installed under its basename.
 TABLE=${HOV_SETUP_RELEASE_TABLE:-'
-gh|2.106.0|linux-x86_64|https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_amd64.tar.gz|a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033|gh_2.106.0_linux_amd64/bin/gh
-gh|2.106.0|linux-aarch64|https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_arm64.tar.gz|5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67|gh_2.106.0_linux_arm64/bin/gh
-gh|2.106.0|darwin-arm64|https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_macOS_arm64.zip|22b2b723dfbc69b6022b1b08604ff51c0db5aa8b6774b4ced1a47b8413a995d6|gh_2.106.0_macOS_arm64/bin/gh
-gh|2.106.0|darwin-x86_64|https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_macOS_amd64.zip|f43a04a5ffe0717e2e39d7591cbc50db24c6c38d09d0ea4998be27cd197758e3|gh_2.106.0_macOS_amd64/bin/gh
-uv|0.13.10|linux-x86_64|https://github.com/astral-sh/uv/releases/download/0.13.10/uv-x86_64-unknown-linux-gnu.tar.gz|bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c|uv-x86_64-unknown-linux-gnu/uv,uv-x86_64-unknown-linux-gnu/uvx
-uv|0.13.10|linux-aarch64|https://github.com/astral-sh/uv/releases/download/0.13.10/uv-aarch64-unknown-linux-gnu.tar.gz|14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2|uv-aarch64-unknown-linux-gnu/uv,uv-aarch64-unknown-linux-gnu/uvx
-uv|0.13.10|darwin-arm64|https://github.com/astral-sh/uv/releases/download/0.13.10/uv-aarch64-apple-darwin.tar.gz|e419bf07533bdbf48795fc793601c834dd79db57a8c49ce8e25cfe3a8639958d|uv-aarch64-apple-darwin/uv,uv-aarch64-apple-darwin/uvx
-uv|0.13.10|darwin-x86_64|https://github.com/astral-sh/uv/releases/download/0.13.10/uv-x86_64-apple-darwin.tar.gz|153e03197588204c04fc4c81cc4bafbfa4280222a385e4ee36a87aeec0ae63b4|uv-x86_64-apple-darwin/uv,uv-x86_64-apple-darwin/uvx
-jsm|0.3.51|linux-x86_64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.51/jsm-x86_64-unknown-linux-musl.tar.gz|dd6db9af86fe9ac3da8df3bb9b30c719ed32bbed3ade35e4a04b35882812a6c1|jsm
-jsm|0.3.51|linux-aarch64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.51/jsm-aarch64-unknown-linux-gnu.tar.gz|5bdf2e09aff75849a2c56b928860c1f3a87e94fac3c914fd79b4161365038c66|jsm
-jsm|0.3.51|darwin-arm64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.51/jsm-aarch64-apple-darwin.tar.gz|05e033d84dffe4eed5718dfcd3c3706389903b02c649ef375b028a25d3d747bb|jsm
-jsm|0.3.51|darwin-x86_64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.51/jsm-x86_64-apple-darwin.tar.gz|6981698dcf348a16003ef7c37f77314934e8ccd749c9ab7c679f0e524a2bee2b|jsm
+gh|2.108.0|linux-x86_64|https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_linux_amd64.tar.gz|09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e|gh_2.108.0_linux_amd64/bin/gh
+gh|2.108.0|linux-aarch64|https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_linux_arm64.tar.gz|46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02|gh_2.108.0_linux_arm64/bin/gh
+gh|2.108.0|darwin-arm64|https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_macOS_arm64.zip|1d64e18a3b08c9c22109179b4c7e71efee59851afdcf36a67f0dbedbb77dc509|gh_2.108.0_macOS_arm64/bin/gh
+gh|2.108.0|darwin-x86_64|https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_macOS_amd64.zip|6cbee34b495083414c5d24539741b1cd0628ac96f8ee1007ca205f1a4a3f50c4|gh_2.108.0_macOS_amd64/bin/gh
+uv|0.13.17|linux-x86_64|https://github.com/astral-sh/uv/releases/download/0.13.17/uv-x86_64-unknown-linux-gnu.tar.gz|aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c|uv-x86_64-unknown-linux-gnu/uv,uv-x86_64-unknown-linux-gnu/uvx
+uv|0.13.17|linux-aarch64|https://github.com/astral-sh/uv/releases/download/0.13.17/uv-aarch64-unknown-linux-gnu.tar.gz|2eefc2d3869caf3d37b709ac7c06b5edf41fedae286a0c0d98f62ee20f8980b4|uv-aarch64-unknown-linux-gnu/uv,uv-aarch64-unknown-linux-gnu/uvx
+uv|0.13.17|darwin-arm64|https://github.com/astral-sh/uv/releases/download/0.13.17/uv-aarch64-apple-darwin.tar.gz|12d7e5283a4107716389940d8b7b9eff3e5e8152edf3cf51b26d3a7b6736b4ab|uv-aarch64-apple-darwin/uv,uv-aarch64-apple-darwin/uvx
+uv|0.13.17|darwin-x86_64|https://github.com/astral-sh/uv/releases/download/0.13.17/uv-x86_64-apple-darwin.tar.gz|eb37547e938896bcaa35fb0d7e52b41cb5f62cf4e41f5ea5cc676216e8ef25ff|uv-x86_64-apple-darwin/uv,uv-x86_64-apple-darwin/uvx
+jsm|0.3.52|linux-x86_64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.52/jsm-x86_64-unknown-linux-musl.tar.gz|a01bb67d79b6c1b306af502e65d5abdded09f12eda413caa57743d4853b982cc|jsm
+jsm|0.3.52|linux-aarch64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.52/jsm-aarch64-unknown-linux-gnu.tar.gz|3720c624924d8140b436a2d71bb16c6911db7f72d07b61f0459af085089ccfa9|jsm
+jsm|0.3.52|darwin-arm64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.52/jsm-aarch64-apple-darwin.tar.gz|940d220ce2cd9faa009ac2cea00493a5321fa77e643b30654eb751102d348b41|jsm
+jsm|0.3.52|darwin-x86_64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.52/jsm-x86_64-apple-darwin.tar.gz|c3aae11d993b2d4dca5300f605003ad596716e1fb1e620995dc267f6d7a65781|jsm
 '}
 
 usage() {
