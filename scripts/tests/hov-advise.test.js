@@ -1006,7 +1006,7 @@ function makeAgyStub(dir, {
   exitCode = 0,
   captureFile,
 }) {
-  const script = `#!/usr/bin/env node
+  const script = `#!${process.execPath}
 'use strict';
 const fs = require('node:fs');
 const stdin = fs.readFileSync(0, 'utf8');
@@ -1248,7 +1248,7 @@ test('agy neon transport, adapter sideRequests refusal, grok low effort, and aut
 
     // 7. Aggregate wall-clock budget across --lane auto failover prevents N x timeout multiplication
     const slowAgy = makeAgyStub(dir, { name: 'stub-agy-slow', sleepMs: 5000 });
-    const slowClaude = writeExecutable(path.join(dir, 'stub-claude-slow'), '#!/usr/bin/env node\nsetTimeout(() => process.exit(0), 5000);\n');
+    const slowClaude = writeExecutable(path.join(dir, 'stub-claude-slow'), `#!${process.execPath}\nsetTimeout(() => process.exit(0), 5000);\n`);
     const t0 = Date.now();
     const budgetRes = await advise.runAdvise(
       advise.parseArgs(['--lane', 'auto', '--question', 'Timeout budget check'], {

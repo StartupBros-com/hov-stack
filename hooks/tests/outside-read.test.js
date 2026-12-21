@@ -1098,7 +1098,7 @@ test('caller-aware chains: detects caller family, passes per-rung --effort, fail
     // Dynamic stub claude that behaves per requested --model and logs all calls
     const callLog = path.join(tmp, 'calls.jsonl');
     const dynBin = path.join(tmp, 'dyn-claude');
-    fs.writeFileSync(dynBin, `#!/usr/bin/env node
+    fs.writeFileSync(dynBin, `#!${process.execPath}
 'use strict';
 const fs = require('node:fs');
 const args = process.argv.slice(2);
@@ -1291,7 +1291,7 @@ test('hook + native parity: PreCompact handles mixed string/object chains config
     // 4. Cooled rung demotion + error subtype rejection + budget-starved tail timeout non-cooldown
     const callLog = path.join(tmp, 'edge-calls.jsonl');
     const edgeBin = path.join(tmp, 'edge-claude');
-    fs.writeFileSync(edgeBin, `#!/usr/bin/env node
+    fs.writeFileSync(edgeBin, `#!${process.execPath}
 'use strict';
 const fs = require('node:fs');
 const args = process.argv.slice(2);
