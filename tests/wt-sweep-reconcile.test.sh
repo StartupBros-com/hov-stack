@@ -112,7 +112,7 @@ chk "fixture: feature commit outside every remote ref" 1 "$(unp "$TMP/head/repo-
 # --- 2. DRY_RUN=1 plans both steps and touches nothing -------------------------
 out=$(sweep "$TMP/head" "$TMP/wt-done-head" 1)
 has "plan reports the reconcile" "$out" "merge-anchored reconcile"
-has "plan lists the worktree removal" "$out" "would: git -C '$TMP/head/repo' worktree remove --force '$TMP/head/repo-wt'"
+has "plan lists the worktree removal" "$out" "would: git -C '$TMP/head/repo' worktree remove '$TMP/head/repo-wt'"
 has "plan lists the branch deletion" "$out" "would: git -C '$TMP/head/repo' branch -D 'feat'"
 [ -d "$TMP/head/repo-wt" ] && ok "dry run left the worktree" || no "dry run left the worktree"
 git -C "$TMP/head/repo" rev-parse --verify -q refs/heads/feat >/dev/null && ok "dry run left the branch" || no "dry run left the branch"
@@ -192,6 +192,7 @@ for capture_rc in 1 0; do
 done
 
 # Positive counterpart: a real capture permits disposal only with recoverable edits.
+stale_tip=$(git -C "$TMP/stale/repo-wt" rev-parse HEAD)
 out=$(HOME="$TMP/stale-home" sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
 [ ! -d "$TMP/stale/repo-wt" ] && ok "successful tracked capture permits stale disposal" || no "successful tracked capture permits stale disposal"
 bundle="$TMP/stale-home/.claude/git-archive/repo/$(date +%Y%m%d)/repo-wt.bundle"
@@ -211,6 +212,35 @@ if [ -f "$bundle" ]; then
 else
   no "successful stale disposal created a recovery bundle"
 fi
+
+# The archive covers the captured index and working tree, not a later save.
+mkdir -p "$TMP/after-bundle"
+cat >"$TMP/after-bundle/git" <<'STUB'
+#!/usr/bin/env bash
+if [ "${3-} ${4-}" = 'bundle create' ] && [ "$2" = "${ROOT:?}/$CHANGE" ]; then
+  "$REAL_GIT" "$@" || exit 1
+  case $CHANGE in
+    tracked) printf 'later\n' >"$2/one.txt" ;;
+    untracked) printf 'later\n' >"$2/new.txt" ;;
+    staged) "$REAL_GIT" -C "$2" add -- one.txt ;;
+  esac
+  exit $?
+fi
+exec "$REAL_GIT" "$@"
+STUB
+chmod +x "$TMP/after-bundle/git"
+for change in tracked untracked staged; do
+  late="$TMP/stale/$change"
+  git -C "$TMP/stale/repo" worktree add -q -b "$change" "$late" "$stale_tip" || exit 1
+  printf 'captured\n' >"$late/one.txt"; touch -d '-2 days' "$late/one.txt"
+  out=$(HOME="$TMP/stale-home" PATH="$TMP/after-bundle:$PATH" CHANGE="$change" sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
+  has "$change: refuse removal after archive changed" "$out" 'SKIP (worktree changed after capture'
+  case $change in
+    tracked) grep -qx later "$late/one.txt" ;;
+    untracked) grep -qx later "$late/new.txt" ;;
+    staged) git -C "$late" show :one.txt | grep -qx captured ;;
+  esac && ok "$change: later work survives" || no "$change: later work lost"
+done
 
 # --- 7. an anchored proof-A tip still goes through wt-done and loses its branch -
 # wt-done anchors a proven tip at refs/remotes/pr-merged/<N> so Agent View's
@@ -308,6 +338,20 @@ has "a file after the proof is named" "$out" "worktree changed after wt-done's p
 [ -f "$TMP/lateedit/repo-wt/late.txt" ] && ok "file written after the proof survives" \
   || no "file written after the proof survives"
 
+# The ordinary post-proof status check cannot see this concurrent edit.
+cat >"$TMP/wt-done-hidden" <<'STUB'
+#!/usr/bin/env bash
+git -C "$2" update-index --assume-unchanged -- one.txt || exit 1
+printf 'hidden after proof\n' >"$2/one.txt"
+echo "WT_DONE_PROOF=head"
+STUB
+chmod +x "$TMP/wt-done-hidden"
+mkfix latehidden feat
+out=$(sweep "$TMP/latehidden" "$TMP/wt-done-hidden" 0)
+has "skipped file after proof: stop before forced removal" "$out" 'SKIP (hidden edits'
+grep -qx 'hidden after proof' "$TMP/latehidden/repo-wt/one.txt" && ok "post-proof hidden edit survived" \
+  || no "post-proof hidden edit was lost"
+
 # --- 11. PLANTED NEGATIVE: an unreadable count is not zero ------------------------
 # The branch ref names an object that does not exist, so rev-list fails. Reading
 # that as 0 would send the worktree down the force-removing clean path.
@@ -345,7 +389,7 @@ STUB
 chmod +x "$TMP/wt-done-lock"
 mkfix locked feat
 out=$(sweep "$TMP/locked" "$TMP/wt-done-lock" 0)
-has "names the failed removal" "$out" "!! FAILED: git -C '$TMP/locked/repo' worktree remove --force"
+has "names the failed removal" "$out" "!! FAILED: git -C '$TMP/locked/repo' worktree remove '$TMP/locked/repo-wt'"
 has "and git's own reason" "$out" "cannot remove a locked working tree"
 # Indented under the FAILED line, as run()'s builtin loop prints it.
 has "git's reason indented under it" "$out" "         fatal: cannot remove a locked working tree"

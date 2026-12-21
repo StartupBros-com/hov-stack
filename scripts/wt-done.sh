@@ -340,7 +340,9 @@ still_proven() {
   local wt="$1" br="$2" tip="$3" now_br now
   now_br=$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null)
   now=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null)
-  if [ "$now_br" != "$br" ] || [ "$now" != "$tip" ] || [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+  local changes
+  if [ "$now_br" != "$br" ] || [ "$now" != "$tip" ] || ! changes=$(git -C "$wt" status --porcelain) ||
+     [ -n "$changes" ] || ! wt_skipped_clean "$wt"; then
     echo "      => REFUSE (worktree changed during closeout: ${tip:0:12} on $br was proven, now ${now:0:12} on ${now_br:-detached}, or it has local changes)"
     return 1
   fi
@@ -382,8 +384,7 @@ close_one() {
   # Refuse on ANY local modification. A merged PR says nothing about files
   # written after the merge, and this script must never be the reason an edit
   # disappears. wt-sweep's WIP-commit path exists for that case; this one stops.
-  porc=$(git -C "$wt" status --porcelain 2>/dev/null)
-  if [ -n "$porc" ]; then
+  if ! porc=$(git -C "$wt" status --porcelain) || [ -n "$porc" ] || ! wt_skipped_clean "$wt"; then
     echo "      => REFUSE (worktree has local changes; wt-done never discards)"
     return 1
   fi
@@ -602,7 +603,9 @@ close_one() {
   # Verify, then roll back on any surprise. --soft cannot lose a file, so a
   # non-empty status here means the equality proof was wrong and the honest move
   # is to put the pointer back and refuse rather than to remove anything.
-  porc=$(git -C "$wt" status --porcelain 2>/dev/null)
+  if ! porc=$(git -C "$wt" status --porcelain) || ! wt_skipped_clean "$wt"; then
+    porc='could not verify local work'
+  fi
   unp=$(git -C "$wt" rev-list --count HEAD --not --remotes 2>/dev/null); unp="${unp:-0}"
   if [ -n "$porc" ] || [ "$unp" != 0 ]; then
     echo "      !! post-reset check failed (dirty:$([ -n "$porc" ] && echo yes || echo no) unpushed:$unp) — rolling back to $orig"
@@ -1024,6 +1027,12 @@ remove_worktree() {
   # .claude/deliverables/ is ignored: copy those out first (hov-stack#384).
   if ! wt_rescue_deliverables "$repo" "$wt" "$DRY_RUN" "$(date +%Y%m%d)"; then
     echo "      => REFUSE (ignored deliverables could not be copied out; worktree kept)"
+    return 1
+  fi
+  # Copying ignored deliverables may take time. Git's own removal check
+  # cannot see a flagged edit made since still_proven.
+  if ! wt_skipped_clean "$wt"; then
+    echo "      => REFUSE (hidden edits or index check failed; worktree kept)"
     return 1
   fi
   run "git -C '$repo' worktree remove '$wt'" || return 1

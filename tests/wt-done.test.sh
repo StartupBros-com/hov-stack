@@ -294,6 +294,22 @@ chk "refuses on local changes" 1 "$rc"
 chk "pointer unmoved" "$before" "$(git -C "$TMP/dirty/wt" rev-parse HEAD)"
 [ -f "$TMP/dirty/wt/scratch.txt" ] && ok "the local file survives" || no "the local file survives"
 
+# A merge proves the branch tip, not edits hidden from git status.
+S=$(mkfix hidden); export STUB_GH_OUT="7 $S"
+WT="$TMP/hidden/wt"
+git -C "$WT" update-index --assume-unchanged -- base.txt || exit 1
+printf 'only here\n' >"$WT/base.txt"
+before=$(git -C "$WT" rev-parse HEAD)
+out=$(DRY_RUN=0 bash "$SCRIPT" --reconcile-only "$WT" 2>&1); rc=$?
+chk "hidden edit: refuse even reconciliation" 1 "$rc"
+chk "hidden edit: keep branch tip" "$before" "$(git -C "$WT" rev-parse HEAD)"
+out=$(DRY_RUN=1 bash "$SCRIPT" "$WT" 2>&1); rc=$?
+chk "hidden edit: refuse closeout" 1 "$rc"
+hasnot "hidden edit: no removal planned" "$out" 'would: remove worktree'
+printf 'base\n' >"$WT/base.txt"
+out=$(DRY_RUN=1 bash "$SCRIPT" "$WT" 2>&1); rc=$?
+chk "identical assumed file: closeout still available" 0 "$rc"
+
 # --- 5. PLANTED NEGATIVE: no merged PR must refuse -----------------------------
 S=$(mkfix nopr); export STUB_GH_OUT=""
 before=$(git -C "$TMP/nopr/wt" rev-parse HEAD)
@@ -969,7 +985,8 @@ chk "checkout now includes the merge" "$(git -C "$TMP/actrecdesc/repo" rev-parse
 # A temporary installed layout lets a logging sibling delegate to the REAL helper.
 # Only the no-op/timeout negative controls substitute it; neither is live proof.
 INSTALLED="$TMP/installed/scripts"
-mkdir -p "$INSTALLED/lib"
+mkdir -p "$INSTALLED/lib" "$INSTALLED/../tools/hov-guard/redirects/keep"
+cp "$HERE/../tools/hov-guard/redirects/keep/skipped.py" "$INSTALLED/../tools/hov-guard/redirects/keep/"
 cp "$SCRIPT" "$INSTALLED/wt-done.sh"
 cp "$HERE/../scripts/lib/wt-anchor.sh" "$INSTALLED/lib/wt-anchor.sh"
 cp "$HERE/../scripts/lib/wt-preserve.sh" "$HERE/../scripts/lib/wt_session_hold.py" "$HERE/../scripts/lib/docker_mounts.py" "$INSTALLED/lib/"

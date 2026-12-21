@@ -64,7 +64,7 @@ sweep(){ # $1 root  $2 DRY_RUN  $3 claude home  [$4 IDLE_RELEASE_HOURS]  [$5 lib
     IDLE_RELEASE_HOURS="${4:-24}" WT_SWEEP_LIB="${5:-$LIB}" bash "$SCRIPT" 2>&1
 }
 # The worktree path each plan or apply removal names, one per line, sorted.
-removals(){ grep -o "worktree remove --force '[^']*'" <<<"$1" | sed "s/.*--force '//; s/'\$//" | sort; }
+removals(){ grep -Eo "worktree remove( --force)? '[^']*'" <<<"$1" | sed "s/^[^']*'//; s/'\$//" | sort; }
 
 # ROOT=$1: one repo, its bare origin outside the root, and worktree $1/<name> on
 # branch <name> at main's tip, pushed, for each name after $1: clean and shipped.

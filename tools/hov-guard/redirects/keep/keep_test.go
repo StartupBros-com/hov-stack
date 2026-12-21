@@ -343,6 +343,70 @@ func TestCleanIsAboutTheFolderAsked(t *testing.T) {
 	}
 }
 
+// A clean status is not evidence about paths the index told Git to skip.
+func TestRemovalChecksSkippedEntries(t *testing.T) {
+	w, _ := machine(t)
+	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"
+	name := "odd\tname\n"
+	original := strings.Repeat("x", 1<<20) + "a"
+	writeFile(t, wt+"/"+name, original)
+	gitRun(t, wt, "add", "--", name)
+	gitRun(t, wt, "commit", "-qm", "second visible file")
+	index := w.Home + "/SITES/repo-a/.git/worktrees/w2/index"
+	for _, flag := range []string{"assume-unchanged", "skip-worktree"} {
+		t.Run(flag, func(t *testing.T) {
+			gitRun(t, wt, "update-index", "--"+flag, "--", name)
+			before, err := os.ReadFile(index)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !gitClean(wt) {
+				t.Fatal("unchanged flagged file blocked cleanup")
+			}
+			writeFile(t, wt+"/"+name, original[:len(original)-1]+"b")
+			for _, paths := range [][]string{{wt}, {wt + "/README.md", wt + "/" + name}} {
+				if v := w.Removal("/", paths, ""); v.Reason != Worktree || v.Path != wt {
+					t.Errorf("hidden edit not kept for %q: %+v", paths, v)
+				}
+			}
+			after, err := os.ReadFile(index)
+			if err != nil || string(before) != string(after) {
+				t.Fatalf("checking a hidden edit changed the index: %v", err)
+			}
+			writeFile(t, wt+"/"+name, original)
+			gitRun(t, wt, "update-index", "--no-"+flag, "--", name)
+		})
+	}
+}
+
+func TestSkippedLinkAndSparseEntry(t *testing.T) {
+	w, _ := machine(t)
+	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"
+	writeFile(t, wt+"/omitted/file", "work\n")
+	if err := os.Symlink("README.md", wt+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, wt, "add", "--", "link", "omitted/file")
+	gitRun(t, wt, "commit", "-qm", "link and sparse file")
+	gitRun(t, wt, "sparse-checkout", "set", "--cone", "other")
+	if _, err := os.Lstat(wt + "/omitted/file"); !os.IsNotExist(err) {
+		t.Fatal("expected an absent sparse path")
+	}
+	gitRun(t, wt, "update-index", "--assume-unchanged", "--", "link")
+	if !gitClean(wt) {
+		t.Fatal("unchanged symlink or absent sparse entry blocked cleanup")
+	}
+	if err := os.Remove(wt + "/link"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("./README.md", wt+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	if gitClean(wt) {
+		t.Fatal("link target text changed even though it still resolves to the same file")
+	}
+}
+
 // Here must never call the home folder, or a folder that holds it, scratch.
 func TestHereKeepsHomeOutOfScratch(t *testing.T) {
 	home, err := os.UserHomeDir()

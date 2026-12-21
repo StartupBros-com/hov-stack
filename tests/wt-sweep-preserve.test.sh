@@ -97,6 +97,44 @@ out=$(sweep "$TMP/control" 0 "$EMPTY")
 gone "control: removed when nothing holds it" "$TMP/control/repo-wt"
 hasnot "control: no deliverable copy reported" "$out" "deliverable"
 
+# A skipped tracked file is not in status or the archive of visible edits.
+mkfix hidden
+WT="$TMP/hidden/repo-wt"
+git -C "$WT" update-index --skip-worktree -- base.txt || exit 1
+printf 'only here\n' >"$WT/base.txt"
+out=$(sweep "$TMP/hidden" 1 "$EMPTY")
+hasnot "hidden edit: no removal planned" "$out" 'worktree remove'
+out=$(sweep "$TMP/hidden" 0 "$EMPTY")
+kept "hidden edit: apply kept the worktree" "$WT"
+grep -qx 'only here' "$WT/base.txt" && ok "hidden bytes survived" || no "hidden bytes lost"
+if [ -d "$WT" ]; then
+  printf 'base\n' >"$WT/base.txt"
+  out=$(sweep "$TMP/hidden" 0 "$EMPTY")
+  gone "unchanged skip-worktree file does not block cleanup" "$WT"
+fi
+
+# Save an ordinary edit after the sweeper's last probe, just as Git receives
+# the removal. Only the fixture path is touched. Git makes the real decision.
+mkfix lastwrite
+WT="$TMP/lastwrite/repo-wt"
+mkdir -p "$TMP/last-bin"
+cat >"$TMP/last-bin/git" <<'STUB'
+#!/usr/bin/env bash
+# A worktree path in the sweep's environment would trip its live-process check.
+if [ "${3-} ${4-}" = 'worktree remove' ] && [ "${!#}" = "${ROOT:?}/repo-wt" ]; then
+  printf 'late save\n' >"$ROOT/repo-wt/base.txt" || exit 1
+  printf '%s\n' "$*" >"$ROOT/removal" || exit 1
+fi
+exec "$REAL_GIT" "$@"
+STUB
+chmod +x "$TMP/last-bin/git"
+REAL_GIT=$(command -v git)
+out=$(REAL_GIT="$REAL_GIT" PATH="$TMP/last-bin:$PATH" sweep "$TMP/lastwrite" 0 "$EMPTY")
+grep -Fxq -- "-C $TMP/lastwrite/repo worktree remove $WT" "$TMP/lastwrite/removal" && ok "late save reached unforced removal" || no "late save did not reach unforced removal"
+has "Git refused the changed worktree" "$out" "!! FAILED: git -C '$TMP/lastwrite/repo' worktree remove '$WT'"
+grep -qx 'late save' "$WT/base.txt" && ok "Git kept a last-moment edit" || no "last-moment edit lost"
+has "a refused removal isn't counted as removed" "$out" 'removed:0'
+
 # --- 2. a working job whose transcript lives under the worktree holds it ---------
 mkfix jobwork
 H="$TMP/h-jobwork"; WT="$TMP/jobwork/repo-wt"
