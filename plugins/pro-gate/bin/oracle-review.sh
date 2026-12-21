@@ -4537,9 +4537,10 @@ pg_attempt_no_conversation_after_send() {
 attempt=0
 while :; do
   if ! GATE_REASON="$(pg_health_gate)"; then
-    # v0.18: exit 8 ("deferred, NO slot spent") is only true before the first attempt.
-    # On a retry iteration a slot HAS been spent — abandoning to exit 8 here would skip
-    # the salvage of a possibly-completed review. Stop retrying and salvage instead.
+    # Exit 8 (deferred) is for a run that never started an attempt. A retry reaches this gate only
+    # after the pre-retry check proved the earlier attempt was never sent. Under an account cooldown
+    # the final scan below still refunds that round once it finds no conversation; setting THROTTLED
+    # here instead would sleep THROTTLE_PAUSE, scan for the full hard cap and keep the charge.
     if [ "$attempt" -eq 0 ]; then
       echo "ERROR: not spending a Pro review slot (${GATE_REASON})." >&2
       case "$GATE_REASON" in
@@ -4552,10 +4553,6 @@ while :; do
       pg_finish 8
     fi
     echo "[oracle-review] not retrying (${GATE_REASON}) — falling through to salvage." >&2
-    # v0.18.1 (pro-gate self-review P1): when the gate failure IS the throttle cooldown,
-    # take the throttle path — otherwise the final salvage would render conversations
-    # against the still-throttled account immediately, bypassing the protective pause.
-    case "$GATE_REASON" in *"throttle cooldown"*) THROTTLED=1 ;; esac
     break
   fi
 
@@ -4673,7 +4670,8 @@ while :; do
     break
   fi
   # #1489: the driver proved, before Send, that the provider or this browser cannot take any review
-  # right now (6: no gemini.google.com page rendered; 7: signed out of Google). Every queued round
+  # right now (6: no gemini.google.com page rendered; 7: the browser needs a person, signed out of
+  # Google or facing Google's unusual-traffic CAPTCHA). Every queued round
   # would fail the same way, so refund, skip retries and salvage, and defer (exit 8) under the
   # cooldown the driver started. Not a throttle: the concurrency ramp is left alone.
   if { [ "$RUN_ORACLE_RC" -eq 6 ] || [ "$RUN_ORACLE_RC" -eq 7 ]; } && [ ! -s "$CAPTURE_OUT" ]; then
@@ -5094,8 +5092,8 @@ elif [ "${PREFLIGHT_THROTTLED:-0}" = 1 ]; then
   pg_status deferred "gemini usage limit exhausted; cooldown started"
   pg_finish 8
 elif [ "${PREFLIGHT_DEFER:-}" = signed-out ]; then
-  echo "[oracle-review] the review browser is not signed into Google (Gemini showed a sign-in page before Send); round refunded, cooldown started, queue deferred. Sign the pro-gate Chrome profile into gemini.google.com (or set PRO_GATE_GEMINI_AUTHUSER to the signed-in slot)." >&2
-  pg_status deferred "review browser not signed into Google; sign in to gemini.google.com; cooldown started"
+  echo "[oracle-review] the review browser is not signed into Google or Google wants a CAPTCHA solved (the gemini-cdp ERROR line above says which); round refunded, cooldown started, queue deferred. Open the review browser (login-view.sh on Linux and WSL), load gemini.google.com, and sign in or solve the CAPTCHA. If another Google account slot is the signed-in one, set PRO_GATE_GEMINI_AUTHUSER to it." >&2
+  pg_status deferred "review browser not signed into Google or Google wants a CAPTCHA solved; open the review browser and fix it; cooldown started"
   pg_finish 8
 elif [ "${PREFLIGHT_DEFER:-}" = unavailable ]; then
   echo "[oracle-review] Gemini pages are not rendering (neither the usage counters nor the composer appeared before Send); round refunded, cooldown started, queue deferred (zero quota spent). The run log has what the page showed." >&2

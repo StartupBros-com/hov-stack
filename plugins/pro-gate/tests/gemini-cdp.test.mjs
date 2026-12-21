@@ -175,6 +175,7 @@ async function startMockGeminiCdp(scenario = {}) {
   server.on('upgrade', (req, socket) => {
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => {}); // a driver that exits mid-connection resets its socket
     const tabId = decodeURIComponent(req.url.split('/').pop() || '');
     const key = req.headers['sec-websocket-key'];
     const accept = createHash('sha1').update(key + WS_MAGIC).digest('base64');
@@ -1263,6 +1264,46 @@ test('e2e mock-CDP: #1489 usage counters and composer both fail to render: exit 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// #1561: Google redirects a browser it distrusts to its CAPTCHA page, from /usage or later from
+// /app. The driver used to wait out both page budgets there and report Gemini as down.
+for (const [where, anchor, navigations] of [
+  ['the usage page', 'signedOut', 0],
+  ['the composer page', 'hasSNlM0e', 1],
+]) {
+  test(`e2e mock-CDP: #1561 a CAPTCHA redirect on ${where} asks for a person and loads nothing more`, async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gemini-captcha-'));
+    const pgHome = path.join(tmp, 'pg-home');
+    const oracleHome = path.join(tmp, 'oracle-home');
+    const cdp = await startMockGeminiCdp({
+      customEval: (tab, expr) => (expr.includes(anchor)
+        ? { href: 'https://www.google.com/sorry/index?continue=https://gemini.google.com/usage', text: '', ready: false, signedOut: false }
+        : undefined),
+    });
+    try {
+      const started = Date.now();
+      const res = await runProcess('node', [
+        GEMINI_BIN, '--remote-chrome', `127.0.0.1:${cdp.port}`, '-m', 'gemini-4-carbon', '--thinking', 'high',
+        '--slug', 'captcha-slug', '-p', 'Review this PR.', '--timeout', '60s',
+      ], { PRO_GATE_HOME: pgHome, ORACLE_HOME_DIR: oracleHome });
+      const elapsedMs = Date.now() - started;
+      assert.equal(res.code, 7, `stderr=${res.stderr}`);
+      assert.match(res.stderr, /ERROR: Google is showing its "unusual traffic" CAPTCHA .*solve it/);
+      assert.doesNotMatch(res.stderr, /not rendering|not signed in/);
+      assert.ok(elapsedMs < 12_000, `stops at once, before either page budget (15s, 60s) runs out: ${elapsedMs}ms`);
+      assert.equal(cdp.log.openedUrls.length, 1);
+      assert.equal(cdp.log.navigatedUrls.length, navigations);
+      assert.equal(cdp.log.sentPrompts, 0);
+      assert.match(fs.readFileSync(path.join(pgHome, 'throttle.cooldown'), 'utf8'), / gemini-unusual-traffic\n$/);
+      const meta = JSON.parse(fs.readFileSync(path.join(oracleHome, 'sessions', 'captcha-slug', 'meta.json'), 'utf8'));
+      assert.equal(meta.browser.runtime.promptSubmitted, false);
+      assert.equal(meta.error.details.code, 'unusual-traffic');
+    } finally {
+      await cdp.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+}
 
 test('e2e mock-CDP: #1489 oracle-review.sh defers (exit 8) without retrying when Gemini pages do not render', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gemini-unavailable-review-'));
