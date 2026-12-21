@@ -21,6 +21,7 @@ SCRIPT="$ROOT/release/scripts/plugin-ci.sh"
 git init -q -b main "$TMP/repo"; cd "$TMP/repo"
 printf 'seed\n' >seed; commit
 export BASE_SHA
+unset GITHUB_EVENT_PATH # CI's own PR title is not a fixture.
 BASE_SHA="$(git rev-parse HEAD)"
 plugin a
 bash "$SCRIPT" plugins/a >"$TMP/out" || die 'added VERSION needs no notes'

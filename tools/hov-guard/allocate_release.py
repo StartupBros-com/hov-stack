@@ -172,10 +172,54 @@ def check(base: str, ref: str, plugin: Path) -> None:
         )
 
 
+def require_note(base: str, ref: str, plugin: Path, title: str) -> None:
+    """Refuse the change plan() would refuse after the merge, while its author is here."""
+    base = oid(ROOT, "merge-base", base, ref)
+    report = runpy.run_path(
+        str(CHECKER.parents[2] / "scripts/plugin-delivery-report.py")
+    )
+    if blob(base, plugin / "VERSION") != blob(ref, plugin / "VERSION") or not report[
+        "changes"
+    ](ROOT, base, ref, str(plugin)):
+        return
+    log = report["commits"](ROOT, base, ref, f"{plugin}/", first_parent=False)
+    titles = [title] if title else [c["subject"] for c in log]
+    subject = next((t for t in titles if report["RELEASE_CHANGE"].match(t)), None)
+    if subject is None or listed(ROOT, base, plugin.name) is None:
+        return
+    # GitHub squashes a PR into one commit named after its title. Ask the
+    # delivery report about that commit, so both sides share one rule.
+    squash = oid(
+        ROOT,
+        *("-c", "user.name=release-check", "-c", "user.email=release-check@localhost"),
+        *("commit-tree", f"{ref}^{{tree}}", "-p", base, "-m", subject),
+    )
+    (card,) = report["delivery"](ROOT, squash, plugin.name, None, 0)["cards"]
+    if card["state"] == "unknown":
+        raise ValueError(card["reason"])
+    owed = card.get("missing_notes") or (card["candidate"] or {}).get("changes", [])
+    if squash not in owed:
+        return
+    kind, _, summary = subject.partition(":")
+    slug = "-".join(re.findall("[a-z0-9]+", summary.lower())[:5]) or "change"
+    level = "minor" if kind.startswith("feat") else "patch"
+    raise ValueError(
+        f"this {kind} changes files {plugin.name} ships but adds no release note, "
+        "so nobody would receive it. Add "
+        f"{plugin}/docs/release-notes/pending/{slug}.{level}.md:\n\n"
+        "## Highlights\n\n- One sentence on what is different for the person using it.\n\n"
+        "Format: docs/release/plugin-release-recipe.md. If nothing changes for them, "
+        "title the PR chore, docs or refactor and push again: a rerun keeps the old title."
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["plan", "check"])
+    parser.add_argument("command", choices=["plan", "check", "require-note"])
     parser.add_argument("--base")
+    parser.add_argument(
+        "--title", default="", help="PR title; default: commit subjects"
+    )
     parser.add_argument("plugin")
     args = parser.parse_args()
     if not re.fullmatch("[a-z0-9][a-z0-9-]*", args.plugin):
@@ -183,20 +227,21 @@ def main() -> int:
     try:
         ref = oid(ROOT, "rev-parse", "HEAD^{commit}")
         plugin = Path("plugins") / args.plugin
-        if args.command == "check":
+        if args.command != "plan":
             if not args.base:
-                parser.error("check requires --base")
-            check(
-                oid(ROOT, "rev-parse", "--verify", f"{args.base}^{{commit}}"),
-                ref,
-                plugin,
-            )
+                parser.error(f"{args.command} requires --base")
+            base = oid(ROOT, "rev-parse", "--verify", f"{args.base}^{{commit}}")
+            if args.command == "check":
+                check(base, ref, plugin)
+            else:
+                require_note(base, ref, plugin, args.title)
         elif result := plan(ref, plugin):
             verify_source(ROOT, ref, f"refs/tags/{plugin.name}--v{result[0]}")
             print(*result)
         return 0
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
-        print(f"{args.plugin}: cannot allocate release: {exc}", file=sys.stderr)
+        problem = "" if args.command == "require-note" else "cannot allocate release: "
+        print(f"{args.plugin}: {problem}{exc}", file=sys.stderr)
         return 1
 
 
