@@ -232,6 +232,19 @@ impl DriverDb {
             });
         }
 
+        self.matching_files(agents, workspaces, since, until, exclude_sessions)
+            .map(Some)
+    }
+
+    /// A positive set also excludes stale vectors whose stream is no longer present.
+    pub fn matching_files(
+        &self,
+        agents: &[String],
+        workspaces: &[String],
+        since: Option<i64>,
+        until: Option<i64>,
+        exclude_sessions: &[String],
+    ) -> rusqlite::Result<ResolvedFileFilter> {
         let mut clauses: Vec<String> = Vec::new();
         let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -251,21 +264,23 @@ impl DriverDb {
                     }
                 }
             }
-            let ph = vec!["?"; raw_cands.len()].join(",");
-            clauses.push(format!("lower(agent) IN ({ph})"));
-            for c in raw_cands {
-                params_vec.push(rusqlite::types::Value::Text(c));
-            }
+            clauses.push("lower(agent) IN (SELECT value FROM json_each(?))".into());
+            params_vec.push(serde_json::json!(raw_cands).to_string().into());
         }
 
-        if !workspaces.is_empty() {
-            let ws_conds: Vec<&str> = workspaces
-                .iter()
-                .map(|_| "instr(COALESCE(cwd, ''), ?) > 0")
-                .collect();
-            clauses.push(format!("({})", ws_conds.join(" OR ")));
-            for w in workspaces {
-                params_vec.push(rusqlite::types::Value::Text(w.clone()));
+        match workspaces {
+            [] => {}
+            [only] => {
+                clauses.push("instr(COALESCE(cwd, ''), ?) > 0".into());
+                params_vec.push(only.clone().into());
+            }
+            many => {
+                // One parameter, not an OR tree that can exceed SQLite's depth limit.
+                clauses.push(
+                    "EXISTS (SELECT 1 FROM json_each(?) WHERE instr(COALESCE(cwd, ''), value) > 0)"
+                        .into(),
+                );
+                params_vec.push(serde_json::json!(many).to_string().into());
             }
         }
 
@@ -279,25 +294,22 @@ impl DriverDb {
             params_vec.push(rusqlite::types::Value::Integer(u));
         }
 
-        let sql = format!(
-            "SELECT file, agent, session FROM streams WHERE {}",
-            clauses.join(" AND ")
-        );
-        let exclude_set: HashSet<&str> = exclude_sessions.iter().map(String::as_str).collect();
+        if !exclude_sessions.is_empty() {
+            clauses.push("session NOT IN (SELECT value FROM json_each(?))".into());
+            params_vec.push(serde_json::json!(exclude_sessions).to_string().into());
+        }
+        let mut sql = "SELECT file, agent FROM streams".to_string();
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
         let mut allowed = HashSet::new();
         for row in rows {
-            let (file, agent, session) = row?;
-            if !exclude_set.is_empty() && exclude_set.contains(session.as_str()) {
-                continue;
-            }
+            let (file, agent) = row?;
             if !wanted_agents_lower.is_empty() {
                 let (orig, _) = split_agent(&agent);
                 let orig_l = orig.to_lowercase();
@@ -311,7 +323,7 @@ impl DriverDb {
             }
             allowed.insert(file);
         }
-        Ok(Some(ResolvedFileFilter::Allow(allowed)))
+        Ok(ResolvedFileFilter::Allow(allowed))
     }
 
     pub fn get_streams(&self, files: &[String]) -> rusqlite::Result<HashMap<String, StreamMeta>> {
