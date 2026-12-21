@@ -1700,8 +1700,8 @@ def snapshot_file(source: str, snapshot) -> tuple[str, int]:
                 digest.update(block)
                 snapshot.write(block)
             after = os.fstat(worker.fileno())
-        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) == (
-                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            now = os.stat(source)  # a file swapped in under this name can leave the open one's times alone
+        if len({(at.st_ino, at.st_size, at.st_mtime_ns, at.st_ctime_ns) for at in (before, after, now)}) == 1:
             return digest.hexdigest()[:12], before.st_mode & 0o111
     raise RecordError(f"{source} changed while being copied. Nothing was scored. Try again.")
 

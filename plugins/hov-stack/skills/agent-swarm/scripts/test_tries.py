@@ -622,23 +622,27 @@ class ManyWriters(TriesCase):
 
     def test_file_replaced_during_capture_is_captured_whole(self):
         record = load_module()
-        candidate = self.cand("a" * (2 << 20))
+        for linked in (False, True):  # repointing a link changes nothing about the file already open
+            candidate = self.cand("a" * (2 << 20))
+            if linked:
+                os.symlink(candidate, candidate + ".link")
+                candidate += ".link"
 
-        class ReplaceOnce(io.BytesIO):
-            replaced = False
+            class ReplaceOnce(io.BytesIO):
+                replaced = False
 
-            def write(self, block):
-                if not self.replaced:
-                    self.replaced = True
-                    with open(candidate + ".new", "wb") as new:
-                        new.write(b"b" * 7)
-                    os.replace(candidate + ".new", candidate)
-                return super().write(block)
+                def write(self, block, candidate=candidate):
+                    if not self.replaced:
+                        self.replaced = True
+                        with open(candidate + ".new", "wb") as new:
+                            new.write(b"b" * 7)
+                        os.replace(candidate + ".new", candidate)
+                    return super().write(block)
 
-        snapshot = ReplaceOnce()
-        try_id, _bits = record.snapshot_file(candidate, snapshot)
-        self.assertEqual(snapshot.getvalue(), b"b" * 7)
-        self.assertEqual(try_id, hashlib.sha256(b"b" * 7).hexdigest()[:12])
+            snapshot = ReplaceOnce()
+            try_id, _bits = record.snapshot_file(candidate, snapshot)
+            self.assertEqual(snapshot.getvalue(), b"b" * 7)
+            self.assertEqual(try_id, hashlib.sha256(b"b" * 7).hexdigest()[:12])
 
     def test_in_place_edit_restoring_mtime_during_capture_is_refused(self):
         record = load_module()
