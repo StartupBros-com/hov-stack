@@ -156,7 +156,7 @@ case "$*" in
   "fetch -q origin refs/pull/7/head") exit "${STUB_GIT_FETCH_RC:-0}" ;;
   # STUB_GIT_OBJ_RC: the fetch succeeded but did not bring the head (a trailing refs/pull/N/head).
   "cat-file -e "[0-9a-f]*"^{commit}") exit "${STUB_GIT_OBJ_RC:-0}" ;;
-  "merge -q --ff-only --no-autostash "[0-9a-f]*)
+  "merge -q --ff-only --no-autostash --no-overwrite-ignore "[0-9a-f]*)
     [ "${STUB_GIT_FF_RC:-0}" = 0 ] || exit "$STUB_GIT_FF_RC"
     all="$*"; [ "${STUB_GIT_FF_STUCK:-0}" = 1 ] || echo "${all##* }" >"$FIX/git-tip" ;;
   *) echo "unexpected git call: $*" >&2; exit 92 ;;
@@ -401,7 +401,7 @@ behind_durable_case() {
   decision_for_h2
 }
 ff_calls() { grep -c -F -- 'merge -q --ff-only' "$GIT_LOG" || true; }
-ff_to() { grep -q -x -F "merge -q --ff-only --no-autostash $1" "$GIT_LOG"; }
+ff_to() { grep -q -x -F "merge -q --ff-only --no-autostash --no-overwrite-ignore $1" "$GIT_LOG"; }
 behind_durable_case
 run 7 --repo "$R" --pro --no-closeout
 landed 'retained review after its own branch update' "$H2"
@@ -499,7 +499,7 @@ check 'worktree: tip already the head, no fetch' bash -c '! grep -q -F fetch "$1
 
 reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2; run 7 --repo "$R"
 landed 'worktree tip behind the merged head'
-check 'tip behind: fast-forwarded to the PR head' grep -q -x -F "merge -q --ff-only --no-autostash $H" "$GIT_LOG"
+check 'tip behind: fast-forwarded to the PR head' grep -q -x -F "merge -q --ff-only --no-autostash --no-overwrite-ignore $H" "$GIT_LOG"
 check 'tip behind: then wt-done' test "$(cat "$WT_LOG")" = 'DRY_RUN=0'
 
 reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2 STUB_GIT_FF_RC=1; run 7 --repo "$R"

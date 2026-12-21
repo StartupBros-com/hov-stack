@@ -46,6 +46,7 @@ cat >"$BIN/git" <<'STUB'
 #!/usr/bin/env bash
 case " $* " in
   *' remote get-url origin '*) printf 'git@github.com:acme-org/admin-tool.git\n' ;;
+  *' ls-files '*) [ "${FAIL_LS:-0}" = 0 ] || exit 2; exec "${REAL_GIT:?}" "$@" ;;
   *) exec "${REAL_GIT:?}" "$@" ;;
 esac
 STUB
@@ -233,6 +234,42 @@ run CHECKOUT_SYNC_DRY_RUN=1 EXPECTED_ORIGIN=
 contains "$(cat "$TMP/out")" "DRY-RUN $TMP/drynolock: would fast-forward" "dry run, no uv.lock: reported"
 contains "$(cat "$TMP/out")" "no uv sync would run (no uv.lock)" "dry run, no uv.lock: says no sync would run"
 omits "$(cat "$TMP/out")" "would run uv sync --locked" "dry run, no uv.lock: does not promise a sync"
+
+make_fixture hidden lock
+printf 'incoming\n' >"$TMP/hidden-seed/report"
+git -C "$TMP/hidden-seed" add report && git -C "$TMP/hidden-seed" commit -qm C && git -C "$TMP/hidden-seed" push -q "$TMP/hidden-upstream.git" HEAD:main
+printf '/report\n' >>"$TMP/hidden/.git/info/exclude"
+printf 'draft\n' >"$TMP/hidden/report"
+echo "$TMP/hidden" >"$LIST"
+run CHECKOUT_SYNC_DRY_RUN=1 EXPECTED_ORIGIN=
+is_eq "$?" 1 'dry run: ignored collision fails like a live update'
+contains "$(cat "$TMP/out")" 'report' 'dry run: names the ignored collision'
+omits "$(cat "$TMP/out")" 'would fast-forward' 'dry run: does not promise an impossible update'
+run
+is_eq "$?" 1 'listed checkout: ignored collision refused'
+is_eq "$(cat "$TMP/hidden/report")" draft 'listed checkout: local bytes survive'
+omits "$(cat "$UV_LOG")" "$TMP/hidden" 'listed checkout: refused merge skips dependency sync'
+MCP=$TMP/hidden run
+is_eq "$?" 1 'primary checkout: ignored collision refused'
+omits "$(cat "$UV_LOG")" "$TMP/hidden" 'primary checkout: ignored collision skips dependency sync'
+
+MCP=$TMP/hidden run FAIL_LS=1
+is_eq "$?" 1 'failed collision probe: updater reports failure'
+omits "$(cat "$UV_LOG")" "$TMP/hidden" 'failed collision probe: do not risk dependency sync'
+
+# A local deletion one commit ahead is not an incoming addition.
+make_fixture ahead
+git -C "$TMP/ahead" fetch -q origin
+git -C "$TMP/ahead" merge -q --ff-only --no-autostash --no-overwrite-ignore origin/main
+git -C "$TMP/ahead" rm -q --cached f.txt && git -C "$TMP/ahead" commit -qm 'stop tracking'
+printf '/f.txt\n' >>"$TMP/ahead/.git/info/exclude"
+echo "$TMP/ahead" >"$LIST"
+run CHECKOUT_SYNC_DRY_RUN=1 EXPECTED_ORIGIN=
+is_eq "$?" 0 'dry run: already ahead is not blocked by a local ignored copy'
+omits "$(cat "$TMP/out")" 'would fast-forward' 'dry run: ahead is a no-op'
+run
+is_eq "$?" 0 'listed checkout: ahead is a no-op'
+is_eq "$(subject "$TMP/ahead")" 'stop tracking' 'listed checkout: local commit kept'
 
 # -- 8. a real failure still fails the run
 make_fixture badsync lock

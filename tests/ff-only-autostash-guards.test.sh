@@ -152,6 +152,17 @@ is_eq "$(stash_count "$M_OVERLAP")" 0 "overlapping edit: no autostash was create
 omits "$(porcelain "$M_OVERLAP")" "UU" "overlapping edit: no unmerged entry"
 is_eq "$(cat "$M_OVERLAP/f.txt")" local "overlapping edit is byte-intact"
 
+M_IGNORED=$TMP/mcp-ignored
+make_fixture m-ignored "$M_IGNORED"
+printf 'added\n' >"$TMP/m-ignored-seed/report"
+git -C "$TMP/m-ignored-seed" add report && git -C "$TMP/m-ignored-seed" commit -qm C && git -C "$TMP/m-ignored-seed" push -q "$TMP/m-ignored-upstream.git" HEAD:main
+printf '/report\n' >>"$M_IGNORED/.git/info/exclude"
+printf 'local\n' >"$M_IGNORED/report"
+run_mcp "$M_IGNORED"
+is_eq "$?" 1 'ignored collision: the updater reports failure'
+is_eq "$(head_subject "$M_IGNORED")" A 'ignored collision: HEAD was not advanced'
+is_eq "$(cat "$M_IGNORED/report")" local 'ignored collision: draft preserved'
+
 M_UNREL=$TMP/mcp-unrelated
 make_fixture m-unrel "$M_UNREL"
 printf 'local\n' >"$M_UNREL/other.txt"
