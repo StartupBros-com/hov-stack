@@ -603,7 +603,7 @@ invalid record.
 | 5    | Diff fetch failed                                                                                                                                                                                                                    | no          |
 | 6    | No usable current review. Check `detail`/`attempt`: recoverable work must be harvested; `not-submitted` was refunded; `submitted-terminal`, `recovery-exhausted`, or `superseded` remains charged but permits a fresh typed decision | maybe       |
 | 7    | A wait for exclusive access expired: another run holds this change, every account slot is busy, or the reservation handoff guard could not be acquired. stderr names which, and no review is submitted in any of the three           | no          |
-| 8    | Deferred: box unfit, low memory, throttle cooldown (including a rate-limit modal over a live conversation), or Gemini unusable before Send (usage limit, pages not rendering, browser signed out); retry later                                                                                                   | no          |
+| 8    | Deferred: box unfit, low memory, throttle cooldown (including a rate-limit modal over a live conversation), or Gemini unusable before Send (usage limit, pages not rendering, browser signed out, Google's CAPTCHA); retry later                                                                                                   | no          |
 | 9    | In-progress: the model was still generating and the tab stays open. `--harvest` by marker; never submit a new review for it                                                                                                          | yes         |
 | 11   | Oversized diff, past `PRO_GATE_DIFF_HARD_MAX` (default 25,000 lines): scope the payload                                                                                                                                              | no          |
 | 12   | An explicitly enabled round policy denied this change. Default unset configuration is advisory; inspect `--status` for policy source                                                                                                 | no          |
@@ -826,11 +826,13 @@ conversation. The ledger records only `infra-error`, never the text.
 ### Exit 8 because Gemini could not start a review
 
 Before Send, the driver checks that Gemini can take a review at all. A sign-in page (on `/usage`
-or `/app`) means the review browser is signed out of Google; neither the usage counters nor the
-composer appearing means Gemini pages are not rendering. Either way nothing was sent, the round is
-given back, the account cooldown starts (`PRO_GATE_THROTTLE_COOLDOWN`, 15 minutes by default) so
-queued reviews and harvests wait instead of failing one by one, and the run exits 8. For a sign-in page, sign the review browser back in (`login-view.sh` on
-Linux and WSL) or set `PRO_GATE_GEMINI_AUTHUSER` to the signed-in slot. For pages that do not
+or `/app`) means the review browser is signed out of Google; a redirect to `google.com/sorry/` is
+Google's "unusual traffic" CAPTCHA; neither the usage counters nor the composer appearing means
+Gemini pages are not rendering. In each case nothing was sent, the round is given back, the account
+cooldown starts (`PRO_GATE_THROTTLE_COOLDOWN`, 15 minutes by default) so queued reviews and harvests
+wait instead of failing one by one, and the run exits 8. For a sign-in page, sign the review browser
+back in (`login-view.sh` on Linux and WSL) or set `PRO_GATE_GEMINI_AUTHUSER` to the signed-in slot.
+For the CAPTCHA, open the same browser, load gemini.google.com and solve it. For pages that do not
 render, the run log has a `page at readiness timeout:` line with what the page showed. A composer
 that does not appear while the usage page did render is retried as an ordinary failure.
 

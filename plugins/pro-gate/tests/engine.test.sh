@@ -3487,6 +3487,34 @@ check 'intact log capture leaves no in-window spend' \
   "$([ ! -s "$CTL_HOME/rounds/$RKEY_920" ]; echo $?)" "rounds=$(cat "$CTL_HOME/rounds/$RKEY_920" 2>/dev/null)"
 check 'intact log capture permits the guarded retry' \
   "$([ "$(cat "$CTL_ATTEMPTS")" = 2 ]; echo $?)" "attempts=$(cat "$CTL_ATTEMPTS")"
+# #1561: another run starts the account cooldown while this run's first attempt fails unsent. The
+# retry is refused, and the round still comes back: treating that cooldown as a throttle of this run
+# would sleep THROTTLE_PAUSE, scan for the full hard cap and keep the charge.
+cat > "$TDIR/bin/oracle-peer-cooldown" <<'FAKE_PEER_COOLDOWN'
+#!/usr/bin/env bash
+: > "${PRO_GATE_HOME:?}/throttle.cooldown"
+exec "${PG_TEST_QUIET_FAIL:?}" "$@"
+FAKE_PEER_COOLDOWN
+chmod +x "$TDIR/bin/oracle-peer-cooldown"
+COOL_HOME="$TDIR/home-peer-cooldown"; COOL_ATTEMPTS="$TDIR/peer-cooldown-attempts"
+mkdir -p "$COOL_HOME"; : > "$COOL_ATTEMPTS"
+RKEY_922="$(printf '%s-922' "$(basename "$TDIR")" | tr -c 'A-Za-z0-9.\n-' '-')"
+env PRO_GATE_HOME="$COOL_HOME" ORACLE_HOME_DIR="$COOL_HOME/oracle" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
+  PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 PRO_GATE_RECONCILE_INTERVAL=3600 \
+  PRO_GATE_MAX_RETRIES=1 PRO_GATE_RETRY_BACKOFF=0 PRO_GATE_REATTACH_TIMEOUT=1 PRO_GATE_THROTTLE_PAUSE=1 \
+  PRO_GATE_TEST_MODE=ci-fixture PRO_GATE_TEST_PRE_RETRY_PROBE_SECS=1 \
+  PRO_GATE_SALVAGE_SECS=2 PRO_GATE_RUN_LOGS=0 PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-peer-cooldown" \
+  PG_TEST_QUIET_FAIL="$TDIR/bin/oracle-quiet-fail" PG_TEST_ATTEMPTS_FILE="$COOL_ATTEMPTS" NODE_OPTIONS= \
+  bash "$ENGINE" --pr 922 --repo "$TDIR" --diff "$TDIR/small.diff" \
+  --out "$COOL_HOME/o-peer-cooldown.md" --timeout 5s >"$TDIR/stdout" 2>"$TDIR/stderr"
+RC=$?
+check '#1561: a cooldown started mid-run stops the retry of an unsent attempt' \
+  "$([ "$(cat "$COOL_ATTEMPTS")" = 1 ] && grep -q 'not retrying (.*cooldown active' "$TDIR/stderr"; echo $?)" \
+  "rc=$RC attempts=$(cat "$COOL_ATTEMPTS") $(tail -6 "$TDIR/stderr")"
+check '#1561: that unsent attempt is refunded after the normal final scan, with no throttle pause' \
+  "$(grep -q 'refunding this round' "$TDIR/stderr" && ! grep -q 'throttled — pausing' "$TDIR/stderr" \
+     && [ ! -s "$COOL_HOME/rounds/$RKEY_922" ]; echo $?)" \
+  "rc=$RC rounds=$(cat "$COOL_HOME/rounds/$RKEY_922" 2>/dev/null) $(tail -6 "$TDIR/stderr")"
 # TEST: same oracle, failing tee. The proof is never published, so the identical evidence must now
 # fail closed — one invocation, charged, no refund.
 LOSS_HOME="$TDIR/home-log-loss"; LOSS_ATTEMPTS="$TDIR/log-loss-attempts"

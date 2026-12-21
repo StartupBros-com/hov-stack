@@ -667,7 +667,7 @@ function signedOutHint(authuser) {
 // #1489: exit codes for a failure before Send that says the provider, not this review, is the
 // problem. The engine refunds the round, skips retries and salvage, and defers (exit 8).
 export const EXIT_GEMINI_UNAVAILABLE = 6; // neither the usage counters nor the composer rendered
-export const EXIT_SIGNED_OUT = 7;         // the review browser is not signed into Google
+export const EXIT_SIGNED_OUT = 7;         // a person must sign into Google or solve its CAPTCHA
 const COMPOSER_NUDGE_MS = 15_000;
 // Test-only: a tagged fixture run may shorten the 60s composer wait (parseTestPollMs caps it at
 // 20s, so the override can never lengthen it). Production never sets either variable.
@@ -680,6 +680,16 @@ function signedOutError(message) {
   err.exitCode = EXIT_SIGNED_OUT;
   err.detailCode = 'signed-out';
   return err;
+}
+
+// #1561: Google sends a browser it distrusts to www.google.com/sorry/. Only a person can solve that
+// CAPTCHA, and more page loads can prolong the block, so stop at the first sight of it.
+function assertNoUnusualTrafficPage(href) {
+  if (!/^https:\/\/([a-z0-9-]+\.)*google\.com\/sorry\//i.test(href || '')) return;
+  const err = new Error('Google is showing its "unusual traffic" CAPTCHA instead of Gemini. Open the review browser (login-view.sh on Linux and WSL), load gemini.google.com and solve it.');
+  err.exitCode = EXIT_SIGNED_OUT;
+  err.detailCode = 'unusual-traffic';
+  throw err;
 }
 
 // #1489: what the page showed when it never became ready, so the next incident names its cause
@@ -730,6 +740,7 @@ async function waitForComposer(cdp, deadline, authuser = '') {
         hidden: document.visibilityState === 'hidden',
       };
     })()`);
+    assertNoUnusualTrafficPage(state?.href);
     if (state?.signedOut) sawSignIn = true;
     if (state?.ready && !state.signedOut) return state;
     if (sawSignIn && Date.now() + 25_000 > deadline) break;
@@ -773,6 +784,7 @@ async function checkUsagePreflight(cdp, usageUrl, alreadyAtUrl = false, authuser
         signedOut: location.href.includes('accounts.google.com') || (!window.WIZ_global_data?.SNlM0e && /\\bsign in\\b/i.test(bodyText)),
       };
     })()`);
+    assertNoUnusualTrafficPage(state?.href);
     if (state?.signedOut) {
       throw signedOutError(`Gemini /usage page indicates signed-out session. ${signedOutHint(authuser)}`);
     }
@@ -1469,7 +1481,8 @@ async function main() {
     }
     // #1489: a provider-wide failure before Send pauses the whole queue, not just this round.
     if (!submitted && (exitCode === EXIT_GEMINI_UNAVAILABLE || exitCode === EXIT_SIGNED_OUT)) {
-      recordThrottleCooldown(exitCode === EXIT_SIGNED_OUT ? 'gemini-signed-out' : 'gemini-unavailable');
+      if (err.detailCode === 'unusual-traffic') recordThrottleCooldown('gemini-unusual-traffic');
+      else recordThrottleCooldown(exitCode === EXIT_SIGNED_OUT ? 'gemini-signed-out' : 'gemini-unavailable');
     }
     writeSessionMeta(slug, metaState);
     console.error(`[gemini-cdp] ERROR: ${err?.message || err}`);
