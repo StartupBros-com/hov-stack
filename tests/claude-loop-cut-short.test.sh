@@ -74,6 +74,10 @@ if [ "${CLAUDE_STUB_DIRTY:-0}" -gt 0 ] 2>/dev/null; then
     i=$((i+1))
   done
 fi
+# A damaged index makes `git status` fail while HEAD and the push still work.
+if [ "${CLAUDE_STUB_BREAK_INDEX:-0}" = 1 ]; then
+  printf 'damaged' > "$(git rev-parse --git-path index)"
+fi
 # A run that merely TALKS ABOUT the ceiling message mid-line (a run working
 # on the wrapper itself, say) must not read as killed — the wrapper's grep
 # is anchored to line start.
@@ -297,6 +301,18 @@ OUTPUT=$(CLAUDE_STUB_COMMIT=1 CLAUDE_STUB_BG_KILL=1 DISCORD_WEBHOOK_URL="https:/
 [ "$RC" = 96 ] && ok || bad "A1728 unhandled stop exit $RC"
 CONTENT=$(jq -r .content "$CURL_PAYLOAD" 2>/dev/null)
 grep -q 'NOT done' <<<"$CONTENT" && ok || bad 'A1728 unhandled stop must remain visible even after commits'
+
+echo '== C8: a worktree whose state cannot be read is never reported clean or done =='
+read -r R8 _BARE8 <<<"$(mk_repo_with_origin cs-c8)"
+WT8=$(mk_worktree "$R8" cut-c8)
+: >"$CURL_CALLS"; : >"$CURL_PAYLOAD"
+OUTPUT=$(CLAUDE_STUB_COMMIT=1 CLAUDE_STUB_BREAK_INDEX=1 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
+  bash "$LOOP" "$R8" "test prompt" --use-worktree "$WT8" --run-id run-c8 2>&1); RC=$?
+[ "$RC" = 0 ] && ok || bad "C8 exit $RC (want the worker's own 0)"
+case "$OUTPUT" in *"worktree state unknown"*) ok ;; *) bad "C8 output lacks the unknown state: $OUTPUT" ;; esac
+case "$OUTPUT" in *"done. Review the work"*) bad "C8 reported a bare done: $OUTPUT" ;; *) ok ;; esac
+CONTENT=$(jq -r .content "$CURL_PAYLOAD" 2>/dev/null)
+grep -q 'worktree state unknown' <<<"$CONTENT" && ok || bad "C8 notice lacks the unknown state: $CONTENT"
 
 echo "claude-loop-cut-short: $pass passed, $fail failed"
 [ "$fail" = 0 ]

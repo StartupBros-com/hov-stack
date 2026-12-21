@@ -28,7 +28,7 @@
 # pre-flight, claude -p, and the final push. It opens no PR: the
 # pr-open-if-missing.sh helper that did is retired (fleet teardown move 7,
 # 2026-10-17), so the run log names the pushed branch and the caller opens
-# the PR with `gh pr create`. The review gate still finds a PR that exists.
+# the PR with `gh pr create`.
 # Both flags are required together: one without the other is a usage error,
 # not a silently different mode.
 #

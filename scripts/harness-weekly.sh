@@ -118,12 +118,9 @@ chmod 600 "$REPORT"
     || echo "WARN pipeline-mix report crashed or pipeline-mix-report.py missing"
   echo
   echo "## dispatcher keep-rate (report-only — kept/waste/broken counts + keep-rate from the always-on work dispatcher's ledger, issue #444)"
-  # Same path resolution + env seam as harness-doctor check 28: honor
-  # DISPATCHER_LEDGER_FILE so tests can point this at fixtures, default to
-  # the operator's real ledger otherwise. A missing ledger is the expected
-  # pre-dispatcher state (rung 0, zero runs yet, or U3's config not even
-  # shipped) -- never a crash. harness-doctor check 28 owns the RUNG-aware
-  # absent-but-should-exist distinction; this section only reports.
+  # Honor DISPATCHER_LEDGER_FILE so tests can point this at fixtures, default
+  # to the operator's real ledger otherwise. A missing ledger is an ordinary
+  # state (zero runs yet), never a crash; this section only reports.
   DISPATCHER_LEDGER_CHECK="$(dispatcher_ledger_file)"
   if [ ! -f "$DISPATCHER_LEDGER_CHECK" ]; then
     echo "no dispatcher ledger yet (rung 0)"
