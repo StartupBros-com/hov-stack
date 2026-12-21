@@ -68,14 +68,16 @@ repo_fetch_origin() {
 }
 
 # Emit NUL-separated ignored paths obstructing the transition from HEAD to
-# the specified tree. Do not inspect their contents or stage them for recovery.
+# the specified tree. An empty record means the probe failed, not that the
+# coast is clear: process substitution doesn't propagate Git's exit status.
 repo_ignored_collisions() {
   # --no-overwrite-ignore protects the merge. For diagnosis, look only
   # where a new path meets local state. Stop at a file or symlink in the
   # way; an incoming file can also replace a directory with ignored drafts.
-  local repo=$1 target=$2 git_bin=${3:-git} p entry rest
+  local repo=$1 target=$2 git_bin=${3:-git} p entry rest matches
   local -A checked=()
   while IFS= read -r -d '' p; do
+    if [ -z "$p" ]; then printf '\0'; return; fi
     entry=${p%%/*}
     while [[ "$entry" != "$p" && ! -L "$repo/$entry" && -d "$repo/$entry" ]]; do
       rest=${p#"$entry"/}
@@ -84,11 +86,13 @@ repo_ignored_collisions() {
     [ -L "$repo/$entry" ] || [ -e "$repo/$entry" ] || continue
     [ -z "${checked[$entry]:-}" ] || continue
     checked["$entry"]=1
-    if IFS= read -r -d '' _ < <("$git_bin" -C "$repo" --literal-pathspecs ls-files -z --others \
+    if ! matches=$("$git_bin" -C "$repo" --literal-pathspecs ls-files --others \
         --ignored --exclude-standard --directory --no-empty-directory -- "$entry"); then
-      printf '%s\0' "$entry"
+      printf '\0'
+      return
     fi
-  done < <("$git_bin" -C "$repo" diff --no-renames --name-only --diff-filter=A -z HEAD "$target")
+    if [ -n "$matches" ]; then printf '%s\0' "$entry"; fi
+  done < <("$git_bin" -C "$repo" diff --no-renames --name-only --diff-filter=A -z HEAD "$target" -- || printf '\0')
 }
 
 # repo_ff_blockers <repo_dir> <default_branch>
@@ -272,7 +276,9 @@ repo_ff_explain() {
       untracked-diff) differs+=("$path") ;;
       untracked-same) same+=("$path") ;;
       modified)       modified+=("$path") ;;
-      ignored)        ignored+=("$path") ;;
+      ignored)        if [ -n "$path" ]; then ignored+=("$path")
+                      else echo "${pad}WARN: could not check ignored paths; no automatic recovery."
+                      fi ;;
     esac
   done
 

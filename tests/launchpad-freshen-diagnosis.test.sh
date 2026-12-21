@@ -263,6 +263,18 @@ case "$out" in *'cannot switch'*NEWFILE*) ok ;; *) bad "heal did not name collis
 [ "$(git -C "$C" branch --show-current)" = parked ] && ok || bad 'heal switched over an ignored folder'
 [ -f "$C/NEWFILE/draft" ] && grep -qx LOCAL "$C/NEWFILE/draft" && ok || bad 'heal lost an ignored folder'
 
+# With only origin/main available, switch infers the local branch from it.
+C=$(fixture heal-remote)
+git -C "$C" branch -m parked
+git -C "$C" fetch -q origin
+printf '/NEWFILE\n' >>"$C/.git/info/exclude"
+printf 'LOCAL\n' >"$C/NEWFILE"
+out=$(DRY_RUN=1 run_freshen_heal "$C")
+case "$out" in *'would REFUSE'*NEWFILE*) ok ;; *) bad "dry heal missed remote branch collision: $out" ;; esac
+out=$(run_freshen_heal "$C")
+case "$out" in *'cannot switch'*NEWFILE*) ok ;; *) bad "switch did not refuse inferred branch: $out" ;; esac
+[ "$(cat "$C/NEWFILE")" = LOCAL ] && ok || bad 'remote branch heal lost the draft'
+
 C=$(fixture heal-dirty)
 git -C "$C" switch -q -c parked
 printf 'DIRTY\n' >"$C/tracked"

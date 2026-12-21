@@ -154,7 +154,7 @@ update_target() {
   # rewrite an ignored uv.lock that the merge just protected.
   if fetch_upstream "$target" "MCP target" && ! merge_upstream "$target" "MCP target" &&
     IFS= read -r -d '' collision < <(repo_ignored_collisions "$target" "$UPSTREAM" "$GIT_BIN"); then
-    printf 'MCP target: skipping dependency sync to preserve ignored path %q\n' "$collision" >&2
+    printf 'MCP target: skipping dependency sync to preserve ignored path %q\n' "${collision:-unknown}" >&2
     return
   fi
 
@@ -235,8 +235,13 @@ sync_checkout() {
   }
   if [ "$DRY_RUN" = 1 ]; then
     local collision
+    if "$GIT_BIN" -C "$dir" merge-base --is-ancestor "$UPSTREAM" HEAD; then
+      printf 'checkout-sync: DRY-RUN %s: already up to date at %s; %s\n' "$dir" "$old" \
+        "$([ "$want_sync" = 1 ] && printf 'would run uv sync --locked' || printf 'no uv sync would run (no uv.lock)')"
+      return
+    fi
     if IFS= read -r -d '' collision < <(repo_ignored_collisions "$dir" "$UPSTREAM" "$GIT_BIN"); then
-      required_failure "$label DRY-RUN: ignored path $collision blocks fast-forward"
+      required_failure "$label DRY-RUN: ignored path ${collision:-unknown} blocks fast-forward"
       return
     fi
     new=$("$GIT_BIN" -C "$dir" rev-parse --short "$UPSTREAM")

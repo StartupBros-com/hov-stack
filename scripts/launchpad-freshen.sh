@@ -176,10 +176,11 @@ process_repo() {
       return
     fi
     if [ "$DRY" = "1" ]; then
-      local collision
+      local collision target="refs/heads/$def"
+      git -C "$repo" show-ref --verify --quiet "$target" || target="refs/remotes/origin/$def"
       if declare -F repo_ignored_collisions >/dev/null &&
-        IFS= read -r -d '' collision < <(repo_ignored_collisions "$repo" "refs/heads/$def"); then
-        printf 'launchpad %s: would REFUSE switch to %s: ignored path %q (DRY_RUN)\n' "$name" "$def" "$collision"
+        IFS= read -r -d '' collision < <(repo_ignored_collisions "$repo" "$target"); then
+        printf 'launchpad %s: would REFUSE switch to %s: ignored path %q (DRY_RUN)\n' "$name" "$def" "${collision:-unknown}"
         return
       fi
       echo "launchpad $name: would heal (switch '$state' -> $def) (DRY_RUN)"
