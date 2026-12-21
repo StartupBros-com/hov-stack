@@ -202,7 +202,7 @@ in_pr_worktree() {
 ff_to_pr_head() {
   git fetch -q origin "refs/pull/$PR/head" >&2 || return 2
   git cat-file -e "$HEAD^{commit}" 2>/dev/null || return 2
-  git merge -q --ff-only --no-autostash "$HEAD" >&2 || return 1
+  git merge -q --ff-only --no-autostash --no-overwrite-ignore "$HEAD" >&2 || return 1
   [ "$(git rev-parse HEAD)" = "$HEAD" ] || return 3
 }
 
