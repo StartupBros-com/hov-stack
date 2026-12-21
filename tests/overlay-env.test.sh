@@ -129,7 +129,7 @@ mkdir -p "$TMP/ov-empty"
 
 run_mcp "$TMP/ov-match"
 is_eq "$rc" 0 "updater: the overlay's origin is used when nothing is exported ($out)"
-case $calls in *'merge --ff-only --no-autostash origin/main'*) ok ;; *) bad "updater: the overlay origin did not reach the fast-forward: $calls" ;; esac
+case $calls in *'merge --ff-only --no-autostash --no-overwrite-ignore origin/main'*) ok ;; *) bad "updater: the overlay origin did not reach the fast-forward: $calls" ;; esac
 
 # Planted negative: an overlay origin that differs from the checkout's must be refused,
 # which proves the overlay value is the one compared, not a default.

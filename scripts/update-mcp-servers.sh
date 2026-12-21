@@ -123,7 +123,7 @@ fetch_upstream() {
 merge_upstream() {
   local target=$1 label=$2
 
-  if ! "$GIT_BIN" -C "$target" merge --ff-only --no-autostash "$UPSTREAM"; then
+  if ! "$GIT_BIN" -C "$target" merge --ff-only --no-autostash --no-overwrite-ignore "$UPSTREAM"; then
     required_failure "$label fast-forward merge failed"
     return 1
   fi

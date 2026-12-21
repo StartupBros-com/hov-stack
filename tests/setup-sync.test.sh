@@ -216,6 +216,19 @@ if grep -q -e 'error:' -e 'would be overwritten' "$H/.claude/.hov-stack/sync-res
 no_lock collision
 ok "collision: a colliding local edit blocks the move and is left byte-identical"
 
+# Even with a clean status, a new upstream file can replace ignored local state.
+world ignored
+advance draft.txt incoming
+printf '/draft.txt\n' >> "$C/.git/info/exclude"
+printf 'private\n' > "$C/draft.txt"
+before=$(head_of)
+sy --sync
+[ "$RC" = 1 ] && [ "$(result_state)" = blocked ] || { echo "$OUT"; fail 'ignored collision not blocked'; }
+[ "$(head_of)" = "$before" ] || fail 'ignored collision moved HEAD'
+[ "$(cat "$C/draft.txt")" = private ] || fail 'ignored draft was changed'
+no_lock ignored
+ok 'sync preserves an ignored file in the way of an upstream addition'
+
 # ---- 6. no record: blocked with the adopt sentence --------------------------------------------
 world norecord
 advance README.md "an upstream line"

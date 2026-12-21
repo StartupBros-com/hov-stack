@@ -444,7 +444,7 @@ checkout_advance() {  # checkout_advance update|sync
     # the merge. It sets pull_status itself when it stops the move.
     if ! sync_before_move; then return 0; fi
   fi
-  if ! out=$(git_in -c merge.autostash=false merge --ff-only '@{u}' 2>&1); then
+  if ! out=$(git_in -c merge.autostash=false merge --ff-only --no-overwrite-ignore '@{u}' 2>&1); then
     first=$(printf '%s\n' "$out" | grep -m1 '^error:') || first=${out%%$'\n'*}
     pull_first=$first
     pull_status=ffrefused

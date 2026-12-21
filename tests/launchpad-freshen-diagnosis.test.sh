@@ -118,6 +118,19 @@ fixture_touching_tracked() {
 
 run_freshen_dry() { DRY_RUN=1 FRESHEN_FETCH_TIMEOUT=10 bash "$FRESHEN" --repo "$1" 2>&1; }
 
+# An ignore rule hides a draft from status, not from incoming writes. Protect
+# the entry itself on a fast-forward and predict the refusal without staging it.
+C=$(fixture ignored)
+printf '/NEWFILE\n' >>"$C/.git/info/exclude"
+printf 'LOCAL\n' >"$C/NEWFILE"
+before=$(git -C "$C" rev-parse HEAD)
+out=$(run_freshen_dry "$C")
+case "$out" in *'would REFUSE'*) ok ;; *) bad "dry run missed ignored collision: $out" ;; esac
+out=$(run_freshen "$C")
+case "$out" in *'ff-only merge failed'*NEWFILE*) ok ;; *) bad "ignored collision not named: $out" ;; esac
+[ "$(git -C "$C" rev-parse HEAD)" = "$before" ] && ok || bad 'ignored collision advanced HEAD'
+[ "$(cat "$C/NEWFILE")" = LOCAL ] && ok || bad 'ignored draft overwritten'
+
 # ── 4. tracked modification NOT on an incoming path: ff proceeds, edit survives ──
 C=$(fixture carry-unrelated)
 printf 'MY LOCAL WATCHER CURSOR\n' >"$C/tracked"   # origin only adds NEWFILE
@@ -235,6 +248,18 @@ case "$out" in *"would REFUSE ff of 1 commit(s): 1 local path(s) collide"*) ok ;
 # the "stranded work quietly moved" failure the parked warning exists to prevent.
 # Nothing pinned this before, so the scoping was a claim rather than a test.
 run_freshen_heal() { FRESHEN_FETCH_TIMEOUT=10 bash "$FRESHEN" --repo "$1" --heal 2>&1; }
+
+C=$(fixture heal-ignored)
+git -C "$C" branch parked
+git -C "$C" pull -q --ff-only --no-autostash
+git -C "$C" switch -q parked
+printf '/NEWFILE\n' >>"$C/.git/info/exclude"
+mkdir "$C/NEWFILE"
+printf 'LOCAL\n' >"$C/NEWFILE/draft"
+out=$(run_freshen_heal "$C")
+case "$out" in *'cannot switch'*NEWFILE*) ok ;; *) bad "heal did not name collision: $out" ;; esac
+[ "$(git -C "$C" branch --show-current)" = parked ] && ok || bad 'heal switched over an ignored folder'
+[ -f "$C/NEWFILE/draft" ] && grep -qx LOCAL "$C/NEWFILE/draft" && ok || bad 'heal lost an ignored folder'
 
 C=$(fixture heal-dirty)
 git -C "$C" switch -q -c parked
