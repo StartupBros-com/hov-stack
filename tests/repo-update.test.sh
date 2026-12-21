@@ -164,8 +164,9 @@ printf 'KEEP\n' >"$C/spare/local"
 git_q "$C" fetch -q origin
 mapfile -d '' -t blocks < <(repo_ff_blockers "$C" main)
 [ "${#blocks[@]}" = 3 ] && ok || bad "wrong ignored blockers: ${blocks[*]}"
+block_list=$(printf '%s\n' "${blocks[@]}")
 for name in parent link folder; do
-  printf '%s\n' "${blocks[@]}" | grep -Fxq $'ignored\t'"$name" && ok || bad "ignored obstruction not named: $name"
+  grep -Fxq $'ignored\t'"$name" <<<"$block_list" && ok || bad "ignored obstruction not named: $name"
 done
 
 # Even when staging a matching edit would normally clear the way, the
