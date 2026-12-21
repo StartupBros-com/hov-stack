@@ -25,7 +25,10 @@ CHECKER = Path(__file__).resolve().parents[2] / "release/scripts/check-release-n
 NOTE = re.compile(r"[a-z0-9][a-z0-9-]*\.(patch|minor)\.md")
 # Titles that say nothing changes for whoever uses the plugin. docs is not one: the
 # instructions a plugin ships are its behavior.
-SILENT = re.compile(r"(?:chore|refactor|tests?|ci|build|style)(?:\([^)]*\))?:|Merge ")
+SILENT = re.compile(
+    r"(?:chore|refactor|tests?|ci|build|style)(?:\([^)]*\))?:"
+    r"|Merge (?:branch|pull request|remote-tracking) "
+)
 
 
 def files(ref: str, path: Path) -> list[Path]:
@@ -204,7 +207,7 @@ def require_note(base: str, ref: str, plugin: Path, title: str) -> None:
         return
     summary = re.sub(r"^\w+(\([^)]*\))?!?:", "", subject)
     slug = "-".join(re.findall("[a-z0-9]+", summary.lower())[:5]) or "change"
-    level = "minor" if subject.startswith("feat") else "patch"
+    level = "minor" if re.match(r"feat(\([^)]*\))?!?:", subject) else "patch"
     pending = plugin / "docs/release-notes/pending"
     taken = files(ref, pending)
     names = (f"{slug}{n}.{level}.md" for n in ("", *(f"-{i}" for i in range(2, 99))))

@@ -345,10 +345,14 @@ class CandidateTests(unittest.TestCase):
             "Never light it at noon": "never-light-it-at-noon",
             "chore!: drop noon": "drop-noon",
             'Revert "feat: noon"': "revert-feat-noon",
+            "Merge the noon rules": "merge-the-noon-rules",
+            "Featured skill rename": "featured-skill-rename",
         }.items():
             self.pr_title(title)
             error = self.plugin_ci(base, success=False)
             self.assertIn(f"pending/{name}.patch.md", error, title)
+        self.pr_title("feat(lantern)!: noon")
+        self.assertIn("pending/noon.minor.md", self.plugin_ci(base, success=False))
         for kind in ("chore", "refactor", "test", "ci(plugins)", "build", "style"):
             self.pr_title(f"{kind}: nothing to see")
             self.plugin_ci(base, success=True)
