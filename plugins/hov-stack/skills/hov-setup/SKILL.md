@@ -72,7 +72,7 @@ First ask what they want Claude to help with: one multi-select question with the
 
 Then, for each group they picked, show a card for each `absent` entry in it, taken from its section below, in the detector's order. Leave out `not-applicable` ones without comment. Then ask which to install, with multi-select questions. A question holds at most four options, so split a group with more than four absent entries into two questions in the detector's order, and give a question with one option a "Not now" option too.
 
-Recommend from what the user has told you in this conversation. The CLAUDE.md and rules this session loaded came with hov-stack, so they say nothing about the user: never read them as a sign of what the user knows or does. With nothing else to go on, recommend sign-it in the everyday group and gh in the code group, and nothing in the tuning group. Recommend pro-gate only to someone who already pays for ChatGPT Pro, codex only to someone with a ChatGPT plan, and jeffreys-skills only to someone who says they want to pay for it. Some go together: token-eater and pro-gate need gh, so when someone picks either without gh, say gh comes with it. Tell them they can type `/hov-setup` again any time to add the rest.
+Recommend from what the user has told you in this conversation. The CLAUDE.md and rules this session loaded came with hov-stack, so they say nothing about the user: never read them as a sign of what the user knows or does. With nothing else to go on, recommend sign-it in the everyday group and gh in the code group, and nothing in the tuning group. Recommend pro-gate only to someone who already pays for Google AI Ultra, codex only to someone with a ChatGPT plan, and jeffreys-skills only to someone who says they want to pay for it. Some go together: token-eater and pro-gate need gh, so when someone picks either without gh, say gh comes with it. Tell them they can type `/hov-setup` again any time to add the rest.
 
 On the card of an `other-plugin` whose `autoUpdate.next` is set, add one line: installing it also turns on auto-update for its publisher's list, so it stays current. The user's OK to install covers that.
 
@@ -423,11 +423,10 @@ PRO_GATE_EXPECTED_VERSION="<version>" ~/.pro-review-daemon/pro-gate-doctor.sh
 Ready means exit 0 and a closing line that reads `0 blocking`. The check covers the helper program, its version and the browser. It cannot see whether Google is signed in.
 
 1. GitHub: run `gh auth status`. If gh is missing, install it as in the gh section; if it is not logged in, give them the GitHub login line there.
-2. The helper program is installed separately from the plugin, at the plugin's exact version. On macOS, run it yourself after a yes. On Linux it can ask for a password (sudo), so the user pastes it into a separate terminal window:
+2. The helper program comes with the plugin, so this installs the copy that matches it and downloads nothing. If the check says the helper is ahead of the plugin, update the plugin instead (`claude plugin update pro-gate@hov`). On macOS, run it yourself after a yes. On Linux it can ask for a password (sudo), so the user pastes it into a separate terminal window:
 
    ```bash
-   VERSION=<version>
-   curl -fsSL "https://raw.githubusercontent.com/StartupBros-com/pro-gate/v${VERSION}/install.sh?$(date +%s)" | bash -s -- --version "$VERSION"
+   bash "<install-path>/install.sh" --local-source
    ```
 
 3. Run the check. Explain each problem it reports in plain words, with the fix it names. A fix that needs a password is the user's.
