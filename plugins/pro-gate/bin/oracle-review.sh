@@ -3614,7 +3614,7 @@ EOF
   echo "(run marker: ${RUN_MARKER} — internal correlation id. Do not discuss it, but append it verbatim, in its own parentheses after your reason, to the end of your final VERDICT line. Never put the reason inside the marker's parentheses, i.e.: VERDICT: <SHIP|FIX-FIRST|NEEDS-DISCUSSION> — <reason> (run marker: ${RUN_MARKER}))"
 } > "$PROMPT_FILE"
 
-# --- assemble --file attachments ---
+# The files passed with --file: the reviewed diff first, then any extra context.
 FILES=("$DIFF_FILE")
 if [ -n "$EXTRA_GLOB" ]; then
   while IFS= read -r f; do [ -f "$f" ] && FILES+=("$f"); done < <(compgen -G "$EXTRA_GLOB" 2>/dev/null || true)
