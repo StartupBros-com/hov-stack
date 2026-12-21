@@ -62,8 +62,7 @@ Proof inputs (record mode):
   --diff               Reviewed payload; defaults to the prepared full-PR endpoint.
   --confirm            Prior review required by scoped proof. Its filtering manifest
                         is supplied through PRO_GATE_REVIEW_FILTER_MANIFEST.
-  --input              Existing public proof mode: bundle (default), both, or connector.
-                        Connector progress can record failure, never successful SHIP.
+  --input              Accepts only bundle, the one delivery there is. Omit it.
 
 --owner-state is not supported. Owner merge dispositions remain downstream.`;
 
@@ -416,7 +415,7 @@ function proofMatches(proof, expected) {
     review.evidence_identity.length > 0 &&
     count(review.charged_spend_epoch) &&
     review.charged_spend_epoch > 0 &&
-    ["full-pr", "scoped-delta", "connector"].includes(
+    ["full-pr", "scoped-delta"].includes(
       String(review.evidence_mode),
     ) &&
     ["SHIP", "FIX-FIRST", "NEEDS-DISCUSSION"].includes(

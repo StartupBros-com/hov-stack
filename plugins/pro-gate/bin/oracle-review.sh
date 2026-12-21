@@ -11,7 +11,7 @@
 #   agents/oracle-reviewer.md     (thin relay agent for other pipelines)
 #
 # Usage:
-#   oracle-review.sh --pr <url|number> [--repo <dir>] [--input both|bundle|connector]
+#   oracle-review.sh --pr <url|number> [--repo <dir>] [--input bundle]
 #                    [--out <file>] [--timeout <dur>] [--extra-files <glob>]
 #                    [--confirm <prior-review-file>] [--brief <task-file>]
 #   oracle-review.sh --diff <patchfile> --repo <dir> [--out <file>] ...
@@ -129,6 +129,15 @@ pg_out_guard_acquire() {
   return 1
 }
 
+# pro-gate always sends the reviewed diff itself. The other delivery modes asked ChatGPT's GitHub
+# connector to fetch the PR and went with that provider; `--input bundle` stays accepted so an
+# existing caller keeps working.
+pg_require_bundle_input() { # supplied --input value
+  [ "$1" = bundle ] && return 0
+  echo "ERROR: --input accepts only 'bundle' (got '$1'): pro-gate always sends the diff itself; the GitHub connector modes were removed. Omit --input." >&2
+  return 1
+}
+
 PR=""; REPO=""; DIFF_FILE=""; DIFF_IS_CALLER_SUPPLIED=0; INPUT=""; INPUT_SUPPLIED=0; OUT=""; TIMEOUT=""; EXTRA_GLOB=""; HARVEST_MARKER=""; HARVEST_REQUESTED=0; CONFIRM_FILE=""; BRIEF_FILE=""
 STATUS_REQUESTED=0; STATUS_QUERY=""; AS_JSON=0; RECOVER_REQUESTED=0; RECOVER_QUERY=""
 REVIEW_DECISION_REQUESTED=0; REVIEW_DECISION_EFFECT_FILE=""; REVIEW_CHOICE_SELECTION_FILE=""; PREPARE_EVIDENCE_DIR=""
@@ -194,10 +203,9 @@ if [ "$REVIEW_FACTS_REQUESTED" = 1 ]; then
     exit 2
   fi
   if [ "$INPUT_SUPPLIED" = 1 ]; then
-    case "$INPUT" in bundle|both|connector) ;; *) echo 'ERROR: --input must be bundle, both, or connector' >&2; exit 2 ;; esac
-  else
-    INPUT=bundle
+    pg_require_bundle_input "$INPUT" || exit 2
   fi
+  INPUT=bundle
   pg_review_facts_cli "$REPO" "$PR" "$CANDIDATE_HEAD"
   exit $?
 fi
@@ -244,15 +252,8 @@ if [ -z "$TIMEOUT" ]; then
   fi
 fi
 
-# Input delivery is an engine-owned policy, resolved before any state, output, lock, browser,
-# repository, or Oracle work. Lifecycle-only inspection/recovery remains available even when a
-# deployment has an invalid policy setting, because it neither requests nor submits a review.
-# An explicit input on a lifecycle-only command is still a usage error, never silently ignored.
-# Likewise, an explicit empty string is not omission: callers must either omit the flag or name a mode.
-if [ "$INPUT_SUPPLIED" = 1 ] && [ -z "$INPUT" ]; then
-  echo "ERROR: --input must be one of: bundle, both, connector (got empty)" >&2
-  exit 2
-fi
+# --input names no choice any more; it is checked before any state, output, lock, browser or
+# repository work. On a lifecycle-only command it is still a usage error, never silently ignored.
 if [ "$INPUT_SUPPLIED" = 1 ] && { [ "$STATUS_REQUESTED" = 1 ] || [ "$RECOVER_REQUESTED" = 1 ] || [ "$HARVEST_REQUESTED" = 1 ]; }; then
   echo "ERROR: --input applies only to review queries and fresh reviews, not status/recover/harvest" >&2
   exit 2
@@ -303,30 +304,10 @@ if [ "$STATUS_REQUESTED" != 1 ] && [ "$RECOVER_REQUESTED" != 1 ] && [ "$HARVEST_
       echo "ERROR: PRO_GATE_BROWSER_ATTACHMENTS must be auto, never, or always (got '${PRO_GATE_BROWSER_ATTACHMENTS}')" >&2
       exit 2 ;;
   esac
-  case "${PRO_GATE_INPUT_POLICY:-bundle-only}" in
-    bundle-only)
-      case "$INPUT" in
-        '') INPUT=bundle ;;
-        bundle) ;;
-        both|connector)
-          echo "ERROR: PRO_GATE_INPUT_POLICY=bundle-only permits only --input bundle; set PRO_GATE_INPUT_POLICY=connector-enabled to request connector delivery." >&2
-          exit 2 ;;
-        *)
-          echo "ERROR: --input must be one of: bundle, both, connector (got '$INPUT')" >&2
-          exit 2 ;;
-      esac ;;
-    connector-enabled)
-      case "$INPUT" in
-        '') INPUT=both ;;
-        bundle|both|connector) ;;
-        *)
-          echo "ERROR: --input must be one of: bundle, both, connector (got '$INPUT')" >&2
-          exit 2 ;;
-      esac ;;
-    *)
-      echo "ERROR: PRO_GATE_INPUT_POLICY must be bundle-only or connector-enabled (got '${PRO_GATE_INPUT_POLICY}')" >&2
-      exit 2 ;;
-  esac
+  if [ "$INPUT_SUPPLIED" = 1 ]; then
+    pg_require_bundle_input "$INPUT" || exit 2
+  fi
+  INPUT=bundle
 fi
 
 if [ "$AS_JSON" = 1 ] && [ "$STATUS_REQUESTED" != 1 ] && [ "$REVIEW_DECISION_REQUESTED" != 1 ]; then
@@ -350,11 +331,10 @@ fi
 # the regular engine's housekeeping, browser preflight, locks, reconciliation, status sidecars,
 # slots, round recording, or binding/publication writes: the answer is advisory until an effect
 # boundary assembles the same facts again. The U1 reducer remains the sole policy authority.
-# Merge-eligibility proof exists only for evidence the engine delivered byte-for-byte. A connector
-# observation can drive a fix round but never attests an allow (#147, decision b): callers switch to
-# bundle or both for the final round. This predicate is the one source of that rule for the repair
-# effect and for the normalized facts the reducer consumes. `caller-patch` (#161) is a distinct
-# input-binding mode with no merge proof either; it stays out of the bindable allowlist by default.
+# Merge-eligibility proof exists only for evidence the engine delivered byte-for-byte (#147). This
+# predicate is the one source of that rule for the repair effect and for the normalized facts the
+# reducer consumes. `caller-patch` (#161) carries no merge proof, and neither do the `connector`
+# records older versions wrote; both stay readable and out of the bindable allowlist.
 pg_review_decision_ship_mode_bindable() { # evidence-mode
   case "$1" in full-pr|scoped-delta) return 0 ;; *) return 1 ;; esac
 }
@@ -425,14 +405,12 @@ pg_review_decision_prospective_input_binding() { # repo pr host owner name head 
   local repo="$1" pr="$2" host="$3" owner="$4" name="$5" head="$6" base="$7" round_key="$8"
   local marker="pg-run-prospective-${round_key}" endpoint reviewed manifest confirmation raw_digest reviewed_digest manifest_digest confirmation_digest lineage binding
   local pr_evidence="" metadata_digest=""
-  if [ "$INPUT" = bundle ] || [ "$INPUT" = both ]; then
-    pr_evidence="$(pg_pr_evidence_read "${PRO_GATE_REVIEW_PR_EVIDENCE:-}" "${PRO_GATE_REVIEW_ENDPOINT_PATCH:-}" \
-      "$repo" "$host" "$owner" "$name" "$pr")" || return 1
-    metadata_digest="$(pg_pr_evidence_metadata_digest "$pr_evidence")" || return 1
-  fi
+  pr_evidence="$(pg_pr_evidence_read "${PRO_GATE_REVIEW_PR_EVIDENCE:-}" "${PRO_GATE_REVIEW_ENDPOINT_PATCH:-}" \
+    "$repo" "$host" "$owner" "$name" "$pr")" || return 1
+  metadata_digest="$(pg_pr_evidence_metadata_digest "$pr_evidence")" || return 1
   reviewed="${REVIEW_DECISION_REVIEWED_DIFF_FILE:-${DIFF_FILE:-}}"
   binding=""
-  if { [ "$INPUT" = bundle ] || [ "$INPUT" = both ]; } && [ -n "${PRO_GATE_REVIEW_FILTER_MANIFEST:-}" ] && [ -n "${CONFIRM_FILE:-}" ]; then
+  if [ -n "${PRO_GATE_REVIEW_FILTER_MANIFEST:-}" ] && [ -n "${CONFIRM_FILE:-}" ]; then
     endpoint="${PRO_GATE_REVIEW_ENDPOINT_PATCH:-}"; manifest="$PRO_GATE_REVIEW_FILTER_MANIFEST"; confirmation="$CONFIRM_FILE"
     if [ -n "$base" ] && [ -f "$endpoint" ] && [ ! -L "$endpoint" ] && [ -f "$reviewed" ] && [ ! -L "$reviewed" ] \
        && [ -f "$manifest" ] && [ ! -L "$manifest" ] && [ -f "$confirmation" ] && [ ! -L "$confirmation" ] \
@@ -445,18 +423,13 @@ pg_review_decision_prospective_input_binding() { # repo pr host owner name head 
       binding="$(jq -cnS --arg cd "$(pg_review_decision_contract_digest)" --arg marker "$marker" --arg host "$host" --arg owner "$owner" --arg repo "$name" --argjson pr "$pr" --arg base "$base" --arg head "$head" --arg raw "$raw_digest" --arg reviewed "$reviewed_digest" --arg manifest "$manifest_digest" --arg lineage "$lineage" '{charged_spend_epoch:1,contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,evidence:{identity:("scoped-delta:"+$base+":"+$head+":"+$reviewed),mode:"scoped-delta",proof:{base_oid:$base,end_oid:$head,filtering_manifest_digest:$manifest,lineage_identity:$lineage,raw_digest:$raw,reviewed_payload_digest:$reviewed,scope_algorithm:"unified-diff-v1"}},marker:$marker,record_type:"review-input-binding/v1",record_version:1,repository:{host:$host,owner:$owner,repo:$repo},target:{head_oid:$head,kind:"pull-request",pr:$pr}}')"
     fi
   fi
-  if [ -z "$binding" ] && { [ "$INPUT" = bundle ] || [ "$INPUT" = both ]; }; then
+  if [ -z "$binding" ]; then
     endpoint="${PRO_GATE_REVIEW_ENDPOINT_PATCH:-}"
     if [ -n "$base" ] && [ -f "$endpoint" ] && [ ! -L "$endpoint" ] && [ -f "$reviewed" ] && [ ! -L "$reviewed" ] \
        && [ "$(wc -c < "$endpoint" 2>/dev/null | tr -d ' ')" -le 26214400 ] && [ "$(wc -c < "$reviewed" 2>/dev/null | tr -d ' ')" -le 26214400 ]; then
       endpoint="$(pg_sha256 "$endpoint")"; raw_digest="$(pg_sha256 "$reviewed")"
       binding="$(jq -cnS --arg cd "$(pg_review_decision_contract_digest)" --arg marker "$marker" --arg host "$host" --arg owner "$owner" --arg repo "$name" --argjson pr "$pr" --arg base "$base" --arg head "$head" --arg endpoint "$endpoint" --arg raw "$raw_digest" '{charged_spend_epoch:1,contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,evidence:{identity:("full-pr:"+$base+":"+$head),mode:"full-pr",proof:{base_oid:$base,endpoint_digest:$endpoint,head_oid:$head,raw_patch_digest:$raw}},marker:$marker,record_type:"review-input-binding/v1",record_version:1,repository:{host:$host,owner:$owner,repo:$repo},target:{head_oid:$head,kind:"pull-request",pr:$pr}}')"
     fi
-  fi
-  # `both` requires a bundle relation. Connector is a distinct, explicitly requested current
-  # relation, never a fallback when bundle proof is absent.
-  if [ -z "$binding" ] && [ "$INPUT" = connector ]; then
-    binding="$(jq -cnS --arg cd "$(pg_review_decision_contract_digest)" --arg marker "$marker" --arg host "$host" --arg owner "$owner" --arg repo "$name" --argjson pr "$pr" --arg head "$head" '{charged_spend_epoch:1,contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,evidence:{identity:("connector:"+$host+"/"+$owner+"/"+$repo+":"+$head),mode:"connector",proof:{commit_target:$head,endpoint_digest:null,raw_diff_digest:null,repository_target:($host+"/"+$owner+"/"+$repo)}},marker:$marker,record_type:"review-input-binding/v1",record_version:1,repository:{host:$host,owner:$owner,repo:$repo},target:{head_oid:$head,kind:"pull-request",pr:$pr}}')"
   fi
   if [ -n "$binding" ] && [ -n "$metadata_digest" ]; then
     binding="$(jq -cS --arg digest "$metadata_digest" '.evidence.proof.pr_metadata_digest=$digest' <<<"$binding")" || return 1
@@ -566,8 +539,8 @@ pg_review_decision_cli() {
   input_identity="$code_identity"
   evidence_identity='evidence:none'; evidence_state=missing
 
-  # Build the invocation's desired relation before looking at history. In `both` mode, this is
-  # bundle-only: a historical connector proof can inform progress but can never become current.
+  # Build the invocation's desired relation before looking at history. A connector record from an
+  # older version never matches it, so it can never become current.
   prospective="$(pg_review_decision_prospective_input_binding "$repo" "$pr_num" "$host" "$owner" "$repo_name" "$head" "$base" "$round_key" 2>/dev/null || true)"
   if [ -n "$prospective" ]; then
     desired_relation="$(jq -cS '{repository,target,evidence}' <<<"$prospective")"
@@ -832,7 +805,7 @@ pg_review_decision_cli() {
       if [ -n "$effect_input" ] \
          && [ "$(jq -cS '{repository,target,evidence}' <<<"$effect_input" 2>/dev/null || true)" = "$desired_relation" ] \
          && pg_review_decision_input_proof_current "$effect_input" "$repo" "$pr_num" "$host" "$owner" "$repo_name" "$head" "$base" \
-         && { [ "$(jq -r .evidence.mode <<<"$effect_input")" = connector ] || pg_pr_evidence_current "$pr_evidence"; }; then
+         && pg_pr_evidence_current "$pr_evidence"; then
         pg_review_decision_repair_result_binding "$effect_marker" "$effect_input" || true
       fi
     elif [ "$effect_ok" = true ] && [ "$(jq -r .action <<<"$decision")" = run-granted-review ]; then
@@ -1412,7 +1385,7 @@ if [ "$STATUS_REQUESTED" = 1 ]; then
             cross-bound)
               ST_HINT="in-progress reservation $m: the latest probe found only another run's completed answer where this conversation was expected (${r_age:-?}s old, ${r_miss:-0} confirmed miss(es), ${r_ttl_left:-?}s until the TTL is satisfied). Do NOT delete state or set PRO_GATE_REQUIRE_NONCE=0; run the harvest so the conviction is recorded: $r_cmd" ;;
             throttle)
-              ST_HINT="in-progress reservation $m: ChatGPT throttled the account on the latest pass (${r_age:-?}s old, ${r_miss:-0} confirmed miss(es), ${r_ttl_left:-?}s until the TTL is satisfied); back off and do NOT resubmit; collect later for FREE: $r_cmd" ;;
+              ST_HINT="in-progress reservation $m: Gemini throttled the account on the latest pass (${r_age:-?}s old, ${r_miss:-0} confirmed miss(es), ${r_ttl_left:-?}s until the TTL is satisfied); back off and do NOT resubmit; collect later for FREE: $r_cmd" ;;
             terminal)
               ST_HINT="in-progress reservation $m: a completed answer was seen on the latest pass (${r_age:-?}s old, ${r_miss:-0} confirmed miss(es), ${r_ttl_left:-?}s until the TTL is satisfied); collect it for FREE: $r_cmd" ;;
             terminal-infrastructure)
@@ -1543,7 +1516,7 @@ if [ "$STATUS_REQUESTED" = 1 ]; then
       elif [ "$a_mode" = native ]; then
         # Native has no marker-addressable harvest (--harvest exits 3 there): pointing at it
         # would be an unusable loop that never clears (gate #53 r2 P1). Manual recovery only.
-        [ -n "$ST_ACTIVE_HINT" ] || ST_ACTIVE_HINT="the last run's wrapper DIED (native mode: no marker-addressed harvest path) — check ${a_out} and ${a_out}.status plus the ChatGPT UI. Do not delete state manually; the same typed pro-gate request will remain fail-closed until proof can settle it."
+        [ -n "$ST_ACTIVE_HINT" ] || ST_ACTIVE_HINT="the last run's wrapper DIED (native mode: no marker-addressed harvest path) — check ${a_out} and ${a_out}.status plus the Gemini chat list. Do not delete state manually; the same typed pro-gate request will remain fail-closed until proof can settle it."
       elif [ -n "$a_marker" ]; then
         # Recoverable only while FRESH: past the reservation TTL the browser is not still
         # generating; the stale record is debris awaiting the 24h sweep (gate #61 r1 P1).
@@ -1636,7 +1609,7 @@ if [ "$STATUS_REQUESTED" = 1 ]; then
         elif [ "$st_terminal" = not-submitted ]; then
           ST_ATTEMPT_HINT="the prior attempt was proven not submitted and its round was refunded — a fresh typed pro-gate review is eligible"
         elif pg_attempt_disposition_refunds_round "$(jq -cS .terminal <<<"$ST_ATTEMPT_JSON")"; then
-          ST_ATTEMPT_HINT="the prior attempt's send produced no ChatGPT conversation; its round was refunded and it counts as a failed delivery — re-query the typed pro-gate decision (two failed deliveries in a row under the same conditions stop it)"
+          ST_ATTEMPT_HINT="the prior attempt's send produced no Gemini conversation; its round was refunded and it counts as a failed delivery — re-query the typed pro-gate decision (two failed deliveries in a row under the same conditions stop it)"
         else
           ST_ATTEMPT_HINT="the prior attempt ended $st_terminal; its round remains charged but no review is recoverable — a fresh typed pro-gate review is eligible"
         fi
@@ -2054,8 +2027,8 @@ pg_install_full_pr_input_binding() { # marker; only endpoint-fetched full PRs ga
   # binding and must return 0 BEFORE the metadata guard below, or every --diff run without PR
   # metadata aborts as a fatal install failure (caught by the release suite when #150 first moved
   # this). #161: a caller-supplied --diff against a classic `--pr N` run can still install a
-  # target-only "caller-patch" binding (mirrors the connector case below, minus the endpoint/raw
-  # digests the model was never proven to have received) so a stuck reservation later has
+  # target-only "caller-patch" binding (without the endpoint/raw digests, which were never proven
+  # against the PR) so a stuck reservation later has
   # something for pg_reservation_superseded_proof()/pg_reservation_supersede to read. This is strictly
   # best-effort: any missing piece (metadata, resolvable head) falls back to 0, never 1 — a
   # caller-patch binding is a nice-to-have for later reclaim, not a submission requirement, and
@@ -2094,35 +2067,14 @@ pg_install_full_pr_input_binding() { # marker; only endpoint-fetched full PRs ga
     return 0  # caller-supplied/scoped/bare patches remain bounded regardless of the attempt above
   fi
   [ -n "${RUN_SPEND_EPOCH:-}" ] && [ -n "${PG_META_HOST:-}${PG_META_OWNER:-}${PG_META_REPO:-}" ] || return 1
-  case "$INPUT" in
-    bundle|both)
-      binding="$(jq -cnS --arg cd "$(pg_review_decision_contract_digest)" --arg marker "$marker" \
-        --arg host "$PG_META_HOST" --arg owner "$PG_META_OWNER" --arg repo "$PG_META_REPO" --argjson pr "$PR_NUM" \
-        --arg base "$PG_FULL_PR_BASE" --arg head "$PG_FULL_PR_HEAD" --arg endpoint "$PG_FULL_PR_ENDPOINT_DIGEST" --arg raw "$PG_FULL_PR_RAW_DIGEST" \
-        --argjson epoch "$RUN_SPEND_EPOCH" \
-        '{charged_spend_epoch:$epoch,contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,evidence:{identity:("full-pr:"+$base+":"+$head),mode:"full-pr",proof:{base_oid:$base,endpoint_digest:$endpoint,head_oid:$head,raw_patch_digest:$raw}},marker:$marker,record_type:"review-input-binding/v1",record_version:1,repository:{host:$host,owner:$owner,repo:$repo},target:{head_oid:$head,kind:"pull-request",pr:$pr}}')" || return 1
-      ;;
-    connector)
-      # #150: FILE_ARGS attaches the fetched endpoint patch only for INPUT=bundle|both — a
-      # connector run never sends those bytes to the model, so it must never earn full-pr
-      # proof (that would claim the model reviewed diff bytes it was never given). It still
-      # needs SOME binding installed here: pg_reservation_superseded_proof()/pg_reservation_supersede
-      # require pg_review_input_binding_read to return a binding before a stuck reservation can
-      # be superseded (#159 gate r1 P1). Mirror the connector shape
-      # pg_review_decision_prospective_input_binding already emits for INPUT=connector.
-      [ -n "${PG_FULL_PR_HEAD:-}" ] || return 1
-      binding="$(jq -cnS --arg cd "$(pg_review_decision_contract_digest)" --arg marker "$marker" \
-        --arg host "$PG_META_HOST" --arg owner "$PG_META_OWNER" --arg repo "$PG_META_REPO" --argjson pr "$PR_NUM" \
-        --arg head "$PG_FULL_PR_HEAD" --argjson epoch "$RUN_SPEND_EPOCH" \
-        '{charged_spend_epoch:$epoch,contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,evidence:{identity:("connector:"+$host+"/"+$owner+"/"+$repo+":"+$head),mode:"connector",proof:{commit_target:$head,endpoint_digest:null,raw_diff_digest:null,repository_target:($host+"/"+$owner+"/"+$repo)}},marker:$marker,record_type:"review-input-binding/v1",record_version:1,repository:{host:$host,owner:$owner,repo:$repo},target:{head_oid:$head,kind:"pull-request",pr:$pr}}')" || return 1
-      ;;
-    *) return 0 ;;
-  esac
-  if [ "$INPUT" = bundle ] || [ "$INPUT" = both ]; then
-    local metadata_digest
-    metadata_digest="$(pg_pr_evidence_metadata_digest "$PG_FULL_PR_EVIDENCE")" || return 1
-    binding="$(jq -cS --arg digest "$metadata_digest" '.evidence.proof.pr_metadata_digest=$digest' <<<"$binding")" || return 1
-  fi
+  binding="$(jq -cnS --arg cd "$(pg_review_decision_contract_digest)" --arg marker "$marker" \
+    --arg host "$PG_META_HOST" --arg owner "$PG_META_OWNER" --arg repo "$PG_META_REPO" --argjson pr "$PR_NUM" \
+    --arg base "$PG_FULL_PR_BASE" --arg head "$PG_FULL_PR_HEAD" --arg endpoint "$PG_FULL_PR_ENDPOINT_DIGEST" --arg raw "$PG_FULL_PR_RAW_DIGEST" \
+    --argjson epoch "$RUN_SPEND_EPOCH" \
+    '{charged_spend_epoch:$epoch,contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,evidence:{identity:("full-pr:"+$base+":"+$head),mode:"full-pr",proof:{base_oid:$base,endpoint_digest:$endpoint,head_oid:$head,raw_patch_digest:$raw}},marker:$marker,record_type:"review-input-binding/v1",record_version:1,repository:{host:$host,owner:$owner,repo:$repo},target:{head_oid:$head,kind:"pull-request",pr:$pr}}')" || return 1
+  local metadata_digest
+  metadata_digest="$(pg_pr_evidence_metadata_digest "$PG_FULL_PR_EVIDENCE")" || return 1
+  binding="$(jq -cS --arg digest "$metadata_digest" '.evidence.proof.pr_metadata_digest=$digest' <<<"$binding")" || return 1
   pg_review_input_binding_write "$marker" "$binding"
 }
 
@@ -2143,7 +2095,7 @@ pg_fresh_dispatch_recheck() { # sets PG_FRESH_DECISION/PG_FRESH_ACTION
   # Reassemble every evidence byte relation at each dispatch boundary. In particular, scoped
   # raw endpoint, reviewed payload, manifest, and confirmation remain four separate inputs.
   if pg_review_decision_input_proof_current "$template" "$REPO" "$PR_NUM" "$PG_META_HOST" "$PG_META_OWNER" "$PG_META_REPO" "$head" "$base" \
-     && { [ "$(jq -r .evidence.mode <<<"$template")" = connector ] || pg_pr_evidence_current "$pr_evidence"; }; then
+     && pg_pr_evidence_current "$pr_evidence"; then
     input_ok=true
     template_relation="$(jq -cS '{repository,target,evidence}' <<<"$template" 2>/dev/null || true)"
   fi
@@ -2289,7 +2241,7 @@ pg_fresh_dispatch_refund() { # delivery snapshot; terminalize/refund only the ex
   PG_ACTIVE_WRITTEN=0
 }
 
-# #230/#246: settle the exact charged attempt whose send produced no ChatGPT conversation. It is a
+# #230/#246: settle the exact charged attempt whose send produced no Gemini conversation. It is a
 # failed delivery, so with known attempt-time evidence it is recorded like a proven no-send (v2,
 # counted toward delivery-failed-unchanged) and its round is refunded: two in a row under the same
 # evidence, input, attachments and Oracle build stop typed instead of spending the round cap. With
@@ -2308,11 +2260,11 @@ pg_fresh_dispatch_release_no_conversation() {
     "$ROUND_KEY" "$RUN_MARKER" "$RUN_SPEND_EPOCH" recovery-exhausted no-conversation-after-send "$delivery" || return 1
   if [ -n "$delivery" ]; then
     PG_NO_CONVERSATION_REFUNDED=1
-    echo "[oracle-review] Oracle's send produced no ChatGPT conversation and the final scan found none: recovery released, round refunded, counted as failed delivery $(jq -r .consecutive <<<"$delivery") in a row under these conditions." >&2
-    FAIL_DETAIL="send produced no ChatGPT conversation; recovery released, round refunded, counted as a failed delivery — safe to re-query the review decision"
+    echo "[oracle-review] the send produced no Gemini conversation and the final scan found none: recovery released, round refunded, counted as failed delivery $(jq -r .consecutive <<<"$delivery") in a row under these conditions." >&2
+    FAIL_DETAIL="send produced no Gemini conversation; recovery released, round refunded, counted as a failed delivery — safe to re-query the review decision"
   else
-    echo "[oracle-review] Oracle's send produced no ChatGPT conversation and the final scan found none: recovery released, round retained (delivery evidence unavailable)." >&2
-    FAIL_DETAIL="send produced no ChatGPT conversation; recovery released, round retained — safe to re-query for a fresh review"
+    echo "[oracle-review] the send produced no Gemini conversation and the final scan found none: recovery released, round retained (delivery evidence unavailable)." >&2
+    FAIL_DETAIL="send produced no Gemini conversation; recovery released, round retained — safe to re-query for a fresh review"
   fi
 }
 
@@ -2528,7 +2480,7 @@ pg_organize_chat() {  # rename|finalize [early-lease] [diagnostic-log] [helper-s
 # no-conversation first: since #246 its detail can also say "round refunded".
 pg_salvage_fail_reason() { # fail detail
   case "$1" in
-    *"no ChatGPT conversation"*) echo no-conversation ;;
+    *"no Gemini conversation"*) echo no-conversation ;;
     *"round refunded"*)          echo refunded-unsubmitted ;;
     *"fate uncertain"*)          echo fate-uncertain ;;
     *)                           echo salvage-empty ;;
@@ -3203,7 +3155,7 @@ if [ -n "$HARVEST_MARKER" ]; then
        echo "ERROR: the conversation for ${RUN_MARKER} ended without a review, but the terminal proof could not be persisted (no run metadata for this marker?). Reservation kept." >&2
        pg_status in-progress "conversation ended without a review; terminal proof not persisted; reservation kept"
        pg_finish 9 ;;
-    5) echo "[oracle-review] ChatGPT throttle hit during harvest: cooldown written; retry --harvest after it expires." >&2
+    5) echo "[oracle-review] Gemini throttle hit during harvest: cooldown written; retry --harvest after it expires." >&2
        THROTTLED=1
        pg_status deferred "throttle during harvest; retry after cooldown"
        pg_finish 8 ;;
@@ -3224,7 +3176,7 @@ if [ -n "$HARVEST_MARKER" ]; then
        # absence of evidence, and exit 6 both invites a fresh Pro spend and permits tab cleanup
        # (gate P1). Exit 3 says exactly what is true: engine/browser trouble, nothing destroyed,
        # retry when healthy. pg_finish skips tab cleanup on 3.
-       echo "ERROR: harvest inconclusive for ${RUN_MARKER} and no reservation is held (already collected, or released earlier). Nothing was destroyed; retry once the browser is healthy, or open the conversation in ChatGPT." >&2
+       echo "ERROR: harvest inconclusive for ${RUN_MARKER} and no reservation is held (already collected, or released earlier). Nothing was destroyed; retry once the browser is healthy, or open the conversation in Gemini." >&2
        pg_status failed "harvest inconclusive; no reservation held; retry when healthy"
        pg_finish 3 ;;
     4) # Confirmed absent THIS probe, which is not yet proof of loss (suspended renderer,
@@ -3296,7 +3248,7 @@ if [ -n "$HARVEST_MARKER" ]; then
            pg_finish 0
          fi
          if [ -n "$PRIOR_OUT" ]; then
-           echo "ERROR: this review was already collected (ledger row exists) but cannot be returned automatically: the prior output ($PRIOR_OUT) is gone, unreadable, digest-mismatched, or carries no verifiable digest (pre-v0.28 row). Not a loss — recover it MANUALLY from that path, the PR comment/audit trail, or the ChatGPT conversation; do NOT spend a fresh slot for it." >&2
+           echo "ERROR: this review was already collected (ledger row exists) but cannot be returned automatically: the prior output ($PRIOR_OUT) is gone, unreadable, digest-mismatched, or carries no verifiable digest (pre-v0.28 row). Not a loss — recover it MANUALLY from that path, the PR comment/audit trail, or the Gemini conversation; do NOT spend a fresh slot for it." >&2
            pg_status failed "already collected; prior output unavailable or unverifiable ($PRIOR_OUT) — manual recovery, do NOT respend"
            pg_finish 6
          fi
@@ -3446,7 +3398,7 @@ if [ -s "$DIFF_FILE" ] && [ "${PRO_GATE_DIFF_FILTER:-1}" = 1 ]; then
     if [ "$NEX" -gt 0 ] 2>/dev/null; then
       # Bound full/scoped evidence names the exact payload, not a pre-filter
       # ancestor of it. Ordinary caller patches keep their configured hygiene.
-      if { [ "$PG_FULL_PR_PROVEN" = 1 ] && [ "$INPUT" != connector ]; } \
+      if [ "$PG_FULL_PR_PROVEN" = 1 ] \
          || jq -e '.evidence.mode | IN("full-pr","scoped-delta")' <<<"${REVIEW_DECISION_INPUT_TEMPLATE:-null}" >/dev/null 2>&1; then
         echo "[oracle-review] diff hygiene: retaining ${NEX} noise file(s) the evidence proof binds ($(paste -sd', ' "$WORK/excluded.txt" 2>/dev/null | cut -c1-200)); the size guards below apply to this payload" >&2
       else
@@ -3462,7 +3414,7 @@ DIFF_LINES=$(wc -l < "$DIFF_FILE" 2>/dev/null || echo 0)
 # capture before accepting it as this change's review (and persisted beside an exit-9
 # reservation so a later --harvest can run the same check).
 pg_diff_paths "$DIFF_FILE" > "$WORK/diff.paths" 2>/dev/null || true
-echo "[oracle-review] os=$OS mode=$MODE repo=$REPO pr=#${PR_NUM} url=${PR_URL:-n/a} diff_lines=$DIFF_LINES input=$INPUT" >&2
+echo "[oracle-review] os=$OS mode=$MODE repo=$REPO pr=#${PR_NUM} url=${PR_URL:-n/a} diff_lines=$DIFF_LINES" >&2
 
 # --- v0.20/v0.24: diff-size handling. The deep think IS the product of this gate, and the engine
 # already has a harvest path (exit 9 -> --harvest) that collects a review outlasting the slot
@@ -3573,15 +3525,6 @@ ORACLE_LOG_PROOFS=()
 {
   # (The run-naming title line is PREPENDED after the per-change lock is held — see below.
   # Computing r<N> here raced: a queued same-change run would prebuild a duplicate label.)
-  # Lead with the @GitHub connector tag + an explicit directive. Only the connector-enabled input
-  # policy reaches this (the bundle-only default never does). It was written for the retired
-  # ChatGPT provider's GitHub connector (#1490); whether Gemini acts on it is untested.
-  if [ "$INPUT" = "connector" ] || [ "$INPUT" = "both" ]; then
-    [ -n "$PR_URL" ] && cat <<EOF
-@GitHub — use the GitHub connector for anything GitHub-related in this review. Fetch this pull request and read its full diff plus the surrounding code, callers, tests, and history directly from GitHub via the connector (do not answer from memory): $PR_URL
-
-EOF
-  fi
   # --brief substitutes the TASK BODY only; the engine always APPENDS its contract footer (the
   # findings format, the terminal VERDICT line, the run marker) below. That matters because the
   # return path is review-shaped: pg_is_review accepts a capture only if it carries a [Pn] marker
@@ -3632,12 +3575,10 @@ Cite a concrete <file>:<line> for EVERY finding — if you cannot point to a spe
 Do NOT flag: style/formatting/naming; anything CI, linters, or type-checkers already enforce; generated files or lockfiles; pre-existing issues unrelated to this change; or speculative/theoretical problems with no demonstrated impact path.
 EOF
   fi
-  if [ "$INPUT" = "bundle" ] || [ "$INPUT" = "both" ]; then
-    cat <<EOF
+  cat <<EOF
 
-The AUTHORITATIVE change is the attached unified diff "pr.diff" (ground truth — review EVERY changed hunk). Do not assume; if the diff contradicts what the connector shows, trust the diff for what changed.
+The AUTHORITATIVE change is the attached unified diff "pr.diff" (ground truth — review EVERY changed hunk).
 EOF
-  fi
   if [ -n "$CONFIRM_FILE" ]; then
     cat <<'EOF'
 
@@ -3673,16 +3614,13 @@ EOF
   echo "(run marker: ${RUN_MARKER} — internal correlation id. Do not discuss it, but append it verbatim, in its own parentheses after your reason, to the end of your final VERDICT line. Never put the reason inside the marker's parentheses, i.e.: VERDICT: <SHIP|FIX-FIRST|NEEDS-DISCUSSION> — <reason> (run marker: ${RUN_MARKER}))"
 } > "$PROMPT_FILE"
 
-# --- assemble --file attachments (bundle mode) ---
-FILES=()
-if [ "$INPUT" = "bundle" ] || [ "$INPUT" = "both" ]; then
-  FILES+=("$DIFF_FILE")
-  if [ -n "$EXTRA_GLOB" ]; then
-    while IFS= read -r f; do [ -f "$f" ] && FILES+=("$f"); done < <(compgen -G "$EXTRA_GLOB" 2>/dev/null || true)
-  fi
+# --- assemble --file attachments ---
+FILES=("$DIFF_FILE")
+if [ -n "$EXTRA_GLOB" ]; then
+  while IFS= read -r f; do [ -f "$f" ] && FILES+=("$f"); done < <(compgen -G "$EXTRA_GLOB" 2>/dev/null || true)
 fi
-# --confirm attaches the prior review REGARDLESS of input mode: the confirming instructions
-# in the prompt reference it by the stable name "prior-review.md".
+# --confirm also attaches the prior review; the confirming instructions in the prompt reference it
+# by the stable name "prior-review.md".
 if [ -n "$CONFIRM_FILE" ]; then
   cp "$CONFIRM_FILE" "$WORK/prior-review.md" 2>/dev/null \
     && FILES+=("$WORK/prior-review.md") \
@@ -3709,7 +3647,7 @@ ENGINE_ARGS+=(--browser-attachments "${PRO_GATE_BROWSER_ATTACHMENTS:-auto}")
 
 # Bound concurrent review runs against the single provider account.
 # DEFAULT IS SERIALIZED (1). The 2026-07-03 throttle incident showed one account under
-# 3 parallel runs (plus their salvage page-loads) trips ChatGPT's anti-scraping limiter
+# 3 parallel runs (plus their salvage page-loads) tripped the provider's anti-scraping limiter
 # ("temporarily limited access to your conversations"). PRO_GATE_MAX_CONCURRENCY is the
 # CEILING; v0.19's ramp governor (pg_ramp_level) decides the EFFECTIVE slots — earned up
 # one level per PRO_GATE_RAMP_STREAK clean runs, dropped to 1 on any throttle. Excess
@@ -3717,7 +3655,7 @@ ENGINE_ARGS+=(--browser-attachments "${PRO_GATE_BROWSER_ATTACHMENTS:-auto}")
 # under two simultaneous reviews (that would double-spend a slot on one diff). NOTE:
 # oracle itself caps concurrent browser tabs (default 3; since 0.16.0 configurable via the
 # ORACLE_BROWSER_MAX_CONCURRENT_TABS env). A ceiling above oracle's cap just queues inside
-# oracle unless that env raises the cap to match (the ChatGPT account throttle, not oracle's
+# oracle unless that env raises the cap to match (the account throttle, not oracle's
 # tab cap, is the real limiter, so raising it only helps a genuinely tolerant account).
 LOCKFILE="${PRO_GATE_LOCKFILE:-$PRO_GATE_HOME/oracle.lock}"
 # Resolve the fresh review's hard cap once. The change-lock budget and watchdog must use the same
@@ -3734,7 +3672,6 @@ REATTACH_TIMEOUT="$(pg_int_or "${PRO_GATE_REATTACH_TIMEOUT:-150}" 150)"
 MAX_RETRIES="$(pg_int_or "${PRO_GATE_MAX_RETRIES:-1}" 1)"
 BACKOFF="$(pg_int_or "${PRO_GATE_RETRY_BACKOFF:-20}" 20)"
 STALL_SECS="$(pg_int_or "${PRO_GATE_STALL_SECS:-600}" 600)"
-NOTHINK_SECS="$(pg_int_or "${PRO_GATE_NOTHINK_SECS:-600}" 600)"
 THROTTLE_PAUSE="$(pg_int_or "${PRO_GATE_THROTTLE_PAUSE:-300}" 300)"
 SALVAGE_WINDOW="$(pg_int_or "${PRO_GATE_SALVAGE_SECS:-$STALL_SECS}" "$STALL_SECS")"
 # CI ambiguity fixtures alone may shorten this otherwise-30s CDP absence wait.
@@ -4011,7 +3948,7 @@ if ! ROUND_REASON="$(pg_round_guard "$ROUND_KEY")"; then
 fi
 
 # v0.29 (#49 phase 1, gate #57 r2): the LITERAL FIRST LINE of the prompt names the run so
-# ChatGPT's auto-titler is biased toward a legible sidebar title, r<N> distinguishing review
+# the conversation's automatic title is biased toward a legible one, r<N> distinguishing review
 # ROUNDS of one change. Computed HERE — under the per-change lock, after the round-guard
 # recheck — because rounds record only under this lock: the count is stable for our change,
 # so a queued same-change run can no longer prebuild a duplicate label. The ordinal comes
@@ -4220,19 +4157,17 @@ fi
 # generating. One site, hit exactly once per invocation (retries below reuse this same slot).
 LAUNCH_EPOCH="$(date +%s)"
 
-# The oracle CLI's own --timeout has been observed NOT to fire while it waits on a ChatGPT
-# tab that never starts thinking (a "dead submission" squatted a browser slot for 3.5h on
-# 2026-07-02). The engine therefore enforces its own bounds:
+# The submit CLI's own --timeout is not trusted to fire on a hung run (one squatted a browser slot
+# for 3.5h on 2026-07-02). The engine therefore enforces its own bounds:
 #   hard cap   — coreutils timeout at TIMEOUT + PRO_GATE_TIMEOUT_GRACE (default +120s)
-#   stall      — no oracle log output for PRO_GATE_STALL_SECS (default 600) and no findings
-#   no-think   — still "no thinking status detected" after PRO_GATE_NOTHINK_SECS (default 600)
+#   stall      — no submit log output for PRO_GATE_STALL_SECS (default 600) and no findings
 # A watchdog kill returns 124; the caller's salvage + guarded-retry path takes over. Dead
 # submissions never consumed the Pro thinking window, so the retry is not a
-# double-spend. HARD_SECS, STALL_SECS and NOTHINK_SECS were all resolved before lock sizing so the
+# double-spend. HARD_SECS and STALL_SECS were both resolved before lock sizing so the
 # watchdog and the change-lock budget use one definition of each window.
 
 run_oracle() {
-  local job started size last_size last_change now last_line prc watchdog_sleep_secs
+  local job size last_size last_change watchdog_sleep_secs
   local watchdog_slept watchdog_term_drain_secs watchdog_force_settle_secs
   local transcript="$WORK/oracle.${#ORACLE_LOG_TRANSCRIPTS[@]}.log"
   local proof="$WORK/oracle.${#ORACLE_LOG_TRANSCRIPTS[@]}.sha256"
@@ -4290,12 +4225,12 @@ run_oracle() {
     exit "${_pipeline_status[0]:-1}"
   ) &
   job=$!
-  started=$SECONDS; last_size=-1; last_change=$SECONDS
+  last_size=-1; last_change=$SECONDS
   while kill -0 "$job" 2>/dev/null; do
     # #233: wait out the interval in 1s steps and stop as soon as the job exits. A single `sleep`
     # held a finished Oracle for up to the whole interval (10s in production) before capture and
-    # salvage could start. The stall and no-think checks below keep their per-interval cadence
-    # while the job lives, and never run for a job that has already exited: an Oracle that exited
+    # salvage could start. The stall check below keeps its per-interval cadence
+    # while the job lives, and never runs for a job that has already exited: an Oracle that exited
     # on its own returns its own status and keeps its proof, instead of being relabelled
     # watchdog-killed by one last check on a dead job.
     watchdog_slept=0
@@ -4306,50 +4241,9 @@ run_oracle() {
     [ -s "$CAPTURE_OUT" ] && continue   # findings are landing — let the run finish undisturbed
     size=$(wc -c < "$RUNLOG" 2>/dev/null) || size=0
     if [ "$size" != "$last_size" ]; then last_size="$size"; last_change=$SECONDS; fi
-    now=$SECONDS
-    last_line="$(tail -n 1 "$RUNLOG" 2>/dev/null || true)"
-    if [ $(( now - last_change )) -ge "$STALL_SECS" ]; then
-      echo "[oracle-review] watchdog: oracle silent for ${STALL_SECS}s with no findings — killing this attempt (salvage/retry follows)." >&2
-      pg_status watchdog-killed "stall ${STALL_SECS}s"
-    elif [ $(( now - started )) -ge "$NOTHINK_SECS" ] && grep -q "no thinking status detected" <<<"$last_line"; then
-      # v0.14: oracle's thinking detection can lag reality (ChatGPT UI drift,
-      # first seen PR widget#863 2026-07-02: killed a run that was 11m into a
-      # live Pro thought). Before declaring the submission dead, ask
-      # Chrome whether a conversation tab matching this PR exists. If it does,
-      # the run is LIVE: quota is already spent and a resubmit would
-      # double-spend. Kill the blind CLI anyway (frees the browser slot) but
-      # flag it so the caller skips reattach+retry and goes straight to the
-      # outcome-based CDP salvage with the full remaining budget.
-      # v0.18: probe exit 5 = ChatGPT throttle interstitial. The submission's
-      # fate is UNKNOWN (it may have landed before the throttle), so treat it
-      # like live: never resubmit, and let the post-cooldown salvage decide.
-      prc=2
-      if command -v node >/dev/null 2>&1; then
-        node "$SELF/cdp-salvage.mjs" --probe "$RUN_MARKER" 30 "$PORT" >/dev/null 2>"$WORK/probe.err"; prc=$?
-        cat "$WORK/probe.err" >> "$RUNLOG" 2>/dev/null
-      fi
-      if [ "$prc" -eq 0 ]; then
-        echo "[oracle-review] watchdog: no-think after $(( now - started ))s BUT a conversation tab matches this PR — submission is LIVE, detection missed. Freeing the slot; CDP salvage will collect the review (retry suppressed: quota already spent)." >&2
-        LIVE_CONVERSATION=1
-        pg_status live-detected "no-think probe found the conversation"
-        # #162: live UNDER the rate-limit modal. Existence still suppresses the retry; the
-        # throttle flag additionally pauses before salvage and settles the ramp/ledger as one.
-        if grep -q '^probe-state: throttled$' "$WORK/probe.err" 2>/dev/null; then
-          echo "[oracle-review] watchdog: that conversation sits under ChatGPT's rate-limit modal — cooldown started; salvage after the pause." >&2
-          THROTTLED=1
-          pg_status throttled "rate-limit modal over the live conversation (no-think probe)"
-        fi
-      elif [ "$prc" -eq 5 ]; then
-        echo "[oracle-review] watchdog: ChatGPT is rate-limiting this account — killing this attempt; retry suppressed, cooldown started (salvage after the pause)." >&2
-        THROTTLED=1
-        pg_status throttled "interstitial during no-think probe"
-      else
-        echo "[oracle-review] watchdog: ChatGPT never started thinking after $(( now - started ))s — dead submission; killing this attempt (salvage/retry follows)." >&2
-        pg_status watchdog-killed "no-think ${NOTHINK_SECS}s"
-      fi
-    else
-      continue
-    fi
+    [ $(( SECONDS - last_change )) -ge "$STALL_SECS" ] || continue
+    echo "[oracle-review] watchdog: oracle silent for ${STALL_SECS}s with no findings — killing this attempt (salvage/retry follows)." >&2
+    pg_status watchdog-killed "stall ${STALL_SECS}s"
     # Stop ONLY Oracle and let the rest of the pipeline finish on its own: tee then reads EOF,
     # flushes, and exits 0, which is what lets the subshell publish a proof that means "complete",
     # not merely "immutable". Killing tee here instead would silently drop anything still buffered
@@ -4547,7 +4441,7 @@ while :; do
         *memory*|*thrashing*|*swap*)
           echo "  Your machine is low on memory, so the Pro review browser can't run reliably right now. Nothing was spent. Close some apps / browser tabs / other AI tools to free memory, then retry." >&2 ;;
         *)
-          echo "  Deferred (no slot spent). Retry once the box settles, or run on macOS (native Chrome)." >&2 ;;
+          echo "  Deferred (no slot spent). Retry once the box settles." >&2 ;;
       esac
       pg_status deferred "$GATE_REASON"
       pg_finish 8
@@ -4635,7 +4529,7 @@ while :; do
     echo "[oracle-review] NOTE: ${MEM_NOTE}. Proceeding; if the review fails, this is the likely reason — free memory and retry." >&2
   fi
 
-  echo "[oracle-review] launching the final-tier Pro review (attempt $((attempt + 1)), oracle timeout $TIMEOUT, hard cap ${HARD_SECS}s, stall/no-think watchdog ${STALL_SECS}s/${NOTHINK_SECS}s)..." >&2
+  echo "[oracle-review] launching the final-tier Pro review (attempt $((attempt + 1)), oracle timeout $TIMEOUT, hard cap ${HARD_SECS}s, stall watchdog ${STALL_SECS}s)..." >&2
   pg_status launching "model ${MODEL}"
   [ "${REVIEW_DECISION_EXECUTE:-0}" != 1 ] || pg_active_write submitted "$RUN_SPEND_EPOCH" || {
     PG_PRESERVE_STATE=1
@@ -4699,24 +4593,8 @@ while :; do
     pg_preserve_rejected_capture "$CAPTURE_OUT" soft || true
   fi
 
-  # v0.14: a live conversation means the quota is already spent. Reattach is
-  # useless here (it binds the pre-kill tab target, which goes stale) and a
-  # resubmit would double-spend — skip both and let the outcome-based CDP
-  # salvage below collect the review when it finishes.
-  # v0.18: same for a throttle kill — the submission's fate is unknown, and
-  # both reattach and a resubmit would hit the throttled account again.
-  if [ "$LIVE_CONVERSATION" = 1 ] || [ "$THROTTLED" = 1 ]; then
-    break
-  fi
-
   # No output. The generation may have COMPLETED server-side after a dropped Chrome connection —
-  # try a bounded salvage (never hangs) before spending another slot. Name the session record this
-  # attempt wrote. #164 pinned SLUG_BASE per invocation and the Gemini driver stores it unchanged
-  # (gemini-cdp.mjs takes --slug verbatim, and a retry rewrites the same record), so SLUG_BASE is
-  # the answer. The log read below is kept for a submit CLI that prints its own
-  # "oracle session <slug>" line, as the retired Oracle CLI did (#1490).
-  SLUG="$(grep -oE 'oracle session [A-Za-z0-9._-]+' "$RUNLOG" 2>/dev/null | tail -1 | awk '{print $NF}')"
-  [ -n "$SLUG" ] || SLUG="$SLUG_BASE"
+  # try a bounded salvage (never hangs) before spending another slot.
   # #230: when Oracle's own verified record of this attempt shows it never reached a conversation
   # (Send never dispatched, or dispatched with no conversation to show for it), its session holds
   # nothing for reattach to harvest. Skip that wait; the marker probe and the final CDP salvage
@@ -4734,8 +4612,8 @@ while :; do
   [ "$attempt" -gt "$MAX_RETRIES" ] && break
   # v0.16.1 (self-review P1): the retry passes --force, which bypasses
   # oracle's duplicate-prompt guard — previously the LAST defense against
-  # resubmitting a live-but-silent run. The no-think path probes before its
-  # kill, but stall and hard-cap kills reach here unprobed. Probe RIGHT
+  # resubmitting a live-but-silent run. Stall and hard-cap kills reach here
+  # unprobed. Probe RIGHT
   # BEFORE every retry: a conversation tab matching this run's marker means
   # the quota is spent, so suppress the retry and let the CDP salvage below
   # collect the review instead. (If Chrome itself is unreachable the probe
@@ -4759,26 +4637,26 @@ while :; do
       pg_status live-detected "pre-retry probe found the conversation"
     fi
     if grep -q '^probe-state: throttled$' "$WORK/probe.err" 2>/dev/null; then
-      echo "[oracle-review] pre-retry probe: that conversation sits under ChatGPT's rate-limit modal — cooldown started; salvage after the pause." >&2
+      echo "[oracle-review] pre-retry probe: that conversation sits under Gemini's rate-limit notice — cooldown started; salvage after the pause." >&2
       THROTTLED=1
       pg_status throttled "rate-limit modal over the live conversation (pre-retry probe)"
     fi
     break
   elif [ "$PRC" -eq 5 ]; then
-    echo "[oracle-review] pre-retry probe hit the ChatGPT throttle — retry suppressed; cooldown started (salvage after the pause)." >&2
+    echo "[oracle-review] pre-retry probe hit the Gemini throttle — retry suppressed; cooldown started (salvage after the pause)." >&2
     THROTTLED=1
     pg_status throttled "interstitial during pre-retry probe"
     break
   fi
   # FAIL CLOSED: a non-0/5 probe is inconclusive unless the shared no-spend predicate succeeds.
   # Oracle browser-lifecycle lines OR an incomplete/unverifiable lifecycle transcript mean a send
-  # may have reached ChatGPT, so they suppress a duplicate retry regardless of commit metadata.
+  # may have reached Gemini, so they suppress a duplicate retry regardless of commit metadata.
   if ! pg_attempt_provably_unsubmitted "$PRC"; then
     # #230: a send that produced no conversation is still not provably unsent, so the retry stays
     # suppressed — but nothing is known to be generating either, so it must not buy the live-review
     # salvage budget (HARD_SECS, 62 min by default) that LIVE_CONVERSATION=1 grants.
     if pg_attempt_no_conversation_after_send "$PRC"; then
-      echo "[oracle-review] pre-retry probe could not prove the prompt stayed unsubmitted, but Oracle's send produced no ChatGPT conversation (still off any conversation when its commit check gave up), so retry is suppressed and CDP salvage keeps its normal ${SALVAGE_WINDOW}s window." >&2
+      echo "[oracle-review] pre-retry probe could not prove the prompt stayed unsubmitted, but the send produced no Gemini conversation (still off any conversation when its commit check gave up), so retry is suppressed and CDP salvage keeps its normal ${SALVAGE_WINDOW}s window." >&2
       pg_status salvaging "send produced no conversation; retry suppressed"
       break
     fi
@@ -4837,16 +4715,10 @@ fi
 MODEL_WARN="$(pg_derive_model_warn "$RESOLVED_MODEL" "$MODEL_STATUS" "$MODEL_EVIDENCE_STATE")"
 [ -n "$MODEL_WARN" ] && echo "[oracle-review] WARNING: ${MODEL_WARN}." >&2
 
-# v0.13: last-resort CDP tab salvage. oracle (historically <=0.15.x; hardened upstream in
-# 0.16.0; the 2026-07 GPT-5.6 UI re-broke it) can fail to DETECT thinking after ChatGPT UI
-# drift even though the submission landed: the
-# no-think watchdog then kills a LIVE run, and reattach harvests a stale tab
-# target ("Assistant turns: 0") while the real conversation finishes in
-# another tab. Before declaring failure, read the review straight off the
-# conversation tab's DOM, matched by PR marker so concurrent review slots
-# cannot cross-contaminate. First seen: widget PR #863, 2026-07-02. This is a first-class
-# capture path, not a rare fallback: whenever oracle's detection lags the live UI it collects
-# essentially every review (100% of clean runs 2026-07-22 → 08-03 landed via salvage/harvest).
+# v0.13: last-resort CDP tab salvage. A submission can land and finish in its conversation tab
+# after the submit CLI has died, stalled or been killed. Before declaring failure, read the review
+# straight off that tab's DOM, matched by run marker so concurrent review slots cannot
+# cross-contaminate. This is a first-class capture path, not a rare fallback.
 # Skip salvage entirely when a usage limit stopped the run before submission: nothing landed to
 # collect, and rendering conversation pages against a limited account only deepens the block.
 if { ! pg_is_review "$CAPTURE_OUT" || ! pg_check_review_shape "$CAPTURE_OUT"; } \
@@ -4901,7 +4773,7 @@ if { ! pg_is_review "$CAPTURE_OUT" || ! pg_check_review_shape "$CAPTURE_OUT"; } 
   #   3 still generating                        — the classic reserve-and-harvest case
   #   7 inconclusive                            — CDP down, or the remembered conversation
   #                                               would not render decisively
-  #   5 ChatGPT throttle                        — literally means "do NOT resubmit"; the
+  #   5 Gemini throttle                         — literally means "do NOT resubmit"; the
   #                                               submission's fate is unknown
   #   0 but pg_is_review rejected the capture   — the conversation demonstrably EXISTS (the
   #                                               salvage read a VERDICT off it); only our
@@ -5116,14 +4988,14 @@ else
     pg_fresh_dispatch_record_undelivered
     pg_fresh_dispatch_refund "${PG_FRESH_DELIVERY_SNAPSHOT:-}" \
       || { echo "[oracle-review] charged marker state could not be proven for refund; preserving it for recovery." >&2; FAIL_DETAIL="submission fate uncertain; charged state preserved for recovery"; }
-    [ "${FAIL_DETAIL:-}" = "submission fate uncertain; charged state preserved for recovery" ] || FAIL_DETAIL="submission never landed (send/upload failure before the prompt reached ChatGPT); round refunded; re-query the review decision before retrying"
+    [ "${FAIL_DETAIL:-}" = "submission fate uncertain; charged state preserved for recovery" ] || FAIL_DETAIL="submission never landed (send/upload failure before the prompt reached Gemini); round refunded; re-query the review decision before retrying"
   elif [ "${SALVAGE_RAN:-0}" = 1 ] && [ -n "${PR_NUM:-}" ] && [ -n "${PG_META_HOST:-}" ] \
        && [ -n "${PG_META_OWNER:-}" ] && [ -n "${PG_META_REPO:-}" ] \
        && pg_attempt_no_conversation_after_send "${SALVAGE_RC:-0}"; then
     # #230: Send was clicked, Oracle's commit check ended with no conversation, and the final scan
     # found none either. Without settling it the charged attempt stayed unknown-fate, and every later
     # caller was sent to recover a conversation that never existed until the 6h reservation TTL ran
-    # out. #246: that is not proof the prompt never reached ChatGPT, so the round is refunded only when
+    # out. #246: that is not proof the prompt never reached Gemini, so the round is refunded only when
     # the attempt counts as a failed delivery (see pg_fresh_dispatch_release_no_conversation).
     pg_fresh_dispatch_release_no_conversation \
       || echo "[oracle-review] the no-conversation outcome could not be persisted safely; charged state preserved for recovery." >&2
@@ -5151,7 +5023,7 @@ else
       echo "  Conversation recovery bytes are retained but unresolved. Retry FREE with --harvest '${RUN_MARKER}' after storage recovers." >&2
       FAIL_DETAIL="review browser restarted mid-run; unresolved conversation memo retained — recover FREE with --harvest '${RUN_MARKER}'"
     else
-      echo "  The slot was likely already spent and the review may still exist in ChatGPT, so do NOT immediately re-run. Free memory (close other apps / browser tabs) and try again." >&2
+      echo "  The slot was likely already spent and the review may still exist in Gemini, so do NOT immediately re-run. Free memory (close other apps / browser tabs) and try again." >&2
       FAIL_DETAIL="review browser restarted mid-run (chrome up ${_svc_up}s); likely out of memory"
     fi
   fi

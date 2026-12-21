@@ -29,8 +29,8 @@ doesn't scale.
 
 **The solution**: `pro-gate` drives a logged-in Gemini web chat session headlessly, through the
 built-in direct CDP driver `bin/gemini-cdp.mjs` (`Gemini 4 Carbon` at `High` thinking), sends it
-your PR as the last review tier after your cheaper tiers have run, parses its P0–P3 findings, routes confirmed problems
-to the best available fixer, and posts the review on the PR. The gate stops before merge; after
+your PR as the last review tier after your cheaper tiers have run, parses its P0–P3 findings, and routes
+confirmed problems to the best available fixer. The gate stops before merge; after
 local verification and adversarial review are green, the surrounding agent may arm guarded squash
 auto-merge, with required hosted CI on the exact head remaining the final authority.
 
@@ -60,7 +60,7 @@ Any open P0/P1 still requires a fix; `rounds-not-converging` preempts both paths
 ### Quick example
 
 ```bash
-# In any Claude Code session: review, fix, and comment; guarded auto-merge is a surrounding workflow effect
+# In any Claude Code session: review and fix; guarded auto-merge is a surrounding workflow effect
 /pro-gate 1292
 
 # Or drive the engine directly
@@ -95,7 +95,7 @@ gh pr edit 1292 --add-label pro-review
         │  5. validate + durably save the verdict        │
         │  6. close the marker-owned tab                 │  ← only after durable success
         │  7. fix confirmed P0/P1 → push                 │  ← CE → codex → Claude Code
-        │  8. post the review as a PR comment            │
+        │  8. the daemon also leaves one PR comment      │
         │     …stop before merge; surrounding gate may  │
         │        arm CI-gated squash auto-merge          │
         └──────────────────────────────────────────────┘
@@ -105,9 +105,6 @@ Two surfaces, one engine:
 
 - **Interactive**: `/pro-gate <pr>` in any Claude Code session.
 - **Set-and-forget**: a daemon watches for PRs labeled `pro-review` and runs the pipeline unattended.
-
-Expect real wall time: p50 ≈ 23 min, p90 ≈ 47 min per review (measured over 723 runs,
-July 2026, on the ChatGPT-era provider). The model spends that long reasoning; the engine is built around it.
 
 ## Design philosophy
 
@@ -189,7 +186,7 @@ allow additional fields, and treat unavailable facts as unavailable, not zero.
 | `review.canonical_identity`         | SHA-256 of the canonical accepted result binding, including its supported predecessor contract identity                                         |
 | `review.charged_spend_epoch`        | Recorded charge epoch used for completion ordering                                                                                              |
 | `review.reviewed_head`              | Accepted input binding's reviewed revision                                                                                                      |
-| `review.evidence_mode`              | Retained `full-pr`, `scoped-delta`, `connector`, or `caller-patch` mode                                                                         |
+| `review.evidence_mode`              | Retained `full-pr`, `scoped-delta` or `caller-patch` mode; records from before the connector was removed can say `connector`                   |
 | `review.evidence_identity`          | `relation:<sha256>` of the complete canonical repository/target/evidence relation                                                               |
 | `review.artifact_digest`            | SHA-256 of the accepted artifact bytes                                                                                                          |
 | `review.verdict`                    | `SHIP`, `FIX-FIRST`, or `NEEDS-DISCUSSION`; independent of applicability                                                                        |
@@ -205,7 +202,7 @@ favorable evidence. Records attributed to another repository/PR do not obstruct 
 `missing` means no relevant completion; `incomplete` means a selected completion lacks a required
 accepted record; `invalid` means acceptance or attribution failed; `ambiguous` means ordering is
 unproved. Retained SHIP acceptance requires a full-PR/scoped result whose head, base, and raw
-digest match its historical input binding; fabricated connector/caller-patch SHIP is unaccepted.
+digest match its historical input binding; a fabricated SHIP in any other mode is unaccepted.
 This does not require fresh metadata or proof. Unaccepted results expose no verdict or counts
 (`review: null`). These states return exit 0 as inspection results; incompatible flags or invalid
 CLI targets return usage exit 2.
@@ -215,11 +212,10 @@ leaves `applicable: null`; a known non-match yields `false`. To check current ap
 reuse the existing proof inputs: `--diff` for the exact reviewed bytes,
 `PRO_GATE_REVIEW_ENDPOINT_PATCH` for the retained/prepared endpoint patch, and
 `PRO_GATE_REVIEW_PR_EVIDENCE` for its PR metadata snapshot. Scoped evidence also requires
-`PRO_GATE_REVIEW_FILTER_MANIFEST` and `--confirm`. `--input bundle|both|connector` selects the
-proof mode (inspection defaults to `bundle`, independently of fresh-delivery policy).
+`PRO_GATE_REVIEW_FILTER_MANIFEST` and `--confirm`.
 Head equality alone proves nothing current: metadata, endpoint/payload bytes, and scoped
 manifest/confirmation must match. SHIP also requires its base/head/raw-digest relationships;
-connector and caller-patch reviews cannot supply SHIP handoff applicability. The check is a
+caller-patch reviews and old connector records cannot supply SHIP handoff applicability. The check is a
 file-only observation of supplied proof, not a fresh remote PR read.
 
 Only those proof inputs may accompany `--review-facts --repo --pr --json`. Review, recovery,
@@ -251,8 +247,6 @@ reviewed revisions, and the asserted verdict. Only a current, choice-free `SHIP`
 `success`; accepted current `FIX-FIRST` and `NEEDS-DISCUSSION` record `failure`. Historical,
 missing, corrupt, ambiguous, mismatched, or choice-bearing SHIP evidence cannot record success.
 The evidence URL is the status link, not a substitute for accepted review evidence.
-`--input bundle|both|connector` forwards the existing public proof mode (default `bundle`).
-Accepted current connector progress can record a non-SHIP failure, never successful SHIP.
 
 For fresh proof, recording invokes the existing `--prepare-review-evidence` command separately
 from inspection. Its private temporary files are cleaned on completion or failure. You may
@@ -349,8 +343,7 @@ exact installer command.
 
 **macOS.** Start a Chrome with CDP enabled (`--remote-debugging-port=9222`, see
 [Using the Gemini web pool](#using-the-gemini-web-pool)), sign into the Google AI Ultra account in
-it, then run the doctor and `/pro-gate <pr>`. Reviews attach the diff as a bundle (the default
-`bundle-only` policy).
+it, then run the doctor and `/pro-gate <pr>`.
 
 **WSL2 / Linux (headless Chrome under Xvfb).** Run
 `~/.pro-review-daemon/login-view.sh`, open `http://localhost:6080/vnc.html`, sign into the Google
@@ -389,8 +382,7 @@ To opt into the unattended watcher, review the disclosure and rerun the exact in
 `--dangerously-skip-permissions` mode require versioned operator consent stored under
 `${XDG_CONFIG_HOME:-$HOME/.config}/pro-gate`, outside every target repository; a
 consent-version change requires fresh acceptance. Set **`PRO_REVIEW_OWNERS`** in
-`~/.pro-review-daemon/.env` before first use. Mechanics and gotchas:
-[`docs/SETUP-NOTES.md`](docs/SETUP-NOTES.md).
+`~/.pro-review-daemon/.env` before first use.
 
 ## Usage
 
@@ -407,9 +399,8 @@ touch ~/.pro-review-daemon/PAUSE        # pause the daemon; logs in ~/.pro-revie
 the skill, the relay agent, and the daemon all go through it.
 
 ```bash
-oracle-review.sh --pr <url|number> [--repo <dir>] [--input both|bundle|connector]
+oracle-review.sh --pr <url|number> [--repo <dir>]
                  [--out <file>] [--timeout <dur>] [--extra-files <glob>]
-                 # omitted --input follows PRO_GATE_INPUT_POLICY (bundle-only by default)
 oracle-review.sh --diff <patchfile> --repo <dir> [--pr <n>] ...   # review a local diff; pass --pr
                                                                   # too so budget/locks stay the PR's
 oracle-review.sh --confirm <prior-review-file> ...                # confirming pass: verify every prior
@@ -613,32 +604,12 @@ invalid record.
 All tunables live in [`.env.example`](.env.example) with inline docs; the engine reads
 `~/.pro-review-daemon/.env`.
 
-### Input delivery policy
-
-`PRO_GATE_INPUT_POLICY=bundle-only` is the safe default and the one to use: omitted `--input`
-attaches the reviewed diff as a bundle and Pro-Gate does not request connector delivery. The
-connector directive was written for the retired ChatGPT provider, and whether Gemini acts on it
-is untested, so `connector-enabled` has no tested use today (it stays accepted, pending a later
-decision). To enable connector delivery,
-make the one-time, explicit opt-in `PRO_GATE_INPUT_POLICY=connector-enabled`; omitted input then
-uses `both`, while explicit `bundle`, `both`, and `connector` remain available. Any other nonempty
-policy value is rejected before review setup. The daemon's `PRO_REVIEW_INPUT` is empty by default so
-it inherits this policy; set it only for an explicit daemon-wide mode.
-
-Bundle-only prevents Pro-Gate from requesting connector delivery but cannot attest to or revoke
-external browser connector grants. Known connector-bound browser or project permissions
-remain an operator trust boundary.
-
-Connector delivery can drive fix rounds but never attests an allow. Merge eligibility binds the
-bytes the engine delivered, and a connector observation carries no such proof, so a
-connector-delivered `SHIP` reduces to `stop-without-new-review` with reason
-`result-not-bindable-for-mode` (the facts name the mode and marker) rather than a merge handoff or
-an endless collect. Use `bundle` or `both` for the final round.
+pro-gate always attaches the reviewed diff itself. The GitHub connector modes written for the
+retired ChatGPT provider are gone: `--input both` and `--input connector` are refused, and a
+leftover `PRO_GATE_INPUT_POLICY` or `PRO_REVIEW_INPUT` is ignored.
 
 | Variable                            | Default                           | What it controls                                                                                                                                                                                                                         |
 | ----------------------------------- | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PRO_GATE_INPUT_POLICY`             | `bundle-only`                     | `bundle-only` permits only bundled review input; `connector-enabled` opts into connector-capable input                                                                                                                                   |
-| `PRO_REVIEW_INPUT`                  | _(empty/inherit engine)_          | Optional daemon-wide explicit `bundle`, `both`, or `connector` input mode                                                                                                                                                                |
 | `PRO_REVIEW_OWNERS`                 | _(required for daemon)_           | GitHub owners the daemon may watch                                                                                                                                                                                                       |
 | `PRO_REVIEW_MAX_BUDGET_USD`         | `5`                               | Hard $ ceiling per PR for headless fixer runs                                                                                                                                                                                            |
 | `PRO_GATE_ROUND_GUARD`              | _(unset/advisory)_                | Set `1` for hard trajectory enforcement; `0` forces advisory/off even when limit knobs exist                                                                                                                                             |
@@ -850,7 +821,7 @@ one-invocation override remains `PRO_GATE_FORCE_ROUND=1`; committed fixes stay o
 ## Limitations
 
 - **One account, one review at a time** by default: runs queue behind a lock, and a busy
-  gate is latency-bound by the model itself (p50 ≈ 23 min, p90 ≈ 47 min, measured on the ChatGPT-era provider).
+  gate is latency-bound by the model itself.
 - **Coupled to the Gemini web UI.** UI changes have broken capture before; the salvage,
   harvest, and nonce layers exist to recover from exactly that, but a redesign can still
   require an engine update.

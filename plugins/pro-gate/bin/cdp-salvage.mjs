@@ -63,7 +63,7 @@
 //                review slots may have concurrent conversation tabs open.
 //   --probe      liveness check only: exit 0 as soon as a conversation tab
 //                matching the marker EXISTS (no VERDICT wait). Used by the
-//                engine's no-think watchdog to distinguish "dead submission,
+//                engine's pre-retry check to distinguish "dead submission,
 //                safe to retry" from "live run, retry would double-spend".
 //                Also prints `probe-state: complete|generating|terminal-infrastructure|throttled`
 //                on stderr so the reservation reconciler can release the account slot of a
@@ -71,7 +71,7 @@
 //                an additive LINE, never a new exit code: callers above key on
 //                rc 0 meaning "live", and a new code would fall through them.
 //                `throttled` (#162): the conversation renders this run's marker UNDER
-//                ChatGPT's "Too many requests" modal. It exists (rc 0: a retry would
+//                a "Too many requests" modal. It exists (rc 0: a retry would
 //                double-spend) but is not progressing; the cooldown file is written, the
 //                reconciler leaves the miss streak untouched, and callers back off.
 // Exit: 0 = review printed (probe: tab found); 4 = scanned successfully, nothing matched;
@@ -79,7 +79,7 @@
 //       3 = timeout but a conversation matching the marker IS live with no VERDICT yet (the
 //           model is still generating; the tab is left open so a later --harvest can collect
 //           the finished review without respending the Pro slot);
-//       5 = ChatGPT throttle detected (cooldown written — do NOT resubmit);
+//       5 = account throttle detected (cooldown written — do NOT resubmit);
 //       6 = verdict skeleton still lacks an assistant paragraph at the deadline; rejected
 //           bytes are printed for the caller's template-verdict classification, never success;
 //       7 = INCONCLUSIVE: either not one successful CDP tab list all invocation (browser down/
@@ -872,11 +872,11 @@ function recordThrottle(where) {  // -> true when the cooldown was actually writ
     // every fingerprint this charge provisionally created so it stays re-chargeable on a later
     // scan instead of silently suppressed by a "seen" record with no cooldown behind it.
     for (const recordPath of pendingThrottleSeenRecords.splice(0)) { try { fs.unlinkSync(recordPath); } catch {} }
-    console.error(`ChatGPT throttle interstitial detected (${where}) but the cooldown could not be written to ${COOLDOWN_FILE} — leaving the sighting re-chargeable, NOT suppressed.`);
+    console.error(`Gemini throttle interstitial detected (${where}) but the cooldown could not be written to ${COOLDOWN_FILE} — leaving the sighting re-chargeable, NOT suppressed.`);
     return false;
   }
   pendingThrottleSeenRecords.length = 0;
-  console.error(`ChatGPT throttle interstitial detected (${where}) — cooldown written to ${COOLDOWN_FILE}. Back off; do NOT resubmit.`);
+  console.error(`Gemini throttle interstitial detected (${where}) — cooldown written to ${COOLDOWN_FILE}. Back off; do NOT resubmit.`);
   return true;
 }
 // #208: sha256 of the modal/page text, not the raw text — the sidecar never persists scraped

@@ -88,10 +88,6 @@ Whether successive charged rounds on one change are settling. The round governor
 
 A round whose findings are all below the blocking severities scores zero, exactly like a clean round, so a chain of such rounds never raises the streak and is never reported as non-converging; the governor bounds blocking-severity churn only.
 
-### Input Policy
-
-The deployment-level rule that controls whether Pro-Gate supplies only the reviewed bundle or may request connector-capable delivery. It governs Pro-Gate's request surface, not permissions independently granted to the browser identity.
-
 ### Account Cooldown
 
 The engine-wide back-off that follows any proof that the review provider is rate-limiting the account: the short interstitial page, the "Too many requests" modal painted over a live conversation, or a usage-limit notice. While it runs, no fresh review is submitted, reservation probes and organizer traffic stay off the account, harvest defers, and the Review Decision reports `account-cooldown-active` with the seconds remaining instead of a grant. A probe that finds a conversation under the modal reports `throttled`: the conversation exists, is not progressing, and is not evidence of absence.

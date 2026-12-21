@@ -709,11 +709,16 @@ pg_browser_mem_pressure() {
 # file expires by mtime, no cleanup needed. GNU stat || BSD stat. Checked alone by --harvest
 # (which spends nothing, so box-fitness gates don't apply) and inside pg_health_gate.
 pg_cooldown_active() {
-  local cdf left
+  local cdf left why=throttle
   cdf="${PRO_GATE_COOLDOWN_FILE:-$PRO_GATE_HOME/throttle.cooldown}"
   left="$(pg_cooldown_remaining_secs)"
   [ "$left" -gt 0 ] 2>/dev/null || return 1
-  echo "ChatGPT account back-off cooldown active (${left}s left; throttle; rm $cdf to override)"
+  # The driver names what stopped the queue, and two of its reasons end only when a person acts.
+  case "$(awk 'NR == 1 { print $2 }' "$cdf" 2>/dev/null)" in
+    gemini-unusual-traffic) why="Google wants a CAPTCHA solved in the review browser" ;;
+    gemini-signed-out)      why="the review browser is signed out of Google" ;;
+  esac
+  echo "Gemini account back-off cooldown active (${left}s left; ${why}; rm $cdf to override)"
 }
 # pg_cooldown_remaining_secs: whole seconds left on that cooldown, 0 when none is active. The
 # typed review decision carries this number (#162) so a wrapper can wait it out instead of
@@ -732,7 +737,7 @@ pg_cooldown_remaining_secs() {
 # pg_health_gate: call right before spending a Pro review slot (and before each retry).
 # Returns 0 when the box is fit to spend a slot; 1 + a one-line reason on stdout otherwise.
 # Only blocks on signals that actually cause wasted slots (unreachable/just-restarted Chrome,
-# genuine memory starvation, an account-level ChatGPT throttle) — not on transient noise.
+# genuine memory starvation, an account-level throttle) — not on transient noise.
 pg_health_gate() {
   local mode port min_uptime up reason
   mode="$(pg_browser_mode)"; port="${ORACLE_BROWSER_PORT:-9222}"
@@ -756,7 +761,7 @@ pg_health_gate() {
 
 # pg_cdp_heal: return 0 when Chrome CDP is reachable, attempting ONE non-interactive
 # service start first if it is not (passwordless sudo only — silently a no-op without it,
-# and never on macOS/native where oracle drives the user's own Chrome). A healed Chrome
+# and never on macOS, where the user starts Chrome). A healed Chrome
 # still trips the min-uptime gate above by design: don't submit into a cold browser; the
 # caller (daemon next cycle, or the engine's defer/retry) comes back a minute later.
 # Disable with PRO_GATE_SELF_HEAL=0.
@@ -771,7 +776,7 @@ pg_cdp_heal() {
   curl -sf "localhost:${port}/json/version" >/dev/null 2>&1
 }
 
-# v0.20: durable reservations for reviews whose wrapper budget ended while ChatGPT is still
+# v0.20: durable reservations for reviews whose wrapper budget ended while the model is still
 # generating. Process-owned flock slots disappear when exit 9 releases the engine; without a
 # durable reservation, a second run immediately under-counts real live Pro tabs and can double-
 # spend the same PR. One file per marker survives the process:
@@ -1624,7 +1629,7 @@ pg_delivery_state_json() { # attempt snapshot relation input attachments [attemp
       (.state|type=="string") and (.marker|type=="string") and (.fresh_eligible|type=="boolean")' \
       <<<"$snapshot" >/dev/null 2>&1; then pg_delivery_state_emit unavailable null; return; fi
   if pg_delivery_history_unavailable "$snapshot"; then pg_delivery_state_emit unavailable null; return; fi
-  # #246: a send that produced no ChatGPT conversation is a failed delivery too, but only its v2
+  # #246: a send that produced no conversation is a failed delivery too, but only its v2
   # record (known evidence, round refunded) counts. A v1 one kept its round and still reads as 0.
   if ! jq -e '.source=="disposition" and .fresh_eligible==true and
       (.state=="not-submitted" or
@@ -1769,7 +1774,7 @@ pg_round_unrecord_epoch() { # round-key exact epoch; remove exactly one matching
 }
 
 # #246: which settled attempts give their charged round back. A proven no-submit always does. A
-# send that produced no ChatGPT conversation does only with a v2 record, which the validator admits
+# send that produced no conversation does only with a v2 record, which the validator admits
 # only with known delivery evidence: that record counts it toward delivery-failed-unchanged. Without
 # one, the retained round is the only bound on repeating the same failed send, so it stays charged.
 pg_attempt_disposition_refunds_round() { # canonical disposition
@@ -2749,8 +2754,8 @@ pg_reservation_reconcile() {
     pg_salvage_class_write "$marker" "$(printf '%s' "$probe_out" | sed -n 's/^evidence-kind: //p' | tail -1)" 2>/dev/null || true
     case "$rc" in
       0)
-        # A found conversation is not automatically an OCCUPIED one. ChatGPT keeps conversations
-        # server-side forever, so a finished review probes as present on every sweep, resets its
+        # A found conversation is not automatically an OCCUPIED one. The provider keeps
+        # conversations server-side, so a finished review probes as present on every sweep, resets its
         # miss streak, and used to hold its slot for the full 6h TTL — one uncollected review
         # could starve the whole machine at effective concurrency 1 (#82). Release the capacity
         # the moment completion is proven, while KEEPING the record so the review stays
@@ -2771,7 +2776,7 @@ pg_reservation_reconcile() {
           # The conversation exists under the "Too many requests" modal: not absence (no miss),
           # not progress (no reset). The probe wrote the cooldown; the check above skips the rest
           # of this sweep, pg_health_gate pauses fresh spends, and --harvest defers until it clears.
-          echo "[pro-gate] reservation $marker is throttled — ChatGPT's rate-limit modal covers its conversation; retained with misses unchanged, cooldown engaged" >&2
+          echo "[pro-gate] reservation $marker is throttled — Gemini's rate-limit notice covers its conversation; retained with misses unchanged, cooldown engaged" >&2
         else
           [ "$misses" -eq 0 ] || {
             pg_reservation_guard_acquire || continue
@@ -4611,7 +4616,7 @@ pg_review_decision_reduce() { # [normalized-facts-json]; with no argument, read 
     pg_review_decision_emit stop-without-new-review account-cooldown-active "$canonical" "$snapshot"; return
   fi
   # #204: a fresh grant is the one action that would repeat a delivery the runtime proved never
-  # reached ChatGPT. Two failed deliveries in a row (proven no-send, or since #246 a send that
+  # reached the model. Two failed deliveries in a row (proven no-send, or since #246 a send that
   # produced no conversation and had its round refunded) under the same evidence relation, input
   # mode, attachment policy and Oracle build stop here, typed, instead of being granted until the
   # caller's time budget runs out. A change to any of those, or an operator's one-invocation
@@ -4881,8 +4886,8 @@ pg_review_accepted_artifact_read() ( # marker [expected canonical input binding]
     '{input_binding:$input,result_binding:$result,artifact_digest:$digest,canonical_identity:$canonical,verdict:$verdict,named_choices:$choices,open_p0:$p0,open_p1:$p1,deferred_findings:$deferred}'
 )
 
-# Current SHIP applicability is separate from retained acceptance. In particular, a connector
-# review can inform progress but never supply handoff authority. The caller proves current input.
+# Current SHIP applicability is separate from retained acceptance. Only a
+# mode whose diff bytes were proven can supply handoff authority. The caller proves current input.
 pg_review_accepted_ship_matches() { # accepted facts base head raw-digest
   local accepted="$1" base="$2" head="$3" raw="$4" mode digest
   mode="$(jq -r .input_binding.evidence.mode <<<"$accepted")"
@@ -4917,13 +4922,7 @@ pg_review_decision_input_proof_current() { # binding repo pr host owner name hea
   esac
   reviewed="${REVIEW_DECISION_REVIEWED_DIFF_FILE:-${DIFF_FILE:-}}"
   case "$mode" in
-    connector)
-      [ "$INPUT" = connector ] || [ "$INPUT" = both ] || return 1
-      jq -e --arg target "$host/$owner/$name" --arg head "$head" \
-        '.evidence.proof.repository_target==$target and .evidence.proof.commit_target==$head' \
-        <<<"$binding" >/dev/null 2>&1 ;;
     full-pr)
-      [ "$INPUT" = bundle ] || [ "$INPUT" = both ] || return 1
       endpoint="${PRO_GATE_REVIEW_ENDPOINT_PATCH:-}"
       [ -n "$base" ] && [ -f "$endpoint" ] && [ ! -L "$endpoint" ] \
         && [ -f "$reviewed" ] && [ ! -L "$reviewed" ] || return 1
@@ -4938,7 +4937,6 @@ pg_review_decision_input_proof_current() { # binding repo pr host owner name hea
         '.evidence.proof.base_oid==$base and .evidence.proof.head_oid==$head and .evidence.proof.raw_patch_digest==$raw and .evidence.proof.endpoint_digest==$endpoint' \
         <<<"$binding" >/dev/null 2>&1 ;;
     scoped-delta)
-      [ "$INPUT" = bundle ] || [ "$INPUT" = both ] || return 1
       endpoint="${PRO_GATE_REVIEW_ENDPOINT_PATCH:-}"; manifest="${PRO_GATE_REVIEW_FILTER_MANIFEST:-}"; confirmation="${CONFIRM_FILE:-}"
       [ -n "$base" ] && [ -f "$endpoint" ] && [ ! -L "$endpoint" ] \
         && [ -f "$reviewed" ] && [ ! -L "$reviewed" ] && [ -f "$manifest" ] && [ ! -L "$manifest" ] \
@@ -5305,7 +5303,7 @@ pg_review_facts_cli() { # checkout number-or-canonical-PR-URL [candidate-head]; 
     differing=true
   fi
   if [ "${INPUT_SUPPLIED:-0}" = 1 ]; then
-    case "$INPUT:$mode" in connector:connector|bundle:full-pr|bundle:scoped-delta|both:full-pr|both:scoped-delta|both:connector) ;; *) differing=true ;; esac
+    case "$mode" in full-pr|scoped-delta) ;; *) differing=true ;; esac
   fi
   # Absence/unreadability is unknown; readable supplied bytes that differ are known non-matches.
   # These comparisons can only establish false. Only the shared complete proof can establish true.

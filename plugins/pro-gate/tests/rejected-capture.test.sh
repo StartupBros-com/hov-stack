@@ -109,7 +109,7 @@ snapshot() {
 decide() { # label: real read-only decision over $HOME_DIR -> DECISION_RC, $TDIR/<label>.decision.json
   local before
   before="$(snapshot)"
-  env PRO_GATE_HOME="$HOME_DIR" PRO_GATE_INPUT_POLICY=bundle-only PRO_GATE_BROWSER_ATTACHMENTS=auto \
+  env PRO_GATE_HOME="$HOME_DIR" PRO_GATE_BROWSER_ATTACHMENTS=auto \
     PRO_GATE_ORACLE_BIN="$TDIR/forbidden-oracle" \
     PRO_GATE_REVIEW_PR_EVIDENCE="$TDIR/pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$TDIR/endpoint.patch" \
     bash "$ROOT/bin/oracle-review.sh" --review-decision --repo "$CHECKOUT" --pr 1983 \

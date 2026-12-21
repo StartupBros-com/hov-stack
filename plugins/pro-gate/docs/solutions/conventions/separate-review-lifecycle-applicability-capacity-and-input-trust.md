@@ -1,7 +1,7 @@
 ---
 title: "Separate review lifecycle, applicability, capacity, and input trust"
 date: "2026-09-02"
-last_updated: "2026-09-27"
+last_updated: "2026-12-21"
 category: "conventions"
 module: "pro-gate"
 problem_type: "architecture_pattern"
@@ -162,14 +162,15 @@ proven evidence.
 
 ### Default to the narrowest input surface
 
-Input delivery is resolved before state, output, locks, browser, repository, or Oracle work
-(`bin/oracle-review.sh:151-188`). The default `bundle-only` policy attaches the reviewed change and
-rejects connector-capable input. `connector-enabled` is a deliberate compatibility opt-in.
+Pro-Gate attaches the reviewed change itself and asks for nothing else, and it checks that before
+state, output, locks, browser, repository, or Oracle work. An opt-in that let the model read the
+repository through ChatGPT's GitHub connector existed until December 2026. It went with the ChatGPT
+provider: nobody could prove which bytes such a review had read, so its verdict could never authorize
+a merge.
 
-This is a local request boundary, not an external permission attestation. Pro-Gate can prove whether
-it emitted the connector directive and attached a diff. Input Policy does not itself attest to,
-inspect, or revoke connector grants independently attached to the browser identity or ChatGPT
-project. Those grants remain an operator trust boundary.
+This is a local request boundary, not an external permission attestation. Pro-Gate can prove which
+bytes it sent. It cannot attest to, inspect, or revoke access independently attached to the browser
+identity. Those grants remain an operator trust boundary.
 
 ### Leave evidence-gated residuals open
 
@@ -240,18 +241,15 @@ Good:
   active exact-owned work, browser health, throttle, concurrency, and provenance remain hard gates
 ```
 
-### Default narrow; opt into connector delivery once
+### Send the evidence; do not grant the reader more
 
-```bash
-# Safe default: Pro-Gate attaches the reviewed bundle and emits no connector request.
-PRO_GATE_INPUT_POLICY=bundle-only
+```text
+Bad:
+  the model fetches the pull request itself => the reviewed bytes are unknown
 
-# Deliberate deployment-level compatibility opt-in.
-PRO_GATE_INPUT_POLICY=connector-enabled
+Good:
+  the gate attaches the reviewed diff and records its digest
 ```
-
-The second setting does not prove the browser connector is repository-scoped; it only permits
-Pro-Gate to request connector-capable delivery.
 
 ## Related
 
