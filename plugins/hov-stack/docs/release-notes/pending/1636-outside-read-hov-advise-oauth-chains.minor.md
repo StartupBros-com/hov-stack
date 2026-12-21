@@ -1,6 +1,10 @@
----
-bump: minor
----
-- Add caller-aware OAuth fallback chains, per-rung `--effort` and timeouts, short-TTL per-model cooldown (`cooldown.json`), and `attempts[]` telemetry to `outside-read`.
-- Fix `hov-advise --lane neon` silently routing tool-less prompts to `claude-haiku-5-5` via adapter `sideRequests` by invoking the unmodified `agy` headless CLI (`gemini-4-neon-xhigh`, `--no-server`, `--settings` strict/deny-all lockdown, `HOV_ADVISE_CHILD=1` full tool denial in `agy-guard`, and fail-closed stream/provenance checks) while refusing helper-redirecting or unverified Gemini gateway profiles.
-- Add `--lane grok` (`low`), `--lane opus` (`xhigh`), `--lane mythos` (`xhigh`), per-lane `--effort`, active `agy` caller detection (`ANTIGRAVITY_*`), recursion refusal (`HOV_ADVISE_CHILD=1`), and bounded-budget runtime cross-family failover on `hov-advise --lane auto`.
+## Highlights
+
+- Passive compaction outside reads now support caller-aware OAuth fallback chains, per-rung reasoning effort and timeouts, and short cooldowns on failing models.
+- Cross-family consults on the Gemini lane now run through the unmodified headless Antigravity CLI with strict text-only tool denial instead of redirecting to a helper model.
+- Cross-family consults add Grok, Opus, and Mythos lanes, active Antigravity session detection, recursion guards, and bounded-budget failover across models.
+
+## Details
+
+- `hooks/lib/outside-read.js`: adds `chains` (`claude`, `codex`, `gemini`, `grok`, `default`), `models`, per-rung `--effort` (`low|medium|high|xhigh|max`), `rung_timeout_ms`, short-TTL `cooldown.json` (exempting prompt-specific policy/413 refusals and budget-starved tail timeouts, with cooled-rung demotion), `attempts[]` logging, and ScriptC-safe `loadPlanConfig()`.
+- `bin/hov-advise` + `hooks/agy/agy-guard.{js,sh}`: refuses helper-redirecting or unverified Gemini gateway profiles via tool-less `claude` transport, invokes `agy` (`gemini-4-neon-xhigh`, `--no-server`, `--settings` strict deny-all lockdown, `HOV_ADVISE_CHILD=1` full tool denial in `agy-guard`, fail-closed stream/provenance verification), detects active `agy` callers via `ANTIGRAVITY_*`, and adds bounded-budget runtime failover on `--lane auto`.
