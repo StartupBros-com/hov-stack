@@ -2263,6 +2263,9 @@ test("a concurrent explicit-proof writer cannot bind facts from a different base
 test("a review left by the removed connector delivery is never published", (t) => {
   const f = cliFixture(t);
   f.retain("FIX-FIRST");
+  const control = f.invoke(["--verdict", "FIX-FIRST"]);
+  assert.equal(control.status, 0, control.stdout + control.stderr);
+  assert.equal(f.posts().length, 1, "the same review publishes when the diff was sent");
   const input = JSON.parse(readFileSync(f.retainedPaths[1], "utf8"));
   input.evidence = {
     identity: `connector:github.com/acme/widgets:${f.head}`,
@@ -2282,7 +2285,7 @@ test("a review left by the removed connector delivery is never published", (t) =
     const refused = f.invoke(["--verdict", "FIX-FIRST", ...extra]);
     assert.notEqual(refused.status, 0, refused.stdout + refused.stderr);
   }
-  assert.equal(f.posts().length, 0);
+  assert.equal(f.posts().length, 1);
 });
 
 for (const [label, mutate] of [

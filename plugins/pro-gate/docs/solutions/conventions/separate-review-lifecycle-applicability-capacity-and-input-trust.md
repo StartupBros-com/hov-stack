@@ -16,7 +16,7 @@ tags:
   - "review-decision"
   - "reservation-lifecycle"
   - "capacity-release"
-  - "input-policy"
+  - "input-trust"
   - "exact-marker-recovery"
 ---
 
@@ -164,9 +164,9 @@ proven evidence.
 
 Pro-Gate attaches the reviewed change itself and asks for nothing else, and it checks that before
 state, output, locks, browser, repository, or Oracle work. An opt-in that let the model read the
-repository through ChatGPT's GitHub connector existed until December 2026. It went with the ChatGPT
-provider: nobody could prove which bytes such a review had read, so its verdict could never authorize
-a merge.
+repository through ChatGPT's GitHub connector, alone or alongside the diff, existed until December
+2026. It went with the ChatGPT provider, because Gemini has no such connector. Nobody could prove
+which bytes a connector-only review had read, so its verdict never authorized a merge.
 
 This is a local request boundary, not an external permission attestation. Pro-Gate can prove which
 bytes it sent. It cannot attest to, inspect, or revoke access independently attached to the browser

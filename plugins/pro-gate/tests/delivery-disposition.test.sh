@@ -352,12 +352,18 @@ component_changes(){
   : > "$PRO_GATE_HOME/oracle-probes"
   RELATION="relation:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   expect_facts known 0 || return 1
-  RELATION="$original_relation" INPUT=both   # what a version with connector delivery recorded
-  expect_facts known 0 || return 1
-  INPUT=bundle PRO_GATE_BROWSER_ATTACHMENTS=never
+  RELATION="$original_relation" PRO_GATE_BROWSER_ATTACHMENTS=never
   expect_facts known 0 && [ ! -s "$PRO_GATE_HOME/oracle-probes" ] || return 1
   PRO_GATE_BROWSER_ATTACHMENTS=auto fixture_version=2.0-fixture
   expect_facts known 0
+}
+connector_era_record(){ # saved before the connector delivery was removed: readable, and a changed condition
+  local old_input
+  setup connector-era && no_send && expect_facts known 1 || return 1
+  for old_input in both connector; do
+    mutate_disposition ".delivery.condition.input=\"$old_input\"" || return 1
+    expect_facts known 0 || return 1
+  done
 }
 unknown_components(){
   setup unknown-components && charge || return 1
@@ -613,6 +619,7 @@ run_case 'crash after refund retries slot cleanup without refunding a later char
 run_case 'unknown-to-known Oracle alone cannot reset an unknown historical build' unknown_build
 run_case 'failed current version command cannot turn its stdout into build evidence' current_build_failure
 run_case 'known relation/input/policy changes recover without Oracle probes' component_changes
+run_case 'a failed delivery recorded by the removed connector modes stays readable' connector_era_record
 run_case 'unknown components do not masquerade as changes; a known policy change recovers' unknown_components
 run_case 'terminal evidence uses attempt-time policy, input and Oracle build' attempt_time_components
 run_case 'v1 sidecars remain readable without treating unknown build as changed' legacy_known_and_unknown

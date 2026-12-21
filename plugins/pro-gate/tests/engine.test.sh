@@ -9828,7 +9828,7 @@ check '#161 caller-patch SHIP never becomes merge eligibility' \
   "rc=$CALLERPATCH_SHIP_RC output=$(cat "$TDIR/callerpatch-ship.json")"
 
 # A full-pr SHIP repairs to the merge handoff. A result the removed connector delivery left behind at
-# the same head does not: it is readable history, never collected, repaired, or merged.
+# the same head does not: it is readable history, and the next review of that head sends the diff.
 echo '# #147: which completed results at the current head can be collected'
 NB_HEAD="$(git -C "$DECISION_REPO" rev-parse HEAD)"
 NB_BASE="$(git -C "$DECISION_REPO" rev-parse HEAD^)"
@@ -9855,9 +9855,10 @@ check 'repaired full-pr SHIP still reduces to allow-existing-merge-workflow' \
   "$([ "$NB_FULL_CURRENT_RC" -eq 0 ] && jq -e '.action=="allow-existing-merge-workflow" and .reason=="current-ship-is-merge-eligible"' "$TDIR/nb-full-current.json" >/dev/null 2>&1; echo $?)" \
   "rc=$NB_FULL_CURRENT_RC repair=$(cat "$TDIR/nb-full-repair.json") current=$(cat "$TDIR/nb-full-current.json") stderr=$(cat "$TDIR/nb-full-current.err")"
 # The same head and the same evidence, but the bytes on disk came from a connector review.
-for NB_OLD_CASE in 'completed SHIP' 'pending SHIP' 'completed FIX-FIRST'; do
-  read -r NB_OLD_DIR NB_OLD_VERDICT <<<"$NB_OLD_CASE"
-  NB_OLD_HOME="$TDIR/home-old-connector-$NB_OLD_DIR-$NB_OLD_VERDICT"; NB_OLD_MARKER='pg-run-acme-widgets-1983-1700019000-1'
+# "accepted" is one its own version had already collected, so it has a result record as well.
+for NB_OLD_CASE in 'completed SHIP' 'pending SHIP' 'completed FIX-FIRST' 'completed FIX-FIRST accepted'; do
+  read -r NB_OLD_DIR NB_OLD_VERDICT NB_OLD_ACCEPTED <<<"$NB_OLD_CASE"
+  NB_OLD_HOME="$TDIR/home-old-connector-$NB_OLD_DIR-$NB_OLD_VERDICT-$NB_OLD_ACCEPTED"; NB_OLD_MARKER='pg-run-acme-widgets-1983-1700019000-1'
   seed_review_tokens "$NB_OLD_HOME" "$NB_OLD_MARKER" "$TDIR/nb-full.patch"
   mkdir -p "$NB_OLD_HOME/$NB_OLD_DIR"
   {
@@ -9867,11 +9868,18 @@ for NB_OLD_CASE in 'completed SHIP' 'pending SHIP' 'completed FIX-FIRST'; do
   } > "$NB_OLD_HOME/$NB_OLD_DIR/$NB_OLD_MARKER"
   NB_OLD_BINDING="$(jq -cS --arg marker "$NB_OLD_MARKER" --arg head "$NB_HEAD" '.marker=$marker | .charged_spend_epoch=1700019000 | .target.head_oid=$head | .evidence.identity=("connector:github.com/acme/widgets:" + $head) | .evidence.proof.commit_target=$head' <<<"$PC_CONNECTOR")"
   PRO_GATE_HOME="$NB_OLD_HOME" pg_review_input_binding_write "$NB_OLD_MARKER" "$NB_OLD_BINDING"
+  NB_OLD_BOUND=0
+  if [ -n "$NB_OLD_ACCEPTED" ]; then
+    NB_OLD_RESULT="$(jq -cnS --arg cd "$RD_CONTRACT_DIGEST" --arg marker "$NB_OLD_MARKER" --arg digest "$(pg_sha256 "$NB_OLD_HOME/completed/$NB_OLD_MARKER")" \
+      --arg ib "$(pg_review_sha256_text "$NB_OLD_BINDING")" --arg verdict "$NB_OLD_VERDICT" \
+      '{accepted_epoch:1700019001,artifact:{digest:$digest,path:("completed/"+$marker)},contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,input_binding_digest:$ib,input_binding_identity:$marker,marker:$marker,named_choice:null,provenance:{outcome:"accepted",validated_epoch:1700019001},record_type:"review-result-binding/v1",record_version:1,ship_proof:null,verdict:$verdict}')"
+    PRO_GATE_HOME="$NB_OLD_HOME" pg_review_result_binding_write "$NB_OLD_MARKER" "$NB_OLD_RESULT"
+    NB_OLD_BOUND=$?
+  fi
   env PRO_GATE_HOME="$NB_OLD_HOME" PRO_GATE_RUN_LOGS=0 PRO_GATE_GH_BIN="$TDIR/evidence-gh" PRO_GATE_REVIEW_PR_EVIDENCE="$TDIR/nb-full.patch.pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$TDIR/nb-full.patch" bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --diff "$TDIR/nb-full.patch" >"$TDIR/nb-old.json" 2>"$TDIR/nb-old.err"
   NB_OLD_RC=$?
-  check "an old connector $NB_OLD_VERDICT in $NB_OLD_DIR/ at the current head is not collected: a new review is granted" \
-    "$([ "$NB_OLD_RC" -eq 0 ] && [ "$(PRO_GATE_HOME="$NB_OLD_HOME" pg_review_input_binding_read "$NB_OLD_MARKER" | jq -r .evidence.mode)" = connector ] \
-       && [ ! -e "$NB_OLD_HOME/review-result-bindings/$NB_OLD_MARKER" ] \
+  check "an old connector $NB_OLD_VERDICT in $NB_OLD_DIR/${NB_OLD_ACCEPTED:+ ($NB_OLD_ACCEPTED)} at the current head is not collected: a new review is granted" \
+    "$([ "$NB_OLD_RC" -eq 0 ] && [ "$NB_OLD_BOUND" -eq 0 ] && [ "$(PRO_GATE_HOME="$NB_OLD_HOME" pg_review_input_binding_read "$NB_OLD_MARKER" | jq -r .evidence.mode)" = connector ] \
        && jq -e '.action=="run-granted-review" and .facts.completed_results==[]' "$TDIR/nb-old.json" >/dev/null 2>&1; echo $?)" \
     "rc=$NB_OLD_RC output=$(cat "$TDIR/nb-old.json") stderr=$(cat "$TDIR/nb-old.err")"
 done
@@ -10481,8 +10489,8 @@ check '#233 that run leaves the slot phase in less than one 10s watchdog poll' \
   "post_slot_secs=$WD233_POST row=$WD233_ROW"
 # The loop's other change: the stall check never judges a job that has already exited. Before, it ran
 # once more after the sleep, so an Oracle that had exited by itself was relabelled watchdog-killed
-# and lost its transcript proof. A zero stall limit makes any such extra check fire. This case
-# exercises the watchdog itself, so it keeps the 1s test poll.
+# and lost its transcript proof. A zero stall limit makes any such extra check fire. The poll stays
+# at the production 10s, so a slow machine cannot reach a legitimate check before the job exits.
 cat > "$TDIR/bin/oracle-quick-exit" <<'FAKE_QUICK_EXIT'
 #!/usr/bin/env bash
 [ "${1:-}" = session ] && exit 1
@@ -10494,7 +10502,7 @@ WD233X_HOME="$TDIR/home-wd233-exit"; mkdir -p "$WD233X_HOME"
 env PRO_GATE_HOME="$WD233X_HOME" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 \
   PRO_GATE_RAMP=0 PRO_GATE_RECONCILE_INTERVAL=3600 PRO_GATE_MAX_RETRIES=0 PRO_GATE_STALL_SECS=0 \
   PRO_GATE_REATTACH_TIMEOUT=1 PRO_GATE_SALVAGE_SECS=2 PRO_GATE_TIMEOUT_GRACE=1 \
-  PRO_GATE_TEST_MODE=ci-fixture PRO_GATE_TEST_WATCHDOG_SLEEP_SECS=1 \
+  PRO_GATE_TEST_MODE=ci-fixture PRO_GATE_TEST_WATCHDOG_SLEEP_SECS=10 \
   PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-quick-exit" NODE_OPTIONS= \
   bash "$ENGINE" --diff "$TDIR/small.diff" --repo "$TDIR" --out "$WD233X_HOME/o.md" --timeout 5s \
   >"$TDIR/stdout" 2>"$TDIR/stderr"
