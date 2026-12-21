@@ -40,6 +40,16 @@ if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null \
       ok "$name queued notes match the release interval"
     else problem "$name queued release check failed"; fi
   fi
+  if [ "$previous" = "$version" ]; then
+    # A PR run checks out a merge commit, so the squash title comes from the event.
+    title=''
+    if [ -f "${GITHUB_EVENT_PATH:-}" ]; then
+      title="$(jq -r '.pull_request.title // empty' "$GITHUB_EVENT_PATH")"
+    fi
+    if python3 -IB "$SCRIPT_DIR/../../tools/hov-guard/allocate_release.py" require-note "$name" --base "$base" --title "$title"; then
+      ok "$name change carries its release note, or needs none"
+    else problem "$name release note check failed"; fi
+  fi
   if [ "$previous" != "$version" ] && ! git rev-parse -q --verify "refs/tags/$name--v$version" >/dev/null; then
     notes="$dir/docs/release-notes/v$version.md"
     # What members have is the version the marketplace lists at the base; only the
