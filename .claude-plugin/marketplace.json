@@ -38,13 +38,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/pro-gate",
-        "sha": "dd600534556521ec3d11286cb872d157b8982f98"
+        "sha": "0990d44653afd2f5618c6e87d3b473da854980c8"
       },
       "description": "Run a final pull request review using your Gemini Ultra web chat pool, with guided runtime setup and no automatic merge.",
       "metadata": {
-        "version": "0.69.3",
-        "releaseId": 487595517,
-        "releaseTag": "pro-gate--v0.69.3"
+        "version": "0.69.6",
+        "releaseId": 488649837,
+        "releaseTag": "pro-gate--v0.69.6"
       },
       "card": {
         "rows": [
@@ -293,13 +293,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov",
-        "sha": "d6d9a1ef1242958619212aa36e1ab4c9334bd7ae"
+        "sha": "c46f212df000ce7a6ad91472bbd9650fe82dcd9c"
       },
       "description": "Fleet mailbox for coding agents. A per-host SQLite mailbox with FTS5 search, a stdlib-only CLI (send, inbox, thread, search, ls), hooks that deliver mail into Claude Code sessions as hook context text at the next prompt or tool call and wake a session idle at its prompt when direct mail arrives, an outbound ssh link that carries mail between hosts store-and-forward, and an MCP server plus a count-only notifier for agents without a Claude Code hook (Codex, oh-my-pi). Mail changes what a session reads, never what it may do.",
       "metadata": {
-        "version": "0.1.32",
-        "releaseId": 487355574,
-        "releaseTag": "hov--v0.1.32"
+        "version": "0.1.36",
+        "releaseId": 488697550,
+        "releaseTag": "hov--v0.1.36"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 macOS, Linux, WSL \u00b7 needs Python 3.9+ \u00b7 auto-updates",
@@ -317,13 +317,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "594f0e9dd71cc3d6e8df8f92e09c65f22890e5fa"
+        "sha": "77261ca0ae672632a96471ccc821ae0b8d4b9be3"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.3.19",
-        "releaseId": 486225021,
-        "releaseTag": "hov-stack--v0.3.19"
+        "version": "0.4.0",
+        "releaseId": 488693027,
+        "releaseTag": "hov-stack--v0.4.0"
       },
       "card": {
         "rows": [

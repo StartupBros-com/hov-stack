@@ -1,13 +1,7 @@
-# hov-stack v0.3.20
-
 ## Highlights
 
 - When two workers submit the same file, the second now reuses the first copy instead of replacing it while a scorer may be reading it.
 - A worker can start its next edit after the recorder has captured a file without leaving the wrong contents under the previous try's ID.
-
-## Upgrade
-
-Update the `hov-stack` plugin and restart Claude Code. Full harness installs can run `./setup --update`.
 
 ## Details
 

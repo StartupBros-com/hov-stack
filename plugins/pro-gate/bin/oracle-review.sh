@@ -1957,6 +1957,39 @@ RUN_START="$(date +%s)"
 # run's whole life as pre_slot_secs with post_slot_secs 0.
 LAUNCH_EPOCH=""
 SALVAGED=0
+ADAPTER_OUTPUT_SEEN=''  # Unknown until this process actually runs the adapter.
+DELIVERY_PROOF=''
+# Exit 10 includes ordinary prose. Only one explicit salvage signal on an
+# empty capture distinguishes provider failures from a possible partial review.
+read_delivery_proof() {
+  local proof
+  DELIVERY_PROOF=''
+  [ "$1" = 10 ] && [ -f "$2" ] && [ ! -s "$2" ] || return 0
+  proof=$(grep '^delivery-proof:' "$2.err") || return 0
+  case "$proof" in
+    'delivery-proof: stock-reply') DELIVERY_PROOF=stock-reply ;;
+    'delivery-proof: failure-notice')
+      if [ "${HARVEST:-0}" = 1 ]; then
+        # A new process cannot infer an empty adapter response from the empty
+        # browser turn. Require the original attempt's observation, not silence.
+        jq -ne --arg m "$RUN_MARKER" '
+          [inputs | select(.marker==$m and .kind=="fresh")] |
+          length==1 and (first | .outcome=="in-progress" and .exit==9 and
+            .body_bytes==0 and .adapter_output_seen==false)' \
+          "${PRO_GATE_LEDGER:-$PRO_GATE_HOME/ledger.jsonl}" >/dev/null || return 0
+      else
+        [ "$ADAPTER_OUTPUT_SEEN" = 0 ] || return 0
+      fi
+      DELIVERY_PROOF=failure-notice ;;
+  esac
+}
+terminal_detail() {
+  if [ "$DELIVERY_PROOF" = failure-notice ]; then
+    printf '%s' 'confirmed Gemini failure notice; no review delivered; round retained'
+  else
+    printf '%s' 'submitted review ended without a review (an error reply, or a finished answer with no VERDICT); round retained, safe to retry with changed/current evidence'
+  fi
+}
 EFF_CONC=0
 PG_RESULT_DURABLE=0
 PG_ACCEPTED_URL=""
@@ -2747,10 +2780,13 @@ pg_finish() {  # $1 exit code — settle organization, ramp, and ledger exactly 
       "$OUT_SHA" "$reason" \
       "$(printf '%s' "$fail_detail" | tr -d '"\\' | tr '\n' ' ')")"
   fi
-  # Exit 10 also covers prose containing real findings without a verdict. Record only the
-  # exact stock response classification from this salvage, never the response itself.
-  if [ "$reason" = infra-error ] && [ "${STOCK_REPLY:-false}" = true ]; then
-    line="$(jq -c '.stock_reply=true' <<<"$line")"
+  if [ "$kind" = fresh ] && [ "$outcome" = in-progress ] && [[ ${ADAPTER_OUTPUT_SEEN:-} == [01] ]] && pg_have jq; then
+    line="$(jq -c --argjson seen "$ADAPTER_OUTPUT_SEEN" '.adapter_output_seen=($seen==1)' <<<"$line")"
+  elif [ "$reason" = infra-error ] && [ "$rc" = 6 ] && [ "${PG_BODY_BYTES:-0}" = 0 ]; then
+    case "${DELIVERY_PROOF:-}" in
+      stock-reply) line="$(jq -c '.stock_reply=true' <<<"$line")" ;;
+      failure-notice) line="$(jq -c '.failure_notice=true' <<<"$line")" ;;
+    esac
   elif [[ "$review_verdict" =~ ^(SHIP|FIX-FIRST|NEEDS-DISCUSSION)$ && "$p0" =~ ^[0-9]+$ && "$p1" =~ ^[0-9]+$ ]]; then
     line="$(jq -c --arg v "$review_verdict" --argjson p0 "$p0" --argjson p1 "$p1" \
       '. + {verdict:$v,open_p0:$p0,open_p1:$p1}' <<<"$line")"
@@ -3034,8 +3070,7 @@ if [ -n "$HARVEST_MARKER" ]; then
   HARVEST_KIND="$(sed -n 's/^evidence-kind: //p' "$HARVEST_TMP.err" 2>/dev/null | tail -1)"
   [ -z "$HARVEST_KIND" ] || pg_salvage_class_write "$RUN_MARKER" "$HARVEST_KIND" 2>/dev/null || true
   HARVEST_PROOF="$(harvest_completion_proof "$HARVEST_TMP.err" 2>/dev/null || true)"
-  STOCK_REPLY=false
-  if [ "$HARVEST_RC" -eq 10 ] && grep -Fxq 'delivery-proof: stock-reply' "$HARVEST_TMP.err"; then STOCK_REPLY=true; fi
+  read_delivery_proof "$HARVEST_RC" "$HARVEST_TMP"
   rm -f "$HARVEST_TMP.err"
   if [ "$HARVEST_RC" -eq 0 ] && pg_is_review "$HARVEST_TMP"; then
     # v0.28 (#48/#55): provenance before acceptance, positive binding first. A capture whose
@@ -3162,7 +3197,7 @@ if [ -n "$HARVEST_MARKER" ]; then
          else
            echo "[oracle-review] harvest: the conversation ended without a review; the terminal proof is recorded and its cleanup is pending (the next --recover or review decision completes it)." >&2
          fi
-         pg_status failed "submitted review ended without a review (an error reply, or a finished answer with no VERDICT); round retained, safe to retry with changed/current evidence"
+         pg_status failed "$(terminal_detail)"
          pg_finish 6
        fi
        echo "ERROR: the conversation for ${RUN_MARKER} ended without a review, but the terminal proof could not be persisted (no run metadata for this marker?). Reservation kept." >&2
@@ -4614,6 +4649,12 @@ while :; do
   : > "$RUNLOG"; rm -f "$CAPTURE_OUT"   # clear prior-attempt diagnostics/capture before arming background work
   RUN_ORACLE_RC=0
   run_oracle || RUN_ORACLE_RC=$?
+  # A later empty attempt or DOM cannot rule out earlier partial findings.
+  if [ -s "$CAPTURE_OUT" ]; then
+    ADAPTER_OUTPUT_SEEN=1
+  elif [ -z "$ADAPTER_OUTPUT_SEEN" ]; then
+    ADAPTER_OUTPUT_SEEN=0
+  fi
   # Gemini usage-limit / rate-limit exit (5): cooldown is already recorded by gemini-cdp.mjs.
   # Never retry or reattach; if the limit hit pre-flight (unsubmitted), refund the round cleanly.
   if [ "$RUN_ORACLE_RC" -eq 5 ] && ! pg_is_review "$CAPTURE_OUT"; then
@@ -4837,8 +4878,7 @@ if { ! pg_is_review "$CAPTURE_OUT" || ! pg_check_review_shape "$CAPTURE_OUT"; } 
   SALVAGE_TMP="$WORK/salvage.capture"
   node "$SELF/cdp-salvage.mjs" "$RUN_MARKER" "$SALVAGE_SECS" "$PORT" > "$SALVAGE_TMP" 2>"$SALVAGE_TMP.err" || SALVAGE_RC=$?
   cat "$SALVAGE_TMP.err" >>"$RUNLOG"
-  STOCK_REPLY=false
-  if [ "$SALVAGE_RC" -eq 10 ] && grep -Fxq 'delivery-proof: stock-reply' "$SALVAGE_TMP.err"; then STOCK_REPLY=true; fi
+  read_delivery_proof "$SALVAGE_RC" "$SALVAGE_TMP"
   if [ "$SALVAGE_RC" -eq 6 ] && [ -s "$SALVAGE_TMP" ]; then
     pg_check_review_shape "$SALVAGE_TMP" || true
   fi
@@ -5065,8 +5105,7 @@ else
   RETRIES=$(( attempt > 0 ? attempt - 1 : 0 ))
   echo "ERROR: oracle produced no usable review after salvage + ${RETRIES} retr$([ "${RETRIES}" -eq 1 ] && echo y || echo ies) (session record: ${SLUG_BASE})." >&2
   FAIL_DETAIL="no usable review after salvage"
-  [ "${SALVAGE_TERMINAL_INFRA:-0}" != 1 ] \
-    || FAIL_DETAIL="submitted review ended without a review (an error reply, or a finished answer with no VERDICT); round retained, safe to retry with changed/current evidence"
+  [ "${SALVAGE_TERMINAL_INFRA:-0}" != 1 ] || FAIL_DETAIL="$(terminal_detail)"
   # v0.31 (#65): refund only through the same positive no-spend predicate used before a retry.
   # It requires a clean marker scan, no URL/live/throttle evidence, a stable browser, and complete,
   # digest-verified Oracle transcripts with no browser lifecycle. Missing capture and post-click DOM

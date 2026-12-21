@@ -154,6 +154,12 @@
           "testSuite": { "file": "auto-format.test.js" }
         },
         {
+          "subcommand": "outside-read-deliver",
+          "launcher": "node-hook",
+          "script": "PostToolUse/outside-read-deliver.js",
+          "testSuite": { "file": "outside-read-deliver.test.js" }
+        },
+        {
           "subcommand": "papercut-log",
           "launcher": "node-hook",
           "script": "PostToolUseFailure/papercut-log.js",

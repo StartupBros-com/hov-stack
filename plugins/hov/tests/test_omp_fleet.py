@@ -63,7 +63,16 @@ def _write_session_jsonl(records):
     sdir = Path(agent_dir) / "sessions" / "--tmp-omp-work--"
     sdir.mkdir(parents=True, exist_ok=True)
     path = sdir / f"2026-12-14T20-00-00-000Z_{sid}.jsonl"
-    with path.open("w", encoding="utf-8") as fh:
+    if session_mode in ("rewrite", "in-place"):
+        replacement = path.with_suffix(".tmp") if session_mode == "rewrite" else path
+        header, history = path.read_bytes().split(b"\n", 1)
+        title = json.dumps({"type": "title", "title": "repaired" * 64}).encode()
+        replacement.write_bytes(b"\n".join((header, title, history)))
+        replacement.replace(path)
+        return
+    if session_mode == "append":
+        records = records[1:]  # The existing transcript already has its session header.
+    with path.open("a" if session_mode == "append" else "w", encoding="utf-8") as fh:
         for rec in records:
             if isinstance(rec, str):
                 fh.write(rec + "\n")
@@ -76,7 +85,10 @@ if "--model" in argv:
     if idx + 1 < len(argv):
         req_model = argv[idx + 1]
 
-if session_mode == "auto" and mode == "ok" and req_model:
+if session_mode == "retry":
+    session_mode = "auto" if call_num == 1 else "append"
+    req_model = "test/first" if call_num == 1 else "test/second"
+if session_mode in ("auto", "append", "rewrite", "in-place") and req_model:
     prov, mod = (req_model.split("/", 1) if "/" in req_model else (None, req_model))
     msg = {"role": "assistant", "model": mod, "stopReason": "stop", "content": [{"type": "text", "text": "result: ok"}]}
     if prov:
@@ -473,14 +485,59 @@ process.stdout.write(JSON.stringify({ msg }));
             self.assertIsNone(data["fallback_used"])
             self.assertEqual(data["model_evidence_source"], "none")
 
+    def test_launch_omp_reused_session_reports_only_new_evidence(self):
+        def launch(model, mode):
+            return json.loads(self.hov(
+                "launch", "--harness", "omp", "--model", model, "--session-id", OMP_JOB_SID,
+                "--cwd", str(self.work), "--json", "do work",
+                env_extra={"FAKE_OMP_SESSION_MODE": mode},
+            ).stdout)
+
+        self.assertEqual(launch("test/previous", "auto")["model"], "test/previous")
+        with self.subTest(transcript="unchanged"):
+            data = launch("test/new", "none")
+            self.assertEqual(data["requested_model"], "test/new")
+            self.assertIsNone(data["model"])
+            self.assertIsNone(data["actual_provider"])
+            self.assertIsNone(data["actual_model"])
+            self.assertEqual(data["observed_models"], [])
+            self.assertIsNone(data["fallback_used"])
+            self.assertEqual(data["model_evidence_source"], "none")
+        for mode in ("rewrite", "in-place"):
+            with self.subTest(transcript=mode):
+                data = launch("test/new", mode)
+                self.assertIsNone(data["model"])
+                self.assertIsNone(data["fallback_used"])
+        with self.subTest(transcript="appended"):
+            data = launch("test/new", "append")
+            self.assertEqual(data["model"], "test/new")
+            self.assertEqual(data["observed_models"], ["test/new"])
+            self.assertIs(data["fallback_used"], False)
+
+    def test_launch_omp_skips_unreadable_sibling_project(self):
+        sibling = self.omp_agent_dir / "sessions" / "other-project"
+        sibling.mkdir(parents=True, mode=0o000)
+        try:
+            if os.access(sibling, os.R_OK):
+                self.skipTest("process can read mode-000 directories")
+            data = json.loads(self.hov(
+                "launch", "--harness", "omp", "--model", "test/current", "--session-id", OMP_JOB_SID,
+                "--cwd", str(self.work), "--json", "do work",
+            ).stdout)
+            self.assertEqual(data["model"], "test/current")
+        finally:
+            sibling.chmod(0o700)
+
     def test_u12_launch_omp_restarts_once_on_block_verdict_and_reports_second_outcome(self):
         res = self.hov(
             "launch", "--harness", "omp", "--cwd", str(self.work), "--session-id", OMP_JOB_SID,
             "--json", "ship it",
-            env_extra={"FAKE_OMP_MODE": "block-then-ok"},
+            env_extra={"FAKE_OMP_MODE": "block-then-ok", "FAKE_OMP_SESSION_MODE": "retry"},
         )
         data = json.loads(res.stdout)
         self.assertEqual(data["outcome"], "result: clean after lint fix")
+        self.assertEqual(data["observed_models"], ["test/first", "test/second"])
+        self.assertEqual(data["model"], "test/second")
         self.assertTrue(data["restarted"])
         calls = [json.loads(line) for line in self.omp_log.read_text().splitlines()]
         self.assertEqual(len(calls), 2)

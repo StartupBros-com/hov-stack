@@ -132,6 +132,13 @@ class ProLaneReportTests(unittest.TestCase):
         self.assertIn('known delivery losses: 2', output)
         self.assertIn('delivery time p50 200s', output)
 
+    def test_confirmed_notice_counts_as_loss_not_a_review(self):
+        self.append(row(round_key='demo-1', outcome='failed', exit=6, reason='infra-error', failure_notice=True, body_bytes=0),
+                    row(round_key='demo-2', outcome='failed', exit=6, reason='infra-error', body_bytes=0))
+        output = self.run_script()
+        self.assertIn('first fresh delivery: 0/2', output)
+        self.assertIn('known delivery losses: 1', output)
+
     def test_product_choice_can_also_have_blockers(self):
         self.append(row(round_key='acme-a-1', open_p0=0, open_p1=1, verdict='NEEDS-DISCUSSION'))
         self.assertIn('open P0/P1: 1; product choices: 1; no blockers: 0; unknown: 2', self.run_script())

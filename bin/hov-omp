@@ -27,6 +27,8 @@
 #                         built-in anthropic provider reads it. The router lane is models.yml's.
 #   PATH                  the newest bun the host has goes first (omp/lib/bun.sh): omp refuses a
 #                         bun older than its engines.bun, and a stale ~/.bun/bin can come first.
+#                         With HOV_GUARD_RM=on (the overlay's env file can set it), hov-guard's
+#                         rm stand-in folder goes ahead of that, for omp and everything it starts.
 #
 # A subcommand (omp models, omp config, omp skill ...) gets the environment only, no flags.
 # The overlay is $HOV_STACK_OVERLAY, else $XDG_CONFIG_HOME/hov-stack, else ~/.config/hov-stack.
@@ -76,6 +78,39 @@ fi
 # shellcheck source=../omp/lib/bun.sh
 . "$STACK/omp/lib/bun.sh"
 omp_bun_first
+
+# hov-guard's rm stand-in (tools/hov-guard/README.md, "The rm stand-in"), as claude-env.sh puts it
+# on PATH for Claude Code's tool shells. Off unless HOV_GUARD_RM=on, which the overlay's env file
+# above can set. On, rm in omp's shell tool and in every script it starts refuses a recursive
+# removal of the home folder, a Git checkout, a linked worktree or a folder that holds them. It
+# goes in after the bun step: behind another folder's rm the stand-in does nothing.
+if [ "${HOV_GUARD_RM-}" = on ]; then
+  guard_rm=${HOV_GUARD_RM_DIR:-$HOME/.local/lib/hov-guard/bin}
+  guard_rm=${guard_rm%/}
+  case $guard_rm in
+    *:*) ;;
+    /*)
+      if [ -x "$guard_rm/rm" ]; then
+        case $PATH in
+          "$guard_rm" | "$guard_rm":*) ;;
+          *)
+            guard_rest=:$PATH:
+            # Until none is left: one pass leaves every second of several copies in a row.
+            while [[ $guard_rest == *":$guard_rm:"* ]]; do
+              guard_rest=${guard_rest//":$guard_rm:"/:}
+            done
+            guard_rest=${guard_rest#:}
+            guard_rest=${guard_rest%:}
+            export PATH="$guard_rm${guard_rest:+:$guard_rest}"
+            hash -r
+            unset guard_rest
+            ;;
+        esac
+      fi
+      ;;
+  esac
+  unset guard_rm
+fi
 
 # --- overlays -------------------------------------------------------------------------------
 config_files=$STACK/omp/hov-omp.yml

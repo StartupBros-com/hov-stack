@@ -44,6 +44,7 @@ jobs:
           release/scripts/repin-migrate.sh
           release/scripts/repin-reconcile.sh
           release/scripts/repin-land.sh
+          release/scripts/allocate-versions.sh
           release/scripts/repin-publish.sh
           release/scripts/announce-pin-roll.sh
           release/tests/tool-drop-announce.test.sh

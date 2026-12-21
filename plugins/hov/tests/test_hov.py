@@ -608,7 +608,8 @@ class HovCase(HovFixture):
         spec = importlib.util.spec_from_loader(name, SourceFileLoader(name, str(HOV)))
         mod = importlib.util.module_from_spec(spec)
         saved = dict(os.environ)
-        for key in ("HOV_AS", "HOV_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+        for key in ("HOV_AS", "HOV_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "HOV_AGY_ADAPTER", "HOV_AGY_ADAPTER_STATE_DIR",
+                    "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID"):
             os.environ.pop(key, None)
         os.environ.update(self.env)
         try:
@@ -781,6 +782,60 @@ class HovCase(HovFixture):
         self.assertEqual((first["name"], first["how"]), ("alpha", "session"))
         again = json.loads(self.hov("whoami", "--json", env_extra={"CLAUDE_CODE_SESSION_ID": SID_A, "HOV_AGENTS_CMD": ""}).stdout)
         self.assertEqual((again["name"], again["how"]), ("alpha", "session"))
+
+    def test_whoami_inside_the_agy_adapter_names_the_session_its_conversation_serves(self):
+        # hov-router#1325: a session routed to Antigravity runs its commands in one Antigravity process per project
+        # folder, shared by every session there, so no Claude Code session id reaches them. The adapter's
+        # sessions.json names the session each Antigravity conversation serves, and each command carries its
+        # conversation ids.
+        adapter = Path(self.tmp.name) / "agy-state"
+        adapter.mkdir()
+        conv_a, conv_b, sub = "c0c0c0c0-0000-4000-8000-00000000000a", "c0c0c0c0-0000-4000-8000-00000000000b", "5ab5ab5a-0000-4000-8000-000000000001"
+        (adapter / "sessions.json").write_text(json.dumps({
+            SID_A: {"workspace": "/tmp/w", "acpId": conv_a, "lastUserIndex": 3},
+            SID_B: {"workspace": "/tmp/w", "acpId": conv_b},
+            "cccccccc-1111-2222-3333-444444444444": {"workspace": "/tmp/w", "acpId": None},
+        }))
+
+        def whoami(**env):
+            return json.loads(self.hov("whoami", "--json", env_extra={"HOV_AGY_ADAPTER_STATE_DIR": str(adapter), **env}).stdout)
+
+        def adapter_turn(conversation, root=None):
+            return whoami(HOV_AGY_ADAPTER="1", ANTIGRAVITY_CONVERSATION_ID=conversation,
+                          ANTIGRAVITY_ROOT_CONVERSATION_ID=root or conversation)
+
+        # two sessions sharing the process each get their own name, never the other's
+        me = adapter_turn(conv_a)
+        self.assertEqual((me["name"], me["session_id"], me["how"]), ("alpha", SID_A, "session"))
+        me = adapter_turn(conv_b)
+        self.assertEqual((me["name"], me["session_id"], me["how"]), ("beta", SID_B, "session"))
+        # an Antigravity subagent's command carries its own conversation id and its root's
+        self.assertEqual(adapter_turn(sub, root=conv_b)["session_id"], SID_B)
+        # Claude Code's own id still wins when it is there
+        self.assertEqual(whoami(CLAUDE_CODE_SESSION_ID=SID_B, HOV_AGY_ADAPTER="1",
+                                ANTIGRAVITY_CONVERSATION_ID=conv_a)["session_id"], SID_B)
+        fallback = ("shell", None, "fallback")
+        cases = {
+            "conversation not bound": dict(HOV_AGY_ADAPTER="1", ANTIGRAVITY_CONVERSATION_ID=sub),
+            "not started by the adapter": dict(ANTIGRAVITY_CONVERSATION_ID=conv_a),
+            "no conversation id": dict(HOV_AGY_ADAPTER="1"),
+        }
+        for label, env in cases.items():
+            with self.subTest(label):
+                me = whoami(**env)
+                self.assertEqual((me["name"], me["session_id"], me["how"]), fallback)
+        # two sessions bound to one conversation is no answer rather than a guess, and so is a binding under a key
+        # that is no session id (the adapter keys a request that lacked the session header by ""), and a torn file
+        (adapter / "sessions.json").write_text(json.dumps({
+            SID_A: {"workspace": "/tmp/w", "acpId": conv_a}, SID_B: {"workspace": "/tmp/w", "acpId": conv_a}}))
+        me = adapter_turn(conv_a)
+        self.assertEqual((me["name"], me["session_id"], me["how"]), fallback)
+        (adapter / "sessions.json").write_text(json.dumps({"": {"workspace": "/tmp/w", "acpId": conv_a}}))
+        me = adapter_turn(conv_a)
+        self.assertEqual((me["name"], me["session_id"], me["how"]), fallback)
+        (adapter / "sessions.json").write_text('{"' + SID_A + '": {"acpId": "')
+        me = adapter_turn(conv_a)
+        self.assertEqual((me["name"], me["session_id"], me["how"]), fallback)
 
     def test_agents_lookup_releases_the_write_lock(self):
         # The listing is another process and may take seconds. A peer BEGIN IMMEDIATE from inside it must

@@ -234,6 +234,10 @@ def compare_card(repo: Path, tip: str, ref: str, here: str, card, change: str | 
                  "pending": None, "candidate": None, "unprepared": files, "commits": []}
     if change:
         row["includes_change"] = ancestor(repo, change, sha)
+    folder = path + '/docs/release-notes/pending/'
+    queued = read(repo, 'ls-tree', '-r', '--name-only', '-z', tip, '--', folder).split('\0')[:-1]
+    if queued:
+        row.update(state='ahead', queued=queued, missing_notes=[])
     if not files:
         return row
     row["commits"] = commits(repo, sha, tip, *(path + "/" + f for f in files), first_parent=False)
@@ -246,7 +250,17 @@ def compare_card(repo: Path, tip: str, ref: str, here: str, card, change: str | 
         tail = row["commits"] if not row["pending"] else commits(
             repo, row["pending"], tip, *(path + "/" + f for f in row["unprepared"]), first_parent=False)
         relevant = candidate_changes(repo, row['pending'] or sha, tip, path, row['unprepared'], tail)
-        if relevant and min(c["time"] for c in relevant) <= cutoff:
+        if queued:
+            # An older fix must not silently ride somebody else's notes. A later
+            # editorial backfill uses the missing commit's full ID as its slug.
+            for item in relevant:
+                commit = item['sha']
+                added = read(repo, 'diff', '--no-renames', '--diff-filter=A', '--name-only', '-z',
+                             commit + '^1', commit, '--', folder).split('\0')
+                if not set(queued).intersection(added) and not any(
+                        f'{folder}{commit}.{kind}.md' in queued for kind in ('patch', 'minor')):
+                    row['missing_notes'].append(commit)
+        elif relevant and min(c["time"] for c in relevant) <= cutoff:
             major, minor, patch = current.split(".")
             row["candidate"] = {"version": f"{major}.{minor}.{int(patch)+1}",
                                 "changes": [c["sha"] for c in relevant]}
@@ -300,6 +314,9 @@ def show_delivery(data: dict, out) -> None:
         status = []
         if row["pending"]:
             status.append(f"VERSION bump {row['pending'][:8]} pending pin")
+        if row.get('queued'):
+            count = len(row['queued'])
+            status.append(f"{count} queued note{'s' if count != 1 else ''} for automatic release")
         if row["unprepared"]:
             status.append(f"{len(row['unprepared'])} file(s) outside a bump")
         if change:
@@ -316,6 +333,8 @@ def show_delivery(data: dict, out) -> None:
                 print(f"    {item['sha'][:7]} {item['subject']}", file=out)
             if len(log) > COMMITS_SHOWN:
                 print(f"    and {len(log) - COMMITS_SHOWN} more", file=out)
+        for commit in row.get('missing_notes', []):
+            print(f"  Missing release note: plugins/{label}/docs/release-notes/pending/{commit}.patch.md", file=out)
         if row["candidate"] and re.fullmatch(r"[a-z0-9][a-z0-9-]*", label):
             if change:
                 base = row['pending'] or row['pin']

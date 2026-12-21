@@ -50,6 +50,7 @@
 #                     existing live settings.json. Backs up before changing it.
 #   sync.sh reconcile-runtime-env
 #                     Merge portable runtime policy: the durable memory/env-file keys,
+#                     the deprecated advisor opt-out (CLAUDE_CODE_DISABLE_ADVISOR_TOOL, #1588),
 #                     the background-shell pressure-reap opt-out
 #                     (CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP, dotfiles#1442),
 #                     canonical WACLI_STORE_DIR, the pro-gate round guard
@@ -1196,6 +1197,7 @@ reconcile_runtime_env() (
     | {
         env: {
           CLAUDE_CODE_TOOL_MEMORY_LIMIT: $env.CLAUDE_CODE_TOOL_MEMORY_LIMIT,
+          CLAUDE_CODE_DISABLE_ADVISOR_TOOL: $env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL,
           CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP: $env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP,
           CLAUDE_ENV_FILE: $env.CLAUDE_ENV_FILE,
           WACLI_STORE_DIR: $env.WACLI_STORE_DIR,

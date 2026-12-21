@@ -1,7 +1,7 @@
 ---
 title: "Compiling PreToolUse hooks into a single ScriptC native binary without sacrificing Node parity or authority boundaries"
 date: "2026-12-10"
-last_updated: "2026-12-12"
+last_updated: "2026-12-19"
 category: integration-issues
 module: native-hooks
 problem_type: integration_issue
@@ -136,6 +136,7 @@ The linker failure in row 4 occurs at build time. A clean build does not rule ou
 | 8 | Char-by-char `str += ch` on large (>150 KiB) strings | The original pilot saw quadratic growth in `shellTokens()` and missed the 300 ms `permission-rule-overlap.js` deadline on a 210 KiB word with real rules loaded. The input size is an observation, not a fixed cutoff. | Linear slice + array-join accumulation in `hooks/lib/shell-words.js` and `hooks/lib/permission-rule-overlap.js` (also fixes `O(N^2)` `command.slice(wordStart)` assignment test) | N/A (algorithmic fix; benefits Node too) |
 | 9 | A value that is an array on one branch and a `Set` on the other, then iterated (`for (const n of cond ? [...a, ...b] : aSet)`) | Builds clean with a deferred site, then throws at runtime: `values of type 'string[] \| Set<string>' cannot be compiled yet [SC2001]`. In `agy-guard.js` the catch-all turned the throw into the fallback answer on every write call while Node's suite stayed green | Build both branches as arrays up front (`SETTINGS_NAMES`, `AGENTS_FOLDER_NAMES` in `hooks/agy/agy-guard.js`) | Not filed |
 | 10 | A ternary between a filled and an empty `Map` (`cond ? new Map([['a', 'b']]) : new Map()`) | Throws at runtime: `'Map<string, string>' values where 'Map<unknown, unknown>' is expected is not supported yet [SC1090]` | Create the `Map` in one place and return it empty on the early path (`namedPlaces()` in `hooks/agy/agy-guard.js`) | Not filed |
+| 11 | An object pushed into an array when one of its properties is a string on one path and `null` on another (`hits.push({ command, cwd })` after `cwd = null`) | A minimal case builds clean (100% static, no deferred site), then throws at runtime: `expected string at $, got null`. Assigning `null` to the variable and reading it back is fine; the push throws. In `git-guard.js` the outer `catch` turned the throw into a pass-through, so the compiled guard passed `cd "$DIR" && git reset --hard` while Node refused it | Keep the property a string: `''` stands for the unknown folder (`gitCommands()` in `hooks/PreToolUse/git-guard.js`). A test with a `cd` into a variable runs against the compiled binary (`hooks/tests/git-guard.test.js`) | Not filed |
 
 ### A hook can exit 0 and print only part of its answer
 

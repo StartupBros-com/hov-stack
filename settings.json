@@ -19,6 +19,7 @@
     "FORCE_AUTOUPDATE_PLUGINS": "1",
     "PRO_GATE_ROUND_GUARD": "1",
     "CLAUDE_CODE_TOOL_MEMORY_LIMIT": "4G",
+    "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1",
     "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP": "1",
     "CLAUDE_ENV_FILE": "$HOME/.claude/claude-env.sh",
     "WACLI_STORE_DIR": "$HOME/.local/state/wacli",
@@ -72,6 +73,7 @@
       "Bash(hov-search explain:*)",
       "Bash(hov-search --version)",
       "Bash(hov-search --help)",
+      "Bash(hov-advise:*)",
       "Bash(hov-skills probe:*)",
       "Bash(hov-skills check:*)",
       "Bash(hov-skills doctor:*)",
@@ -438,6 +440,24 @@
       "Bash(posthog-api *--confirm*)",
       "Bash(posthog-cli api *--confirm*)",
       "Bash(hov-search *--no-redact*)",
+      "Bash(hov-advise *--force*)",
+      "Bash(*hov-advise *--force*)",
+      "Bash(hov-advise *--allow-same-family*)",
+      "Bash(*hov-advise *--allow-same-family*)",
+      "Bash(hov-advise *--allow-outside-cwd*)",
+      "Bash(*hov-advise *--allow-outside-cwd*)",
+      "Bash(hov-advise *--cap*)",
+      "Bash(*hov-advise *--cap*)",
+      "Bash(hov-advise *--caller-family*)",
+      "Bash(*hov-advise *--caller-family*)",
+      "Bash(hov-advise *--lane*deep-think*)",
+      "Bash(*hov-advise *--lane*deep-think*)",
+      "Bash(hov-advise *--model*)",
+      "Bash(*hov-advise *--model*)",
+      "Bash(hov-advise *--session*)",
+      "Bash(*hov-advise *--session*)",
+      "Bash(hov-advise *--transcript*)",
+      "Bash(*hov-advise *--transcript*)",
       "Bash(vercel rm *)",
       "Bash(vercel remove *)",
       "Bash(vercel * rm *)",
@@ -518,6 +538,16 @@
             "type": "command",
             "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/run-with-flags.js\" \"post:edit:format\" \"PostToolUse/auto-format.js\" \"standard,strict\"",
             "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/PostToolUse/outside-read-deliver.js\"",
+            "timeout": 5
           }
         ]
       }
@@ -757,7 +787,6 @@
   "autoCompactEnabled": true,
   "switchModelsOnFlag": false,
   "autoCompactWindow": 300000,
-  "advisorModel": "fable",
   "isolatePeerMachines": true,
   "crossSessionInbound": "accept",
   "agentPushNotifEnabled": true,

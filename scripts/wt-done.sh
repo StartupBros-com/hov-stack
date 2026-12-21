@@ -810,6 +810,36 @@ hov_search_activation() {
   return 0
 }
 
+# hov-guard's rm stand-in (issue #1594): when this checkout is the live hov-stack
+# checkout and the stand-in is already installed, rebuild it after freshening, so a
+# merged change to the removal check is the one that runs. Installing it the first
+# time and switching it on stay with the operator (tools/hov-guard/README.md).
+hov_guard_rm_activation() {
+  local repo=$1 cfg dir out rc summary budget
+  [ "${WT_DONE_SKIP_HOV_GUARD_RM:-0}" = 1 ] && return 0
+  cfg=${CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
+  [ -f "$repo/scripts/install-hov-guard-rm.sh" ] || return 0
+  [ "$(readlink -f "$cfg/hooks" 2>/dev/null)" = "$(readlink -f "$repo/hooks" 2>/dev/null)" ] || return 0
+  dir=${HOV_GUARD_RM_DIR:-$HOME/.local/lib/hov-guard/bin}
+  [ -x "$dir/rm" ] || return 0
+  budget=${WT_DONE_HOV_GUARD_RM_TIMEOUT:-300}
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "      would: timeout --kill-after=5 $budget bash '$repo/scripts/install-hov-guard-rm.sh' --if-stale --best-effort --dir '$dir'"
+    return 0
+  fi
+  out=$(timeout --kill-after=5 "$budget" \
+    bash "$repo/scripts/install-hov-guard-rm.sh" --if-stale --best-effort --dir "$dir" 2>&1 < /dev/null); rc=$?
+  summary=${out//$'\n'/; }
+  if [ "$rc" != 0 ]; then
+    echo "      !! activation: hov-guard rm rebuild failed (rc=$rc; 124 means timeout): ${summary:-see install-hov-guard-rm.sh}"
+  elif [[ $out == *'hov-guard rm: skipped ('* ]]; then
+    echo "      !! activation: $summary"
+  else
+    echo "      activation: hov-guard rm (${summary:-ok})"
+  fi
+  return 0
+}
+
 # Compiled Rust hov-skills binary (issue #1394): refresh idempotently when
 # ~/.local/bin/hov-skills is installed so merged tools/hov-skills edits take
 # effect before skills_activation or the nightly jsm unit runs.
@@ -849,6 +879,7 @@ deploy_activation() {
   skills_activation "$1"
   native_activation "$1"
   hov_search_activation "$1"
+  hov_guard_rm_activation "$1"
 }
 
 activate_checkout() {

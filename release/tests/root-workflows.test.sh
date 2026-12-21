@@ -294,6 +294,16 @@ land_tokens() { # workflow-json job
     and all(.jobs[$job].steps[] | select(.run == "./release/scripts/repin-land.sh");
       .env.GH_TOKEN == $bot and .env.CHECKS_TOKEN == $own)' "$1" >/dev/null
 }
+jq -e '
+  .jobs.versions as $v | $v.environment == "release" and $v.permissions.contents == "read"
+  and $v.permissions.checks == "read" and ($v | has("needs") | not)
+  and $v.steps[0].with.ref == "main" and $v.steps[0].with["fetch-depth"] == 0
+  and $v.steps[0].with["persist-credentials"] == false
+  and $v.steps[-1].env.GH_TOKEN == "${{ steps.bot.outputs.token }}"
+  and $v.steps[-1].env.CHECKS_TOKEN == "${{ github.token }}"
+  and $v.steps[-1].run == "bash release/scripts/allocate-versions.sh"
+' "$TMP/repin-reconcile.yml.json" >/dev/null || die 'isolated release allocation from main'
+pass 'the version writer reads main, independently of repins, with no persisted checkout token'
 land_tokens "$TMP/repin-reconcile.yml.json" reconcile || die 'repin land step tokens'
 land_tokens "$TMP/release-pins-refresh.yml.json" land || die 'pins land step tokens'
 jq 'del(.jobs.reconcile.permissions.checks)' "$TMP/repin-reconcile.yml.json" >"$TMP/tokens-mutant.json"

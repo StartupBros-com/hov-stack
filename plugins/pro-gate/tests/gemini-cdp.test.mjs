@@ -142,6 +142,8 @@ async function startMockGeminiCdp(scenario = {}) {
           forceAriaAfterSelect: scenario.forceAriaAfterSelect ?? null,
           usageText: scenario.usageText ?? 'Usage limits\nULTRA\nCurrent usage\n1% used\nResets at 2:22 AM\nWeekly limit\nResets Dec 15 at 4:22 AM\n0% used\nUsage settings\nExtra usage\nOff',
           bannerText: scenario.bannerText ?? '',
+          failureNotice: scenario.failureNotice ?? '',
+          noticeFooter: scenario.noticeFooter ?? true,
           responseText: scenario.responseText ?? '[P0] None\n\nVERDICT: SHIP — clean diff',
           conversationId: scenario.conversationId ?? 'eaf61820f84cb158',
           signedOut: scenario.signedOut ?? false,
@@ -326,6 +328,8 @@ async function startMockGeminiCdp(scenario = {}) {
           s.pollTicks += 1;
           const streamDone = s.submitted && s.pollTicks >= s.doneAfterTicks;
           const painted = streamDone && !s.hidden;
+          // #326: a failed turn keeps an empty reply body and shows Gemini's failure notice.
+          const notice = streamDone && s.failureNotice ? s.failureNotice : '';
           return reply({
             result: {
               value: {
@@ -334,10 +338,11 @@ async function startMockGeminiCdp(scenario = {}) {
                 pending: s.submitted && !streamDone,
                 stopBtn: s.submitted && !streamDone,
                 responseCount: s.submitted ? 1 : 0,
-                footerComplete: painted,
+                footerComplete: notice ? s.noticeFooter : painted,
                 busy: false,
-                copyBtn: painted,
-                contentLen: painted ? s.responseText.length : 0,
+                copyBtn: notice ? false : painted,
+                contentLen: notice ? 0 : (painted ? s.responseText.length : 0),
+                failureNotice: notice,
                 editorLen: 0,
                 bannerText: s.bannerText,
                 modeAria: s.modeLabel,
@@ -517,6 +522,7 @@ test('unit: readReviewText extracts Gemini user-query + model-response turns and
     footerComplete: true,
     generating: false,
     href: 'https://gemini.google.com/u/1/app/eaf61820f84cb158',
+    failureNotice: false,
   });
 
   // Live regression: Gemini injects <response-element class="no-md"><source-footnote> and
@@ -1137,6 +1143,50 @@ test('e2e mock-CDP: gemini-cdp nudges Page.bringToFront when hidden background t
     await cdp.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// #326: Gemini ends a failed turn with an empty reply and its own failure notice under a completed
+// footer. The driver stops after two polls showing it instead of waiting out its timeout; the
+// wrapper's pre-retry probe then proves the finished turn. Without the completed footer it waits.
+async function runFailureNoticeDriver(scenario, timeout) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-gemini-notice-'));
+  const marker = 'pg-run-StartupBros-com-hov-stack-326-1797390000-12';
+  const outPath = path.join(tmp, 'review.md');
+  const cdp = await startMockGeminiCdp({ doneAfterTicks: 2, ...scenario });
+  const started = Date.now();
+  try {
+    const res = await runProcess('node', [
+      GEMINI_BIN,
+      '--remote-chrome', `127.0.0.1:${cdp.port}`,
+      '-m', 'gemini-4-carbon',
+      '--thinking', 'high',
+      '--no-check-usage',
+      '--slug', 'failure-notice-slug',
+      '-p', `Review this PR.\n(run marker: ${marker})`,
+      '--write-output', outPath,
+      '--timeout', timeout,
+    ], { PRO_GATE_HOME: path.join(tmp, 'pg-home'), ORACLE_HOME_DIR: path.join(tmp, 'oracle-home') });
+    return { ...res, secs: (Date.now() - started) / 1000, wroteOutput: fs.existsSync(outPath) };
+  } finally {
+    await cdp.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+test('e2e mock-CDP: #326 gemini-cdp stops waiting once Gemini shows its failure notice under a completed footer', async () => {
+  const res = await runFailureNoticeDriver({ failureNotice: "Can't reach Gemini." }, '60s');
+  assert.equal(res.code, 1, `stderr=${res.stderr}`);
+  assert.match(res.stderr, /Gemini failure notice shown after generation stopped: Can't reach Gemini\./);
+  assert.doesNotMatch(res.stderr, /Timed out after/);
+  assert.ok(res.secs < 45, `took ${res.secs}s`);
+  assert.equal(res.wroteOutput, false);
+});
+
+test('e2e mock-CDP: #326 a failure notice without the completed footer does not end the wait', async () => {
+  const res = await runFailureNoticeDriver({ failureNotice: "Can't reach Gemini.", noticeFooter: false }, '10s');
+  assert.equal(res.code, 1, `stderr=${res.stderr}`);
+  assert.match(res.stderr, /Timed out after 10s waiting for Gemini response\./);
+  assert.doesNotMatch(res.stderr, /failure notice shown/);
 });
 
 // #1489: a composer that never becomes ready. The page the driver saw goes to the log and the

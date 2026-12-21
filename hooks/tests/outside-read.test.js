@@ -325,7 +325,9 @@ test('run: writes a labelled note, logs the read, and frees the lock', async () 
     const stdin = fs.readFileSync(path.join(stub.dir, 'stdin.txt'), 'utf8');
     // This host file names no line patterns, so the record is whole; the typed password is dropped by default.
     const whole = EXPECTED.replace('Reading the export code.\n', 'Reading the export code.\nthe codename line goes\n');
-    assert.strictEqual(stdin, outsideRead.ASK + whole);
+    const anchors = outsideRead.buildAnchorsSection(job.transcript, job.cwd, env, outsideRead.loadConfig(env));
+    assert.strictEqual(stdin, outsideRead.ASK + whole + anchors);
+    assert.ok(anchors.includes('/repo/src/export.js'), 'Part 2b anchors include active files');
     assert.doesNotMatch(stdin, /hunter2/, 'a typed password never reaches the reader');
 
     const childEnv = fs.readFileSync(path.join(stub.dir, 'env.txt'), 'utf8');
@@ -850,5 +852,235 @@ test('run: passes --model when configured and omits it when invalid or absent', 
   } finally {
     rmTmp(tmp1);
     rmTmp(tmp2);
+  }
+});
+
+test('buildAnchorsSection: includes git dirty files and check outcomes, respecting dropAgentLines', () => {
+  const tmp = mkTmp();
+  try {
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    spawnSync('git', ['init', '-b', 'feat-check'], { cwd: repo });
+    spawnSync('git', ['config', 'user.email', 't@example.com'], { cwd: repo });
+    spawnSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'app.js'), 'console.log(1);\n');
+    spawnSync('git', ['add', 'app.js'], { cwd: repo });
+    spawnSync('git', ['commit', '-m', 'init'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'app.js'), 'console.log(2);\n');
+    fs.writeFileSync(path.join(repo, 'codename-secret.txt'), 'hidden\n');
+
+    const transcript = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Fix #42 and run pytest.', { origin: { kind: 'human' }, promptSource: 'typed' }),
+      agent('2026-01-05T10:01:00.000Z', [
+        { type: 'tool_use', id: 'c1', name: 'Bash', input: { command: 'pytest tests/test_ok.py' } },
+        { type: 'tool_use', id: 'c2', name: 'Bash', input: { command: 'pytest tests/test_fail.py' } },
+        { type: 'tool_use', id: 'c3', name: 'Bash', input: { command: 'pytest tests/codename_only.py' } },
+      ]),
+      {
+        type: 'user',
+        timestamp: '2026-01-05T10:02:00.000Z',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'c1', is_error: false, content: 'ok' },
+            { type: 'tool_result', tool_use_id: 'c2', is_error: true, content: 'failed' },
+            { type: 'tool_result', tool_use_id: 'c3', is_error: false, content: 'ok' },
+          ],
+        },
+      },
+    ]);
+
+    const section = outsideRead.buildAnchorsSection(transcript, repo, process.env, {
+      dropAgentLines: [/codename/i],
+    });
+    assert.ok(section.includes('# Part 2b. Mechanical workspace and check anchors'));
+    assert.ok(section.includes('branch=feat-check'));
+    assert.ok(section.includes('M app.js'));
+    assert.ok(section.includes('[tool-ok] pytest tests/test_ok.py'));
+    assert.ok(section.includes('[tool-error] pytest tests/test_fail.py'));
+    assert.ok(section.includes('#42'));
+    assert.ok(!section.includes('codename'), 'dropAgentLines filters dirty files and check commands');
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('run: sends Part 2b anchors to reader and writes pending.json only on written notes', async () => {
+  const tmp1 = mkTmp();
+  const tmp2 = mkTmp();
+  try {
+    const stubOk = stubReader(tmp1, 'I asked for export.\n\nYou ran tests.\n\nOn course.\n\nState: on course');
+    const envOk = { ...host(tmp1, { enabled: true }), CLAUDE_BIN: stubOk.bin };
+    const transcriptOk = writeTranscript(tmp1, [
+      human('2026-01-05T10:00:00.000Z', 'Run pytest on #99.'),
+      agent('2026-01-05T10:01:00.000Z', [
+        say('Running tests.'),
+        { type: 'tool_use', id: 'u1', name: 'Bash', input: { command: 'pytest tests/a.py' } },
+      ]),
+      {
+        type: 'user',
+        timestamp: '2026-01-05T10:02:00.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'u1', is_error: true, content: 'fail' }] },
+      },
+    ]);
+    const planned = outsideRead.plan(payload(transcriptOk, { cwd: tmp1 }), envOk);
+    await outsideRead.run(planned.job, envOk);
+
+    const promptSent = fs.readFileSync(path.join(stubOk.dir, 'stdin.txt'), 'utf8');
+    assert.ok(promptSent.includes('# Part 2b. Mechanical workspace and check anchors'));
+    assert.ok(promptSent.includes('[tool-error] pytest tests/a.py'));
+    const pendingPath = path.join(path.dirname(planned.job.note), outsideRead.PENDING_FILE);
+    assert.strictEqual(fs.existsSync(pendingPath), true, 'pending.json written for real note');
+    const pending = JSON.parse(fs.readFileSync(pendingPath, 'utf8'));
+    assert.strictEqual(pending.note, planned.job.note);
+    assert.strictEqual(pending.state, 'on course');
+
+    // Real non-zero reader exit (even with non-empty result text) must NOT write pending.json
+    const stubFail = stubReader(tmp2, 'I asked for export.\n\nShould not be saved.\n\nState: on course');
+    fs.writeFileSync(path.join(stubFail.dir, 'exit'), '1');
+    const envFail = { ...host(tmp2, { enabled: true }), CLAUDE_BIN: stubFail.bin };
+    const plannedFail = outsideRead.plan(payload(writeTranscript(tmp2, RECORDS), { cwd: tmp2 }), envFail);
+    await outsideRead.run(plannedFail.job, envFail);
+    const pendingFail = path.join(path.dirname(plannedFail.job.note), outsideRead.PENDING_FILE);
+    assert.strictEqual(fs.existsSync(pendingFail), false, 'failed read writes no pending.json');
+  } finally {
+    rmTmp(tmp1);
+    rmTmp(tmp2);
+  }
+});
+
+test('buildAnchorsSection: many long dirty files shrink cleanly and never starve recent_checks or refs', () => {
+  const { execFileSync } = require('node:child_process');
+  const tmp = mkTmp();
+  try {
+    const repo = path.join(tmp, 'dirty-repo');
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'seed.txt'), 'ok\n');
+    execFileSync('git', ['add', 'seed.txt'], { cwd: repo });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+
+    // Create 12 deeply nested dirty files (~105 chars each) that would exhaust ANCHORS_BUDGET if placed first.
+    const deep = path.join('packages', 'very-long-workspace-package-name', 'submodules', 'deeply-nested-directory-segment', 'handlers');
+    fs.mkdirSync(path.join(repo, deep), { recursive: true });
+    for (let i = 0; i < 12; i += 1) {
+      fs.writeFileSync(path.join(repo, deep, `component-handler-implementation-file-${String(i).padStart(2, '0')}.js`), `// ${i}\n`);
+    }
+
+    const transcript = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Verify #1589 checks stay visible.', { origin: { kind: 'human' }, promptSource: 'typed' }),
+      agent('2026-01-05T10:01:00.000Z', [
+        say('Running checks.'),
+        { type: 'tool_use', id: 'c1', name: 'Bash', input: { command: 'node --test hooks/tests/outside-read-deliver.test.js' } },
+      ]),
+      {
+        type: 'user',
+        timestamp: '2026-01-05T10:02:00.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', is_error: true, content: 'fail' }] },
+      },
+    ]);
+
+    const section = outsideRead.buildAnchorsSection(transcript, repo, {}, { anchorsBudget: 600 });
+    assert.ok(section.includes('[tool-error] node --test hooks/tests/outside-read-deliver.test.js'), 'recent_checks survived tight budget');
+    assert.ok(section.includes('#1589'), 'refs survived tight budget');
+    if (section.includes('- dirty: [')) {
+      const dirtyLine = section.split('\n').find((l) => l.startsWith('- dirty: ['));
+      assert.ok(dirtyLine.endsWith(']'), `dirty list closed cleanly: ${dirtyLine}`);
+    }
+    assert.ok(section.length <= 600, `section stayed within budget (${section.length} <= 600)`);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('run: caps Part 2b anchors at job.size so post-PreCompact compact_boundary + reads never drop pre-compaction checks', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, 'I asked for tests.\n\nThe pre-compaction check failed.\n\nFix test_pre.py?\n\nState: new gap');
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+    const transcript = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Fix #1598 and run pytest.', { origin: { kind: 'human' }, promptSource: 'typed' }),
+      agent('2026-01-05T10:01:00.000Z', [
+        say('Running pytest.'),
+        { type: 'tool_use', id: 'pre1', name: 'Bash', input: { command: 'pytest tests/pre_compact.py' } },
+      ]),
+      {
+        type: 'user',
+        timestamp: '2026-01-05T10:02:00.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'pre1', is_error: true, content: 'FAILED' }] },
+      },
+    ]);
+    const planned = outsideRead.plan(payload(transcript, { cwd: tmp }), env);
+    assert.ok(planned && planned.job && planned.job.size > 0);
+
+    // Simulate automatic compaction completing and turn 1 issuing 3 quick Read calls before detached run() reads anchors.
+    const postCompaction = [
+      { type: 'system', subtype: 'compact_boundary', timestamp: '2026-01-05T10:03:00.000Z' },
+      agent('2026-01-05T10:03:05.000Z', [
+        { type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: path.join(tmp, 'a.js') } },
+        { type: 'tool_use', id: 'r2', name: 'Read', input: { file_path: path.join(tmp, 'b.js') } },
+        { type: 'tool_use', id: 'r3', name: 'Read', input: { file_path: path.join(tmp, 'c.js') } },
+      ]),
+    ];
+    fs.appendFileSync(transcript, postCompaction.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+    await outsideRead.run(planned.job, env);
+    const promptSent = fs.readFileSync(path.join(stub.dir, 'stdin.txt'), 'utf8');
+    assert.ok(promptSent.includes('[tool-error] pytest tests/pre_compact.py'), 'pre-compaction failing check preserved across post-PreCompact boundary');
+    assert.ok(!promptSent.includes('a.js'), 'post-compaction reads excluded by job.size cap');
+
+    // Without maxBytes, compact-anchors must NOT bleed pre-boundary checks when the post-boundary window already has >=3 active files.
+    const compactAnchors = require('../lib/compact-anchors');
+    const uncapped = compactAnchors.extractTranscriptAnchors(transcript, tmp, env);
+    assert.ok(uncapped && !uncapped.checks.some((c) => c.cmd === 'pytest tests/pre_compact.py'));
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('buildAnchorsSection: preserves exact-fit lines, keeps newest recent_checks under tight budget, and filters skip paths & emails', () => {
+  const tmp = mkTmp();
+  try {
+    const transcript = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Check alice@example.com secret-client/file.js', { origin: { kind: 'human' }, promptSource: 'typed' }),
+      agent('2026-01-05T10:01:00.000Z', [
+        { type: 'tool_use', id: 'c1', name: 'Bash', input: { command: 'pytest tests/oldest_pass.py' } },
+        { type: 'tool_use', id: 'c2', name: 'Bash', input: { command: 'pytest tests/newest_fail.py' } },
+        { type: 'tool_use', id: 'c3', name: 'Bash', input: { command: 'pytest secret-client/skip_me.py' } },
+        { type: 'tool_use', id: 'c4', name: 'Read', input: { file_path: '/work/secret-client/hidden.js' } },
+        { type: 'tool_use', id: 'c5', name: 'Read', input: { file_path: '/work/bob@example.com/notes.js' } },
+      ]),
+      {
+        type: 'user',
+        timestamp: '2026-01-05T10:02:00.000Z',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'c1', is_error: false, content: 'ok' },
+            { type: 'tool_result', tool_use_id: 'c2', is_error: true, content: 'fail' },
+            { type: 'tool_result', tool_use_id: 'c3', is_error: false, content: 'ok' },
+          ],
+        },
+      },
+    ]);
+
+    // Full budget: skip path removed and email redacted.
+    const full = outsideRead.buildAnchorsSection(transcript, null, {}, { skip: ['secret-client'] });
+    assert.ok(!full.includes('secret-client'), 'skip path filtered from checks and active_files');
+    assert.ok(!full.includes('bob@example.com'), 'email redacted in anchors');
+    assert.ok(full.includes('[address]'));
+
+    // Exact-fit budget: header (97 chars) + checksLine + 2 trailing newlines must NOT drop the line.
+    const headerLen = '# Part 2b. Mechanical workspace and check anchors (read-only facts from git and tool results)\n\n'.length;
+    const onlyNewestLine = '- recent_checks (tool exit status only, not proof tests passed): +1 earlier; [tool-error] pytest tests/newest_fail.py';
+    const exactBudget = headerLen + onlyNewestLine.length + 2;
+    const tight = outsideRead.buildAnchorsSection(transcript, null, {}, { skip: ['secret-client'], anchorsBudget: exactBudget });
+    assert.ok(tight.includes(onlyNewestLine), `expected exact-fit newest check line in:\n${tight}`);
+    assert.ok(!tight.includes('oldest_pass.py'), 'older check dropped first so newest failure survives');
+    assert.ok(tight.length <= exactBudget, `stayed within exact budget (${tight.length} <= ${exactBudget})`);
+  } finally {
+    rmTmp(tmp);
   }
 });

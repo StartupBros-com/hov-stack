@@ -121,6 +121,42 @@ class ObserveCase(HovFixture):
         self.assertNotIn('sys.exit', json.dumps(self.explain(tid)))
         self.assertIn(tid, self.hov('observe', 'failures').stdout)
 
+    def test_export_marks_only_failed_spans_as_otel_errors(self):
+        # A viewer must surface the failed check without knowing the trace ID: OTel status ERROR is code 2.
+        run = self.hov('observe', 'run', '--', sys.executable, '-c', 'import os; print(os.environ["TRACEPARENT"])')
+        _, tid, parent, _ = run.stdout.strip().split('-')
+        self.hov('observe', 'verify', tid, '--', sys.executable, '-c', 'pass')
+        self.hov('observe', 'verify', tid, '--', sys.executable, '-c', 'raise SystemExit(3)', check=False)
+        turn = span('claude_code.interaction', '1', trace=tid)
+        turn['parentSpanId'] = parent
+        self.post(batch(turn, span('claude_code.llm_request', '2', '1', tid, success=False, error=SECRET),
+                        span('claude_code.llm_request', '6', '1', tid, success=True),
+                        # The router records the status it had sent with a cancellation, and ranks the cancellation.
+                        span('hov.router.request', '3', '2', tid, **{'hov.schema': 1, 'hov.terminal': 'client_cancelled',
+                                                                      'http.response.status_code': 499}),
+                        span('hov.router.attempt', '4', '3', tid, **{'hov.schema': 1, 'http.response.status_code': 503}),
+                        span('hov.router.request', '5', '6', tid, **{'hov.schema': 1, 'hov.terminal': 'error'}),
+                        span('hov.router.attempt', '7', '5', tid, **{'hov.schema': 1, 'http.response.status_code': 200})))
+        encoded = self.hov('observe', 'export', tid).stdout
+        self.assertNotIn(SECRET, encoded)
+        spans = json.loads(encoded)['resourceSpans'][0]['scopeSpans'][0]['spans']
+        exits = {s['spanId']: a['value']['intValue'] for s in spans for a in s['attributes'] if a['key'] == 'exit'}
+        status = {(s['name'], exits.get(s['spanId'], s['spanId'][0])): s.get('status') for s in spans}
+        error = {'code': 2}
+        self.assertEqual(status, {
+            ('hov.run', '0'): None, ('hov.verify', '0'): None, ('hov.verify', '3'): {**error, 'message': 'exit 3'},
+            ('claude_code.interaction', '1'): None, ('claude_code.llm_request', '6'): None,
+            ('claude_code.llm_request', '2'): {**error, 'message': 'success=false'},
+            ('hov.router.request', '3'): None, ('hov.router.attempt', '4'): {**error, 'message': 'http 503'},
+            ('hov.router.request', '5'): {**error, 'message': 'terminal error'}, ('hov.router.attempt', '7'): None})
+        # failures keeps its wider definition: a cancelled request still lists the trace.
+        self.assertIn(tid, self.hov('observe', 'failures').stdout)
+        # Status is derived on export, never stored: a replay of the export is no conflict, and the journal
+        # still refuses OTLP copies of its own local verdicts (one run, two checks).
+        before = self.explain(tid)
+        self.assertEqual(int(self.post(json.loads(encoded))['partialSuccess']['rejectedSpans']), 3)
+        self.assertEqual(self.explain(tid), before)
+
     def test_snapshot_recovers_all_acknowledged_spans_and_local_verdicts(self):
         import hashlib
 

@@ -1,68 +1,62 @@
 ---
 name: codex-consult
-description: Ask Codex, on the operator-selected model, for a read-only second opinion on the current problem, then synthesize agree/disagree against Claude's own view. Advisory only — Codex never edits files.
-argument-hint: The question or decision to get a second opinion on (e.g. "is this auth refactor sound?", "why does X deadlock?")
-disable-model-invocation: true
+description: Get a read-only cross-family second opinion via hov-advise (Codex/Astra, Gemini/Neon, or Deep Think) before an irreversible plan, after >=2 failed fixes, or before a high-stakes non-PR report, then synthesize agree/disagree. Advisory only — never edits files.
+argument-hint: Question, plan, or stuck symptom to critique (e.g. "--mode stuck why does X deadlock?", "is this migration plan sound?")
 allowed-tools: Bash
 ---
 
-# Codex Consult — cross-model second opinion
+# Codex Consult — cross-family mid-session critic
 
-Get an independent read from **Codex** (the operator-selected model) on `$ARGUMENTS`, then return a
-synthesis — not a raw forward. This is the lightweight, stateless counterpart to
-the codex second-opinion pass inside `/ce-code-review` (diff review). Use it
-mid-conversation when you want a fast, divergent opinion before committing to an
-approach.
+Get an independent read from another model family via **`hov-advise`** (default: Codex/Astra for Claude callers, Fable for Codex callers; optional `--lane neon` or `--lane deep-think`), then return a synthesis — not a raw forward. This is the active mid-session counterpart to `outside-read` (passive compaction drift check) and `/ce-code-review` (PR diff review).
 
-## When this is worth the round-trip
-- Architecture decisions that are painful to reverse
-- Root-cause analysis after ≥2 failed fixes
-- Security review of auth / crypto / user-input / shell-exec paths
-- Non-trivial algorithms or concurrency reasoning
-- Anything you (Claude) are low-confidence on
+## When to invoke (autonomously or via `/codex-consult`)
 
-**Not worth it:** naming debates, "what does this code do", style nitpicks. For
-those, just answer directly.
+| Trigger | Mode |
+| --- | --- |
+| Irreversible or expensive plan before committing (schema/auth refactor, multi-hour experiment, big fan-out) | `--mode plan` |
+| Stuck after ≥2 failed fixes, confusing root cause, or `loop-breaker` refusal | `--mode stuck` |
+| High-stakes non-PR deliverable, audit claim, or recommendation before handing it to the operator | `--mode verify` |
+| Explicit operator request for a second opinion (`$ARGUMENTS`) | pick the matching mode |
+
+**Do NOT invoke for:** routine edits, naming/style debates, "what does this code do", or PR diffs already going through `/ce-code-review` or `/pro-gate`. Respect the default per-session cap (4 consults); pass `--force` only when the operator explicitly asks for another consult.
 
 ## How to run it
 
-1. **Assemble a self-contained prompt.** Codex runs read-only and may lack your
-   conversation context, so embed the essentials: the question, the relevant code
-   (paste the actual snippets/diffs), constraints, and what you've already tried.
-   Lead with this guardrail line so Codex stays advisory:
+1. **Assemble a tight, self-contained brief.** For short questions, pass `--question` directly. For multi-line plans or error traces, write the brief to a fresh per-invocation scratch file `/tmp/<unique-dir>/advise-brief.md` (avoid `${VAR:-...}` parameter expansion) and pass `--question-file`. Include:
+   - What you are deciding or stuck on
+   - Hard constraints and what you already tried / observed
+   - Relevant files via `--files path1,path2` (bounded, secret-filtered) or `--diff` when code changes matter
 
-   > You are a senior engineer giving a TEXT-ONLY advisory second opinion. Do not
-   > modify files, create branches, or open PRs. Reason about the question and give
-   > your analysis + a clear recommendation. If you genuinely need more context,
-   > state exactly what — don't guess silently.
-
-2. **Invoke direct Codex (read-only, OPENAI_API_KEY stripped so it uses the
-   ChatGPT subscription rather than API credits).** Write the prompt to a fresh
-   per-invocation file (`"$CLAUDE_JOB_DIR/tmp/codex-consult.md"` when inside a
-   Claude background job, otherwise a fresh literal `/tmp/<unique-dir>/codex-consult.md` —
-   avoid `${VAR:-...}` parameter expansion, which Claude Code's worktree verifier refuses)
-   and pipe it via stdin to avoid quoting hell:
+2. **Invoke `hov-advise`** (on `PATH` when linked by `./setup`):
 
    ```bash
-   env -u OPENAI_API_KEY codex exec -s read-only --skip-git-repo-check \
-     -c model_reasoning_effort="high" - < /tmp/<unique-dir>/codex-consult.md
+   hov-advise --mode plan \
+     --files src/foo.ts,src/bar.ts \
+     --question "Plan: migrate X to Y by doing A, B, C. Constraints: Z. What breaks?"
    ```
 
-   - Effort: **`high`** by default. Bump to **`xhigh`** for architecture, security
-     audits, or hard algorithm/concurrency questions. Drop to `medium` for quick
-     sanity checks.
-   - Model: omit `-m` — it inherits the operator-selected model from `~/.codex/config.toml`.
-   - The PreToolUse quota guard blocks only when the active direct account explicitly reports
-     unavailable. If that happens, report the consult skipped or use `/pro-gate`; do not claim
-     an unknown-provenance subagent is the same cross-model check. caam rotation is currently
-     unavailable (its stored Codex profile is unauthorized; the active auth is unmanaged).
+   Or with a brief file and optional cross-family lane:
 
-3. **Synthesize — never just forward.** Return exactly three parts:
-   - **The question** you asked (one line).
-   - **Codex's answer**, quoted verbatim (don't paraphrase its core claims).
-   - **Your synthesis:** where you agree, where you disagree *and why*, and the
-     **final recommendation**. When you and Codex disagree, say which view you trust
-     more for *this specific* question and the reason.
+   ```bash
+   hov-advise --mode stuck \
+     --question-file /tmp/<unique-dir>/advise-brief.md \
+     --diff
+   ```
 
-Keep the whole thing tight. The value is the disagreement surface between two
-models, not a wall of duplicated agreement.
+   - **Lanes:** `--lane auto` (default cross-family via HoV Router gateway, falling back to direct `codex exec`), `--lane astra`, `--lane neon` (Gemini 4 Neon), `--lane fable` (for Codex callers), or `--lane deep-think` (ask-gated Gemini 4 Ultra browser lane for the hardest design/research questions).
+   - **Session context & prior notes:** `hov-advise` automatically packs mechanical workspace/check anchors, recent trajectory when a session transcript is available, and prior `outside-read`/`hov-advise` notes (one-way: `hov-advise` reads `outside-read` notes so it does not repeat already-raised critiques, while passive `outside-read` counts only its own notes). Guardrail override flags (`--force`, `--cap`, `--allow-same-family`, `--allow-outside-cwd`, `--session`, `--transcript`, `--caller-family`, `--model`, `--lane deep-think`) require operator approval (`permissions.ask`).
+   - **Provenance & failure handling:** `hov-advise` verifies that the served model belongs to another family (exit 5 on same-family mismatch, exit 3 if unavailable, exit 4 at session cap). If `hov-advise` is not installed on this host, prepend a text-only advisory guardrail line (*"You are a senior engineer giving a TEXT-ONLY advisory second opinion. Do not modify files, create branches, or open PRs. Approve nothing."*) to `/tmp/<unique-dir>/advise-brief.md` and fall back to direct read-only Codex:
+
+     ```bash
+     env -u OPENAI_API_KEY codex exec -s read-only --skip-git-repo-check \
+       -c model_reasoning_effort="high" - < /tmp/<unique-dir>/advise-brief.md
+     ```
+
+     If both are unavailable, report the consult skipped cleanly — never claim a same-family subagent is a cross-family second opinion.
+
+3. **Synthesize — never just forward.** Return three concise parts:
+   - **The question & critic provenance** (one line: mode, lane, served model).
+   - **The critic's answer**, quoted verbatim (keep its core claims intact).
+   - **Your synthesis:** where you agree, where you disagree *and why*, and your **concrete next step**. When you and the critic disagree, state which view you trust more for *this specific* question and what check resolves it.
+
+Remember: the critic is advisory only. It approves nothing and changes no operator instruction.

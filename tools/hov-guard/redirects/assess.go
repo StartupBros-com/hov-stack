@@ -89,35 +89,88 @@ func (a *assessment) redirect(r *syntax.Redirect, truncateOnly bool) {
 	}
 }
 
+func leadingParamSuffix(parts []syntax.WordPart, name string) (string, bool) {
+	if len(parts) == 0 {
+		return "", false
+	}
+	first, rest := parts[0], parts[1:]
+	var quoted []syntax.WordPart
+	if q, ok := first.(*syntax.DblQuoted); ok && !q.Dollar && len(q.Parts) > 0 {
+		first, quoted = q.Parts[0], q.Parts[1:]
+	}
+	p, ok := first.(*syntax.ParamExp)
+	if !ok || !plainParam(p, name) {
+		return "", false
+	}
+	inside, fixed := literal(quoted, true)
+	outside, tailFixed := literal(rest, false)
+	return inside + outside, fixed && tailFixed
+}
+
 // Recognize a home spelling without resolving it. Keep the suffix relative:
 // $HOME/etc is not /etc. Other variables and computed leaves stay unknown.
 func homePath(parts []syntax.WordPart) string {
 	if len(parts) == 0 {
 		return ""
 	}
-	first, rest, quoted := parts[0], parts[1:], false
-	if lit, ok := first.(*syntax.Lit); ok && strings.HasPrefix(lit.Value, "~/") {
-		// Strip only the unquoted tilde. Check the rest, including any
-		// quoted parts, with the same literal rules as other destinations.
-		rest = append([]syntax.WordPart{&syntax.Lit{Value: lit.Value[1:]}}, rest...)
+	var suffix string
+	var fixed bool
+	if lit, ok := parts[0].(*syntax.Lit); ok && strings.HasPrefix(lit.Value, "~/") {
+		rest := append([]syntax.WordPart{&syntax.Lit{Value: lit.Value[1:]}}, parts[1:]...)
+		suffix, fixed = literal(rest, false)
 	} else {
-		if q, ok := first.(*syntax.DblQuoted); ok && !q.Dollar && len(q.Parts) > 0 {
-			if len(rest) == 0 {
-				first, rest, quoted = q.Parts[0], q.Parts[1:], true
-			} else if len(q.Parts) == 1 {
-				first = q.Parts[0]
-			}
-		}
-		p, ok := first.(*syntax.ParamExp)
-		if !ok || !plainParam(p, "HOME") {
-			return ""
-		}
+		suffix, fixed = leadingParamSuffix(parts, "HOME")
 	}
-	suffix, fixed := literal(rest, quoted)
 	if !fixed || !strings.HasPrefix(suffix, "/") {
 		return ""
 	}
 	return "." + suffix
+}
+
+// Only add evidence. The regular walk still records assignment and dynamic
+// output. Don't carry a value past another command, expansion or redirect.
+func (a *assessment) assignedWrite(prev, next *syntax.Stmt) {
+	if len(next.Redirs) == 0 || prev.Background || prev.Coprocess || prev.Negated || len(prev.Redirs) != 0 {
+		return
+	}
+	set, ok := prev.Cmd.(*syntax.CallExpr)
+	if !ok || len(set.Args) != 0 || len(set.Assigns) != 1 {
+		return
+	}
+	v := set.Assigns[0]
+	if v.Name == nil || v.Append || v.Index != nil || v.Value == nil || !stableName(v.Name.Value) {
+		return
+	}
+	if next.Cmd != nil {
+		call, ok := next.Cmd.(*syntax.CallExpr)
+		if !ok || len(call.Assigns) != 0 {
+			return
+		}
+		for _, arg := range call.Args {
+			if _, fixed := literal(arg.Parts, false); !fixed {
+				return
+			}
+		}
+	}
+	r := next.Redirs[0]
+	if out, writes := fileOutput(r); !writes || out.Mode == "ambiguous" {
+		return
+	}
+	base, fixed := literal(v.Value.Parts, false)
+	if !fixed {
+		return
+	}
+	suffix, match := leadingParamSuffix(r.Word.Parts, v.Name.Value)
+	if !match {
+		return
+	}
+	if _, unquoted := r.Word.Parts[0].(*syntax.ParamExp); unquoted && strings.ContainsAny(base, " \t\n*?[\\") {
+		return // Field splitting or globbing can change the filename.
+	}
+	dest := base + suffix
+	if dest != "/dev/null" && protected(dest) {
+		a.loss("protected_write")
+	}
 }
 
 func protected(name string) bool {
@@ -407,7 +460,7 @@ func routine(name string, args []string) bool {
 		}
 		return true
 	case "sort", "uniq", "file", "diff":
-		flags := map[string]string{"sort": "bdfghinruV", "uniq": "cdiu", "file": "biL", "diff": "abBiqrsuw"}
+		flags := map[string]string{"sort": sortShortFlags, "uniq": "cdiu", "file": "biL", "diff": "abBiqrsuw"}
 		operands := 0
 		parsing := true
 		for _, arg := range args {

@@ -132,7 +132,7 @@ func TestProtectedDestinations(t *testing.T) {
 		`cp defaults /etc/example.conf`, `sudo -n mv -- draft /etc`,
 		`cp -a source .git/config`, `cp -- -file "$HOME/.gitconfig"`,
 		`echo x > "$HOME/.bashrc"`, `echo x >> ${HOME}/.ssh/config`,
-		`echo x > "$HOME"/.profile`, `echo x > ~/.zshrc`,
+		`echo x > "$HOME"/.profile`, `echo x > ~/.zshrc`, `echo x > "$HOME/.bash"'rc'`,
 		`bash -c 'echo x > "$HOME/.netrc"'`,
 		`cp source /etc/example.conf -v`, `cp source -v /etc/example.conf`,
 		`cp source /etc/example.conf --`, `sudo -n cp draft "$HOME/.gitconfig" -v`,
@@ -160,6 +160,126 @@ func TestProtectedDestinations(t *testing.T) {
 	got := assess(`echo x > "$HOME/.bashrc"`)
 	if !slices.Contains(got.Review, "dynamic_output") {
 		t.Fatalf("lost expansion uncertainty: %+v", got)
+	}
+}
+
+func TestAdjacentRedirectAssignment(t *testing.T) {
+	for _, src := range []string{
+		`root=/etc; echo sample > "$root/example.conf"`,
+		`root=project; echo sample > "$root/.en"'v'`,
+		`root='/var/lib' && printf sample >> "${root}"/example 2>&1`,
+		`out="project files/.env"
+: > "${out}"`,
+		`out=.git/config; > "$out"`,
+		`root=/etc; printf sample &> ${root}/example`,
+		`bash -c 'out=.profile; echo sample > "$out"'`,
+	} {
+		got := assess(src)
+		if got.Assessment != "loss" || !slices.Contains(got.Loss, "protected_write") ||
+			!slices.Contains(got.Review, "dynamic_output") || !slices.Contains(got.Review, "assignment") {
+			t.Errorf("%q: missing protection or uncertainty: %+v", src, got)
+		}
+	}
+	for _, src := range []string{
+		`root=/tmp; echo sample > "$root/report"`,
+		`out=.env; echo sample > "${out}.backup"`,
+		`out=/dev/null; echo sample > "$out"`,
+		`out=.env; cat < "$out" > backup`,
+		`out=.env; echo sample >&"$out"`,
+		`out=.env; echo sample > "$other"`,
+		`out=.env; out=report; echo sample > "$out"`,
+		`out=.env; unset out; echo sample > "$out"`,
+		`out=.env echo sample > "$out"`,
+		`out=.env & echo sample > "$out"`,
+		`out=.env || echo sample > "$out"`,
+		`out=.env | echo sample > "$out"`,
+		`out=.env; bash -c 'echo sample > "$out"'`,
+		`out+=.env; echo sample > "$out"`,
+		`out[0]=.env; echo sample > "$out"`,
+		`out=.env; echo sample > "${out:-report}"`,
+		`out=.env; echo sample > "$out$suffix"`,
+		`out=.env; echo "${out:=report}" > "$out"`,
+		`out=.env; echo sample > '$out'`,
+		`LINENO=.env; printf sample > "$LINENO"`,
+		`RANDOM=.env; printf sample > "$RANDOM"`,
+		`out='project files/.env'; printf sample > $out`,
+		`out='project*/.env'; printf sample > ${out}`,
+	} {
+		if got := assess(src); got.Assessment != "review" {
+			t.Errorf("%q: want review, got %+v", src, got)
+		}
+	}
+}
+
+func TestTruncatingOwnInput(t *testing.T) {
+	for _, src := range []string{
+		`sort -u ledger > ledger`, `tr a b < entries > ./entries`, `>entries tr a b <entries`,
+		`cat -- -draft > '-draft'`, `cat 'my file' 2>my\ file`, `/usr/bin/sort a b &>b`,
+		`sort "$src" > "${src}"`, `cat "${dir}/draft" | sort | uniq > "$dir"/draft`,
+		`cat x |& sort > x`, `cat notes > notes > log`, `head <notes >|notes`,
+		`bash -c 'cat input | sort > input'`, `wc -l items >&items`,
+	} {
+		if got := assess(src); got.Assessment != "loss" || !slices.Contains(got.Loss, "input_truncated") {
+			t.Errorf("%q: missing input_truncated: %+v", src, got)
+		}
+	}
+	for _, src := range []string{
+		`sort -u ledger > report`, `cat file; date > file`, `cat file && echo ok > file`,
+		`cat a | sort > b; cat b | sort > a`, `cat file >> file`, `cat file <> file`,
+		`cat file 2>&1`, `cat 2 >&2`, `cat - > -`, `cat /dev/null >/dev/null`,
+		`echo report > report`, `printf '%s' "$out" > "$out"`, `grep key data > key`,
+		`sort -o result input > result`, `sort -t x data > x`, `cat --help > cat`,
+		`cat "$a" > "$b"`, `cat "$a" > "${a}.bak"`, `cat '$a' > "$a"`,
+		`cat "$RANDOM" > "$RANDOM"`, `cat "$(name)" > "$(name)"`,
+		`cat file > alias/../file`, `cat file | (cd other && sort > file)`,
+		`printf '%s' 'cat x > x'`, "cat <<'EOF'\ncat x > x\nEOF",
+	} {
+		if got := assess(src); slices.Contains(got.Loss, "input_truncated") {
+			t.Errorf("%q: unexpected input_truncated: %+v", src, got)
+		}
+	}
+	got := assess(`sort "$src" > "${src}"`)
+	if !slices.Contains(got.Review, "dynamic_output") || !slices.Contains(got.Review, "expansion") {
+		t.Errorf("lost uncertainty: %+v", got)
+	}
+}
+
+func TestFilterProgramIsNotAnInput(t *testing.T) {
+	t.Setenv("src", "ledger")
+	for _, cmd := range []string{`sed 's/a/b/'`, `grep -F -- word`, `awk '1'`, `jq -r '.field'`} {
+		if got := assess(cmd + ` ledger >ledger`); !slices.Contains(got.Loss, "input_truncated") {
+			t.Errorf("%q: missed file operand: %+v", cmd, got)
+		}
+	}
+	for _, src := range []string{
+		`sed script input >script`, `grep -F word data >word`, `awk program input >program`,
+		`jq .field input >.field`, `grep -e patterns input >patterns`, `cat "$src" >ledger`,
+		`cat ledger --help > ledger`, `sort ledger --version > ledger`, `cat ledger --help | sort > ledger`,
+		`awk '1' OFS=sample > OFS=sample`, `awk '1' OFS=sample | sort > OFS=sample`,
+		`awk '1' x=y ledger >x=y`, `head -n 5 ledger >5`, `uniq input output >output`,
+		`uniq - output >output`, `sort -u "$src" >&"$src"`, `cat .//x > /x`,
+		`cat input | { cd elsewhere; sort >input; }`, `cat file | (cd other && sort >file)`,
+		`cat "$src/ledger"* > "${src}/ledger*"`, `cat "$src/ledger"$n > "${src}/ledger"`,
+		`sort a -t sep >sep`, `cat <x | sort >y; head <y | wc >x`,
+	} {
+		if got := assess(src); slices.Contains(got.Loss, "input_truncated") {
+			t.Errorf("%q: unexpected input match: %+v", src, got)
+		}
+	}
+}
+
+func TestFilterInputBoundaries(t *testing.T) {
+	for _, src := range []string{
+		`cat -- ledger --help >ledger`, `awk '1' ./OFS=sample >OFS=sample`, `awk '1' x=y ledger >ledger`,
+		`sort "$src/ledger"'.txt' > "${src}/ledger.txt"`, `(sort ledger) >ledger`,
+		`cat ledger | (sort >ledger)`, `cat ledger | { sort >ledger; }`, `cat ledger | (sort) >ledger`,
+		`cat ledger | { sort; } >ledger`, `cat ledger//file >ledger/file`, `cat ledger/./file >ledger/file`,
+		`grep -f patterns input >patterns`, `grep -e word input >input`,
+		`head -n 5 ledger >ledger`, `tail -n 5 ledger >ledger`, `uniq ledger >ledger`,
+	} {
+		if got := assess(src); !slices.Contains(got.Loss, "input_truncated") {
+			t.Errorf("%q: missed input: %+v", src, got)
+		}
 	}
 }
 
@@ -201,7 +321,8 @@ func TestAssessmentStreamIsInert(t *testing.T) {
 		t.Fatal(err)
 	}
 	var input, out bytes.Buffer
-	for _, src := range []string{`printf hello > ` + marker, `bash -c 'touch ` + marker + `'`, `rm ` + existing, `echo 'private`, `pwd`} {
+	match := `sort "` + existing + `" > "` + existing + `"`
+	for _, src := range []string{`printf hello > ` + marker, `bash -c 'touch ` + marker + `'`, `rm ` + existing, `echo 'private`, `pwd`, match, `bash -c '` + match + `'`} {
 		if err := json.NewEncoder(&input).Encode(src); err != nil {
 			t.Fatal(err)
 		}
@@ -215,7 +336,7 @@ func TestAssessmentStreamIsInert(t *testing.T) {
 	if data, err := os.ReadFile(existing); err != nil || string(data) != "untouched" {
 		t.Fatal("existing file changed or removed", err)
 	}
-	if strings.Contains(out.String(), "private") || strings.Count(out.String(), "\n") != 5 {
+	if strings.Contains(out.String(), "private") || strings.Count(out.String(), "\n") != 7 || strings.Count(out.String(), "input_truncated") != 2 {
 		t.Fatal(out.String())
 	}
 	for _, bad := range []string{`null`, `{"command":"pwd"}`, `"unfinished`, "\xff", strings.Repeat("a", 1<<20)} {

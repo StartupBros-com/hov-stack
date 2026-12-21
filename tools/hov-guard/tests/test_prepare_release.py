@@ -128,6 +128,218 @@ class CandidateTests(unittest.TestCase):
         )
         self.assertEqual((self.root / VERSION).read_bytes(), b"1.0.2\n")
 
+    def queued_repo(self) -> None:
+        self.git("remote", "add", "origin", "https://github.com/example/plugins.git")
+        self.put(
+            CARD,
+            '{"plugins":[{"name":"lantern","metadata":{"version":"1.0.1"},'
+            '"source":{"source":"git-subdir","path":"plugins/lantern",'
+            '"url":"https://github.com/example/plugins.git","sha":"'
+            + self.base
+            + '"}}]}',
+        )
+        self.base = self.commit()
+
+    def plan(self, *, success: bool = True) -> str:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-IB",
+                str(SCRIPT.with_name("allocate_release.py")),
+                "plan",
+                "lantern",
+            ],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
+        return result.stdout.strip() if success else result.stderr
+
+    def test_older_unnoted_fix_cannot_ride_an_unrelated_release(self) -> None:
+        self.queued_repo()
+        self.put(PLUGIN + "/cli.py", "print('model')\n")
+        self.git("add", "-A")
+        self.git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-qm",
+            "fix: report actual model",
+        )
+        prior = self.git("rev-parse", "HEAD")
+        self.put(NOTES + "pending/new.patch.md", f"## Highlights\n- {FEATURE}\n")
+        self.commit()
+        self.assertIn(prior, self.plan(success=False))
+        self.put(
+            NOTES + f"pending/{prior}.patch.md",
+            f"## Highlights\n- {EXTRA}\n\n## Upgrade\nUse requested model.\n",
+        )
+        self.commit()
+        tree = self.plan().split()[1]
+        self.assertIn("Use requested model.", self.git("show", f"{tree}:{NEW}"))
+        self.git("tag", "lantern--v1.0.2")
+        self.assertIn("tag", self.plan(success=False))
+
+    def test_concurrent_notes_merge_without_a_version_and_allocate_once(self) -> None:
+        self.queued_repo()
+        self.put(
+            NOTES + "pending/sidebar.patch.md",
+            f"## Highlights\n- {EXTRA}\n\n## Upgrade\nRefresh the index.\n",
+        )
+        left = self.commit()
+        self.git("switch", "-q", "-c", "second", self.base)
+        self.put(
+            NOTES + "pending/folders.minor.md",
+            f"## Highlights\n- {FEATURE}\n\n## Details\nFolder history.\n",
+        )
+        right = self.commit()
+        trees = []
+        for first, second in [(left, right), (right, left)]:
+            self.git("switch", "-q", "--detach", first)
+            self.git(
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "merge",
+                "-q",
+                second,
+            )
+            before = self.git("rev-parse", "HEAD")
+            version, tree = self.plan().split()
+            self.assertEqual(self.plan(), f"{version} {tree}")
+            self.assertEqual(self.git("status", "--porcelain"), "")
+            self.assertEqual(self.git("rev-parse", "HEAD"), before)
+            self.assertEqual(version, "1.1.0")
+            self.assertEqual(self.git("show", f"{tree}:{VERSION}"), version)
+            self.assertEqual(
+                self.git("show", f"{tree}:{MANIFEST}"),
+                META.replace('"1.0.1"', '"1.1.0"').strip(),
+            )
+            body = self.git("show", f"{tree}:{NOTES}v1.1.0.md")
+            self.assertEqual(body.count("## Highlights"), 1)
+            for text in [
+                FEATURE,
+                EXTRA,
+                "## Upgrade\nRefresh the index.",
+                "## Details\nFolder history.",
+            ]:
+                self.assertEqual(body.count(text), 1)
+            self.assertEqual(self.git("ls-tree", tree, "--", NOTES + "pending"), "")
+            trees.append(tree)
+        self.assertEqual(trees[0], trees[1])
+        self.git(
+            "apply",
+            "--index",
+            "-",
+            data=self.git("diff", "HEAD", trees[0]).encode() + b"\n",
+        )
+        self.commit()
+        self.assertEqual(self.plan(), "")
+
+    def plugin_ci(self, base: str, *, success: bool) -> str:
+        result = subprocess.run(
+            ["bash", str(SCRIPT.parents[2] / "release/scripts/plugin-ci.sh"), PLUGIN],
+            cwd=self.root,
+            env={**self.env, "BASE_SHA": base},
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            result.returncode, 0 if success else 1, result.stdout + result.stderr
+        )
+        return result.stderr
+
+    def test_queued_migration_links_are_local_to_their_own_note(self) -> None:
+        self.queued_repo()
+        for name in ("a", "b"):
+            self.put(
+                NOTES + f"pending/{name}.patch.md",
+                f"## Highlights\n- {FEATURE}\n\n## Upgrade\nSee [help][guide].\n\n[guide]: https://example.invalid/{name}\n",
+            )
+        self.commit()
+        self.assertIn("inline links", self.plan(success=False))
+        for name in ("a", "b"):
+            self.put(
+                NOTES + f"pending/{name}.patch.md",
+                f"## Highlights\n- {FEATURE}\n\n## Upgrade\nSee [help](https://example.invalid/{name}).\n",
+            )
+        self.commit()
+        body = self.git("show", f"{self.plan().split()[1]}:{NEW}")
+        for name in ("a", "b"):
+            self.assertIn(f"[help](https://example.invalid/{name})", body)
+
+    def test_withdrawn_note_or_unclosed_fence_cannot_hide_an_upgrade(self) -> None:
+        self.queued_repo()
+        name = NOTES + "pending/a.patch.md"
+        self.put(name, f"## Highlights\n- {FEATURE}\n")
+        self.commit()
+        tree = self.plan().split()[1]
+        # The queued bump deletes the same note a withdrawal just removed.
+        # That merges cleanly and looks like a manual bump unless identified.
+        (self.root / name).unlink()
+        (self.root / name).parent.rmdir()  # Git drops empty directories on checkout.
+        withdrawn = self.commit()
+        self.git(
+            "apply",
+            "--index",
+            "-",
+            data=self.git("diff", "HEAD", tree).encode() + b"\n",
+        )
+        self.commit()
+        self.assertIn("stale", self.plugin_ci(withdrawn, success=False))
+        self.git("switch", "-q", "--detach", withdrawn)
+        self.put(name, f"## Highlights\n- {FEATURE}\n## Details\n```\n")
+        self.put(
+            NOTES + "pending/b.patch.md",
+            f"## Highlights\n- {EXTRA}\n## Upgrade\nRestart.\n",
+        )
+        self.commit()
+        self.assertIn("unclosed", self.plugin_ci(withdrawn, success=False))
+
+    def test_queue_checks_the_actual_merge_not_just_the_original_plan(self) -> None:
+        self.queued_repo()
+        self.put(
+            NOTES + "pending/a.patch.md",
+            f"## Highlights\n- {EXTRA}\n\n## Upgrade\nUse the new path.\n",
+        )
+        first = self.commit()
+        self.plugin_ci(self.base, success=True)
+        version, tree = self.plan().split()
+        self.assertEqual(version, "1.0.2")
+        patch = self.git("diff", "HEAD", tree).encode() + b"\n"
+        self.put(NOTES + "pending/b.patch.md", f"## Highlights\n- {FEATURE}\n")
+        later = self.commit()
+        current = self.plan().split()[1]
+        self.git("apply", "--index", "-", data=patch)
+        self.commit()
+        self.assertIn("stale", self.plugin_ci(later, success=False))
+        self.git("switch", "-q", "--detach", later)
+        self.git(
+            "apply",
+            "--index",
+            "-",
+            data=self.git("diff", "HEAD", current).encode() + b"\n",
+        )
+        self.commit()
+        self.plugin_ci(later, success=True)
+        self.put(NEW, f"## Highlights\n- {EXTRA}\n- {FEATURE}\n")
+        self.commit()
+        self.assertIn("stale", self.plugin_ci(later, success=False))
+        self.git("switch", "-q", "--detach", first)
+        self.put(NOTES + "pending/bad.patch.md", "## Highlights\n- fix: title\n")
+        self.commit()
+        self.assertIn("raw commit subject", self.plugin_ci(first, success=False))
+
     def mirrored_plugin(self, name: str) -> dict[str, str]:
         prefix = f"plugins/{name}/"
         manifest = META.replace("lantern", name)

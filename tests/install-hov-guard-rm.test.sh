@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# Hermetic tests for scripts/install-hov-guard-rm.sh (issue #1594). A fake `go` stands in
+# for the compiler: it copies the source file to the output path, so "the build changed"
+# is "the source changed" and nothing is compiled.
+set -euo pipefail
+
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+SCRIPT="$REPO/scripts/install-hov-guard-rm.sh"
+
+TMP=$(mktemp -d) || exit 1
+trap 'rm -rf "${TMP:?}"' EXIT
+
+pass=0
+fail=0
+ok()  { pass=$((pass + 1)); }
+bad() { fail=$((fail + 1)); echo "FAIL: $*" >&2; }
+chk() {
+  local label=$1 want=$2 got=$3
+  if [ "$want" = "$got" ]; then ok; else bad "$label: want '$want', got '$got'"; fi
+}
+has() {
+  local label=$1 text=$2 needle=$3
+  case "$text" in
+    *"$needle"*) ok ;;
+    *) bad "$label: missing '$needle' in '$text'" ;;
+  esac
+}
+
+FAKE_REPO="$TMP/repo"
+SRC="$FAKE_REPO/tools/hov-guard/redirects/cmd/hov-rm"
+mkdir -p "$SRC"
+echo 'v1' >"$SRC/main.go"
+
+CALLS="$TMP/go.calls"
+: >"$CALLS"
+FAKE_GO="$TMP/fake-go"
+cat >"$FAKE_GO" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+echo "cgo=\${CGO_ENABLED:-unset} cwd=\$PWD \$*" >>"$CALLS"
+echo "flags=\${GOFLAGS-unset} goos=\${GOOS-unset} goarch=\${GOARCH-unset} exp=[\${GOEXPERIMENT-unset}] amd64=\${GOAMD64-unset}" >>"$CALLS.env"
+[ "\${GO_TEST:-ok}" != broken ] || { echo 'fake go: build failed' >&2; exit 1; }
+out=""
+while [ \$# -gt 0 ]; do
+  if [ "\$1" = "-o" ]; then out=\$2; shift; fi
+  shift
+done
+cat cmd/hov-rm/main.go >"\$out"
+EOF
+chmod +x "$FAKE_GO"
+
+DEST="$TMP/lib/bin"
+run() { bash "$SCRIPT" --repo "$FAKE_REPO" --go "$FAKE_GO" "$@" 2>&1; }
+
+rc=0; out=$(run --check --dir "$DEST") || rc=$?
+chk 'check before install exits 1' 1 "$rc"
+has 'check before install says missing' "$out" "hov-guard rm: MISSING ($DEST/rm)"
+[ ! -e "$DEST" ] && ok || bad 'check created the folder'
+
+rc=0; out=$(run --dir "$DEST") || rc=$?
+chk 'install exits 0' 0 "$rc"
+has 'install reports the file' "$out" "hov-guard rm: installed ($DEST/rm)"
+chk 'installed file holds the build' 'v1' "$(cat "$DEST/rm")"
+[ -x "$DEST/rm" ] && ok || bad 'installed file is not executable'
+has 'built without the C library' "$(cat "$CALLS")" 'cgo=0'
+has 'built from the module folder' "$(cat "$CALLS")" "cwd=$FAKE_REPO/tools/hov-guard/redirects build"
+chk 'the folder holds rm and nothing else' 'rm' "$(ls -A "$DEST")"
+
+before=$(stat -c '%i %Y' "$DEST/rm")
+rc=0; out=$(run --dir "$DEST") || rc=$?
+chk 'second run exits 0' 0 "$rc"
+has 'second run says up-to-date' "$out" "hov-guard rm: up-to-date ($DEST/rm)"
+chk 'second run leaves the file alone' "$before" "$(stat -c '%i %Y' "$DEST/rm")"
+rc=0; out=$(run --check --dir "$DEST") || rc=$?
+chk 'check after install exits 0' 0 "$rc"
+
+echo 'v2' >"$SRC/main.go"
+rc=0; out=$(run --check --dir "$DEST") || rc=$?
+chk 'check after a source change exits 1' 1 "$rc"
+has 'check after a source change says stale' "$out" "hov-guard rm: STALE ($DEST/rm)"
+chk 'check does not install' 'v1' "$(cat "$DEST/rm")"
+
+# A build that fails leaves the installed file as it was.
+rc=0; out=$(GO_TEST=broken run --dir "$DEST") || rc=$?
+[ "$rc" -ne 0 ] && ok || bad 'a failed build exited 0'
+chk 'a failed build leaves the installed file' 'v1' "$(cat "$DEST/rm")"
+
+rc=0; out=$(run --dir "$DEST") || rc=$?
+has 'a changed source is installed' "$out" "hov-guard rm: installed ($DEST/rm)"
+chk 'installed file holds the new build' 'v2' "$(cat "$DEST/rm")"
+chk 'no staging file is left behind' 'rm' "$(ls -A "$DEST")"
+
+rc=0; out=$(HOV_GUARD_RM_DIR="$TMP/from-env" run) || rc=$?
+has 'HOV_GUARD_RM_DIR names the folder' "$out" "hov-guard rm: installed ($TMP/from-env/rm)"
+
+rc=0; out=$(bash "$SCRIPT" --repo "$FAKE_REPO" --go "$TMP/no-go" --best-effort --dir "$DEST" 2>&1) || rc=$?
+chk 'no go with --best-effort exits 0' 0 "$rc"
+has 'no go with --best-effort says skipped' "$out" "hov-guard rm: skipped (no go binary at $TMP/no-go)"
+rc=0; out=$(bash "$SCRIPT" --repo "$FAKE_REPO" --go "$TMP/no-go" --dir "$DEST" 2>&1) || rc=$?
+chk 'no go without --best-effort exits 1' 1 "$rc"
+
+# The build runs in an environment of its own, whatever the caller exports.
+: >"$CALLS.env"
+rc=0; out=$(GOFLAGS=-v GOOS=freebsd GOARCH=arm64 GOEXPERIMENT=boringcrypto GOAMD64=v3 run --check --dir "$DEST") || rc=$?
+want='flags=unset goos=unset goarch=unset exp=[] amd64=unset'
+case $(uname -m) in x86_64|amd64) want='flags=unset goos=unset goarch=unset exp=[] amd64=v1' ;; esac
+chk 'the build environment is pinned' "$want" "$(cat "$CALLS.env")"
+
+# A directory named rm is refused, and nothing is left behind.
+mkdir -p "$TMP/dirdest/rm"
+: >"$CALLS"
+rc=0; out=$(run --dir "$TMP/dirdest") || rc=$?
+chk 'a directory named rm exits 1' 1 "$rc"
+has 'a directory named rm is named in the error' "$out" "$TMP/dirdest/rm is a directory"
+case "$out" in *installed*) bad 'a directory named rm was reported installed' ;; *) ok ;; esac
+chk 'nothing is left in the directory named rm' '' "$(ls -A "$TMP/dirdest/rm")"
+chk 'nothing else is left next to it' 'rm' "$(ls -A "$TMP/dirdest")"
+chk 'nothing was built for a directory named rm' '' "$(cat "$CALLS")"
+
+# A folder that cannot be a PATH entry is refused before anything is built.
+: >"$CALLS"
+for dir in relative/bin "$TMP/a:b" ""; do
+  rc=0; out=$(run --dir "$dir") || rc=$?
+  chk "unusable folder '$dir' exits 2" 2 "$rc"
+done
+chk 'nothing was built for an unusable folder' '' "$(cat "$CALLS")"
+rc=0; out=$(run --frobnicate) || rc=$?
+chk 'an unknown option exits 2' 2 "$rc"
+rc=0; out=$(bash "$SCRIPT" --repo "$TMP/not-a-checkout" --go "$FAKE_GO" --dir "$DEST" 2>&1) || rc=$?
+chk 'a checkout without the source exits 1' 1 "$rc"
+
+# The go binary may be a command name or a path relative to the caller's folder. The
+# build runs from the source folder, so both are settled before it, and only a file counts.
+mkdir -p "$TMP/gobin" "$TMP/caller"
+cp "$FAKE_GO" "$TMP/gobin/go"
+rc=0; out=$(cd "$TMP/caller" && GO=go PATH="$TMP/gobin:$PATH" bash "$SCRIPT" --repo "$FAKE_REPO" --best-effort --dir "$TMP/by-name" 2>&1) || rc=$?
+has 'GO=go is looked up on PATH' "$out" "hov-guard rm: installed ($TMP/by-name/rm)"
+rc=0; out=$(cd "$TMP/caller" && bash "$SCRIPT" --repo "$FAKE_REPO" --go ../gobin/go --dir "$TMP/by-relative" 2>&1) || rc=$?
+chk 'a relative --go exits 0' 0 "$rc"
+has 'a relative --go builds' "$out" "hov-guard rm: installed ($TMP/by-relative/rm)"
+: >"$CALLS"
+rc=0; out=$(bash "$SCRIPT" --repo "$FAKE_REPO" --go "$TMP/gobin" --dir "$TMP/by-folder" 2>&1) || rc=$?
+chk 'a folder given as --go exits 1' 1 "$rc"
+has 'a folder given as --go is not a go' "$out" "install-hov-guard-rm: no go binary at $TMP/gobin"
+rc=0; out=$(bash "$SCRIPT" --repo "$FAKE_REPO" --go "$TMP/gobin" --best-effort --dir "$TMP/by-folder" 2>&1) || rc=$?
+chk 'a folder given as --go with --best-effort exits 0' 0 "$rc"
+has 'a folder given as --go with --best-effort says skipped' "$out" "hov-guard rm: skipped (no go binary at $TMP/gobin)"
+rc=0; out=$(cd "$TMP/caller" && GO=no-such-go-command bash "$SCRIPT" --repo "$FAKE_REPO" --best-effort --dir "$TMP/by-folder" 2>&1) || rc=$?
+has 'a command name that is not on PATH says skipped' "$out" 'hov-guard rm: skipped (no go binary at no-such-go-command)'
+chk 'nothing was built without a usable go' '' "$(cat "$CALLS")"
+[ ! -e "$TMP/by-folder" ] && ok || bad 'an unusable go created the folder'
+
+# An exported CDPATH does not send a relative --go to another folder's go.
+mkdir -p "$TMP/decoy/gobin"
+printf '#!/bin/sh\necho decoy >>"%s"\nexit 1\n' "$TMP/decoy.calls" >"$TMP/decoy/gobin/go"
+chmod +x "$TMP/decoy/gobin/go"
+rc=0; out=$(cd "$TMP" && CDPATH="$TMP/decoy" bash "$SCRIPT" --repo "$FAKE_REPO" --go gobin/go --dir "$TMP/by-cdpath" 2>&1) || rc=$?
+chk 'a relative --go under CDPATH exits 0' 0 "$rc"
+has 'a relative --go under CDPATH builds' "$out" "hov-guard rm: installed ($TMP/by-cdpath/rm)"
+[ ! -e "$TMP/decoy.calls" ] && ok || bad 'CDPATH sent the build to another go'
+
+# With no go anywhere, --best-effort says so; a go that was named and is not there is
+# named in the message, so a mistyped setting does not read as a machine without go.
+mkdir -p "$TMP/nogo-bin" "$TMP/nogo-home"
+ln -s "$(command -v dirname)" "$TMP/nogo-bin/dirname"
+rc=0; out=$(PATH="$TMP/nogo-bin" HOME="$TMP/nogo-home" "$BASH" "$SCRIPT" --repo "$FAKE_REPO" --best-effort --dir "$TMP/by-nogo" 2>&1) || rc=$?
+chk 'no go anywhere with --best-effort exits 0' 0 "$rc"
+chk 'no go anywhere with --best-effort says so' 'hov-guard rm: skipped (go not on PATH)' "$out"
+rc=0; out=$(PATH="$TMP/nogo-bin" HOME="$TMP/nogo-home" "$BASH" "$SCRIPT" --repo "$FAKE_REPO" --dir "$TMP/by-nogo" 2>&1) || rc=$?
+chk 'no go anywhere without --best-effort exits 1' 1 "$rc"
+chk 'no go anywhere without --best-effort says so' 'install-hov-guard-rm: go not found on PATH' "$out"
+
+if [ "$fail" -eq 0 ]; then
+  echo "ok — install-hov-guard-rm: $pass/$((pass + fail)) assertions passed"
+else
+  echo "FAIL — install-hov-guard-rm: $fail of $((pass + fail)) assertions failed" >&2
+  exit 1
+fi

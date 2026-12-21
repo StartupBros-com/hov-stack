@@ -1079,7 +1079,7 @@ async function waitForCommitAndResponse(cdp, {
   let lastHeartbeat = startMs;
   let recordedUrl = null;
   let settledStableTicks = 0;
-  let errorBannerTicks = 0;
+  let failureTicks = 0;
   let lastBringToFrontMs = 0;
 
   while (Date.now() < hardDeadline) {
@@ -1095,6 +1095,12 @@ async function waitForCommitAndResponse(cdp, {
       const copyBtn = Boolean(lastTurn?.querySelector('button[aria-label="Copy"]'));
       const content = lastTurn?.querySelector('message-content');
       const contentLen = (content?.innerText || content?.textContent || '').trim().length;
+      const notice = lastTurn?.querySelector('response-failure-notice');
+      const noticeNode = notice && !notice.closest('message-content')
+        ? (notice.querySelector('.failure-message') || notice)
+        : null;
+      const failureNotice = (noticeNode?.innerText || noticeNode?.textContent || '')
+        .replace(/\\s+/g, ' ').trim().slice(0, 200);
       const editor = document.querySelector('rich-textarea .ql-editor, [role="textbox"][aria-label*="prompt" i]');
       const editorLen = (editor?.innerText || editor?.textContent || '').trim().length;
       const bannerText = Array.from(document.querySelectorAll('[role="alert"], .mat-mdc-snack-bar-label, resque-banner, chat-app-banners, chat-app-announcement-banners'))
@@ -1114,6 +1120,7 @@ async function waitForCommitAndResponse(cdp, {
         busy,
         copyBtn,
         contentLen,
+        failureNotice,
         editorLen,
         bannerText,
         modeAria,
@@ -1142,21 +1149,28 @@ async function waitForCommitAndResponse(cdp, {
       throw err;
     }
 
+    // #326: Gemini's own failure notice under a completed footer ("Can't reach Gemini." beside an
+    // empty reply) ends the turn the way an error banner does. Without this the driver waited out
+    // its whole timeout on a turn that was already over. Either way the pre-retry probe, not this
+    // driver, proves the finished turn and records it.
+    let failureShown = null;
+    if (snap.bannerText && GEMINI_ERROR_RE.test(snap.bannerText)) {
+      failureShown = `Gemini error banner observed after generation stopped: ${snap.bannerText}`;
+    } else if (snap.footerComplete && snap.failureNotice) {
+      failureShown = `Gemini failure notice shown after generation stopped: ${snap.failureNotice}`;
+    }
     if (
       committed &&
       !snap.pending &&
       !snap.stopBtn &&
       !snap.busy &&
       snap.contentLen === 0 &&
-      snap.bannerText &&
-      GEMINI_ERROR_RE.test(snap.bannerText)
+      failureShown
     ) {
-      errorBannerTicks += 1;
-      if (errorBannerTicks >= 2) {
-        throw new Error(`Gemini error banner observed after generation stopped: ${snap.bannerText}`);
-      }
+      failureTicks += 1;
+      if (failureTicks >= 2) throw new Error(failureShown);
     } else {
-      errorBannerTicks = 0;
+      failureTicks = 0;
     }
 
     if (!committed && Date.now() >= commitDeadline) {

@@ -357,14 +357,17 @@ test('auto-format gate drift: the launcher endings are the JS regex, the argv is
   assert.strictEqual((sh.match(/\[ -z "\$_hn_stdin" \] \|\| \{ printf '%s' "\$_hn_buf" \| /g) || []).length, 2);
 });
 
-test('auto-format gate: only post:edit:format is registered on PostToolUse Edit|Write|MultiEdit (the only post-phase hook there)', () => {
+test('auto-format gate: only post:edit:format and outside-read-deliver match PostToolUse Edit|Write|MultiEdit', () => {
   const settings = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'settings.json'), 'utf8'));
   const onEdit = [];
   for (const g of settings.hooks.PostToolUse) {
     const ms = !g.matcher ? ['*'] : g.matcher.split('|');
     if (ms.includes('*') || ms.includes('Edit') || ms.includes('Write') || ms.includes('MultiEdit')) for (const h of g.hooks) onEdit.push([g.matcher, h.command]);
   }
-  assert.deepStrictEqual(onEdit, [['Edit|Write|MultiEdit', '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/run-with-flags.js" "post:edit:format" "PostToolUse/auto-format.js" "standard,strict"']]);
+  assert.deepStrictEqual(onEdit, [
+    ['Edit|Write|MultiEdit', '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/run-with-flags.js" "post:edit:format" "PostToolUse/auto-format.js" "standard,strict"'],
+    ['*', '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/PostToolUse/outside-read-deliver.js"'],
+  ]);
 });
 
 test('auto-format gate: the predicate never skips a payload whose DECODED file_path matches the JS regex (randomised spellings)', () => {
@@ -819,6 +822,7 @@ function gatedArms(base) {
   const ls = '{"tool_input":{"command":"ls"}}\n';
   return [
     ['loop-guard (unarmed)', [`${hooks}/PreToolUse/loop-guard.js`], ls],
+    ['outside-read-deliver (no state dir)', [`${hooks}/PostToolUse/outside-read-deliver.js`], ls],
     ['settings-guard', [`${hooks}/PreToolUse/settings-guard.js`], '{"tool_input":{"file_path":"/a/b.js"}}\n'],
     ['runner-guard', [`${hooks}/PreToolUse/runner-guard.js`], ls],
     ['peer-loop-guard', [`${hooks}/PreToolUse/peer-loop-guard.js`], ls],
@@ -832,8 +836,9 @@ function foWorld(fakeNode, ...extraPath) {
   const dir = path.join(base, 'real');
   fs.mkdirSync(dir);
   fs.writeFileSync(path.join(dir, 'node'), fakeNode, { mode: 0o755 });
-  const env = { ...buildEnv(), PATH: [dir, ...extraPath].join(':') };
+  const env = { ...buildEnv(), PATH: [dir, ...extraPath].join(':'), CLAUDE_OUTSIDE_READ_DIR: path.join(base, 'no-outside-read') };
   delete env.CLAUDE_LOOP_GUARD;
+  delete env.CLAUDE_OUTSIDE_READ_CHILD;
   delete env.CLAUDE_PLUGIN_ROOT;
   return { base, dir, env, arms: gatedArms(base) };
 }
@@ -902,11 +907,55 @@ test('fail open: each gate falls open only for its own missing tool (tr present,
     const bad = [];
     for (const sh of SHELLS) {
       for (const [name, args, payload] of w.arms) {
-        // loop-guard drains with cat, so without cat it starts node; the tr gates still skip.
-        const want = name.startsWith('loop-guard') ? `ran:${args.join(' ')}\n${payload}` : '';
+        // loop-guard and outside-read-deliver drain with cat, so without cat they start node; the tr gates still skip.
+        const want = (name.startsWith('loop-guard') || name.startsWith('outside-read-deliver')) ? `ran:${args.join(' ')}\n${payload}` : '';
         foCheck(bad, `${sh.join(' ')} ${name}`, foSeen(foRun(sh, args, env, payload)), [0, null, want, '']);
       }
     }
     assert.deepStrictEqual(bad, []);
+  } finally { rmTmp(w.base); }
+});
+
+test('outside-read-deliver gate: path-exact, honors CLAUDE_OUTSIDE_READ_DIR/CLAUDE_CONFIG_DIR/HOME, and fails open when all three env vars are unset', () => {
+  const w = foWorld(NODE_ECHO, '/usr/bin', '/bin');
+  try {
+    const hook = `${w.base}/hooks/PostToolUse/outside-read-deliver.js`;
+    const payload = '{"session_id":"abc","tool_name":"Bash"}\n';
+    // Absent CLAUDE_OUTSIDE_READ_DIR -> skips without starting node
+    assert.deepStrictEqual(foSeen(foRun(['/bin/sh'], [hook], w.env, payload)), [0, null, '', '']);
+    // Existing CLAUDE_OUTSIDE_READ_DIR -> starts node with full stdin
+    const stateDir = path.join(w.base, 'state');
+    fs.mkdirSync(stateDir, { recursive: true });
+    assert.deepStrictEqual(
+      foSeen(foRun(['/bin/sh'], [hook], { ...w.env, CLAUDE_OUTSIDE_READ_DIR: stateDir }, payload)),
+      [0, null, `ran:${hook}\n${payload}`, '']
+    );
+    // Existing dir + CLAUDE_OUTSIDE_READ_CHILD=1 -> skips without starting node
+    assert.deepStrictEqual(
+      foSeen(foRun(['/bin/sh'], [hook], { ...w.env, CLAUDE_OUTSIDE_READ_DIR: stateDir, CLAUDE_OUTSIDE_READ_CHILD: '1' }, payload)),
+      [0, null, '', '']
+    );
+    // CLAUDE_CONFIG_DIR resolution (skips when run/outside-read absent, starts node when present)
+    const cfgDir = path.join(w.base, 'cfg');
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const cfgEnv = { ...w.env, CLAUDE_CONFIG_DIR: cfgDir };
+    delete cfgEnv.CLAUDE_OUTSIDE_READ_DIR;
+    assert.deepStrictEqual(foSeen(foRun(['/bin/sh'], [hook], cfgEnv, payload)), [0, null, '', '']);
+    fs.mkdirSync(path.join(cfgDir, 'run', 'outside-read'), { recursive: true });
+    assert.deepStrictEqual(foSeen(foRun(['/bin/sh'], [hook], cfgEnv, payload)), [0, null, `ran:${hook}\n${payload}`, '']);
+    // Unset CLAUDE_OUTSIDE_READ_DIR, CLAUDE_CONFIG_DIR, and HOME -> fails open to node (os.homedir() fallback)
+    const noHomeEnv = { ...w.env };
+    delete noHomeEnv.CLAUDE_OUTSIDE_READ_DIR;
+    delete noHomeEnv.CLAUDE_CONFIG_DIR;
+    delete noHomeEnv.HOME;
+    assert.deepStrictEqual(foSeen(foRun(['/bin/sh'], [hook], noHomeEnv, payload)), [0, null, `ran:${hook}\n${payload}`, '']);
+    // Path-exactness: other paths must still start node
+    for (const other of [
+      '/x/PreToolUse/outside-read-deliver.js',
+      '/x/PostToolUse/not-outside-read-deliver.js',
+      'outside-read-deliver.js',
+    ]) {
+      assert.deepStrictEqual(foSeen(foRun(['/bin/sh'], [other], w.env, payload)), [0, null, `ran:${other}\n${payload}`, '']);
+    }
   } finally { rmTmp(w.base); }
 });
