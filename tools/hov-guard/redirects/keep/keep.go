@@ -563,14 +563,13 @@ func gitClean(worktree string) bool {
 	if err != nil || len(out) != 0 {
 		return false
 	}
-	// H is a normal cached file. Only exceptional entries need the shared
-	// byte check; ordinary worktrees need Git alone.
+	ordinaryCached := []byte("H ")
 	index, err := git("ls-files", "-v", "--stage", "-z")
 	if err != nil || (len(index) != 0 && index[len(index)-1] != 0) {
 		return false
 	}
 	for record := range bytes.SplitSeq(index, []byte{0}) {
-		if len(record) != 0 && !bytes.HasPrefix(record, []byte("H ")) {
+		if len(record) != 0 && !bytes.HasPrefix(record, ordinaryCached) {
 			cmd := exec.CommandContext(ctx, "python3", "-I", "-S", "-c", skippedCheck, worktree)
 			cmd.Env = env
 			cmd.Stdin = bytes.NewReader(index)

@@ -379,6 +379,29 @@ func TestRemovalChecksSkippedEntries(t *testing.T) {
 	}
 }
 
+func TestSkippedBatchUsesOriginalBlobs(t *testing.T) {
+	w, _ := machine(t)
+	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"
+	writeFile(t, wt+"/a", "")
+	writeFile(t, wt+"/b", "one\x00two\n")
+	writeFile(t, wt+"/c", "original")
+	writeFile(t, wt+"/replacement", "modified")
+	gitRun(t, wt, "add", "--", "a", "b", "c", "replacement")
+	gitRun(t, wt, "commit", "-qm", "multiple blobs")
+	gitRun(t, wt, "update-index", "--assume-unchanged", "--", "a", "b", "c")
+	if !gitClean(wt) {
+		t.Fatal("empty, binary and text files should all match")
+	}
+	gitRun(t, wt, "replace", "HEAD:c", "HEAD:replacement")
+	if !gitClean(wt) {
+		t.Fatal("a local replacement changed the expected bytes")
+	}
+	writeFile(t, wt+"/c", "modified")
+	if gitClean(wt) {
+		t.Fatal("last entry matches the replacement but not the original")
+	}
+}
+
 func TestSkippedLinkAndSparseEntry(t *testing.T) {
 	w, _ := machine(t)
 	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"

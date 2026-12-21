@@ -86,8 +86,6 @@ LIB="${WT_SWEEP_LIB:-$(dirname "$(readlink -f "$0")")/lib}"
 . "$LIB/wt-roots.sh"
 # Merged-PR anchors (refs/remotes/pr-merged/<branch>) written by wt-done.sh: the
 # anchor-excluded unshipped count and the orphan listing are shared, not copied.
-# Missing lib = refuse to run: this script has no errexit, so without the guard every
-# unshipped count would read empty, i.e. 0, and the clean path removes the tree.
 # shellcheck source=SCRIPTDIR/lib/wt-anchor.sh
 . "$LIB/wt-anchor.sh" 2>/dev/null || { echo "wt-sweep: cannot load $LIB/wt-anchor.sh" >&2; exit 1; }
 # Session holds, ignored-deliverable rescue and detached-HEAD pins (hov-stack#384).

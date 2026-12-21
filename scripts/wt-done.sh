@@ -603,12 +603,15 @@ close_one() {
   # Verify, then roll back on any surprise. --soft cannot lose a file, so a
   # non-empty status here means the equality proof was wrong and the honest move
   # is to put the pointer back and refuse rather than to remove anything.
+  local dirty=no
   if ! porc=$(git -C "$wt" status --porcelain) || ! wt_skipped_clean "$wt"; then
-    porc='could not verify local work'
+    dirty=unverified
+  elif [ -n "$porc" ]; then
+    dirty=yes
   fi
-  unp=$(git -C "$wt" rev-list --count HEAD --not --remotes 2>/dev/null); unp="${unp:-0}"
-  if [ -n "$porc" ] || [ "$unp" != 0 ]; then
-    echo "      !! post-reset check failed (dirty:$([ -n "$porc" ] && echo yes || echo no) unpushed:$unp) — rolling back to $orig"
+  unp=$(git -C "$wt" rev-list --count HEAD --not --remotes) || unp=unknown
+  if [ "$dirty" != no ] || [ "$unp" != 0 ]; then
+    echo "      !! post-reset check failed (dirty:$dirty unpushed:$unp) — rolling back to $orig"
     git -C "$wt" reset --soft "$orig" >/dev/null 2>&1
     return 1
   fi
