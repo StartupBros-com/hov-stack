@@ -607,15 +607,37 @@ class ManyWriters(TriesCase):
             self.assertTrue(os.path.samefile(kept, winner))
         self.assertEqual(len(self.rows(self.plain)), 1)
 
-    def test_duplicate_needs_no_write_to_the_record(self):
+    @unittest.skipIf(os.geteuid() == 0, "root writes anywhere")
+    def test_a_second_scorer_needs_no_write_beside_a_kept_copy(self):
         self.declare(self.plain)
         body = "n 4\n12\n"
         self.tried(self.plain, body)
+        self.declare(self.plain, source=SCORER + "\n# new scorer\n")
+        folder = os.path.join(self.plain, "tries/main")
+        os.chmod(folder, 0o555)
+        self.addCleanup(os.chmod, folder, 0o755)
+        row, added = load_module().submit(self.plain, self.cand(body))
+        self.assertEqual((added, row["score"]), (True, 12))
+
+    def test_file_replaced_during_capture_is_captured_whole(self):
         record = load_module()
-        with mock.patch.object(record, "stage_file", side_effect=PermissionError("read only")):
-            row, added = record.submit(self.plain, self.cand(body))
-        self.assertFalse(added)
-        self.assertEqual(row["score"], 12)
+        candidate = self.cand("a" * (2 << 20))
+
+        class ReplaceOnce(io.BytesIO):
+            replaced = False
+
+            def write(self, block):
+                if not self.replaced:
+                    self.replaced = True
+                    with open(candidate + ".new", "wb") as new:
+                        new.write(b"b" * 7)
+                    os.replace(candidate + ".new", candidate)
+                return super().write(block)
+
+        snapshot = ReplaceOnce()
+        try_id, _bits = record.snapshot_file(candidate, snapshot)
+        self.assertEqual(snapshot.getvalue(), b"b" * 7)
+        self.assertEqual(try_id, hashlib.sha256(b"b" * 7).hexdigest()[:12])
 
     def test_in_place_edit_restoring_mtime_during_capture_is_refused(self):
         record = load_module()
@@ -634,30 +656,36 @@ class ManyWriters(TriesCase):
         with self.assertRaisesRegex(record.RecordError, "changed while being copied"):
             record.snapshot_file(candidate, EditOnce())
 
-    def test_named_fallback_stays_out_of_sync_and_never_replaces_a_winner(self):
+    def test_volume_without_hard_links_keeps_the_file_and_no_scratch(self):
         self.declare(self.plain)
         self.sh("git", "init", "-q", cwd=self.plain)
         record = load_module()
-        isdir = os.path.isdir
-        probes = []
+        unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS, errno.EACCES)
+        for score, code in enumerate(unsupported, 1):
+            def no_links(source, _kept, code=code):
+                scratch = os.path.relpath(source, self.plain)
+                self.assertTrue(os.path.isfile(source))
+                stage, off, _unreadable = record.classify(self.plain)
+                self.assertNotIn(scratch, stage + [path for _reason, path in off])
+                raise OSError(code, "no hard links")
 
-        def no_links(source, *args, **kwargs):
-            probes.append(os.path.relpath(source, self.plain))
-            self.assertNotIn(probes[-1], record.classify(self.plain)[0])
-            raise OSError(errno.EOPNOTSUPP, "no hard links")
+            with mock.patch.object(os, "link", no_links):
+                row, _ = record.submit(self.plain, self.cand(f"n 4\n{score}\n"))
+            self.assertEqual(row["score"], score)
+            self.assertEqual(self.read(self.plain, row["file"]), f"n 4\n{score}\n")
+        names = os.listdir(os.path.join(self.plain, "tries/main"))
+        self.assertEqual(sorted(names), sorted(row["id"] + ".txt" for row in self.rows(self.plain)))
 
-        with mock.patch.object(os.path, "isdir", lambda p: p != "/proc/self/fd" and isdir(p)), \
-                mock.patch.object(os, "link", no_links):
-            candidate = self.cand("n 4\n7\n")
-            row, _ = record.submit(self.plain, candidate)
-            self.assertEqual(row["score"], 7)
-            self.write(self.plain, row["file"], "n 4\n22\n")
-            self.declare(self.plain, source=SCORER + "\n# new scorer\n")
-            with self.assertRaisesRegex(record.RecordError, "no longer holds"):
-                record.submit(self.plain, candidate)
-        self.assertEqual(len(probes), 2)
+    def test_changed_kept_copy_is_refused_and_left_alone(self):
+        self.declare(self.plain)
+        candidate = self.cand("n 4\n7\n")
+        record = load_module()
+        row, _ = record.submit(self.plain, candidate)
+        self.write(self.plain, row["file"], "n 4\n22\n")
+        self.declare(self.plain, source=SCORER + "\n# new scorer\n")
+        with self.assertRaisesRegex(record.RecordError, "no longer holds"):
+            record.submit(self.plain, candidate)
         self.assertEqual(self.read(self.plain, row["file"]), "n 4\n22\n")
-        self.assertEqual(os.listdir(os.path.join(self.plain, "tries/main")), [row["id"] + ".txt"])
 
     def test_48_writers_at_once_leave_48_whole_lines(self):
         self.declare(self.plain)

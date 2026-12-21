@@ -5,4 +5,4 @@
 
 ## Details
 
-`record.py try` and the round runner now identify and publish the same snapshot. They check the winning file before scoring and leave a conflicting file untouched. If a file changes during the copy, the recorder can ask for a retry. Folder submissions and existing try IDs are unchanged. This does not repair previously damaged copies.
+`record.py try` and the round runner now identify and publish the same snapshot. They check the winning file before scoring and leave a conflicting file untouched. If a file changes while it is read, the recorder reads it again, and asks for a retry if it keeps changing. Volumes without hard links, such as exFAT, still work. Folder submissions and existing try IDs are unchanged. This does not repair previously damaged copies.
