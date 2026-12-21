@@ -33,6 +33,15 @@ def matches(
                 )
                 stack.callback(os.close, parent)
             leaf = parts[-1]
+            if mode == b"160000":
+                # A gitlink says nothing about edits in the nested index.
+                # Empty placeholders, unlike populated submodules, are safe.
+                fd = os.open(
+                    leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
+                )
+                stack.callback(os.close, fd)
+                with os.scandir(fd) as entries:
+                    return next(entries, None) is None
             data: BinaryIO
             if mode == b"120000":
                 target = os.readlink(leaf, dir_fd=parent)
@@ -54,7 +63,7 @@ def matches(
                 return False
         except FileNotFoundError:
             # Sparse checkout deliberately leaves skip-worktree paths absent.
-            return tag in (b"S", b"s")
+            return mode == b"160000" or tag in (b"S", b"s")
 
         assert batch.stdin is not None and batch.stdout is not None
         batch.stdin.write(oid + b"\n")
@@ -73,7 +82,11 @@ def clean() -> bool:
     records = sys.stdin.buffer.read().split(b"\0")
     if records.pop() != b"":
         return False
-    skipped = [record for record in records if not record.startswith(b"H ")]
+    skipped = [
+        record
+        for record in records
+        if not record.startswith(b"H ") or record.startswith(b"H 160000 ")
+    ]
     if not skipped:
         return True
 
@@ -88,7 +101,10 @@ def clean() -> bool:
             header, name = record.split(b"\t", 1)
             tag, mode, oid, stage = header.split()
             if (
-                tag not in (b"h", b"s", b"S")
+                (
+                    tag not in (b"h", b"s", b"S")
+                    and not (tag == b"H" and mode == b"160000")
+                )
                 or stage != b"0"
                 or not matches(batch, tag, mode, oid, name)
             ):

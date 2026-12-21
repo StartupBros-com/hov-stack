@@ -569,7 +569,7 @@ func gitClean(worktree string) bool {
 		return false
 	}
 	for record := range bytes.SplitSeq(index, []byte{0}) {
-		if len(record) != 0 && !bytes.HasPrefix(record, ordinaryCached) {
+		if len(record) != 0 && (!bytes.HasPrefix(record, ordinaryCached) || bytes.HasPrefix(record, []byte("H 160000 "))) {
 			cmd := exec.CommandContext(ctx, "python3", "-I", "-S", "-c", skippedCheck, worktree)
 			cmd.Env = env
 			cmd.Stdin = bytes.NewReader(index)

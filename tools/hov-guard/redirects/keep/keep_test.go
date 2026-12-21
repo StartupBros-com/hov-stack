@@ -402,6 +402,26 @@ func TestSkippedBatchUsesOriginalBlobs(t *testing.T) {
 	}
 }
 
+func TestWorktreeSubmodule(t *testing.T) {
+	w, _ := machine(t)
+	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"
+	gitRun(t, wt, "-c", "protocol.file.allow=always", "submodule", "add", "-q", "--", w.Home+"/SITES/repo-b", "module")
+	gitRun(t, wt, "commit", "-qm", "link a local module")
+	if gitClean(wt) {
+		t.Error("populated submodule cannot be verified by parent status")
+	}
+	gitRun(t, wt+"/module", "update-index", "--assume-unchanged", "--", "README.md")
+	writeFile(t, wt+"/module/README.md", "unique edit\n")
+	if v := w.Removal("/", []string{wt}, ""); v.Reason != Worktree {
+		t.Errorf("allowed hidden submodule edit: %+v", v)
+	}
+	other := w.Home + "/SITES/repo-a/.claude/worktrees/no-modules"
+	gitRun(t, wt, "worktree", "add", "-q", "--detach", other, "HEAD")
+	if !gitClean(other) {
+		t.Fatal("empty submodule directory blocked cleanup")
+	}
+}
+
 func TestSkippedLinkAndSparseEntry(t *testing.T) {
 	w, _ := machine(t)
 	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"

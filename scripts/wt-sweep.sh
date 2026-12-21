@@ -264,7 +264,7 @@ remove_wt(){ # $1 repo  $2 worktree  [$3 bundled stash commit]
   fi
   # A bundle or WIP commit cannot save a flagged edit made during the sweep.
   if ! wt_skipped_clean "$2"; then
-    echo "      => SKIP (hidden edits or index check failed; nothing removed)"
+    echo "      => SKIP (hidden edits, populated submodule or index check failed; nothing removed)"
     n_skip=$((n_skip+1)); return 1
   fi
   # stash create leaves the archived edits in place. Commit only tracked
@@ -411,7 +411,7 @@ except Exception:
       echo "  ~ skip (cannot count unshipped commits; nothing removed): $(basename "$wt")"; n_skip=$((n_skip+1)); continue
     fi
     if ! porc=$(git -C "$wt" status --porcelain) || ! wt_skipped_clean "$wt"; then
-      echo "  ~ skip (hidden edits or index check failed; nothing removed): $base"; n_skip=$((n_skip+1)); continue
+      echo "  ~ skip (hidden edits, populated submodule or index check failed; nothing removed): $base"; n_skip=$((n_skip+1)); continue
     fi
     trk=$(printf '%s' "$porc"|grep -vc '^??'); [ -z "$porc" ]&&trk=0
     unt=$(printf '%s' "$porc"|grep -c '^??'); [ -z "$porc" ]&&unt=0

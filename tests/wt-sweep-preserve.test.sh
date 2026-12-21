@@ -113,6 +113,21 @@ if [ -d "$WT" ]; then
   gone "unchanged skip-worktree file does not block cleanup" "$WT"
 fi
 
+mkfix module
+WT="$TMP/module/repo-wt"
+git -C "$WT" -c protocol.file.allow=always submodule add -q -- "$TMP/module/repo" dep || exit 1
+git -C "$WT" commit -qm 'local submodule' || exit 1
+git -C "$WT" push -q origin module || exit 1
+out=$(sweep "$TMP/module" 1 "$EMPTY")
+hasnot "populated module: no impossible removal planned" "$out" 'worktree remove'
+out=$(sweep "$TMP/module" 0 "$EMPTY")
+hasnot "populated module: skip rather than failing during removal" "$out" '!! FAILED'
+kept "populated module: worktree kept" "$WT"
+git -C "$WT/dep" update-index --assume-unchanged -- base.txt || exit 1
+printf 'private work\n' >"$WT/dep/base.txt"
+out=$(sweep "$TMP/module" 0 "$EMPTY")
+grep -qx 'private work' "$WT/dep/base.txt" && ok "hidden submodule bytes survived" || no "hidden submodule bytes lost"
+
 # Save an ordinary edit after the sweeper's last probe, just as Git receives
 # the removal. Only the fixture path is touched. Git makes the real decision.
 mkfix lastwrite
