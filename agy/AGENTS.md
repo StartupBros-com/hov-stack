@@ -113,7 +113,9 @@ A `--confirm-*` flag is a guard, not permission: never add one without that go.
 Read secret files (.env, keys) only when the task needs them; never print a value.
 
 Never start agy work that runs without the operator watching: no `schedule` tool,
-no `/schedule`, no remote control, and no `agy -p` launched from inside a session.
+no `/schedule`, no remote control, and no `agy -p` launched from inside an agy
+session (on-demand cross-family `hov-advise --lane neon` from an active Claude
+Code or Codex session is the sole explicit headless carve-out).
 
 ## Run it now
 

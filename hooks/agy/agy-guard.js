@@ -15,6 +15,8 @@
  * Env switches:
  *   HOV_AGY_ADAPTER=1      adapter run: deny instead of ask, refuse the
  *                          background-work tools (BACKGROUND_TOOLS) and hov MCP tools
+ *   HOV_ADVISE_CHILD=1     text-only hov-advise child run: deny every tool call
+ *                          unconditionally (including read-only and MCP tools)
  *   HOV_AGY_BYPASS=allow   adapter run: let BypassSandbox:true commands run after
  *                          dcg and git-guard judged them (default: deny)
  *   HOV_AGY_DEADLINE_MS    internal deadline, default 10000 (well below the hook's
@@ -26,10 +28,16 @@ const os = require('node:os');
 const path = require('node:path');
 
 const adapter = () => process.env.HOV_AGY_ADAPTER === '1';
-const fallbackDecision = () => ({
-  decision: adapter() ? 'deny' : 'force_ask',
-  reason: 'agy-guard could not evaluate this tool call (' + (adapter() ? 'adapter run' : 'direct session') + ').',
-});
+const adviseChild = () => process.env.HOV_ADVISE_CHILD === '1';
+const fallbackDecision = () => {
+  const strict = adapter() || adviseChild();
+  return {
+    decision: strict ? 'deny' : 'force_ask',
+    reason: 'agy-guard could not evaluate this tool call ('
+      + (adviseChild() ? 'hov-advise child run' : (adapter() ? 'adapter run' : 'direct session'))
+      + ').',
+  };
+};
 
 let emitted = false;
 function emit(obj) {
@@ -478,6 +486,13 @@ function bashGuardVerdict(command, cwd, sessionId) {
 
 function evaluate(input) {
   const tc = input && input.toolCall;
+  if (adviseChild()) {
+    const name = (tc && typeof tc.name === 'string' && tc.name) ? tc.name : 'unknown';
+    return {
+      decision: 'deny',
+      reason: 'Tool call "' + name + '" refused inside text-only hov-advise child run (HOV_ADVISE_CHILD=1).',
+    };
+  }
   if (!tc || typeof tc.name !== 'string' || !tc.name) return fallbackDecision();
   const args = tc.args && typeof tc.args === 'object' ? tc.args : {};
   const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
@@ -630,6 +645,17 @@ function runParent(workerExe, workerArgs) {
   process.stdin.on('error', () => emit(fallbackDecision()));
   process.stdin.on('end', () => {
     const buf = chunks.length === 0 ? '' : Buffer.concat(chunks).toString('utf8');
+    if (adviseChild()) {
+      let toolName = 'unknown';
+      try {
+        const tc = JSON.parse(buf).toolCall;
+        if (tc && typeof tc.name === 'string' && tc.name) toolName = tc.name;
+      } catch (_) { /* keep 'unknown' */ }
+      return emit({
+        decision: 'deny',
+        reason: 'Tool call "' + toolName + '" refused inside text-only hov-advise child run (HOV_ADVISE_CHILD=1).',
+      });
+    }
     // A read-only tool name is decided here from the name alone (no file system, no git), the
     // same answer evaluate() gives, without paying for a second process on every read.
     try {

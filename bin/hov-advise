@@ -41,15 +41,45 @@ const outsideRead = require(path.join(REPO_ROOT, 'hooks', 'lib', 'outside-read.j
 const compactAnchors = require(path.join(REPO_ROOT, 'hooks', 'lib', 'compact-anchors.js'));
 
 const MODES = new Set(['plan', 'stuck', 'verify']);
-const LANES = new Set(['auto', 'astra', 'neon', 'fable', 'deep-think']);
+const LANES = new Set(['auto', 'astra', 'neon', 'fable', 'mythos', 'opus', 'grok', 'deep-think']);
 const FAMILIES = new Set(['claude', 'codex', 'gemini', 'grok']);
+const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 const SESSION_ID = /^[A-Za-z0-9_-]{1,80}$/;
 const MODEL_MAX = 128;
 
 const DEFAULT_CAP = 4;
 const MAX_CAP = 20;
 const DEFAULT_TIMEOUT_MS = 180_000;
+const AUTO_TOTAL_TIMEOUT_MS = 240_000;
+const AUTO_RUNG_TIMEOUT_MS = 120_000;
 const DEEP_THINK_TIMEOUT_MS = 900_000;
+const DEFAULT_AGY_MODEL = 'gemini-4-neon-xhigh';
+const AGY_LOCKDOWN_SETTINGS = JSON.stringify({
+  toolPermission: 'strict',
+  allowNonWorkspaceAccess: false,
+  enableTerminalSandbox: true,
+  permissions: {
+    allow: [],
+    ask: [],
+    deny: [
+      'read_file(*)',
+      'write_file(*)',
+      'command(*)',
+      'mcp(*)',
+      'read_url(*)',
+      'execute_url(*)',
+      'unsandboxed(*)',
+    ],
+  },
+});
+const LANE_DEFAULT_EFFORT = {
+  astra: 'xhigh',
+  neon: 'xhigh',
+  fable: 'xhigh',
+  mythos: 'xhigh',
+  opus: 'xhigh',
+  grok: 'low',
+};
 const KILL_GRACE_MS = 5_000;
 const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 2_000;
@@ -117,6 +147,7 @@ const BASE_CHILD_ENV_ALLOW = [
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE',
 ];
 const CODEX_ENV_EXTRA = ['CODEX_HOME', 'CODEX_BIN'];
+const AGY_ENV_EXTRA = ['AGY_BIN', 'GEMINI_HOME'];
 
 const ADVISE_HEAD = 'Advisory second opinion ';
 
@@ -423,6 +454,7 @@ function inferCallerFamily(env = process.env) {
   const explicit = (env.HOV_ADVISE_CALLER_FAMILY || '').trim().toLowerCase();
   if (FAMILIES.has(explicit)) return explicit;
   if (env.CODEX_THREAD_ID || env.CODEX_SANDBOX || env.CODEX_CI) return 'codex';
+  if (env.ANTIGRAVITY_AGENT || env.ANTIGRAVITY_CONVERSATION_ID) return 'gemini';
   return 'claude';
 }
 
@@ -432,6 +464,7 @@ function inferSessionId(env = process.env) {
     env.CLAUDE_SESSION_ID,
     env.CODEX_THREAD_ID,
     env.CODEX_COMPANION_SESSION_ID,
+    env.ANTIGRAVITY_CONVERSATION_ID,
   ];
   for (const raw of candidates) {
     if (typeof raw === 'string' && SESSION_ID.test(raw.trim())) {
@@ -470,13 +503,49 @@ function pickFirst(models, matchers) {
   return null;
 }
 
+function findCatalogEntry(modelId, catalogEntries) {
+  if (!modelId || !Array.isArray(catalogEntries)) return null;
+  const s = String(modelId).trim().toLowerCase();
+  const targetNorm = stripContextSuffix(s);
+  return catalogEntries.find(
+    (e) => e && typeof e.id === 'string' && (e.id.toLowerCase() === s || stripContextSuffix(e.id) === targetNorm)
+  ) || null;
+}
+
 /**
- * Resolve cross-family transport and model.
- * Returns { ok, transport, lane, model, family, authEnv, catalog } or { ok: false, code, reason }.
+ * Adapter routes (such as agy-adapter) refuse tool-less requests or let
+ * hov-router's `sideRequests` silently rewrite them to a helper model
+ * (e.g. `helpers use claude-haiku-5-5`). Tool-less `claude -p --tools ''`
+ * must never target such routes or claim cross-family provenance from them.
  */
-function resolveRoute(opts, env = process.env) {
+function isAdapterHelperRedirectRoute(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  const desc = typeof entry.description === 'string' ? entry.description : '';
+  return /\bhelpers?\s+use\b/i.test(desc)
+    || /\binference\s+on\s+(?:agy|antigravity|adapter)/i.test(desc)
+    || /\bside\s*requests?\b/i.test(desc);
+}
+
+function isGeminiGatewayRouteId(modelId) {
+  return typeof modelId === 'string' && modelId.trim().toLowerCase().startsWith('claude-bccf-route-gemini-');
+}
+
+function isUnverifiedOrRedirectedGeminiGateway(modelId, catalog) {
+  const entry = findCatalogEntry(modelId, catalog);
+  if (isAdapterHelperRedirectRoute(entry)) return { blocked: true, redirected: true, entry };
+  if (isGeminiGatewayRouteId(modelId) && !entry) return { blocked: true, redirected: false, entry: null };
+  return { blocked: false, redirected: false, entry };
+}
+
+/**
+ * Resolve cross-family transport and ordered candidate list.
+ * Returns { ok, transport, lane, model, effort, family, authEnv, catalog, candidates }
+ * or { ok: false, code, reason }.
+ */
+function resolveRoutePlan(opts, env = process.env) {
   const caller = opts.callerFamily;
   const allowSame = Boolean(opts.allowSameFamily);
+  const insideAgy = Boolean(env.ANTIGRAVITY_AGENT || env.ANTIGRAVITY_CONVERSATION_ID);
   const authEnv = resolveClaudeAuthEnv(env);
   const hasProxyBaseUrl = Boolean(authEnv.ANTHROPIC_BASE_URL) && !isOfficialAnthropicUrl(authEnv.ANTHROPIC_BASE_URL);
   const catalogState = hasProxyBaseUrl
@@ -488,9 +557,11 @@ function resolveRoute(opts, env = process.env) {
   const cfg = loadPrivacyConfig(env);
   const codexBin = env.CODEX_BIN || 'codex';
   const claudeBin = env.CLAUDE_BIN || 'claude';
+  const agyBin = env.AGY_BIN || 'agy';
   const deepThinkBin = env.HOV_DEEP_THINK_BIN || path.join(REPO_ROOT, 'bin', 'deep-think');
   const hasClaude = isExecutableOnPath(claudeBin, env);
   const hasCodex = isExecutableOnPath(codexBin, env);
+  const hasAgy = isExecutableOnPath(agyBin, env);
   const canBareClaude = hasClaude && claudeHasBareAuth(authEnv);
 
   const checkFamily = (route) => {
@@ -504,7 +575,9 @@ function resolveRoute(opts, env = process.env) {
         reason: `${why}; pick a cross-family lane or pass --allow-same-family`,
       };
     }
-    return { ok: true, authEnv, catalog, ...route };
+    const effort = route.effort || LANE_DEFAULT_EFFORT[route.lane] || null;
+    const normalized = { authEnv, catalog, ...route, effort };
+    return { ok: true, ...normalized, candidates: [normalized] };
   };
 
   if (opts.model) {
@@ -525,32 +598,117 @@ function resolveRoute(opts, env = process.env) {
     if (parsed.toLowerCase().startsWith('claude-bccf-route-') && !hasGatewayUrl) {
       return { ok: false, code: 3, reason: `gateway route "${parsed}" requires ANTHROPIC_BASE_URL` };
     }
+    const gemCheck = isUnverifiedOrRedirectedGeminiGateway(parsed, catalog);
+    if (gemCheck.blocked) {
+      return {
+        ok: false,
+        code: 5,
+        reason: gemCheck.redirected
+          ? `gateway route "${parsed}" redirects tool-less helper requests (${gemCheck.entry.description}); use --lane neon (agy CLI) instead`
+          : `cannot verify gateway route "${parsed}" does not redirect tool-less helper requests (no matching entry in gateway-models.json); refresh catalog or use --lane neon (agy CLI)`,
+      };
+    }
     return checkFamily({
       transport: 'claude',
       lane: 'custom',
       model: parsed,
+      effort: null,
       family: modelFamily(parsed, catalog),
     });
   }
 
-  const pickCodexGateway = () => pickFirst(models, [
+  const nonRedirectModels = models.filter((id) => !isAdapterHelperRedirectRoute(findCatalogEntry(id, catalog)));
+
+  const pickCodexGateway = () => pickFirst(nonRedirectModels, [
     (id) => id === 'claude-bccf-route-codex-pool-astra[1m]',
     (id) => /^claude-bccf-route-codex-.*astra/i.test(id),
     (id) => id.startsWith('claude-bccf-route-codex-'),
     (id) => modelFamily(id, catalog) === 'codex',
   ]);
 
-  const pickGeminiGateway = () => pickFirst(models, [
+  const pickGeminiGateway = () => pickFirst(nonRedirectModels, [
     (id) => id === 'claude-bccf-route-gemini-neon',
     (id) => /^claude-bccf-route-gemini-.*neon/i.test(id),
     (id) => id.startsWith('claude-bccf-route-gemini-'),
     (id) => modelFamily(id, catalog) === 'gemini',
   ]);
 
-  const pickClaudeGateway = () => pickFirst(models, [
-    (id) => id === 'claude-fable-5-2',
-    (id) => /^claude-bccf-route-cvp-(?:fable|mythos|opus)/i.test(id),
+  const pickGrokGateway = () => pickFirst(nonRedirectModels, [
+    (id) => id === 'claude-bccf-route-grok-primary',
+    (id) => id.startsWith('claude-bccf-route-grok-'),
+    (id) => modelFamily(id, catalog) === 'grok',
   ]);
+
+  const pickFableGateway = () => pickFirst(nonRedirectModels, [
+    (id) => id === 'claude-fable-5-2',
+    (id) => /^claude-bccf-route-cvp-fable/i.test(id),
+  ]);
+
+  const pickMythosGateway = () => pickFirst(nonRedirectModels, [
+    (id) => id === 'claude-bccf-route-cvp-mythos',
+    (id) => /^claude-bccf-route-cvp-mythos/i.test(id),
+  ]);
+
+  const pickOpusGateway = () => pickFirst(nonRedirectModels, [
+    (id) => id === 'claude-bccf-route-cvp-opus',
+    (id) => /^claude-bccf-route-cvp-opus/i.test(id),
+  ]);
+
+  const buildAstraCandidate = () => {
+    if (canBareClaude && hasGatewayUrl) {
+      const gw = pickCodexGateway();
+      if (gw) return { transport: 'claude', lane: 'astra', model: gw, effort: LANE_DEFAULT_EFFORT.astra, family: 'codex' };
+      if (cfg && cfg.model && modelFamily(cfg.model, catalog) === 'codex' && !isAdapterHelperRedirectRoute(findCatalogEntry(cfg.model, catalog))) {
+        return { transport: 'claude', lane: 'astra', model: cfg.model, effort: LANE_DEFAULT_EFFORT.astra, family: 'codex' };
+      }
+    }
+    if (hasCodex) {
+      return { transport: 'codex', lane: 'astra', model: 'codex-cli', effort: LANE_DEFAULT_EFFORT.astra, family: 'codex' };
+    }
+    return null;
+  };
+
+  const buildNeonCandidate = () => {
+    // Headless agy subagent carve-out applies only to active Claude Code / Codex sessions, never nested inside agy.
+    if (hasAgy && !insideAgy) {
+      return { transport: 'agy', lane: 'neon', model: DEFAULT_AGY_MODEL, effort: LANE_DEFAULT_EFFORT.neon, family: 'gemini', bin: agyBin };
+    }
+    if (canBareClaude && hasGatewayUrl) {
+      const gw = pickGeminiGateway();
+      if (gw) return { transport: 'claude', lane: 'neon', model: gw, effort: LANE_DEFAULT_EFFORT.neon, family: 'gemini' };
+      if (cfg && cfg.model && modelFamily(cfg.model, catalog) === 'gemini' && !isUnverifiedOrRedirectedGeminiGateway(cfg.model, catalog).blocked) {
+        return { transport: 'claude', lane: 'neon', model: cfg.model, effort: LANE_DEFAULT_EFFORT.neon, family: 'gemini' };
+      }
+    }
+    return null;
+  };
+
+  const buildGrokCandidate = () => {
+    if (canBareClaude && hasGatewayUrl) {
+      const gw = pickGrokGateway();
+      if (gw) return { transport: 'claude', lane: 'grok', model: gw, effort: LANE_DEFAULT_EFFORT.grok, family: 'grok' };
+    }
+    return null;
+  };
+
+  const buildFableCandidate = () => {
+    if (!canBareClaude) return null;
+    const model = pickFableGateway() || 'claude-fable-5-2';
+    return { transport: 'claude', lane: 'fable', model, effort: LANE_DEFAULT_EFFORT.fable, family: 'claude' };
+  };
+
+  const buildMythosCandidate = () => {
+    if (!canBareClaude) return null;
+    const gw = pickMythosGateway();
+    if (!gw) return null;
+    return { transport: 'claude', lane: 'mythos', model: gw, effort: LANE_DEFAULT_EFFORT.mythos, family: 'claude' };
+  };
+
+  const buildOpusCandidate = () => {
+    if (!canBareClaude) return null;
+    const model = pickOpusGateway() || 'opus';
+    return { transport: 'claude', lane: 'opus', model, effort: LANE_DEFAULT_EFFORT.opus, family: 'claude' };
+  };
 
   if (opts.lane === 'deep-think') {
     if (!isExecutableOnPath(deepThinkBin, env)) {
@@ -560,22 +718,15 @@ function resolveRoute(opts, env = process.env) {
       transport: 'deep-think',
       lane: 'deep-think',
       model: 'gemini-4-carbon',
+      effort: null,
       family: 'gemini',
       bin: deepThinkBin,
     });
   }
 
   if (opts.lane === 'astra') {
-    if (canBareClaude && hasGatewayUrl) {
-      const gw = pickCodexGateway();
-      if (gw) return checkFamily({ transport: 'claude', lane: 'astra', model: gw, family: 'codex' });
-      if (cfg && cfg.model && modelFamily(cfg.model, catalog) === 'codex') {
-        return checkFamily({ transport: 'claude', lane: 'astra', model: cfg.model, family: 'codex' });
-      }
-    }
-    if (hasCodex) {
-      return checkFamily({ transport: 'codex', lane: 'astra', model: 'codex-cli', family: 'codex' });
-    }
+    const c = buildAstraCandidate();
+    if (c) return checkFamily(c);
     return {
       ok: false,
       code: 3,
@@ -584,93 +735,157 @@ function resolveRoute(opts, env = process.env) {
   }
 
   if (opts.lane === 'neon') {
-    if (canBareClaude && hasGatewayUrl) {
-      const gw = pickGeminiGateway();
-      if (gw) return checkFamily({ transport: 'claude', lane: 'neon', model: gw, family: 'gemini' });
-      if (cfg && cfg.model && modelFamily(cfg.model, catalog) === 'gemini') {
-        return checkFamily({ transport: 'claude', lane: 'neon', model: cfg.model, family: 'gemini' });
-      }
+    if (insideAgy && !allowSame) {
+      return checkFamily({ transport: 'agy', lane: 'neon', model: DEFAULT_AGY_MODEL, effort: LANE_DEFAULT_EFFORT.neon, family: 'gemini', bin: agyBin });
     }
+    const c = buildNeonCandidate();
+    if (c) return checkFamily(c);
+    if (insideAgy) {
+      return {
+        ok: false,
+        code: 3,
+        reason: 'neon lane unavailable inside an active agy session (nested headless agy is disallowed; pick a cross-family lane such as --lane astra or --lane fable)',
+      };
+    }
+    const hasRedirectedGemini = hasGatewayUrl && models.some((id) => modelFamily(id, catalog) === 'gemini' && isAdapterHelperRedirectRoute(findCatalogEntry(id, catalog)));
+    return {
+      ok: false,
+      code: 3,
+      reason: hasRedirectedGemini
+        ? `neon lane unavailable: agy binary not executable (${agyBin}) and gateway Gemini route redirects tool-less helpers via sideRequests`
+        : canBareClaude
+          ? `neon lane unavailable: agy binary not executable (${agyBin}) and no direct Gemini gateway route in gateway-models.json`
+          : hasClaude
+            ? `neon lane unavailable: agy binary not executable (${agyBin}) and claude bare-mode auth unavailable`
+            : `neon lane unavailable: neither agy (${agyBin}) nor claude (${claudeBin}) binary executable`,
+    };
+  }
+
+  if (opts.lane === 'grok') {
+    const c = buildGrokCandidate();
+    if (c) return checkFamily(c);
     return {
       ok: false,
       code: 3,
       reason: canBareClaude
-        ? 'neon lane unavailable: no claude-bccf-route-gemini-* model in gateway-models.json (or ANTHROPIC_BASE_URL unset)'
+        ? 'grok lane unavailable: no claude-bccf-route-grok-* model in gateway-models.json (or ANTHROPIC_BASE_URL unset)'
         : hasClaude
-          ? 'neon lane unavailable: claude bare-mode auth unavailable'
-          : `neon lane unavailable: claude binary not executable (${claudeBin})`,
+          ? 'grok lane unavailable: claude bare-mode auth unavailable'
+          : `grok lane unavailable: claude binary not executable (${claudeBin})`,
     };
   }
 
   if (opts.lane === 'fable') {
-    if (!canBareClaude) {
-      return {
-        ok: false,
-        code: 3,
-        reason: hasClaude
-          ? 'fable lane unavailable: claude bare-mode auth unavailable'
-          : `fable lane unavailable: claude binary not executable (${claudeBin})`,
-      };
-    }
-    const model = pickClaudeGateway() || 'claude-fable-5-2';
-    return checkFamily({ transport: 'claude', lane: 'fable', model, family: 'claude' });
-  }
-
-  // lane === 'auto'
-  if (caller === 'claude') {
-    if (canBareClaude && hasGatewayUrl) {
-      if (cfg && cfg.model) {
-        const fam = modelFamily(cfg.model, catalog);
-        if (fam !== 'claude' && fam !== 'unknown') {
-          return checkFamily({
-            transport: 'claude',
-            lane: fam === 'codex' ? 'astra' : fam === 'gemini' ? 'neon' : fam,
-            model: cfg.model,
-            family: fam,
-          });
-        }
-      }
-      const gwCodex = pickCodexGateway();
-      if (gwCodex) return checkFamily({ transport: 'claude', lane: 'astra', model: gwCodex, family: 'codex' });
-      const gwGemini = pickGeminiGateway();
-      if (gwGemini) return checkFamily({ transport: 'claude', lane: 'neon', model: gwGemini, family: 'gemini' });
-    }
-    if (hasCodex) {
-      return checkFamily({ transport: 'codex', lane: 'astra', model: 'codex-cli', family: 'codex' });
-    }
-    return {
-      ok: false,
-      code: 3,
-      reason: 'no cross-family critic available for caller "claude" (no usable Codex/Gemini gateway route and no codex binary on PATH)',
-    };
-  }
-
-  if (caller === 'codex') {
-    if (canBareClaude) {
-      const gwClaude = pickClaudeGateway();
-      return checkFamily({ transport: 'claude', lane: 'fable', model: gwClaude || 'claude-fable-5-2', family: 'claude' });
-    }
+    const c = buildFableCandidate();
+    if (c) return checkFamily(c);
     return {
       ok: false,
       code: 3,
       reason: hasClaude
-        ? 'no cross-family critic available for caller "codex" (claude bare-mode auth unavailable)'
-        : `no cross-family critic available for caller "codex" (claude binary not executable: ${claudeBin})`,
+        ? 'fable lane unavailable: claude bare-mode auth unavailable'
+        : `fable lane unavailable: claude binary not executable (${claudeBin})`,
     };
   }
 
-  // caller === 'gemini' or 'grok'
-  if (canBareClaude && hasGatewayUrl) {
-    const gwCodex = pickCodexGateway();
-    if (gwCodex) return checkFamily({ transport: 'claude', lane: 'astra', model: gwCodex, family: 'codex' });
+  if (opts.lane === 'mythos') {
+    const c = buildMythosCandidate();
+    if (c) return checkFamily(c);
+    return {
+      ok: false,
+      code: 3,
+      reason: canBareClaude
+        ? 'mythos lane unavailable: no claude-bccf-route-cvp-mythos model in gateway-models.json'
+        : hasClaude
+          ? 'mythos lane unavailable: claude bare-mode auth unavailable'
+          : `mythos lane unavailable: claude binary not executable (${claudeBin})`,
+    };
   }
-  if (canBareClaude) {
-    return checkFamily({ transport: 'claude', lane: 'fable', model: pickClaudeGateway() || 'claude-fable-5-2', family: 'claude' });
+
+  if (opts.lane === 'opus') {
+    const c = buildOpusCandidate();
+    if (c) return checkFamily(c);
+    return {
+      ok: false,
+      code: 3,
+      reason: hasClaude
+        ? 'opus lane unavailable: claude bare-mode auth unavailable'
+        : `opus lane unavailable: claude binary not executable (${claudeBin})`,
+    };
   }
-  if (hasCodex) {
-    return checkFamily({ transport: 'codex', lane: 'astra', model: 'codex-cli', family: 'codex' });
+
+  // lane === 'auto': build ordered cross-family OAuth failover candidates
+  const rawCandidates = [];
+  const seen = new Set();
+  const addCandidate = (cand) => {
+    if (!cand) return;
+    if (!allowSame && (cand.family === caller || cand.family === 'unknown')) return;
+    const key = `${cand.transport}:${cand.model}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    rawCandidates.push({ authEnv, catalog, ...cand });
+  };
+
+  if (caller === 'claude') {
+    if (canBareClaude && hasGatewayUrl && cfg && cfg.model) {
+      const fam = modelFamily(cfg.model, catalog);
+      const gemBlocked = isUnverifiedOrRedirectedGeminiGateway(cfg.model, catalog).blocked;
+      if (fam !== 'claude' && fam !== 'unknown' && !gemBlocked) {
+        const laneName = fam === 'codex' ? 'astra' : fam === 'gemini' ? 'neon' : fam;
+        addCandidate({
+          transport: 'claude',
+          lane: laneName,
+          model: cfg.model,
+          effort: LANE_DEFAULT_EFFORT[laneName] || null,
+          family: fam,
+        });
+      }
+    }
+    addCandidate(buildAstraCandidate());
+    if (hasCodex) addCandidate({ transport: 'codex', lane: 'astra', model: 'codex-cli', effort: LANE_DEFAULT_EFFORT.astra, family: 'codex' });
+    addCandidate(buildNeonCandidate());
+    addCandidate(buildGrokCandidate());
+  } else if (caller === 'codex') {
+    if (canBareClaude) {
+      addCandidate(buildFableCandidate());
+      addCandidate(buildMythosCandidate());
+      addCandidate(buildOpusCandidate());
+    }
+    addCandidate(buildNeonCandidate());
+    addCandidate(buildGrokCandidate());
+  } else if (caller === 'gemini') {
+    addCandidate(buildAstraCandidate());
+    if (hasCodex) addCandidate({ transport: 'codex', lane: 'astra', model: 'codex-cli', effort: LANE_DEFAULT_EFFORT.astra, family: 'codex' });
+    addCandidate(buildFableCandidate());
+    addCandidate(buildMythosCandidate());
+    addCandidate(buildOpusCandidate());
+    addCandidate(buildGrokCandidate());
+  } else {
+    // caller === 'grok'
+    addCandidate(buildAstraCandidate());
+    if (hasCodex) addCandidate({ transport: 'codex', lane: 'astra', model: 'codex-cli', effort: LANE_DEFAULT_EFFORT.astra, family: 'codex' });
+    addCandidate(buildFableCandidate());
+    addCandidate(buildMythosCandidate());
+    addCandidate(buildOpusCandidate());
+    addCandidate(buildNeonCandidate());
   }
-  return { ok: false, code: 3, reason: `no cross-family critic available for caller "${caller}"` };
+
+  if (rawCandidates.length === 0) {
+    return {
+      ok: false,
+      code: 3,
+      reason: caller === 'codex'
+        ? (hasClaude
+          ? 'no cross-family critic available for caller "codex" (claude bare-mode auth unavailable)'
+          : `no cross-family critic available for caller "codex" (claude binary not executable: ${claudeBin})`)
+        : `no cross-family critic available for caller "${caller}" (no usable gateway route, codex, or agy binary available)`,
+    };
+  }
+
+  return { ok: true, ...rawCandidates[0], candidates: rawCandidates };
+}
+
+function resolveRoute(opts, env = process.env) {
+  return resolveRoutePlan(opts, env);
 }
 
 function isSecretPath(filePath) {
@@ -1383,7 +1598,7 @@ function killProcessGroup(child, graceMs = KILL_GRACE_MS) {
   return hard;
 }
 
-function callClaude(prompt, route, env) {
+function callClaude(prompt, route, env, limitMs = null) {
   return new Promise((resolve) => {
     const childEnv = outsideRead.readerEnv(env);
     const authEnv = route.authEnv || resolveClaudeAuthEnv(env);
@@ -1397,6 +1612,7 @@ function callClaude(prompt, route, env) {
     childEnv.CLAUDE_CODE_DISABLE_CLAUDE_MDS = '1';
     childEnv.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = '1';
     childEnv[outsideRead.CHILD_MARKER] = '1';
+    childEnv.HOV_ADVISE_CHILD = '1';
 
     const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'hov-advise-'));
     const args = [
@@ -1404,6 +1620,9 @@ function callClaude(prompt, route, env) {
       '--strict-mcp-config', '--max-turns', '1', '--output-format', 'json',
       '--model', route.model,
     ];
+    if (route.effort && EFFORTS.has(route.effort)) {
+      args.push('--effort', route.effort);
+    }
     const child = spawn(env.CLAUDE_BIN || 'claude', args, {
       cwd: tmpCwd,
       env: childEnv,
@@ -1417,7 +1636,7 @@ function callClaude(prompt, route, env) {
     let stderr = '';
     let timedOut = false;
     let hardKillTimer = null;
-    const ms = timeoutMs(env, DEFAULT_TIMEOUT_MS);
+    const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
     const timer = setTimeout(() => {
       timedOut = true;
       hardKillTimer = killProcessGroup(child);
@@ -1504,9 +1723,10 @@ function parseCodexServedModel(stderr) {
   return null;
 }
 
-function callCodex(prompt, route, env) {
+function callCodex(prompt, route, env, limitMs = null) {
   return new Promise((resolve) => {
     const childEnv = buildAllowlistedEnv(env, CODEX_ENV_EXTRA, []);
+    childEnv.HOV_ADVISE_CHILD = '1';
 
     const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'hov-advise-codex-'));
     const outFile = path.join(tmpCwd, 'last-message.txt');
@@ -1519,7 +1739,7 @@ function callCodex(prompt, route, env) {
       '-c', 'mcp_servers={}',
       '-c', 'web_search="disabled"',
       '-c', 'features.shell_tool=false',
-      '-c', 'model_reasoning_effort="high"',
+      '-c', `model_reasoning_effort="${route.effort && EFFORTS.has(route.effort) ? route.effort : 'xhigh'}"`,
       '-o', outFile,
       '-',
     ];
@@ -1536,7 +1756,7 @@ function callCodex(prompt, route, env) {
     let stderr = '';
     let timedOut = false;
     let hardKillTimer = null;
-    const ms = timeoutMs(env, DEFAULT_TIMEOUT_MS);
+    const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
     const timer = setTimeout(() => {
       timedOut = true;
       hardKillTimer = killProcessGroup(child);
@@ -1587,6 +1807,185 @@ function callCodex(prompt, route, env) {
     });
     child.stdin.on('error', () => {});
     child.stdin.end(prompt);
+  });
+}
+
+function parseAgyStream(stdout) {
+  let initModel = null;
+  let result = null;
+  const executedTools = [];
+  const deniedTools = [];
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('{')) continue;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!obj || typeof obj !== 'object') continue;
+    if (obj.event === 'init' && obj.init && typeof obj.init === 'object') {
+      const m = parseModel(obj.init.model);
+      if (m) initModel = m;
+    } else if (obj.event === 'step_update' && obj.step_update && typeof obj.step_update === 'object') {
+      const su = obj.step_update;
+      const isToolStep = su.step_type === 'tool' || Boolean(su.tool_name) || Boolean(su.tool_info) || Boolean(su.subagent_info);
+      if (isToolStep) {
+        const name = (typeof su.tool_name === 'string' && su.tool_name)
+          || (su.tool_info && typeof su.tool_info.name === 'string' && su.tool_info.name)
+          || (su.subagent_info ? 'subagent' : 'unknown_tool');
+        const hasError = Boolean(su.tool_info && su.tool_info.error);
+        const hasOutput = Boolean(su.tool_info && su.tool_info.output !== undefined && su.tool_info.output !== null && su.tool_info.output !== '');
+        if (su.subagent_info || hasOutput || (su.state === 'DONE' && !hasError)) {
+          executedTools.push(name);
+        } else {
+          deniedTools.push(name);
+        }
+      }
+    } else if (obj.event === 'result' && obj.result && typeof obj.result === 'object') {
+      result = obj.result;
+    }
+  }
+  return { initModel, result, executedTools, deniedTools };
+}
+
+function formatAgyError(err) {
+  if (typeof err === 'string') return err.trim().slice(0, 240);
+  if (err && typeof err === 'object') {
+    const msg = typeof err.message === 'string' ? err.message.trim() : '';
+    if (msg) return msg.slice(0, 240);
+    try {
+      return JSON.stringify(err).slice(0, 240);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function callAgy(prompt, route, env, limitMs = null) {
+  return new Promise((resolve) => {
+    const childEnv = buildAllowlistedEnv(env, AGY_ENV_EXTRA, []);
+    // Defense-in-depth text-only isolation:
+    //  1) HOV_ADVISE_CHILD=1 + HOV_AGY_ADAPTER=1 make agy-guard deny every tool call unconditionally.
+    //  2) --no-server keeps the language server embedded inside this process group with childEnv.
+    //  3) --settings enforces strict mode, disables non-workspace access, and denies all tool actions
+    //     natively (Deny > Allow), even on hosts without agy-guard.sh.
+    childEnv.HOV_AGY_ADAPTER = '1';
+    childEnv.HOV_ADVISE_CHILD = '1';
+
+    const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'hov-advise-agy-'));
+    const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
+    const printTimeoutSec = Math.max(5, Math.floor(ms / 1000));
+    const args = [
+      '--model', route.model || DEFAULT_AGY_MODEL,
+      '--input-format', 'stream-json',
+      '--output-format', 'stream-json',
+      '--no-server',
+      '--disable-slash-commands',
+      '--sandbox',
+      '--mode', 'plan',
+      '--settings', AGY_LOCKDOWN_SETTINGS,
+      '--print-timeout', `${printTimeoutSec}s`,
+    ];
+    if (route.effort && EFFORTS.has(route.effort)) {
+      args.push('--effort', route.effort);
+    }
+    const child = spawn(route.bin || env.AGY_BIN || 'agy', args, {
+      cwd: tmpCwd,
+      env: childEnv,
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const tracked = { child, tmpDir: tmpCwd };
+    activeChildren.add(tracked);
+
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let hardKillTimer = null;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      hardKillTimer = killProcessGroup(child);
+    }, ms);
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (hardKillTimer) clearTimeout(hardKillTimer);
+      activeChildren.delete(tracked);
+      try { fs.rmSync(tmpCwd, { recursive: true, force: true }); } catch { /* ignore */ }
+    };
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('error', (e) => {
+      cleanup();
+      resolve({ ok: false, code: 6, reason: `failed to launch agy: ${e.message}` });
+    });
+    child.on('close', (code) => {
+      cleanup();
+      if (timedOut) {
+        return resolve({ ok: false, code: 6, reason: `agy timed out after ${Math.round(ms / 1000)}s` });
+      }
+      const { initModel, result, executedTools, deniedTools } = parseAgyStream(stdout);
+      if (executedTools.length > 0) {
+        const names = [...new Set(executedTools)].join(', ');
+        return resolve({
+          ok: false,
+          code: 5,
+          reason: `agy text-only isolation violation: tool call executed during advisory critique (${names})`,
+        });
+      }
+      if (deniedTools.length > 0) {
+        const names = [...new Set(deniedTools)].join(', ');
+        return resolve({
+          ok: false,
+          code: 6,
+          reason: `agy attempted tool call during text-only critique (${names})`,
+        });
+      }
+      const errDetail = (result && formatAgyError(result.error))
+        || stderr.trim().slice(-240)
+        || `agy exited ${code}`;
+      if (code !== 0) {
+        return resolve({ ok: false, code: 6, reason: `agy exited ${code}: ${errDetail}` });
+      }
+      if (!result || result.status !== 'SUCCESS') {
+        const st = result && result.status ? ` (status: ${result.status})` : '';
+        return resolve({ ok: false, code: 6, reason: `agy returned non-success result${st}: ${errDetail}` });
+      }
+      const text = typeof result.response === 'string' ? result.response.trim() : '';
+      if (!text) {
+        return resolve({ ok: false, code: 6, reason: 'agy returned empty response' });
+      }
+      const resultModel = parseModel(result.model);
+      if (initModel && resultModel && modelFamily(initModel, route.catalog) !== modelFamily(resultModel, route.catalog)) {
+        return resolve({
+          ok: false,
+          code: 5,
+          reason: `agy provenance mismatch: init.model "${initModel}" and result.model "${resultModel}" belong to different families`,
+        });
+      }
+      const servedModel = resultModel || initModel || null;
+      const usage = result.usage && typeof result.usage === 'object' ? result.usage : null;
+      const inTok = usage ? Number(usage.input_tokens) : NaN;
+      const outTok = usage ? Number(usage.output_tokens) : NaN;
+      const thinkTok = usage ? Number(usage.thinking_tokens) : NaN;
+      const inputTokens = Number.isFinite(inTok) ? inTok : null;
+      const hasOut = Number.isFinite(outTok) || Number.isFinite(thinkTok);
+      const outputTokens = hasOut ? ((Number.isFinite(outTok) ? outTok : 0) + (Number.isFinite(thinkTok) ? thinkTok : 0)) : null;
+      resolve({
+        ok: true,
+        text,
+        servedModel,
+        servedModels: servedModel ? [servedModel] : [],
+        ambiguousUsage: false,
+        inputTokens,
+        outputTokens,
+      });
+    });
+    child.stdin.on('error', () => {});
+    const agyPrompt = `Tools are disabled for this read-only advisory critique. Do not invoke any tools; answer directly from the brief below.\n\n${prompt}`;
+    child.stdin.end(`${JSON.stringify({ event: 'user', message: { content: agyPrompt } })}\n`);
   });
 }
 
@@ -1708,7 +2107,7 @@ Usage:
 
 Options:
   --mode <plan|stuck|verify>        Critique mode (default: plan)
-  --lane <auto|astra|neon|fable|deep-think>
+  --lane <auto|astra|neon|fable|mythos|opus|grok|deep-think>
                                     Cross-family critic lane (default: auto)
   --model <id>                      Explicit gateway/Claude model ID override
   --caller-family <claude|codex|gemini|grok>
@@ -1946,12 +2345,15 @@ function failOut(opts, code, reason, extra = {}) {
 
 async function runAdvise(opts, env = process.env) {
   if (opts.help) return { exitCode: 0, stdout: usage(), stderr: '' };
+  if (env.HOV_ADVISE_CHILD === '1') {
+    return failOut(opts, 2, 'refused: hov-advise cannot run recursively inside a hov-advise child process (HOV_ADVISE_CHILD=1)');
+  }
 
   if (!MODES.has(opts.mode)) {
     return failOut(opts, 2, `invalid --mode "${opts.mode}" (want lowercase: plan, stuck, or verify)`);
   }
   if (!LANES.has(opts.lane)) {
-    return failOut(opts, 2, `invalid --lane "${opts.lane}" (want lowercase: auto, astra, neon, fable, or deep-think)`);
+    return failOut(opts, 2, `invalid --lane "${opts.lane}" (want lowercase: auto, astra, neon, fable, mythos, opus, grok, or deep-think)`);
   }
   if (!FAMILIES.has(opts.callerFamily)) {
     return failOut(opts, 2, `invalid --caller-family "${opts.callerFamily}" (want lowercase: claude, codex, gemini, or grok)`);
@@ -2059,10 +2461,11 @@ async function runAdvise(opts, env = process.env) {
   const hasRealSession = Boolean(session);
   const effectiveSession = session || 'ad-hoc';
 
-  const route = resolveRoute(opts, env);
-  if (!route.ok) {
-    return failOut(opts, route.code, route.reason);
+  const routePlan = resolveRoutePlan(opts, env);
+  if (!routePlan.ok) {
+    return failOut(opts, routePlan.code, routePlan.reason);
   }
+  const primaryRoute = routePlan.candidates[0];
 
   const sessionDir = path.join(outsideRead.stateDir(env), effectiveSession);
   const counter = hasRealSession ? readConsultCounter(sessionDir) : { count: 0, notes: [], in_flight: [] };
@@ -2139,11 +2542,13 @@ async function runAdvise(opts, env = process.env) {
       ok: true,
       dry_run: true,
       mode: opts.mode,
-      lane: route.lane,
-      transport: route.transport,
-      requested_model: route.model,
-      critic_family: route.family,
+      lane: primaryRoute.lane,
+      transport: primaryRoute.transport,
+      requested_model: primaryRoute.model,
+      effort: primaryRoute.effort || null,
+      critic_family: primaryRoute.family,
       caller_family: opts.callerFamily,
+      fallback_lanes: routePlan.candidates.slice(1).map((c) => `${c.lane}:${c.transport}:${c.model}`),
       session: effectiveSession,
       consult_count: hasRealSession ? counter.count : null,
       cap: hasRealSession ? opts.cap : null,
@@ -2191,15 +2596,50 @@ async function runAdvise(opts, env = process.env) {
     activeSlots.add(trackedSlot);
   }
 
-  let res;
+  const dispatchCandidate = (cand, limitMs) => {
+    if (cand.transport === 'claude') return callClaude(prompt, cand, env, limitMs);
+    if (cand.transport === 'codex') return callCodex(prompt, cand, env, limitMs);
+    if (cand.transport === 'agy') return callAgy(prompt, cand, env, limitMs);
+    return callDeepThink(prompt, cand, opts.mode, env);
+  };
+
+  const multiCandidate = opts.lane === 'auto' && routePlan.candidates.length > 1;
+  const hasExplicitTimeout = Number.isFinite(Number(env.HOV_ADVISE_TIMEOUT_MS)) && Number(env.HOV_ADVISE_TIMEOUT_MS) > 0;
+  const totalBudgetMs = multiCandidate
+    ? timeoutMs(env, AUTO_TOTAL_TIMEOUT_MS)
+    : timeoutMs(env, primaryRoute.transport === 'deep-think' ? DEEP_THINK_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+  const perRungCapMs = multiCandidate
+    ? (hasExplicitTimeout
+      ? Math.max(100, Math.floor(totalBudgetMs * 0.6))
+      : Math.min(totalBudgetMs, AUTO_RUNG_TIMEOUT_MS))
+    : totalBudgetMs;
+  const minRemainingMs = Math.min(10_000, Math.max(50, Math.floor(totalBudgetMs / 5)));
+
+  let route = primaryRoute;
+  let res = null;
+  const attempts = [];
   const t0 = Date.now();
   try {
-    if (route.transport === 'claude') {
-      res = await callClaude(prompt, route, env);
-    } else if (route.transport === 'codex') {
-      res = await callCodex(prompt, route, env);
-    } else {
-      res = await callDeepThink(prompt, route, opts.mode, env);
+    for (const cand of routePlan.candidates) {
+      const remaining = totalBudgetMs - (Date.now() - t0);
+      if (attempts.length > 0 && remaining < minRemainingMs) {
+        break;
+      }
+      const attemptLimitMs = Math.max(1, Math.min(remaining, perRungCapMs));
+      route = cand;
+      const attemptT0 = Date.now();
+      res = await dispatchCandidate(cand, attemptLimitMs);
+      const attemptSec = Math.round((Date.now() - attemptT0) / 1000);
+      attempts.push({
+        lane: cand.lane,
+        transport: cand.transport,
+        model: cand.model,
+        effort: cand.effort || null,
+        ok: Boolean(res.ok),
+        seconds: attemptSec,
+        ...(res.ok ? {} : { reason: res.reason }),
+      });
+      if (res.ok || res.code !== 6 || opts.lane !== 'auto') break;
     }
   } catch (e) {
     untrackAndRelease();
@@ -2216,9 +2656,11 @@ async function runAdvise(opts, env = process.env) {
     lane: route.lane,
     transport: route.transport,
     requested_model: route.model,
+    ...(route.effort ? { effort: route.effort } : {}),
     caller_family: opts.callerFamily,
     forced: opts.force,
     prior_notes: priorNotes.count,
+    ...(attempts.length > 1 ? { attempts } : {}),
     seconds,
   };
 
@@ -2258,9 +2700,9 @@ async function runAdvise(opts, env = process.env) {
       appendLog(env, { ...logBase, model: servedList.join(', '), outcome: 'provenance_mismatch', reason });
       return failOut(opts, 5, reason, { served_model: servedList.join(', '), ...logBase });
     }
-    if (opts.lane !== 'auto' && route.family && primaryFamily !== route.family) {
+    if (route.family && primaryFamily !== route.family) {
       untrackAndRelease();
-      const reason = `cross-family provenance failure: requested lane "${opts.lane}" (${route.family}) but reply was served by "${servedList[0]}" (${primaryFamily})`;
+      const reason = `cross-family provenance failure: candidate lane "${route.lane}" expected "${route.family}" but reply was served by "${servedList[0]}" (${primaryFamily})`;
       appendLog(env, { ...logBase, model: servedList.join(', '), outcome: 'provenance_mismatch', reason });
       return failOut(opts, 5, reason, { served_model: servedList.join(', '), ...logBase });
     }
@@ -2317,8 +2759,10 @@ async function runAdvise(opts, env = process.env) {
     lane: route.lane,
     transport: route.transport,
     requested_model: route.model,
+    ...(route.effort ? { effort: route.effort } : {}),
     served_model: servedDisplay,
     caller_family: opts.callerFamily,
+    ...(attempts.length > 1 ? { attempts } : {}),
     session: effectiveSession,
     consult_number: consultNumber,
     cap: hasRealSession ? opts.cap : null,
@@ -2385,10 +2829,12 @@ module.exports = {
   formatNote,
   inferCallerFamily,
   inferSessionId,
+  isAdapterHelperRedirectRoute,
   isExecutableOnPath,
   isSecretPath,
   loadPrivacyConfig,
   modelFamily,
+  parseAgyStream,
   parseArgs,
   parseCodexServedModel,
   rankServedModels,
@@ -2398,6 +2844,7 @@ module.exports = {
   readPriorSessionNotes,
   resolveClaudeAuthEnv,
   resolveRoute,
+  resolveRoutePlan,
   runAdvise,
   sanitizeText,
   usage,

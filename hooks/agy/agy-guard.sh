@@ -15,7 +15,9 @@
 # dispatch so launcher fallback tests exercise the Node path).
 
 fallback() {
-  if [ "${HOV_AGY_ADAPTER:-}" = "1" ]; then
+  if [ "${HOV_ADVISE_CHILD:-}" = "1" ]; then
+    printf '%s\n' '{"decision":"deny","reason":"agy-guard launcher could not run the guard (hov-advise child run)."}'
+  elif [ "${HOV_AGY_ADAPTER:-}" = "1" ]; then
     printf '%s\n' '{"decision":"deny","reason":"agy-guard launcher could not run the guard (adapter run)."}'
   else
     printf '%s\n' '{"decision":"force_ask","reason":"agy-guard launcher could not run the guard (direct session)."}'
