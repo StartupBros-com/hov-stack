@@ -175,6 +175,7 @@ async function startMockGeminiCdp(scenario = {}) {
   server.on('upgrade', (req, socket) => {
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => {}); // a driver that exits mid-connection resets its socket
     const tabId = decodeURIComponent(req.url.split('/').pop() || '');
     const key = req.headers['sec-websocket-key'];
     const accept = createHash('sha1').update(key + WS_MAGIC).digest('base64');
