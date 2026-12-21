@@ -16,7 +16,10 @@ cannot write a score into it. A worker that brings nothing in still leaves a lin
       <root>. In the launcher, {prompt} is replaced by the worker's whole prompt,
       {prompt_file} by a file holding it and {workspace} by the worker's folder; the
       command runs in that folder, without a shell, so name it as PATH finds it or by
-      its full path: a command that cannot be found opens no round. Examples:
+      its full path: a command that cannot be found opens no round. Where that shows only
+      once a worker starts (./tool in its folder, a script whose first line names a
+      program that is not there), the round stays open: put the launcher right and run
+      the command again. Examples:
         claude -p {prompt} --output-format json
         codex exec --skip-git-repo-check -C {workspace} -s workspace-write {prompt}
       Name the model in the launcher when the round should run on a particular one.
@@ -75,6 +78,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 NOTES_KEEP = 6000  # characters of one worker's notes brought into the record
 GRACE = 30  # seconds past its time limit before a worker's own deadline stops it
+LOOK_WAIT = 10  # seconds a run waits for a `status` call that is looking at the round's lock
 
 WORKSPACE_NOTE = """
 
@@ -120,6 +124,7 @@ live = {}  # worker -> the process group it runs in, for the signal handler
 # Held by the stop handler too, and a second signal enters that handler again in the thread that holds it.
 live_lock = threading.RLock()
 stopping = False  # set by the stop handler before it kills anything
+killing = False  # set by it once it has begun to: no later signal may cut that short
 
 
 def say(message: str) -> None:
@@ -208,6 +213,31 @@ def round_lock_paths(root: str, round_no: int) -> list:
     return [plain]
 
 
+def take_for_a_run(handle) -> bool:
+    """Lock one of a round's lock files for this run. False when another run holds it.
+
+    `status` holds the file shared for the moment it looks, and that refuses a run too. A shared lock is
+    granted beside another shared one and never beside a run's, so asking for one tells the two apart:
+    another run is refused at once and a look is waited out, up to LOOK_WAIT.
+    """
+    deadline = time.monotonic() + LOOK_WAIT
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            pass
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        if time.monotonic() > deadline:
+            raise record.RecordError("a `round.py status` call has been looking at this round for %d seconds, and no "
+                                     "run can take the round until it ends. No worker was started." % LOOK_WAIT)
+        time.sleep(0.05)
+
+
 def round_lock(root: str, round_no: int):
     """One run at a time for one round. Returns the held locks, or None when another run holds the round."""
     own, *others = round_lock_paths(root, round_no)
@@ -215,9 +245,7 @@ def round_lock(root: str, round_no: int):
     held = []
     for path in [own] + [other for other in others if os.path.exists(other)]:
         handle = open(path, "a+")  # never emptied by a run that is refused
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        if not take_for_a_run(handle):
             handle.close()
             for earlier in held:
                 earlier.close()
@@ -285,9 +313,11 @@ def starting_points(root: str, state: str, scorer: str, lines, top: int):
     for group in groups:
         if group["scorer"] != mark:
             continue  # scored by a scorer that has since changed
-        of_each_line = record.best_of_each_line(group["ranked"])
+        # A line written by hand can name any file, and only a kept copy is a worker's to have.
+        ranked = [row for row in group["ranked"] if record.KEPT_COPY.match(row["file"])]
+        of_each_line = record.best_of_each_line(ranked)
         held += len(of_each_line)
-        for row in of_each_line[:lines] + group["ranked"][:top]:
+        for row in of_each_line[:lines] + ranked[:top]:
             if row["id"] not in seen:
                 seen.add(row["id"])
                 chosen.append(row)
@@ -344,13 +374,8 @@ def build_workspace(root: str, state: str, folder: str, prompt: str, starts: lis
         handle.write(prompt)
 
 
-def descendants(pid: int) -> list:
-    """Every process started under pid, however deep, as (pid, start mark).
-
-    Taken before a worker is stopped. An agent runs its shell tools in sessions of their own,
-    so a signal to the worker's process group does not reach them, and once the worker is gone
-    they have no parent left to find them by.
-    """
+def process_parents() -> dict:
+    """Every process on this machine and the one that started it."""
     parents = {}
     if os.path.isdir("/proc/self"):
         for name in os.listdir("/proc"):
@@ -364,11 +389,22 @@ def descendants(pid: int) -> list:
         try:
             said = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=10)
         except (OSError, subprocess.SubprocessError):
-            return []
+            return parents
         for line in said.stdout.splitlines():
             parts = line.split()
             if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
                 parents[int(parts[0])] = int(parts[1])
+    return parents
+
+
+def descendants(pid: int, parents: dict | None = None) -> list:
+    """Every process started under pid, however deep, as (pid, start mark).
+
+    Taken before a worker is stopped. An agent runs its shell tools in sessions of their own,
+    so a signal to the worker's process group does not reach them, and once the worker is gone
+    they have no parent left to find them by.
+    """
+    parents = process_parents() if parents is None else parents
     children = {}
     for child, parent in parents.items():
         children.setdefault(parent, []).append(child)
@@ -391,6 +427,29 @@ def running(pid: int, mark) -> bool:
     if os.path.isdir("/proc/self"):
         return False
     return mark is not None and process_mark(pid) == mark  # no /proc on this system
+
+
+def hold_still(pids: list) -> dict:
+    """What runs under each of these workers, as `descendants` gives it, with every process of it halted.
+
+    A worker that is killed while it starts something leaves that behind: a look at its processes a moment
+    earlier did not show it. A halted process starts nothing, so the looks end when one finds nothing new.
+    What a process started just before it ended by itself is not found: nothing says whose it was.
+    """
+    held = {pid: {} for pid in pids}
+    for _look in range(50):  # each look halts what it finds; the end is for a process this user cannot halt
+        parents, fresh = process_parents(), False
+        for pid in pids:
+            for child, mark in [(pid, process_mark(pid))] + descendants(pid, parents):
+                if mark is not None and held[pid].get(child) != mark and running(child, mark):
+                    held[pid][child], fresh = mark, True
+                    try:
+                        os.kill(child, signal.SIGSTOP)
+                    except OSError:
+                        pass
+        if not fresh:
+            break
+    return {pid: list(under.items()) for pid, under in held.items()}
 
 
 def signal_tree(pid: int, under: list, sig: int) -> None:
@@ -418,24 +477,39 @@ def signal_tree(pid: int, under: list, sig: int) -> None:
 
 
 def stop_tree(pid: int) -> None:
-    """Stop a worker and everything it started: ask, wait up to ten seconds, then kill."""
-    tree = [(pid, process_mark(pid))] + descendants(pid)
+    """Stop a worker and everything it started: ask, wait up to ten seconds, then kill.
+
+    It is halted while it is asked, so what it was just starting is asked too.
+    """
+    tree = hold_still([pid])[pid]
     signal_tree(pid, tree, signal.SIGTERM)
+    signal_tree(pid, tree, signal.SIGCONT)
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and any(running(*item) for item in tree):
         time.sleep(0.2)
-    signal_tree(pid, tree, signal.SIGKILL)
+    since = hold_still([child for child, mark in tree if running(child, mark)])  # with what those left have started
+    signal_tree(pid, tree + [item for under in since.values() for item in under], signal.SIGKILL)
 
 
-# Runs in the worker's own session, around the worker. When the worker exits it writes down how, so a
-# worker that finishes while no run of this script is there to see it is not taken for one cut short.
-# It is its own file, never ended.json, which only the run that watched the worker writes. A stop kills
-# the whole process group, this wrapper with it, so a worker the stop killed leaves nothing here.
+# Runs in the worker's own session, around the worker. It starts the worker once the run that made it sends
+# one byte, and that run first writes down which process this is. A run that ends before then, stopped or
+# killed, closes the pipe and no worker starts: the next run would not know of it and would start a second.
+# When the worker exits it writes down how, so a worker that finishes while no run of this script is there
+# to see it is not taken for one cut short. It is its own file, never ended.json, which only the run that
+# watched the worker writes. A stop kills the whole process group, this wrapper with it, so a worker the
+# stop killed leaves nothing here.
 WRAPPER = (
     "import json, os, signal, subprocess, sys, time\n"
     "path, attempt, argv = sys.argv[1], int(sys.argv[2]), sys.argv[3:]\n"
+    "go = os.read(0, 1)\n"
     "begun = time.monotonic()\n"
-    "code = subprocess.call(argv)\n"
+    "try:\n"
+    "    if not go:\n"
+    "        raise FileNotFoundError('the run that was starting this worker ended first')\n"
+    "    code = subprocess.call(argv, stdin=subprocess.DEVNULL)\n"
+    "except OSError as error:  # the statuses `timeout` and `env` end with when they cannot run a command\n"
+    "    print('round.py:', error, file=sys.stderr)\n"
+    "    code = 127 if isinstance(error, FileNotFoundError) else 126\n"
     "body = json.dumps({'attempt': attempt, 'exit': code, 'seconds': round(time.monotonic() - begun, 1)})\n"
     "with open(path + '.tmp', 'w') as handle:\n"
     "    handle.write(body)\n"
@@ -447,6 +521,37 @@ WRAPPER = (
     "        pass\n"
     "    os.kill(os.getpid(), -code)\n"
     "sys.exit(code if code >= 0 else 128 - code)\n")
+
+
+def not_started(logs: str, started: dict, why: str):
+    """The error for a worker whose agent never ran. `status` reads the reason in started.json."""
+    started["refused"] = why
+    write_json(os.path.join(logs, "started.json"), started)
+    return record.RecordError("the worker could not be started: %s. The round is still open: put the launcher right "
+                              "and run the command again." % why)
+
+
+# What the programs between this script and the agent say when they cannot run it: `timeout`, the `env` of a
+# script's first line, and WRAPPER.
+CANNOT_RUN = re.compile(r"(?:\S*/)?(?:timeout|env): |round\.py: ")
+
+
+def never_ran(state: str, logs: str, folder: str, ended: dict) -> str:
+    """Why the launcher's command could not be run, or nothing when an agent may have had its turn.
+
+    An exit status of 126 or 127 alone does not say so: a shell exits with the status of its last command, so
+    an agent can end that way after an hour's work, and starting it again would do that work twice. The words
+    must be those of a program that runs others, and nothing else may have been printed, recorded or noted.
+    A script that works in silence and whose last command is an `env` that fails still reads as never run.
+    """
+    said = [line for line in read_text(os.path.join(logs, "stderr.log")).splitlines() if line.strip()]
+    if (ended["exit"] not in (126, 127) or not said or not all(CANNOT_RUN.match(line) for line in said)
+            or read_text(os.path.join(logs, "stdout.log"))):
+        return ""
+    for name, as_opened in ((record.TRY_LOG, "tries-at-open.jsonl"), ("notes.md", "notes-at-open.md")):
+        if read_text(os.path.join(folder, name)) != read_text(os.path.join(state, as_opened)):
+            return ""
+    return said[0][:300]
 
 
 def launch(worker: str, launcher: str, folder: str, prompt: str, logs: str, timeout: float, started: dict) -> dict:
@@ -463,29 +568,33 @@ def launch(worker: str, launcher: str, folder: str, prompt: str, logs: str, time
     begun = time.monotonic()
     with open(os.path.join(logs, "stdout.log"), "wb") as out, open(os.path.join(logs, "stderr.log"), "wb") as err:
         try:
-            proc = subprocess.Popen(argv, cwd=folder, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+            proc = subprocess.Popen(argv, cwd=folder, stdin=subprocess.PIPE, stdout=out, stderr=err, bufsize=0,
                                     start_new_session=True)
         except OSError as error:
             # No worker ran, so the round is not done with this one: the same command tries it again.
             hint = ""
             if error.errno == errno.E2BIG:
-                hint = (" The prompt is too long to pass as one argument: name {prompt_file} in the launcher "
-                        "where {prompt} is, and have the agent read that file.")
-            raise record.RecordError("the worker could not be started (%s).%s" % (error, hint))
-        with live_lock:
-            live[worker] = proc.pid
-        started.update(pid=proc.pid, pid_mark=process_mark(proc.pid), deadline=time.time() + timeout + GRACE + 15)
-        write_json(os.path.join(logs, "started.json"), started)
+                hint = (". The prompt is too long to pass as one argument: name {prompt_file} in the launcher "
+                        "where {prompt} is, and have the agent read that file")
+            raise not_started(logs, started, "%s%s" % (error, hint))
         timed_out = False
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            stop_tree(proc.pid)
-            proc.wait()
-        finally:
+        with proc:  # however this block is left, the pipe is closed, so a worker not yet told to start never does
+            started.update(pid=proc.pid, pid_mark=process_mark(proc.pid), deadline=time.time() + timeout + GRACE + 15)
+            write_json(os.path.join(logs, "started.json"), started)
             with live_lock:
-                live.pop(worker, None)
+                live[worker] = proc.pid
+            try:
+                stand_still_when_stopping()  # a stop from here on finds the worker on the list
+                proc.stdin.write(b"g")
+                proc.stdin.close()
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                stop_tree(proc.pid)
+                proc.wait()
+            finally:
+                with live_lock:
+                    live.pop(worker, None)
     return {"exit": proc.returncode, "timed_out": timed_out, "seconds": round(time.monotonic() - begun, 1),
             "failure": None}
 
@@ -770,19 +879,24 @@ def run_worker(root: str, state: str, scratch: str, worker: str, args, brief: st
     # (the record's lock held by a long sync, a full disk) and the worker has still had its run.
     ended_path = os.path.join(logs, "ended.json")
     before = read_json(ended_path) or {}
+    waited = None
     if prior and still_running(prior):
         say("%s is still running from an earlier run: waiting for it" % worker)
-        folder = prior["workspace"]
-        ended = wait_for_earlier(worker, prior)
+        waited = wait_for_earlier(worker, prior)
         stand_still_when_stopping()
+    unseen = exited_unseen(logs, attempt, args.timeout) if prior and os.path.isdir(str(prior.get("workspace"))) else None
+    if unseen and never_ran(state, logs, prior["workspace"], unseen):
+        waited = unseen = None  # no agent ran in that attempt, so this worker still has its run to come
+    if waited:
+        folder, ended = prior["workspace"], waited
         write_json(ended_path, {"attempt": attempt, "ended": ended})
     elif (prior and before.get("attempt") == attempt and isinstance(before.get("ended"), dict)
           and os.path.isdir(str(prior.get("workspace")))):
         say("%s had ended before an earlier run could bring in what it recorded: not run again" % worker)
         folder, ended = prior["workspace"], before["ended"]
-    elif prior and os.path.isdir(str(prior.get("workspace"))) and exited_unseen(logs, attempt, args.timeout):
+    elif unseen:
         say("%s finished while no run was watching it: not run again" % worker)
-        folder, ended = prior["workspace"], exited_unseen(logs, attempt, args.timeout)
+        folder, ended = prior["workspace"], unseen
         write_json(ended_path, {"attempt": attempt, "ended": ended})
     else:
         if prior and os.path.isdir(str(prior.get("workspace"))):
@@ -805,6 +919,9 @@ def run_worker(root: str, state: str, scratch: str, worker: str, args, brief: st
         say("%s started (attempt %d) in %s" % (worker, attempt, folder))
         ended = launch(worker, args.launcher, folder, prompt, logs, args.timeout, started)
         stand_still_when_stopping()
+        why = never_ran(state, logs, folder, ended)
+        if why:
+            raise not_started(logs, started, why)
         write_json(ended_path, {"attempt": attempt, "ended": ended})
     who["model"] = answering_model(logs)
     found = collect(root, state, folder, worker, args, ended, who)
@@ -831,14 +948,17 @@ def guarded(root: str, state: str, scratch: str, worker: str, args, brief: str, 
 
 def stop_everything(signum, _frame):
     """Kill every worker and end the run. A second signal lands here again, while the first is still at work."""
-    global stopping
+    global stopping, killing
     stopping = True
+    if killing:
+        return  # the first goes on: cut short here, it would leave for good what it has halted and not yet killed
     try:
         record.stop_scorers()  # a scorer the record is running for a worker's try is not in a worker's group
         with live_lock:
             groups = list(live.values())
-        for pid in groups:
-            signal_tree(pid, descendants(pid), signal.SIGKILL)
+        killing = True
+        for pid, under in hold_still(groups).items():
+            signal_tree(pid, under, signal.SIGKILL)
         say("stopped by signal %d; run the same command again to finish the round" % signum)
     finally:
         os._exit(130)  # whatever went wrong above (a terminal that refuses the line), the run ends here
@@ -847,8 +967,8 @@ def stop_everything(signum, _frame):
 def check_launcher(launcher: str) -> None:
     """Refuse a launcher no worker could start, before the round opens.
 
-    Started anyway, every worker ends at once with exit 127, each leaves a line saying it
-    recorded nothing, and the round closes as done: its number is spent on a typing mistake.
+    Started anyway, no worker runs, and the round is left open with its number of workers
+    fixed by a typing mistake.
     """
     nothing = "No round was opened and no worker was started."
     try:
@@ -952,6 +1072,9 @@ def cmd_status(args) -> int:
             if started and not still_running(started) and ended.get("attempt") == started.get("attempt"):
                 print("  %s: ended, and what it recorded is not brought in yet: the same run command does that" % worker)
                 continue
+            if started and started.get("refused"):
+                print("  %s: could not be started (%s)" % (worker, started["refused"]))
+                continue
             print("  %s: %s" % (worker, ("running" if still_running(started) else "started, not finished")
                                 if started else "not started"))
             continue
@@ -1004,4 +1127,6 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    if sys.stdout is not None:  # None when it was closed before the start
+        sys.stdout.reconfigure(errors="backslashreplace")  # the log can hold text this terminal cannot be sent
     sys.exit(main())

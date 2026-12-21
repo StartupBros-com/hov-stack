@@ -561,6 +561,54 @@ class Ranking(TriesCase):
         self.assertIn("was already recorded: score 3", again)
         self.assertEqual(len(self.rows(self.plain)), 3)
 
+    def test_a_line_that_says_it_is_a_try_but_is_not_a_whole_one_is_counted_and_left_out(self):
+        """The log is merged across machines, so a damaged or hand-written line can hold anything."""
+        self.declare(self.plain)
+        body = "n 4\n5\n"
+        self.tried(self.plain, body, "--line", "a")
+        (row,) = self.rows(self.plain)
+        no_file = {key: value for key, value in row.items() if key != "file"}
+        odd = [dict(row, line=name) for name in (["a", "b"], {"a": 1}, [], {}, 0, False)]
+        odd += [no_file, dict(row, file=["x"]), dict(row, file=None)]
+        lines = [json.dumps(dict(line, score=99)) for line in odd]
+        lines += ["[" * 200000, json.dumps(dict(row, id="0" * 12, score="1e999999999", score_text=None))]
+        self.write(self.plain, "tries.jsonl", "".join(line + "\n" for line in lines))
+        shown = self.record("tries", self.plain).stdout
+        self.assertIn("no ranked tries", shown)
+        self.assertIn("9 lines `try` did not write", shown)
+        self.assertIn(": score 5 ", self.tried(self.plain, body).stdout)  # the candidate they name is still open
+        (group,) = self.ranked(self.plain)["scorers"]
+        self.assertEqual([row["score"] for row in group["ranked"]], [5])
+
+    def test_a_line_name_that_cannot_be_printed_does_not_stop_the_listing(self):
+        self.declare(self.plain)
+        for body in ("n 4\n5\n", "n 4\n9\n"):
+            self.tried(self.plain, body, "--line", "a")
+        first, second = self.rows(self.plain)
+        second["line"] = "\ud800"  # half of a pair: JSON can hold it and no terminal can be sent it
+        self.write(self.plain, "tries.jsonl", json.dumps(second) + "\n" + json.dumps(first) + "\n")
+        shown = self.record("tries", self.plain).stdout
+        self.assertIn("line \\ud800", shown)
+        self.assertIn(first["file"], shown)
+
+    def test_a_line_with_no_line_name_still_ranks(self):
+        self.declare(self.plain)
+        self.tried(self.plain, "n 4\n5\n")
+        (row,) = self.rows(self.plain)
+        del row["line"]
+        self.write(self.plain, "tries.jsonl", json.dumps(row) + "\n")
+        self.assertIn("line ?", self.record("tries", self.plain).stdout)
+
+    def test_a_negative_top_is_refused(self):
+        self.declare(self.plain)
+        for body in ("n 4\n5\n", "n 4\n9\n"):
+            self.tried(self.plain, body, "--line", "a")
+        for given in ("-1", "x"):
+            refused = self.record("tries", self.plain, "--top", given, expect=2)
+            self.assertIn("--top", refused.stderr)
+            self.assertEqual(refused.stdout, "")
+        self.assertIn("top 0:", self.record("tries", self.plain, "--top", "0").stdout)
+
     def test_a_record_with_no_tries_says_so(self):
         self.assertIn("no ranked tries", self.record("tries", self.plain).stdout)
 

@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -96,6 +97,13 @@ for count, step in enumerate(plan.get(me, plan.get("*", []))):
     elif kind == "spawn":  # as an agent's shell tool does: a child in a session of its own
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True)
         open(step[1], "w").write(str(child.pid))
+    elif kind == "storm":  # many such children, one after another
+        with open(step[1], "a") as out:
+            until = time.monotonic() + 15  # longer than any stop takes to look
+            while time.monotonic() < until:
+                out.write("%d\n" % subprocess.Popen(["sleep", "60"], start_new_session=True).pid)
+                out.flush()
+                time.sleep(0.005)
     elif kind == "say":
         print(step[1])
     elif kind == "args":  # what the launcher handed over after the workspace and the plan
@@ -115,7 +123,7 @@ sys.exit(driver.main(sys.argv[2:]))
 """
 
 
-# round.py as a module, for the three stand-ins below.
+# round.py as a module, for the stand-ins below.
 LOADED = """import fcntl, importlib.util, os, signal, sys, time
 spec = importlib.util.spec_from_file_location("driver", sys.argv[1])
 driver = importlib.util.module_from_spec(spec)
@@ -194,6 +202,115 @@ driver.stop_everything(signal.SIGTERM, None)
 """
 
 
+# A signal that lands while a worker is being started: after its process is there, before `launch` hears of it.
+SIGNAL_WHILE_STARTING = LOADED + """import subprocess
+real = subprocess.Popen
+
+
+class Slow(real):
+    def __init__(self, argv, *args, **kwargs):
+        super().__init__(argv, *args, **kwargs)
+        if "fake_worker" in " ".join(argv):
+            with open(os.environ["PIDS"], "a") as out:
+                out.write("%d\\n" % self.pid)
+            os.kill(os.getpid(), int(os.environ["SIGNAL"]))
+            time.sleep(2)
+
+
+subprocess.Popen = Slow
+sys.exit(driver.main(sys.argv[2:]))
+"""
+
+# A stop that lands after a worker's process is written down and before it is listed, and has looked at the list
+# by the time it is. The run then goes on for 1.5 seconds.
+STOP_BEFORE_THE_GO = LOADED + """import threading
+real_write, real_hold, looked = driver.write_json, driver.hold_still, threading.Event()
+
+
+def write(path, body):
+    real_write(path, body)
+    if path.endswith("started.json") and "pid" in body:
+        os.kill(os.getpid(), signal.SIGTERM)
+        looked.wait(10)
+
+
+def hold(pids):
+    found = real_hold(pids)
+    looked.set()
+    time.sleep(1.5)
+    return found
+
+
+driver.write_json, driver.hold_still = write, hold
+sys.exit(driver.main(sys.argv[2:]))
+"""
+
+# Time passes between the look at what a worker has running and each signal to it.
+SLOW_SIGNALS = LOADED + """real = driver.signal_tree
+
+
+def slow(*args):
+    time.sleep(0.5)
+    real(*args)
+
+
+driver.signal_tree = slow
+sys.exit(driver.main(sys.argv[2:]))
+"""
+
+# A second stop signal that lands when the worker's own group is killed and what it started is not yet.
+STOP_AGAIN_WHILE_KILLING = LOADED + """real, sent = driver.signal_tree, []
+
+
+def again(pid, under, sig):
+    if not sent:
+        sent.append(pid)
+        os.killpg(pid, sig)
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.2)
+    real(pid, under, sig)
+
+
+driver.signal_tree = again
+sys.exit(driver.main(sys.argv[2:]))
+"""
+
+# A worker's start that never returns, as one in a folder on a share that went away. A stop comes once an
+# earlier run's worker is on the list of what to stop, or after 5 seconds.
+START_THAT_HANGS = LOADED + """def hang(*args, **kwargs):
+    until = time.monotonic() + 5
+    while not driver.live and time.monotonic() < until:
+        time.sleep(0.05)
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(600)
+
+
+def later(*args, real=driver.wait_for_earlier):
+    time.sleep(1.5)
+    return real(*args)
+
+
+driver.wait_for_earlier = later
+driver.subprocess.Popen = hang
+sys.exit(driver.main(sys.argv[2:]))
+"""
+
+# `round.py status` held up for 3 seconds at the moment it looks at the round's lock.
+SLOW_LOOK = LOADED + """real = fcntl.flock
+
+
+def slow(handle, how):
+    said = real(handle, how)
+    if how == (fcntl.LOCK_SH | fcntl.LOCK_NB):
+        open(os.environ["LOOKING"], "w").close()
+        time.sleep(3)
+    return said
+
+
+driver.fcntl.flock = slow
+sys.exit(driver.main(sys.argv[2:]))
+"""
+
 # round.py with a worker's own deadline cut from 30 seconds past its time limit to 1.
 SHORT_GRACE = LOADED + """driver.GRACE = 1
 sys.exit(driver.main(sys.argv[2:]))
@@ -254,6 +371,18 @@ class RoundCase(TriesCase):
     def start_round(self, plan, **how):
         return subprocess.Popen(self.argv(plan, **how), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True)
+
+    def wrapped(self, name, body, plan, **how):
+        """The run command with round.py loaded through a stand-in."""
+        return [sys.executable, "-I", self.write(self.tmp, name, body), ROUND] + self.argv(plan, **how)[3:]
+
+    def wait_for_worker(self, worker="r1w1", seconds=30):
+        """Until the worker's process is written down: started.json is there a moment before that too."""
+        rel, deadline = "rounds/r1/%s/started.json" % worker, time.monotonic() + seconds
+        self.wait_for(os.path.join(self.root, rel), seconds)
+        while "pid" not in json.loads(self.read(self.root, rel)):
+            self.assertLess(time.monotonic(), deadline, "%s never got a process" % worker)
+            time.sleep(0.05)
 
     def status(self, worker, round_no=1):
         with open(os.path.join(self.root, "rounds", "r%d" % round_no, worker, "status.json")) as handle:
@@ -800,7 +929,7 @@ class StoppedRounds(RoundCase):
         argv = self.short_grace_argv({}, timeout=2, launcher="sleep 300")
         driver = subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         logs = os.path.join(self.root, "rounds", "r1", "r1w1")
-        self.wait_for(os.path.join(logs, "started.json"))
+        self.wait_for_worker()
         driver.kill()
         driver.communicate(timeout=30)
         self.wait_for(os.path.join(logs, "exited.json"), 30)
@@ -986,6 +1115,92 @@ class StoppedRounds(RoundCase):
         self.assertIn("round 1 done", out)
         self.assertEqual([row["score"] for row in self.tries()], [8])
 
+    def left_of_a_storm(self):
+        """The processes a worker's storm started that are still there."""
+        started = [int(pid) for pid in self.read(self.tmp, "started").split()]
+        self.assertGreater(len(started), 5)
+        time.sleep(1)
+        left = [pid for pid in started if not self.gone(pid, seconds=0.05)]
+        for pid in left:
+            os.kill(pid, signal.SIGKILL)
+        return left
+
+    def test_a_stop_reaches_what_a_worker_starts_while_it_is_being_stopped(self):
+        plan = {"*": [["storm", os.path.join(self.tmp, "started")], ["sleep", 60]]}
+        driver = subprocess.Popen(self.wrapped("slow_signals.py", SLOW_SIGNALS, plan), env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.wait_for(os.path.join(self.tmp, "started"))
+        time.sleep(0.2)
+        driver.send_signal(signal.SIGTERM)
+        driver.communicate(timeout=30)
+        self.assertEqual(self.left_of_a_storm(), [], "the stop left what the worker had just started")
+
+    def test_a_time_limit_reaches_what_a_worker_starts_while_it_is_being_stopped(self):
+        plan = {"*": [["storm", os.path.join(self.tmp, "started")], ["sleep", 60]]}
+        subprocess.run(self.wrapped("slow_signals.py", SLOW_SIGNALS, plan, timeout=1), env=self.env,
+                       capture_output=True, text=True, timeout=60, check=True)
+        self.assertEqual(self.left_of_a_storm(), [], "the time limit left what the worker had just started")
+        self.assertTrue(self.status("r1w1")["timed_out"])
+
+    def test_a_second_stop_leaves_nothing_the_first_had_halted(self):
+        path = os.path.join(self.tmp, "child")
+        driver = subprocess.Popen(self.wrapped("again.py", STOP_AGAIN_WHILE_KILLING, {"*": [["spawn", path], ["sleep", 60]]}),
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.wait_for(path)
+        time.sleep(0.2)
+        driver.send_signal(signal.SIGTERM)
+        driver.communicate(timeout=30)
+        self.assertEqual(driver.returncode, 130)
+        child = int(self.read(self.tmp, "child"))
+        if not self.gone(child, seconds=3):
+            os.kill(child, signal.SIGKILL)
+            self.fail("a process of the worker's was left halted")
+
+    def test_no_agent_starts_once_a_stop_has_looked_at_what_runs(self):
+        ran = os.path.join(self.tmp, "an agent ran")
+        proc = subprocess.run(self.wrapped("before_the_go.py", STOP_BEFORE_THE_GO, {"*": [["touch", ran], ["sleep", 3]]}),
+                              env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 130, proc.stdout + proc.stderr)
+        self.assertFalse(os.path.exists(ran), "an agent was started")
+
+    def test_a_run_that_ends_while_a_worker_is_being_started_leaves_no_worker(self):
+        """Told to stop or killed outright: the next run would start a second worker on the same assignment."""
+        pids, ran = os.path.join(self.tmp, "pids"), os.path.join(self.tmp, "an agent ran")
+        script = self.write(self.tmp, "signal_while_starting.py", SIGNAL_WHILE_STARTING)
+        argv = [sys.executable, "-I", script, ROUND] + self.argv({"*": [["touch", ran], ["sleep", 60]]}, workers=2)[3:]
+        for signum, said in ((signal.SIGTERM, 130), (signal.SIGKILL, -signal.SIGKILL)):
+            proc = subprocess.run(argv, env=dict(self.env, PIDS=pids, SIGNAL=str(int(signum))), capture_output=True,
+                                  text=True, timeout=60)
+            left = [int(pid) for pid in self.read(self.tmp, "pids").split() if not self.gone(int(pid), seconds=3)]
+            for pid in left:
+                os.killpg(pid, signal.SIGKILL)
+            self.assertEqual(left, [], "%s left a worker running" % signum)
+            self.assertFalse(os.path.exists(ran), "%s: an agent was started" % signum)
+            self.assertEqual(proc.returncode, said, proc.stdout + proc.stderr)
+        self.round({"*": [["try", "n 4\n3\n", "a"]]}, workers=2)  # the same command still finishes the round
+
+    def test_a_start_that_hangs_does_not_keep_a_stop_from_an_earlier_runs_worker(self):
+        touched = os.path.join(self.tmp, "w1.pid")
+        plan = {"r1w1": [["touch", touched], ["sleep", 120]], "r1w2": [["touch", touched + "2"], ["sleep", 120]]}
+        first = self.start_round(plan, workers=2, timeout=120)
+        self.wait_for(touched)
+        self.wait_for(touched + "2")
+        first.kill()
+        first.communicate(timeout=30)
+        started = [json.loads(self.read(self.root, "rounds/r1/r1w%d/started.json" % n))["pid"] for n in (1, 2)]
+        os.killpg(started[1], signal.SIGKILL)
+        os.killpg(os.getpgid(int(self.read(self.tmp, "w1.pid2"))), signal.SIGKILL)
+        self.assertTrue(self.gone(started[1]))
+        script = self.write(self.tmp, "start_that_hangs.py", START_THAT_HANGS)
+        argv = [sys.executable, "-I", script, ROUND] + self.argv(plan, workers=2, timeout=120)[3:]
+        proc = subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=60)
+        stopped = self.gone(int(self.read(self.tmp, "w1.pid")), seconds=3)
+        if not stopped:
+            os.killpg(started[0], signal.SIGKILL)
+            os.killpg(os.getpgid(int(self.read(self.tmp, "w1.pid"))), signal.SIGKILL)
+        self.assertTrue(stopped, "the stop left the earlier run's worker running")
+        self.assertEqual(proc.returncode, 130, proc.stdout + proc.stderr)
+
     def test_a_round_started_detached_finishes_after_its_starter_has_gone(self):
         plan = {"*": [["sleep", 1], ["try", "n 4\n4\n", "x"]]}
         command = "setsid nohup %s > %s 2>&1 &" % (shlex.join(self.argv(plan)), shlex.quote(os.path.join(self.tmp, "round.log")))
@@ -1116,9 +1331,6 @@ class ScorerLeftRunning(RoundCase):
 class AfterTheWorkerEnds(RoundCase):
     """Between a worker's end and the round's last line about it: a held lock, a stop, a second stop."""
 
-    def wrapped(self, name, body, plan):
-        return [sys.executable, "-I", self.write(self.tmp, name, body), ROUND] + self.argv(plan)[3:]
-
     def git_record(self):
         self.root = self.a  # a git record: its lock is the one a sync holds
         self.seed(self.a)
@@ -1233,6 +1445,61 @@ class WhereARoundKeepsItsThings(RoundCase):
             first.send_signal(signal.SIGTERM)
             first.communicate(timeout=30)
 
+    def test_a_status_call_does_not_keep_a_run_off_the_round(self):
+        plan = {"*": [["try", "n 4\n1\n", "a"]]}
+        self.round(plan)  # the round's lock file is there from now on
+        looking = os.path.join(self.tmp, "looking")
+        script = self.write(self.tmp, "slow_look.py", SLOW_LOOK)
+        status = subprocess.Popen([sys.executable, "-I", script, ROUND, "status", self.root, "--round", "1"],
+                                  env=dict(self.env, LOOKING=looking), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True)
+        self.wait_for(looking)
+        self.round(plan)
+        out, err = status.communicate(timeout=30)
+        self.assertEqual(status.returncode, 0, out + err)
+
+    def test_a_status_call_that_never_lets_go_is_not_called_another_run(self):
+        self.round({"*": [["say", "nothing"]]})
+        script = self.write(self.tmp, "short_look.py", LOADED + "driver.LOOK_WAIT = 1\nsys.exit(driver.main(sys.argv[2:]))\n")
+        with open(os.path.join(self.root, "rounds/.r1.lock")) as looking:
+            fcntl.flock(looking, fcntl.LOCK_SH)
+            proc = subprocess.run([sys.executable, "-I", script, ROUND] + self.argv({})[3:], env=self.env,
+                                  capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("status", proc.stderr)
+        self.assertNotIn("another run", proc.stderr)
+
+    def test_the_locks_of_a_plain_folder_stay_out_of_the_record_it_becomes(self):
+        under = os.path.join(self.root, "line-a")  # a folder inside it that had tries of its own
+        self.declare(under)
+        for folder in (self.root, under):
+            self.tried(folder, "n 4\n5\n", "--line", "a")
+            self.assertTrue(os.path.exists(os.path.join(folder, ".campaign-record.lock")))
+        self.round({"*": [["try", "n 4\n3\n", "a"]]})
+        self.assertTrue(os.path.exists(os.path.join(self.root, "rounds/.r1.lock")))
+        self.record("open", self.root)
+        self.record("sync", self.root)
+        recorded = self.sh("git", "-C", self.root, "ls-files").stdout.split()
+        self.assertEqual([name for name in recorded if name.endswith(".lock")], [])
+        self.assertIn("rounds/r1/round.json", recorded)
+        self.assertIn("line-a/tries.jsonl", recorded)
+
+    def test_a_lock_an_older_version_recorded_does_not_keep_another_machine_from_syncing(self):
+        self.open_a()
+        self.join_b()
+        lock = "line-a/.campaign-record.lock"
+        self.write(self.a, lock, "")
+        self.sh("git", "-C", self.a, "add", "-f", lock)
+        self.sh("git", "-C", self.a, "-c", "user.name=a", "-c", "user.email=a@example.invalid", "commit", "-qm", "lock")
+        self.write(self.a, "tries/a/work/.campaign-record.lock", "a candidate's own file\n")
+        self.record("sync", self.a)
+        self.write(self.b, lock, "")
+        self.write(self.b, "line-b/notes.md", "from the other machine\n")
+        self.record("sync", self.b)
+        self.assertEqual(self.read(self.b, "tries/a/work/.campaign-record.lock"), "a candidate's own file\n")
+        self.record("sync", self.a)
+        self.assertEqual(self.read(self.a, "line-b/notes.md"), "from the other machine\n")
+
     def test_status_answers_for_a_git_record_where_git_is_not_to_be_found(self):
         self.round({"*": [["try", "n 4\n3\n", "a"]]})
         self.sh("git", "init", "-q", "-b", "main", self.root)
@@ -1265,6 +1532,111 @@ class WhereARoundKeepsItsThings(RoundCase):
 
 
 class WhatARunIsTold(RoundCase):
+    def test_a_launcher_that_cannot_be_run_leaves_the_round_open(self):
+        """None of these can be told before the round opens: the command is named from the worker's folder, or
+        it is there and its own first line names something that is not."""
+        opened = "rounds/r1/round.json"
+        for name, first in (("crlf", "#!/bin/sh\r"), ("gone", "#!/nonexistent/python"), ("env", "#!/usr/bin/env nosuch")):
+            os.chmod(self.write(self.root, "frozen/" + name, first + "\necho it ran\n"), 0o755)
+        here = os.path.join(self.root, "frozen")
+        for launcher in ("./nosuch {prompt_file}", "{workspace}/nosuch", "frozen/score.py", "./frozen", "frozen/crlf",
+                         "frozen/gone", "frozen/env", here + "/crlf", here + "/gone", here + "/env", "env nosuch"):
+            proc = self.round({}, launcher=launcher, expect=1)
+            self.assertIn("could not be started", proc.stdout, launcher)
+            self.assertNotIn("closed_at", self.read(self.root, opened), "%s: the round closed, no worker ran" % launcher)
+            self.assertEqual(self.rows(self.root), [], launcher)
+        shown = subprocess.run([sys.executable, "-I", ROUND, "status", self.root, "--round", "1"], env=self.env,
+                               capture_output=True, text=True, check=True).stdout
+        self.assertIn("r1w1: could not be started", shown)
+        self.round({"*": [["try", "n 4\n3\n", "x"]]})  # the same round, with a launcher that runs
+        self.assertIn("closed_at", self.read(self.root, opened))
+        self.assertEqual([row["score"] for row in self.tries()], [3])
+
+    def test_a_launcher_that_cannot_be_run_leaves_the_round_open_where_there_is_no_timeout_command(self):
+        tools = os.path.join(self.tmp, "tools")
+        os.makedirs(tools)
+        os.symlink(shutil.which("git"), os.path.join(tools, "git"))
+        self.env["PATH"] = tools
+        for launcher in ("./nosuch", "frozen/score.py"):
+            proc = self.round({}, launcher=launcher, expect=1)
+            self.assertIn("could not be started", proc.stdout, launcher)
+            self.assertNotIn("closed_at", self.read(self.root, "rounds/r1/round.json"), launcher)
+
+    def test_a_launcher_that_cannot_be_run_is_tried_again_though_no_run_saw_it_fail(self):
+        plan = {"*": [["try", "n 4\n3\n", "x"]]}
+        self.round({}, launcher="./nosuch", expect=1)
+        logs = os.path.join(self.root, "rounds/r1/r1w1")
+        started = json.loads(self.read(logs, "started.json"))
+        started.pop("refused", None)  # as a run that was killed before it saw the worker end left it
+        self.write(logs, "started.json", json.dumps(started))
+        self.assertIn('"exit": 127', self.read(logs, "exited.json"))
+        self.round(plan)
+        self.assertEqual([row["score"] for row in self.tries()], [3])
+
+    def test_an_agent_that_ran_and_exits_127_has_had_its_run(self):
+        """A shell exits with the status of its last command, so an agent can end this way by itself."""
+        for number, step in enumerate((["say", "I looked at it"], ["note", "ten did not work"],
+                                       ["try", "n 4\n3\n", "x"]), 1):
+            self.round({"*": [step, ["exit", 127]]}, round_no=number)
+            self.assertEqual(self.status("r%dw1" % number, round_no=number)["exit"], 127, step)
+        self.assertEqual([row["score"] for row in self.tries()], [3])
+        worked = os.path.join(self.tmp, "worked")  # and work that shows nowhere the round looks is not done twice
+        for number, last in enumerate(("nosuch", "exit 127", "exit 126",
+                                       "echo working >&2; env nosuch"), 4):
+            launcher = shlex.join(["sh", "-c", "echo x >> %s; %s" % (shlex.quote(worked), last)])
+            self.round({}, launcher=launcher, round_no=number)
+            self.assertIn(self.status("r%dw1" % number, round_no=number)["exit"], (126, 127), last)
+            self.assertEqual(self.read(self.tmp, "worked").count("x"), number - 3, last)
+
+    def test_a_launcher_that_cannot_be_run_is_tried_again_by_a_run_that_waited_for_it(self):
+        slow = self.write(self.root, "frozen/slow", "#!/bin/sh\nsleep 2\nexec env nosuch\n")
+        os.chmod(slow, 0o755)
+        first = self.start_round({}, launcher="./frozen/slow")
+        self.wait_for_worker()
+        time.sleep(0.3)
+        first.kill()
+        first.communicate(timeout=30)
+        out = self.round({"*": [["try", "n 4\n3\n", "x"]]}).stdout
+        self.assertIn("waiting for it", out)
+        self.assertEqual([row["score"] for row in self.tries()], [3])
+
+    def test_a_launcher_found_only_from_the_workers_folder_runs(self):
+        tool = self.write(self.root, "frozen/tool", "#!/bin/sh\necho it ran\n")
+        os.chmod(tool, 0o755)
+        self.env["PATH"] = "frozen" + os.pathsep + self.env["PATH"]  # a PATH entry that leads from where it is read
+        for number, launcher in enumerate(("./frozen/tool", "{workspace}/frozen/tool", "tool"), 1):
+            self.round({}, launcher=launcher, round_no=number)
+            self.assertEqual(self.read(self.root, "rounds/r%d/r%dw1/stdout.log" % (number, number)), "it ran\n", launcher)
+
+    def test_a_line_that_is_not_a_whole_try_does_not_stop_the_round(self):
+        """A merged log can hold a damaged or hand-written line that says it is a try."""
+        self.tried(self.root, "n 4\n5\n", "--line", "a")
+        (row,) = self.rows(self.root)
+        no_file = {key: value for key, value in row.items() if key != "file"}
+        odd_ones = (dict(row, line=["a", "b"]), dict(row, line=[]), no_file, dict(row, file=["x"]))
+        for number, odd in enumerate(odd_ones, 1):
+            odd.update(id="%012d" % number, score=100 + number)
+            with open(os.path.join(self.root, "tries.jsonl"), "a", encoding="utf-8") as log:
+                log.write(json.dumps(odd) + "\n")
+            self.round({"*": [["try", "n 4\n%d\n" % (10 + number), "sum", "best"]]}, round_no=number)
+            brought = self.status("r%dw1" % number, round_no=number)
+            self.assertEqual((brought["best"], brought["errors"]), (10 + number, []))
+        self.assertEqual(self.tries()[-1]["parent"], self.tries()[-3]["id"])  # built on a real try, not an odd line
+
+    def test_a_worker_is_handed_kept_copies_and_no_other_file(self):
+        self.tried(self.root, "n 4\n5\n", "--line", "a")
+        (row,) = self.rows(self.root)
+        self.write(self.tmp, "beside.txt", "n 4\n9\n")
+        self.write(self.root, "inside.txt", "n 4\n9\n")
+        with open(os.path.join(self.root, "tries.jsonl"), "a", encoding="utf-8") as log:
+            for number, path in enumerate(("../beside.txt", "tries/a/../../inside.txt")):
+                log.write(json.dumps(dict(row, id="%012d" % number, score=9, file=path)) + "\n")
+        self.round({"*": [["say", "nothing"]]}, flags=("--lines", "0", "--top", "1"))  # room for the best try only
+        folder = self.status("r1w1")["workspace"]
+        self.assertTrue(os.path.exists(os.path.join(folder, row["file"])), "such a line took the place of a try")
+        self.assertFalse(os.path.exists(os.path.join(self.scratch, "beside.txt")), "copied outside the worker's folder")
+        self.assertFalse(os.path.exists(os.path.join(folder, "inside.txt")))
+
     def test_a_scorer_file_that_has_gone_fails_each_worker_and_the_round_says_so(self):
         """The run counts the record's lines of attack before its workers start. A scorer it cannot read is still
         each worker's trouble, reported as theirs, and the same command tries them again."""
