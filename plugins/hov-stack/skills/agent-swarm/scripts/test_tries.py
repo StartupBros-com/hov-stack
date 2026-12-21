@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -675,6 +676,32 @@ class ManyWriters(TriesCase):
             self.assertEqual(self.read(self.plain, row["file"]), f"n 4\n{score}\n")
         names = os.listdir(os.path.join(self.plain, "tries/main"))
         self.assertEqual(sorted(names), sorted(row["id"] + ".txt" for row in self.rows(self.plain)))
+
+    def test_rename_that_fails_after_another_writer_published_is_not_an_error(self):
+        self.declare(self.plain)
+        record = load_module()
+
+        def no_links(_source, _kept):
+            raise OSError(errno.ENOTSUP, "no hard links")
+
+        def busy(source, kept):
+            shutil.copyfile(source, kept)
+            raise OSError(errno.EACCES, "target busy")
+
+        with mock.patch.object(os, "link", no_links), mock.patch.object(os, "rename", busy):
+            row, _ = record.submit(self.plain, self.cand("n 4\n7\n"))
+        self.assertEqual(row["score"], 7)
+        self.assertEqual(os.listdir(os.path.join(self.plain, "tries/main")), [row["id"] + ".txt"])
+
+    def test_scratch_copy_an_older_version_committed_can_still_be_removed(self):
+        self.sh("git", "init", "-q", cwd=self.plain)
+        leftover = "tries/main/aaaaaaaaaaaa.txt.part-4242-deadbeef"
+        self.write(self.plain, leftover, "half")
+        record = load_module()
+        self.assertNotIn(leftover, record.classify(self.plain)[0])
+        self.sh("git", "add", "-f", leftover, cwd=self.plain)
+        os.unlink(os.path.join(self.plain, leftover))
+        self.assertIn(leftover, record.classify(self.plain)[0])
 
     def test_changed_kept_copy_is_refused_and_left_alone(self):
         self.declare(self.plain)

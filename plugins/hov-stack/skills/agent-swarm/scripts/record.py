@@ -699,12 +699,12 @@ def classify(root: str):
     """
     listed = git(root, "ls-files", "-z", "--others", "--exclude-standard")
     unreadable = re.findall(r"could not open directory '([^']*)'", listed.stderr.decode("utf-8", "replace"))
-    untracked = nul_list(listed)
+    untracked = [rel for rel in nul_list(listed) if not SCRATCH_COPY.match(rel)]
     changed = nul_list(git(root, "ls-files", "-z", "--modified"))
     stage, off = [], []
     for rel in sorted(set(untracked + changed)):
         full = os.path.join(root, rel)
-        if rel.startswith("off-git/") or SCRATCH_COPY.match(rel):
+        if rel.startswith("off-git/"):
             continue
         if rel.endswith("/"):
             off.append(("nested-checkout", rel))
@@ -1728,6 +1728,9 @@ def keep_file(kept: str, try_id: str, snapshot, bits: int) -> None:
                 # There a late rename can only put the same bytes over the same bytes.
                 if not os.path.lexists(kept):
                     os.rename(scratch, kept)
+        except OSError:
+            if not os.path.lexists(kept):  # no other writer made the same copy first
+                raise
         finally:
             if os.path.lexists(scratch):
                 os.unlink(scratch)
