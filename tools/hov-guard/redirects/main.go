@@ -140,6 +140,10 @@ func inspect(cmd string, lang syntax.LangVariant, descend bool, signals *assessm
 	r := report{Shape: "other", Outputs: []output{}}
 	hints := make(map[*syntax.Redirect]string)
 	pipes := make(map[*syntax.Stmt]*syntax.Stmt)
+	var inputs pipelineFiles
+	if signals != nil && strings.Contains(cmd, ">") {
+		inputs = make(pipelineFiles)
+	}
 	n := 0
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch x := node.(type) {
@@ -161,6 +165,9 @@ func inspect(cmd string, lang syntax.LangVariant, descend bool, signals *assessm
 				r.Shells = append(r.Shells, shell)
 			}
 			if signals != nil {
+				if inputs != nil && inputs.overlaps(x) {
+					signals.loss("input_truncated")
+				}
 				signals.statement(x, isShell, shell.Body, pipes[x])
 			}
 		case *syntax.ForClause:

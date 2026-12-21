@@ -93,19 +93,18 @@ func leadingParamSuffix(parts []syntax.WordPart, name string) (string, bool) {
 	if len(parts) == 0 {
 		return "", false
 	}
-	first, rest, quoted := parts[0], parts[1:], false
+	first, rest := parts[0], parts[1:]
+	var quoted []syntax.WordPart
 	if q, ok := first.(*syntax.DblQuoted); ok && !q.Dollar && len(q.Parts) > 0 {
-		if len(rest) == 0 {
-			first, rest, quoted = q.Parts[0], q.Parts[1:], true
-		} else if len(q.Parts) == 1 {
-			first = q.Parts[0]
-		}
+		first, quoted = q.Parts[0], q.Parts[1:]
 	}
 	p, ok := first.(*syntax.ParamExp)
 	if !ok || !plainParam(p, name) {
 		return "", false
 	}
-	return literal(rest, quoted)
+	inside, fixed := literal(quoted, true)
+	outside, tailFixed := literal(rest, false)
+	return inside + outside, fixed && tailFixed
 }
 
 // Recognize a home spelling without resolving it. Keep the suffix relative:
@@ -139,16 +138,7 @@ func (a *assessment) assignedWrite(prev, next *syntax.Stmt) {
 		return
 	}
 	v := set.Assigns[0]
-	if v.Name == nil || v.Append || v.Index != nil || v.Value == nil {
-		return
-	}
-	// The shell can replace these values even between adjacent commands.
-	switch v.Name.Value {
-	case "_", "LINENO", "RANDOM", "SRANDOM", "SECONDS", "EPOCHSECONDS", "EPOCHREALTIME",
-		"PIPESTATUS", "FUNCNAME", "GROUPS", "DIRSTACK", "HISTCMD", "BASHPID", "PPID", "UID", "EUID":
-		return
-	}
-	if strings.HasPrefix(v.Name.Value, "BASH_") {
+	if v.Name == nil || v.Append || v.Index != nil || v.Value == nil || !stableName(v.Name.Value) {
 		return
 	}
 	if next.Cmd != nil {
@@ -470,7 +460,7 @@ func routine(name string, args []string) bool {
 		}
 		return true
 	case "sort", "uniq", "file", "diff":
-		flags := map[string]string{"sort": "bdfghinruV", "uniq": "cdiu", "file": "biL", "diff": "abBiqrsuw"}
+		flags := map[string]string{"sort": sortShortFlags, "uniq": "cdiu", "file": "biL", "diff": "abBiqrsuw"}
 		operands := 0
 		parsing := true
 		for _, arg := range args {
