@@ -285,11 +285,7 @@ pub fn open_existing_index(dir: &Path) -> tantivy::Result<Option<(Index, Fields)
     Ok(Some((index, fields)))
 }
 
-#[derive(Debug, Clone)]
-pub enum FileFilter {
-    Allow(HashSet<String>),
-    Deny(HashSet<String>),
-}
+pub use crate::db::ResolvedFileFilter as FileFilter;
 
 #[derive(Debug, Clone)]
 pub struct RawHit {
