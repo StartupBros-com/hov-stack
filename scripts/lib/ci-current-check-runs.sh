@@ -73,8 +73,7 @@ local_suites_applies() {
 # local_suites_read <tree> <sha>: the runner's --read. The record goes in
 # LOCAL_SUITES_REC, its code in LOCAL_SUITES_RC (0 read, 4 absent, else
 # unreadable), its stderr in LOCAL_SUITES_READ_ERR: a record that exists but
-# cannot be read says why there, and the caller prints it after its own line
-# so pr-owner's park reason ends with the cause.
+# cannot be read says why there, and the caller prints it after its own line.
 local_suites_read() {
   local f
   LOCAL_SUITES_REC='' LOCAL_SUITES_READ_ERR=''

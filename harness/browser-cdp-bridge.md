@@ -140,8 +140,7 @@ Every constant is load-bearing:
    two separate lanes, neither part of the stack above: pro-gate's review
    bridge (Gemini on gemini.google.com since 0.68.0) owns its own Xvfb Chrome on `127.0.0.1:9222` (never wsl-cdp's
    9223/9224), and async research fleet-style ChatGPT GitHub-connector threads need no CDP
-   bridge at all. Which lane takes which task is routed in [[pro-capacity-lanes]],
-   not here.
+   bridge at all. Those threads spend the same weekly ChatGPT allowance as Codex.
 
 ## Security posture
 

@@ -124,23 +124,13 @@ cat > "$TMP/route.py" <<'STUB'
 print('{"schema":"repo-route-scan.v1","verified":true,"routes":[]}')
 STUB
 chmod +x "$TMP/bin/git" "$TMP/route.py"
-# State writes, including fixture records, use the shared writer.
-# shellcheck source=../scripts/lib/pr-owner-state.sh
-source "$LIB/pr-owner-state.sh"
-owner_dir="$TMP/home/.claude/.loop-state/pr-owner/fixture--repo--42"
-pr_owner_write "$owner_dir" "$(jq -nc --arg tree "$TMP/sweep/worktree" '{state:"owned",worktree:$tree}')"
 sweep_fixture() {
   HOME="$TMP/home" PATH="$TMP/bin:$PATH" FAKE_SWEEP_ROOT="$TMP/sweep" ROOT="$TMP/sweep" \
     REPO_ROUTE_RESOLVER="$TMP/route.py" WT_SWEEP_ALLOW_TMP=1 ACTIVE_MIN=0 DRY_RUN=0 bash "$SCRIPT"
 }
 out=$(sweep_fixture 2>&1)
-if [ -d "$TMP/sweep/worktree" ] && [[ "$out" == *'skip (PR owner)'* ]]; then
-  echo '  ok: idle owned worktree survives sweep'; pass=$((pass+1))
-else echo "  FAIL: owned worktree swept: $out"; fail=$((fail+1)); fi
-pr_owner_write "$owner_dir" "$(jq -nc --arg tree "$TMP/sweep/worktree" '{state:"merged",worktree:$tree}')"
-out=$(sweep_fixture 2>&1)
 if [ ! -d "$TMP/sweep/worktree" ] && [[ "$out" == *'removed:1'* ]]; then
-  echo '  ok: same worktree swept after merged'; pass=$((pass+1))
+  echo '  ok: an idle merged worktree is swept'; pass=$((pass+1))
 else echo "  FAIL: merged worktree retained: $out"; fail=$((fail+1)); fi
 
 echo

@@ -87,25 +87,6 @@ check 'PLANTED: no consumer can read that head as green' \
 # While a listed job runs, that job holds the head and no stand-in joins it.
 pages check_runs "[$(cr 21 Scope 200 completed success), $(cr 20 Test 200 in_progress ''), $(cr 10 Test 100 completed success)]" "$TMP/c.json"
 check 'PLANTED: a running listed job holds the head alone' is "$(filter "$TMP/c.json" "$TMP/r.json" | jq -c 'map(.id)')" '[21,20]'
-# The PR owner's stall clock restarts a row whenever its status or conclusion
-# changes. A run still unfinished past that bound, while its jobs move, is not
-# a stall; a stand-in unchanged past it is.
-. "$ROOT/scripts/lib/pr-owner-state.sh"
-stall_poll() { # <checks> <now> <old-tracks>: sets OUT and TRACKS
-  pages check_runs "$1" "$TMP/c.json"
-  OUT=$(filter "$TMP/c.json" "$TMP/r.json")
-  TRACKS=$(pr_owner_ci_track "$TMP/owner-state" abc 0 "$3" "$OUT" "$2")
-}
-SETUP=$(cr 21 Scope 200 completed success) OLD=$(cr 10 Test 100 completed success)
-stall_poll "[$SETUP, $OLD]" 0 '{}'
-stall_poll "[$SETUP, $(cr 20 Test 200 in_progress ''), $OLD]" 3600 "$TRACKS"
-stall_poll "[$SETUP, $(cr 20 Test 200 completed success), $OLD]" 25000 "$TRACKS"
-check 'PLANTED: a run unfinished past the stall bound while its jobs move is no stall' \
-  is "$(pr_owner_ci_stale "$OUT" "$TRACKS" 25000)" ''
-stall_poll "[$SETUP, $OLD]" 0 '{}'
-stall_poll "[$SETUP, $OLD]" 25000 "$TRACKS"
-check 'a stand-in unchanged past the stall bound is a stall' \
-  is "$(pr_owner_ci_stale "$OUT" "$TRACKS" 25000 | jq -r .id)" workflow-run-2
 # Control: the same run finished green speaks through its check runs alone.
 pages workflow_runs "[$(run 2 7 200 completed success $T1), $(run 1 7 100 completed success $T0)]" "$TMP/r.json"
 pages check_runs "[$(cr 22 Test 200 completed success), $(cr 21 Scope 200 completed success), $(cr 10 Test 100 completed success)]" "$TMP/c.json"
@@ -146,8 +127,7 @@ pages check_runs '[]' "$TMP/c.json"
 check 'PLANTED: a green run with no check run listed waits for its jobs' \
   is "$(filter "$TMP/c.json" "$TMP/r.json" | jq -c 'map([.id, .status])')" '[["workflow-run-1","pending"]]'
 # The same gap over an older failure: the failure no longer counts, and the
-# head waits instead of reading as untested (an empty answer is "no CI" to
-# pro-gate-loop's standalone wait).
+# head waits instead of reading as untested (an empty answer is "no CI").
 pages workflow_runs "[$(run 2 7 200 completed success $T1), $(run 1 7 100 completed failure $T0)]" "$TMP/r.json"
 pages check_runs "[$(cr 10 Test 100 completed failure)]" "$TMP/c.json"
 check 'PLANTED: a newer green run with no check run listed holds an older failure pending, not empty' \
@@ -346,8 +326,8 @@ lsr "$FAKE/tree" "$TREE_SHA" false >/dev/null 2>&1; RC=$?
 check 'absent: a failed heartbeat never starts the run' is "$RC:$([ -e "$FAKE/calls" ] && echo ran || echo idle)" 2:idle
 
 # The runner's stderr is the cause of an unreadable record; it follows the
-# lib's own line, so the last line a caller keeps (pr-owner's park reason)
-# names it (CE review of #1612).
+# lib's own line, so the last line a caller keeps names it (CE review of
+# #1612).
 reset_fake; : > "$FAKE/unreadable"
 lsr "$FAKE/tree" "$TREE_SHA" beat >/dev/null 2>"$FAKE/err"; RC=$?
 check 'unreadable: no evidence, and the runner never runs' is "$RC:$([ -e "$FAKE/calls" ] && echo ran || echo idle)" 2:idle

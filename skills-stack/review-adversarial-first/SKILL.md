@@ -224,11 +224,9 @@ ordinary prose. The mechanical check also rejects non-Markdown or non-regular
 file changes and checks both sides of moves. Old rounds lacking the assessment
 remain non-exempt; no replacement review is started merely to obtain an exemption.
 
-CI, the CE decision table and unresolved findings remain binding. The automatic
-`pro-gate-loop.sh` checks the same driver after CI and before its first fresh
-review effect, returning exit 5 distinctly from runtime approval. It does not
-convert an existing stop, recovery or fix decision into an exemption and does
-not bypass the round governor or grant merge authority.
+CI, the CE decision table and unresolved findings remain binding. An exemption
+does not convert an existing stop, recovery or fix decision, bypass the round
+governor or grant merge authority.
 
 `/codex:adversarial-review` is an optional cross-model add-on — human-triggered
 only, never invoked by this skill (it carries `disable-model-invocation: true`).

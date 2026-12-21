@@ -69,7 +69,6 @@ export function classify(args: string): string | null {
     const pr = numberAfter(rest, '--pr')
     return pr ? `Pro review #${pr}` : 'Pro review'
   }
-  if (name === 'pro-gate-loop.sh') return /^\d+$/.test(rest[1] ?? '') ? `Pro gate #${rest[1]}` : 'Pro gate'
   if (name === 'claude' && rest.some(w => w === '-p' || w === '--print')) return 'headless Claude'
   return null
 }
