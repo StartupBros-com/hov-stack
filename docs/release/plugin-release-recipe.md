@@ -43,13 +43,15 @@ can't infer missing guidance from the code. Check the note with
 `release/scripts/check-release-notes.sh PATH_TO_NOTE`. Internal work that
 needs no release needs no note. Don't queue work that isn't ready to go out.
 
-Plugin CI fails a PR titled `feat`, `fix` or `perf` that changes files a listed
-plugin ships and adds no note, and prints the file to add. Editing another PR's
-queued note doesn't count; a version bump in the PR does. If nothing changes for
-the person using the plugin, or the work must wait, title the PR `chore`, `docs`
-or `refactor`, then push: a rerun still sees the old title. The merge queue
-applies the same rule to the squashed commit. Run it on committed work with
-`python3 -IB tools/hov-guard/allocate_release.py require-note NAME --base origin/main`.
+Plugin CI fails a PR that changes files a listed plugin ships and adds no note,
+and prints the file to add. That includes `docs` PRs: the instructions a plugin
+ships are its behavior, and without a note they reach nobody until something else
+in the plugin is released. Editing another PR's queued note doesn't count; a
+version bump in the PR does. If nothing changes for whoever uses the plugin, or
+the work must wait, title the PR `chore`, `refactor`, `test`, `ci`, `build` or
+`style`, then push: a rerun still sees the old title. The merge queue applies the
+same rule to the squashed commit. Run it on committed work with
+`python3 -IB tools/hov-guard/allocate_release.py require-note NAME --base origin/main --title 'PR TITLE'`.
 
 After merge, **Repin reconcile → versions** reads current `main` and opens
 one generated PR per plugin. It waits for the previous version's marketplace

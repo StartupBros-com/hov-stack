@@ -48,7 +48,7 @@ if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null \
     fi
     if python3 -IB "$SCRIPT_DIR/../../tools/hov-guard/allocate_release.py" require-note "$name" --base "$base" --title "$title"; then
       ok "$name change carries its release note, or needs none"
-    else problem "$name needs a release note"; fi
+    else problem "$name release note check failed"; fi
   fi
   if [ "$previous" != "$version" ] && ! git rev-parse -q --verify "refs/tags/$name--v$version" >/dev/null; then
     notes="$dir/docs/release-notes/v$version.md"

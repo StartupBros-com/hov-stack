@@ -23,6 +23,9 @@ from prepare_release import (
 ROOT = Path.cwd()
 CHECKER = Path(__file__).resolve().parents[2] / "release/scripts/check-release-notes.sh"
 NOTE = re.compile(r"[a-z0-9][a-z0-9-]*\.(patch|minor)\.md")
+# Titles that say nothing changes for whoever uses the plugin. docs is not one: the
+# instructions a plugin ships are its behavior.
+SILENT = re.compile(r"(?:chore|refactor|tests?|ci|build|style)(?:\([^)]*\))?:|Merge ")
 
 
 def files(ref: str, path: Path) -> list[Path]:
@@ -178,21 +181,20 @@ def require_note(base: str, ref: str, plugin: Path, title: str) -> None:
     report = runpy.run_path(
         str(CHECKER.parents[2] / "scripts/plugin-delivery-report.py")
     )
-    if blob(base, plugin / "VERSION") != blob(ref, plugin / "VERSION") or not report[
-        "changes"
-    ](ROOT, base, ref, str(plugin)):
+    was, now = (blob(at, plugin / "VERSION").strip() for at in (base, ref))
+    if was != now or not report["changes"](ROOT, base, ref, str(plugin)):
         return
     log = report["commits"](ROOT, base, ref, f"{plugin}/", first_parent=False)
     titles = [title] if title else [c["subject"] for c in log]
-    subject = next((t for t in titles if report["RELEASE_CHANGE"].match(t)), None)
+    subject = next((t for t in titles if not SILENT.match(t)), None)
     if subject is None or listed(ROOT, base, plugin.name) is None:
         return
-    # GitHub squashes a PR into one commit named after its title. Ask the
-    # delivery report about that commit, so both sides share one rule.
+    # GitHub squashes a PR into one commit. Ask the delivery report about that
+    # commit as a fix, so a note counts here exactly when the bot would accept it.
     squash = oid(
         ROOT,
         *("-c", "user.name=release-check", "-c", "user.email=release-check@localhost"),
-        *("commit-tree", f"{ref}^{{tree}}", "-p", base, "-m", subject),
+        *("commit-tree", f"{ref}^{{tree}}", "-p", base, "-m", "fix: change"),
     )
     (card,) = report["delivery"](ROOT, squash, plugin.name, None, 0)["cards"]
     if card["state"] == "unknown":
@@ -200,16 +202,20 @@ def require_note(base: str, ref: str, plugin: Path, title: str) -> None:
     owed = card.get("missing_notes") or (card["candidate"] or {}).get("changes", [])
     if squash not in owed:
         return
-    kind, _, summary = subject.partition(":")
+    summary = re.sub(r"^\w+(\([^)]*\))?!?:", "", subject)
     slug = "-".join(re.findall("[a-z0-9]+", summary.lower())[:5]) or "change"
-    level = "minor" if kind.startswith("feat") else "patch"
+    level = "minor" if subject.startswith("feat") else "patch"
+    pending = plugin / "docs/release-notes/pending"
+    taken = files(ref, pending)
+    names = (f"{slug}{n}.{level}.md" for n in ("", *(f"-{i}" for i in range(2, 99))))
+    name = next(name for name in names if pending / name not in taken)
     raise ValueError(
-        f"this {kind} changes files {plugin.name} ships but adds no release note, "
+        f"this changes files {plugin.name} ships but adds no release note, "
         "so nobody would receive it. Add "
-        f"{plugin}/docs/release-notes/pending/{slug}.{level}.md:\n\n"
-        "## Highlights\n\n- One sentence on what is different for the person using it.\n\n"
+        f"{pending / name}:\n\n"
+        "## Highlights\n\n- <one sentence: what is different for the person using it>\n\n"
         "Format: docs/release/plugin-release-recipe.md. If nothing changes for them, "
-        "title the PR chore, docs or refactor and push again: a rerun keeps the old title."
+        "title the PR chore, refactor or test and push again: a rerun keeps the old title."
     )
 
 
