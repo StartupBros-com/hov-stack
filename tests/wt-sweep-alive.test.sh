@@ -101,9 +101,11 @@ fi
 mkdir -p "$TMP/sweep/repo/.git" "$TMP/sweep/worktree" "$TMP/bin" "$TMP/home"
 cat > "$TMP/bin/git" <<'STUB'
 #!/usr/bin/env bash
+if [ "${1-}" = --no-optional-locks ] && [ "${2-}" = -c ] && [ "${3-}" = core.fsmonitor=false ]; then shift 3; fi
 r=$2; shift 2
 case "$*" in
-  'rev-parse --git-dir') echo "$FAKE_SWEEP_ROOT/repo/.git" ;;
+  'ls-files -v --stage -z') : ;;  # fixture has no tracked files
+  'rev-parse --git-dir'|'rev-parse --absolute-git-dir') echo "$FAKE_SWEEP_ROOT/repo/.git" ;;
   'rev-parse --git-common-dir') echo "$FAKE_SWEEP_ROOT/repo/.git" ;;
   'worktree list --porcelain') printf 'worktree %s/repo\n\nworktree %s/worktree\n' "$FAKE_SWEEP_ROOT" "$FAKE_SWEEP_ROOT" ;;
   'worktree prune'|'for-each-ref '*) : ;;
@@ -112,10 +114,10 @@ case "$*" in
   'symbolic-ref --short HEAD') echo fixture-branch ;;
   remote) echo origin ;;
   'rev-parse --verify -q origin/main'|'rev-parse -q --verify HEAD') echo fixture-head ;;
-  'status --porcelain') : ;;
+  'status --porcelain --untracked-files=normal') : ;;
   'rev-list --count '*) echo 0 ;;
   'log -1 --format=%ct') echo 1000000000 ;;
-  'worktree remove --force '*) rm -rf -- "$r/../worktree" ;;
+  "worktree remove $FAKE_SWEEP_ROOT/worktree") rmdir -- "$r/../worktree" ;;
   *) echo "unexpected git fixture: $*" >&2; exit 91 ;;
 esac
 STUB

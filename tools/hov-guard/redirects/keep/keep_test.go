@@ -343,6 +343,113 @@ func TestCleanIsAboutTheFolderAsked(t *testing.T) {
 	}
 }
 
+// A clean status is not evidence about paths the index told Git to skip.
+func TestRemovalChecksSkippedEntries(t *testing.T) {
+	w, _ := machine(t)
+	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"
+	name := "odd\tname\n"
+	original := strings.Repeat("x", 1<<20) + "a"
+	writeFile(t, wt+"/"+name, original)
+	gitRun(t, wt, "add", "--", name)
+	gitRun(t, wt, "commit", "-qm", "second visible file")
+	index := w.Home + "/SITES/repo-a/.git/worktrees/w2/index"
+	for _, flag := range []string{"assume-unchanged", "skip-worktree"} {
+		t.Run(flag, func(t *testing.T) {
+			gitRun(t, wt, "update-index", "--"+flag, "--", name)
+			before, err := os.ReadFile(index)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !gitClean(wt) {
+				t.Fatal("unchanged flagged file blocked cleanup")
+			}
+			writeFile(t, wt+"/"+name, original[:len(original)-1]+"b")
+			for _, paths := range [][]string{{wt}, {wt + "/README.md", wt + "/" + name}} {
+				if v := w.Removal("/", paths, ""); v.Reason != Worktree || v.Path != wt {
+					t.Errorf("hidden edit not kept for %q: %+v", paths, v)
+				}
+			}
+			after, err := os.ReadFile(index)
+			if err != nil || string(before) != string(after) {
+				t.Fatalf("checking a hidden edit changed the index: %v", err)
+			}
+			writeFile(t, wt+"/"+name, original)
+			gitRun(t, wt, "update-index", "--no-"+flag, "--", name)
+		})
+	}
+}
+
+func TestSkippedBatchUsesOriginalBlobs(t *testing.T) {
+	w, _ := machine(t)
+	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"
+	writeFile(t, wt+"/a", "")
+	writeFile(t, wt+"/b", "one\x00two\n")
+	writeFile(t, wt+"/c", "original")
+	writeFile(t, wt+"/replacement", "modified")
+	gitRun(t, wt, "add", "--", "a", "b", "c", "replacement")
+	gitRun(t, wt, "commit", "-qm", "multiple blobs")
+	gitRun(t, wt, "update-index", "--assume-unchanged", "--", "a", "b", "c")
+	if !gitClean(wt) {
+		t.Fatal("empty, binary and text files should all match")
+	}
+	gitRun(t, wt, "replace", "HEAD:c", "HEAD:replacement")
+	if !gitClean(wt) {
+		t.Fatal("a local replacement changed the expected bytes")
+	}
+	writeFile(t, wt+"/c", "modified")
+	if gitClean(wt) {
+		t.Fatal("last entry matches the replacement but not the original")
+	}
+}
+
+func TestWorktreeSubmodule(t *testing.T) {
+	w, _ := machine(t)
+	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"
+	gitRun(t, wt, "-c", "protocol.file.allow=always", "submodule", "add", "-q", "--", w.Home+"/SITES/repo-b", "module")
+	gitRun(t, wt, "commit", "-qm", "link a local module")
+	if gitClean(wt) {
+		t.Error("populated submodule cannot be verified by parent status")
+	}
+	gitRun(t, wt+"/module", "update-index", "--assume-unchanged", "--", "README.md")
+	writeFile(t, wt+"/module/README.md", "unique edit\n")
+	if v := w.Removal("/", []string{wt}, ""); v.Reason != Worktree {
+		t.Errorf("allowed hidden submodule edit: %+v", v)
+	}
+	other := w.Home + "/SITES/repo-a/.claude/worktrees/no-modules"
+	gitRun(t, wt, "worktree", "add", "-q", "--detach", other, "HEAD")
+	if !gitClean(other) {
+		t.Fatal("empty submodule directory blocked cleanup")
+	}
+}
+
+func TestSkippedLinkAndSparseEntry(t *testing.T) {
+	w, _ := machine(t)
+	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"
+	writeFile(t, wt+"/omitted/file", "work\n")
+	if err := os.Symlink("README.md", wt+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, wt, "add", "--", "link", "omitted/file")
+	gitRun(t, wt, "commit", "-qm", "link and sparse file")
+	gitRun(t, wt, "sparse-checkout", "set", "--cone", "other")
+	if _, err := os.Lstat(wt + "/omitted/file"); !os.IsNotExist(err) {
+		t.Fatal("expected an absent sparse path")
+	}
+	gitRun(t, wt, "update-index", "--assume-unchanged", "--", "link")
+	if !gitClean(wt) {
+		t.Fatal("unchanged symlink or absent sparse entry blocked cleanup")
+	}
+	if err := os.Remove(wt + "/link"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("./README.md", wt+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	if gitClean(wt) {
+		t.Fatal("link target text changed even though it still resolves to the same file")
+	}
+}
+
 // Here must never call the home folder, or a folder that holds it, scratch.
 func TestHereKeepsHomeOutOfScratch(t *testing.T) {
 	home, err := os.UserHomeDir()

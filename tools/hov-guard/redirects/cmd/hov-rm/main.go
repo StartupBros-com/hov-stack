@@ -156,7 +156,7 @@ func message(v keep.Verdict, first string) string {
 	case v.Fixed:
 		line("rm: This one has no override. If it really is meant, stop and ask the person you work for; do not reach for another rm or another tool.")
 	case v.Reason == keep.Worktree:
-		line("rm: `git worktree remove %s` removes it, and refuses while it holds uncommitted work.", v.Path)
+		line("rm: Check populated submodules and paths marked h, s or S by `git ls-files -v`. Even `git worktree remove %s` can discard edits hidden from status.", v.Path)
 		fallthrough
 	default:
 		line("rm: To remove it on purpose, set %s=%s on the command you ran: it reaches an rm inside a script too. Several folders are separated by ':'.", namedVar, v.Path)

@@ -6,7 +6,9 @@
 package keep
 
 import (
+	"bytes"
 	"context"
+	_ "embed"
 	"os"
 	"os/exec"
 	"os/user"
@@ -537,21 +539,44 @@ func (w Where) clean(worktree string) bool {
 	return w.Clean != nil && w.Clean(worktree)
 }
 
-// gitClean asks Git. It answers false when git is missing, fails or takes too long.
-// The caller's GIT_ variables are dropped, so the answer is about this folder and not
-// about a repository the caller was pointed at.
+//go:embed skipped.py
+var skippedCheck string
+
+// Keep one deadline and one repository for every probe. The caller's GIT_
+// variables must not make a different index answer for this worktree.
 func gitClean(worktree string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "--no-optional-locks", "-C", worktree,
-		"status", "--porcelain", "--untracked-files=normal")
+	env := []string{"GIT_NO_LAZY_FETCH=1"}
 	for _, pair := range os.Environ() {
 		if !strings.HasPrefix(pair, "GIT_") {
-			cmd.Env = append(cmd.Env, pair)
+			env = append(env, pair)
 		}
 	}
-	out, err := cmd.Output()
-	return err == nil && len(out) == 0
+	git := func(args ...string) ([]byte, error) {
+		base := []string{"-c", "core.fsmonitor=false", "--no-optional-locks", "-C", worktree}
+		cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
+		cmd.Env = env
+		return cmd.Output()
+	}
+	out, err := git("status", "--porcelain", "--untracked-files=normal")
+	if err != nil || len(out) != 0 {
+		return false
+	}
+	ordinaryCached := []byte("H ")
+	index, err := git("ls-files", "-v", "--stage", "-z")
+	if err != nil || (len(index) != 0 && index[len(index)-1] != 0) {
+		return false
+	}
+	for record := range bytes.SplitSeq(index, []byte{0}) {
+		if len(record) != 0 && (!bytes.HasPrefix(record, ordinaryCached) || bytes.HasPrefix(record, []byte("H 160000 "))) {
+			cmd := exec.CommandContext(ctx, "python3", "-I", "-S", "-c", skippedCheck, worktree)
+			cmd.Env = env
+			cmd.Stdin = bytes.NewReader(index)
+			return cmd.Run() == nil
+		}
+	}
+	return ctx.Err() == nil
 }
 
 // locate resolves the folders above an operand and reports the entry rm would act on,
