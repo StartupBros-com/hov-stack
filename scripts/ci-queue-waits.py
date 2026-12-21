@@ -140,12 +140,7 @@ def percentile(sorted_values, q):
     """Nearest-rank-below order statistic: the element at index
     int(q * (n - 1)) of an ascending list, q in [0, 1]; None on empty. No
     interpolation, so every figure is a wait that actually happened, and the
-    published 2026-09 baseline's p90/p99 were computed exactly this way.
-    pro-lane-report.py carries its own percentile(values, pct): 0-100 scale,
-    sorts internally, rounds to the nearest index. The two are not
-    interchangeable and their figures are not directly comparable; they stay
-    separate on purpose, because a shared helper would change one script's
-    published numbers."""
+    published 2026-09 baseline's p90/p99 were computed exactly this way."""
     if not sorted_values:
         return None
     return sorted_values[int(q * (len(sorted_values) - 1))]

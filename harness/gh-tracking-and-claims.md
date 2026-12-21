@@ -394,10 +394,8 @@ or closes it.
 Pick one up only after its run has ended: the branch is
 `loop/<run_id>`, and the ledger (`~/.claude/logs/dispatcher-ledger.jsonl`
 unless `DISPATCHER_LEDGER_FILE` is set) holds an `"event":"ended"` row for
-that `run_id`. Before that row, `claude-loop.sh` may still be in its own
-`pro-gate-loop.sh` pushing fixes to the branch. A named product choice
-(`pro-gate-loop.sh` exit 3) stays the operator's: leave the PR open with the
-choice named on it.
+that `run_id`. A named product choice stays the operator's: leave the PR open
+with the choice named on it.
 
 ## Known limits
 

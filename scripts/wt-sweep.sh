@@ -109,8 +109,6 @@ now=$(date +%s); declare -A seen locked
 n_rm=0; n_keep=0; n_drop=0; n_bundle=0; n_skip=0; n_leave=0; n_route=0; n_anchor=0; n_resume=0
 n_locked=0; n_idle=0
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-# shellcheck source=SCRIPTDIR/lib/pr-owner-state.sh
-. "$HERE/lib/pr-owner-state.sh" || { echo 'wt-sweep: cannot load PR-owner state contract' >&2; exit 1; }
 ROUTE_RESOLVER="${REPO_ROUTE_RESOLVER:-$HERE/repo-route.py}"
 # This scan happens before `worktree prune` and every removal path. A verified,
 # registered canonical common-dir may proceed to the existing safety gates even
@@ -349,7 +347,6 @@ except Exception:
     if chold=$(wt_container_hold "$wt"); then
       echo "  ~ skip ($chold): $(basename "$wt")"; n_skip=$((n_skip+1)); continue
     fi
-    if pr_owner_worktree_owned "$wt"; then echo "  ~ skip (PR owner): $(basename "$wt")"; n_skip=$((n_skip+1)); continue; fi
     # A session idling in a worktree it entered shows up in neither check above
     # (hov-stack#384: a working job lost its worktree on 2026-11-03).
     # Unless the one hold left is a transcript that has not named it for

@@ -3,7 +3,7 @@
 # worktree path (hov-stack#661).
 #
 # THE DEFECT THIS GUARDS
-#   wt_session_hold.py and pr_owner_worktree_owned compared paths as strings. A
+#   wt_session_hold.py compared paths as strings. A
 #   checkout renamed with a compat link left at its old name (or reached through any
 #   link) has two spellings: records keep the one their session saw, and git lists
 #   whichever it recorded. A record naming one spelling then held nothing listed
@@ -147,21 +147,6 @@ home 14; job 14 failed "$TMP/elsewhere" "$TMP/h-14/projects/-elsewhere/s14.jsonl
 readrec "$TMP/elsewhere" "$NEW/f.txt" "$(ago '2 hours')" >"$TMP/h-14/projects/-elsewhere/s14.jsonl"
 touch -d '-2 hours' "$TMP/h-14/projects/-elsewhere/s14.jsonl"
 hold 14 "$OLD" 18; chk "idle window, a new-spelling mention 2 h old, checked old: held, not idle" 0 $?
-
-echo "pr_owner_worktree_owned — an owner record under either spelling"
-po(){ # $1 record worktree  $2 state  $3 path asked about; prints the predicate's exit
-  local r="$TMP/po/.claude/.loop-state/pr-owner/k"
-  mkdir -p "$r"
-  printf '{"state":"%s","worktree":"%s"}\n' "$2" "$1" >"$r/owner.json"
-  # shellcheck source=SCRIPTDIR/../scripts/lib/pr-owner-state.sh
-  ( HOME="$TMP/po"; . "$LIB/pr-owner-state.sh"; pr_owner_worktree_owned "$3" ); echo $?
-}
-OUT="(pr-owner)"
-chk "record old, asked new: owned" 0 "$(po "$OLD" owned "$NEW")"
-chk "record new, asked old: owned" 0 "$(po "$NEW" owned "$OLD")"
-chk "record and question the same spelling: owned" 0 "$(po "$NEW" owned "$NEW")"
-chk "record names the sibling x2: not owned" 1 "$(po "$S/old/.claude/worktrees/x2" owned "$NEW")"
-chk "a merged record owns nothing" 1 "$(po "$OLD" merged "$NEW")"
 
 echo "wt_session_hold wrapper — wt-sweep's repo roots become the alias roots"
 wrap(){ # $1 roots wt_roots prints  [$2 WT_ALIAS_ROOTS, set only when given]

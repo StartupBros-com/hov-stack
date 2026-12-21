@@ -69,7 +69,7 @@ and `agents` updates, against each value as it is then.
 
 Upstream sees only the subagents the engine spawns. Much of the work a session
 starts runs as plain processes instead: `codex exec` and `codex review`, a
-`/codex:rescue` job, CE's cross-model peer, a Pro review or gate loop, a
+`/codex:rescue` job, CE's cross-model peer, a Pro review, a
 headless `claude -p`. `hooks/delegates.ts` and `look()` in `hooks/register.tsx`
 give each of those a row in the band and the pane, and a toast when its process
 ends.

@@ -382,7 +382,7 @@ block = [
   # into a PR/issue body, which can be public — an exfiltration path, not a
   # legitimate body source. NOT scoped to "must be stdin": the harness's own
   # documented convention (harness/gh-tracking-and-claims.md,
-  # scripts/wt-new.sh, scripts/pro-gate-loop.sh) is "write the
+  # scripts/wt-new.sh) is "write the
   # body to a real scratch file, then pass --body-file <path>" — a blanket
   # "--body-file must be - or /tmp" rule would deny that whole convention. This
   # is a specific-file list instead, same "closes this one shape" scope as the

@@ -543,8 +543,7 @@ grep -q -F 'of which 0 touch only the pipeline itself (0%)' <<<"$OUT" && ok \
 n=0
 {
   printf '{\n  "StartupBros-com/hov-stack": [\n'
-  for f in "$HERE"/tests/claude-loop*.test.sh "$HERE"/tests/pro-gate-loop*.test.sh \
-           "$HERE"/tests/dispatcher-tick*.test.sh; do
+  for f in "$HERE"/tests/claude-loop*.test.sh; do
     [ -e "$f" ] || continue
     [ "$n" -gt 0 ] && printf ',\n'
     printf '    {"number": %d, "mergedAt": "2026-09-07T10:00:00Z", "labels": [{"name": "loop-run"}], "files": [{"path": "tests/%s"}]}' \
@@ -554,10 +553,10 @@ n=0
   printf '\n  ]\n}\n'
 } > "$TMP/real-suites.json"
 # A glob that matched nothing would make the 100% assertion below vacuous. The
-# floor is the live driver-suite count: three claude-loop suites and
-# pro-gate-loop (the context-fence suite left in harness teardown move 5,
-# claude-loop-quality-mode with loop_quality in #1914).
-[ "$n" -ge 4 ] && ok || bad "G12c only $n driver suites found in $HERE/tests - the surface check is vacuous"
+# floor is the live driver-suite count: two claude-loop suites. The other two
+# drivers on the surface are retired, and G12a still pins their paths because
+# the report reads past merges.
+[ "$n" -ge 2 ] && ok || bad "G12c only $n driver suites found in $HERE/tests - the surface check is vacuous"
 run "$TMP/real-suites.json" "$TMP/ledger.jsonl"
 [ "$RC" = 0 ] && ok || bad "G12c exit $RC: $OUT"
 grep -q -F "gated merges in 7d: $n, of which $n touch only the pipeline itself (100%)" <<<"$OUT" && ok \

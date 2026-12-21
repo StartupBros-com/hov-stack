@@ -27,4 +27,4 @@ metadata:
 
 **Backup via dotfiles (2026-07-02):** durable harness parts live in the private dotfiles repo under `~/dotfiles/claude/` (branch `feat/claude-harness-backup`). Stable parts (CLAUDE.md, hooks/, scripts/, bin/, commands/, agents/) are SYMLINKED into `~/.claude` by `sync.sh install`; volatile parts (settings.json + keybindings.json — Claude Code rewrites them, symlinks would break; ALL `projects/*/memory`; systemd units; Windows break-glass stubs) are copy-synced by `sync.sh push` → commit. `sync.sh check` is harness-doctor check 10; the Monday harness-weekly timer surfaces drift. NOT backed up (deliberate): credentials, `~/.claude.json`, skills (jsm sync restores), plugin installs. **After merging the PR, run `bash ~/dotfiles/sync.sh install` once on this PC to adopt the symlinks** (originals auto-archived to `~/.claude/backups/dotfiles-adopt-<ts>/`).
 
-Related: [[cc-startup-scan-ignore]], [[ce-plugin-local-patches]] (predicted the opus-pin problem).
+Related: [[cc-startup-scan-ignore]].

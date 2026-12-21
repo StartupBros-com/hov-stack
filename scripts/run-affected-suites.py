@@ -841,12 +841,10 @@ class Recorder:
         if args.no_lint:
             self.why_not = "--no-lint skips the lint steps CI runs at this commit"
             return
-        # The suites that drive pr-owner and the pro-gate loop refuse under the
-        # loop-authority fence by design, so a fenced fix session would record
-        # them red. pr-owner.sh refuses the fence, so the owner runs unfenced and
-        # records the head itself when no record exists.
+        # The loop-authority fence changes what guarded commands answer, so a
+        # fenced run is not the run CI does.
         if os.environ.get("CLAUDE_LOOP_GUARD") == "1":
-            self.why_not = "CLAUDE_LOOP_GUARD=1: suites that refuse under the loop-authority fence would read red; the PR owner records this commit unfenced"
+            self.why_not = "CLAUDE_LOOP_GUARD=1: the loop-authority fence changes what guarded commands answer"
             return
         slug = origin_slug(repo)
         if not slug:
