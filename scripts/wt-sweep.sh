@@ -410,7 +410,19 @@ except Exception:
     if ! unp=$(wt_unshipped_count "$wt") || [ -z "$unp" ]; then
       echo "  ~ skip (cannot count unshipped commits; nothing removed): $(basename "$wt")"; n_skip=$((n_skip+1)); continue
     fi
-    if ! porc=$(git -C "$wt" status --porcelain) || ! wt_skipped_clean "$wt"; then
+    # A WIP commit must not finish an operation the owner left in progress.
+    if ! g=$(git -C "$wt" rev-parse --absolute-git-dir) || [ ! -d "$g" ] ||
+       [ -e "$g/MERGE_HEAD" ] || [ -e "$g/CHERRY_PICK_HEAD" ] || [ -e "$g/REVERT_HEAD" ] ||
+       [ -e "$g/rebase-merge" ] || [ -e "$g/rebase-apply" ] || [ -e "$g/sequencer" ] || [ -e "$g/BISECT_LOG" ]; then
+      echo "  ~ skip (Git operation in progress or metadata unavailable): $base"; n_skip=$((n_skip+1)); continue
+    fi
+    if ! porc=$(git -C "$wt" status --porcelain --untracked-files=normal); then
+      echo "  ~ skip (cannot read status): $base"; n_skip=$((n_skip+1)); continue
+    fi
+    if grep -Eq '^(DD|AU|UD|UA|DU|AA|UU) ' <<<"$porc"; then
+      echo "  ~ skip (unresolved index conflicts): $base"; n_skip=$((n_skip+1)); continue
+    fi
+    if ! wt_skipped_clean "$wt"; then
       echo "  ~ skip (hidden edits, populated submodule or index check failed; nothing removed): $base"; n_skip=$((n_skip+1)); continue
     fi
     trk=$(printf '%s' "$porc"|grep -vc '^??'); [ -z "$porc" ]&&trk=0
@@ -481,7 +493,7 @@ except Exception:
       # it was about, in the state it was checked in.
       if [ "$shipped_tip" = 1 ] && [ "$DRY_RUN" != 1 ] &&
          { [ "$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null)" != "$head0" ] ||
-           [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; }; then
+           ! latest=$(git -C "$wt" status --porcelain --untracked-files=normal) || [ -n "$latest" ]; }; then
         echo "      => SKIP (worktree changed after wt-done's proof; nothing removed)"; n_skip=$((n_skip+1)); continue
       fi
       if remove_wt "$repo" "$wt"; then
@@ -516,6 +528,10 @@ except Exception:
     # untracked files never qualify for the bundle-and-drop path (bundles hold commits, not untracked)
     stale=0; (( age>AGE_ALIVE_DAYS && behind>BEHIND_STALE && unp<2 && unt==0 )) && stale=1
     if [ $stale = 1 ]; then
+      if [ "$trk" -gt 0 ] && [ "$br" = "$def" ]; then
+        echo "      => SKIP (dirty default branch; no automatic commit or removal)"
+        n_skip=$((n_skip+1)); continue
+      fi
       ssha=""
       if [ "$trk" -gt 0 ]; then
         if [ "$DRY_RUN" = 1 ]; then
@@ -539,7 +555,14 @@ except Exception:
     else
       echo "      => preserve (branch kept local$([ $PUSH = 1 ]&&echo ', pushed'))"
       if [ "$trk" -gt 0 ] || [ "$unt" -gt 0 ]; then
-        if ! run "git -C '$wt' add -A" || ! run "git -C '$wt' commit --no-verify -m 'wip: archive before wt-sweep $STAMP'"; then
+        # Without --directory, Git lists nested checkouts, but not ordinary
+        # folders, with a trailing slash. add -A would stage just a gitlink.
+        if [ "$unt" -gt 0 ] && ! git -C "$wt" ls-files --others --exclude-standard -z |
+          (while IFS= read -r -d '' entry; do case $entry in */) exit 1 ;; esac; done); then
+          echo "      => SKIP (nested checkout or untracked listing failed; nothing staged)"
+          n_skip=$((n_skip+1)); continue
+        fi
+        if ! run "git -C '$wt' add -A" || ! wt_skipped_clean "$wt" || ! run "git -C '$wt' commit --no-verify -m 'wip: archive before wt-sweep $STAMP'"; then
           echo "      => SKIP (WIP commit failed — nothing removed)"; n_skip=$((n_skip+1)); continue
         fi
       fi

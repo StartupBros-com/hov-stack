@@ -113,6 +113,22 @@ if [ -d "$WT" ]; then
   gone "unchanged skip-worktree file does not block cleanup" "$WT"
 fi
 
+mkfix nested
+WT="$TMP/nested/repo-wt"
+git clone -q "$TMP/nested/repo" "$WT/sub/vendor" || exit 1
+printf 'parent edit\n' >"$WT/base.txt"
+before=$(git -C "$WT" rev-parse HEAD)
+out=$(FRESH_WORK_HOURS=0 sweep "$TMP/nested" 0 "$EMPTY")
+has "nested checkout: refuse before staging" "$out" 'nested checkout'
+[ "$(git -C "$WT" rev-parse HEAD)" = "$before" ] && git -C "$WT" diff --cached --quiet && ok "nested checkout: no gitlink committed or staged" || no "nested checkout: changed parent"
+
+mkfix untracked
+WT="$TMP/untracked/repo-wt"
+git -C "$WT" config status.showUntrackedFiles no
+printf 'unique\n' >"$WT/private.txt"
+out=$(sweep "$TMP/untracked" 0 "$EMPTY")
+grep -qx unique "$WT/private.txt" && ok "hidden untracked file holds the fresh tree" || no "hidden untracked file lost"
+
 mkfix module
 WT="$TMP/module/repo-wt"
 git -C "$WT" -c protocol.file.allow=always submodule add -q -- "$TMP/module/repo" dep || exit 1

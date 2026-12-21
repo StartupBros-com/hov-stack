@@ -85,7 +85,8 @@ def clean() -> bool:
     skipped = [
         record
         for record in records
-        if not record.startswith(b"H ") or record.startswith(b"H 160000 ")
+        if not record.startswith(b"H ")
+        or (record.startswith(b"H 160000 ") and sys.argv[2:] != ["reconcile"])
     ]
     if not skipped:
         return True

@@ -270,6 +270,14 @@ out=$(HOME="$TMP/stale-home" PATH="$TMP/at-remove:$PATH" sweep "$TMP/stale" "$TM
 has "archive: a clean but different WIP is not dropped" "$out" 'SKIP (archive commit differs'
 chk "archive: branch retains the late WIP" 'changed during commit' "$(git -C "$late" show HEAD:one.txt)"
 
+late="$TMP/stale/pending-merge"
+git -C "$TMP/stale/repo" worktree add -q -b pending-merge "$late" "$stale_tip" || exit 1
+git -C "$late" merge -q --no-ff --no-commit main || exit 1
+out=$(HOME="$TMP/stale-home" FRESH_WORK_HOURS=0 sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
+has "pending merge: explains the hold" "$out" 'Git operation in progress'
+chk "pending merge: branch unmoved" "$stale_tip" "$(git -C "$late" rev-parse HEAD)"
+chk "pending merge: merge still pending" "$parent" "$(git -C "$late" rev-parse --verify MERGE_HEAD)"
+
 # --- 7. an anchored proof-A tip still goes through wt-done and loses its branch -
 # wt-done anchors a proven tip at refs/remotes/pr-merged/<N> so Agent View's
 # `HEAD --not --remotes` gate passes. If the sweep counted that anchor, `unp` would

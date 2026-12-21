@@ -28,8 +28,10 @@ wt_skipped_clean() (
   caller=$(readlink -f -- "${BASH_SOURCE[1]}") || return 1
   unset "${!GIT_@}"
   export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1
-  timeout 5 git --no-optional-locks -c core.fsmonitor=false -C "$1" ls-files -v --stage -z |
-    timeout 5 python3 -I -S "${caller%/*}/../tools/hov-guard/redirects/keep/skipped.py" "$1"
+  local timer=timeout
+  command -v timeout >/dev/null || timer=gtimeout
+  "$timer" 5 git --no-optional-locks -c core.fsmonitor=false -C "$1" ls-files -v --stage -z |
+    "$timer" 5 python3 -I -S "${caller%/*}/../tools/hov-guard/redirects/keep/skipped.py" "$@"
 )
 
 # Prints why a Claude Code session holds worktree $1 and returns 0, or prints any

@@ -288,6 +288,7 @@ has "refusal names the reason" "$out" "content differs from"
 # --- 4. PLANTED NEGATIVE: a dirty worktree must refuse -------------------------
 S=$(mkfix dirty); export STUB_GH_OUT="7 $S"
 echo scratch >"$TMP/dirty/wt/scratch.txt"
+git -C "$TMP/dirty/wt" config status.showUntrackedFiles no
 before=$(git -C "$TMP/dirty/wt" rev-parse HEAD)
 out=$(DRY_RUN=0 bash "$SCRIPT" --reconcile-only "$TMP/dirty/wt" 2>&1); rc=$?
 chk "refuses on local changes" 1 "$rc"
@@ -309,6 +310,19 @@ hasnot "hidden edit: no removal planned" "$out" 'would: remove worktree'
 printf 'base\n' >"$WT/base.txt"
 out=$(DRY_RUN=1 bash "$SCRIPT" "$WT" 2>&1); rc=$?
 chk "identical assumed file: closeout still available" 0 "$rc"
+
+S=$(mkfix populated); export STUB_GH_OUT="7 $S"
+WT="$TMP/populated/wt"
+git -C "$WT" -c protocol.file.allow=always submodule add -q -- "$TMP/populated/repo" dep || exit 1
+git -C "$WT" commit -qm 'local submodule' || exit 1
+git -C "$WT" push -q origin HEAD || exit 1
+out=$(DRY_RUN=1 bash "$SCRIPT" --reconcile-only "$WT" 2>&1); rc=$?
+chk "populated submodule: allow reconciliation" 0 "$rc"
+out=$(cd "$WT" && DRY_RUN=1 bash "$SCRIPT" 2>&1); rc=$?
+chk "populated submodule: inside closeout may activate" 0 "$rc"
+hasnot "populated submodule: do not promise disposal" "$out" 'safe to close ('
+out=$(DRY_RUN=1 bash "$SCRIPT" "$WT" 2>&1); rc=$?
+chk "populated submodule: refuse removal from outside" 1 "$rc"
 
 # --- 5. PLANTED NEGATIVE: no merged PR must refuse -----------------------------
 S=$(mkfix nopr); export STUB_GH_OUT=""
