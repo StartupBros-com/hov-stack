@@ -2260,9 +2260,12 @@ test("a concurrent explicit-proof writer cannot bind facts from a different base
   assert.equal(f.posts().length, 1);
 });
 
-test("current accepted connector progress records failure through the existing public input proof contract", (t) => {
+test("a review left by the removed connector delivery is never published", (t) => {
   const f = cliFixture(t);
   f.retain("FIX-FIRST");
+  const control = f.invoke(["--verdict", "FIX-FIRST"]);
+  assert.equal(control.status, 0, control.stdout + control.stderr);
+  assert.equal(f.posts().length, 1, "the same review publishes when the diff was sent");
   const input = JSON.parse(readFileSync(f.retainedPaths[1], "utf8"));
   input.evidence = {
     identity: `connector:github.com/acme/widgets:${f.head}`,
@@ -2278,24 +2281,11 @@ test("current accepted connector progress records failure through the existing p
   result.input_binding_digest = hashBytes(canonical(input));
   writeFileSync(f.retainedPaths[1], canonical(input));
   writeFileSync(f.retainedPaths[2], canonical(result));
-  assert.equal(
-    f.invoke(["--verdict", "FIX-FIRST"]).status,
-    1,
-    "default bundle proof does not match connector input",
-  );
-  const recorded = f.invoke(["--verdict", "FIX-FIRST", "--input", "connector"]);
-  assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
+  for (const extra of [[], ["--input", "connector"]]) {
+    const refused = f.invoke(["--verdict", "FIX-FIRST", ...extra]);
+    assert.notEqual(refused.status, 0, refused.stdout + refused.stderr);
+  }
   assert.equal(f.posts().length, 1);
-  assert.ok(f.posts()[0].includes("state=failure"));
-  assert.equal(
-    f.invoke(["--verdict", "SHIP", "--input", "connector"]).status,
-    1,
-  );
-  assert.equal(
-    f.posts().length,
-    1,
-    "connector progress never records successful SHIP",
-  );
 });
 
 for (const [label, mutate] of [

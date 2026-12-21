@@ -41,7 +41,7 @@ For inspection of an explicit PR revision from another checkout branch, pass `--
 with its full SHA; this chooses the target, not its approval. This flag is also accepted by evidence
 preparation, which checks it against the live PR, but never by review execution or continuation.
 `applicable` is `null` without current proof, `false` for known non-matches, and `true` only after
-complete matching proof; verdict is separate. Reuse `--diff`, `--input`, `--confirm` and the
+complete matching proof; verdict is separate. Reuse `--diff`, `--confirm` and the
 existing PR-evidence/endpoint/manifest environment inputs when applicability is requested.
 See README's **Retained review facts** section for the field contract and selection rules.
 
@@ -89,19 +89,14 @@ The installer owns runtime files only; this plugin owns the skill and relay.
 
 ## 2. Resolve one action
 
-Resolve the canonical repository and PR. The engine owns input policy: omit `--input` when the
-caller did not explicitly supply `INPUT`, so its safe default or configured connector opt-in decides
-delivery. An explicit `bundle|both|connector` selection is passed through unchanged. Connector
-delivery can drive fix rounds but never attests an allow: a connector-delivered SHIP stops typed with
-reason `result-not-bindable-for-mode`, so use `bundle` or `both` for the final round. Reuse the exact
-input arguments for the query and effect so proof paths cannot drift:
+Resolve the canonical repository and PR. The engine always sends the reviewed diff itself, so there
+is no delivery mode to choose. Reuse the exact arguments for the query and effect so proof paths
+cannot drift:
 
 ```bash
 DECISION="$(mktemp "${TMPDIR:-/tmp}/pro-gate-decision.XXXXXX.json")"
 trap 'rm -f "$DECISION"' EXIT
-INPUT_ARGS=()
-[ -n "${INPUT:-}" ] && INPUT_ARGS=(--input "$INPUT")
-QUERY_ARGS=(--review-decision --json --pr "$PR" --repo "$REPO" "${INPUT_ARGS[@]}")
+QUERY_ARGS=(--review-decision --json --pr "$PR" --repo "$REPO")
 
 # After prepare-matching-review-evidence, append the exact applicable proof inputs:
 # QUERY_ARGS+=(--diff "$REVIEWED_DIFF")
@@ -198,7 +193,7 @@ Every compatible safe runtime effect and agent task proceeds without routine con
 runtime effect, reuse the exact proof arguments from the advisory query:
 
 ```bash
-EFFECT_ARGS=(--review-decision-effect "$DECISION" --pr "$PR" --repo "$REPO" "${INPUT_ARGS[@]}")
+EFFECT_ARGS=(--review-decision-effect "$DECISION" --pr "$PR" --repo "$REPO")
 # Append the same --diff/--confirm arguments and proof-path environment used by QUERY_ARGS.
 ```
 

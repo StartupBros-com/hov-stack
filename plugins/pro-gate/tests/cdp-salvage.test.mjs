@@ -2623,7 +2623,7 @@ const FOREIGN_ANSWER = (m) => [
   check('probe exits 0 on match', r.status === 0, `status=${r.status}`);
   check('probe never closes the source tab', !cdp.closed.includes('tab1'), `closed=${cdp.closed}`);
   // A conversation still being written occupies the account, so its reservation must keep its
-  // slot. The state rides as a LINE, not an exit code: the no-think and pre-retry watchdogs read
+  // slot. The state rides as a LINE, not an exit code: the engine's pre-retry check reads
   // rc 0 as "demonstrably live", and any other code would fall through them toward a retry
   // against an already-spent slot (#82).
   check('probe reports generating while no VERDICT has landed',

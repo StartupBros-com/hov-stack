@@ -39,7 +39,7 @@ basic_setup(){
   PRO_GATE_COOLDOWN_FILE="$PRO_GATE_HOME/throttle.cooldown"
   PRO_GATE_ORACLE_BIN=fixture_oracle PRO_GATE_TIMEOUT_BIN=fixture_timeout
   fixture_version=1.0-fixture fixture_version_rc=0
-  ROUND_KEY=acme-delivery-77 PR_NUM=77 INPUT=connector
+  ROUND_KEY=acme-delivery-77 PR_NUM=77 INPUT=bundle
   PG_META_HOST=github.com PG_META_OWNER=acme PG_META_REPO=delivery
   fixture_head=1111111111111111111111111111111111111111
   fixture_epoch=$(( $(date +%s) - 10000 )); fixture_serial=0
@@ -58,7 +58,7 @@ corrupt_sidecar_probe(){
   mkdir -p "$(pg_delivery_condition_dir)" || return 1
   printf '{broken' > "$(pg_delivery_condition_dir)/$LEGACY_MARKER"
   local got
-  got="$(pg_delivery_facts_json "$(attempt_snapshot)" relation:aaa connector)" || return 1
+  got="$(pg_delivery_facts_json "$(attempt_snapshot)" relation:aaa bundle)" || return 1
   printf '%s\n' "$got"
   jq -e '.state=="unavailable" and .failed_unchanged==null' <<<"$got" >/dev/null
 }
@@ -77,7 +77,7 @@ setup(){
   basic_setup "$1" || return 1
   REVIEW_DECISION_INPUT_TEMPLATE="$(jq -cnS --arg cd "$(pg_review_decision_contract_digest)" --arg head "$fixture_head" '
     {charged_spend_epoch:1,contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,
-     evidence:{identity:("connector:github.com/acme/delivery:"+$head),mode:"connector",proof:{commit_target:$head,endpoint_digest:null,raw_diff_digest:null,repository_target:"github.com/acme/delivery"}},
+     evidence:{identity:("full-pr:"+("2"*40)+":"+$head),mode:"full-pr",proof:{base_oid:("2"*40),endpoint_digest:("a"*64),head_oid:$head,pr_metadata_digest:("b"*64),raw_patch_digest:("a"*64)}},
      marker:"pg-run-prospective-acme-delivery-77",record_type:"review-input-binding/v1",record_version:1,
      repository:{host:"github.com",owner:"acme",repo:"delivery"},target:{head_oid:$head,kind:"pull-request",pr:77}}')" || return 1
   RELATION="$(pg_review_relation_identity "$REVIEW_DECISION_INPUT_TEMPLATE")" || return 1
@@ -128,7 +128,7 @@ run_case(){
   if ( "$2" ); then printf 'ok - %s\n' "$1";
   else printf 'not ok - %s\n' "$1" >&2; FAILURES=$((FAILURES + 1)); fi
 }
-# #246: Send was clicked and produced no ChatGPT conversation; the engine settles the attempt here.
+# #246: Send was clicked and produced no conversation; the engine settles the attempt here.
 no_conversation(){ charge && pg_fresh_dispatch_release_no_conversation; }
 assert_no_conversation_refunded(){ # expected consecutive failed deliveries
   [ "$PG_NO_CONVERSATION_REFUNDED" = 1 ] && ! pg_round_has_epoch "$ROUND_KEY" "$RUN_SPEND_EPOCH" \
@@ -144,6 +144,7 @@ decision_fixture(){ # the effect recheck's real query; only repository proof acq
   git(){ printf '%s\n' "$fixture_head"; }
   pg_pr_evidence_read(){ return 1; }
   pg_review_decision_input_proof_current(){ return 0; }
+  pg_pr_evidence_current(){ return 0; }
 }
 
 known_chain(){
@@ -351,12 +352,18 @@ component_changes(){
   : > "$PRO_GATE_HOME/oracle-probes"
   RELATION="relation:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   expect_facts known 0 || return 1
-  RELATION="$original_relation" INPUT=bundle
-  expect_facts known 0 || return 1
-  INPUT=connector PRO_GATE_BROWSER_ATTACHMENTS=never
+  RELATION="$original_relation" PRO_GATE_BROWSER_ATTACHMENTS=never
   expect_facts known 0 && [ ! -s "$PRO_GATE_HOME/oracle-probes" ] || return 1
   PRO_GATE_BROWSER_ATTACHMENTS=auto fixture_version=2.0-fixture
   expect_facts known 0
+}
+connector_era_record(){ # saved before the connector delivery was removed: readable, and a changed condition
+  local old_input
+  setup connector-era && no_send && expect_facts known 1 || return 1
+  for old_input in both connector; do
+    mutate_disposition ".delivery.condition.input=\"$old_input\"" || return 1
+    expect_facts known 0 || return 1
+  done
 }
 unknown_components(){
   setup unknown-components && charge || return 1
@@ -369,9 +376,9 @@ unknown_components(){
 }
 attempt_time_components(){
   setup attempt-time && charge || return 1
-  fixture_version=2.0-fixture PRO_GATE_BROWSER_ATTACHMENTS=never INPUT=bundle
+  fixture_version=2.0-fixture PRO_GATE_BROWSER_ATTACHMENTS=never INPUT=both
   pg_fresh_dispatch_record_undelivered && pg_fresh_dispatch_refund "$PG_FRESH_DELIVERY_SNAPSHOT" || return 1
-  jq -e '.delivery.condition.oracle=="1.0-fixture" and .delivery.condition.attachments=="auto" and .delivery.condition.input=="connector"' "$(pg_attempt_disposition_dir)/$RUN_MARKER" >/dev/null \
+  jq -e '.delivery.condition.oracle=="1.0-fixture" and .delivery.condition.attachments=="auto" and .delivery.condition.input=="bundle"' "$(pg_attempt_disposition_dir)/$RUN_MARKER" >/dev/null \
     && expect_facts known 0
 }
 legacy_known_and_unknown(){
@@ -470,10 +477,7 @@ reducer_force_and_legacy(){
 }
 effect_recheck(){
   setup effect-recheck
-  REPO="$PRO_GATE_HOME/repository"; mkdir -p "$REPO"
-  git(){ printf '%s\n' "$fixture_head"; }
-  pg_pr_evidence_read(){ return 1; }
-  pg_review_decision_input_proof_current(){ return 0; }
+  decision_fixture
   pg_status(){ printf '%s\n' "$*" >> "$PRO_GATE_HOME/effect-status"; }
   pg_finish(){ exit "$1"; }
   pg_fresh_dispatch_recheck || return 1
@@ -496,10 +500,7 @@ effect_recheck(){
 }
 cooldown_boundary(){
   setup cooldown-boundary
-  REPO="$PRO_GATE_HOME/repository"; mkdir -p "$REPO"
-  git(){ printf '%s\n' "$fixture_head"; }
-  pg_pr_evidence_read(){ return 1; }
-  pg_review_decision_input_proof_current(){ return 0; }
+  decision_fixture
   pg_status(){ printf '%s\n' "$*" >> "$PRO_GATE_HOME/effect-status"; }
   pg_finish(){ exit "$1"; }
   : > "$PRO_GATE_COOLDOWN_FILE"
@@ -618,6 +619,7 @@ run_case 'crash after refund retries slot cleanup without refunding a later char
 run_case 'unknown-to-known Oracle alone cannot reset an unknown historical build' unknown_build
 run_case 'failed current version command cannot turn its stdout into build evidence' current_build_failure
 run_case 'known relation/input/policy changes recover without Oracle probes' component_changes
+run_case 'a failed delivery recorded by the removed connector modes stays readable' connector_era_record
 run_case 'unknown components do not masquerade as changes; a known policy change recovers' unknown_components
 run_case 'terminal evidence uses attempt-time policy, input and Oracle build' attempt_time_components
 run_case 'v1 sidecars remain readable without treating unknown build as changed' legacy_known_and_unknown
