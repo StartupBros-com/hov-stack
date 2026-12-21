@@ -20,15 +20,16 @@ hov observe export TRACE_ID
 
 1. Start `hov observe listen --port 4318` in another terminal on the same trusted host. Stop with Ctrl-C. The receiver only listens on `127.0.0.1`. Port 0 chooses an available port and prints the endpoint. Local processes can submit spans; this isn't authenticated evidence or a service to expose to a network.
 2. For a compatible gateway on this host, point its optional trace exporter at the same endpoint. HoV Router uses `HOV_ROUTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces` in the **router** environment, not the client's. Don't change existing upstream header policy. Use a test route: clients and providers can forward trace IDs.
-3. For a Claude Code build with enhanced telemetry, use a clean environment without other exporters, inherited OTLP headers or content logging. For one test invocation:
+3. For a Claude Code build with enhanced telemetry, use a clean environment without inherited OTLP headers or content logging. Pass the tracing variables with `--settings`, for one test invocation. If `settings.json` already sends traces elsewhere, its `env` block overrides variables set in the shell, but `--settings` overrides that block:
 
 ```sh
-CLAUDE_CODE_ENABLE_TELEMETRY=1 CLAUDE_CODE_ENHANCED_TELEMETRY_BETA=1 \
-CLAUDE_CODE_PROPAGATE_TRACEPARENT=1 OTEL_TRACES_EXPORTER=otlp \
-OTEL_METRICS_EXPORTER=none OTEL_LOGS_EXPORTER=none \
-OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/json \
-OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces \
-hov observe run -- claude -p 'Reply with OK'
+hov observe run -- claude --settings '{"env": {
+  "CLAUDE_CODE_ENABLE_TELEMETRY": "1", "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+  "CLAUDE_CODE_PROPAGATE_TRACEPARENT": "1", "OTEL_TRACES_EXPORTER": "otlp",
+  "OTEL_METRICS_EXPORTER": "none", "OTEL_LOGS_EXPORTER": "none",
+  "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/json",
+  "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:4318/v1/traces"}}' \
+  -p 'Reply with OK'
 ```
 
 The child uses its own model configuration and normal billing. The raw native export can carry sensitive data even with content logging disabled. Send it only to this local receiver, not to a public endpoint or a persistent queue. Only `export` prints the filtered OTLP/HTTP JSON for another viewer. It sends nothing. Export a settled trace once; downstream systems may not deduplicate repeated spans.
@@ -57,7 +58,7 @@ The version 1 checkpoint is JSON Lines: a `hov.journal` version and `spans` coun
 
 ## Reading schema 1
 
-IDs, not clocks, link `hov.run` → `claude_code.interaction` → `claude_code.llm_request` → `hov.router.request` → `hov.router.attempt`. Client retries may produce multiple requests under one call. A gateway retry gets a fresh attempt under the same request. `headers` is not stream completion. A request can end with `error` even after HTTP 200. `request_errors` counts failed requests, whereas `stream_errors` requires explicit `hov.stream` evidence. `failures` includes failed attempts even if a retry worked, cancellations, model failure flags, failed process exits and failed checks. Look at `execution` and `verification` separately.
+IDs, not clocks, link `hov.run` → `claude_code.interaction` → `claude_code.llm_request` → `hov.router.request` → `hov.router.attempt`. Client retries may produce multiple requests under one call. A gateway retry gets a fresh attempt under the same request. A call's duration includes any wait in front of the gateway. With HoV Router, a wait for a free slot is the gap between the start of the call and the start of its request; the request's own duration excludes it. `headers` is not stream completion. A request can end with `error` even after HTTP 200. `request_errors` counts failed requests, whereas `stream_errors` requires explicit `hov.stream` evidence. `failures` includes failed attempts even if a retry worked, cancellations, model failure flags, failed process exits and failed checks. Look at `execution` and `verification` separately.
 
 `advisor_retries` identifies the specific 400 that triggered an Advisor result repair, the replay status and the request's terminal state. A retry HTTP 200 alone does not prove recovery. `retry_elapsed_ns` measures the interval from rejected headers through the replay's headers or transport failure, including repair work; it excludes subsequent streaming and is not a counterfactual latency estimate. A missing or inconsistent rejected attempt gives null timing. A missing client parent gives a null `call`, even if a sibling ran at the same time.
 
