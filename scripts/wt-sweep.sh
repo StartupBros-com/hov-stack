@@ -267,17 +267,30 @@ remove_wt(){ # $1 repo  $2 worktree  [$3 bundled stash commit]
     echo "      => SKIP (hidden edits or index check failed; nothing removed)"
     n_skip=$((n_skip+1)); return 1
   fi
-  # Leave Git's own dirty check on for a save after our last probe. Only
-  # stash create leaves already-bundled tracked edits in the working tree.
+  # stash create leaves the archived edits in place. Commit only tracked
+  # work locally so Git can still veto removal if another save arrives.
   if [ -n "${3:-}" ]; then
     if [ "$DRY_RUN" != 1 ] && ! still_captured "$2" "$3"; then
       echo "      => SKIP (worktree changed after capture or verification failed; nothing removed)"
       n_skip=$((n_skip+1)); return 1
     fi
-    run "git -C '$1' worktree remove --force '$2'"
-  else
-    run "git -C '$1' worktree remove '$2'"
+    if [ "$br" = "$def" ] || ! run "git -C '$2' commit --no-verify -a -m 'wip: archived by wt-sweep $STAMP'"; then
+      echo "      => SKIP (cannot make an archive commit on this branch; nothing removed)"
+      n_skip=$((n_skip+1)); return 1
+    fi
+    # A save during commit could have made the new HEAD clean but different
+    # from the bundle. Require the exact archived tree and sole parent.
+    if [ "$DRY_RUN" != 1 ]; then
+      local actual expected
+      if ! actual=$(git -C "$2" log -1 --format='%T %P') ||
+         ! expected=$(git -C "$2" log -1 --format='%T %P' "$3") ||
+         [ "$actual" != "${expected% *}" ] || [ -z "$actual" ] || ! wt_skipped_clean "$2"; then
+        echo "      => SKIP (archive commit differs from bundle or could not be verified; nothing removed)"
+        n_skip=$((n_skip+1)); return 1
+      fi
+    fi
   fi
+  run "git -C '$1' worktree remove '$2'"
 }
 def_of(){ local r="$1" d
   d=$(git -C "$r" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null|sed 's@^origin/@@')

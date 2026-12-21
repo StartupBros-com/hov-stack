@@ -242,6 +242,34 @@ for change in tracked untracked staged; do
   esac && ok "$change: later work survives" || no "$change: later work lost"
 done
 
+# The archive comparison has already passed by the time Git sees the removal.
+late="$TMP/stale/last-save"
+git -C "$TMP/stale/repo" worktree add -q -b last-save "$late" "$stale_tip" || exit 1
+printf 'captured\n' >"$late/one.txt"; touch -d '-2 days' "$late/one.txt"
+mkdir -p "$TMP/at-remove"
+cat >"$TMP/at-remove/git" <<'STUB'
+#!/usr/bin/env bash
+if [ "${3-} ${4-}" = 'worktree remove' ] && [ "${!#}" = "${ROOT:?}/last-save" ]; then
+  printf 'last save\n' >"$ROOT/last-save/one.txt" || exit 1
+  printf '%s\n' "$*" >"$ROOT/removal" || exit 1
+elif [ "${3-}" = commit ] && [ "$2" = "${ROOT:?}/during-commit" ]; then
+  printf 'changed during commit\n' >"$2/one.txt" || exit 1
+fi
+exec "$REAL_GIT" "$@"
+STUB
+chmod +x "$TMP/at-remove/git"
+out=$(HOME="$TMP/stale-home" PATH="$TMP/at-remove:$PATH" sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
+grep -Fxq -- "-C $TMP/stale/repo worktree remove $late" "$TMP/stale/removal" && ok "archive: unforced removal attempted" || no "archive: did not attempt unforced removal"
+grep -qx 'last save' "$late/one.txt" && ok "archive: last save survived" || no "archive: lost last save"
+git -C "$TMP/stale/repo" show-ref --verify -q refs/heads/last-save && ok "archive: refused removal keeps branch" || no "archive: lost branch"
+
+late="$TMP/stale/during-commit"
+git -C "$TMP/stale/repo" worktree add -q -b during-commit "$late" "$stale_tip" || exit 1
+printf 'captured\n' >"$late/one.txt"; touch -d '-2 days' "$late/one.txt"
+out=$(HOME="$TMP/stale-home" PATH="$TMP/at-remove:$PATH" sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
+has "archive: a clean but different WIP is not dropped" "$out" 'SKIP (archive commit differs'
+chk "archive: branch retains the late WIP" 'changed during commit' "$(git -C "$late" show HEAD:one.txt)"
+
 # --- 7. an anchored proof-A tip still goes through wt-done and loses its branch -
 # wt-done anchors a proven tip at refs/remotes/pr-merged/<N> so Agent View's
 # `HEAD --not --remotes` gate passes. If the sweep counted that anchor, `unp` would
