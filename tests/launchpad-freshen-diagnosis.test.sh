@@ -256,6 +256,8 @@ git -C "$C" switch -q parked
 printf '/NEWFILE\n' >>"$C/.git/info/exclude"
 mkdir "$C/NEWFILE"
 printf 'LOCAL\n' >"$C/NEWFILE/draft"
+out=$(DRY_RUN=1 run_freshen_heal "$C")
+case "$out" in *'would REFUSE'*NEWFILE*) ok ;; *) bad "dry heal missed ignored folder: $out" ;; esac
 out=$(run_freshen_heal "$C")
 case "$out" in *'cannot switch'*NEWFILE*) ok ;; *) bad "heal did not name collision: $out" ;; esac
 [ "$(git -C "$C" branch --show-current)" = parked ] && ok || bad 'heal switched over an ignored folder'

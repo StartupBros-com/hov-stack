@@ -176,6 +176,12 @@ process_repo() {
       return
     fi
     if [ "$DRY" = "1" ]; then
+      local collision
+      if declare -F repo_ignored_collisions >/dev/null &&
+        IFS= read -r -d '' collision < <(repo_ignored_collisions "$repo" "refs/heads/$def"); then
+        printf 'launchpad %s: would REFUSE switch to %s: ignored path %q (DRY_RUN)\n' "$name" "$def" "$collision"
+        return
+      fi
       echo "launchpad $name: would heal (switch '$state' -> $def) (DRY_RUN)"
       return
     fi

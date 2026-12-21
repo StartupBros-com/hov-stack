@@ -234,6 +234,24 @@ contains "$(cat "$TMP/out")" "DRY-RUN $TMP/drynolock: would fast-forward" "dry r
 contains "$(cat "$TMP/out")" "no uv sync would run (no uv.lock)" "dry run, no uv.lock: says no sync would run"
 omits "$(cat "$TMP/out")" "would run uv sync --locked" "dry run, no uv.lock: does not promise a sync"
 
+make_fixture hidden lock
+printf 'incoming\n' >"$TMP/hidden-seed/report"
+git -C "$TMP/hidden-seed" add report && git -C "$TMP/hidden-seed" commit -qm C && git -C "$TMP/hidden-seed" push -q "$TMP/hidden-upstream.git" HEAD:main
+printf '/report\n' >>"$TMP/hidden/.git/info/exclude"
+printf 'draft\n' >"$TMP/hidden/report"
+echo "$TMP/hidden" >"$LIST"
+run CHECKOUT_SYNC_DRY_RUN=1 EXPECTED_ORIGIN=
+is_eq "$?" 1 'dry run: ignored collision fails like a live update'
+contains "$(cat "$TMP/out")" 'report' 'dry run: names the ignored collision'
+omits "$(cat "$TMP/out")" 'would fast-forward' 'dry run: does not promise an impossible update'
+run
+is_eq "$?" 1 'listed checkout: ignored collision refused'
+is_eq "$(cat "$TMP/hidden/report")" draft 'listed checkout: local bytes survive'
+omits "$(cat "$UV_LOG")" "$TMP/hidden" 'listed checkout: refused merge skips dependency sync'
+MCP=$TMP/hidden run
+is_eq "$?" 1 'primary checkout: ignored collision refused'
+omits "$(cat "$UV_LOG")" "$TMP/hidden" 'primary checkout: ignored collision skips dependency sync'
+
 # -- 8. a real failure still fails the run
 make_fixture badsync lock
 echo "$TMP/badsync" >"$LIST"

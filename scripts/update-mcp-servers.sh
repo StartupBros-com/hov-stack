@@ -129,13 +129,8 @@ merge_upstream() {
   fi
 }
 
-# fast_forward_origin <dir> <label>: fetch + ff-only merge of the branch's origin upstream.
-fast_forward_origin() {
-  fetch_upstream "$1" "$2" && merge_upstream "$1" "$2"
-}
-
 update_target() {
-  local target=$1 remote identity
+  local target=$1 remote identity collision
 
   if [ ! -d "$target" ]; then
     required_failure "MCP target is missing"
@@ -155,7 +150,13 @@ update_target() {
     return
   fi
 
-  fast_forward_origin "$target" "MCP target"
+  # Normally sync even after a fetch or merge failure. But sync itself can
+  # rewrite an ignored uv.lock that the merge just protected.
+  if fetch_upstream "$target" "MCP target" && ! merge_upstream "$target" "MCP target" &&
+    IFS= read -r -d '' collision < <(repo_ignored_collisions "$target" "$UPSTREAM" "$GIT_BIN"); then
+    printf 'MCP target: skipping dependency sync to preserve ignored path %q\n' "$collision" >&2
+    return
+  fi
 
   # Preserve the established uv invocation shape used by this checkout.
   if ! "$UV_BIN" --directory "$target" sync; then
@@ -233,6 +234,11 @@ sync_checkout() {
     return
   }
   if [ "$DRY_RUN" = 1 ]; then
+    local collision
+    if IFS= read -r -d '' collision < <(repo_ignored_collisions "$dir" "$UPSTREAM" "$GIT_BIN"); then
+      required_failure "$label DRY-RUN: ignored path $collision blocks fast-forward"
+      return
+    fi
     new=$("$GIT_BIN" -C "$dir" rev-parse --short "$UPSTREAM")
     printf 'checkout-sync: DRY-RUN %s: would fast-forward %s -> %s from %s; %s\n' \
       "$dir" "$old" "$new" "$UPSTREAM" \

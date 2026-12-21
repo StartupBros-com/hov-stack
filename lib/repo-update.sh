@@ -67,6 +67,30 @@ repo_fetch_origin() {
   return "$rc"
 }
 
+# Emit NUL-separated ignored paths obstructing the transition from HEAD to
+# the specified tree. Do not inspect their contents or stage them for recovery.
+repo_ignored_collisions() {
+  # --no-overwrite-ignore protects the merge. For diagnosis, look only
+  # where a new path meets local state. Stop at a file or symlink in the
+  # way; an incoming file can also replace a directory with ignored drafts.
+  local repo=$1 target=$2 git_bin=${3:-git} p entry rest
+  local -A checked=()
+  while IFS= read -r -d '' p; do
+    entry=${p%%/*}
+    while [[ "$entry" != "$p" && ! -L "$repo/$entry" && -d "$repo/$entry" ]]; do
+      rest=${p#"$entry"/}
+      entry+=/${rest%%/*}
+    done
+    [ -L "$repo/$entry" ] || [ -e "$repo/$entry" ] || continue
+    [ -z "${checked[$entry]:-}" ] || continue
+    checked["$entry"]=1
+    if IFS= read -r -d '' _ < <("$git_bin" -C "$repo" --literal-pathspecs ls-files -z --others \
+        --ignored --exclude-standard --directory --no-empty-directory -- "$entry"); then
+      printf '%s\0' "$entry"
+    fi
+  done < <("$git_bin" -C "$repo" diff --no-renames --name-only --diff-filter=A -z HEAD "$target")
+}
+
 # repo_ff_blockers <repo_dir> <default_branch>
 #
 # Emits one NUL-terminated "<kind><TAB><path>" record per working-tree path that
@@ -103,25 +127,9 @@ repo_ff_blockers() {
     return 0
   fi
 
-  # --no-overwrite-ignore protects the merge. For diagnosis, look only
-  # where a new path meets local state. Stop at a file or symlink in the
-  # way; an incoming file can also replace a directory with ignored drafts.
-  local entry rest
-  local -A checked=()
   while IFS= read -r -d '' p; do
-    entry=${p%%/*}
-    while [[ "$entry" != "$p" && ! -L "$repo/$entry" && -d "$repo/$entry" ]]; do
-      rest=${p#"$entry"/}
-      entry+=/${rest%%/*}
-    done
-    [ -L "$repo/$entry" ] || [ -e "$repo/$entry" ] || continue
-    [ -z "${checked[$entry]:-}" ] || continue
-    checked["$entry"]=1
-    if IFS= read -r -d '' _ < <(git -C "$repo" --literal-pathspecs ls-files -z --others \
-        --ignored --exclude-standard --directory --no-empty-directory -- "$entry"); then
-      printf 'ignored\t%s\0' "$entry"
-    fi
-  done < <(git -C "$repo" diff --no-renames --name-only --diff-filter=A -z HEAD "origin/$default")
+    printf 'ignored\t%s\0' "$p"
+  done < <(repo_ignored_collisions "$repo" "origin/$default")
 
   while IFS= read -r -d '' p; do
     [ -n "${incoming[$p]:-}" ] || continue
@@ -338,7 +346,7 @@ repo_ff_explain() {
 # it, never rewritten; repo_ff_merge_staging_identical says why that is lossless.
 #
 # <auto_restore_prefix> is optional and opt-in (only dotup passes it, for
-# memory/): when given, and EVERY blocker repo_ff_blockers reports sits
+# memory/): when given, and EVERY blocker is non-ignored and sits
 # under that prefix (modified, untracked-diff, or untracked-same alike), the
 # blocking paths are backed up and restored — `git checkout HEAD --` (after a
 # `cp -p` backup) for a modified path, `mv` into the backup for an untracked
