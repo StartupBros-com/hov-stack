@@ -5,10 +5,11 @@
  * Refuses a command that would destroy work nobody can get back, before it runs:
  * a recursive removal of a kept folder that is written out in the command, a removal
  * spelled so that hov-guard's `rm` stand-in will not see it run (sudo, a full path
- * to rm, find's own delete, rimraf, an rsync that deletes), writing over a disk, and
- * the calls that delete a server, a hosted or served database, a container volume, a
- * repository or a WSL distribution. It also checks specific truncating redirects and
- * literal SQL passed to a database client.
+ * to rm, find's own delete, rimraf, an rsync that deletes, Python or Node code),
+ * moving the home folder away, writing over a disk, and the calls that delete a
+ * server, a virtual machine, a storage pool, a hosted or served database, a container
+ * volume, a repository or a WSL distribution, here or over ssh. It also checks specific
+ * truncating redirects and literal SQL passed to a database client.
  *
  * The judgment is not made here. This file decides whether the command could be one
  * of those from its text, and only then asks the `decide` program that
@@ -36,7 +37,7 @@ const DECIDE_TIMEOUT_MS = 5000;
 
 // Spellings only this layer covers: the stand-in never sees what they remove. Kept in
 // step with `uncovered` in tools/hov-guard/redirects/decide.go.
-const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
+const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
 
 /**
  * Each line is a necessary condition for one family of refusals: a command that
@@ -66,7 +67,19 @@ function shapes(command, cwd) {
     || (/\bgh\b/.test(command) && command.includes('repos/') && /\bapi\b/.test(command) && /delete/i.test(command))
     || (/\bdocker\b/.test(command) && volumesToo(command))
     || (/\bsupabase\b/.test(command) && /\b(reset|delete)\b/.test(command))
-    || /\bdropdb\b/.test(command);
+    || /\bdropdb\b/.test(command)
+    || /\b(lvremove|vgremove|pvremove)\b/.test(command)
+    || (/\b(zpool|zfs|qm|pct)\b/.test(command) && /\bdestroy\b/.test(command))
+    || (/\b(mv|chmod|chown|chgrp)\b/.test(command) && wholeFolder(command, cwd))
+    || (/\bfind\b/.test(command) && /\bxargs\b/.test(command) && /\brm\b/.test(command))
+    || (/\b(python[\d.]*|node|nodejs|bun)\b/.test(command) && /\b(rmtree|rm(?:dir)?(?:Sync)?)\(/.test(command));
+}
+
+// Whether a word may name the home folder or a system folder, or all that is in it:
+// written as a path that ends there, or as * or . where the command starts in one.
+function wholeFolder(command, cwd) {
+  return /(?:~|\$\{?HOME\}?|(?:^|[^\w.~$}-])\/(?:(?:home|Users)(?:\/[^\s\/'";&|)]+)?|[A-Za-z]+\d*)?)["']?\/?["']?(?:[.*]\/?)?["']?(?:[\s;&|)]|$)/.test(command)
+    || (typeof cwd === 'string' && /^\/(?:(?:home|Users)\/[^/]+|[A-Za-z]*\d*)\/?$/.test(cwd) && /\s["']?\.?\/?[.*]\/?["']?(?:[\s;&|)]|$)/.test(command));
 }
 
 // Whether a write may land in /dev on something other than the names every script
