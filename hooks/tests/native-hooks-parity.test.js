@@ -16,7 +16,7 @@
  * When `HOV_NATIVE_TEST_BIN` points to a compiled `hov-hooks` binary (set in CI
  * and local native verification), ALSO runs:
  *   4. Full byte-for-byte subprocess differential matrix (Node vs compiled binary)
- *      across all 8 guards + `bash-all`, comparing stdout, stderr, exit code,
+ *      across the guard routes + `bash-all`, comparing stdout, stderr, exit code,
  *      seam heartbeat guard labels, papercut records, and shape-rewrite script files.
  *   5. End-to-end `hooks/bin/node-hook` -> compiled binary verification proving
  *      0 Node/shim starts and byte-identical output vs `HOV_NATIVE_HOOKS=0`.
@@ -163,19 +163,19 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > rewrite 
   const passIn = mkPayload('ls -la');
   assert.strictEqual(hovHooks.runBashAll(passIn), passIn);
 
-  // Rewrite (grep-cost-guard opaque pattern)
-  const rwOut = hovHooks.runBashAll(mkPayload('grep -E "$PAT" file.txt'));
+  // Rewrite (heavy-job-admission wraps a build)
+  const rwOut = hovHooks.runBashAll(mkPayload('pnpm build'));
   assert.strictEqual(hovHooks.classifyOutput(rwOut, '').rank, 2, `expected rewrite, got ${rwOut}`);
 
-  // Ask beats rewrite: discord write + opaque grep in one compound command
+  // Ask beats rewrite: discord write + a build in one compound command
   const askBeatRw = hovHooks.runBashAll(
-    mkPayload('grep -E "$PAT" file.txt && discord-cli send --channel 123456 --text hi'),
+    mkPayload('pnpm build && discord-cli send --channel 123456 --text hi'),
   );
   assert.strictEqual(hovHooks.classifyOutput(askBeatRw, '').rank, 3, `expected ask > rewrite, got ${askBeatRw}`);
 
-  // Deny beats ask + rewrite: git push --force + discord write + opaque grep
+  // Deny beats ask + rewrite: git push --force + discord write + a build
   const denyBeatAsk = hovHooks.runBashAll(
-    mkPayload('git push --force origin main && discord-cli send --channel 123456 --text hi && grep -E "$PAT" file.txt'),
+    mkPayload('git push --force origin main && discord-cli send --channel 123456 --text hi && pnpm build'),
   );
   assert.strictEqual(hovHooks.classifyOutput(denyBeatAsk, '').rank, 4, `expected deny > ask, got ${denyBeatAsk}`);
 
@@ -194,13 +194,13 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > rewrite 
   assert.strictEqual(rRaw.status, 0);
   assert.strictEqual(hovHooks.classifyOutput(rRaw.stdout, forcePush).rank, 4, 'git-guard-raw ignores hook-flags');
 
-  // BASH_ALL_SCRIPTS lists all 8 Bash-only guards compiled into hov-hooks
-  assert.strictEqual(hovHooks.BASH_ALL_SCRIPTS.length, 8);
+  // BASH_ALL_SCRIPTS lists the 6 Bash-only guards bash-all runs
+  assert.strictEqual(hovHooks.BASH_ALL_SCRIPTS.length, 6);
   for (const rel of hovHooks.BASH_ALL_SCRIPTS) {
     assert.ok(manifest.NATIVE_HOOK_SOURCES.includes(rel), `BASH_ALL_SCRIPTS member missing from manifest: ${rel}`);
   }
 
-  // runner-guard & pgrep-self-match-guard are enforced inside 8-in-1 bash-all (incl. JSON unicode escapes)
+  // runner-guard & pgrep-self-match-guard are enforced inside 6-in-1 bash-all (incl. JSON unicode escapes)
   const rgDeny = hovHooks.runBashAll(mkPayload('kill -9 -1226368'));
   assert.strictEqual(hovHooks.classifyOutput(rgDeny, '').rank, 4, `expected runner-guard deny, got ${rgDeny}`);
   assert.match(rgDeny, /negative PID/);
@@ -229,6 +229,44 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > rewrite 
   const rMin = spawnSync(REAL_NODE, [HOV_HOOKS_JS, 'git-guard'], { env: minimalEnv, input: forcePush, encoding: 'utf8' });
   assert.strictEqual(rMin.status, 0);
   assert.strictEqual(rMin.stdout, '', 'HOOK_PROFILE=minimal must silence git-guard');
+});
+
+// Commands grep-cost-guard refused or rewrote and shape-rewrite rewrote. bash-all
+// runs neither any more; their own routes still do, for anyone who registers one.
+const RETIRED_FROM_BASH_ALL = [
+  { route: 'grep-cost-guard', rank: 4, command: "grep -E '.{0,200}foo.{0,200}' a.txt" },
+  { route: 'grep-cost-guard', rank: 4, command: 'grep -f patterns.txt a.txt' },
+  { route: 'grep-cost-guard', rank: 2, command: 'grep -E "$PAT" a.txt' },
+  { route: 'shape-rewrite', rank: 2, command: 'echo $(date)' },
+  { route: 'shape-rewrite', rank: 2, command: 'cat <<EOF\nhi\nEOF' },
+  { route: 'shape-rewrite', rank: 2, command: 'for f in a b; do echo "$f"; done' },
+];
+
+test('hov-hooks.js: bash-all neither refuses nor rewrites for the two retired guards; their routes still do', () => {
+  const base = mkTmp('retired-routes-');
+  try {
+    const cwd = path.join(base, 'repo', '.claude', 'worktrees', 'demo');
+    fs.mkdirSync(cwd, { recursive: true });
+    for (const c of RETIRED_FROM_BASH_ALL) {
+      const stdin = JSON.stringify({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        cwd,
+        session_id: 'retired-01',
+        tool_use_id: 'toolu_retired01',
+        scratchpad_dir: path.join(base, 'scratch'),
+        tool_input: { command: c.command },
+      });
+      const run = (sub) => spawnSync(REAL_NODE, [HOV_HOOKS_JS, sub], { env: buildEnv({ HOME: base, CLAUDE_JOB_DIR: base }), input: stdin, encoding: 'utf8' });
+      const all = run('bash-all');
+      assert.strictEqual(all.status, 0, all.stderr);
+      assert.strictEqual(all.stdout, '', `bash-all must pass ${c.command} through`);
+      const own = run(c.route);
+      assert.strictEqual(hovHooks.classifyOutput(own.stdout, stdin).rank, c.rank, `${c.route} on ${c.command}: ${own.stdout}`);
+    }
+  } finally {
+    rmTmp(base);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -732,7 +770,7 @@ function readTreeRaw(dir) {
   return out;
 }
 
-test('compiled native binary: byte-identical differential matrix across all 8 guards + bash-all', { skip: !NATIVE_BIN }, () => {
+test('compiled native binary: byte-identical differential matrix across the guard routes + bash-all', { skip: !NATIVE_BIN }, () => {
   assert.ok(fs.existsSync(NATIVE_BIN), `HOV_NATIVE_TEST_BIN not found: ${NATIVE_BIN}`);
 
   // Verify --version reports scriptc runtime
@@ -876,8 +914,8 @@ test('compiled native binary: byte-identical differential matrix across all 8 gu
     { name: 'bash-all: deny runner kill-group', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('kill -9 -1226368') },
     { name: 'bash-all: deny pgrep self-match', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('until ! pgrep -f zzqq-diff >/dev/null; do sleep 5; done') },
     { name: 'bash-all: rewrite pnpm build (HOV_NODE_BIN)', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('pnpm build') },
-    { name: 'bash-all: rewrite shape cmdsub in worktree', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('echo $(date)', { cwd: wtRoot }), expectScript: true },
-    { name: 'bash-all: ask beats rewrite', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('grep -E "$PAT" a.txt && discord-cli send --channel 123456 --text hi') },
+    ...RETIRED_FROM_BASH_ALL.map((c) => ({ name: `bash-all: passes ${c.command}`, sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash(c.command, { cwd: wtRoot }) })),
+    { name: 'bash-all: ask beats rewrite', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('pnpm build && discord-cli send --channel 123456 --text hi') },
     { name: 'bash-all: deny beats ask', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('git push --force origin main && discord-cli send --channel 123456 --text hi') },
 
     // hov-guard runs inside bash-all only: it has no route of its own.

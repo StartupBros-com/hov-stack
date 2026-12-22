@@ -218,6 +218,16 @@ printf '%s' "$ROW" | jq -e '(has("stopped") | not) and (has("empty") | not) and 
 [ "$(cat "$TMP/ceiling-c3" 2>/dev/null)" = "10800000" ] && ok \
   || bad "C3 claude env CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=$(cat "$TMP/ceiling-c3" 2>/dev/null) (want 10800000)"
 
+# settings.json does not register verify-on-stop, so the loop's own --settings is
+# the only thing that arms it for the run (C3's claude call).
+grep -qF -- '--settings {"hooks":{"Stop":[' "$CLAUDE_CALLS" \
+  && grep -qF -- '\"$HOME/.claude/hooks/Stop/verify-on-stop.js\"","timeout":270' "$CLAUDE_CALLS" \
+  && ok || bad "C3 claude was not handed the verify-on-stop Stop hook: $(cat "$CLAUDE_CALLS")"
+if command -v jq >/dev/null 2>&1; then
+  sed -n 's/.*--settings \({.*]}}\).*/\1/p' "$CLAUDE_CALLS" | jq -e '.hooks.Stop[0].hooks[0].type == "command"' >/dev/null \
+    && ok || bad "C3 the --settings value is not the JSON the CLI reads"
+fi
+
 echo "== C4: a bg-ceiling kill AFTER commits landed is cut-short (not empty), and the commits still reach the PR =="
 export DISPATCHER_LEDGER_FILE="$TMP/c4.jsonl"
 read -r R4 BARE4 <<<"$(mk_repo_with_origin cs-c4)"

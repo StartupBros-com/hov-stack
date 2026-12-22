@@ -1,0 +1,38 @@
+<!-- queued plugin release -->
+
+## Highlights
+
+- Full harness installs: Bash commands are no longer rewritten into script files, and grep patterns are no longer refused for cost.
+- Full harness installs: Claude Code chats no longer run your repo's verify command each time a turn ends.
+- All three hooks still ship. You can register any of them again in your private overlay.
+
+## Upgrade
+
+Full harness installs can run `./setup --update`. An install with a record of setup creating its `settings.json` then drops the turn-end entry, unless you changed it. Without that record, delete the `Stop` entry for `verify-on-stop.js` yourself, or run `./setup --adopt` to see the merge.
+
+To get one back, add its entry to the overlay's `settings.json` (normally `~/.config/hov-stack/settings.json`), keep only the parts you want, and run `./setup --sync`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [
+        { "type": "command", "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/PreToolUse/shape-rewrite.js\"" },
+        { "type": "command", "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/PreToolUse/grep-cost-guard.js\"" }
+      ] }
+    ],
+    "Stop": [
+      { "matcher": "*", "hooks": [
+        { "type": "command", "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/Stop/verify-on-stop.js\"", "timeout": 270 }
+      ] }
+    ]
+  }
+}
+```
+
+## Details
+
+- `shape-rewrite` turned a command that Claude Code's worktree check refuses into a script. That refusal now reaches the agent as written.
+- `grep-cost-guard` refused some `grep` regexes and pattern files, and ran a pattern held in a variable under a time and memory limit. Those commands now run unchanged.
+- The other Bash guards answer as before. A command that `grep-cost-guard` used to refuse first now gets whatever they say about it.
+- `claude-loop.sh`, the omp extension and Antigravity still run the turn-end verify.

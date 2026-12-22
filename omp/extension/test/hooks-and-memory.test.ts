@@ -356,6 +356,38 @@ process.exit(0);`,
   assert.equal(saved.mode, "detached");
 });
 
+test("Stop runs an installed verify-on-stop that no settings file registers, once", async () => {
+  const { home, cwd, env } = scratchHome({ hooks: {} });
+  const testEnv = { ...env, HOME: home, HOV_OMP_STOP_VERDICT_DIR: path.join(home, "verdicts") };
+  const runs = path.join(home, "runs");
+  // scratchHome links .claude/hooks to the repo's own hooks: unlink before writing fakes.
+  unlinkSync(path.join(home, ".claude", "hooks"));
+  mkdirSync(path.join(home, ".claude", "hooks", "bin"), { recursive: true });
+  mkdirSync(path.join(home, ".claude", "hooks", "Stop"), { recursive: true });
+  writeFileSync(path.join(home, ".claude", "hooks", "bin", "node-hook"), '#!/bin/sh\nexec node "$@"\n', { mode: 0o755 });
+  writeFileSync(
+    path.join(home, ".claude", "hooks", "Stop", "verify-on-stop.js"),
+    `require("node:fs").appendFileSync(${JSON.stringify(runs)}, "x"); process.stdout.write(JSON.stringify({ decision: "block", reason: "verify failed" }));`,
+  );
+  const stop = async () => {
+    const asides = [];
+    const out = await handleSessionStop(ctxFor(cwd), { env: testEnv, home, onDetachedBlock: reason => asides.push(reason) });
+    await out.detached;
+    return asides;
+  };
+
+  assert.deepEqual(await stop(), ["verify failed"]);
+  assert.equal(readFileSync(runs, "utf8"), "x");
+
+  // The entry an existing install may still carry is the same command.
+  writeFileSync(
+    path.join(home, ".claude", "settings.json"),
+    JSON.stringify({ hooks: { Stop: [{ matcher: "*", hooks: [{ type: "command", command: '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/Stop/verify-on-stop.js"', timeout: 270 }] }] } }),
+  );
+  assert.deepEqual(await stop(), ["verify failed"]);
+  assert.equal(readFileSync(runs, "utf8"), "xx");
+});
+
 test("Stop fails open when a Stop hook crashes", async () => {
   const { home, cwd, env } = scratchHome({ hooks: {} });
   const crashing = makeScript(home, "crash-stop.js", `process.exit(1);`);

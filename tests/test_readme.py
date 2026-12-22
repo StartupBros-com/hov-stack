@@ -73,14 +73,17 @@ class RealReadme(unittest.TestCase):
 
     def test_a_hook_registered_through_run_with_flags_is_counted(self):
         # auto-format is registered only through run-with-flags.js; git-guard and the other
-        # 7 Bash-only guards are registered through bin/hov-hooks.js bash-all; dcg runs nothing under hooks/.
+        # 5 Bash-only guards are registered through bin/hov-hooks.js bash-all; dcg runs nothing under hooks/.
         self.assertIn("git-guard", FACTS["pre_tool_names"])
         self.assertIn("hov-guard", FACTS["pre_tool_names"])
         self.assertIn("runner-guard", FACTS["pre_tool_names"])
         self.assertIn("pgrep-self-match-guard", FACTS["pre_tool_names"])
         self.assertNotIn("dcg", FACTS["pre_tool_names"])
-        self.assertEqual(FACTS["pre_tool"], 12)
-        self.assertEqual(FACTS["hook_scripts"], 20)
+        # Shipped and routed by hov-hooks.js, but bash-all no longer runs them.
+        self.assertNotIn("grep-cost-guard", FACTS["pre_tool_names"])
+        self.assertNotIn("shape-rewrite", FACTS["pre_tool_names"])
+        self.assertEqual(FACTS["pre_tool"], 10)
+        self.assertEqual(FACTS["hook_scripts"], 17)
 
 
 class PlantedFailures(unittest.TestCase):

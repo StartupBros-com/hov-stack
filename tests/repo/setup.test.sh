@@ -1445,7 +1445,10 @@ cat > "$OV/settings.json" <<'EOF'
   "autoCompactWindow": 123456,
   "env": { "MY_OVERLAY_DIR": "$HOME/.local/state/mine", "API_TIMEOUT_MS": "1" },
   "permissions": { "allow": ["Bash(overlay-tool:*)"] },
-  "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "sh $HOME/.claude/hooks/overlay-stop.sh" } ] } ] },
+  "hooks": {
+    "PreCompact": [ { "hooks": [ { "type": "command", "command": "sh $HOME/.claude/hooks/overlay-precompact.sh" } ] } ],
+    "Stop": [ { "hooks": [ { "type": "command", "command": "sh $HOME/.claude/hooks/overlay-stop.sh" } ] } ]
+  },
   "sandbox": null
 }
 EOF
@@ -1472,8 +1475,11 @@ node -e '
   want(got.env.API_TIMEOUT_MS === "1", "a kept env var did not take the overlay value");
   want(got.permissions.allow.length === base.permissions.allow.length + 1 && got.permissions.allow.at(-1) === "Bash(overlay-tool:*)",
     "permissions.allow is not the template list plus the overlay rule");
-  want(got.hooks.Stop.length === base.hooks.Stop.length + 1 && got.hooks.Stop.at(-1).hooks[0].command === "sh " + cfg + "/hooks/overlay-stop.sh",
-    "hooks.Stop is not the template hooks plus the overlay hook rendered to the config dir");
+  want(got.hooks.PreCompact.length === base.hooks.PreCompact.length + 1 && got.hooks.PreCompact.at(-1).hooks[0].command === "sh " + cfg + "/hooks/overlay-precompact.sh",
+    "hooks.PreCompact is not the template hooks plus the overlay hook rendered to the config dir");
+  // The template registers no Stop hook, so this is an event only the overlay names.
+  want(!("Stop" in base.hooks) && got.hooks.Stop.length === 1 && got.hooks.Stop[0].hooks[0].command === "sh " + cfg + "/hooks/overlay-stop.sh",
+    "hooks.Stop is not the overlay hook alone, rendered to the config dir");
   want("sandbox" in base && !("sandbox" in got), "a null in the overlay did not remove sandbox");
   want(!JSON.stringify(got).includes("$HOME/"), "an unrendered $HOME/ survived");
   // With what the overlay touched put back, the seed is the no-overlay seed.
@@ -1481,7 +1487,7 @@ node -e '
     : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v;
   const g = structuredClone(got), b = structuredClone(base);
   delete g.model; g.autoCompactWindow = b.autoCompactWindow; delete g.env.MY_OVERLAY_DIR; g.env.API_TIMEOUT_MS = b.env.API_TIMEOUT_MS;
-  g.permissions.allow.pop(); g.hooks.Stop.pop(); delete b.sandbox;
+  g.permissions.allow.pop(); g.hooks.PreCompact.pop(); delete g.hooks.Stop; delete b.sandbox;
   // The two keys Claude Code writes (by the fake claude add and installs) do not come from the overlay:
   // they hold what those wrote, plus the auto-update setup turns on in its own seed (#395).
   const hovEntry = { hov: { source: { source: "github", repo: "StartupBros-com/hov-stack" }, autoUpdate: true } };
@@ -1494,7 +1500,7 @@ node -e '
   if (bad.length) { console.log(bad.join("\n")); process.exit(1); }
 ' "$WORK/seed-ov-base.json" "$HO/.claude/settings.json" "$HO/.claude" "$HO" || fail "the overlay seed is wrong (above)"
 ok "an overlay's keys win, its lists add to the template's, a null removes a key, its \$HOME/ paths render, and nothing else changes"
-grep -q -x -F "    from the overlay $OV/settings.json: model, autoCompactWindow, env.MY_OVERLAY_DIR, env.API_TIMEOUT_MS, permissions.allow +1, hooks.Stop +1, sandbox removed" "$WORK/run-ov.log" \
+grep -q -x -F "    from the overlay $OV/settings.json: model, autoCompactWindow, env.MY_OVERLAY_DIR, env.API_TIMEOUT_MS, permissions.allow +1, hooks.PreCompact +1, hooks.Stop, sandbox removed" "$WORK/run-ov.log" \
   || { cat "$WORK/run-ov.log"; fail "the seed report does not name what the overlay set"; }
 ov_row=$(grep -E '^  overlay +ok +' "$WORK/run-ov.log") || { cat "$WORK/run-ov.log"; fail "no 'overlay ok' row"; }
 for part in "$OV: " "settings.json merged into the seed at $HO/.claude/settings.json" 'CLAUDE.md imported by rules/hov-stack-overlay.md' 'env read before each Bash call'; do

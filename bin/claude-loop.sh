@@ -384,7 +384,9 @@ local_event "starting — repo=$(basename "$REPO") branch=$BRANCH${PR_URL:+ pr=$
 # Engage the agent-native fences for this autonomous run:
 #  - loop-guard:     caps runaway iterations / wall-clock (PreToolUse/loop-guard.js)
 #  - verify-on-stop: blocks "done" while verification fails (Stop/verify-on-stop.js)
-# Both are no-ops outside this launcher. Tune the caps here if needed.
+# settings.json registers loop-guard (a no-op outside this launcher) and not
+# verify-on-stop, so the claude call below registers that one for this run.
+# Tune the caps here if needed.
 export CLAUDE_LOOP_GUARD=1
 # Runaway fences, not budgets (operator, 2026-09-03: dispatched runs use the
 # compute they need). At 300 calls the guard refused the #481 run's own
@@ -548,11 +550,16 @@ CLAUDE_RC=0
 # thinking deltas with text while --settings thinkingDisplay and
 # --forward-subagent-text yielded none. The flag is undocumented in --help.
 headless_gateway_model_args
+# --settings adds hooks to the ones already registered, and an identical command
+# runs once, so a settings.json that still has this entry does not verify twice.
+# Single quotes: the hook's shell expands $HOME, not this one.
+VERIFY_STOP_SETTINGS='{"hooks":{"Stop":[{"matcher":"*","hooks":[{"type":"command","command":"\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/Stop/verify-on-stop.js\"","timeout":270}]}]}}'
 env -u ANTHROPIC_API_KEY claude -p "$PROMPT" \
   "${HEADLESS_GATEWAY_MODEL_ARGS[@]}" \
   --permission-mode bypassPermissions \
   --max-budget-usd "$MAX_USD" \
   --thinking-display summarized \
+  --settings "$VERIFY_STOP_SETTINGS" \
   --disallowedTools "Bash(git push --force:*),Bash(gh pr merge:*)" \
   2>&1 | tee -a "$LOG" || CLAUDE_RC=$?
 

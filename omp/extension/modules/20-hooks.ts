@@ -12,7 +12,9 @@
 // Every lifecycle hook fails open: a broken advisory hook never blocks or wedges a session.
 
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { extractHookOutput, loadEventHooks, matcherMatches, runRawHook } from "../lib/claude-hooks.ts";
 import { readStopVerdict, writeStopVerdict } from "../lib/stop-verdict.ts";
@@ -27,6 +29,23 @@ const CLAUDE_ONLY_SESSION_START = /\b(?:settings-apply|gateway-models-refresh|pl
 const SKIP_STOP_HOOKS = /\basyncRewake\b|\bplugins\/hov\/.*stop/i;
 const INLINE_STOP_BUDGET_S = 25;
 const RESPONSE_CAP = 64 * 1024;
+
+// settings.json no longer registers verify-on-stop, so omp adds it where the harness
+// has installed it. The command matches the old registration, so an operator who
+// still has that entry gets one run, not two.
+const VERIFY_ON_STOP = {
+  matcher: "*",
+  source: "omp",
+  hook: {
+    type: "command",
+    command: '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/Stop/verify-on-stop.js"',
+    timeout: 270,
+  },
+};
+
+function verifyOnStopEntries(env, home) {
+  return existsSync(path.join(env.HOME || home, ".claude", "hooks", "Stop", "verify-on-stop.js")) ? [VERIFY_ON_STOP] : [];
+}
 
 function sessionInfo(ctx, env) {
   const sm = ctx && ctx.sessionManager;
@@ -222,7 +241,7 @@ export async function handleSessionStop(
   const { sessionId, transcriptPath, sub } = sessionInfo(ctx, env);
   if (sub) return { result: undefined, detached: Promise.resolve() };
 
-  const entries = dedupeHooks(safeLoad("Stop", { cwd, env })).filter(entry => {
+  const entries = dedupeHooks([...safeLoad("Stop", { cwd, env }), ...verifyOnStopEntries(env, home)]).filter(entry => {
     const cmd = typeof entry.hook.command === "string" ? entry.hook.command : "";
     return !SKIP_STOP_HOOKS.test(cmd);
   });
