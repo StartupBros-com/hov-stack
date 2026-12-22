@@ -79,8 +79,8 @@ the window; 2026-11-03), both filtered to files the verify command actually
 covers (ts/js + toolchain config for typecheck, py for ruff, everything for a
 repo's own verify.sh). Provably irrelevant sessions (read-only, docs-only,
 sessions launched in a parked dirty checkout) stop cleanly. Any uncertainty
-falls back to verifying, and the explicit `CLAUDE_VERIFY_ON_STOP=1` arm from
-claude-loop.sh always verifies. Separately, `package.json` present with
+falls back to verifying, and the explicit `CLAUDE_VERIFY_ON_STOP=1` arm
+always verifies. Separately, `package.json` present with
 `node_modules` missing short-circuits to a precise "deps were never installed
 in this fresh worktree, run <install cmd>" block instead of a wall of fake
 type errors (the pattern behind ~92% of historical gate failures), and the
