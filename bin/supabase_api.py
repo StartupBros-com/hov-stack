@@ -12,6 +12,11 @@ PROJECT is an alias from the project map (config/supabase-projects.example.json
 shows the shape) or a 20-letter project ref. In api paths, {ref} takes --project,
 and an alias in /v1/projects/<alias> resolves to its ref.
 
+sql without --write runs as supabase_read_only_user in a read-only transaction,
+so a function that writes is refused too. With --param the API takes a single
+statement, and the transaction is read-only only where the project sets that on
+the role; older projects do not.
+
 The token resolves env SUPABASE_ACCESS_TOKEN, then the bws record of that
 name, then the named line in ~/.secrets (parsed, never sourced). --where
 reports presence without reading a value. An env token that Supabase
@@ -126,6 +131,9 @@ PROJECT_LITERALS = {"available-regions"}
 TOKEN_PATTERN = re.compile(r"sbp_[A-Za-z0-9_]{20,200}\Z")
 PATH_PATTERN = re.compile(r"/v1(/[A-Za-z0-9_.~{}\-]+)+\Z")
 ISO = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z\Z")
+# Some projects leave default_transaction_read_only off for supabase_read_only_user (seen
+# 2026-12-22), and there a select that calls a security definer function can still write.
+READ_ONLY_SQL = "set transaction read only;\n"
 SINCE = re.compile(r"([1-9][0-9]{0,3})([mh])\Z")
 TOKEN_SCRUB = re.compile(r"sbp_[A-Za-z0-9_]{8,}")
 SECRET_KEY_SCRUB = re.compile(r"sb_secret_[A-Za-z0-9_\-]{8,}")
@@ -591,6 +599,8 @@ def plan(args):
             body = {"query": _sql_text(args)}
             if args.param:
                 body["parameters"] = list(args.param)
+            elif not args.write:
+                body["query"] = READ_ONLY_SQL + body["query"]
             spec.update(method="POST", body=body,
                         path=base + ("/database/query" if args.write else "/database/query/read-only"))
         elif command == "logs":

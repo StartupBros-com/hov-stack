@@ -188,11 +188,11 @@ class SupabaseTests(unittest.TestCase):
         self.token()
         self.respond(Response([]), Response([]))
         code, _ = self.main("sql", PRBOT, "-", stdin=io.TextIOWrapper(io.BytesIO(b"select 2")))
-        self.assertEqual((code, json.loads(self.sent().data)["query"]), (0, "select 2"))
+        self.assertEqual((code, json.loads(self.sent().data)["query"]), (0, "set transaction read only;\nselect 2"))
         path = self.home / "q.sql"
         path.write_text("select 3")
         code, _ = self.main("sql", "prbot", "--file", str(path))
-        self.assertEqual((code, json.loads(self.sent(1).data)["query"]), (0, "select 3"))
+        self.assertEqual((code, json.loads(self.sent(1).data)["query"]), (0, "set transaction read only;\nselect 3"))
         code, out = self.main("sql", "prbot", "select 1", "--file", str(path))
         self.assertEqual((code, out["error"]["code"]), (2, "usage"))
         code, out = self.main("sql", "prbot", "   ")
@@ -205,6 +205,7 @@ class SupabaseTests(unittest.TestCase):
         code, out = self.main("sql", "prbot", "update t set x = 1", "--write", "--confirm-destructive")
         self.assertEqual(code, 0)
         self.assertEqual(self.sent().full_url, f"https://api.supabase.com/v1/projects/{PRBOT}/database/query")
+        self.assertEqual(json.loads(self.sent().data), {"query": "update t set x = 1"})
         self.assertEqual(self.opener.open.call_count, 1)
 
     def test_logs_service_query_and_window(self):
