@@ -297,7 +297,7 @@ chmod 600 "$REPORT"
     --jq '.[] | "\(.repository.nameWithOwner)#\(.number): \(.title) (\(.url))"' 2>/dev/null \
     || echo "ready-work digest: gh search failed (offline or rate-limited)"
   echo
-  echo "## update staleness (report-only — updates stay deliberate, see CLAUDE.md autonomy rules)"
+  echo "## update staleness (report-only — updates stay deliberate)"
   (timeout 90 pnpm outdated -g --format json 2>/dev/null || true) | python3 -c '
 import json, sys
 try:

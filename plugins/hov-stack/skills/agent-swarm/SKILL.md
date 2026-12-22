@@ -130,7 +130,7 @@ not just pass their separate tests.
 - A separate worker is not proof of cross-model independence. Verify the served model before claiming
   an independent model review; follow the verification ladder below for required reviews.
 
-### Workflow stage tiers (full text; `CLAUDE.md` carries the short form)
+### Workflow stage tiers
 
 - **Inventory, sweep, collect** → `sonnet` (`haiku` for trivial) as `subagent_type: lean-reader`
   when the stage only reads files named in its prompt, judge stages included. It drops CLAUDE.md and
@@ -146,7 +146,7 @@ not just pass their separate tests.
   needs a latency reason plus a real-task quality measurement, never a token saving (#1332).
   Escalate only contested or design-level verdicts: a handful, never the fleet.
 
-### Fan-out hygiene (full text; `CLAUDE.md` carries the short form)
+### Fan-out hygiene
 
 - Hard-cap every data-driven fan-out with both `.slice(N)` and schema `maxItems`.
 - Dedup findings across producers at a barrier before spawning verifiers.

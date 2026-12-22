@@ -103,7 +103,7 @@ measure-now factor names its instrument.
 Ask what would have to be true for the answer to be 10x higher and 10x lower;
 a plausible answer to either means a factor is missing — return to step 4.
 Then land every measure-now metric on a real collector: this harness's data
-CLIs and telemetry (the data-source section of the global CLAUDE.md lists
+CLIs and telemetry (the data-source-clis skill lists
 them) or a named sampling protocol. End with the runnable command where one
 exists.
 

@@ -136,8 +136,8 @@ wt_cache_only() {
 # overwritten), and verifies each copy byte for byte. A .context/ file lands under
 # dot-context/ there. $3 is DRY_RUN, $4 the date stamp. Returns 0 when there is
 # nothing to copy or every copy verified; otherwise the caller must keep the
-# worktree. Two places are rescued: .claude/deliverables/, where the global
-# CLAUDE.md sends files the operator reads, and .context/, where compound-
+# worktree. Two places are rescued: .claude/deliverables/, for files the
+# operator reads (harness/deliverable-locations.md), and .context/, where compound-
 # engineering skills keep state meant to outlive a run (experiment logs, specs,
 # digests), which their own docs say no commit, branch or push preserves. Other
 # ignored files (caches, builds, node_modules) are regenerable and still go with

@@ -206,7 +206,7 @@ repo route and identity, checks that the issue is open, and creates a worktree
 under `.claude/worktrees/`, all in one step. No commit, label, comment or PR is
 created (dotfiles#1428); the agent pushes, then runs the
 `gh pr create --repo ... --base ... --head ... --title ... --body ...`
-command wt-new.sh prints, ready rather than draft (CLAUDE.md merge-and-end).
+command wt-new.sh prints, ready rather than draft (`CLAUDE.md`, "Shipping").
 Fleet teardown move 7 (2026-10-17) retired the PostToolUse hook
 `push-tracking-pr.js` and the `pr-open-if-missing.sh` helper that used to open
 a draft on the branch's first content push, along with the `branch.<name>.wt-*`

@@ -144,7 +144,7 @@ Every constant is load-bearing:
 
 The agent profile is deliberately narrow: treat everything it is logged into as
 reachable by any agent driving the bridge, and treat page content as untrusted
-input (the gate in `CLAUDE.md`, Harness section). Do not log the profile into
+input (`CLAUDE.md`, "Loss"). Do not log the profile into
 banking or anything with irreversible sends. The bridge itself adds no remote
 exposure: WSL-subnet-scoped firewall, loopback-bound browser, no public listener.
 

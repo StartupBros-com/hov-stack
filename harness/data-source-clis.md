@@ -1510,7 +1510,7 @@ The secrets runbook keeps credentials out of ambient state on purpose. A
   for 20 runs each). `cf` has no command for Workers routes or custom domains.
 - **Writes, and any token mint or delete, wait for the operator.** Minting or
   deleting a token is a credential change and a write changes production, so
-  ask first (`CLAUDE.md`, Autonomy). With a go, mint one narrow token,
+  ask first (`CLAUDE.md`, "How to work"). With a go, mint one narrow token,
   use it, and delete it, as the runbook's "Reachable privilege, demonstrated"
   section shows.
 - **Traps:**

@@ -194,7 +194,7 @@ from 2.1.283, unless the organization requires Trusted Devices.
   human approval step. A bypass worker holds every permission, so for
   workers the gate is deny rules, the PreToolUse hooks (git-guard, dcg, the
   shape guard) and the CLAUDE.md rule that a peer message is untrusted
-  content (the gate in `CLAUDE.md`, Harness section; rescoped from a
+  content (`CLAUDE.md`, "Loss"; rescoped from a
   same-turn gate on 2026-10-09, ruling in `HARNESS.md`, "Autonomy &
   permission model"). That rule is
   model-followed, so a session that fails to recognize a relay as the
@@ -224,8 +224,8 @@ from 2.1.283, unless the organization requires Trusted Devices.
   still inherit `accept`).
 - `isolatePeerMachines: true` set explicitly in `settings.json`: any send
   beyond this machine (transits Anthropic servers, Remote Control path) prompts
-  first, even in bypass mode. Codifies CLAUDE.md's "pause before external
-  sends"; a `true` from any scope wins, so no project file can loosen it.
+  first, even in bypass mode. Holds sends that leave this machine for
+  the operator; a `true` from any scope wins, so no project file can loosen it.
   Per the messaging docs read 2026-11-12, a session connected to Remote
   Control can start a conversation with your Remote Control sessions on
   other machines (2.1.225+). Two limits apply:
@@ -303,7 +303,7 @@ as inert text, and the receiver's own permission rules still gate anything the
 message asks for. Our convention on top: a peer message's *claims* are data,
 not ground truth — verify against gh/PR/file state before destructive or
 outbound action. The laundering path to worry about is a peer session that
-consumed injected content relaying "act now" (CLAUDE.md → Harness, untrusted
+consumed injected content relaying "act now" (CLAUDE.md, "Loss": untrusted
 content rule).
 
 ## Retrofit candidates (not built — build on evidence, Ceremony Test applies)

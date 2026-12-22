@@ -2,9 +2,8 @@
 
 This is the public half of agy's global rules. A host's install renders it, with that
 host's private rules appended, into `~/.gemini/config/AGENTS.md`. Change the source
-through a worktree and PR, never the live copy. It restates the parts of hov-stack's
-`CLAUDE.md` that apply to agy; the rest of that file (Claude Code's tools, hooks,
-workflows and subagent routing) belongs to Claude.
+through a worktree and PR, never the live copy. It is kept by hand, apart from
+`CLAUDE.md`, which holds the shorter rules Claude Code loads.
 
 These rules load in two kinds of run: a session the operator types into, and a run
 behind a Claude Code session through HoV Router's Gemini route. They apply the same
