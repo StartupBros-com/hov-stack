@@ -107,7 +107,9 @@ has '--decide names the file' "$out" "hov-guard decide: installed ($TMP/elsewher
 rc=0; out=$(HOV_GUARD_DECIDE="$TMP/from-env-check" run --dir "$DEST") || rc=$?
 has 'HOV_GUARD_DECIDE names the file' "$out" "hov-guard decide: installed ($TMP/from-env-check)"
 : >"$CALLS"
-for decide in "$DEST/decide" "$DEST/rm" relative/decide "$TMP/folder/"; do
+ln -s "$DEST" "$TMP/alias-bin"
+for decide in "$DEST/decide" "$DEST/rm" relative/decide "$TMP/folder/" \
+    "$TMP/alias-bin/rm" "$DEST/./rm" "$DEST/../bin/check"; do
   rc=0; out=$(run --dir "$DEST" --decide "$decide") || rc=$?
   chk "unusable command-check path '$decide' exits 2" 2 "$rc"
 done
@@ -117,6 +119,21 @@ rc=0; out=$(run --dir "$DEST" --decide "$TMP/decide-is-a-folder") || rc=$?
 chk 'a directory where the command check goes exits 1' 1 "$rc"
 has 'that directory is named in the error' "$out" "$TMP/decide-is-a-folder is a directory"
 chk 'nothing was built for it' '' "$(cat "$CALLS")"
+
+# Neither spelling exists when validation runs; mkdir makes them aliases.
+rc=0; out=$(run --dir "$TMP/new/bin" --decide "$TMP/new/bin/./rm") || rc=$?
+chk 'alias through a newly created directory exits 2' 2 "$rc"
+chk 'the new stand-in was not replaced with the checker' 'v1' "$(cat "$TMP/new/bin/rm")"
+
+# Automatic maintenance must refresh a stale stand-in even if a directory
+# occupies the default checker path. No checker may be copied into it.
+mkdir -p "$TMP/refresh/bin" "$TMP/refresh/decide"
+printf 'old\n' >"$TMP/refresh/bin/rm"
+rc=0; out=$(run --if-stale --best-effort --dir "$TMP/refresh/bin") || rc=$?
+chk 'a blocked default checker is reported' 1 "$rc"
+has 'the blocked default path is named' "$out" "$TMP/refresh/decide is a directory"
+chk 'maintenance refreshes the stale stand-in' 'v1' "$(cat "$TMP/refresh/bin/rm")"
+chk 'nothing goes inside the occupied checker path' '' "$(ls -A "$TMP/refresh/decide")"
 
 echo 'v2' >"$SRC/main.go"
 rc=0; out=$(run --check --dir "$DEST") || rc=$?

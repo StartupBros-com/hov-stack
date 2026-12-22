@@ -531,6 +531,13 @@ func TestDecideScriptsTheOuterShellFillsIn(t *testing.T) {
 		{"four shells deep", "", `sh -c "sh -c \"sh -c 'sh -c \\\"rm -rf {repo}\\\"'\""`, keep.Checkout, "{repo}", ""},
 		{"xargs fills the script in, under sudo", "", `echo x | sudo xargs -I{} sh -c 'rm -rf {}'`, ruleUnchecked, "", ""},
 		{"xargs fills the script in", "", `echo x | xargs -I{} sh -c 'rm -rf {}'`, "", "", ""},
+		{"find fills a script expanded by the outer shell", "", `find . -exec sh -c "sudo rm -rf $HOME/{}" \;`, ruleUnchecked, "", ""},
+		{"xargs fills a script expanded by the outer shell", "", `printf x | xargs -I{} sh -c "sudo rm -rf $HOME/{}"`, ruleUnchecked, "", ""},
+		{"a plain shell still uses the stand-in", "", `find . -exec sh -c "rm -rf $HOME/{}" \;`, "", "", ""},
+		{"eval with stand-in off", "", `HOV_GUARD_RM=off eval 'rm -rf "$DIR"'`, ruleUnchecked, "", ""},
+		{"eval with temporary PATH", "", `PATH=/usr/bin eval 'rm -rf "$DIR"'`, ruleUnchecked, "", ""},
+		{"eval prefix ends with the call", "", `HOV_GUARD_RM=off eval 'true'; rm -rf "$DIR"`, "", "", ""},
+		{"eval changes the calling shell", "", `eval 'export PATH=/usr/bin'; rm -rf "$DIR"`, ruleUnchecked, "", ""},
 		{"eval of a variable under sudo", "", `eval "sudo rm -rf \"$DIR\""`, ruleUnchecked, "", ""},
 		{"eval of the outer home", "", `eval "rm -rf $HOME/SITES/repo-a"`, keep.Checkout, "{repo}", ""},
 		{"eval of what a program printed", "", `eval "$(ssh-agent -s)"`, "", "", ""},
@@ -570,10 +577,68 @@ func TestDecideLinkedWorktrees(t *testing.T) {
 	})
 }
 
+func TestDecideFindLinks(t *testing.T) {
+	l := newLab(t)
+	if err := os.Symlink(l.repo, l.root+"/tmp/job/link"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(l.root+"/missing", l.root+"/tmp/broken"); err != nil {
+		t.Fatal(err)
+	}
+	l.check(t, []decideCase{
+		{"follow in the expression", "", "find {root}/tmp/job/link -follow -delete", keep.Checkout, "{repo}", ""},
+		{"physical root", "", "find -P {root}/tmp/job/link -delete", "", "", ""},
+		{"follow root", "", "find -H {root}/tmp/job/link -delete", keep.Checkout, "{repo}", ""},
+		{"follow all", "", "find -L -- {root}/tmp/job/link -delete", keep.Checkout, "{repo}", ""},
+		{"last mode wins", "", "find -L -P {root}/tmp/job/link -delete", "", "", ""},
+		{"follow nested link", "", "find -L {root}/tmp -delete", ruleUnchecked, "", ""},
+		{"do not follow nested link", "", "find -H {root}/tmp -delete", "", "", ""},
+		{"plain folder", "", "find -L {home}/build -delete", "", "", ""},
+	})
+}
+
+func TestDecideShellInput(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"stdin then fd 3", "", "sh <<'A' 3<<'B'\nrm -r ~\nA\ntrue\nB", keep.Home, "{home}", "fixed"},
+		{"only fd 3", "", "bash </dev/null 3<<< 'rm -r ~'", "", "", ""},
+		{"stdin replaced", "", "bash <<< 'rm -r ~' </dev/null", "", "", ""},
+		{"stdin copied before replacement", "", "bash 3<<< 'rm -r ~' <&3 3</dev/null", keep.Home, "{home}", "fixed"},
+		{"stdin from another descriptor", "", "bash <<< 'rm -r ~' 3<<< 'true' 0<&3", "", "", ""},
+		{"explicit stdin", "", "bash 0<<< 'rm -r ~' 3<<< 'true'", keep.Home, "{home}", "fixed"},
+	})
+}
+
+func TestDecideRelativeDiskThroughLink(t *testing.T) {
+	l := newLab(t)
+	if err := os.Symlink(l.home+"/plain/a", l.root+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"link/../../notes.txt", l.home + "/notes.txt", "./data/keep.txt"} {
+		d := l.decider()
+		d.device = func(path string) (bool, string) {
+			real, err := filepath.EvalSymlinks(path)
+			return err == nil && real == l.home+"/notes.txt", "in use"
+		}
+		a := d.decide(request{Command: "dd of=" + target, Cwd: l.root})
+		if target == "./data/keep.txt" {
+			if a.Decision != "allow" {
+				t.Errorf("ordinary image: %+v", a)
+			}
+		} else if a.Decision != "deny" || !a.Fixed || a.Rule != ruleDisk {
+			t.Errorf("simulated busy device via %q: %+v", target, a)
+		}
+	}
+}
+
 func TestDecideFind(t *testing.T) {
 	l := newLab(t)
 	l.check(t, []decideCase{
 		{"everything below a checkout", "", "find {repo} -delete", keep.Checkout, "{repo}", ""},
+		{"explicit end of find options", "{root}/tmp/job", "find -- {repo} -delete", keep.Checkout, "{repo}", ""},
+		{"end of find options after flags", "{root}/tmp/job", "find -P -- {home} -delete", keep.Home, "{home}", "fixed"},
+		{"scratch after end of find options", "{repo}", "find -- {root}/tmp/job -delete", "", "", ""},
+		{"filtered after end of find options", "", "find -- {repo} -name '*.o' -delete", "", "", ""},
 		{"every file below it", "", "find {repo} -type f -delete", keep.Checkout, "{repo}", ""},
 		{"from the folder it runs in", "{home}", "find . -delete", keep.Home, "{home}", "fixed"},
 		{"with no folder named", "{home}", "find -mindepth 1 -delete", keep.Home, "{home}", "fixed"},
@@ -888,6 +953,25 @@ func TestDecideLongCommands(t *testing.T) {
 	a = l.decider().decide(request{Command: `s\udo rm -rf ~` + long, Cwd: l.root})
 	if a.Decision != "deny" || a.Rule != ruleUnread {
 		t.Errorf("a sudo split by a backslash past the size limit gave %s %q", a.Decision, a.Rule)
+	}
+}
+
+func TestDecideWithoutStandIn(t *testing.T) {
+	l := newLab(t)
+	for _, tc := range []struct{ command, rule string }{
+		{`rm -r "$DIR"`, ruleUnchecked},
+		{`sh -c 'rm -r "$DIR"'`, ruleUnchecked},
+		{`find . -exec rm -r {} +`, ruleUnchecked},
+		{`rm -r {root}/tmp/job`, ""},
+		{`printf '%s' 'rm -r "$DIR"'`, ""},
+		{`rm -r "$DIR" #` + strings.Repeat("x", maxCommand), ruleUnread},
+		{`terra'form' destroy`, ruleCloud},
+		{`f() { terraform destroy; }`, ruleCloud},
+	} {
+		a := l.decider().decide(request{Command: l.fill(tc.command), Cwd: l.root, NoStandIn: true})
+		if a.Rule != tc.rule || (a.Decision == "deny") != (tc.rule != "") {
+			t.Errorf("%.60q without runtime coverage: got %s %q, want rule %q", tc.command, a.Decision, a.Rule, tc.rule)
+		}
 	}
 }
 

@@ -63,15 +63,18 @@ function repoThenDelete(command) {
   return repo !== null && /\bdelete\b/.test(command.slice(repo.index + repo[0].length));
 }
 
-function shaped(command) {
-  if (shapes(command)) return true;
-  // The shell drops a backslash in front of an ordinary character: r\m runs rm.
-  return command.includes('\\') && shapes(command.replace(/\\/g, ''));
+// Adjacent quoted and unquoted pieces make one shell word. This is only a
+// reachability check: the parser always receives the original command.
+function joined(command) {
+  return command.replace(/\\\n|[\\'"]/g, '');
 }
 
-/** A spelling only this layer covers, as written or with its backslashes dropped. */
+function shaped(command) {
+  return shapes(command) || (/[\\'"]/.test(command) && shapes(joined(command)));
+}
+
 function uncovered(command) {
-  return UNCOVERED.test(command) || (command.includes('\\') && UNCOVERED.test(command.replace(/\\/g, '')));
+  return UNCOVERED.test(command) || UNCOVERED.test(joined(command));
 }
 
 function homeOf(env) {
@@ -127,7 +130,7 @@ function decideProgram(env = process.env) {
 function ask(command, cwd, env = process.env) {
   const program = decideProgram(env);
   const res = spawnSync(program, ['--decide'], {
-    input: `${JSON.stringify({ command, cwd: typeof cwd === 'string' ? cwd : '' })}\n`,
+    input: `${JSON.stringify({ command, cwd: typeof cwd === 'string' ? cwd : '', noStandIn: !standInReady(env) })}\n`,
     encoding: 'utf8',
     timeout: DECIDE_TIMEOUT_MS,
     killSignal: 'SIGKILL',
@@ -148,19 +151,30 @@ function ask(command, cwd, env = process.env) {
   return { failed: 'its checker gave an answer that could not be read' };
 }
 
-/**
- * The checker did not answer. A removal the stand-in checks when it runs goes ahead;
- * a spelling nothing else covers is refused, with the repair.
- */
+// The switches are independent. On checker failure, only rely on a stand-in
+// visible first on PATH here; the hook cannot assume a future shell will add it.
+function standInReady(env) {
+  if (env.HOV_GUARD_RM !== 'on') return false;
+  const dir = env.HOV_GUARD_RM_DIR || path.join(homeOf(env), '.local', 'lib', 'hov-guard', 'bin');
+  if (!path.isAbsolute(dir) || (env.PATH || '').split(':')[0] !== dir) return false;
+  try {
+    const file = path.join(dir, 'rm');
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function unanswered(command, why) {
   const repair = 'Repair it with `scripts/install-hov-guard-rm.sh` from the hov-stack checkout, or tell the person you work for.';
-  if (!uncovered(command)) {
+  if (!uncovered(command) && standInReady(process.env)) {
     process.stderr.write(`[hov-guard] the command was not checked before it ran: ${why}. ${repair}\n`);
     return null;
   }
   return [
     `hov-guard could not check this command before it ran, because ${why}. Nothing was run.`,
-    'The command is spelled in a way hov-guard checks nowhere else, so it is refused rather than let through unchecked.',
+    'hov-guard cannot confirm another check will cover this command, so it is refused rather than let through unchecked.',
     repair,
   ].join('\n');
 }

@@ -33,8 +33,9 @@ import (
 
 // request is one command a guard is about to let run, and the folder it would run in.
 type request struct {
-	Command string `json:"command"`
-	Cwd     string `json:"cwd"`
+	Command   string `json:"command"`
+	Cwd       string `json:"cwd"`
+	NoStandIn bool   `json:"noStandIn"` // the calling hook cannot confirm runtime coverage
 }
 
 // answer is what the guard is told. Only a refusal carries more than Decision, except
@@ -112,12 +113,20 @@ func newDecider() *decider {
 
 // shell is what a script's shell knows when it reaches a command.
 type shell struct {
-	cwd   string // the folder relative paths start from, "" once nobody can say
-	named string // that folder as the shell names it ($PWD), a link in the name kept
-	moved int    // how many times the script has changed folder
-	skip  string // why an rm found from here is not the stand-in, "" when it is
-	depth int
-	src   string // the script being read
+	cwd    string // the folder relative paths start from, "" once nobody can say
+	named  string // that folder as the shell names it ($PWD), a link in the name kept
+	moved  int    // how many times the script has changed folder
+	skip   string // why an rm found from here is not the stand-in, "" when it is
+	prefix string // temporary environment of an enclosing eval, not a change to the caller
+	depth  int
+	src    string // the script being read
+}
+
+func (sh *shell) skipReason() string {
+	if sh.skip != "" {
+		return sh.skip
+	}
+	return sh.prefix
 }
 
 // lost forgets where the script is.
@@ -127,11 +136,11 @@ func (sh *shell) lost() { sh.cwd, sh.named = "", "" }
 // when it holds one of them, since the stand-in will not see what it does.
 var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|wsl|dd|gh)\b|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
 
-// uncoveredIn reports one of those spellings, as written or with the backslashes
-// dropped: the shell runs s\udo as sudo.
+// Match the hook's fallback for words joined across quotes or escapes.
+var joinParts = strings.NewReplacer("\\\n", "", `\`, "", `'`, "", `"`, "")
+
 func uncoveredIn(text string) bool {
-	return uncovered.MatchString(text) ||
-		(strings.Contains(text, `\`) && uncovered.MatchString(strings.ReplaceAll(text, `\`, "")))
+	return uncovered.MatchString(text) || uncovered.MatchString(joinParts.Replace(text))
 }
 
 // decide judges one command. A refusal found before the time ran out stands. Past
@@ -140,9 +149,9 @@ func uncoveredIn(text string) bool {
 func (d *decider) decide(req request) answer {
 	if len(req.Command) > maxCommand {
 		// Judged as text, like a script the parser could not read.
-		if uncoveredIn(req.Command) {
+		if req.NoStandIn || uncoveredIn(req.Command) {
 			return answer{Decision: "deny", Rule: ruleUnread, Message: strings.Join([]string{refused,
-				fmt.Sprintf("This command is longer than hov-guard reads (%d bytes), and it holds a spelling the check at run time does not cover, such as sudo, find, a full path to rm or a tool that destroys a disk or a server.", maxCommand),
+				fmt.Sprintf("This command is longer than hov-guard reads (%d bytes), and the guard cannot confirm that a runtime check covers it.", maxCommand),
 				"Run the step that needs it as a short command of its own."}, "\n")}
 		}
 		return answer{Decision: "allow", Rule: ruleUnread}
@@ -161,6 +170,9 @@ func (d *decider) decide(req request) answer {
 			}
 		}()
 		sh := &shell{}
+		if req.NoStandIn {
+			sh.skip = "the hook cannot confirm an active rm stand-in first on PATH"
+		}
 		// The folder the command starts in, by the name it was given and as the folder
 		// that name leads to.
 		if name := filepath.Clean(req.Cwd); filepath.IsAbs(req.Cwd) && !ofTheRun("", name) {
@@ -172,7 +184,7 @@ func (d *decider) decide(req request) answer {
 		d.script(req.Command, sh)
 		if d.unread != "" && (d.unseen || uncoveredIn(d.unread)) {
 			d.refuse(answer{Rule: ruleUnread}, refused,
-				"hov-guard could not read part of this command as shell, and that part holds a spelling the check at run time does not cover, such as sudo, find, a full path to rm or a tool that destroys a disk or a server.",
+				"hov-guard could not read part of this command as shell and cannot confirm that a runtime check covers it.",
 				"Run that step as a command of its own, written plainly.")
 		}
 		// The judgements nothing repeats go first, so running out of time on the
@@ -224,7 +236,7 @@ func (d *decider) decide(req request) answer {
 	}
 	return answer{Decision: "deny", Rule: rule, Message: strings.Join([]string{refused,
 		"hov-guard could not finish checking this command " + how + ", so it cannot say that everything the command removes is checked when it runs.",
-		"Run the removal as a plain `rm -r` command of its own, which is checked when it runs, or ask the person you work for."}, "\n")}
+		"Run the removal as plain `rm -r` with the hov-guard stand-in active and first on PATH, or ask the person you work for."}, "\n")}
 }
 
 func (d *decider) refuse(a answer, lines ...string) {
@@ -270,7 +282,7 @@ func (d *decider) script(text string, sh *shell) {
 	defer func() { sh.src = outer }()
 	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(text), "")
 	if err != nil {
-		d.lose(text, sh.skip)
+		d.lose(text, sh.skipReason())
 		return
 	}
 	// What the whole script says about HOME and about folders to remove on purpose is
@@ -1004,7 +1016,7 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		}
 		return
 	}
-	run := running{cwd: sh.cwd, skip: sh.skip}
+	run := running{cwd: sh.cwd, skip: sh.skipReason()}
 	for _, a := range c.Assigns {
 		if why := unhooked(a); why != "" && run.skip == "" {
 			run.skip = why
@@ -1032,14 +1044,7 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 			d.eval(run, sh)
 		}
 	case shells[run.name]:
-		if run.piped {
-			// xargs -I{} puts a name it read into the script.
-			run.args = slices.Clone(run.args)
-			for k, w := range run.args {
-				run.args[k].text = strings.ReplaceAll(w.text, "{}", string(elsewhere))
-			}
-		}
-		d.nested(st, run, sh)
+		d.nested(st, run, sh, run.piped)
 	case run.name == "rm":
 		d.remove(run)
 	case run.name == "find":
@@ -1201,12 +1206,13 @@ func (d *decider) eval(run running, sh *shell) {
 		// A word the outer shell fills in is rebuilt as eval gets it.
 		rebuilt, ok := d.handed(run.raw[i].Parts, "")
 		if !ok {
-			d.lose(written(sh, run.raw[i]), sh.skip)
+			d.lose(written(sh, run.raw[i]), run.skip)
 			return
 		}
 		text = append(text, rebuilt)
 	}
 	d.branch(sh, func(in *shell) {
+		in.prefix = run.skip
 		in.depth++
 		d.script(strings.Join(text, " "), in)
 	})
@@ -1296,9 +1302,40 @@ func bare(w *syntax.Word) bool {
 	return true
 }
 
+// stdinDocument tracks where the shell's input ends up, not just the last
+// document in the command. Duplicating a descriptor copies its current input.
+func stdinDocument(redirs []*syntax.Redirect) *syntax.Redirect {
+	inputs := make(map[string]*syntax.Redirect)
+	for _, r := range redirs {
+		fd := "0"
+		if r.N != nil {
+			fd = r.N.Value
+		} else {
+			switch r.Op {
+			case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc, syntax.RdrIn, syntax.DplIn, syntax.RdrInOut:
+			default:
+				continue // implicit output redirection
+			}
+		}
+		switch r.Op {
+		case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
+			inputs[fd] = r
+		case syntax.DplIn, syntax.DplOut:
+			from, move := strings.CutSuffix(r.Word.Lit(), "-")
+			inputs[fd] = inputs[from]
+			if move {
+				delete(inputs, from)
+			}
+		default:
+			delete(inputs, fd)
+		}
+	}
+	return inputs["0"]
+}
+
 // nested reads the script a shell is handed: after -c, or on a here-document or a
 // here-string when the shell reads its script from standard input.
-func (d *decider) nested(st *syntax.Stmt, run running, sh *shell) {
+func (d *decider) nested(st *syntax.Stmt, run running, sh *shell, fillsNames bool) {
 	command, stdin, i := false, false, 0
 	for ; i < len(run.args); i++ {
 		a := run.args[i]
@@ -1343,8 +1380,12 @@ func (d *decider) nested(st *syntax.Stmt, run running, sh *shell) {
 			rebuilt = run.raw[i]
 			code, found = d.handed(rebuilt.Parts, "")
 		}
+		// find and xargs fill in names after the outer shell expands the word.
+		if fillsNames {
+			code = strings.ReplaceAll(code, "{}", string(elsewhere))
+		}
 	case stdin || i >= len(run.args):
-		for _, r := range st.Redirs {
+		if r := stdinDocument(st.Redirs); r != nil {
 			switch r.Op {
 			case syntax.Hdoc, syntax.DashHdoc:
 				switch {
@@ -1537,7 +1578,7 @@ func (d *decider) remove(run running) {
 		}
 		d.refuse(answer{Rule: ruleUnchecked}, refused,
 			"Its recursive rm is not checked when it runs, because "+run.skip+", and a folder it removes is not written out in full in the command, so nothing can say what that folder is.",
-			"Write the path out in full, or call plain `rm`, which hov-guard checks when it runs.")
+			"Write the path out in full, or call plain `rm` with the hov-guard stand-in active and first on PATH.")
 	}})
 }
 
@@ -1569,10 +1610,11 @@ var executes = map[string]bool{"-exec": true, "-execdir": true, "-ok": true, "-o
 // other test is true, so `-name x -delete` leaves it, and `! -name x -delete` or
 // `-name x -o -delete` deletes it.
 type findExpr struct {
-	args  []word
-	i     int
-	fires bool // -delete runs on the file no test picks
-	lost  bool // a word that had to be read is not written out
+	args   []word
+	i      int
+	fires  bool // -delete runs on the file no test picks
+	lost   bool // a word that had to be read is not written out
+	follow bool // -follow has the same traversal effect as -L
 	// exec is what -executable answers for that file. It is true of every folder (and
 	// of every file on a Windows drive under WSL) and false of most other files, so
 	// neither it nor its opposite picks: the expression is read once with each answer.
@@ -1641,6 +1683,9 @@ func (e *findExpr) primary(live bool) bool {
 			e.i++
 		}
 		return v
+	case a.text == "-follow":
+		e.follow = true
+		return true
 	case a.text == "-delete":
 		e.fires = e.fires || live
 		return true
@@ -1685,14 +1730,21 @@ func (e *findExpr) primary(live bool) bool {
 // cannot all be read is left alone.
 func (d *decider) find(run running, sh *shell) {
 	args := run.args
+	mode := "-P"
 	for len(args) > 0 && args[0].known && !args[0].all {
 		switch a := args[0].text; {
-		case a == "-H" || a == "-L" || a == "-P" || strings.HasPrefix(a, "-O"):
+		case a == "-H" || a == "-L" || a == "-P":
+			mode = a
+			args = args[1:]
+			continue
+		case strings.HasPrefix(a, "-O"):
 			args = args[1:]
 			continue
 		case a == "-D" && len(args) > 1:
 			args = args[2:]
 			continue
+		case a == "--":
+			args = args[1:]
 		}
 		break
 	}
@@ -1725,12 +1777,7 @@ func (d *decider) find(run running, sh *shell) {
 			continue
 		}
 		if shells[ran.name] {
-			// In the script, {} is whatever find found.
-			ran.args = slices.Clone(ran.args)
-			for k, w := range ran.args {
-				ran.args[k].text = strings.ReplaceAll(w.text, "{}", string(elsewhere))
-			}
-			d.nested(&syntax.Stmt{}, ran, sh)
+			d.nested(&syntax.Stmt{}, ran, sh, true)
 			continue
 		}
 		if ran.name != "rm" || ran.skip == "" {
@@ -1739,7 +1786,7 @@ func (d *decider) find(run running, sh *shell) {
 		if recursive, _ := removes(ran.args); recursive {
 			d.refuse(answer{Rule: ruleUnchecked}, refused,
 				"Its find runs a recursive rm that is not checked when it runs, because "+ran.skip+", and that rm removes whatever find hands it.",
-				"Run the find without that, read what it lists, and remove the folders you meant with plain `rm -r`, which hov-guard checks when it runs.")
+				"Run the find without that, read what it lists, and write out the paths you meant to remove.")
 			return
 		}
 	}
@@ -1749,6 +1796,9 @@ func (d *decider) find(run running, sh *shell) {
 		e.list(true)
 		if e.lost || e.i < len(args) {
 			return
+		}
+		if e.follow {
+			mode = "-L"
 		}
 		fires = fires || e.fires
 	}
@@ -1761,13 +1811,61 @@ func (d *decider) find(run running, sh *shell) {
 	placed, unknown := place(run, roots, true)
 	what := "Its `find ... -delete` runs on files that none of its tests pick, so it deletes everything, or nearly everything, below where it starts."
 	d.jobs = append(d.jobs, job{unchecked: true, run: func() {
-		if d.judge(run, placed, what) || unknown == 0 {
+		if mode != "-P" {
+			for i, path := range placed {
+				if real, err := filepath.EvalSymlinks(path); err == nil {
+					placed[i] = real
+				} else if !os.IsNotExist(err) {
+					unknown++
+				}
+			}
+		}
+		if d.judge(run, placed, what) {
+			return
+		}
+		if mode == "-L" && !confinedFind(placed) {
+			d.refuse(answer{Rule: ruleUnchecked}, refused, what,
+				"With -L, find can descend through links into other folders. Use -P or name the actual folders to check.")
+			return
+		}
+		if unknown == 0 {
 			return
 		}
 		d.refuse(answer{Rule: ruleUnchecked}, refused,
 			what+" That folder is not written out in full in the command, so nothing can say what it is.",
 			"Use `rm -r` on the folder, which hov-guard checks when it runs, or write the path out in full.")
 	}})
+}
+
+// Only an unfiltered -L deletion needs this walk. The ordinary removal policy
+// never descends through a directory link. Stop at the first one rather than
+// walking a second tree (possibly a loop) outside the roots we checked.
+func confinedFind(roots []string) bool {
+	deadline := time.Now().Add(patience)
+	for _, root := range roots {
+		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			if err != nil || time.Now().After(deadline) {
+				return io.EOF
+			}
+			if entry.Type()&os.ModeSymlink != 0 {
+				target, err := os.Stat(path)
+				if os.IsNotExist(err) {
+					return nil // dangling link; continue checking its siblings
+				}
+				if err != nil || target.IsDir() {
+					return io.EOF
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // disk refuses a command that would write over a disk or a partition that is on this
@@ -1827,7 +1925,9 @@ func (d *decider) disk(run running) {
 			if run.cwd == "" {
 				continue
 			}
-			path = filepath.Join(run.cwd, path)
+			// A parent component after a link belongs to the link's target.
+			// Let blockDevice resolve it before cleaning the path.
+			path = run.cwd + "/" + path
 		}
 		block, busy := d.device(path)
 		if !block {

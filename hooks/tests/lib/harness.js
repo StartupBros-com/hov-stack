@@ -87,6 +87,8 @@ const NEUTRALIZE = [
   // switch, and a fixture must never ask the installed checker about its commands.
   'HOV_GUARD_COMMANDS',
   'HOV_GUARD_DECIDE',
+  'HOV_GUARD_RM',
+  'HOV_GUARD_RM_DIR',
   // lib/permission-rule-overlap reads project settings from here; a runner
   // launched inside a Claude session would otherwise lend fixtures its rules.
   'CLAUDE_PROJECT_DIR',

@@ -78,7 +78,7 @@ test('switched on: a refusal from the checker is the hook\'s refusal, word for w
   const res = await runHook(HOOK, bash('rm -rf /home/user'), { env: { ...ON, HOV_GUARD_DECIDE: w.refuses.program } });
   assertPreToolUseDeny(res);
   assert.strictEqual(reasonOf(res), REFUSAL);
-  assert.deepStrictEqual(w.refuses.requests(), [{ command: 'rm -rf /home/user', cwd: '/home/user/SITES/demo' }]);
+  assert.deepStrictEqual(w.refuses.requests(), [{ command: 'rm -rf /home/user', cwd: '/home/user/SITES/demo', noStandIn: true }]);
 });
 
 test('switched on: a command the checker allows passes through untouched', async (t) => {
@@ -262,6 +262,43 @@ const SPLIT_BY_A_BACKSLASH = [
   'ter\\raform destroy -auto-approve',
 ];
 
+function withStandIn(dir) {
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'rm'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  return { ...ON, HOV_GUARD_RM: 'on', HOV_GUARD_RM_DIR: bin, PATH: `${bin}:${process.env.PATH}` };
+}
+
+test('the checker receives the actual stand-in coverage even when it answers', async (t) => {
+  const w = world(t);
+  const active = withStandIn(w.dir);
+  for (const env of [active, { ...active, HOV_GUARD_RM: 'off' }, { ...active, PATH: '/usr/bin' }, ON]) {
+    await runHook(HOOK, bash('rm -r "$DIR"'), { env: { ...env, HOV_GUARD_DECIDE: w.allows.program } });
+  }
+  assert.deepStrictEqual(w.allows.requests().map((r) => r.noStandIn), [false, true, true, true]);
+});
+
+test('joining quoted word parts still reaches the checker and preserves fallback refusals', async (t) => {
+  const w = world(t);
+  const active = withStandIn(w.dir);
+  for (const command of ["terra'form' destroy", 'hcloud server de"le"te test', "su'do' r'm' -r /", 'f"i"nd . -del"ete"']) {
+    assert.strictEqual(hovGuard.shaped(command), true, command);
+    const res = await runHook(HOOK, bash(command), { env: { ...active, HOV_GUARD_DECIDE: path.join(w.dir, 'missing') } });
+    assertPreToolUseDeny(res, command);
+  }
+});
+
+test('a missing checker cannot fall back to a disabled, missing or shadowed stand-in', async (t) => {
+  const w = world(t);
+  const active = withStandIn(w.dir);
+  for (const env of [ON, { ...active, HOV_GUARD_RM: 'off' }, { ...active, PATH: '/usr/bin' },
+    { ...active, HOV_GUARD_RM_DIR: w.dir, PATH: `${w.dir}:/usr/bin` }]) {
+    const res = await runHook(HOOK, bash('rm -rf /home/user'), { env: { ...env, HOV_GUARD_DECIDE: path.join(w.dir, 'missing') } });
+    assertPreToolUseDeny(res);
+    assert.match(reasonOf(res), /could not check/);
+  }
+});
+
 test('a checker that is missing, stops, or answers nonsense: run-time-checked removals pass with a note', async (t) => {
   const w = world(t);
   const broken = [
@@ -270,9 +307,10 @@ test('a checker that is missing, stops, or answers nonsense: run-time-checked re
     [w.garbage.program, /its checker gave an answer that could not be read/],
     [w.silent.program, /its checker gave an answer that could not be read/],
   ];
+  const active = withStandIn(w.dir);
   for (const [program, why] of broken) {
     for (const command of COVERED_AT_RUN_TIME) {
-      const res = await runHook(HOOK, bash(command), { env: { ...ON, HOV_GUARD_DECIDE: program } });
+      const res = await runHook(HOOK, bash(command), { env: { ...active, HOV_GUARD_DECIDE: program } });
       assert.strictEqual(res.code, 0, command);
       assert.strictEqual(res.stdout, '', `${command}: must pass through`);
       assert.match(res.stderr, /\[hov-guard\] the command was not checked before it ran/, command);
@@ -311,7 +349,7 @@ test('a checker that never answers is stopped, and the same rule applies', { tim
   fs.writeFileSync(hangs, '#!/bin/sh\nexec sleep 120\n', { mode: 0o755 });
   const started = Date.now();
   const [covered, uncovered] = await Promise.all([
-    runHook(HOOK, bash('rm -rf build'), { env: { ...ON, HOV_GUARD_DECIDE: hangs } }),
+    runHook(HOOK, bash('rm -rf build'), { env: { ...withStandIn(dir), HOV_GUARD_DECIDE: hangs } }),
     runHook(HOOK, bash('sudo rm -rf /var/lib/thing'), { env: { ...ON, HOV_GUARD_DECIDE: hangs } }),
   ]);
   assert.ok(Date.now() - started < 30000, 'the hook must not wait for a checker that never answers');

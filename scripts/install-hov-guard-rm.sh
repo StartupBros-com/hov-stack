@@ -67,24 +67,37 @@ case $DEST in
 esac
 
 DEST=${DEST%/}
-[ -n "$DECIDE" ] || DECIDE=$(dirname "$DEST")/decide
+# Reject bad explicit arguments before making changes. An obstruction at the
+# implicit checker location must not prevent a routine stand-in update.
+DEFAULT_DECIDE=0
+if [ -z "$DECIDE" ]; then
+  DEFAULT_DECIDE=1
+  DECIDE=$(dirname "$DEST")/decide
+fi
 # The command check is not a command for a tool shell: inside the PATH folder it would be one.
 case $DECIDE in
   [!/]*|*/) echo "install-hov-guard-rm: --decide must be an absolute path to a file (got '$DECIDE')" >&2; exit 2 ;;
 esac
-if [ "$(dirname "$DECIDE")" = "$DEST" ]; then
-  echo "install-hov-guard-rm: --decide must be outside $DEST, which is a PATH entry (got '$DECIDE')" >&2
-  exit 2
-fi
+# Compare existing folders by identity, not just spelling. Check again after
+# creating a missing parent: a symlink or '..' can then resolve to the PATH folder.
+check_separate() {
+  if [[ $1 == "$DEST" || $1 -ef $DEST ]]; then
+    echo "install-hov-guard-rm: --decide must be outside $DEST, which is a PATH entry (got '$DECIDE')" >&2
+    exit 2
+  fi
+}
+check_separate "$(dirname "$DECIDE")"
 
 # A directory named rm cannot be replaced by the file, and a PATH entry on this folder
 # would not give a command named rm.
-for taken in "$DEST/rm" "$DECIDE"; do
-  if [ -d "$taken" ]; then
-    echo "install-hov-guard-rm: $taken is a directory; move it away and re-run" >&2
+check_destination() {
+  if [ -d "$1" ]; then
+    echo "install-hov-guard-rm: $1 is a directory; move it away and re-run" >&2
     exit 1
   fi
-done
+}
+check_destination "$DEST/rm"
+if [ "$DEFAULT_DECIDE" -eq 0 ]; then check_destination "$DECIDE"; fi
 
 # The build runs from the source folder, so the go binary is settled first: a command
 # name is looked up on PATH, a relative path is made absolute, and only a file counts.
@@ -161,6 +174,7 @@ settle() {
   # and bash switches errexit off inside a function called that way.
   folder=$(dirname "$installed")
   mkdir -p "$folder" || return 1
+  if [ "$name" = decide ]; then check_separate "$folder"; fi
   STAGED=$(mktemp "$folder/.$(basename "$installed").XXXXXX") || return 1
   if ! { cp "$built" "$STAGED" && chmod 0755 "$STAGED" && mv -f "$STAGED" "$installed"; }; then
     rm -f "$STAGED"
@@ -176,6 +190,7 @@ settle() {
 # a command check that does not build must not hold its update back.
 rc=0
 settle rm "$WORK/rm" "$DEST/rm" || rc=1
+check_destination "$DECIDE"
 if build "$WORK/decide" .; then
   settle decide "$WORK/decide" "$DECIDE" || rc=1
 else

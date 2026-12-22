@@ -791,6 +791,9 @@ test('compiled native binary: byte-identical differential matrix across all 8 gu
   fs.mkdirSync(hgOverlay, { recursive: true });
   fs.writeFileSync(path.join(hgOverlay, 'env'), "export HOV_GUARD_RM=on\nexport HOV_GUARD_COMMANDS='on'  # the command layer\n");
   const hgOn = { HOV_GUARD_COMMANDS: 'on' };
+  const hgStandIn = path.join(fxBase, 'stand-in');
+  fs.mkdirSync(hgStandIn);
+  fs.writeFileSync(path.join(hgStandIn, 'rm'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   const viaAll = { sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'] };
 
   const bash = (command, over = {}) => JSON.stringify({
@@ -883,12 +886,14 @@ test('compiled native binary: byte-identical differential matrix across all 8 gu
     { name: 'hov-guard: switch read from the overlay env file', ...viaAll, stdin: bash('sudo find / -delete'), env: { HOV_STACK_OVERLAY: hgOverlay, HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: allow from the checker', ...viaAll, stdin: bash('rm -rf ./build'), env: { ...hgOn, HOV_GUARD_DECIDE: hgAllows } },
     { name: 'hov-guard: unshaped command never asks', ...viaAll, stdin: bash('ls -la'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
-    { name: 'hov-guard: missing checker, a removal checked again at run time passes with a note', ...viaAll, stdin: bash('rm -rf ./build'), env: { ...hgOn, HOV_GUARD_DECIDE: '/nonexistent/hov-guard/decide' } },
+    { name: 'hov-guard: missing checker and no active stand-in', ...viaAll, stdin: bash('rm -rf ./build'), env: { ...hgOn, HOV_GUARD_DECIDE: '/nonexistent/hov-guard/decide' } },
+    { name: 'hov-guard: missing checker, a removal checked again at run time passes with a note', ...viaAll, stdin: bash('rm -rf ./build'), env: { ...hgOn, HOV_GUARD_DECIDE: '/nonexistent/hov-guard/decide', HOV_GUARD_RM: 'on', HOV_GUARD_RM_DIR: hgStandIn, PATH: `${hgStandIn}:${process.env.PATH}` } },
     { name: 'hov-guard: missing checker, an uncovered spelling is refused', ...viaAll, stdin: bash('terraform destroy -auto-approve'), env: { ...hgOn, HOV_GUARD_DECIDE: '/nonexistent/hov-guard/decide' } },
     { name: 'hov-guard: unreadable answer, an uncovered spelling is refused', ...viaAll, stdin: bash('sudo rm -rf /var/lib/thing'), env: { ...hgOn, HOV_GUARD_DECIDE: hgGarbage } },
     { name: 'hov-guard: deny beats a later ask', ...viaAll, stdin: bash('rm -rf /home/user && discord-cli send --channel 123456 --text hi'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: `repo` and then `delete` reaches the checker', ...viaAll, stdin: bash('gh pr list --repo owner/repo && gh repo delete owner/repo --yes'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: `delete` and then `repo` never asks', ...viaAll, stdin: bash('gh pr merge 12 --delete-branch --repo owner/repo'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
+    { name: 'hov-guard: joined word parts reach the checker', ...viaAll, stdin: bash("terra'form' destroy"), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: a backslashed program reaches the checker', ...viaAll, stdin: bash('sudo r\\m -rf /var/lib/thing'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: missing checker, an uncovered spelling split by a backslash is refused', ...viaAll, stdin: bash('s\\udo rm -rf /var/lib/thing'), env: { ...hgOn, HOV_GUARD_DECIDE: '/nonexistent/hov-guard/decide' } },
   ];
