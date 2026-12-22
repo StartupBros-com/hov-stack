@@ -177,13 +177,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/papercut",
-        "sha": "8e1287185252bd2478ad3527d4fc1dc0d774e564"
+        "sha": "576c366e26f45def7ab6f30fd57b30cfbd882e31"
       },
       "description": "Friction your agents route around silently, captured automatically and mined into ranked, verified fixes. A PostToolUseFailure hook logs every hard tool failure; a stdlib-only CLI ranks by distinct sessions hit, folds duplicates into causal families, and refuses to call a fix verified on silence alone.",
       "metadata": {
-        "version": "0.1.25",
-        "releaseId": 486011972,
-        "releaseTag": "papercut--v0.1.25"
+        "version": "0.1.26",
+        "releaseId": 492751233,
+        "releaseTag": "papercut--v0.1.26"
       },
       "card": {
         "rows": [
@@ -294,13 +294,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "3dc42baaa58a99bd7952ba9a83f9d01ee8feac67"
+        "sha": "2ff4cb60c4c119a126b3543408df70b9709e8976"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.12.0",
-        "releaseId": 492703536,
-        "releaseTag": "hov-stack--v0.12.0"
+        "version": "0.13.0",
+        "releaseId": 492762551,
+        "releaseTag": "hov-stack--v0.13.0"
       },
       "card": {
         "rows": [
