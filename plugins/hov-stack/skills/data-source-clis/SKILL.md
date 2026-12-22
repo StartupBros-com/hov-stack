@@ -54,7 +54,7 @@ require a map.
 ## Search Console — `gsc`, never an MCP
 
 - `gsc --help` is the command surface; setup, credentials and install mechanics: `harness/data-source-clis.md`.
-- GSC data lags ~2 days; `gsc` backs off automatically (`--lag`, default 2). **Its row limit truncates silently** — filter server-side with `--contains` or `--page` rather than pulling a top-N and grepping, or low-traffic URLs vanish from the result and read as zero. Never diagnose a page's queries without `--page`. Incident: `harness/data-source-clis.md`.
+- GSC data lags ~2 days; `gsc` backs off automatically (`--lag`, default 2). **`--limit` (default 100) drops the low-traffic rows**, and `gsc` warns on stderr when it did — filter server-side with `--contains` or `--page` rather than pulling a top-N and grepping, or they read as zero. Never diagnose a page's queries without `--page`. Incident: `harness/data-source-clis.md`.
 - `gsc sitemap list --site <d>` / `gsc sitemap submit --site <d> --url <sitemap>`. **Check `list` before assuming a sitemap does anything** — willmitchell.com served a valid sitemap listing every page while having *zero* submitted, and Search Console reported its own `/citations` as "URL is unknown to Google". Only `submit` requests the writable scope; every read stays `webmasters.readonly`. **There is no API for "Request Indexing"** (the Indexing API takes only JobPosting/BroadcastEvent), so sitemap submission is the automatable ceiling.
 
 ## GA4 — `ga4`
