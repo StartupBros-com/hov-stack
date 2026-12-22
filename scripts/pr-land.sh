@@ -19,7 +19,8 @@
 # The verdict also says when the base branch is red: a workflow whose last finished push run
 # there failed. A test can pass on the pull request and fail only on main, and nothing else tells
 # the session that landed it: on 2026-12-22 main stayed red for 13 runs. This merge's own run has
-# not finished yet, so a break shows at the next landing.
+# not finished yet, so a break shows at the next landing. It reads the branch's newest 100 push
+# runs, a few hours on a busy repository, so a workflow that seldom runs can fail and drop out.
 # Progress and wt-done's own output (its `activation:` lines) go to stderr. Run it in the
 # background: the default waits are longer than a foreground shell call may last.
 #
@@ -195,7 +196,8 @@ comment_links() {
 }
 # Cancelled and skipped runs say nothing about the branch, so the last pass or failure stands.
 base_red() {
-  gh api "repos/$REPO/actions/runs?branch=$BASE&event=push&status=completed&per_page=100" |
+  local ref; ref=$(jq -rn --arg b "$BASE" '$b | @uri') || return 1
+  gh api "repos/$REPO/actions/runs?branch=$ref&event=push&status=completed&per_page=100" |
     jq -r --arg url "https://github.com/$REPO/actions/runs" '
       [.workflow_runs[] | select(.conclusion | IN("success", "failure", "timed_out", "startup_failure"))]
       | group_by(.workflow_id) | map(max_by(.created_at)) | map(select(.conclusion != "success"))

@@ -273,7 +273,7 @@ for source in cutoff issue review inline; do
   check "missing $source: wt-done still ran once" test "$(cat "$WT_LOG")" = 'DRY_RUN=0'
 done
 
-# --- The base branch's own runs. id, workflow, conclusion, minute.
+# Each argument is one push run on the base branch: id, workflow, conclusion, minute.
 base_runs() {
   printf '%s\n' "$@" | jq -R -s '{workflow_runs: [split("\n")[] | select(length > 0) | split(" ")
     | {id: (.[0] | tonumber), workflow_id: .[1], name: .[1], conclusion: .[2], created_at: "2026-12-22T04:\(.[3]):00Z"}]}' \
@@ -285,6 +285,9 @@ check 'main is red: names the workflow and its run' has "$OUT" "; main is red: C
 reset_case; base_runs '2 CI failure 20' '3 CI cancelled 30'; run 7 --repo "$R"
 landed 'main is red under a cancelled run'
 check 'a cancelled run does not hide the failure' has "$OUT" 'main is red: CI'
+reset_case; base_runs '2 CI timed_out 20' '3 Deploy startup_failure 20'; run 7 --repo "$R"
+landed 'two workflows are red'
+check 'two red workflows: both named' has "$OUT" "main is red: CI https://github.com/$R/actions/runs/2, Deploy https://github.com/$R/actions/runs/3; comments"
 reset_case; base_runs '4 CI success 30' '2 CI failure 20'; run 7 --repo "$R"
 landed 'main is green again'
 check 'main is green again: not mentioned' test "$OUT" = "${OUT//main/}"
