@@ -332,9 +332,10 @@ test('resolveRoute enforces bare auth, gateway baseUrl match, closed Sol provena
     const autoCodex = advise.resolveRoute({ lane: 'auto', callerFamily: 'codex' }, codexShellEnv);
     assert.equal(autoCodex.ok, true);
     assert.equal(autoCodex.lane, 'fable');
-    assert.equal(autoCodex.model, 'claude-fable-5-2');
+    assert.equal(autoCodex.model, 'fable');
     assert.equal(autoCodex.effort, 'xhigh');
     assert.deepEqual(autoCodex.candidates.map((c) => c.lane), ['fable', 'mythos', 'opus', 'neon']);
+    assert.equal(autoCodex.candidates.find((c) => c.lane === 'opus').model, 'opus', 'opus lane uses version-free pooled alias, never single-account cvp-opus');
     assert.equal(autoCodex.authEnv.ANTHROPIC_AUTH_TOKEN, 'local-gw-tok');
 
     // CLAUDE_BIN alone with no settings/env auth MUST NOT spoof bare auth!
@@ -1263,7 +1264,7 @@ test('agy neon transport, adapter sideRequests refusal, grok low effort, and aut
     assert.equal(budgetRes.exitCode, 6);
     assert.ok(elapsedMs < 3000, `aggregate auto budget should finish near 700ms, took ${elapsedMs}ms`);
 
-    // 8. Explicit --lane grok passes --effort low
+    // 8. Explicit --lane grok passes --effort low, --output-format stream-json, --thinking-display summarized, and active slow stream outlives stall watchdog
     const grokCapture = path.join(dir, 'grok-capture.json');
     const okGrok = makeClaudeStub(dir, {
       name: 'stub-grok',
@@ -1278,6 +1279,100 @@ test('agy neon transport, adapter sideRequests refusal, grok low effort, and aut
     assert.equal(grokRes.exitCode, 0, grokRes.stderr || grokRes.stdout);
     const grokArgv = JSON.parse(fs.readFileSync(grokCapture, 'utf8')).argv;
     assert.equal(grokArgv[grokArgv.indexOf('--effort') + 1], 'low');
+    assert.equal(grokArgv[grokArgv.indexOf('--output-format') + 1], 'stream-json');
+    assert.equal(grokArgv[grokArgv.indexOf('--thinking-display') + 1], 'summarized');
+
+    // Active streaming on rung 1 (fable, codex caller) outlives the 60% stall watchdog under --lane auto, preserves chunk-split UTF-8, and forces CLAUDE_CODE_MAX_RETRIES=1
+    const retriesCapture = path.join(dir, 'retries-capture.txt');
+    const activeStreamClaude = writeExecutable(path.join(dir, 'stub-claude-active-stream'), `#!${process.execPath}
+'use strict';
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(retriesCapture)}, String(process.env.CLAUDE_CODE_MAX_RETRIES || ''));
+let n = 0;
+const iv = setInterval(() => {
+  n += 1;
+  process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 't' + n } } }) + '\\n');
+  if (n >= 10) {
+    clearInterval(iv);
+    const resBuf = Buffer.from(JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: 'Slow healthy fable critique — verdict PROCEED.',
+      usage: { input_tokens: 100, output_tokens: 30 },
+      modelUsage: { 'claude-fable-5-2': { inputTokens: 100, outputTokens: 30 } },
+    }) + '\\n', 'utf8');
+    const cut = resBuf.indexOf(Buffer.from('—', 'utf8')) + 1;
+    process.stdout.write(resBuf.subarray(0, cut));
+    setTimeout(() => {
+      process.stdout.write(resBuf.subarray(cut));
+      process.exit(0);
+    }, 15);
+  }
+}, 170);
+`);
+    const activeAutoRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'auto', '--caller-family', 'codex', '--json', '--question', 'Slow healthy test'], {
+        ...baseEnv,
+        CLAUDE_BIN: activeStreamClaude,
+        AGY_BIN: okAgy,
+        CLAUDE_CODE_MAX_RETRIES: '20',
+        HOV_ADVISE_TIMEOUT_MS: '2600', // stall threshold = 1560ms; active stream runs ~1700ms (> 1560ms) with resets and ~900ms hard-cap headroom
+      }),
+      { ...baseEnv, CLAUDE_BIN: activeStreamClaude, AGY_BIN: okAgy, CLAUDE_CODE_MAX_RETRIES: '20', HOV_ADVISE_TIMEOUT_MS: '2600' }
+    );
+    assert.equal(activeAutoRes.exitCode, 0, activeAutoRes.stderr || activeAutoRes.stdout);
+    const activeAutoJson = JSON.parse(activeAutoRes.stdout);
+    assert.equal(activeAutoJson.lane, 'fable');
+    assert.equal(activeAutoJson.served_model, 'claude-fable-5-2');
+    assert.match(activeAutoJson.advice, /Slow healthy fable critique — verdict PROCEED\./);
+    assert.ok(!activeAutoJson.advice.includes('\uFFFD'), 'multi-byte UTF-8 survives chunk split');
+    assert.equal(fs.readFileSync(retriesCapture, 'utf8'), '1', 'callClaude forces CLAUDE_CODE_MAX_RETRIES=1');
+
+    // Ping-only stalled fable fails over cleanly to rung 2 under --lane auto (separate stub since readerEnv strips arbitrary env flags)
+    const stallFirstClaude = writeExecutable(path.join(dir, 'stub-claude-stall-first'), `#!${process.execPath}
+'use strict';
+const args = process.argv.slice(2);
+const model = args[args.indexOf('--model') + 1] || '';
+if (model === 'fable') {
+  setInterval(() => {
+    process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'ping' } }) + '\\n');
+  }, 80);
+  return;
+}
+process.stdout.write(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'Recovered on ' + model + ' — verdict PROCEED.',
+  usage: { input_tokens: 100, output_tokens: 20 },
+  modelUsage: { 'claude-opus-5-6': { inputTokens: 100, outputTokens: 20 } },
+}) + '\\n');
+process.exit(0);
+`);
+    const stallAutoRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'auto', '--caller-family', 'codex', '--json', '--question', 'Stall failover test'], {
+        ...baseEnv,
+        CLAUDE_BIN: stallFirstClaude,
+        AGY_BIN: okAgy,
+        HOV_ADVISE_TIMEOUT_MS: '1400', // stall threshold = 840ms -> fable stalls, mythos recovers cleanly
+      }),
+      { ...baseEnv, CLAUDE_BIN: stallFirstClaude, AGY_BIN: okAgy, HOV_ADVISE_TIMEOUT_MS: '1400' }
+    );
+    assert.equal(stallAutoRes.exitCode, 0, stallAutoRes.stderr || stallAutoRes.stdout);
+    const stallAutoJson = JSON.parse(stallAutoRes.stdout);
+    assert.equal(stallAutoJson.attempts.length, 2);
+    assert.match(stallAutoJson.attempts[0].reason, /stalled with no progress/);
+    assert.equal(stallAutoJson.attempts[1].ok, true);
+
+    // 9. isAgyProgressEvent: counts text_delta / thinking_delta / thought_delta / DONE, ignores empty RUNNING heartbeats and user_input
+    assert.equal(advise.isAgyProgressEvent({ event: 'step_update', step_update: { thinking_delta: 'reasoning...' } }), true);
+    assert.equal(advise.isAgyProgressEvent({ event: 'step_update', step_update: { thought_delta: 'checking...' } }), true);
+    assert.equal(advise.isAgyProgressEvent({ event: 'step_update', step_update: { text_delta: 'hello' } }), true);
+    assert.equal(advise.isAgyProgressEvent({ event: 'step_update', step_update: { step_type: 'planner_response', state: 'RUNNING', text_delta: '' } }), false);
+    assert.equal(advise.isAgyProgressEvent({ event: 'step_update', step_update: { step_type: 'user_input', state: 'DONE' } }), false);
+    assert.equal(advise.isAgyProgressEvent({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE' } }), true);
+    assert.equal(advise.isAgyProgressEvent({ event: 'result', result: { status: 'SUCCESS' } }), true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -61,11 +61,8 @@ const readline = require('node:readline');
 const { spawn } = require('node:child_process');
 const { CHILD_MARKER, NOTE_HEAD, PENDING_FILE, SESSION_ID, homeOf, stateDir } = require('./outside-read-paths');
 
-const READ_TIMEOUT_MS = 300_000;
-const DEFAULT_RUNG_TIMEOUT_MS = 90_000;
-const DEFAULT_COOLDOWN_MS = 600_000;
-const MAX_COOLDOWN_MS = 3_600_000;
-const COOLDOWN_FILE = 'cooldown.json';
+const READ_TIMEOUT_MS = 420_000;
+const DEFAULT_STALL_TIMEOUT_MS = 180_000;
 const LOCK_GRACE_MS = 60_000;
 const RECORD_BUDGET = 60_000;
 const MESSAGE_CAP = 6_000;
@@ -173,21 +170,13 @@ function parsePositiveInt(value, min, max) {
   return Math.min(n, max);
 }
 
-function parseCooldownMs(value) {
-  if (value === 0) return 0;
-  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_COOLDOWN_MS;
-  const ms = Math.floor(value * 1000);
-  if (ms < 0) return DEFAULT_COOLDOWN_MS;
-  return Math.min(ms, MAX_COOLDOWN_MS);
-}
-
-// Keep pushed rung objects strictly monomorphic (string/string/number, never null)
+// Keep pushed rung objects strictly monomorphic (string/string, never null)
 // so ScriptC v0.5.2 compiled binaries never hit mixed-type array push crashes.
 function parseRung(item, defaultEffort = '') {
   const fallbackEffort = typeof defaultEffort === 'string' ? defaultEffort : '';
   if (typeof item === 'string') {
     const model = parseModel(item);
-    return model ? { model, effort: fallbackEffort, timeoutMs: 0 } : null;
+    return model ? { model, effort: fallbackEffort } : null;
   }
   if (!item || typeof item !== 'object') return null;
   const model = parseModel(item.model);
@@ -195,7 +184,6 @@ function parseRung(item, defaultEffort = '') {
   return {
     model,
     effort: parseEffort(item.effort) || fallbackEffort,
-    timeoutMs: parsePositiveInt(item.timeout_ms, 1_000, READ_TIMEOUT_MS),
   };
 }
 
@@ -257,7 +245,7 @@ function selectChain(config, callerModel) {
   if (Array.isArray(cfg.models) && cfg.models.length) {
     return cfg.models;
   }
-  return [{ model: cfg.model || '', effort: cfg.effort || '', timeoutMs: 0 }];
+  return [{ model: cfg.model || '', effort: cfg.effort || '' }];
 }
 
 // Minimal config loader for PreCompact plan(): avoids compiling drop regexes or
@@ -284,7 +272,7 @@ function loadConfig(env) {
   }
   if (!raw || typeof raw !== 'object' || raw.enabled !== true) return null;
   const effort = parseEffort(raw.effort);
-  const rungTimeoutMs = parsePositiveInt(raw.rung_timeout_ms, 1_000, READ_TIMEOUT_MS);
+  const stallTimeoutMs = parsePositiveInt(raw.stall_timeout_ms, 100, READ_TIMEOUT_MS);
   return {
     skip: strings(raw.skip_path_contains),
     dropAgentLines: patterns(raw.drop_agent_lines_matching),
@@ -295,8 +283,7 @@ function loadConfig(env) {
     effort: effort || null,
     models: parseRungList(raw.models, effort),
     chains: parseChains(raw.chains, effort),
-    rungTimeoutMs: rungTimeoutMs > 0 ? rungTimeoutMs : null,
-    cooldownMs: parseCooldownMs(raw.cooldown_seconds),
+    stallTimeoutMs: stallTimeoutMs > 0 ? stallTimeoutMs : null,
   };
 }
 
@@ -732,103 +719,183 @@ function buildAnchorsSection(transcript, cwd, env = process.env, opts = {}) {
   }
 }
 
-function readCooldowns(file, now = Date.now()) {
-  const out = Object.create(null);
-  try {
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-    for (const [k, v] of Object.entries(raw)) {
-      if (v && typeof v === 'object' && Number.isFinite(v.until) && v.until > now) {
-        out[k] = v;
-      }
+/**
+ * True when a `claude -p --output-format stream-json --verbose --include-partial-messages`
+ * event carries real model progress (non-empty thinking/text deltas, content blocks, or final
+ * assistant/result frames). Keepalive pings, startup `init` frames, and empty thinking deltas
+ * return false so hung streams are detected cleanly without killing healthy slow thinking.
+ */
+function isClaudeProgressEvent(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  if (obj.type === 'result' || obj.type === 'assistant') return true;
+  if (obj.type === 'stream_event' && obj.event && typeof obj.event === 'object') {
+    const ev = obj.event;
+    if (ev.type === 'ping') return false;
+    if (ev.type === 'content_block_start' || ev.type === 'message_delta') return true;
+    if (ev.type === 'content_block_delta' && ev.delta && typeof ev.delta === 'object') {
+      if (typeof ev.delta.thinking === 'string' && ev.delta.thinking.length > 0) return true;
+      if (typeof ev.delta.text === 'string' && ev.delta.text.length > 0) return true;
     }
-    return out;
-  } catch {
-    return out;
-  }
-}
-
-function recordCooldown(file, modelKey, cooldownMs, reason, now = Date.now()) {
-  if (!modelKey || !Number.isFinite(cooldownMs) || cooldownMs <= 0) return;
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const next = readCooldowns(file, now);
-    next[modelKey] = {
-      until: now + cooldownMs,
-      reason: String(reason || '').slice(0, 160),
-      at: new Date(now).toISOString(),
-    };
-    writeNote(file, JSON.stringify(next));
-  } catch {
-    // Cooldown persistence is best-effort; never fail a read over it.
-  }
-}
-
-function clearCooldown(file, modelKey, now = Date.now()) {
-  if (!modelKey) return;
-  try {
-    const cur = readCooldowns(file, now);
-    if (!Object.prototype.hasOwnProperty.call(cur, modelKey)) return;
-    delete cur[modelKey];
-    writeNote(file, JSON.stringify(cur));
-  } catch {
-    // Best-effort cleanup.
-  }
-}
-
-function shouldCooldownFailure(res, refusal, reason) {
-  const text = `${refusal || ''} ${reason || ''} ${(res && res.stderr) || ''}`;
-  // Prompt-specific safety/policy refusals and payload/context-size errors (413) should
-  // fail over for this read without cooling down the model globally for other sessions.
-  if (/safeguards?\s+flagged|legal\/aup|content\s+(?:filtering\s+)?policy|usage\s+policy|content\s+filter|safety\s+filter|moderation|violates?\s+(?:our|the)\s+polic/i.test(text)) {
-    return false;
-  }
-  if (/prompt\s+is\s+too\s+long|context_length_exceeded|maximum\s+context\s+length|too\s+many\s+tokens|request\s+(?:entity|payload)\s+too\s+large|\b(?:http\s*|status\s*|error\s*)?413\b/i.test(text)) {
-    return false;
-  }
-  if (res && res.timedOut) return true;
-  if (res && res.code !== 0) return true;
-  if (/(?:http|status|code|error)\s*[:=]?\s*(?:402|409|429|500|502|503|504|529)\b|\b(?:402|409|429|500|502|503|504|529)\s+(?:payment|conflict|too\s+many|internal|bad\s+gateway|service\s+unavailable|gateway\s+timeout|overloaded|account|force-routed)/i.test(text)) {
-    return true;
-  }
-  if (/capacity|exhausted|overloaded|rate.?limit|temporarily unavailable|econnrefused|etimedout|socket hang up|upstream/i.test(text)) {
-    return true;
   }
   return false;
 }
 
+/**
+ * Parse stdout from `claude -p` in either NDJSON `--output-format stream-json`
+ * (returning the final `type: "result"` envelope) or single-object `--output-format json`.
+ */
+function parseClaudeOutput(stdout) {
+  let resultEnvelope = null;
+  let lastNonStreamObject = null;
+  for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object') {
+        if (parsed.type === 'result') {
+          resultEnvelope = parsed;
+        } else if (parsed.type !== 'system' && parsed.type !== 'stream_event' && parsed.type !== 'assistant') {
+          lastNonStreamObject = parsed;
+        }
+      }
+    } catch {
+      // Ignore non-JSON diagnostic lines (e.g. [claude-code:unrecognized_model]).
+    }
+  }
+  if (resultEnvelope) return resultEnvelope;
+  try {
+    const single = JSON.parse(String(stdout || ''));
+    if (single && typeof single === 'object' && single.type !== 'system' && single.type !== 'stream_event' && single.type !== 'assistant') {
+      return single;
+    }
+  } catch {
+    // Fall back to last non-stream JSON line if any.
+  }
+  return lastNonStreamObject;
+}
+
+function toChunkBuffer(chunk) {
+  return typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
+}
+
 function callReader(prompt, env, cwd, model = null, opts = {}) {
   return new Promise((resolve) => {
-    const args = ['-p', '--bare', '--no-session-persistence', '--tools', '', '--output-format', 'json'];
+    const args = [
+      '-p', '--bare', '--no-session-persistence', '--tools', '',
+      '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--thinking-display', 'summarized',
+    ];
     if (model) args.push('--model', model);
     const effort = opts && parseEffort(opts.effort);
     if (effort) args.push('--effort', effort);
-    const limitMs = opts && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : timeoutMs(env);
+    const childEnv = { ...env, CLAUDE_CODE_MAX_RETRIES: '1' };
+    const hardLimitMs = opts && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : timeoutMs(env);
+    const stallLimitMs = opts && Number.isFinite(opts.stallTimeoutMs) && opts.stallTimeoutMs > 0 && opts.stallTimeoutMs < hardLimitMs
+      ? opts.stallTimeoutMs
+      : 0;
     const child = spawn(
       env.CLAUDE_BIN || 'claude',
       args,
-      { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] }
+      { cwd, env: childEnv, detached: true, stdio: ['pipe', 'pipe', 'pipe'] }
     );
-    let stdout = '';
-    let stderr = '';
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let pendingLine = Buffer.alloc(0);
+    let resultEnvelope = null;
     let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
+    let stalled = false;
+    let closed = false;
+    let stallTimer = null;
+    const killChild = () => {
       try {
         process.kill(-child.pid, 'SIGKILL');
       } catch {
-        child.kill('SIGKILL');
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
       }
-    }, limitMs);
-    child.stdout.on('data', (d) => { stdout += d; });
-    child.stderr.on('data', (d) => { stderr += d; });
+    };
+    const clearTimers = () => {
+      closed = true;
+      clearTimeout(hardTimer);
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+    const armStallTimer = () => {
+      if (!stallLimitMs || timedOut || closed) return;
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        if (timedOut || closed) return;
+        timedOut = true;
+        stalled = true;
+        clearTimers();
+        killChild();
+      }, stallLimitMs);
+    };
+    const hardTimer = setTimeout(() => {
+      if (timedOut || closed) return;
+      timedOut = true;
+      stalled = false;
+      clearTimers();
+      killChild();
+    }, hardLimitMs);
+    armStallTimer();
+    const processLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith('{')) return;
+      try {
+        const obj = JSON.parse(line);
+        if (obj && typeof obj === 'object') {
+          if (obj.type === 'result') resultEnvelope = obj;
+          if (isClaudeProgressEvent(obj)) armStallTimer();
+        }
+      } catch {
+        // Ignore non-JSON lines.
+      }
+    };
+    // Split on raw byte 0x0a ('\n', never inside multi-byte UTF-8) so chunk boundaries never corrupt UTF-8.
+    child.stdout.on('data', (chunk) => {
+      const buf = toChunkBuffer(chunk);
+      stdoutChunks.push(buf);
+      pendingLine = pendingLine.length ? Buffer.concat([pendingLine, buf]) : buf;
+      let start = 0;
+      let nl = pendingLine.indexOf(0x0a, start);
+      while (nl >= 0) {
+        processLine(pendingLine.subarray(start, nl).toString('utf8'));
+        start = nl + 1;
+        nl = pendingLine.indexOf(0x0a, start);
+      }
+      pendingLine = start > 0 ? pendingLine.subarray(start) : pendingLine;
+    });
+    child.stderr.on('data', (chunk) => { stderrChunks.push(toChunkBuffer(chunk)); });
     child.on('error', (e) => {
-      clearTimeout(timer);
-      resolve({ code: -1, stdout, stderr: String(e && e.message), timedOut, timeoutMs: limitMs });
+      clearTimers();
+      const stdout = stdoutChunks.length ? Buffer.concat(stdoutChunks).toString('utf8') : '';
+      resolve({
+        code: -1,
+        stdout,
+        stderr: String(e && e.message),
+        envelope: null,
+        timedOut: false,
+        stalled: false,
+        timeoutMs: hardLimitMs,
+      });
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ code, stdout, stderr, timedOut, timeoutMs: limitMs });
+      clearTimers();
+      if (pendingLine.length) processLine(pendingLine.toString('utf8'));
+      const stdout = stdoutChunks.length ? Buffer.concat(stdoutChunks).toString('utf8') : '';
+      const stderr = stderrChunks.length ? Buffer.concat(stderrChunks).toString('utf8') : '';
+      resolve({
+        code,
+        stdout,
+        stderr,
+        envelope: resultEnvelope || parseClaudeOutput(stdout),
+        timedOut,
+        stalled,
+        timeoutMs: stalled ? stallLimitMs : hardLimitMs,
+      });
     });
     child.stdin.on('error', () => {});
     child.stdin.end(prompt);
@@ -954,8 +1021,7 @@ async function run(job, env = process.env) {
       effort: null,
       models: [],
       chains: null,
-      rungTimeoutMs: null,
-      cooldownMs: DEFAULT_COOLDOWN_MS,
+      stallTimeoutMs: null,
     };
     const built = await buildInput(job.transcript, config);
     entry.operator_messages = built.operatorMessages;
@@ -981,59 +1047,49 @@ async function run(job, env = process.env) {
     const totalBudgetMs = timeoutMs(env);
     const chain = selectChain(config, built.callerModel);
     const multiRung = chain.length > 1;
-    const cooldownPath = path.join(stateDir(env), COOLDOWN_FILE);
-    const cooldowns = multiRung && config.cooldownMs > 0
-      ? readCooldowns(cooldownPath, Date.now())
-      : Object.create(null);
-    const isCooled = (rung) => Boolean(rung.model && Object.prototype.hasOwnProperty.call(cooldowns, rung.model));
-    const readyRungs = multiRung ? chain.filter((rung) => !isCooled(rung)) : chain;
-    const cooledRungs = multiRung ? chain.filter((rung) => isCooled(rung)) : [];
-    // Try ready rungs first; demote cooled rungs to the tail as last-resort recovery if every ready rung fails.
-    const orderedRungs = readyRungs.length > 0 ? [...readyRungs, ...cooledRungs] : chain;
+    const baseStallMs = config.stallTimeoutMs || DEFAULT_STALL_TIMEOUT_MS;
+    const rungStallMs = multiRung
+      ? Math.min(baseStallMs, Math.max(100, Math.floor(totalBudgetMs * 0.6)))
+      : (config.stallTimeoutMs ? Math.min(config.stallTimeoutMs, totalBudgetMs) : 0);
 
     const attempts = [];
-    const attemptedModels = new Set();
     let winner = null;
     let lastFailReason = null;
     let lastEnvelope = null;
     let lastRung = null;
 
     const minRemainingForNext = Math.min(15_000, Math.max(10, Math.floor(totalBudgetMs / 4)));
-    for (const rung of orderedRungs) {
+    for (const rung of chain) {
       const elapsed = Date.now() - t0;
       const remaining = totalBudgetMs - elapsed;
       if (attempts.length > 0 && remaining < minRemainingForNext) {
         break;
       }
-      const explicitCap = (rung.timeoutMs > 0 ? rung.timeoutMs : 0) || (config.rungTimeoutMs > 0 ? config.rungTimeoutMs : 0);
-      const rungCap = multiRung ? (explicitCap || DEFAULT_RUNG_TIMEOUT_MS) : (explicitCap || totalBudgetMs);
-      const rungTimeout = Math.max(1, Math.min(remaining, rungCap));
-      const starved = rungTimeout < rungCap;
-      if (rung.model) attemptedModels.add(rung.model);
+      const hardTimeout = Math.max(1, remaining);
       const attemptT0 = Date.now();
       const res = await callReader(fullPrompt, env, path.dirname(job.note), rung.model || null, {
         effort: rung.effort,
-        timeoutMs: rungTimeout,
+        timeoutMs: hardTimeout,
+        stallTimeoutMs: rungStallMs,
       });
       const attemptSeconds = Math.round((Date.now() - attemptT0) / 1000);
-      let envelope = null;
-      try {
-        envelope = JSON.parse(res.stdout);
-      } catch {
-        // Not JSON: handled as a failure below.
-      }
+      const envelope = res.envelope;
       const read = envelope && typeof envelope.result === 'string' ? envelope.result.trim() : '';
       const servedModel = envelope && typeof envelope === 'object'
         ? (Object.keys(envelope.modelUsage || {}).join(', ') || null)
         : null;
+      const errorList = envelope && Array.isArray(envelope.errors) && envelope.errors.length
+        ? envelope.errors.map(String).join('; ')
+        : '';
       // A refused request comes back as an error envelope; stderr then holds only unrelated warnings.
-      const refusal = envelope && envelope.is_error && read ? read.slice(0, 200) : '';
+      const refusal = envelope && envelope.is_error ? (read || errorList).slice(0, 200) : '';
       const badSubtype = envelope && typeof envelope.subtype === 'string' && envelope.subtype !== 'success'
         ? envelope.subtype
         : '';
       const { message, verdict } = splitState(read);
       let attemptReason = null;
-      if (res.timedOut) attemptReason = `the reader ran past ${Math.round(rungTimeout / 1000)} seconds`;
+      if (res.stalled) attemptReason = `the reader stalled with no progress for ${Math.round(res.timeoutMs / 1000)} seconds`;
+      else if (res.timedOut) attemptReason = `the reader ran past ${Math.round(res.timeoutMs / 1000)} seconds`;
       else if (res.code !== 0) attemptReason = `the reader exited ${res.code}: ${refusal || res.stderr.trim().slice(-200)}`;
       else if (refusal) attemptReason = `the reader returned an error: ${refusal}`;
       else if (badSubtype) attemptReason = `the reader returned non-success subtype (${badSubtype})`;
@@ -1051,24 +1107,15 @@ async function run(job, env = process.env) {
       });
 
       if (!attemptReason) {
-        if (multiRung && rung.model) clearCooldown(cooldownPath, rung.model, Date.now());
         winner = { rung, envelope, servedModel, message, verdict };
         break;
       }
 
       lastFailReason = attemptReason;
-      // Never globally cool down a rung that only timed out because earlier rungs starved its budget.
-      if (multiRung && rung.model && config.cooldownMs > 0 && !(res.timedOut && starved) && shouldCooldownFailure(res, refusal, attemptReason)) {
-        recordCooldown(cooldownPath, rung.model, config.cooldownMs, attemptReason, Date.now());
-      }
     }
 
-    const skippedCooled = multiRung
-      ? cooledRungs.map((r) => r.model).filter((m) => m && !attemptedModels.has(m))
-      : [];
     if (multiRung) {
       entry.attempts = attempts;
-      if (skippedCooled.length) entry.cooled_skipped = skippedCooled;
     }
 
     const finalRung = winner ? winner.rung : lastRung;
@@ -1187,9 +1234,9 @@ if (require.main === module) {
 }
 
 module.exports = {
-  ASK, CHILD_MARKER, COOLDOWN_FILE, NOTE_FOOT, NOTE_HEAD, PENDING_FILE, SESSION_ID,
-  begin, buildAnchorsSection, buildInput, callReader, classifyFamily, clearCooldown,
-  earlierNotes, loadConfig, noteBody, parseEffort, plan, readCooldowns, readNote,
-  readerEnv, recordCooldown, run, selectChain, shouldCooldownFailure, start,
+  ASK, CHILD_MARKER, NOTE_FOOT, NOTE_HEAD, PENDING_FILE, SESSION_ID,
+  begin, buildAnchorsSection, buildInput, callReader, classifyFamily,
+  earlierNotes, isClaudeProgressEvent, loadConfig, noteBody, parseClaudeOutput,
+  parseEffort, plan, readNote, readerEnv, run, selectChain, start,
   stateDir, states, summaryLine, writeNote,
 };
