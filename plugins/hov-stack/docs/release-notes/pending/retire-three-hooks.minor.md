@@ -1,10 +1,8 @@
-<!-- queued plugin release -->
-
 ## Highlights
 
 - Full harness installs: Bash commands are no longer rewritten into script files, and grep patterns are no longer refused for cost.
 - Full harness installs: Claude Code chats no longer run your repo's verify command each time a turn ends.
-- All three hooks still ship. You can register any of them again in your private overlay.
+- All three hooks still ship in this release, and you can turn any of them back on in your private overlay. A later release deletes them.
 
 ## Upgrade
 
