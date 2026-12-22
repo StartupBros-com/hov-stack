@@ -299,7 +299,7 @@ land_tokens() { # workflow-json job
 jq -e '
   .jobs.versions as $v | $v.environment == "release" and $v.permissions.contents == "read"
   and $v.permissions.checks == "read"
-  and $v.needs == "reconcile" and ($v.if | startswith("${{ !cancelled() && "))
+  and $v.needs == "reconcile" and ($v.if | startswith("${{ !cancelled() && ") and (contains("needs.") | not))
   and any(.jobs.reconcile.steps[]; (.run // "") | contains("release/scripts/repin-publish.sh"))
   and $v.steps[0].with.ref == "main" and $v.steps[0].with["fetch-depth"] == 0
   and $v.steps[0].with["persist-credentials"] == false
