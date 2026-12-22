@@ -8,6 +8,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
@@ -174,6 +175,91 @@ class TestPrivateTokens(unittest.TestCase):
                         VENDOR.main()
                         self.assertEqual("private-token list missing" in err.getvalue(), named,
                                          err.getvalue())
+
+
+class TestUncommittedWorkIsKept(unittest.TestCase):
+    """A run with no arguments once replaced six uncommitted files in the default skeleton."""
+
+    REL = "lib/hook-output.js"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.skeleton = Path(tmp.name)
+        self.dst = self.skeleton / self.REL
+        self.dst.parent.mkdir()
+        self.dst.write_text("committed\n")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.skeleton), "-c", "user.name=t",
+                        "-c", "user.email=t@example.invalid", *args],
+                       check=True, capture_output=True)
+
+    def commit(self):
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--no-verify", "-m", "start")
+
+    def vendor(self):
+        err, out = io.StringIO(), io.StringIO()
+        with (patch.object(VENDOR, "SKELETON", self.skeleton),
+              patch.object(sys, "argv", ["vendor"]),
+              contextlib.redirect_stderr(err), contextlib.redirect_stdout(out)):
+            return VENDOR.main(), err.getvalue()
+
+    def assert_kept(self, text):
+        code, err = self.vendor()
+        self.assertEqual(code, 1)
+        self.assertIn(self.REL, err)
+        self.assertEqual(self.dst.read_text(), text)
+        self.assertFalse((self.skeleton / "papercut/cli.py").exists(), "a refused run wrote a file")
+
+    def test_an_uncommitted_edit_stops_the_run_before_any_write(self):
+        self.commit()
+        self.dst.write_text("someone's work\n")
+        self.assert_kept("someone's work\n")
+
+    def test_a_staged_edit_stops_it_too(self):
+        self.commit()
+        self.dst.write_text("staged work\n")
+        self.git("add", "-A")
+        self.assert_kept("staged work\n")
+
+    def test_a_file_git_status_is_silent_about_stops_it_too(self):
+        for hide in ("untracked", "assume-unchanged", "skip-worktree"):
+            with self.subTest(hide):
+                self.setUp()
+                if hide == "untracked":
+                    self.dst.unlink()
+                    (self.skeleton / "README").write_text("r\n")
+                    self.commit()
+                    self.git("config", "status.showUntrackedFiles", "no")
+                else:
+                    self.commit()
+                    self.git("update-index", f"--{hide}", self.REL)
+                self.dst.write_text("hidden work\n")
+                self.assert_kept("hidden work\n")
+
+    def test_the_target_of_a_committed_symlink_is_kept(self):
+        target = self.skeleton / "elsewhere.js"
+        target.write_text("work behind a link\n")
+        self.dst.unlink()
+        self.dst.symlink_to("../elsewhere.js")
+        self.commit()
+        self.assert_kept("work behind a link\n")
+
+    def test_a_file_outside_any_repository_is_kept(self):
+        with patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(self.skeleton.parent)}):
+            self.assert_kept("committed\n")
+
+    def test_committed_files_are_replaced_and_a_second_run_passes(self):
+        self.commit()
+        self.vendor()
+        written = self.dst.read_text()
+        self.assertNotEqual(written, "committed\n")
+        _code, err = self.vendor()  # its own output, still uncommitted
+        self.assertNotIn("nothing written", err)
+        self.assertEqual(self.dst.read_text(), written)
 
 
 class TestSubstitutionSafety(unittest.TestCase):
