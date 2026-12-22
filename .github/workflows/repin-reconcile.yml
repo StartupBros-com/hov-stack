@@ -83,8 +83,13 @@ concurrency:
 jobs:
   # Share the existing main/scheduled wakeups, not a working tree or release
   # token. Only queued editorial files opt in. Plugin code runs in CI, not here.
+  # It runs after `reconcile` because a plugin's next version waits until its pinned
+  # release is public, and `reconcile` publishes it. Side by side, the run that landed a
+  # card always looked too early, and queued notes then sat until the next push or timer
+  # tick. A failed `reconcile` does not hold it back: the script checks the release itself.
   versions:
-    if: github.ref == 'refs/heads/main' && github.repository == 'StartupBros-com/hov-stack' && !inputs.only_plugin && !inputs.migrate_plugin
+    needs: reconcile
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.repository == 'StartupBros-com/hov-stack' && !inputs.only_plugin && !inputs.migrate_plugin }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release
@@ -122,6 +127,7 @@ jobs:
 
   reconcile:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment: release
     permissions:
       contents: write
