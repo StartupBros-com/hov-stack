@@ -834,7 +834,7 @@ test('compiled native binary: byte-identical differential matrix across the guar
   fs.writeFileSync(path.join(hgStandIn, 'rm'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   // What a session with the stand-in has. The env file puts it on PATH from the switches it
   // inherits, so a hook that starts that shell without them cannot confirm it.
-  const hgActive = { ...hgOn, HOV_GUARD_RM: 'on', HOV_GUARD_RM_DIR: hgStandIn, CLAUDE_ENV_FILE: path.join(HOOKS_DIR, '..', 'claude-env.sh') };
+  const hgActive = { ...hgOn, CLAUDE_CODE_SESSION_ID: 'parity', HOV_GUARD_RM: 'on', HOV_GUARD_RM_DIR: hgStandIn, CLAUDE_ENV_FILE: path.join(HOOKS_DIR, '..', 'claude-env.sh') };
   // Refuses while it is told that nothing checks the removal, and allows it otherwise.
   const hgUnsure = path.join(fxBase, 'hov-guard-unsure');
   const hgUnchecked = JSON.stringify({ decision: 'deny', rule: 'unchecked', message: 'hov-guard refused this command before it ran.' });
