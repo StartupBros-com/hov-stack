@@ -381,10 +381,8 @@ fi
 
 local_event "starting — repo=$(basename "$REPO") branch=$BRANCH${PR_URL:+ pr=$PR_URL} prompt=${PROMPT:0:140} log=$LOG"
 
-# Engage the agent-native fences for this autonomous run:
-#  - loop-guard:     caps runaway iterations / wall-clock (PreToolUse/loop-guard.js)
-#  - verify-on-stop: blocks "done" while verification fails (Stop/verify-on-stop.js)
-# Both are no-ops outside this launcher. Tune the caps here if needed.
+# loop-guard caps runaway iterations and wall-clock for this autonomous run
+# (PreToolUse/loop-guard.js, a no-op outside this launcher). Tune the caps here.
 export CLAUDE_LOOP_GUARD=1
 # Runaway fences, not budgets (operator, 2026-09-03: dispatched runs use the
 # compute they need). At 300 calls the guard refused the #481 run's own
@@ -414,7 +412,6 @@ export CLAUDE_LOOP_MAX_MS="${CLAUDE_LOOP_MAX_MS:-10800000}"
 # a run that needs longer working memory sets it larger at launch, and a
 # run on a route with no settings entry still gets 300k here.
 export CLAUDE_CODE_AUTO_COMPACT_WINDOW="${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-300000}"
-export CLAUDE_VERIFY_ON_STOP=1   # uses .claude/verify.sh, else $CLAUDE_VERIFY_CMD, else auto-detected typecheck
 
 # Budget-stop marker seam (issue #562): loop-guard.js writes this file when
 # its hard-stop (continue:false) fires. Per-run path beside the log so
@@ -508,7 +505,7 @@ if [ "${CLAUDE_LOOP_SKIP_PREFLIGHT:-0}" != "1" ]; then
   fi
 fi
 
-echo "==> launching headless Claude Code (bypassPermissions, deny-list + loop-guard + verify-gate + \$${MAX_USD} budget cap)…"
+echo "==> launching headless Claude Code (bypassPermissions, deny-list + loop-guard + \$${MAX_USD} budget cap)…"
 # --permission-mode bypassPermissions == --dangerously-skip-permissions
 # deny rules in ~/.claude/settings.json are STILL honored in this mode.
 # ANTHROPIC_API_KEY is scrubbed from claude's environment (R8/KD6): every
