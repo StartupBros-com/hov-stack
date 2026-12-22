@@ -699,7 +699,7 @@ def classify(root: str):
     """
     listed = git(root, "ls-files", "-z", "--others", "--exclude-standard")
     unreadable = re.findall(r"could not open directory '([^']*)'", listed.stderr.decode("utf-8", "replace"))
-    untracked = [rel for rel in nul_list(listed) if not SCRATCH_COPY.match(rel)]
+    untracked = [rel for rel in nul_list(listed) if not (SCRATCH_COPY.match(rel) or LOCK_LEFT.match(rel))]
     changed = nul_list(git(root, "ls-files", "-z", "--modified"))
     stage, off = [], []
     for rel in sorted(set(untracked + changed)):
@@ -1160,6 +1160,14 @@ def merge_remote(root: str, branch: str) -> str:
             "history with this folder. Your commit is kept. To join theirs, open an empty folder with "
             "`record.py open` and copy your line folders in. To keep this one as its own campaign, rename it: "
             "git -C %s branch -m %s<other name>" % (branch, root, PREFIX), status=2)
+    tracked = set(nul_list(git(root, "ls-files", "-z")))
+    locks = [rel for rel in nul_list(git(root, "ls-tree", "-r", "-z", "--name-only", theirs))
+             if LOCK_LEFT.match(rel) and rel not in tracked and os.path.isfile(os.path.join(root, rel))]
+    if locks:  # an older version recorded theirs, and git writes over no untracked file: record ours too, as it did
+        add_paths(root, locks)
+        if staged(root, "AMT"):
+            git(root, "commit", "-q", "-m", "docs(%s): lock files the record already holds" % branch,
+                "-m", "from %s" % socket.gethostname(), env=identity_env(root))
     own, changed = local_clashes(root, theirs)
     if own or changed:
         lines = ["not pushed, and no file was touched. What this machine committed is kept here."]
@@ -1422,6 +1430,11 @@ TRY_LOG = "tries.jsonl"
 LINE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # A copy still being written, or left by a writer that was killed (scratch_beside).
 SCRATCH_COPY = re.compile(r"tries/[^/]+/[^/]+\.part-\d+-[0-9a-f]{8}(?:/|\Z)")
+PLAIN_LOCK = ".campaign-record.lock"  # append_lock's, in a folder that is not a git checkout
+# That lock and the one round.py keeps beside a plain folder's rounds. The folder, or one it is in, can become
+# a record later. In a kept candidate a file of that name is the candidate's own.
+LOCK_LEFT = re.compile(r"(?s)(?!(?:.*/)?tries/[^/]+/[^/]+/)(?:.*/)?(?:%s|rounds/\.r\d+\.lock)\Z" % re.escape(PLAIN_LOCK))
+KEPT_COPY = re.compile(r"tries/[^/.\0][^/\0]*/[^/.\0][^/\0]*\Z")  # the path a line gives for the copy `try` kept
 OUT_KEEP = 4000  # characters of the scorer's output kept on a line
 
 SCORER_HELP = """\
@@ -1580,7 +1593,7 @@ def read_tries(root: str, log: str = TRY_LOG) -> list:
             for line in handle:
                 try:
                     row = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(row, dict):
                     rows.append(row)
@@ -1590,7 +1603,13 @@ def read_tries(root: str, log: str = TRY_LOG) -> list:
 
 
 def by_try_command(row: dict) -> bool:
-    return row.get("kind") == "try" and isinstance(row.get("id"), str) and isinstance(row.get("scorer"), str)
+    """Whether `try` wrote this line: it always names the try, its scorer and the kept copy, in text.
+
+    The log is merged across machines, so a damaged or hand-written line can say it is a try and hold
+    anything. Whoever ranks, groups or copies tries asks this first and can then rely on those fields.
+    """
+    return (row.get("kind") == "try" and all(isinstance(row.get(key), str) for key in ("id", "scorer", "file"))
+            and (row.get("line") is None or isinstance(row["line"], str)))
 
 
 STOPPED = "the scorer was stopped after"
@@ -1627,7 +1646,7 @@ def append_lock(root: str):
     """The lock a sync holds, so no line lands while a merge rewrites the log. A plain folder has its own."""
     if is_record_top(root):
         return lock(root)
-    handle = open(os.path.join(root, ".campaign-record.lock"), "w")
+    handle = open(os.path.join(root, PLAIN_LOCK), "w")
     fcntl.flock(handle, fcntl.LOCK_EX)
     return handle
 
@@ -1882,12 +1901,12 @@ def as_number(value):
         return value, None
     try:
         exact = value if isinstance(value, decimal.Decimal) else decimal.Decimal(str(value).strip())
-    except (decimal.InvalidOperation, ValueError):
+        if not exact.is_finite():
+            return None, None
+        if exact == exact.to_integral_value() and abs(exact) < 10 ** 15:
+            return int(exact), None
+    except (decimal.DecimalException, ValueError):  # not a number, or one larger than this module's decimals go
         return None, None
-    if not exact.is_finite():
-        return None, None
-    if exact == exact.to_integral_value() and abs(exact) < 10 ** 15:
-        return int(exact), None
     number = float(exact)
     if not math.isfinite(number):
         return None, None
@@ -2158,6 +2177,17 @@ def cmd_tries(args) -> int:
     return 0
 
 
+def zero_or_more(text: str) -> int:
+    """A count from the command line. A negative one would drop tries from the wrong end of the list."""
+    try:
+        count = int(text)
+    except ValueError:
+        count = -1
+    if count < 0:
+        raise argparse.ArgumentTypeError("%r is not a whole number, 0 or more" % text)
+    return count
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="record.py", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2192,7 +2222,7 @@ def main(argv=None) -> int:
     p_tries = sub.add_parser("tries", help="rank the tries that `try` recorded")
     p_tries.add_argument("root")
     p_tries.add_argument("--line", help="only this line of attack")
-    p_tries.add_argument("--top", type=int, default=10)
+    p_tries.add_argument("--top", type=zero_or_more, default=10)
     p_tries.add_argument("--json", action="store_true")
     p_tries.set_defaults(func=cmd_tries)
     args = parser.parse_args(argv)
@@ -2209,4 +2239,6 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    if sys.stdout is not None:  # None when it was closed before the start
+        sys.stdout.reconfigure(errors="backslashreplace")  # the log can hold text this terminal cannot be sent
     sys.exit(main())
