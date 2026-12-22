@@ -33,29 +33,6 @@
       }
     },
     {
-      "name": "pro-gate",
-      "source": {
-        "source": "git-subdir",
-        "url": "https://github.com/StartupBros-com/hov-stack.git",
-        "path": "plugins/pro-gate",
-        "sha": "f56b25a29a49f041b15cd5e6107cedfb0209b67a"
-      },
-      "description": "Run a final pull request review using your Gemini Ultra web chat pool, with guided runtime setup and no automatic merge.",
-      "metadata": {
-        "version": "0.70.0",
-        "releaseId": 492093687,
-        "releaseTag": "pro-gate--v0.70.0"
-      },
-      "card": {
-        "rows": [
-          "\u26a1 **The deepest review, last** \u00b7 your Gemini Ultra (4 Carbon High) model reads the whole PR before merge",
-          "\ud83d\udd0d **Finds what earlier tiers missed** \u00b7 logic, security, integrity, race conditions",
-          "\ud83d\udee1\ufe0f **You stay in control** \u00b7 findings and a verdict, never an auto-merge"
-        ],
-        "run": "Then run `/pro-gate` on your next PR"
-      }
-    },
-    {
       "name": "skill-tuner",
       "source": {
         "source": "git-subdir",
@@ -334,5 +311,8 @@
         "run": "Then run `/hov-stack:interface-review` on your next UI change"
       }
     }
-  ]
+  ],
+  "renames": {
+    "pro-gate": null
+  }
 }

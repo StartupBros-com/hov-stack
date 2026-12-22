@@ -710,40 +710,9 @@ assert('frozen stores residuals and underlying verdict', recordFrozen.verdict ==
   recordFrozen.underlying_verdict === 'DIRTY' && recordFrozen.residual_classes.length >= 1)
 assert('override stores underlying verdict WITHOUT residual_classes', recordOverride.verdict === 'DIRTY' &&
   recordOverride.override && !Object.hasOwn(recordOverride, 'residual_classes'))
-const proseCollected = { ...collected, base_sha: sha(1), patch_sha256: 'ab'.repeat(32),
-  diff_line_count: 20, ledger: ledger([]) }
-const proseLenses = LENSES.map(({ id }) => ({ lens: id, diff_lines_read: 20, findings: [],
-  ordinary_prose: { eligible: true, evidence: 'Inspected package scripts and docs renderer at captured head: guide is human-only, no input consumers.' } }))
-const proseRecord = (lenses = proseLenses, override = false, c = proseCollected, verdict = 'CLEAN') =>
-  composeRecord([], c, [], verdict, emptyRed, override, [], lenses).record
-assert('all existing lenses attest ordinary prose with revision binding',
-  proseRecord().ordinary_prose?.base === sha(1) && proseRecord().ordinary_prose?.head === collected.head_sha &&
-  proseRecord().ordinary_prose?.evidence.length === 3)
-assert('ordinary prose binds the exact collected patch digest and preserves the existing patch_id',
-  proseRecord().ordinary_prose?.patch_sha256 === proseCollected.patch_sha256 &&
-  proseRecord().patch_id === proseCollected.patch_id)
-for (const digest of [undefined, null, '', 'a'.repeat(63), 'a'.repeat(65), 'A'.repeat(64), 'g'.repeat(64),
-  'a'.repeat(64) + '\n', 42, ['a'.repeat(64)]]) {
-  assert(`missing/malformed collected digest never grants exemption: ${JSON.stringify(digest)}`,
-    !proseRecord(proseLenses, false, { ...proseCollected, patch_sha256: digest }).ordinary_prose)
-}
-assert('legacy lens omission is nonexempt', !proseRecord([]).ordinary_prose)
-assert('one negative semantic assessment is nonexempt', !proseRecord([
-  ...proseLenses.slice(0, 2), { ...proseLenses[2], ordinary_prose: { eligible: false, evidence: 'custom machine consumer' } },
-]).ordinary_prose)
-assert('missing lens is nonexempt', !proseRecord(proseLenses.slice(0, 2)).ordinary_prose)
-assert('underread is nonexempt', !proseRecord(proseLenses.map(r => ({ ...r, diff_lines_read: 19 }))).ordinary_prose)
-assert('empty consumer evidence is nonexempt', !proseRecord(proseLenses.map(r => ({ ...r,
-  ordinary_prose: { eligible: true, evidence: ' ' } }))).ordinary_prose)
-assert('override never grants exemption', !proseRecord(proseLenses, true).ordinary_prose)
-assert('missing base never grants exemption', !proseRecord(proseLenses, false,
-  { ...proseCollected, base_sha: undefined }).ordinary_prose)
-assert('non-CLEAN never grants exemption', !proseRecord(proseLenses, false, proseCollected, 'DIRTY').ordinary_prose)
-assert('lens schema assessment stays optional', !!FINDINGS_SCHEMA.properties.ordinary_prose &&
-  !FINDINGS_SCHEMA.required.includes('ordinary_prose'))
 const firstRecord = composeRecord([], { ...collected, ledger: ledger([]) }, [], 'CLEAN', emptyRed, false).record
 assert('first round initializes streak zero and no RED', firstRecord.round === 1 && firstRecord.streak === 0)
-const variants = { recordFrozen, recordOverride, firstRecord, ordinaryProse: proseRecord() }
+const variants = { recordFrozen, recordOverride, firstRecord }
 for (const [name, test] of Object.entries({
   inconclusive: candidate(testPath, sha(1), 'ran',
     [caseResult('bad', 'unresolved', 'pass', 'inconclusive')], 'suite aborted'),
@@ -1487,7 +1456,7 @@ spec = importlib.util.spec_from_file_location("review_rounds", repo / "scripts/r
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 names = ("recordFrozen", "recordOverride", "firstRecord", "inconclusive", "unsupported", "unverifiable", "fileLevel",
-         "unicode", "ordinaryProse")
+         "unicode")
 for name in names:
     errors = module.validate_record(json.loads((root / (name + ".json")).read_text()))
     if errors:
@@ -1495,8 +1464,8 @@ for name in names:
 print(f"U1 validate_record: {len(names)}/{len(names)} composed record variants pass")
 # Contract S: the workflow's estimate must never undercount U1's real comment body.
 sizes = sorted(root.glob("size-*.json"))
-if len(sizes) != 11:
-    raise SystemExit(f"FAIL: expected 11 workflow size estimates, found {len(sizes)}")
+if len(sizes) != 10:
+    raise SystemExit(f"FAIL: expected 10 workflow size estimates, found {len(sizes)}")
 for path in sizes:
     doc = json.loads(path.read_text())
     actual = len(module.compose_body(doc["record"]))
@@ -1723,7 +1692,7 @@ const GOOD_COLLECT = {
   is_pr: true, pr_repo: 'o/r', pr_number: 1, repo_root: '/tmp/stub-collect',
   head_sha: sha(6), base_sha: sha(90),
   confirmed_head_sha: sha(6), confirmed_base_sha: sha(90),
-  patch_id: sha(106), patch_sha256: 'ab'.repeat(32), diff_lines: 100,
+  patch_id: sha(106), diff_lines: 100,
   ledger_path: path.join(tmp, 'review-adversarial-first.fixture0001/ledger.json'), ledger: ledger(),
   selection: { previous_head: null, head_sha: sha(6), base_sha: sha(90),
     changed_paths: [], blob_facts: [], error: null },
@@ -1979,25 +1948,7 @@ async function run(collect, lens, options = {}) {
     clean.lensCalls.every((c) => c.prompt.includes(GOOD_COLLECT.repo_root) &&
       c.prompt.includes(`${GOOD_COLLECT.head_sha}:<repo-relative-path>`) &&
       c.prompt.includes('Never use checkout files')))
-  // Authored CLEAN lens fixtures exercise transport, not model proof of eligibility.
-  const proseLens = () => ({ ...FULL_READ(), ordinary_prose: {
-    eligible: true, evidence: 'Inspected package scripts and all README consumers at captured head: human-facing only.' } })
-  const proseRun = await run(GOOD_COLLECT, proseLens)
-  const postedProse = proseRun.calls.find(c => c.phase === 'Record')?.prompt.split('\n')
-    .find(line => line.startsWith('{"schema":'))
-  assert('whole workflow transports all lens assessments into the posted revision-and-patch-bound record',
-    proseRun.error === null && JSON.parse(postedProse || '{}').ordinary_prose?.base === GOOD_COLLECT.base_sha &&
-    JSON.parse(postedProse || '{}').ordinary_prose?.patch_sha256 === GOOD_COLLECT.patch_sha256)
-  for (const digest of [undefined, null, '', 'a'.repeat(63), 'a'.repeat(65), 'A'.repeat(64), 'g'.repeat(64),
-    'a'.repeat(64) + '\n', 42, ['a'.repeat(64)]]) {
-    const noDigest = await run({ ...GOOD_COLLECT, patch_sha256: digest }, proseLens)
-    const posted = noDigest.calls.find(c => c.phase === 'Record')?.prompt.split('\n')
-      .find(line => line.startsWith('{"schema":'))
-    assert(`whole workflow remains usable without granting exemption for digest ${JSON.stringify(digest)}`,
-      noDigest.error === null && noDigest.result?.verdict === 'CLEAN' && !!posted &&
-      !JSON.parse(posted).ordinary_prose)
-  }
-  const collectSchema = proseRun.calls.find(c => c.phase === 'Collect').opts.schema
+  const collectSchema = clean.calls.find(c => c.phase === 'Collect').opts.schema
   const commonRequired = ['files', 'diff_path', 'diff_line_count', 'first_line', 'is_pr', 'scratch_dir']
   const prRequired = ['pr_files', 'diff_files', 'confirmed_head_sha', 'confirmed_base_sha',
     'pr_repo', 'pr_number', 'repo_root', 'driver_dir', 'driver_source', 'drivers_ready',
@@ -2012,10 +1963,8 @@ async function run(collect, lens, options = {}) {
     deepSame(schemaBranch.calls.map(c => c.phase), ['Collect', 'Lenses', 'Lenses', 'Lenses']))
   assert('PR schema requires each unconditional PR consumer, not optional evidence',
     deepSame([...collectSchema.required].sort(), [...commonRequired, ...prRequired].sort()))
-  const firstRound = { ...GOOD_COLLECT }
-  delete firstRound.patch_sha256
-  assert('first PR round accepts complete identity without optional prose digest',
-    (await run(firstRound, FULL_READ, { checkCollectSchema: true })).error === null)
+  assert('first PR round accepts complete identity',
+    (await run(GOOD_COLLECT, FULL_READ, { checkCollectSchema: true })).error === null)
   for (const target of ['1', 'feature', 'src/a.js']) {
     const fixture = target === '1' ? GOOD_COLLECT : branchCollect
     for (const key of target === '1' ? [...commonRequired, ...prRequired] : commonRequired) {
@@ -2051,12 +2000,6 @@ async function run(collect, lens, options = {}) {
   assert('a corrected full Collect response still reaches all review and recording gates',
     corrected.error === null && corrected.result?.rounds.round === 1 &&
     corrected.calls.some(c => c.phase === 'Record') && corrected.calls.at(-1).phase === 'Cleanup')
-  assert('Collect schema carries an optional lowercase SHA-256 digest',
-    collectSchema.properties.patch_sha256?.type === 'string' &&
-    collectSchema.properties.patch_sha256?.pattern === '^[0-9a-f]{64}$' &&
-    collectSchema.properties.patch_sha256?.minLength === 64 &&
-    collectSchema.properties.patch_sha256?.maxLength === 64 &&
-    !collectSchema.required.includes('patch_sha256'))
   const prior = [entry(1, 1, 90, 0)]
   // #1824: identity omission must fail at StructuredOutput, not after Collect.
   // This offline boundary double proves the contract, not live SDK retry behavior.
@@ -2781,8 +2724,8 @@ async function run(collect, lens, options = {}) {
   // Collect's instructions vs the gate, for the path-target commands (the PR
   // and branch forms use git diffs, which always open with a header).
   const collectPrompt = clean.calls.find((c) => c.phase === 'Collect').prompt
-  assert('Collect digests the actual file that every lens reads, preserving patch_id',
-    collectPrompt.includes('sha256sum <diff_path>') && collectPrompt.includes('patch_sha256') &&
+  assert('Collect derives patch_id from the file that every lens reads',
+    collectPrompt.includes('Every lens reads THAT same file') &&
     collectPrompt.includes('`git patch-id --stable` from THAT file'))
   const inventoryCmds = [...collectPrompt.matchAll(/`(git --no-replace-objects [^`]* (?:--no-patch --numstat|--name-only(?: -z)?) <base_sha>\.\.\.<head_sha> --)`/g)].map(x => x[1])
   assert('Collect prescribes canonical separate name-only and numstat commands', inventoryCmds.length === 2)
@@ -2942,7 +2885,6 @@ if (fixture.apiError) {
       repo_root: fixture.dir, head_sha: fixture.head, confirmed_head_sha: fixture.head,
       base_sha: fixture.base, confirmed_base_sha: fixture.base, patch_id: patchId,
       pr_identity: { ...GOOD_COLLECT.pr_identity, head_sha: fixture.head, base_sha: fixture.base },
-      patch_sha256: require('crypto').createHash('sha256').update(patch).digest('hex'),
       diff_line_count: patch.split('\n').length - 1, first_line: patch.split('\n')[0],
       diff_lines: patch.split('\n').filter(l => /^[+-]/.test(l) && !/^(---|\+\+\+)/.test(l)).length,
       selection: { ...GOOD_COLLECT.selection, head_sha: fixture.head, base_sha: fixture.base },

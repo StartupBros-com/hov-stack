@@ -105,18 +105,6 @@ chmod 600 "$REPORT"
   python3 "$SCRIPTS/spend-report.py" 2>&1 \
     || echo "WARN spend report crashed or spend-report.py missing"
   echo
-  echo "## pipeline mix (report-only — what share of gated merges was the review pipeline working on itself, and Pro rounds per gated issue; dotfiles#1045)"
-  # The weekend of 2026-09-04..07 merged 30 gated PRs and 13 were the loop
-  # hardening itself, each defect found by the gate reviewing the previous fix;
-  # two chains never converged and a human stopped them. Neither fact surfaced
-  # while it happened. Both numbers were already in records the harness keeps,
-  # so this reads them instead of adding state: merged-PR file lists for the
-  # self-referential share, the pro-gate ledger's charged rounds per round key
-  # for the cost. Flags are thresholded (share over 40%, an issue past 3 rounds)
-  # because the steady state is not news; the counts always print.
-  python3 "$SCRIPTS/pipeline-mix-report.py" 2>&1 \
-    || echo "WARN pipeline-mix report crashed or pipeline-mix-report.py missing"
-  echo
   echo "## dispatcher keep-rate (report-only — kept/waste/broken counts + keep-rate from the always-on work dispatcher's ledger, issue #444)"
   # Honor DISPATCHER_LEDGER_FILE so tests can point this at fixtures, default
   # to the operator's real ledger otherwise. A missing ledger is an ordinary
@@ -671,17 +659,8 @@ ROUTE=$(grep -oE 'repo-route-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
 # drift warning -- and anonymity is precisely how this one survived: the pile was
 # spotted twice in passing and never became work, because nothing ever said its name.
 STASH=$(grep -oE 'stash-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
-# pipeline-mix-report prints a trailing pipeline-mix-flagged:N (the review
-# pipeline's self-referential share over threshold, or a gated issue past the
-# Pro-round cap). Without this counter the section was wired to nothing: its
-# findings are [WARN]-BRACKETED by the sibling report contract, and the WARNS
-# grep above is anchored to a column-0 `^WARN`, so a bracket never matched. The
-# only pipeline-mix line that could ever toast was its own crash/dead-feed
-# WARN -- the report's actual findings printed into the log and notified no
-# one, which is the same silence the section exists to break.
-PIPEMIX=$(grep -oE 'pipeline-mix-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
-if [ "${WARNS:-0}" -gt 0 ] || [ "${SWEEPABLE:-0}" -gt 0 ] || [ "${FLAGGED:-0}" -gt 0 ] || [ "${CUTS:-0}" -gt 0 ] || [ "${DOCK:-0}" -gt 0 ] || [ "${AWG:-0}" -gt 0 ] || [ "${DENIALS:-0}" -gt 0 ] || [ "${SEAM:-0}" -gt 0 ] || [ "${SEAM_UNVERIFIED:-0}" -gt 0 ] || [ "${RECLAIM:-0}" -gt 0 ] || [ "${TOOLS:-0}" -gt 0 ] || [ "${TOOLSMOKE:-0}" -gt 0 ] || [ "${SPEND:-0}" -gt 0 ] || [ "${HYG:-0}" -gt 0 ] || [ "${DISPATCH:-0}" -gt 0 ] || [ "${ROUTE:-0}" -gt 0 ] || [ "${PIPEMIX:-0}" -gt 0 ] || [ "${STASH:-0}" -gt 0 ]; then
-  "$SCRIPTS/notify.sh" "harness-weekly: ${WARNS:-0} drift warning(s), ${SWEEPABLE:-0} sweepable worktree(s), ${FLAGGED:-0} memory note(s) flagged, ${CUTS:-0} actionable papercut signature(s) over threshold, ${DOCK:-0} docker item(s) needing attention, ${AWG:-0} agent write-amplification finding(s), ${DENIALS:-0} actionable denial cluster(s), ${SEAM:-0} session(s) with an unenforced hook seam, ${SEAM_UNVERIFIED:-0} hook-seam scan(s) unverified, ${RECLAIM:-0} reclaimable item(s), ${TOOLS:-0} upstream tool(s) behind, ${TOOLSMOKE:-0} installed tool(s) that do not run, ${SPEND:-0} spend trend flag(s), ${HYG:-0} hygiene timer(s) unhealthy, ${DISPATCH:-0} dispatcher item(s) flagged, ${ROUTE:-0} repository route group(s) needing attention, ${STASH:-0} unreaped stash(es), ${PIPEMIX:-0} pipeline-mix flag(s); see ~/.claude/logs/harness-weekly-latest.log" default || true
+if [ "${WARNS:-0}" -gt 0 ] || [ "${SWEEPABLE:-0}" -gt 0 ] || [ "${FLAGGED:-0}" -gt 0 ] || [ "${CUTS:-0}" -gt 0 ] || [ "${DOCK:-0}" -gt 0 ] || [ "${AWG:-0}" -gt 0 ] || [ "${DENIALS:-0}" -gt 0 ] || [ "${SEAM:-0}" -gt 0 ] || [ "${SEAM_UNVERIFIED:-0}" -gt 0 ] || [ "${RECLAIM:-0}" -gt 0 ] || [ "${TOOLS:-0}" -gt 0 ] || [ "${TOOLSMOKE:-0}" -gt 0 ] || [ "${SPEND:-0}" -gt 0 ] || [ "${HYG:-0}" -gt 0 ] || [ "${DISPATCH:-0}" -gt 0 ] || [ "${ROUTE:-0}" -gt 0 ] || [ "${STASH:-0}" -gt 0 ]; then
+  "$SCRIPTS/notify.sh" "harness-weekly: ${WARNS:-0} drift warning(s), ${SWEEPABLE:-0} sweepable worktree(s), ${FLAGGED:-0} memory note(s) flagged, ${CUTS:-0} actionable papercut signature(s) over threshold, ${DOCK:-0} docker item(s) needing attention, ${AWG:-0} agent write-amplification finding(s), ${DENIALS:-0} actionable denial cluster(s), ${SEAM:-0} session(s) with an unenforced hook seam, ${SEAM_UNVERIFIED:-0} hook-seam scan(s) unverified, ${RECLAIM:-0} reclaimable item(s), ${TOOLS:-0} upstream tool(s) behind, ${TOOLSMOKE:-0} installed tool(s) that do not run, ${SPEND:-0} spend trend flag(s), ${HYG:-0} hygiene timer(s) unhealthy, ${DISPATCH:-0} dispatcher item(s) flagged, ${ROUTE:-0} repository route group(s) needing attention, ${STASH:-0} unreaped stash(es); see ~/.claude/logs/harness-weekly-latest.log" default || true
 fi
 
 # Only these two weekly safety signals page off-machine. Everything else keeps

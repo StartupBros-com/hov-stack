@@ -10,12 +10,11 @@ Refute-by-default adversarial review (evidence-regime.md §7):
 
 Matches `workflows/review-adversarial-first.js` on DOMAIN_MAP, CANONICAL_DIFF,
 LENSES, FINDINGS_SCHEMA, Judge, RED mapping, round scoring, freeze admission,
-ordinary-prose eligibility, and typed-stop payloads.
+and typed-stop payloads.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -120,15 +119,6 @@ FINDINGS_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "diff_lines_read": {"type": "integer"},
-        "ordinary_prose": {
-            "type": "object",
-            "properties": {
-                "eligible": {"type": "boolean"},
-                "evidence": {"type": "string", "maxLength": 1000},
-            },
-            "required": ["eligible", "evidence"],
-            "additionalProperties": False,
-        },
         "findings": {
             "type": "array",
             "maxItems": 20,
@@ -184,17 +174,6 @@ def build_lens_prompt(
             "from a partial read, and do not guess at content you have not read.",
             "",
             lens["instruction"],
-            "",
-            "Also assess ordinary_prose for the ENTIRE diff, not just Markdown filenames or your findings. "
-            "For code, mixed changes or known operational paths, set eligible=false without any extra "
-            "consumer search. Only investigate eligibility when every change could be ordinary Markdown prose. "
-            "Set eligible=true ONLY for ordinary human-facing prose, after inspecting repository consumers "
-            "at the captured revision. Include concise concrete consumer evidence (scripts/configuration "
-            "or callers inspected and what they establish), not just a filename. Behavior-bearing "
-            "instructions/frontmatter, executable/generated/test input, agent-loaded memory, security/doctrine "
-            "or platform/model-behavior claims are NOT ordinary prose. Unknown/custom repository roles, "
-            "uninspected consumers, code or mixed changes mean eligible=false. Omission is noneligible. "
-            "A path blocklist alone cannot prove absence of machine consumers.",
             "",
             "Default to refuted=true when uncertain -- the burden is on the finding to survive your own "
             "attempt to refute it, not the other way around. Every finding carries a severity (P1 = "
@@ -300,7 +279,6 @@ def check_lens_coverage(
 # Rounds / Ledger / RED / Trust (parity with workflows/review-adversarial-first.js)
 # ---------------------------------------------------------------------------
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
-HEX64 = re.compile(r"^[0-9a-f]{64}$")
 CANONICAL_DIFF_ARGS = [
     "git",
     "--no-replace-objects",
@@ -947,10 +925,8 @@ def compose_record(
     red_first: dict[str, Any],
     override: bool,
     touched_domains: list[str] | None = None,
-    lens_results: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     touched = touched_domains or []
-    lenses_in = lens_results or []
     score = score_round(prior, collected["head_sha"], collected["patch_id"], collected["diff_lines"], findings)
     verdict = "FROZEN" if (score["frozen"] and not override) else underlying
     record: dict[str, Any] = {
@@ -973,57 +949,6 @@ def compose_record(
         "rerun": score["rerun"],
         "ledger_errors": collected["ledger"]["ledger_errors"],
     }
-
-    patch_sha = collected.get("patch_sha256")
-    diff_line_count = collected.get("diff_line_count")
-
-    def _lens_prose_ok(lid: str) -> bool:
-        matches = [r for r in lenses_in if isinstance(r, dict) and r.get("lens") == lid]
-        if len(matches) != 1:
-            return False
-        r = matches[0]
-        read = r.get("diff_lines_read")
-        p = r.get("ordinary_prose")
-        return (
-            isinstance(read, (int, float))
-            and not isinstance(read, bool)
-            and math.isfinite(read)
-            and read >= diff_line_count
-            and isinstance(p, dict)
-            and p.get("eligible") is True
-            and isinstance(p.get("evidence"), str)
-            and 0 < len(p["evidence"].strip())
-            and len(p["evidence"]) <= 1000
-        )
-
-    if (
-        verdict == "CLEAN"
-        and underlying == "CLEAN"
-        and not override
-        and not score["frozen"]
-        and record["live"]["P1"] == 0
-        and record["live"]["P2"] == 0
-        and len(record["ledger_errors"]) == 0
-        and isinstance(collected.get("base_sha"), str)
-        and HEX40.match(collected["base_sha"])
-        and isinstance(collected.get("head_sha"), str)
-        and HEX40.match(collected["head_sha"])
-        and isinstance(patch_sha, str)
-        and HEX64.match(patch_sha)
-        and _is_pos_int(diff_line_count)
-        and len(lenses_in) == len(LENSES)
-        and all(_lens_prose_ok(lens["id"]) for lens in LENSES)
-    ):
-        by_id = {r["lens"]: r for r in lenses_in}
-        record["ordinary_prose"] = {
-            "base": collected["base_sha"],
-            "head": collected["head_sha"],
-            "patch_sha256": patch_sha,
-            "evidence": [
-                {"lens": lens["id"], "consumer_evidence": by_id[lens["id"]]["ordinary_prose"]["evidence"].strip()}
-                for lens in LENSES
-            ],
-        }
 
     if verdict == "FROZEN":
         record["residual_classes"] = score["residual_classes"]
@@ -1213,7 +1138,6 @@ def collect_target(
         with open(diff_path, "wb") as f:
             f.write(diff_bytes)
 
-        patch_sha256 = hashlib.sha256(diff_bytes).hexdigest()
         patch_id_out = _must_run(
             ["git", "patch-id", "--stable"],
             cwd=repo_root,
@@ -1343,7 +1267,6 @@ def collect_target(
             "confirmed_base_sha": confirm_view["baseRefOid"],
             "confirmed_head_sha": confirm_view["headRefOid"],
             "patch_id": patch_id,
-            "patch_sha256": patch_sha256,
             "diff_lines": diff_lines,
             "diff_path": diff_path,
             "diff_line_count": diff_line_count,
@@ -1713,7 +1636,6 @@ async def run_review(
             "lens": lens["id"],
             "findings": (res or {}).get("findings") or [],
             "diff_lines_read": (res or {}).get("diff_lines_read"),
-            "ordinary_prose": (res or {}).get("ordinary_prose"),
         }
         for lens, res in zip(LENSES, raw_lens_outputs)
     ]
@@ -1753,7 +1675,7 @@ async def run_review(
         return judged
 
     record, score = compose_record(
-        prior, collected, findings, underlying, red_first, override, touched_domains, lens_results
+        prior, collected, findings, underlying, red_first, override, touched_domains
     )
 
     phase_fn("Record")

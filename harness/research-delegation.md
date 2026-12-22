@@ -94,8 +94,7 @@ and every query counted toward the minimums above, use `exa-cli` /
 Only a Claude Code session the operator started may use it, in its main loop
 or in a subagent it spawns. Scripted traffic must not reach Anthropic-backed
 accounts (HoV Router `AGENTS.md`). So anything a script, timer, cron job,
-daemon or loop launches (headless `claude -p`, `claude-loop`,
-`pro-review-daemon`) uses `exa-cli` / `firecrawl-cli`, and so does every
+daemon or loop launches (headless `claude -p`, `claude-loop`) uses `exa-cli` / `firecrawl-cli`, and so does every
 subagent such a run spawns, even when `WebSearch` is in its tool list.
 Codex, non-Claude scripts, and lean-reader / lean-collector stages have no
 `WebSearch`.

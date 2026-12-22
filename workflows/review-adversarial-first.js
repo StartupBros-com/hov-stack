@@ -112,17 +112,6 @@ function buildLensPrompt(lens, target, repo, diffPath, diffLineCount, repoRoot, 
     '',
     lens.instruction,
     '',
-    'Also assess ordinary_prose for the ENTIRE diff, not just Markdown filenames or your findings. ' +
-      'For code, mixed changes or known operational paths, set eligible=false without any extra ' +
-      'consumer search. Only investigate eligibility when every change could be ordinary Markdown prose. ' +
-      'Set eligible=true ONLY for ordinary human-facing prose, after inspecting repository consumers ' +
-      'at the captured revision. Include concise concrete consumer evidence (scripts/configuration ' +
-      'or callers inspected and what they establish), not just a filename. Behavior-bearing ' +
-      'instructions/frontmatter, executable/generated/test input, agent-loaded memory, security/doctrine ' +
-      'or platform/model-behavior claims are NOT ordinary prose. Unknown/custom repository roles, ' +
-      'uninspected consumers, code or mixed changes mean eligible=false. Omission is noneligible. ' +
-      'A path blocklist alone cannot prove absence of machine consumers.',
-    '',
     'Default to refuted=true when uncertain -- the burden is on the finding to survive your own ' +
       'attempt to refute it, not the other way around. Every finding carries a severity (P1 = ' +
       'ships broken or unsafe, P2 = real but bounded, P3 = minor/nit), a one-line title, the file ' +
@@ -139,15 +128,6 @@ const FINDINGS_SCHEMA = {
   type: 'object',
   properties: {
     diff_lines_read: { type: 'integer' },
-    ordinary_prose: {
-      type: 'object',
-      properties: {
-        eligible: { type: 'boolean' },
-        evidence: { type: 'string', maxLength: 1000 },
-      },
-      required: ['eligible', 'evidence'],
-      additionalProperties: false,
-    },
     findings: {
       type: 'array',
       maxItems: 20,
@@ -822,7 +802,7 @@ function recordBodyEstimate(record) {
   return estimate
 }
 
-function composeRecord(prior, collected, findings, underlying, redFirst, override, touchedDomains = [], lensResults = []) {
+function composeRecord(prior, collected, findings, underlying, redFirst, override, touchedDomains = []) {
   const score = scoreRound(prior, collected.head_sha, collected.patch_id, collected.diff_lines, findings)
   const verdict = score.frozen && !override ? 'FROZEN' : underlying
   const record = {
@@ -832,27 +812,6 @@ function composeRecord(prior, collected, findings, underlying, redFirst, overrid
     findings: findings.filter((f) => !f.refuted).map(({ file, severity, title }) => ({ file, severity, title })),
     red_first: redFirst, streak: score.streak, override, rerun: score.rerun,
     ledger_errors: collected.ledger.ledger_errors,
-  }
-  // Optional semantic evidence from the existing lenses, never a domain-map inference.
-  // Mechanical file/revision checks remain the terminal helper's independent job.
-  if (verdict === 'CLEAN' && underlying === 'CLEAN' && !override && !score.frozen &&
-      record.live.P1 === 0 && record.live.P2 === 0 && record.ledger_errors.length === 0 &&
-      HEX40.test(collected.base_sha) && HEX40.test(collected.head_sha) &&
-      typeof collected.patch_sha256 === 'string' && collected.patch_sha256.length === 64 &&
-      /^[0-9a-f]{64}$/.test(collected.patch_sha256) &&
-      Number.isInteger(collected.diff_line_count) && collected.diff_line_count > 0 &&
-      lensResults.length === LENSES.length && LENSES.every(({ id }) => {
-        const matches = lensResults.filter(r => r?.lens === id)
-        const r = matches[0]
-        const p = r?.ordinary_prose
-        return matches.length === 1 && Number.isFinite(r.diff_lines_read) &&
-          r.diff_lines_read >= collected.diff_line_count && p?.eligible === true &&
-          typeof p.evidence === 'string' && p.evidence.trim().length > 0 && p.evidence.length <= 1000
-      })) {
-    record.ordinary_prose = { base: collected.base_sha, head: collected.head_sha,
-      patch_sha256: collected.patch_sha256,
-      evidence: LENSES.map(({ id }) => ({ lens: id,
-        consumer_evidence: lensResults.find(r => r.lens === id).ordinary_prose.evidence.trim() })) }
   }
   if (verdict === 'FROZEN') record.residual_classes = score.residual_classes
   if (record.findings.length > 200 || redFirst.tests.length > 100 ||
@@ -958,9 +917,8 @@ const collected = await agent(
       'Fetch the two captured SHAs if absent; never substitute a moving branch. In that root, ' +
       `write \`${CANONICAL_DIFF} <base_sha>...<head_sha> -- > <diff_path>\`; ` +
       'use these exact canonical options to disable replacement objects, external diff drivers, ' +
-      'textconv and rename/submodule hiding. Run `sha256sum <diff_path>` on that actual captured ' +
-      'file and return its lowercase 64-hex digest as patch_sha256; every lens reads THAT same ' +
-      'file. Never hash a different diff or reconstruct the patch. Derive the stable ' +
+      'textconv and rename/submodule hiding. Every lens reads THAT same file; never reconstruct ' +
+      'the patch. Derive the stable ' +
       '`git patch-id --stable` from THAT file, and diff_lines as the sum of added + deleted ' +
       `numeric \`${CANONICAL_DIFF} --no-patch --numstat <base_sha>...<head_sha> --\` columns (not wc -l). ` +
       'List PR files from paginated metadata (not the size-capped diff endpoint): ' +
@@ -1050,7 +1008,6 @@ const collected = await agent(
         base_sha: { type: 'string' },
         head_sha: { type: 'string' },
         patch_id: { type: 'string' },
-        patch_sha256: { type: 'string', pattern: '^[0-9a-f]{64}$', minLength: 64, maxLength: 64 },
         diff_lines: { type: 'integer' },
         ledger_path: { type: 'string', ...(numericPr ? { pattern: '^/' } : {}) },
         ledger: { type: 'object' },
@@ -1061,7 +1018,7 @@ const collected = await agent(
       // the pinned inventory, drivers, ledger and selection; branch/path runs
       // return before recording and need none of those fields. Numeric PRs
       // must collect complete identity even on round one; later-round trust
-      // still independently checks its provenance. Keep patch_sha256 optional.
+      // still independently checks its provenance.
       required: ['files', 'diff_path', 'diff_line_count', 'first_line', 'is_pr', 'scratch_dir',
         ...(numericPr ? ['pr_files', 'diff_files', 'confirmed_head_sha', 'confirmed_base_sha',
           'pr_repo', 'pr_number', 'repo_root', 'driver_dir', 'driver_source', 'drivers_ready',
@@ -1197,7 +1154,6 @@ const lensTasks = LENSES.map((lens) => () =>
   }).then((result) => ({
     lens: lens.id, findings: (result && result.findings) || [],
     diff_lines_read: result ? result.diff_lines_read : null,
-    ordinary_prose: result?.ordinary_prose,
   }))
 )
 const stageResults = await parallel(needsRed && !selection.selection_error
@@ -1279,7 +1235,7 @@ if (!numericPr) {
   return judged
 }
 const { record, score } = composeRecord(prior, collected, findings, underlying, redFirst, override,
-  touchedDomains, lensResults)
+  touchedDomains)
 const recordPath = `${collected.scratch_dir}/round.json`
 let recordWritten = false
 // pending_mismatch: true = this workflow compared the pending file read back
