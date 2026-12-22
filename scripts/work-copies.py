@@ -472,16 +472,34 @@ def on_a_remote(repo, shas, remotes):
                data=("\n".join(spec) + "\n").encode()).strip() == b"0"
 
 
+def filled_by_fetch(repo):
+    """Matches the refs a configured remote's fetch rules write.
+
+    Tools keep bookmarks under refs/remotes too (wt-done's pr-merged/). Such a
+    ref says nothing about what a remote holds.
+    """
+    rules = git(repo, "config", "-z", "--get-regexp", r"^remote\..*\.fetch$", ok=(0, 1))
+    places = []
+    for item in rules.decode("utf-8", "surrogateescape").split("\0"):
+        rule = item.partition("\n")[2]
+        place = rule.partition(":")[2]
+        if place and not rule.startswith("^"):
+            places.append(".*".join(map(re.escape, place.split("*"))))
+    return re.compile("(?:%s)\\Z" % "|".join(places) if places else r"(?!)", re.S)
+
+
 def save_commits(store, repo, trees, errors):
     """Branch tips, detached HEADs and stashes that are on no remote."""
     key = digest(repo + "\0commits")
     tips, remotes, where = {}, [], {}
+    filled = filled_by_fetch(repo)
     refs = git(repo, "for-each-ref", "--format=%(objectname) %(refname)",
                "refs/heads", "refs/remotes", "refs/stash")
     for line in lines(refs):
         sha, ref = line.split(" ", 1)
         if ref.startswith("refs/remotes/"):
-            remotes.append(sha)
+            if filled.match(ref):
+                remotes.append(sha)
         elif ref.startswith("refs/heads/"):
             tips["heads/" + ref[len("refs/heads/"):]] = sha
         else:
