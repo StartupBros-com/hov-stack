@@ -316,6 +316,24 @@ if [ -n "${BASH_VERSION-}" ] && [ -n "${CLAUDE_CODE_SESSION_ID-}" ] &&
     *:*) ;;
     /*)
       if [ -x "$_hov_guard_rm/rm" ]; then
+        # Claude Code puts an rm wrapper of its own in front of this PATH afterwards. It
+        # runs the first rm behind the LAST entry that holds it, so one inherited from
+        # the session that started this one would send rm straight past the stand-in.
+        case :${PATH-}: in
+          */.claude/rm-guard/*|*:"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/rm-guard/"*)
+            _hov_guard_left=$PATH:
+            _hov_guard_path=
+            while [ -n "$_hov_guard_left" ]; do
+              case ${_hov_guard_left%%:*} in
+                */.claude/rm-guard/*|"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/rm-guard/"*) ;;
+                *) _hov_guard_path=$_hov_guard_path:${_hov_guard_left%%:*} ;;
+              esac
+              _hov_guard_left=${_hov_guard_left#*:}
+            done
+            export PATH="${_hov_guard_path#:}"
+            unset _hov_guard_left _hov_guard_path
+            ;;
+        esac
         # In place means first on PATH: behind the real rm it does nothing. Any later
         # copy of the folder is dropped and the folder goes to the front.
         case ${PATH-} in

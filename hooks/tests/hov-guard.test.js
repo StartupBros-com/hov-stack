@@ -155,6 +155,14 @@ test('a command that cannot be one it refuses never starts the checker', async (
     'test -e report 2>/dev/null',
     'grep item report 2>&1 | head',
     'cat file > /dev/null 2>&1',
+    'gh api repos/owner/repo',
+    'docker compose up -d',
+    'docker compose down',
+    'docker rm -f web',
+    'docker volume ls',
+    'docker system prune -af',
+    'supabase db push',
+    'supabase status',
   ];
   for (const command of routine) {
     assert.strictEqual(hovGuard.shaped(command), false, command);
@@ -200,6 +208,17 @@ test('every family it refuses reaches the checker', () => {
     'cd /tmp && sudo rm -rf --no-preserve-root /',
     'gh pr list --repo owner/repo && gh repo delete owner/repo',
     'gh repo\ndelete owner/repo',
+    'gh api repos/owner/repo -X DELETE',
+    'gh api --method delete "repos/$R"',
+    'docker volume rm app_db',
+    'docker volume prune -f',
+    'docker compose -f dev.yml down -v',
+    'docker-compose down --volumes',
+    'docker compose rm -fsv',
+    'docker system prune -af --volumes',
+    'supabase db reset --linked',
+    'npx supabase projects delete ref',
+    'dropdb app',
     'sort report > report',
     'cat report 2>/dev/null > report',
     'sort report > report 2>&1',
@@ -226,7 +245,6 @@ test('the gh test wants `repo` and then `delete`, as whole words', () => {
   for (const command of [
     'gh pr merge 12 --delete-branch --repo owner/repo',
     'gh repodelete owner/repo',
-    'gh api repos/owner/repo -X DELETE',
   ]) assert.strictEqual(hovGuard.shaped(command), false, command);
 });
 
@@ -279,6 +297,9 @@ const COVERED_NOWHERE_ELSE = [
   'dd if=/dev/zero of=/dev/sdb',
   'mkfs.ext4 /dev/sdb1',
   'wsl --unregister Ubuntu',
+  'docker volume rm app_db',
+  'supabase db reset --linked',
+  'dropdb app',
 ];
 // The shell drops a backslash in front of an ordinary character, so these run the
 // same programs as the list above.
@@ -289,20 +310,53 @@ const SPLIT_BY_A_BACKSLASH = [
   'ter\\raform destroy -auto-approve',
 ];
 
+// What a session with the stand-in gives this hook: the switch, and the env file that
+// each tool shell loads. The hook's own PATH does not hold the stand-in.
+const ENV_FILE = path.join(__dirname, '..', '..', 'claude-env.sh');
 function withStandIn(dir) {
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'rm'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-  return { ...ON, HOV_GUARD_RM: 'on', HOV_GUARD_RM_DIR: bin, PATH: `${bin}:${process.env.PATH}` };
+  return { ...ON, HOV_GUARD_RM: 'on', HOV_GUARD_RM_DIR: bin, CLAUDE_ENV_FILE: ENV_FILE, CLAUDE_CODE_SESSION_ID: 'hov-guard-test' };
 }
 
-test('the checker receives the actual stand-in coverage even when it answers', async (t) => {
+test('a removal is refused as unchecked only when no stand-in will check it', async (t) => {
   const w = world(t);
-  const active = withStandIn(w.dir);
-  for (const env of [active, { ...active, HOV_GUARD_RM: 'off' }, { ...active, PATH: '/usr/bin' }, ON]) {
-    await runHook(HOOK, bash('rm -r "$DIR"'), { env: { ...env, HOV_GUARD_DECIDE: w.allows.program } });
+  // Refuses while it is told that nothing checks the removal, and allows it otherwise.
+  const unsure = path.join(w.dir, 'unsure');
+  const answer = JSON.stringify({ decision: 'deny', rule: 'unchecked', message: REFUSAL });
+  fs.writeFileSync(unsure, `#!/bin/sh\nif grep -q '"noStandIn":true'; then printf '%s\\n' '${answer}'; else echo '{"decision":"allow"}'; fi\n`, { mode: 0o755 });
+  const active = { ...withStandIn(w.dir), HOV_GUARD_DECIDE: unsure };
+  // An env file from before inherited wrappers were dropped. The stand-in comes first,
+  // and Claude Code's own wrapper would still send rm past it.
+  const old = path.join(w.dir, 'old-env.sh');
+  fs.writeFileSync(old, `export PATH="${active.HOV_GUARD_RM_DIR}:${w.dir}/.claude/rm-guard/0123:$PATH"\n`);
+  const noisy = path.join(w.dir, 'noisy-env.sh');
+  fs.writeFileSync(noisy, `echo hello\n. "${ENV_FILE}"\n`);
+  const removal = 'rm -rf "$DIR"';
+  for (const [name, command, env, refused] of [
+    ['the env file puts it first', removal, active, false],
+    ['the env file prints something', removal, { ...active, CLAUDE_ENV_FILE: noisy }, false],
+    ['switched off', removal, { ...active, HOV_GUARD_RM: 'off' }, true],
+    ['no env file', removal, { ...active, CLAUDE_ENV_FILE: '' }, true],
+    ['a missing env file', removal, { ...active, CLAUDE_ENV_FILE: path.join(w.dir, 'none') }, true],
+    ['no stand-in installed', removal, { ...active, HOV_GUARD_RM_DIR: w.dir }, true],
+    ['an inherited wrapper goes past it', removal, { ...active, CLAUDE_ENV_FILE: old }, true],
+    ...[
+      'unset PATH; rm -rf "$DIR"',
+      'env -u PATH rm -rf "$DIR"',
+      'hash -p /usr/bin/rm rm; rm -rf "$DIR"',
+      'alias rm=/usr/bin/rm; rm -rf "$DIR"',
+      'rm() { /usr/bin/rm "$@"; }; rm -rf "$DIR"',
+      'function rm { /usr/bin/rm "$@"; }; rm -rf "$DIR"',
+      'read P"A"TH <f; rm -rf "$DIR"',
+      'printf -v PATH x; rm -rf "$DIR"',
+    ].map((command) => [command, command, active, true]),
+  ]) {
+    const res = await runHook(HOOK, bash(command), { env });
+    if (refused) assertPreToolUseDeny(res, name);
+    else assertQuietPassThrough(res, name);
   }
-  assert.deepStrictEqual(w.allows.requests().map((r) => r.noStandIn), [false, true, true, true]);
 });
 
 test('joining quoted word parts still reaches the checker and preserves fallback refusals', async (t) => {
@@ -319,8 +373,8 @@ test('joining quoted word parts still reaches the checker and preserves fallback
 test('a missing checker cannot fall back to a disabled, missing or shadowed stand-in', async (t) => {
   const w = world(t);
   const active = withStandIn(w.dir);
-  for (const env of [ON, { ...active, HOV_GUARD_RM: 'off' }, { ...active, PATH: '/usr/bin' },
-    { ...active, HOV_GUARD_RM_DIR: w.dir, PATH: `${w.dir}:/usr/bin` }]) {
+  for (const env of [ON, { ...active, HOV_GUARD_RM: 'off' }, { ...active, CLAUDE_ENV_FILE: '' },
+    { ...active, HOV_GUARD_RM_DIR: w.dir }]) {
     const res = await runHook(HOOK, bash('rm -rf /home/user'), { env: { ...env, HOV_GUARD_DECIDE: path.join(w.dir, 'missing') } });
     assertPreToolUseDeny(res);
     assert.match(reasonOf(res), /could not check/);

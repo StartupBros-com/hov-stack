@@ -6,8 +6,9 @@
  * a recursive removal of a kept folder that is written out in the command, a removal
  * spelled so that hov-guard's `rm` stand-in will not see it run (sudo, a full path
  * to rm, find's own delete), writing over a disk, and the calls that delete a
- * server, a volume, a repository or a WSL distribution. It also checks specific
- * truncating redirects and literal SQL passed to a database client.
+ * server, a hosted or served database, a container volume, a repository or a WSL
+ * distribution. It also checks specific truncating redirects and literal SQL passed to
+ * a database client.
  *
  * The judgment is not made here. This file decides whether the command could be one
  * of those from its text, and only then asks the `decide` program that
@@ -35,7 +36,7 @@ const DECIDE_TIMEOUT_MS = 5000;
 
 // Spellings only this layer covers: the stand-in never sees what they remove. Kept in
 // step with `uncovered` in tools/hov-guard/redirects/decide.go.
-const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|wsl|dd|gh|psql|mysql|mariadb|sqlite3)\b|>|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
+const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
 
 /**
  * Each line is a necessary condition for one family of refusals: a command that
@@ -58,7 +59,17 @@ function shapes(command, cwd) {
     || (/\bwsl(\.exe)?\b/.test(command) && /--unregister\b/.test(command))
     || (/\b(terraform|tofu)\b/.test(command) && /destroy/.test(command))
     || (/\bhcloud\b/.test(command) && /\b(delete|rebuild|disable-protection)\b/.test(command))
-    || (/\bgh\b/.test(command) && repoThenDelete(command));
+    || (/\bgh\b/.test(command) && repoThenDelete(command))
+    || (/\bgh\b/.test(command) && command.includes('repos/') && /\bapi\b/.test(command) && /delete/i.test(command))
+    || (/\bdocker\b/.test(command) && volumesToo(command))
+    || (/\bsupabase\b/.test(command) && /\b(reset|delete)\b/.test(command))
+    || /\bdropdb\b/.test(command);
+}
+
+function volumesToo(command) {
+  return (/\bvolume\b/.test(command) && /\b(rm|remove|prune)\b/.test(command))
+    || (/\bcompose\b/.test(command) && /\b(down|rm)\b/.test(command) && /\s-[a-z]*v|--volumes\b/.test(command))
+    || (/\bsystem\b/.test(command) && /--volumes\b/.test(command));
 }
 
 /**
@@ -135,10 +146,10 @@ function decideProgram(env = process.env) {
  * Ask the checker about one command. Returns its answer, or `{ failed: <why> }` when
  * it could not be asked or did not answer.
  */
-function ask(command, cwd, env = process.env) {
+function ask(command, cwd, noStandIn, env = process.env) {
   const program = decideProgram(env);
   const res = spawnSync(program, ['--decide'], {
-    input: `${JSON.stringify({ command, cwd: typeof cwd === 'string' ? cwd : '', noStandIn: !standInReady(env) })}\n`,
+    input: `${JSON.stringify({ command, cwd: typeof cwd === 'string' ? cwd : '', noStandIn })}\n`,
     encoding: 'utf8',
     timeout: DECIDE_TIMEOUT_MS,
     killSignal: 'SIGKILL',
@@ -159,24 +170,46 @@ function ask(command, cwd, env = process.env) {
   return { failed: 'its checker gave an answer that could not be read' };
 }
 
-// The switches are independent. On checker failure, only rely on a stand-in
-// visible first on PATH here; the hook cannot assume a future shell will add it.
-function standInReady(env) {
-  if (env.HOV_GUARD_RM !== 'on') return false;
-  const dir = env.HOV_GUARD_RM_DIR || path.join(homeOf(env), '.local', 'lib', 'hov-guard', 'bin');
-  if (!path.isAbsolute(dir) || (env.PATH || '').split(':')[0] !== dir) return false;
+// Ways a command can stop finding the stand-in under the name rm: changing PATH, or
+// giving the name another meaning. Any mention counts.
+const MOVES_RM = /\bPATH\b|\b(hash|alias|enable)\b|\brm\s*\(|\bfunction\s+rm\b/;
+
+/**
+ * Whether the stand-in will check an `rm` this command runs. Its folder is not on this
+ * process's PATH: each tool shell adds it, from the env file. So load that file the
+ * way the tool shell will and look at the PATH it leaves. Claude Code then puts a
+ * wrapper of its own in front, which runs the first rm behind the last PATH entry that
+ * holds the wrapper: with one already in there, the stand-in would be passed over.
+ *
+ * This starts a shell, so it is asked only when the answer decides a refusal.
+ */
+function standInComing(command, env = process.env) {
+  const file = env.CLAUDE_ENV_FILE;
+  const dir = (env.HOV_GUARD_RM_DIR || path.join(homeOf(env), '.local', 'lib', 'hov-guard', 'bin')).replace(/\/$/, '');
+  if (env.HOV_GUARD_RM !== 'on' || !file || !path.isAbsolute(dir) || MOVES_RM.test(joined(command))) return false;
   try {
-    const file = path.join(dir, 'rm');
-    fs.accessSync(file, fs.constants.X_OK);
-    return fs.statSync(file).isFile();
+    const program = path.join(dir, 'rm');
+    fs.accessSync(program, fs.constants.X_OK);
+    if (!fs.statSync(program).isFile()) return false;
   } catch {
     return false;
   }
+  const res = spawnSync('bash', ['--noprofile', '--norc', '-c', '. "$1" >/dev/null 2>&1; printf %s "$PATH"', 'hov-guard', file], {
+    // The env file moves a tool shell into a memory scope of its own. Not this one.
+    env: { ...env, HOV_STACK_TOOL_RESCOPE: 'off' },
+    encoding: 'utf8',
+    timeout: 2000,
+    killSignal: 'SIGKILL',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (res.error || res.status !== 0) return false;
+  const entries = res.stdout.split(':');
+  return entries[0] === dir && !entries.some((entry) => entry.includes('/rm-guard/'));
 }
 
 function unanswered(command, why) {
   const repair = 'Repair it with `scripts/install-hov-guard-rm.sh` from the hov-stack checkout, or tell the person you work for.';
-  if (!uncovered(command) && standInReady(process.env)) {
+  if (!uncovered(command) && standInComing(command)) {
     process.stderr.write(`[hov-guard] the command was not checked before it ran: ${why}. ${repair}\n`);
     return null;
   }
@@ -203,7 +236,8 @@ function run(rawInput, ctx) {
       // The logger retains a command excerpt. SQL and redirected values can be private.
     });
 
-    const answer = ask(command, input.cwd);
+    let answer = ask(command, input.cwd, true);
+    if (answer.rule === 'unchecked' && standInComing(command)) answer = ask(command, input.cwd, false);
     if (answer.failed) {
       const refusal = unanswered(command, answer.failed);
       return refusal === null ? rawInput : deny(refusal);
