@@ -643,6 +643,26 @@ def verify_fresh() -> int:
     return 0
 
 
+def uncommitted(outputs: dict[str, str]) -> list[str]:
+    """The destinations this run would change whose present content is in no commit.
+
+    On 2026-12-22 a run with no arguments replaced six files of uncommitted work
+    in the default skeleton. Outside a git checkout every existing file counts.
+    """
+    at_risk: list[str] = []
+    for rel, out in outputs.items():
+        dst = SKELETON / rel
+        if not dst.exists() or dst.read_bytes() == out.encode("utf-8"):
+            continue
+        status = subprocess.run(
+            ["git", "-C", str(SKELETON), "status", "--porcelain", "--ignored", "--", rel],
+            capture_output=True, text=True,
+        )
+        if status.returncode != 0 or status.stdout.strip():
+            at_risk.append(rel)
+    return at_risk
+
+
 def main() -> int:
     check_only = "--check" in sys.argv
     if not SKELETON.exists():
@@ -659,6 +679,7 @@ def main() -> int:
               "<overlay>/private-tokens; vendoring with the fixed rules only",
               file=sys.stderr)
 
+    outputs: dict[str, str] = {}
     for src_rel, dst_rel in VENDORED.items():
         src = SOURCE / src_rel
         if not src.exists():
@@ -667,13 +688,25 @@ def main() -> int:
         out = transform(src.read_text(encoding="utf-8"))
         if dst_rel == "skills/papercut/SKILL.md":
             out = apply_skill_launcher_form(out)
-        dst = SKELETON / dst_rel
+        outputs[dst_rel] = out
         if check_only:
             print(f"  would write {dst_rel} ({len(out)} bytes)")
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text(out, encoding="utf-8")
-        print(f"  vendored {src_rel} -> {dst_rel}")
+
+    if not check_only:
+        at_risk = uncommitted(outputs)
+        if at_risk:
+            print(f"nothing written: {SKELETON} holds changes that no commit has, and this "
+                  "run would replace them:", file=sys.stderr)
+            for rel in at_risk:
+                print(f"  {rel}", file=sys.stderr)
+            print("Commit them there, or set PAPERCUT_VENDOR_SKELETON to a clean worktree. "
+                  "To only compare, use --check or --verify-fresh.", file=sys.stderr)
+            return 1
+        for src_rel, dst_rel in VENDORED.items():
+            dst = SKELETON / dst_rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(outputs[dst_rel], encoding="utf-8")
+            print(f"  vendored {src_rel} -> {dst_rel}")
 
     if check_only:
         return 0
