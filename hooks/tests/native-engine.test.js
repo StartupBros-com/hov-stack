@@ -440,12 +440,12 @@ test('scriptc adapter: filterDriverFlags strips clang-only -target for gcc and p
     ['-target', 'x86_64-linux-gnu', '-O2']
   );
   const parsed = scriptcMod.parseCoverageOutput(
-    'statements analyzed   862\ncompile statically    862  (100%)\ndeferred to runtime   2 sites\n'
+    'statements analyzed   862\ncompile statically    862  (100%)\ndeferred to runtime   2 sites\nruns at startup       3 sites\n'
   );
   assert.strictEqual(parsed.statementsAnalyzed, 862);
   assert.strictEqual(parsed.staticStatements, 862);
   assert.strictEqual(parsed.staticPct, 100);
-  assert.strictEqual(parsed.deferredSites, 2);
+  assert.strictEqual(parsed.deferredSites, 5);
   assert.strictEqual(parsed.hasBlockers, false);
 });
 

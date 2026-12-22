@@ -1835,7 +1835,7 @@ func (d *decider) find(run running, sh *shell) {
 		}
 		recursive, named := removes(ran.args)
 		// Not `rm {}/.DS_Store` or `rm {}.orig`, which pick the file themselves.
-		rm[i] = !recursive && slices.ContainsFunc(named, func(w word) bool { return w.known && w.text == "{}" })
+		rm[i] = !recursive && slices.ContainsFunc(named, func(w word) bool { return !w.known || strings.HasSuffix(w.text, "{}") })
 		if recursive && ran.skip != "" {
 			d.refuse(answer{Rule: ruleUnchecked}, refused,
 				"Its find runs a recursive rm that is not checked when it runs, because "+ran.skip+", and that rm removes whatever find hands it.",
