@@ -1,0 +1,393 @@
+"""scripts/work-copies.py: what a lost checkout gets back, and what saving never touches."""
+
+import fcntl
+import hashlib
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "work-copies.py"
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="work-copies-test.")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.roots = self.tmp / "roots"
+        self.store = self.tmp / "store"
+        self.home.mkdir()
+        self.roots.mkdir()
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("GIT_", "WORK_COPIES_", "XDG_", "HOV_"))}
+        self.env.update(HOME=str(self.home), ROOT=str(self.roots),
+                        WORK_COPIES_DIR=str(self.store), GIT_CONFIG_NOSYSTEM="1",
+                        GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                        GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+
+    def git(self, where, *args):
+        return subprocess.run(["git", "-C", str(where), *args], env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def repo(self, name="app", remote=True):
+        repo = self.roots / name
+        repo.mkdir()
+        self.git(repo, "init", "-q", "-b", "main")
+        for file in ("tracked.txt", "doomed.txt", "old name.txt"):
+            (repo / file).write_text(file + " v1\n")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "base")
+        if remote:
+            bare = self.tmp / (name + "-remote.git")
+            self.git(self.tmp, "clone", "-q", "--bare", str(repo), str(bare))
+            self.git(repo, "remote", "add", "origin", str(bare))
+            self.git(repo, "fetch", "-q", "origin")
+        return repo
+
+    def commit(self, where, file, message):
+        (where / file).write_text(message + "\n")
+        self.git(where, "add", "--", file)
+        self.git(where, "commit", "-qm", message)
+        return self.git(where, "rev-parse", "HEAD")
+
+    def run_tool(self, *args, code=0, env=None):
+        done = subprocess.run([sys.executable, "-I", str(SCRIPT), *args], env=env or self.env,
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        return done.stdout + done.stderr
+
+    def copies(self, kind, path):
+        """(id, content column) of each copy of path, newest first."""
+        rows = [line.split("\t") for line in self.run_tool("list", "--limit", "0").splitlines()]
+        return [(r[0], r[4]) for r in rows if len(r) == 6 and r[3] == kind and r[5] == str(path)]
+
+    def restore(self, ident, *extra, name="out"):
+        out = self.tmp / name
+        self.run_tool("restore", ident, str(out), *extra)
+        return out
+
+    def snapshot(self, root):
+        seen = {}
+        for folder, dirs, files in os.walk(root):
+            for name in dirs + files + ["."]:
+                path = os.path.join(folder, name)
+                info = os.lstat(path)
+                data = b""
+                if stat.S_ISREG(info.st_mode):
+                    with open(path, "rb") as handle:
+                        data = hashlib.sha256(handle.read()).digest()
+                seen[path] = (info.st_mode, info.st_size, info.st_mtime_ns, info.st_ino, data)
+        return seen
+
+    def stored(self):
+        return {str(p.relative_to(self.store)) for p in self.store.rglob("*") if p.is_file()}
+
+    # ---- restoring -----------------------------------------------------------
+
+    def test_restores_a_removed_worktree(self):
+        repo = self.repo()
+        tree = self.tmp / "tree"
+        self.git(repo, "worktree", "add", "-q", "-b", "side", str(tree))
+        (tree / "tracked.txt").write_text("edited\n")
+        (tree / "doomed.txt").unlink()
+        self.git(tree, "mv", "old name.txt", "new name.txt")
+        odd = "a b\nc.txt"
+        (tree / odd).write_text("odd\n")
+        (tree / "big.bin").write_bytes(b"x" * (5 * 1024 * 1024 + 1))
+        (tree / "dir").mkdir()
+        (tree / "dir" / "new.sh").write_text("#!/bin/sh\n")
+        (tree / "dir" / "new.sh").chmod(0o755)
+        os.symlink("/etc/hostname", tree / "link")
+        (tree / "secret.log").write_text("ignored\n")
+        (repo / ".git" / "info" / "exclude").write_text("*.log\n")
+        self.run_tool("save")
+        shutil.rmtree(tree)
+        self.run_tool("save")  # the worktree is gone; its copy stays
+        (ident, what), = self.copies("files", tree)
+        self.assertEqual(what, "5 files, 2 deleted, 1 left out")
+        shutil.rmtree(repo)  # restoring files needs only the store
+        out = self.restore(ident)
+        files = out / "files"
+        self.assertEqual((files / "tracked.txt").read_text(), "edited\n")
+        self.assertEqual((files / "new name.txt").read_text(), "old name.txt v1\n")
+        self.assertEqual((files / odd).read_text(), "odd\n")
+        self.assertTrue(os.access(files / "dir" / "new.sh", os.X_OK))
+        self.assertEqual(os.readlink(files / "link"), "/etc/hostname")
+        self.assertFalse((files / "big.bin").exists())
+        self.assertFalse((files / "secret.log").exists())
+        manifest = (out / "MANIFEST.txt").read_text()
+        self.assertIn("deleted: files/doomed.txt\n", manifest)
+        self.assertIn("deleted: files/old name.txt\n", manifest)
+        self.assertIn("left out (5242881 bytes, over 5 MB): files/big.bin\n", manifest)
+
+    def test_keeps_a_staged_version_that_differs_from_the_file(self):
+        repo = self.repo()
+        (repo / "tracked.txt").write_text("staged\n")
+        self.git(repo, "add", "tracked.txt")
+        (repo / "tracked.txt").write_text("later\n")
+        (repo / "only-in-index.txt").write_text("index\n")
+        self.git(repo, "add", "only-in-index.txt")
+        (repo / "only-in-index.txt").unlink()
+        self.run_tool("save")
+        out = self.restore(self.copies("files", repo)[0][0])
+        self.assertEqual((out / "files" / "tracked.txt").read_text(), "later\n")
+        self.assertEqual((out / "staged" / "tracked.txt").read_text(), "staged\n")
+        self.assertEqual((out / "staged" / "only-in-index.txt").read_text(), "index\n")
+
+    def test_keeps_a_conflicted_file_and_never_reads_through_a_linked_folder(self):
+        repo = self.repo()
+        self.git(repo, "branch", "other")
+        (repo / "tracked.txt").write_text("ours\n")
+        self.git(repo, "commit", "-qam", "ours")
+        self.git(repo, "checkout", "-q", "other")
+        self.git(repo, "rm", "-q", "tracked.txt")
+        self.git(repo, "commit", "-qm", "delete")
+        self.git(repo, "checkout", "-q", "main")
+        (repo / "sub").mkdir()
+        self.commit(repo, "sub/in.txt", "inside")
+        merge = subprocess.run(["git", "-C", str(repo), "merge", "other"], env=self.env,
+                               capture_output=True)
+        self.assertNotEqual(merge.returncode, 0)  # left unmerged: "deleted by them"
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "in.txt").write_text("not ours\n")
+        shutil.rmtree(repo / "sub")
+        os.symlink(outside, repo / "sub")
+        self.run_tool("save")
+        out = self.restore(self.copies("files", repo)[0][0])
+        self.assertEqual((out / "files" / "tracked.txt").read_text(), "ours\n")
+        self.assertEqual(os.readlink(out / "files" / "sub"), str(outside))
+        self.assertIn("deleted: files/sub/in.txt\n", (out / "MANIFEST.txt").read_text())
+
+    def test_restores_unpushed_commits_detached_heads_and_stashes(self):
+        repo = self.repo()
+        first = self.commit(repo, "one.txt", "one")
+        tree = self.tmp / "tree"
+        self.git(repo, "worktree", "add", "-q", "--detach", str(tree), "origin/main")
+        detached = self.commit(tree, "loose.txt", "loose")
+        (repo / "tracked.txt").write_text("stash me first\n")
+        self.git(repo, "stash", "push", "-q")
+        older = self.git(repo, "rev-parse", "stash@{0}")
+        (repo / "tracked.txt").write_text("stash me second\n")
+        self.git(repo, "stash", "push", "-q")
+        self.run_tool("save")
+        second = self.commit(repo, "two.txt", "two")  # the next pass adds only this
+        self.run_tool("save")
+        self.assertEqual(len(list((self.store / "packs").iterdir())), 2)
+        ident, what = self.copies("commits", repo / ".git")[0]
+        self.assertIn("4 tips", what)
+        remote = self.tmp / "app-remote.git"
+        shutil.rmtree(repo)
+        shutil.rmtree(tree)
+
+        # Without the source repository the history below comes from the remote.
+        said = self.run_tool("restore", ident, str(self.tmp / "alone"), code=1)
+        self.assertIn("--from", said)
+        out = self.restore(ident, "--from", str(remote)) / "repo.git"
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/main"), second)
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/main~1"), first)
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/stash/1"), older)
+        self.assertEqual(self.git(out, "show", "refs/restored/stash/1:tracked.txt"),
+                         "stash me first")
+        self.assertIn(detached, self.git(out, "for-each-ref", "refs/restored/worktree-head"))
+        self.assertNotIn("remote.origin", self.git(out, "config", "--list", "--local"))
+
+    def test_a_repository_without_a_remote_restores_from_the_store_alone(self):
+        repo = self.repo(remote=False)
+        head = self.git(repo, "rev-parse", "HEAD")
+        self.run_tool("save")
+        ident = self.copies("commits", repo / ".git")[0][0]
+        shutil.rmtree(repo)
+        out = self.restore(ident) / "repo.git"
+        self.assertEqual(self.git(out, "log", "--format=%H", "refs/restored/heads/main"), head)
+
+    def test_restore_writes_only_into_a_new_folder_outside_checkouts(self):
+        repo = self.repo()
+        (repo / "tracked.txt").write_text("edited\n")
+        self.run_tool("save")
+        ident = self.copies("files", repo)[0][0]
+        full = self.tmp / "full"
+        full.mkdir()
+        (full / "mine").write_text("keep")
+        for target in (full, repo, repo / "sub", self.store / "sub"):
+            self.run_tool("restore", ident, str(target), code=1)
+        self.assertEqual(os.listdir(full), ["mine"])
+        self.assertFalse((repo / "sub").exists())
+        self.run_tool("restore", "../../x", str(self.tmp / "no"), code=1)
+
+    # ---- saving --------------------------------------------------------------
+
+    def test_saving_leaves_the_repository_byte_for_byte(self):
+        repo = self.repo()
+        self.commit(repo, "one.txt", "one")
+        (repo / "tracked.txt").write_text("stashed\n")
+        self.git(repo, "stash", "push", "-q")
+        (repo / "tracked.txt").write_text("staged\n")
+        self.git(repo, "add", "tracked.txt")
+        (repo / "tracked.txt").write_text("later\n")
+        (repo / "new.txt").write_text("new\n")
+        os.utime(repo / "doomed.txt", (1, 1))  # stale stat data: status would refresh the index
+        ran = self.tmp / "ran"
+        hook = self.tmp / "hook.sh"
+        hook.write_text("#!/bin/sh\necho ran >> '%s'\ncat\n" % ran)
+        hook.chmod(0o755)
+        (repo / ".git" / "info" / "attributes").write_text("*.txt filter=probe\n")
+        self.git(repo, "config", "filter.probe.clean", str(hook))
+        self.git(repo, "config", "filter.probe.required", "true")
+        self.git(repo, "config", "core.fsmonitor", str(hook))
+        before = self.snapshot(repo)
+        self.run_tool("save")
+        self.assertEqual(self.snapshot(repo), before)
+        self.assertFalse(ran.exists())
+
+    def test_a_partial_clone_is_not_made_to_fetch(self):
+        source = self.repo("source", remote=False)
+        self.git(source, "config", "uploadpack.allowFilter", "true")
+        clone = self.roots / "partial"
+        self.git(self.tmp, "clone", "-q", "--filter=blob:none", "--no-checkout",
+                 source.as_uri(), str(clone))
+        before = self.snapshot(clone / ".git" / "objects")
+        self.run_tool("save")
+        self.assertEqual(self.snapshot(clone / ".git" / "objects"), before)
+
+    def test_a_broken_repository_does_not_stop_a_healthy_one(self):
+        broken = self.repo("broken")
+        healthy = self.repo("healthy")
+        for repo in (broken, healthy):
+            (repo / "tracked.txt").write_text("edited\n")
+        (broken / ".git" / "index").write_bytes(b"not an index")
+        (healthy / ".git" / "index.lock").write_text("")
+        said = self.run_tool("save")
+        self.assertIn("not saved: %s" % broken, said)
+        self.assertEqual(self.copies("files", healthy)[0][1], "1 files, 0 deleted, 0 left out")
+        self.assertEqual(self.copies("files", broken), [])
+
+    def test_an_unchanged_worktree_adds_nothing(self):
+        repo = self.repo()
+        self.commit(repo, "one.txt", "one")
+        (repo / "tracked.txt").write_text("edited\n")
+        clean = self.repo("clean")
+        self.run_tool("save")
+        before = self.stored()
+        said = self.run_tool("save")
+        self.assertIn(" 0 new copies, 0 errors", said)
+        self.assertEqual(self.stored(), before)
+        self.assertEqual(self.copies("files", clean) + self.copies("commits", clean / ".git"), [])
+
+    def test_the_store_is_private(self):
+        repo = self.repo()
+        (repo / ".env").write_text("secret\n")
+        self.commit(repo, "one.txt", "one")
+        self.run_tool("save")
+        for path in [self.store, *self.store.rglob("*")]:
+            want = 0o700 if path.is_dir() else 0o600
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), want, path)
+
+    def test_a_folder_that_is_not_a_store_is_left_alone(self):
+        self.store.mkdir()
+        (self.store / "mine").write_text("keep")
+        self.assertIn("not a store", self.run_tool("save", code=1))
+        self.run_tool("prune", code=1)
+        self.assertEqual(os.listdir(self.store), ["mine"])
+
+    def test_a_second_run_leaves_the_store_to_the_first(self):
+        repo = self.repo()
+        self.run_tool("save")
+        (repo / "tracked.txt").write_text("edited\n")
+        with open(self.store / "lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("another run", self.run_tool("save"))
+        self.assertEqual(self.copies("files", repo), [])
+
+    def test_a_killed_run_leaves_the_earlier_copies_readable(self):
+        repo = self.repo()
+        (repo / "tracked.txt").write_text("first\n")
+        self.run_tool("save")
+        ident = self.copies("files", repo)[0][0]
+        self.commit(repo, "one.txt", "one")
+        (repo / "tracked.txt").write_text("second\n")
+        # A git that kills the run while it is writing the commits' pack.
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        wrapper = bin_dir / "git"
+        wrapper.write_text('#!/bin/sh\ncase " $* " in *" pack-objects "*) echo partial; '
+                           'kill -9 $PPID; exit 1 ;; esac\nexec "%s" "$@"\n' % shutil.which("git"))
+        wrapper.chmod(0o755)
+        env = dict(self.env, PATH="%s%s%s" % (bin_dir, os.pathsep, self.env["PATH"]))
+        self.run_tool("save", code=-signal.SIGKILL, env=env)
+        self.assertTrue(os.listdir(self.store / "tmp"))
+        out = self.restore(ident)
+        self.assertEqual((out / "files" / "tracked.txt").read_text(), "first\n")
+        self.run_tool("save")
+        self.assertEqual(os.listdir(self.store / "tmp"), [])
+        self.assertIn("1 unpushed commits", self.copies("commits", repo / ".git")[0][1])
+
+    # ---- pruning -------------------------------------------------------------
+
+    def age(self, days):
+        then = time.time() - days * 86400
+        for record in (self.store / "copies").rglob("*.json"):
+            os.utime(record, (then, then))
+
+    def test_old_copies_go_and_current_ones_stay(self):
+        repo = self.repo()
+        gone = self.repo("gone")
+        (repo / "tracked.txt").write_text("old\n")
+        (gone / "tracked.txt").write_text("last words\n")
+        self.run_tool("save")
+        (repo / "tracked.txt").write_text("new\n")
+        self.run_tool("save")
+        shutil.rmtree(gone)
+        self.age(6)
+        self.run_tool("prune")
+        self.assertEqual(len(self.copies("files", repo)), 2)
+        self.assertEqual(len(self.copies("files", gone)), 1)  # kept for the full age
+        self.age(8)
+        blobs = len(list((self.store / "blobs").rglob("?" * 64)))
+        self.run_tool("prune")
+        (ident, _), = self.copies("files", repo)  # the newest of a live worktree stays
+        self.assertEqual(self.copies("files", gone), [])
+        self.assertEqual(len(list((self.store / "blobs").rglob("?" * 64))), blobs - 2)
+        self.assertEqual((self.restore(ident) / "files" / "tracked.txt").read_text(), "new\n")
+
+    def test_prune_deletes_nothing_outside_the_store(self):
+        repo = self.repo()
+        (repo / "tracked.txt").write_text("edited\n")
+        self.run_tool("save")
+        outside = self.tmp / "outside"
+        (outside / "ab").mkdir(parents=True)
+        planted = [outside / ("a" * 64), outside / "ab" / ("b" * 64),
+                   outside / "20000101T000000000000Z.json"]
+        for path in planted:
+            path.write_text('{"kind": "files", "path": "/nowhere"}')
+            os.utime(path, (1, 1))
+        os.symlink(outside, self.store / "copies" / ("c" * 16))
+        os.symlink(outside, self.store / "blobs" / "cd")
+        os.symlink(planted[0], self.store / "packs" / ("d" * 64))
+        (self.store / "pruned").unlink()
+        os.symlink(planted[1], self.store / "pruned")
+        before = planted[1].read_text()
+        self.age(30)
+        self.assertIn("stored data kept", self.run_tool("prune"))
+        self.assertEqual([p.exists() for p in planted], [True] * 3)
+        os.unlink(self.store / "copies" / ("c" * 16))
+        self.assertIn("blobs/cd is not a folder", self.run_tool("prune"))
+        self.assertEqual([p.exists() for p in planted], [True] * 3)
+        self.assertFalse(os.path.lexists(self.store / "packs" / ("d" * 64)))  # the link, not its file
+        self.assertEqual(planted[1].read_text(), before)
+        # A store folder replaced by a link is refused, not followed.
+        shutil.rmtree(self.store / "copies")
+        os.symlink(outside, self.store / "copies")
+        self.run_tool("prune", code=1)
+        self.assertEqual([p.exists() for p in planted], [True] * 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
