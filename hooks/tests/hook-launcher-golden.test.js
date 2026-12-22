@@ -14,7 +14,7 @@
  * failed on.
  *
  * Corpus: allow AND deny/ask/rewrite payloads for every PreToolUse guard, plus the
- * PostToolUse, PreCompact, SessionStart, Stop and UserPromptSubmit hooks, drawn from the
+ * PostToolUse, PreCompact, SessionStart and UserPromptSubmit hooks, drawn from the
  * per-hook test files. Each case pins the KIND of its OLD answer (deny, ask, rewrite,
  * quiet, ...), so the corpus cannot quietly decay into all-pass-through payloads, which
  * would let a launcher that never starts node pass.
@@ -95,14 +95,6 @@ const BASH_ALL_MEMBERS = new Set([
   'PreToolUse/runner-guard.js',
   'PreToolUse/pgrep-self-match-guard.js',
 ]);
-// Switched off in the template but still shipped: whoever wants one back registers this
-// command (the release note's spelling), so its launcher behavior stays covered.
-const optIn = (event, matcher, key) => [key, { event, matcher, command: `${LAUNCHER_PREFIX}"$HOME/.claude/hooks/${key}"` }];
-const OPT_IN = new Map([
-  optIn('PreToolUse', 'Bash', 'PreToolUse/grep-cost-guard.js'),
-  optIn('PreToolUse', 'Bash', 'PreToolUse/shape-rewrite.js'),
-  optIn('Stop', '*', 'Stop/verify-on-stop.js'),
-]);
 // Legacy direct-invocation skip-gated guards kept in node-hook for unmerged installs.
 const LEGACY_GATED_KEYS = new Set([
   'PreToolUse/runner-guard.js',
@@ -111,11 +103,6 @@ const LEGACY_GATED_KEYS = new Set([
 
 /** Find the registered command for a hook key: a script path, or `run-with-flags:<hookId>`. */
 function commandFor(hooks, key) {
-  if (OPT_IN.has(key)) {
-    const registered = hooks.filter((h) => h.command.includes(`/${key}"`));
-    assert.strictEqual(registered.length, 0, `${key} is switched off, got ${registered.length} registration(s)`);
-    return OPT_IN.get(key);
-  }
   const lookup = BASH_ALL_MEMBERS.has(key) ? BASH_ALL_KEY : key;
   const hit = hooks.filter((h) => (lookup.includes(':') ? h.command.includes(`"${lookup.slice(lookup.indexOf(":") + 1)}"`) : h.command.includes(`/${lookup}"`)));
   assert.strictEqual(hit.length, 1, `exactly one registered command for ${key}, got ${hit.length}`);
@@ -152,24 +139,8 @@ function gitRepo({ branch = 'main', remote = 'https://github.com/acme/widgets.gi
   return { root: dir, cwd: dir };
 }
 
-function worktreeFx() {
-  const root = mkTmp('golden-wt-');
-  const wt = path.join(root, '.claude', 'worktrees', 'demo-hook');
-  const scratch = path.join(root, 'scratch');
-  fs.mkdirSync(wt, { recursive: true });
-  fs.mkdirSync(scratch, { recursive: true });
-  return { root, cwd: wt, scratch };
-}
-
 function plainFx() {
   const root = mkTmp('golden-plain-');
-  return { root, cwd: root };
-}
-
-function verifyFx() {
-  const root = mkTmp('golden-verify-');
-  fs.mkdirSync(path.join(root, '.claude'), { recursive: true });
-  fs.writeFileSync(path.join(root, '.claude', 'verify.sh'), '#!/usr/bin/env bash\nexit 1\n', { mode: 0o755 });
   return { root, cwd: root };
 }
 
@@ -240,18 +211,12 @@ add(REWRITE_ID, 'git-guard: git status allowed', 'quiet', { fx: gitRepo, payload
 add(REWRITE_ID, 'git-guard: specific add allowed', 'quiet', { fx: gitRepo, payload: (fx) => bash('git add -- f', { cwd: fx.cwd }) });
 add(REWRITE_ID, 'git-guard: non-Bash tool ignored', 'quiet', { fx: gitRepo, payload: (fx) => ({ tool_name: 'Read', tool_input: { file_path: '/etc/hostname' }, cwd: fx.cwd }) });
 
-const GC = 'PreToolUse/grep-cost-guard.js';
-add(GC, 'grep-cost: paired bounded spans denied', 'deny', { payload: () => bash("grep -E '.{0,120}(StartupBros|Will Mitchell).{0,160}' page.html") });
-add(GC, 'grep-cost: rg paired spans allowed (#378: the ugrep shim never reaches rg)', 'quiet', { payload: () => bash("rg '.{0,30}anchor.{0,30}' page.html") });
-add(GC, 'grep-cost: opaque pattern file denied', 'deny', { payload: () => bash('grep -f patterns.txt page.html') });
-add(GC, 'grep-cost: opaque $var pattern rewritten behind ulimit', 'rewrite', { payload: () => bash('grep "$PAT" page.html') });
-add(GC, 'grep-cost: plain grep allowed', 'quiet', { payload: () => bash('grep -n foo page.html') });
-add(GC, 'grep-cost: rg -F allowed', 'quiet', { payload: () => bash("rg -F 'a{1,50}a{1,50}' page.html") });
-
 const HJ = 'PreToolUse/heavy-job-admission.js';
 add(HJ, 'heavy-job: turbo --parallel denied', 'deny', { payload: () => bash('turbo run build --parallel') });
 add(HJ, 'heavy-job: TURBO_CONCURRENCY override denied', 'deny', { payload: () => bash('TURBO_CONCURRENCY=99 pnpm build') });
 add(HJ, 'heavy-job: pnpm build wrapped (rewrite)', 'rewrite', { payload: () => bash('pnpm build') });
+add(HJ, 'heavy-job: pnpm typecheck wrapped (rewrite)', 'rewrite', { payload: () => bash('pnpm typecheck') });
+add(HJ, 'heavy-job: pnpm compile wrapped (rewrite)', 'rewrite', { payload: () => bash('pnpm compile') });
 add(HJ, 'heavy-job: ls allowed', 'quiet', { payload: () => bash('ls -la') });
 
 const WA = 'PreToolUse/whatsapp-guard.js';
@@ -298,12 +263,6 @@ add(PLG, 'peer-loop-guard: hov send after a refused send from the same turn deni
 add(PLG, 'peer-loop-guard: SendMessage to a subagent allowed', 'quiet', { payload: () => sendMsg({ to: 'researcher', recipient_kind: 'agent', message: 'PING' }) });
 add(PLG, 'peer-loop-guard: hov send from a 19-hop turn allowed (the hop rule is native only)', 'quiet', { payload: () => bash('hov send --to h1:worker "x"', { transcript_path: PLG_TX }) });
 add(PLG, 'peer-loop-guard: ls skipped by the launcher', 'quiet', { skips: true, payload: () => bash('ls') });
-
-const SR = 'PreToolUse/shape-rewrite.js';
-add(SR, 'shape-rewrite: command substitution rewritten', 'rewrite', { fx: worktreeFx, payload: (fx) => bash('echo $(date)', { cwd: fx.cwd, scratchpad_dir: fx.scratch }) });
-add(SR, 'shape-rewrite: plain echo untouched', 'quiet', { fx: worktreeFx, payload: (fx) => bash('echo hello', { cwd: fx.cwd, scratchpad_dir: fx.scratch }) });
-add(SR, 'shape-rewrite: reach outside roots untouched', 'quiet', { fx: worktreeFx, payload: (fx) => bash('git commit -m "$(cat /home/user/dotfiles/CLAUDE.md)"', { cwd: fx.cwd, scratchpad_dir: fx.scratch }) });
-add(SR, 'shape-rewrite: SHAPE_REWRITE_DISABLE leaves it', 'quiet', { fx: worktreeFx, env: { SHAPE_REWRITE_DISABLE: '1' }, payload: (fx) => bash('echo $(date)', { cwd: fx.cwd, scratchpad_dir: fx.scratch }) });
 
 const LG = 'PreToolUse/loop-guard.js';
 add(LG, 'loop-guard: not opted in, Bash passes', 'quiet', { payload: () => bash('gh pr merge') });
@@ -391,11 +350,6 @@ add('SessionStart/settings-apply.js', 'settings apply: unrelated config is quiet
 add(LP, 'launchpad: non-git directory is silent', 'quiet', { payload: (fx) => ({ hook_event_name: 'SessionStart', source: 'startup', cwd: fx.cwd }) });
 add(LP, 'launchpad: malformed input is silent', 'quiet', { payload: () => 'not-json{{{' });
 add('SessionStart/gateway-models-refresh.js', 'gateway-models-refresh: no gateway configured is silent', 'quiet', { payload: () => ({ hook_event_name: 'SessionStart', source: 'startup' }) });
-
-const VS = 'Stop/verify-on-stop.js';
-add(VS, 'verify-on-stop: stop_hook_active short-circuits', 'quiet', { fx: verifyFx, payload: (fx) => ({ cwd: fx.cwd, stop_hook_active: true }) });
-add(VS, 'verify-on-stop: failing verify.sh blocks the stop', 'block', { fx: verifyFx, env: { CLAUDE_VERIFY_ON_STOP: '1' }, payload: (fx) => ({ cwd: fx.cwd, stop_hook_active: false }) });
-add(VS, 'verify-on-stop: untrusted dir is a no-op', 'quiet', { fx: verifyFx, env: { CLAUDE_VERIFY_TRUSTED_ROOTS: '/nonexistent' }, payload: (fx) => ({ cwd: fx.cwd, stop_hook_active: false }) });
 
 const SM = 'UserPromptSubmit/skill-mention-resolver.js';
 const skillHome = (home) => {

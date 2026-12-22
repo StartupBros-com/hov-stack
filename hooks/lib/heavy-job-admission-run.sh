@@ -8,10 +8,9 @@
 # isolated session every command the gate ADMITTED became un-runnable, the
 # agent saw a refusal naming the wrapper's substitutions instead of its own
 # command, and retried (dotfiles #864: 312 refusals in one day, 27 deep in one
-# session). A script run by absolute path is never parsed internally (measured
-# in harness/worktree-command-shapes.md and re-probed 2026-09-02 with
-# quoted operands as arguments). The wrapper retains the original fail-closed
-# tool resolution, user-owned 0700 runtime directory, lock guards, and
+# session). A script run by absolute path is never parsed internally (probed
+# 2026-09-02 with quoted operands as arguments). The wrapper retains the
+# original fail-closed tool resolution, user-owned 0700 runtime directory, lock guards, and
 # process-group drain; an enabled native memory-limit value also puts only the
 # admitted command in a transient user scope with a finite MemoryMax and a swap
 # bound (MemorySwapMax, the RAM cap unless HOV_STACK_TOOL_SWAP_LIMIT says otherwise).

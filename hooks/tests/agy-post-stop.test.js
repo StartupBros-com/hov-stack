@@ -1,6 +1,6 @@
 'use strict';
 // Black-box tests for Antigravity CLI (agy) PostToolUse (auto-format,
-// papercut-log) and Stop (verify-on-stop) hook adapters and their sh launchers.
+// papercut-log) hook adapters and their sh launchers.
 const { test } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
@@ -10,7 +10,6 @@ const { spawnSync } = require('node:child_process');
 
 const HOOKS_DIR = path.resolve(__dirname, '..', 'agy');
 const AUTO_FORMAT_SH = path.join(HOOKS_DIR, 'agy-auto-format.sh');
-const VERIFY_STOP_SH = path.join(HOOKS_DIR, 'agy-verify-on-stop.sh');
 const PAPERCUT_SH = path.join(HOOKS_DIR, 'agy-papercut-log.sh');
 
 function mkTmp(prefix) {
@@ -101,105 +100,7 @@ test('agy-auto-format skips non-JS/TS files and failed calls', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 2. agy-verify-on-stop.{sh,js}
-// ---------------------------------------------------------------------------
-
-function makeVerifyProject(exitCode) {
-  const dir = mkTmp('agy-vos-');
-  fs.mkdirSync(path.join(dir, '.claude'), { recursive: true });
-  const canary = path.join(dir, 'RAN');
-  fs.writeFileSync(
-    path.join(dir, '.claude', 'verify.sh'),
-    `#!/usr/bin/env bash\ntouch ${JSON.stringify(canary)}\necho "check exited ${exitCode}"\nexit ${exitCode}\n`,
-  );
-  return { dir, canary };
-}
-
-test('agy-verify-on-stop drains adapter input without starting Node; only exact 1 skips', () => {
-  const { dir, canary } = makeVerifyProject(1);
-  try {
-    const launches = path.join(dir, 'launches');
-    fs.writeFileSync(path.join(dir, 'node'),
-      '#!/bin/sh\nprintf x >> "$LAUNCHES"\nexec "$REAL_NODE" "$@"\n', { mode: 0o755 });
-    const env = {
-      PATH: `${dir}:${process.env.PATH}`, LAUNCHES: launches, REAL_NODE: process.execPath,
-      CLAUDE_VERIFY_ON_STOP: '1', HOV_AGY_ADAPTER: '1',
-    };
-    const payload = { cwd: dir, terminationReason: 'NO_TOOL_CALL', fullyIdle: true };
-    const input = JSON.stringify({ ...payload, padding: 'x'.repeat(512 * 1024) });
-    // The adapter can supply a minimal PATH containing Node but no utilities.
-    for (const PATH of [env.PATH, dir]) {
-      const result = spawnSync('/bin/sh', [VERIFY_STOP_SH], {
-        input, env: { ...process.env, ...env, PATH }, encoding: 'utf8', timeout: 15000,
-      });
-      assert.ifError(result.error);
-      assert.strictEqual(result.status, 0);
-      assert.strictEqual(result.stderr, '');
-      assert.strictEqual(result.stdout, '{}\n');
-    }
-    assert.ok(!fs.existsSync(canary));
-    assert.ok(!fs.existsSync(launches), 'adapter Stop must not start Node');
-
-    const direct = runSh(VERIFY_STOP_SH, payload, { env: { ...env, HOV_AGY_ADAPTER: '0' } });
-    assert.strictEqual(direct.decision, 'continue');
-    assert.ok(fs.existsSync(canary));
-    assert.strictEqual(fs.readFileSync(launches, 'utf8'), 'x');
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('agy-verify-on-stop translates block -> continue on NO_TOOL_CALL failure', () => {
-  const { dir, canary } = makeVerifyProject(1);
-  try {
-    const out = runSh(VERIFY_STOP_SH, {
-      hookEventName: 'Stop',
-      cwd: dir,
-      conversationId: 'conv-abc12345',
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      continuationActive: false,
-    }, { env: { CLAUDE_VERIFY_ON_STOP: '1', HOV_AGY_ADAPTER: '' } });
-    assert.strictEqual(out.decision, 'continue');
-    assert.match(out.reason, /Verification gate FAILED/);
-    assert.ok(fs.existsSync(canary));
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('agy-verify-on-stop allows stop on passing verify and respects all short-circuit gates', () => {
-  const passing = makeVerifyProject(0);
-  const failing = makeVerifyProject(1);
-  try {
-    const env = { CLAUDE_VERIFY_ON_STOP: '1', HOV_AGY_ADAPTER: '' };
-    assert.deepStrictEqual(runSh(VERIFY_STOP_SH, {
-      cwd: passing.dir, terminationReason: 'NO_TOOL_CALL', fullyIdle: true, continuationActive: false,
-    }, { env }), {});
-    assert.ok(fs.existsSync(passing.canary), 'passing verify should have run');
-
-    // All gate-skip conditions against failing project must NOT run verify.sh.
-    const skipCases = [
-      { label: 'continuationActive', payload: { cwd: failing.dir, terminationReason: 'NO_TOOL_CALL', fullyIdle: true, continuationActive: true }, env },
-      { label: 'USER_CANCELED', payload: { cwd: failing.dir, terminationReason: 'USER_CANCELED', fullyIdle: true, continuationActive: false }, env },
-      { label: 'ERROR', payload: { cwd: failing.dir, terminationReason: 'ERROR', fullyIdle: true, continuationActive: false }, env },
-      { label: 'MAX_INVOCATIONS', payload: { cwd: failing.dir, terminationReason: 'MAX_INVOCATIONS', fullyIdle: true, continuationActive: false }, env },
-      { label: 'fullyIdle=false', payload: { cwd: failing.dir, terminationReason: 'NO_TOOL_CALL', fullyIdle: false, continuationActive: false }, env },
-      { label: 'adapter run', payload: { cwd: failing.dir, terminationReason: 'NO_TOOL_CALL', fullyIdle: true, continuationActive: false }, env: { ...env, HOV_AGY_ADAPTER: '1' } },
-      { label: 'missing cwd', payload: { terminationReason: 'NO_TOOL_CALL', fullyIdle: true, continuationActive: false }, env },
-    ];
-    for (const c of skipCases) {
-      assert.deepStrictEqual(runSh(VERIFY_STOP_SH, c.payload, { env: c.env }), {}, c.label);
-    }
-    assert.ok(!fs.existsSync(failing.canary), 'failing verify must not execute on any skipped gate');
-  } finally {
-    fs.rmSync(passing.dir, { recursive: true, force: true });
-    fs.rmSync(failing.dir, { recursive: true, force: true });
-  }
-});
-
-// ---------------------------------------------------------------------------
-// 3. agy-papercut-log.{sh,js}
+// 2. agy-papercut-log.{sh,js}
 // ---------------------------------------------------------------------------
 
 test('agy-papercut-log captures non-denial tool errors with unified tool names and redaction', () => {
@@ -268,15 +169,14 @@ test('agy-papercut-log captures non-denial tool errors with unified tool names a
 });
 
 // ---------------------------------------------------------------------------
-// 4. Missing-node fallback across all 3 launchers
+// 3. Missing-node fallback across both launchers
 // ---------------------------------------------------------------------------
 
-test('all three agy hook launchers fail open to {} when node is unavailable', () => {
+test('both agy hook launchers fail open to {} when node is unavailable', () => {
   const emptyBin = mkTmp('agy-nonode-');
   try {
     const env = { PATH: emptyBin, HOV_AGY_NODE_CANDIDATES: '/nonexistent/node' };
     assert.deepStrictEqual(runSh(AUTO_FORMAT_SH, { toolCall: { name: 'edit_file', args: { Path: '/a.ts' } } }, { env }), {});
-    assert.deepStrictEqual(runSh(VERIFY_STOP_SH, { cwd: '/tmp', terminationReason: 'NO_TOOL_CALL' }, { env }), {});
     assert.deepStrictEqual(runSh(PAPERCUT_SH, { toolCall: { name: 'read_file' }, error: 'boom' }, { env }), {});
   } finally {
     fs.rmSync(emptyBin, { recursive: true, force: true });

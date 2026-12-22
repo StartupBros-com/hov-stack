@@ -109,7 +109,7 @@ class ClaudeMdDatedCitationTests(unittest.TestCase):
     ) -> None:
         with_pointer = (
             "- Some rule. (Fleet's #1 denial cluster, 51 sessions/wk — 2026-08.) "
-            "Details: `harness/worktree-command-shapes.md`."
+            "Details: `harness/verification-architecture.md`."
         )
         without_pointer = (
             "- Some rule. (Fleet's #1 denial cluster, 51 sessions/wk — 2026-08.)"

@@ -1254,18 +1254,6 @@ else
   bad "read-ceiling-chunk rewrote a first attempt with no recorded failure (status $fresh_chunk_probe_status):"$'\n'"$fresh_chunk_probe_out"
 fi
 
-# -- Shape rewrite passes a non-isolated call through ---------------------------
-# A non-isolated call (cwd carries no .claude/worktrees/ segment) is outside
-# what this hook ever rewrites, so it must quietly pass through (empty
-# stdout, exit 0 -- issue #1339; no longer a byte-for-byte echo).
-fresh_shape_probe='{"tool_name":"Bash","tool_input":{"command":"echo hi"},"session_id":"s-fresh0000","cwd":"/tmp"}'
-fresh_shape_probe_out=$(printf '%s' "$fresh_shape_probe" | PAPERCUT_STORE="$TMP/shape-empty-store" node "$REPO/hooks/PreToolUse/shape-rewrite.js"); fresh_shape_probe_status=$?
-if [ "$fresh_shape_probe_status" -eq 0 ] && [ -z "$fresh_shape_probe_out" ]; then
-  ok
-else
-  bad "shape-rewrite rewrote a non-isolated call with no worktree cwd (status $fresh_shape_probe_status):"$'\n'"$fresh_shape_probe_out"
-fi
-
 # Pulled from sync.sh so the suite follows its unit list.
 eval "$(grep -E '^(UNITS|SYSTEM_UNITS)=' "$SYNC")"
 
@@ -2843,7 +2831,7 @@ done
 # PLANTED NEGATIVE 1 — the exact #454 shape. Re-register a guard at the
 # unversioned staging path this floor exists to catch; it must be reported.
 hookreg_neg=$TMP/hookreg-negative.json
-jq '.hooks.PreToolUse += [{"matcher":"Bash","hooks":[{"command":"node \"$HOME/.claude/emergency-oom-guard/hooks/PreToolUse/grep-cost-guard.js\""}]}]' \
+jq '.hooks.PreToolUse += [{"matcher":"Bash","hooks":[{"command":"node \"$HOME/.claude/emergency-oom-guard/hooks/PreToolUse/git-guard.js\""}]}]' \
   "$hookreg_settings" >"$hookreg_neg"
 if untracked_hook_targets "$hookreg_neg" 2>/dev/null | grep -q 'emergency-oom-guard'; then
   ok

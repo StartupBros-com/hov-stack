@@ -1409,20 +1409,16 @@ def quarantine_rule(sig: str) -> str | None:
     # structure, not signal -- the key lands on whichever file sorted first.
     if re.match(r"^bash:(?:total <n>$|[bcdlps-](?:[r-][w-][xst-]){3}[ .+@])", s):
         return "file-listing-line"
-    # A rewrite guard that let the call run logs a receipt through the denial
-    # channel so rewrites stay countable: `shape-rewrite:<shape>[+<shape>]` and
-    # grep-cost-guard's opaque rewrite. The receipt says "no action needed", yet
-    # on 2026-10-16 the heredoc and pkgmgr keys ranked third and sixth in the
-    # 7-day fix queue. The refused form (`shape-rewrite-refused:`) and the
-    # guard's real block are friction and stay ranked.
+    # Stored records keyed `shape-rewrite:<shape>[+<shape>]` or with an opaque
+    # rewrite from the slow-search guard are receipts: the call was rewritten
+    # and ran. On 2026-10-16 the heredoc and pkgmgr keys ranked third and sixth
+    # in the 7-day fix queue. The refused form (`shape-rewrite-refused:`) and a
+    # real block are friction and stay ranked.
     if re.match(r"^guard_blocked:(?:shape-rewrite:[a-z0-9]+(?:\+[a-z0-9]+)*"
                 r"|grep-cost-guard:opaque-rewrite)$", s):
         return "advisory-rewrite"
-    # A rewritten command that then fails prints the rewrite receipt first, so
-    # the failure is keyed on the receipt instead of its cause (552 records in
-    # the 30 days to 2026-10-16). papercut-log.js now skips that line
-    # (dotfiles#1840); this keeps the legacy keys already in the store, and
-    # those from sessions still running the old hook, out of the fix queue.
+    # A failure keyed on the receipt line instead of its cause says nothing
+    # fixable (552 records in the 30 days to 2026-10-16).
     if s.startswith("bash:[shape-rewrite] rewritten:"):
         return "rewrite-receipt-line"
     return None
@@ -1484,7 +1480,7 @@ _FIXTURE_ONLY_REASONS = ("Hook input is malformed", "Hook input is not an object
 _FIXTURE_HOOK_TEST_CWD = re.compile(r"^/tmp/|/claude(?:/hooks)?$|/hooks$")
 
 # A third fixture shape (measured 2026-08-29): the grep-cost-guard and
-# heavy-job-admission suites pin cwd to a directory that does not exist on
+# heavy-job-admission suites pinned cwd to a directory that does not exist on
 # this machine -- /home/<user>/SITES/demo, hardcoded in their test payloads --
 # so the same frozen pre-#530 worktree run that wrote the route-guard matrix
 # (09:01:13.879Z, 2026-08-28) landed 2,793 records there two seconds later

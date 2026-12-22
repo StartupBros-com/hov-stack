@@ -35,12 +35,6 @@
       "rootStrategy": "repo",
       "routes": [
         {
-          "subcommand": "grep-cost-guard",
-          "launcher": "node-hook",
-          "script": "PreToolUse/grep-cost-guard.js",
-          "testSuite": { "file": "grep-cost-guard.test.js" }
-        },
-        {
           "subcommand": "git-guard",
           "launcher": "node-hook",
           "flagWrap": {
@@ -83,12 +77,6 @@
           "launcher": "node-hook",
           "script": "PreToolUse/resend-write-guard.js",
           "testSuite": { "file": "resend-write-guard.test.js" }
-        },
-        {
-          "subcommand": "shape-rewrite",
-          "launcher": "node-hook",
-          "script": "PreToolUse/shape-rewrite.js",
-          "testSuite": { "file": "shape-rewrite.test.js" }
         },
         {
           "subcommand": "runner-guard",

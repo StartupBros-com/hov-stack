@@ -116,12 +116,12 @@ for f in \
   assert_eq "$mode" "600" "mode 0600 on $(basename "$f")"
 done
 
-# Verify hook order: dcg (versioned path!) -> hov-stack-guard -> hov-mail -> auto-format -> papercut -> verify-on-stop, and settings keys.
+# Verify hook order: dcg (versioned path!) -> hov-stack-guard -> hov-mail -> auto-format -> papercut, and settings keys.
 "$NODE_BIN" -e '
 const fs = require("fs");
 const h = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
 const keys = Object.keys(h);
-const want = ["dcg", "hov-stack-guard", "hov-mail", "hov-stack-auto-format", "hov-stack-papercut", "hov-stack-verify-on-stop"];
+const want = ["dcg", "hov-stack-guard", "hov-mail", "hov-stack-auto-format", "hov-stack-papercut"];
 if (JSON.stringify(keys.slice(0, want.length)) !== JSON.stringify(want)) {
   console.error("bad hook order:", keys); process.exit(1);
 }
@@ -130,9 +130,6 @@ if (h["hov-stack-auto-format"].PostToolUse[0].matcher !== "write_file|edit_file"
 }
 if (h["hov-stack-papercut"].PostToolUse[0].matcher !== "*") {
   console.error("bad papercut matcher:", h["hov-stack-papercut"]); process.exit(1);
-}
-if (h["hov-stack-verify-on-stop"].Stop[0].timeout !== 270) {
-  console.error("bad verify-on-stop timeout:", h["hov-stack-verify-on-stop"]); process.exit(1);
 }
 const dcgCmd = h.dcg.PreToolUse[0].hooks[0].command;
 if (!dcgCmd.endsWith("/v0.18.1/dcg")) { console.error("dcg not resolved:", dcgCmd); process.exit(1); }
@@ -232,6 +229,29 @@ assert_eq "$rc" "0" "user override install stays green"
 assert_contains "$out" "Kept your agy setting override(s): toolPermission" "user override noted"
 got_perm=$("$NODE_BIN" -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).toolPermission)' "$H/home/.gemini/antigravity-cli/settings.json")
 assert_eq "$got_perm" "strict" "user override not overwritten"
+
+# A hooks.json entry for a script hov-stack does not ship is drift, and install
+# takes it out while the user's own Stop group stays.
+H=$(make_env retired)
+run_sync "$H" install >/dev/null 2>&1
+"$NODE_BIN" -e '
+const fs = require("fs");
+const p = process.argv[1];
+const h = JSON.parse(fs.readFileSync(p, "utf8"));
+h["hov-stack-verify-on-stop"] = { Stop: [{ type: "command", command: "/bin/sh /gone/agy-verify-on-stop.sh", timeout: 270 }] };
+h["my-stop-hook"] = { Stop: [{ type: "command", command: "/bin/true" }] };
+fs.writeFileSync(p, JSON.stringify(h, null, 2) + "\n");
+' "$H/home/.gemini/config/hooks.json"
+out=$(run_sync "$H" check 2>&1); rc=$?
+assert_eq "$rc" "1" "retired hook group check exit"
+assert_contains "$out" "differs from managed agy hooks" "retired hook group reported as drift"
+out=$(run_sync "$H" install 2>&1); rc=$?
+assert_eq "$rc" "0" "retired hook group install exit"
+hooks_after=$(cat "$H/home/.gemini/config/hooks.json")
+assert_omits "$hooks_after" "verify-on-stop" "retired hook group removed"
+assert_contains "$hooks_after" "my-stop-hook" "user Stop group kept"
+out=$(run_sync "$H" check 2>&1)
+assert_eq "$out" "in sync" "check after retiring the hook group"
 
 # 3. Unguarded (--no-dcg) omits dcg and MUST NOT seed autonomy keys.
 H=$(make_env nodcg)

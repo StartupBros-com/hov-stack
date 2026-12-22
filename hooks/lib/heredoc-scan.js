@@ -15,7 +15,7 @@
  * ordered list of shell texts. Each text has every here-document body and
  * comment removed. The newline that ends a heredoc's opening line is kept, so
  * the text before a body and the text after its terminator stay separate
- * words (shape-rewrite's #1295 round-5 defect was the fused word). A hook
+ * words (a fused word hides the second one, #1295). A hook
  * lexes each piece on its own and never joins them, because a runnable body
  * may itself hold an unbalanced quote.
  *
@@ -123,14 +123,6 @@ class NestingTooDeep extends Error {
     super(`quotes and substitutions nest more than ${limit} levels deep`);
     this.name = 'NestingTooDeep';
     this.limit = limit;
-  }
-}
-
-// Thrown by scanCore when a caller-supplied absolute Date.now() deadline passes.
-class ScanBudgetExceeded extends Error {
-  constructor() {
-    super('heredoc scan exceeded its execution budget');
-    this.name = 'ScanBudgetExceeded';
   }
 }
 
@@ -447,15 +439,7 @@ function op(value, heredoc) {
  * substitution. With `inComsub`, the scan starts inside `$(` and stops where
  * that substitution closes, returning the closing `)`'s index as `closedAt`.
  */
-function scanCore(command, inComsub, deadline) {
-  let ticks = 0;
-  const checkDeadline = deadline === undefined
-    ? null
-    : () => {
-        if ((++ticks & 1023) === 0 && Date.now() > deadline) throw new ScanBudgetExceeded();
-      };
-  if (deadline !== undefined && Date.now() > deadline) throw new ScanBudgetExceeded();
-
+function scanCore(command, inComsub) {
   const n = command.length;
   const stack = [];
   const cmdFrames = [];
@@ -561,7 +545,6 @@ function scanCore(command, inComsub, deadline) {
     const segments = [];
     let p = pos;
     for (;;) {
-      if (checkDeadline) checkDeadline();
       let lineEnd = command.indexOf('\n', p);
       const atEof = lineEnd === -1;
       if (atEof) lineEnd = n;
@@ -595,7 +578,6 @@ function scanCore(command, inComsub, deadline) {
     const inSubstitution = stack.some((fr) => fr.kind === 'cmd' && (fr.sub === 'comsub' || fr.sub === 'procsub'));
     let pIdx = 0;
     while (pIdx < pending.length) {
-      if (checkDeadline) checkDeadline();
       const h = pending[pIdx];
       pIdx += 1;
       h.sameLineEnd = sameLineEnd;
@@ -608,7 +590,6 @@ function scanCore(command, inComsub, deadline) {
         const delim = h.delimiter;
         const dLen = delim.length;
         for (;;) {
-          if (checkDeadline) checkDeadline();
           let lineEnd = command.indexOf('\n', pos);
           const atEof = lineEnd === -1;
           if (atEof) lineEnd = n;
@@ -644,7 +625,6 @@ function scanCore(command, inComsub, deadline) {
         }
       } else {
         for (;;) {
-          if (checkDeadline) checkDeadline();
           const { line, lineEnd, atEof, physical } = readLine(pos, true);
           const cmp = h.dash ? line.replace(/^\t+/, '') : line;
           if (cmp === h.delimiter) {
@@ -726,7 +706,6 @@ function scanCore(command, inComsub, deadline) {
   // The first backquote at or after i that no backslash escapes.
   const closingBackquote = (i) => {
     for (let k = i; k < n; k += 1) {
-      if (checkDeadline) checkDeadline();
       if (command[k] === '\\') k += 1;
       else if (command[k] === '`') return k;
     }
@@ -1004,7 +983,6 @@ function scanCore(command, inComsub, deadline) {
   if (inComsub) pushCmd('comsub', 0);
   let i = 0;
   while (i < n && closedAt === -1) {
-    if (checkDeadline) checkDeadline();
     const f = stack[stack.length - 1];
     if (f.kind === 'cmd') {
       i = cmdStep(f, i);
@@ -1084,8 +1062,8 @@ function scanCore(command, inComsub, deadline) {
 // one after. The verdict helpers below memoize per frame (segment bounds,
 // describe, compound parents, pipe walks), because many heredocs can share a
 // command or a pipeline (`cat <<A <<B …`, `cat <<A | cat <<B | …`) and
-// redoing that work for each was quadratic; shape-rewrite.test.js times
-// thousands of heredocs on one line through heavy-job-admission.
+// redoing that work for each was quadratic; heredoc-scan.test.js times
+// thousands of heredocs on one line.
 function segmentAt(frame, idx) {
   const tokens = frame.tokens;
   if (!frame.segStart) {
@@ -1530,13 +1508,9 @@ function heredocVerdict(h, lazyRuns) {
 
 // The `$( )` and backquote substitutions an unquoted body runs when the outer
 // shell expands it. Quotes are literal there; only a backslash escapes.
-function bodySubstitutions(body, deadline) {
+function bodySubstitutions(body) {
   const found = [];
-  let ticks = 0;
   for (let k = 0; k < body.length; k += 1) {
-    if (deadline !== undefined && (++ticks & 1023) === 0 && Date.now() > deadline) {
-      throw new ScanBudgetExceeded();
-    }
     const c = body[k];
     if (c === '\\') {
       k += 1;
@@ -1548,7 +1522,7 @@ function bodySubstitutions(body, deadline) {
         continue;
       }
       const inner = body.slice(k + 2);
-      const closedAt = scanCore(inner, true, deadline).closedAt;
+      const closedAt = scanCore(inner, true).closedAt;
       const end = closedAt === -1 ? inner.length : closedAt;
       found.push(inner.slice(0, end));
       k += 1 + end + 1;
@@ -1585,8 +1559,8 @@ function firstAtOrAfter(sorted, x) {
  * (`fragments`), and `insertAt`, the offset in `text` where its runnable
  * pieces belong.
  */
-function scanHeredocs(command, { deadline } = {}) {
-  const core = scanCore(command, false, deadline);
+function scanHeredocs(command) {
+  const core = scanCore(command, false);
   let runs = null;
   const lazyRuns = () => {
     if (!runs) runs = runIndex(core.cmdFrames);
@@ -1610,42 +1584,11 @@ function scanHeredocs(command, { deadline } = {}) {
       runnable: verdict.runnable,
       kind: verdict.kind,
       consumer: verdict.consumer,
-      fragments: h.quoted ? [] : bodySubstitutions(joinContinuations(h.body), deadline),
+      fragments: h.quoted ? [] : bodySubstitutions(joinContinuations(h.body)),
       insertAt,
     };
   });
   return { text: core.text, heredocs };
-}
-
-// Text with none of these characters can neither open a heredoc (`<`) nor push
-// any quote/substitution/arithmetic frame onto scanCore's stack.
-const NEEDS_SPAN_SCAN = /[<'"`$(]/;
-
-/**
- * Lightweight heredoc span scanner backed by `scanCore` without computing
- * consumer verdicts or unquoted-body substitutions. Enforces `deadline`
- * (absolute Date.now() timestamp) when supplied and throws
- * `ScanBudgetExceeded` or `NestingTooDeep` rather than returning partial spans.
- */
-function scanHeredocSpans(command, { deadline } = {}) {
-  if (typeof command !== 'string') return [];
-  if (deadline !== undefined && Date.now() > deadline) throw new ScanBudgetExceeded();
-  if (!NEEDS_SPAN_SCAN.test(command)) return [];
-  const core = scanCore(command, false, deadline);
-  return core.heredocs.map((h) => ({
-    opStart: h.opStart,
-    delimEnd: h.delimEnd,
-    delimiter: h.delimiter,
-    quoted: h.quoted,
-    dash: h.dash,
-    bodyStart: h.bodyStart,
-    bodyEnd: h.bodyEnd,
-    end: h.end,
-    terminated: h.terminated,
-    body: h.body,
-    sameLineEnd: h.sameLineEnd,
-    inSubstitution: h.frame.sub !== 'top',
-  }));
 }
 
 // Text with neither can hold no heredoc body and no comment.
@@ -1728,9 +1671,7 @@ function hasTokenSpan(str, needle) {
 module.exports = {
   executedPieces,
   scanHeredocs,
-  scanHeredocSpans,
   NestingTooDeep,
-  ScanBudgetExceeded,
   MAX_NESTING,
   DATA_COMMANDS,
   INTERPRETER,

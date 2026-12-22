@@ -285,7 +285,7 @@ test("Stop runs short hooks inline and long hooks (>25 s timeout) detached with 
   assert.deepEqual(inlineOut.result, { decision: "block", reason: "tests failed" });
   assert.equal(readStopVerdict("omp-test-session", testEnv, home).decision, "block");
 
-  // Detached stop hook (timeout > 25 s, e.g. verify-on-stop at 270 s) returns undefined immediately,
+  // Detached stop hook (timeout > 25 s) returns undefined immediately,
   // persists its verdict, and triggers onDetachedBlock when it settles.
   const detachedStop = makeScript(
     home,

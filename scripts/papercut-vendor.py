@@ -163,16 +163,6 @@ EXACT: list[tuple[str, str]] = [
     # differs, which is what makes this a vendor rule rather than a source
     # edit.
     ("hooks/PostToolUseFailure/papercut-log.js", "hooks/papercut-log.js"),
-    # DOCTRINE below is keyed by bare code, and this comment cites a DIFFERENT
-    # plan's codes (docs/plans/2026-09-20-2120-feat-rewrite-not-deny-hook-plan.md):
-    # its KTD6 is the receipt-in-the-script rule, while DOCTRINE's KTD6 is
-    # papercut's open-work cap. The bare-code rule would ship the wrong
-    # meaning, so the three are named here, before DOCTRINE runs.
-    (
-        "shape-rewrite (KTD2/KTD6/KTD7):",
-        "shape-rewrite (its fresh-script-per-call, receipt-in-the-script, and "
-        "friction-accounting rules):",
-    ),
     # ---- SKILL.md customer-facing passages ----
     # The private harness runs the report-only rollup on demand (its Monday
     # timer and toast were retired with dotfiles#1893); the plugin ships

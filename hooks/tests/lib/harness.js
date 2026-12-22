@@ -45,9 +45,6 @@ const NEUTRALIZE = [
   'ALLOW_MAIN_COMMIT',
   'CLAUDE_ENV_FILE',
   'CLAUDE_PLUGIN_ROOT',
-  'CLAUDE_VERIFY_ON_STOP',
-  'CLAUDE_VERIFY_TRUSTED_ROOTS',
-  'CLAUDE_VERIFY_CMD',
   'WORKTREE_CLAIM_DEDUP',
   'CLAUDE_HEAVY_JOB_TEST_MODE',
   'CLAUDE_HEAVY_JOB_TEST_PROC_ROOT',
@@ -68,8 +65,6 @@ const NEUTRALIZE = [
   // Keep ambient Codex home and API credentials out of spawned fixtures.
   'CODEX_HOME',
   'OPENAI_API_KEY',
-  // verify-on-stop uses this to locate mise when MISE_DATA_DIR is unset.
-  'XDG_DATA_HOME',
   'CLAUDE_HOME',
   // SessionStart's workspace-trust seed (lib/workspace-trust.js) writes the
   // global config these locate; a runner's live values must not point a

@@ -17,7 +17,7 @@
  * and local native verification), ALSO runs:
  *   4. Full byte-for-byte subprocess differential matrix (Node vs compiled binary)
  *      across the guard routes + `bash-all`, comparing stdout, stderr, exit code,
- *      seam heartbeat guard labels, papercut records, and shape-rewrite script files.
+ *      seam heartbeat guard labels, and papercut records.
  *   5. End-to-end `hooks/bin/node-hook` -> compiled binary verification proving
  *      0 Node/shim starts and byte-identical output vs `HOV_NATIVE_HOOKS=0`.
  */
@@ -126,8 +126,17 @@ test('hov-hooks.js: --version, --list, and unknown subcommand exit contract', ()
   assert.match(bad.stderr, /unknown subcommand 'no-such-guard'/);
 });
 
+test('hov-hooks.js: a subcommand a settings.json may still register reads 2 MiB and blocks nothing', () => {
+  const env = buildEnv();
+  const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command: `echo ${'a'.repeat(2 * 1024 * 1024)}` } });
+  for (const name of ['shape-rewrite', 'grep-cost-guard']) {
+    const res = spawnSync(REAL_NODE, [HOV_HOOKS_JS, name], { input, env, encoding: 'utf8' });
+    assert.deepStrictEqual([res.status, res.stdout, res.stderr, res.error], [0, '', '', undefined], name);
+  }
+});
+
 test('hov-hooks.js: closed fd 0 exits 0 cleanly without hanging or stderr noise', () => {
-  const r = runClosedFd0([REAL_NODE, HOV_HOOKS_JS, 'grep-cost-guard'], buildEnv());
+  const r = runClosedFd0([REAL_NODE, HOV_HOOKS_JS, 'heavy-job-admission'], buildEnv());
   assert.strictEqual(r.status, 0, r.stderr);
   assert.strictEqual(r.signal, null);
   assert.strictEqual(r.stdout, '');
@@ -139,7 +148,7 @@ test('hov-hooks.js: 2 MiB stdin drains past the 1 MiB cap cleanly', () => {
     tool_name: 'Bash',
     tool_input: { command: `echo ${'a'.repeat(2 * 1024 * 1024)}` },
   });
-  const r = spawnSync(REAL_NODE, [HOV_HOOKS_JS, 'grep-cost-guard'], {
+  const r = spawnSync(REAL_NODE, [HOV_HOOKS_JS, 'heavy-job-admission'], {
     env: buildEnv(),
     input: big,
     encoding: 'utf8',
@@ -231,44 +240,6 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > rewrite 
   assert.strictEqual(rMin.stdout, '', 'HOOK_PROFILE=minimal must silence git-guard');
 });
 
-// Commands grep-cost-guard refused or rewrote and shape-rewrite rewrote. bash-all
-// runs neither any more; their own routes still do, for anyone who registers one.
-const RETIRED_FROM_BASH_ALL = [
-  { route: 'grep-cost-guard', rank: 4, command: "grep -E '.{0,200}foo.{0,200}' a.txt" },
-  { route: 'grep-cost-guard', rank: 4, command: 'grep -f patterns.txt a.txt' },
-  { route: 'grep-cost-guard', rank: 2, command: 'grep -E "$PAT" a.txt' },
-  { route: 'shape-rewrite', rank: 2, command: 'echo $(date)' },
-  { route: 'shape-rewrite', rank: 2, command: 'cat <<EOF\nhi\nEOF' },
-  { route: 'shape-rewrite', rank: 2, command: 'for f in a b; do echo "$f"; done' },
-];
-
-test('hov-hooks.js: bash-all neither refuses nor rewrites for the two retired guards; their routes still do', () => {
-  const base = mkTmp('retired-routes-');
-  try {
-    const cwd = path.join(base, 'repo', '.claude', 'worktrees', 'demo');
-    fs.mkdirSync(cwd, { recursive: true });
-    for (const c of RETIRED_FROM_BASH_ALL) {
-      const stdin = JSON.stringify({
-        hook_event_name: 'PreToolUse',
-        tool_name: 'Bash',
-        cwd,
-        session_id: 'retired-01',
-        tool_use_id: 'toolu_retired01',
-        scratchpad_dir: path.join(base, 'scratch'),
-        tool_input: { command: c.command },
-      });
-      const run = (sub) => spawnSync(REAL_NODE, [HOV_HOOKS_JS, sub], { env: buildEnv({ HOME: base, CLAUDE_JOB_DIR: base }), input: stdin, encoding: 'utf8' });
-      const all = run('bash-all');
-      assert.strictEqual(all.status, 0, all.stderr);
-      assert.strictEqual(all.stdout, '', `bash-all must pass ${c.command} through`);
-      const own = run(c.route);
-      assert.strictEqual(hovHooks.classifyOutput(own.stdout, stdin).rank, c.rank, `${c.route} on ${c.command}: ${own.stdout}`);
-    }
-  } finally {
-    rmTmp(base);
-  }
-});
-
 // ---------------------------------------------------------------------------
 // 3. node-hook native dispatch & staleness/fallback contract (both sh & bash)
 // ---------------------------------------------------------------------------
@@ -284,10 +255,10 @@ function makeStubWorld() {
     fs.mkdirSync(path.join(dir, 'bin'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
     for (const f of [
-      'PreToolUse/grep-cost-guard.js',
+      'PreToolUse/discord-write-guard.js',
       'PreToolUse/heavy-job-admission.js',
       'PreToolUse/whatsapp-guard.js',
-      'PreToolUse/shape-rewrite.js',
+      'PreToolUse/resend-write-guard.js',
       'PreToolUse/git-guard.js',
       'PreToolUse/other-guard.js',
       'SessionStart/gateway-models-refresh.js',
@@ -322,10 +293,10 @@ function makeStubWorld() {
   // Set source file mtimes to T - 60s so the native binary at T is strictly newer.
   const past = new Date(Date.now() - 60000);
   const tracked = [
-    'PreToolUse/grep-cost-guard.js',
+    'PreToolUse/discord-write-guard.js',
     'PreToolUse/heavy-job-admission.js',
     'PreToolUse/whatsapp-guard.js',
-    'PreToolUse/shape-rewrite.js',
+    'PreToolUse/resend-write-guard.js',
     'PreToolUse/git-guard.js',
     'lib/stdin-read.js',
   ];
@@ -363,10 +334,10 @@ test('node-hook native dispatch: all 5 registered Bash guards exec hov-hooks via
     const linkHooks = path.join(w.home, '.claude', 'hooks');
     const cases = [
       ['bash-all', [`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], path.join(w.realNodeDir, 'node')],
-      ['grep-cost-guard', [`${linkHooks}/PreToolUse/grep-cost-guard.js`], ''],
+      ['discord-write-guard', [`${linkHooks}/PreToolUse/discord-write-guard.js`], ''],
       ['heavy-job-admission', [`${linkHooks}/PreToolUse/heavy-job-admission.js`], path.join(w.realNodeDir, 'node')],
       ['whatsapp-guard', [`${linkHooks}/PreToolUse/whatsapp-guard.js`], ''],
-      ['shape-rewrite', [`${linkHooks}/PreToolUse/shape-rewrite.js`], ''],
+      ['resend-write-guard', [`${linkHooks}/PreToolUse/resend-write-guard.js`], ''],
       ['git-guard', [`${linkHooks}/run-with-flags.js`, 'pre:git-guard', 'PreToolUse/git-guard.js', 'standard,strict'], ''],
       ['gateway-models-refresh', [`${linkHooks}/SessionStart/gateway-models-refresh.js`], ''],
       ['compact-preserve', [`${linkHooks}/PreCompact/compact-preserve.js`], path.join(w.realNodeDir, 'node')],
@@ -398,7 +369,7 @@ test('node-hook native fallback: kill switches, mtime staleness, deleted file, w
   const w = makeStubWorld();
   try {
     const linkHooks = path.join(w.home, '.claude', 'hooks');
-    const gcg = [`${linkHooks}/PreToolUse/grep-cost-guard.js`];
+    const dwg = [`${linkHooks}/PreToolUse/discord-write-guard.js`];
     const rwf = [`${linkHooks}/run-with-flags.js`, 'pre:git-guard', 'PreToolUse/git-guard.js', 'standard,strict'];
     const payload = '{"a":1}\n';
     const run = (sh, args, extraEnv = {}) => spawnSync(sh[0], [...sh.slice(1), LAUNCHER, ...args], {
@@ -412,25 +383,25 @@ test('node-hook native fallback: kill switches, mtime staleness, deleted file, w
 
       // 1. Kill switches force Node fallback
       for (const flag of ['0', 'false', 'FALSE', 'off', 'OFF', 'no', 'NO']) {
-        const r = run(sh, gcg, { HOV_NATIVE_HOOKS: flag });
+        const r = run(sh, dwg, { HOV_NATIVE_HOOKS: flag });
         assert.match(r.stdout, /^NODE:/, `${label} HOV_NATIVE_HOOKS=${flag}`);
       }
 
       // 2. Different checkout / worktree (-ef false) falls back to Node
-      const wt = run(sh, [`${w.otherHooks}/PreToolUse/grep-cost-guard.js`]);
+      const wt = run(sh, [`${w.otherHooks}/PreToolUse/discord-write-guard.js`]);
       assert.match(wt.stdout, /^NODE:/, `${label} worktree fallback`);
 
       // 3. CLAUDE_PLUGIN_ROOT, non-standard profiles, extra argv, or non-native hook fall back to Node
       assert.match(run(sh, rwf, { CLAUDE_PLUGIN_ROOT: '/custom' }).stdout, /^NODE:/, `${label} CLAUDE_PLUGIN_ROOT`);
       assert.match(run(sh, [...rwf.slice(0, 3), 'strict']).stdout, /^NODE:/, `${label} non-standard profiles`);
-      assert.match(run(sh, [...gcg, '--extra']).stdout, /^NODE:/, `${label} extra argv`);
+      assert.match(run(sh, [...dwg, '--extra']).stdout, /^NODE:/, `${label} extra argv`);
       assert.match(run(sh, [`${linkHooks}/bin/hov-hooks.js`, 'bash-all', '--extra']).stdout, /^NODE:/, `${label} bash-all extra argv`);
       assert.match(run(sh, [`${linkHooks}/bin/hov-hooks.js`, 'git-guard']).stdout, /^NODE:/, `${label} non-bash-all hov-hooks subcmd`);
       assert.match(run(sh, [`${linkHooks}/PreToolUse/other-guard.js`]).stdout, /^NODE:/, `${label} non-native guard`);
 
       // 4. Inherited _hn_* env vars cannot hijack dispatch or fake freshness
       const hijack = run(sh, [`${linkHooks}/PreToolUse/other-guard.js`], {
-        _hn_nsub: 'grep-cost-guard',
+        _hn_nsub: 'discord-write-guard',
         _hn_ndir: linkHooks,
         _hn_nok: '1',
         _hn_ncnt: '99',
@@ -441,7 +412,7 @@ test('node-hook native fallback: kill switches, mtime staleness, deleted file, w
       assert.match(hijack.stdout, /^NODE:/, `${label} env leak cannot hijack non-native hook`);
 
       // 5. Closed fd 0 falls open cleanly to Node
-      const closed = runClosedFd0([...sh, LAUNCHER, ...gcg], w.env);
+      const closed = runClosedFd0([...sh, LAUNCHER, ...dwg], w.env);
       assert.strictEqual(closed.status, 0, `${label} closed fd 0: ${closed.stderr}`);
       assert.match(closed.stdout, /^NODE:/, `${label} closed fd 0 falls back to Node`);
     }
@@ -451,48 +422,48 @@ test('node-hook native fallback: kill switches, mtime staleness, deleted file, w
     const libFile = path.join(w.realHooks, 'lib', 'stdin-read.js');
     fs.utimesSync(libFile, future, future);
     for (const sh of SHELLS) {
-      const r = run(sh, gcg);
+      const r = run(sh, dwg);
       assert.match(r.stdout, /^NODE:/, `${sh.join(' ')} stale source mtime must fall back to Node`);
     }
     const past = new Date(Date.now() - 60000);
     fs.utimesSync(libFile, past, past);
-    assert.match(run(SHELLS[0], gcg).stdout, /^NATIVE:grep-cost-guard\|/, 'restoring mtime re-enables native');
+    assert.match(run(SHELLS[0], dwg).stdout, /^NATIVE:discord-write-guard\|/, 'restoring mtime re-enables native');
 
     // 7. Deleting a tracked source file forces fallback
     const saved = fs.readFileSync(libFile, 'utf8');
     fs.unlinkSync(libFile);
-    assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'deleted source must fall back to Node');
+    assert.match(run(SHELLS[0], dwg).stdout, /^NODE:/, 'deleted source must fall back to Node');
     fs.writeFileSync(libFile, saved);
     fs.utimesSync(libFile, past, past);
-    assert.match(run(SHELLS[0], gcg).stdout, /^NATIVE:grep-cost-guard\|/);
+    assert.match(run(SHELLS[0], dwg).stdout, /^NATIVE:discord-write-guard\|/);
 
     // 8. Empty files sidecar forces fallback
     const savedFiles = fs.readFileSync(path.join(w.genDir, 'files'), 'utf8');
     fs.writeFileSync(path.join(w.genDir, 'files'), '\n');
-    assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'empty files must fall back to Node');
+    assert.match(run(SHELLS[0], dwg).stdout, /^NODE:/, 'empty files must fall back to Node');
     fs.writeFileSync(path.join(w.genDir, 'files'), savedFiles);
 
     // 9. Missing root sidecar forces fallback
     const savedRoot = fs.readFileSync(path.join(w.genDir, 'root'), 'utf8');
     fs.unlinkSync(path.join(w.genDir, 'root'));
-    assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'missing root must fall back to Node');
+    assert.match(run(SHELLS[0], dwg).stdout, /^NODE:/, 'missing root must fall back to Node');
     fs.writeFileSync(path.join(w.genDir, 'root'), savedRoot);
 
     // 10. Missing routes sidecar fails open cleanly to Node
     const savedRoutes = fs.readFileSync(path.join(w.genDir, 'routes'), 'utf8');
     fs.unlinkSync(path.join(w.genDir, 'routes'));
-    assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'missing routes sidecar must fall back to Node');
+    assert.match(run(SHELLS[0], dwg).stdout, /^NODE:/, 'missing routes sidecar must fall back to Node');
     fs.writeFileSync(path.join(w.genDir, 'routes'), savedRoutes);
 
     // 11. Missing .current pointer forces fallback
     const savedPtr = fs.readFileSync(`${w.binPath}.current`, 'utf8');
     fs.unlinkSync(`${w.binPath}.current`);
-    assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'missing .current pointer must fall back to Node');
+    assert.match(run(SHELLS[0], dwg).stdout, /^NODE:/, 'missing .current pointer must fall back to Node');
     fs.writeFileSync(`${w.binPath}.current`, savedPtr);
 
     // 12. Non-executable binary forces fallback
     fs.chmodSync(w.exePath, 0o644);
-    assert.match(run(SHELLS[0], gcg).stdout, /^NODE:/, 'non-executable binary must fall back to Node');
+    assert.match(run(SHELLS[0], dwg).stdout, /^NODE:/, 'non-executable binary must fall back to Node');
   } finally {
     rmTmp(w.base);
   }
@@ -678,7 +649,7 @@ test('build-native-hooks.mjs: atomic generations prevent cross-checkout mixup an
     const fakeNodeDir = path.join(base, 'fallback-node');
     fs.mkdirSync(fakeNodeDir, { recursive: true });
     fs.writeFileSync(path.join(fakeNodeDir, 'node'), '#!/bin/sh\necho "NODE_FALLBACK"\n', { mode: 0o755 });
-    const runB = spawnSync('/bin/sh', [LAUNCHER, path.join(checkoutB, 'hooks', 'PreToolUse', 'grep-cost-guard.js')], {
+    const runB = spawnSync('/bin/sh', [LAUNCHER, path.join(checkoutB, 'hooks', 'PreToolUse', 'discord-write-guard.js')], {
       env: buildEnv({ PATH: `${fakeNodeDir}:/usr/bin:/bin`, HOV_NATIVE_BIN: outPath }),
       input: '{}',
       encoding: 'utf8',
@@ -686,12 +657,12 @@ test('build-native-hooks.mjs: atomic generations prevent cross-checkout mixup an
     assert.strictEqual(runB.stdout.trim(), 'NODE_FALLBACK', 'checkout B must never execute checkout A generation');
 
     // Verify checkout A still dispatches natively to generation A.
-    const runA = spawnSync('/bin/sh', [LAUNCHER, path.join(checkoutA, 'hooks', 'PreToolUse', 'grep-cost-guard.js')], {
+    const runA = spawnSync('/bin/sh', [LAUNCHER, path.join(checkoutA, 'hooks', 'PreToolUse', 'discord-write-guard.js')], {
       env: buildEnv({ PATH: `${fakeNodeDir}:/usr/bin:/bin`, HOV_NATIVE_BIN: outPath }),
       input: '{}',
       encoding: 'utf8',
     });
-    assert.strictEqual(runA.stdout.trim(), 'GEN:A:grep-cost-guard', 'checkout A still executes generation A');
+    assert.strictEqual(runA.stdout.trim(), 'GEN:A:discord-write-guard', 'checkout A still executes generation A');
 
     // 3. Clean build from checkout B atomically switches .current to generation B.
     const buildB = spawnSync(
@@ -702,12 +673,12 @@ test('build-native-hooks.mjs: atomic generations prevent cross-checkout mixup an
     assert.strictEqual(buildB.status, 0, buildB.stderr);
     const genB = fs.readFileSync(`${outPath}.current`, 'utf8').trim();
     assert.notStrictEqual(genB, genA);
-    const runBAfter = spawnSync('/bin/sh', [LAUNCHER, path.join(checkoutB, 'hooks', 'PreToolUse', 'grep-cost-guard.js')], {
+    const runBAfter = spawnSync('/bin/sh', [LAUNCHER, path.join(checkoutB, 'hooks', 'PreToolUse', 'discord-write-guard.js')], {
       env: buildEnv({ PATH: `${fakeNodeDir}:/usr/bin:/bin`, HOV_NATIVE_BIN: outPath }),
       input: '{}',
       encoding: 'utf8',
     });
-    assert.strictEqual(runBAfter.stdout.trim(), 'GEN:B:grep-cost-guard');
+    assert.strictEqual(runBAfter.stdout.trim(), 'GEN:B:discord-write-guard');
 
     // 4. Idempotent --if-stale skips compilation completely when already fresh
     //    (proves compiler is not even invoked: FAKE_FAIL_BUILD=1 stays exit 0).
@@ -807,10 +778,6 @@ test('compiled native binary: byte-identical differential matrix across the guar
     wacliFx = { wRoot, wBin, wSha, wStore };
   }
 
-  // Fixture for shape-rewrite worktree cwd
-  const wtRoot = path.join(fxBase, 'repo', '.claude', 'worktrees', 'demo-native');
-  fs.mkdirSync(wtRoot, { recursive: true });
-
   // Fixtures for hov-guard: stand-in checkers with one fixed answer each (no command
   // here is ever run), and an overlay env file that carries the switch.
   const hgChecker = (name, answer) => {
@@ -852,14 +819,6 @@ test('compiled native binary: byte-identical differential matrix across the guar
   });
 
   const cases = [
-    // --- grep-cost-guard ---
-    { name: 'gcg: allow ls', sub: 'grep-cost-guard', nodeArgs: ['PreToolUse/grep-cost-guard.js'], stdin: bash('ls -la') },
-    { name: 'gcg: deny paired bounded spans (Object.assign regression)', sub: 'grep-cost-guard', nodeArgs: ['PreToolUse/grep-cost-guard.js'], stdin: bash("grep -E '.{0,200}foo.{0,200}' a.txt") },
-    { name: 'gcg: deny pattern file', sub: 'grep-cost-guard', nodeArgs: ['PreToolUse/grep-cost-guard.js'], stdin: bash('grep -f patterns.txt a.txt') },
-    { name: 'gcg: rewrite opaque var pattern', sub: 'grep-cost-guard', nodeArgs: ['PreToolUse/grep-cost-guard.js'], stdin: bash('grep -E "$PAT" a.txt') },
-    { name: 'gcg: malformed json', sub: 'grep-cost-guard', nodeArgs: ['PreToolUse/grep-cost-guard.js'], stdin: '{not-json' },
-    { name: 'gcg: empty stdin', sub: 'grep-cost-guard', nodeArgs: ['PreToolUse/grep-cost-guard.js'], stdin: '' },
-
     // --- git-guard (via run-with-flags.js) ---
     { name: 'git: allow git status', sub: 'git-guard', nodeArgs: ['run-with-flags.js', 'pre:git-guard', 'PreToolUse/git-guard.js', 'standard,strict'], stdin: bash('git status') },
     { name: 'git: deny force push main', sub: 'git-guard', nodeArgs: ['run-with-flags.js', 'pre:git-guard', 'PreToolUse/git-guard.js', 'standard,strict'], stdin: bash('git push --force origin main') },
@@ -896,11 +855,6 @@ test('compiled native binary: byte-identical differential matrix across the guar
     { name: 'resend: allow read', sub: 'resend-write-guard', nodeArgs: ['PreToolUse/resend-write-guard.js'], stdin: bash('resend-cli domains list') },
     { name: 'resend: ask send', sub: 'resend-write-guard', nodeArgs: ['PreToolUse/resend-write-guard.js'], stdin: bash('resend-cli emails send --from sender@example.invalid --to recipient@example.invalid --subject s --text t') },
 
-    // --- shape-rewrite ---
-    { name: 'shape: allow ls in worktree', sub: 'shape-rewrite', nodeArgs: ['PreToolUse/shape-rewrite.js'], stdin: bash('ls -la', { cwd: wtRoot }) },
-    { name: 'shape: rewrite cmdsub in worktree', sub: 'shape-rewrite', nodeArgs: ['PreToolUse/shape-rewrite.js'], stdin: bash('echo $(date)', { cwd: wtRoot }), expectScript: true },
-    { name: 'shape: malformed json', sub: 'shape-rewrite', nodeArgs: ['PreToolUse/shape-rewrite.js'], stdin: '{bad' },
-
     // --- runner-guard ---
     { name: 'runner: allow ls', sub: 'runner-guard', nodeArgs: ['PreToolUse/runner-guard.js'], stdin: bash('ls -la') },
     { name: 'runner: deny process-group kill', sub: 'runner-guard', nodeArgs: ['PreToolUse/runner-guard.js'], stdin: bash('kill -9 -1226368') },
@@ -921,7 +875,6 @@ test('compiled native binary: byte-identical differential matrix across the guar
     { name: 'bash-all: deny runner kill-group', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('kill -9 -1226368') },
     { name: 'bash-all: deny pgrep self-match', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('until ! pgrep -f zzqq-diff >/dev/null; do sleep 5; done') },
     { name: 'bash-all: rewrite pnpm build (HOV_NODE_BIN)', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('pnpm build') },
-    ...RETIRED_FROM_BASH_ALL.map((c) => ({ name: `bash-all: passes ${c.command}`, sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash(c.command, { cwd: wtRoot }) })),
     { name: 'bash-all: ask beats rewrite', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('pnpm build && discord-cli send --channel 123456 --text hi') },
     { name: 'bash-all: deny beats ask', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('git push --force origin main && discord-cli send --channel 123456 --text hi') },
 
@@ -1037,11 +990,6 @@ test('compiled native binary: byte-identical differential matrix across the guar
         // Compare seam heartbeat guard name & papercut records written under HOME
         const nodeFiles = readTreeRaw(homeNode);
         const natFiles = readTreeRaw(homeNative);
-        if (c.expectScript) {
-          const script = 'tmp/shape-rewrite-cmdsub-toolu_diff01.sh';
-          assert.strictEqual(JSON.parse(rNode.stdout).hookSpecificOutput.updatedInput.command, `bash ${path.join(homeNode, script)}`);
-          assert.ok(nodeFiles[script]?.endsWith('echo $(date)\n'), `${c.name}: missing rewrite body`);
-        }
         assert.deepStrictEqual(
           Object.keys(natFiles).sort(),
           Object.keys(nodeFiles).sort(),
@@ -1067,7 +1015,7 @@ test('compiled native binary: byte-identical differential matrix across the guar
     }
 
     // Closed fd 0 on compiled binary directly
-    const rClosed = runClosedFd0([NATIVE_BIN, 'grep-cost-guard'], buildEnv({ HOV_HOOKS_DIR: HOOKS_DIR }));
+    const rClosed = runClosedFd0([NATIVE_BIN, 'heavy-job-admission'], buildEnv({ HOV_HOOKS_DIR: HOOKS_DIR }));
     assert.strictEqual(rClosed.status, 0, rClosed.stderr);
     assert.strictEqual(rClosed.stdout, '');
     assert.strictEqual(rClosed.stderr, '');
@@ -1158,12 +1106,12 @@ test('compiled native binary: end-to-end node-hook dispatch matches HOV_NATIVE_H
       [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'pnpm build'],
       [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'kill -9 -1226368'],
       [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'until ! pgrep -f zzqq-e2e >/dev/null; do sleep 5; done'],
-      [[`${linkHooks}/PreToolUse/grep-cost-guard.js`], "grep -E '.{0,200}foo.{0,200}' a.txt"],
-      [[`${linkHooks}/PreToolUse/grep-cost-guard.js`], 'ls -la'],
+      [[`${linkHooks}/PreToolUse/discord-write-guard.js`], 'discord-cli send --channel 123456 --text hi'],
+      [[`${linkHooks}/PreToolUse/discord-write-guard.js`], 'ls -la'],
       [[`${linkHooks}/run-with-flags.js`, 'pre:git-guard', 'PreToolUse/git-guard.js', 'standard,strict'], 'git push --force origin main'],
       [[`${linkHooks}/PreToolUse/heavy-job-admission.js`], 'ls -la'],
       [[`${linkHooks}/PreToolUse/whatsapp-guard.js`], 'discord-cli send --channel 123456 --text hi'],
-      [[`${linkHooks}/PreToolUse/shape-rewrite.js`], 'ls -la'],
+      [[`${linkHooks}/PreToolUse/resend-write-guard.js`], 'ls -la'],
     ];
 
     for (const [args, cmd] of e2eCases) {

@@ -79,9 +79,6 @@ class RealReadme(unittest.TestCase):
         self.assertIn("runner-guard", FACTS["pre_tool_names"])
         self.assertIn("pgrep-self-match-guard", FACTS["pre_tool_names"])
         self.assertNotIn("dcg", FACTS["pre_tool_names"])
-        # Shipped and routed by hov-hooks.js, but bash-all no longer runs them.
-        self.assertNotIn("grep-cost-guard", FACTS["pre_tool_names"])
-        self.assertNotIn("shape-rewrite", FACTS["pre_tool_names"])
         self.assertEqual(FACTS["pre_tool"], 10)
         self.assertEqual(FACTS["hook_scripts"], 17)
 
@@ -186,8 +183,8 @@ class PlantedFailures(unittest.TestCase):
         self.assertNamed(problems({"README.md": readme}), "paths", "'.wslconfig'", "under 'windows/'")
 
     def test_a_hook_that_does_not_run_before_a_tool_call_fails(self):
-        readme = self.changed("`loop-guard`", "`verify-on-stop`")
-        self.assertNamed(problems({"README.md": readme}), "hooks", "verify-on-stop")
+        readme = self.changed("`loop-guard`", "`skill-mention-resolver`")
+        self.assertNamed(problems({"README.md": readme}), "hooks", "skill-mention-resolver")
 
     def test_a_number_no_count_recomputes_fails(self):
         for added, named in (("in five places", "'five'"), ("in 12-15 places", "'12'"), ("3x faster", "'3'"),
