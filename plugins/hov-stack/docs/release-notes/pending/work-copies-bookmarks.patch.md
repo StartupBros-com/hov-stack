@@ -1,6 +1,6 @@
 ## Highlights
 
-- The ten-minute work copy now also saves unpushed commits that a cleanup tool had bookmarked under `refs/remotes/`; it used to take them for pushed ones.
+- The ten-minute work copy now also saves unpushed commits that a cleanup tool had bookmarked; it used to take them for commits already on GitHub.
 
 ## Details
 
