@@ -2,8 +2,9 @@
 Description=work-copies: copy uncommitted and unpushed work
 Documentation=https://github.com/StartupBros-com/hov-stack
 
-# A pass exits 1 when the store cannot be written or nothing could be saved.
-# One broken repository is reported in the journal and does not fail the pass.
+# A pass exits 1 when the store cannot be written, no repository is found or
+# nothing could be saved. One broken repository is reported in the journal and
+# does not fail the pass.
 OnFailure=harness-unit-failure-alert@%n.service
 
 [Service]

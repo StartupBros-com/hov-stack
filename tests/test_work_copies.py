@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import json
 import os
 import shutil
 import signal
@@ -328,6 +329,297 @@ class Case(unittest.TestCase):
         self.run_tool("save")
         self.assertEqual(os.listdir(self.store / "tmp"), [])
         self.assertIn("1 unpushed commits", self.copies("commits", repo / ".git")[0][1])
+
+    # ---- what stops being on a remote ----------------------------------------
+
+    def recover(self, ident, remote, name="out"):
+        """Restore a commits copy from the store and the remote's URL alone."""
+        args = ("--from", remote.as_uri()) if remote else ()
+        return self.restore(ident, *args, name=name) / "repo.git"
+
+    def test_commits_a_remote_dropped_are_saved_though_no_tip_moved(self):
+        for how in ("branch deleted", "remote removed"):
+            with self.subTest(how):
+                name = how.split()[1]
+                repo = self.repo(name)
+                self.git(repo, "checkout", "-q", "-b", "done")
+                done = self.commit(repo, "done.txt", "done")
+                self.git(repo, "push", "-q", "origin", "done")
+                self.git(repo, "checkout", "-q", "-b", "keepme", "main")
+                self.commit(repo, "keep.txt", "keep")
+                self.run_tool("save")
+                if how == "branch deleted":
+                    self.git(repo, "push", "-q", "origin", "--delete", "done")
+                else:
+                    self.git(repo, "remote", "remove", "origin")
+                self.run_tool("save")
+                ident, _ = self.copies("commits", repo / ".git")[0]
+                shutil.rmtree(repo)
+                remote = self.tmp / (name + "-remote.git") if how == "branch deleted" else None
+                out = self.recover(ident, remote, name="out-" + name)
+                self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/done"), done)
+
+    def test_a_pushed_parent_the_remote_deleted_is_packed_again(self):
+        repo = self.repo()
+        self.git(repo, "checkout", "-q", "-b", "parent")
+        parent = self.commit(repo, "parent.txt", "parent")
+        self.git(repo, "push", "-q", "origin", "parent")
+        self.git(repo, "checkout", "-q", "-b", "child")
+        self.commit(repo, "child.txt", "child")
+        self.git(repo, "branch", "-q", "-D", "parent")
+        self.run_tool("save")
+        self.git(repo, "push", "-q", "origin", "--delete", "parent")
+        child = self.commit(repo, "more.txt", "more")
+        self.run_tool("save")
+        ident = self.copies("commits", repo / ".git")[0][0]
+        shutil.rmtree(repo)
+        out = self.recover(ident, self.tmp / "app-remote.git")
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/child"), child)
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/child~2"), parent)
+
+    def test_a_partly_wiped_source_does_not_block_restore(self):
+        repo = self.repo(remote=False)
+        head = self.git(repo, "rev-parse", "HEAD")
+        self.run_tool("save")
+        ident = self.copies("commits", repo / ".git")[0][0]
+        (repo / ".git" / "HEAD").unlink()
+        out = self.restore(ident) / "repo.git"
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/main"), head)
+
+    # ---- a damaged store -----------------------------------------------------
+
+    def blob_of(self, text):
+        name = hashlib.sha256(text.encode()).hexdigest()
+        return self.store / "blobs" / name[:2] / name
+
+    def test_a_damaged_blob_costs_one_file_and_the_next_save_repairs_it(self):
+        repo = self.repo()
+        for name in ("a.txt", "b.txt", "c.txt"):
+            (repo / name).write_text(name + "\n")
+            os.utime(repo / name, (1, 1))
+        self.run_tool("save")
+        ident = self.copies("files", repo)[0][0]
+        self.blob_of("b.txt\n").write_bytes(b"x")
+        said = self.run_tool("restore", ident, str(self.tmp / "hurt"), code=1)
+        self.assertNotIn("Traceback", said)
+        self.assertEqual(sorted(os.listdir(self.tmp / "hurt" / "files")), ["a.txt", "c.txt"])
+        self.assertIn("NOT RESTORED", (self.tmp / "hurt" / "MANIFEST.txt").read_text())
+        self.run_tool("save")
+        self.assertEqual((self.restore(ident) / "files" / "b.txt").read_text(), "b.txt\n")
+
+    def test_a_damaged_pack_is_named_and_not_built_on(self):
+        repo = self.repo()
+        first = self.commit(repo, "one.txt", "one")
+        self.run_tool("save")
+        pack, = (self.store / "packs").iterdir()
+        good = pack.read_bytes()
+        pack.write_bytes(good[:-30] + bytes(30))
+        ident = self.copies("commits", repo / ".git")[0][0]
+        said = self.run_tool("restore", ident, str(self.tmp / "hurt"), code=1)
+        self.assertNotIn("Traceback", said)
+        self.assertIn("damaged pack " + pack.name, said)
+        second = self.commit(repo, "two.txt", "two")
+        self.run_tool("save")
+        ident = self.copies("commits", repo / ".git")[0][0]
+        shutil.rmtree(repo)
+        out = self.recover(ident, self.tmp / "app-remote.git")
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/main"), second)
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/main~1"), first)
+
+    def test_an_emptied_pack_is_written_again_though_nothing_moved(self):
+        repo = self.repo(remote=False)
+        self.run_tool("save")
+        pack, = (self.store / "packs").iterdir()
+        pack.write_bytes(b"")
+        self.run_tool("save")
+        ident = self.copies("commits", repo / ".git")[0][0]
+        shutil.rmtree(repo)
+        self.recover(ident, None)
+
+    def test_an_unreadable_record_does_not_keep_data_for_ever(self):
+        repo = self.repo()
+        (repo / "tracked.txt").write_text("secret\n")
+        self.run_tool("save")
+        record, = (self.store / "copies").rglob("*.json")
+        record.write_bytes(b"")
+        (self.store / "copies" / ".DS_Store").write_bytes(b"x")
+        blob = self.blob_of("secret\n")
+        (repo / "tracked.txt").write_text("tracked.txt v1\n")
+        self.assertIn("stored data kept", self.run_tool("prune"))  # young: may be all there is
+        self.assertTrue(blob.exists())
+        self.age(8)
+        self.assertNotIn("stored data kept", self.run_tool("prune"))
+        self.assertFalse(record.exists())
+        self.assertFalse(blob.exists())
+
+    # ---- saving what is hard to read or write --------------------------------
+
+    def test_a_bad_detached_head_does_not_drop_the_other_commits(self):
+        repo = self.repo()
+        head = self.commit(repo, "one.txt", "one")
+        tree = self.tmp / "tree"
+        self.git(repo, "worktree", "add", "-q", "--detach", str(tree))
+        (repo / ".git" / "worktrees" / "tree" / "HEAD").write_text("1" * 40 + "\n")
+        said = self.run_tool("save")
+        self.assertIn("worktree-head of %s names a missing commit" % tree, said)
+        ident = self.copies("commits", repo / ".git")[0][0]
+        out = self.recover(ident, self.tmp / "app-remote.git")
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/main"), head)
+
+    def test_a_store_that_cannot_be_written_fails_the_pass(self):
+        repo = self.repo()
+        self.repo("clean")
+        self.run_tool("save")
+        (repo / "tracked.txt").write_text("edited\n")
+        blobs = self.store / "blobs"
+        blobs.chmod(0o500)
+        self.addCleanup(blobs.chmod, 0o700)
+        self.assertIn("cannot write the store", self.run_tool("save", code=1))
+
+    def test_finding_no_repository_fails_the_pass(self):
+        self.run_tool("save", code=1)
+
+    def test_a_removed_worktrees_commits_are_found_by_its_path(self):
+        repo = self.repo()
+        tree = self.tmp / "wt-feature"
+        self.git(repo, "worktree", "add", "-q", "--detach", str(tree))
+        loose = self.commit(tree, "loose.txt", "loose")
+        self.run_tool("save")
+        self.git(repo, "worktree", "remove", str(tree))
+        self.run_tool("save")
+        rows = [line.split("\t") for line in
+                self.run_tool("list", "--worktree", "wt-feature").splitlines()]
+        found = [r[0] for r in rows if len(r) == 6 and r[3] == "commits"]
+        self.assertEqual(len(found), 1, rows)
+        said = self.run_tool("restore", found[0], str(self.tmp / "out"))
+        self.assertIn("%s refs/restored/worktree-head/" % loose, said)
+        self.assertIn("(worktree %s)" % tree, said)
+
+    def test_commits_in_a_clean_tree_add_no_empty_copies(self):
+        repo = self.repo()
+        (repo / "tracked.txt").write_text("edited\n")
+        self.run_tool("save")
+        self.git(repo, "commit", "-qam", "done")
+        self.run_tool("save")
+        for n in range(3):
+            self.commit(repo, "n%d.txt" % n, "n%d" % n)
+            self.run_tool("save")
+        self.assertEqual([what.split()[0] for _, what in self.copies("files", repo)], ["0", "1"])
+
+    def test_a_filter_named_with_an_equals_sign_does_not_run(self):
+        repo = self.repo()
+        ran = self.tmp / "ran"
+        hook = self.tmp / "hook.sh"
+        hook.write_text("#!/bin/sh\necho ran >> '%s'\ncat\n" % ran)
+        hook.chmod(0o755)
+        (repo / ".git" / "info" / "attributes").write_text("*.txt filter=a=b\n")
+        self.git(repo, "config", "filter.a=b.clean", str(hook))
+        os.utime(repo / "doomed.txt", (1, 1))
+        self.run_tool("save")
+        self.assertFalse(ran.exists())
+
+    def test_an_old_git_without_worktree_list_z_still_saves(self):
+        repo = self.repo()
+        (repo / "tracked.txt").write_text("edited\n")
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        wrapper = bin_dir / "git"
+        wrapper.write_text('#!/bin/sh\ncase " $* " in *" worktree list --porcelain -z "*) '
+                           'echo "error: unknown switch" >&2; exit 129 ;; esac\n'
+                           'exec "%s" "$@"\n' % shutil.which("git"))
+        wrapper.chmod(0o755)
+        path = "%s%s%s" % (bin_dir, os.pathsep, self.env["PATH"])
+        self.run_tool("save", env=dict(self.env, PATH=path))
+        self.assertEqual(len(self.copies("files", repo)), 1)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 folder")
+    def test_a_folder_that_cannot_be_read_is_named_in_the_copy(self):
+        repo = self.repo()
+        (repo / "locked").mkdir()
+        (repo / "locked" / "x").write_text("x\n")
+        (repo / "locked").chmod(0)
+        self.addCleanup((repo / "locked").chmod, 0o700)
+        self.run_tool("save")
+        ident, what = (self.copies("files", repo) or [("", "")])[0]
+        self.assertEqual(what, "0 files, 0 deleted, 1 left out")
+        self.assertIn("left out (Permission denied): files/locked\n",
+                      (self.restore(ident) / "MANIFEST.txt").read_text())
+
+    # ---- list, settings and unusual states -----------------------------------
+
+    def run_patched(self, patch, *args):
+        """The tool with one thing changed from inside, for what a test cannot time."""
+        code = ("import importlib.util, os, sys\n"
+                "spec = importlib.util.spec_from_file_location('wc', sys.argv[1])\n"
+                "wc = importlib.util.module_from_spec(spec); spec.loader.exec_module(wc)\n"
+                + patch + "sys.exit(wc.main(sys.argv[2:]))\n")
+        done = subprocess.run([sys.executable, "-I", "-c", code, str(SCRIPT), *args],
+                              env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_list_survives_a_copy_pruned_while_it_reads(self):
+        repo = self.repo()
+        (repo / "tracked.txt").write_text("edited\n")
+        self.run_tool("save")
+        self.run_patched("load = wc.Store.load\n"
+                         "def gone(self, key, name):\n"
+                         "    record = load(self, key, name)\n"
+                         "    os.unlink(self.at('copies', key, name))\n"
+                         "    return record\n"
+                         "wc.Store.load = gone\n", "list")
+
+    def test_a_long_pack_chain_starts_over(self):
+        repo = self.repo()
+        for n in range(4):
+            head = self.commit(repo, "n%d.txt" % n, "n%d" % n)
+            self.run_patched("wc.MAX_CHAIN = 2\n", "save")
+        ident = self.copies("commits", repo / ".git")[0][0]
+        newest = max((self.store / "copies").rglob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+        self.assertLessEqual(len(json.loads(newest.read_text())["packs"]), 2)
+        shutil.rmtree(repo)
+        out = self.recover(ident, self.tmp / "app-remote.git")
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/main"), head)
+
+    def test_a_keep_days_that_is_not_a_positive_number_is_not_obeyed(self):
+        repo = self.repo()
+        (repo / "tracked.txt").write_text("last words\n")
+        self.run_tool("save")
+        shutil.rmtree(repo)
+        for bad in ("0", "-1", "7d"):
+            said = self.run_tool("prune", env=dict(self.env, WORK_COPIES_KEEP_DAYS=bad))
+            self.assertIn("using 7", said)
+        self.assertEqual(len(self.copies("files", repo)), 1)
+
+    def test_settings_come_from_the_overlay_as_under_the_timer(self):
+        overlay = self.home / ".config" / "hov-stack"
+        overlay.mkdir(parents=True)
+        self.store = self.tmp / "elsewhere"
+        (overlay / "env").write_text("WORK_COPIES_DIR='%s'\nWORK_COPIES_KEEP_DAYS=30\n"
+                                     % self.store)
+        del self.env["WORK_COPIES_DIR"]
+        repo = self.repo()
+        (repo / "tracked.txt").write_text("edited\n")
+        self.run_tool("save")
+        shutil.rmtree(repo)
+        self.age(8)
+        self.run_tool("prune")
+        self.assertEqual(len(self.copies("files", repo)), 1)
+
+    def test_a_rebase_stopped_on_a_conflict_is_still_saved(self):
+        repo = self.repo()
+        self.git(repo, "checkout", "-q", "-b", "side")
+        mine = self.commit(repo, "tracked.txt", "mine")
+        self.git(repo, "checkout", "-q", "main")
+        self.commit(repo, "tracked.txt", "theirs")
+        stopped = subprocess.run(["git", "-C", str(repo), "rebase", "main", "side"],
+                                 env=self.env, capture_output=True)
+        self.assertNotEqual(stopped.returncode, 0)
+        self.run_tool("save")
+        ident = self.copies("files", repo)[0][0]
+        self.assertIn("<<<<<<<", (self.restore(ident) / "files" / "tracked.txt").read_text())
+        ident = self.copies("commits", repo / ".git")[0][0]
+        out = self.recover(ident, self.tmp / "app-remote.git", name="commits")
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/side"), mine)
 
     # ---- pruning -------------------------------------------------------------
 

@@ -38,11 +38,15 @@ After a reset the newest copy can be empty: take the last one that has files.
            under refs/restored/. Only the commits no remote has are stored, so
            the history below them comes from the source repository if it is
            still there, else from --from <clone or URL of its remote>.
+           `list --worktree` also finds it by a worktree that held one of its
+           commits. After that worktree goes, the row that names it is an
+           older one; restore says which ref was which worktree's.
 
 Not held: ignored files, databases, files outside repositories, submodule
 contents, repositories nested inside a worktree, edits hidden by
 assume-unchanged or skip-worktree, tags, commits no branch, HEAD or stash
-reaches, and files over 5 MB (named in the copy, not stored).
+reaches, and files over 5 MB (named in the copy, not stored). A commit that a
+remote-tracking ref still shows counts as pushed, though it may be stale.
 
 Repositories are the ones scripts/lib/wt-roots.sh finds (ROOT= limits them to
 one folder) and every worktree of each. `save` changes nothing in them.
@@ -70,10 +74,14 @@ class Failed(Exception):
     pass
 
 
+class StoreError(Failed):
+    """The store cannot be written: the whole pass has failed."""
+
+
 def git_env():
     keep = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_EXEC_PATH")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in keep}
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1")
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
     return env
 
 
@@ -87,7 +95,7 @@ def read_env():
 QUIET = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"]
 
 
-def run(argv, env, data=None, out=None, timeout=GIT_TIMEOUT, ok=(0,)):
+def run(argv, env, data=None, out=None, timeout=GIT_TIMEOUT, ok=(0,), warnings=None):
     proc = subprocess.Popen(argv, env=env, start_new_session=True,
                             stdin=subprocess.DEVNULL if data is None else subprocess.PIPE,
                             stdout=out or subprocess.PIPE, stderr=subprocess.PIPE)
@@ -100,6 +108,8 @@ def run(argv, env, data=None, out=None, timeout=GIT_TIMEOUT, ok=(0,)):
     if proc.returncode not in ok:
         last = stderr.decode("utf-8", "replace").strip().splitlines()
         raise Failed("git exit %d: %s" % (proc.returncode, last[-1] if last else ""))
+    if warnings is not None:
+        warnings.extend(stderr.decode("utf-8", "surrogateescape").splitlines())
     return stdout or b""
 
 
@@ -165,17 +175,31 @@ class Store:
                 raise Failed("%s is a symlink; a store holds real folders" % self.at(name))
 
     def temp(self):
-        return tempfile.mkstemp(dir=self.at("tmp"))
+        try:
+            return tempfile.mkstemp(dir=self.at("tmp"))
+        except OSError as error:
+            raise StoreError("cannot write the store: %s" % error)
 
     def publish(self, temp, *parts):
         """Rename a finished temp file into place, so a kill leaves no half file."""
-        os.makedirs(os.path.dirname(self.at(*parts)), mode=0o700, exist_ok=True)
-        os.replace(temp, self.at(*parts))
+        try:
+            fd = os.open(temp, os.O_RDONLY)
+            try:
+                os.fsync(fd)  # or a power cut can leave the name with nothing in it
+            finally:
+                os.close(fd)
+            os.makedirs(os.path.dirname(self.at(*parts)), mode=0o700, exist_ok=True)
+            os.replace(temp, self.at(*parts))
+        except OSError as error:
+            raise StoreError("cannot write the store: %s" % error)
 
     def write(self, data, *parts):
         fd, temp = self.temp()
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+        except OSError as error:
+            raise StoreError("cannot write the store: %s" % error)
         self.publish(temp, *parts)
 
     def blob(self, data):
@@ -185,9 +209,11 @@ class Store:
         return name
 
     def has_blob(self, name):
+        """True only for a blob that reads back: a damaged one is written again."""
         try:
-            return os.path.getsize(self.at("blobs", name[:2], name)) > 0
-        except OSError:
+            self.read_blob(name)
+            return True
+        except (OSError, zlib.error, Failed):
             return False
 
     def read_blob(self, name):
@@ -196,6 +222,25 @@ class Store:
         if hashlib.sha256(data).hexdigest() != name:
             raise Failed("blob %s is damaged" % name)
         return data
+
+    def has_pack(self, name):
+        try:
+            return os.path.getsize(self.at("packs", name)) > 0
+        except OSError:
+            return False
+
+    def pack_digest(self, path):
+        sha = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                sha.update(chunk)
+        return sha.hexdigest()
+
+    def pack_ok(self, name):
+        try:
+            return self.pack_digest(self.at("packs", name)) == name
+        except OSError:
+            return False
 
     def records(self, key):
         try:
@@ -223,15 +268,23 @@ class Store:
         pruning ages: a state that held for a month and was then reset is kept
         for the full age after the reset.
         """
+        def holds(copy):
+            return copy.get("entries") or copy.get("tips")
+
         name, last = self.latest(key)
-        if last is not None and same_as(last) == same_as(record):
+        # Two copies that hold nothing are one state, whatever HEAD says.
+        if last is not None and (same_as(last) == same_as(record)
+                                 or not (holds(last) or holds(record))):
             if last == dict(record, taken=last.get("taken")):
-                os.utime(self.at("copies", key, name))
+                try:
+                    os.utime(self.at("copies", key, name))
+                except OSError as error:
+                    raise StoreError("cannot write the store: %s" % error)
             else:  # only stat data moved: remember it, keep the time taken
                 record["taken"] = last.get("taken")
                 self.write(json.dumps(record).encode(), "copies", key, name)
             return False
-        if last is None and not (record.get("entries") or record.get("tips")):
+        if last is None and not holds(record):
             return False  # nothing to lose, and nothing was lost
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(record["taken"]))
         stamp += "%06dZ" % int(record["taken"] % 1 * 1e6)
@@ -242,7 +295,7 @@ class Store:
 # ---- save --------------------------------------------------------------------
 
 def quiet_filters(worktree):
-    """-c options that stop status running a clean filter.
+    """git() arguments that stop status running a clean filter.
 
     A filter is a command from the repository's config; git-lfs's also writes
     objects into the repository. Without it a filtered file that was touched
@@ -250,11 +303,18 @@ def quiet_filters(worktree):
     """
     out = git(worktree, "config", "-z", "--name-only", "--get-regexp",
               r"^filter\..*\.(clean|process|required)$", ok=(0, 1))
-    config = []
+    config, env, odd = [], read_env(), 0
     for key in out.decode("utf-8", "surrogateescape").split("\0"):
-        if key:
-            config += ["-c", key + ("=false" if key.endswith(".required") else "=")]
-    return config
+        if not key:
+            continue
+        value = "false" if key.endswith(".required") else ""
+        if "=" in key:  # -c would split the name there; these variables do not
+            env["GIT_CONFIG_KEY_%d" % odd], env["GIT_CONFIG_VALUE_%d" % odd] = key, value
+            odd += 1
+            env["GIT_CONFIG_COUNT"] = str(odd)
+        else:
+            config += ["-c", key + "=" + value]
+    return {"config": config, "env": env}
 
 
 def stat_key(info):
@@ -293,11 +353,11 @@ def linked_parent(worktree, path):
     return any(os.path.islink(os.path.join(worktree, *parts[:n + 1])) for n in range(len(parts)))
 
 
-def staged_versions(store, worktree, paths, config):
+def staged_versions(store, worktree, paths, quiet):
     """The index's content of files whose working copy differs from it."""
     entries = []
     wanted = set(paths)
-    raw = git(worktree, "ls-files", "-s", "-z", config=config)
+    raw = git(worktree, "ls-files", "-s", "-z", **quiet)
     for item in raw.split(b"\0"):
         if not item:
             continue
@@ -330,9 +390,9 @@ def save_worktree(store, repo, tree, others):
     worktree = tree["worktree"]
     key = digest(worktree)
     now = time.time()
-    config = quiet_filters(worktree)
+    quiet, warnings = quiet_filters(worktree), []
     raw = git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all",
-              "--no-renames", "--ignore-submodules=all", config=config)
+              "--no-renames", "--ignore-submodules=all", warnings=warnings, **quiet)
     _, last = store.latest(key)
     before = {e["p"]: e for e in (last or {}).get("entries", ())
               if e["t"] == "file" and "st" in e}
@@ -362,10 +422,15 @@ def save_worktree(store, repo, tree, others):
             deleted.append(path)
         except OSError as error:
             present[path] = {"p": path, "t": "skipped", "why": error.strerror or str(error)}
+    # git exits 0 for a folder it cannot list, and only warns.
+    for line in warnings:
+        unread = re.match(r"warning: could not open directory '(.*)/': (.*)", line)
+        if unread:
+            present[unread[1]] = {"p": unread[1], "t": "skipped", "why": unread[2]}
     entries = [present[p] for p in sorted(present)]
     entries += [{"p": p, "t": "deleted"} for p in sorted(set(deleted) - set(present))]
     if staged:
-        entries += staged_versions(store, worktree, staged, config)
+        entries += staged_versions(store, worktree, staged, quiet)
     record = {"kind": "files", "path": worktree, "repo": repo, "taken": now,
               "branch": tree.get("branch", ""), "head": tree.get("HEAD", ""),
               "entries": entries}
@@ -381,10 +446,21 @@ def strip_credentials(url):
     return re.sub(r"^([a-z+]+://)[^/@]*@", r"\1", url)
 
 
-def save_commits(store, repo, trees):
+def on_a_remote(repo, shas, remotes):
+    """True when every one of shas is still reachable from a remote-tracking ref."""
+    if not shas:
+        return True
+    if len(existing(repo, shas)) != len(shas):
+        return False
+    spec = shas + ["^" + s for s in remotes]
+    return git(repo, "rev-list", "--stdin", "--count",
+               data=("\n".join(spec) + "\n").encode()).strip() == b"0"
+
+
+def save_commits(store, repo, trees, errors):
     """Branch tips, detached HEADs and stashes that are on no remote."""
     key = digest(repo + "\0commits")
-    tips, remotes = {}, []
+    tips, remotes, where = {}, [], {}
     refs = git(repo, "for-each-ref", "--format=%(objectname) %(refname)",
                "refs/heads", "refs/remotes", "refs/stash")
     for line in lines(refs):
@@ -399,44 +475,67 @@ def save_commits(store, repo, trees):
     for tree in trees:
         head = tree.get("HEAD", "")
         if "detached" in tree and head.strip("0"):
-            tips["worktree-head/" + digest(tree["worktree"])] = head
+            name = "worktree-head/" + digest(tree["worktree"])
+            tips[name], where[name] = head, tree["worktree"]
+        elif tree.get("branch", "").startswith("refs/heads/"):
+            where[tree["branch"][len("refs/"):]] = tree["worktree"]
+    remotes = sorted(set(remotes))
     _, last = store.latest(key)
-    if last is not None and last.get("seen") == tips:
+    # The remotes count too: a branch deleted there leaves its commits only here.
+    if (last is not None and last.get("seen") == tips and last.get("remote_tips") == remotes
+            and all(last["trees"].get(n) == p for n, p in where.items() if n in last["tips"])
+            and all(store.has_pack(p) for p in last["packs"])):
         return store.keep(key, last.copy(), lambda r: r.get("seen"))
 
-    remotes = existing(repo, sorted(set(remotes)))
-    unpushed = set()
+    there = set(existing(repo, sorted(set(tips.values()))))
+    for name in sorted(n for n in tips if tips[n] not in there):
+        label = "worktree-head of %s" % where[name] if name.startswith("worktree-") else name
+        errors.append("%s: %s names a missing commit; the rest is saved" % (repo, label))
+        del tips[name]
+    present = existing(repo, remotes)
+    unpushed, boundary = set(), set()
     if tips:
-        spec = sorted(set(tips.values())) + ["^" + s for s in remotes]
-        unpushed = set(lines(git(repo, "rev-list", "--stdin", data="\n".join(spec).encode())))
+        spec = sorted(set(tips.values())) + ["^" + s for s in present]
+        for line in lines(git(repo, "rev-list", "--boundary", "--stdin",
+                              data="\n".join(spec).encode())):
+            if line.startswith("-"):
+                boundary.add(line[1:])  # on a remote, so left out of the pack
+            else:
+                unpushed.add(line)
     wanted = {name: sha for name, sha in tips.items() if sha in unpushed}
 
-    packs, saved = [], []
-    if last and len(last["packs"]) < MAX_CHAIN and all(
-            os.path.isfile(store.at("packs", p)) for p in last["packs"]):
-        packs, saved = list(last["packs"]), last["saved"]
-    if not wanted:
-        packs, saved = [], []
-    else:
+    # base: the commits the chain's packs stop at. One of them leaving the
+    # remotes leaves a hole in the chain, so it starts over, as for a bad pack.
+    packs, saved, base = [], [], set()
+    if wanted and last and len(last["packs"]) < MAX_CHAIN and all(
+            store.pack_ok(p) for p in last["packs"]) and on_a_remote(repo, last["base"], present):
+        packs, saved, base = list(last["packs"]), last["saved"], set(last["base"])
+    if wanted:
+        base |= boundary
         spec = sorted(set(wanted.values()))
-        spec += ["^" + s for s in remotes + existing(repo, saved)]
+        spec += ["^" + s for s in present + existing(repo, saved)]
         data = ("\n".join(spec) + "\n").encode()
         if git(repo, "rev-list", "--stdin", "--count", data=data).strip() != b"0":
             fd, temp = store.temp()
-            with os.fdopen(fd, "wb") as handle:
-                git(repo, "pack-objects", "--revs", "--stdout", "-q", data=data, out=handle,
-                    timeout=10 * GIT_TIMEOUT)
-            sha = hashlib.sha256()
-            with open(temp, "rb") as handle:
-                for chunk in iter(lambda: handle.read(1 << 20), b""):
-                    sha.update(chunk)
-            store.publish(temp, "packs", sha.hexdigest())
-            packs.append(sha.hexdigest())
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    git(repo, "pack-objects", "--revs", "--stdout", "-q", data=data, out=handle,
+                        timeout=10 * GIT_TIMEOUT)
+            except Failed as error:
+                if re.search("No space left|quota|Read-only file system", str(error)):
+                    raise StoreError("cannot write the store: %s" % error)
+                raise
+            sha = store.pack_digest(temp)
+            store.publish(temp, "packs", sha)
+            packs.append(sha)
     urls = git(repo, "config", "--get-regexp", r"^remote\..*\.url$", ok=(0, 1))
+    trees_of = {n: p for n, p in (last or {}).get("trees", {}).items() if n in wanted}
+    trees_of.update((n, p) for n, p in where.items() if n in wanted)
     record = {"kind": "commits", "path": repo, "repo": repo, "taken": time.time(),
-              "tips": wanted, "count": len(unpushed), "packs": packs,
+              "tips": wanted, "count": len(unpushed), "packs": packs, "trees": trees_of,
               # what the chain already holds, so the next pack leaves it out
-              "saved": sorted(set(wanted.values())), "seen": tips,
+              "saved": sorted(set(wanted.values())), "base": sorted(base),
+              "seen": tips, "remote_tips": remotes,
               "remotes": [strip_credentials(u.split(" ", 1)[1]) for u in lines(urls) if " " in u]}
     if last is not None and last["tips"] == wanted:
         record["taken"] = last["taken"]
@@ -445,7 +544,12 @@ def save_commits(store, repo, trees):
 
 def worktrees(repo):
     trees, current = [], {}
-    for field in git(repo, "worktree", "list", "--porcelain", "-z").split(b"\0"):
+    listing, end = ["worktree", "list", "--porcelain"], b"\0"
+    try:
+        out = git(repo, *listing, "-z")
+    except Failed:  # git before 2.36 has no -z here
+        out, end = git(repo, *listing), b"\n"
+    for field in out.split(end):
         if not field:
             if current:
                 trees.append(current)
@@ -491,7 +595,7 @@ def save(store):
                 errors.append("%s: %s" % (repo, error))
                 continue
             paths = {t["worktree"] for t in trees}
-            jobs.append((repo, pool.submit(save_commits, store, repo, trees)))
+            jobs.append((repo, pool.submit(save_commits, store, repo, trees, errors)))
             for tree in trees:
                 # A removed or emptied worktree has no .git: its last copy stays.
                 if "bare" in tree or not os.path.lexists(os.path.join(tree["worktree"], ".git")):
@@ -499,12 +603,14 @@ def save(store):
                 seen += 1
                 jobs.append((tree["worktree"],
                              pool.submit(save_worktree, store, repo, tree, paths)))
-        new = 0
+        new, failed, unwritten = 0, 0, False
         for path, job in jobs:
             try:
                 new += job.result()
             except Exception as error:  # one bad repository never stops the rest
                 errors.append("%s: %s" % (path, error))
+                failed += 1
+                unwritten = unwritten or isinstance(error, StoreError)
     for error in errors:
         print("work-copies: not saved: %s" % error, file=sys.stderr)
     try:
@@ -515,7 +621,9 @@ def save(store):
         prune(store)
     print("work-copies: %d repositories, %d worktrees, %d new copies, %d errors, %.1fs, store %s"
           % (len(repos), seen, new, len(errors), time.time() - started, store.path))
-    return 1 if errors and len(errors) >= len(jobs) else 0
+    if not repos:
+        print("work-copies: found no repository to copy", file=sys.stderr)
+    return 1 if unwritten or not repos or (errors and failed >= len(jobs)) else 0
 
 
 # ---- prune -------------------------------------------------------------------
@@ -523,6 +631,19 @@ def save(store):
 def open_folder(name, parent=None):
     """A folder's descriptor, never through a symlink."""
     return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+
+
+def keep_days():
+    value = setting("WORK_COPIES_KEEP_DAYS", "7")
+    try:
+        days = float(value)
+    except ValueError:
+        days = 0
+    if days > 0:
+        return days
+    print("work-copies: WORK_COPIES_KEEP_DAYS=%s is not a positive number; using 7" % value,
+          file=sys.stderr)
+    return 7
 
 
 def prune(store):
@@ -533,7 +654,7 @@ def prune(store):
     """
     if not store.marked():
         raise Failed("%s has no %s file; nothing deleted" % (store.path, MARKER))
-    cutoff = time.time() - float(setting("WORK_COPIES_KEEP_DAYS", "7")) * 86400
+    cutoff = time.time() - keep_days() * 86400
     root = open_folder(store.path)
     used, unreadable = set(), 0
     copies = open_folder("copies", root)
@@ -541,23 +662,28 @@ def prune(store):
         try:
             folder = open_folder(key, copies)
         except OSError:
-            unreadable += 1
+            # A stray file (.DS_Store) names no data; anything else might.
+            if not stat.S_ISREG(os.stat(key, dir_fd=copies, follow_symlinks=False).st_mode):
+                unreadable += 1
             continue
         names = sorted(n for n in os.listdir(folder) if RECORD.match(n))
         for name in names:
+            expired = os.stat(name, dir_fd=folder).st_mtime < cutoff
             try:
                 record = store.load(key, name)
                 source = record["path"]
                 if record["kind"] == "files":
                     source = os.path.join(source, ".git")
-                expired = os.stat(name, dir_fd=folder).st_mtime < cutoff
                 if expired and not (name == names[-1] and os.path.lexists(source)):
                     os.unlink(name, dir_fd=folder)
                     continue
                 used.update(e["h"] for e in record.get("entries", ()) if "h" in e)
                 used.update(record.get("packs", ()))
-            except (OSError, ValueError, KeyError):
-                unreadable += 1
+            except (OSError, ValueError, KeyError, TypeError):
+                if expired:  # past its age, readable or not
+                    os.unlink(name, dir_fd=folder)
+                else:
+                    unreadable += 1
         os.close(folder)
         try:
             os.rmdir(key, dir_fd=copies)  # only succeeds when empty
@@ -595,9 +721,11 @@ def show(store, match, limit):
         for name in store.records(key):
             try:
                 record = store.load(key, name)
-            except (OSError, ValueError):
+                current = os.path.getmtime(store.at("copies", key, name))
+            except (OSError, ValueError):  # a prune can take it at any moment
                 continue
-            if match and match not in record["path"]:
+            held = [record["path"], *record.get("trees", {}).values()]
+            if match and not any(match in path for path in held):
                 continue
             if record["kind"] == "files":
                 entries = [e for e in record["entries"] if not e.get("staged")]
@@ -606,7 +734,6 @@ def show(store, match, limit):
                 what = "%d files, %d deleted, %d left out" % (len(entries) - gone - left, gone, left)
             else:
                 what = "%d unpushed commits, %d tips" % (record["count"], len(record["tips"]))
-            current = os.path.getmtime(store.at("copies", key, name))
             rows.append((record["taken"], current, "%s.%s" % (key, name[:-5]), record, what))
     rows.sort(key=lambda r: r[0], reverse=True)
     if not rows:
@@ -654,7 +781,7 @@ def inside(base, path):
 
 def restore_files(store, record, target):
     notes = ["copy of %s, branch %s, HEAD %s" % (record["path"], record["branch"], record["head"])]
-    count = 0
+    count, lost = 0, 0
     # Links last, so no file is ever written through one.
     for entry in sorted(record["entries"], key=lambda e: e["t"] == "link"):
         side = "staged" if entry.get("staged") else "files"
@@ -664,42 +791,74 @@ def restore_files(store, record, target):
                                      "left out (%s)" % entry["why"], label))
             continue
         full = inside(os.path.join(target, side), entry["p"])
-        if entry["t"] == "link":
-            os.symlink(entry["target"], full)
-        else:
-            mode = 0o700 if entry["x"] else 0o600
-            with os.fdopen(os.open(full, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as out:
-                out.write(store.read_blob(entry["h"]))
+        try:
+            if entry["t"] == "link":
+                os.symlink(entry["target"], full)
+            else:
+                data = store.read_blob(entry["h"])  # before the file is created
+                mode = 0o700 if entry["x"] else 0o600
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                with os.fdopen(os.open(full, flags, mode), "wb") as out:
+                    out.write(data)
+        except (OSError, zlib.error, Failed) as error:  # one bad file costs only itself
+            notes.append("NOT RESTORED (%s): %s" % (error, label))
+            lost += 1
+            continue
         count += 1
     with open(os.path.join(target, "MANIFEST.txt"), "x", errors="surrogateescape") as out:
         out.write("\n".join(notes) + "\n")
     print("\n".join(notes))
     print("restored %d files into %s" % (count, target))
+    if lost:
+        raise Failed("%d files were not restored; MANIFEST.txt names them, try an older copy" % lost)
 
 
 def restore_commits(store, record, target, source):
     if not record["tips"]:
         print("this copy holds no commits: everything was on a remote")
         return
-    source = source or (record["repo"] if os.path.isdir(record["repo"]) else None)
     repo = os.path.join(target, "repo.git")
     env = git_env()
-    if source:
-        run(["git", "clone", "-q", "--mirror", "--no-hardlinks", "--", source, repo], env,
-            timeout=30 * GIT_TIMEOUT)
+    cloned = False
+    if source or os.path.isdir(record["repo"]):
+        try:
+            run(["git", "clone", "-q", "--mirror", "--no-hardlinks", "--",
+                 source or record["repo"], repo], env, timeout=30 * GIT_TIMEOUT)
+            cloned = True
+        except Failed as error:
+            if source:  # the caller named it
+                raise
+            print("work-copies: the source repository cannot be cloned (%s); using the store "
+                  "alone" % error, file=sys.stderr)
+    if cloned:
         # A mirror's remote would overwrite the source on a push.
         run(["git", "-C", repo, "config", "--remove-section", "remote.origin"], env)
     else:
         run(["git", "init", "-q", "--bare", "--", repo], env)
+    damaged, restored = [], []
     for name in record["packs"]:
+        if not store.pack_ok(name):
+            damaged.append(name)
+            continue
         with open(store.at("packs", name), "rb") as pack:
             subprocess.run(["git", "-C", repo, "index-pack", "--stdin"], stdin=pack, env=env,
                            check=True, stdout=subprocess.DEVNULL)
     for name, sha in sorted(record["tips"].items()):
-        run(["git", "-C", repo, *QUIET, "update-ref", "refs/restored/" + name, sha], env)
-        print("%s refs/restored/%s" % (sha, name))
+        try:
+            run(["git", "-C", repo, *QUIET, "update-ref", "refs/restored/" + name, sha], env)
+        except Failed:
+            if not damaged:
+                raise
+            continue
+        restored.append(sha)
+        tree = record.get("trees", {}).get(name)
+        print("%s refs/restored/%s%s" % (sha, name, "  (worktree %s)" % tree if tree else ""))
+    if damaged:
+        raise Failed("damaged pack %s in the store: %d of %d refs are in %s and may lack history; "
+                     "try an older copy" % (", ".join(damaged), len(restored),
+                                            len(record["tips"]), repo))
     try:
-        run(["git", "-C", repo, "rev-list", "--objects", "--quiet", *record["tips"].values()], env)
+        run(["git", "-C", repo, "rev-list", "--objects", "--quiet", *restored], env)
     except Failed:
         raise Failed("the commits are in %s but the history below them is missing; restore into "
                      "another empty folder with --from <clone or URL>; remotes were: %s"
