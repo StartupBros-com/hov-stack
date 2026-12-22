@@ -119,7 +119,8 @@ type shell struct {
 	skip   string // why an rm found from here is not the stand-in, "" when it is
 	prefix string // temporary environment of an enclosing eval, not a change to the caller
 	depth  int
-	src    string // the script being read
+	src    string            // the script being read
+	pipe   *syntax.BinaryCmd // only its immediate right operand receives the left's stdout
 }
 
 func (sh *shell) skipReason() string {
@@ -134,7 +135,7 @@ func (sh *shell) lost() { sh.cwd, sh.named = "", "" }
 
 // Spellings that only this check covers. A command the parser cannot read is refused
 // when it holds one of them, since the stand-in will not see what it does.
-var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|wsl|dd|gh)\b|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
+var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|wsl|dd|gh|psql|mysql|mariadb|sqlite3)\b|>|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
 
 // Match the hook's fallback for words joined across quotes or escapes.
 var joinParts = strings.NewReplacer("\\\n", "", `\`, "", `'`, "", `"`, "")
@@ -288,8 +289,20 @@ func (d *decider) script(text string, sh *shell) {
 	// What the whole script says about HOME and about folders to remove on purpose is
 	// read first, because both change how a word earlier in it is judged.
 	var named []*syntax.Word
+	var inputs pipelineFiles
+	if strings.Contains(text, ">") {
+		inputs = make(pipelineFiles)
+	}
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch x := node.(type) {
+		case *syntax.Stmt:
+			// Visit each pipeline once, before the control-flow walk copies
+			// statements or revisits a loop with a different working folder.
+			if inputs != nil && !d.settled() && inputs.overlaps(x) {
+				d.refuse(answer{Rule: "input_truncated", Fixed: true}, unwritten,
+					"A redirect can empty a file before this command or pipeline reads it.",
+					"Write to a separate file and verify the result before replacing the input.")
+			}
 		case *syntax.Assign:
 			if x.Name == nil {
 				break
@@ -400,6 +413,14 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 		d.branch(sh, func(in *shell) { d.stmt(&plain, in) })
 		return
 	}
+	// Redirects open in the shell's current directory, before even a cd takes effect.
+	for _, r := range st.Redirs {
+		if sensitiveTruncation(r, sh.cwd) {
+			d.refuse(answer{Rule: "protected_write", Fixed: true}, unwritten,
+				"This redirect can erase Git metadata or a credential file. Write to a separate file instead.", askFirst)
+			return
+		}
+	}
 	// Commands inside this statement's own words run too: $(...), `...`, <(...).
 	syntax.Walk(st, func(node syntax.Node) bool {
 		switch x := node.(type) {
@@ -427,7 +448,10 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 		switch c.Op {
 		case syntax.Pipe, syntax.PipeAll:
 			d.inside(sh, func(in *shell) { d.stmt(c.X, in) })
-			d.inside(sh, func(in *shell) { d.stmt(c.Y, in) })
+			d.inside(sh, func(in *shell) {
+				in.pipe = c
+				d.stmt(c.Y, in)
+			})
 		case syntax.AndStmt:
 			// Only the first part is sure to run. Each later part runs from where the
 			// ones before it leave the script, and only if they all worked: after
@@ -1045,6 +1069,12 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		}
 	case shells[run.name]:
 		d.nested(st, run, sh, run.piped)
+	case isSQLClient(run.name) || run.name == "docker" || run.name == "docker-compose":
+		input := shellInputData{redirs: st.Redirs}
+		if sh.pipe != nil && sh.pipe.Op == syntax.Pipe && sh.pipe.Y == st {
+			input.pipe = sh.pipe.X
+		}
+		d.database(run, input)
 	case run.name == "rm":
 		d.remove(run)
 	case run.name == "find":
@@ -1260,10 +1290,19 @@ func (d *decider) handed(parts []syntax.WordPart, special string) (string, bool)
 		case *syntax.Lit:
 			b.WriteString(unescape(p.Value, special))
 		case *syntax.SglQuoted:
+			value := p.Value
 			if p.Dollar {
-				return "", false
+				// For a possible redirect, distinguish quoted examples from
+				// shell syntax. Only decode unambiguous newline escapes.
+				if !strings.Contains(value, ">") {
+					return "", false
+				}
+				value = strings.ReplaceAll(value, `\n`, "\n")
+				if strings.Contains(value, `\`) {
+					return "", false
+				}
 			}
-			b.WriteString(p.Value)
+			b.WriteString(value)
 		case *syntax.DblQuoted:
 			s, ok := d.handed(p.Parts, "$`\"\\")
 			if p.Dollar || !ok {

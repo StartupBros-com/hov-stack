@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -70,6 +71,35 @@ func (in shellInputData) text() string {
 	return ""
 }
 
+func isSQLClient(name string) bool {
+	return slices.Contains([]string{"psql", "mysql", "mariadb", "sqlite3"}, name)
+}
+
+// Ask only the SQL consumer about this invocation. In particular, neither
+// an unknown input nor an unrelated Docker loss is grounds for refusal.
+func (d *decider) database(run running, input shellInputData) {
+	if run.piped { // xargs consumes the input itself and builds a new argv.
+		return
+	}
+	args := make([]string, len(run.args))
+	for i, arg := range run.args {
+		args[i] = dynamic
+		if arg.known && !arg.all {
+			args[i] = arg.text
+		}
+	}
+	a := assessment{strictSQL: true}
+	if run.name == "docker" || run.name == "docker-compose" {
+		a.docker(run.name, args, input)
+	} else {
+		a.sql(run.name, args, input)
+	}
+	if slices.Contains(a.Loss, "sql") {
+		d.refuse(answer{Rule: "sql", Fixed: true}, unwritten,
+			"The database client was given a DROP, TRUNCATE or unfiltered DELETE. Check the target and its backup before removing data.", askFirst)
+	}
+}
+
 // Only inspect SQL-bearing positions. A database name, a variable, and
 // the path of a command file are not SQL. Even a SELECT can call functions:
 // failure to recognize a loss never makes a client invocation routine.
@@ -77,6 +107,7 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 	var queries []string
 	stdin := true
 	position := 0
+	memory := false
 	for len(args) > 0 {
 		arg := args[0]
 		if arg == "--" && tool != "sqlite3" {
@@ -89,9 +120,13 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 			break
 		}
 		if !strings.HasPrefix(arg, "-") {
-			if tool == "sqlite3" && position > 0 {
-				queries = append(queries, arg)
-				stdin = false
+			if tool == "sqlite3" {
+				if position == 0 {
+					memory = arg == ":memory:" || arg == ""
+				} else {
+					queries = append(queries, arg)
+					stdin = false
+				}
 			}
 			position++
 			args = args[1:]
@@ -99,6 +134,10 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 		}
 		switch tool {
 		case "psql":
+			if a.strictSQL && arg == "--no-psqlrc" { // long form of -X
+				args = args[1:]
+				continue
+			}
 			// Short options can be clustered, e.g. -Atc. Stop at the first
 			// value-taking flag, even if the value begins with another flag.
 			if rest := strings.TrimLeft(arg[1:], "1abAeEnqstwxXW"); len(rest) < len(arg)-1 {
@@ -159,8 +198,15 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 	if stdin {
 		queries = append(queries, input.text())
 	}
+	// A throwaway SQLite main database is not durable. An ATTACH can
+	// still put persistent tables in reach of the same invocation.
+	if a.strictSQL && tool == "sqlite3" && (memory || position == 0) && !slices.ContainsFunc(queries, func(q string) bool {
+		return strings.Contains(strings.ToUpper(q), "ATTACH")
+	}) {
+		return
+	}
 	for _, query := range queries {
-		if sqlRemoval(query, tool) {
+		if sqlRemoval(query, tool, a.strictSQL) {
 			a.loss("sql")
 		} else {
 			a.review("sql")

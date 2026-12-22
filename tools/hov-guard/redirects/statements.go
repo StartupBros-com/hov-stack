@@ -5,8 +5,9 @@ import "strings"
 // Recognize a narrow statement grammar, not SQL substrings. Stop rather
 // than resynchronize inside unfamiliar client directives, escapes, dollar
 // strings or bulk input. Non-matches remain review, not a read-only verdict.
-func sqlRemoval(text, tool string) bool {
+func sqlRemoval(text, tool string, strict bool) bool {
 	mysql := tool == "mysql" || tool == "mariadb"
+	inDefinition := false
 	var stmt []string
 	for {
 		text = strings.TrimLeft(text, " \n\t\r\f")
@@ -16,7 +17,13 @@ func sqlRemoval(text, tool string) bool {
 				if stmt[0] == "COPY" || stmt[0] == "DELIMITER" {
 					return false
 				}
-				if destructiveStatement(stmt, tool) {
+				// A stored body has its own semicolons. Resume top-level
+				// checks after its standalone END, not after the first one.
+				if inDefinition {
+					inDefinition = len(stmt) != 1 || stmt[0] != "END"
+				} else if strict && storedBody(stmt, tool) {
+					inDefinition = true
+				} else if destructiveStatement(stmt, tool, strict) {
 					return true
 				}
 				stmt = stmt[:0]
@@ -32,7 +39,8 @@ func sqlRemoval(text, tool string) bool {
 			_, text, _ = strings.Cut(text, "\n")
 		case strings.HasPrefix(text, "/*"):
 			comment, rest, ok := strings.Cut(text[2:], "*/")
-			if !ok || strings.Contains(comment, "/*") || mysql && strings.HasPrefix(comment, "!") {
+			executable := mysql && (strings.HasPrefix(comment, "!") || strict && strings.HasPrefix(comment, "M!"))
+			if !ok || strings.Contains(comment, "/*") || executable {
 				return false
 			}
 			text = rest
@@ -69,11 +77,33 @@ func sqlRemoval(text, tool string) bool {
 	}
 }
 
+func storedBody(stmt []string, tool string) bool {
+	if len(stmt) < 2 || stmt[0] != "CREATE" {
+		return false
+	}
+	switch tool {
+	case "sqlite3":
+		return stmt[1] == "TRIGGER" || len(stmt) > 2 && (stmt[1] == "TEMP" || stmt[1] == "TEMPORARY") && stmt[2] == "TRIGGER"
+	case "psql":
+		if len(stmt) > 3 && stmt[1] == "OR" && stmt[2] == "REPLACE" {
+			stmt = stmt[2:]
+		}
+		if stmt[1] == "PROCEDURE" || stmt[1] == "FUNCTION" {
+			for i := 2; i+1 < len(stmt); i++ {
+				if stmt[i] == "BEGIN" && stmt[i+1] == "ATOMIC" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func sqlLetter(c byte) bool {
 	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
-func destructiveStatement(s []string, tool string) bool {
+func destructiveStatement(s []string, tool string, strict bool) bool {
 	if tool == "sqlite3" && (s[0] == "TRUNCATE" || s[0] == "DROP" && len(s) > 1 && s[1] != "TABLE") {
 		return false
 	}
@@ -99,15 +129,31 @@ func destructiveStatement(s []string, tool string) bool {
 		}
 	case len(s) >= 3 && s[0] == "DELETE" && s[1] == "FROM":
 		target = s[2:]
-		// Only an unqualified deletion, not a condition or a limit.
-		for len(target) >= 3 && sqlLetter(target[0][0]) && target[1] == "." {
-			target = target[2:]
-		}
-		if len(target) != 1 {
-			return false
-		}
 	default:
 		return false
 	}
-	return len(target) > 0 && sqlLetter(target[0][0])
+	if !strict && s[0] != "DELETE" {
+		return len(target) > 0 && sqlLetter(target[0][0])
+	}
+	for {
+		if len(target) == 0 || !sqlLetter(target[0][0]) {
+			return false
+		}
+		target = target[1:]
+		if len(target) == 0 {
+			return true
+		}
+		if target[0] == "." || target[0] == "," && s[0] != "DELETE" && tool != "sqlite3" {
+			target = target[1:]
+			continue
+		}
+		break
+	}
+	if s[0] == "DELETE" || tool == "sqlite3" {
+		return false
+	}
+	if s[0] == "TRUNCATE" && tool == "psql" && len(target) >= 2 && (target[0] == "RESTART" || target[0] == "CONTINUE") && target[1] == "IDENTITY" {
+		target = target[2:]
+	}
+	return len(target) == 0 || len(target) == 1 && (target[0] == "CASCADE" || target[0] == "RESTRICT")
 }

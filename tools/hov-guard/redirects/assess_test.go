@@ -219,6 +219,7 @@ func TestTruncatingOwnInput(t *testing.T) {
 		`cat x |& sort > x`, `cat notes > notes > log`, `head <notes >|notes`,
 		`bash -c 'cat input | sort > input'`, `wc -l items >&items`,
 	} {
+		checkEffect(t, src, "input_truncated")
 		if got := assess(src); got.Assessment != "loss" || !slices.Contains(got.Loss, "input_truncated") {
 			t.Errorf("%q: missing input_truncated: %+v", src, got)
 		}
@@ -234,6 +235,7 @@ func TestTruncatingOwnInput(t *testing.T) {
 		`cat file > alias/../file`, `cat file | (cd other && sort > file)`,
 		`printf '%s' 'cat x > x'`, "cat <<'EOF'\ncat x > x\nEOF",
 	} {
+		checkEffect(t, src, "")
 		if got := assess(src); slices.Contains(got.Loss, "input_truncated") {
 			t.Errorf("%q: unexpected input_truncated: %+v", src, got)
 		}

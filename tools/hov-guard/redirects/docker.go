@@ -160,7 +160,7 @@ func (a *assessment) containerExec(args []string, input shellInputData, compose 
 		input = shellInputData{}
 	}
 	tool := path.Base(args[1])
-	if slices.Contains([]string{"psql", "mysql", "mariadb", "sqlite3"}, tool) {
+	if isSQLClient(tool) {
 		a.sql(tool, args[2:], input)
 	}
 }

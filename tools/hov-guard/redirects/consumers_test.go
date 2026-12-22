@@ -61,6 +61,7 @@ func TestSQLInputs(t *testing.T) {
 		`echo 'DELETE FROM example;' | docker exec -i demo psql`,
 		`printf '%s' 'DROP ' 'TABLE example;' | psql -f -`,
 	} {
+		checkEffect(t, cmd, "sql")
 		if got := assess(cmd); !slices.Contains(got.Loss, "sql") {
 			t.Errorf("%q: %+v", cmd, got)
 		}
@@ -93,6 +94,7 @@ func TestSQLDataIsNotAStatement(t *testing.T) {
 		`psql -c 'SELECT 1' <<< 'DROP TABLE example'`,
 		`cat script.sql | psql`,
 	} {
+		checkEffect(t, cmd, "")
 		if got := assess(cmd); got.Assessment != "review" {
 			t.Errorf("%q: %+v", cmd, got)
 		}
