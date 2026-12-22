@@ -593,6 +593,18 @@ expect_fail_reason "a listed plugin recorded as retired rejected" "renames must 
 mutate_manifest '.renames = ["rent-check"]'
 expect_fail_reason "renames that is not an object rejected" "marketplace manifest has an invalid shape" validate syntax
 
+# Against a base: a plugin that disappears without a renames entry, or a
+# retired name dropped from renames, would leave an installed copy failing to load.
+write_mixed_manifest
+(cd "$WORK" && git add .claude-plugin/marketplace.json && git commit -qm 'base that lists rent-check')
+mutate_manifest '.plugins |= map(select(.name != "rent-check"))'
+expect_fail_reason "a plugin removed without a renames entry rejected" 'neither listed nor in renames: rent-check (docs/release/plugin-release-recipe.md, "Retiring a plugin")' validate_against_base
+mutate_manifest '.renames = {"rent-check": null}'
+expect_pass "a plugin removed with a renames entry passes against its base" validate_against_base
+(cd "$WORK" && git add .claude-plugin/marketplace.json && git commit -qm 'base that retired rent-check')
+mutate_manifest 'del(.renames)'
+expect_fail_reason "a retired name dropped from renames rejected" "neither listed nor in renames: rent-check" validate_against_base
+
 # Transition cases against a committed mixed base: the only permitted shape
 # change is url to git-subdir with a new release id and the prefixed tag.
 write_mixed_manifest

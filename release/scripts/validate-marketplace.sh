@@ -293,6 +293,12 @@ validate_monotonicity() {
   git show "$BASE_REF:$MANIFEST" >"$base_manifest" 2>/dev/null || fail "could not read $MANIFEST from BASE_REF $BASE_REF"
   jq -e . "$base_manifest" >/dev/null 2>&1 || fail "base marketplace manifest is malformed"
 
+  # A plugin leaves the list only through renames, and a name once recorded there
+  # stays: an installed copy whose name is in neither place fails to load.
+  local dropped
+  dropped="$(jq -r --slurpfile current "$MANIFEST" '$current[0] as $now | ([.plugins[].name] + ((.renames // {}) | keys)) - ([$now.plugins[].name] + (($now.renames // {}) | keys)) | join(", ")' "$base_manifest")" || fail "could not compare plugin names with BASE_REF $BASE_REF"
+  [[ -z "$dropped" ]] || fail "plugin names at $BASE_REF are neither listed nor in renames: $dropped (docs/release/plugin-release-recipe.md, \"Retiring a plugin\")"
+
   # The only shape change an entry may make is url to git-subdir, and only with
   # a new release id (checked with the tuple below). Rollback of a switched
   # entry is roll-forward: a new prefixed release, never a reversion (R50), so

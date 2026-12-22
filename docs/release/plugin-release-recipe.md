@@ -406,6 +406,61 @@ not buy headroom, trimming descriptions does. Before adding plugin N+1, either
 re-check a Codex install or accept that the one distribution lane already proven
 to work outside Claude Code degrades a little further. Keep descriptions lean.
 
+## Retiring a plugin
+
+Deleting the code is the small part. When pro-gate was retired on 2026-12-21
+(#1553, #1659), it was also advertised in six public places outside this
+repository, held this repository's Latest badge, and was being handed work by
+another repository's automation. None of that goes away when the code does.
+
+1. **Search by what other systems call it, not only by its name.** List the
+   labels, commands, service names, environment variables and file paths other
+   code used to reach the plugin, then search every repository in the
+   organization for each one. The dependency workflow in `shared-workflows`
+   never says `pro-gate`: it applied the `pro-review` label that pro-gate's
+   daemon watched for, and kept reporting stuck pull requests as handed over
+   after the daemon was gone (shared-workflows#58).
+2. **Publish how to remove it, before the code goes.** After the marketplace
+   refreshes, new sessions stop loading the plugin without an error, and
+   `claude plugin uninstall <name>@hov` still works. Nothing stops the services,
+   timers or files it left on a member's machine, so write those steps out.
+   pro-gate's are in its [archived repository](https://github.com/StartupBros-com/pro-gate#removing-it).
+   Keep any release tag that page links to.
+3. **Remove it in one PR.** Delete `plugins/<name>/` and its marketplace entry,
+   and add `"renames": {"<name>": null}` to the manifest, which tells Claude Code
+   the plugin was retired rather than lost. `validate-marketplace.sh` refuses the
+   removal without that entry, and refuses dropping the entry later. Take the plugin out of
+   `lib/default-plugins.txt`, the `/hov-setup` offers, `setup`, `sync.sh`,
+   `settings.json` and the README, and link the README to the removal steps.
+   Changing `/hov-setup` needs a pending note for `hov-stack`: until that
+   releases, setup keeps offering a plugin that is gone. Until this PR merges, a
+   version PR or draft already open for the plugin still ships, as pro-gate
+   v0.70.0 did; "Holding a release back" above has the levers.
+4. **Take down what the PR cannot reach**, and read each one back live:
+   - its page in the members area, which is unpublished separately: deleting
+     the page's source file leaves the page up;
+   - the plugin list on the website;
+   - the Discord tools post, and the #tool-drops topic and pinned post;
+   - the organization's profile README, and the plugin's own old repository if
+     it had one;
+   - the Latest badge, if the retired plugin holds it (next paragraph).
+5. **Close what is left open:** issues labeled `plugin:<name>` here, and issues
+   about it in other repositories. Leave old release posts, changelogs and dated
+   plans as history.
+
+**The Latest badge.** Every publish here passes `make_latest=false`, and when no
+release claims the badge GitHub gives it to the highest version number. That was
+pro-gate v0.70.0, which would have kept it after the plugin was gone. Give it to
+the newest `hov-stack` release:
+
+```bash
+gh release edit hov-stack--v<version> --repo StartupBros-com/hov-stack --latest
+```
+
+The badge then stays on that release until someone moves it again. The edit
+re-runs that release's train, which updates the card it already posted and does
+not post a second one; wait until the release's first announcement has finished.
+
 ## Optional: gate a release on the plugin's eval suite
 
 A plugin that ships an `evals/` directory (`claude plugin eval`, Claude Code
@@ -480,8 +535,9 @@ reconciler's card PR, then, if the reconciler has not published it (it cannot
 see drafts without the release App), publish from your own identity with
 `gh release edit <name>--v<version> --draft=false --latest=false`;
 `publish-staged-release.yml` refuses without an identity for the reason above.
-Never pass a bare `--latest`: every plugin's releases share one list, and the
-badge belongs to none of them. Branch names must never be tag-shaped (a branch
+Never pass a bare `--latest` when publishing: every plugin's releases share one
+list, and a plugin's publish must not take the badge (moving it by hand: "Retiring
+a plugin"). Branch names must never be tag-shaped (a branch
 named like a tag collides with it in `actions/checkout` ref resolution, issue
 #49).
 
