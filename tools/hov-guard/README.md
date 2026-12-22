@@ -20,7 +20,7 @@ It refuses a recursive removal when the resolved path is:
 | A folder with more than 250,000 folders in it, which is too many to search for checkouts | yes |
 | A folder at the top of a Windows drive (`/mnt/c/Work`) or of a Windows home folder (`/mnt/c/Users/name/Documents`) | yes |
 | `.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`, `.config`, `.local`, `.claude` or `.codex` at the top of the home folder | yes |
-| The [work-copies](../../scripts/work-copies.py) store, known by the `WORK-COPIES-STORE` file at its top, a folder in it, and a folder that holds one: it can be the only copy of work that was never pushed | no |
+| The [work-copies](../../scripts/work-copies.py) store, known by the `WORK-COPIES-STORE` file at its top, a folder in it, and a folder that holds one: it can be the only copy of work that was never pushed. Keep the store outside every checkout: a removal inside a checkout is not searched for it | no |
 | Every past session of an agent on this machine (`~/.claude/projects`, `~/.codex/sessions`, `~/.local/share/session-archive`), and a project's folder under `~/.claude/projects` that has notes in its `memory` folder, or that `memory` folder | no |
 
 Every other call goes to the next `rm` on `PATH` with its arguments unchanged: one file, a removal without `-r`, a folder inside a checkout (build output, installed dependencies, a clone made there), a checkout's hooks, remote branches or stopped rebase, and anything under `/tmp`, `/var/tmp`, `/dev/shm`, or below the home folder inside a folder named `tmp`, `.tmp`, `temp`, `cache`, `.cache`, `Caches`, `Trash` or `.Trash`. A checkout in one of those places is scratch and is not protected. A checkout that only has one of those names itself (`~/SITES/cache`) is a checkout like any other, and so is everything in it. A clone that a tool keeps elsewhere is a checkout like any other: removing `~/.cargo/git`, a folder of mise plugins or of Claude Code marketplaces is refused until it is named in `HOV_GUARD_REMOVE`.
@@ -102,7 +102,7 @@ The stand-in sees `rm` when it runs through `PATH`. Only a confirmed stand-in ca
 | `wsl --unregister`, also when `powershell.exe`, `pwsh.exe` or `cmd.exe` is handed it | always | no |
 | `terraform destroy`, `tofu destroy`, and `apply -destroy` of either | always | no |
 | `hcloud server delete`, `hcloud server rebuild`, `hcloud volume delete`, `hcloud image delete`, and any `hcloud ... disable-protection` | always | no |
-| `gh repo delete`, and `gh api` with the method `DELETE` on a repository itself (`repos/owner/name`, not something in it) | always | no |
+| `gh repo delete`, and `gh api` with the method `DELETE` on a repository itself (`repos/owner/name` or `repos/$R`, not something in it such as `repos/$R/pages`) | always | no |
 | `supabase db reset`, also through `npx`, `pnpm` and the like | it names a database that is not the local one: `--linked`, `--remote`, `--project-ref`, or a `--db-url` that is not on this machine | no |
 | `supabase projects delete` | always | no |
 | `dropdb` | always | `HOV_GUARD_REMOVE=<database>` |

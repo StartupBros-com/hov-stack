@@ -3,6 +3,7 @@ package main
 import (
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -26,6 +27,19 @@ func valueOption(args []string, names ...string) (string, []string, bool) {
 	return "", args, false
 }
 
+// boolean reads a switch as Docker's commands do: alone, or with =<value>.
+func boolean(arg string, names ...string) (value, ok bool) {
+	name, text, given := strings.Cut(arg, "=")
+	if !slices.Contains(names, name) {
+		return false, false
+	}
+	if !given {
+		return true, true
+	}
+	value, err := strconv.ParseBool(text)
+	return value, err == nil
+}
+
 func (a *assessment) docker(tool string, args []string, input shellInputData) {
 	if a.dockerRemoval(tool, args, input) {
 		a.loss("infrastructure")
@@ -37,19 +51,21 @@ func (a *assessment) docker(tool string, args []string, input shellInputData) {
 // dockerCommand gives the words from docker's own command on, past its global options.
 func dockerCommand(args []string) []string {
 	for len(args) > 0 {
-		_, rest, ok := valueOption(args, "--context", "-c", "--host", "-H", "--config", "--log-level", "-l")
-		if !ok {
+		if _, rest, ok := valueOption(args, "--context", "-c", "--host", "-H", "--config", "--log-level", "-l", "--tlscacert", "--tlscert", "--tlskey"); ok {
+			args = rest
+			continue
+		}
+		if _, ok := boolean(args[0], "-D", "--debug", "--tls", "--tlsverify"); !ok {
 			break
 		}
-		args = rest
+		args = args[1:]
 	}
 	return args
 }
 
 func (a *assessment) dockerRemoval(tool string, args []string, input shellInputData) bool {
 	if tool == "docker-compose" {
-		volumes, images := a.compose(args, input)
-		return volumes || images
+		return a.compose(args, input)
 	}
 	args = dockerCommand(args)
 	if len(args) < 2 {
@@ -57,8 +73,7 @@ func (a *assessment) dockerRemoval(tool string, args []string, input shellInputD
 	}
 	switch args[0] {
 	case "compose":
-		volumes, images := a.compose(args[1:], input)
-		return volumes || images
+		return a.compose(args[1:], input)
 	case "exec":
 		a.containerExec(args[1:], input, false)
 	case "volume":
@@ -93,8 +108,9 @@ func dockerHelp(args []string) bool {
 
 // Compose accepts project options on both sides of the verb. Don't guess
 // the arity of unknown options or search through another service's argv.
-func (a *assessment) compose(args []string, input shellInputData) (volumes, images bool) {
+func (a *assessment) compose(args []string, input shellInputData) bool {
 	verb := ""
+	volumes, images := false, false
 	for len(args) > 0 {
 		if _, rest, ok := valueOption(args, "-p", "-f", "--file", "--project-name", "--profile", "--ansi", "--progress", "--parallel", "--project-directory", "--env-file"); ok && !(verb == "rm" && strings.HasPrefix(args[0], "-f")) {
 			args = rest
@@ -109,12 +125,12 @@ func (a *assessment) compose(args []string, input shellInputData) (volumes, imag
 				verb = arg
 			case "exec":
 				a.containerExec(args[1:], input, true)
-				return false, false
+				return false
 			default:
-				return false, false
+				return false
 			}
 		case arg == "--":
-			return volumes, images
+			return volumes || images
 		case arg == "--volumes", arg == "--volumes=true", arg == "-v", arg == "-v=true":
 			volumes = true
 		case arg == "--volumes=false", arg == "-v=false":
@@ -124,7 +140,7 @@ func (a *assessment) compose(args []string, input shellInputData) (volumes, imag
 			volumes = volumes || strings.Contains(arg, "v")
 		case verb == "down" && arg == "--remove-orphans":
 		case arg == dynamic:
-			return false, false
+			return false
 		case strings.HasPrefix(arg, "-"):
 			if _, rest, ok := valueOption(args, "-t", "--timeout"); ok && verb == "down" {
 				args = rest
@@ -134,11 +150,11 @@ func (a *assessment) compose(args []string, input shellInputData) (volumes, imag
 				images, args = true, rest
 				continue
 			}
-			return false, false
+			return false
 		}
 		args = args[1:]
 	}
-	return volumes, images
+	return volumes || images
 }
 
 // Only exec has a known command slot; a run image can supply an entrypoint.

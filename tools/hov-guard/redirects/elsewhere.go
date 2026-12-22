@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"path"
 	"path/filepath"
 	"slices"
@@ -51,8 +52,12 @@ func supabaseArgs(name string, args []string) ([]string, bool) {
 	if name == "supabase" {
 		return args, true
 	}
+	options := []string{"-p", "--package", "--filter", "-F", "-C", "--dir", "--cwd", "--prefix", "--workspace"}
+	if name != "pnpm" { // where -w is a switch
+		options = append(options, "-w")
+	}
 	for verbs := 0; len(args) > 0; {
-		if _, rest, ok := valueOption(args, "-p", "--package", "--filter", "-F", "-C", "--dir", "--cwd", "--prefix", "-w", "--workspace"); ok {
+		if _, rest, ok := valueOption(args, options...); ok {
 			args = rest
 			continue
 		}
@@ -70,6 +75,20 @@ func supabaseArgs(name string, args []string) ([]string, bool) {
 	return nil, false
 }
 
+// onThisMachine reports a database address whose host is this machine. A host the
+// command does not write out is not.
+func onThisMachine(address string) bool {
+	_, host, _ := strings.Cut(address, "://")
+	if end := strings.IndexAny(host, "/?#"); end >= 0 {
+		host = host[:end]
+	}
+	host = host[strings.LastIndex(host, "@")+1:]
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	return strings.EqualFold(host, "localhost") || net.ParseIP(strings.Trim(host, "[]")).IsLoopback()
+}
+
 // supabase refuses resetting a database that is not the local one, and deleting a
 // project. A reset with none of these options is the local database's, rebuilt from the
 // migrations in the repository.
@@ -82,7 +101,7 @@ func (d *decider) supabase(run running) {
 	remote := false
 	for len(args) > 0 {
 		if value, rest, ok := valueOption(args, "--db-url"); ok {
-			remote = remote || !(strings.Contains(value, "@localhost") || strings.Contains(value, "@127.0.0.1"))
+			remote = remote || !onThisMachine(value)
 			args = rest
 			continue
 		}
@@ -141,6 +160,42 @@ func (d *decider) dropdb(run running) {
 		fmt.Sprintf("To do it on purpose, write its name out: %s=<name> dropdb <name>.", keep.Named))
 }
 
+// composeVolumes reports that docker compose is told to delete volumes. An option it
+// does not know changes nothing about the ones it does.
+func composeVolumes(args []string) bool {
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		if _, rest, ok := valueOption(args, "-p", "--project-name", "-f", "--file", "--profile", "--ansi", "--progress", "--parallel", "--project-directory", "--env-file"); ok {
+			args = rest
+			continue
+		}
+		if try, _ := boolean(args[0], "--dry-run"); try {
+			return false
+		}
+		args = args[1:]
+	}
+	if len(args) == 0 || args[0] != "down" && args[0] != "rm" {
+		return false
+	}
+	down, gone := args[0] == "down", false
+	for args = args[1:]; len(args) > 0 && args[0] != "--"; {
+		if _, rest, ok := valueOption(args, "-t", "--timeout", "--rmi"); ok && down {
+			args = rest
+			continue
+		}
+		arg := args[0]
+		args = args[1:]
+		if nothing, _ := boolean(arg, "--dry-run", "--help", "-h"); nothing {
+			return false
+		}
+		if on, ok := boolean(arg, "--volumes", "-v"); ok {
+			gone = on
+		} else if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.Contains(arg, "v") {
+			gone = true // one word of several short options, as in -sfv or -vt 5
+		}
+	}
+	return gone
+}
+
 // volumes refuses deleting container volumes, by name or along with the containers
 // that use them.
 func (d *decider) volumes(run running) {
@@ -163,14 +218,14 @@ func (d *decider) volumes(run running) {
 	}
 	switch {
 	case compose:
-		if gone, _ := new(assessment).compose(args, shellInputData{}); gone {
+		if composeVolumes(args) {
 			refuse("With -v (--volumes), docker compose also deletes the project's volumes. Leave the option off to keep them.")
 		}
 	case dockerHelp(args[2:]):
 	case args[0] == "volume" && args[1] == "prune":
 		refuse("`docker volume prune` deletes every volume that no container uses now, whoever made it.")
 	case args[0] == "system" && args[1] == "prune":
-		if slices.Contains(args, "--volumes") || slices.Contains(args, "--volumes=true") {
+		if slices.ContainsFunc(args, func(arg string) bool { on, _ := boolean(arg, "--volumes"); return on }) {
 			refuse("With --volumes, `docker system prune` also deletes volumes that no container uses now, whoever made them. Leave the option off to keep them.")
 		}
 	case args[0] == "volume" && (args[1] == "rm" || args[1] == "remove"):
@@ -216,8 +271,15 @@ func (d *decider) github(run running) {
 	}
 }
 
+// What the API can delete right under a repository's address without deleting it.
+var repositorySettings = map[string]bool{
+	"automated-security-fixes": true, "immutable-releases": true, "interaction-limits": true, "lfs": true,
+	"pages": true, "private-vulnerability-reporting": true, "subscription": true, "vulnerability-alerts": true,
+}
+
 // wholeRepository reports the API address of a repository, not of something in it.
-// `repos/$R` counts: a variable there holds the owner and the name.
+// `repos/$R` counts: a variable there holds the owner and the name, so `repos/$R/pages`
+// is that repository's site.
 func wholeRepository(address string) bool {
 	if _, rest, ok := strings.Cut(address, "://"); ok {
 		_, address, _ = strings.Cut(rest, "/")
@@ -228,6 +290,9 @@ func wholeRepository(address string) bool {
 	if !ok {
 		return false
 	}
-	depth := strings.Count(rest, "/")
-	return depth == 1 || depth == 0 && strings.ContainsRune(rest, elsewhere)
+	owner, name, both := strings.Cut(rest, "/")
+	if !both {
+		return strings.ContainsRune(owner, elsewhere)
+	}
+	return !strings.Contains(name, "/") && !(owner == string(elsewhere) && repositorySettings[name])
 }
