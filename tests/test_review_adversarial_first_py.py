@@ -5,7 +5,7 @@ Verifies:
   1. Top-level-await compilation of the full shipped workflow script.
   2. Exact parity with workflows/review-adversarial-first.js across DOMAIN_MAP,
      Judge (dedup, verdict, coverage gate), RED mapping/carry, round scoring,
-     freeze admission, ordinary_prose eligibility, confirm_outcome, and typed_stop.
+     freeze admission, confirm_outcome, and typed_stop.
   3. End-to-end deterministic Collect + async run_review() against a real temp
      git repository for both branch and path targets.
 """
@@ -199,43 +199,13 @@ class TestReviewAdversarialFirstPy(unittest.TestCase):
         red_first = {"status": "not-applicable", "tests": []}
 
         js_out = run_js_snippet(
-            "const r = composeRecord(INPUT.prior, INPUT.collected, INPUT.findings, 'DIRTY', INPUT.red_first, false, ['ci'], []); console.log(JSON.stringify(r));",
+            "const r = composeRecord(INPUT.prior, INPUT.collected, INPUT.findings, 'DIRTY', INPUT.red_first, false, ['ci']); console.log(JSON.stringify(r));",
             {"prior": prior, "collected": collected, "findings": findings, "red_first": red_first},
         )
-        py_record, py_score = self.wf.compose_record(prior, collected, findings, "DIRTY", red_first, False, ["ci"], [])
+        py_record, py_score = self.wf.compose_record(prior, collected, findings, "DIRTY", red_first, False, ["ci"])
         self.assertEqual({"record": py_record, "score": py_score}, js_out)
         self.assertEqual(py_record["verdict"], "FROZEN")
         self.assertEqual(py_score["streak"], 2)
-
-    def test_ordinary_prose_eligibility_recorded_only_when_all_three_lenses_prove_it(self) -> None:
-        collected = {
-            "pr_repo": "org/repo",
-            "pr_number": 12,
-            "base_sha": sha(1),
-            "head_sha": sha(2),
-            "patch_id": sha(3),
-            "patch_sha256": "b" * 64,
-            "diff_lines": 10,
-            "diff_line_count": 15,
-            "ledger": {"ledger_errors": []},
-        }
-        lenses = [
-            {
-                "lens": l["id"],
-                "diff_lines_read": 15,
-                "findings": [],
-                "ordinary_prose": {"eligible": True, "evidence": f"checked consumers in {l['id']}"},
-            }
-            for l in self.wf.LENSES
-        ]
-        rec, _ = self.wf.compose_record([], collected, [], "CLEAN", {"status": "not-applicable", "tests": []}, False, ["docs"], lenses)
-        self.assertIn("ordinary_prose", rec)
-        self.assertEqual(len(rec["ordinary_prose"]["evidence"]), 3)
-
-        # Flip one lens to eligible=False -> ordinary_prose omitted
-        lenses[1]["ordinary_prose"]["eligible"] = False
-        rec2, _ = self.wf.compose_record([], collected, [], "CLEAN", {"status": "not-applicable", "tests": []}, False, ["docs"], lenses)
-        self.assertNotIn("ordinary_prose", rec2)
 
     def test_typed_stop_enforces_size_limit_and_payload_line(self) -> None:
         big = ["item-" + "x" * 200 for _ in range(100)]
@@ -311,7 +281,6 @@ class TestReviewAdversarialFirstPy(unittest.TestCase):
                 diff_lines = int(m.group(2))
                 return {
                     "diff_lines_read": diff_lines,
-                    "ordinary_prose": {"eligible": False, "evidence": "JS hook"},
                     "findings": (
                         [{"title": "guard inverted", "file": "hooks/guard.js", "line": 1, "severity": "P1", "refuted": False, "rationale": "flips default"}]
                         if "Strongest-lever" in role

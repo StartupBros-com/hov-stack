@@ -7,7 +7,7 @@ const PANE = { component: 'Pane', requestId: 'agent-radar', props: { title: 'Age
 const BAND = { component: 'AbovePrompt', props: { hasSurvey: false, isWorking: true, maxRows: 10, bodyColumns: 120 } }
 
 // Command lines as `ps` shows them on a host running these tools.
-const ORACLE = 'bash /home/user/.pro-review-daemon/oracle-review.sh'
+const PEER = 'bash /home/user/.claude/plugins/cache/every-marketplace/compound-engineering/3.30.4/skills/ce-code-review/scripts/cross-model-adversarial-review.sh'
 const CODEX_JS = 'node /home/user/.local/share/pnpm/global/5/.pnpm/@openai+codex@0.160.1/node_modules/@openai/codex/bin/codex.js'
 const CODEX_BIN = '/home/user/.local/share/pnpm/global/5/.pnpm/@openai+codex@0.160.1-linux-x64/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/bin/codex'
 const WORKTREE = '/home/user/dotfiles/.claude/worktrees/mods-x'
@@ -121,11 +121,9 @@ describe('agent-radar delegated work', () => {
     expect(classify('node /home/user/.claude/plugins/cache/openai-codex/codex/1.0.4/scripts/codex-companion.mjs task-worker --job j1')).toBe('Codex rescue')
     expect(classify('node /x/codex-companion.mjs task --background "fix it"')).toBe('Codex rescue')
     expect(classify('node /x/codex-companion.mjs status')).toBeNull()
-    // CE's peer and Pro reviews, with the PR number when the command gives one.
-    expect(classify('bash /home/user/.claude/plugins/cache/every-marketplace/compound-engineering/3.30.4/skills/ce-code-review/scripts/cross-model-adversarial-review.sh claude codex 8747a81')).toBe('CE cross-model review')
-    expect(classify(`${ORACLE} --pr 1660 --repo /home/user/dotfiles`)).toBe('Pro review #1660')
-    expect(classify('bash -x /opt/oracle-review.sh --pr 7')).toBe('Pro review #7') // an interpreter's flags are skipped
-    expect(classify(`${ORACLE} --recover marker-1`)).toBe('Pro review')
+    // CE's peer; an interpreter's flags are skipped.
+    expect(classify(`${PEER} claude codex 8747a81`)).toBe('CE cross-model review')
+    expect(classify('bash -x /opt/cross-model-adversarial-review.sh claude')).toBe('CE cross-model review')
     // A headless Claude; an interactive or background one is not delegated work.
     expect(classify('/home/user/.local/share/mise/installs/node/24.12.0/bin/claude -p GOAL: implement issue 449')).toBe('headless Claude')
     expect(classify('claude --model sonnet --print hello')).toBe('headless Claude')
@@ -165,12 +163,12 @@ describe('agent-radar delegated work', () => {
   test('triage, judge and ours: each process judged once, a young one later, a reused pid again, a gone one forgotten', () => {
     const at = 10_000_000
     const verdicts: Verdicts = new Map()
-    let procs = parsePs([ps(7, 1, 100, `${ORACLE} --pr 3`), ps(8, 1, 100, 'codex exec x'), ps(9, 1, 1, 'codex exec y'), ps(10, 1, 100, 'vim')].join('\n'))
+    let procs = parsePs([ps(7, 1, 100, `${PEER} claude`), ps(8, 1, 100, 'codex exec x'), ps(9, 1, 1, 'codex exec y'), ps(10, 1, 100, 'vim')].join('\n'))
     let t = triage(procs, at, verdicts)
-    expect([...t.labels]).toEqual([[7, 'Pro review #3'], [8, 'Codex exec'], [9, 'Codex exec']])
+    expect([...t.labels]).toEqual([[7, 'CE cross-model review'], [8, 'Codex exec'], [9, 'Codex exec']])
     expect(t.unjudged).toEqual([7, 8]) // 9 is younger than 3 s; vim is no delegated work
     judge('/proc/7/environ:1\n/proc/8/environ:0\n', t.unjudged, procs, at, verdicts)
-    expect(ours(procs, t.labels, verdicts)).toEqual([{ pid: 7, label: 'Pro review #3', startedAt: at - 100_000 }])
+    expect(ours(procs, t.labels, verdicts)).toEqual([{ pid: 7, label: 'CE cross-model review', startedAt: at - 100_000 }])
 
     // A second look a second later judges only the process that has come of age.
     t = triage(procs.map(p => ({ ...p, etimes: p.etimes + 1 })), at + 1_000, verdicts)
@@ -212,10 +210,10 @@ describe('agent-radar delegated work', () => {
   test('/radar shows the delegated work this session started, by program and directory, and nothing of its command text', async ($, on) => {
     const world = engine(on)
     world.procs = [
-      { pid: 100, age: 300, args: `${ORACLE} --pr 1660 --repo /home/user/dotfiles --prompt SECRET-PROMPT-TEXT`, session: 'sid-1', cwd: WORKTREE },
+      { pid: 100, age: 300, args: `${PEER} claude codex 8747a81 SECRET-PROMPT-TEXT`, session: 'sid-1', cwd: WORKTREE },
       { pid: 101, ppid: 100, age: 290, args: `${CODEX_JS} exec - -C /home/user/dotfiles`, session: 'sid-1' },
       { pid: 102, ppid: 101, age: 290, args: `${CODEX_BIN} exec - -C /home/user/dotfiles`, session: 'sid-1' },
-      { pid: 200, age: 300, args: `${ORACLE} --pr 999`, session: 'sid-other' },
+      { pid: 200, age: 300, args: `${PEER} 999`, session: 'sid-other' },
       { pid: 300, age: 300, args: 'bash -c echo codex exec', session: 'sid-1' },
       { pid: 400, age: 1, args: 'claude -p hello', session: 'sid-1' },
     ]
@@ -227,17 +225,17 @@ describe('agent-radar delegated work', () => {
 
     const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', ...PANE } as any)
     expect(await ui.find({ type: 'Text', text: /1 running · 0 finished/ })).toBeDefined()
-    expect(await ui.find({ type: 'Button', text: /^● Pro review #1660 · 5m 0[01]s · mods-x$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Button', text: /^● CE cross-model review · 5m 0[01]s · mods-x$/ })).toBeDefined()
     expect(await ui.find({ text: /999|Codex exec|SECRET/ })).toBeUndefined()
     expect(JSON.stringify(await ui.drawn())).not.toContain('SECRET')
-    await ui.press({ key: (await ui.find({ type: 'Button', text: /Pro review #1660/ }))!.key! })
+    await ui.press({ key: (await ui.find({ type: 'Button', text: /CE cross-model review/ }))!.key! })
     expect(await ui.find({ type: 'Text', text: /delegated · 5m 0[01]s/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: `pid 100 in ${WORKTREE}` })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /Running outside this session/ })).toBeDefined()
     await ui.unmount()
 
     const band = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', ...BAND } as any)
-    expect(await band.find({ type: 'Text', text: / ● Pro review #1660/ })).toBeDefined()
+    expect(await band.find({ type: 'Text', text: / ● CE cross-model review/ })).toBeDefined()
     expect(await band.find({ type: 'Text', text: /^ {2}5m 0[01]s · mods-x$/ })).toBeDefined() // where it runs, not a tool count
     expect(await band.find({ text: /tools|SECRET/ })).toBeUndefined()
     await band.unmount()
@@ -245,7 +243,7 @@ describe('agent-radar delegated work', () => {
 
   test('delegated work whose process has gone ends, with one toast; a failed or cut-short look ends nothing', async ($, on) => {
     const world = engine(on)
-    world.procs = [{ pid: 110, age: 300, args: `${ORACLE} --pr 1660`, session: 'sid-1', cwd: WORKTREE }]
+    world.procs = [{ pid: 110, age: 300, args: `${PEER} claude`, session: 'sid-1', cwd: WORKTREE }]
     await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' } as any)
     expect(await radar($)).toBe('1 running, 0 finished')
 
@@ -259,9 +257,9 @@ describe('agent-radar delegated work', () => {
 
     world.psCut = false
     expect(await radar($)).toBe('0 running, 1 finished')
-    expect(world.toasts).toEqual(['■ Pro review #1660 ended (5m 00s)'])
+    expect(world.toasts).toEqual(['■ CE cross-model review ended (5m 00s)'])
     const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', ...PANE } as any)
-    expect(await ui.find({ type: 'Button', text: /^■ Pro review #1660 · 5m 00s · mods-x · ended$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Button', text: /^■ CE cross-model review · 5m 00s · mods-x · ended$/ })).toBeDefined()
     await ui.unmount()
 
     expect(await radar($)).toBe('0 running, 1 finished')
@@ -271,14 +269,14 @@ describe('agent-radar delegated work', () => {
 
   test('a reused pid is judged again, and a process too young waits for the next look', async ($, on) => {
     const world = engine(on)
-    world.procs = [{ pid: 120, age: 300, args: `${ORACLE} --pr 7`, session: 'sid-1' }]
+    world.procs = [{ pid: 120, age: 300, args: `${PEER} claude`, session: 'sid-1' }]
     await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' } as any)
     expect(await radar($)).toBe('1 running, 0 finished')
 
     // Pid 120 is a new, young process now: the review it was has ended, and the new one waits.
     world.procs = [{ pid: 120, age: 1, args: 'claude -p summarise', session: 'sid-1' }]
     expect(await radar($)).toBe('0 running, 1 finished')
-    expect(world.toasts).toEqual(['■ Pro review #7 ended (5m 00s)'])
+    expect(world.toasts).toEqual(['■ CE cross-model review ended (5m 00s)'])
     expect(world.greps).toHaveLength(1)
 
     world.procs = [{ pid: 120, age: 4, args: 'claude -p summarise', session: 'sid-1' }]
@@ -333,7 +331,7 @@ describe('agent-radar delegated work', () => {
   // session.start fires, and the session goes on under the resumed conversation's id.
   test('a resume drops the conversation it left: its work leaves the radar with no toast, and its id is no longer asked after', async ($, on) => {
     const world = engine(on)
-    world.procs = [{ pid: 250, age: 300, args: `${ORACLE} --pr 1`, session: 'sid-1' }]
+    world.procs = [{ pid: 250, age: 300, args: `${PEER} claude`, session: 'sid-1' }]
     await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' } as any)
     expect(await radar($)).toBe('1 running, 0 finished')
 
@@ -360,7 +358,7 @@ describe('agent-radar delegated work', () => {
   test('a resume during a look in flight: that look does not bring back the conversation left', async ($, on) => {
     const world = engine(on)
     world.procs = [
-      { pid: 260, age: 60, args: `${ORACLE} --pr 1`, session: 'sid-1' },
+      { pid: 260, age: 60, args: `${PEER} claude`, session: 'sid-1' },
       { pid: 261, age: 60, args: 'codex exec one', session: 'sid-2' },
     ]
     let reached = () => {}
@@ -378,7 +376,7 @@ describe('agent-radar delegated work', () => {
     expect(await radar($)).toBe('1 running, 0 finished')
     const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', ...PANE } as any)
     expect(await ui.find({ type: 'Button', text: /^● Codex exec · / })).toBeDefined()
-    expect(await ui.find({ type: 'Button', text: /Pro review/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', text: /CE cross-model review/ })).toBeUndefined()
     await ui.unmount()
     expect(world.greps).toEqual([asked(['sid-1'], [260, 261]), asked(['sid-2'], [260, 261])])
     expect(world.toasts).toEqual([])
@@ -427,7 +425,7 @@ describe('agent-radar delegated work', () => {
     const world = engine(on)
     world.surfaces = [] // nothing draws, so the timer never looks
     world.procs = [
-      { pid: 285, age: 60, args: `${ORACLE} --pr 1`, session: 'sid-1' },
+      { pid: 285, age: 60, args: `${PEER} claude`, session: 'sid-1' },
       { pid: 286, age: 60, args: 'codex exec one', session: 'sid-2' },
     ]
     await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' } as any)
@@ -440,7 +438,7 @@ describe('agent-radar delegated work', () => {
     expect(await radar($)).toBe('1 running, 0 finished')
     const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', ...PANE } as any)
     expect(await ui.find({ type: 'Button', text: /^● Codex exec · / })).toBeDefined()
-    expect(await ui.find({ type: 'Button', text: /Pro review/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', text: /CE cross-model review/ })).toBeUndefined()
     await ui.unmount()
     expect(world.greps).toEqual([asked(['sid-1'], [285, 286]), asked(['sid-2', 'sid-3'], [285, 286])])
     expect(world.toasts).toEqual([])
@@ -449,7 +447,7 @@ describe('agent-radar delegated work', () => {
   test('a /radar that joins a look in flight at a resume looks again under the resumed id', async ($, on) => {
     const world = engine(on)
     world.procs = [
-      { pid: 295, age: 60, args: `${ORACLE} --pr 1`, session: 'sid-1' },
+      { pid: 295, age: 60, args: `${PEER} claude`, session: 'sid-1' },
       { pid: 296, age: 60, args: 'codex exec one', session: 'sid-2' },
     ]
     let reached = () => {}
@@ -468,7 +466,7 @@ describe('agent-radar delegated work', () => {
     expect(await answer).toBe('1 running, 0 finished')
     const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', ...PANE } as any)
     expect(await ui.find({ type: 'Button', text: /^● Codex exec · / })).toBeDefined()
-    expect(await ui.find({ type: 'Button', text: /Pro review/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', text: /CE cross-model review/ })).toBeUndefined()
     await ui.unmount()
     expect(world.greps).toEqual([asked(['sid-1'], [295, 296]), asked(['sid-2'], [295, 296])])
     expect(world.toasts).toEqual([])
@@ -515,7 +513,7 @@ describe('agent-radar delegated work', () => {
 
   test('a ps too slow to read starts by changes nothing', async ($, on) => {
     const world = engine(on)
-    world.procs = [{ pid: 170, age: 300, args: `${ORACLE} --pr 1660`, session: 'sid-1' }]
+    world.procs = [{ pid: 170, age: 300, args: `${PEER} claude`, session: 'sid-1' }]
     await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' } as any)
     world.psLateMs = 3_500 // slow, but not too slow
     expect(await radar($)).toBe('1 running, 0 finished')
@@ -526,12 +524,12 @@ describe('agent-radar delegated work', () => {
     expect(world.toasts).toEqual([])
     world.psLateMs = 0
     expect(await radar($)).toBe('0 running, 1 finished')
-    expect(world.toasts).toEqual(['■ Pro review #1660 ended (5m 00s)'])
+    expect(world.toasts).toEqual(['■ CE cross-model review ended (5m 00s)'])
   })
 
   test('a running process keeps its one row when its start is read again a fraction of a second off, as after a reload', async ($, on) => {
     const world = engine(on)
-    world.procs = [{ pid: 150, age: 300, args: `${ORACLE} --pr 1660`, session: 'sid-1', cwd: WORKTREE }]
+    world.procs = [{ pid: 150, age: 300, args: `${PEER} claude`, session: 'sid-1', cwd: WORKTREE }]
     // A reload starts the module's verdicts over and keeps the host's rows, so the next look reads
     // the process's start again, a fraction of a second off the row's. Stand for that by storing
     // the row with a start 700 ms off the one the module judged.
@@ -548,7 +546,7 @@ describe('agent-radar delegated work', () => {
     expect(await radar($)).toBe('1 running, 0 finished')
     expect(world.toasts).toEqual([])
     const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', ...PANE } as any)
-    expect(await ui.findAll({ type: 'Button', text: /Pro review #1660/ })).toHaveLength(1)
+    expect(await ui.findAll({ type: 'Button', text: /CE cross-model review/ })).toHaveLength(1)
     await ui.unmount()
   })
 
@@ -589,7 +587,7 @@ describe('agent-radar delegated work', () => {
   test('a running row stays running while its process runs, its environment unreadable, as after a reload', async ($, on) => {
     const world = engine(on)
     world.procs = [
-      { pid: 180, age: 300, args: `${ORACLE} --pr 1660`, session: 'sid-1' },
+      { pid: 180, age: 300, args: `${PEER} claude`, session: 'sid-1' },
       { pid: 181, age: 300, args: 'codex exec two', session: 'sid-1', unreadable: true },
     ]
     // A reload starts the module's verdicts over and keeps the host's rows. Stand for that with a

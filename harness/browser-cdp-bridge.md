@@ -51,8 +51,8 @@ WSL 127.0.0.1:9223 ──wsl-cdp-forward.py──► WIN_IP:9224 ──netsh por
 
 Every constant is load-bearing:
 
-- **9223/9224, never 9222** — the pro-gate oracle bridge's Chrome owns
-  `127.0.0.1:9222` inside WSL (Xvfb + the Google AI Ultra profile). `wsl-cdp up` refuses any
+- **9223/9224, never 9222** — 9222 is Chrome's usual debug port, so another
+  browser inside WSL may already hold it (the retired pro-gate bridge did). `wsl-cdp up` refuses any
   port that has a foreign listener rather than fighting it. (`WSL_CDP_PORT` /
   `WSL_CDP_PROXY_PORT` override, but the defaults exist for this reason.)
 - **WSL listen port == browser's debug port** — DevTools echoes the request Host
@@ -137,10 +137,8 @@ Every constant is load-bearing:
    running, or sustained scraping against active bot walls. Kernel had the
    cleanest Claude Code path at evaluation time if that day comes.
 5. **The web chat pools (not a browser tool, but share this territory)** —
-   two separate lanes, neither part of the stack above: pro-gate's review
-   bridge (Gemini on gemini.google.com since 0.68.0) owns its own Xvfb Chrome on `127.0.0.1:9222` (never wsl-cdp's
-   9223/9224), and async research fleet-style ChatGPT GitHub-connector threads need no CDP
-   bridge at all. Those threads spend the same weekly ChatGPT allowance as Codex.
+   not part of the stack above: async research fleet-style ChatGPT
+   GitHub-connector threads need no CDP bridge at all. Those threads spend the same weekly ChatGPT allowance as Codex.
 
 ## Security posture
 
@@ -160,7 +158,7 @@ auth is deferred (wsl-cdp#7). Keep the agent profile scoped accordingly.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `up` fails: port taken by google-chrome | you set `WSL_CDP_PORT=9222` (oracle bridge) | unset it; 9223 is the default for this reason |
+| `up` fails: port taken by google-chrome | you set `WSL_CDP_PORT=9222`, which another Chrome holds | unset it; 9223 is the default for this reason |
 | Brave (pinned via `WSL_CDP_BROWSER`) relaunch-loops on a fresh profile | daily Brave holds the shared install; the staged update swap can't complete, each agent launch re-detects "update pending" | close EVERY `brave.exe`, launch Brave once so the update finishes, then `up` — or drop the pin and let autodetect pick Chrome/Edge (different install, no contention) |
 | browser runs, `/json/version` empty on Windows | debug flag ignored: default profile, or stale portproxy rule grabbed 9223 first | dedicated `--user-data-dir` (`print-launch` shows it); `setup-windows` sweeps stale rules |
 | `winside` unreachable, portproxy rule present | firewall rule missing/mis-scoped, or browser not running | rerun `setup-windows`; `doctor` separates the two |

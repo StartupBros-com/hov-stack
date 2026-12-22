@@ -614,7 +614,6 @@ if jq -e --arg home "$fresh_runtime_home" --arg repo "$REPO" --arg realhome "$HO
     and (has("advisorModel") | not)
     and .env.CLAUDE_ENV_FILE == ($home + "/claude-env.sh")
     and .env.WACLI_STORE_DIR == ($realhome + "/.local/state/wacli")
-    and .env.PRO_GATE_ROUND_GUARD == "1"
     and .env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS == "50000"
     and .env.CLAUDE_CODE_PLUGIN_DIRS == ($home + "/mods/loop-breaker:" + $home + "/mods/agent-radar:" + $home + "/mods/read-ceiling-pager:" + $home + "/mods/x-mcp-budget:" + $home + "/mods/idle-compact")
     and .permissions.disableAutoMode == "disable"
@@ -1096,7 +1095,7 @@ fi
 # -- a canonical file that loses a required portable env opt-out fails closed -
 # reconcile_runtime_env projects these keys and validates each as a non-empty
 # string, so a canonical copy that dropped one must refuse to touch live
-# (dotfiles#1442, #1588). Same contract as PRO_GATE_ROUND_GUARD.
+# (dotfiles#1442, #1588). Same contract as CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS.
 for required_env_key in CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP CLAUDE_CODE_DISABLE_ADVISOR_TOOL; do
   jq --arg k "$required_env_key" 'del(.env[$k])' "$TMP/canonical-settings-with-plan-deny.json" >"$REPO/settings.json"
   missing_env_home=$(plan_mode_home "missing-$required_env_key" '{"env":{"SYNC_SMOKE_KEEP":"present"},"permissions":{"deny":["Bash(a:*)"]}}')
@@ -1902,7 +1901,6 @@ if jq -e --arg home "$CLAUDE_HOME" --arg realhome "$HOME" '
     and (has("advisorModel") | not)
     and .env.CLAUDE_ENV_FILE == ($home + "/claude-env.sh")
     and .env.WACLI_STORE_DIR == ($realhome + "/.local/state/wacli")
-    and .env.PRO_GATE_ROUND_GUARD == "1"
     and .env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS == "50000"
     and .env.CLAUDE_CODE_PLUGIN_DIRS == ($home + "/mods/loop-breaker:" + $home + "/mods/agent-radar:" + $home + "/mods/read-ceiling-pager:" + $home + "/mods/x-mcp-budget:" + $home + "/mods/idle-compact")
     and .permissions.disableAutoMode == "disable"
@@ -1965,7 +1963,7 @@ unset -f sync_smoke_unrelated
 live_settings="$CLAUDE_HOME/settings.json"
 settings_tmp="$TMP/settings-test.tmp"
 jq '
-  del(.env.CLAUDE_CODE_TOOL_MEMORY_LIMIT, .env.CLAUDE_ENV_FILE, .env.WACLI_STORE_DIR, .env.PRO_GATE_ROUND_GUARD, .env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS, .env.CLAUDE_CODE_PLUGIN_DIRS, .permissions.disableAutoMode)
+  del(.env.CLAUDE_CODE_TOOL_MEMORY_LIMIT, .env.CLAUDE_ENV_FILE, .env.WACLI_STORE_DIR, .env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS, .env.CLAUDE_CODE_PLUGIN_DIRS, .permissions.disableAutoMode)
   # Present but wrong, not absent: a merge that only fills missing keys would leave the
   # reap/advisor enabled and pass every other assertion here (dotfiles#1442, #1588 planted negatives).
   | .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = "0"
@@ -1997,7 +1995,6 @@ if jq -e --arg home "$CLAUDE_HOME" --arg realhome "$HOME" '
     and .env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP == "1"
     and .env.CLAUDE_ENV_FILE == ($home + "/claude-env.sh")
     and .env.WACLI_STORE_DIR == ($realhome + "/.local/state/wacli")
-    and .env.PRO_GATE_ROUND_GUARD == "1"
     and .env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS == "50000"
     and .env.CLAUDE_CODE_PLUGIN_DIRS == ($home + "/mods/loop-breaker:" + $home + "/mods/agent-radar:" + $home + "/mods/read-ceiling-pager:" + $home + "/mods/x-mcp-budget:" + $home + "/mods/idle-compact")
     and .enabledPlugins["typescript-lsp@claude-plugins-official"] == false
@@ -2460,11 +2457,11 @@ if [ "$global_controls_status" -eq 0 ] && jq -e '
   ' "$CLAUDE_HOME/settings.json" >/dev/null; then ok; else bad "global reconciliation changed pins/disable controls or persisted caller overrides:"$'\n'"$global_controls"; fi
 # Non-null malformed values stay visible, even false (jq // would replace it).
 for malformed_global in '50000' '2000000' '"300k"' '300000.5' 'false' '{}' '[]'; do
-  jq --argjson value "$malformed_global" '.autoCompactWindow = $value | del(.env.PRO_GATE_ROUND_GUARD)' \
+  jq --argjson value "$malformed_global" '.autoCompactWindow = $value | del(.env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS)' \
     "$TMP/global-live-baseline.json" >"$CLAUDE_HOME/settings.json"
   global_bad_out=$("$SYNC" reconcile-runtime-env 2>&1); global_bad_status=$?
   if [ "$global_bad_status" -eq 0 ] && jq -e --argjson value "$malformed_global" '
-      .autoCompactWindow == $value and .env.PRO_GATE_ROUND_GUARD == "1"
+      .autoCompactWindow == $value and .env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS == "50000"
     ' "$CLAUDE_HOME/settings.json" >/dev/null; then ok; else bad "malformed global was replaced or blocked unrelated reconciliation: $malformed_global"$'\n'"$global_bad_out"; fi
   global_bad_check=$("$SYNC" check 2>&1); global_bad_check_status=$?
   if [ "$global_bad_check_status" -ne 0 ] && grep -Fq 'DRIFT: settings.json' <<<"$global_bad_check"; then ok; else bad "check accepted malformed global: $malformed_global"; fi

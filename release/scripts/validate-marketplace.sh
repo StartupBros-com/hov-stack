@@ -85,7 +85,6 @@ semver_gt() {
 expected_source_url() {
   case "$1" in
     token-eater) printf '%s\n' 'https://github.com/StartupBros-com/token-eater.git' ;;
-    pro-gate) printf '%s\n' 'https://github.com/StartupBros-com/pro-gate.git' ;;
     skill-tuner) printf '%s\n' 'https://github.com/StartupBros-com/skill-tuner.git' ;;
     wsl-cdp) printf '%s\n' 'https://github.com/StartupBros-com/wsl-cdp.git' ;;
     memory-dream) printf '%s\n' 'https://github.com/StartupBros-com/memory-dream.git' ;;
@@ -147,7 +146,7 @@ validate_shape() {
 
   jq -e '
     type == "object" and
-    ([keys[]] - ["name", "owner", "metadata", "plugins"] | length == 0) and
+    ([keys[]] - ["name", "owner", "metadata", "plugins", "renames"] | length == 0) and
     (.name | type == "string" and length > 0) and
     (.owner | type == "object") and
     (.owner | keys | sort == ["name", "url"]) and
@@ -158,6 +157,7 @@ validate_shape() {
     (.metadata.description | type == "string" and length > 0) and
     (.metadata.version | type == "string") and
     (.plugins | type == "array" and length > 0) and
+    ((has("renames") | not) or (.renames | type == "object" and all(.[]; . == null or type == "string"))) and
     all(.plugins[];
       type == "object" and
       ([keys[]] - ["name", "source", "description", "metadata", "card"] | length == 0) and
@@ -193,6 +193,13 @@ validate_shape() {
   local duplicates
   duplicates="$(jq -r '[.plugins[].name] | group_by(.) | map(select(length > 1) | .[0]) | join(", ")' "$MANIFEST")"
   [[ -z "$duplicates" ]] || fail "plugin names must be unique: $duplicates"
+
+  # Claude Code reads renames when an installed plugin is no longer listed: null
+  # means retired, a name means it moved there. A listed name must not be a key,
+  # and a target must be listed, or the installed copy fails to load.
+  local bad_renames
+  bad_renames="$(jq -r '[.plugins[].name] as $listed | [(.renames // {}) | to_entries[] | select((.key | IN($listed[])) or (.value != null and (.value | IN($listed[]) | not))) | .key] | join(", ")' "$MANIFEST")"
+  [[ -z "$bad_renames" ]] || fail "renames must map an unlisted plugin name to null or to a listed plugin: $bad_renames"
 
   # Records are joined with the unit separator, which the shape check above
   # keeps out of every field: a tab-separated read would collapse an empty

@@ -1,7 +1,7 @@
 // Delegated work outside the session: a local addition, not from upstream (see ../NOTICE.md).
 //   A process this session started carries its id in CLAUDE_CODE_SESSION_ID, and so does every
 //   process that one starts, detached or not. The radar lists those that run a known kind of
-//   delegated work: a Codex run, a /codex:rescue job, CE's cross-model peer, a Pro review, a
+//   delegated work: a Codex run, a /codex:rescue job, CE's cross-model peer or a
 //   headless Claude. A label comes from the program a process runs, never from its command text.
 
 export type Proc = { pid: number; ppid: number; etimes: number; args: string }
@@ -65,22 +65,12 @@ export function classify(args: string): string | null {
   if (name === 'codex' || name === 'codex.js') return CODEX_RUNS[rest[0] ?? ''] ?? null
   if (name === 'codex-companion.mjs') return rest[0] === 'task' || rest[0] === 'task-worker' ? 'Codex rescue' : null
   if (name === 'cross-model-adversarial-review.sh') return 'CE cross-model review'
-  if (name === 'oracle-review.sh') {
-    const pr = numberAfter(rest, '--pr')
-    return pr ? `Pro review #${pr}` : 'Pro review'
-  }
   if (name === 'claude' && rest.some(w => w === '-p' || w === '--print')) return 'headless Claude'
   return null
 }
 
-function numberAfter(words: string[], flag: string) {
-  const i = words.indexOf(flag)
-  const value = i >= 0 ? words[i + 1] : undefined
-  return value !== undefined && /^\d+$/.test(value) ? value : undefined
-}
-
-// The outermost of each chain: a listed process with a listed ancestor is left out, so a Pro
-// review shows once, not again for the Codex or browser driver it starts.
+// The outermost of each chain: a listed process with a listed ancestor is left out, so CE's
+// peer shows once, not again for the Codex run it starts.
 export function outermost(procs: Proc[], listed: Set<number>): Proc[] {
   const parent = new Map(procs.map(p => [p.pid, p.ppid]))
   return procs.filter(p => {

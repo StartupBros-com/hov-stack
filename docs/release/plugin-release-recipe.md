@@ -196,7 +196,7 @@ ruling covers bumps of plugins already listed; a first listing is outside it.
    workflow. Then it creates a **draft** release titled `<name> v<version>`
    from the notes file, with the workflow's own `GITHUB_TOKEN`: a draft
    fires no event, so no App identity is needed here. A plugin that ships
-   built files (pro-gate's runtime tarball) keeps an executable
+   built files (none today; pro-gate had a runtime tarball) keeps an executable
    `plugins/<name>/release/stage-assets.sh`, which stage runs with
    `RELEASE_TAG` and `RELEASE_VERSION` set and an empty output directory as
    its argument, before the gate. Every file it writes there is uploaded with

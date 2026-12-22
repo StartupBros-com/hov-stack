@@ -49,9 +49,10 @@ MANIFEST = Path(".claude-plugin/marketplace.json")
 DOCS = ("README.md", "CONTRIBUTING.md", "SECURITY.md")
 OWNER = "StartupBros-com"
 REPO_NAME = "hov-stack"
-# Public tools the README's "Related" line links to. Each is on .public-safety-repos too; a
+# Public repositories the README links to: the tools on its "Related" line, and the archived
+# pro-gate, whose README holds the removal steps. Each is on .public-safety-repos too; a
 # private repository is never added here.
-RELATED = ("StartupBros-com/hov-router", "StartupBros-com/synthetic-panel")
+RELATED = ("StartupBros-com/hov-router", "StartupBros-com/pro-gate", "StartupBros-com/synthetic-panel")
 # The public owner and the private one; the docs may name only OWNER/REPO_NAME under either.
 OWNERS = r"(?i)\b(startupbros(?:-com)?)/([A-Za-z0-9._-]+)"
 PACK = "hov-stack"

@@ -14,7 +14,7 @@ const detectPath = join(here, "detect.mjs");
 const skillDir = join(here, "..");
 const skillText = readFileSync(join(skillDir, "SKILL.md"), "utf8");
 const offersJson = JSON.parse(readFileSync(join(here, "offers.json"), "utf8"));
-const ORDER = ["sign-it", "wsl-cdp", "product-video", "token-eater", "pro-gate"];
+const ORDER = ["sign-it", "wsl-cdp", "product-video", "token-eater"];
 const EXTRA_ORDER = ["harness-vet", "rent-check", "harness-optimizer"];
 const HOV_ALL = [...ORDER, ...EXTRA_ORDER];
 const ALL = offersJson.offers.map((o) => o.name);
@@ -228,19 +228,19 @@ test("alsoInstalled lists the other hov plugins at user scope, with what they do
   });
 });
 
-test("an installed pro-gate gets no install line and reports its version and path", () => {
-  withFake({ plugins: [user("pro-gate", { version: "0.65.2", installPath: "/cache/pro-gate/0.65.2" })] }, (dir) => {
+test("an installed plugin gets no install line and reports its version and path", () => {
+  withFake({ plugins: [user("token-eater", { version: "0.4.2", installPath: "/cache/token-eater/0.4.2" })] }, (dir) => {
     const r = detect(dir);
     assert.equal(r.status, 0, r.stderr);
-    assert.ok(r.stdout.includes("  pro-gate: installed 0.65.2\n"), r.stdout);
-    assert.equal(r.stdout.includes("install pro-gate@hov"), false);
-    for (const p of HOV_ALL.filter((n) => n !== "pro-gate")) {
+    assert.ok(r.stdout.includes("  token-eater: installed 0.4.2\n"), r.stdout);
+    assert.equal(r.stdout.includes("install token-eater@hov"), false);
+    for (const p of HOV_ALL.filter((n) => n !== "token-eater")) {
       assert.ok(r.stdout.includes(`claude plugin install ${p}@hov --scope user`), p);
     }
-    const pg = row(report(dir), "pro-gate");
+    const te = row(report(dir), "token-eater");
     assert.deepEqual(
-      [pg.state, pg.version, pg.installPath, pg.next],
-      ["installed", "0.65.2", "/cache/pro-gate/0.65.2", null],
+      [te.state, te.version, te.installPath, te.next],
+      ["installed", "0.4.2", "/cache/token-eater/0.4.2", null],
     );
   });
 });
@@ -296,7 +296,7 @@ test("a failing claude read exits 1 with its error and reports nothing absent", 
 });
 
 test("output from claude that is not a JSON list exits 1", () => {
-  withFake({ raw: "{\"id\": \"pro-gate@hov\"}" }, (dir) => {
+  withFake({ raw: "{\"id\": \"token-eater@hov\"}" }, (dir) => {
     const r = detect(dir, "--json");
     assert.equal(r.status, 1);
     assert.match(r.stderr, /not a JSON list/);
@@ -305,7 +305,7 @@ test("output from claude that is not a JSON list exits 1", () => {
 });
 
 test("it only reads, through the two list commands", () => {
-  withFake({ plugins: [user("pro-gate"), user("sign-it", { enabled: false })] }, (dir) => {
+  withFake({ plugins: [user("token-eater"), user("sign-it", { enabled: false })] }, (dir) => {
     detect(dir, "--json");
     assert.deepEqual(readFileSync(join(dir, "calls"), "utf8").trim().split("\n"), [
       "plugin marketplace list --json",
@@ -315,12 +315,12 @@ test("it only reads, through the two list commands", () => {
 });
 
 test("run through a symlinked skill dir, the way ./setup links skills, it still reports", () => {
-  withFake({ plugins: [user("pro-gate")] }, (dir) => {
+  withFake({ plugins: [user("token-eater")] }, (dir) => {
     const link = join(dir, "skill-link");
     symlinkSync(join(here, ".."), link, "dir");
     const r = detectAt(join(link, "scripts", "detect.mjs"), dir, {}, "--json");
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(row(JSON.parse(r.stdout), "pro-gate").state, "installed");
+    assert.equal(row(JSON.parse(r.stdout), "token-eater").state, "installed");
   });
   assert.ok(existsSync(join(here, "..", "SKILL.md")), "cleanup followed the link into the skill");
 });
@@ -408,7 +408,7 @@ test("SKILL.md states the credential rule before Step 1, naming where a credenti
 
 test("SKILL.md puts the credential instruction before the first step of each plugin that needs one", () => {
   const all = sections(skillText);
-  for (const name of ["wsl-cdp", "token-eater", "pro-gate", "gh", "wacli", "gsc", "ga4", "vercel", "vastai", "codex", "last30days", "jeffreys-skills"]) {
+  for (const name of ["wsl-cdp", "token-eater", "gh", "wacli", "gsc", "ga4", "vercel", "vastai", "codex", "last30days", "jeffreys-skills"]) {
     const body = all.get(name);
     assert.ok(body, `${name} has no section`);
     const cred = body.indexOf("**Credentials:**");

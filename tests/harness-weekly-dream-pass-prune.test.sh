@@ -10,8 +10,7 @@
 # either stop pruning silently or reach into sibling directories, and nothing
 # else in CI would notice before it ran against the operator's real ~/.claude/logs.
 #
-# EXTRACTION APPROACH: the same one harness-weekly-pipeline-mix.test.sh uses.
-# Running the whole script would invoke harness-doctor, gh, pnpm and the real
+# EXTRACTION APPROACH: running the whole script would invoke harness-doctor, gh, pnpm and the real
 # notify.sh. This sed-extracts the REAL prune loop out of the shipped script and
 # runs it against a scratch LOGDIR, so it exercises shipped code rather than a
 # hand-copied twin. The sanity checks below fail loudly if the extraction ever

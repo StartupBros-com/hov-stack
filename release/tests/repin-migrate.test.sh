@@ -130,7 +130,7 @@ pass 'DRY_RUN writes the exact plan and leaves the manifest byte-identical'
 # widget/gadget are deliberately fictional. Exercise the unchanged validator
 # with an approved url plugin as well, and with the newly appended skill pack.
 base_manifest
-jq '.plugins = [.plugins[0] | .name = "pro-gate" | .source.url = "https://github.com/StartupBros-com/pro-gate.git"]' "$TMP/m.json" > "$TMP/approved"
+jq '.plugins = [.plugins[0] | .name = "rent-check" | .source.url = "https://github.com/StartupBros-com/rent-check.git"]' "$TMP/m.json" > "$TMP/approved"
 mv "$TMP/approved" "$TMP/m.json"
 # The PR the workflow opens is validated against main, so the url-to-git-subdir
 # transition is checked here with BASE_REF, not syntax alone: the base manifest is
@@ -148,21 +148,21 @@ git -C "$WORK" commit -qm base
 validate_against_base() {
   (cd "$WORK" && BASE_REF=HEAD MARKETPLACE_MANIFEST=.claude-plugin/marketplace.json "$ROOT/release/scripts/validate-marketplace.sh" syntax) >"$TMP/validate" 2>&1
 }
-releases pro-gate 1.0.0
-env MANIFEST="$WORK/.claude-plugin/marketplace.json" PLAN_FILE="$TMP/plan.tsv" bash "$ROOT/release/scripts/repin-migrate.sh" pro-gate >"$TMP/out" 2>"$TMP/err" || die "equal-version migration failed: $(cat "$TMP/err")"
+releases rent-check 1.0.0
+env MANIFEST="$WORK/.claude-plugin/marketplace.json" PLAN_FILE="$TMP/plan.tsv" bash "$ROOT/release/scripts/repin-migrate.sh" rent-check >"$TMP/out" 2>"$TMP/err" || die "equal-version migration failed: $(cat "$TMP/err")"
 if validate_against_base; then die 'a migration to an equal version passed the base comparison'; fi
 grep -Fq 'version must increase when releaseId advances' "$TMP/validate" || die "equal version failed for another reason: $(cat "$TMP/validate")"
 pass 'a migration to an equal version is refused by the validator against the base manifest'
 cp "$TMP/m.json" "$WORK/.claude-plugin/marketplace.json"
-releases pro-gate
-env MANIFEST="$WORK/.claude-plugin/marketplace.json" PLAN_FILE="$TMP/plan.tsv" bash "$ROOT/release/scripts/repin-migrate.sh" pro-gate >"$TMP/out" 2>"$TMP/err" || die "approved plugin migration failed: $(cat "$TMP/err")"
+releases rent-check
+env MANIFEST="$WORK/.claude-plugin/marketplace.json" PLAN_FILE="$TMP/plan.tsv" bash "$ROOT/release/scripts/repin-migrate.sh" rent-check >"$TMP/out" 2>"$TMP/err" || die "approved plugin migration failed: $(cat "$TMP/err")"
 validate_against_base || die "migrated url output fails against the base manifest: $(cat "$TMP/validate")"
 pass 'the migrated url output passes the unchanged validator against the base manifest, transition and monotonicity included'
 cp "$WORK/.claude-plugin/marketplace.json" "$TMP/m.json"
 cp "$TMP/m.json" "$TMP/approved-migrated"
 releases hov-stack 0.1.0
 migrate hov-stack || die "hov-stack creation failed: $(cat "$TMP/err")"
-jq -e '.plugins | length == 2 and .[0].name == "pro-gate" and .[-1].name == "hov-stack" and .[-1].description == "The skill pack ⚡" and (.[-1] | has("card") | not)' "$TMP/m.json" >/dev/null || die 'skill pack not appended correctly'
+jq -e '.plugins | length == 2 and .[0].name == "rent-check" and .[-1].name == "hov-stack" and .[-1].description == "The skill pack ⚡" and (.[-1] | has("card") | not)' "$TMP/m.json" >/dev/null || die 'skill pack not appended correctly'
 jq -e --arg s "$SHA" '.plugins[-1].source == {source:"git-subdir",url:"https://github.com/acme/mono.git",path:"plugins/hov-stack",sha:$s} and .plugins[-1].metadata == {version:"0.1.0",releaseId:900,releaseTag:"hov-stack--v0.1.0"}' "$TMP/m.json" >/dev/null || die 'skill pack tuple wrong'
 [ "$(cat "$TMP/plan.tsv")" = "$(printf 'hov-stack\t0.1.0\thov-stack--v0.1.0\t900\t%s\ttrue' "$SHA")" ] || die 'skill pack plan differs'
 grep -Fq "contents/plugins/hov-stack/.claude-plugin/plugin.json?ref=$SHA" "$CALLS" || die 'plugin description not read at pinned sha'

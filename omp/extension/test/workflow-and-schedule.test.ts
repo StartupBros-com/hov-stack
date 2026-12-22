@@ -76,7 +76,6 @@ test("U13 spike: workflows/review-adversarial-first.js parses and runs cleanly t
       if (mapped.label === "Own-doctrine conformance" || mapped.label === "Strongest-lever correctness attack" || mapped.label === "No-op / regression lens") {
         return JSON.stringify({
           diff_lines_read: 12,
-          ordinary_prose: { eligible: false, evidence: "code change" },
           findings: [],
         });
       }

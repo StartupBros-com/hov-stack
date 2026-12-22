@@ -185,7 +185,7 @@
 #      any other settings.json it only says whether auto-update is on.
 #      --check reads what Claude Code reports installed; it writes no record of its own.
 #      Then it regenerates rules/hov-stack-tools.md: a line for each installed gh, ast-grep,
-#      codex, pro-gate and hov-search whose program is on PATH, and one naming the data commands
+#      codex and hov-search whose program is on PATH, and one naming the data commands
 #      PATH runs from this checkout. Only setup's own regular file is
 #      replaced or removed; into a rules/ that is a symlink it writes nothing and names the
 #      lines to add there, and it leaves a symlink or a file of yours at that path alone.

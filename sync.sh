@@ -53,8 +53,7 @@
 #                     the deprecated advisor opt-out (CLAUDE_CODE_DISABLE_ADVISOR_TOOL, #1588),
 #                     the background-shell pressure-reap opt-out
 #                     (CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP, dotfiles#1442),
-#                     canonical WACLI_STORE_DIR, the pro-gate round guard
-#                     (PRO_GATE_ROUND_GUARD), the Read token cap
+#                     canonical WACLI_STORE_DIR, the Read token cap
 #                     (CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS), disabled TypeScript
 #                     LSP, disabled Auto mode, and the canonical EnterPlanMode deny.
 #   sync.sh reconcile-windows-auto-mode
@@ -1201,7 +1200,6 @@ reconcile_runtime_env() (
           CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP: $env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP,
           CLAUDE_ENV_FILE: $env.CLAUDE_ENV_FILE,
           WACLI_STORE_DIR: $env.WACLI_STORE_DIR,
-          PRO_GATE_ROUND_GUARD: $env.PRO_GATE_ROUND_GUARD,
           CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS: $env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS
         },
         autoCompactWindow: $settings.autoCompactWindow,
