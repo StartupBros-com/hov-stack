@@ -66,6 +66,7 @@ loop-guard.js fence; the gate does not reimplement them.
 ## No turn-end gate
 
 No hook runs a repository's checks when a turn ends, in Claude Code,
-`bin/claude-loop.sh`, omp or Antigravity; CI checks their work.
+`bin/claude-loop.sh`, omp or Antigravity; CI checks their work, and in a
+repository without CI the agent runs the checks before it calls the work done.
 
 Related: [[gh-tracking-and-claims]].
