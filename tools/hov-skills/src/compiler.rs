@@ -47,6 +47,9 @@ pub struct CompileStats {
     pub tier3_conflicts: Vec<String>,
     pub anchor_errors: Vec<String>,
     pub collisions: Vec<String>,
+    /// The subset of `collisions` that leaves a wanted skill unbuilt by accident: an entry
+    /// hov-skills does not own is in the way and nothing marks it as deliberate.
+    pub refused: Vec<String>,
     pub drifted: Vec<String>,
 }
 
@@ -685,6 +688,7 @@ pub fn compile_all(
             &absent_tools,
             &overlay_dirs,
             &state_dir,
+            &manifest.unmanaged_allow,
             dry_run,
             adopt,
             &mut stats,
@@ -713,6 +717,7 @@ fn compile_target(
     absent_tools: &[&CompiledTool],
     overlay_dirs: &[PathBuf],
     state_dir: &Path,
+    unmanaged_allow: &[String],
     dry_run: bool,
     adopt: bool,
     stats: &mut CompileStats,
@@ -787,6 +792,20 @@ fn compile_target(
                 target.name,
                 dst.display()
             ));
+            // As in doctor's `unmanaged_orphans`: a link to a folder is first-party, and
+            // `unmanaged_allow` names the directories another installer owns.
+            let deliberate = if dst.is_symlink() {
+                dst.is_dir()
+            } else {
+                unmanaged_allow.contains(name)
+            };
+            if !deliberate {
+                stats.refused.push(format!(
+                    "{}:{name} (not built: {} is in the way and hov-skills does not own it; move it aside and compile, or list {name} in the manifest's unmanaged_allow if that copy is meant to stay)",
+                    target.name,
+                    dst.display()
+                ));
+            }
             continue;
         }
 

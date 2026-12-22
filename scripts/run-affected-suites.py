@@ -244,6 +244,7 @@ GROUPED_INPUTS: dict[str, tuple[str, ...]] = {
             "tests/doctor-instruction-scope.test.sh",
             "tests/doctor-orphan-hook-retired-stub.test.sh",
             "tests/doctor-papercut-coverage-and-stray-git.test.sh",
+            "tests/doctor-repo-skill-copies.test.sh",
             "tests/harness-doctor-attribution.test.sh",
             "tests/harness-doctor-dcg-path.test.sh",
             "tests/harness-doctor-parked-checkout.test.sh",

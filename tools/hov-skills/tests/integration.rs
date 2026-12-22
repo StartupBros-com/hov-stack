@@ -339,6 +339,88 @@ fn unowned_collision_refuses_overwrite_without_adopt() {
     assert_eq!(fs::read_to_string(out.join("foo/SKILL.md")).unwrap(), "upstream");
 }
 
+/// `check` used to print OK, exit 0, while a wanted skill had been refused.
+#[test]
+fn cli_check_fails_on_a_refused_skill_unless_it_is_deliberate() {
+    let bin = env!("CARGO_BIN_EXE_hov-skills");
+    let tmp = TempDir::new("check-refused");
+    let map_path = default_map(tmp.path());
+    let (up, up2, out) = (
+        tmp.path().join("up"),
+        tmp.path().join("up2"),
+        tmp.path().join("out"),
+    );
+    write(&up.join("foo/SKILL.md"), "upstream foo");
+    write(&up.join("bar/SKILL.md"), "upstream bar");
+    write(&up2.join("bar/SKILL.md"), "a later source's bar");
+    write(&out.join("foo/SKILL.md"), "someone else's foo");
+    let man_path = tmp.path().join("manifest.toml");
+    let manifest = |allow: &str| {
+        write(
+            &man_path,
+            &format!(
+                "state_dir = \"{}\"\nunmanaged_allow = [{allow}]\n\
+                 [[sources]]\nname = \"s\"\ndir = \"{}\"\nmode = \"compile\"\n\
+                 [[sources]]\nname = \"s2\"\ndir = \"{}\"\nmode = \"compile\"\n\
+                 [[targets]]\nname = \"t\"\ndir = \"{}\"\nflavor = \"claude\"\nsources = [\"s\", \"s2\"]\n",
+                tmp.path().join("state").display(),
+                up.display(),
+                up2.display(),
+                out.display()
+            ),
+        )
+    };
+    let run = |args: &[&str]| {
+        let o = Command::new(bin)
+            .arg("--manifest")
+            .arg(&man_path)
+            .arg("--tooling-map")
+            .arg(&map_path)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+        )
+    };
+
+    // bar compiles, foo is refused: everything hov-skills owns is in sync, foo is not built.
+    manifest("");
+    assert_eq!(run(&["compile"]).0, Some(0));
+    let (rc, text) = run(&["check"]);
+    assert_eq!(rc, Some(1), "{text}");
+    assert!(text.contains("0 drifted, 0 anchor errors, 1 refused"), "{text}");
+    assert!(text.contains("  DRIFT: t:foo (not built: "), "{text}");
+    assert!(!text.contains("t:bar"), "a shadowed source is intended: {text}");
+    let (rc, text) = run(&["check", "--json"]);
+    let j: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(rc, Some(1));
+    assert_eq!(j["in_sync"], false);
+    assert_eq!(j["refused"].as_array().unwrap().len(), 1);
+    assert_eq!(j["collisions"].as_array().unwrap().len(), 2);
+
+    // Declared as another installer's directory: deliberate, as in doctor.
+    manifest("\"foo\"");
+    assert_eq!(run(&["check"]).0, Some(0));
+
+    // A link to a folder is first-party; a dangling link, or one to a file, is not.
+    manifest("");
+    fs::remove_dir_all(out.join("foo")).unwrap();
+    write(&tmp.path().join("mine/SKILL.md"), "my own foo");
+    std::os::unix::fs::symlink(tmp.path().join("mine"), out.join("foo")).unwrap();
+    assert_eq!(run(&["check"]).0, Some(0));
+    fs::remove_dir_all(tmp.path().join("mine")).unwrap();
+    assert_eq!(run(&["check"]).0, Some(1));
+    write(&tmp.path().join("mine"), "a file");
+    assert_eq!(run(&["check"]).0, Some(1));
+
+    // The remedy the message names clears it.
+    fs::remove_file(out.join("foo")).unwrap();
+    assert_eq!(run(&["compile"]).0, Some(0));
+    assert_eq!(run(&["check"]).0, Some(0));
+}
+
 #[test]
 fn cli_jsm_wrap_and_doctor_fail_on() {
     let bin = env!("CARGO_BIN_EXE_hov-skills");

@@ -733,6 +733,45 @@ done
 [ "$_skill_dirs_scanned" -gt 0 ] || warn "skill-name collision check scanned zero skill directories under ~/.claude, ~/.agents and ~/.codex (vacuity)"
 [ "$WARNS" -eq "$w0" ] && ok "skills structurally sound and no skill shadows a built-in slash command ($_skill_dirs_scanned dirs)"
 
+echo "== 7b. A repo's .claude/skills and .agents/skills hold the same skills =="
+w0=$WARNS
+# Claude Code reads a repo's .claude/skills; Codex and agy read .agents/skills (probed
+# 2026-12-21: Claude Code 2.1.354, Codex 0.179.0, agy 1.6.1). Two real copies drift, and
+# each tool then follows a different skill under one name: a private repo carried a
+# five-month-old gitignored .agents/skills copy that way. One folder linked to the other
+# cannot drift, but a checkout with core.symlinks=false writes the link as a text file and
+# the tool behind it sees no skills. A repo with only one of the two folders is left alone.
+# Consumer: own repos, as in check 5. Deletion condition: Claude Code reads .agents/skills.
+for _rs_repo in "${CHECK5_REPOS[@]}"; do
+  _rs_repo=${_rs_repo%/}
+  case "$(git -C "$_rs_repo" remote get-url origin 2>/dev/null || true)" in
+    *github.com[:/]StartupBros*|"") ;;
+    *) continue ;;
+  esac
+  _rs_broken=0
+  for _rs_dir in .claude/skills .agents/skills; do
+    if [ -L "$_rs_repo/$_rs_dir" ] || [ -e "$_rs_repo/$_rs_dir" ]; then
+      [ -d "$_rs_repo/$_rs_dir" ] && continue
+      warn "$(basename "$_rs_repo"): $_rs_dir is not a folder and does not lead to one, so the tools that read it see no skills (a dangling link, or a link git wrote as a text file: check core.symlinks)"
+      _rs_broken=1
+    fi
+  done
+  [ "$_rs_broken" -eq 0 ] || continue
+  [ -d "$_rs_repo/.claude/skills" ] && [ -d "$_rs_repo/.agents/skills" ] || continue
+  [ "$_rs_repo/.claude/skills" -ef "$_rs_repo/.agents/skills" ] && continue
+  _rs_differ=""
+  for _rs_skill in "$_rs_repo"/.agents/skills/*/; do
+    _rs_name=$(basename "$_rs_skill")
+    _rs_twin=$_rs_repo/.claude/skills/$_rs_name
+    { [ -f "$_rs_skill/SKILL.md" ] && [ -f "$_rs_twin/SKILL.md" ]; } || continue
+    [ "$_rs_skill" -ef "$_rs_twin" ] && continue
+    diff -rq -x __pycache__ -x node_modules -- "$_rs_skill" "$_rs_twin" >/dev/null 2>&1 || _rs_differ="$_rs_differ $_rs_name"
+  done
+  [ -n "$_rs_differ" ] &&
+    warn "$(basename "$_rs_repo"): .claude/skills and .agents/skills hold different copies of:$_rs_differ (Claude Code follows the first, Codex and agy the second; merge what you want to keep into .claude/skills, then in the repo run: mv .agents/skills .agents/skills.old && ln -s ../.claude/skills .agents/skills)"
+done
+[ "$WARNS" -eq "$w0" ] && ok "no repo gives its tools two versions of one skill"
+
 echo "== 8. Hook files all wired: settings.json, agent frontmatter, an enabled plugin, a script, or a registered sibling's require() =="
 w0=$WARNS
 HOOKS_ROOT=$HOME/.claude/hooks
