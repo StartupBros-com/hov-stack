@@ -557,8 +557,6 @@ fi
 echo "== 5. Repo AGENTS.md / CLAUDE.md pairs (CLAUDE.md should be '@AGENTS.md') =="
 n5=$NOTES
 w0=$WARNS
-# Repos where the twin convention is upstream's, not ours (upstream-synced content):
-TWIN_EXCEPTIONS="pi-compound-engineering"
 # Own repos cloned directly under $HOME are audited too; the host's exemption list
 # (<overlay>/instruction-file-exempt) skips nested files that are not directory instructions.
 if [ -f "$HD_ROOT/lib/overlay.sh" ]; then
@@ -569,7 +567,6 @@ fi
 mapfile -t CHECK5_REPOS < <(check5_repos)
 for repo in "${CHECK5_REPOS[@]}"; do
   name=$(basename "$repo")
-  case " $TWIN_EXCEPTIONS " in *" $name "*) continue ;; esac
   a="$repo/AGENTS.md" c="$repo/CLAUDE.md"
   { [ -f "$a" ] && [ -f "$c" ]; } || continue
   origin=$(git -C "$repo" remote get-url origin 2>/dev/null || true)
@@ -586,7 +583,6 @@ done
 # bundles + worktree copies and test fixtures.
 for repo in "${CHECK5_REPOS[@]}"; do
   name=$(basename "$repo")
-  case " $TWIN_EXCEPTIONS " in *" $name "*) continue ;; esac
   git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || continue
   origin=$(git -C "$repo" remote get-url origin 2>/dev/null || true)
   case "$origin" in *github.com[:/]StartupBros*|"") ;; *) continue ;; esac
@@ -617,7 +613,6 @@ done
 # Same skips as the loop above.
 for repo in "${CHECK5_REPOS[@]}"; do
   name=$(basename "$repo")
-  case " $TWIN_EXCEPTIONS " in *" $name "*) continue ;; esac
   git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || continue
   # Any of the three root spellings keeps the engine on the CLAUDE.md path; the
   # gitignored CLAUDE.local.md counts too (this check reads the filesystem, not
