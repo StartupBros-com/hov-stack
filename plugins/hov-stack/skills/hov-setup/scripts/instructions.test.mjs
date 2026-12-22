@@ -1,18 +1,21 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -618,3 +621,184 @@ test("failed detection leaves the existing file untouched", () =>
     assert.deepEqual(readFileSync(target), before);
     assert.equal(statSync(target).mtimeMs, mtime);
   }));
+
+// A plugin-only install, as Claude Code lays one out (#1624): the plugin's own folder in the
+// cache, with no ./setup above it, and the marketplace clone its updates move forward.
+const IMPORTED = ["ast-grep", "gh", "hov-search", "pro-gate", "vercel", "wacli"];
+function withPluginOnly(run) {
+  withFake((f) => {
+    const skill = join(f.cfg, "plugins/cache/hov/hov-stack/9.9.9/skills/hov-setup");
+    cpSync(here, join(skill, "scripts"), { recursive: true });
+    cpSync(sources, join(skill, "instructions"), { recursive: true });
+    const market = join(f.cfg, "plugins/marketplaces/hov");
+    // The folder this repository keeps the files in: moving it strands every installed import.
+    const clone = join(market, relative(join(here, "../../../../.."), sources));
+    cpSync(sources, clone, { recursive: true });
+    const known = (location) =>
+      writeFileSync(
+        join(f.cfg, "plugins/known_marketplaces.json"),
+        JSON.stringify({ hov: { source: { source: "github" }, installLocation: location } }),
+      );
+    known(market);
+    const cli = (...args) =>
+      spawnSync(
+        process.execPath,
+        [join(skill, "scripts/instructions.mjs"), "--config-dir", f.cfg, ...args],
+        { encoding: "utf8", env: f.env },
+      );
+    run({ ...f, cli, checkoutCli: f.cli, clone, known, skill });
+  });
+}
+const importOf = (name) =>
+  `@../plugins/marketplaces/hov/plugins/hov-stack/skills/hov-setup/instructions/${name}.md`;
+test("a plugin-only install imports each tool's lines from the marketplace clone, so an update reaches them", () =>
+  withPluginOnly(({ target, cli, tool, plugins, clone }) => {
+    tool();
+    plugins([{ id: "pro-gate@hov", scope: "user" }]);
+    const r = cli("--json");
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout).tools, ["gh", "pro-gate"]);
+    const text = readFileSync(target, "utf8");
+    assert.equal(text, `${HEADER_SINCE_427}\n\n${importOf("gh")}\n${importOf("pro-gate")}\n`);
+    // Claude Code reads an import's path from the folder of the file that holds it.
+    const imported = resolve(dirname(target), importOf("pro-gate").slice(1));
+    assert.equal(imported, join(clone, "pro-gate.md"));
+    assert.equal(readFileSync(imported, "utf8").trim(), source("pro-gate"));
+    // An update that rewords the clone's file needs nothing from this script.
+    writeFileSync(join(clone, "pro-gate.md"), "- reworded\n");
+    assert.equal(cli("--check").stdout, "ok: rules/hov-stack-tools.md is current; mentions gh, pro-gate\n");
+    assert.equal(readFileSync(target, "utf8"), text);
+  }));
+test("a plugin-only install whose file still holds copied lines reads as stale, and one run turns them into imports", () =>
+  withPluginOnly(({ target, cli, checkoutCli, tool }) => {
+    tool();
+    assert.equal(checkoutCli().status, 0);
+    assert.equal(readFileSync(target, "utf8"), `${HEADER_SINCE_427}\n\n${source("gh")}\n`);
+    const check = cli("--check");
+    assert.equal(check.status, 3);
+    assert.equal(
+      check.stdout,
+      "stale: rules/hov-stack-tools.md is out of date with the installed tools: run /hov-setup\n",
+    );
+    assert.equal(cli().status, 0);
+    assert.equal(readFileSync(target, "utf8"), `${HEADER_SINCE_427}\n\n${importOf("gh")}\n`);
+  }));
+test("a checkout copies the lines even beside a marketplace clone, since ./setup --sync refreshes them", () =>
+  withPluginOnly(({ target, checkoutCli, tool }) => {
+    tool();
+    assert.equal(checkoutCli().status, 0);
+    assert.equal(readFileSync(target, "utf8"), `${HEADER_SINCE_427}\n\n${source("gh")}\n`);
+  }));
+test("a plugin-only install copies the lines the clone cannot give it", () =>
+  withPluginOnly(({ dir, cfg, target, cli, tool, bin, clone, known }) => {
+    tool();
+    bin("hov-search");
+    const copied = `${HEADER_SINCE_427}\n\n${source("gh")}\n${source("hov-search")}\n`;
+    // The clone has no file for one of them.
+    rmSync(join(clone, "hov-search.md"));
+    assert.equal(cli().status, 0);
+    assert.equal(
+      readFileSync(target, "utf8"),
+      `${HEADER_SINCE_427}\n\n${importOf("gh")}\n${source("hov-search")}\n`,
+    );
+    // The marketplace is a folder of the user's own, its folder is gone, or no record names it.
+    const own = join(dir, "own");
+    cpSync(join(cfg, "plugins/marketplaces/hov"), own, { recursive: true });
+    for (const location of [own, join(cfg, "plugins/marketplaces/gone"), undefined, 7]) {
+      known(location);
+      assert.equal(cli().status, 0);
+      assert.equal(readFileSync(target, "utf8"), copied, String(location));
+    }
+    writeFileSync(join(cfg, "plugins/known_marketplaces.json"), "not json");
+    assert.equal(cli().status, 0);
+    assert.equal(readFileSync(target, "utf8"), copied);
+  }));
+test("a config dir, or a plugins/ folder in it, that is a symlink still gets imports", () => {
+  for (const link of ["cfg", "cfg/plugins"])
+    withPluginOnly(({ dir, cfg, target, cli, tool, known }) => {
+      tool();
+      const at = join(dir, link);
+      const real = join(dir, "kept-elsewhere");
+      renameSync(at, real);
+      symlinkSync(real, at);
+      for (const location of [cfg, realpathSync(cfg)]) {
+        known(join(location, "plugins/marketplaces/hov"));
+        rmSync(target, { force: true });
+        assert.equal(cli().status, 0);
+        assert.equal(readFileSync(target, "utf8"), `${HEADER_SINCE_427}\n\n${importOf("gh")}\n`, link);
+      }
+      assert.equal(readFileSync(resolve(dirname(target), importOf("gh").slice(1)), "utf8").trim(), source("gh"));
+    });
+});
+test("./setup --sync over a file with imports keeps a tool this PATH does not reach", () =>
+  withPluginOnly(({ dir, target, cli, checkoutCli, env, bin, tool }) => {
+    tool();
+    const off = join(dir, "off");
+    bin("ast-grep", off);
+    env.PATH = `${dir}:${off}`;
+    assert.equal(cli().status, 0);
+    assert.ok(readFileSync(target, "utf8").includes(importOf("ast-grep")));
+    env.PATH = dir;
+    const r = checkoutCli("--sync");
+    assert.equal(
+      r.stdout,
+      "ok: rules/hov-stack-tools.md updated; mentions gh, ast-grep (kept for ast-grep: not on PATH here)\n",
+    );
+    assert.equal(
+      readFileSync(target, "utf8"),
+      `${HEADER_SINCE_427}\n\n${source("gh")}\n${source("ast-grep")}\n`,
+    );
+  }));
+test("a plugin-only install is told to run /hov-setup, never a ./setup it does not have", () =>
+  withPluginOnly(({ dir, cfg, target, cli, tool }) => {
+    tool();
+    const outputs = [cli("--check").stdout];
+    assert.equal(cli().status, 0);
+    rmSync(join(dir, "gh"));
+    outputs.push(cli("--check").stdout);
+    writeFileSync(target, `${HEADER_SINCE_427}\n\n- a line of a tool since removed\n`);
+    outputs.push(cli("--sync").stdout);
+    writeFileSync(target, "mine");
+    outputs.push(cli().stdout);
+    rmSync(target);
+    mkdirSync(target);
+    outputs.push(cli().stdout);
+    rmSync(target, { recursive: true });
+    symlinkSync(join(dir, "claude"), target);
+    outputs.push(cli().stdout);
+    rmSync(join(cfg, "rules"), { recursive: true });
+    writeFileSync(join(cfg, "rules"), "");
+    outputs.push(cli().stdout);
+    rmSync(join(cfg, "rules"));
+    symlinkSync(join(dir, "claude"), join(cfg, "rules"));
+    outputs.push(cli().stdout);
+    rmSync(join(cfg, "rules"));
+    tool();
+    mkdirSync(join(dir, "outside"));
+    symlinkSync(join(dir, "outside"), join(cfg, "rules"));
+    outputs.push(cli().stdout);
+    // Either form of the lines, in a rules file of the user's own, satisfies it there.
+    for (const line of [source("gh"), importOf("gh")]) {
+      writeFileSync(join(dir, "outside/mine.md"), `${line}\n`);
+      assert.match(cli().stdout, /^ok: rules\/ is a symlink, and a rules file there has the lines for gh/);
+    }
+    assert.equal(new Set(outputs).size, 9, outputs.join(""));
+    for (const out of outputs) {
+      assert.ok(out.includes("/hov-setup"), out);
+      assert.ok(!out.includes("./setup"), out);
+    }
+  }));
+test("the instruction files installed rules files import keep their names", () => {
+  // A member's rules file names these paths in the marketplace clone, which follows main. A
+  // renamed file takes its lines out of every such session without a word, until /hov-setup runs
+  // again. Deleting one is how to retire its lines; to rename one, leave the old name in place.
+  const offered = readdirSync(sources)
+    .map((f) => f.slice(0, -3))
+    .filter((n) => !NOT_OFFERS.includes(n));
+  assert.deepEqual(offered.sort(), IMPORTED);
+  // Imported text is loaded as it is written, so none of it can be a template or import more.
+  for (const name of IMPORTED) {
+    assert.ok(!/\{(commands|script)\}/.test(source(name)), name);
+    assert.ok(!/(^|\s)@\S/.test(source(name)), name);
+  }
+});
