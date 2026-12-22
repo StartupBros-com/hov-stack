@@ -225,6 +225,29 @@ class TestUncommittedWorkIsKept(unittest.TestCase):
         self.git("add", "-A")
         self.assert_kept("staged work\n")
 
+    def test_a_file_git_status_is_silent_about_stops_it_too(self):
+        for hide in ("untracked", "assume-unchanged", "skip-worktree"):
+            with self.subTest(hide):
+                self.setUp()
+                if hide == "untracked":
+                    self.dst.unlink()
+                    (self.skeleton / "README").write_text("r\n")
+                    self.commit()
+                    self.git("config", "status.showUntrackedFiles", "no")
+                else:
+                    self.commit()
+                    self.git("update-index", f"--{hide}", self.REL)
+                self.dst.write_text("hidden work\n")
+                self.assert_kept("hidden work\n")
+
+    def test_the_target_of_a_committed_symlink_is_kept(self):
+        target = self.skeleton / "elsewhere.js"
+        target.write_text("work behind a link\n")
+        self.dst.unlink()
+        self.dst.symlink_to("../elsewhere.js")
+        self.commit()
+        self.assert_kept("work behind a link\n")
+
     def test_a_file_outside_any_repository_is_kept(self):
         with patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(self.skeleton.parent)}):
             self.assert_kept("committed\n")

@@ -644,21 +644,23 @@ def verify_fresh() -> int:
 
 
 def uncommitted(outputs: dict[str, str]) -> list[str]:
-    """The destinations this run would change whose present content is in no commit.
+    """The destinations this run would change whose present bytes the last commit does not hold.
 
-    On 2026-12-22 a run with no arguments replaced six files of uncommitted work
-    in the default skeleton. Outside a git checkout every existing file counts.
+    On 2026-12-22 a run with no arguments replaced six files of uncommitted work in the
+    default skeleton. The bytes are compared because `git status` can be told to stay
+    quiet about a file. A symlink counts, since the write would land on its target, and
+    so does every existing file outside a git checkout.
     """
+    root = SKELETON.resolve()
     at_risk: list[str] = []
     for rel, out in outputs.items():
         dst = SKELETON / rel
         if not dst.exists() or dst.read_bytes() == out.encode("utf-8"):
             continue
-        status = subprocess.run(
-            ["git", "-C", str(SKELETON), "status", "--porcelain", "--ignored", "--", rel],
-            capture_output=True, text=True,
-        )
-        if status.returncode != 0 or status.stdout.strip():
+        committed = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "blob", f"HEAD:./{rel}"], capture_output=True)
+        if (committed.returncode != 0 or committed.stdout != dst.read_bytes()
+                or dst.resolve() != root / rel):
             at_risk.append(rel)
     return at_risk
 
@@ -699,8 +701,9 @@ def main() -> int:
                   "run would replace them:", file=sys.stderr)
             for rel in at_risk:
                 print(f"  {rel}", file=sys.stderr)
-            print("Commit them there, or set PAPERCUT_VENDOR_SKELETON to a clean worktree. "
-                  "To only compare, use --check or --verify-fresh.", file=sys.stderr)
+            print("Set PAPERCUT_VENDOR_SKELETON to a clean worktree. If they are only the output "
+                  "of an earlier run of this script, discard them there and run again.",
+                  file=sys.stderr)
             return 1
         for src_rel, dst_rel in VENDORED.items():
             dst = SKELETON / dst_rel
