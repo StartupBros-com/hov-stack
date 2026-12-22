@@ -356,6 +356,26 @@ class Case(unittest.TestCase):
                 out = self.recover(ident, remote, name="out-" + name)
                 self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/done"), done)
 
+    def test_a_bookmark_under_refs_remotes_does_not_count_as_pushed(self):
+        repo = self.repo()
+        mine = self.commit(repo, "mine.txt", "mine")
+        self.git(repo, "update-ref", "refs/remotes/pr-merged/main", mine)
+        self.run_tool("save")
+        ident, _ = self.copies("commits", repo / ".git")[0]
+        shutil.rmtree(repo)
+        out = self.recover(ident, self.tmp / "app-remote.git")
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/main"), mine)
+
+    def test_a_ref_another_fetch_rule_fills_counts_as_pushed(self):
+        repo = self.repo()
+        self.git(repo, "config", "--add", "remote.origin.fetch", "+refs/pull/*/head:refs/remotes/pr/*")
+        mine = self.commit(repo, "mine.txt", "mine")
+        self.git(repo, "push", "-q", "origin", "main:refs/pull/7/head")
+        self.git(repo, "fetch", "-q", "origin")
+        self.assertEqual(self.git(repo, "rev-parse", "refs/remotes/pr/7"), mine)
+        self.run_tool("save")
+        self.assertEqual(self.copies("commits", repo / ".git"), [])
+
     def test_a_pushed_parent_the_remote_deleted_is_packed_again(self):
         repo = self.repo()
         self.git(repo, "checkout", "-q", "-b", "parent")
