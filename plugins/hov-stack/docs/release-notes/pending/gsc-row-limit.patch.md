@@ -1,6 +1,6 @@
 ## Highlights
 
-- `gsc` warns when its row limit cut the results. Before, a query stopped at 100 rows and looked complete.
+- The gsc command now warns when its row limit cut the results. Before, a query stopped at 100 rows and looked complete.
 
 ## Upgrade
 
