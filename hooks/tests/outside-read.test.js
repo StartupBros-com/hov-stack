@@ -736,7 +736,12 @@ test('hook: on, it adds the line after the list and the reader outlives the hook
     // The hook has already exited; the note arrives from the detached reader.
     assert.ok(await waitFor(note[1], 15_000), 'the reader wrote its note after the hook returned');
     assert.match(fs.readFileSync(note[1], 'utf8'), /why is the button not shipped\?/);
-    const log = logLines(env);
+    // The reader logs a moment after it writes the note.
+    let log = logLines(env);
+    for (let i = 0; log.length < 2 && i < 100; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      log = logLines(env);
+    }
     assert.deepStrictEqual(log.map((l) => l.outcome), ['started', 'written']);
   } finally {
     rmTmp(tmp);
