@@ -1,6 +1,6 @@
 ## Highlights
 
-- Supabase reads through the bundled command now open a read-only transaction, so a query that calls a function which writes is refused. Queries that pass parameters still rely on the project's own setting.
+- Supabase reads through the bundled command now open a read-only transaction, unless they pass parameters, so a query that calls a writing function is refused.
 
 ## Details
 
