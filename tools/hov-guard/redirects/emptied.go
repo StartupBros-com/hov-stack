@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -54,9 +55,33 @@ func remote(place string) bool {
 
 // mirror is an rsync call as far as it says what is deleted.
 type mirror struct {
-	deletes  bool // it deletes from the destination, and is not only tried out
-	history  bool // something it leaves out may be the .git of a checkout
+	deletes  bool     // it deletes from the destination, and is not only tried out
+	history  bool     // something it leaves out may be the .git of a checkout
+	excluded bool     // it deletes what it leaves out as well
+	lists    []string // files that say what it leaves out
+	relative bool     // it writes each source under its whole path
 	operands []int
+}
+
+// keepsHistory reports that the call leaves the .git of a checkout in its destination
+// alone. A list nobody can read counts as one that does: rsync stops at a missing one.
+func (m mirror) keepsHistory(cwd string) bool {
+	if m.excluded {
+		return false
+	}
+	return m.history || slices.ContainsFunc(m.lists, func(list string) bool {
+		if !filepath.IsAbs(list) {
+			if cwd == "" {
+				return true
+			}
+			list = filepath.Join(cwd, list)
+		}
+		if info, err := os.Stat(list); err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			return true
+		}
+		patterns, err := os.ReadFile(list)
+		return err != nil || gitHistory.Match(patterns)
+	})
 }
 
 func readMirror(args []string) mirror {
@@ -84,8 +109,13 @@ func readMirror(args []string) mirror {
 				return mirror{}
 			case name == "--del" || (strings.HasPrefix(name, "--delete") && name != "--delete-missing-args"):
 				m.deletes = true
-			case name == "--cvs-exclude" || name == "--exclude-from":
+				m.excluded = m.excluded || name == "--delete-excluded"
+			case name == "--relative":
+				m.relative = true
+			case name == "--cvs-exclude":
 				m.history = true
+			case name == "--exclude-from":
+				m.lists = append(m.lists, value)
 			case name == "--exclude" || name == "--filter":
 				m.history = m.history || gitHistory.MatchString(value)
 			}
@@ -97,6 +127,7 @@ func readMirror(args []string) mirror {
 				return mirror{}
 			}
 			m.history = m.history || letter == 'C'
+			m.relative = m.relative || letter == 'R'
 			if strings.ContainsRune("efBTM@", letter) {
 				value += text[k+2:]
 				// `-ae ssh`: the value is the next word.
@@ -129,7 +160,7 @@ func (d *decider) rsync(run running) {
 		return
 	}
 	// `src/` mirrors into the destination itself, and `src` into a folder of that name
-	// inside it.
+	// inside it. With -R it is the folder of the whole path, or of what follows `/./` in it.
 	var emptied, from []string
 	for _, i := range m.operands[:len(m.operands)-1] {
 		source := spelled[i]
@@ -138,6 +169,15 @@ func (d *decider) rsync(run running) {
 		} else {
 			local, _ := place(run, []word{run.args[i]}, true)
 			from = append(from, local...)
+		}
+		if m.relative {
+			if _, after, marked := strings.Cut(source, "/./"); marked {
+				source = after
+			}
+			if !strings.ContainsRune(source, elsewhere) && !run.args[i].all {
+				emptied = append(emptied, filepath.Join(into[0], filepath.Join("/", source)))
+			}
+			continue
 		}
 		switch base := filepath.Base(source); {
 		case strings.HasSuffix(source, "/") || base == "." || base == "..":
@@ -162,7 +202,7 @@ func (d *decider) rsync(run running) {
 		}
 		lines := []string{refused, "`rsync --delete` removes everything in its destination that the source does not hold."}
 		if v.Reason == keep.Checkout || v.Reason == keep.Worktree {
-			if m.history {
+			if m.keepsHistory(run.cwd) {
 				return
 			}
 			lines = append(lines, "To keep the checkout's own history, add `--exclude /.git`.")

@@ -14,7 +14,10 @@ var diskTools = map[string]bool{"mkfs": true, "mke2fs": true, "mkswap": true, "b
 
 // Programs that write to a device only when told to.
 var diskEditors = map[string]func(args []word) bool{
-	"wipefs": wipes, "sgdisk": clearsTable, "sfdisk": writesTable, "fdisk": writesTable, "gdisk": writesTable,
+	"wipefs": wipes, "sgdisk": clearsTable,
+	"sfdisk":     writesTable("dJlFTVgsnvhA", "OouXYwWN"),
+	"fdisk":      writesTable("lxsvVh", "bcLotuCHSwW"),
+	"gdisk":      writesTable("l", ""),
 	"parted":     func(args []word) bool { return says(args, "mklabel", "mktable", "rm", "resizepart") },
 	"cryptsetup": func(args []word) bool { return says(args, "luksFormat", "format", "luksErase", "erase") },
 }
@@ -90,7 +93,8 @@ func (d *decider) redirected(st *syntax.Stmt, cwd string) {
 // to copy into.
 func copiedTo(args []word) []word {
 	var operands []word
-	for i, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a.known && a.text == "--" {
 			operands = append(operands, args[i+1:]...)
 			break
@@ -99,8 +103,21 @@ func copiedTo(args []word) []word {
 			operands = append(operands, a)
 			continue
 		}
-		if strings.HasPrefix(a.text, "--t") || (a.text[1] != '-' && strings.Contains(a.text, "t")) {
+		if strings.HasPrefix(a.text, "--") {
+			if strings.HasPrefix(a.text, "--t") {
+				return nil
+			}
+			if slices.Contains([]string{"--suffix", "--sparse", "--no-preserve"}, a.text) {
+				i++ // its value
+			}
+			continue
+		}
+		letters, suffix, suffixed := strings.Cut(a.text, "S")
+		if strings.Contains(letters, "t") {
 			return nil
+		}
+		if suffixed && suffix == "" {
+			i++
 		}
 	}
 	if len(operands) < 2 {
@@ -146,26 +163,34 @@ func clearsTable(args []word) bool {
 	return clears
 }
 
-// writesTable reports that sfdisk, fdisk or gdisk was not told to only read. They take
-// what to write from standard input.
-func writesTable(args []word) bool {
-	for _, a := range args {
-		if !a.known || len(a.text) < 2 || a.text[0] != '-' {
-			continue
-		}
-		if name, _, _ := strings.Cut(a.text, "="); strings.HasPrefix(name, "--") {
-			if strings.HasPrefix(name, "--part-") || slices.Contains([]string{"--dump", "--json", "--list", "--list-details", "--list-free",
-				"--list-types", "--no-act", "--show-size", "--getsz", "--show-geometry", "--verify", "--version", "--help",
-				"--disk-id", "--activate"}, name) {
+// writesTable gives the check that sfdisk, fdisk or gdisk was not told to only read, from
+// its letters that only read and its letters that take a value. They take what to write
+// from standard input.
+func writesTable(reads, valued string) func(args []word) bool {
+	return func(args []word) bool {
+		for _, a := range args {
+			if !a.known || len(a.text) < 2 || a.text[0] != '-' {
+				continue
+			}
+			if name, _, _ := strings.Cut(a.text, "="); strings.HasPrefix(name, "--") {
+				if strings.HasPrefix(name, "--part-") || slices.Contains([]string{"--dump", "--json", "--list", "--list-details", "--list-free",
+					"--list-types", "--no-act", "--show-size", "--getsz", "--show-geometry", "--verify", "--version", "--help",
+					"--disk-id", "--activate"}, name) {
+					return false
+				}
+				continue
+			}
+			// The letters of a cluster end at the first one that takes a value.
+			letters := a.text
+			if k := strings.IndexAny(letters, valued); k >= 0 {
+				letters = letters[:k]
+			}
+			if strings.ContainsAny(letters, reads) {
 				return false
 			}
-			continue
 		}
-		if strings.ContainsAny(a.text, "dJlxFnsgVvhTA") {
-			return false
-		}
+		return true
 	}
-	return true
 }
 
 // wipes reports that wipefs is told to erase, and not only to say what it would erase.

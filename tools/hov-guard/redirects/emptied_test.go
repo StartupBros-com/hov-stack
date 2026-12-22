@@ -18,6 +18,11 @@ func TestDecideRsync(t *testing.T) {
 	if err := os.Symlink(l.home, l.root+"/way-home"); err != nil {
 		t.Fatal(err)
 	}
+	for name, patterns := range map[string]string{"/skip-git": "node_modules\n/.git/\n", "/skip-build": ".github\ndist\n"} {
+		if err := os.WriteFile(l.root+name, []byte(patterns), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	l.check(t, []decideCase{
 		{"into home", "", "rsync -a --delete {root}/empty/ ~/", keep.Home, "{home}", "fixed"},
 		{"into home, the short spelling", "", `rsync -a --del {root}/empty/ "$HOME"`, keep.Home, "{home}", "fixed"},
@@ -32,13 +37,20 @@ func TestDecideRsync(t *testing.T) {
 		{"into a folder of checkouts, on purpose", "", "HOV_GUARD_REMOVE={home}/SITES rsync -a --delete {root}/empty/ ~/SITES/", "", "", ""},
 		{"over a checkout, its history with it", "", "rsync -a --delete {root}/empty/ {repo}/", keep.Checkout, "{repo}", "override"},
 		{"over a checkout, only its workflows left out", "", "rsync -a --delete --exclude .github {root}/empty/ {repo}/", keep.Checkout, "{repo}", "override"},
+		{"over a checkout, what is left out deleted too", "", "rsync -a --delete-excluded --exclude /.git {root}/empty/ {repo}/", keep.Checkout, "{repo}", "override"},
+		{"over a checkout, with a list that does not name its history", "", "rsync -a --delete --exclude-from={root}/skip-build {root}/empty/ {repo}/", keep.Checkout, "{repo}", "override"},
+		{"over a checkout, by its path from a mark on", "", "rsync -aR --delete {root}/copy/./repo-a {home}/SITES/", keep.Checkout, "{repo}", "override"},
+		{"the folder it runs in into home, by its whole path", "{root}/empty", "rsync -aR --delete ./ ~/", keep.Home, "{home}", "fixed"},
 		{"over the keys", "", "rsync -a --delete {root}/empty/ ~/.ssh/", keep.Account, "{home}/.ssh", "override"},
 
 		{"over a checkout, its history left out", "", "rsync -a --delete --exclude /.git {root}/empty/ {repo}/", "", "", ""},
 		{"over a checkout, its history left out in one word", "", "rsync -a --delete --exclude='.git*' {root}/empty/ {repo}/", "", "", ""},
 		{"over a checkout, its history left out by a rule", "", "rsync -a --delete -f '- .git/' {root}/empty/ {repo}/", "", "", ""},
 		{"over a checkout, as version control is left out", "", "rsync -a --delete --cvs-exclude {root}/empty/ {repo}/", "", "", ""},
-		{"over a checkout, with a list of what is left out", "", "rsync -a --delete --exclude-from=skip.txt {root}/empty/ {repo}/", "", "", ""},
+		{"over a checkout, with a list that names its history", "{root}", "rsync -a --delete --exclude-from skip-git empty/ {repo}/", "", "", ""},
+		{"one folder into home, by its whole path", "{root}", "rsync -aR --delete empty/ ~/", "", "", ""},
+		{"one folder into home, by its path from a mark on", "", "rsync -a --relative --delete {root}/./empty/ ~/", "", "", ""},
+		{"over a checkout, with a list that is not there", "", "rsync -a --delete --exclude-from=skip.txt {root}/empty/ {repo}/", "", "", ""},
 		{"a folder of checkouts from another one", "", "rsync -a --delete {home}/SITES/ {home}/SITES/", "", "", ""},
 		{"one folder into home", "", "rsync -a --delete {root}/empty ~/", "", "", ""},
 		{"one checkout into a folder of them", "", "rsync -a --delete {root}/copy/repo-a ~/SITES/", keep.Checkout, "{repo}", "override"},
@@ -85,6 +97,8 @@ func TestDecideFindThatRunsRm(t *testing.T) {
 		{"picked by name", "", `find ~ -name '*.tmp' -exec rm {} +`, "", "", ""},
 		{"picked by age", "", `find {repo} -type f -mtime +30 -exec rm {} +`, "", "", ""},
 		{"picked by a program first", "", `find {repo} -type f -exec grep -q x {} \; -exec rm {} \;`, "", "", ""},
+		{"one name in each folder", "", `find {repo} -type d -exec rm -f {}/.DS_Store \;`, "", "", ""},
+		{"what lies beside each file", "", `find {repo} -type f -exec rm -f {}.orig \;`, "", "", ""},
 		{"in scratch", "", `find {root}/tmp/job -type f -exec rm {} +`, "", "", ""},
 		{"in a folder nobody can read", "", `find "$DIR" -type f -exec rm {} +`, ruleUnchecked, "", ""},
 		{"with folders, which the stand-in checks", "", `find "$DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} +`, "", "", ""},
