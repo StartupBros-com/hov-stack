@@ -85,6 +85,7 @@ type decider struct {
 
 	away     bool               // the script runs on another machine: judge its paths as text
 	sent     []*syntax.Redirect // over ssh, the redirections ssh itself was given
+	typed    string             // the whole command, as the agent wrote it
 	purpose  []string           // HOV_GUARD_REMOVE values written in the command
 	homeless bool               // the script sets HOME itself, so ~ and $HOME are not known
 	cdpath   bool               // CDPATH is set, so a cd to a plain name may go somewhere else
@@ -162,6 +163,7 @@ func (d *decider) decide(req request) answer {
 	// The shell that runs the command is started from the same environment as this
 	// check, so a CDPATH set here is set there.
 	d.cdpath = d.cdpath || os.Getenv("CDPATH") != ""
+	d.typed = req.Command
 	d.open.Store(true)
 	done := make(chan struct{})
 	var fault atomic.Bool
@@ -1081,17 +1083,7 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	case shells[run.name]:
 		d.nested(st, run, sh, run.piped)
 	case run.name == "su":
-		// It hands the text after -c to a shell. Without one the shell reads its own input.
-		if i := slices.IndexFunc(run.args, func(a word) bool { return a.known && (a.text == "-c" || a.text == "--command") }); i >= 0 {
-			run.args, run.raw = append([]word{{text: "-c", known: true}}, run.args[i+1:]...), run.raw[i:]
-			run.cwd, run.other = "", true
-			d.nested(st, run, sh, false)
-		} else if !slices.ContainsFunc(run.args, func(a word) bool {
-			return !a.known || strings.HasPrefix(a.text, "--c") || (strings.HasPrefix(a.text, "-") && !strings.HasPrefix(a.text, "--") && strings.Contains(a.text, "c"))
-		}) {
-			run.args, run.raw, run.cwd, run.other = nil, nil, "", true
-			d.nested(st, run, sh, false)
-		}
+		d.su(st, run, sh)
 	case isSQLClient(run.name) || run.name == "docker" || run.name == "docker-compose":
 		input := shellInputData{redirs: d.redirs(st, sh)}
 		if sh.pipe != nil && sh.pipe.Op == syntax.Pipe && sh.pipe.Y == st {
@@ -1119,10 +1111,10 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	case run.name == "lvm":
 		if len(run.args) > 0 && run.args[0].known && hasStorage(run.args[0].text) {
 			run.name, run.args, run.raw = run.args[0].text, run.args[1:], run.raw[1:]
-			d.storage(run, sh)
+			d.storage(run)
 		}
 	case hasStorage(run.name):
-		d.storage(run, sh)
+		d.storage(run)
 	case interpreter.MatchString(run.name):
 		d.inline(st, run, sh)
 	case run.name == "uv":
@@ -1158,6 +1150,35 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	case run.name == "dropdb":
 		d.dropdb(run)
 	}
+}
+
+// su hands the text after -c to a shell of the other user. Without one, that shell reads
+// its own input.
+func (d *decider) su(st *syntax.Stmt, run running, sh *shell) {
+	run.cwd, run.other = "", true
+	for i, a := range run.args {
+		if !a.known {
+			return
+		}
+		name, text, attached := strings.Cut(a.text, "=")
+		if long := name == "--command" || name == "--session-command"; !long {
+			k := strings.IndexByte(a.text, 'c')
+			if k < 0 || a.text[0] != '-' || a.text[1] == '-' {
+				continue
+			}
+			text, attached = a.text[k+1:], k+1 < len(a.text)
+		}
+		args, raw := run.args[i+1:], run.raw[i+1:]
+		if attached {
+			args, raw = []word{{text: text, known: true}}, run.raw[i:i+1]
+		}
+		run.args = append([]word{{text: "-c", known: true}}, args...)
+		run.raw = append([]*syntax.Word{run.raw[i]}, raw...)
+		d.nested(st, run, sh, false)
+		return
+	}
+	run.args, run.raw = nil, nil
+	d.nested(st, run, sh, false)
 }
 
 func hasWord(args []word, texts ...string) bool {

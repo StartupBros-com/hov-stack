@@ -14,13 +14,13 @@ var interpreter = regexp.MustCompile(`^(?:python[\d.]*|node|nodejs|bun)$`)
 
 var (
 	treeDelete = regexp.MustCompile(`\b(?:rmtree|rm(?:dir)?(?:Sync)?)\(`)
-	recursive  = regexp.MustCompile(`\brecursive\s*:\s*true\b`)
+	recursive  = regexp.MustCompile(`\brecursive["']?\s*:\s*true\b`)
 
 	// The first argument of such a call, whole: the home folder by name, a path in
 	// quotes, or either of them handed through Path, str or expanduser.
 	homeByName = regexp.MustCompile(`^(?:(?:pathlib\.)?Path\.home\(\)|os\.(?:environ\[["']HOME["']\]|environ\.get\(["']HOME["']\)|getenv\(["']HOME["']\))|` +
 		`(?:(?:os|require\(["'](?:node:)?os["']\))\.)?homedir\(\)|process\.env\.HOME)$`)
-	quotedPath = regexp.MustCompile("^r?[\"'`]([^\"'`\\n]+)[\"'`]$")
+	quotedPath = regexp.MustCompile("^[rRfFbBuU]{0,2}[\"'`]([^\"'`\\n]+)[\"'`]$")
 	handedPath = regexp.MustCompile(`^(?:(.+)\.expanduser\(\)|(?:os\.path\.)?expanduser\((.+)\)|(?:pathlib\.Path|Path|str)\((.+)\))$`)
 	pathNamed  = regexp.MustCompile(`^\s*path\s*=\s*`)
 )
@@ -147,8 +147,8 @@ func deletes(code string, python bool) (calls [][]string) {
 	return calls
 }
 
-// skipped gives the end of the comment or the quoted text that starts at i, or i when
-// neither does.
+// skipped gives the end of the comment, the quoted text or the JavaScript pattern that
+// starts at i, or i when none does.
 func skipped(code string, i int, python bool) int {
 	until := func(from int, mark string) int {
 		if k := strings.Index(code[min(from, len(code)):], mark); k >= 0 {
@@ -162,6 +162,25 @@ func skipped(code string, i int, python bool) int {
 		return until(i, "\n")
 	case !python && strings.HasPrefix(rest, "/*"):
 		return until(i+2, "*/")
+	case !python && q == '/':
+		// After a value it divides. Anywhere else it starts a pattern, which can hold
+		// what looks like a comment or a quote.
+		before := strings.TrimRight(code[max(0, i-64):i], " \t\n")
+		if before != "" && !strings.ContainsRune("(,=:[!&|?{};>+", rune(before[len(before)-1])) && !strings.HasSuffix(before, "return") {
+			return i
+		}
+		for j, class := i+1, false; j < len(code) && code[j] != '\n'; j++ {
+			switch {
+			case code[j] == '\\':
+				j++
+			case code[j] == '[':
+				class = true
+			case code[j] == ']':
+				class = false
+			case code[j] == '/' && !class:
+				return j + 1
+			}
+		}
 	case python && (strings.HasPrefix(rest, `"""`) || strings.HasPrefix(rest, "'''")):
 		return until(i+3, rest[:3])
 	case q == '"' || q == '\'' || (q == '`' && !python):

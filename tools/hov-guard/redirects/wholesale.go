@@ -80,7 +80,7 @@ func (d *decider) ssh(st *syntax.Stmt, run running, sh *shell) {
 	if strings.TrimSpace(script) == "" {
 		script = "sh" // the login shell, which reads what ssh is handed
 	}
-	far := &decider{away: true, homeVar: farHome, device: farDevice, removal: farRemoval, purpose: d.purpose, sent: d.redirs(st, sh)}
+	far := &decider{away: true, homeVar: farHome, device: farDevice, removal: farRemoval, purpose: d.purpose, sent: d.redirs(st, sh), typed: d.typed}
 	far.script(script, &shell{cwd: farHome, depth: sh.depth + 1})
 	for _, j := range far.jobs {
 		j.run()
@@ -192,8 +192,8 @@ func hasStorage(name string) bool {
 // storage refuses deleting a volume, a pool or a virtual machine that the command does
 // not also name in HOV_GUARD_REMOVE. A ZFS snapshot is left alone: pruning those is
 // routine, and what they were taken of stays. So is a name that is not written out in a
-// script that speaks of snapshots.
-func (d *decider) storage(run running, sh *shell) {
+// command that speaks of snapshots.
+func (d *decider) storage(run running) {
 	args := d.spelled(run)
 	verb := storageTools[run.name]
 	if verb != "" {
@@ -228,7 +228,7 @@ func (d *decider) storage(run running, sh *shell) {
 	if len(names) == 0 && !run.piped || d.onlyAsked(run, names) {
 		return
 	}
-	if run.name == "zfs" && strings.Contains(strings.ToLower(sh.src), "snap") &&
+	if run.name == "zfs" && strings.Contains(strings.ToLower(d.typed), "snap") &&
 		!slices.ContainsFunc(names, func(name string) bool { return !strings.ContainsRune(name, elsewhere) }) {
 		return
 	}
