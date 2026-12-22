@@ -5,10 +5,10 @@
  * Refuses a command that would destroy work nobody can get back, before it runs:
  * a recursive removal of a kept folder that is written out in the command, a removal
  * spelled so that hov-guard's `rm` stand-in will not see it run (sudo, a full path
- * to rm, find's own delete), writing over a disk, and the calls that delete a
- * server, a hosted or served database, a container volume, a repository or a WSL
- * distribution. It also checks specific truncating redirects and literal SQL passed to
- * a database client.
+ * to rm, find's own delete, rimraf, an rsync that deletes), writing over a disk, and
+ * the calls that delete a server, a hosted or served database, a container volume, a
+ * repository or a WSL distribution. It also checks specific truncating redirects and
+ * literal SQL passed to a database client.
  *
  * The judgment is not made here. This file decides whether the command could be one
  * of those from its text, and only then asks the `decide` program that
@@ -36,7 +36,7 @@ const DECIDE_TIMEOUT_MS = 5000;
 
 // Spellings only this layer covers: the stand-in never sees what they remove. Kept in
 // step with `uncovered` in tools/hov-guard/redirects/decide.go.
-const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
+const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
 
 /**
  * Each line is a necessary condition for one family of refusals: a command that
@@ -53,9 +53,12 @@ function shapes(command, cwd) {
       && command.replace(/>(?:&[012]|[ \t]*\/dev\/null)(?:$|[ \t\n;|&])/g, '').includes('>'))
     || /\b(psql|mysql|mariadb|sqlite3)\b/.test(command)
     || (/\brm\b/.test(command) && /-[a-zA-Z]*[rR]/.test(command))
-    || (/\bfind\b/.test(command) && /-delete\b/.test(command))
+    || (/\bfind\b/.test(command) && (/-delete\b/.test(command) || (/-(exec|ok)/.test(command) && /\brm\b/.test(command))))
+    || (/\brsync\b/.test(command) && command.includes('--del'))
+    || /\brimraf\b/.test(command)
     || (/\bdd\b/.test(command) && /\bof=/.test(command))
-    || /\b(mkfs|mke2fs|mkswap|wipefs|blkdiscard)\b/.test(command)
+    || /\b(mkfs|mke2fs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup)\b/.test(command)
+    || (/\b(tee|cp)\b|>/.test(command) && nearDevice(command, cwd))
     || (/\bwsl(\.exe)?\b/.test(command) && /--unregister\b/.test(command))
     || (/\b(terraform|tofu)\b/.test(command) && /destroy/.test(command))
     || (/\bhcloud\b/.test(command) && /\b(delete|rebuild|disable-protection)\b/.test(command))
@@ -64,6 +67,14 @@ function shapes(command, cwd) {
     || (/\bdocker\b/.test(command) && volumesToo(command))
     || (/\bsupabase\b/.test(command) && /\b(reset|delete)\b/.test(command))
     || /\bdropdb\b/.test(command);
+}
+
+// Whether a write may land in /dev on something other than the names every script
+// uses there.
+function nearDevice(command, cwd) {
+  return (typeof cwd === 'string' && /^\/dev(?:\/|$)/.test(cwd))
+    || /(?:^|[^\w.~-])\/dev(?:\/|[\s;&|)]|$)/.test(
+      command.replace(/\/dev\/(?:null|zero|full|u?random|tty|std(?:in|out|err)|fd|shm|pts|ptmx|tcp|udp)\b/g, ''));
 }
 
 function volumesToo(command) {
