@@ -1,6 +1,18 @@
 {
   "enabled": true,
   "model": "sonnet",
+  "cooldown_seconds": 600,
+  "rung_timeout_ms": 75000,
+  "chains": {
+    "claude": [
+      { "model": "opus", "effort": "xhigh", "timeout_ms": 90000 },
+      { "model": "sonnet", "effort": "high", "timeout_ms": 90000 }
+    ],
+    "default": [
+      { "model": "opus", "effort": "xhigh", "timeout_ms": 90000 },
+      { "model": "sonnet", "effort": "high", "timeout_ms": 90000 }
+    ]
+  },
   "skip_path_contains": ["client-work", "/projects/-home-me-scratch/"],
   "drop_agent_lines_matching": ["\\bcodename\\b"],
   "drop_operator_messages_matching": ["password", "passphrase"]

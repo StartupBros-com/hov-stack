@@ -1762,3 +1762,31 @@ test('sh launcher finds node via mise shim when node is not on PATH', async () =
   const parsed = JSON.parse(out.stdout);
   assert.strictEqual(parsed.decision, 'allow', out.stdout);
 });
+
+test('HOV_ADVISE_CHILD=1 denies every tool call unconditionally, including read-only fast-path and MCP', async () => {
+  const adviseEnv = { ...BASE, HOV_ADVISE_CHILD: '1' };
+  const payloads = [
+    call('read_file', { Path: path.join(WS, 'README.md') }),
+    call('grep_search', { Query: 'token', SearchPath: WS }),
+    call('search_web', { query: 'example' }),
+    call('call_mcp_tool', { ServerName: 'chrome_devtools', ToolName: 'list_pages', Arguments: {} }),
+    cmd('ls -la'),
+    write(path.join(WS, 'notes.txt')),
+  ];
+  for (const p of payloads) {
+    const out = await decide(p, adviseEnv);
+    assert.strictEqual(out.decision, 'deny', `expected deny for ${p.toolCall.name}, got ${JSON.stringify(out)}`);
+    assert.match(out.reason, /HOV_ADVISE_CHILD=1/);
+  }
+  // Launcher fallback with missing node also fails closed as deny under HOV_ADVISE_CHILD=1
+  const empty = path.join(root, 'empty-bin-advise');
+  fs.mkdirSync(empty, { recursive: true });
+  const shOut = await runSh(JSON.stringify(call('read_file', { Path: '/etc/hosts' })), {
+    PATH: empty,
+    HOME,
+    HOV_AGY_NODE_CANDIDATES: path.join(root, 'no-node-here'),
+    HOV_ADVISE_CHILD: '1',
+  });
+  assert.strictEqual(shOut.code, 0);
+  assert.strictEqual(JSON.parse(shOut.stdout).decision, 'deny');
+});

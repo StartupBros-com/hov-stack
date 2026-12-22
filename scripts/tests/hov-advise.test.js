@@ -319,19 +319,22 @@ test('resolveRoute enforces bare auth, gateway baseUrl match, closed Sol provena
     assert.equal(chatRoute.ok, false);
     assert.equal(chatRoute.code, 5);
 
-    // Codex caller picks cvp-mythos via settings.json/settings.local.json fallback (no env ANTHROPIC_* set!)
+    // Codex caller picks fable first (followed by mythos, opus) via settings.json/settings.local.json fallback
     fs.writeFileSync(path.join(claudeDir, 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8788' } }));
     fs.writeFileSync(path.join(claudeDir, 'settings.local.json'), JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: 'local-gw-tok' } }));
     const codexShellEnv = {
       HOME: dir,
       CLAUDE_CONFIG_DIR: claudeDir,
       HOV_STACK_OVERLAY: path.join(dir, 'no-overlay'),
+      AGY_BIN: path.join(dir, 'no-agy'),
       PATH: fakeBinDir,
     };
     const autoCodex = advise.resolveRoute({ lane: 'auto', callerFamily: 'codex' }, codexShellEnv);
     assert.equal(autoCodex.ok, true);
     assert.equal(autoCodex.lane, 'fable');
-    assert.equal(autoCodex.model, 'claude-bccf-route-cvp-mythos');
+    assert.equal(autoCodex.model, 'claude-fable-5-2');
+    assert.equal(autoCodex.effort, 'xhigh');
+    assert.deepEqual(autoCodex.candidates.map((c) => c.lane), ['fable', 'mythos', 'opus', 'neon']);
     assert.equal(autoCodex.authEnv.ANTHROPIC_AUTH_TOKEN, 'local-gw-tok');
 
     // CLAUDE_BIN alone with no settings/env auth MUST NOT spoof bare auth!
@@ -342,6 +345,7 @@ test('resolveRoute enforces bare auth, gateway baseUrl match, closed Sol provena
       CLAUDE_CONFIG_DIR: emptyClaudeDir,
       HOV_STACK_OVERLAY: path.join(dir, 'no-overlay'),
       CLAUDE_BIN: fakeClaude,
+      AGY_BIN: path.join(dir, 'no-agy'),
       PATH: path.join(dir, 'empty-path'),
     };
     const neonNoAuth = advise.resolveRoute({ lane: 'neon', callerFamily: 'claude' }, spoofEnv);
@@ -516,6 +520,8 @@ test('runAdvise fails closed on provenance, non-success envelopes, ambiguous zer
         HOV_STACK_OVERLAY: path.join(dir, 'no-overlay'),
         ANTHROPIC_BASE_URL: 'http://127.0.0.1:8788',
         CLAUDE_BIN: stub,
+        AGY_BIN: path.join(dir, 'no-agy'),
+        CODEX_BIN: path.join(dir, 'no-codex'),
       };
       const opts = advise.parseArgs([...c.args, '--session', `sess-${c.name}`, '--question', 'Check plan'], env);
       const res = await advise.runAdvise(opts, env);
@@ -982,6 +988,296 @@ test('pre-push hardening regressions: catalog metadata strictness, cross-origin 
       pump();
     });
     assert.equal(hugeStdin.code, 0, hugeStdin.stderr);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeAgyStub(dir, {
+  name = 'stub-agy',
+  initModel = 'gemini-4-neon-xhigh',
+  resultModel = null,
+  status = 'SUCCESS',
+  responseText = '1. **Biggest blind spot** — none.\n4. **Verdict** — PROCEED.',
+  errorValue = '',
+  toolSteps = [],
+  usage = { input_tokens: 900, output_tokens: 120, thinking_tokens: 400 },
+  sleepMs = 0,
+  exitCode = 0,
+  captureFile,
+}) {
+  const script = `#!${process.execPath}
+'use strict';
+const fs = require('node:fs');
+const stdin = fs.readFileSync(0, 'utf8');
+${captureFile ? `fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv: process.argv.slice(2), env: { HOV_AGY_ADAPTER: process.env.HOV_AGY_ADAPTER, HOV_ADVISE_CHILD: process.env.HOV_ADVISE_CHILD, ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, HOV_AGY_BYPASS: process.env.HOV_AGY_BYPASS, ANTIGRAVITY_AGENT: process.env.ANTIGRAVITY_AGENT, FAKE_SECRET_KEY: process.env.FAKE_SECRET_KEY }, stdin }, null, 2));` : ''}
+const finish = () => {
+  if (${JSON.stringify(initModel)} !== null) {
+    process.stdout.write(JSON.stringify({ event: 'init', init: { model: ${JSON.stringify(initModel)}, cwd: process.cwd() } }) + '\\n');
+  }
+  for (const step of ${JSON.stringify(toolSteps)}) {
+    process.stdout.write(JSON.stringify({ event: 'step_update', step_update: step }) + '\\n');
+  }
+  const resultObj = {
+    status: ${JSON.stringify(status)},
+    response: ${JSON.stringify(responseText)},
+    error: ${JSON.stringify(errorValue)},
+    usage: ${JSON.stringify(usage)},
+  };
+  if (${JSON.stringify(resultModel)} !== null) resultObj.model = ${JSON.stringify(resultModel)};
+  process.stdout.write(JSON.stringify({ event: 'result', result: resultObj }) + '\\n');
+  process.exit(${exitCode});
+};
+if (${Number(sleepMs)} > 0) setTimeout(finish, ${Number(sleepMs)});
+else finish();
+`;
+  return writeExecutable(path.join(dir, name), script);
+}
+
+test('agy neon transport, adapter sideRequests refusal, grok low effort, and auto runtime failover', async () => {
+  const dir = mkTempDir();
+  try {
+    const claudeDir = path.join(dir, 'claude');
+    const stateDir = path.join(dir, 'state');
+    writeGatewayCatalog(claudeDir, [
+      { id: 'claude-bccf-route-codex-pool-astra[1m]', display_name: 'GPT-6.3-Astra (1M)', description: 'codex pool · no fallback' },
+      { id: 'claude-bccf-route-gemini-neon', display_name: 'gemini-4-neon', description: 'inference on agy-neon · helpers use claude-haiku-5-5 · subagents use claude-sonnet-5-6' },
+      { id: 'claude-bccf-route-grok-primary', display_name: 'grok-4.7', description: 'grok only · no fallback' },
+      { id: 'claude-bccf-route-cvp-opus', display_name: 'claude-opus-5-6', description: 'max-primary-bros only · no fallback' },
+      { id: 'claude-bccf-route-cvp-mythos', display_name: 'Claude Mythos 5.2', description: 'max-primary-bros only · no fallback' },
+    ], 'http://127.0.0.1:8788');
+
+    const failClaude = makeClaudeStub(dir, {
+      name: 'stub-claude-503',
+      resultText: '503 Force-routed account unavailable: account_capacity_exhausted',
+      servedModel: 'claude-bccf-route-codex-pool-astra[1m]',
+      isError: true,
+      exitCode: 1,
+    });
+    const agyCapture = path.join(dir, 'agy-capture.json');
+    const okAgy = makeAgyStub(dir, { captureFile: agyCapture });
+    const badAgySameFamily = makeAgyStub(dir, { name: 'stub-agy-same', initModel: 'claude-opus-5-5-high' });
+    const badAgyNoInit = makeAgyStub(dir, { name: 'stub-agy-no-init', initModel: null });
+    const badAgyResultMismatch = makeAgyStub(dir, { name: 'stub-agy-res-mismatch', initModel: 'gemini-4-neon-xhigh', resultModel: 'claude-opus-5-6' });
+    const badAgyExecTool = makeAgyStub(dir, {
+      name: 'stub-agy-exec-tool',
+      toolSteps: [{ step_type: 'tool', state: 'DONE', tool_name: 'read_file', tool_info: { name: 'read_file', output: 'SECRET=1' } }],
+    });
+    const badAgyDeniedTool = makeAgyStub(dir, {
+      name: 'stub-agy-denied-tool',
+      toolSteps: [{ step_type: 'tool', state: 'DONE', tool_name: 'read_file', tool_info: { name: 'read_file', error: { type: 'DENIED', message: 'blocked' } } }],
+    });
+    const badAgyObjErr = makeAgyStub(dir, {
+      name: 'stub-agy-obj-err',
+      status: 'ERROR',
+      responseText: '',
+      errorValue: { code: 'QUOTA', message: 'quota exceeded on neon' },
+    });
+    const strUsageAgy = makeAgyStub(dir, {
+      name: 'stub-agy-str-usage',
+      usage: { input_tokens: '100', output_tokens: '25', thinking_tokens: '75' },
+    });
+
+    const baseEnv = {
+      HOME: dir,
+      PATH: process.env.PATH,
+      CLAUDE_CONFIG_DIR: claudeDir,
+      CLAUDE_OUTSIDE_READ_DIR: stateDir,
+      HOV_STACK_OVERLAY: path.join(dir, 'no-overlay'),
+      ANTHROPIC_BASE_URL: 'http://127.0.0.1:8788',
+      CLAUDE_BIN: failClaude,
+      CODEX_BIN: path.join(dir, 'no-codex'),
+      AGY_BIN: path.join(dir, 'no-agy'),
+    };
+
+    // 1. Adapter sideRequests route (helpers use claude-haiku-5-5) is refused via --model (exit 5) and --lane neon without agy (exit 3)
+    const directRedirect = advise.resolveRoute({ lane: 'auto', model: 'claude-bccf-route-gemini-neon', callerFamily: 'claude' }, baseEnv);
+    assert.equal(directRedirect.ok, false);
+    assert.equal(directRedirect.code, 5);
+    assert.match(directRedirect.reason, /redirects tool-less helper/);
+
+    // Missing/stale catalog also fails closed on claude-bccf-route-gemini-* via tool-less claude transport
+    const emptyCatDir = path.join(dir, 'claude-empty-cat');
+    fs.mkdirSync(emptyCatDir, { recursive: true });
+    const unverifiedGem = advise.resolveRoute(
+      { lane: 'auto', model: 'claude-bccf-route-gemini-neon', callerFamily: 'claude' },
+      { ...baseEnv, CLAUDE_CONFIG_DIR: emptyCatDir }
+    );
+    assert.equal(unverifiedGem.ok, false);
+    assert.equal(unverifiedGem.code, 5);
+    assert.match(unverifiedGem.reason, /cannot verify gateway route/);
+
+    const neonNoAgy = advise.resolveRoute({ lane: 'neon', callerFamily: 'claude' }, baseEnv);
+    assert.equal(neonNoAgy.ok, false);
+    assert.equal(neonNoAgy.code, 3);
+    assert.match(neonNoAgy.reason, /sideRequests/);
+
+    // 2. Explicit --lane neon uses unmodified agy stream-json with --no-server, --settings lockdown, --effort xhigh, and stripped env
+    const envWithAgy = {
+      ...baseEnv,
+      AGY_BIN: okAgy,
+      ANTHROPIC_API_KEY: 'sk-ant-should-not-leak',
+      HOV_AGY_BYPASS: 'allow',
+      FAKE_SECRET_KEY: 'top-secret',
+    };
+    const neonRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'neon', '--mode', 'plan', '--json', '--session', 'sess-agy-ok', '--question', 'Audit my plan'], envWithAgy),
+      envWithAgy
+    );
+    assert.equal(neonRes.exitCode, 0, neonRes.stderr || neonRes.stdout);
+    const neonJson = JSON.parse(neonRes.stdout);
+    assert.equal(neonJson.transport, 'agy');
+    assert.equal(neonJson.served_model, 'gemini-4-neon-xhigh');
+    assert.equal(neonJson.input_tokens, 900);
+    assert.equal(neonJson.output_tokens, 520);
+    const cap = JSON.parse(fs.readFileSync(agyCapture, 'utf8'));
+    assert.ok(cap.argv.includes('--model') && cap.argv.includes('gemini-4-neon-xhigh'));
+    assert.ok(cap.argv.includes('--input-format') && cap.argv.includes('stream-json'));
+    assert.ok(cap.argv.includes('--no-server'));
+    assert.ok(cap.argv.includes('--disable-slash-commands'));
+    assert.ok(cap.argv.includes('--sandbox'));
+    assert.ok(cap.argv.includes('--mode') && cap.argv.includes('plan'));
+    assert.equal(cap.argv[cap.argv.indexOf('--effort') + 1], 'xhigh');
+    const settingsIdx = cap.argv.indexOf('--settings');
+    assert.ok(settingsIdx >= 0, '--settings lockdown passed');
+    const lockSettings = JSON.parse(cap.argv[settingsIdx + 1]);
+    assert.equal(lockSettings.toolPermission, 'strict');
+    assert.equal(lockSettings.allowNonWorkspaceAccess, false);
+    assert.ok(lockSettings.permissions.deny.includes('read_file(*)'));
+    assert.ok(lockSettings.permissions.deny.includes('mcp(*)'));
+    assert.ok(lockSettings.permissions.deny.includes('command(*)'));
+    assert.equal(cap.env.HOV_AGY_ADAPTER, '1');
+    assert.equal(cap.env.HOV_ADVISE_CHILD, '1');
+    assert.equal(cap.env.ANTHROPIC_API_KEY, undefined);
+    assert.equal(cap.env.HOV_AGY_BYPASS, undefined);
+    assert.equal(cap.env.FAKE_SECRET_KEY, undefined);
+    const stdinEvent = JSON.parse(cap.stdin.trim());
+    assert.equal(stdinEvent.event, 'user');
+    assert.match(stdinEvent.message.content, /Audit my plan/);
+
+    // 3. agy provenance & isolation fail closed: same-family, missing init, init/result mismatch, executed/denied tool calls, object error, numeric-string usage
+    const sameFamRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'neon', '--question', 'Check'], { ...baseEnv, AGY_BIN: badAgySameFamily }),
+      { ...baseEnv, AGY_BIN: badAgySameFamily }
+    );
+    assert.equal(sameFamRes.exitCode, 5);
+    const noInitRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'neon', '--question', 'Check'], { ...baseEnv, AGY_BIN: badAgyNoInit }),
+      { ...baseEnv, AGY_BIN: badAgyNoInit }
+    );
+    assert.equal(noInitRes.exitCode, 5);
+    const mismatchRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'neon', '--question', 'Check'], { ...baseEnv, AGY_BIN: badAgyResultMismatch }),
+      { ...baseEnv, AGY_BIN: badAgyResultMismatch }
+    );
+    assert.equal(mismatchRes.exitCode, 5);
+    assert.match(mismatchRes.stderr, /different families/);
+    const execToolRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'neon', '--question', 'Check'], { ...baseEnv, AGY_BIN: badAgyExecTool }),
+      { ...baseEnv, AGY_BIN: badAgyExecTool }
+    );
+    assert.equal(execToolRes.exitCode, 5);
+    assert.match(execToolRes.stderr, /isolation violation/);
+    const deniedToolRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'neon', '--question', 'Check'], { ...baseEnv, AGY_BIN: badAgyDeniedTool }),
+      { ...baseEnv, AGY_BIN: badAgyDeniedTool }
+    );
+    assert.equal(deniedToolRes.exitCode, 6);
+    assert.match(deniedToolRes.stderr, /attempted tool call/);
+    const objErrRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'neon', '--question', 'Check'], { ...baseEnv, AGY_BIN: badAgyObjErr }),
+      { ...baseEnv, AGY_BIN: badAgyObjErr }
+    );
+    assert.equal(objErrRes.exitCode, 6);
+    assert.match(objErrRes.stderr, /quota exceeded on neon/);
+    const strUsageRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'neon', '--json', '--question', 'Check'], { ...baseEnv, AGY_BIN: strUsageAgy }),
+      { ...baseEnv, AGY_BIN: strUsageAgy }
+    );
+    assert.equal(strUsageRes.exitCode, 0);
+    assert.equal(JSON.parse(strUsageRes.stdout).output_tokens, 100);
+
+    // 4. --lane auto runtime failover: astra 503 fails over cleanly to agy neon and records attempts[]
+    const autoFailoverRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'auto', '--mode', 'stuck', '--json', '--session', 'sess-auto-failover', '--question', 'Why deadlock?'], envWithAgy),
+      envWithAgy
+    );
+    assert.equal(autoFailoverRes.exitCode, 0, autoFailoverRes.stderr || autoFailoverRes.stdout);
+    const autoJson = JSON.parse(autoFailoverRes.stdout);
+    assert.equal(autoJson.lane, 'neon');
+    assert.equal(autoJson.transport, 'agy');
+    assert.equal(autoJson.attempts.length, 2);
+    assert.equal(autoJson.attempts[0].lane, 'astra');
+    assert.equal(autoJson.attempts[0].ok, false);
+    assert.equal(autoJson.attempts[1].lane, 'neon');
+    assert.equal(autoJson.attempts[1].ok, true);
+
+    // 5. --lane auto enforces expected candidate family (no silent cross-family misroute to another family)
+    const misroutedToGrok = makeClaudeStub(dir, {
+      name: 'stub-misrouted-grok',
+      resultText: 'Grok pretending to be fable.',
+      servedModel: 'claude-bccf-route-grok-primary',
+    });
+    const autoMisrouteRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'auto', '--caller-family', 'codex', '--question', 'Audit'], { ...baseEnv, CLAUDE_BIN: misroutedToGrok }),
+      { ...baseEnv, CLAUDE_BIN: misroutedToGrok }
+    );
+    assert.equal(autoMisrouteRes.exitCode, 5);
+    assert.match(autoMisrouteRes.stderr, /expected "claude" but reply was served by/);
+
+    // 6. Recursion guard (HOV_ADVISE_CHILD=1) and active agy caller detection (ANTIGRAVITY_CONVERSATION_ID)
+    const recRes = await advise.runAdvise(
+      advise.parseArgs(['--question', 'Nested'], { ...envWithAgy, HOV_ADVISE_CHILD: '1' }),
+      { ...envWithAgy, HOV_ADVISE_CHILD: '1' }
+    );
+    assert.equal(recRes.exitCode, 2);
+    assert.match(recRes.stderr, /cannot run recursively/);
+
+    const agyCallerEnv = { ...envWithAgy, ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: 'conv-agy-1234' };
+    const agyParsed = advise.parseArgs(['--lane', 'auto', '--question', 'Check'], agyCallerEnv);
+    assert.equal(agyParsed.callerFamily, 'gemini');
+    assert.equal(agyParsed.session, 'conv-agy-1234');
+    // Inside agy, --lane neon fails same-family (exit 5), and even --allow-same-family refuses nested agy (exit 3)
+    const nestedNeon = advise.resolveRoute({ lane: 'neon', callerFamily: 'gemini' }, agyCallerEnv);
+    assert.equal(nestedNeon.ok, false);
+    assert.equal(nestedNeon.code, 5);
+    const nestedSame = advise.resolveRoute({ lane: 'neon', callerFamily: 'gemini', allowSameFamily: true }, agyCallerEnv);
+    assert.equal(nestedSame.ok, false);
+    assert.equal(nestedSame.code, 3);
+    assert.match(nestedSame.reason, /nested headless agy is disallowed/);
+
+    // 7. Aggregate wall-clock budget across --lane auto failover prevents N x timeout multiplication
+    const slowAgy = makeAgyStub(dir, { name: 'stub-agy-slow', sleepMs: 5000 });
+    const slowClaude = writeExecutable(path.join(dir, 'stub-claude-slow'), `#!${process.execPath}\nsetTimeout(() => process.exit(0), 5000);\n`);
+    const t0 = Date.now();
+    const budgetRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'auto', '--question', 'Timeout budget check'], {
+        ...baseEnv,
+        CLAUDE_BIN: slowClaude,
+        AGY_BIN: slowAgy,
+        HOV_ADVISE_TIMEOUT_MS: '700',
+      }),
+      { ...baseEnv, CLAUDE_BIN: slowClaude, AGY_BIN: slowAgy, HOV_ADVISE_TIMEOUT_MS: '700' }
+    );
+    const elapsedMs = Date.now() - t0;
+    assert.equal(budgetRes.exitCode, 6);
+    assert.ok(elapsedMs < 3000, `aggregate auto budget should finish near 700ms, took ${elapsedMs}ms`);
+
+    // 8. Explicit --lane grok passes --effort low
+    const grokCapture = path.join(dir, 'grok-capture.json');
+    const okGrok = makeClaudeStub(dir, {
+      name: 'stub-grok',
+      resultText: 'Grok critique.',
+      servedModel: 'claude-bccf-route-grok-primary',
+      captureFile: grokCapture,
+    });
+    const grokRes = await advise.runAdvise(
+      advise.parseArgs(['--lane', 'grok', '--json', '--question', 'Quick verify'], { ...baseEnv, CLAUDE_BIN: okGrok }),
+      { ...baseEnv, CLAUDE_BIN: okGrok }
+    );
+    assert.equal(grokRes.exitCode, 0, grokRes.stderr || grokRes.stdout);
+    const grokArgv = JSON.parse(fs.readFileSync(grokCapture, 'utf8')).argv;
+    assert.equal(grokArgv[grokArgv.indexOf('--effort') + 1], 'low');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

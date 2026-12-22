@@ -1084,3 +1084,293 @@ test('buildAnchorsSection: preserves exact-fit lines, keeps newest recent_checks
     rmTmp(tmp);
   }
 });
+
+test('caller-aware chains: detects caller family, passes per-rung --effort, fails over with cooldown, and skips global cooldown on safeguard refusals', async () => {
+  const tmp = mkTmp();
+  try {
+    // 1. classifyFamily and loadConfig / selectChain parsing
+    assert.strictEqual(outsideRead.classifyFamily('claude-opus-5-6'), 'claude');
+    assert.strictEqual(outsideRead.classifyFamily('claude-bccf-route-codex-pool-astra[1m]'), 'codex');
+    assert.strictEqual(outsideRead.classifyFamily('claude-bccf-route-gemini-neon'), 'gemini');
+    assert.strictEqual(outsideRead.classifyFamily('claude-bccf-route-grok-primary'), 'grok');
+    assert.strictEqual(outsideRead.classifyFamily('claude-bccf-route-ai-gateway-chat[1m]'), 'unknown');
+
+    // Dynamic stub claude that behaves per requested --model and logs all calls
+    const callLog = path.join(tmp, 'calls.jsonl');
+    const dynBin = path.join(tmp, 'dyn-claude');
+    fs.writeFileSync(dynBin, `#!${process.execPath}
+'use strict';
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const mIdx = args.indexOf('--model');
+const eIdx = args.indexOf('--effort');
+const model = mIdx >= 0 ? args[mIdx + 1] : null;
+const effort = eIdx >= 0 ? args[eIdx + 1] : null;
+fs.appendFileSync(${JSON.stringify(callLog)}, JSON.stringify({ model, effort }) + '\\n');
+const mode = process.env.STUB_MODE || 'fail-first';
+if (mode === 'fail-first' && model === 'claude-bccf-route-codex-pool-astra[1m]') {
+  process.stderr.write('503 account_capacity_exhausted');
+  process.exit(1);
+}
+if (mode === 'safeguard-first' && model === 'claude-bccf-route-cvp-opus') {
+  process.stdout.write(JSON.stringify({
+    type: 'result',
+    is_error: true,
+    result: "API Error: claude-opus-5-6's safeguards flagged this message (https://www.anthropic.com/legal/aup).",
+    usage: { input_tokens: 100, output_tokens: 0 },
+    modelUsage: { [model]: { inputTokens: 100, outputTokens: 0 } },
+  }));
+  process.exit(0);
+}
+if (mode === 'all-fail') {
+  process.stderr.write('503 pool down');
+  process.exit(1);
+}
+process.stdout.write(JSON.stringify({
+  type: 'result',
+  is_error: false,
+  result: 'I asked for clean failover.\\n\\nYou switched cleanly to ' + model + '.\\n\\non course\\nState: on course',
+  usage: { input_tokens: 500, output_tokens: 80 },
+  modelUsage: { [model || 'default']: { inputTokens: 500, outputTokens: 80 } },
+}));
+process.exit(0);
+`, { mode: 0o755 });
+
+    const chainConfig = {
+      enabled: true,
+      model: 'claude-bccf-route-codex-pool-astra[1m]',
+      cooldown_seconds: 600,
+      rung_timeout_ms: 15000,
+      chains: {
+        claude: [
+          { model: 'claude-bccf-route-codex-pool-astra[1m]', effort: 'xhigh', timeout_ms: 15000 },
+          { model: 'claude-fable-5-2', effort: 'high', timeout_ms: 15000 },
+          { model: 'claude-bccf-route-grok-primary', effort: 'low', timeout_ms: 15000 },
+        ],
+        codex: [
+          { model: 'claude-bccf-route-cvp-opus', effort: 'xhigh', timeout_ms: 15000 },
+          { model: 'claude-fable-5-2', effort: 'high', timeout_ms: 15000 },
+        ],
+      },
+    };
+    const baseEnv = { ...host(tmp, chainConfig), CLAUDE_BIN: dynBin };
+
+    // 2. Claude-caller transcript: rung 1 (astra) fails 503 -> fails over to rung 2 (fable --effort high), cools astra
+    const claudeTr = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Build the feature.'),
+      { type: 'assistant', timestamp: '2026-01-05T10:01:00.000Z', message: { role: 'assistant', model: 'claude-opus-5-6', content: [say('Working on it.')] } },
+      { type: 'assistant', timestamp: '2026-01-05T10:02:00.000Z', message: { role: 'assistant', model: '<synthetic>', content: [say('Noise.')] } },
+    ], '11111111-1111-2222-3333-444444444444.jsonl');
+
+    const env1 = { ...baseEnv, STUB_MODE: 'fail-first' };
+    const plan1 = outsideRead.plan(payload(claudeTr, { cwd: tmp, session_id: '11111111-1111-2222-3333-444444444444' }), env1);
+    await outsideRead.run(plan1.job, env1);
+
+    const note1 = fs.readFileSync(plan1.job.note, 'utf8');
+    assert.ok(note1.includes('claude-fable-5-2'), `expected failover note from fable, got:\n${note1}`);
+
+    const calls1 = fs.readFileSync(callLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepStrictEqual(calls1, [
+      { model: 'claude-bccf-route-codex-pool-astra[1m]', effort: 'xhigh' },
+      { model: 'claude-fable-5-2', effort: 'high' },
+    ]);
+
+    const cooldownPath = path.join(outsideRead.stateDir(env1), outsideRead.COOLDOWN_FILE);
+    const cd = outsideRead.readCooldowns(cooldownPath);
+    assert.ok(cd['claude-bccf-route-codex-pool-astra[1m]'], '503 capacity failure sets cooldown on rung 1');
+
+    const logLines1 = fs.readFileSync(path.join(outsideRead.stateDir(env1), 'reads.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const done1 = logLines1.filter((e) => e.outcome === 'written').pop();
+    assert.strictEqual(done1.caller_model, 'claude-opus-5-6');
+    assert.strictEqual(done1.caller_family, 'claude');
+    assert.strictEqual(done1.requested_model, 'claude-fable-5-2');
+    assert.strictEqual(done1.effort, 'high');
+    assert.strictEqual(done1.attempts.length, 2);
+    assert.strictEqual(done1.attempts[0].ok, false);
+    assert.strictEqual(done1.attempts[1].ok, true);
+
+    // 3. Second compaction while astra is in cooldown skips astra directly without calling it
+    fs.writeFileSync(callLog, '');
+    const claudeTr2 = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Second session.'),
+      { type: 'assistant', timestamp: '2026-01-05T10:01:00.000Z', message: { role: 'assistant', model: 'claude-opus-5-6', content: [say('Still going.')] } },
+    ], '22222222-1111-2222-3333-444444444444.jsonl');
+    const plan2 = outsideRead.plan(payload(claudeTr2, { cwd: tmp, session_id: '22222222-1111-2222-3333-444444444444' }), env1);
+    await outsideRead.run(plan2.job, env1);
+    const calls2 = fs.readFileSync(callLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepStrictEqual(calls2, [{ model: 'claude-fable-5-2', effort: 'high' }]);
+    const logLines2 = fs.readFileSync(path.join(outsideRead.stateDir(env1), 'reads.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const done2 = logLines2.filter((e) => e.session === '22222222-1111-2222-3333-444444444444' && e.outcome === 'written').pop();
+    assert.deepStrictEqual(done2.cooled_skipped, ['claude-bccf-route-codex-pool-astra[1m]']);
+
+    // 4. Codex-caller transcript: picks chains.codex (opus -> fable), safeguard refusal fails over WITHOUT cooling opus globally!
+    fs.writeFileSync(callLog, '');
+    const codexTr = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Check Ramsey bound.'),
+      { type: 'assistant', timestamp: '2026-01-05T10:01:00.000Z', message: { role: 'assistant', model: 'gpt-6.3-astra', content: [say('Running verifier.')] } },
+    ], '33333333-1111-2222-3333-444444444444.jsonl');
+    const env3 = { ...baseEnv, STUB_MODE: 'safeguard-first' };
+    const plan3 = outsideRead.plan(payload(codexTr, { cwd: tmp, session_id: '33333333-1111-2222-3333-444444444444' }), env3);
+    await outsideRead.run(plan3.job, env3);
+    const calls3 = fs.readFileSync(callLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepStrictEqual(calls3, [
+      { model: 'claude-bccf-route-cvp-opus', effort: 'xhigh' },
+      { model: 'claude-fable-5-2', effort: 'high' },
+    ]);
+    const cdAfterSafeguard = outsideRead.readCooldowns(cooldownPath);
+    assert.strictEqual(cdAfterSafeguard['claude-bccf-route-cvp-opus'], undefined, 'prompt-specific safeguard refusal must not globally cool down opus');
+
+    // 5. All-cooled recovery: if every rung is cooled, cooldown is ignored and recovery clears the cooled entry
+    outsideRead.recordCooldown(cooldownPath, 'claude-bccf-route-codex-pool-astra[1m]', 600_000, '503');
+    outsideRead.recordCooldown(cooldownPath, 'claude-fable-5-2', 600_000, '503');
+    outsideRead.recordCooldown(cooldownPath, 'claude-bccf-route-grok-primary', 600_000, '503');
+    fs.writeFileSync(callLog, '');
+    const claudeTr4 = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Recover after outage.'),
+      { type: 'assistant', timestamp: '2026-01-05T10:01:00.000Z', message: { role: 'assistant', model: 'claude-opus-5-6', content: [say('Checking.')] } },
+    ], '44444444-1111-2222-3333-444444444444.jsonl');
+    const env4 = { ...baseEnv, STUB_MODE: 'ok' };
+    const plan4 = outsideRead.plan(payload(claudeTr4, { cwd: tmp, session_id: '44444444-1111-2222-3333-444444444444' }), env4);
+    await outsideRead.run(plan4.job, env4);
+    const calls4 = fs.readFileSync(callLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepStrictEqual(calls4, [{ model: 'claude-bccf-route-codex-pool-astra[1m]', effort: 'xhigh' }]);
+    assert.strictEqual(outsideRead.readCooldowns(cooldownPath)['claude-bccf-route-codex-pool-astra[1m]'], undefined, 'successful recovery clears cooldown');
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('hook + native parity: PreCompact handles mixed string/object chains config without ScriptC crash, clamps timeouts, rejects minimal effort, and demotes cooled rungs', async () => {
+  const tmp = mkTmp();
+  try {
+    const mixedConfig = {
+      enabled: true,
+      model: 'sonnet',
+      effort: 'high',
+      cooldown_seconds: 600,
+      rung_timeout_ms: 999999,
+      models: ['opus', { model: 'sonnet', effort: 'minimal' }],
+      chains: {
+        claude: [
+          'claude-bccf-route-codex-pool-astra[1m]',
+          { model: 'claude-fable-5-2', effort: 'high', timeout_ms: 45000 },
+          { model: 'claude-bccf-route-cvp-opus', timeout_ms: 999999 },
+        ],
+        default: ['sonnet'],
+      },
+    };
+    const stub = stubReader(tmp, 'mixed chains worked cleanly?');
+    const env = { ...host(tmp, mixedConfig), CLAUDE_BIN: stub.bin };
+    // 1. Exercise full PreCompact hook (compiled hov-hooks under run-native-hook-suites.mjs)
+    const tr = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Verify native hook with mixed chains.'),
+      { type: 'assistant', timestamp: '2026-01-05T10:01:00.000Z', message: { role: 'assistant', model: 'claude-opus-5-6', content: [say('Checking.')] } },
+    ], '55555555-1111-2222-3333-444444444444.jsonl');
+    const hookRes = await runHook(HOOK, payload(tr, { session_id: '55555555-1111-2222-3333-444444444444' }), { env });
+    assert.strictEqual(hookRes.code, 0);
+    const noteMatch = hookRes.stdout.match(/open the file (\S+\.md) and answer the question in it/);
+    assert.ok(noteMatch, `PreCompact hook must emit outside-read line with mixed chains config:\n${hookRes.stdout}`);
+    assert.ok(await waitFor(noteMatch[1], 15_000), 'detached reader wrote note');
+
+    // 2. Verify loadConfig normalization: minimal rejected, timeout > 300000 clamped, string rung inherits top-level effort
+    const cfg = outsideRead.loadConfig(env);
+    assert.strictEqual(outsideRead.parseEffort('minimal'), '');
+    assert.strictEqual(cfg.rungTimeoutMs, 300_000);
+    assert.strictEqual(cfg.chains.claude[0].effort, 'high');
+    assert.strictEqual(cfg.chains.claude[0].timeoutMs, 0);
+    assert.strictEqual(cfg.chains.claude[2].timeoutMs, 300_000);
+    assert.strictEqual(cfg.models[1].effort, 'high', 'invalid minimal effort falls back to top-level high');
+
+    // 3. shouldCooldownFailure exemptions (413/context length, safety filters, benign prose)
+    assert.strictEqual(outsideRead.shouldCooldownFailure({ code: 1, stderr: 'HTTP 413 prompt is too long' }, '', ''), false);
+    assert.strictEqual(outsideRead.shouldCooldownFailure({ code: 1, stderr: 'context_length_exceeded' }, '', ''), false);
+    assert.strictEqual(outsideRead.shouldCooldownFailure({ code: 1, stderr: 'blocked by content filtering policy' }, '', ''), false);
+    assert.strictEqual(outsideRead.shouldCooldownFailure({ code: 0, stderr: '' }, '', 'truncated at 500 tokens'), false);
+    assert.strictEqual(outsideRead.shouldCooldownFailure({ code: 0, stderr: '' }, 'HTTP 503 overloaded', ''), true);
+
+    // 4. Cooled rung demotion + error subtype rejection + budget-starved tail timeout non-cooldown
+    const callLog = path.join(tmp, 'edge-calls.jsonl');
+    const edgeBin = path.join(tmp, 'edge-claude');
+    fs.writeFileSync(edgeBin, `#!${process.execPath}
+'use strict';
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const model = args[args.indexOf('--model') + 1] || '';
+fs.appendFileSync(${JSON.stringify(callLog)}, model + '\\n');
+const mode = process.env.EDGE_MODE || '';
+if (mode === 'demote-and-subtype') {
+  if (model === 'm-ready') {
+    process.stdout.write(JSON.stringify({ type: 'result', subtype: 'error_max_turns', is_error: false, result: 'Reached max turns' }));
+    process.exit(0);
+  }
+  process.stdout.write(JSON.stringify({
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    result: 'I asked for recovery.\\n\\nRecovered on ' + model + '.\\n\\non course\\nState: on course',
+    usage: { input_tokens: 100, output_tokens: 20 },
+    modelUsage: { [model]: { inputTokens: 100, outputTokens: 20 } },
+  }));
+  process.exit(0);
+}
+if (mode === 'starve-tail') {
+  if (model === 'm-slow1') {
+    setTimeout(() => process.exit(0), 2000);
+    return;
+  }
+  if (model === 'm-tail') {
+    setTimeout(() => process.exit(0), 2000);
+    return;
+  }
+}
+`, { mode: 0o755 });
+
+    const demoteCfg = {
+      enabled: true,
+      cooldown_seconds: 600,
+      chains: {
+        default: [
+          { model: 'm-cooled', effort: 'high', timeout_ms: 10000 },
+          { model: 'm-ready', effort: 'high', timeout_ms: 10000 },
+        ],
+      },
+    };
+    const demoteEnv = { ...host(tmp, demoteCfg), CLAUDE_BIN: edgeBin, EDGE_MODE: 'demote-and-subtype' };
+    const cdPath = path.join(outsideRead.stateDir(demoteEnv), outsideRead.COOLDOWN_FILE);
+    outsideRead.recordCooldown(cdPath, 'm-cooled', 600_000, '503');
+    const tr2 = writeTranscript(tmp, [human('2026-01-05T10:00:00.000Z', 'Demote test.')], '66666666-1111-2222-3333-444444444444.jsonl');
+    const p2 = outsideRead.plan(payload(tr2, { cwd: tmp, session_id: '66666666-1111-2222-3333-444444444444' }), demoteEnv);
+    await outsideRead.run(p2.job, demoteEnv);
+    const edgeCalls = fs.readFileSync(callLog, 'utf8').trim().split('\n');
+    assert.deepStrictEqual(edgeCalls, ['m-ready', 'm-cooled'], 'ready rung tried first; subtype error demotes to cooled rung');
+    assert.match(fs.readFileSync(p2.job.note, 'utf8'), /Recovered on m-cooled/);
+    assert.strictEqual(outsideRead.readCooldowns(cdPath)['m-cooled'], undefined, 'recovery clears cooldown');
+
+    // Starved tail rung timeout must NOT poison global cooldown for m-tail
+    fs.writeFileSync(callLog, '');
+    const starveCfg = {
+      enabled: true,
+      cooldown_seconds: 600,
+      chains: {
+        default: [
+          { model: 'm-slow1', timeout_ms: 1000 },
+          { model: 'm-tail', timeout_ms: 1000 },
+        ],
+      },
+    };
+    const starveEnv = {
+      ...host(tmp, starveCfg),
+      CLAUDE_BIN: edgeBin,
+      EDGE_MODE: 'starve-tail',
+      CLAUDE_OUTSIDE_READ_TIMEOUT_MS: '1400',
+    };
+    const tr3 = writeTranscript(tmp, [human('2026-01-05T10:00:00.000Z', 'Starve test.')], '77777777-1111-2222-3333-444444444444.jsonl');
+    const p3 = outsideRead.plan(payload(tr3, { cwd: tmp, session_id: '77777777-1111-2222-3333-444444444444' }), starveEnv);
+    await outsideRead.run(p3.job, starveEnv);
+    const cdStarve = outsideRead.readCooldowns(path.join(outsideRead.stateDir(starveEnv), outsideRead.COOLDOWN_FILE));
+    assert.ok(cdStarve['m-slow1'], 'first rung received full 1000ms cap and timed out -> cooled');
+    assert.strictEqual(cdStarve['m-tail'], undefined, 'starved tail rung (~400ms < 1000ms cap) must NOT be globally cooled');
+  } finally {
+    rmTmp(tmp);
+  }
+});

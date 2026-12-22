@@ -43,7 +43,12 @@ Put `outside-read.json` in the host overlay (`$HOV_STACK_OVERLAY`, else `${XDG_C
 | Key | Meaning |
 | --- | --- |
 | `enabled` | `true` turns reads on. Anything else, or no file, leaves the hook exactly as it was. |
-| `model` | Optional. Model alias, model ID, or router profile ID passed to `claude -p --bare` via `--model` (e.g. `sonnet`, `opus`, or a cross-family router lane). Trimmed, non-empty, at most 128 characters, with no leading `-`, whitespace, or control characters; absent or invalid values omit `--model` and keep the host default. |
+| `model` | Optional single-rung fallback. Model alias, model ID, or router profile ID passed to `claude -p --bare` via `--model`. Trimmed, non-empty, at most 128 characters, with no leading `-`, whitespace, or control characters; absent or invalid values omit `--model` and keep the host default. |
+| `effort` | Optional default reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) passed via `--effort` when a rung omits its own `effort`. |
+| `models` | Optional ordered fallback list of rungs (each a model string or `{ "model", "effort", "timeout_ms" }` object) tried left-to-right within the total timeout budget. |
+| `chains` | Optional caller-aware fallback chains keyed by session model family (`claude`, `codex`, `gemini`, `grok`, `default`). The detached reader detects the active session's model from the newest non-sidechain assistant entry in the transcript and picks `chains[family]`, else `chains.default`, else `models`, else `[model]`. Hosts running HoV Router can point rungs at cross-family `claude-bccf-route-*` profiles in `~/.config/hov-stack/outside-read.json`. |
+| `rung_timeout_ms` | Optional per-rung timeout cap in ms (default `90000` for multi-rung chains, clamped to `300000` / remaining budget). |
+| `cooldown_seconds` | Optional short-TTL cooldown in seconds stored in `cooldown.json` after a rung hits timeout, exit error, or 5xx/429/capacity failure (default `600`; `0` disables). Prompt-specific safeguard/policy refusals, 413/context-length errors, and timeouts on budget-starved tail rungs do not set global cooldown; cooled rungs are demoted to the tail so recovery is never starved if all ready rungs fail. |
 | `skip_path_contains` | A session is never read when its working folder or its transcript path contains one of these strings. |
 | `drop_agent_lines_matching` | Case-insensitive patterns. A matching line of the session's own text never reaches the reader. |
 | `drop_operator_messages_matching` | Case-insensitive patterns. A matching operator message never reaches the reader. Default: `password`, `passphrase`. |
@@ -59,7 +64,8 @@ Under `~/.claude/run/outside-read/` (`CLAUDE_OUTSIDE_READ_DIR` overrides it):
 - `<session id>/<UTC time>.md` is one note per read. A read that could not be made leaves a one-line note saying so.
 - `<session id>/pending.json` is written when a real note lands and atomically claimed and removed on first `PostToolUse` delivery by `hooks/PostToolUse/outside-read-deliver.js`.
 - `<session id>/state.json` is the state kept from the newest read whose last line the script could read: when, which note, the session's working folder, `on course` or `gap`, and the count.
-- `reads.log` has one JSON line when a read starts and one when it ends: `written`, `failed` or `skipped`, the reason, seconds, the model that served it, its tokens, how many earlier notes the reader was shown, and the state and count kept from it (`"state": null` when the answer had no last line the script could read). On-demand `bin/hov-advise` consults also append single-line completion entries tagged with `"kind": "advise"` (filter on `.kind != "advise"` when querying passive `outside-read` rows only).
+- `cooldown.json` holds short-TTL per-model cooldown expiry timestamps written on transient/capacity/timeout failures in multi-rung chains (cleared automatically once a cooled model succeeds).
+- `reads.log` has one JSON line when a read starts and one when it ends: `written`, `failed` or `skipped`, the reason, seconds, `caller_model`/`caller_family`, `requested_model`/`effort`, the model that served it, per-rung `attempts` (and `cooled_skipped` when applicable) on multi-rung chains, its tokens, how many earlier notes the reader was shown, and the state and count kept from it (`"state": null` when the answer had no last line the script could read). On-demand `bin/hov-advise` consults also append single-line completion entries tagged with `"kind": "advise"` (filter on `.kind != "advise"` when querying passive `outside-read` rows only).
 
 A summary line that names a note with no `started` line in the log means the hook never ran; a `started` line with no ending means the reader died.
 
