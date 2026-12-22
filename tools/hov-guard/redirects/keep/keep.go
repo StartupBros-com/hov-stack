@@ -37,6 +37,8 @@ type Verdict struct {
 	Holds  []string // for Checkouts: some of the checkouts inside
 	All    bool     // the removal named everything in Path, not Path itself
 	Fixed  bool     // true when no override clears it
+	// Cleared lists the refusals an override let through, whatever Reason says.
+	Cleared []Verdict
 }
 
 // Where describes the machine. Here builds it from the running process; tests build
@@ -216,18 +218,35 @@ func (w Where) kept(dir string) bool {
 // call is one judgement, with what it has already read from disk.
 type call struct {
 	Where
-	trees map[string][]string // Git's folder of worktree records -> the worktrees, links resolved
+	trees     map[string][]string // Git's folder of worktree records -> the worktrees, links resolved
+	onPurpose string              // the folders the caller asked to remove, separated like PATH
+	cleared   []Verdict           // the refusals that list let through
+}
+
+// asked reports a refusal the caller's list clears, and keeps it for the answer.
+func (c *call) asked(v Verdict) bool {
+	if !asked(v, c.onPurpose) {
+		return false
+	}
+	c.cleared = append(c.cleared, v)
+	return true
 }
 
 // Removal judges one recursive removal: its operands as written, from cwd. onPurpose
 // lists folders the caller asked to remove by their resolved path, separated like
-// PATH: a refusal about one of them is dropped, unless it is Fixed. Of the refusals
-// left, one that is Fixed wins, then the first.
+// PATH: a refusal about one of them is dropped, unless it is Fixed, and listed in the
+// answer's Cleared. Of the refusals left, one that is Fixed wins, then the first.
 func (w Where) Removal(cwd string, operands []string, onPurpose string) Verdict {
-	c := &call{Where: w}
+	c := &call{Where: w, onPurpose: onPurpose}
+	v := c.removal(cwd, operands)
+	v.Cleared = c.cleared
+	return v
+}
+
+func (c *call) removal(cwd string, operands []string) Verdict {
 	var first Verdict
 	fixed := func(v Verdict) bool {
-		if v.Reason == "" || asked(v, onPurpose) {
+		if v.Reason == "" || c.asked(v) {
 			return false
 		}
 		if v.Fixed || first.Reason == "" {
@@ -267,7 +286,7 @@ func (w Where) Removal(cwd string, operands []string, onPurpose string) Verdict 
 	if first.Reason != "" {
 		return first
 	}
-	return c.holding(search, onPurpose)
+	return c.holding(search)
 }
 
 // tree applies every rule that needs no search below path, and reports whether such a
@@ -403,7 +422,7 @@ func (c *call) everything(dir string, named map[string]bool) Verdict {
 // repositories, the nearest level of every folder first, and stops at the first one.
 // It does not look inside a checkout or inside scratch, and it leaves alone a folder
 // that was asked for by path. A search it cannot finish refuses the folder it was in.
-func (c *call) holding(seeds []string, onPurpose string) Verdict {
+func (c *call) holding(seeds []string) Verdict {
 	type folder struct{ seed, path string }
 	queue := make([]folder, 0, len(seeds))
 	for _, seed := range seeds {
@@ -412,7 +431,7 @@ func (c *call) holding(seeds []string, onPurpose string) Verdict {
 	settled := map[string]bool{}
 	refused := func(v Verdict) bool {
 		settled[v.Path] = true
-		return !asked(v, onPurpose)
+		return !c.asked(v)
 	}
 	for read := 0; len(queue) > 0; {
 		at := queue[0]

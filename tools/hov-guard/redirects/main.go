@@ -1,5 +1,9 @@
 // Command redirects inventories potential Bash file opens. It never interprets
 // the input or emits command text, paths, variable names or parser diagnostics.
+//
+// With --decide it answers a guard instead: would this command, as written,
+// destroy something this machine cannot get back? That mode runs nothing either,
+// but it does read the disk, and a refusal names the folder it is about.
 package main
 
 import (
@@ -225,8 +229,10 @@ func main() {
 		err = run(os.Stdin, os.Stdout)
 	case len(os.Args) == 2 && os.Args[1] == "--assess":
 		err = stream(os.Stdin, os.Stdout, true)
+	case len(os.Args) == 2 && os.Args[1] == "--decide":
+		err = decisions(os.Stdin, os.Stdout)
 	default:
-		fmt.Fprintln(os.Stderr, "usage: redirects [--assess]")
+		fmt.Fprintln(os.Stderr, "usage: redirects [--assess | --decide]")
 		os.Exit(2)
 	}
 	if err != nil {

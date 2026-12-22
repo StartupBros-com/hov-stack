@@ -448,7 +448,7 @@ class SeamCoverageTests(SeamCheckBase):
 
     def test_bash_stays_covered_while_a_guard_that_always_starts_is_registered(self):
         """Bash must keep at least one node-hook guard the launcher never skips (hov-hooks.js
-        bash-all, which runs the 7 Bash-only guards and always beats), else its beat disappears."""
+        bash-all, which runs the 8 Bash-only guards and always beats), else its beat disappears."""
         import re
 
         settings = json.loads((CLAUDE / "settings.json").read_text(encoding="utf8"))

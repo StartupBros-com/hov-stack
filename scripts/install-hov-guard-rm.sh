@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # install-hov-guard-rm.sh: build hov-guard's rm stand-in (tools/hov-guard/redirects/cmd/hov-rm)
-# and install it under the name `rm` in a folder of its own.
+# and install it under the name `rm` in a folder of its own, and build the command check
+# the bash-all hook asks (tools/hov-guard/redirects, run as `decide --decide`) and install
+# it next to that folder, never in it: the folder is a PATH entry.
 #
 # The build is reproducible, so the freshly built file is the freshness check: when it
 # is byte-for-byte the installed one, nothing is replaced. Go's build cache makes that
-# take about a second. Installing the file switches nothing on: a tool shell puts the
-# folder on PATH only when HOV_GUARD_RM=on (claude-env.sh).
+# take about a second. Installing the files switches nothing on: a tool shell puts the
+# folder on PATH only when HOV_GUARD_RM=on (claude-env.sh), and the hook asks the command
+# check only when HOV_GUARD_COMMANDS=on (hooks/PreToolUse/hov-guard.js).
 #
 # Usage:
 #   bash scripts/install-hov-guard-rm.sh [--if-stale|--check] [--best-effort]
-#                                        [--dir PATH] [--repo PATH] [--go PATH]
+#                                        [--dir PATH] [--decide PATH] [--repo PATH] [--go PATH]
 set -euo pipefail
 # cd is used below to turn relative paths into absolute ones; an exported CDPATH would
 # send it to another folder.
@@ -18,6 +21,7 @@ unset CDPATH
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$SCRIPT_DIR/.." && pwd)
 DEST=${HOV_GUARD_RM_DIR:-$HOME/.local/lib/hov-guard/bin}
+DECIDE=${HOV_GUARD_DECIDE:-}
 GO_BIN=${GO:-}
 MODE=if-stale
 BEST_EFFORT=0
@@ -27,10 +31,12 @@ usage() {
 Usage: install-hov-guard-rm.sh [options]
 
 Options:
-  --if-stale     Build, and install when the result differs from the installed file (default)
+  --if-stale     Build, and install each file that differs from the installed one (default)
   --check        Build and compare without installing (exit 0 current, 1 missing or stale)
   --best-effort  Exit 0 with a skipped message when there is no go to build with
   --dir PATH     Folder that receives the file `rm` (default: ~/.local/lib/hov-guard/bin)
+  --decide PATH  File the command check is installed as (default: `decide` next to that
+                 folder, which is where the hook looks unless HOV_GUARD_DECIDE names another)
   --repo PATH    hov-stack checkout root (default: parent of scripts/)
   --go PATH      go binary to build with, as a path or a command name (default: go on PATH)
   -h, --help     Show this help
@@ -42,9 +48,9 @@ while [ $# -gt 0 ]; do
     --if-stale) MODE=if-stale ;;
     --check) MODE=check ;;
     --best-effort) BEST_EFFORT=1 ;;
-    --dir|--repo|--go)
+    --dir|--decide|--repo|--go)
       [ $# -ge 2 ] || { echo "install-hov-guard-rm: $1 requires a path" >&2; exit 2; }
-      case "$1" in --dir) DEST=$2 ;; --repo) REPO=$2 ;; --go) GO_BIN=$2 ;; esac
+      case "$1" in --dir) DEST=$2 ;; --decide) DECIDE=$2 ;; --repo) REPO=$2 ;; --go) GO_BIN=$2 ;; esac
       shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "install-hov-guard-rm: unknown option '$1'" >&2; exit 2 ;;
@@ -60,12 +66,38 @@ case $DEST in
   ""|[!/]*|*:*) echo "install-hov-guard-rm: --dir must be an absolute path without ':' (got '$DEST')" >&2; exit 2 ;;
 esac
 
+DEST=${DEST%/}
+# Reject bad explicit arguments before making changes. An obstruction at the
+# implicit checker location must not prevent a routine stand-in update.
+DEFAULT_DECIDE=0
+if [ -z "$DECIDE" ]; then
+  DEFAULT_DECIDE=1
+  DECIDE=$(dirname "$DEST")/decide
+fi
+# The command check is not a command for a tool shell: inside the PATH folder it would be one.
+case $DECIDE in
+  [!/]*|*/) echo "install-hov-guard-rm: --decide must be an absolute path to a file (got '$DECIDE')" >&2; exit 2 ;;
+esac
+# Compare existing folders by identity, not just spelling. Check again after
+# creating a missing parent: a symlink or '..' can then resolve to the PATH folder.
+check_separate() {
+  if [[ $1 == "$DEST" || $1 -ef $DEST ]]; then
+    echo "install-hov-guard-rm: --decide must be outside $DEST, which is a PATH entry (got '$DECIDE')" >&2
+    exit 2
+  fi
+}
+check_separate "$(dirname "$DECIDE")"
+
 # A directory named rm cannot be replaced by the file, and a PATH entry on this folder
 # would not give a command named rm.
-if [ -d "$DEST/rm" ]; then
-  echo "install-hov-guard-rm: $DEST/rm is a directory; move it away and re-run" >&2
-  exit 1
-fi
+check_destination() {
+  if [ -d "$1" ]; then
+    echo "install-hov-guard-rm: $1 is a directory; move it away and re-run" >&2
+    exit 1
+  fi
+}
+check_destination "$DEST/rm"
+if [ "$DEFAULT_DECIDE" -eq 0 ]; then check_destination "$DECIDE"; fi
 
 # The build runs from the source folder, so the go binary is settled first: a command
 # name is looked up on PATH, a relative path is made absolute, and only a file counts.
@@ -117,25 +149,52 @@ trap cleanup EXIT
 # the installer. GOAMD64 exists only on an amd64 host.
 BUILD_ENV=(-u GOFLAGS -u GOOS -u GOARCH GOEXPERIMENT= CGO_ENABLED=0)
 case $(uname -m) in x86_64|amd64) BUILD_ENV+=(GOAMD64=v1) ;; esac
-(cd "$SRC" && env "${BUILD_ENV[@]}" "$GO_BIN" build -trimpath -buildvcs=false -ldflags '-s -w' -o "$WORK/rm" ./cmd/hov-rm)
+build() {
+  (cd "$SRC" && env "${BUILD_ENV[@]}" "$GO_BIN" build -trimpath -buildvcs=false -ldflags '-s -w' -o "$1" "$2")
+}
+build "$WORK/rm" ./cmd/hov-rm
 
-if [ -x "$DEST/rm" ] && cmp -s "$WORK/rm" "$DEST/rm"; then
-  echo "hov-guard rm: up-to-date ($DEST/rm)"
-  exit 0
-fi
-if [ "$MODE" = check ]; then
-  if [ -e "$DEST/rm" ]; then
-    echo "hov-guard rm: STALE ($DEST/rm)"
-  else
-    echo "hov-guard rm: MISSING ($DEST/rm)"
+# settle NAME BUILT INSTALLED: say where one file stands and, unless this is a check,
+# install it when it differs. Returns 1 when a check finds it missing or stale.
+settle() {
+  local name=$1 built=$2 installed=$3 folder
+  if [ -x "$installed" ] && cmp -s "$built" "$installed"; then
+    echo "hov-guard $name: up-to-date ($installed)"
+    return 0
   fi
-  exit 1
-fi
+  if [ "$MODE" = check ]; then
+    if [ -e "$installed" ]; then
+      echo "hov-guard $name: STALE ($installed)"
+    else
+      echo "hov-guard $name: MISSING ($installed)"
+    fi
+    return 1
+  fi
+  # Every step is checked by hand: this function is called as `settle ... || rc=1`,
+  # and bash switches errexit off inside a function called that way.
+  folder=$(dirname "$installed")
+  mkdir -p "$folder" || return 1
+  if [ "$name" = decide ]; then check_separate "$folder"; fi
+  STAGED=$(mktemp "$folder/.$(basename "$installed").XXXXXX") || return 1
+  if ! { cp "$built" "$STAGED" && chmod 0755 "$STAGED" && mv -f "$STAGED" "$installed"; }; then
+    rm -f "$STAGED"
+    STAGED=""
+    echo "install-hov-guard-rm: could not install $installed; what was there is unchanged" >&2
+    return 1
+  fi
+  STAGED=""
+  echo "hov-guard $name: installed ($installed)"
+}
 
-mkdir -p "$DEST"
-STAGED=$(mktemp "$DEST/.rm.XXXXXX") || exit 1
-cp "$WORK/rm" "$STAGED"
-chmod 0755 "$STAGED"
-mv -f "$STAGED" "$DEST/rm"
-STAGED=""
-echo "hov-guard rm: installed ($DEST/rm)"
+# The stand-in is settled before the command check is built: it is live on its own, and
+# a command check that does not build must not hold its update back.
+rc=0
+settle rm "$WORK/rm" "$DEST/rm" || rc=1
+check_destination "$DECIDE"
+if build "$WORK/decide" .; then
+  settle decide "$WORK/decide" "$DECIDE" || rc=1
+else
+  echo "install-hov-guard-rm: the command check did not build; $DECIDE is unchanged" >&2
+  rc=1
+fi
+exit "$rc"

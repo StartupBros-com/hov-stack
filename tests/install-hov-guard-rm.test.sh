@@ -30,6 +30,8 @@ FAKE_REPO="$TMP/repo"
 SRC="$FAKE_REPO/tools/hov-guard/redirects/cmd/hov-rm"
 mkdir -p "$SRC"
 echo 'v1' >"$SRC/main.go"
+# The command check is the package at the module root.
+echo 'd1' >"$FAKE_REPO/tools/hov-guard/redirects/main.go"
 
 CALLS="$TMP/go.calls"
 : >"$CALLS"
@@ -40,39 +42,98 @@ set -euo pipefail
 echo "cgo=\${CGO_ENABLED:-unset} cwd=\$PWD \$*" >>"$CALLS"
 echo "flags=\${GOFLAGS-unset} goos=\${GOOS-unset} goarch=\${GOARCH-unset} exp=[\${GOEXPERIMENT-unset}] amd64=\${GOAMD64-unset}" >>"$CALLS.env"
 [ "\${GO_TEST:-ok}" != broken ] || { echo 'fake go: build failed' >&2; exit 1; }
-out=""
+out="" pkg=""
 while [ \$# -gt 0 ]; do
   if [ "\$1" = "-o" ]; then out=\$2; shift; fi
+  pkg=\$1
   shift
 done
-cat cmd/hov-rm/main.go >"\$out"
+[ "\${GO_TEST:-ok}" != no-check ] || [ "\$pkg" != . ] || { echo 'fake go: the command check did not build' >&2; exit 1; }
+if [ "\$pkg" = . ]; then cat main.go >"\$out"; else cat cmd/hov-rm/main.go >"\$out"; fi
 EOF
 chmod +x "$FAKE_GO"
 
 DEST="$TMP/lib/bin"
+DECIDE="$TMP/lib/decide"
 run() { bash "$SCRIPT" --repo "$FAKE_REPO" --go "$FAKE_GO" "$@" 2>&1; }
 
 rc=0; out=$(run --check --dir "$DEST") || rc=$?
 chk 'check before install exits 1' 1 "$rc"
 has 'check before install says missing' "$out" "hov-guard rm: MISSING ($DEST/rm)"
+has 'check before install says the command check is missing' "$out" "hov-guard decide: MISSING ($DECIDE)"
 [ ! -e "$DEST" ] && ok || bad 'check created the folder'
+[ ! -e "$DECIDE" ] && ok || bad 'check installed the command check'
 
 rc=0; out=$(run --dir "$DEST") || rc=$?
 chk 'install exits 0' 0 "$rc"
 has 'install reports the file' "$out" "hov-guard rm: installed ($DEST/rm)"
+has 'install reports the command check' "$out" "hov-guard decide: installed ($DECIDE)"
 chk 'installed file holds the build' 'v1' "$(cat "$DEST/rm")"
+chk 'the command check holds its own build' 'd1' "$(cat "$DECIDE")"
 [ -x "$DEST/rm" ] && ok || bad 'installed file is not executable'
+[ -x "$DECIDE" ] && ok || bad 'the command check is not executable'
 has 'built without the C library' "$(cat "$CALLS")" 'cgo=0'
 has 'built from the module folder' "$(cat "$CALLS")" "cwd=$FAKE_REPO/tools/hov-guard/redirects build"
+# The folder is a PATH entry: the command check goes next to it, never in it.
 chk 'the folder holds rm and nothing else' 'rm' "$(ls -A "$DEST")"
+chk 'the folder next to it holds the command check and no staging file' 'bin decide' "$(ls -A "$TMP/lib" | tr '\n' ' ' | sed 's/ $//')"
 
 before=$(stat -c '%i %Y' "$DEST/rm")
+before_decide=$(stat -c '%i %Y' "$DECIDE")
 rc=0; out=$(run --dir "$DEST") || rc=$?
 chk 'second run exits 0' 0 "$rc"
 has 'second run says up-to-date' "$out" "hov-guard rm: up-to-date ($DEST/rm)"
+has 'second run says the command check is up-to-date' "$out" "hov-guard decide: up-to-date ($DECIDE)"
 chk 'second run leaves the file alone' "$before" "$(stat -c '%i %Y' "$DEST/rm")"
+chk 'second run leaves the command check alone' "$before_decide" "$(stat -c '%i %Y' "$DECIDE")"
 rc=0; out=$(run --check --dir "$DEST") || rc=$?
 chk 'check after install exits 0' 0 "$rc"
+
+# A change to the command check alone is stale on its own line, and installs alone.
+echo 'd2' >"$FAKE_REPO/tools/hov-guard/redirects/main.go"
+rc=0; out=$(run --check --dir "$DEST") || rc=$?
+chk 'check after a command-check change exits 1' 1 "$rc"
+has 'the stand-in is still current' "$out" "hov-guard rm: up-to-date ($DEST/rm)"
+has 'the command check is stale' "$out" "hov-guard decide: STALE ($DECIDE)"
+chk 'check does not install the command check' 'd1' "$(cat "$DECIDE")"
+rc=0; out=$(run --dir "$DEST") || rc=$?
+has 'the changed command check is installed' "$out" "hov-guard decide: installed ($DECIDE)"
+chk 'the command check holds the new build' 'd2' "$(cat "$DECIDE")"
+chk 'the stand-in was left alone' "$before" "$(stat -c '%i %Y' "$DEST/rm")"
+
+# The command check goes where it is told, but never into the PATH folder.
+rc=0; out=$(run --dir "$DEST" --decide "$TMP/elsewhere/check") || rc=$?
+has '--decide names the file' "$out" "hov-guard decide: installed ($TMP/elsewhere/check)"
+rc=0; out=$(HOV_GUARD_DECIDE="$TMP/from-env-check" run --dir "$DEST") || rc=$?
+has 'HOV_GUARD_DECIDE names the file' "$out" "hov-guard decide: installed ($TMP/from-env-check)"
+: >"$CALLS"
+ln -s "$DEST" "$TMP/alias-bin"
+for decide in "$DEST/decide" "$DEST/rm" relative/decide "$TMP/folder/" \
+    "$TMP/alias-bin/rm" "$DEST/./rm" "$DEST/../bin/check"; do
+  rc=0; out=$(run --dir "$DEST" --decide "$decide") || rc=$?
+  chk "unusable command-check path '$decide' exits 2" 2 "$rc"
+done
+chk 'nothing was built for an unusable command-check path' '' "$(cat "$CALLS")"
+mkdir -p "$TMP/decide-is-a-folder"
+rc=0; out=$(run --dir "$DEST" --decide "$TMP/decide-is-a-folder") || rc=$?
+chk 'a directory where the command check goes exits 1' 1 "$rc"
+has 'that directory is named in the error' "$out" "$TMP/decide-is-a-folder is a directory"
+chk 'nothing was built for it' '' "$(cat "$CALLS")"
+
+# Neither spelling exists when validation runs; mkdir makes them aliases.
+rc=0; out=$(run --dir "$TMP/new/bin" --decide "$TMP/new/bin/./rm") || rc=$?
+chk 'alias through a newly created directory exits 2' 2 "$rc"
+chk 'the new stand-in was not replaced with the checker' 'v1' "$(cat "$TMP/new/bin/rm")"
+
+# Automatic maintenance must refresh a stale stand-in even if a directory
+# occupies the default checker path. No checker may be copied into it.
+mkdir -p "$TMP/refresh/bin" "$TMP/refresh/decide"
+printf 'old\n' >"$TMP/refresh/bin/rm"
+rc=0; out=$(run --if-stale --best-effort --dir "$TMP/refresh/bin") || rc=$?
+chk 'a blocked default checker is reported' 1 "$rc"
+has 'the blocked default path is named' "$out" "$TMP/refresh/decide is a directory"
+chk 'maintenance refreshes the stale stand-in' 'v1' "$(cat "$TMP/refresh/bin/rm")"
+chk 'nothing goes inside the occupied checker path' '' "$(ls -A "$TMP/refresh/decide")"
 
 echo 'v2' >"$SRC/main.go"
 rc=0; out=$(run --check --dir "$DEST") || rc=$?
@@ -84,6 +145,19 @@ chk 'check does not install' 'v1' "$(cat "$DEST/rm")"
 rc=0; out=$(GO_TEST=broken run --dir "$DEST") || rc=$?
 [ "$rc" -ne 0 ] && ok || bad 'a failed build exited 0'
 chk 'a failed build leaves the installed file' 'v1' "$(cat "$DEST/rm")"
+
+# The stand-in is live on its own. A command check that does not build is reported and
+# fails the run, and the stand-in is still brought up to date.
+check_before=$(cat "$DECIDE")
+rc=0; out=$(GO_TEST=no-check run --dir "$TMP/standin-only/bin" --decide "$DECIDE") || rc=$?
+chk 'a command check that does not build exits 1' 1 "$rc"
+has 'the stand-in is installed all the same' "$out" "hov-guard rm: installed ($TMP/standin-only/bin/rm)"
+has 'the failed build is named' "$out" "install-hov-guard-rm: the command check did not build; $DECIDE is unchanged"
+chk 'the stand-in holds its build' 'v2' "$(cat "$TMP/standin-only/bin/rm")"
+chk 'the command check is as it was' "$check_before" "$(cat "$DECIDE")"
+rc=0; out=$(GO_TEST=no-check run --check --dir "$TMP/standin-only/bin" --decide "$DECIDE") || rc=$?
+chk 'a check with a command check that does not build exits 1' 1 "$rc"
+has 'a check still reports the stand-in' "$out" "hov-guard rm: up-to-date ($TMP/standin-only/bin/rm)"
 
 rc=0; out=$(run --dir "$DEST") || rc=$?
 has 'a changed source is installed' "$out" "hov-guard rm: installed ($DEST/rm)"
@@ -104,7 +178,9 @@ chk 'no go without --best-effort exits 1' 1 "$rc"
 rc=0; out=$(GOFLAGS=-v GOOS=freebsd GOARCH=arm64 GOEXPERIMENT=boringcrypto GOAMD64=v3 run --check --dir "$DEST") || rc=$?
 want='flags=unset goos=unset goarch=unset exp=[] amd64=unset'
 case $(uname -m) in x86_64|amd64) want='flags=unset goos=unset goarch=unset exp=[] amd64=v1' ;; esac
-chk 'the build environment is pinned' "$want" "$(cat "$CALLS.env")"
+# One line a build: the stand-in, then the command check.
+chk 'the build environment is pinned for both builds' "$want
+$want" "$(cat "$CALLS.env")"
 
 # A directory named rm is refused, and nothing is left behind.
 mkdir -p "$TMP/dirdest/rm"
@@ -169,6 +245,24 @@ chk 'no go anywhere with --best-effort says so' 'hov-guard rm: skipped (go not o
 rc=0; out=$(PATH="$TMP/nogo-bin" HOME="$TMP/nogo-home" "$BASH" "$SCRIPT" --repo "$FAKE_REPO" --dir "$TMP/by-nogo" 2>&1) || rc=$?
 chk 'no go anywhere without --best-effort exits 1' 1 "$rc"
 chk 'no go anywhere without --best-effort says so' 'install-hov-guard-rm: go not found on PATH' "$out"
+
+# A copy that fails installs nothing: the exit says so, what was there stays as it
+# was, and no staging file is left behind.
+mkdir -p "$TMP/shim" "$TMP/failed/bin"
+printf '#!/bin/sh\necho "cp: no space left on device" >&2\nexit 1\n' >"$TMP/shim/cp"
+chmod +x "$TMP/shim/cp"
+echo 'old' >"$TMP/failed/bin/rm"
+echo 'old-check' >"$TMP/failed/decide"
+chmod +x "$TMP/failed/bin/rm" "$TMP/failed/decide"
+rc=0; out=$(PATH="$TMP/shim:$PATH" run --dir "$TMP/failed/bin") || rc=$?
+chk 'a failed copy exits 1' 1 "$rc"
+case "$out" in *installed*) bad 'a failed copy was reported installed' ;; *) ok ;; esac
+has 'a failed copy says the stand-in stays' "$out" "could not install $TMP/failed/bin/rm; what was there is unchanged"
+has 'a failed copy says the command check stays' "$out" "could not install $TMP/failed/decide; what was there is unchanged"
+chk 'a failed copy leaves the stand-in as it was' 'old' "$(cat "$TMP/failed/bin/rm")"
+chk 'a failed copy leaves the command check as it was' 'old-check' "$(cat "$TMP/failed/decide")"
+chk 'a failed copy leaves no staging file next to rm' 'rm' "$(ls -A "$TMP/failed/bin")"
+chk 'a failed copy leaves no staging file next to the command check' 'bin decide' "$(ls -A "$TMP/failed" | tr '\n' ' ' | sed 's/ $//')"
 
 if [ "$fail" -eq 0 ]; then
   echo "ok — install-hov-guard-rm: $pass/$((pass + fail)) assertions passed"

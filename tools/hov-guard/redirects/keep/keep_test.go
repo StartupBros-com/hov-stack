@@ -15,6 +15,10 @@ import (
 func machine(t *testing.T) (Where, string) {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
+		// CI sets this where a skipped test would read as a passed one.
+		if os.Getenv("HOV_GUARD_TEST_NEEDS_ROOT") == "1" {
+			t.Fatal("git is not installed, and this run may not skip")
+		}
 		t.Skip("git is not installed")
 	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
