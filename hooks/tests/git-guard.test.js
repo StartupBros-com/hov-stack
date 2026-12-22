@@ -24,12 +24,18 @@ test('every escape variable git-guard honours is named by the refusal it clears'
     new Set(Object.keys(refusedFor)),
     'give each escape variable in git-guard.js a command here that only it clears'
   );
-  for (const [name, command] of Object.entries(refusedFor)) {
-    const refused = await runHook(HOOK, cmd(command));
-    assertPreToolUseDeny(refused);
-    assert.ok(refused.stdout.includes(`${name}=1`), `the refusal of ${command} must name ${name}=1`);
-    const cleared = await runHook(HOOK, cmd(command), { env: { [name]: '1' } });
-    assert.notStrictEqual(decisionOf(cleared), 'block', `${name}=1 must clear ${command}`);
+  // Outside any repo: in a checkout on main the no-commits-on-main rule refuses the commit as well.
+  const noRepo = mkTmp('gg-escapes-');
+  try {
+    for (const [name, command] of Object.entries(refusedFor)) {
+      const refused = await runHook(HOOK, cmd(command), { cwd: noRepo });
+      assertPreToolUseDeny(refused);
+      assert.ok(refused.stdout.includes(`${name}=1`), `the refusal of ${command} must name ${name}=1`);
+      const cleared = await runHook(HOOK, cmd(command), { cwd: noRepo, env: { [name]: '1' } });
+      assert.notStrictEqual(decisionOf(cleared), 'block', `${name}=1 must clear ${command}`);
+    }
+  } finally {
+    rmTmp(noRepo);
   }
 });
 
