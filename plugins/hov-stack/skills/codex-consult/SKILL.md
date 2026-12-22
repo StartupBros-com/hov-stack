@@ -18,7 +18,7 @@ Get an independent read from another model family via **`hov-advise`** (default:
 | High-stakes non-PR deliverable, audit claim, or recommendation before handing it to the operator | `--mode verify` |
 | Explicit operator request for a second opinion (`$ARGUMENTS`) | pick the matching mode |
 
-**Do NOT invoke for:** routine edits, naming/style debates, "what does this code do", or PR diffs already going through `/ce-code-review` or `/pro-gate`. Respect the default per-session cap (4 consults); pass `--force` only when the operator explicitly asks for another consult.
+**Do NOT invoke for:** routine edits, naming/style debates, "what does this code do", or PR diffs already going through `/ce-code-review`. Respect the default per-session cap (4 consults); pass `--force` only when the operator explicitly asks for another consult.
 
 ## How to run it
 

@@ -159,9 +159,8 @@ not just pass their separate tests.
 
 ## Verification ladder (compose, don't stack)
 
-Follow merge-and-end in CLAUDE.md: CI, then one `/pro-gate` review only when the diff matches its trigger (billing,
-auth, migrations, CI, money movement or data overwrite; `plugins/hov-stack/skills/hov-setup/instructions/pro-gate.md`). `/review-adversarial-first` and `/ce-code-review` run only when the operator names
-them. `/codex-consult` is an optional cross-model second opinion and bundled
+Follow merge-and-end in CLAUDE.md: one fresh `/ce-code-review` reader on the whole diff before the first push, then CI.
+`/review-adversarial-first` runs only when the operator names it. `/codex-consult` is an optional cross-model second opinion and bundled
 `/code-review` a worker's in-progress bug check on its own diff; neither is a tier. For findings, prefer *diverse-lens*
 verification (correctness / security / does-it-reproduce) over N identical refuters.
 

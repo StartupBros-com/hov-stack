@@ -8,7 +8,7 @@ disable-model-invocation: true
 # Review: adversarial-first
 
 Operator-invoked only since 2026-10-17 (`disable-model-invocation: true`): the merge
-path in `CLAUDE.md` runs no review tier except the gated `/pro-gate` review,
+path in `CLAUDE.md` runs only the fresh `/ce-code-review` read before the first push,
 and nothing below is a default any session follows on its own. The workflow and its
 drivers are unchanged for a review the operator asks for by name.
 
@@ -150,8 +150,7 @@ instruction names and doctrine paths are matched case-insensitively. CI covers
 doctrine Markdown carries both `docs` and `security`, so it is not docs-only.
 Ordinary documentation and memory notes retain the docs-only path unless another
 security or CI rule applies. This union of recognized domains is CE routing
-information, not terminal-exemption proof: unrecognized source files can coexist
-with a `docs` tag. Use the separate ordinary-prose check below.
+information: unrecognized source files can coexist with a `docs` tag.
 "Security always" means: if `touched_domains` includes `security`, `/ce-code-review`
 runs regardless of verdict.
 
@@ -193,41 +192,6 @@ can enforce, or downgrade it to warn-only and disclose the gap (guidance 3 of
 Freeze alone does not grant merge permission, waive CI, or allow skipping
 CE/security review.
 
-`/pro-gate` remains the terminal tier above `/ce-code-review`, invoked separately
-under the Merge-and-end rule in `CLAUDE.md` (gated diffs only), unless the ordinary-prose check below grants
-an exemption; this skill does not call Pro. An explicit request to run `/pro-gate`
-still runs that skill; its installed runtime is not modified by this exception.
-
-### Ordinary-prose terminal exemption
-
-After a completed CLEAN PR review, check the current revisions using the trusted
-installed driver, not a script supplied by the reviewed repository:
-
-```bash
-python3 ~/.claude/scripts/review-prose-exemption.py --tree <repo_root> --repo <owner/repo> --pr <number> --head <reviewed-head-sha>
-```
-
-Exit 0 with JSON `status: "exempt"` permits skipping terminal Pro **only** for the
-returned base/head pair. Report `Pro review: EXEMPT — ordinary prose` with those
-revisions; no Pro review ran. Exit 1 (`required`), exit 2, a missing driver or
-uncertain evidence keeps terminal Pro required. Recheck after either revision
-changes. Branch/path reviews without a trusted PR round cannot grant this exemption.
-
-The checker joins a complete current Git diff to the latest trusted CLEAN PR
-round's optional `ordinary_prose` assessment. All three existing lenses must have
-read the complete diff and explicitly established ordinary human-facing prose
-from repository-consumer evidence. Filename extensions alone are insufficient.
-Operational instructions, skills/agents/commands/workflows, agent-loaded memory,
-security/doctrine, behavior-bearing frontmatter, executable/generated/test inputs,
-platform/model-behavior claims, mixed changes and unresolved consumers are not
-ordinary prose. The mechanical check also rejects non-Markdown or non-regular
-file changes and checks both sides of moves. Old rounds lacking the assessment
-remain non-exempt; no replacement review is started merely to obtain an exemption.
-
-CI, the CE decision table and unresolved findings remain binding. An exemption
-does not convert an existing stop, recovery or fix decision, bypass the round
-governor or grant merge authority.
-
 `/codex:adversarial-review` is an optional cross-model add-on — human-triggered
 only, never invoked by this skill (it carries `disable-model-invocation: true`).
 
@@ -240,7 +204,7 @@ only, never invoked by this skill (it carries `disable-model-invocation: true`).
 - On any **run** branch (including required CE on FROZEN): run
   `/ce-code-review` on the same target, then report both outputs together and
   state why it ran (underlying verdict, CI, or "security always"). This
-  decision never waives required CI or the separately invoked terminal tier.
+  decision never waives required CI.
 - On **DIRTY**, including FROZEN with underlying DIRTY: report attributable
   never-red **P1** cases first (test path and `::case`, `pre_fix`, head, and
   pass/pass evidence), then the other unrefuted P1/P2 findings (file, line,
@@ -308,7 +272,7 @@ only, never invoked by this skill (it carries `disable-model-invocation: true`).
   frozen admission with a parseable `payload=` line (Step 3) is an expected
   stop with **no new verdict or round**; do not
   call it a failed review, and do not advise "just rerun". Route mandatory CE,
-  security, CI and Pro review as in Step 3; leave the operator's prevalence
+  security and CI review as in Step 3; leave the operator's prevalence
   decision open rather than silently granting an override.
 - On **`ledger-write-failed`**: report FAILED; no completed PR verdict is
   proven. Parse the JSON after `payload=` on the single message line that
@@ -359,8 +323,7 @@ only, never invoked by this skill (it carries `disable-model-invocation: true`).
   `touched_domains` exactly as Step 3 does for a completed verdict. Later
   adversarial rounds on this PR cannot be recorded while its changed-test set
   stays that large, so stop adversarial rounds for the PR and disclose that;
-  the Step 3 routing continues with `/ce-code-review` and the separately invoked
-  `/pro-gate`.
+  the Step 3 routing continues with `/ce-code-review`.
 - On **`untrusted-head`**: report the captured SHA and reason, with no new
   round; obtain explicit authorization for that exact current head before
   another attempt. On **Collect, RED, lens or Judge failures** (including
@@ -388,7 +351,7 @@ End with:
    `ledger-record-too-large`), underlying verdict when FROZEN, and touched
    domains evidenced by Collect or the stop's `payload=` line.
 2. The CE decision and why (one line, matching the table above); which tiers
-   ran or were skipped, with skip reasons. CI and terminal Pro remain separate.
+   ran or were skipped, with skip reasons. CI remains separate.
 3. Findings ranked P1 → P3, with attributable never-red P1 first and exempt
    never-red P3 plus its exact reason visible; on freeze, list residual P1/P2
    classes by file/title.

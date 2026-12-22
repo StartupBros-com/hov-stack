@@ -150,7 +150,7 @@ A trusted, numbered PR marker comment containing the reviewed head, stable three
 
 ### Freeze verdict
 
-`FROZEN` is the fourth PR review verdict when two consecutive scored rounds have positive, non-decreasing live P1+P2 counts **and** non-shrinking three-dot changed-line sizes. It names residual P1/P2 classes by file and preserves the underlying verdict. It stops further adversarial rounds, not required CE/security/CI/Pro review or the operator's prevalence decision; a PR-disclosed, operator-authorized boolean override admits only one invocation. An admission stop at an existing freeze creates no new round. See [evidence regime §8](harness/evidence-regime.md#8-review-round-evidence-and-freeze).
+`FROZEN` is the fourth PR review verdict when two consecutive scored rounds have positive, non-decreasing live P1+P2 counts **and** non-shrinking three-dot changed-line sizes. It names residual P1/P2 classes by file and preserves the underlying verdict. It stops further adversarial rounds, not required CE/security/CI review or the operator's prevalence decision; a PR-disclosed, operator-authorized boolean override admits only one invocation. An admission stop at an existing freeze creates no new round. See [evidence regime §8](harness/evidence-regime.md#8-review-round-evidence-and-freeze).
 
 ## Outcome taxonomy
 
@@ -289,7 +289,7 @@ The vocabulary for the always-on work dispatcher. Settled by the 2026-08-21 Alwa
 
 ### Disposition
 
-The merge-or-close act on an autonomous PR by an actor other than the run that produced it — the keep-rate's only input. Until 2026-10-06 that actor was the operator. Since the operator's ruling that day (#1652), an unfenced agent session dispositions `loop-run` PRs, merging under merge-and-end (after CI, with one `/pro-gate` review only on the diffs the Merge-and-end entry names); the producing run stays fenced from ready and merge (`CLAUDE_LOOP_GUARD=1`). Merging marks the run `kept`; closing unmerged marks it `waste`. Closing a bad autonomous PR is therefore a metric act that teaches the system what not to attempt, not cleanup.
+The merge-or-close act on an autonomous PR by an actor other than the run that produced it — the keep-rate's only input. Until 2026-10-06 that actor was the operator. Since the operator's ruling that day (#1652), an unfenced agent session dispositions `loop-run` PRs, merging under merge-and-end; the producing run stays fenced from ready and merge (`CLAUDE_LOOP_GUARD=1`). Merging marks the run `kept`; closing unmerged marks it `waste`. Closing a bad autonomous PR is therefore a metric act that teaches the system what not to attempt, not cleanup.
 
 ### Keep-rate
 
