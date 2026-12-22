@@ -16,6 +16,7 @@
 #   - --as and --as= name the session and are not passed on; a resume, continue or session flag
 #     gets no new --session-id; everything after -- passes through untouched
 #   - a subcommand gets the environment and no flags
+#   - Claude Code's CLAUDE_ENV_FILE does not reach omp, for a subcommand too
 #   - no router key with a models.yml that names HOV_ROUTER_KEY stops before omp starts; with no
 #     such models.yml omp starts without one; a key already in the environment is kept
 #   - the bun omp runs on: the newest of PATH's first, mise's, and $BUN_INSTALL's (else ~/.bun's)
@@ -183,6 +184,13 @@ launch "$WORK" skill list
 launch "$WORK" "fix the bug"
 grep -qx -- --trusted-extension "$REC/argv" && [ "$(tail -n 1 "$REC/argv")" = "fix the bug" ] || fail "a prompt was taken for a subcommand: $(argv)"
 ok "a subcommand gets the environment and no flags; a prompt is not a subcommand"
+
+for sub in "" models; do
+  # shellcheck disable=SC2086 # no word for a plain run
+  CLAUDE_ENV_FILE=$H/.claude/claude-env.sh launch "$WORK" $sub
+  ! grep -q '^CLAUDE_ENV_FILE=' "$REC/env" || fail "omp was handed Claude Code's env file (${sub:-plain run})"
+done
+ok "Claude Code's env file is not passed to omp, for a subcommand too"
 
 python3 - "$H/.claude/settings.json" <<'PY'
 import json, sys

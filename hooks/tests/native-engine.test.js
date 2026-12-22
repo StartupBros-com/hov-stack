@@ -369,6 +369,14 @@ test('DIP: pluggable CompilerBackend builds, caches --if-stale, aborts on mid-bu
     assert.ok(fs.existsSync(path.join(genDir1, 'routes')), 'generation must include routes artifact');
     assert.ok(fs.existsSync(path.join(binDir, 'native-dispatch.sh')), 'binDir must publish shared native-dispatch.sh');
 
+    // A build with statements that would throw when they run stops before it compiles.
+    const uncompiled = { ...mockCompiler, preflight: () => ({ ok: true, status: 0, stdout: '', stderr: '', deferredSites: 2 }) };
+    assert.throws(
+      () => builderMod.buildTarget(target, { ...ctx, compiler: uncompiled, opts: { ...opts, ifStale: false } }),
+      /left 2 statement\(s\) uncompiled/
+    );
+    assert.strictEqual(compileCount, 1);
+
     // Drifting routes sidecar or removing shared native-dispatch.sh marks target stale and --if-stale repairs it.
     fs.writeFileSync(path.join(genDir1, 'routes'), 'script\tstale.js\tstale\t-\n');
     const chkStaleRoutes = builderMod.checkTarget(target, ctx);
@@ -432,12 +440,12 @@ test('scriptc adapter: filterDriverFlags strips clang-only -target for gcc and p
     ['-target', 'x86_64-linux-gnu', '-O2']
   );
   const parsed = scriptcMod.parseCoverageOutput(
-    'statements analyzed   862\ncompile statically    862  (100%)\ndeferred to runtime   2 sites\n'
+    'statements analyzed   862\ncompile statically    862  (100%)\ndeferred to runtime   2 sites\nruns at startup       3 sites\n'
   );
   assert.strictEqual(parsed.statementsAnalyzed, 862);
   assert.strictEqual(parsed.staticStatements, 862);
   assert.strictEqual(parsed.staticPct, 100);
-  assert.strictEqual(parsed.deferredSites, 2);
+  assert.strictEqual(parsed.deferredSites, 5);
   assert.strictEqual(parsed.hasBlockers, false);
 });
 

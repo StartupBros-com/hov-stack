@@ -43,13 +43,13 @@ func (d *decider) onlyAsked(run running, names []string) bool {
 	})
 }
 
-// The package runners that can start the Supabase CLI.
+// The package runners that can start a package's tool.
 var runners = map[string]bool{"npx": true, "pnpx": true, "bunx": true, "pnpm": true, "npm": true, "yarn": true, "bun": true}
 
-// supabaseArgs gives what the Supabase CLI is handed, started by its name or through a
+// startedBy gives what a package's tool is handed, started by its name or through a
 // package runner. A script of the same name (`pnpm run supabase`) is not read.
-func supabaseArgs(name string, args []string) ([]string, bool) {
-	if name == "supabase" {
+func startedBy(name string, args []string, tool string) ([]string, bool) {
+	if name == tool {
 		return args, true
 	}
 	options := []string{"-p", "--package", "--filter", "-F", "-C", "--dir", "--cwd", "--prefix", "--workspace"}
@@ -69,7 +69,7 @@ func supabaseArgs(name string, args []string) ([]string, bool) {
 			verbs++
 		default:
 			program, _, _ := strings.Cut(path.Base(word), "@")
-			return args, program == "supabase"
+			return args, program == tool
 		}
 	}
 	return nil, false
@@ -93,7 +93,7 @@ func onThisMachine(address string) bool {
 // project. A reset with none of these options is the local database's, rebuilt from the
 // migrations in the repository.
 func (d *decider) supabase(run running) {
-	args, ok := supabaseArgs(run.name, d.spelled(run))
+	args, ok := startedBy(run.name, d.spelled(run), "supabase")
 	if !ok {
 		return
 	}
