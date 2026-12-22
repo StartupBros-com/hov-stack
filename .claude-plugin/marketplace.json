@@ -85,13 +85,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/memory-dream",
-        "sha": "f8b254df9af7ed8421b66a125bae180ea7cab3aa"
+        "sha": "b42a9f24b814981cf0cfa9300241eb6b6d841d19"
       },
       "description": "The sleep cycle for Claude Code's auto-memory. /memory-dream:dream runs an operator-gated consolidation pass: deterministic triage finds superseded, stale, and oversized notes, a zero-tool subagent drafts the fixes it cannot apply, and you approve each change by hand before anything is written. /memory-dream:eval measures whether recall actually improved. Also a standalone stdlib-only CLI; it never merges, deletes, or compresses a note on its own.",
       "metadata": {
-        "version": "0.4.5",
-        "releaseId": 487103774,
-        "releaseTag": "memory-dream--v0.4.5"
+        "version": "0.4.6",
+        "releaseId": 492210449,
+        "releaseTag": "memory-dream--v0.4.6"
       },
       "card": {
         "rows": [
@@ -294,13 +294,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "ae246cbf3cadb6f333af3a392936e7a102f9eebb"
+        "sha": "cb0582e0bd4be25c61eb40dd9812054c8720c24b"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.6.0",
-        "releaseId": 492174432,
-        "releaseTag": "hov-stack--v0.6.0"
+        "version": "0.6.1",
+        "releaseId": 492217180,
+        "releaseTag": "hov-stack--v0.6.1"
       },
       "card": {
         "rows": [
