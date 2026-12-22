@@ -912,7 +912,7 @@ func TestDecideSaysWhatToDo(t *testing.T) {
 		{"rm -rf {repo}", []string{"{repo} is a Git checkout", "set HOV_GUARD_REMOVE={repo} on the command you ran"}, []string{"no override"}},
 		{"rm -rf ~", []string{"{home} is the home folder", "no override", "stop and ask"}, []string{"HOV_GUARD_REMOVE"}},
 		{`sudo rm -rf "$X"`, []string{"it runs under sudo", "not written out in full", "call plain `rm`"}, nil},
-		{"find {repo} -delete", []string{"runs on files that none of its tests pick", "{repo} is a Git checkout"}, nil},
+		{"find {repo} -delete", []string{"removes files that none of its tests pick", "{repo} is a Git checkout"}, nil},
 		{"dd if=/dev/zero of=/dev/fake1", []string{"Nothing was written.", "/dev/fake1 is a disk or a partition", "set HOV_GUARD_REMOVE=/dev/fake1"}, nil},
 		{"dd if=/dev/zero of=/dev/fake0", []string{"It is mounted at /", "no override"}, []string{"HOV_GUARD_REMOVE"}},
 		{"terraform destroy", []string{"`terraform destroy` deletes every resource", "no override", "a terminal of their own"}, nil},

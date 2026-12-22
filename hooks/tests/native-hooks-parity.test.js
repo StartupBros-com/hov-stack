@@ -832,6 +832,13 @@ test('compiled native binary: byte-identical differential matrix across the guar
   const hgStandIn = path.join(fxBase, 'stand-in');
   fs.mkdirSync(hgStandIn);
   fs.writeFileSync(path.join(hgStandIn, 'rm'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  // What a session with the stand-in has. The env file puts it on PATH from the switches it
+  // inherits, so a hook that starts that shell without them cannot confirm it.
+  const hgActive = { ...hgOn, CLAUDE_CODE_SESSION_ID: 'parity', HOV_GUARD_RM: 'on', HOV_GUARD_RM_DIR: hgStandIn, CLAUDE_ENV_FILE: path.join(HOOKS_DIR, '..', 'claude-env.sh') };
+  // Refuses while it is told that nothing checks the removal, and allows it otherwise.
+  const hgUnsure = path.join(fxBase, 'hov-guard-unsure');
+  const hgUnchecked = JSON.stringify({ decision: 'deny', rule: 'unchecked', message: 'hov-guard refused this command before it ran.' });
+  fs.writeFileSync(hgUnsure, `#!/bin/sh\nif grep -q '"noStandIn":true'; then printf '%s\\n' '${hgUnchecked}'; else echo '{"decision":"allow"}'; fi\n`, { mode: 0o755 });
   const viaAll = { sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'] };
 
   const bash = (command, over = {}) => JSON.stringify({
@@ -929,7 +936,9 @@ test('compiled native binary: byte-identical differential matrix across the guar
     { name: 'hov-guard: allow from the checker', ...viaAll, stdin: bash('rm -rf ./build'), env: { ...hgOn, HOV_GUARD_DECIDE: hgAllows } },
     { name: 'hov-guard: unshaped command never asks', ...viaAll, stdin: bash('ls -la'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: missing checker and no active stand-in', ...viaAll, stdin: bash('rm -rf ./build'), env: { ...hgOn, HOV_GUARD_DECIDE: '/nonexistent/hov-guard/decide' } },
-    { name: 'hov-guard: missing checker, a removal checked again at run time passes with a note', ...viaAll, stdin: bash('rm -rf ./build'), env: { ...hgOn, HOV_GUARD_DECIDE: '/nonexistent/hov-guard/decide', HOV_GUARD_RM: 'on', HOV_GUARD_RM_DIR: hgStandIn, PATH: `${hgStandIn}:${process.env.PATH}` } },
+    { name: 'hov-guard: missing checker, a removal checked again at run time passes with a note', ...viaAll, stdin: bash('rm -rf ./build'), env: { ...hgActive, HOV_GUARD_DECIDE: '/nonexistent/hov-guard/decide' }, refused: false },
+    { name: 'hov-guard: a removal the stand-in will check passes', ...viaAll, stdin: bash('rm -rf "$DIR"'), env: { ...hgActive, HOV_GUARD_DECIDE: hgUnsure }, refused: false },
+    { name: 'hov-guard: a removal no stand-in will check is refused', ...viaAll, stdin: bash('rm -rf "$DIR"'), env: { ...hgActive, HOV_GUARD_RM: 'off', HOV_GUARD_DECIDE: hgUnsure }, refused: true },
     { name: 'hov-guard: missing checker, an uncovered spelling is refused', ...viaAll, stdin: bash('terraform destroy -auto-approve'), env: { ...hgOn, HOV_GUARD_DECIDE: '/nonexistent/hov-guard/decide' } },
     { name: 'hov-guard: unreadable answer, an uncovered spelling is refused', ...viaAll, stdin: bash('sudo rm -rf /var/lib/thing'), env: { ...hgOn, HOV_GUARD_DECIDE: hgGarbage } },
     { name: 'hov-guard: deny beats a later ask', ...viaAll, stdin: bash('rm -rf /home/user && discord-cli send --channel 123456 --text hi'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
@@ -1019,6 +1028,11 @@ test('compiled native binary: byte-identical differential matrix across the guar
           normalizeDynamic(rNode.stderr, homeNode),
           `${c.name}: stderr mismatch`,
         );
+
+        // Two builds that are wrong the same way still match, so some cases say what is right.
+        if ('refused' in c) {
+          assert.strictEqual(rNode.stdout.includes('"permissionDecision":"deny"'), c.refused, `${c.name}: ${rNode.stdout}`);
+        }
 
         // Compare seam heartbeat guard name & papercut records written under HOME
         const nodeFiles = readTreeRaw(homeNode);

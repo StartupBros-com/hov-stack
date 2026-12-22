@@ -135,7 +135,7 @@ func (sh *shell) lost() { sh.cwd, sh.named = "", "" }
 
 // Spellings that only this check covers. A command the parser cannot read is refused
 // when it holds one of them, since the stand-in will not see what it does.
-var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
+var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
 
 // Match the hook's fallback for words joined across quotes or escapes.
 var joinParts = strings.NewReplacer("\\\n", "", `\`, "", `'`, "", `"`, "")
@@ -421,6 +421,7 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 			return
 		}
 	}
+	d.redirected(st, sh.cwd)
 	// Commands inside this statement's own words run too: $(...), `...`, <(...).
 	syntax.Walk(st, func(node syntax.Node) bool {
 		switch x := node.(type) {
@@ -1022,8 +1023,6 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 
 var shells = map[string]bool{"bash": true, "sh": true, "dash": true, "zsh": true, "ksh": true, "ash": true}
 
-var diskTools = map[string]bool{"mkfs": true, "mke2fs": true, "mkswap": true, "wipefs": true, "blkdiscard": true}
-
 // The Windows shells a WSL session can start, and the one command read in what they
 // are handed.
 var winShells = map[string]bool{"powershell.exe": true, "powershell": true, "pwsh.exe": true, "pwsh": true, "cmd.exe": true, "cmd": true}
@@ -1082,8 +1081,10 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		d.remove(run)
 	case run.name == "find":
 		d.find(run, sh)
-	case run.name == "dd" || diskTools[run.name] || strings.HasPrefix(run.name, "mkfs."):
+	case run.name == "dd" || run.name == "cp" || diskTools[run.name] || diskEditors[run.name] != nil || strings.HasPrefix(run.name, "mkfs."):
 		d.disk(run)
+	case run.name == "rsync":
+		d.rsync(run)
 	case run.name == "wsl" || run.name == "wsl.exe" || winShells[run.name]:
 		// A Windows shell is handed the command as text: `powershell.exe -c "wsl ..."`.
 		unregisters := hasWord(run.args, "--unregister")
@@ -1106,8 +1107,9 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		d.hcloud(run)
 	case run.name == "gh":
 		d.github(run)
-	case run.name == "supabase" || runners[run.name]:
+	case run.name == "supabase" || run.name == "rimraf" || runners[run.name]:
 		d.supabase(run)
+		d.rimraf(run)
 	case run.name == "dropdb":
 		d.dropdb(run)
 	}
@@ -1655,9 +1657,12 @@ var executes = map[string]bool{"-exec": true, "-execdir": true, "-ok": true, "-o
 type findExpr struct {
 	args   []word
 	i      int
-	fires  bool // -delete runs on the file no test picks
+	fires  bool // -delete, or an rm that nothing else judges, runs on the file no test picks
 	lost   bool // a word that had to be read is not written out
 	follow bool // -follow has the same traversal effect as -L
+	// rm holds where an action starts that runs a plain rm. The stand-in judges only a
+	// recursive one.
+	rm map[int]bool
 	// exec is what -executable answers for that file. It is true of every folder (and
 	// of every file on a Windows drive under WSL) and false of most other files, so
 	// neither it nor its opposite picks: the expression is read once with each answer.
@@ -1737,6 +1742,7 @@ func (e *findExpr) primary(live bool) bool {
 	case a.text == "-executable":
 		return e.exec
 	case executes[a.text]:
+		e.fires = e.fires || live && e.rm[e.i-1]
 		// What the program answers is a test. The form that ends in + is always true.
 		for e.i < len(e.args) {
 			w, before := e.args[e.i], e.args[e.i-1]
@@ -1804,6 +1810,7 @@ func (d *decider) find(run running, sh *shell) {
 	// spelled past it (`-exec sudo rm`, `-exec /bin/rm`). What that rm removes is
 	// whatever find hands it, which nothing here can place.
 	raw := run.raw[len(run.raw)-len(args):]
+	rm := map[int]bool{}
 	for i, a := range args {
 		if !a.known || !executes[a.text] {
 			continue
@@ -1823,10 +1830,13 @@ func (d *decider) find(run running, sh *shell) {
 			d.nested(&syntax.Stmt{}, ran, sh, true)
 			continue
 		}
-		if ran.name != "rm" || ran.skip == "" {
+		if ran.name != "rm" {
 			continue
 		}
-		if recursive, _ := removes(ran.args); recursive {
+		recursive, named := removes(ran.args)
+		// Not `rm {}/.DS_Store` or `rm {}.orig`, which pick the file themselves.
+		rm[i] = !recursive && slices.ContainsFunc(named, func(w word) bool { return !w.known || strings.HasSuffix(w.text, "{}") })
+		if recursive && ran.skip != "" {
 			d.refuse(answer{Rule: ruleUnchecked}, refused,
 				"Its find runs a recursive rm that is not checked when it runs, because "+ran.skip+", and that rm removes whatever find hands it.",
 				"Run the find without that, read what it lists, and write out the paths you meant to remove.")
@@ -1835,7 +1845,7 @@ func (d *decider) find(run running, sh *shell) {
 	}
 	fires := false
 	for _, exec := range []bool{true, false} {
-		e := findExpr{args: args, exec: exec}
+		e := findExpr{args: args, exec: exec, rm: rm}
 		e.list(true)
 		if e.lost || e.i < len(args) {
 			return
@@ -1852,7 +1862,7 @@ func (d *decider) find(run running, sh *shell) {
 		roots = []word{{text: ".", known: true}}
 	}
 	placed, unknown := place(run, roots, true)
-	what := "Its `find ... -delete` runs on files that none of its tests pick, so it deletes everything, or nearly everything, below where it starts."
+	what := "Its find removes files that none of its tests pick, so it deletes everything, or nearly everything, below where it starts."
 	d.jobs = append(d.jobs, job{unchecked: true, run: func() {
 		if mode != "-P" {
 			for i, path := range placed {
@@ -1909,87 +1919,6 @@ func confinedFind(roots []string) bool {
 		}
 	}
 	return true
-}
-
-// disk refuses a command that would write over a disk or a partition that is on this
-// machine now. An image file, and a device that is not there, are left alone.
-func (d *decider) disk(run running) {
-	if run.name == "wipefs" {
-		erases, tries := false, false
-		// A long option counts written in full or cut short, as far as it is still
-		// the only one that fits.
-		short := func(written, option string, least int) bool {
-			return len(written) >= least && strings.HasPrefix(option, written)
-		}
-		for _, a := range run.args {
-			if a.known && a.text == "--" {
-				break // what follows names devices, whatever it looks like
-			}
-			if !a.known || len(a.text) < 2 || a.text[0] != '-' {
-				continue
-			}
-			if long, isLong := strings.CutPrefix(a.text, "--"); isLong {
-				long, _, _ = strings.Cut(long, "=")
-				erases = erases || short(long, "all", 1) || short(long, "offset", 2)
-				tries = tries || short(long, "no-act", 3)
-				continue
-			}
-			if strings.ContainsAny(a.text, "ao") {
-				erases = true
-			}
-			// The letters of a cluster end at the first one that takes a value (-o, -O,
-			// -t): what follows it in the word is that value.
-			letters := a.text[1:]
-			if k := strings.IndexAny(letters, "oOt"); k >= 0 {
-				letters = letters[:k]
-			}
-			if strings.Contains(letters, "n") {
-				tries = true
-			}
-		}
-		// With -n it says what it would erase and writes nothing.
-		if !erases || tries {
-			return
-		}
-	}
-	for _, a := range run.args {
-		if !a.known || a.all {
-			continue
-		}
-		path := a.text
-		if run.name == "dd" {
-			rest, isOut := strings.CutPrefix(path, "of=")
-			if !isOut {
-				continue
-			}
-			path = rest
-		}
-		if !filepath.IsAbs(path) {
-			if run.cwd == "" {
-				continue
-			}
-			// A parent component after a link belongs to the link's target.
-			// Let blockDevice resolve it before cleaning the path.
-			path = run.cwd + "/" + path
-		}
-		block, busy := d.device(path)
-		if !block {
-			continue
-		}
-		lines := []string{unwritten, fmt.Sprintf("%s is a disk or a partition on this machine, and %s would write over what is on it.", path, run.name)}
-		a := answer{Rule: ruleDisk, Target: path}
-		switch {
-		case busy != "":
-			a.Fixed = true
-			lines = append(lines, busy, askFirst)
-		case d.onPurpose(path):
-			d.cleared = append(d.cleared, keep.Verdict{Reason: ruleDisk, Path: path})
-			continue
-		default:
-			lines = append(lines, fmt.Sprintf("To do it on purpose, set %s=%s on the command you ran.", keep.Named, path))
-		}
-		d.refuse(a, lines...)
-	}
 }
 
 // onPurpose reports a path the command itself lists in HOV_GUARD_REMOVE.
