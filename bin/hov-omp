@@ -74,6 +74,11 @@ if [ -n "$overlay" ] && [ -f "$overlay/env" ]; then
   set +a
 fi
 
+# Claude Code's shells pass on the file they read before every command. A plugin's SessionStart
+# hook run by omp writes its own session's settings there, and can replace the link to
+# claude-env.sh with a copy that no later change reaches (#1391).
+unset CLAUDE_ENV_FILE
+
 # omp runs on the bun first on PATH; put the newest one the host has there.
 # shellcheck source=../omp/lib/bun.sh
 . "$STACK/omp/lib/bun.sh"
