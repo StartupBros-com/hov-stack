@@ -958,6 +958,12 @@ supabase-api api GET /v1/projects/{ref}/config/auth --project "$PROJECT"
   included, says to GET the resource before repeating it. After a
   configuration write, GET it back yourself. Every refusal, a malformed or
   unknown argument included, prints the JSON error envelope and exits 2.
+- `sql` without `--write` opens with `set transaction read only`. The endpoint
+  runs as `supabase_read_only_user`, and most projects set
+  `default_transaction_read_only` on that role; an older one can lack it. On one
+  such project (2026-12-22) the read route accepted an `UPDATE` on a `pg_net`
+  table, and the role could call a `security definer` function that writes. With
+  `--param` the API takes one statement, so there the project's own setting decides.
 - Verified read-only on 2026-10-07: project listing, advisors, migrations and
   bounded logs returned data; a `select 1` SQL query answered from the
   read-only endpoint. One `create table` probe was sent to
