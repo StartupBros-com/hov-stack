@@ -438,6 +438,10 @@ reset_case; { check_run 'Trusted syntax and policy' COMPLETED FAILURE; check_run
 refused 'retired flags do not waive a red check' 1 'red: Trusted syntax and policy' 7 --repo "$R" --pro --review-team codex,claude
 reset_case; run 7 --repo "$R" --review-team
 check 'retired --review-team without its value: exit 64' test "$RC" -eq 64
+reset_case; run 7 --repo "$R" --review-team --no-closeout
+check 'retired --review-team never swallows the next flag: exit 64' test "$RC" -eq 64
+reset_case; run --repo "$R" --review-team 7
+check 'retired --review-team never swallows the PR number: exit 64' test "$RC" -eq 64
 
 # Closing references (#821): read right before the merge, printed, and passed only when a
 # body line starting with a closing keyword names each one.

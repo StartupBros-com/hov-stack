@@ -6,7 +6,7 @@
 # wt-done. Each poll woke the model and cost a turn. This script does the waiting outside
 # the model. Its stdout is exactly one line, the verdict:
 #
-#   merged <sha>[ (<note>)]      the PR merged (and, from its worktree, wt-done ran)
+#   merged <sha>                 the PR merged (and, from its worktree, wt-done ran)
 #   red: <check> <url>[; ...]    a check failed at the head; nothing merged
 #   blocked: <reason>            refused before or at the merge; nothing merged
 #   pending: <reason>            still waiting, or a read failed; nothing merged, safe to re-run
@@ -85,7 +85,7 @@ while [ "$#" -gt 0 ]; do
     --repo) [[ "${2:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || usage; REPO=$2; shift 2 ;;
     --pro|--pro-fixed) say "$1 ignored: the pro-gate review it asked for is retired"; shift ;;
     --review-team)
-      [ -n "${2:-}" ] || usage
+      [[ "${2:-}" =~ ^(claude|codex|gemini|grok),(claude|codex|gemini|grok)$ ]] || usage
       say "$1 ignored: the pro-gate review it asked for is retired"; shift 2 ;;
     --wait) [[ "${2:-}" =~ ^[0-9]+$ ]] || usage; WAIT=$2; shift 2 ;;
     --queue-wait) [[ "${2:-}" =~ ^[0-9]+$ ]] || usage; QUEUE_WAIT=$2; shift 2 ;;
@@ -125,7 +125,7 @@ STATE=$(jq -r .state "$S/pr.json") BASE=$(jq -r .baseRefName "$S/pr.json")
 HEAD_BRANCH=$(jq -r .headRefName "$S/pr.json") HEAD=$(jq -r .headRefOid "$S/pr.json")
 # Anything but a plain false (a fork's head, or a field gh did not return) counts as a fork.
 CROSS_REPO=$(jq -r 'if .isCrossRepository == false then "false" else "true" end' "$S/pr.json")
-MERGED="" NOTE="" UPDATES=0
+MERGED="" UPDATES=0
 
 # PR #N's own worktree: its head branch checked out, origin at $REPO, and the head branch in
 # $REPO itself. pr-land moves a local tip only there, never in another checkout: from main, a
@@ -190,15 +190,13 @@ comment_links() {
   done
 }
 land_done() {
-  local rc=0 tail=""
-  [ -z "$NOTE" ] || tail=" ($NOTE)"
-  local links
+  local rc=0 links tail
   if links=$(comment_links | jq -Rs 'split("\n") | map(select(length > 0)) | unique | join(" ")' -r); then
     links=${links:-none}
   else
     links=unavailable
   fi
-  tail+="; comments after head commit date (push-time proxy): $links"
+  tail="; comments after head commit date (push-time proxy): $links"
   closeout || rc=$?
   [ "$rc" = 0 ] || finish 4 "merged $MERGED$tail; wt-done failed, exit $rc"
   finish 0 "merged $MERGED$tail"
