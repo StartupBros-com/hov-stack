@@ -23,7 +23,8 @@ type fileWord struct{ param, text string }
 
 func comparableFile(w *syntax.Word) (fileWord, bool) {
 	if s, fixed := literal(w.Parts, false); fixed {
-		if s == "" || strings.HasSuffix(s, "/") || path.Base(s) == "." || path.Base(s) == ".." {
+		// Two different expansions in a rebuilt shell script can have the same placeholder.
+		if s == "" || strings.ContainsRune(s, elsewhere) || strings.HasSuffix(s, "/") || path.Base(s) == "." || path.Base(s) == ".." {
 			return fileWord{}, false
 		}
 		// A symlink can change the meaning of '..'. Preserve a leading double slash too.
@@ -45,6 +46,34 @@ func comparableFile(w *syntax.Word) (fileWord, bool) {
 	}
 	suffix, ok := leadingParamSuffix(w.Parts, p.Param.Value)
 	return fileWord{p.Param.Value, suffix}, ok
+}
+
+// Unlike the offline protected_write signal, this requires a file open
+// that truncates. Don't infer a destination from an arbitrary variable.
+func sensitiveTruncation(r *syntax.Redirect, cwd string) bool {
+	out, ok := fileOutput(r)
+	if !ok || (out.Mode != "truncate" && out.Mode != "clobber") {
+		return false
+	}
+	parts := unslashed(r.Word.Parts)
+	name, fixed := literal(parts, false)
+	if !fixed {
+		name = homePath(parts)
+	}
+	if name == "" || strings.ContainsRune(name, elsewhere) || strings.HasSuffix(name, "/") {
+		return false
+	}
+	if fixed && !path.IsAbs(name) {
+		name = path.Join(cwd, name)
+	} else {
+		name = path.Clean(name)
+	}
+	// A linked worktree's .git is itself a file.
+	switch path.Base(name) {
+	case ".git", ".git-credentials", ".pgpass":
+		return true
+	}
+	return sensitiveFile(name)
 }
 
 type fileAccess uint8

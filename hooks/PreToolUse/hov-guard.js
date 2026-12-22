@@ -6,7 +6,8 @@
  * a recursive removal of a kept folder that is written out in the command, a removal
  * spelled so that hov-guard's `rm` stand-in will not see it run (sudo, a full path
  * to rm, find's own delete), writing over a disk, and the calls that delete a
- * server, a volume, a repository or a WSL distribution.
+ * server, a volume, a repository or a WSL distribution. It also checks specific
+ * truncating redirects and literal SQL passed to a database client.
  *
  * The judgment is not made here. This file decides whether the command could be one
  * of those from its text, and only then asks the `decide` program that
@@ -34,7 +35,7 @@ const DECIDE_TIMEOUT_MS = 5000;
 
 // Spellings only this layer covers: the stand-in never sees what they remove. Kept in
 // step with `uncovered` in tools/hov-guard/redirects/decide.go.
-const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|wsl|dd|gh)\b|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
+const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|wsl|dd|gh|psql|mysql|mariadb|sqlite3)\b|>|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
 
 /**
  * Each line is a necessary condition for one family of refusals: a command that
@@ -42,8 +43,15 @@ const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|m
  * Written out one test at a time: the native build cannot compile a table that
  * mixes patterns with "no second pattern".
  */
-function shapes(command) {
-  return (/\brm\b/.test(command) && /-[a-zA-Z]*[rR]/.test(command))
+function shapes(command, cwd) {
+  // Ignore only complete descriptor copies and null sinks, never a second
+  // redirect or a filename that just starts with the same characters.
+  return (command.includes('>')
+      && (/<|\b(cat|sort|uniq|wc|head|tail|grep|sed|awk|jq)\b|\.(git|ssh|env|netrc|pgpass)|authorized_keys/.test(command)
+        || (typeof cwd === 'string' && /(?:^|\/)\.(git|ssh)(?:\/|$)/.test(cwd)))
+      && command.replace(/>(?:&[012]|[ \t]*\/dev\/null)(?:$|[ \t\n;|&])/g, '').includes('>'))
+    || /\b(psql|mysql|mariadb|sqlite3)\b/.test(command)
+    || (/\brm\b/.test(command) && /-[a-zA-Z]*[rR]/.test(command))
     || (/\bfind\b/.test(command) && /-delete\b/.test(command))
     || (/\bdd\b/.test(command) && /\bof=/.test(command))
     || /\b(mkfs|mke2fs|mkswap|wipefs|blkdiscard)\b/.test(command)
@@ -69,8 +77,8 @@ function joined(command) {
   return command.replace(/\\\n|[\\'"]/g, '');
 }
 
-function shaped(command) {
-  return shapes(command) || (/[\\'"]/.test(command) && shapes(joined(command)));
+function shaped(command, cwd) {
+  return shapes(command, cwd) || (/[\\'"]/.test(command) && shapes(joined(command), cwd));
 }
 
 function uncovered(command) {
@@ -184,7 +192,7 @@ function run(rawInput, ctx) {
     const input = ctx ? ctx.input : JSON.parse(rawInput);
     if (!input || input.tool_name !== 'Bash') return rawInput;
     const command = input.tool_input && input.tool_input.command;
-    if (typeof command !== 'string' || !shaped(command) || !switchedOn()) return rawInput;
+    if (typeof command !== 'string' || !shaped(command, input.cwd) || !switchedOn()) return rawInput;
 
     setDenyContext({
       guard: 'hov-guard',
@@ -192,7 +200,7 @@ function run(rawInput, ctx) {
       sessionId: input.session_id,
       agentId: input.agent_id,
       tool: input.tool_name,
-      command,
+      // The logger retains a command excerpt. SQL and redirected values can be private.
     });
 
     const answer = ask(command, input.cwd);

@@ -150,12 +150,26 @@ test('a command that cannot be one it refuses never starts the checker', async (
     'gh pr list',
     'wsl --list',
     'echo done',
+    'ls 2>&1',
+    'printf ok > "$OUT"',
+    'test -e report 2>/dev/null',
+    'grep item report 2>&1 | head',
+    'cat file > /dev/null 2>&1',
   ];
   for (const command of routine) {
     assert.strictEqual(hovGuard.shaped(command), false, command);
     assertQuietPassThrough(await runHook(HOOK, bash(command), { env: { ...ON, HOV_GUARD_DECIDE: w.refuses.program } }), command);
   }
   assert.deepStrictEqual(w.refuses.requests(), []);
+});
+
+test('a relative output inside Git or SSH metadata reaches the checker', async (t) => {
+  const w = world(t);
+  const env = { ...ON, HOV_GUARD_DECIDE: w.refuses.program };
+  for (const cwd of ['/work/.git', '/work/.git/refs', '/home/user/.ssh']) {
+    assertPreToolUseDeny(await runHook(HOOK, bash(': > HEAD', { cwd }), { env }));
+  }
+  assertQuietPassThrough(await runHook(HOOK, bash(': > HEAD', { cwd: '/work' }), { env }));
 });
 
 test('every family it refuses reaches the checker', () => {
@@ -186,6 +200,19 @@ test('every family it refuses reaches the checker', () => {
     'cd /tmp && sudo rm -rf --no-preserve-root /',
     'gh pr list --repo owner/repo && gh repo delete owner/repo',
     'gh repo\ndelete owner/repo',
+    'sort report > report',
+    'cat report 2>/dev/null > report',
+    'sort report > report 2>&1',
+    'cat 1file >&1file',
+    'echo ok >/dev/null/.git/config',
+    "psql -c 'DROP TABLE sample' 2>&1",
+    'tr a b <ledger >ledger',
+    '> .git/HEAD',
+    'printf x >| "$HOME/.ssh/authorized_keys"',
+    "p'sql' -c 'DROP TABLE example'",
+    'mysql -e "DELETE FROM sample"',
+    'mariadb --execute="TRUNCATE sample"',
+    'sqlite3 db "DROP TABLE sample"',
     // A backslash the shell drops does not hide the program.
     'sudo \\rm -rf /srv/data',
     'sudo r\\m -rf /srv/data',
@@ -281,7 +308,8 @@ test('the checker receives the actual stand-in coverage even when it answers', a
 test('joining quoted word parts still reaches the checker and preserves fallback refusals', async (t) => {
   const w = world(t);
   const active = withStandIn(w.dir);
-  for (const command of ["terra'form' destroy", 'hcloud server de"le"te test', "su'do' r'm' -r /", 'f"i"nd . -del"ete"']) {
+  for (const command of ["terra'form' destroy", 'hcloud server de"le"te test', "su'do' r'm' -r /", 'f"i"nd . -del"ete"',
+    "ps'ql' -c 'TRUNCATE sample'", 'sort report > report', '> .git/HEAD']) {
     assert.strictEqual(hovGuard.shaped(command), true, command);
     const res = await runHook(HOOK, bash(command), { env: { ...active, HOV_GUARD_DECIDE: path.join(w.dir, 'missing') } });
     assertPreToolUseDeny(res, command);
@@ -383,8 +411,10 @@ test('inside bash-all: off by default, and a refusal wins once it is on', async 
 test('a refusal is logged as a papercut under this guard\'s name', async (t) => {
   const w = world(t);
   const store = path.join(w.dir, 'papercuts');
-  const res = await runHook(HOOK, bash('rm -rf /home/user'), { env: { ...ON, HOV_GUARD_DECIDE: w.refuses.program, PAPERCUT_STORE: store } });
-  assertPreToolUseDeny(res);
+  for (const command of ['rm -rf /home/user', 'psql -c "DROP TABLE private_sample"', 'printf private_sample > .env']) {
+    const res = await runHook(HOOK, bash(command), { env: { ...ON, HOV_GUARD_DECIDE: w.refuses.program, PAPERCUT_STORE: store } });
+    assertPreToolUseDeny(res);
+  }
   const logged = [];
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -394,5 +424,6 @@ test('a refusal is logged as a papercut under this guard\'s name', async (t) => 
     }
   };
   walk(store);
-  assert.match(logged.join('\n'), /guard_blocked:hov-guard/);
+  assert.strictEqual(logged.join('\n').match(/guard_blocked:hov-guard/g)?.length, 3);
+  assert.doesNotMatch(logged.join('\n'), /private_sample/);
 });

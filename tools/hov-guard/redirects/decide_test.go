@@ -60,6 +60,88 @@ func newLab(t *testing.T) lab {
 	return l
 }
 
+// The rm stand-in cannot see redirects or SQL. Check both hook environments.
+func checkEffect(t *testing.T, command, rule string) {
+	t.Helper()
+	for _, noStandIn := range []bool{false, true} {
+		a := newDecider().decide(request{Command: command, NoStandIn: noStandIn})
+		if rule == "" {
+			if a.Decision != "allow" || a.Rule != "" {
+				t.Errorf("%q: want allow, got %+v", command, a)
+			}
+		} else if a.Decision != "deny" || !a.Fixed || a.Rule != rule || a.Message == "" || a.Target != "" || strings.Contains(a.Message, "private_sample") {
+			t.Errorf("%q: want fixed %s without command details, got %+v", command, rule, a)
+		}
+	}
+}
+
+func TestDecideSensitiveWorkingDirectory(t *testing.T) {
+	l := newLab(t)
+	l.check(t, []decideCase{
+		{"relative metadata", "{repo}", `cd .git && : > HEAD`, "protected_write", "", "fixed"},
+		{"already in metadata", "{repo}/.git", `: > HEAD`, "protected_write", "", "fixed"},
+		{"in key directory", "{home}", `cd .ssh && echo x > id`, "protected_write", "", "fixed"},
+		{"redirect before cd", "{repo}/.git", `cd .. > HEAD`, "protected_write", "", "fixed"},
+		{"left metadata", "{repo}/.git", `cd .. && : > HEAD`, "", "", ""},
+		{"outside metadata", "{repo}/.git", `: > ../report`, "", "", ""},
+		{"home not cwd", "{repo}/.git", `: > "$HOME/report"`, "", "", ""},
+		{"unknown destination", "{repo}/.git", `: > "$OUT"`, "", "", ""},
+		{"different working folder", "{repo}", `(cd .git); : > HEAD`, "", "", ""},
+	})
+}
+
+func TestDecideSQLBodiesAndShellExamples(t *testing.T) {
+	procedure := `CREATE PROCEDURE sample_cleanup() LANGUAGE SQL BEGIN ATOMIC SELECT 1; DELETE FROM sample; END;`
+	checkEffect(t, `psql -c '`+procedure+`'`, "")
+	checkEffect(t, `psql -c '`+procedure+` DELETE FROM sample;'`, "sql")
+	checkEffect(t, `psql -c 'CREATE OR REPLACE FUNCTION cleanup() RETURNS void LANGUAGE SQL BEGIN ATOMIC SELECT 1; DELETE FROM sample; END;'`, "")
+	checkEffect(t, `psql -c 'BEGIN; DELETE FROM sample; COMMIT;'`, "sql")
+	for _, flag := range []string{"-X", "--no-psqlrc"} {
+		checkEffect(t, `psql `+flag+` -c 'DELETE FROM sample'`, "sql")
+		checkEffect(t, `psql `+flag+` -c 'DELETE FROM sample WHERE id = 1'`, "")
+	}
+	checkEffect(t, `sqlite3 sample.db 'CREATE TRIGGER sample_log AFTER INSERT ON sample BEGIN SELECT 1; DELETE FROM scratch; END;'`, "")
+	trigger := `CREATE TEMP TRIGGER log AFTER INSERT ON sample BEGIN SELECT 1; DELETE FROM scratch; END;`
+	checkEffect(t, `sqlite3 sample.db '`+trigger+`'`, "")
+	checkEffect(t, `sqlite3 sample.db '`+trigger+` DELETE FROM sample;'`, "sql")
+	checkEffect(t, `mariadb -e 'DELETE FROM sample /*M! WHERE id = 1 */'`, "")
+	checkEffect(t, `mariadb -e 'DELETE FROM sample /* WHERE id = 1 */'`, "sql")
+	checkEffect(t, `bash -c $'printf "%s" "sort report > report"\n'`, "")
+	checkEffect(t, `bash -c $'sort report > report\n'`, "input_truncated")
+}
+
+func TestDecideDirectEffects(t *testing.T) {
+	for _, cmd := range []string{
+		`> .git/HEAD`, `: >| .git`, `echo x 2>repo/.git/config`, `printf x &> ~/.ssh/authorized_keys`,
+		`cat > "$HOME/.ssh/private_sample"`, `sh -c 'printf x > .netrc'`, `printf x > .env`,
+		`HOV_GUARD_REMOVE=/work printf x > /work/.git/index`,
+	} {
+		checkEffect(t, cmd, "protected_write")
+	}
+	for _, cmd := range []string{
+		`env PGAPPNAME=demo psql -c 'DROP TABLE public.private_sample CASCADE;'`,
+		`bash -c 'psql -c "TRUNCATE TABLE a, b RESTART IDENTITY"'`,
+		`psql -d "$DB" -c 'DELETE FROM records'`, `mysql -e 'DROP TABLE IF EXISTS a, b'`,
+		`echo 'DROP TABLE demo' | psql`, `sqlite3 demo.db -cmd 'DROP TABLE items'`,
+		`sqlite3 :memory: "ATTACH 'sample.db' AS data; DELETE FROM data.items;"`,
+	} {
+		checkEffect(t, cmd, "sql")
+	}
+	for _, cmd := range []string{
+		`echo ok >> .env`, `echo ok <> .git/HEAD`, `echo x 2>&1`, `cat .git/HEAD > copy`,
+		`echo x > .gitignore`, `echo x > .env.example`, `echo x > /dev/stderr`, `> "$OUT"`,
+		`cp .netrc copy`, `mv -T "$a" "$b"`, `printf '%s' 'example > .git/HEAD'`,
+		`echo 'psql -c "DROP TABLE demo"'`, "cat <<'EOF'\npsql -c 'DROP TABLE demo'\nEOF",
+		`psql -c 'TRUNCATE TABLE x WHERE id = 1'`, `psql -c 'DROP TABLE a and then b'`,
+		`psql -c 'DROP TABLE missing.'`, `psql -c 'DELETE FROM items LIMIT 1'`,
+		`sqlite3 demo.db 'TRUNCATE example'`, `sqlite3 :memory: 'DROP TABLE IF EXISTS demo'`,
+		`echo 'DROP TABLE demo' | xargs psql`, `echo 'DROP TABLE demo' | (echo ok; psql -c 'select 1')`,
+		`bash -c "sort $one > $two"`, `echo ok > scratch/report`, `cat file | (cd other && sort >file)`,
+	} {
+		checkEffect(t, cmd, "")
+	}
+}
+
 // The two disks: one mounted, one not.
 func fakeDevice(path string) (bool, string) {
 	switch path {

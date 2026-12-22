@@ -883,6 +883,10 @@ test('compiled native binary: byte-identical differential matrix across all 8 gu
     // hov-guard runs inside bash-all only: it has no route of its own.
     { name: 'hov-guard: off by default', ...viaAll, stdin: bash('rm -rf /home/user'), env: { HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: deny from the checker', ...viaAll, stdin: bash('rm -rf /home/user'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
+    { name: 'hov-guard: input truncation reaches checker', ...viaAll, stdin: bash('sort report > report'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
+    { name: 'hov-guard: relative metadata output', ...viaAll, stdin: bash(': > HEAD', { cwd: '/work/.git' }), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
+    { name: 'hov-guard: only discarded output', ...viaAll, stdin: bash('cat report >/dev/null 2>&1'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
+    { name: 'hov-guard: SQL reaches checker', ...viaAll, stdin: bash("psql -c 'DROP TABLE sample'"), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: switch read from the overlay env file', ...viaAll, stdin: bash('sudo find / -delete'), env: { HOV_STACK_OVERLAY: hgOverlay, HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: allow from the checker', ...viaAll, stdin: bash('rm -rf ./build'), env: { ...hgOn, HOV_GUARD_DECIDE: hgAllows } },
     { name: 'hov-guard: unshaped command never asks', ...viaAll, stdin: bash('ls -la'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },

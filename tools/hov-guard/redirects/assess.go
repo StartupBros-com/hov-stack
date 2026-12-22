@@ -14,6 +14,7 @@ type assessment struct {
 	Assessment string   `json:"assessment"`
 	Loss       []string `json:"loss,omitempty"`
 	Review     []string `json:"review,omitempty"`
+	strictSQL  bool     // --decide requires a complete target list; --assess keeps the wider signal.
 }
 
 func (a *assessment) loss(reason string) {
@@ -180,7 +181,15 @@ func protected(name string) bool {
 		}
 	}
 	switch path.Base(name) {
-	case ".bashrc", ".zshrc", ".profile", ".env", ".gitconfig", ".netrc", "authorized_keys":
+	case ".bashrc", ".zshrc", ".profile", ".gitconfig":
+		return true
+	}
+	return sensitiveFile(name)
+}
+
+func sensitiveFile(name string) bool {
+	switch path.Base(name) {
+	case ".env", ".netrc", "authorized_keys":
 		return true
 	}
 	return strings.Contains("/"+name, "/.ssh/") || strings.Contains("/"+name, "/.git/")
@@ -251,6 +260,10 @@ func (a *assessment) command(words []*syntax.Word, input shellInputData) {
 				return
 			}
 		}
+		if isSQLClient(tool) {
+			a.sql(tool, args, input)
+			return
+		}
 		switch tool {
 		case dynamic, "":
 			a.review("dispatch")
@@ -297,8 +310,6 @@ func (a *assessment) command(words []*syntax.Word, input shellInputData) {
 			}
 		case "docker", "docker-compose":
 			a.docker(tool, args, input)
-		case "psql", "mysql", "mariadb", "sqlite3":
-			a.sql(tool, args, input)
 		case "terraform", "tofu", "hcloud", "kubectl", "helm", "aws":
 			a.infrastructure(tool, args)
 		case "sh", "bash", "dash", "zsh", "ksh", "eval", "source", ".", "xargs", "python", "python3", "node", "perl", "ruby", "php":
