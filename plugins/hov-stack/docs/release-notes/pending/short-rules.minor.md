@@ -1,7 +1,8 @@
 ## Highlights
 
-- Full harness installs: the global rules in `CLAUDE.md` go from 16 KB to 3 KB. They say what done means, when to stop and ask, how a change reaches main, and how not to lose work. The detail moved to `HARNESS.md`, which an agent opens when it needs it.
-- On the same planted situations the short rules were followed as often as the long ones, and small tasks cost about a third less.
+- Full harness installs: the rules every session loads go from 16 KB to 3 KB. The detail moved to a page agents open when they need it.
+- The short rules say what done means, when to stop and ask, how a change reaches main, and how not to lose work.
+- On the same planted situations they were followed as often as the long ones, and small tasks cost about a third less.
 
 ## Upgrade
 
