@@ -474,6 +474,132 @@ class Case(unittest.TestCase):
     def test_finding_no_repository_fails_the_pass(self):
         self.run_tool("save", code=1)
 
+    def test_checkouts_git_lists_elsewhere_are_copied(self):
+        repo = self.repo()
+        trees = self.tmp / "trees"
+        self.git(repo, "worktree", "add", "-q", "-b", "feature", str(trees / "before"))
+        (trees / "before").rename(trees / "after")
+        split = self.roots / "split"
+        self.git(self.tmp, "clone", "-q", "--separate-git-dir", str(self.tmp / "split.git"),
+                 str(self.tmp / "app-remote.git"), str(split))
+        stranger = trees / "stranger"
+        self.git(self.tmp, "clone", "-q", str(self.tmp / "app-remote.git"), str(stranger))
+        for checkout in (trees / "after", split, stranger):
+            (checkout / "new.txt").write_text(checkout.name + "\n")
+        self.run_tool("save")
+        for n, checkout in enumerate((trees / "after", split)):
+            (ident, _), = self.copies("files", checkout)
+            out = self.restore(ident, name="out%d" % n)
+            self.assertEqual((out / "files" / "new.txt").read_text(), checkout.name + "\n")
+        self.assertEqual(self.copies("files", stranger), [])  # another repository, outside ROOT
+
+    def test_a_branch_that_cannot_be_packed_costs_only_itself(self):
+        repo = self.repo()
+        self.git(repo, "checkout", "-q", "-b", "broken")
+        (repo / "folder").mkdir()
+        self.commit(repo, "folder/lost.txt", "lost")
+        lost = self.git(repo, "rev-parse", "HEAD:folder")
+        self.git(repo, "checkout", "-q", "main")
+        good = self.commit(repo, "good.txt", "good")
+        (repo / ".git" / "objects" / lost[:2] / lost[2:]).unlink()
+        said = self.run_tool("save")
+        self.assertIn("heads/broken lacks part of its history or files", said)
+        ident = self.copies("commits", repo / ".git")[0][0]
+        self.assertIn("the last pass did not save: %s: heads/broken" % (repo / ".git"), self.run_tool("list"))
+        self.git(repo, "branch", "-qD", "broken")
+        self.run_tool("save")
+        self.assertNotIn("the last pass did not save", self.run_tool("list"))
+        shutil.rmtree(repo)
+        out = self.recover(ident, self.tmp / "app-remote.git")
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/main"), good)
+
+    def test_a_partial_clone_keeps_saving_after_a_remote_branch_goes(self):
+        seed = self.repo("seed")
+        origin = self.tmp / "seed-remote.git"
+        self.git(origin, "config", "uploadpack.allowFilter", "true")
+        self.git(seed, "checkout", "-q", "-b", "gone")
+        self.commit(seed, "f", "one")
+        self.commit(seed, "f", "two")
+        self.git(seed, "push", "-q", "origin", "gone")
+        self.git(self.roots, "clone", "-q", "--filter=blob:none", "file://%s" % origin, "partial")
+        repo = self.roots / "partial"
+        self.git(repo, "checkout", "-q", "-b", "on-gone", "origin/gone")
+        self.git(repo, "checkout", "-q", "-b", "mine", "origin/main")
+        self.run_tool("save")
+        self.git(seed, "push", "-q", "origin", ":gone")
+        self.git(repo, "fetch", "-q", "--prune")
+        mine = self.commit(repo, "mine.txt", "mine")
+        self.assertIn("heads/on-gone lacks part", self.run_tool("save"))
+        ident = self.copies("commits", repo / ".git")[0][0]
+        out = self.recover(ident, origin)
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/mine"), mine)
+
+    def test_a_bitmap_does_not_leave_a_file_out_of_the_pack(self):
+        repo = self.repo()
+        self.git(repo, "checkout", "-q", "-b", "other")
+        self.commit(repo, "shared.txt", "\n".join(map(str, range(500))))
+        self.git(repo, "push", "-q", "origin", "other")
+        self.git(repo, "checkout", "-q", "main")
+        self.git(repo, "branch", "-qD", "other")
+        self.git(repo, "repack", "-adbq")
+        self.git(repo, "checkout", "-q", "origin/other", "--", "shared.txt")
+        self.git(repo, "commit", "-qm", "take the file only")
+        self.run_tool("save")
+        self.git(repo, "push", "-q", "origin", ":other")
+        self.run_tool("save")
+        ident = self.copies("commits", repo / ".git")[0][0]
+        origin = self.tmp / "app-remote.git"
+        self.git(origin, "gc", "-q", "--prune=now")
+        shutil.rmtree(repo)
+        out = self.recover(ident, origin)
+        self.assertIn("499", self.git(out, "show", "refs/restored/heads/main:shared.txt"))
+
+    def test_a_branch_name_that_is_not_utf8_does_not_stop_restore(self):
+        repo = self.repo()
+        head = self.commit(repo, "one.txt", "one")
+        for name in (b"b-\xe9", b"zz-after"):
+            subprocess.run([b"git", b"-C", os.fsencode(repo), b"branch", name], env=self.env, check=True)
+        self.run_tool("save")
+        ident = self.copies("commits", repo / ".git")[0][0]
+        self.run_tool("restore", ident, str(self.tmp / "out"), env=dict(self.env, PYTHONIOENCODING="utf-8:strict"))
+        self.assertEqual(self.git(self.tmp / "out" / "repo.git", "rev-parse", "refs/restored/heads/zz-after"), head)
+
+    def test_a_pack_damaged_in_place_is_found_and_written_again(self):
+        repo = self.repo(remote=False)
+        self.run_tool("save")
+        pack, = (self.store / "packs").iterdir()
+        good = pack.read_bytes()
+        pack.write_bytes(good[:-30] + bytes(30))
+        os.utime(self.store / "pruned", (1, 1))  # packs are read back when a prune is due
+        self.run_tool("save")
+        ident = self.copies("commits", repo / ".git")[0][0]
+        shutil.rmtree(repo)
+        self.recover(ident, None)
+
+    def test_a_credential_in_a_remote_address_is_not_stored(self):
+        repo = self.repo()
+        self.commit(repo, "one.txt", "one")
+        for n, url in enumerate(("HTTPS://u:SECRET@example.invalid/a", "https://u:SEC/RET@example.invalid/b",
+                                 "https://example.invalid/c?private_token=SECRET", "hg::https://SECRET@example.invalid/d",
+                                 "u:SECRET@example.invalid:e", "git@example.invalid:kept/f")):
+            self.git(repo, "config", "remote.name with space %d.url" % n, url)
+        self.run_tool("save")
+        record = b"".join(p.read_bytes() for p in (self.store / "copies").rglob("*.json"))
+        self.assertNotIn(b"SEC", record)
+        self.assertNotIn(b"RET", record)
+        for kept in (b'"git@example.invalid:kept/f"', b'"HTTPS://example.invalid/a"', b'"https://example.invalid/c"'):
+            self.assertIn(kept, record)
+
+    def test_a_stash_without_a_reflog_is_saved(self):
+        repo = self.repo()
+        (repo / "tracked.txt").write_text("stashed\n")
+        self.git(repo, "stash", "-q")
+        stash = self.git(repo, "rev-parse", "refs/stash")
+        (repo / ".git" / "logs" / "refs" / "stash").unlink()
+        self.run_tool("save")
+        out = self.recover(self.copies("commits", repo / ".git")[0][0], None)
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/stash/0"), stash)
+
     def test_a_removed_worktrees_commits_are_found_by_its_path(self):
         repo = self.repo()
         tree = self.tmp / "wt-feature"
