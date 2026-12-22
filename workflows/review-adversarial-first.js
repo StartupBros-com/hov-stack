@@ -352,7 +352,6 @@ function checkLensCoverage(lensResults, expectedLensIds, diffLineCount) {
 // rerun flags; this block consumes its entire read result without a display cap.
 // === ROUNDS:BEGIN ===
 const HEX40 = /^[0-9a-f]{40}$/
-// Keep byte-for-byte diff options aligned with review-prose-exemption.py.
 // The captured file is the semantic evidence read by every existing lens.
 const CANONICAL_DIFF =
   'git --no-replace-objects -c core.quotePath=true diff ' +

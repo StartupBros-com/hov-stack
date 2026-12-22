@@ -244,9 +244,9 @@ class ClaudeMdByteBudgetTests(unittest.TestCase):
 # hov-stack #420 (2026-11-04) moved each offered tool's lines out of
 # CLAUDE.md into that tool's file under the hov-setup skill's instructions/
 # directory, which ./setup writes into rules/hov-stack-tools.md only when the
-# tool is installed. The pro-gate gating sentence and the Pro-stop rule now
-# live in pro-gate.md, so they are pinned there; the Merge-and-end bullet
-# routes session merges through the landing script.
+# tool is installed. The Merge-and-end bullet routes session merges through the
+# landing script. The /pro-gate rule it also named was retired on 2026-12-21
+# (#1553); no always-loaded rule may name it again.
 ITEM_ONE_KEEPS = (
     "ends with `result:` once the Merge-and-end rule below has run",
     "`merged at <sha>`, or `blocked on <reason>` with the PR left open",
@@ -260,61 +260,14 @@ MERGE_AND_END_KEEPS = (
     "open the PR with `gh pr create` (not draft",
     "one fresh `/ce-code-review` reader take the whole diff against its merge base",
     "Run each counterexample and suspicion; fix what holds",
-    "start any due `/pro-gate` alongside CI",
     "land only through `~/.claude/scripts/pr-land.sh` in background from its worktree",
-    "waits for CI, checks review evidence, merges the exact head and runs wt-done",
+    "waits for CI, merges the exact head and runs wt-done",
     "Nothing runs after the session ends: no `pr-handoff.sh`, no pr-owner unit, no dispatcher pickup",
     "`/review-adversarial-first` and `/codex:adversarial-review` run only when the operator names them",
 )
 
-PRO_GATE_MD = CLAUDE_DIR / "plugins" / "hov-stack" / "skills" / "hov-setup" / "instructions" / "pro-gate.md"
-
-# The operator widened the gate on 2026-11-17 to money and data-overwrite code:
-# the ladder-removal audit found the dropped tiers' real catches sat there,
-# where no later fix commit records the bug, so those clauses are pinned too.
-PRO_GATE_KEEPS = (
-    "One `/pro-gate` review runs only when the diff touches billing, auth, migrations or CI",
-    "or changes code that moves real money or paid credits",
-    "or that deletes or overwrites user or operator data",
-    "worktrees that may hold uncommitted work; not caches or build output",
-    # #1545: a clean review counts only for the commits it read (pr-land checks that since
-    # #1540). A replay of recent merges: a review that left only P2s never vouches for later
-    # commits, so P2s wait rather than forcing a second round.
-    "run it before landing, fix its P0 and P1 findings (P2s can wait)",
-    # #1550: pushed P0/P1 fixes get a follow-up review that checks each earlier finding;
-    # since #1559 --pro-fixed never merges, so this follow-up is the only way they land.
-    "then send the fixes back through `/pro-gate` as a follow-up review of the whole PR with `--confirm <that review's file>`",
-    "which marks each earlier finding RESOLVED or STILL-PRESENT",
-    "A review vouches only for the commits it read (the `head` line of `$PRO_GATE_HOME/rounds/<key>.last`)",
-    "any later commit of your own goes back through `/pro-gate`, fixes included",
-    "a merge from the base counts only if it changes the PR's own lines",
-    "A Pro stop (governor, delivery failure, loop cap) is reported, never re-queried",
-    "an absent record is unknown, not zero",
-    "never report that merge as a Pro pass",
-    "`PRO_GATE_ROUNDS_CONTINUE=1` and `PRO_GATE_FORCE_ROUND=1` are operator-only",
-)
-
-# pr-land's landing line, written after pro-gate's where the config dir holds the script
-# (a plugin-only install has none). #1545: of 26 recent review-due merges, 14 were made by
-# hand around pr-land; one --pro-fixed landing carried new CI work beyond its fix.
-PR_LAND_MD = PRO_GATE_MD.with_name("pr-land.md")
-PR_LAND_KEEPS = (
-    "with `{script} --pro`, run in the background from its worktree, never a bare `gh pr merge`",
-    "always pass `--pro`, since it detects only `.github/` and migrations paths",
-    "On `pending:` or `unconfirmed:` re-run it; on `red:` or `blocked:` act on its reason or leave the PR open with it",
-    "Include `--review-team AUTHOR,READER` with the actual author and fresh reader families",
-    "Only proven delivery loss with a fresh grant can trigger one independent fallback",
-    "Review-test: <case> | before: <failure> | after: <result>",
-    "Push only those fixes and add `--pro-fixed` for independent verification",
-    "Peer reviews are advisory only, including fix verification",
-    "A follow-up `/pro-gate` review of the fixes that leaves no open P0 or P1 clears it: land that with `--pro`, not `--pro-fixed`",
-)
-
-# #1550 retired the unreviewed-fix rule; either phrase returning puts it back in every session.
-PRO_GATE_RETIRED = (
-    "no second round for those fixes",
-    "except the fixes for that review's P0 and P1 findings",
-)
+# The files ./setup copies into rules/hov-stack-tools.md, loaded in every session like CLAUDE.md.
+TOOL_RULES = CLAUDE_DIR / "plugins" / "hov-stack" / "skills" / "hov-setup" / "instructions"
 
 # Retired by the ruling; any of these returning means the ladder or the
 # handoff path has been re-added to the always-loaded rules.
@@ -323,6 +276,7 @@ RETIRED_PHRASES = (
     "Review ladder:",
     "hand off with `~/.claude/scripts/pr-handoff.sh`",
     "arm `gh pr merge --auto --squash` as one last action",
+    "/pro-gate",
 )
 
 
@@ -345,28 +299,18 @@ class ClaudeMdMergeAndEndTests(unittest.TestCase):
         missing = [phrase for phrase in MERGE_AND_END_KEEPS if phrase not in rule]
         self.assertEqual(missing, [], "the Merge-and-end bullet lost a sentence the rule depends on")
         steps = ["one fresh `/ce-code-review`", "open the PR with `gh pr create` (not draft",
-                 "start any due `/pro-gate`", "land only through", "waits for CI", "checks review evidence",
+                 "land only through", "waits for CI",
                  "merges the exact head", "runs wt-done", "Nothing runs after the session ends"]
         positions = [rule.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
         self.assertNotIn("gh pr merge", rule)
 
-    def test_pro_gate_instructions_keep_the_gate_and_stop_rules(self) -> None:
-        text = PRO_GATE_MD.read_text(encoding="utf-8")
-        missing = [phrase for phrase in PRO_GATE_KEEPS if phrase not in text]
-        self.assertEqual(missing, [], "pro-gate.md lost a sentence the merge-and-end rule depends on")
-        returned = [phrase for phrase in PRO_GATE_RETIRED if phrase in text + PR_LAND_MD.read_text(encoding="utf-8")]
-        self.assertEqual(returned, [], "the rule that pushed P0/P1 fixes land unreviewed came back")
-
-    def test_pr_land_instructions_keep_the_landing_rule(self) -> None:
-        text = PR_LAND_MD.read_text(encoding="utf-8")
-        missing = [phrase for phrase in PR_LAND_KEEPS if phrase not in text]
-        self.assertEqual(missing, [], "pr-land.md lost a sentence the merge-and-end rule depends on")
-
     def test_retired_ladder_and_handoff_text_does_not_return(self) -> None:
-        text = CLAUDE_MD.read_text(encoding="utf-8")
+        sources = [CLAUDE_MD, *sorted(TOOL_RULES.glob("*.md"))]
+        self.assertGreater(len(sources), 1, "the generated tool rules' source folder moved")
+        text = "\n".join(path.read_text(encoding="utf-8") for path in sources)
         returned = [phrase for phrase in RETIRED_PHRASES if phrase in text]
-        self.assertEqual(returned, [], "retired review-ladder or pr-handoff doctrine is back in CLAUDE.md")
+        self.assertEqual(returned, [], "retired review-ladder or pr-handoff doctrine is back in the always-loaded rules")
 
     def test_planted_negative_one_byte_over_the_ceiling_fails(self) -> None:
         # Runs the production ceiling test against a copy one byte past it.

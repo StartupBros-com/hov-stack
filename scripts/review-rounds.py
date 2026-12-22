@@ -323,8 +323,7 @@ def validate_record(record) -> list[str]:
     if not isinstance(record.get("ledger_errors"), list):
         err("ledger_errors", "must be an array")
 
-    # Optional positive semantic attestation. Omission preserves legacy records
-    # but cannot authorize an ordinary-prose terminal exemption.
+    # Optional positive semantic attestation. Omission preserves legacy records.
     if "ordinary_prose" in record:
         prose = record["ordinary_prose"]
         lenses = {"own-doctrine", "strongest-lever", "no-op-or-regression"}

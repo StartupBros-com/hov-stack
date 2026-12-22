@@ -5,7 +5,6 @@
   then ../instructions/data-commands.md naming the bundled data commands on PATH.
   Where session-search's timer is enabled and hov-search is not already on PATH,
   ../instructions/session-search.md is appended as the fallback past-session search line.
-  ../instructions/pr-land.md follows pro-gate's lines where the config dir holds scripts/pr-land.sh.
   In a plugin-only install (no ./setup beside the plugin) an offer's lines are not copied: the
   file imports <offer>.md from the marketplace clone in the config dir, which Claude Code's own
   plugin updates move forward, so new wording needs no rerun of /hov-setup (#1624). An offer the
@@ -83,10 +82,6 @@ const DATA = "data-commands";
 // enable` has linked the timer and the config dir holds the script. HOME and XDG_CONFIG_HOME are
 // read from the environment, never the password file, so a run without them reads the timer as off.
 const SESSION_SEARCH = "session-search";
-// pr-land (scripts/pr-land.sh) is not an offer either: every checkout ships it and a plugin-only
-// install has none, so its landing line follows pro-gate's lines only where the config dir
-// holds the script, and pro-gate's own lines stand without it (#1545).
-const PR_LAND = "pr-land";
 
 function stat(path) {
   try {
@@ -219,16 +214,6 @@ function shownPath(path) {
   return home && path.startsWith(home + "/") ? "~" + path.slice(home.length) : path;
 }
 
-// pr-land's block, or null when the config dir holds no scripts/pr-land.sh file (a plugin-only
-// install, which is not a fault, so nothing is left out).
-function prLandBlock(cfg) {
-  const script = join(cfg, "scripts", "pr-land.sh");
-  const real = realOrNull(script);
-  if (!real || !statSync(real).isFile()) return null;
-  const template = readFileSync(join(SOURCES, `${PR_LAND}.md`), "utf8").trim();
-  return { name: PR_LAND, text: template.replaceAll("{script}", shownPath(script)) };
-}
-
 // The blocks this config dir should get, and the installed offers left out, with why.
 // keep (--sync: the file's current text) is for Claude Code's PATH, which can be narrower
 // than the terminal's that last wrote the file: a tool this PATH does not reach (found off it,
@@ -273,11 +258,6 @@ function wanted(report, cfg, keep = null) {
       continue;
     }
     blocks.push(block);
-  }
-  const proGate = blocks.findIndex((b) => b.name === "pro-gate");
-  if (proGate >= 0) {
-    const land = prLandBlock(cfg);
-    if (land) blocks.splice(proGate + 1, 0, land);
   }
   // When hov-search is not already emitted on PATH, session-search's line stands in while its timer is on.
   if (!blocks.some((b) => b.name === "hov-search")) {
