@@ -12,5 +12,6 @@ Update the `hov-stack` plugin and restart Claude Code. Full harness installs run
 
 - Gone from the always-loaded text: the response-shape rules, the worktree command shapes, the model and fan-out tables, peer-message etiquette, and rules that current models follow without being told.
 - The four `ALLOW_*` escapes of the git guard are no longer listed in the rules. Each refusal names the one that clears it, and a test holds that.
+- Rotating a key is no longer on the list of things an agent asks about first. To keep asking, say so in your overlay.
 - One fresh `/ce-code-review` reader still takes the whole diff before a pull request that changes behaviour is pushed. Work with no pull request needs no reviewer.
 - `HARNESS.md` now links the documents that only the old rules file pointed to.
