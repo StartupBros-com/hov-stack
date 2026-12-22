@@ -142,6 +142,13 @@ class RowLimitTests(unittest.TestCase):
         self.assertEqual(len(rows), 100)
         self.assertIn("first 100 rows", err)
 
+    def test_a_limit_below_one_is_refused(self):
+        # The spare row would turn 0 into a valid request with an empty answer.
+        for limit in ("0", "-1"):
+            with self.subTest(limit=limit), self.assertRaises(SystemExit) as stop:
+                self.run_with(5, ["query", "--limit", limit])
+            self.assertEqual(stop.exception.code, 2)
+
     def test_full_page_at_googles_maximum_warns(self):
         # Google rejects a rowLimit above 25,000, so there is no spare row to ask for.
         for available, warns in ((gsc.MAX_ROWS - 1, False), (gsc.MAX_ROWS, True)):

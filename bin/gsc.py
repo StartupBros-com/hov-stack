@@ -106,6 +106,13 @@ def cmd_sites(args) -> int:
 MAX_ROWS = 25000
 
 
+def row_limit(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
 def run_query(args, dimensions):
     end = date.today() - timedelta(days=args.lag)
     start = end - timedelta(days=args.days)
@@ -362,7 +369,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--lag", type=int, default=2, help="days to back off from today")
         p.add_argument(
             "--limit",
-            type=int,
+            type=row_limit,
             default=100,
             help=f"most rows to return (default 100, max {MAX_ROWS}); "
             "warns on stderr when there were more",
