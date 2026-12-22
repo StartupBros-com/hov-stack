@@ -16,6 +16,11 @@
 # review bodies and inline comments posted after the head commit's committer date (a proxy,
 # not the push time). It reports `none` or `unavailable` rather than holding the merge or
 # changing its exit status. The links are advisory; comment bodies never reach the verdict.
+# The verdict also says when the base branch is red: a workflow whose last finished push run
+# there failed. A test can pass on the pull request and fail only on main, and nothing else tells
+# the session that landed it: on 2026-12-22 main stayed red for 13 runs. This merge's own run has
+# not finished yet, so a break shows at the next landing. It reads the branch's newest 100 push
+# runs, a few hours on a busy repository, so a workflow that seldom runs can fail and drop out.
 # Progress and wt-done's own output (its `activation:` lines) go to stderr. Run it in the
 # background: the default waits are longer than a foreground shell call may last.
 #
@@ -189,14 +194,24 @@ comment_links() {
         | "\($url)#\($kind)\(if $kind == "discussion_r" then "" else "-" end)\(.id)"' || return 1
   done
 }
+# Cancelled and skipped runs say nothing about the branch, so the last pass or failure stands.
+base_red() {
+  local ref; ref=$(jq -rn --arg b "$BASE" '$b | @uri') || return 1
+  gh api "repos/$REPO/actions/runs?branch=$ref&event=push&status=completed&per_page=100" |
+    jq -r --arg url "https://github.com/$REPO/actions/runs" '
+      [.workflow_runs[] | select(.conclusion | IN("success", "failure", "timed_out", "startup_failure"))]
+      | group_by(.workflow_id) | map(max_by(.created_at)) | map(select(.conclusion != "success"))
+      | map("\(.name | gsub("[^A-Za-z0-9 ._-]"; "")) \($url)/\(.id)") | join(", ")'
+}
 land_done() {
-  local rc=0 links tail
+  local rc=0 links red tail
   if links=$(comment_links | jq -Rs 'split("\n") | map(select(length > 0)) | unique | join(" ")' -r); then
     links=${links:-none}
   else
     links=unavailable
   fi
-  tail="; comments after head commit date (push-time proxy): $links"
+  if red=$(base_red); then red=${red:+"; $BASE is red: $red"}; else red="; $BASE's own runs unavailable"; fi
+  tail="$red; comments after head commit date (push-time proxy): $links"
   closeout || rc=$?
   [ "$rc" = 0 ] || finish 4 "merged $MERGED$tail; wt-done failed, exit $rc"
   finish 0 "merged $MERGED$tail"

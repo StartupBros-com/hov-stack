@@ -78,6 +78,7 @@ case "$*" in
   "pr view $P --repo $R --json body,closingIssuesReferences")
     [ "${STUB_CLOSES_FAIL:-0}" = 0 ] || { echo 'gh: Bad Gateway (HTTP 502)' >&2; exit 1; }
     n=$(count closes); f="$FIX/closes.json"; [ -f "$FIX/closes.$n.json" ] && f="$FIX/closes.$n.json"; serve "$f" ;;
+  "api repos/$R/actions/runs?branch=main&event=push&status=completed&per_page=100") serve "$FIX/base-runs.json" ;;
   "api repos/$R/actions/runs?head_sha="*"&per_page=100")
     n=$(count runs); f="$FIX/runs.json"; [ -f "$FIX/runs.$n.json" ] && f="$FIX/runs.$n.json"; serve "$f" ;;
   "pr merge $P --repo $R --squash --match-head-commit "*)
@@ -191,6 +192,7 @@ reset_case() {
   for page in issue review inline; do echo '[]' >"$FIX/$page.json"; done
   green >"$FIX/checks.json"
   runs_done >"$FIX/runs.json"
+  echo '{"workflow_runs":[]}' >"$FIX/base-runs.json"
   closes 'Adds a guard.' >"$FIX/closes.json"
 }
 closes() {   # body [owner/name#N ...]: the PR body, and each issue GitHub lists as closing
@@ -270,6 +272,29 @@ for source in cutoff issue review inline; do
   check "missing $source: unavailable, not a partial list" test "${OUT##*"$advisory"}" = unavailable
   check "missing $source: wt-done still ran once" test "$(cat "$WT_LOG")" = 'DRY_RUN=0'
 done
+
+# Each argument is one push run on the base branch: id, workflow, conclusion, minute.
+base_runs() {
+  printf '%s\n' "$@" | jq -R -s '{workflow_runs: [split("\n")[] | select(length > 0) | split(" ")
+    | {id: (.[0] | tonumber), workflow_id: .[1], name: .[1], conclusion: .[2], created_at: "2026-12-22T04:\(.[3]):00Z"}]}' \
+    >"$FIX/base-runs.json"
+}
+reset_case; base_runs '1 CI success 10' '2 CI failure 20' '3 Deploy success 20'; run 7 --repo "$R"
+landed 'main is red'
+check 'main is red: names the workflow and its run' has "$OUT" "; main is red: CI https://github.com/$R/actions/runs/2; comments"
+reset_case; base_runs '2 CI failure 20' '3 CI cancelled 30'; run 7 --repo "$R"
+landed 'main is red under a cancelled run'
+check 'a cancelled run does not hide the failure' has "$OUT" 'main is red: CI'
+reset_case; base_runs '2 CI timed_out 20' '3 Deploy startup_failure 20'; run 7 --repo "$R"
+landed 'two workflows are red'
+check 'two red workflows: both named' has "$OUT" "main is red: CI https://github.com/$R/actions/runs/2, Deploy https://github.com/$R/actions/runs/3; comments"
+reset_case; base_runs '4 CI success 30' '2 CI failure 20'; run 7 --repo "$R"
+landed 'main is green again'
+check 'main is green again: not mentioned' test "$OUT" = "${OUT//main/}"
+reset_case; rm "$FIX/base-runs.json"; export STUB_GIT_BRANCH=pr-land; run 7 --repo "$R"
+landed 'main unreadable'
+check 'main unreadable: says so, does not read as green' has "$OUT" "main's own runs unavailable"
+check 'main unreadable: wt-done still ran' test "$(cat "$WT_LOG")" = 'DRY_RUN=0'
 
 reset_case; export STUB_GIT_BRANCH=pr-land; run 7 --repo "$R"
 landed 'from its worktree'
