@@ -27,7 +27,7 @@
 # Its wait-and-merge core is marketplace-repin-merge.sh's, without that script's bot-repin
 # identity checks.
 #
-# It does not check for a code review. The fresh read in CLAUDE.md's Merge-and-end rule happens
+# It does not check for a code review. The fresh read that CLAUDE.md asks for happens
 # before the push. --pro, --pro-fixed and --review-team belonged to the retired pro-gate review
 # (#1553): they are accepted and ignored with a note, so a session still following the old rule
 # can land.

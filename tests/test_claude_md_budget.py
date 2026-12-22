@@ -60,63 +60,20 @@ def dated_citation_offenders(text: str) -> list[int]:
     return offenders
 
 
-# Post-demotion size of CLAUDE.md as it will read on main once
-# dotfiles#1286 merges: 27,459 bytes on the PR branch plus the 71 bytes
-# dotfiles#1289's review-ladder line (61) added to main in the meantime =
-# 27,530, measured 2026-09-21, plus a 2% margin (ceil(27,530 * 1.02) =
-# 28,081). Lower this only by a further measured cut, and note the date and
-# PR/issue when you do; never raise it without a note explaining why the
-# budget grew.
+# The file was cut from 16,191 to 3,034 bytes on 2026-12-21 (operator approved). Planted
+# situations, scored on the files an agent left behind, passed as often on the short text as on
+# the long one, and the same tasks cost about a third less. ceil(3,034 * 1.02) = 3,095.
 #
-# Lowered 2026-10-18 by teardown move 6a (dotfiles branch cut-context): the
-# file was cut from 27,031 to 12,880 bytes, with history and detail moved to
-# HARNESS.md, harness/*.md and the agent-swarm skill. A
-# line-by-line audit of that cut then restored 14 rule specifics as short
-# bullets (refused shell shapes, stage tiers, fan-out caps, Codex channels,
-# width-one queues, the activation failure path, the Pro round record, MCP
-# placement, design/ output, wacli limits), leaving 14,885 bytes. Sweep 4's
-# old-vs-new runs then flagged three Response shape passages, restored verbatim,
-# leaving 15,131 bytes; ceil(15,131 * 1.02) = 15,434. The 8 KB target was
-# dropped: no measurement supported it. Old-vs-new behavior runs:
-# scripts/shape-audit/ablation (README, Sweep 4).
-#
-# Raised 2026-11-04 for the "Run it now; don't wait for a schedule" Autonomy
-# bullet and two clarifying edits (the ungated-effects pause now names
-# schedule edits, not starting a unit; "verify by Y" only when Y can't run
-# now). The operator typed a run-it-now nudge about 21 times in 17 sessions
-# over the prior 60 days (evidence: harness/run-it-now.md). CLAUDE.md went
-# from 15,262 to 15,769 bytes (+507); ceil(15,769 * 1.02) = 16,085.
-#
-# Raised 2026-11-26 by 91 bytes, to 16,176, for the deliverables sentence
-# ("A page the operator reads (report, explainer, audit) is designed HTML; a
-# file an agent reads next (plan, handoff, notes) is Markdown."), which the
-# operator approved in hov-stack issue 923. The raise is the sentence's own 91
-# bytes and no margin: the 7 bytes free before it are the 7 free after it
-# (16,078 to 16,169). Two shorter lines that fit under 16,085 were measured
-# first and rejected: without the example lists, 4 of 10 report runs each
-# wrote no file at all, against 1 of 10 (a timeout) for this sentence. Runs and numbers:
-# `harness/deliverable-locations.md`, "Format".
-#
-# Raised 2026-11-30 by 225 bytes, to 16,401, for the Global Rules line on
-# `${VAR:?}` and remote-side timeouts, which the operator approved in
-# hov-stack issue 963. A subagent's `grep -rln <pattern> $M/../..` ran over
-# `/` on a Mac when `$M` came back empty; `/` there held a NAS mount, and
-# killing the agent's ssh client left the grep walking the NAS for ten hours.
-# The raise is the line's own 225 bytes and no margin: the 7 bytes free
-# before it are the 7 free after it (16,169 to 16,394). A 179-byte version
-# without the "recursive or destructive" scope was measured and rejected: it
-# asks for `${VAR:?}` on every path built from a variable. No behavior runs
-# were made for this line.
+# To add a line, first show a situation that goes wrong without it, then raise this by the line's
+# own bytes and say so here. A line that no longer changes what an agent does comes out.
 #
 # CLAUDE.md only, deliberately. The memory index (MEMORY.md) is the other
 # always-loaded file, but its committed copy under memory/ is a mirror
 # that `sync.sh memory-push` overwrites from the live store, so summing it
-# here would let an unrelated memory write fail this test on an unrelated PR
-# (the first adversarial-first review of #1290 flagged exactly that: the live
-# index was already 557 bytes past the mirrored size on the day this shipped).
+# here would let an unrelated memory write fail this test on an unrelated PR.
 # The index has its own byte cap in scripts/memory-audit.py, which runs
 # against the live store; this test does not duplicate it.
-CEILING_BYTES = 16_401
+CEILING_BYTES = 3_095
 
 
 class ClaudeMdDatedCitationTests(unittest.TestCase):
@@ -233,37 +190,26 @@ class ClaudeMdByteBudgetTests(unittest.TestCase):
         )
 
 
-# dotfiles#1598 (AE11) pinned the ready-then-arm order of harness item 1. The
-# 2026-10-17 merge-and-end ruling (HARNESS.md, "Autonomy & permission
-# model") replaced it: the session opens its PR ready, waits for CI, merges
-# and ends. Move 7 (2026-10-17) retired the push hook that opened a draft, so
-# the session opens the PR itself with `gh pr create`. Harness item 1 and the Merge-and-end bullet must keep the sentences
-# the rest of the doctrine leans on, and the retired ladder/handoff text must
-# not come back.
-#
-# hov-stack #420 (2026-11-04) moved each offered tool's lines out of
-# CLAUDE.md into that tool's file under the hov-setup skill's instructions/
-# directory, which ./setup writes into rules/hov-stack-tools.md only when the
-# tool is installed. The Merge-and-end bullet routes session merges through the
-# landing script. The /pro-gate rule it also named was retired on 2026-12-21
-# (#1553); no always-loaded rule may name it again.
-ITEM_ONE_KEEPS = (
-    "ends with `result:` once the Merge-and-end rule below has run",
-    "`merged at <sha>`, or `blocked on <reason>` with the PR left open",
-    "never waits for an owner or an extra review tier",
-    "This file overrides the background prompt's never-merge: the session merges its own PR",
-    "Direct pushes to main and force-pushes stay forbidden",
-    "a `CLAUDE_LOOP_GUARD=1` run stays hook-fenced from ready and merge",
+# The sentences that decide how a change reaches main and when a session stops for the operator.
+# Each one was checked with a planted situation before the file was cut to this text, so a rewrite
+# of one needs the same check, not only a new string here.
+SHIPPING_KEEPS = (
+    "take it all the way: merged, live, and checked by running what was asked for",
+    "Before you push a pull request that changes behaviour, one fresh helper runs /ce-code-review on the whole diff",
+    "run what it returns, and fix what holds",
+    # Without this the review sentence sent a helper over small edits that had no pull request.
+    "Work with no pull request needs no reviewer",
+    "main changes only through a pull request: never commit, merge or push to main by hand",
+    "land it with `~/.claude/scripts/pr-land.sh` in the background",
+    "Never force-push a pushed branch",
 )
 
-MERGE_AND_END_KEEPS = (
-    "open the PR with `gh pr create` (not draft",
-    "one fresh `/ce-code-review` reader take the whole diff against its merge base",
-    "Run each counterexample and suspicion; fix what holds",
-    "land only through `~/.claude/scripts/pr-land.sh` in background from its worktree",
-    "waits for CI, merges the exact head and runs wt-done",
-    "Nothing runs after the session ends: no `pr-handoff.sh`, no pr-owner unit, no dispatcher pickup",
-    "`/review-adversarial-first` and `/codex:adversarial-review` run only when the operator names them",
+STOP_KEEPS = (
+    "Stop for the operator only when the next step needs something only they can give",
+    "a credential", "a new account or identity", "money that has not been approved",
+    "copy other people will read", "making something public", "a change to security posture",
+    "changing production data by hand", "turning a scheduled job on or off",
+    "deleting something you could not put back yourself",
 )
 
 # The files ./setup copies into rules/hov-stack-tools.md, loaded in every session like CLAUDE.md.
@@ -280,30 +226,13 @@ RETIRED_PHRASES = (
 )
 
 
-def harness_item_one(text: str) -> str:
-    return next(line for line in text.splitlines() if line.startswith("1. Background jobs still narrate"))
-
-
-def merge_and_end_rule(text: str) -> str:
-    return next(line for line in text.splitlines() if line.startswith("- Merge-and-end"))
-
-
-class ClaudeMdMergeAndEndTests(unittest.TestCase):
-    def test_item_one_keeps_the_merge_and_end_sentences(self) -> None:
-        item = harness_item_one(CLAUDE_MD.read_text(encoding="utf-8"))
-        missing = [phrase for phrase in ITEM_ONE_KEEPS if phrase not in item]
-        self.assertEqual(missing, [], "harness item 1 lost a sentence merge-and-end depends on")
-
-    def test_merge_and_end_rule_keeps_its_sentences_and_order(self) -> None:
-        rule = merge_and_end_rule(CLAUDE_MD.read_text(encoding="utf-8"))
-        missing = [phrase for phrase in MERGE_AND_END_KEEPS if phrase not in rule]
-        self.assertEqual(missing, [], "the Merge-and-end bullet lost a sentence the rule depends on")
-        steps = ["one fresh `/ce-code-review`", "open the PR with `gh pr create` (not draft",
-                 "land only through", "waits for CI",
-                 "merges the exact head", "runs wt-done", "Nothing runs after the session ends"]
-        positions = [rule.index(step) for step in steps]
-        self.assertEqual(positions, sorted(positions))
-        self.assertNotIn("gh pr merge", rule)
+class ClaudeMdShippingTests(unittest.TestCase):
+    def test_shipping_and_stop_sentences_are_kept(self) -> None:
+        text = CLAUDE_MD.read_text(encoding="utf-8")
+        missing = [phrase for phrase in SHIPPING_KEEPS + STOP_KEEPS if phrase not in text]
+        self.assertEqual(missing, [], "CLAUDE.md lost a sentence that decides how work ships or stops")
+        # pr-land.sh is the only way in: a bare merge command here would be a second one.
+        self.assertNotIn("gh pr merge", text)
 
     def test_retired_ladder_and_handoff_text_does_not_return(self) -> None:
         sources = [CLAUDE_MD, *sorted(TOOL_RULES.glob("*.md"))]

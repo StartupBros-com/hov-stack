@@ -9,22 +9,28 @@ const { runHook, decisionOf, assertPreToolUseDeny, assertPreToolUseAllow, assert
 const HOOK = 'PreToolUse/git-guard.js';
 const cmd = (command) => ({ tool_input: { command } });
 
-test('documents every git-guard escape variable in its CLAUDE.md bullet', () => {
+// The global rules do not list the escapes, so the refusal has to: an agent that meets one of
+// these rules on purpose learns the way out from the message it is given.
+test('every escape variable git-guard honours is named by the refusal it clears', async () => {
+  const refusedFor = {
+    ALLOW_MAIN_COMMIT: 'git push origin HEAD:main',
+    ALLOW_DESTRUCTIVE_GIT: 'git reset --hard',
+    ALLOW_GIT_CONFIG_EXEC: 'git config core.hooksPath /tmp/hooks',
+    ALLOW_AI_TRAILER: 'git commit -m "feat: x\n\nCo-Authored-By: Claude <noreply@anthropic.com>"',
+  };
   const guardSource = fs.readFileSync(path.join(__dirname, '..', 'PreToolUse', 'git-guard.js'), 'utf8');
-  const instructions = fs.readFileSync(path.join(__dirname, '..', '..', 'CLAUDE.md'), 'utf8');
-  const guardEscapes = new Set(guardSource.match(/\bALLOW_[A-Z0-9_]+\b/g) || []);
-  const guardBullets = instructions
-    .split('\n')
-    .filter((line) => line.startsWith('- **Work in worktrees, never main.**'));
-
-  assert.ok(guardEscapes.size > 0, 'git-guard escape-variable collection returned no names');
-  assert.strictEqual(guardBullets.length, 1, 'CLAUDE.md must contain exactly one git-guard bullet');
-  const documentedEscapes = new Set(guardBullets[0].match(/\bALLOW_[A-Z0-9_]+\b/g) || []);
   assert.deepStrictEqual(
-    documentedEscapes,
-    guardEscapes,
-    'the git-guard bullet must document exactly every escape variable referenced by git-guard.js'
+    new Set(guardSource.match(/\bALLOW_[A-Z0-9_]+\b/g) || []),
+    new Set(Object.keys(refusedFor)),
+    'give each escape variable in git-guard.js a command here that only it clears'
   );
+  for (const [name, command] of Object.entries(refusedFor)) {
+    const refused = await runHook(HOOK, cmd(command));
+    assertPreToolUseDeny(refused);
+    assert.ok(refused.stdout.includes(`${name}=1`), `the refusal of ${command} must name ${name}=1`);
+    const cleared = await runHook(HOOK, cmd(command), { env: { [name]: '1' } });
+    assert.notStrictEqual(decisionOf(cleared), 'block', `${name}=1 must clear ${command}`);
+  }
 });
 
 test('blocks `git add .` and `git add -A`', async () => {

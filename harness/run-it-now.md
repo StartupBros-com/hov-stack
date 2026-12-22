@@ -1,7 +1,7 @@
 # Run it now: verify scheduled work by hand instead of waiting
 
-The CLAUDE.md Autonomy bullet "Run it now; don't wait for a schedule" links here. That line
-keeps the rule; this doc holds the safe forms, the recipes and the waits that stay correct.
+`CLAUDE.md` keeps the rule in three words, "scheduled checks included", and `HARNESS.md` links
+here; this doc holds the safe forms, the recipes and the waits that stay correct.
 
 ## Ceremony Test
 
