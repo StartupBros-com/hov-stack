@@ -65,6 +65,7 @@ import importlib.util
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -125,6 +126,7 @@ live = {}  # worker -> the process group it runs in, for the signal handler
 live_lock = threading.RLock()
 stopping = False  # set by the stop handler before it kills anything
 killing = False  # set by it once it has begun to: no later signal may cut that short
+asked = {}  # process -> start mark, for all that a time limit has asked to end: some may have no parent left
 
 
 def say(message: str) -> None:
@@ -482,8 +484,12 @@ def stop_tree(pid: int) -> None:
     It is halted while it is asked, so what it was just starting is asked too.
     """
     tree = hold_still([pid])[pid]
-    signal_tree(pid, tree, signal.SIGTERM)
-    signal_tree(pid, tree, signal.SIGCONT)
+    with live_lock:  # a stop takes this lock before it looks, so nothing it has halted is set going again here
+        asked.update(tree)
+        if not stopping:
+            signal_tree(pid, tree, signal.SIGTERM)
+            signal_tree(pid, tree, signal.SIGCONT)
+    stand_still_when_stopping()
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and any(running(*item) for item in tree):
         time.sleep(0.2)
@@ -542,7 +548,7 @@ def never_ran(state: str, logs: str, folder: str, ended: dict) -> str:
     An exit status of 126 or 127 alone does not say so: a shell exits with the status of its last command, so
     an agent can end that way after an hour's work, and starting it again would do that work twice. The words
     must be those of a program that runs others, and nothing else may have been printed, recorded or noted.
-    A script that works in silence and whose last command is an `env` that fails still reads as never run.
+    A script that works in silence and ends with a `timeout` or an `env` that fails still reads as never run.
     """
     said = [line for line in read_text(os.path.join(logs, "stderr.log")).splitlines() if line.strip()]
     if (ended["exit"] not in (126, 127) or not said or not all(CANNOT_RUN.match(line) for line in said)
@@ -955,11 +961,13 @@ def stop_everything(signum, _frame):
     try:
         record.stop_scorers()  # a scorer the record is running for a worker's try is not in a worker's group
         with live_lock:
-            groups = list(live.values())
+            groups = list(live.values()) + [pid for pid, mark in asked.items() if running(pid, mark)]
         killing = True
         for pid, under in hold_still(groups).items():
             signal_tree(pid, under, signal.SIGKILL)
-        say("stopped by signal %d; run the same command again to finish the round" % signum)
+        # Not `say`, and only when there is room: a worker's thread can be stuck in it, on output nobody reads.
+        if select.select([], [1], [], 1)[1]:
+            os.write(1, b"round: stopped by signal %d; run the same command again to finish the round\n" % signum)
     finally:
         os._exit(130)  # whatever went wrong above (a terminal that refuses the line), the run ends here
 

@@ -20,7 +20,7 @@ import sys
 import time
 import unittest
 
-from test_record import HERE, SCRIPT
+from test_record import CAP, HERE, SCRIPT
 from test_tries import DIGITS, FOLDER_SCORER, GATED, TriesCase
 
 ROUND = os.path.join(HERE, "round.py")
@@ -97,6 +97,9 @@ for count, step in enumerate(plan.get(me, plan.get("*", []))):
     elif kind == "spawn":  # as an agent's shell tool does: a child in a session of its own
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True)
         open(step[1], "w").write(str(child.pid))
+    elif kind == "deaf":  # one that does not end when it is asked to, and says when it no longer hears
+        subprocess.Popen([sys.executable, "-c", "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                          "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(120)", step[1]], start_new_session=True)
     elif kind == "storm":  # many such children, one after another
         with open(step[1], "a") as out:
             until = time.monotonic() + 15  # longer than any stop takes to look
@@ -1156,6 +1159,40 @@ class StoppedRounds(RoundCase):
             os.kill(child, signal.SIGKILL)
             self.fail("a process of the worker's was left halted")
 
+    def test_a_stop_reaches_what_a_time_limit_is_still_waiting_for(self):
+        path, agent = os.path.join(self.tmp, "deaf"), os.path.join(self.tmp, "agent")
+        driver = self.start_round({"*": [["touch", agent], ["deaf", path], ["sleep", 60]]}, timeout=4)
+        self.wait_for(path)
+        self.assertTrue(self.gone(int(self.read(self.tmp, "agent"))), "the time limit did not end the agent")
+        driver.send_signal(signal.SIGTERM)  # its child has no parent now, and ten seconds to end by itself
+        driver.communicate(timeout=30)
+        self.assertEqual(driver.returncode, 130)
+        child = int(self.read(self.tmp, "deaf"))
+        if not self.gone(child, seconds=3):
+            os.kill(child, signal.SIGKILL)
+            self.fail("the stop left a program the time limit had asked to end")
+
+    def test_a_stop_ends_a_run_whose_output_nobody_reads(self):
+        path = os.path.join(self.tmp, "child")
+        out, into = os.pipe()
+        self.addCleanup(os.close, out)
+        with open(into, "wb", buffering=0) as pipe:
+            plan = {"r1w1": [["spawn", path], ["sleep", 60]], "r1w2": [["sleep", 2]]}
+            driver = subprocess.Popen(self.argv(plan, workers=2), env=self.env, stdout=pipe, stderr=subprocess.DEVNULL)
+            self.addCleanup(driver.wait)
+            self.addCleanup(driver.kill)
+            self.wait_for(path)
+            os.set_blocking(into, False)
+            for block in (4096, 1):
+                while pipe.write(b"x" * block):  # None once it is full
+                    pass
+            os.set_blocking(into, True)
+        self.wait_for(os.path.join(self.root, "rounds/r1/r1w2/status.json"))
+        time.sleep(0.5)  # its thread is now stuck saying that it is done
+        driver.send_signal(signal.SIGTERM)
+        self.assertEqual(driver.wait(timeout=10), 130)
+        self.assertTrue(self.gone(int(self.read(self.tmp, "child"))))
+
     def test_no_agent_starts_once_a_stop_has_looked_at_what_runs(self):
         ran = os.path.join(self.tmp, "an agent ran")
         proc = subprocess.run(self.wrapped("before_the_go.py", STOP_BEFORE_THE_GO, {"*": [["touch", ran], ["sleep", 3]]}),
@@ -1491,12 +1528,22 @@ class WhereARoundKeepsItsThings(RoundCase):
         self.write(self.a, lock, "")
         self.sh("git", "-C", self.a, "add", "-f", lock)
         self.sh("git", "-C", self.a, "-c", "user.name=a", "-c", "user.email=a@example.invalid", "commit", "-qm", "lock")
-        self.write(self.a, "tries/a/work/.campaign-record.lock", "a candidate's own file\n")
+        candidates = ("tries/a/work/.campaign-record.lock", "line-a/tries/a/work/.campaign-record.lock")
+        for path in candidates:
+            self.write(self.a, path, "a candidate's own file\n")
+        self.write(self.a, "line-a/data.txt", "theirs\n")
         self.record("sync", self.a)
         self.write(self.b, lock, "")
         self.write(self.b, "line-b/notes.md", "from the other machine\n")
+        data = self.write(self.b, "line-a/data.txt", "d" * (CAP + 1))  # too large to be recorded, so it clashes
+        self.assertIn("no file was touched", self.record("sync", self.b, expect=2).stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.b, lock)), "a sync that was refused removed a file")
+        os.unlink(data)
+        inode = os.stat(os.path.join(self.b, lock)).st_ino
         self.record("sync", self.b)
-        self.assertEqual(self.read(self.b, "tries/a/work/.campaign-record.lock"), "a candidate's own file\n")
+        self.assertEqual(os.stat(os.path.join(self.b, lock)).st_ino, inode, "a lock that may be in use was replaced")
+        for path in candidates:
+            self.assertEqual(self.read(self.b, path), "a candidate's own file\n")
         self.record("sync", self.a)
         self.assertEqual(self.read(self.a, "line-b/notes.md"), "from the other machine\n")
 
@@ -1629,8 +1676,8 @@ class WhatARunIsTold(RoundCase):
         self.write(self.tmp, "beside.txt", "n 4\n9\n")
         self.write(self.root, "inside.txt", "n 4\n9\n")
         with open(os.path.join(self.root, "tries.jsonl"), "a", encoding="utf-8") as log:
-            for number, path in enumerate(("../beside.txt", "tries/a/../../inside.txt")):
-                log.write(json.dumps(dict(row, id="%012d" % number, score=9, file=path)) + "\n")
+            log.writelines(json.dumps(dict(row, id="%012d" % number, score=9, file=path)) + "\n"
+                           for number, path in enumerate(("../beside.txt", "tries/a/../../inside.txt")))
         self.round({"*": [["say", "nothing"]]}, flags=("--lines", "0", "--top", "1"))  # room for the best try only
         folder = self.status("r1w1")["workspace"]
         self.assertTrue(os.path.exists(os.path.join(folder, row["file"])), "such a line took the place of a try")

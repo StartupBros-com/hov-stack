@@ -1161,9 +1161,13 @@ def merge_remote(root: str, branch: str) -> str:
             "`record.py open` and copy your line folders in. To keep this one as its own campaign, rename it: "
             "git -C %s branch -m %s<other name>" % (branch, root, PREFIX), status=2)
     tracked = set(nul_list(git(root, "ls-files", "-z")))
-    for rel in nul_list(git(root, "ls-tree", "-r", "-z", "--name-only", theirs)):
-        if LOCK_LEFT.match(rel) and rel not in tracked and os.path.isfile(os.path.join(root, rel)):
-            os.unlink(os.path.join(root, rel))  # an older version recorded theirs, and git writes over no file of ours
+    locks = [rel for rel in nul_list(git(root, "ls-tree", "-r", "-z", "--name-only", theirs))
+             if LOCK_LEFT.match(rel) and rel not in tracked and os.path.isfile(os.path.join(root, rel))]
+    if locks:  # an older version recorded theirs, and git writes over no untracked file: record ours too, as it did
+        add_paths(root, locks)
+        if staged(root, "AMT"):
+            git(root, "commit", "-q", "-m", "docs(%s): lock files the record already holds" % branch,
+                "-m", "from %s" % socket.gethostname(), env=identity_env(root))
     own, changed = local_clashes(root, theirs)
     if own or changed:
         lines = ["not pushed, and no file was touched. What this machine committed is kept here."]
@@ -1429,7 +1433,7 @@ SCRATCH_COPY = re.compile(r"tries/[^/]+/[^/]+\.part-\d+-[0-9a-f]{8}(?:/|\Z)")
 PLAIN_LOCK = ".campaign-record.lock"  # append_lock's, in a folder that is not a git checkout
 # That lock and the one round.py keeps beside a plain folder's rounds. The folder, or one it is in, can become
 # a record later. In a kept candidate a file of that name is the candidate's own.
-LOCK_LEFT = re.compile(r"(?s)(?!tries/[^/]+/[^/]+/)(?:.*/)?(?:%s|rounds/\.r\d+\.lock)\Z" % re.escape(PLAIN_LOCK))
+LOCK_LEFT = re.compile(r"(?s)(?!(?:.*/)?tries/[^/]+/[^/]+/)(?:.*/)?(?:%s|rounds/\.r\d+\.lock)\Z" % re.escape(PLAIN_LOCK))
 KEPT_COPY = re.compile(r"tries/[^/.\0][^/\0]*/[^/.\0][^/\0]*\Z")  # the path a line gives for the copy `try` kept
 OUT_KEEP = 4000  # characters of the scorer's output kept on a line
 
