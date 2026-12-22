@@ -94,7 +94,8 @@ case "$*" in
     elif [ -f "$FIX/behind.seen" ]; then rm -f "$FIX/behind.seen"; printf '{"state":"OPEN","mergeStateStatus":"BEHIND"}\n' >"$FIX/mstate.json"
     else printf '{"state":"OPEN","mergeStateStatus":"%s"}\n' "${STUB_MERGE_STATE:-BLOCKED}" >"$FIX/mstate.json"; fi
     serve "$FIX/mstate.json" ;;
-  "pr update-branch $P --repo $R") echo "$H2" >"$FIX/head"; echo 'branch updated' ;;
+  # STUB_UPDATE_STUCK: the update is accepted and the head never moves.
+  "pr update-branch $P --repo $R") [ -n "${STUB_UPDATE_STUCK:-}" ] || echo "$H2" >"$FIX/head"; echo 'branch updated' ;;
   "pr view $P --repo $R --json headRefOid")
     printf '{"headRefOid":"%s"}\n' "$(head_now)" >"$FIX/headonly.json"; serve "$FIX/headonly.json" ;;
   "api graphql -f owner=${R%/*} -f name=${R#*/} -F number=$P -f query="*)
@@ -125,7 +126,7 @@ printf '%s\n' "$*" >>"$GIT_LOG"
 case "$*" in
   "rev-parse --abbrev-ref HEAD") echo "${STUB_GIT_BRANCH:-main}" ;;
   "symbolic-ref --quiet HEAD") printf 'refs/heads/%s\n' "${STUB_GIT_BRANCH:-pr-land}" ;;
-  "remote get-url origin") echo "https://github.com/$R.git" ;;
+  "remote get-url origin") echo "${STUB_GIT_ORIGIN:-https://github.com/$R.git}" ;;
   # The local tip moves only when a fast-forward runs (STUB_GIT_FF_STUCK: it exits 0 and stays).
   "rev-parse HEAD") if [ -f "$FIX/git-tip" ]; then cat "$FIX/git-tip"; else echo "${STUB_GIT_TIP:-$H}"; fi ;;
   "rev-parse --show-toplevel") echo "$FIX/checkout" ;;
@@ -146,7 +147,8 @@ exit "${STUB_WTDONE_RC:-0}"
 STUB
 # sleep sleeps as usual; with STUB_THAW_AFTER=N it first removes every merge freeze once the
 # checks have been read N times, so a case can end a freeze while pr-land waits on it.
-printf '#!/usr/bin/env bash\nif [ -n "${STUB_THAW_AFTER:-}" ] && [ "$(cat "$FIX/checks.count" 2>/dev/null || echo 0)" -ge "$STUB_THAW_AFTER" ]; then rm -f "$MERGE_FREEZE_DIR"/*.json; fi\nexec %q "$@"\n' \
+# STUB_NO_SLEEP=1 returns at once, for a case that runs a whole retry loop out.
+printf '#!/usr/bin/env bash\n[ "${STUB_NO_SLEEP:-}" != 1 ] || exit 0\nif [ -n "${STUB_THAW_AFTER:-}" ] && [ "$(cat "$FIX/checks.count" 2>/dev/null || echo 0)" -ge "$STUB_THAW_AFTER" ]; then rm -f "$MERGE_FREEZE_DIR"/*.json; fi\nexec %q "$@"\n' \
   "$(command -v sleep)" >"$TMP/bin/sleep"
 chmod +x "$TMP/bin/gh" "$TMP/bin/git" "$TMP/bin/wt-done" "$TMP/bin/sleep"
 # Closed PATH: only the tools the script and the stubs use.
@@ -176,7 +178,7 @@ green() {
 reset_case() {
   rm -rf "$FIX"; mkdir -p "$FIX"; : >"$GH_LOG"; : >"$GIT_LOG"; : >"$WT_LOG"
   unset STUB_RULES STUB_CLASSIC STUB_HEAD_MOVED STUB_MERGE_RC STUB_MERGE_LANDED STUB_MERGE_STATE STUB_QUEUE_READS STUB_QUEUE_THEN
-  unset STUB_GIT_BRANCH STUB_GIT_TIP STUB_GIT_FF_RC STUB_GIT_FF_STUCK STUB_GIT_FETCH_RC STUB_GIT_OBJ_RC STUB_WTDONE_RC STUB_CLOSES_FAIL CLAUDE_LOOP_GUARD STUB_THAW_AFTER
+  unset STUB_GIT_BRANCH STUB_GIT_TIP STUB_GIT_FF_RC STUB_GIT_FF_STUCK STUB_GIT_FETCH_RC STUB_GIT_OBJ_RC STUB_GIT_ORIGIN STUB_UPDATE_STUCK STUB_NO_SLEEP STUB_WTDONE_RC STUB_CLOSES_FAIL CLAUDE_LOOP_GUARD STUB_THAW_AFTER
   export PR_LAND_POLL_SECONDS=0 PR_LAND_WT_DONE="$TMP/bin/wt-done"
   # Merge freezes live under the case's own folder, never the operator's, and this run is one session.
   export MERGE_FREEZE_DIR="$FIX/freeze" CLAUDE_CODE_SESSION_ID=pr-land-test-self
@@ -292,6 +294,34 @@ check 'tip past the head: still says merged' has "$OUT" "merged $M"
 check 'tip past the head: says why' has "$ERR" 'is past PR #7'"'"'s merged head'
 check 'tip past the head: wt-done not run' test ! -s "$WT_LOG"
 
+# The fetch failed, or did not bring the head: the tip never moves and wt-done never runs.
+ff_calls() { grep -c -F -- 'merge -q --ff-only' "$GIT_LOG" || true; }
+for miss in STUB_GIT_FETCH_RC STUB_GIT_OBJ_RC; do
+  reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2 "$miss=1"; run 7 --repo "$R"
+  check "head not fetched ($miss): exit 4" test "$RC" -eq 4
+  check "head not fetched ($miss): still says merged" has "$OUT" "merged $M"
+  check "head not fetched ($miss): never fast-forwarded" test "$(ff_calls)" = 0
+  check "head not fetched ($miss): wt-done not run" test ! -s "$WT_LOG"
+done
+
+# PLANTED NEGATIVE: a checkout on a branch named like the PR's head is not the PR's worktree when
+# the PR comes from a fork, when GitHub did not say whether it does, or when origin is another
+# repo. The merge stands, and the checkout is neither fast-forwarded nor closed out.
+not_its_worktree() {   # name
+  run 7 --repo "$R"
+  landed "$1"
+  check "$1: says closeout skipped" has "$ERR" 'closeout skipped'
+  check "$1: never fast-forwarded" test "$(ff_calls)" = 0
+  check "$1: wt-done not run" test ! -s "$WT_LOG"
+}
+for edit in '.isCrossRepository = true' 'del(.isCrossRepository)'; do
+  reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2
+  jq "$edit" "$FIX/pr.json" >"$FIX/p.json" && mv "$FIX/p.json" "$FIX/pr.json"
+  not_its_worktree "fork PR ($edit)"
+done
+reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2 STUB_GIT_ORIGIN=https://github.com/example-org/other.git
+not_its_worktree 'origin is another repo'
+
 reset_case; export STUB_GIT_BRANCH=pr-land STUB_WTDONE_RC=3; run 7 --repo "$R"
 check 'wt-done fails: exit 4' test "$RC" -eq 4
 check 'wt-done fails: advisory retained' has "$OUT" "${advisory}none"
@@ -322,6 +352,12 @@ run 7 --repo "$R"
 landed 'behind on a strict base' "$H2"
 check 'behind: never merged the old head' test "$(merges_at "$H")" = 0
 check 'behind: one branch update' test "$(grep -c -F 'pr update-branch' "$GH_LOG")" = 1
+
+# The update is accepted but the head never moves: retry later, never merge the old head.
+reset_case; export STUB_UPDATE_STUCK=1 STUB_NO_SLEEP=1
+jq '.[1].parameters.strict_required_status_checks_policy = true' "$FIX/rules.json" >"$FIX/r.json" && mv "$FIX/r.json" "$FIX/rules.json"
+jq '.mergeStateStatus = "BEHIND"' "$FIX/pr.json" >"$FIX/p.json" && mv "$FIX/p.json" "$FIX/pr.json"
+refused 'behind: head did not move after the update' 2 'did not move after the branch update' 7 --repo "$R"
 
 # GitHub says BEHIND only at the merge: update, re-wait, merge the new head.
 reset_case; touch "$FIX/behind"; run 7 --repo "$R"
