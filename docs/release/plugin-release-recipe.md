@@ -410,56 +410,61 @@ to work outside Claude Code degrades a little further. Keep descriptions lean.
 
 Deleting the code is the small part. When pro-gate was retired on 2026-12-21
 (#1553, #1659), it was also advertised in six public places outside this
-repository, held this repository's Latest badge, and was being handed work by
-another repository's automation. None of that goes away when the code does.
+repository, held this repository's Latest badge, and was still where another
+repository's automation sent its work. None of that goes away when the code does.
 
 1. **Search by what other systems call it, not only by its name.** List the
    labels, commands, service names, environment variables and file paths other
    code used to reach the plugin, then search every repository in the
    organization for each one. The dependency workflow in `shared-workflows`
-   never says `pro-gate`: it applied the `pro-review` label that pro-gate's
-   daemon watched for, and kept reporting stuck pull requests as handed over
-   after the daemon was gone (shared-workflows#58).
-2. **Publish how to remove it, before the code goes.** After the marketplace
-   refreshes, new sessions stop loading the plugin without an error, and
-   `claude plugin uninstall <name>@hov` still works. Nothing stops the services,
-   timers or files it left on a member's machine, so write those steps out.
-   pro-gate's are in its [archived repository](https://github.com/StartupBros-com/pro-gate#removing-it).
+   never said `pro-gate`: it applied the `pro-review` label that pro-gate's
+   daemon watched for, so the next stuck pull request would have been reported as
+   handed over with nothing left to pick it up (shared-workflows#58).
+2. **Publish how to remove it, before the code goes, somewhere that stays.** Use
+   the plugin's own old repository or a page under `docs/`, not its README here,
+   which step 3 deletes. Once the marketplace refreshes, new sessions stop loading
+   the plugin, but nothing stops the services, timers or files it left on the
+   machine, so write those steps out, starting with
+   `claude plugin uninstall <name>@hov`. pro-gate's are in its
+   [archived repository](https://github.com/StartupBros-com/pro-gate#removing-it).
    Keep any release tag that page links to.
-3. **Remove it in one PR.** Delete `plugins/<name>/` and its marketplace entry,
-   and add `"renames": {"<name>": null}` to the manifest, which tells Claude Code
-   the plugin was retired rather than lost. `validate-marketplace.sh` refuses the
-   removal without that entry, and refuses dropping the entry later. Take the plugin out of
-   `lib/default-plugins.txt`, the `/hov-setup` offers, `setup`, `sync.sh`,
-   `settings.json` and the README, and link the README to the removal steps.
-   Changing `/hov-setup` needs a pending note for `hov-stack`: until that
-   releases, setup keeps offering a plugin that is gone. Until this PR merges, a
-   version PR or draft already open for the plugin still ships, as pro-gate
-   v0.70.0 did; "Holding a release back" above has the levers.
-4. **Take down what the PR cannot reach**, and read each one back live:
-   - its page in the members area, which is unpublished separately: deleting
-     the page's source file leaves the page up;
+3. **Remove it in one PR.**
+   - Delete `plugins/<name>/` and its marketplace entry, and add `"<name>": null`
+     to the manifest's `renames`, which tells Claude Code the plugin was retired
+     rather than lost. CI refuses the removal without that entry, and refuses
+     dropping the entry later.
+   - Take the name out of `lib/default-plugins.txt`, the `/hov-setup` offers,
+     `setup`, `sync.sh`, `settings.json`, the README and the approved names in
+     `release/scripts/validate-marketplace.sh`, then search for the rest.
+   - Link the README to the removal steps. A link to another repository also needs
+     that repository in `RELATED` in `scripts/check-readme-counts.py`.
+   - Changing `/hov-setup` needs a pending note for `hov-stack`: until that
+     releases, setup keeps offering a plugin that is gone.
+   - Until this PR merges, a version PR or draft already open for the plugin still
+     ships, as pro-gate v0.70.0 did; "Holding a release back" above has the
+     levers.
+4. **Clear the places the PR cannot reach**, and read each one back live:
+   - its page in the members area: deleting the page's source file leaves the page
+     up, so unpublish the page itself;
    - the plugin list on the website;
-   - the Discord tools post, and the #tool-drops topic and pinned post;
-   - the organization's profile README, and the plugin's own old repository if
-     it had one;
-   - the Latest badge, if the retired plugin holds it (next paragraph).
-5. **Close what is left open:** issues labeled `plugin:<name>` here, and issues
+   - the Discord tools post;
+   - the #tool-drops topic and pinned post;
+   - the tool list in the `house-of-vibe` repository's README;
+   - the plugin's own old repository, if it had one: say it is retired in the
+     README and description, then archive it. Never delete it or make it private
+     while the removal steps live there.
+5. **Move the Latest badge** if the plugin holds it. Every publish here passes
+   `make_latest=false`, and when no release claims the badge GitHub gives it to
+   the highest version number, whichever plugin that is. Give it to the newest
+   published `hov-stack` release, where it stays until someone moves it again:
+
+   ```bash
+   gh release edit hov-stack--v<version> --repo StartupBros-com/hov-stack --latest
+   ```
+
+6. **Close what is left open:** issues labeled `plugin:<name>` here, and issues
    about it in other repositories. Leave old release posts, changelogs and dated
    plans as history.
-
-**The Latest badge.** Every publish here passes `make_latest=false`, and when no
-release claims the badge GitHub gives it to the highest version number. That was
-pro-gate v0.70.0, which would have kept it after the plugin was gone. Give it to
-the newest `hov-stack` release:
-
-```bash
-gh release edit hov-stack--v<version> --repo StartupBros-com/hov-stack --latest
-```
-
-The badge then stays on that release until someone moves it again. The edit
-re-runs that release's train, which updates the card it already posted and does
-not post a second one; wait until the release's first announcement has finished.
 
 ## Optional: gate a release on the plugin's eval suite
 
