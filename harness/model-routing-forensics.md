@@ -1,7 +1,7 @@
 # Model-routing forensics (probe history)
 
 Demoted from `~/.claude/CLAUDE.md` → Model Routing by the 2026-08-11 rent-check
-(directives stayed in CLAUDE.md; this file holds the provenance — read it when a
+(this file holds the provenance; read it when a
 pin behaves unexpectedly or before changing `CLAUDE_CODE_SUBAGENT_MODEL`).
 
 Standing rule, cut to one clause in CLAUDE.md on 2026-10-18:

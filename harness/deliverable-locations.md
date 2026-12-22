@@ -47,8 +47,8 @@ app repo, twenty background sessions had a report write refused this way between
 and 2026-11-14: ten then wrote the report inside a worktree, five in
 `~/.claude/deliverables/`, one in the main checkout after all, one only in its job's temp
 directory, and three left no report file that their transcripts show. A worktree made only
-to hold a report is a branch with neither an issue nor a PR, which `CLAUDE.md` calls
-invisible work. A job already in a worktree writes in that worktree, as below.
+to hold a report is a branch with neither an issue nor a PR, which nobody
+sees. A job already in a worktree writes in that worktree, as below.
 
 Choosing a tier: if the file exists so the operator can look at it once, it is Reviewable.
 If it exists so a future reader of the repo finds it, it is Durable and goes through a PR.
@@ -79,8 +79,8 @@ and a handoff task wrote Markdown.
 ## Format
 
 A page the operator reads (a report, an explainer, an audit) is designed HTML. A file an agent
-reads next (a plan, a handoff, notes) is Markdown. `CLAUDE.md` says so in one sentence, and the
-wording of that sentence is measured: change it only with a new run.
+reads next (a plan, a handoff, notes) is Markdown. Where a host's rules say so in one sentence,
+the wording of that sentence is measured: change it only with a new run.
 
 Before 2026-11-26 the sentence named the folder and the opener but no format, and reports for
 the operator came out as Markdown (383 Markdown opens against 221 HTML between 2026-10-19 and

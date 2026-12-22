@@ -2,7 +2,7 @@
 
 - Full harness installs: the rules every session loads go from 16 KB to 3 KB. The detail moved to a page agents open when they need it.
 - The short rules say what done means, when to stop and ask, how a change reaches main, and how not to lose work.
-- On the same planted situations they were followed as often as the long ones, and small tasks cost about a third less.
+- On the same planted situations they were followed as often as the long ones, and small tasks cost about 15% less.
 
 ## Upgrade
 

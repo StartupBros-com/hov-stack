@@ -13,8 +13,8 @@ not the current topology.
 - **Defect it exists for:** the 2026-07-29 incident below (four pushes, zero completions, the
   wanted PR starved), plus the rule's own admission that a cached topology example rots: the
   fleet changed on 2026-09-04/05 and the always-on line still described the old one.
-- **Gate:** none; no hook can see runner width. The lever is `CLAUDE.md`'s "Never force-push a
-  pushed branch" plus the live check in this doc.
+- **Gate:** none; no hook can see runner width. The lever is the live check in this
+  doc; `CLAUDE.md`'s "Never force-push a pushed branch" covers only the force-push half.
 - **Delete when:** the fleet table below is next found stale against `runners.manifest`, or the
   `HARNESS.md` line is removed. Rewrite or retire; do not leave it standing.
 

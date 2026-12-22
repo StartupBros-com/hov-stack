@@ -26,8 +26,7 @@ remedy is writing commands in verifiable shapes.
 
 ## Quick rules
 
-The always-loaded file keeps one line ("write plain, separate commands; `bash <file>`
-for a refused shape") and points here for the rest:
+In short: write plain, separate commands, and `bash <file>` for a refused shape. The rest:
 
 - Commit, push and open a PR as plain commands, one each, in another repo too. On CC
   2.1.332 (2026-11-25), a hov-stack worktree session ran these against a dotfiles
@@ -843,7 +842,7 @@ What the official docs and issue tracker add on top of the probes:
 ## Ceremony Test (required of any new process artifact — evidence-regime section 1)
 
 - **Consumer:** any agent in a worktree-isolated session, reached through
-  the guard refusal that names this file. Not a human-read-only doc.
+  `HARNESS.md` when a shape is refused. Not a human-read-only doc.
 - **Defect it exists for:** 7,109 refusals / 192 sessions / 30d, the fleet's #1 bash
   friction, each one a wasted retry round-trip; worst recorded outcome is work reported
   "complete but unverified" when an agent concluded its gates could not run.

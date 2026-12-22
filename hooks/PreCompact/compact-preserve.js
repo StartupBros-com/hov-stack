@@ -145,8 +145,8 @@
  * no standing guidance from this harness. The summarizer guesses what matters;
  * this hook replaces the guess with the harness's actual priorities — work
  * tracking (PR/issue/branch), in-force user instructions, and the
- * verified-vs-unverified ledger that CLAUDE.md's response-shape rules depend
- * on after the summary replaces the transcript.
+ * verified-vs-unverified ledger the next turn depends on
+ * after the summary replaces the transcript.
  *
  * NOT A GATE. Never exits 2: blocking a reactive compaction (one triggered by
  * a context-limit error already returned by the API) makes the request fail

@@ -224,8 +224,8 @@ from 2.1.283, unless the organization requires Trusted Devices.
   still inherit `accept`).
 - `isolatePeerMachines: true` set explicitly in `settings.json`: any send
   beyond this machine (transits Anthropic servers, Remote Control path) prompts
-  first, even in bypass mode. Codifies CLAUDE.md's "pause before external
-  sends"; a `true` from any scope wins, so no project file can loosen it.
+  first, even in bypass mode. Holds sends that leave this machine for
+  the operator; a `true` from any scope wins, so no project file can loosen it.
   Per the messaging docs read 2026-11-12, a session connected to Remote
   Control can start a conversation with your Remote Control sessions on
   other machines (2.1.225+). Two limits apply:
