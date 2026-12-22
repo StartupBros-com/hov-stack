@@ -1,7 +1,7 @@
 ## Highlights
 
-- Claude's tool rules now follow plugin updates. If you installed only the plugins, run `/hov-setup` once more: after that, a reworded rule arrives with your plugin updates, without another run.
-- On a plugin-only install, messages about the tool rules now say to run `/hov-setup`, not a `./setup` you do not have.
+- Claude's tool rules now follow plugin updates. If you installed only the plugins, run /hov-setup once more, and later rewordings arrive by themselves.
+- On a plugin-only install, messages about the tool rules now say to run /hov-setup instead of a setup script you do not have.
 
 ## Details
 
