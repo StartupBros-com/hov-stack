@@ -7,13 +7,15 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -629,7 +631,8 @@ function withPluginOnly(run) {
     cpSync(here, join(skill, "scripts"), { recursive: true });
     cpSync(sources, join(skill, "instructions"), { recursive: true });
     const market = join(f.cfg, "plugins/marketplaces/hov");
-    const clone = join(market, "plugins/hov-stack/skills/hov-setup/instructions");
+    // The folder this repository keeps the files in: moving it strands every installed import.
+    const clone = join(market, relative(join(here, "../../../../.."), sources));
     cpSync(sources, clone, { recursive: true });
     const known = (location) =>
       writeFileSync(
@@ -710,21 +713,41 @@ test("a plugin-only install copies the lines the clone cannot give it", () =>
     assert.equal(cli().status, 0);
     assert.equal(readFileSync(target, "utf8"), copied);
   }));
-test("in a plugin-only install, --sync keeps a tool this PATH does not reach, copied or imported", () =>
+test("a config dir, or a plugins/ folder in it, that is a symlink still gets imports", () => {
+  for (const link of ["cfg", "cfg/plugins"])
+    withPluginOnly(({ dir, cfg, target, cli, tool, known }) => {
+      tool();
+      const at = join(dir, link);
+      const real = join(dir, "kept-elsewhere");
+      renameSync(at, real);
+      symlinkSync(real, at);
+      for (const location of [cfg, realpathSync(cfg)]) {
+        known(join(location, "plugins/marketplaces/hov"));
+        rmSync(target, { force: true });
+        assert.equal(cli().status, 0);
+        assert.equal(readFileSync(target, "utf8"), `${HEADER_SINCE_427}\n\n${importOf("gh")}\n`, link);
+      }
+      assert.equal(readFileSync(resolve(dirname(target), importOf("gh").slice(1)), "utf8").trim(), source("gh"));
+    });
+});
+test("./setup --sync over a file with imports keeps a tool this PATH does not reach", () =>
   withPluginOnly(({ dir, target, cli, checkoutCli, env, bin, tool }) => {
     tool();
     const off = join(dir, "off");
     bin("ast-grep", off);
-    const both = `${HEADER_SINCE_427}\n\n${importOf("gh")}\n${importOf("ast-grep")}\n`;
-    for (const write of [cli, checkoutCli]) {
-      env.PATH = `${dir}:${off}`;
-      assert.equal(write().status, 0);
-      env.PATH = dir;
-      const r = cli("--sync", "--json");
-      assert.equal(r.status, 0, r.stderr);
-      assert.deepEqual(JSON.parse(r.stdout).tools, ["gh", "ast-grep"]);
-      assert.equal(readFileSync(target, "utf8"), both);
-    }
+    env.PATH = `${dir}:${off}`;
+    assert.equal(cli().status, 0);
+    assert.ok(readFileSync(target, "utf8").includes(importOf("ast-grep")));
+    env.PATH = dir;
+    const r = checkoutCli("--sync");
+    assert.equal(
+      r.stdout,
+      "ok: rules/hov-stack-tools.md updated; mentions gh, ast-grep (kept for ast-grep: not on PATH here)\n",
+    );
+    assert.equal(
+      readFileSync(target, "utf8"),
+      `${HEADER_SINCE_427}\n\n${source("gh")}\n${source("ast-grep")}\n`,
+    );
   }));
 test("a plugin-only install is told to run /hov-setup, never a ./setup it does not have", () =>
   withPluginOnly(({ dir, cfg, target, cli, tool }) => {
@@ -754,9 +777,11 @@ test("a plugin-only install is told to run /hov-setup, never a ./setup it does n
     mkdirSync(join(dir, "outside"));
     symlinkSync(join(dir, "outside"), join(cfg, "rules"));
     outputs.push(cli().stdout);
-    // The lines in a rules file of the user's own satisfy it there, as they do for a checkout.
-    writeFileSync(join(dir, "outside/mine.md"), `${source("gh")}\n`);
-    assert.match(cli().stdout, /^ok: rules\/ is a symlink, and a rules file there has the lines for gh/);
+    // Either form of the lines, in a rules file of the user's own, satisfies it there.
+    for (const line of [source("gh"), importOf("gh")]) {
+      writeFileSync(join(dir, "outside/mine.md"), `${line}\n`);
+      assert.match(cli().stdout, /^ok: rules\/ is a symlink, and a rules file there has the lines for gh/);
+    }
     assert.equal(new Set(outputs).size, 9, outputs.join(""));
     for (const out of outputs) {
       assert.ok(out.includes("/hov-setup"), out);

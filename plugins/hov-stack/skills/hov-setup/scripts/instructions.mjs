@@ -40,7 +40,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, relative, sep } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { configDir, readFiles } from "./autoupdate.mjs";
@@ -54,6 +54,8 @@ const FILE = "rules/hov-stack-tools.md";
 // what a message tells its user to run is /hov-setup.
 const CHECKOUT = isFile(join(SOURCES, "../../../../../setup"));
 const RERUN = CHECKOUT ? "./setup" : "/hov-setup";
+// Where Claude Code keeps its clone of this marketplace, from the config dir, and the sources in it.
+const CLONE = `plugins/marketplaces/${MARKETPLACE}`;
 const IN_CLONE = "plugins/hov-stack/skills/hov-setup/instructions";
 // The data commands ./setup links into ~/.local/bin, in lib/manifest.sh's DATA_CLIS order
 // (instructions.test.mjs holds the two equal), with the note a command carries in the line.
@@ -104,21 +106,19 @@ function isFile(path) {
 }
 
 // For a plugin-only install: a function giving the line that imports <offer>.md from the
-// marketplace clone, or null where the clone has no such file (the lines are copied then). The
-// path is relative to rules/, so it still holds when the config dir is moved or mounted
-// elsewhere, and a space in the home folder's name stays out of it. A marketplace added from a
-// folder of the user's own is not in the config dir, and its lines are copied too.
+// marketplace clone, or null where there is no such file to import (the lines are copied then).
+// The path is relative to rules/, so it holds in a config dir that is moved or mounted elsewhere,
+// and a space in the home folder's name stays out of it. A marketplace added from a folder of the
+// user's own, or kept outside the config dir, has no clone there, and its lines are copied too.
 function importer(cfg) {
   const none = () => null;
   if (CHECKOUT) return none;
   const { known } = readFiles(cfg);
   const at = known.status === "ok" ? known.value[MARKETPLACE]?.installLocation : null;
-  const clone = typeof at === "string" ? realOrNull(join(at, IN_CLONE)) : null;
-  const home = realOrNull(cfg);
-  if (!clone || !home || !clone.startsWith(home + sep)) return none;
-  const from = relative(join(home, "rules"), clone).split(sep).join("/");
-  if (/[^\w./-]/.test(from)) return none;
-  return (name) => (isFile(join(clone, `${name}.md`)) ? `@${from}/${name}.md` : null);
+  const clone = realOrNull(join(cfg, CLONE));
+  if (!clone || typeof at !== "string" || realOrNull(at) !== clone) return none;
+  return (name) =>
+    isFile(join(clone, IN_CLONE, `${name}.md`)) ? `@../${CLONE}/${IN_CLONE}/${name}.md` : null;
 }
 
 // Every trimmed line of the .md files under dir, a few levels down: what Claude Code loads
@@ -259,9 +259,11 @@ function wanted(report, cfg, keep = null) {
       throw e;
     }
     if (!text) continue;
-    // `lines` is what the user's own rules file is searched for when rules/ is a symlink.
-    const block = { name: offer.name, text: importLine(offer.name) ?? text, lines: text };
-    const held = inFile(block.text) || inFile(text);
+    // A file holds an offer's lines copied or imported, whichever kind of install last wrote it.
+    const block = { name: offer.name, text: importLine(offer.name) ?? text, copied: text };
+    const held =
+      inFile(text) ||
+      [...(keepLines ?? [])].some((l) => l[0] === "@" && l.endsWith(`${IN_CLONE}/${offer.name}.md`));
     if (!installed) {
       if (held) blocks.push(block);
       continue;
@@ -331,14 +333,13 @@ function run(cfg, check, sync = false) {
           `rules/ is a symlink to something that is not a directory, so nothing is written: fix or remove it, then run ${RERUN} again`,
         );
       const have = ruleLines(rules);
-      const lacking = w.blocks.filter(
-        (b) =>
-          !(b.lines ?? b.text)
-            .split("\n")
-            .map((l) => l.trim())
-            .filter(Boolean)
-            .every((l) => have.has(l)),
-      );
+      const holds = (text) =>
+        text
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .every((l) => have.has(l));
+      const lacking = w.blocks.filter((b) => !holds(b.text) && !holds(b.copied ?? b.text));
       if (!lacking.length)
         return result(
           "ok",
