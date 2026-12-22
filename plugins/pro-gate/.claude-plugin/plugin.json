@@ -1,6 +1,6 @@
 {
   "name": "pro-gate",
-  "version": "0.69.7",
+  "version": "0.70.0",
   "description": "Run the final pull request review through the deepest Gemini model on your Google AI Ultra plan, then route confirmed findings to the best available fixer.",
   "author": {
     "name": "StartupBros / House of Vibe",
