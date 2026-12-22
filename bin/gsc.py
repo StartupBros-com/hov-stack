@@ -102,6 +102,17 @@ def cmd_sites(args) -> int:
     return 0
 
 
+# The most rows Google returns for one request.
+MAX_ROWS = 25000
+
+
+def row_limit(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
 def run_query(args, dimensions):
     end = date.today() - timedelta(days=args.lag)
     start = end - timedelta(days=args.days)
@@ -110,7 +121,9 @@ def run_query(args, dimensions):
         "startDate": start.isoformat(),
         "endDate": end.isoformat(),
         "dimensions": dimensions,
-        "rowLimit": args.limit,
+        # One row past the limit: Google gives no total, so receiving that row
+        # is the only proof that the limit cut something.
+        "rowLimit": min(args.limit + 1, MAX_ROWS),
     }
 
     filters = []
@@ -142,13 +155,27 @@ def run_query(args, dimensions):
     if filters:
         body["dimensionFilterGroups"] = [{"filters": filters}]
 
-    return (
+    rows = (
         service(credentials=args.credentials)
         .searchanalytics()
         .query(siteUrl=normalise_site(args.site), body=body)
         .execute()
         .get("rows", [])
     )
+    narrow = "narrow it with --page, --contains or --days"
+    if len(rows) > args.limit:
+        print(
+            f"gsc: WARNING: only the first {args.limit} rows; Google has more. "
+            f"Raise --limit (up to {MAX_ROWS}) or {narrow}.",
+            file=sys.stderr,
+        )
+    elif len(rows) == MAX_ROWS:
+        print(
+            f"gsc: WARNING: {MAX_ROWS} rows is the most Google returns at once, "
+            f"so there may be more; {narrow}.",
+            file=sys.stderr,
+        )
+    return rows[: args.limit]
 
 
 def print_rows(rows, dimensions, as_json) -> int:
@@ -340,13 +367,19 @@ def build_parser() -> argparse.ArgumentParser:
         # Search Console data lags roughly 2 days; querying up to today silently
         # returns a partial final day and makes trends look like a cliff.
         p.add_argument("--lag", type=int, default=2, help="days to back off from today")
-        p.add_argument("--limit", type=int, default=100)
+        p.add_argument(
+            "--limit",
+            type=row_limit,
+            default=100,
+            help=f"most rows to return (default 100, max {MAX_ROWS}); "
+            "warns on stderr when there were more",
+        )
         p.add_argument("--contains", help="substring filter on the first dimension")
         p.add_argument(
             "--page",
             help="scope to one page, server-side (full URL = exact, else substring). "
             "Use this instead of pulling page+query pairs and grepping: the row "
-            "cap truncates that silently and low-traffic rows vanish.",
+            "limit cuts the low-traffic rows.",
         )
 
     q = sub.add_parser("query", help="search analytics")
