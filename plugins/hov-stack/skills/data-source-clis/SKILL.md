@@ -174,7 +174,8 @@ Destructive tools need posthog-cli's `--confirm`, which prompts. Bare
 `supabase-api sql|logs|advisors|migrations PROJECT ...`, `supabase-api projects`
 and `supabase-api api METHOD /v1/...` cover the Management API; PROJECT is
 an alias from the project map or a 20-letter ref, and `{ref}`
-in an `api` path takes `--project`. `sql` uses the read-only endpoint, in a read-only transaction. `logs`
+in an `api` path takes `--project`. `sql` uses the read-only endpoint, in a read-only transaction unless `--param`
+is used on a project that lacks that default. `logs`
 needs a window of at most 24 hours (`--since 6h`, or `--start`/`--end` in UTC
 ending in `Z`). Writes are fail-closed: GET, the read-only POSTs and the listed
 configuration writes (project rename, action run status, backup schedule,

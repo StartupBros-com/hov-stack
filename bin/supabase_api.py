@@ -15,7 +15,8 @@ and an alias in /v1/projects/<alias> resolves to its ref.
 sql without --write runs as supabase_read_only_user in a read-only transaction,
 so a function that writes is refused too. With --param the API takes a single
 statement, and the transaction is read-only only where the project sets that on
-the role; older projects do not.
+the role; older projects do not. This stops an accidental write: SQL that itself
+starts with commit or set transaction read write still undoes it.
 
 The token resolves env SUPABASE_ACCESS_TOKEN, then the bws record of that
 name, then the named line in ~/.secrets (parsed, never sourced). --where
