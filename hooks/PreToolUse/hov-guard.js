@@ -205,9 +205,11 @@ function standInComing(command, env = process.env) {
   } catch {
     return false;
   }
-  const res = spawnSync('bash', ['--noprofile', '--norc', '-c', '. "$1" >/dev/null 2>&1; printf %s "$PATH"', 'hov-guard', file], {
-    // The env file moves a tool shell into a memory scope of its own. Not this one.
-    env: { ...env, HOV_STACK_TOOL_RESCOPE: 'off' },
+  // The env file moves a tool shell into a memory scope of its own. Not this one. The
+  // switch is set in the shell, which inherits the rest: the compiled hook handed over
+  // an empty environment when this call built one (#1594).
+  const script = 'export HOV_STACK_TOOL_RESCOPE=off; . "$1" >/dev/null 2>&1; printf %s "$PATH"';
+  const res = spawnSync('bash', ['--noprofile', '--norc', '-c', script, 'hov-guard', file], {
     encoding: 'utf8',
     timeout: 2000,
     killSignal: 'SIGKILL',
