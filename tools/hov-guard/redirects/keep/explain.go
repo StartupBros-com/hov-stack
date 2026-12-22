@@ -24,6 +24,7 @@ var what = map[string]string{
 	Worktree:   "is a linked Git worktree with uncommitted work in it, or one Git could not vouch for",
 	History:    "is Git history: every commit and branch of a repository, pushed or not",
 	Checkouts:  "is a folder that holds Git checkouts or worktrees",
+	Records:    "holds the only copy of work not pushed yet, or of past sessions and the notes agents keep",
 	Unsearched: "has too many folders in it to search for Git checkouts before removing it",
 }
 

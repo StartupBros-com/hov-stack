@@ -135,7 +135,7 @@ func (sh *shell) lost() { sh.cwd, sh.named = "", "" }
 
 // Spellings that only this check covers. A command the parser cannot read is refused
 // when it holds one of them, since the stand-in will not see what it does.
-var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|wsl|dd|gh|psql|mysql|mariadb|sqlite3)\b|>|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
+var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
 
 // Match the hook's fallback for words joined across quotes or escapes.
 var joinParts = strings.NewReplacer("\\\n", "", `\`, "", `'`, "", `"`, "")
@@ -1075,6 +1075,9 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 			input.pipe = sh.pipe.X
 		}
 		d.database(run, input)
+		if !isSQLClient(run.name) {
+			d.volumes(run)
+		}
 	case run.name == "rm":
 		d.remove(run)
 	case run.name == "find":
@@ -1102,10 +1105,11 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	case run.name == "hcloud":
 		d.hcloud(run)
 	case run.name == "gh":
-		if len(run.args) >= 2 && run.args[0].known && run.args[0].text == "repo" && run.args[1].known && run.args[1].text == "delete" && !hasWord(run.args, "--help", "-h") {
-			d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused,
-				"`gh repo delete` deletes a repository on GitHub with its issues, pull requests and releases.", askFirst)
-		}
+		d.github(run)
+	case run.name == "supabase" || runners[run.name]:
+		d.supabase(run)
+	case run.name == "dropdb":
+		d.dropdb(run)
 	}
 }
 

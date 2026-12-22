@@ -28,6 +28,7 @@ const (
 	History    = "history"    // the Git history inside a checkout, or a bare repository
 	Checkouts  = "checkouts"  // a folder that holds checkouts or linked worktrees
 	Unsearched = "unsearched" // a folder with too many folders in it to search for checkouts
+	Records    = "records"    // the only copy of unpushed work, or of what past sessions did and learned
 )
 
 // A Verdict with an empty Reason lets the removal go ahead.
@@ -58,6 +59,19 @@ var systemHolders = set("/usr", "/var", "/home", "/mnt", "/Users", "/Volumes", "
 // Folders at the top of the home folder that hold keys, logins, or the settings and
 // records of the tools agents run. Nothing routine removes one whole.
 var accountTop = set(".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config", ".local", ".claude", ".codex")
+
+// StoreMark is the file at the top of the folder that work not pushed yet is copied to
+// (MARKER in scripts/work-copies.py). Losing that folder loses what this check counts
+// on everywhere else: that work in a checkout can be brought back.
+const StoreMark = "WORK-COPIES-STORE"
+
+// Below the home folder: the conversations of past sessions with the notes agents keep
+// beside them, and the archive those conversations are moved to.
+const (
+	sessions  = ".claude/projects"
+	sessions2 = ".codex/sessions"
+	archive   = ".local/share/session-archive"
+)
 
 // Below the home folder, what sits inside a folder with one of these names is scratch.
 // Test suites and tools leave throwaway checkouts there by the hundred.
@@ -293,6 +307,7 @@ func (c *call) removal(cwd string, operands []string) Verdict {
 // search is still owed: it is when path is in no checkout.
 func (c *call) tree(path string) (Verdict, bool) {
 	drive, fixed := windows(path)
+	only, whole := c.onlyCopy(path)
 	switch {
 	case path == c.Home:
 		return Verdict{Reason: Home, Path: path, Fixed: true}, false
@@ -302,6 +317,8 @@ func (c *call) tree(path string) (Verdict, bool) {
 		return Verdict{Reason: Home, Path: path, Fixed: true}, false
 	case drive:
 		return Verdict{Reason: Drive, Path: path, Fixed: fixed}, false
+	case only:
+		return Verdict{Reason: Records, Path: path, Fixed: whole}, false
 	case c.Home != "" && filepath.Dir(path) == c.Home && accountTop[filepath.Base(path)]:
 		return Verdict{Reason: Account, Path: path}, false
 	case c.scratch(path):
@@ -334,6 +351,52 @@ func (c *call) tree(path string) (Verdict, bool) {
 	// Inside a checkout or a linked worktree, only the linked worktrees of that
 	// repository are at stake, and Git records where each one is.
 	return c.holdsWorktrees(up, path), false
+}
+
+// onlyCopy reports a folder of records that nothing else holds, or a part of one, and
+// whether path is the whole of it. A project's folder of conversations counts when it
+// holds notes of its own: the conversations are archived, and the notes are not.
+func (w Where) onlyCopy(path string) (only, whole bool) {
+	if w.scratch(path) {
+		return false, false
+	}
+	for _, name := range []string{sessions, sessions2, archive} {
+		root, ok := realDir(w.Home + "/" + name)
+		switch {
+		case w.Home == "" || !ok:
+		case path == root || under(root, path):
+			return true, true
+		case under(path, root):
+			return name == archive || holdsNotes(root, path), false
+		}
+	}
+	for up := path; up != "/" && up != "."; up = filepath.Dir(up) {
+		if marksStore(up + "/" + StoreMark) {
+			return true, up == path
+		}
+	}
+	return false, false
+}
+
+func marksStore(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// holdsNotes reports a project's folder below root that has a memory folder with
+// something in it, or that memory folder. Where the memory is a link, the notes are
+// another project's.
+func holdsNotes(root, path string) bool {
+	part := strings.Split(path[len(root)+1:], "/")
+	if len(part) > 1 && part[1] != "memory" {
+		return false
+	}
+	notes := root + "/" + part[0] + "/memory"
+	if info, err := os.Lstat(notes); err != nil || !info.IsDir() {
+		return false
+	}
+	entries, _ := os.ReadDir(notes)
+	return len(entries) > 0
 }
 
 // holdsWorktrees refuses path when a linked worktree of the repository at root lives
@@ -418,8 +481,8 @@ func (c *call) everything(dir string, named map[string]bool) Verdict {
 	return v
 }
 
-// holding searches below each folder for checkouts, linked worktrees and bare
-// repositories, the nearest level of every folder first, and stops at the first one.
+// holding searches below each folder for checkouts, linked worktrees, bare
+// repositories and the store of unpushed work, the nearest level of every folder first, and stops at the first one.
 // It does not look inside a checkout or inside scratch, and it leaves alone a folder
 // that was asked for by path. A search it cannot finish refuses the folder it was in.
 func (c *call) holding(seeds []string) Verdict {
@@ -445,7 +508,10 @@ func (c *call) holding(seeds []string) Verdict {
 			}
 			continue
 		}
-		names, repo := folders(at.path)
+		names, repo, store := folders(at.path)
+		if store {
+			return Verdict{Reason: Records, Path: at.seed, Holds: []string{strings.TrimPrefix(at.path[len(at.seed):], "/")}, Fixed: true}
+		}
 		if repo && at.path != at.seed && kind(at.path) != plain {
 			if v := (Verdict{Reason: Checkouts, Path: at.seed, Holds: []string{at.path[len(at.seed)+1:]}}); refused(v) {
 				return v
@@ -459,13 +525,14 @@ func (c *call) holding(seeds []string) Verdict {
 	return Verdict{}
 }
 
-// folders reads a folder and returns the folders in it, and whether its entries are
-// those of a repository: a .git, or the HEAD, objects and refs of a bare one. The
-// names come from the one read the search has to make anyway.
-func folders(dir string) (names []string, repo bool) {
+// folders reads a folder and returns the folders in it, whether its entries are those
+// of a repository (a .git, or the HEAD, objects and refs of a bare one), and whether
+// they are those of the store of unpushed work. The names come from the one read the
+// search has to make anyway.
+func folders(dir string) (names []string, repo, store bool) {
 	f, err := os.Open(dir)
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	defer f.Close()
 	marks := 0
@@ -477,6 +544,8 @@ func folders(dir string) (names []string, repo bool) {
 				repo = true
 			case "HEAD", "objects", "refs":
 				marks++
+			case StoreMark:
+				store = entry.Type().IsRegular()
 			}
 			if entry.IsDir() {
 				names = append(names, entry.Name())
@@ -486,7 +555,7 @@ func folders(dir string) (names []string, repo bool) {
 			break
 		}
 	}
-	return names, repo || marks == 3
+	return names, repo || marks == 3, store
 }
 
 // records returns the folder where Git keeps one record for each linked worktree of

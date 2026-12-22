@@ -222,6 +222,27 @@ class GuardRmTests(unittest.TestCase):
             [d, "/usr/bin", "/bin"],
         )
 
+    def test_a_wrapper_inherited_from_another_session_is_dropped(self):
+        # Claude Code puts its own rm wrapper in front of this PATH afterwards, and that
+        # wrapper runs the first rm behind its LAST entry. A session started from another
+        # session's shell inherits such an entry, and left in place it hides the stand-in.
+        d = str(self.dir)
+        old = f"{self.home}/.claude/rm-guard/0123abcd"
+        for start in (
+            f"{old}:{d}:/usr/bin:/bin",
+            f"{old}:{old}2:/usr/bin:/bin",
+            f"/usr/bin:{old}:{old}:/bin",
+            f"{d}:/usr/bin:/bin:{old}",
+            f"{d}:{old}:/usr/bin:/bin",
+        ):
+            self.assertEqual(
+                self.path(start=start, HOV_GUARD_RM="on"),
+                [d, "/usr/bin", "/bin"],
+                start,
+            )
+        # With the stand-in off, that wrapper is the only check there is, and it stays.
+        self.assertEqual(self.path(start=f"{old}:/usr/bin:/bin")[0], old)
+
     def test_a_trailing_slash_on_the_folder_is_ignored(self):
         d = str(self.dir)
         self.assertEqual(

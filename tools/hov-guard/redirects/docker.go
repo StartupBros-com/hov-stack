@@ -3,6 +3,7 @@ package main
 import (
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -26,6 +27,19 @@ func valueOption(args []string, names ...string) (string, []string, bool) {
 	return "", args, false
 }
 
+// boolean reads a switch as Docker's commands do: alone, or with =<value>.
+func boolean(arg string, names ...string) (value, ok bool) {
+	name, text, given := strings.Cut(arg, "=")
+	if !slices.Contains(names, name) {
+		return false, false
+	}
+	if !given {
+		return true, true
+	}
+	value, err := strconv.ParseBool(text)
+	return value, err == nil
+}
+
 func (a *assessment) docker(tool string, args []string, input shellInputData) {
 	if a.dockerRemoval(tool, args, input) {
 		a.loss("infrastructure")
@@ -34,17 +48,26 @@ func (a *assessment) docker(tool string, args []string, input shellInputData) {
 	}
 }
 
+// dockerCommand gives the words from docker's own command on, past its global options.
+func dockerCommand(args []string) []string {
+	for len(args) > 0 {
+		if _, rest, ok := valueOption(args, "--context", "-c", "--host", "-H", "--config", "--log-level", "-l", "--tlscacert", "--tlscert", "--tlskey"); ok {
+			args = rest
+			continue
+		}
+		if _, ok := boolean(args[0], "-D", "--debug", "--tls", "--tlsverify"); !ok {
+			break
+		}
+		args = args[1:]
+	}
+	return args
+}
+
 func (a *assessment) dockerRemoval(tool string, args []string, input shellInputData) bool {
 	if tool == "docker-compose" {
 		return a.compose(args, input)
 	}
-	for len(args) > 0 {
-		_, rest, ok := valueOption(args, "--context", "-c", "--host", "-H", "--config", "--log-level", "-l")
-		if !ok {
-			break
-		}
-		args = rest
-	}
+	args = dockerCommand(args)
 	if len(args) < 2 {
 		return false
 	}
