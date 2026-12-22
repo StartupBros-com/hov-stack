@@ -1,6 +1,6 @@
 ## Highlights
 
-- hov-guard now refuses the ways to lose a home folder, a disk or a storage pool that never touch `rm` on this machine: over `ssh`, by moving the folder away, from inside Python or Node code, or with a volume manager. Everyday cleanup, on this machine and over `ssh`, still runs.
+- hov-guard now stops an agent from wiping your home folder or a disk over ssh, from Python or Node code, or by moving it away. Everyday cleanup still runs.
 
 ## Upgrade
 
