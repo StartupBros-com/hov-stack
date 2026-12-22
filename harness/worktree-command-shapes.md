@@ -47,7 +47,8 @@ In short: write plain, separate commands, and `bash <file>` for a refused shape.
   (`pnpm typecheck`, `npx tsc`), an argument that is a builtin's name (`eval`, `source`, `hash`…).
 - Fine: `&&`/`;`/pipe chains; `<<'EOF'`, except when the body has a quote
   inside `{}` (JSON, a Python dict) or a redirect precedes `<<` after
-  `&&`/`||`, as in `mkdir -p d && cat > d/f <<'EOF'`. shape-rewrite runs both
+  `&&`/`||`, as in `mkdir -p d && cat > d/f <<'EOF'`. Where `shape-rewrite` is
+  registered (it is off in the template), it runs both
   as a script when the heredoc only feeds `cat`/`tee` into the worktree,
   `/tmp`, or `~/.claude/jobs`; otherwise write that file with the Write tool
   (anthropics/claude-code#96253).
@@ -847,7 +848,10 @@ What the official docs and issue tracker add on top of the probes:
   friction, each one a wasted retry round-trip; worst recorded outcome is work reported
   "complete but unverified" when an agent concluded its gates could not run.
 - **Gate:** the verifier is inside the CLI, so no local hook can enforce shape — but one
-  can pre-empt it. Since 2026-09 `hooks/PreToolUse/shape-rewrite.js` (registered
+  can pre-empt it. **That hook is now switched off:** neither `settings.json` nor
+  `bash-all` runs it, so Claude Code's refusal reaches the agent as written. What
+  follows, and the other `shape-rewrite` sections here, describes it where it is
+  registered. Since 2026-09 `hooks/PreToolUse/shape-rewrite.js` (registered
   last in the Bash chain) rewrites a "too complex to verify" call into `bash <script>`
   under the session's scratch directory after a reach check that refuses whatever it
   cannot bound statically to the worktree and scratch areas — git, a `cd` other than a literal absolute path inside those roots (whose target then also anchors every relative path), an outside

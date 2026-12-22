@@ -90,12 +90,18 @@ const BASH_ALL_KEY = 'bin/hov-hooks.js';
 // Bash-only guards multiplexed into `bin/hov-hooks.js bash-all` in settings.json (#1228).
 const BASH_ALL_MEMBERS = new Set([
   'run-with-flags:pre:git-guard',
-  'PreToolUse/grep-cost-guard.js',
   'PreToolUse/heavy-job-admission.js',
   'PreToolUse/whatsapp-guard.js',
   'PreToolUse/runner-guard.js',
   'PreToolUse/pgrep-self-match-guard.js',
-  'PreToolUse/shape-rewrite.js',
+]);
+// Switched off in the template but still shipped: whoever wants one back registers this
+// command (the release note's spelling), so its launcher behavior stays covered.
+const optIn = (event, matcher, key) => [key, { event, matcher, command: `${LAUNCHER_PREFIX}"$HOME/.claude/hooks/${key}"` }];
+const OPT_IN = new Map([
+  optIn('PreToolUse', 'Bash', 'PreToolUse/grep-cost-guard.js'),
+  optIn('PreToolUse', 'Bash', 'PreToolUse/shape-rewrite.js'),
+  optIn('Stop', '*', 'Stop/verify-on-stop.js'),
 ]);
 // Legacy direct-invocation skip-gated guards kept in node-hook for unmerged installs.
 const LEGACY_GATED_KEYS = new Set([
@@ -105,6 +111,11 @@ const LEGACY_GATED_KEYS = new Set([
 
 /** Find the registered command for a hook key: a script path, or `run-with-flags:<hookId>`. */
 function commandFor(hooks, key) {
+  if (OPT_IN.has(key)) {
+    const registered = hooks.filter((h) => h.command.includes(`/${key}"`));
+    assert.strictEqual(registered.length, 0, `${key} is switched off, got ${registered.length} registration(s)`);
+    return OPT_IN.get(key);
+  }
   const lookup = BASH_ALL_MEMBERS.has(key) ? BASH_ALL_KEY : key;
   const hit = hooks.filter((h) => (lookup.includes(':') ? h.command.includes(`"${lookup.slice(lookup.indexOf(":") + 1)}"`) : h.command.includes(`/${lookup}"`)));
   assert.strictEqual(hit.length, 1, `exactly one registered command for ${key}, got ${hit.length}`);

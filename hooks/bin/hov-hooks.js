@@ -83,12 +83,10 @@ const PGREP_RAW_HINT = /pgrep|pkill|pidwait|\\u00[67]/;
 const BASH_ALL_SCRIPTS = [
   'PreToolUse/git-guard.js',
   'PreToolUse/hov-guard.js',
-  'PreToolUse/grep-cost-guard.js',
   'PreToolUse/heavy-job-admission.js',
   'PreToolUse/whatsapp-guard.js',
   'PreToolUse/runner-guard.js',
   'PreToolUse/pgrep-self-match-guard.js',
-  'PreToolUse/shape-rewrite.js',
 ];
 
 /**
@@ -121,8 +119,10 @@ function classifyOutput(output, raw) {
 }
 
 /**
- * Run all 8 Bash-only PreToolUse guards in deterministic order and return
+ * Run all 6 Bash-only PreToolUse guards in deterministic order and return
  * the highest-precedence verdict (short-circuiting on deny / hardStop).
+ * `grep-cost-guard` and `shape-rewrite` are switched off here; their routes
+ * below still run them for anyone who registers one.
  *
  * Clears `pretooluse-decision`'s process-level `denyContext` between guards so
  * cross-guard denial attribution cannot leak.
@@ -191,9 +191,6 @@ function runBashAll(raw) {
   considerCtx(hovGuard.run);
   if (best.rank >= 4) return best.output;
 
-  considerCtx(grepCostGuard.run);
-  if (best.rank >= 4) return best.output;
-
   considerCtx(heavyJobAdmission.run);
   if (best.rank >= 4) return best.output;
 
@@ -210,7 +207,6 @@ function runBashAll(raw) {
     if (best.rank >= 4) return best.output;
   }
 
-  considerCtx(shapeRewrite.run);
   return best.output;
 }
 
