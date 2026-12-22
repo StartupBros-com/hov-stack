@@ -6,7 +6,7 @@
 //   input               -> UserPromptSubmit (additionalContext injected on before_agent_start)
 //   session_start       -> SessionStart (skipping Claude-only settings-apply / gateway-models-refresh)
 //   session.compacting  -> PreCompact (stdout -> compacting context[], preserving async compaction)
-//   session_stop        -> Stop (hooks <= 25 s inline; longer hooks such as verify-on-stop run
+//   session_stop        -> Stop (hooks <= 25 s inline; longer hooks run
 //                          detached, persist via stop-verdict.ts, and send a block aside when ready)
 //
 // Every lifecycle hook fails open: a broken advisory hook never blocks or wedges a session.

@@ -6,8 +6,8 @@
 // returns, not the input the agent sent (code.claude.com/docs/en/hooks,
 // updatedInput: "Claude Code evaluates permission rules ... against the input
 // your hook returns"). A hook that wraps the whole command in one quoted
-// argument (heavy-job-admission) or replaces it with `bash <script>`
-// (shape-rewrite) therefore hides every subcommand from those rules:
+// argument (heavy-job-admission) therefore hides every subcommand from those
+// rules:
 // `pnpm build && pnpm publish` would run past a `Bash(pnpm publish:*)` deny.
 // Before such a rewrite, the hook asks this module, and leaves the command
 // untouched when a rule could apply, so Claude Code applies it to the text the

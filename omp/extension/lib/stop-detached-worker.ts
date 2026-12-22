@@ -1,9 +1,9 @@
 // Detached Stop-hook worker process (plan U6, U12).
 // Plain JavaScript in a .ts file: node and bun run it directly.
 //
-// Spawned detached with stdio: "ignore" by 20-hooks.ts so long-running Stop hooks (such as
-// verify-on-stop.js at 270 s) outlive print-mode (`hov-omp -p`) process exit and still write their
-// verdict file for U12's launcher to read.
+// Spawned detached with stdio: "ignore" by 20-hooks.ts so long-running Stop hooks outlive
+// print-mode (`hov-omp -p`) process exit and still write their verdict file for U12's launcher
+// to read.
 
 import { extractHookOutput, runRawHook } from "./claude-hooks.ts";
 import { writeStopVerdict } from "./stop-verdict.ts";

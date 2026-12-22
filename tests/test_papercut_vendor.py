@@ -32,10 +32,8 @@ REQUIRE_RE = re.compile(r"require\((['\"])(\.\.?/[^'\"]+)\1\)")
 # Mirrors ~/SITES/papercut/scripts/check_no_private_refs.py's DOCTRINE_RE.
 # Duplicated rather than imported: that file lives in the skeleton repo, not
 # this one, and a vendor run only reaches it against a real skeleton checkout
-# that this test suite cannot assume exists. KTD2 and AE5 shipped in
-# papercut-log.js's shape-rewrite comment (added by #1266, unrelated to this
-# file's own DOCTRINE additions) with nothing here to catch it before a real
-# vendor run hit that downstream gate.
+# that this test suite cannot assume exists. A code that no DOCTRINE entry names
+# must fail here, before a real vendor run reaches that downstream gate.
 DOCTRINE_CODE_RE = re.compile(r"\b(?:R1?[0-9]|KTD[0-9]+|AE[0-9]+)\b")
 
 
@@ -220,19 +218,6 @@ class TestTransformMeaning(unittest.TestCase):
         self.assertIn("open-work cap", out,
                       "a code must become the invariant it names, not vanish")
 
-    def test_another_plans_code_is_not_named_by_this_plans_meaning(self):
-        """DOCTRINE is keyed by bare code, and codes repeat across plans.
-
-        papercut-log.js cites the shape-rewrite plan's KTD2/KTD6/KTD7; that
-        plan's KTD6 is the receipt-in-the-script rule, not papercut's
-        open-work cap, so the bare-code rule would ship a wrong meaning.
-        """
-        out = VENDOR.transform(
-            "// shape-rewrite (KTD2/KTD6/KTD7): the PreToolUse hook writes the rewritten\n")
-        self.assertNotIn("KTD", out)
-        self.assertNotIn("open-work cap", out)
-        self.assertIn("receipt", out)
-
     def test_evidence_survives_and_only_the_address_goes(self):
         """The rule the whole transform exists to honour.
 
@@ -329,14 +314,11 @@ class TestDoctrineCodesResolve(unittest.TestCase):
     """DOCTRINE only translates a code it has an entry for; anything else
     ships as a literal citation and fails the skeleton's own
     check_no_private_refs.py the first time a real vendor run reaches that
-    gate -- which is exactly what happened to KTD2 and AE5 in
-    papercut-log.js's shape-rewrite signature comment (added by #1266, long
-    before this file's own DOCTRINE additions, so not caused by them) with no
-    test catching it beforehand. This resolves every doctrine-shaped code in
+    gate. This resolves every doctrine-shaped code in
     a vendored source against VENDOR.DOCTRINE the same way
     TestVendoredRequiresResolve resolves require() targets. It resolves the
     text DOCTRINE actually receives (after the EXACT overrides): a code an
-    EXACT rule names first, such as another plan's KTD6, never reaches the
+    EXACT rule names first never reaches the
     bare-code map and must not be forced into it.
     """
 

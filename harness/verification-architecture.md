@@ -63,41 +63,9 @@ failure route back to implementation, capped at 2 retries, then surface.
 Iteration and time budgets stay with the existing claude-loop.sh +
 loop-guard.js fence; the gate does not reimplement them.
 
-## The Stop gate is change-gated and environment-aware (v2, 2026-07-23)
+## No turn-end gate
 
-`settings.json` does not register `hooks/Stop/verify-on-stop.js`, so Claude Code,
-`bin/claude-loop.sh` and omp run no turn-end gate; CI checks their work.
-Antigravity still calls it through `hooks/agy/`.
-
-`hooks/Stop/verify-on-stop.js` no longer verifies unconditionally. When armed
-via trusted root, it first derives the session's plausible change set with no
-extra state: dirty files count only when their mtime is at or after the
-session start (read from the transcript's first timestamp), commits only when
-made since session start and not already on the default remote branch (a pull
-or launchpad fast-forward brings other sessions' merged commits into HEAD inside
-the window; 2026-11-03), both filtered to files the verify command actually
-covers (ts/js + toolchain config for typecheck, py for ruff, everything for a
-repo's own verify.sh). Provably irrelevant sessions (read-only, docs-only,
-sessions launched in a parked dirty checkout) stop cleanly. Any uncertainty
-falls back to verifying, and the explicit `CLAUDE_VERIFY_ON_STOP=1` arm
-always verifies. Separately, `package.json` present with
-`node_modules` missing short-circuits to a precise "deps were never installed
-in this fresh worktree, run <install cmd>" block instead of a wall of fake
-type errors (the pattern behind ~92% of historical gate failures), and the
-verify command runs with `CI=1` so package managers cannot stall on TTY
-prompts, and with mise's shims dir appended to PATH so a hook process launched
-without mise activation still finds bun and pnpm (2026-11-03). Motivating data:
-2026-07-23 transcript audit, 83 gate-failure sessions, 76 environmental.
-
-Repos can (and monorepos should) ship a `.claude/verify.sh` so the gate runs
-an affected-only check instead of the auto-detected repo-wide typecheck;
-prbot's calls `turbo run typecheck --filter="...[merge-base]"`.
-
-## Proposed, not yet enabled
-
-A VERIFY.md-aware extension to `hooks/Stop/verify-on-stop.js` (block "done"
-while unchecked `- [ ]` lines remain in `.claude/scratch/VERIFY.md`; strict
-no-op when the file is absent) is designed but ships only with operator
-sign-off, since it changes what every caller of the gate does.
+No hook runs a repository's checks when a turn ends, in Claude Code,
+`bin/claude-loop.sh`, omp or Antigravity; CI checks their work.
 
 Related: [[gh-tracking-and-claims]].

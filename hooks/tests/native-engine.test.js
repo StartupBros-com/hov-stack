@@ -103,7 +103,7 @@ test('manifest-driven routing: serializeTargetRoutes + hov_native_route_lookup r
   try {
     fs.writeFileSync(path.join(tmp, 'routes'), serialized);
     const nodeHookRoutes = hovHooks.routes.filter((r) => r.launcher === 'node-hook');
-    assert.ok(nodeHookRoutes.length >= 23, `expected >=23 node-hook routes, got ${nodeHookRoutes.length}`);
+    assert.ok(nodeHookRoutes.length >= 22, `expected >=22 node-hook routes, got ${nodeHookRoutes.length}`);
 
     const probeSh = path.join(tmp, 'probe.sh');
     fs.writeFileSync(

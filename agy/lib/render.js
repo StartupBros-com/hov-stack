@@ -25,8 +25,10 @@ const DCG_GROUP = 'dcg';
 const HOV_MAIL_GROUP = 'hov-mail';
 const AUTO_FORMAT_GROUP = 'hov-stack-auto-format';
 const PAPERCUT_GROUP = 'hov-stack-papercut';
-const VERIFY_ON_STOP_GROUP = 'hov-stack-verify-on-stop';
 const RESERVED_HOOK_GROUPS = new Set([DCG_GROUP, GUARD_GROUP]);
+// hov-stack group names with no hook script in this checkout. A live hooks.json
+// that holds one is out of sync, and install takes it out.
+const RETIRED_HOOK_GROUPS = new Set(['hov-stack-verify-on-stop']);
 
 // Public skill roots shipped by hov-stack. Each entry's path is resolved against
 // HOV_STACK at render time (absolute paths, since agy does not expand `~`).
@@ -289,7 +291,6 @@ function buildContext(env) {
   const guardCmd = env.AGY_GUARD_CMD || `/bin/sh ${guardScript}`;
   const autoFormatScript = resolveHookScript('agy-auto-format.sh');
   const papercutScript = resolveHookScript('agy-papercut-log.sh');
-  const verifyOnStopScript = resolveHookScript('agy-verify-on-stop.sh');
 
   const cfgStatusline = path.join(claudeCfg, 'statusline-stack', 'agy-statusline.sh');
   const repoStatusline = path.join(hovStack, 'statusline-stack', 'agy-statusline.sh');
@@ -336,7 +337,6 @@ function buildContext(env) {
     guardCmd,
     autoFormatScript,
     papercutScript,
-    verifyOnStopScript,
     statuslineScript,
     titleScript,
     hovBin,
@@ -468,18 +468,6 @@ function buildDesired(ctx) {
       ],
     };
   }
-  if (isReadableFile(ctx.verifyOnStopScript)) {
-    managedHooks[VERIFY_ON_STOP_GROUP] = {
-      Stop: [
-        {
-          type: 'command',
-          command: `/bin/sh ${ctx.verifyOnStopScript}`,
-          timeout: 270,
-        },
-      ],
-    };
-  }
-
   const overlayHooksPath = ctx.env.AGY_HOOKS_OVERLAY !== undefined
     ? ctx.env.AGY_HOOKS_OVERLAY
     : (ctx.overlayDir ? path.join(ctx.overlayDir, 'hooks.json') : '');
@@ -652,11 +640,12 @@ function buildDesired(ctx) {
 function mergeHooks(liveHooks, managedHooks) {
   // Managed groups go FIRST in exact order (dcg, hov-stack-guard, hov-mail, overlay),
   // followed by any unrelated user-authored hook groups preserved verbatim.
+  // Retired hov-stack groups are left out.
   const out = {};
   for (const [k, v] of Object.entries(managedHooks)) out[k] = v;
   if (liveHooks && typeof liveHooks === 'object' && !Array.isArray(liveHooks)) {
     for (const [k, v] of Object.entries(liveHooks)) {
-      if (!Object.prototype.hasOwnProperty.call(out, k)) out[k] = v;
+      if (!RETIRED_HOOK_GROUPS.has(k) && !Object.prototype.hasOwnProperty.call(out, k)) out[k] = v;
     }
   }
   return out;
@@ -667,6 +656,7 @@ function hooksOrderMatches(liveHooks, managedHooks) {
   const liveKeys = Object.keys(liveHooks);
   const wantKeys = Object.keys(managedHooks);
   if (liveKeys.length < wantKeys.length) return false;
+  if (liveKeys.some((k) => RETIRED_HOOK_GROUPS.has(k) && !wantKeys.includes(k))) return false;
   for (let i = 0; i < wantKeys.length; i += 1) {
     if (liveKeys[i] !== wantKeys[i]) return false;
     if (!deepEqual(liveHooks[wantKeys[i]], managedHooks[wantKeys[i]])) return false;

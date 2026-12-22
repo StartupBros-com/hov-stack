@@ -433,7 +433,7 @@ class TestSynthesizedIdentityFixtureLane(PapercutBase):
 
     def test_a_demo_cwd_fixture_write_is_dropped(self):
         # /home/user/SITES/demo does not exist on disk; it is the literal cwd
-        # grep-cost-guard.test.js and heavy-job-admission.test.js pin in their
+        # heavy-job-admission.test.js pins in its
         # payloads, so records land there only when a suite runs unsandboxed
         # (the frozen pre-#530 worktree) -- with a REAL session id, which is
         # exactly why the conjunctive rule above cannot catch them.

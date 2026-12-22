@@ -16,8 +16,7 @@
  *   functions, files written then run, process substitutions, substitution
  *   command words, while-read loops, comments, line continuations), nested
  *   two deep;
- * - agreement with shape-rewrite's findHeredocs on the inputs both read the
- *   same way (no comments, arithmetic, substitutions or quotes in bodies).
+ * - the delimiter, quoting, body and offsets scanHeredocs reports per heredoc.
  */
 
 const assert = require('node:assert');
@@ -30,10 +29,9 @@ const { mkTmp, rmTmp } = require('./lib/harness');
 const { measureCpu } = require('./lib/timing');
 const { assertPerfScaling } = require('./lib/perf-guard');
 const {
-  executedPieces, scanHeredocs, scanHeredocSpans,
-  NestingTooDeep, ScanBudgetExceeded, MAX_NESTING, hasTokenSpan,
+  executedPieces, scanHeredocs,
+  NestingTooDeep, MAX_NESTING, hasTokenSpan,
 } = require('../lib/heredoc-scan.js');
-const { findHeredocs } = require('../PreToolUse/shape-rewrite.js');
 
 const HAS_BASH = spawnSync('bash', ['-c', 'true']).status === 0;
 const NO_BASH = HAS_BASH ? false : 'bash is not on PATH';
@@ -551,6 +549,34 @@ test('#1853 at the deepest nesting it accepts, a scan grows linearly with length
   });
 });
 
+// Many heredocs opened on one line share a command: the verdict helpers memoize
+// per frame, and redoing that work for each heredoc is quadratic. 500 -> 2000
+// keeps the 6x bound above what linear code reads (#39).
+test('many heredocs sharing one operator line scale near-linearly, not quadratically', () => {
+  const glued = (n) => {
+    const names = Array.from({ length: n }, (_, i) => `H${i}`);
+    return `cat ${names.map((h) => `<<'${h}'`).join(' ')}\n${names.map((h, i) => `body${i}\n${h}\n`).join('')}`;
+  };
+  const reps = 32;
+  const fixtures = new Map([500, 2000].map((n) => [n, glued(n)]));
+  assertPerfScaling({
+    n: 500,
+    scale: 4,
+    maxRatio: 6,
+    sanityMs: 5000,
+    label: `executedPieces() glued heredocs, ${reps} scans per sample`,
+    measure: (n) => {
+      const { result, elapsedMs } = measureCpu(() => {
+        let pieces = null;
+        for (let i = 0; i < reps; i += 1) pieces = executedPieces(fixtures.get(n));
+        return pieces;
+      }, { cpuClock: true });
+      assert.ok(!result.some((p) => p.text.includes('body0')), 'the data bodies must be scanned out');
+      return elapsedMs;
+    },
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Seeded fuzz against bash.
 // ---------------------------------------------------------------------------
@@ -808,7 +834,7 @@ test('#1853 seeded fuzz: every mark bash runs is in a piece, and data marks are 
 });
 
 // ---------------------------------------------------------------------------
-// scanHeredocSpans & agreement with shape-rewrite's findHeredocs (#1358).
+// What scanHeredocs reports per heredoc (#1358).
 // ---------------------------------------------------------------------------
 
 function agreementCase(rnd) {
@@ -816,6 +842,7 @@ function agreementCase(rnd) {
   const words = ['alpha', 'beta', 'x', 'done', 'fi', '}', 'EOFX', 'a b c', '- item', 'k=v', ''];
   let delims = 0;
   const lines = [];
+  const expected = [];
   const statements = 1 + Math.floor(rnd() * 4);
   for (let s = 0; s < statements; s += 1) {
     if (rnd() < 0.3) {
@@ -833,49 +860,44 @@ function agreementCase(rnd) {
       ops.push(`<<${dash ? '-' : ''}${spec}`);
       const body = Array.from({ length: Math.floor(rnd() * 3) }, () => `${dash && rnd() < 0.5 ? '\t' : ''}${pick(words)}`);
       bodies.push([...body, `${dash && rnd() < 0.5 ? '\t\t' : ''}${d}`]);
+      expected.push({ delimiter: d, quoted: spec !== d, body: body.join('\n') });
     }
     lines.push(`cat ${ops.join(' ')} >/dev/null`);
     for (const body of bodies) lines.push(...body);
   }
-  return lines.join('\n');
+  return { command: lines.join('\n'), expected };
 }
 
-test('#1853/#1358 scanHeredocs, scanHeredocSpans, and shape-rewrite findHeredocs agree across shared and tricky bash cases', () => {
+test('#1853/#1358 scanHeredocs reports every generated heredoc and reads tricky cases as bash does', () => {
   const rnd = mulberry32(1853);
-  const project = ({ opStart, delimEnd, delimiter, quoted, body }) => ({ opStart, delimEnd, delimiter, quoted, body });
+  const project = ({ delimiter, quoted, body }) => ({ delimiter, quoted, body });
   for (let n = 0; n < 300; n += 1) {
-    const command = agreementCase(rnd);
-    const full = scanHeredocs(command).heredocs.map(project);
-    const spans = scanHeredocSpans(command).map(project);
-    const adapted = findHeredocs(command).map(project);
-    assert.deepStrictEqual(spans, full, JSON.stringify(command));
-    assert.deepStrictEqual(adapted, full, JSON.stringify(command));
+    const { command, expected } = agreementCase(rnd);
+    assert.deepStrictEqual(scanHeredocs(command).heredocs.map(project), expected, JSON.stringify(command));
   }
-  // Cases where shape-rewrite's legacy findHeredocs previously diverged from bash:
+  // Cases a heredoc parser is apt to read differently from bash:
+  // [command, [[delimiter, quoted, body], ...]].
   const tricky = [
-    "cat <<'EOF'\nit's a quote\nEOF\ncat <<'B'\nsay \"hi\nB\ngit push",
-    "cat <<'EOF'\n<<'FAKE'\nEOF\necho after",
-    'echo $((1<<2))',
-    "echo $((1<<2)); cat <<'EOF'\nhi\nEOF",
-    '# cat <<EOF\necho real',
-    "cat <<$'EOF'\nbody\nEOF\n",
-    'cat <<""\nbody\n\necho after',
-    "cat <<'A' <<'B' | wc -l\na\nA\nb\nB\n",
-    "cat <<'EOF' | bash",
-    'cat <<EOF\nline \\\nEOF\nEOF\n',
+    ["cat <<'EOF'\nit's a quote\nEOF\ncat <<'B'\nsay \"hi\nB\ngit push", [['EOF', true, "it's a quote"], ['B', true, 'say "hi']]],
+    ["cat <<'EOF'\n<<'FAKE'\nEOF\necho after", [['EOF', true, "<<'FAKE'"]]],
+    ['echo $((1<<2))', []],
+    ["echo $((1<<2)); cat <<'EOF'\nhi\nEOF", [['EOF', true, 'hi']]],
+    ['# cat <<EOF\necho real', []],
+    ["cat <<$'EOF'\nbody\nEOF\n", [['EOF', true, 'body']]],
+    ['cat <<""\nbody\n\necho after', [['', true, 'body']]],
+    ["cat <<'A' <<'B' | wc -l\na\nA\nb\nB\n", [['A', true, 'a'], ['B', true, 'b']]],
+    ["cat <<'EOF' | bash", [['EOF', true, '']]],
+    ['cat <<EOF\nline \\\nEOF\nEOF\n', [['EOF', false, 'line \\\nEOF']]],
   ];
-  for (const command of tricky) {
-    const full = scanHeredocs(command).heredocs.map(project);
-    const spans = scanHeredocSpans(command).map(project);
-    const adapted = findHeredocs(command).map(project);
-    assert.deepStrictEqual(spans, full, JSON.stringify(command));
-    assert.deepStrictEqual(adapted, full, JSON.stringify(command));
+  for (const [command, expected] of tricky) {
+    const found = scanHeredocs(command).heredocs.map((h) => [h.delimiter, h.quoted, h.body]);
+    assert.deepStrictEqual(found, expected, JSON.stringify(command));
   }
 });
 
-test('#1358 scanHeredocSpans returns complete span metadata including sameLineEnd and enforces deadline and MAX_NESTING', () => {
+test('#1358 scanHeredocs returns span metadata including sameLineEnd and enforces MAX_NESTING', () => {
   const multi = "cat <<-'A' <<B | wc -l\n\tbodyA\n\tA\nbodyB\nB\n";
-  const spans = scanHeredocSpans(multi);
+  const spans = scanHeredocs(multi).heredocs;
   assert.strictEqual(spans.length, 2);
   const nlIdx = multi.indexOf('\n');
   assert.strictEqual(spans[0].sameLineEnd, nlIdx);
@@ -890,7 +912,7 @@ test('#1358 scanHeredocSpans returns complete span metadata including sameLineEn
   assert.strictEqual(spans[1].body, 'bodyB');
 
   const noNl = "cat <<'EOF' | bash";
-  const single = scanHeredocSpans(noNl);
+  const single = scanHeredocs(noNl).heredocs;
   assert.strictEqual(single.length, 1);
   assert.strictEqual(single[0].sameLineEnd, undefined);
   assert.strictEqual(single[0].terminated, false);
@@ -898,15 +920,7 @@ test('#1358 scanHeredocSpans returns complete span metadata including sameLineEn
   assert.strictEqual(single[0].end, noNl.length);
 
   assert.throws(
-    () => scanHeredocSpans(multi, { deadline: Date.now() - 1 }),
-    (err) => err instanceof ScanBudgetExceeded && err.name === 'ScanBudgetExceeded',
-  );
-  assert.throws(
-    () => scanHeredocSpans('echo plain', { deadline: Date.now() - 1 }),
-    (err) => err instanceof ScanBudgetExceeded,
-  );
-  assert.throws(
-    () => scanHeredocSpans(nestedCommand(MAX_NESTING)),
+    () => scanHeredocs(nestedCommand(MAX_NESTING)),
     (err) => err instanceof NestingTooDeep && err.limit === MAX_NESTING,
   );
 });

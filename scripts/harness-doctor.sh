@@ -2291,7 +2291,7 @@ else
   # Hook suites live in hooks/tests/*.test.js, which NONE of the three
   # discoveries above can reach: python keys on tests/test_*.py, node on
   # plugins/hov-stack/skills/*.test.mjs, bash on tests/*.test.sh. So 17 suites -- git-guard,
-  # runner-guard, verify-on-stop and both compaction hooks among them -- have been
+  # runner-guard and both compaction hooks among them -- have been
   # shipping unrun while doctor reported "all harness test suites green"; the same
   # zero-run-green trap the bash block above was added to close.
   # hooks/tests/README.md has asked for this wiring since the suite landed.

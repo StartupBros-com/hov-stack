@@ -1,10 +1,9 @@
 // Persisted Stop-hook verdicts for detached Stop checks (plan U6, U12).
 // Plain JavaScript in a .ts file: node and bun load it.
 //
-// Long-running Stop hooks (such as verify-on-stop.js with a 270 s timeout) outlive omp's fixed
-// 30 s session_stop budget. 20-hooks.ts spawns them detached and writes their outcome here keyed
-// by session id so interactive sessions receive an aside and print-mode launchers (U12) can read
-// the verdict after exit.
+// Long-running Stop hooks outlive omp's fixed 30 s session_stop budget. 20-hooks.ts spawns them
+// detached and writes their outcome here keyed by session id so interactive sessions receive an
+// aside and print-mode launchers (U12) can read the verdict after exit.
 
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";

@@ -177,11 +177,6 @@ const ALLOWLIST = [
     reason: 'agy PostToolUse protojson protocol: emits only literal "{}" (never raw input)',
   },
   {
-    file: 'agy/agy-verify-on-stop.js',
-    text: "process.stdout.write(run(data) + '\\n')",
-    reason: 'agy Stop protojson protocol: emits only "{}" or {"decision":"continue","reason":...} (never raw input)',
-  },
-  {
     file: 'run-with-flags.js',
     text: 'process.stdout.write(result.stdout)',
     reason: 'legacy spawnSync relay of a child hook whose own entry already routes through writeHookOutput',

@@ -32,10 +32,8 @@ const { executedPieces } = require('../lib/heredoc-scan');
 // Always-loaded hot-path guards for `bash-all`.
 const gitGuard = require('../PreToolUse/git-guard.js');
 const hovGuard = require('../PreToolUse/hov-guard.js');
-const grepCostGuard = require('../PreToolUse/grep-cost-guard.js');
 const heavyJobAdmission = require('../PreToolUse/heavy-job-admission.js');
 const whatsappGuard = require('../PreToolUse/whatsapp-guard.js');
-const shapeRewrite = require('../PreToolUse/shape-rewrite.js');
 
 /**
  * Memoized lazy loader factory. Static `require('...')` literals inside each
@@ -121,8 +119,6 @@ function classifyOutput(output, raw) {
 /**
  * Run all 6 Bash-only PreToolUse guards in deterministic order and return
  * the highest-precedence verdict (short-circuiting on deny / hardStop).
- * `grep-cost-guard` and `shape-rewrite` are switched off here; their routes
- * below still run them for anyone who registers one.
  *
  * Clears `pretooluse-decision`'s process-level `denyContext` between guards so
  * cross-guard denial attribution cannot leak.
@@ -219,10 +215,6 @@ function runBashAll(raw) {
  *   - `{ exec() }`          — custom CLI/protocol route (no writeHookOutput).
  */
 const ROUTES = {
-  'grep-cost-guard': {
-    run: (raw) => grepCostGuard.run(raw),
-    beat: 'grep-cost-guard',
-  },
   'git-guard': {
     run: (raw) => (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' }) ? gitGuard.run(raw) : raw),
     beat: () => (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' }) ? 'run-with-flags' : null),
@@ -246,10 +238,6 @@ const ROUTES = {
   'resend-write-guard': {
     run: (raw) => getResendWriteGuard().run(raw),
     beat: 'resend-write-guard',
-  },
-  'shape-rewrite': {
-    run: (raw) => shapeRewrite.run(raw),
-    beat: 'shape-rewrite',
   },
   'runner-guard': {
     run: (raw) => getRunnerGuard().run(raw),
@@ -361,6 +349,10 @@ const ROUTES = {
 
 const SUBCOMMANDS = Object.keys(ROUTES);
 
+// Names a settings.json may still register. A PreToolUse hook that exits 2
+// blocks the call, so these read stdin, write nothing and exit 0.
+const RETIRED_SUBCOMMANDS = ['shape-rewrite', 'grep-cost-guard'];
+
 function getRoute(subcmd) {
   return Object.prototype.hasOwnProperty.call(ROUTES, subcmd) ? ROUTES[subcmd] : null;
 }
@@ -384,6 +376,8 @@ if (require.main === module) {
     process.stdout.write(`hov-hooks 1 (${runtime})\n`);
   } else if (subcmd === '--list') {
     process.stdout.write(`${SUBCOMMANDS.join('\n')}\n`);
+  } else if (RETIRED_SUBCOMMANDS.includes(subcmd)) {
+    readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
   } else {
     const route = getRoute(subcmd);
     if (!route) {
