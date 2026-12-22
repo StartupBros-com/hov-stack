@@ -550,16 +550,21 @@ CLAUDE_RC=0
 # thinking deltas with text while --settings thinkingDisplay and
 # --forward-subagent-text yielded none. The flag is undocumented in --help.
 headless_gateway_model_args
-# --settings adds hooks to the ones already registered, and an identical command
-# runs once, so a settings.json that still has this entry does not verify twice.
-# Single quotes: the hook's shell expands $HOME, not this one.
-VERIFY_STOP_SETTINGS='{"hooks":{"Stop":[{"matcher":"*","hooks":[{"type":"command","command":"\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/Stop/verify-on-stop.js\"","timeout":270}]}]}}'
+# --settings adds hooks to the ones already registered, and runs one twice when the
+# two spellings differ (setup writes the path spelled out). So it is passed only
+# when settings.json has no verify-on-stop entry of its own.
+# Single quotes: the hook's shell expands the variables, not this one.
+VERIFY_STOP_ARGS=()
+if ! jq -e '[.hooks.Stop[]?.hooks[]?.command // empty] | any(contains("/hooks/Stop/verify-on-stop.js"))' \
+    "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" >/dev/null 2>&1; then
+  VERIFY_STOP_ARGS=(--settings '{"hooks":{"Stop":[{"matcher":"*","hooks":[{"type":"command","command":"\"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/bin/node-hook\" \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/Stop/verify-on-stop.js\"","timeout":270}]}]}}')
+fi
 env -u ANTHROPIC_API_KEY claude -p "$PROMPT" \
   "${HEADLESS_GATEWAY_MODEL_ARGS[@]}" \
   --permission-mode bypassPermissions \
   --max-budget-usd "$MAX_USD" \
   --thinking-display summarized \
-  --settings "$VERIFY_STOP_SETTINGS" \
+  ${VERIFY_STOP_ARGS[@]+"${VERIFY_STOP_ARGS[@]}"} \
   --disallowedTools "Bash(git push --force:*),Bash(gh pr merge:*)" \
   2>&1 | tee -a "$LOG" || CLAUDE_RC=$?
 

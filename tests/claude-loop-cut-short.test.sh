@@ -33,6 +33,7 @@ LEDGER="$HERE/scripts/dispatcher-ledger.sh"
 TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 export HOME="$TMP/home"; mkdir -p "$HOME"
+unset CLAUDE_CONFIG_DIR
 
 pass=0 fail=0
 ok()  { pass=$((pass+1)); }
@@ -218,15 +219,45 @@ printf '%s' "$ROW" | jq -e '(has("stopped") | not) and (has("empty") | not) and 
 [ "$(cat "$TMP/ceiling-c3" 2>/dev/null)" = "10800000" ] && ok \
   || bad "C3 claude env CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=$(cat "$TMP/ceiling-c3" 2>/dev/null) (want 10800000)"
 
+echo "== C3b: the loop arms verify-on-stop for its run, once, in the config dir setup used =="
 # settings.json does not register verify-on-stop, so the loop's own --settings is
-# the only thing that arms it for the run (C3's claude call).
-grep -qF -- '--settings {"hooks":{"Stop":[' "$CLAUDE_CALLS" \
-  && grep -qF -- '\"$HOME/.claude/hooks/Stop/verify-on-stop.js\"","timeout":270' "$CLAUDE_CALLS" \
-  && ok || bad "C3 claude was not handed the verify-on-stop Stop hook: $(cat "$CLAUDE_CALLS")"
-if command -v jq >/dev/null 2>&1; then
-  sed -n 's/.*--settings \({.*]}}\).*/\1/p' "$CLAUDE_CALLS" | jq -e '.hooks.Stop[0].hooks[0].type == "command"' >/dev/null \
-    && ok || bad "C3 the --settings value is not the JSON the CLI reads"
-fi
+# the only thing that arms it. The hook it hands claude is run here, against a
+# stand-in in the config dir, the way claude runs it: through a shell.
+fake_hooks() { # config_dir
+  mkdir -p "$1/hooks/bin" "$1/hooks/Stop"
+  printf '#!/bin/sh\nexec bash "$@"\n' >"$1/hooks/bin/node-hook"; chmod +x "$1/hooks/bin/node-hook"
+  printf 'printf x >>"%s"\n' "$1/ran" >"$1/hooks/Stop/verify-on-stop.js"
+}
+verify_loop() { # name, then env assignments
+  local name=$1 r _bare wt; shift
+  read -r r _bare <<<"$(mk_repo_with_origin "cs-$name")"
+  wt=$(mk_worktree "$r" "cut-$name")
+  : >"$CLAUDE_CALLS"
+  env CLAUDE_STUB_COMMIT=1 "$@" bash "$LOOP" "$r" "test prompt" --use-worktree "$wt" --run-id "run-$name" >/dev/null 2>&1
+}
+handed_hook_runs() { # config_dir, then env assignments
+  local cfg=$1 json cmd; shift
+  json=$(sed -n 's/.*--settings \({.*]}}\).*/\1/p' "$CLAUDE_CALLS")
+  jq -e '.hooks.Stop[0].hooks[0] | .type == "command" and .timeout == 270' <<<"$json" >/dev/null 2>&1 || return 1
+  cmd=$(jq -r '.hooks.Stop[0].hooks[0].command' <<<"$json")
+  env "$@" sh -c "$cmd" >/dev/null 2>&1
+  [ "$(cat "$cfg/ran" 2>/dev/null)" = x ]
+}
+for which in default custom; do
+  if [ "$which" = default ]; then cfg=$HOME/.claude; dir_env=(); else cfg=$TMP/custom-cfg; dir_env=(CLAUDE_CONFIG_DIR="$cfg"); fi
+  fake_hooks "$cfg"
+  verify_loop "v-$which" ${dir_env[@]+"${dir_env[@]}"}
+  handed_hook_runs "$cfg" ${dir_env[@]+"${dir_env[@]}"} && ok \
+    || bad "C3b $which config dir: claude was not handed a verify-on-stop that runs: $(cat "$CLAUDE_CALLS")"
+  # setup writes the entry with the path spelled out. Claude dedupes hooks by
+  # command string, so a second spelling would verify twice.
+  printf '{"hooks":{"Stop":[{"matcher":"*","hooks":[{"type":"command","command":"\\"%s/hooks/bin/node-hook\\" \\"%s/hooks/Stop/verify-on-stop.js\\""}]}]}}\n' \
+    "$cfg" "$cfg" >"$cfg/settings.json"
+  verify_loop "w-$which" ${dir_env[@]+"${dir_env[@]}"}
+  { [ -s "$CLAUDE_CALLS" ] && ! grep -q -- '--settings' "$CLAUDE_CALLS"; } && ok \
+    || bad "C3b $which config dir: settings.json registers verify-on-stop, and the loop added a second: $(cat "$CLAUDE_CALLS")"
+  rm -f "$cfg/settings.json"
+done
 
 echo "== C4: a bg-ceiling kill AFTER commits landed is cut-short (not empty), and the commits still reach the PR =="
 export DISPATCHER_LEDGER_FILE="$TMP/c4.jsonl"

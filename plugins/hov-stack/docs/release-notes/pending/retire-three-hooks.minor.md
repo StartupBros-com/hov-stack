@@ -8,7 +8,7 @@
 
 ## Upgrade
 
-Full harness installs can run `./setup --update`. An install with a record of setup creating its `settings.json` then drops the turn-end entry, unless you changed it. Without that record, delete the `Stop` entry for `verify-on-stop.js` yourself, or run `./setup --adopt` to see the merge.
+Full harness installs can run `./setup --update`. Where setup has a record of creating `settings.json`, or `sync.sh` keeps its own record of it, the merge drops the turn-end entry, unless you changed it. With neither record, delete the `Stop` entry for `verify-on-stop.js` yourself, or run `./setup --adopt` to see the merge.
 
 To get one back, add its entry to the overlay's `settings.json` (normally `~/.config/hov-stack/settings.json`), keep only the parts you want, and run `./setup --sync`:
 
@@ -35,4 +35,4 @@ To get one back, add its entry to the overlay's `settings.json` (normally `~/.co
 - `shape-rewrite` turned a command that Claude Code's worktree check refuses into a script. That refusal now reaches the agent as written.
 - `grep-cost-guard` refused some `grep` regexes and pattern files, and ran a pattern held in a variable under a time and memory limit. Those commands now run unchanged.
 - The other Bash guards answer as before. A command that `grep-cost-guard` used to refuse first now gets whatever they say about it.
-- `claude-loop.sh`, the omp extension and Antigravity still run the turn-end verify.
+- `claude-loop.sh`, the omp extension and Antigravity still run the turn-end verify. omp runs it whether or not `settings.json` names it.

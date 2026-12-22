@@ -31,20 +31,22 @@ const INLINE_STOP_BUDGET_S = 25;
 const RESPONSE_CAP = 64 * 1024;
 
 // settings.json no longer registers verify-on-stop, so omp adds it where the harness
-// has installed it. The command matches the old registration, so an operator who
-// still has that entry gets one run, not two.
+// has installed it, unless an entry already runs it under any spelling of its path.
 const VERIFY_ON_STOP = {
   matcher: "*",
   source: "omp",
   hook: {
     type: "command",
-    command: '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/Stop/verify-on-stop.js"',
+    command:
+      '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/bin/node-hook" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/Stop/verify-on-stop.js"',
     timeout: 270,
   },
 };
 
-function verifyOnStopEntries(env, home) {
-  return existsSync(path.join(env.HOME || home, ".claude", "hooks", "Stop", "verify-on-stop.js")) ? [VERIFY_ON_STOP] : [];
+function verifyOnStopEntries(registered, env, home) {
+  if (registered.some(e => String(e.hook.command).includes("/hooks/Stop/verify-on-stop.js"))) return [];
+  const cfg = env.CLAUDE_CONFIG_DIR || path.join(env.HOME || home, ".claude");
+  return existsSync(path.join(cfg, "hooks", "Stop", "verify-on-stop.js")) ? [VERIFY_ON_STOP] : [];
 }
 
 function sessionInfo(ctx, env) {
@@ -241,7 +243,8 @@ export async function handleSessionStop(
   const { sessionId, transcriptPath, sub } = sessionInfo(ctx, env);
   if (sub) return { result: undefined, detached: Promise.resolve() };
 
-  const entries = dedupeHooks([...safeLoad("Stop", { cwd, env }), ...verifyOnStopEntries(env, home)]).filter(entry => {
+  const registered = safeLoad("Stop", { cwd, env });
+  const entries = dedupeHooks([...registered, ...verifyOnStopEntries(registered, env, home)]).filter(entry => {
     const cmd = typeof entry.hook.command === "string" ? entry.hook.command : "";
     return !SKIP_STOP_HOOKS.test(cmd);
   });
