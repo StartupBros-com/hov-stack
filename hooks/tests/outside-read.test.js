@@ -320,7 +320,11 @@ test('run: writes a labelled note, logs the read, and frees the lock', async () 
     assert.strictEqual(fs.existsSync(job.lock), false, 'the lock is released');
 
     const argv = fs.readFileSync(path.join(stub.dir, 'argv.txt'), 'utf8').split('\n');
-    assert.deepStrictEqual(argv.slice(0, 7), ['-p', '--bare', '--no-session-persistence', '--tools', '', '--output-format', 'json']);
+    assert.deepStrictEqual(argv.slice(0, 11), [
+      '-p', '--bare', '--no-session-persistence', '--tools', '',
+      '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--thinking-display', 'summarized',
+    ]);
     assert.ok(!argv.includes('--model'), 'the reader omits --model when config.model is unset');
     const stdin = fs.readFileSync(path.join(stub.dir, 'stdin.txt'), 'utf8');
     // This host file names no line patterns, so the record is whole; the typed password is dropped by default.
@@ -838,7 +842,9 @@ test('run: passes --model when configured and omits it when invalid or absent', 
     await planAndRun(tmp1, configured);
     const argvSet = fs.readFileSync(path.join(stub1.dir, 'argv.txt'), 'utf8').trimEnd().split('\n');
     assert.deepStrictEqual(argvSet, [
-      '-p', '--bare', '--no-session-persistence', '--tools', '', '--output-format', 'json',
+      '-p', '--bare', '--no-session-persistence', '--tools', '',
+      '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--thinking-display', 'summarized',
       '--model', 'claude-bccf-route-codex-pool-astra[1m]',
     ]);
 
@@ -847,7 +853,9 @@ test('run: passes --model when configured and omits it when invalid or absent', 
     await planAndRun(tmp2, invalid);
     const argvBad = fs.readFileSync(path.join(stub2.dir, 'argv.txt'), 'utf8').trimEnd().split('\n');
     assert.deepStrictEqual(argvBad, [
-      '-p', '--bare', '--no-session-persistence', '--tools', '', '--output-format', 'json',
+      '-p', '--bare', '--no-session-persistence', '--tools', '',
+      '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--thinking-display', 'summarized',
     ]);
   } finally {
     rmTmp(tmp1);
@@ -1085,17 +1093,26 @@ test('buildAnchorsSection: preserves exact-fit lines, keeps newest recent_checks
   }
 });
 
-test('caller-aware chains: detects caller family, passes per-rung --effort, fails over with cooldown, and skips global cooldown on safeguard refusals', async () => {
+test('caller-aware chains: detects caller family, passes stream-json + --thinking-display summarized + --effort, and fails over cleanly without cooldown.json', async () => {
   const tmp = mkTmp();
   try {
-    // 1. classifyFamily and loadConfig / selectChain parsing
+    // 1. classifyFamily and stream progress event classification
     assert.strictEqual(outsideRead.classifyFamily('claude-opus-5-6'), 'claude');
+    assert.strictEqual(outsideRead.classifyFamily('opus'), 'claude');
+    assert.strictEqual(outsideRead.classifyFamily('fable'), 'claude');
     assert.strictEqual(outsideRead.classifyFamily('claude-bccf-route-codex-pool-astra[1m]'), 'codex');
     assert.strictEqual(outsideRead.classifyFamily('claude-bccf-route-gemini-neon'), 'gemini');
     assert.strictEqual(outsideRead.classifyFamily('claude-bccf-route-grok-primary'), 'grok');
     assert.strictEqual(outsideRead.classifyFamily('claude-bccf-route-ai-gateway-chat[1m]'), 'unknown');
 
-    // Dynamic stub claude that behaves per requested --model and logs all calls
+    assert.strictEqual(outsideRead.isClaudeProgressEvent({ type: 'stream_event', event: { type: 'ping' } }), false);
+    assert.strictEqual(outsideRead.isClaudeProgressEvent({ type: 'system', subtype: 'init' }), false);
+    assert.strictEqual(outsideRead.isClaudeProgressEvent({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: '' } } }), false);
+    assert.strictEqual(outsideRead.isClaudeProgressEvent({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'analyzing' } } }), true);
+    assert.strictEqual(outsideRead.isClaudeProgressEvent({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'hi' } } }), true);
+    assert.strictEqual(outsideRead.isClaudeProgressEvent({ type: 'result', subtype: 'success' }), true);
+
+    // Dynamic stub claude that logs argv/env and emits real stream-json NDJSON
     const callLog = path.join(tmp, 'calls.jsonl');
     const dynBin = path.join(tmp, 'dyn-claude');
     fs.writeFileSync(dynBin, `#!${process.execPath}
@@ -1104,58 +1121,67 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 const mIdx = args.indexOf('--model');
 const eIdx = args.indexOf('--effort');
+const tdIdx = args.indexOf('--thinking-display');
+const ofIdx = args.indexOf('--output-format');
 const model = mIdx >= 0 ? args[mIdx + 1] : null;
 const effort = eIdx >= 0 ? args[eIdx + 1] : null;
-fs.appendFileSync(${JSON.stringify(callLog)}, JSON.stringify({ model, effort }) + '\\n');
+fs.appendFileSync(${JSON.stringify(callLog)}, JSON.stringify({
+  model,
+  effort,
+  thinkingDisplay: tdIdx >= 0 ? args[tdIdx + 1] : null,
+  outputFormat: ofIdx >= 0 ? args[ofIdx + 1] : null,
+  maxRetries: process.env.CLAUDE_CODE_MAX_RETRIES || null,
+}) + '\\n');
 const mode = process.env.STUB_MODE || 'fail-first';
 if (mode === 'fail-first' && model === 'claude-bccf-route-codex-pool-astra[1m]') {
   process.stderr.write('503 account_capacity_exhausted');
   process.exit(1);
 }
-if (mode === 'safeguard-first' && model === 'claude-bccf-route-cvp-opus') {
+if (mode === 'safeguard-first' && model === 'opus') {
   process.stdout.write(JSON.stringify({
     type: 'result',
+    subtype: 'success',
     is_error: true,
     result: "API Error: claude-opus-5-6's safeguards flagged this message (https://www.anthropic.com/legal/aup).",
     usage: { input_tokens: 100, output_tokens: 0 },
-    modelUsage: { [model]: { inputTokens: 100, outputTokens: 0 } },
-  }));
+    modelUsage: { 'claude-opus-5-6': { inputTokens: 100, outputTokens: 0 } },
+  }) + '\\n');
   process.exit(0);
 }
-if (mode === 'all-fail') {
-  process.stderr.write('503 pool down');
-  process.exit(1);
+if (mode === 'subtype-fail' && model === 'fable') {
+  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'error_max_turns', is_error: false, result: 'Reached max turns' }) + '\\n');
+  process.exit(0);
 }
+process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'thinking...' } } }) + '\\n');
 process.stdout.write(JSON.stringify({
   type: 'result',
+  subtype: 'success',
   is_error: false,
   result: 'I asked for clean failover.\\n\\nYou switched cleanly to ' + model + '.\\n\\non course\\nState: on course',
   usage: { input_tokens: 500, output_tokens: 80 },
   modelUsage: { [model || 'default']: { inputTokens: 500, outputTokens: 80 } },
-}));
+}) + '\\n');
 process.exit(0);
 `, { mode: 0o755 });
 
     const chainConfig = {
       enabled: true,
       model: 'claude-bccf-route-codex-pool-astra[1m]',
-      cooldown_seconds: 600,
-      rung_timeout_ms: 15000,
       chains: {
         claude: [
-          { model: 'claude-bccf-route-codex-pool-astra[1m]', effort: 'xhigh', timeout_ms: 15000 },
-          { model: 'claude-fable-5-2', effort: 'high', timeout_ms: 15000 },
-          { model: 'claude-bccf-route-grok-primary', effort: 'low', timeout_ms: 15000 },
+          { model: 'claude-bccf-route-codex-pool-astra[1m]', effort: 'xhigh' },
+          { model: 'fable', effort: 'high' },
+          { model: 'opus', effort: 'xhigh' },
         ],
         codex: [
-          { model: 'claude-bccf-route-cvp-opus', effort: 'xhigh', timeout_ms: 15000 },
-          { model: 'claude-fable-5-2', effort: 'high', timeout_ms: 15000 },
+          { model: 'opus', effort: 'xhigh' },
+          { model: 'fable', effort: 'high' },
         ],
       },
     };
     const baseEnv = { ...host(tmp, chainConfig), CLAUDE_BIN: dynBin };
 
-    // 2. Claude-caller transcript: rung 1 (astra) fails 503 -> fails over to rung 2 (fable --effort high), cools astra
+    // 2. Claude-caller transcript: rung 1 (astra) fails 503 -> fails over to rung 2 (fable --effort high), writes NO cooldown.json
     const claudeTr = writeTranscript(tmp, [
       human('2026-01-05T10:00:00.000Z', 'Build the feature.'),
       { type: 'assistant', timestamp: '2026-01-05T10:01:00.000Z', message: { role: 'assistant', model: 'claude-opus-5-6', content: [say('Working on it.')] } },
@@ -1167,43 +1193,38 @@ process.exit(0);
     await outsideRead.run(plan1.job, env1);
 
     const note1 = fs.readFileSync(plan1.job.note, 'utf8');
-    assert.ok(note1.includes('claude-fable-5-2'), `expected failover note from fable, got:\n${note1}`);
+    assert.ok(note1.includes('You switched cleanly to fable.'), `expected failover note from fable, got:\n${note1}`);
+    assert.strictEqual(fs.existsSync(path.join(outsideRead.stateDir(env1), 'cooldown.json')), false, 'no duplicate cooldown.json state file written');
 
     const calls1 = fs.readFileSync(callLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert.deepStrictEqual(calls1, [
-      { model: 'claude-bccf-route-codex-pool-astra[1m]', effort: 'xhigh' },
-      { model: 'claude-fable-5-2', effort: 'high' },
+      { model: 'claude-bccf-route-codex-pool-astra[1m]', effort: 'xhigh', thinkingDisplay: 'summarized', outputFormat: 'stream-json', maxRetries: '1' },
+      { model: 'fable', effort: 'high', thinkingDisplay: 'summarized', outputFormat: 'stream-json', maxRetries: '1' },
     ]);
-
-    const cooldownPath = path.join(outsideRead.stateDir(env1), outsideRead.COOLDOWN_FILE);
-    const cd = outsideRead.readCooldowns(cooldownPath);
-    assert.ok(cd['claude-bccf-route-codex-pool-astra[1m]'], '503 capacity failure sets cooldown on rung 1');
 
     const logLines1 = fs.readFileSync(path.join(outsideRead.stateDir(env1), 'reads.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     const done1 = logLines1.filter((e) => e.outcome === 'written').pop();
     assert.strictEqual(done1.caller_model, 'claude-opus-5-6');
     assert.strictEqual(done1.caller_family, 'claude');
-    assert.strictEqual(done1.requested_model, 'claude-fable-5-2');
+    assert.strictEqual(done1.requested_model, 'fable');
     assert.strictEqual(done1.effort, 'high');
     assert.strictEqual(done1.attempts.length, 2);
     assert.strictEqual(done1.attempts[0].ok, false);
     assert.strictEqual(done1.attempts[1].ok, true);
 
-    // 3. Second compaction while astra is in cooldown skips astra directly without calling it
+    // 3. Next session still starts at rung 1 (no sticky local blackout) and succeeds immediately when rung 1 is healthy
     fs.writeFileSync(callLog, '');
     const claudeTr2 = writeTranscript(tmp, [
       human('2026-01-05T10:00:00.000Z', 'Second session.'),
       { type: 'assistant', timestamp: '2026-01-05T10:01:00.000Z', message: { role: 'assistant', model: 'claude-opus-5-6', content: [say('Still going.')] } },
     ], '22222222-1111-2222-3333-444444444444.jsonl');
-    const plan2 = outsideRead.plan(payload(claudeTr2, { cwd: tmp, session_id: '22222222-1111-2222-3333-444444444444' }), env1);
-    await outsideRead.run(plan2.job, env1);
+    const plan2 = outsideRead.plan(payload(claudeTr2, { cwd: tmp, session_id: '22222222-1111-2222-3333-444444444444' }), { ...baseEnv, STUB_MODE: 'ok' });
+    await outsideRead.run(plan2.job, { ...baseEnv, STUB_MODE: 'ok' });
     const calls2 = fs.readFileSync(callLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.deepStrictEqual(calls2, [{ model: 'claude-fable-5-2', effort: 'high' }]);
-    const logLines2 = fs.readFileSync(path.join(outsideRead.stateDir(env1), 'reads.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    const done2 = logLines2.filter((e) => e.session === '22222222-1111-2222-3333-444444444444' && e.outcome === 'written').pop();
-    assert.deepStrictEqual(done2.cooled_skipped, ['claude-bccf-route-codex-pool-astra[1m]']);
+    assert.strictEqual(calls2.length, 1);
+    assert.strictEqual(calls2[0].model, 'claude-bccf-route-codex-pool-astra[1m]');
 
-    // 4. Codex-caller transcript: picks chains.codex (opus -> fable), safeguard refusal fails over WITHOUT cooling opus globally!
+    // 4. Codex-caller transcript: picks chains.codex (opus -> fable), safeguard refusal fails over immediately
     fs.writeFileSync(callLog, '');
     const codexTr = writeTranscript(tmp, [
       human('2026-01-05T10:00:00.000Z', 'Check Ramsey bound.'),
@@ -1213,50 +1234,41 @@ process.exit(0);
     const plan3 = outsideRead.plan(payload(codexTr, { cwd: tmp, session_id: '33333333-1111-2222-3333-444444444444' }), env3);
     await outsideRead.run(plan3.job, env3);
     const calls3 = fs.readFileSync(callLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.deepStrictEqual(calls3, [
-      { model: 'claude-bccf-route-cvp-opus', effort: 'xhigh' },
-      { model: 'claude-fable-5-2', effort: 'high' },
-    ]);
-    const cdAfterSafeguard = outsideRead.readCooldowns(cooldownPath);
-    assert.strictEqual(cdAfterSafeguard['claude-bccf-route-cvp-opus'], undefined, 'prompt-specific safeguard refusal must not globally cool down opus');
+    assert.deepStrictEqual(calls3.map((c) => c.model), ['opus', 'fable']);
 
-    // 5. All-cooled recovery: if every rung is cooled, cooldown is ignored and recovery clears the cooled entry
-    outsideRead.recordCooldown(cooldownPath, 'claude-bccf-route-codex-pool-astra[1m]', 600_000, '503');
-    outsideRead.recordCooldown(cooldownPath, 'claude-fable-5-2', 600_000, '503');
-    outsideRead.recordCooldown(cooldownPath, 'claude-bccf-route-grok-primary', 600_000, '503');
+    // 5. Non-success subtype (is_error: false, subtype: error_max_turns) fails over cleanly
     fs.writeFileSync(callLog, '');
-    const claudeTr4 = writeTranscript(tmp, [
-      human('2026-01-05T10:00:00.000Z', 'Recover after outage.'),
+    const env4 = { ...baseEnv, STUB_MODE: 'subtype-fail' };
+    const claudeTr3 = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Subtype fail test.'),
       { type: 'assistant', timestamp: '2026-01-05T10:01:00.000Z', message: { role: 'assistant', model: 'claude-opus-5-6', content: [say('Checking.')] } },
     ], '44444444-1111-2222-3333-444444444444.jsonl');
-    const env4 = { ...baseEnv, STUB_MODE: 'ok' };
-    const plan4 = outsideRead.plan(payload(claudeTr4, { cwd: tmp, session_id: '44444444-1111-2222-3333-444444444444' }), env4);
-    await outsideRead.run(plan4.job, env4);
-    const calls4 = fs.readFileSync(callLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.deepStrictEqual(calls4, [{ model: 'claude-bccf-route-codex-pool-astra[1m]', effort: 'xhigh' }]);
-    assert.strictEqual(outsideRead.readCooldowns(cooldownPath)['claude-bccf-route-codex-pool-astra[1m]'], undefined, 'successful recovery clears cooldown');
+    const subtypeCfg = { ...chainConfig, chains: { claude: [{ model: 'fable', effort: 'high' }, { model: 'opus', effort: 'xhigh' }] } };
+    const subEnv = { ...host(tmp, subtypeCfg), CLAUDE_BIN: dynBin, STUB_MODE: 'subtype-fail' };
+    const plan4 = outsideRead.plan(payload(claudeTr3, { cwd: tmp, session_id: '44444444-1111-2222-3333-444444444444' }), subEnv);
+    await outsideRead.run(plan4.job, subEnv);
+    assert.match(fs.readFileSync(plan4.job.note, 'utf8'), /You switched cleanly to opus/);
   } finally {
     rmTmp(tmp);
   }
 });
 
-test('hook + native parity: PreCompact handles mixed string/object chains config without ScriptC crash, clamps timeouts, rejects minimal effort, and demotes cooled rungs', async () => {
+test('hook + native parity + stream stall watchdog: active streaming outlives stall_timeout_ms while ping-only hangs stall and fail over', async () => {
   const tmp = mkTmp();
   try {
     const mixedConfig = {
       enabled: true,
-      model: 'sonnet',
+      model: 'opus',
       effort: 'high',
-      cooldown_seconds: 600,
-      rung_timeout_ms: 999999,
+      stall_timeout_ms: 999999,
       models: ['opus', { model: 'sonnet', effort: 'minimal' }],
       chains: {
         claude: [
           'claude-bccf-route-codex-pool-astra[1m]',
-          { model: 'claude-fable-5-2', effort: 'high', timeout_ms: 45000 },
-          { model: 'claude-bccf-route-cvp-opus', timeout_ms: 999999 },
+          { model: 'fable', effort: 'high' },
+          { model: 'opus' },
         ],
-        default: ['sonnet'],
+        default: ['opus'],
       },
     };
     const stub = stubReader(tmp, 'mixed chains worked cleanly?');
@@ -1272,104 +1284,158 @@ test('hook + native parity: PreCompact handles mixed string/object chains config
     assert.ok(noteMatch, `PreCompact hook must emit outside-read line with mixed chains config:\n${hookRes.stdout}`);
     assert.ok(await waitFor(noteMatch[1], 15_000), 'detached reader wrote note');
 
-    // 2. Verify loadConfig normalization: minimal rejected, timeout > 300000 clamped, string rung inherits top-level effort
+    // 2. Verify loadConfig normalization: minimal rejected, stall_timeout_ms clamped, string rung inherits top-level effort
     const cfg = outsideRead.loadConfig(env);
     assert.strictEqual(outsideRead.parseEffort('minimal'), '');
-    assert.strictEqual(cfg.rungTimeoutMs, 300_000);
+    assert.strictEqual(cfg.stallTimeoutMs, 420_000);
     assert.strictEqual(cfg.chains.claude[0].effort, 'high');
-    assert.strictEqual(cfg.chains.claude[0].timeoutMs, 0);
-    assert.strictEqual(cfg.chains.claude[2].timeoutMs, 300_000);
     assert.strictEqual(cfg.models[1].effort, 'high', 'invalid minimal effort falls back to top-level high');
 
-    // 3. shouldCooldownFailure exemptions (413/context length, safety filters, benign prose)
-    assert.strictEqual(outsideRead.shouldCooldownFailure({ code: 1, stderr: 'HTTP 413 prompt is too long' }, '', ''), false);
-    assert.strictEqual(outsideRead.shouldCooldownFailure({ code: 1, stderr: 'context_length_exceeded' }, '', ''), false);
-    assert.strictEqual(outsideRead.shouldCooldownFailure({ code: 1, stderr: 'blocked by content filtering policy' }, '', ''), false);
-    assert.strictEqual(outsideRead.shouldCooldownFailure({ code: 0, stderr: '' }, '', 'truncated at 500 tokens'), false);
-    assert.strictEqual(outsideRead.shouldCooldownFailure({ code: 0, stderr: '' }, 'HTTP 503 overloaded', ''), true);
-
-    // 4. Cooled rung demotion + error subtype rejection + budget-starved tail timeout non-cooldown
-    const callLog = path.join(tmp, 'edge-calls.jsonl');
-    const edgeBin = path.join(tmp, 'edge-claude');
-    fs.writeFileSync(edgeBin, `#!${process.execPath}
+    // 3. Stream-progress stall watchdog:
+    //    - Active streaming (thinking_delta every 80ms for 480ms) with stall_timeout_ms=220 MUST FINISH ON RUNG 1!
+    //    - Ping-only silence (ping every 80ms, no real deltas) with stall_timeout_ms=220 MUST STALL AND FAIL OVER TO RUNG 2!
+    const streamLog = path.join(tmp, 'stream-calls.jsonl');
+    const streamBin = path.join(tmp, 'stream-claude');
+    fs.writeFileSync(streamBin, `#!${process.execPath}
 'use strict';
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 const model = args[args.indexOf('--model') + 1] || '';
-fs.appendFileSync(${JSON.stringify(callLog)}, model + '\\n');
-const mode = process.env.EDGE_MODE || '';
-if (mode === 'demote-and-subtype') {
-  if (model === 'm-ready') {
-    process.stdout.write(JSON.stringify({ type: 'result', subtype: 'error_max_turns', is_error: false, result: 'Reached max turns' }));
-    process.exit(0);
-  }
-  process.stdout.write(JSON.stringify({
-    type: 'result',
-    subtype: 'success',
-    is_error: false,
-    result: 'I asked for recovery.\\n\\nRecovered on ' + model + '.\\n\\non course\\nState: on course',
-    usage: { input_tokens: 100, output_tokens: 20 },
-    modelUsage: { [model]: { inputTokens: 100, outputTokens: 20 } },
-  }));
-  process.exit(0);
+fs.appendFileSync(${JSON.stringify(streamLog)}, model + '\\n');
+const mode = process.env.STREAM_MODE || '';
+if (mode === 'active-slow' && model === 'm-primary') {
+  let ticks = 0;
+  const iv = setInterval(() => {
+    ticks += 1;
+    process.stdout.write(JSON.stringify({
+      type: 'stream_event',
+      event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'step ' + ticks } },
+    }) + '\\n');
+    if (ticks >= 6) {
+      clearInterval(iv);
+      process.stdout.write(JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'I asked for patience.\\n\\nFinished on slow healthy m-primary.\\n\\non course\\nState: on course',
+        usage: { input_tokens: 100, output_tokens: 20 },
+        modelUsage: { 'm-primary': { inputTokens: 100, outputTokens: 20 } },
+      }) + '\\n');
+      process.exit(0);
+    }
+  }, 80);
+  return;
 }
-if (mode === 'starve-tail') {
-  if (model === 'm-slow1') {
-    setTimeout(() => process.exit(0), 2000);
-    return;
-  }
-  if (model === 'm-tail') {
-    setTimeout(() => process.exit(0), 2000);
-    return;
-  }
+if (mode === 'ping-stall' && model === 'm-primary') {
+  // Emit only keepalive pings + empty thinking_delta (zero real progress) -> must stall-kill!
+  setInterval(() => {
+    process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'ping' } }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: '' } } }) + '\\n');
+  }, 80);
+  return;
 }
+process.stdout.write(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'I asked for failover.\\n\\nRecovered on ' + model + '.\\n\\non course\\nState: on course',
+  usage: { input_tokens: 100, output_tokens: 20 },
+  modelUsage: { [model]: { inputTokens: 100, outputTokens: 20 } },
+}) + '\\n');
+process.exit(0);
 `, { mode: 0o755 });
 
-    const demoteCfg = {
+    const streamCfg = {
       enabled: true,
-      cooldown_seconds: 600,
+      stall_timeout_ms: 220,
       chains: {
         default: [
-          { model: 'm-cooled', effort: 'high', timeout_ms: 10000 },
-          { model: 'm-ready', effort: 'high', timeout_ms: 10000 },
+          { model: 'm-primary', effort: 'xhigh' },
+          { model: 'm-backup', effort: 'high' },
         ],
       },
     };
-    const demoteEnv = { ...host(tmp, demoteCfg), CLAUDE_BIN: edgeBin, EDGE_MODE: 'demote-and-subtype' };
-    const cdPath = path.join(outsideRead.stateDir(demoteEnv), outsideRead.COOLDOWN_FILE);
-    outsideRead.recordCooldown(cdPath, 'm-cooled', 600_000, '503');
-    const tr2 = writeTranscript(tmp, [human('2026-01-05T10:00:00.000Z', 'Demote test.')], '66666666-1111-2222-3333-444444444444.jsonl');
-    const p2 = outsideRead.plan(payload(tr2, { cwd: tmp, session_id: '66666666-1111-2222-3333-444444444444' }), demoteEnv);
-    await outsideRead.run(p2.job, demoteEnv);
-    const edgeCalls = fs.readFileSync(callLog, 'utf8').trim().split('\n');
-    assert.deepStrictEqual(edgeCalls, ['m-ready', 'm-cooled'], 'ready rung tried first; subtype error demotes to cooled rung');
-    assert.match(fs.readFileSync(p2.job.note, 'utf8'), /Recovered on m-cooled/);
-    assert.strictEqual(outsideRead.readCooldowns(cdPath)['m-cooled'], undefined, 'recovery clears cooldown');
+    const activeEnv = {
+      ...host(tmp, streamCfg),
+      CLAUDE_BIN: streamBin,
+      STREAM_MODE: 'active-slow',
+      CLAUDE_OUTSIDE_READ_TIMEOUT_MS: '3000',
+    };
+    const trActive = writeTranscript(tmp, [human('2026-01-05T10:00:00.000Z', 'Slow healthy stream.')], '66666666-1111-2222-3333-444444444444.jsonl');
+    const pActive = outsideRead.plan(payload(trActive, { cwd: tmp, session_id: '66666666-1111-2222-3333-444444444444' }), activeEnv);
+    await outsideRead.run(pActive.job, activeEnv);
+    const activeCalls = fs.readFileSync(streamLog, 'utf8').trim().split('\n');
+    assert.deepStrictEqual(activeCalls, ['m-primary'], 'active slow streaming outlives stall_timeout_ms without wasting tokens on rung 2');
+    assert.match(fs.readFileSync(pActive.job.note, 'utf8'), /Finished on slow healthy m-primary/);
 
-    // Starved tail rung timeout must NOT poison global cooldown for m-tail
-    fs.writeFileSync(callLog, '');
-    const starveCfg = {
+    // Ping-only hang MUST stall-kill m-primary at ~220ms and fail over cleanly to m-backup
+    fs.writeFileSync(streamLog, '');
+    const stallEnv = {
+      ...host(tmp, streamCfg),
+      CLAUDE_BIN: streamBin,
+      STREAM_MODE: 'ping-stall',
+      CLAUDE_OUTSIDE_READ_TIMEOUT_MS: '3000',
+    };
+    const trStall = writeTranscript(tmp, [human('2026-01-05T10:00:00.000Z', 'Ping-only hang.')], '77777777-1111-2222-3333-444444444444.jsonl');
+    const pStall = outsideRead.plan(payload(trStall, { cwd: tmp, session_id: '77777777-1111-2222-3333-444444444444' }), stallEnv);
+    await outsideRead.run(pStall.job, stallEnv);
+    const stallCalls = fs.readFileSync(streamLog, 'utf8').trim().split('\n');
+    assert.deepStrictEqual(stallCalls, ['m-primary', 'm-backup'], 'ping-only hung stream stalls and fails over to m-backup');
+    assert.match(fs.readFileSync(pStall.job.note, 'utf8'), /Recovered on m-backup/);
+    const stallLog = fs.readFileSync(path.join(outsideRead.stateDir(stallEnv), 'reads.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const stallEntry = stallLog.filter((e) => e.session === '77777777-1111-2222-3333-444444444444' && e.outcome === 'written').pop();
+    assert.match(stallEntry.attempts[0].reason, /stalled with no progress/);
+
+    // 4. Chunk-split multi-byte UTF-8 (—, →), errors[] fallback without result, system/init-only output, and legacy config keys ignored
+    assert.strictEqual(outsideRead.parseClaudeOutput('{"type":"system","subtype":"init"}\n'), null);
+    const legacyEnv = host(tmp, {
       enabled: true,
       cooldown_seconds: 600,
-      chains: {
-        default: [
-          { model: 'm-slow1', timeout_ms: 1000 },
-          { model: 'm-tail', timeout_ms: 1000 },
-        ],
-      },
-    };
-    const starveEnv = {
-      ...host(tmp, starveCfg),
-      CLAUDE_BIN: edgeBin,
-      EDGE_MODE: 'starve-tail',
-      CLAUDE_OUTSIDE_READ_TIMEOUT_MS: '1400',
-    };
-    const tr3 = writeTranscript(tmp, [human('2026-01-05T10:00:00.000Z', 'Starve test.')], '77777777-1111-2222-3333-444444444444.jsonl');
-    const p3 = outsideRead.plan(payload(tr3, { cwd: tmp, session_id: '77777777-1111-2222-3333-444444444444' }), starveEnv);
-    await outsideRead.run(p3.job, starveEnv);
-    const cdStarve = outsideRead.readCooldowns(path.join(outsideRead.stateDir(starveEnv), outsideRead.COOLDOWN_FILE));
-    assert.ok(cdStarve['m-slow1'], 'first rung received full 1000ms cap and timed out -> cooled');
-    assert.strictEqual(cdStarve['m-tail'], undefined, 'starved tail rung (~400ms < 1000ms cap) must NOT be globally cooled');
+      rung_timeout_ms: 75000,
+      chains: { default: [{ model: 'opus', effort: 'xhigh', timeout_ms: 60000 }] },
+    });
+    const legacyCfg = outsideRead.loadConfig(legacyEnv);
+    assert.strictEqual(legacyCfg.chains.default[0].model, 'opus');
+    assert.strictEqual(legacyCfg.chains.default[0].effort, 'xhigh');
+
+    const utf8Bin = path.join(tmp, 'utf8-claude');
+    fs.writeFileSync(utf8Bin, `#!${process.execPath}
+'use strict';
+if (process.env.UTF8_MODE === 'errors-only') {
+  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['HTTP 503 capacity exhausted'] }) + '\\n');
+  process.exit(1);
+}
+const payload = Buffer.from(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'I asked for UTF-8 — arrow → clean.\\n\\nDone.\\n\\non course\\nState: on course',
+  usage: { input_tokens: 50, output_tokens: 10 },
+  modelUsage: { opus: { inputTokens: 50, outputTokens: 10 } },
+}) + '\\n', 'utf8');
+const cut = payload.indexOf(Buffer.from('—', 'utf8')) + 1;
+process.stdout.write(payload.subarray(0, cut));
+setTimeout(() => {
+  process.stdout.write(payload.subarray(cut));
+  process.exit(0);
+}, 20);
+`, { mode: 0o755 });
+
+    const utf8Env = { ...host(tmp, { enabled: true, model: 'opus' }), CLAUDE_BIN: utf8Bin, CLAUDE_CODE_MAX_RETRIES: '20' };
+    const trUtf8 = writeTranscript(tmp, [human('2026-01-05T10:00:00.000Z', 'UTF-8 chunk test.')], '88888888-1111-2222-3333-444444444444.jsonl');
+    const pUtf8 = outsideRead.plan(payload(trUtf8, { cwd: tmp, session_id: '88888888-1111-2222-3333-444444444444' }), utf8Env);
+    await outsideRead.run(pUtf8.job, utf8Env);
+    const utf8Note = fs.readFileSync(pUtf8.job.note, 'utf8');
+    assert.ok(utf8Note.includes('UTF-8 — arrow → clean.'), `multi-byte UTF-8 must survive chunk split cleanly:\n${utf8Note}`);
+    assert.ok(!utf8Note.includes('\uFFFD'), 'no replacement char corruption');
+
+    const errOnlyEnv = { ...host(tmp, { enabled: true, model: 'opus' }), CLAUDE_BIN: utf8Bin, UTF8_MODE: 'errors-only' };
+    const trErr = writeTranscript(tmp, [human('2026-01-05T10:00:00.000Z', 'Errors array test.')], '99999999-1111-2222-3333-444444444444.jsonl');
+    const pErr = outsideRead.plan(payload(trErr, { cwd: tmp, session_id: '99999999-1111-2222-3333-444444444444' }), errOnlyEnv);
+    await outsideRead.run(pErr.job, errOnlyEnv);
+    const errLog = fs.readFileSync(path.join(outsideRead.stateDir(errOnlyEnv), 'reads.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const errEntry = errLog.filter((e) => e.session === '99999999-1111-2222-3333-444444444444' && e.outcome === 'failed').pop();
+    assert.match(errEntry.reason, /HTTP 503 capacity exhausted/);
   } finally {
     rmTmp(tmp);
   }

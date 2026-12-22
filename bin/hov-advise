@@ -33,6 +33,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const tty = require('node:tty');
+const { StringDecoder } = require('node:string_decoder');
 const { spawn, spawnSync } = require('node:child_process');
 
 const REAL_SELF = fs.realpathSync(__filename);
@@ -49,9 +50,9 @@ const MODEL_MAX = 128;
 
 const DEFAULT_CAP = 4;
 const MAX_CAP = 20;
-const DEFAULT_TIMEOUT_MS = 180_000;
-const AUTO_TOTAL_TIMEOUT_MS = 240_000;
-const AUTO_RUNG_TIMEOUT_MS = 120_000;
+const DEFAULT_TIMEOUT_MS = 300_000;
+const AUTO_TOTAL_TIMEOUT_MS = 420_000;
+const DEFAULT_STALL_TIMEOUT_MS = 180_000;
 const DEEP_THINK_TIMEOUT_MS = 900_000;
 const DEFAULT_AGY_MODEL = 'gemini-4-neon-xhigh';
 const AGY_LOCKDOWN_SETTINGS = JSON.stringify({
@@ -639,19 +640,9 @@ function resolveRoutePlan(opts, env = process.env) {
     (id) => modelFamily(id, catalog) === 'grok',
   ]);
 
-  const pickFableGateway = () => pickFirst(nonRedirectModels, [
-    (id) => id === 'claude-fable-5-2',
-    (id) => /^claude-bccf-route-cvp-fable/i.test(id),
-  ]);
-
   const pickMythosGateway = () => pickFirst(nonRedirectModels, [
     (id) => id === 'claude-bccf-route-cvp-mythos',
     (id) => /^claude-bccf-route-cvp-mythos/i.test(id),
-  ]);
-
-  const pickOpusGateway = () => pickFirst(nonRedirectModels, [
-    (id) => id === 'claude-bccf-route-cvp-opus',
-    (id) => /^claude-bccf-route-cvp-opus/i.test(id),
   ]);
 
   const buildAstraCandidate = () => {
@@ -693,8 +684,8 @@ function resolveRoutePlan(opts, env = process.env) {
 
   const buildFableCandidate = () => {
     if (!canBareClaude) return null;
-    const model = pickFableGateway() || 'claude-fable-5-2';
-    return { transport: 'claude', lane: 'fable', model, effort: LANE_DEFAULT_EFFORT.fable, family: 'claude' };
+    // Use version-free pooled alias so hov-router / Anthropic always route to the latest Fable across the full pool.
+    return { transport: 'claude', lane: 'fable', model: 'fable', effort: LANE_DEFAULT_EFFORT.fable, family: 'claude' };
   };
 
   const buildMythosCandidate = () => {
@@ -706,8 +697,8 @@ function resolveRoutePlan(opts, env = process.env) {
 
   const buildOpusCandidate = () => {
     if (!canBareClaude) return null;
-    const model = pickOpusGateway() || 'opus';
-    return { transport: 'claude', lane: 'opus', model, effort: LANE_DEFAULT_EFFORT.opus, family: 'claude' };
+    // Use version-free pooled alias (never single-account cvp-opus) so Opus always tracks the latest release (5.6+) across the full pool.
+    return { transport: 'claude', lane: 'opus', model: 'opus', effort: LANE_DEFAULT_EFFORT.opus, family: 'claude' };
   };
 
   if (opts.lane === 'deep-think') {
@@ -1598,7 +1589,7 @@ function killProcessGroup(child, graceMs = KILL_GRACE_MS) {
   return hard;
 }
 
-function callClaude(prompt, route, env, limitMs = null) {
+function callClaude(prompt, route, env, limitMs = null, stallMs = 0) {
   return new Promise((resolve) => {
     const childEnv = outsideRead.readerEnv(env);
     const authEnv = route.authEnv || resolveClaudeAuthEnv(env);
@@ -1611,13 +1602,16 @@ function callClaude(prompt, route, env, limitMs = null) {
     }
     childEnv.CLAUDE_CODE_DISABLE_CLAUDE_MDS = '1';
     childEnv.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = '1';
+    childEnv.CLAUDE_CODE_MAX_RETRIES = '1';
     childEnv[outsideRead.CHILD_MARKER] = '1';
     childEnv.HOV_ADVISE_CHILD = '1';
 
     const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'hov-advise-'));
     const args = [
       '-p', '--bare', '--no-session-persistence', '--tools', '',
-      '--strict-mcp-config', '--max-turns', '1', '--output-format', 'json',
+      '--strict-mcp-config', '--max-turns', '1',
+      '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--thinking-display', 'summarized',
       '--model', route.model,
     ];
     if (route.effort && EFFORTS.has(route.effort)) {
@@ -1634,38 +1628,106 @@ function callClaude(prompt, route, env, limitMs = null) {
 
     let stdout = '';
     let stderr = '';
+    let lineBuf = '';
+    const outDec = new StringDecoder('utf8');
+    const errDec = new StringDecoder('utf8');
+    let resultEnvelope = null;
     let timedOut = false;
+    let stalled = false;
+    let closed = false;
     let hardKillTimer = null;
+    let stallTimer = null;
     const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
+    const stallLimitMs = Number.isFinite(stallMs) && stallMs > 0 && stallMs < ms ? stallMs : 0;
+    const stopWatchdogs = () => {
+      clearTimeout(timer);
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+    const armStallTimer = () => {
+      if (!stallLimitMs || timedOut || closed) return;
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        if (timedOut || closed) return;
+        timedOut = true;
+        stalled = true;
+        stopWatchdogs();
+        hardKillTimer = killProcessGroup(child);
+      }, stallLimitMs);
+    };
     const timer = setTimeout(() => {
+      if (timedOut || closed) return;
       timedOut = true;
+      stalled = false;
+      stopWatchdogs();
       hardKillTimer = killProcessGroup(child);
     }, ms);
+    armStallTimer();
     const cleanup = () => {
-      clearTimeout(timer);
-      if (hardKillTimer) clearTimeout(hardKillTimer);
+      closed = true;
+      stopWatchdogs();
+      if (hardKillTimer) {
+        clearTimeout(hardKillTimer);
+        hardKillTimer = null;
+      }
       activeChildren.delete(tracked);
       try { fs.rmSync(tmpCwd, { recursive: true, force: true }); } catch { /* ignore */ }
     };
-    child.stdout.on('data', (d) => { stdout += d; });
-    child.stderr.on('data', (d) => { stderr += d; });
+    const processLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith('{')) return;
+      try {
+        const obj = JSON.parse(line);
+        if (obj && typeof obj === 'object') {
+          if (obj.type === 'result') resultEnvelope = obj;
+          if (outsideRead.isClaudeProgressEvent(obj)) armStallTimer();
+        }
+      } catch {
+        // Ignore non-JSON lines.
+      }
+    };
+    child.stdout.on('data', (chunk) => {
+      const s = outDec.write(chunk);
+      if (!s) return;
+      stdout += s;
+      lineBuf += s;
+      let start = 0;
+      let idx = lineBuf.indexOf('\n', start);
+      while (idx >= 0) {
+        processLine(lineBuf.slice(start, idx));
+        start = idx + 1;
+        idx = lineBuf.indexOf('\n', start);
+      }
+      if (start > 0) lineBuf = lineBuf.slice(start);
+    });
+    child.stderr.on('data', (chunk) => { stderr += errDec.write(chunk); });
     child.on('error', (e) => {
       cleanup();
       resolve({ ok: false, code: 6, reason: `failed to launch claude: ${e.message}` });
     });
     child.on('close', (code) => {
       cleanup();
+      const outTail = outDec.end();
+      if (outTail) {
+        stdout += outTail;
+        lineBuf += outTail;
+      }
+      stderr += errDec.end();
+      if (lineBuf.trim()) processLine(lineBuf);
       if (timedOut) {
-        return resolve({ ok: false, code: 6, reason: `critic timed out after ${Math.round(ms / 1000)}s` });
+        const reason = stalled
+          ? `critic stalled with no progress for ${Math.round(stallLimitMs / 1000)}s`
+          : `critic timed out after ${Math.round(ms / 1000)}s`;
+        return resolve({ ok: false, code: 6, reason });
       }
-      let envelope = null;
-      try {
-        envelope = JSON.parse(stdout);
-      } catch {
-        // non-JSON output
-      }
+      const envelope = resultEnvelope || outsideRead.parseClaudeOutput(stdout);
       const rawText = envelope && typeof envelope.result === 'string' ? envelope.result.trim() : '';
-      const refusal = envelope && envelope.is_error && rawText ? rawText.slice(0, 240) : '';
+      const errorList = envelope && Array.isArray(envelope.errors) && envelope.errors.length
+        ? envelope.errors.map(String).join('; ')
+        : '';
+      const refusal = envelope && envelope.is_error ? (rawText || errorList).slice(0, 240) : '';
       if (code !== 0) {
         return resolve({
           ok: false,
@@ -1723,7 +1785,7 @@ function parseCodexServedModel(stderr) {
   return null;
 }
 
-function callCodex(prompt, route, env, limitMs = null) {
+function callCodex(prompt, route, env, limitMs = null, stallMs = 0) {
   return new Promise((resolve) => {
     const childEnv = buildAllowlistedEnv(env, CODEX_ENV_EXTRA, []);
     childEnv.HOV_ADVISE_CHILD = '1';
@@ -1754,26 +1816,60 @@ function callCodex(prompt, route, env, limitMs = null) {
 
     let stdout = '';
     let stderr = '';
+    const outDec = new StringDecoder('utf8');
+    const errDec = new StringDecoder('utf8');
     let timedOut = false;
+    let stalled = false;
+    let closed = false;
     let hardKillTimer = null;
+    let stallTimer = null;
     const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
+    const stallLimitMs = Number.isFinite(stallMs) && stallMs > 0 && stallMs < ms ? stallMs : 0;
+    const stopWatchdogs = () => {
+      clearTimeout(timer);
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+    const armStallTimer = () => {
+      if (!stallLimitMs || timedOut || closed) return;
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        if (timedOut || closed) return;
+        timedOut = true;
+        stalled = true;
+        stopWatchdogs();
+        hardKillTimer = killProcessGroup(child);
+      }, stallLimitMs);
+    };
     const timer = setTimeout(() => {
+      if (timedOut || closed) return;
       timedOut = true;
+      stalled = false;
+      stopWatchdogs();
       hardKillTimer = killProcessGroup(child);
     }, ms);
+    armStallTimer();
     const cleanup = () => {
-      clearTimeout(timer);
-      if (hardKillTimer) clearTimeout(hardKillTimer);
+      closed = true;
+      stopWatchdogs();
+      if (hardKillTimer) {
+        clearTimeout(hardKillTimer);
+        hardKillTimer = null;
+      }
       activeChildren.delete(tracked);
       try { fs.rmSync(tmpCwd, { recursive: true, force: true }); } catch { /* ignore */ }
     };
-    child.stdout.on('data', (d) => { stdout += d; });
-    child.stderr.on('data', (d) => { stderr += d; });
+    child.stdout.on('data', (chunk) => { stdout += outDec.write(chunk); armStallTimer(); });
+    child.stderr.on('data', (chunk) => { stderr += errDec.write(chunk); armStallTimer(); });
     child.on('error', (e) => {
       cleanup();
       resolve({ ok: false, code: 6, reason: `failed to launch codex: ${e.message}` });
     });
     child.on('close', (code) => {
+      stdout += outDec.end();
+      stderr += errDec.end();
       let text = '';
       try {
         if (fs.existsSync(outFile)) {
@@ -1786,7 +1882,10 @@ function callCodex(prompt, route, env, limitMs = null) {
       const servedModel = parseCodexServedModel(stderr);
       cleanup();
       if (timedOut) {
-        return resolve({ ok: false, code: 6, reason: `codex timed out after ${Math.round(ms / 1000)}s` });
+        const reason = stalled
+          ? `codex stalled with no progress for ${Math.round(stallLimitMs / 1000)}s`
+          : `codex timed out after ${Math.round(ms / 1000)}s`;
+        return resolve({ ok: false, code: 6, reason });
       }
       if (code !== 0 || !text) {
         return resolve({
@@ -1864,7 +1963,21 @@ function formatAgyError(err) {
   return '';
 }
 
-function callAgy(prompt, route, env, limitMs = null) {
+function isAgyProgressEvent(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  if (obj.event === 'result') return true;
+  if (obj.event === 'step_update' && obj.step_update && typeof obj.step_update === 'object') {
+    const su = obj.step_update;
+    if (typeof su.text_delta === 'string' && su.text_delta.length > 0) return true;
+    if (typeof su.thinking_delta === 'string' && su.thinking_delta.length > 0) return true;
+    if (typeof su.thought_delta === 'string' && su.thought_delta.length > 0) return true;
+    if (su.state === 'DONE' && su.step_type && su.step_type !== 'user_input') return true;
+    if (su.tool_info || su.subagent_info) return true;
+  }
+  return false;
+}
+
+function callAgy(prompt, route, env, limitMs = null, stallMs = 0) {
   return new Promise((resolve) => {
     const childEnv = buildAllowlistedEnv(env, AGY_ENV_EXTRA, []);
     // Defense-in-depth text-only isolation:
@@ -1877,6 +1990,7 @@ function callAgy(prompt, route, env, limitMs = null) {
 
     const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'hov-advise-agy-'));
     const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
+    const stallLimitMs = Number.isFinite(stallMs) && stallMs > 0 && stallMs < ms ? stallMs : 0;
     const printTimeoutSec = Math.max(5, Math.floor(ms / 1000));
     const args = [
       '--model', route.model || DEFAULT_AGY_MODEL,
@@ -1903,28 +2017,85 @@ function callAgy(prompt, route, env, limitMs = null) {
 
     let stdout = '';
     let stderr = '';
+    let lineBuf = '';
+    const outDec = new StringDecoder('utf8');
+    const errDec = new StringDecoder('utf8');
     let timedOut = false;
+    let stalled = false;
+    let closed = false;
     let hardKillTimer = null;
+    let stallTimer = null;
+    const stopWatchdogs = () => {
+      clearTimeout(timer);
+      if (stallTimer) {
+        clearTimeout(stallTimer);
+        stallTimer = null;
+      }
+    };
+    const armStallTimer = () => {
+      if (!stallLimitMs || timedOut || closed) return;
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        if (timedOut || closed) return;
+        timedOut = true;
+        stalled = true;
+        stopWatchdogs();
+        hardKillTimer = killProcessGroup(child);
+      }, stallLimitMs);
+    };
     const timer = setTimeout(() => {
+      if (timedOut || closed) return;
       timedOut = true;
+      stalled = false;
+      stopWatchdogs();
       hardKillTimer = killProcessGroup(child);
     }, ms);
+    armStallTimer();
     const cleanup = () => {
-      clearTimeout(timer);
-      if (hardKillTimer) clearTimeout(hardKillTimer);
+      closed = true;
+      stopWatchdogs();
+      if (hardKillTimer) {
+        clearTimeout(hardKillTimer);
+        hardKillTimer = null;
+      }
       activeChildren.delete(tracked);
       try { fs.rmSync(tmpCwd, { recursive: true, force: true }); } catch { /* ignore */ }
     };
-    child.stdout.on('data', (d) => { stdout += d; });
-    child.stderr.on('data', (d) => { stderr += d; });
+    child.stdout.on('data', (chunk) => {
+      const s = outDec.write(chunk);
+      if (!s) return;
+      stdout += s;
+      lineBuf += s;
+      let start = 0;
+      let idx = lineBuf.indexOf('\n', start);
+      while (idx >= 0) {
+        const line = lineBuf.slice(start, idx).trim();
+        start = idx + 1;
+        if (line.startsWith('{')) {
+          try {
+            if (isAgyProgressEvent(JSON.parse(line))) armStallTimer();
+          } catch {
+            // ignore
+          }
+        }
+        idx = lineBuf.indexOf('\n', start);
+      }
+      if (start > 0) lineBuf = lineBuf.slice(start);
+    });
+    child.stderr.on('data', (chunk) => { stderr += errDec.write(chunk); });
     child.on('error', (e) => {
       cleanup();
       resolve({ ok: false, code: 6, reason: `failed to launch agy: ${e.message}` });
     });
     child.on('close', (code) => {
       cleanup();
+      stdout += outDec.end();
+      stderr += errDec.end();
       if (timedOut) {
-        return resolve({ ok: false, code: 6, reason: `agy timed out after ${Math.round(ms / 1000)}s` });
+        const reason = stalled
+          ? `agy stalled with no progress for ${Math.round(stallLimitMs / 1000)}s`
+          : `agy timed out after ${Math.round(ms / 1000)}s`;
+        return resolve({ ok: false, code: 6, reason });
       }
       const { initModel, result, executedTools, deniedTools } = parseAgyStream(stdout);
       if (executedTools.length > 0) {
@@ -2596,23 +2767,20 @@ async function runAdvise(opts, env = process.env) {
     activeSlots.add(trackedSlot);
   }
 
-  const dispatchCandidate = (cand, limitMs) => {
-    if (cand.transport === 'claude') return callClaude(prompt, cand, env, limitMs);
-    if (cand.transport === 'codex') return callCodex(prompt, cand, env, limitMs);
-    if (cand.transport === 'agy') return callAgy(prompt, cand, env, limitMs);
+  const dispatchCandidate = (cand, limitMs, stallMs) => {
+    if (cand.transport === 'claude') return callClaude(prompt, cand, env, limitMs, stallMs);
+    if (cand.transport === 'codex') return callCodex(prompt, cand, env, limitMs, stallMs);
+    if (cand.transport === 'agy') return callAgy(prompt, cand, env, limitMs, stallMs);
     return callDeepThink(prompt, cand, opts.mode, env);
   };
 
   const multiCandidate = opts.lane === 'auto' && routePlan.candidates.length > 1;
-  const hasExplicitTimeout = Number.isFinite(Number(env.HOV_ADVISE_TIMEOUT_MS)) && Number(env.HOV_ADVISE_TIMEOUT_MS) > 0;
   const totalBudgetMs = multiCandidate
     ? timeoutMs(env, AUTO_TOTAL_TIMEOUT_MS)
     : timeoutMs(env, primaryRoute.transport === 'deep-think' ? DEEP_THINK_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
-  const perRungCapMs = multiCandidate
-    ? (hasExplicitTimeout
-      ? Math.max(100, Math.floor(totalBudgetMs * 0.6))
-      : Math.min(totalBudgetMs, AUTO_RUNG_TIMEOUT_MS))
-    : totalBudgetMs;
+  const stallMs = multiCandidate
+    ? Math.min(DEFAULT_STALL_TIMEOUT_MS, Math.max(100, Math.floor(totalBudgetMs * 0.6)))
+    : 0;
   const minRemainingMs = Math.min(10_000, Math.max(50, Math.floor(totalBudgetMs / 5)));
 
   let route = primaryRoute;
@@ -2625,10 +2793,9 @@ async function runAdvise(opts, env = process.env) {
       if (attempts.length > 0 && remaining < minRemainingMs) {
         break;
       }
-      const attemptLimitMs = Math.max(1, Math.min(remaining, perRungCapMs));
       route = cand;
       const attemptT0 = Date.now();
-      res = await dispatchCandidate(cand, attemptLimitMs);
+      res = await dispatchCandidate(cand, Math.max(1, remaining), stallMs);
       const attemptSec = Math.round((Date.now() - attemptT0) / 1000);
       attempts.push({
         lane: cand.lane,
@@ -2830,6 +2997,7 @@ module.exports = {
   inferCallerFamily,
   inferSessionId,
   isAdapterHelperRedirectRoute,
+  isAgyProgressEvent,
   isExecutableOnPath,
   isSecretPath,
   loadPrivacyConfig,
