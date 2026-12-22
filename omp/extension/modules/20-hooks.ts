@@ -12,9 +12,7 @@
 // Every lifecycle hook fails open: a broken advisory hook never blocks or wedges a session.
 
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import os from "node:os";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { extractHookOutput, loadEventHooks, matcherMatches, runRawHook } from "../lib/claude-hooks.ts";
 import { readStopVerdict, writeStopVerdict } from "../lib/stop-verdict.ts";
@@ -29,25 +27,6 @@ const CLAUDE_ONLY_SESSION_START = /\b(?:settings-apply|gateway-models-refresh|pl
 const SKIP_STOP_HOOKS = /\basyncRewake\b|\bplugins\/hov\/.*stop/i;
 const INLINE_STOP_BUDGET_S = 25;
 const RESPONSE_CAP = 64 * 1024;
-
-// settings.json no longer registers verify-on-stop, so omp adds it where the harness
-// has installed it, unless an entry already runs it under any spelling of its path.
-const VERIFY_ON_STOP = {
-  matcher: "*",
-  source: "omp",
-  hook: {
-    type: "command",
-    command:
-      '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/bin/node-hook" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/Stop/verify-on-stop.js"',
-    timeout: 270,
-  },
-};
-
-function verifyOnStopEntries(registered, env, home) {
-  if (registered.some(e => String(e.hook.command).includes("/hooks/Stop/verify-on-stop.js"))) return [];
-  const cfg = env.CLAUDE_CONFIG_DIR || path.join(env.HOME || home, ".claude");
-  return existsSync(path.join(cfg, "hooks", "Stop", "verify-on-stop.js")) ? [VERIFY_ON_STOP] : [];
-}
 
 function sessionInfo(ctx, env) {
   const sm = ctx && ctx.sessionManager;
@@ -243,8 +222,7 @@ export async function handleSessionStop(
   const { sessionId, transcriptPath, sub } = sessionInfo(ctx, env);
   if (sub) return { result: undefined, detached: Promise.resolve() };
 
-  const registered = safeLoad("Stop", { cwd, env });
-  const entries = dedupeHooks([...registered, ...verifyOnStopEntries(registered, env, home)]).filter(entry => {
+  const entries = dedupeHooks(safeLoad("Stop", { cwd, env })).filter(entry => {
     const cmd = typeof entry.hook.command === "string" ? entry.hook.command : "";
     return !SKIP_STOP_HOOKS.test(cmd);
   });

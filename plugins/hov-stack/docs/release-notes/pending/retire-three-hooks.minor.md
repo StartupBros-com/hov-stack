@@ -35,4 +35,4 @@ To get one back, add its entry to the overlay's `settings.json` (normally `~/.co
 - `shape-rewrite` turned a command that Claude Code's worktree check refuses into a script. That refusal now reaches the agent as written.
 - `grep-cost-guard` refused some `grep` regexes and pattern files, and ran a pattern held in a variable under a time and memory limit. Those commands now run unchanged.
 - The other Bash guards answer as before. A command that `grep-cost-guard` used to refuse first now gets whatever they say about it.
-- `claude-loop.sh`, the omp extension and Antigravity still run the turn-end verify. omp runs it whether or not `settings.json` names it.
+- `claude-loop.sh` and omp no longer run the turn-end verify either; CI is what checks their work. Antigravity registers its own copy and still does.

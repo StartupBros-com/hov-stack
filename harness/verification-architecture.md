@@ -65,10 +65,9 @@ loop-guard.js fence; the gate does not reimplement them.
 
 ## The Stop gate is change-gated and environment-aware (v2, 2026-07-23)
 
-`settings.json` does not register `hooks/Stop/verify-on-stop.js`: an ordinary
-Claude Code chat runs no turn-end gate. `bin/claude-loop.sh` registers it for its
-own run, the omp extension adds it, and Antigravity calls it through
-`hooks/agy/`.
+`settings.json` does not register `hooks/Stop/verify-on-stop.js`, so Claude Code,
+`bin/claude-loop.sh` and omp run no turn-end gate; CI checks their work.
+Antigravity still calls it through `hooks/agy/`.
 
 `hooks/Stop/verify-on-stop.js` no longer verifies unconditionally. When armed
 via trusted root, it first derives the session's plausible change set with no

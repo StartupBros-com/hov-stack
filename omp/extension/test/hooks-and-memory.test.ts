@@ -356,45 +356,6 @@ process.exit(0);`,
   assert.equal(saved.mode, "detached");
 });
 
-for (const dirName of [".claude", "custom-cfg"]) {
-  test(`Stop runs an installed verify-on-stop once, registered or not (config dir ${dirName})`, async () => {
-    const { home, cwd, env } = scratchHome({ hooks: {} });
-    // scratchHome links .claude/hooks to the repo's own hooks: unlink before writing fakes.
-    unlinkSync(path.join(home, ".claude", "hooks"));
-    const cfg = path.join(home, dirName);
-    const testEnv = {
-      ...env,
-      HOV_OMP_STOP_VERDICT_DIR: path.join(home, "verdicts"),
-      ...(dirName === ".claude" ? {} : { CLAUDE_CONFIG_DIR: cfg }),
-    };
-    const runs = path.join(home, "runs");
-    mkdirSync(path.join(cfg, "hooks", "bin"), { recursive: true });
-    mkdirSync(path.join(cfg, "hooks", "Stop"), { recursive: true });
-    writeFileSync(path.join(cfg, "hooks", "bin", "node-hook"), '#!/bin/sh\nexec node "$@"\n', { mode: 0o755 });
-    writeFileSync(
-      path.join(cfg, "hooks", "Stop", "verify-on-stop.js"),
-      `require("node:fs").appendFileSync(${JSON.stringify(runs)}, "x"); process.stdout.write(JSON.stringify({ decision: "block", reason: "verify failed" }));`,
-    );
-    const runsOfOneStop = async () => {
-      writeFileSync(runs, "");
-      const asides = [];
-      const out = await handleSessionStop(ctxFor(cwd), { env: testEnv, home, onDetachedBlock: reason => asides.push(reason) });
-      await out.detached;
-      assert.deepEqual(asides, ["verify failed"]);
-      return readFileSync(runs, "utf8");
-    };
-
-    assert.equal(await runsOfOneStop(), "x", "unregistered");
-
-    // An existing install may still carry the entry, as setup renders it.
-    writeFileSync(
-      path.join(cfg, "settings.json"),
-      JSON.stringify({ hooks: { Stop: [{ matcher: "*", hooks: [{ type: "command", command: `"${cfg}/hooks/bin/node-hook" "${cfg}/hooks/Stop/verify-on-stop.js"`, timeout: 270 }] }] } }),
-    );
-    assert.equal(await runsOfOneStop(), "x", "registered with the path spelled out");
-  });
-}
-
 test("Stop fails open when a Stop hook crashes", async () => {
   const { home, cwd, env } = scratchHome({ hooks: {} });
   const crashing = makeScript(home, "crash-stop.js", `process.exit(1);`);
