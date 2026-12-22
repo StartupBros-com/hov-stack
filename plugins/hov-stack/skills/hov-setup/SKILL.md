@@ -524,4 +524,5 @@ Use the absolute skill path as in Step 1. When its `state` is `ok`, say in one p
 - Whether the plugins update themselves, from the detector's `marketplace.autoUpdate`, in one line: "The hov plugins update themselves", or that they stay at these versions and what it said to do.
 - How to check it later, in one line: `./setup --check` in the hov-stack checkout changes nothing and lists each setup step as in place or not, with the fix.
 - How to update later, in one line: `./setup --update` in the hov-stack checkout updates it and everything installed here except wacli, vercel and the Python environments of gsc, ga4 and vastai; for each of those installed, add the update line from its section.
+- With only the plugins and no hov-stack checkout, leave out those two lines: `/hov-setup` is the check, and the tool instructions follow the plugin updates.
 - They can type `/hov-setup` again any time to add the rest.
