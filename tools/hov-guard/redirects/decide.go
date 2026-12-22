@@ -83,13 +83,16 @@ type decider struct {
 	device  func(path string) (block bool, busy string)
 	removal func(cwd string, operands []string, onPurpose string) keep.Verdict
 
-	purpose  []string       // HOV_GUARD_REMOVE values written in the command
-	homeless bool           // the script sets HOME itself, so ~ and $HOME are not known
-	cdpath   bool           // CDPATH is set, so a cd to a plain name may go somewhere else
-	unread   string         // the scripts nobody could read, "" when all were read
-	unseen   bool           // one of them runs where the stand-in is not on PATH
-	jobs     []job          // judgements that search the disk, put off until the command is read
-	cleared  []keep.Verdict // refusals an override in the command let through
+	away     bool               // the script runs on another machine: judge its paths as text
+	sent     []*syntax.Redirect // over ssh, the redirections ssh itself was given
+	typed    string             // the whole command, as the agent wrote it
+	purpose  []string           // HOV_GUARD_REMOVE values written in the command
+	homeless bool               // the script sets HOME itself, so ~ and $HOME are not known
+	cdpath   bool               // CDPATH is set, so a cd to a plain name may go somewhere else
+	unread   string             // the scripts nobody could read, "" when all were read
+	unseen   bool               // one of them runs where the stand-in is not on PATH
+	jobs     []job              // judgements that search the disk, put off until the command is read
+	cleared  []keep.Verdict     // refusals an override in the command let through
 	refusal  atomic.Pointer[answer]
 	// open is true until everything the stand-in will not check again has been judged.
 	open atomic.Bool
@@ -135,7 +138,7 @@ func (sh *shell) lost() { sh.cwd, sh.named = "", "" }
 
 // Spellings that only this check covers. A command the parser cannot read is refused
 // when it holds one of them, since the stand-in will not see what it does.
-var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
+var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
 
 // Match the hook's fallback for words joined across quotes or escapes.
 var joinParts = strings.NewReplacer("\\\n", "", `\`, "", `'`, "", `"`, "")
@@ -160,6 +163,7 @@ func (d *decider) decide(req request) answer {
 	// The shell that runs the command is started from the same environment as this
 	// check, so a CDPATH set here is set there.
 	d.cdpath = d.cdpath || os.Getenv("CDPATH") != ""
+	d.typed = req.Command
 	d.open.Store(true)
 	done := make(chan struct{})
 	var fault atomic.Bool
@@ -415,7 +419,7 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 	}
 	// Redirects open in the shell's current directory, before even a cd takes effect.
 	for _, r := range st.Redirs {
-		if sensitiveTruncation(r, sh.cwd) {
+		if !d.away && sensitiveTruncation(r, sh.cwd) {
 			d.refuse(answer{Rule: "protected_write", Fixed: true}, unwritten,
 				"This redirect can erase Git metadata or a credential file. Write to a separate file instead.", askFirst)
 			return
@@ -870,6 +874,8 @@ type running struct {
 	piped  bool           // more arguments arrive on standard input
 	inside bool           // runs in a process of its own, so it cannot move this shell
 	other  bool           // runs as another user
+	away   bool           // runs on another machine
+	login  bool           // sudo -i or -s: with no program, a shell
 	named  []*syntax.Word // HOV_GUARD_REMOVE values a wrapper sets for the program
 }
 
@@ -881,6 +887,10 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 		// taken for nothing: `sudo -- $X rm` is read as far as the rm.
 		for hops > 0 && len(words) > 1 && !words[0].known && variable(raw[0]) {
 			words, raw = words[1:], raw[1:]
+		}
+		if len(words) == 0 && run.login {
+			run.name = "sh"
+			return true
 		}
 		if len(words) == 0 || !words[0].known || words[0].all {
 			return false
@@ -975,6 +985,7 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 					// A login shell starts in the other user's home folder.
 					run.cwd = ""
 				}
+				run.login = run.login || flag == "--login" || flag == "--shell" || has("is")
 			case "command":
 				switch {
 				case has("vV"):
@@ -1039,7 +1050,7 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		}
 		return
 	}
-	run := running{cwd: sh.cwd, skip: sh.skipReason()}
+	run := running{cwd: sh.cwd, skip: sh.skipReason(), away: d.away}
 	for _, a := range c.Assigns {
 		if why := unhooked(a); why != "" && run.skip == "" {
 			run.skip = why
@@ -1051,6 +1062,9 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	}
 	if !unwrap(words, c.Args, &run) {
 		return
+	}
+	if d.away {
+		run.skip = "" // the stand-in is on this machine
 	}
 	for _, w := range run.named {
 		if list, ok := d.path(w.Parts); ok {
@@ -1068,8 +1082,10 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		}
 	case shells[run.name]:
 		d.nested(st, run, sh, run.piped)
+	case run.name == "su":
+		d.su(st, run, sh)
 	case isSQLClient(run.name) || run.name == "docker" || run.name == "docker-compose":
-		input := shellInputData{redirs: st.Redirs}
+		input := shellInputData{redirs: d.redirs(st, sh)}
 		if sh.pipe != nil && sh.pipe.Op == syntax.Pipe && sh.pipe.Y == st {
 			input.pipe = sh.pipe.X
 		}
@@ -1079,12 +1095,33 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		}
 	case run.name == "rm":
 		d.remove(run)
+		d.listed(st, run, sh)
 	case run.name == "find":
 		d.find(run, sh)
 	case run.name == "dd" || run.name == "cp" || diskTools[run.name] || diskEditors[run.name] != nil || strings.HasPrefix(run.name, "mkfs."):
 		d.disk(run)
 	case run.name == "rsync":
-		d.rsync(run)
+		if !d.away {
+			d.rsync(run)
+		}
+	case run.name == "ssh":
+		d.ssh(st, run, sh)
+	case run.name == "mv" || run.name == "chmod" || run.name == "chown" || run.name == "chgrp":
+		d.tree(run)
+	case run.name == "lvm":
+		if len(run.args) > 0 && run.args[0].known && hasStorage(run.args[0].text) {
+			run.name, run.args, run.raw = run.args[0].text, run.args[1:], run.raw[1:]
+			d.storage(run)
+		}
+	case hasStorage(run.name):
+		d.storage(run)
+	case interpreter.MatchString(run.name):
+		d.inline(st, run, sh)
+	case run.name == "uv":
+		if i := slices.IndexFunc(run.args, func(a word) bool { return a.known && interpreter.MatchString(a.text) }); i >= 0 {
+			run.name, run.args, run.raw = run.args[i].text, run.args[i+1:], run.raw[i+1:]
+			d.inline(st, run, sh)
+		}
 	case run.name == "wsl" || run.name == "wsl.exe" || winShells[run.name]:
 		// A Windows shell is handed the command as text: `powershell.exe -c "wsl ..."`.
 		unregisters := hasWord(run.args, "--unregister")
@@ -1113,6 +1150,35 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	case run.name == "dropdb":
 		d.dropdb(run)
 	}
+}
+
+// su hands the text after -c to a shell of the other user. Without one, that shell reads
+// its own input.
+func (d *decider) su(st *syntax.Stmt, run running, sh *shell) {
+	run.cwd, run.other = "", true
+	for i, a := range run.args {
+		if !a.known {
+			return
+		}
+		name, text, attached := strings.Cut(a.text, "=")
+		if long := name == "--command" || name == "--session-command"; !long {
+			k := strings.IndexByte(a.text, 'c')
+			if k < 0 || a.text[0] != '-' || a.text[1] == '-' {
+				continue
+			}
+			text, attached = a.text[k+1:], k+1 < len(a.text)
+		}
+		args, raw := run.args[i+1:], run.raw[i+1:]
+		if attached {
+			args, raw = []word{{text: text, known: true}}, run.raw[i:i+1]
+		}
+		run.args = append([]word{{text: "-c", known: true}}, args...)
+		run.raw = append([]*syntax.Word{run.raw[i]}, raw...)
+		d.nested(st, run, sh, false)
+		return
+	}
+	run.args, run.raw = nil, nil
+	d.nested(st, run, sh, false)
 }
 
 func hasWord(args []word, texts ...string) bool {
@@ -1188,6 +1254,16 @@ func (d *decider) move(run running, sh *shell) {
 		}
 	}
 	if ofTheRun(run.cwd, target) {
+		return
+	}
+	if d.away {
+		if !filepath.IsAbs(target) {
+			if run.cwd == "" {
+				return
+			}
+			target = run.cwd + "/" + target
+		}
+		sh.cwd = filepath.Clean(target)
 		return
 	}
 	folder := func(path string) (string, bool) {
@@ -1430,7 +1506,7 @@ func (d *decider) nested(st *syntax.Stmt, run running, sh *shell, fillsNames boo
 			code = strings.ReplaceAll(code, "{}", string(elsewhere))
 		}
 	case stdin || i >= len(run.args):
-		if r := stdinDocument(st.Redirs); r != nil {
+		if r := stdinDocument(d.redirs(st, sh)); r != nil {
 			switch r.Op {
 			case syntax.Hdoc, syntax.DashHdoc:
 				switch {
@@ -1457,12 +1533,18 @@ func (d *decider) nested(st *syntax.Stmt, run running, sh *shell, fillsNames boo
 	// What the inner shell does to HOME ends with it, and under another user ~ and
 	// $HOME are that user's.
 	outer := d.homeless
-	if run.other {
+	if run.other && !d.away { // on another machine every home counts the same
 		d.homeless = true
 	}
 	// The inner shell starts in the same folder. Whether it is handed the outer one's
 	// name for it (bash -c) or asks the system (under sudo, env -i) is not read: move
 	// places a cd only where both give the same folder.
+	if !command {
+		// The shell has read it: nothing is left on that input for what it runs.
+		sent := d.sent
+		d.sent = nil
+		defer func() { d.sent = sent }()
+	}
 	in := shell{cwd: run.cwd, named: run.cwd, skip: run.skip, depth: sh.depth + 1}
 	if run.cwd == sh.cwd {
 		in.named = sh.named
@@ -1548,6 +1630,16 @@ func (d *decider) judge(run running, placed []string, extra ...string) bool {
 func place(run running, operands []word, dots bool) (placed []string, unknown int) {
 	for _, o := range operands {
 		full, ok := "", false
+		if run.away {
+			// Everything in a folder counts as the folder.
+			if o.known && o.text != "" && (dots || o.all || !dotted(o.text)) && (filepath.IsAbs(o.text) || run.cwd != "") {
+				if full = o.text; !filepath.IsAbs(full) {
+					full = run.cwd + "/" + full
+				}
+				placed = append(placed, filepath.Clean(full))
+			}
+			continue
+		}
 		if o.known && !ofTheRun(run.cwd, o.text) {
 			full, ok = spot(run.cwd, o.text)
 		}
@@ -1835,8 +1927,8 @@ func (d *decider) find(run running, sh *shell) {
 		}
 		recursive, named := removes(ran.args)
 		// Not `rm {}/.DS_Store` or `rm {}.orig`, which pick the file themselves.
-		rm[i] = !recursive && slices.ContainsFunc(named, func(w word) bool { return !w.known || strings.HasSuffix(w.text, "{}") })
-		if recursive && ran.skip != "" {
+		rm[i] = (!recursive || d.away) && slices.ContainsFunc(named, func(w word) bool { return !w.known || strings.HasSuffix(w.text, "{}") })
+		if recursive && ran.skip != "" && !d.away {
 			d.refuse(answer{Rule: ruleUnchecked}, refused,
 				"Its find runs a recursive rm that is not checked when it runs, because "+ran.skip+", and that rm removes whatever find hands it.",
 				"Run the find without that, read what it lists, and write out the paths you meant to remove.")
@@ -1864,7 +1956,7 @@ func (d *decider) find(run running, sh *shell) {
 	placed, unknown := place(run, roots, true)
 	what := "Its find removes files that none of its tests pick, so it deletes everything, or nearly everything, below where it starts."
 	d.jobs = append(d.jobs, job{unchecked: true, run: func() {
-		if mode != "-P" {
+		if mode != "-P" && !d.away {
 			for i, path := range placed {
 				if real, err := filepath.EvalSymlinks(path); err == nil {
 					placed[i] = real
@@ -1873,7 +1965,7 @@ func (d *decider) find(run running, sh *shell) {
 				}
 			}
 		}
-		if d.judge(run, placed, what) {
+		if d.judge(run, placed, what) || d.away {
 			return
 		}
 		if mode == "-L" && !confinedFind(placed) {

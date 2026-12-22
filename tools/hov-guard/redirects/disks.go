@@ -64,7 +64,11 @@ func (d *decider) overwrites(cwd, by string, written []word) {
 		if !block {
 			continue
 		}
-		lines := []string{unwritten, fmt.Sprintf("%s is a disk or a partition on this machine, and %s would write over what is on it.", path, by)}
+		where := "on this machine"
+		if d.away {
+			where = "on that machine"
+		}
+		lines := []string{unwritten, fmt.Sprintf("%s is a disk or a partition %s, and %s would write over what is on it.", path, where, by)}
 		refusal := answer{Rule: ruleDisk, Target: path}
 		switch {
 		case busy != "":

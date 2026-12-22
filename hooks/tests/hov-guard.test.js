@@ -172,6 +172,20 @@ test('a command that cannot be one it refuses never starts the checker', async (
     'lsblk /dev/sdb',
     'rsync -a src/ dst/',
     'find . -name "*.log" -exec wc -l {} +',
+    'mv notes.txt archive/notes.txt',
+    'mv ~/old ~/new',
+    'mv "$a" "$b"',
+    'chmod +x run.sh',
+    'chmod -R 755 ./dist',
+    'sudo chown -R me /srv/app',
+    'ssh box uptime',
+    'ssh box "df -h; docker ps"',
+    'zpool status',
+    'zfs list -t snapshot',
+    'qm list',
+    'python3 -c "print(1)"',
+    'node -e "console.log(1)"',
+    'find . -name "*.log" | xargs wc -l',
   ];
   for (const command of routine) {
     assert.strictEqual(hovGuard.shaped(command), false, command);
@@ -259,7 +273,35 @@ test('every family it refuses reaches the checker', () => {
     'sudo r\\m -rf /srv/data',
     '\\find /home/user -delete',
     '\\terraform destr\\oy',
+    'mv ~ /srv/old',
+    'mv "$HOME"/* /srv/old',
+    'mv ~/. /srv/old',
+    'sudo mv /home/user/ /srv/old',
+    'sudo mv /usr /mnt/usr',
+    'chmod -R 000 ~',
+    'sudo chmod -R 777 /',
+    'sudo chown -R nobody "${HOME}"/',
+    'chgrp --recursive staff /etc;',
+    'sudo lvremove -f vg0/data',
+    'vgremove vg0',
+    'zpool destroy tank',
+    'zfs destroy -r tank/data',
+    'qm destroy 9104 --purge',
+    'pct destroy 101',
+    'find ~ -type f | xargs rm -f',
+    'python3 -c "import shutil; shutil.rmtree(\'/home/user\')"',
+    'node -e "fs.rmSync(os.homedir(), { recursive: true })"',
+    "ssh box 'rm -rf ~'",
+    "ssh box 'sudo mkfs.ext4 /dev/sda'",
+    "ssh box 'docker volume rm app_db'",
+    "ssh box 'sudo chmod -R 777 /'",
+    'ssh box bash -s <<EOF\nrm -rf /home/me\nEOF',
   ];
+  // What is moved is named by where the command starts.
+  for (const cwd of ['/home/user', '/etc', '/']) {
+    assert.strictEqual(hovGuard.shaped('mv * /srv/old', cwd), true, cwd);
+  }
+  assert.strictEqual(hovGuard.shaped('mv * /srv/old', '/home/user/app'), false);
   for (const command of reach) assert.strictEqual(hovGuard.shaped(command), true, command);
 });
 
