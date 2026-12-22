@@ -90,7 +90,6 @@ class Case(unittest.TestCase):
     def stored(self):
         return {str(p.relative_to(self.store)) for p in self.store.rglob("*") if p.is_file()}
 
-    # ---- restoring -----------------------------------------------------------
 
     def test_restores_a_removed_worktree(self):
         repo = self.repo()
@@ -223,7 +222,6 @@ class Case(unittest.TestCase):
         self.assertFalse((repo / "sub").exists())
         self.run_tool("restore", "../../x", str(self.tmp / "no"), code=1)
 
-    # ---- saving --------------------------------------------------------------
 
     def test_saving_leaves_the_repository_byte_for_byte(self):
         repo = self.repo()
@@ -330,7 +328,6 @@ class Case(unittest.TestCase):
         self.assertEqual(os.listdir(self.store / "tmp"), [])
         self.assertIn("1 unpushed commits", self.copies("commits", repo / ".git")[0][1])
 
-    # ---- what stops being on a remote ----------------------------------------
 
     def recover(self, ident, remote, name="out"):
         """Restore a commits copy from the store and the remote's URL alone."""
@@ -386,7 +383,6 @@ class Case(unittest.TestCase):
         out = self.restore(ident) / "repo.git"
         self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/main"), head)
 
-    # ---- a damaged store -----------------------------------------------------
 
     def blob_of(self, text):
         name = hashlib.sha256(text.encode()).hexdigest()
@@ -452,7 +448,6 @@ class Case(unittest.TestCase):
         self.assertFalse(record.exists())
         self.assertFalse(blob.exists())
 
-    # ---- saving what is hard to read or write --------------------------------
 
     def test_a_bad_detached_head_does_not_drop_the_other_commits(self):
         repo = self.repo()
@@ -545,7 +540,6 @@ class Case(unittest.TestCase):
         self.assertIn("left out (Permission denied): files/locked\n",
                       (self.restore(ident) / "MANIFEST.txt").read_text())
 
-    # ---- list, settings and unusual states -----------------------------------
 
     def run_patched(self, patch, *args):
         """The tool with one thing changed from inside, for what a test cannot time."""
@@ -621,7 +615,6 @@ class Case(unittest.TestCase):
         out = self.recover(ident, self.tmp / "app-remote.git", name="commits")
         self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/side"), mine)
 
-    # ---- pruning -------------------------------------------------------------
 
     def age(self, days):
         then = time.time() - days * 86400

@@ -148,8 +148,6 @@ def digest(text):
     return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
-# ---- the store ---------------------------------------------------------------
-
 class Store:
     def __init__(self, path):
         self.path = os.path.realpath(os.path.expanduser(path))
@@ -291,8 +289,6 @@ class Store:
         self.write(json.dumps(record).encode(), "copies", key, stamp + ".json")
         return True
 
-
-# ---- save --------------------------------------------------------------------
 
 def quiet_filters(worktree):
     """git() arguments that stop status running a clean filter.
@@ -626,8 +622,6 @@ def save(store):
     return 1 if unwritten or not repos or (errors and failed >= len(jobs)) else 0
 
 
-# ---- prune -------------------------------------------------------------------
-
 def open_folder(name, parent=None):
     """A folder's descriptor, never through a symlink."""
     return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
@@ -711,8 +705,6 @@ def prune(store):
     os.close(root)
     store.write(b"", "pruned")  # replaces the name; never writes through a link
 
-
-# ---- list and restore --------------------------------------------------------
 
 def show(store, match, limit):
     rows = []
