@@ -33,6 +33,8 @@ use std::time::Duration;
 use memmap2::{Advice, Mmap};
 use serde::{Deserialize, Serialize};
 
+use crate::db::ResolvedFileFilter as FileFilter;
+
 static SHARED_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 fn shared_http_agent() -> &'static ureq::Agent {
@@ -904,11 +906,19 @@ impl CardVectorIndex {
         }
     }
 
-    /// Exact parallel cosine top-K search over all quantized cards using runtime-dispatched
+    /// Exact parallel cosine top-K search over eligible quantized cards using runtime-dispatched
     /// SIMD kernels (AVX-VNNI `vpdpbusd`, AVX2, ARM64 NEON/dotprod, or scalar) and a
     /// bounded per-thread min-heap. Supports Matryoshka query truncation when
     /// `query_vec.len() > self.dim`.
-    pub fn search(&self, query_vec: &[f32], top_k: usize) -> Vec<(String, f32)> {
+    pub fn search(
+        &self,
+        query_vec: &[f32],
+        top_k: usize,
+        filter: Option<&FileFilter>,
+    ) -> Vec<(String, f32)> {
+        if matches!(filter, Some(FileFilter::Allow(files)) if files.is_empty()) {
+            return Vec::new();
+        }
         let n = self.len();
         if n == 0 || top_k == 0 || self.dim == 0 || query_vec.len() < self.dim {
             return Vec::new();
@@ -932,13 +942,11 @@ impl CardVectorIndex {
             .max(1);
         let threads = max_threads.min(n.saturating_mul(dim).div_ceil(4 << 20).max(1));
 
-        let mat = self.matrix();
-        let scales = self.scales.as_slice();
         let qref = q_i8.as_slice();
         let chunk_size = n.div_ceil(threads);
         let partials: Vec<Vec<TopKEntry>> = if threads == 1 {
             vec![scan_range_topk(
-                mat, scales, qref, q_scale, dim, 0, n, top_k, kernel, q_bias_sub,
+                self, filter, qref, q_scale, 0, n, top_k, kernel, q_bias_sub,
             )]
         } else {
             std::thread::scope(|s| {
@@ -951,7 +959,7 @@ impl CardVectorIndex {
                     let end = (start + chunk_size).min(n);
                     handles.push(s.spawn(move || {
                         scan_range_topk(
-                            mat, scales, qref, q_scale, dim, start, end, top_k, kernel, q_bias_sub,
+                            self, filter, qref, q_scale, start, end, top_k, kernel, q_bias_sub,
                         )
                     }));
                 }
@@ -978,11 +986,10 @@ impl CardVectorIndex {
 
 #[allow(clippy::too_many_arguments)]
 fn scan_range_topk(
-    mat: &[i8],
-    scales: &[f32],
+    index: &CardVectorIndex,
+    filter: Option<&FileFilter>,
     qref: &[i8],
     q_scale: f32,
-    dim: usize,
     start: usize,
     end: usize,
     top_k: usize,
@@ -996,8 +1003,16 @@ fn scan_range_topk(
     let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::with_capacity(cap + 1);
     let mut cutoff_score = f32::NEG_INFINITY;
     let mut cutoff_idx = usize::MAX;
-    for (offset, &scale) in scales[start..end].iter().enumerate() {
+    let mat = index.matrix();
+    let dim = index.dim;
+    for (offset, &scale) in index.scales[start..end].iter().enumerate() {
         let idx = start + offset;
+        // A global top-K can contain no eligible rows even when a workspace has matches.
+        match filter {
+            Some(FileFilter::Allow(files)) if !files.contains(index.file_str(idx)) => continue,
+            Some(FileFilter::Deny(files)) if files.contains(index.file_str(idx)) => continue,
+            _ => {}
+        }
         let row = &mat[idx * dim..(idx + 1) * dim];
         let d = dot_i8_dispatch(row, qref, kernel, q_bias_sub);
         let sim = (d as f32) * scale * q_scale;
@@ -1314,13 +1329,13 @@ mod tests {
         assert_eq!(loaded.file_str(0), "codex/a.jsonl");
         assert_eq!(loaded.digest(2), [2u8; 32]);
         assert_eq!(loaded.row(1), idx.row(1));
-        let hits = loaded.search(&[0.95, 0.1, 0.0, 0.0], 2);
+        let hits = loaded.search(&[0.95, 0.1, 0.0, 0.0], 2, None);
         assert_eq!(hits[0].0, "codex/a.jsonl");
         assert_eq!(hits[1].0, "codex/c.jsonl");
         assert!(hits[0].1 > 0.98);
-        assert_eq!(hits, idx.search(&[0.95, 0.1, 0.0, 0.0], 2));
+        assert_eq!(hits, idx.search(&[0.95, 0.1, 0.0, 0.0], 2, None));
         // Matryoshka query truncation: wider query vector cleanly slices to index dim (4).
-        let wide_hits = loaded.search(&[0.95, 0.1, 0.0, 0.0, 9.0, -9.0, 5.0, 3.0], 2);
+        let wide_hits = loaded.search(&[0.95, 0.1, 0.0, 0.0, 9.0, -9.0, 5.0, 3.0], 2, None);
         assert_eq!(wide_hits[0].0, "codex/a.jsonl");
         assert!(wide_hits[0].1 > 0.98);
         let _ = fs::remove_file(&path);
@@ -1423,7 +1438,7 @@ mod tests {
         expected_all.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
         for top_k in [1usize, 5, 25, 200, n, n + 10] {
-            let got = idx.search(query, top_k);
+            let got = idx.search(query, top_k, None);
             let want: Vec<(String, f32)> = expected_all
                 .iter()
                 .take(top_k)
@@ -1431,6 +1446,27 @@ mod tests {
                 .collect();
             assert_eq!(got, want, "top_k={top_k} mismatch");
         }
+
+        // The first eligible card is below the old global cutoff, amid exact ties.
+        let names = |rows: &[(f32, usize)]| {
+            rows.iter()
+                .map(|&(_, i)| idx.file_str(i).to_owned())
+                .collect()
+        };
+        let (excluded, eligible) = expected_all.split_at(1000);
+        let want: Vec<_> = eligible
+            .iter()
+            .take(200)
+            .map(|&(sc, i)| (idx.file_str(i).to_owned(), sc))
+            .collect();
+        for filter in [
+            FileFilter::Allow(names(eligible)),
+            FileFilter::Deny(names(excluded)),
+        ] {
+            assert_eq!(idx.search(query, 200, Some(&filter)), want);
+        }
+        let empty = FileFilter::Allow(Default::default());
+        assert!(idx.search(query, 200, Some(&empty)).is_empty());
     }
 
     #[test]

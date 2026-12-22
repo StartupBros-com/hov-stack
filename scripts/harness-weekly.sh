@@ -105,27 +105,6 @@ chmod 600 "$REPORT"
   python3 "$SCRIPTS/spend-report.py" 2>&1 \
     || echo "WARN spend report crashed or spend-report.py missing"
   echo
-  echo "## Pro lanes (report-only — sync-lane runs, queue wait, lock-timeouts and headroom from the pro-gate ledger; async-lane freshness from the configured root; pro-lane health row and attention-minutes from the health check's state file; umbrella #849 step 3)"
-  # The pro-gate review chat pool (Gemini web chat) is the third usage pool and had no weekly read
-  # at all: spend-report covers the router ledger (Claude Code only) and
-  # Codex is its own untracked lane. pro-gate's ledger already records
-  # pre_slot_secs and the lock-timeout outcome per run — the two numbers that
-  # say whether the single-account sync lane is the bottleneck (EDT days
-  # 2026-09-01..02: 45 runs, 13.7h of queue wait against 14.1h of oracle time,
-  # 19 lock-timeouts). Flags are floor+trend gated like spend-report, so the
-  # counter names a change, not the steady state; the counts always print.
-  # The pro-lane health check (dotfiles#849 step 3, U1) separately writes a
-  # state file the report reads to print a health row (paging-state entries by
-  # class, doctor warning counts, unsent pages) and an operator-attention
-  # minutes line with its denominator and countermetric; a stalled/unit-inactive
-  # entry or an unsent page each raise one flag into the same counter below,
-  # doctor warnings never do. Both rows are removed together once umbrella
-  # #849 step 3 records its build-or-stop decision.
-  # Report-only: reads the ledger, in-progress/, and the health state file,
-  # writes nothing, labels nothing, spends no slot.
-  python3 "$SCRIPTS/pro-lane-report.py" 2>&1 \
-    || echo "WARN pro-lane report crashed or pro-lane-report.py missing"
-  echo
   echo "## pipeline mix (report-only — what share of gated merges was the review pipeline working on itself, and Pro rounds per gated issue; dotfiles#1045)"
   # The weekend of 2026-09-04..07 merged 30 gated PRs and 13 were the loop
   # hardening itself, each defect found by the gate reviewing the previous fix;
@@ -139,12 +118,9 @@ chmod 600 "$REPORT"
     || echo "WARN pipeline-mix report crashed or pipeline-mix-report.py missing"
   echo
   echo "## dispatcher keep-rate (report-only — kept/waste/broken counts + keep-rate from the always-on work dispatcher's ledger, issue #444)"
-  # Same path resolution + env seam as harness-doctor check 28: honor
-  # DISPATCHER_LEDGER_FILE so tests can point this at fixtures, default to
-  # the operator's real ledger otherwise. A missing ledger is the expected
-  # pre-dispatcher state (rung 0, zero runs yet, or U3's config not even
-  # shipped) -- never a crash. harness-doctor check 28 owns the RUNG-aware
-  # absent-but-should-exist distinction; this section only reports.
+  # Honor DISPATCHER_LEDGER_FILE so tests can point this at fixtures, default
+  # to the operator's real ledger otherwise. A missing ledger is an ordinary
+  # state (zero runs yet), never a crash; this section only reports.
   DISPATCHER_LEDGER_CHECK="$(dispatcher_ledger_file)"
   if [ ! -f "$DISPATCHER_LEDGER_CHECK" ]; then
     echo "no dispatcher ledger yet (rung 0)"
@@ -695,12 +671,6 @@ ROUTE=$(grep -oE 'repo-route-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
 # drift warning -- and anonymity is precisely how this one survived: the pile was
 # spotted twice in passing and never became work, because nothing ever said its name.
 STASH=$(grep -oE 'stash-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
-# pro-lane-report prints a trailing pro-lane-flagged:N: lock-timeouts, throttles,
-# a slot-bound median queue wait on the pro-gate sync lane, and — from the
-# health row (U3) — a stalled/unit-inactive paging entry or an unsent page.
-# Named so the toast says "Pro lane" instead of folding a saturated
-# single-account slot into the generic drift count (umbrella #849 step 3).
-PROLANE=$(grep -oE 'pro-lane-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
 # pipeline-mix-report prints a trailing pipeline-mix-flagged:N (the review
 # pipeline's self-referential share over threshold, or a gated issue past the
 # Pro-round cap). Without this counter the section was wired to nothing: its
@@ -710,12 +680,12 @@ PROLANE=$(grep -oE 'pro-lane-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
 # WARN -- the report's actual findings printed into the log and notified no
 # one, which is the same silence the section exists to break.
 PIPEMIX=$(grep -oE 'pipeline-mix-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
-if [ "${WARNS:-0}" -gt 0 ] || [ "${SWEEPABLE:-0}" -gt 0 ] || [ "${FLAGGED:-0}" -gt 0 ] || [ "${CUTS:-0}" -gt 0 ] || [ "${DOCK:-0}" -gt 0 ] || [ "${AWG:-0}" -gt 0 ] || [ "${DENIALS:-0}" -gt 0 ] || [ "${SEAM:-0}" -gt 0 ] || [ "${SEAM_UNVERIFIED:-0}" -gt 0 ] || [ "${RECLAIM:-0}" -gt 0 ] || [ "${TOOLS:-0}" -gt 0 ] || [ "${TOOLSMOKE:-0}" -gt 0 ] || [ "${SPEND:-0}" -gt 0 ] || [ "${HYG:-0}" -gt 0 ] || [ "${DISPATCH:-0}" -gt 0 ] || [ "${ROUTE:-0}" -gt 0 ] || [ "${PROLANE:-0}" -gt 0 ] || [ "${PIPEMIX:-0}" -gt 0 ] || [ "${STASH:-0}" -gt 0 ]; then
-  "$SCRIPTS/notify.sh" "harness-weekly: ${WARNS:-0} drift warning(s), ${SWEEPABLE:-0} sweepable worktree(s), ${FLAGGED:-0} memory note(s) flagged, ${CUTS:-0} actionable papercut signature(s) over threshold, ${DOCK:-0} docker item(s) needing attention, ${AWG:-0} agent write-amplification finding(s), ${DENIALS:-0} actionable denial cluster(s), ${SEAM:-0} session(s) with an unenforced hook seam, ${SEAM_UNVERIFIED:-0} hook-seam scan(s) unverified, ${RECLAIM:-0} reclaimable item(s), ${TOOLS:-0} upstream tool(s) behind, ${TOOLSMOKE:-0} installed tool(s) that do not run, ${SPEND:-0} spend trend flag(s), ${HYG:-0} hygiene timer(s) unhealthy, ${DISPATCH:-0} dispatcher item(s) flagged, ${ROUTE:-0} repository route group(s) needing attention, ${STASH:-0} unreaped stash(es), ${PROLANE:-0} Pro-lane flag(s), ${PIPEMIX:-0} pipeline-mix flag(s); see ~/.claude/logs/harness-weekly-latest.log" default || true
+if [ "${WARNS:-0}" -gt 0 ] || [ "${SWEEPABLE:-0}" -gt 0 ] || [ "${FLAGGED:-0}" -gt 0 ] || [ "${CUTS:-0}" -gt 0 ] || [ "${DOCK:-0}" -gt 0 ] || [ "${AWG:-0}" -gt 0 ] || [ "${DENIALS:-0}" -gt 0 ] || [ "${SEAM:-0}" -gt 0 ] || [ "${SEAM_UNVERIFIED:-0}" -gt 0 ] || [ "${RECLAIM:-0}" -gt 0 ] || [ "${TOOLS:-0}" -gt 0 ] || [ "${TOOLSMOKE:-0}" -gt 0 ] || [ "${SPEND:-0}" -gt 0 ] || [ "${HYG:-0}" -gt 0 ] || [ "${DISPATCH:-0}" -gt 0 ] || [ "${ROUTE:-0}" -gt 0 ] || [ "${PIPEMIX:-0}" -gt 0 ] || [ "${STASH:-0}" -gt 0 ]; then
+  "$SCRIPTS/notify.sh" "harness-weekly: ${WARNS:-0} drift warning(s), ${SWEEPABLE:-0} sweepable worktree(s), ${FLAGGED:-0} memory note(s) flagged, ${CUTS:-0} actionable papercut signature(s) over threshold, ${DOCK:-0} docker item(s) needing attention, ${AWG:-0} agent write-amplification finding(s), ${DENIALS:-0} actionable denial cluster(s), ${SEAM:-0} session(s) with an unenforced hook seam, ${SEAM_UNVERIFIED:-0} hook-seam scan(s) unverified, ${RECLAIM:-0} reclaimable item(s), ${TOOLS:-0} upstream tool(s) behind, ${TOOLSMOKE:-0} installed tool(s) that do not run, ${SPEND:-0} spend trend flag(s), ${HYG:-0} hygiene timer(s) unhealthy, ${DISPATCH:-0} dispatcher item(s) flagged, ${ROUTE:-0} repository route group(s) needing attention, ${STASH:-0} unreaped stash(es), ${PIPEMIX:-0} pipeline-mix flag(s); see ~/.claude/logs/harness-weekly-latest.log" default || true
 fi
 
 # Only these two weekly safety signals page off-machine. Everything else keeps
-# its existing toast/log route; Pro-lane and unit failures already own pages.
+# its existing toast/log route; unit failures already own pages.
 # Send fixed phrases only, never report text, command output or session details.
 # One send attempt per report, no new timer, state store or retry loop.
 # Placed AFTER the toast gate on purpose: the sibling suites extract that gate

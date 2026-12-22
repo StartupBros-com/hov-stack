@@ -80,9 +80,6 @@ lock_nfds() { local fds=(/proc/"$1"/fd/*); LOCK_NFDS=${#fds[@]}; }
 while IFS='=' read -r name _; do
   case "$name" in PRO_GATE_*|ORACLE_*) unset "$name" ;; esac
 done < <(env)
-# Most legacy cases intentionally retain connector-capable behavior. Dedicated policy cases below
-# remove or override this export to exercise the production-safe bundle-only default.
-export PRO_GATE_INPUT_POLICY=connector-enabled
 export PRO_GATE_MIN_AVAIL_MB=0 PRO_GATE_MAX_SWAP_PCT=101 PRO_GATE_TIMEOUT_BIN=/usr/bin/timeout
 # v0.28: the early URL-capture probe is off by default in tests (its sleep would slow every
 # fresh-run case); the dedicated early-capture test re-enables it explicitly.
@@ -144,17 +141,10 @@ run_engine() { # args... ; captures RC
   RC=$?
 }
 
-run_engine_policy() { # policy|__unset__ args... ; captures RC
-  local policy="$1"; shift
-  if [ "$policy" = __unset__ ]; then
-    env -u PRO_GATE_INPUT_POLICY PRO_GATE_HOME="$TDIR/policy-home" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
-      PRO_GATE_SELF_HEAL=0 PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-preflight" \
-      bash "$ENGINE" "$@" >"$TDIR/stdout" 2>"$TDIR/stderr"
-  else
-    PRO_GATE_INPUT_POLICY="$policy" PRO_GATE_HOME="$TDIR/policy-home" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
-      PRO_GATE_SELF_HEAL=0 PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-preflight" \
-      bash "$ENGINE" "$@" >"$TDIR/stdout" 2>"$TDIR/stderr"
-  fi
+run_policy_case() { # args... ; run_engine on a home that no refused case may create; captures RC
+  PRO_GATE_HOME="$TDIR/policy-home" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
+    PRO_GATE_SELF_HEAL=0 PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-preflight" \
+    bash "$ENGINE" "$@" >"$TDIR/stdout" 2>"$TDIR/stderr"
   RC=$?
 }
 
@@ -536,7 +526,7 @@ PR_EVIDENCE_GH
     env HOME="$root/user" PATH="$root/user/.local/bin:$PATH" PRO_GATE_HOME="$home" \
       PRO_GATE_GH_BIN="$root/user/.local/bin/gh" PG_PR_TEST_METADATA="$root/pr.json" PG_PR_TEST_PATCH="$root/endpoint.patch" PG_PR_TEST_STALE_PATCH="$root/stale-pr.patch" \
       PG_PR_TEST_GH_CALLS="$root/gh.calls" PRO_GATE_BROWSER_MODE=native PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 \
-      PRO_GATE_MAX_RETRIES=0 PRO_GATE_INPUT_POLICY=bundle-only \
+      PRO_GATE_MAX_RETRIES=0 \
       PRO_GATE_TEST_MODE=ci-fixture \
       PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-preflight" PG_TEST_ORACLE_COMPLETE=1 \
       PG_TEST_ORACLE_SENTINEL="$home.oracle.calls" NODE_OPTIONS= \
@@ -550,7 +540,7 @@ PR_EVIDENCE_GH
     env HOME="$root/user" PATH="$root/user/.local/bin:$PATH" PRO_GATE_HOME="$home" \
       PRO_GATE_GH_BIN="$root/user/.local/bin/gh" PG_PR_TEST_METADATA="$root/pr.json" PG_PR_TEST_PATCH="$root/endpoint.patch" PG_PR_TEST_STALE_PATCH="$root/stale-pr.patch" \
       PRO_GATE_BROWSER_MODE=native PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 \
-      PRO_GATE_MAX_RETRIES=0 PRO_GATE_INPUT_POLICY=bundle-only PRO_GATE_TEST_MODE=ci-fixture \
+      PRO_GATE_MAX_RETRIES=0 PRO_GATE_TEST_MODE=ci-fixture \
       PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-preflight" \
       PG_TEST_ORACLE_COMPLETE=1 PG_TEST_ORACLE_SENTINEL="$root/oracle-$tracking.calls" PG_TEST_PAYLOAD_CAPTURE="$root/payload-$tracking.diff" NODE_OPTIONS= \
       bash "$ENGINE" --pr https://github.com/acme/widgets/pull/221 --repo "$repo" --out "$home/review.md" --timeout 10s \
@@ -1493,42 +1483,41 @@ echo '# hard-ceiling refusal (exit 11): only diffs past PRO_GATE_DIFF_HARD_MAX a
 printf 'still thinking, run marker: %s\n' "$MARKER" > "$TDIR/tab.txt"
 start_mock "$TDIR/tab.txt" "$ORGANIZER_STATE"
 
-# Input policy is resolved immediately after parsing. Rejections must precede every state or output
-# mutation, CDP request, and Oracle process; queries/effects use the same engine boundary.
-echo '# input delivery policy'
+# Every review sends the diff itself. A removed delivery mode is refused right after parsing, before
+# any state or output mutation, CDP request, or Oracle process; queries and effects included.
+echo '# input delivery'
 printf 'diff --git a/policy b/policy\n--- a/policy\n+++ b/policy\n@@ -0,0 +1 @@\n+bundle policy/input.sh\n' > "$TDIR/policy.diff"
 POLICY_SENTINEL="$TDIR/policy-oracle-invocations"; export POLICY_SENTINEL
 : > "$POLICY_SENTINEL"; : > "$TDIR/mock.log"
-for policy_input in both connector; do
-  run_engine_policy bundle-only --diff "$TDIR/policy.diff" --repo "$TDIR" --input "$policy_input" --out "$TDIR/policy-$policy_input.md" --timeout 5s
-  check "bundle-only rejects explicit $policy_input with exit 2" "$([ "$RC" -eq 2 ]; echo $?)" "rc=$RC $(cat "$TDIR/stderr")"
+refused_input() { # label input: the last run exited 2 naming the refused value
+  check "$1 refuses --input '$2' with exit 2" \
+    "$([ "$RC" -eq 2 ] && grep -Fq -- "--input accepts only 'bundle' (got '$2')" "$TDIR/stderr"; echo $?)" \
+    "rc=$RC $(cat "$TDIR/stderr")"
+}
+for policy_input in both connector typo ''; do
+  run_policy_case --diff "$TDIR/policy.diff" --repo "$TDIR" --input "$policy_input" --out "$TDIR/policy-refused.md" --timeout 5s
+  refused_input 'a fresh review' "$policy_input"
 done
-run_engine_policy invalid-policy --diff "$TDIR/policy.diff" --repo "$TDIR" --out "$TDIR/policy-invalid.md" --timeout 5s
-check 'invalid input policy rejects fresh review with exit 2' "$([ "$RC" -eq 2 ]; echo $?)" "rc=$RC $(cat "$TDIR/stderr")"
-run_engine_policy connector-enabled --diff "$TDIR/policy.diff" --repo "$TDIR" --input '' --out "$TDIR/policy-empty.md" --timeout 5s
-check 'explicit empty input is rejected rather than treated as omission' \
-  "$([ "$RC" -eq 2 ] && grep -Fq -- '--input must be one of: bundle, both, connector (got empty)' "$TDIR/stderr"; echo $?)" \
-  "rc=$RC stderr=$(cat "$TDIR/stderr")"
-run_engine_policy bundle-only --review-decision --json --pr 77 --repo "$TDIR" --input both
-check 'bundle-only policy rejects review-decision query before resolution' "$([ "$RC" -eq 2 ]; echo $?)" "rc=$RC $(cat "$TDIR/stderr")"
-run_engine_policy bundle-only --review-decision --review-decision-effect "$TDIR/no-decision.json" --pr 77 --repo "$TDIR" --input connector
-check 'bundle-only policy rejects guarded review-decision effect before resolution' "$([ "$RC" -eq 2 ]; echo $?)" "rc=$RC $(cat "$TDIR/stderr")"
-check 'bundle-only policy rejection creates no PRO_GATE_HOME state' "$([ ! -e "$TDIR/policy-home" ]; echo $?)" 'policy home exists'
-check 'bundle-only policy rejection creates no output or status sidecar' "$(! find "$TDIR" -maxdepth 1 -name 'policy-*.md*' | grep -q .; echo $?)" 'output created'
-check 'bundle-only policy rejection creates no Oracle call' "$([ ! -s "$POLICY_SENTINEL" ]; echo $?)" "$(cat "$POLICY_SENTINEL")"
-check 'bundle-only policy rejection creates no browser/mock call' "$([ ! -s "$TDIR/mock.log" ]; echo $?)" "$(cat "$TDIR/mock.log")"
+run_policy_case --review-decision --json --pr 77 --repo "$TDIR" --input both
+refused_input 'a review-decision query' both
+run_policy_case --review-decision --review-decision-effect "$TDIR/no-decision.json" --pr 77 --repo "$TDIR" --input connector
+refused_input 'a guarded review-decision effect' connector
+check 'a refused --input creates no PRO_GATE_HOME state' "$([ ! -e "$TDIR/policy-home" ]; echo $?)" 'policy home exists'
+check 'a refused --input creates no output or status sidecar' "$(! find "$TDIR" -maxdepth 1 -name 'policy-*.md*' | grep -q .; echo $?)" 'output created'
+check 'a refused --input creates no Oracle call' "$([ ! -s "$POLICY_SENTINEL" ]; echo $?)" "$(cat "$POLICY_SENTINEL")"
+check 'a refused --input creates no browser/mock call' "$([ ! -s "$TDIR/mock.log" ]; echo $?)" "$(cat "$TDIR/mock.log")"
 
 # An invalid Oracle delivery flag would otherwise be rejected only after the engine charged a
-# round. Use a valid input policy and check refusal before any state, output, Oracle or CDP work.
-PRO_GATE_BROWSER_ATTACHMENTS=invalid-policy run_engine_policy bundle-only --diff "$TDIR/policy.diff" --repo "$TDIR" --out "$TDIR/policy-attachments-invalid.md" --timeout 5s
+# round. Check refusal before any state, output, Oracle or CDP work.
+PRO_GATE_BROWSER_ATTACHMENTS=invalid-policy run_policy_case --diff "$TDIR/policy.diff" --repo "$TDIR" --out "$TDIR/policy-attachments-invalid.md" --timeout 5s
 check 'invalid attachment policy rejects a fresh review before dispatch (#145)' \
   "$([ "$RC" -eq 2 ] && grep -Fq 'PRO_GATE_BROWSER_ATTACHMENTS must be auto, never, or always' "$TDIR/stderr"; echo $?)" \
   "rc=$RC $(cat "$TDIR/stderr")"
-PRO_GATE_BROWSER_ATTACHMENTS=invalid-policy run_engine_policy bundle-only --review-decision --json --pr 77 --repo "$TDIR"
+PRO_GATE_BROWSER_ATTACHMENTS=invalid-policy run_policy_case --review-decision --json --pr 77 --repo "$TDIR"
 check 'invalid attachment policy rejects a review query before resolution (#145)' \
   "$([ "$RC" -eq 2 ] && grep -Fq 'PRO_GATE_BROWSER_ATTACHMENTS must be auto, never, or always' "$TDIR/stderr"; echo $?)" \
   "rc=$RC $(cat "$TDIR/stderr")"
-PRO_GATE_BROWSER_ATTACHMENTS=invalid-policy run_engine_policy bundle-only --review-decision-effect "$TDIR/no-decision.json" --pr 77 --repo "$TDIR"
+PRO_GATE_BROWSER_ATTACHMENTS=invalid-policy run_policy_case --review-decision-effect "$TDIR/no-decision.json" --pr 77 --repo "$TDIR"
 check 'invalid attachment policy rejects a review effect before resolution (#145)' \
   "$([ "$RC" -eq 2 ] && grep -Fq 'PRO_GATE_BROWSER_ATTACHMENTS must be auto, never, or always' "$TDIR/stderr"; echo $?)" \
   "rc=$RC $(cat "$TDIR/stderr")"
@@ -1536,38 +1525,27 @@ check 'invalid attachment policy creates no state, output, or external call (#14
   "$([ ! -e "$TDIR/policy-home" ] && [ ! -s "$POLICY_SENTINEL" ] && [ ! -s "$TDIR/mock.log" ] && ! find "$TDIR" -maxdepth 1 -name 'policy-*.md*' | grep -q .; echo $?)" \
   "state/output/browser activity occurred"
 
-# Omitted input follows the engine policy, while explicit bundle remains valid under the safe default.
-# A preflight invocation proves the normalized mode reaches the real fresh-review path.
+# Omitting --input and passing `bundle` both attach the diff, and a setting left over from the removed
+# connector modes changes nothing. The preflight stand-in proves this on the real fresh-review path.
 PG_TEST_ORACLE_SENTINEL="$POLICY_SENTINEL"; PG_TEST_ORACLE_COMPLETE=1
 POLICY_PROMPT="$TDIR/policy.prompt"; PG_TEST_PROMPT_CAPTURE="$POLICY_PROMPT"
 export PG_TEST_ORACLE_SENTINEL PG_TEST_ORACLE_COMPLETE PG_TEST_PROMPT_CAPTURE
-: > "$POLICY_PROMPT"
-run_engine_policy __unset__ --pr 'https://github.com/acme/policy/pull/77' --diff "$TDIR/policy.diff" --repo "$TDIR" --out "$TDIR/policy-omitted.md" --timeout 5s
-check 'unset policy resolves omitted input to bundle with attachment and no connector directive' \
-  "$([ "$RC" -ne 2 ] && grep -Fq -- "--file $TDIR/policy.diff" "$POLICY_SENTINEL" && ! grep -Fq '@GitHub' "$POLICY_PROMPT"; echo $?)" \
-  "rc=$RC calls=$(cat "$POLICY_SENTINEL") prompt=$(cat "$POLICY_PROMPT")"
-: > "$POLICY_SENTINEL"; : > "$POLICY_PROMPT"
-run_engine_policy bundle-only --pr 'https://github.com/acme/policy/pull/77' --diff "$TDIR/policy.diff" --repo "$TDIR" --input bundle --out "$TDIR/policy-bundle.md" --timeout 5s
-check 'bundle-only explicit bundle uses attachment and no connector directive' \
-  "$([ "$RC" -ne 2 ] && grep -Fq -- "--file $TDIR/policy.diff" "$POLICY_SENTINEL" && ! grep -Fq '@GitHub' "$POLICY_PROMPT"; echo $?)" \
-  "rc=$RC calls=$(cat "$POLICY_SENTINEL") prompt=$(cat "$POLICY_PROMPT")"
-: > "$POLICY_SENTINEL"; : > "$POLICY_PROMPT"
-run_engine_policy connector-enabled --pr 'https://github.com/acme/policy/pull/77' --diff "$TDIR/policy.diff" --repo "$TDIR" --out "$TDIR/policy-connector-default.md" --timeout 5s
-check 'connector-enabled omitted input uses both connector directive and bundle attachment' \
-  "$([ "$RC" -ne 2 ] && grep -Fq -- "--file $TDIR/policy.diff" "$POLICY_SENTINEL" && grep -Fq '@GitHub' "$POLICY_PROMPT"; echo $?)" \
-  "rc=$RC calls=$(cat "$POLICY_SENTINEL") prompt=$(cat "$POLICY_PROMPT")"
-: > "$POLICY_SENTINEL"; : > "$POLICY_PROMPT"
-run_engine_policy connector-enabled --pr 'https://github.com/acme/policy/pull/77' --diff "$TDIR/policy.diff" --repo "$TDIR" --input connector --out "$TDIR/policy-connector.md" --timeout 5s
-check 'connector-enabled explicit connector uses connector directive without bundle attachment' \
-  "$([ "$RC" -ne 2 ] && ! grep -Fq -- "--file $TDIR/policy.diff" "$POLICY_SENTINEL" && grep -Fq '@GitHub' "$POLICY_PROMPT"; echo $?)" \
-  "rc=$RC calls=$(cat "$POLICY_SENTINEL") prompt=$(cat "$POLICY_PROMPT")"
+sends_the_diff() { # label [engine args...]
+  local label="$1"; shift
+  : > "$POLICY_SENTINEL"; : > "$POLICY_PROMPT"
+  run_policy_case --pr 'https://github.com/acme/policy/pull/77' --diff "$TDIR/policy.diff" --repo "$TDIR" --out "$TDIR/policy-sent.md" --timeout 5s "$@"
+  check "$label sends the diff as an attachment, with no connector directive" \
+    "$([ "$RC" -ne 2 ] && [ -s "$POLICY_PROMPT" ] && grep -Fq -- "--file $TDIR/policy.diff" "$POLICY_SENTINEL" && ! grep -Fq '@GitHub' "$POLICY_PROMPT"; echo $?)" \
+    "rc=$RC calls=$(cat "$POLICY_SENTINEL") prompt=$(cat "$POLICY_PROMPT")"
+}
+sends_the_diff 'an omitted --input'
+sends_the_diff 'an explicit --input bundle' --input bundle
+PRO_GATE_INPUT_POLICY=connector-enabled sends_the_diff 'a leftover PRO_GATE_INPUT_POLICY=connector-enabled'
+PRO_GATE_INPUT_POLICY=not-a-policy sends_the_diff 'a leftover invalid PRO_GATE_INPUT_POLICY'
 unset PG_TEST_ORACLE_SENTINEL PG_TEST_ORACLE_COMPLETE PG_TEST_PROMPT_CAPTURE
 
-# #150: the classic `--pr N` fetch path (no --diff) installs a charged input binding regardless
-# of INPUT. FILE_ARGS only attaches the fetched endpoint patch for INPUT=bundle|both, so an
-# INPUT=connector classic run must never earn a "full-pr" binding (that would claim the model
-# reviewed diff bytes it was never sent). It still needs a properly-labeled "connector" binding
-# installed: pg_reservation_superseded_proof()/pg_reservation_supersede require
+# #150: the classic `--pr N` fetch path (no --diff) installs a charged input binding with real
+# digests. pg_reservation_superseded_proof()/pg_reservation_supersede require
 # pg_review_input_binding_read to return a binding before a stuck reservation can be superseded.
 # pg_augment_path() (lib/pro-gate-lib.sh) rebuilds PATH with the real system dirs ahead of
 # whatever the caller prepended, so a `gh` shim must live under $HOME/.local/bin (the one
@@ -1607,29 +1585,21 @@ case "$1 $2" in
 esac
 CONN150_GH
 chmod +x "$TDIR/user/.local/bin/gh"
-conn150_run() { # home input pr out
-  env HOME="$TDIR/user" PRO_GATE_HOME="$1" PRO_GATE_INPUT_POLICY=connector-enabled \
+conn150_run() { # home pr out
+  env HOME="$TDIR/user" PRO_GATE_HOME="$1" \
     ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 \
     PRO_GATE_RECONCILE_INTERVAL=3600 PRO_GATE_MAX_RETRIES=0 PRO_GATE_MAX_ROUNDS_PER_PR=1 \
     PRO_GATE_LOCK_WAIT=2 PRO_GATE_TIMEOUT_GRACE=0 PRO_GATE_TEST_MODE=ci-fixture \
     PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-preflight" PG_TEST_ORACLE_COMPLETE=1 NODE_OPTIONS= \
     PG_TEST_CONN150_BASE="$CONN150_BASE" PG_TEST_CONN150_HEAD="$CONN150_HEAD" \
-    bash "$ENGINE" --pr "$3" --repo "$CONN150_REPO" --input "$2" --out "$4" --timeout 10s \
+    bash "$ENGINE" --pr "$2" --repo "$CONN150_REPO" --out "$3" --timeout 10s \
     >"$TDIR/stdout" 2>"$TDIR/stderr"
   RC=$?
 }
-conn150_run "$TDIR/home-conn150-connector" connector 91 "$TDIR/conn150-connector.md"
-CONN150_CONNECTOR_BINDING_FILE="$(find "$TDIR/home-conn150-connector/review-input-bindings" -mindepth 1 -maxdepth 1 -type f -name 'pg-run-*' -print -quit 2>/dev/null)"
-CONN150_CONNECTOR_BINDING="$([ -n "$CONN150_CONNECTOR_BINDING_FILE" ] && cat "$CONN150_CONNECTOR_BINDING_FILE" || true)"
-check '#150 classic --pr --input connector (no --diff) installs a connector-mode binding, not full-pr, for bytes the model never received' \
-  "$([ "$RC" -eq 0 ] && [ -n "$CONN150_CONNECTOR_BINDING" ] \
-     && jq -e '.evidence.mode=="connector" and .evidence.proof.commit_target==.target.head_oid and .evidence.proof.endpoint_digest==null and .evidence.proof.raw_diff_digest==null and .evidence.proof.repository_target=="github.com/acme/conn150"' \
-       <<<"$CONN150_CONNECTOR_BINDING" >/dev/null 2>&1; echo $?)" \
-  "rc=$RC binding_file=$CONN150_CONNECTOR_BINDING_FILE binding=$CONN150_CONNECTOR_BINDING stderr=$(cat "$TDIR/stderr")"
-conn150_run "$TDIR/home-conn150-bundle" bundle 92 "$TDIR/conn150-bundle.md"
+conn150_run "$TDIR/home-conn150-bundle" 92 "$TDIR/conn150-bundle.md"
 CONN150_BUNDLE_BINDING_FILE="$(find "$TDIR/home-conn150-bundle/review-input-bindings" -mindepth 1 -maxdepth 1 -type f -name 'pg-run-*' -print -quit 2>/dev/null)"
 CONN150_BUNDLE_BINDING="$([ -n "$CONN150_BUNDLE_BINDING_FILE" ] && cat "$CONN150_BUNDLE_BINDING_FILE" || true)"
-check '#150 planted negative: the neighbouring classic --input bundle run still installs full-pr proof with real digests' \
+check '#150 a classic --pr run (no --diff) installs full-pr proof with real digests' \
   "$([ "$RC" -eq 0 ] && [ -n "$CONN150_BUNDLE_BINDING" ] \
      && jq -e '.evidence.mode=="full-pr" and (.evidence.proof.endpoint_digest|test("^[0-9a-f]{64}$")) and (.evidence.proof.raw_patch_digest|test("^[0-9a-f]{64}$")) and (.evidence.proof.base_oid|test("^[0-9a-f]{40}$"))' \
        <<<"$CONN150_BUNDLE_BINDING" >/dev/null 2>&1; echo $?)" \
@@ -1637,13 +1607,13 @@ check '#150 planted negative: the neighbouring classic --input bundle run still 
 
 # #161: a caller-supplied --diff against the same classic `--pr N` run never earns full-pr proof
 # (the engine never independently fetched/hashed those bytes), but it still installs a
-# target-only "caller-patch" binding -- mirroring the connector shape above -- so a stuck
+# target-only "caller-patch" binding, so a stuck
 # reservation later has something for pg_reservation_superseded_proof()/pg_reservation_supersede to
 # read. Reuses CONN150_REPO's already-committed base/head commits and gh stub.
 git -C "$CONN150_REPO" diff HEAD~1 HEAD > "$TDIR/conn150-caller.diff"
 CONN150_HEAD="$(git -C "$CONN150_REPO" rev-parse HEAD)"
 conn150_caller_run() { # home pr out
-  env HOME="$TDIR/user" PRO_GATE_HOME="$1" PRO_GATE_INPUT_POLICY=connector-enabled \
+  env HOME="$TDIR/user" PRO_GATE_HOME="$1" \
     ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 \
     PRO_GATE_RECONCILE_INTERVAL=3600 PRO_GATE_MAX_RETRIES=0 PRO_GATE_MAX_ROUNDS_PER_PR=1 \
     PRO_GATE_LOCK_WAIT=2 PRO_GATE_TIMEOUT_GRACE=0 PRO_GATE_TEST_MODE=ci-fixture \
@@ -1704,7 +1674,7 @@ DIVERGE161_GH_STUB
 chmod +x "$DIVERGE161_GH"
 DIVERGE161_HOME="$TDIR/home-diverge161"
 : > "$DIVERGE161_GH_CALLS"
-env HOME="$TDIR/user" PRO_GATE_HOME="$DIVERGE161_HOME" PRO_GATE_INPUT_POLICY=connector-enabled \
+env HOME="$TDIR/user" PRO_GATE_HOME="$DIVERGE161_HOME" \
   ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 \
   PRO_GATE_RECONCILE_INTERVAL=3600 PRO_GATE_MAX_RETRIES=0 PRO_GATE_MAX_ROUNDS_PER_PR=1 \
   PRO_GATE_LOCK_WAIT=2 PRO_GATE_TIMEOUT_GRACE=0 PRO_GATE_TEST_MODE=ci-fixture \
@@ -1759,7 +1729,7 @@ check '#161 gate r1 P1: recover does not falsely supersede when only the local c
 # binding and let the run continue, never abort the engine after the charge. Before the fix,
 # `local cp_head` stayed unassigned on that path and the regex test tripped set -u.
 CPMISS_HOME="$TDIR/home-cpmiss"
-env HOME="$TDIR/user" PRO_GATE_HOME="$CPMISS_HOME" PRO_GATE_INPUT_POLICY=connector-enabled \
+env HOME="$TDIR/user" PRO_GATE_HOME="$CPMISS_HOME" \
   ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 \
   PRO_GATE_RECONCILE_INTERVAL=3600 PRO_GATE_MAX_RETRIES=0 PRO_GATE_MAX_ROUNDS_PER_PR=1 \
   PRO_GATE_LOCK_WAIT=2 PRO_GATE_TIMEOUT_GRACE=0 PRO_GATE_TEST_MODE=ci-fixture \
@@ -1800,7 +1770,7 @@ esac
 FORKPR_GH_STUB
 chmod +x "$FORKPR_GH"
 : > "$FORKPR_GH_CALLS"
-env HOME="$TDIR/user" PRO_GATE_HOME="$TDIR/home-forkpr" PRO_GATE_INPUT_POLICY=connector-enabled \
+env HOME="$TDIR/user" PRO_GATE_HOME="$TDIR/home-forkpr" \
   ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 \
   PRO_GATE_RECONCILE_INTERVAL=3600 PRO_GATE_MAX_RETRIES=0 PRO_GATE_MAX_ROUNDS_PER_PR=1 \
   PRO_GATE_LOCK_WAIT=2 PRO_GATE_TIMEOUT_GRACE=0 PRO_GATE_TEST_MODE=ci-fixture \
@@ -1816,31 +1786,31 @@ check 'a bare --pr N in a fork checkout resolves its URL in origin, not in gh'"'
      && ! grep -Fq 'upstream-owner' "$TDIR/stderr"; echo $?)" \
   "rc=$FORKPR_RC gh_calls=$(tr '\n' ';' < "$FORKPR_GH_CALLS" 2>/dev/null) stderr=$(grep -F '[oracle-review]' "$TDIR/stderr" | head -3)"
 
-# Lifecycle-only modes remain usable under an invalid policy: the engine reaches their normal
+# Lifecycle-only modes remain usable under an invalid attachment policy: the engine reaches their normal
 # handler instead of rejecting an unrelated historical inspection or recovery action.
-PRO_GATE_INPUT_POLICY=invalid-policy PRO_GATE_BROWSER_ATTACHMENTS=invalid-policy PRO_GATE_HOME="$TDIR/policy-lifecycle" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
+PRO_GATE_BROWSER_ATTACHMENTS=invalid-policy PRO_GATE_HOME="$TDIR/policy-lifecycle" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
   PRO_GATE_SELF_HEAL=0 PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-preflight" \
   bash "$ENGINE" --status --json >"$TDIR/stdout" 2>"$TDIR/stderr"
 RC=$?
-check 'status remains usable with invalid input and attachment policies' "$([ "$RC" -eq 0 ] && ! grep -Eq 'PRO_GATE_(INPUT_POLICY|BROWSER_ATTACHMENTS)' "$TDIR/stderr"; echo $?)" "rc=$RC $(cat "$TDIR/stderr")"
-PRO_GATE_INPUT_POLICY=invalid-policy PRO_GATE_BROWSER_ATTACHMENTS=invalid-policy PRO_GATE_HOME="$TDIR/policy-lifecycle" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
+check 'status remains usable with an invalid attachment policy' "$([ "$RC" -eq 0 ] && ! grep -Fq PRO_GATE_BROWSER_ATTACHMENTS "$TDIR/stderr"; echo $?)" "rc=$RC $(cat "$TDIR/stderr")"
+PRO_GATE_BROWSER_ATTACHMENTS=invalid-policy PRO_GATE_HOME="$TDIR/policy-lifecycle" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
   PRO_GATE_SELF_HEAL=0 PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-preflight" \
   bash "$ENGINE" --recover 'pg-run-policy-77-1700000000-1' --repo "$TDIR" --out "$TDIR/policy-recover.md" --timeout 5s >"$TDIR/stdout" 2>"$TDIR/stderr"
 RC=$?
-check 'exact recover remains usable with invalid input and attachment policies' "$([ "$RC" -ne 2 ] && ! grep -Eq 'PRO_GATE_(INPUT_POLICY|BROWSER_ATTACHMENTS)' "$TDIR/stderr"; echo $?)" "rc=$RC $(cat "$TDIR/stderr")"
+check 'exact recover remains usable with an invalid attachment policy' "$([ "$RC" -ne 2 ] && ! grep -Fq PRO_GATE_BROWSER_ATTACHMENTS "$TDIR/stderr"; echo $?)" "rc=$RC $(cat "$TDIR/stderr")"
 printf 'still thinking, run marker: pg-run-policy-77-1700000000-1\n' > "$TDIR/tab.txt"
-PRO_GATE_INPUT_POLICY=invalid-policy PRO_GATE_BROWSER_ATTACHMENTS=invalid-policy PRO_GATE_HOME="$TDIR/policy-lifecycle" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
+PRO_GATE_BROWSER_ATTACHMENTS=invalid-policy PRO_GATE_HOME="$TDIR/policy-lifecycle" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
   PRO_GATE_SELF_HEAL=0 PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-preflight" \
   bash "$ENGINE" --harvest 'pg-run-policy-77-1700000000-1' --out "$TDIR/policy-harvest.md" --timeout 5s >"$TDIR/stdout" 2>"$TDIR/stderr"
 RC=$?
-check 'harvest remains usable with invalid input and attachment policies' "$([ "$RC" -ne 2 ] && ! grep -Eq 'PRO_GATE_(INPUT_POLICY|BROWSER_ATTACHMENTS)' "$TDIR/stderr"; echo $?)" "rc=$RC $(cat "$TDIR/stderr")"
+check 'harvest remains usable with an invalid attachment policy' "$([ "$RC" -ne 2 ] && ! grep -Fq PRO_GATE_BROWSER_ATTACHMENTS "$TDIR/stderr"; echo $?)" "rc=$RC $(cat "$TDIR/stderr")"
 for lifecycle_mode in status recover harvest; do
   case "$lifecycle_mode" in
     status) lifecycle_args=(--status --json --input bundle) ;;
     recover) lifecycle_args=(--recover pg-run-policy-77-1700000000-1 --input bundle) ;;
     harvest) lifecycle_args=(--harvest pg-run-policy-77-1700000000-1 --input bundle) ;;
   esac
-  run_engine_policy invalid-policy "${lifecycle_args[@]}"
+  run_policy_case "${lifecycle_args[@]}"
   check "$lifecycle_mode rejects an explicit irrelevant input before lifecycle work" \
     "$([ "$RC" -eq 2 ] && grep -Fq -- '--input applies only to review queries and fresh reviews' "$TDIR/stderr"; echo $?)" \
     "rc=$RC stderr=$(cat "$TDIR/stderr")"
@@ -2543,7 +2513,7 @@ start_mock "$TDIR/tab.txt"
 PRIMARY_PATH="$TDIR/bin:$PATH"
 PRO_GATE_HOME="$TDIR/home" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
   PRO_GATE_SELF_HEAL=0 PRO_GATE_MAX_DIFF_LINES=6000 PRO_GATE_MAX_RETRIES=0 \
-  PRO_GATE_TIMEOUT_GRACE=0 PRO_GATE_STALL_SECS=5 PRO_GATE_NOTHINK_SECS=5 \
+  PRO_GATE_TIMEOUT_GRACE=0 PRO_GATE_STALL_SECS=5 \
   PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle" PG_TEST_TAB_FILE="$TDIR/tab.txt" PATH="$PRIMARY_PATH" NODE_OPTIONS= \
   bash "$ENGINE" --pr 88 --repo "$TDIR" --diff "$TDIR/small.diff" \
     --out "$TDIR/o-primary.md" --timeout 2s >"$TDIR/stdout" 2>"$TDIR/stderr"
@@ -2568,7 +2538,7 @@ rm -rf "$TDIR/home/in-progress"; : > "$TDIR/mock.log"
 start_mock "$TDIR/tab.txt"
 PRO_GATE_HOME="$TDIR/home" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
   PRO_GATE_SELF_HEAL=0 PRO_GATE_MAX_RETRIES=0 \
-  PRO_GATE_TIMEOUT_GRACE=0 PRO_GATE_STALL_SECS=5 PRO_GATE_NOTHINK_SECS=5 \
+  PRO_GATE_TIMEOUT_GRACE=0 PRO_GATE_STALL_SECS=5 \
   PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle" PG_TEST_TAB_FILE="$TDIR/tab.txt" PATH="$PRIMARY_PATH" NODE_OPTIONS= \
   bash "$ENGINE" --pr 91 --repo "$TDIR" --diff "$TDIR/cook.diff" \
     --out "$TDIR/o-cook.md" --timeout 2s >"$TDIR/stdout" 2>"$TDIR/stderr"
@@ -2809,7 +2779,7 @@ rm -rf "$TDIR/home-persist"; mkdir -p "$TDIR/home-persist/in-progress"; : > "$TD
 printf 'waiting for fake submission\n' > "$TDIR/tab.txt"
 PRO_GATE_HOME="$TDIR/home-persist" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
   PRO_GATE_SELF_HEAL=0 PRO_GATE_MAX_DIFF_LINES=6000 PRO_GATE_MAX_RETRIES=0 \
-  PRO_GATE_TIMEOUT_GRACE=0 PRO_GATE_STALL_SECS=5 PRO_GATE_NOTHINK_SECS=5 \
+  PRO_GATE_TIMEOUT_GRACE=0 PRO_GATE_STALL_SECS=5 \
   PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle" PG_TEST_TAB_FILE="$TDIR/tab.txt" \
   PG_TEST_EVIDENCE="$EV_PRO" PATH="$TDIR/bin:$PATH" NODE_OPTIONS= \
   bash "$ENGINE" --pr 91 --repo "$TDIR" --diff "$TDIR/small.diff" \
@@ -2854,7 +2824,7 @@ rm -rf "$TDIR/home-late"; mkdir -p "$TDIR/home-late/in-progress"; : > "$TDIR/moc
 printf 'waiting for fake submission\n' > "$TDIR/tab.txt"
 PRO_GATE_HOME="$TDIR/home-late" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
   PRO_GATE_SELF_HEAL=0 PRO_GATE_MAX_DIFF_LINES=6000 PRO_GATE_MAX_RETRIES=0 \
-  PRO_GATE_TIMEOUT_GRACE=0 PRO_GATE_STALL_SECS=5 PRO_GATE_NOTHINK_SECS=5 \
+  PRO_GATE_TIMEOUT_GRACE=0 PRO_GATE_STALL_SECS=5 \
   PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-lateev" PG_TEST_TAB_FILE="$TDIR/tab.txt" PATH="$TDIR/bin:$PATH" NODE_OPTIONS= \
   bash "$ENGINE" --pr 92 --repo "$TDIR" --diff "$TDIR/small.diff" \
     --out "$TDIR/o-late.md" --timeout 2s >"$TDIR/stdout" 2>"$TDIR/stderr"
@@ -3487,6 +3457,34 @@ check 'intact log capture leaves no in-window spend' \
   "$([ ! -s "$CTL_HOME/rounds/$RKEY_920" ]; echo $?)" "rounds=$(cat "$CTL_HOME/rounds/$RKEY_920" 2>/dev/null)"
 check 'intact log capture permits the guarded retry' \
   "$([ "$(cat "$CTL_ATTEMPTS")" = 2 ]; echo $?)" "attempts=$(cat "$CTL_ATTEMPTS")"
+# #1561: another run starts the account cooldown while this run's first attempt fails unsent. The
+# retry is refused, and the round still comes back: treating that cooldown as a throttle of this run
+# would sleep THROTTLE_PAUSE, scan for the full hard cap and keep the charge.
+cat > "$TDIR/bin/oracle-peer-cooldown" <<'FAKE_PEER_COOLDOWN'
+#!/usr/bin/env bash
+: > "${PRO_GATE_HOME:?}/throttle.cooldown"
+exec "${PG_TEST_QUIET_FAIL:?}" "$@"
+FAKE_PEER_COOLDOWN
+chmod +x "$TDIR/bin/oracle-peer-cooldown"
+COOL_HOME="$TDIR/home-peer-cooldown"; COOL_ATTEMPTS="$TDIR/peer-cooldown-attempts"
+mkdir -p "$COOL_HOME"; : > "$COOL_ATTEMPTS"
+RKEY_922="$(printf '%s-922' "$(basename "$TDIR")" | tr -c 'A-Za-z0-9.\n-' '-')"
+env PRO_GATE_HOME="$COOL_HOME" ORACLE_HOME_DIR="$COOL_HOME/oracle" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
+  PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 PRO_GATE_RECONCILE_INTERVAL=3600 \
+  PRO_GATE_MAX_RETRIES=1 PRO_GATE_RETRY_BACKOFF=0 PRO_GATE_REATTACH_TIMEOUT=1 PRO_GATE_THROTTLE_PAUSE=1 \
+  PRO_GATE_TEST_MODE=ci-fixture PRO_GATE_TEST_PRE_RETRY_PROBE_SECS=1 \
+  PRO_GATE_SALVAGE_SECS=2 PRO_GATE_RUN_LOGS=0 PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-peer-cooldown" \
+  PG_TEST_QUIET_FAIL="$TDIR/bin/oracle-quiet-fail" PG_TEST_ATTEMPTS_FILE="$COOL_ATTEMPTS" NODE_OPTIONS= \
+  bash "$ENGINE" --pr 922 --repo "$TDIR" --diff "$TDIR/small.diff" \
+  --out "$COOL_HOME/o-peer-cooldown.md" --timeout 5s >"$TDIR/stdout" 2>"$TDIR/stderr"
+RC=$?
+check '#1561: a cooldown started mid-run stops the retry of an unsent attempt' \
+  "$([ "$(cat "$COOL_ATTEMPTS")" = 1 ] && grep -q 'not retrying (.*cooldown active' "$TDIR/stderr"; echo $?)" \
+  "rc=$RC attempts=$(cat "$COOL_ATTEMPTS") $(tail -6 "$TDIR/stderr")"
+check '#1561: that unsent attempt is refunded after the normal final scan, with no throttle pause' \
+  "$(grep -q 'refunding this round' "$TDIR/stderr" && ! grep -q 'throttled — pausing' "$TDIR/stderr" \
+     && [ ! -s "$COOL_HOME/rounds/$RKEY_922" ]; echo $?)" \
+  "rc=$RC rounds=$(cat "$COOL_HOME/rounds/$RKEY_922" 2>/dev/null) $(tail -6 "$TDIR/stderr")"
 # TEST: same oracle, failing tee. The proof is never published, so the identical evidence must now
 # fail closed — one invocation, charged, no refund.
 LOSS_HOME="$TDIR/home-log-loss"; LOSS_ATTEMPTS="$TDIR/log-loss-attempts"
@@ -3591,7 +3589,7 @@ printf 'foreign idle tab\n' > "$TDIR/tab.txt"
 env PRO_GATE_HOME="$HARDCAP_HOME" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 \
   PRO_GATE_SELF_HEAL=0 PRO_GATE_RAMP=0 PRO_GATE_RECONCILE_INTERVAL=3600 \
   PRO_GATE_MAX_RETRIES=1 PRO_GATE_RETRY_BACKOFF=0 PRO_GATE_STALL_SECS=600 \
-  PRO_GATE_NOTHINK_SECS=600 PRO_GATE_TIMEOUT_GRACE=1 PRO_GATE_REATTACH_TIMEOUT=1 \
+  PRO_GATE_TIMEOUT_GRACE=1 PRO_GATE_REATTACH_TIMEOUT=1 \
   PRO_GATE_TEST_MODE=ci-fixture PRO_GATE_TEST_PRE_RETRY_PROBE_SECS=1 \
   PRO_GATE_SALVAGE_SECS=2 PRO_GATE_RUN_LOGS=0 PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-hardcap" \
   PG_TEST_ATTEMPTS_FILE="$HARDCAP_ATTEMPTS" NODE_OPTIONS= \
@@ -3727,7 +3725,7 @@ check 'force-killed attempt never announces a refund' \
   "$(! grep -q 'refunding this round' "$TDIR/stderr"; echo $?)" "$(tail -5 "$TDIR/stderr")"
 
 # v0.32: Oracle 0.17+ stores prompt-commit state only after dispatching Send/Enter. Even a complete
-# all-negative DOM probe cannot prove ChatGPT rejected that request, so browser-lifecycle evidence
+# all-negative DOM probe cannot prove the provider rejected that request, so browser-lifecycle evidence
 # must suppress retries and retain the round regardless of metadata completeness or landing URL.
 
 PROOF_HOME="$TDIR/home-prompt-proof"; PROOF_ORACLE="$TDIR/oracle-prompt-proof"
@@ -3752,7 +3750,7 @@ check 'post-click timeout fails without a duplicate retry' \
 # live-review budget. The in-conversation and conversation-id planted negatives below keep the
 # ambiguous/spent message.
 check 'complete post-click metadata with no conversation suppresses retry' \
-  "$(grep -q "could not prove the prompt stayed unsubmitted, but Oracle's send produced no ChatGPT conversation" "$TDIR/stderr"; echo $?)" \
+  "$(grep -q "could not prove the prompt stayed unsubmitted, but the send produced no Gemini conversation" "$TDIR/stderr"; echo $?)" \
   "$(tail -8 "$TDIR/stderr")"
 check 'post-click timeout invokes Oracle exactly once' \
   "$([ "$(cat "$PROOF_ATTEMPTS")" = 1 ]; echo $?)" "attempts=$(cat "$PROOF_ATTEMPTS")"
@@ -4064,7 +4062,7 @@ for variant in empty partial; do
 done
 start_mock "$TDIR/tab.txt"
 
-echo '# #230: a send that produced no ChatGPT conversation releases recovery, charge retained'
+echo '# #230: a send that produced no conversation releases recovery, charge retained'
 NOCONV_REPO="$TDIR/noconv-repo"; git init -q "$NOCONV_REPO"; git -C "$NOCONV_REPO" remote add origin https://github.com/acme/noconv.git
 run_noconv() { # pr commit-mode tab-url -> NC_HOME NC_RC NC_MARKER NC_RKEY NC_ATTEMPTS NC_SESSIONS; stderr in $TDIR/stderr
   NC_HOME="$TDIR/home-noconv-$1"; NC_ORACLE="$TDIR/oracle-noconv-$1"
@@ -4091,7 +4089,7 @@ check '#230 no-conversation send skips the futile reattach' \
   "$([ ! -s "$NC_SESSIONS" ] && grep -q 'skipping reattach: .*(no-conversation)' "$TDIR/stderr"; echo $?)" \
   "sessions=$(cat "$NC_SESSIONS") $(grep -F reattach "$TDIR/stderr")"
 check '#230 no-conversation send keeps the normal salvage window, not the live-review budget' \
-  "$(grep -q "Oracle's send produced no ChatGPT conversation" "$TDIR/stderr" \
+  "$(grep -q 'the send produced no Gemini conversation' "$TDIR/stderr" \
      && grep -q 'last-resort CDP tab salvage (marker .*, up to 2s)' "$TDIR/stderr"; echo $?)" \
   "$(grep -E 'pre-retry|last-resort' "$TDIR/stderr")"
 check '#230 no-conversation send writes a retained-charge terminal disposition' \
@@ -5675,7 +5673,7 @@ start_mock "$TDIR/tab.txt" "$EARLY_STATE"
 rm -rf "$TDIR/home/conversation-urls"; mkdir -p "$TDIR/home/in-progress"
 env PRO_GATE_HOME="$TDIR/home" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 \
   PRO_GATE_RAMP=0 PRO_GATE_MAX_RETRIES=0 \
-  PRO_GATE_STALL_SECS=5 PRO_GATE_NOTHINK_SECS=30 \
+  PRO_GATE_STALL_SECS=5 \
   PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-early" NODE_OPTIONS= \
   bash "$ENGINE" --pr 120 --repo "$TDIR" --diff "$TDIR/small.diff" --out "$TDIR/o-early.md" --timeout 5s \
   >"$TDIR/stdout" 2>"$TDIR/stderr"
@@ -7684,10 +7682,24 @@ check 'review-decision query creates no durable state, lock, sidecar, cache, or 
 
 # Git's working-tree proof must accept linked worktrees (.git is a file) while refusing a plain
 # directory and a bare repository. These are real CLI calls, not a metadata-shape unit stub.
+# A grant needs matching evidence, so the repository gets a second commit and a prepared patch.
+printf 'two\n' > "$DECISION_REPO/file.txt"
+git -C "$DECISION_REPO" add file.txt && git -C "$DECISION_REPO" commit -qm second
+decision_evidence() { # patch: prepared full-PR evidence for the repository's HEAD^..HEAD
+  git -C "$DECISION_REPO" diff HEAD^ HEAD > "$1"
+  fixture_pr_evidence "$1" widgets 1983 "$(git -C "$DECISION_REPO" rev-parse HEAD^)" "$(git -C "$DECISION_REPO" rev-parse HEAD)" >/dev/null
+}
+decision_engine() { # patch engine-args...: the read-only decision path over that evidence
+  local patch="$1"; shift
+  env PRO_GATE_HOME="$DECISION_HOME" PRO_GATE_RUN_LOGS=0 PRO_GATE_GH_BIN="$TDIR/evidence-gh" \
+    PRO_GATE_REVIEW_PR_EVIDENCE="$patch.pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$patch" \
+    bash "$ENGINE" --review-decision "$@" --pr 1983 --diff "$patch"
+}
+DECISION_PATCH="$TDIR/review-decision-current.patch"
+decision_evidence "$DECISION_PATCH"
 DECISION_LINKED="$TDIR/review-decision-linked"
 git -C "$DECISION_REPO" worktree add -q -b review-decision-linked "$DECISION_LINKED"
-env PRO_GATE_HOME="$DECISION_HOME" PRO_GATE_RUN_LOGS=0 \
-  bash "$ENGINE" --review-decision --json --repo "$DECISION_LINKED" --pr 1983 --input connector \
+decision_engine "$DECISION_PATCH" --json --repo "$DECISION_LINKED" \
   >"$TDIR/review-decision-linked.json" 2>"$TDIR/review-decision-linked.err"
 DECISION_LINKED_RC=$?
 check 'review-decision accepts a linked working tree with a .git file' \
@@ -7696,54 +7708,60 @@ check 'review-decision accepts a linked working tree with a .git file' \
 # #162: the same grant under an active account cooldown reduces to a closed stop that names the
 # seconds remaining, so a wrapper waits rather than retrying a query pg_health_gate would refuse.
 COOLDOWN_QUERY_FILE="$TDIR/review-decision-cooldown.stamp"; : > "$COOLDOWN_QUERY_FILE"
-env PRO_GATE_HOME="$DECISION_HOME" PRO_GATE_RUN_LOGS=0 PRO_GATE_COOLDOWN_FILE="$COOLDOWN_QUERY_FILE" \
-  bash "$ENGINE" --review-decision --json --repo "$DECISION_LINKED" --pr 1983 --input connector \
+PRO_GATE_COOLDOWN_FILE="$COOLDOWN_QUERY_FILE" decision_engine "$DECISION_PATCH" --json --repo "$DECISION_LINKED" \
   >"$TDIR/review-decision-cooldown.json" 2>"$TDIR/review-decision-cooldown.err"
 DECISION_COOLDOWN_RC=$?
 check 'active account cooldown reduces the granted query to a closed stop with seconds remaining' \
   "$([ "$DECISION_COOLDOWN_RC" -eq 0 ] && jq -e '.action == "stop-without-new-review" and .reason == "account-cooldown-active" and .effect_request.execution_class == "report-only" and .facts.cooldown.active == true and (.facts.cooldown.seconds_remaining | type == "number" and . > 0 and . <= 900)' "$TDIR/review-decision-cooldown.json" >/dev/null 2>&1; echo $?)" \
   "rc=$DECISION_COOLDOWN_RC output=$(cat "$TDIR/review-decision-cooldown.json") stderr=$(cat "$TDIR/review-decision-cooldown.err")"
 check 'cooldown query creates no durable state' "$([ ! -e "$DECISION_HOME" ]; echo $?)" "state=$(find "$DECISION_HOME" -mindepth 1 -maxdepth 2 -print 2>/dev/null | tr '\n' ' ')"
+# The driver writes why it stopped. Two of its reasons end only when a person acts, so the deferral
+# names them; everything else still reads as a throttle.
+for cooldown_case in 'gemini-unusual-traffic|Google wants a CAPTCHA solved' 'gemini-signed-out|signed out of Google' 'gemini-usage-exhausted|throttle'; do
+  printf '2026-12-21T00:00:00.000Z %s\n' "${cooldown_case%%|*}" > "$COOLDOWN_QUERY_FILE"
+  COOLDOWN_LINE="$(PRO_GATE_COOLDOWN_FILE="$COOLDOWN_QUERY_FILE" pg_cooldown_active)"
+  check "a ${cooldown_case%%|*} cooldown says \"${cooldown_case#*|}\"" \
+    "$(grep -Fq "${cooldown_case#*|}" <<<"$COOLDOWN_LINE"; echo $?)" "$COOLDOWN_LINE"
+done
 rm -f "$COOLDOWN_QUERY_FILE"
-env PRO_GATE_HOME="$DECISION_HOME" PRO_GATE_RUN_LOGS=0 PRO_GATE_COOLDOWN_FILE="$COOLDOWN_QUERY_FILE" \
-  bash "$ENGINE" --review-decision --json --repo "$DECISION_LINKED" --pr 1983 --input connector \
+PRO_GATE_COOLDOWN_FILE="$COOLDOWN_QUERY_FILE" decision_engine "$DECISION_PATCH" --json --repo "$DECISION_LINKED" \
   >"$TDIR/review-decision-cooldown-clear.json" 2>/dev/null
 check 'the grant returns once the cooldown clears, with inactive cooldown facts' \
   "$(jq -e '.action == "run-granted-review" and .facts.cooldown == {active:false,seconds_remaining:0}' "$TDIR/review-decision-cooldown-clear.json" >/dev/null 2>&1; echo $?)" "$(cat "$TDIR/review-decision-cooldown-clear.json")"
 mkdir -p "$TDIR/review-decision-nonrepo"
 env PRO_GATE_HOME="$DECISION_HOME" PRO_GATE_RUN_LOGS=0 \
-  bash "$ENGINE" --review-decision --repo "$TDIR/review-decision-nonrepo" --pr 1983 --input connector \
+  bash "$ENGINE" --review-decision --repo "$TDIR/review-decision-nonrepo" --pr 1983 \
   >"$TDIR/review-decision-nonrepo.out" 2>"$TDIR/review-decision-nonrepo.err"
 DECISION_NONREPO_RC=$?
 git clone -q --bare "$DECISION_REPO" "$TDIR/review-decision-bare.git"
 env PRO_GATE_HOME="$DECISION_HOME" PRO_GATE_RUN_LOGS=0 \
-  bash "$ENGINE" --review-decision --repo "$TDIR/review-decision-bare.git" --pr 1983 --input connector \
+  bash "$ENGINE" --review-decision --repo "$TDIR/review-decision-bare.git" --pr 1983 \
   >"$TDIR/review-decision-bare.out" 2>"$TDIR/review-decision-bare.err"
 DECISION_BARE_RC=$?
 check 'review-decision rejects non-working-tree and bare repository paths' \
   "$([ "$DECISION_NONREPO_RC" -eq 2 ] && [ "$DECISION_BARE_RC" -eq 2 ] && grep -qF 'local git working tree' "$TDIR/review-decision-nonrepo.err" && grep -qF 'local git working tree' "$TDIR/review-decision-bare.err"; echo $?)" \
   "nonrepo_rc=$DECISION_NONREPO_RC bare_rc=$DECISION_BARE_RC"
 
-# A canonical connector target plus the exact current head is sufficient cold-start proof. The
+# Matching evidence for the exact current head is sufficient cold-start proof. The
 # advisory template is in-memory only; moving HEAD must invalidate the saved effect request.
 DECISION_HEAD="$(git -C "$DECISION_REPO" rev-parse HEAD)"
 DECISION_MARKER='pg-run-prospective-acme-widgets-1983'
-env PRO_GATE_HOME="$DECISION_HOME" PRO_GATE_RUN_LOGS=0 \
-  bash "$ENGINE" --review-decision --repo "$DECISION_REPO" --pr 1983 --input connector \
+decision_engine "$DECISION_PATCH" --repo "$DECISION_REPO" \
   >"$TDIR/review-decision-run.json" 2>"$TDIR/review-decision-run.err"
 DECISION_RUN_RC=$?
-check 'cold-start connector proof grants review without a seeded binding' \
+check 'cold-start evidence grants review without a seeded binding' \
   "$([ "$DECISION_RUN_RC" -eq 0 ] && jq -e --arg head "$DECISION_HEAD" '.action == "run-granted-review" and .facts.input.proven and .facts.input.binding_valid and (.facts.evidence.identity | startswith("relation:"))' "$TDIR/review-decision-run.json" >/dev/null 2>&1; echo $?)" \
   "rc=$DECISION_RUN_RC output=$(cat "$TDIR/review-decision-run.json") stderr=$(cat "$TDIR/review-decision-run.err")"
-printf 'two\n' > "$DECISION_REPO/file.txt"
+printf 'three\n' > "$DECISION_REPO/file.txt"
 git -C "$DECISION_REPO" add file.txt && git -C "$DECISION_REPO" commit -qm moved-head
+DECISION_MOVED_PATCH="$TDIR/review-decision-moved.patch"
+decision_evidence "$DECISION_MOVED_PATCH"
 DECISION_STATE_BEFORE="$(find "$DECISION_HOME" -mindepth 1 -maxdepth 2 -printf '%P\n' | sort)"
-env PRO_GATE_HOME="$DECISION_HOME" PRO_GATE_RUN_LOGS=0 \
-  bash "$ENGINE" --review-decision --review-decision-effect "$TDIR/review-decision-run.json" --repo "$DECISION_REPO" --pr 1983 --input connector \
+decision_engine "$DECISION_MOVED_PATCH" --review-decision-effect "$TDIR/review-decision-run.json" --repo "$DECISION_REPO" \
   >"$TDIR/review-decision-replacement.json" 2>"$TDIR/review-decision-replacement.err"
 DECISION_REPLACEMENT_RC=$?
 DECISION_STATE_AFTER="$(find "$DECISION_HOME" -mindepth 1 -maxdepth 2 -printf '%P\n' | sort)"
-check 'stale connector head suppresses the saved effect and returns a new advisory only' \
+check 'a stale head suppresses the saved effect and returns a new advisory only' \
   "$([ "$DECISION_REPLACEMENT_RC" -eq 0 ] && jq -e --arg old_head "$DECISION_HEAD" '.action == "run-granted-review" and .effect_request.target.head_oid != $old_head' "$TDIR/review-decision-replacement.json" >/dev/null 2>&1 && ! cmp -s "$TDIR/review-decision-run.json" "$TDIR/review-decision-replacement.json"; echo $?)" \
   "rc=$DECISION_REPLACEMENT_RC output=$(cat "$TDIR/review-decision-replacement.json") stderr=$(cat "$TDIR/review-decision-replacement.err")"
 check 'effect re-resolution creates no lock, cache, sidecar, or binding mutation' \
@@ -8067,21 +8085,21 @@ PRO_GATE_HOME="$PRECEDENCE_HOME" pg_review_input_binding_write "$PC_CONNECTOR_MA
 PC_CONNECTOR_RESULT="$(precedence_result "$PC_CONNECTOR_MARKER" "$PC_CONNECTOR" NEEDS-DISCUSSION 1700015999 "$PRECEDENCE_HOME/completed/$PC_CONNECTOR_MARKER")"
 PRO_GATE_HOME="$PRECEDENCE_HOME" pg_review_result_binding_write "$PC_CONNECTOR_MARKER" "$PC_CONNECTOR_RESULT"
 
-# Default INPUT=both must not downgrade from the absent bundle relation to this valid connector.
+# A connector record from an older version, though valid, never stands in for the missing evidence.
 env PRO_GATE_HOME="$PRECEDENCE_HOME" PRO_GATE_RUN_LOGS=0 \
   bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --diff "$TDIR/proof-raw.patch" \
   >"$TDIR/precedence-no-bundle.json" 2>"$TDIR/precedence-no-bundle.err"
 PC_NO_BUNDLE_RC=$?
-check 'default both prepares bundle evidence instead of selecting a current connector result' \
+check 'a query without evidence prepares it instead of selecting an old connector result' \
   "$([ "$PC_NO_BUNDLE_RC" -eq 0 ] && jq -e '.action == "prepare-matching-review-evidence" and .facts.completed_results == []' "$TDIR/precedence-no-bundle.json" >/dev/null 2>&1; echo $?)" \
   "rc=$PC_NO_BUNDLE_RC output=$(cat "$TDIR/precedence-no-bundle.json") stderr=$(cat "$TDIR/precedence-no-bundle.err")"
 
 env PRO_GATE_HOME="$PRECEDENCE_HOME" PRO_GATE_RUN_LOGS=0 PRO_GATE_GH_BIN="$TDIR/evidence-gh" PRO_GATE_REVIEW_PR_EVIDENCE="$TDIR/scoped-raw-endpoint.patch.pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$TDIR/scoped-raw-endpoint.patch" PRO_GATE_REVIEW_FILTER_MANIFEST="$TDIR/scoped-manifest" \
-  bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --diff "$TDIR/proof-raw.patch" --confirm "$TDIR/scoped-confirmation.md" --input both \
+  bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --diff "$TDIR/proof-raw.patch" --confirm "$TDIR/scoped-confirmation.md" --input bundle \
   >"$TDIR/precedence-scoped-grant.json" 2>"$TDIR/precedence-scoped-grant.err"
 PC_SCOPED_GRANT_RC=$?
 PC_CODE_ID="github.com:acme/widgets:1983:$PROOF_HEAD"
-check 'connector NEEDS-DISCUSSION plus same-head scoped proof grants review without a prompt' \
+check 'an old connector NEEDS-DISCUSSION plus same-head scoped proof grants review without a prompt' \
   "$([ "$PC_SCOPED_GRANT_RC" -eq 0 ] && jq -e --arg code "$PC_CODE_ID" '.action == "run-granted-review" and .facts.input.identity == $code and .facts.prior_review.applicable == false and .facts.prior_review.verdict == "NEEDS-DISCUSSION"' "$TDIR/precedence-scoped-grant.json" >/dev/null 2>&1; echo $?)" \
   "rc=$PC_SCOPED_GRANT_RC output=$(cat "$TDIR/precedence-scoped-grant.json") stderr=$(cat "$TDIR/precedence-scoped-grant.err")"
 
@@ -8094,7 +8112,7 @@ PC_SCOPED_REPLAY_MARKER='pg-run-acme-widgets-1983-1700015002-3'
 PC_SCOPED_REPLAY="$(jq -cS --arg marker "$PC_SCOPED_REPLAY_MARKER" '.marker=$marker | .charged_spend_epoch=1700015002' <<<"$PC_SCOPED")"
 PRO_GATE_HOME="$PRECEDENCE_HOME" pg_review_input_binding_write "$PC_SCOPED_REPLAY_MARKER" "$PC_SCOPED_REPLAY"
 env PRO_GATE_HOME="$PRECEDENCE_HOME" PRO_GATE_RUN_LOGS=0 PRO_GATE_GH_BIN="$TDIR/evidence-gh" PRO_GATE_REVIEW_PR_EVIDENCE="$TDIR/scoped-raw-endpoint.patch.pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$TDIR/scoped-raw-endpoint.patch" PRO_GATE_REVIEW_FILTER_MANIFEST="$TDIR/scoped-manifest" \
-  bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --diff "$TDIR/proof-raw.patch" --confirm "$TDIR/scoped-confirmation.md" --input both \
+  bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --diff "$TDIR/proof-raw.patch" --confirm "$TDIR/scoped-confirmation.md" --input bundle \
   >"$TDIR/precedence-identity.json" 2>"$TDIR/precedence-identity.err"
 PC_IDENTITY_RC=$?
 check 'current code identity is stable across equivalent marker and charged-epoch changes' \
@@ -8103,7 +8121,7 @@ check 'current code identity is stable across equivalent marker and charged-epoc
 PC_SCOPED_RESULT="$(precedence_result "$PC_SCOPED_MARKER" "$PC_SCOPED" FIX-FIRST 1700015998 "$PRECEDENCE_HOME/completed/$PC_SCOPED_MARKER")"
 PRO_GATE_HOME="$PRECEDENCE_HOME" pg_review_result_binding_write "$PC_SCOPED_MARKER" "$PC_SCOPED_RESULT"
 env PRO_GATE_HOME="$PRECEDENCE_HOME" PRO_GATE_RUN_LOGS=0 PRO_GATE_GH_BIN="$TDIR/evidence-gh" PRO_GATE_REVIEW_PR_EVIDENCE="$TDIR/scoped-raw-endpoint.patch.pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$TDIR/scoped-raw-endpoint.patch" PRO_GATE_REVIEW_FILTER_MANIFEST="$TDIR/scoped-manifest" \
-  bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --diff "$TDIR/proof-raw.patch" --confirm "$TDIR/scoped-confirmation.md" --input both \
+  bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --diff "$TDIR/proof-raw.patch" --confirm "$TDIR/scoped-confirmation.md" --input bundle \
   >"$TDIR/precedence-repeat.json" 2>"$TDIR/precedence-repeat.err"
 PC_REPEAT_RC=$?
 check 'repeated scoped evidence with its completed result cannot grant another review' \
@@ -8114,7 +8132,7 @@ check 'repeated scoped evidence with its completed result cannot grant another r
 # terminal FIX-FIRST route.
 printf 'changed scope\n' > "$TDIR/precedence-manifest"
 env PRO_GATE_HOME="$PRECEDENCE_HOME" PRO_GATE_RUN_LOGS=0 PRO_GATE_GH_BIN="$TDIR/evidence-gh" PRO_GATE_REVIEW_PR_EVIDENCE="$TDIR/scoped-raw-endpoint.patch.pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$TDIR/scoped-raw-endpoint.patch" PRO_GATE_REVIEW_FILTER_MANIFEST="$TDIR/precedence-manifest" \
-  bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --diff "$TDIR/proof-raw.patch" --confirm "$TDIR/scoped-confirmation.md" --input both \
+  bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --diff "$TDIR/proof-raw.patch" --confirm "$TDIR/scoped-confirmation.md" --input bundle \
   >"$TDIR/precedence-changed.json" 2>"$TDIR/precedence-changed.err"
 PC_CHANGED_RC=$?
 check 'changed evidence is non-applicable prior progress and does not terminal-block continuation' \
@@ -8137,7 +8155,7 @@ PRO_GATE_HOME="$PC_ORDER_HOME" pg_review_result_binding_write "$PC_ORDER_A_MARKE
 PRO_GATE_HOME="$PC_ORDER_HOME" pg_review_result_binding_write "$PC_ORDER_Z_MARKER" "$PC_ORDER_Z_RESULT"
 PC_ORDER_Z_DIGEST="$(PRO_GATE_HOME="$PC_ORDER_HOME" pg_review_result_binding_digest "$PC_ORDER_Z_MARKER")"
 env PRO_GATE_HOME="$PC_ORDER_HOME" PRO_GATE_RUN_LOGS=0 PRO_GATE_GH_BIN="$TDIR/evidence-gh" PRO_GATE_REVIEW_PR_EVIDENCE="$TDIR/scoped-raw-endpoint.patch.pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$TDIR/scoped-raw-endpoint.patch" PRO_GATE_REVIEW_FILTER_MANIFEST="$TDIR/scoped-manifest" \
-  bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --diff "$TDIR/proof-raw.patch" --confirm "$TDIR/scoped-confirmation.md" --input both \
+  bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --diff "$TDIR/proof-raw.patch" --confirm "$TDIR/scoped-confirmation.md" --input bundle \
   >"$TDIR/precedence-order.json" 2>"$TDIR/precedence-order.err"
 PC_ORDER_RC=$?
 check 'exact completed results select newest input charged epoch despite older result acceptance' \
@@ -8415,7 +8433,7 @@ preflight_defer_case() { # driver-rc label stderr-anchor
     "$(jq -e '.reason=="account-cooldown-active" and .facts.delivery.failed_unchanged==0' <<<"$after" >/dev/null 2>&1; echo $?)" "$after"
   rm -f "$FRESH_HOME/throttle.cooldown"
   # Nothing was sent, so once the cooldown clears the unchanged PR is granted a review again
-  # (pro-gate-loop sleeps out the typed cooldown, then dispatches this), never a merge handoff.
+  # (a caller waits out the typed cooldown, then dispatches this), never a merge handoff.
   after="$(undelivered_query)"
   check "#1489: once the exit-$1 cooldown clears, the unchanged PR is granted a review again" \
     "$(jq -e '.action=="run-granted-review" and .facts.delivery.failed_unchanged==0' <<<"$after" >/dev/null 2>&1; echo $?)" "$after"
@@ -9793,23 +9811,8 @@ SCOPED_HEAD_RC=$?
 check 'scoped SHIP with moved head cannot reach merge handoff' \
   "$([ "$SCOPED_HEAD_RC" -eq 0 ] && jq -e '.action!="allow-existing-merge-workflow"' "$TDIR/scoped-ship-head.json" >/dev/null 2>&1; echo $?)" \
   "rc=$SCOPED_HEAD_RC output=$(cat "$TDIR/scoped-ship-head.json")"
-CONNECTOR_SHIP_HOME="$TDIR/home-connector-ship"; CONNECTOR_SHIP_MARKER='pg-run-acme-widgets-1983-1700018001-2'
-CONNECTOR_SHIP_INPUT="$(jq -cS --arg marker "$CONNECTOR_SHIP_MARKER" '.marker=$marker | .charged_spend_epoch=1700018001' <<<"$PC_CONNECTOR")"
-seed_review_tokens "$CONNECTOR_SHIP_HOME" "$CONNECTOR_SHIP_MARKER" "$TDIR/proof-raw.patch"
-mkdir -p "$CONNECTOR_SHIP_HOME/completed"; printf '%s\n' 'P0: none' 'P1: none' 'Checked proof.txt for regressions.' 'VERDICT: SHIP — connector observation.' > "$CONNECTOR_SHIP_HOME/completed/$CONNECTOR_SHIP_MARKER"
-CONNECTOR_INPUT_DIGEST="$(printf '%s' "$CONNECTOR_SHIP_INPUT" | sha256sum | awk '{print $1}')"; CONNECTOR_ART_DIGEST="$(sha256sum "$CONNECTOR_SHIP_HOME/completed/$CONNECTOR_SHIP_MARKER" | awk '{print $1}')"
-CONNECTOR_SHIP_RESULT="$(jq -cnS --arg cd "$RD_CONTRACT_DIGEST" --arg marker "$CONNECTOR_SHIP_MARKER" --arg ib "$CONNECTOR_INPUT_DIGEST" --arg digest "$CONNECTOR_ART_DIGEST" --arg base "$PROOF_BASE" --arg head "$PROOF_HEAD" --arg raw "$SCOPED_RAW_DIGEST" '{accepted_epoch:1700018002,artifact:{digest:$digest,path:("completed/"+$marker)},contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,input_binding_digest:$ib,input_binding_identity:$marker,marker:$marker,named_choice:null,provenance:{outcome:"accepted",validated_epoch:1700018002},record_type:"review-result-binding/v1",record_version:1,ship_proof:{base_oid:$base,diff_digest:$raw,head_oid:$head},verdict:"SHIP"}')"
-PRO_GATE_HOME="$CONNECTOR_SHIP_HOME" pg_review_input_binding_write "$CONNECTOR_SHIP_MARKER" "$CONNECTOR_SHIP_INPUT"; PRO_GATE_HOME="$CONNECTOR_SHIP_HOME" pg_review_result_binding_write "$CONNECTOR_SHIP_MARKER" "$CONNECTOR_SHIP_RESULT"
-env PRO_GATE_HOME="$CONNECTOR_SHIP_HOME" PRO_GATE_RUN_LOGS=0 bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --input connector >"$TDIR/connector-ship.json" 2>"$TDIR/connector-ship.err"
-CONNECTOR_SHIP_RC=$?
-check 'connector SHIP never becomes merge eligibility' \
-  "$([ "$CONNECTOR_SHIP_RC" -eq 0 ] && jq -e '.action!="allow-existing-merge-workflow"' "$TDIR/connector-ship.json" >/dev/null 2>&1; echo $?)" \
-  "rc=$CONNECTOR_SHIP_RC output=$(cat "$TDIR/connector-ship.json")"
-
-# #161: the same fail-closed pin, for the new caller-patch evidence.mode -- pg_extract merge
-# handoff (bin/oracle-review.sh mode case) only earns a ship_digest for full-pr/scoped-delta;
-# caller-patch falls into its `*) continue` default exactly like connector, never reaching
-# allow-existing-merge-workflow, without any code change needed for this item.
+# #161: the same fail-closed pin for the caller-patch evidence.mode. The merge handoff
+# (bin/oracle-review.sh mode case) only earns a ship_digest for full-pr/scoped-delta.
 CALLERPATCH_SHIP_HOME="$TDIR/home-callerpatch-ship"; CALLERPATCH_SHIP_MARKER='pg-run-acme-widgets-1983-1700018003-4'
 CALLERPATCH_SHIP_INPUT="$(jq -cnS --arg cd "$RD_CONTRACT_DIGEST" --arg marker "$CALLERPATCH_SHIP_MARKER" --arg head "$PROOF_HEAD" \
   '{charged_spend_epoch:1700018003,contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,evidence:{identity:("caller-patch:github.com/acme/widgets:"+$head),mode:"caller-patch",proof:{commit_target:$head,endpoint_digest:null,raw_diff_digest:null,repository_target:"github.com/acme/widgets"}},marker:$marker,record_type:"review-input-binding/v1",record_version:1,repository:{host:"github.com",owner:"acme",repo:"widgets"},target:{head_oid:$head,kind:"pull-request",pr:1983}}')"
@@ -9824,74 +9827,12 @@ check '#161 caller-patch SHIP never becomes merge eligibility' \
   "$([ "$CALLERPATCH_SHIP_RC" -eq 0 ] && jq -e '.action!="allow-existing-merge-workflow"' "$TDIR/callerpatch-ship.json" >/dev/null 2>&1; echo $?)" \
   "rc=$CALLERPATCH_SHIP_RC output=$(cat "$TDIR/callerpatch-ship.json")"
 
-# pending/ deliberately has no result-binding store. Even exact-current connector bytes therefore
-# remain uncollected recovery data and cannot inherit the completed SHIP handoff route.
-CONNECTOR_PENDING_HOME="$TDIR/home-connector-pending"; CONNECTOR_PENDING_MARKER='pg-run-acme-widgets-1983-1700018002-3'
-CONNECTOR_PENDING_HEAD="$(git -C "$DECISION_REPO" rev-parse HEAD)"
-CONNECTOR_PENDING_INPUT="$(jq -cS --arg marker "$CONNECTOR_PENDING_MARKER" --arg head "$CONNECTOR_PENDING_HEAD" '.marker=$marker | .charged_spend_epoch=1700018002 | .target.head_oid=$head | .evidence.identity=("connector:github.com/acme/widgets:" + $head) | .evidence.proof.commit_target=$head' <<<"$PC_CONNECTOR")"
-seed_review_tokens "$CONNECTOR_PENDING_HOME" "$CONNECTOR_PENDING_MARKER" "$TDIR/proof-raw.patch"
-mkdir -p "$CONNECTOR_PENDING_HOME/pending"
-PRO_GATE_HOME="$CONNECTOR_PENDING_HOME" pg_review_input_binding_write "$CONNECTOR_PENDING_MARKER" "$CONNECTOR_PENDING_INPUT"
-printf '%s\n' 'P0: none' 'P1: none' 'Checked proof.txt for regressions.' 'VERDICT: SHIP — pending connector observation.' > "$CONNECTOR_PENDING_HOME/pending/$CONNECTOR_PENDING_MARKER"
-env PRO_GATE_HOME="$CONNECTOR_PENDING_HOME" PRO_GATE_RUN_LOGS=0 bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --input connector >"$TDIR/connector-pending.json" 2>"$TDIR/connector-pending.err"
-CONNECTOR_PENDING_RC=$?
-check 'exact pending connector SHIP is collect-only and never merge eligible' \
-  "$([ "$CONNECTOR_PENDING_RC" -eq 0 ] && jq -e '.action=="collect-existing-result" and .action!="allow-existing-merge-workflow"' "$TDIR/connector-pending.json" >/dev/null 2>&1; echo $?)" \
-  "rc=$CONNECTOR_PENDING_RC output=$(cat "$TDIR/connector-pending.json") stderr=$(cat "$TDIR/connector-pending.err")"
-
-# #147: a connector-delivered SHIP that reached completed/ can never be bound (no merge proof exists
-# for that mode), so the typed answer is a closed stop naming the mode and marker, not an endless
-# collect-existing-result. A FIX-FIRST connector result still binds (null proof) and routes to the
-# fixer, and a full-pr SHIP still repairs to the merge handoff. Every row below is built at the
-# repository's current head so each case is exact rather than a vacuous non-match.
-echo '# #147: unrepairable completed results stop typed instead of collecting forever'
+# A full-pr SHIP repairs to the merge handoff. A result the removed connector delivery left behind at
+# the same head does not: it is readable history, and the next review of that head sends the diff.
+echo '# #147: which completed results at the current head can be collected'
 NB_HEAD="$(git -C "$DECISION_REPO" rev-parse HEAD)"
 NB_BASE="$(git -C "$DECISION_REPO" rev-parse HEAD^)"
-nb_connector_binding() { # marker epoch
-  jq -cS --arg marker "$1" --argjson epoch "$2" --arg head "$NB_HEAD" '.marker=$marker | .charged_spend_epoch=$epoch | .target.head_oid=$head | .evidence.identity=("connector:github.com/acme/widgets:" + $head) | .evidence.proof.commit_target=$head' <<<"$PC_CONNECTOR"
-}
-# (a) connector SHIP in completed/ with no result binding: typed stop, never collect, never merge.
-NB_SHIP_HOME="$TDIR/home-not-bindable-ship"; NB_SHIP_MARKER='pg-run-acme-widgets-1983-1700019000-1'
-seed_review_tokens "$NB_SHIP_HOME" "$NB_SHIP_MARKER" "$TDIR/proof-raw.patch"
-mkdir -p "$NB_SHIP_HOME/completed"
-printf '%s\n' 'P0: none' 'P1: none' 'Checked proof.txt for regressions.' 'VERDICT: SHIP — connector observation.' > "$NB_SHIP_HOME/completed/$NB_SHIP_MARKER"
-NB_SHIP_BINDING="$(nb_connector_binding "$NB_SHIP_MARKER" 1700019000)"
-PRO_GATE_HOME="$NB_SHIP_HOME" pg_review_input_binding_write "$NB_SHIP_MARKER" "$NB_SHIP_BINDING"
-env PRO_GATE_HOME="$NB_SHIP_HOME" PRO_GATE_RUN_LOGS=0 bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --input connector >"$TDIR/nb-ship.json" 2>"$TDIR/nb-ship.err"
-NB_SHIP_RC=$?
-check 'connector SHIP in completed/ reduces to a typed stop with reason result-not-bindable-for-mode' \
-  "$([ "$NB_SHIP_RC" -eq 0 ] && jq -e '.action=="stop-without-new-review" and .reason=="result-not-bindable-for-mode" and .effect_request.execution_class=="report-only"' "$TDIR/nb-ship.json" >/dev/null 2>&1; echo $?)" \
-  "rc=$NB_SHIP_RC output=$(cat "$TDIR/nb-ship.json") stderr=$(cat "$TDIR/nb-ship.err")"
-check 'typed stop carries the connector mode and the exact marker in its facts' \
-  "$(jq -e --arg marker "$NB_SHIP_MARKER" '.effect_request.applicable_ref==$marker and (.facts.completed_results|length==1) and .facts.completed_results[0].marker==$marker and .facts.completed_results[0].evidence_mode=="connector" and .facts.completed_results[0].bindable==false and .facts.completed_results[0].collected==false' "$TDIR/nb-ship.json" >/dev/null 2>&1; echo $?)" \
-  "output=$(cat "$TDIR/nb-ship.json")"
-# Replaying the stop as an effect is inert: no binding is repaired, nothing is written, no drift.
-NB_SHIP_STATE_BEFORE="$(find "$NB_SHIP_HOME" -mindepth 1 -printf '%P\n' | sort)"
-env PRO_GATE_HOME="$NB_SHIP_HOME" PRO_GATE_RUN_LOGS=0 bash "$ENGINE" --review-decision --review-decision-effect "$TDIR/nb-ship.json" --repo "$DECISION_REPO" --pr 1983 --input connector >"$TDIR/nb-ship-effect.json" 2>"$TDIR/nb-ship-effect.err"
-NB_SHIP_EFFECT_RC=$?
-NB_SHIP_STATE_AFTER="$(find "$NB_SHIP_HOME" -mindepth 1 -printf '%P\n' | sort)"
-check 'connector SHIP stop never repairs a result binding or becomes merge eligibility' \
-  "$([ "$NB_SHIP_EFFECT_RC" -eq 0 ] && [ "$NB_SHIP_STATE_AFTER" = "$NB_SHIP_STATE_BEFORE" ] && [ ! -e "$NB_SHIP_HOME/review-result-bindings/$NB_SHIP_MARKER" ] && jq -e '.action=="stop-without-new-review" and .reason=="result-not-bindable-for-mode"' "$TDIR/nb-ship-effect.json" >/dev/null 2>&1; echo $?)" \
-  "rc=$NB_SHIP_EFFECT_RC output=$(cat "$TDIR/nb-ship-effect.json") stderr=$(cat "$TDIR/nb-ship-effect.err")"
-# (b) connector FIX-FIRST in completed/ is bindable: collect, repair with a null proof, then fix.
-NB_FIX_HOME="$TDIR/home-not-bindable-fix"; NB_FIX_MARKER='pg-run-acme-widgets-1983-1700019001-2'
-seed_review_tokens "$NB_FIX_HOME" "$NB_FIX_MARKER" "$TDIR/small.diff"
-mkdir -p "$NB_FIX_HOME/completed"
-printf '%s\n' '[P1] a.sh:1 — fixture finding' 'P2: none' 'VERDICT: FIX-FIRST — connector observation.' > "$NB_FIX_HOME/completed/$NB_FIX_MARKER"
-NB_FIX_BINDING="$(nb_connector_binding "$NB_FIX_MARKER" 1700019001)"
-PRO_GATE_HOME="$NB_FIX_HOME" pg_review_input_binding_write "$NB_FIX_MARKER" "$NB_FIX_BINDING"
-env PRO_GATE_HOME="$NB_FIX_HOME" PRO_GATE_RUN_LOGS=0 bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --input connector >"$TDIR/nb-fix-collect.json" 2>"$TDIR/nb-fix-collect.err"
-NB_FIX_COLLECT_RC=$?
-check 'connector FIX-FIRST in completed/ is still collectable and marked bindable' \
-  "$([ "$NB_FIX_COLLECT_RC" -eq 0 ] && jq -e '.action=="collect-existing-result" and .reason=="completed-result-awaits-collection" and .facts.completed_results[0].bindable==true and .facts.completed_results[0].evidence_mode=="connector"' "$TDIR/nb-fix-collect.json" >/dev/null 2>&1; echo $?)" \
-  "rc=$NB_FIX_COLLECT_RC output=$(cat "$TDIR/nb-fix-collect.json") stderr=$(cat "$TDIR/nb-fix-collect.err")"
-env PRO_GATE_HOME="$NB_FIX_HOME" PRO_GATE_RUN_LOGS=0 bash "$ENGINE" --review-decision --review-decision-effect "$TDIR/nb-fix-collect.json" --repo "$DECISION_REPO" --pr 1983 --input connector >"$TDIR/nb-fix-repair.json" 2>"$TDIR/nb-fix-repair.err"
-env PRO_GATE_HOME="$NB_FIX_HOME" PRO_GATE_RUN_LOGS=0 bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --input connector >"$TDIR/nb-fix-current.json" 2>"$TDIR/nb-fix-current.err"
-NB_FIX_CURRENT_RC=$?
-check 'repaired connector FIX-FIRST reduces to fix-review-findings' \
-  "$([ "$NB_FIX_CURRENT_RC" -eq 0 ] && [ -f "$NB_FIX_HOME/review-result-bindings/$NB_FIX_MARKER" ] && jq -e '.action=="fix-review-findings" and .reason=="review-findings-require-fix" and .facts.completed_results[0].collected==true and .facts.completed_results[0].evidence_mode=="connector"' "$TDIR/nb-fix-current.json" >/dev/null 2>&1; echo $?)" \
-  "rc=$NB_FIX_CURRENT_RC repair=$(cat "$TDIR/nb-fix-repair.json") current=$(cat "$TDIR/nb-fix-current.json") stderr=$(cat "$TDIR/nb-fix-current.err")"
-# (c) full-pr SHIP in completed/ keeps its collect -> repair -> merge-handoff path unchanged.
+# full-pr SHIP in completed/: collect -> repair -> merge handoff.
 NB_FULL_HOME="$TDIR/home-not-bindable-full"; NB_FULL_MARKER='pg-run-acme-widgets-1983-1700019002-3'
 git -C "$DECISION_REPO" diff "$NB_BASE" "$NB_HEAD" > "$TDIR/nb-full.patch"
 NB_FULL_DIGEST="$(sha256sum "$TDIR/nb-full.patch" | awk '{print $1}')"
@@ -9913,6 +9854,35 @@ NB_FULL_CURRENT_RC=$?
 check 'repaired full-pr SHIP still reduces to allow-existing-merge-workflow' \
   "$([ "$NB_FULL_CURRENT_RC" -eq 0 ] && jq -e '.action=="allow-existing-merge-workflow" and .reason=="current-ship-is-merge-eligible"' "$TDIR/nb-full-current.json" >/dev/null 2>&1; echo $?)" \
   "rc=$NB_FULL_CURRENT_RC repair=$(cat "$TDIR/nb-full-repair.json") current=$(cat "$TDIR/nb-full-current.json") stderr=$(cat "$TDIR/nb-full-current.err")"
+# The same head and the same evidence, but the bytes on disk came from a connector review.
+# "accepted" is one its own version had already collected, so it has a result record as well.
+for NB_OLD_CASE in 'completed SHIP' 'pending SHIP' 'completed FIX-FIRST' 'completed FIX-FIRST accepted'; do
+  read -r NB_OLD_DIR NB_OLD_VERDICT NB_OLD_ACCEPTED <<<"$NB_OLD_CASE"
+  NB_OLD_HOME="$TDIR/home-old-connector-$NB_OLD_DIR-$NB_OLD_VERDICT-$NB_OLD_ACCEPTED"; NB_OLD_MARKER='pg-run-acme-widgets-1983-1700019000-1'
+  seed_review_tokens "$NB_OLD_HOME" "$NB_OLD_MARKER" "$TDIR/nb-full.patch"
+  mkdir -p "$NB_OLD_HOME/$NB_OLD_DIR"
+  {
+    printf '%s\n' 'P0: none' 'Checked proof.txt for regressions.'
+    [ "$NB_OLD_VERDICT" != FIX-FIRST ] || printf '[P1] a.sh:1 — fixture finding\n'
+    printf 'VERDICT: %s — connector observation.\n' "$NB_OLD_VERDICT"
+  } > "$NB_OLD_HOME/$NB_OLD_DIR/$NB_OLD_MARKER"
+  NB_OLD_BINDING="$(jq -cS --arg marker "$NB_OLD_MARKER" --arg head "$NB_HEAD" '.marker=$marker | .charged_spend_epoch=1700019000 | .target.head_oid=$head | .evidence.identity=("connector:github.com/acme/widgets:" + $head) | .evidence.proof.commit_target=$head' <<<"$PC_CONNECTOR")"
+  PRO_GATE_HOME="$NB_OLD_HOME" pg_review_input_binding_write "$NB_OLD_MARKER" "$NB_OLD_BINDING"
+  NB_OLD_BOUND=0
+  if [ -n "$NB_OLD_ACCEPTED" ]; then
+    NB_OLD_RESULT="$(jq -cnS --arg cd "$RD_CONTRACT_DIGEST" --arg marker "$NB_OLD_MARKER" --arg digest "$(pg_sha256 "$NB_OLD_HOME/completed/$NB_OLD_MARKER")" \
+      --arg ib "$(pg_review_sha256_text "$NB_OLD_BINDING")" --arg verdict "$NB_OLD_VERDICT" \
+      '{accepted_epoch:1700019001,artifact:{digest:$digest,path:("completed/"+$marker)},contract_digest:$cd,contract_id:"review-decision/v1",contract_version:1,input_binding_digest:$ib,input_binding_identity:$marker,marker:$marker,named_choice:null,provenance:{outcome:"accepted",validated_epoch:1700019001},record_type:"review-result-binding/v1",record_version:1,ship_proof:null,verdict:$verdict}')"
+    PRO_GATE_HOME="$NB_OLD_HOME" pg_review_result_binding_write "$NB_OLD_MARKER" "$NB_OLD_RESULT"
+    NB_OLD_BOUND=$?
+  fi
+  env PRO_GATE_HOME="$NB_OLD_HOME" PRO_GATE_RUN_LOGS=0 PRO_GATE_GH_BIN="$TDIR/evidence-gh" PRO_GATE_REVIEW_PR_EVIDENCE="$TDIR/nb-full.patch.pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$TDIR/nb-full.patch" bash "$ENGINE" --review-decision --json --repo "$DECISION_REPO" --pr 1983 --diff "$TDIR/nb-full.patch" >"$TDIR/nb-old.json" 2>"$TDIR/nb-old.err"
+  NB_OLD_RC=$?
+  check "an old connector $NB_OLD_VERDICT in $NB_OLD_DIR/${NB_OLD_ACCEPTED:+ ($NB_OLD_ACCEPTED)} at the current head is not collected: a new review is granted" \
+    "$([ "$NB_OLD_RC" -eq 0 ] && [ "$NB_OLD_BOUND" -eq 0 ] && [ "$(PRO_GATE_HOME="$NB_OLD_HOME" pg_review_input_binding_read "$NB_OLD_MARKER" | jq -r .evidence.mode)" = connector ] \
+       && jq -e '.action=="run-granted-review" and .facts.completed_results==[]' "$TDIR/nb-old.json" >/dev/null 2>&1; echo $?)" \
+    "rc=$NB_OLD_RC output=$(cat "$TDIR/nb-old.json") stderr=$(cat "$TDIR/nb-old.err")"
+done
 
 # U2 (#167): the run-marker echo is EXTRACTED case-insensitively but COMPARED case-sensitively.
 # This release folds case in the browser-side CONVICTION predicates only (cdp-salvage.mjs), where a
@@ -10517,30 +10487,30 @@ check '#233 an Oracle that exits at once still completes the run at the producti
 check '#233 that run leaves the slot phase in less than one 10s watchdog poll' \
   "$(case "$WD233_POST" in ''|*[!0-9]*) echo 1;; *) [ "$WD233_POST" -lt 10 ]; echo $?;; esac)" \
   "post_slot_secs=$WD233_POST row=$WD233_ROW"
-# The loop's other change: the stall and no-think checks never judge a job that has already exited.
-# Before, they ran once more after the sleep, so an Oracle that printed its "no thinking status
-# detected" line and then exited by itself was relabelled watchdog-killed and lost its transcript
-# proof. This case exercises the watchdog itself, so it keeps the 1s test poll.
-cat > "$TDIR/bin/oracle-nothink-exit" <<'FAKE_NOTHINK_EXIT'
+# The loop's other change: the stall check never judges a job that has already exited. Before, it ran
+# once more after the sleep, so an Oracle that had exited by itself was relabelled watchdog-killed
+# and lost its transcript proof. A zero stall limit makes any such extra check fire. The poll stays
+# at the production 10s, so a slow machine cannot reach a legitimate check before the job exits.
+cat > "$TDIR/bin/oracle-quick-exit" <<'FAKE_QUICK_EXIT'
 #!/usr/bin/env bash
 [ "${1:-}" = session ] && exit 1
-echo 'no thinking status detected'
+echo 'exiting by itself'
 exit 1
-FAKE_NOTHINK_EXIT
-chmod +x "$TDIR/bin/oracle-nothink-exit"
+FAKE_QUICK_EXIT
+chmod +x "$TDIR/bin/oracle-quick-exit"
 WD233X_HOME="$TDIR/home-wd233-exit"; mkdir -p "$WD233X_HOME"
 env PRO_GATE_HOME="$WD233X_HOME" ORACLE_BROWSER_PORT="$PORT" PRO_GATE_MIN_UPTIME=0 PRO_GATE_SELF_HEAL=0 \
-  PRO_GATE_RAMP=0 PRO_GATE_RECONCILE_INTERVAL=3600 PRO_GATE_MAX_RETRIES=0 PRO_GATE_NOTHINK_SECS=0 \
+  PRO_GATE_RAMP=0 PRO_GATE_RECONCILE_INTERVAL=3600 PRO_GATE_MAX_RETRIES=0 PRO_GATE_STALL_SECS=0 \
   PRO_GATE_REATTACH_TIMEOUT=1 PRO_GATE_SALVAGE_SECS=2 PRO_GATE_TIMEOUT_GRACE=1 \
-  PRO_GATE_TEST_MODE=ci-fixture PRO_GATE_TEST_WATCHDOG_SLEEP_SECS=1 \
-  PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-nothink-exit" NODE_OPTIONS= \
+  PRO_GATE_TEST_MODE=ci-fixture PRO_GATE_TEST_WATCHDOG_SLEEP_SECS=10 \
+  PRO_GATE_ORACLE_BIN="$TDIR/bin/oracle-quick-exit" NODE_OPTIONS= \
   bash "$ENGINE" --diff "$TDIR/small.diff" --repo "$TDIR" --out "$WD233X_HOME/o.md" --timeout 5s \
   >"$TDIR/stdout" 2>"$TDIR/stderr"
 RC=$?
 check '#233 control: the self-exiting Oracle ran and its output reached the log' \
-  "$(grep -qF '[oracle] no thinking status detected' "$TDIR/stderr"; echo $?)" "rc=$RC $(tail -4 "$TDIR/stderr")"
+  "$(grep -qF '[oracle] exiting by itself' "$TDIR/stderr"; echo $?)" "rc=$RC $(tail -4 "$TDIR/stderr")"
 check '#233 an Oracle that exited by itself is not relabelled watchdog-killed' \
-  "$(! grep -qF 'watchdog: ChatGPT never started thinking' "$TDIR/stderr"; echo $?)" \
+  "$(! grep -qF '[oracle-review] watchdog:' "$TDIR/stderr"; echo $?)" \
   "rc=$RC $(grep -F 'watchdog' "$TDIR/stderr" | tail -3)"
 
 fi # in_shard 3

@@ -183,20 +183,9 @@ daemon_run_review_worker(){ # saved run-granted-review decision-file
   # stock macOS /bin/bash 3.2 this release's no-flock guard path exists for. Unset is the DEFAULT
   # here, so the bare form would fail on the common path, not an edge case.
   #
-  # #184 finding 2 (round 7): DD_INPUT_ARGS and DD_EVIDENCE_ARGS (both possibly-empty globals --
-  # DD_INPUT_ARGS is empty whenever PRO_REVIEW_INPUT is unset, the common case; DD_EVIDENCE_ARGS is
-  # empty whenever daemon_prepare_review_evidence could not fetch a diff) were expanded BARE at
-  # every one of their call sites below and in daemon_run_agent_task/daemon_handle_review_worker_
-  # failure/daemon_dispatch_decision/process_pr -- the exact same bash-3.2 unbound-variable class
-  # this comment already documents for review_timeout, just left unguarded on the two arrays added
-  # after it. A file-wide sweep for every OTHER bare `"${name[@]}"` expansion of a possibly-empty
-  # array found and fixed: DD_INPUT_ARGS/DD_EVIDENCE_ARGS at lines ~146-147, ~168, ~188-189,
-  # ~225-226 (this function, daemon_run_agent_task, daemon_handle_review_worker_failure,
-  # daemon_dispatch_decision's collect/recover branch); DD_INPUT_ARGS/evidence_args in
-  # process_pr's two --review-decision invocations and evidence_args in the DD_EVIDENCE_ARGS copy
-  # assignment (daemon_prepare_review_evidence's caller). Every one now uses the same
-  # ${arr[@]+"${arr[@]}"} idiom; DD_ENGINE/DD_NUM/DD_WORKTREE/etc. are always-set scalars, not
-  # arrays, and are unaffected.
+  # #184 finding 2 (round 7): DD_EVIDENCE_ARGS and process_pr's evidence_args are empty whenever
+  # daemon_prepare_review_evidence could not fetch a diff, so every expansion of them in this file
+  # uses the same idiom.
   local review_timeout=()
   [ -z "${PRO_REVIEW_ENGINE_TIMEOUT:-}" ] || review_timeout=(--timeout "$PRO_REVIEW_ENGINE_TIMEOUT")
   # #184 finding 1 (round 6): the charged binding installed for THIS effect (run-granted-review)
@@ -209,7 +198,7 @@ daemon_run_review_worker(){ # saved run-granted-review decision-file
   # re-prefix "PRO_GATE_REVIEW_ENDPOINT_PATCH=" onto later argv tokens too.
   local endpoint_prefix=""
   [ -n "${DD_EVIDENCE_FILE:-}" ] && printf -v endpoint_prefix 'PRO_GATE_REVIEW_ENDPOINT_PATCH=%q PRO_GATE_REVIEW_PR_EVIDENCE=%q ' "$DD_EVIDENCE_FILE" "$DD_EVIDENCE_FILE.pr-evidence.json"
-  printf -v command_text '%q ' "$DD_ENGINE" --review-decision --review-decision-effect "$decision" --pr "$DD_NUM" --repo "$DD_WORKTREE" ${DD_INPUT_ARGS[@]+"${DD_INPUT_ARGS[@]}"} ${DD_EVIDENCE_ARGS[@]+"${DD_EVIDENCE_ARGS[@]}"} --out "$DD_LOG.review" ${review_timeout[@]+"${review_timeout[@]}"}
+  printf -v command_text '%q ' "$DD_ENGINE" --review-decision --review-decision-effect "$decision" --pr "$DD_NUM" --repo "$DD_WORKTREE" ${DD_EVIDENCE_ARGS[@]+"${DD_EVIDENCE_ARGS[@]}"} --out "$DD_LOG.review" ${review_timeout[@]+"${review_timeout[@]}"}
   command_text="${endpoint_prefix}${command_text}"
   prompt="First action: execute this exact argv-quoted guarded runtime effect; it rechecks the saved review-decision/v1 before any charge or submission:
 $command_text
@@ -231,7 +220,7 @@ daemon_run_agent_task(){ # saved decision-file validated action
   # is built via a separate printf call rather than folded into the recycled-format one.
   local reentry_prefix=""
   [ -n "${DD_EVIDENCE_FILE:-}" ] && printf -v reentry_prefix 'PRO_GATE_REVIEW_ENDPOINT_PATCH=%q PRO_GATE_REVIEW_PR_EVIDENCE=%q ' "$DD_EVIDENCE_FILE" "$DD_EVIDENCE_FILE.pr-evidence.json"
-  printf -v reentry '%q ' "$DD_ENGINE" --review-decision --json --pr "$DD_NUM" --repo "$DD_WORKTREE" ${DD_INPUT_ARGS[@]+"${DD_INPUT_ARGS[@]}"} ${DD_EVIDENCE_ARGS[@]+"${DD_EVIDENCE_ARGS[@]}"}
+  printf -v reentry '%q ' "$DD_ENGINE" --review-decision --json --pr "$DD_NUM" --repo "$DD_WORKTREE" ${DD_EVIDENCE_ARGS[@]+"${DD_EVIDENCE_ARGS[@]}"}
   reentry="${reentry_prefix}${reentry}"
   prompt="Control-safe typed action: $action.
 Target: $target.
@@ -251,7 +240,7 @@ When a valid typed decision makes it safe, finish the existing headless auto-fix
 daemon_handle_review_worker_failure(){ # worker-rc; fresh typed decision decides whether wrapper failure budget waits
   local worker_rc="$1" fresh action
   fresh="$DD_LOG.decision-after-run.json"
-  if ! PRO_GATE_REVIEW_PR_EVIDENCE="${DD_EVIDENCE_FILE:+$DD_EVIDENCE_FILE.pr-evidence.json}" PRO_GATE_REVIEW_ENDPOINT_PATCH="${DD_EVIDENCE_FILE:-}" "$DD_ENGINE" --review-decision --json --pr "$DD_NUM" --repo "$DD_WORKTREE" ${DD_INPUT_ARGS[@]+"${DD_INPUT_ARGS[@]}"} ${DD_EVIDENCE_ARGS[@]+"${DD_EVIDENCE_ARGS[@]}"} >"$fresh" 2>>"$DD_LOG"; then
+  if ! PRO_GATE_REVIEW_PR_EVIDENCE="${DD_EVIDENCE_FILE:+$DD_EVIDENCE_FILE.pr-evidence.json}" PRO_GATE_REVIEW_ENDPOINT_PATCH="${DD_EVIDENCE_FILE:-}" "$DD_ENGINE" --review-decision --json --pr "$DD_NUM" --repo "$DD_WORKTREE" ${DD_EVIDENCE_ARGS[@]+"${DD_EVIDENCE_ARGS[@]}"} >"$fresh" 2>>"$DD_LOG"; then
     daemon_reject_decision "$fresh" "review worker rc=$worker_rc; replacement query failed"
     # A query-only rejection is free; this path has already launched a failed worker.
     # Only a valid recovery/collection decision below can defer its wrapper failure charge.
@@ -292,7 +281,7 @@ daemon_dispatch_decision(){ # decision-file [redirect-depth]
       return $? ;;
     runtime-guarded-effect/collect-existing-result|runtime-guarded-effect/recover-existing-review)
       fresh="$DD_LOG.decision-effect-$depth.json"
-      if ! PRO_GATE_REVIEW_PR_EVIDENCE="${DD_EVIDENCE_FILE:+$DD_EVIDENCE_FILE.pr-evidence.json}" PRO_GATE_REVIEW_ENDPOINT_PATCH="${DD_EVIDENCE_FILE:-}" "$DD_ENGINE" --review-decision --review-decision-effect "$decision" --pr "$DD_NUM" --repo "$DD_WORKTREE" ${DD_INPUT_ARGS[@]+"${DD_INPUT_ARGS[@]}"} ${DD_EVIDENCE_ARGS[@]+"${DD_EVIDENCE_ARGS[@]}"} >"$fresh" 2>>"$DD_LOG"; then
+      if ! PRO_GATE_REVIEW_PR_EVIDENCE="${DD_EVIDENCE_FILE:+$DD_EVIDENCE_FILE.pr-evidence.json}" PRO_GATE_REVIEW_ENDPOINT_PATCH="${DD_EVIDENCE_FILE:-}" "$DD_ENGINE" --review-decision --review-decision-effect "$decision" --pr "$DD_NUM" --repo "$DD_WORKTREE" ${DD_EVIDENCE_ARGS[@]+"${DD_EVIDENCE_ARGS[@]}"} >"$fresh" 2>>"$DD_LOG"; then
         daemon_reject_decision "$fresh" "runtime effect recheck failed"
         return 2
       fi
@@ -366,17 +355,6 @@ daemon_dispatch_decision(){ # decision-file [redirect-depth]
       return 2 ;;
   esac
 }
-
-# An empty daemon input inherits the engine's policy. When explicitly selected, the same bytes
-# reach every decision query, effect recheck, and worker command.
-DD_INPUT="${PRO_REVIEW_INPUT:-}"
-
-case "$DD_INPUT" in
-  ''|both|bundle|connector) ;;
-  *) echo "FATAL: PRO_REVIEW_INPUT must be one of: empty, both, bundle, connector (got '$DD_INPUT')" >&2; exit 10 ;;
-esac
-DD_INPUT_ARGS=()
-[ -n "$DD_INPUT" ] && DD_INPUT_ARGS=(--input "$DD_INPUT")
 
 privileged_runtime_ready() {
   local installed expected plugin_v
@@ -1014,9 +992,8 @@ daemon_prepare_review_evidence(){ # nwo num sha base_oid worktree log [base_ref]
 # fields -- never from a live re-fetch. That equality is therefore an invariant of every result
 # binding the engine has ever written, so it is checkable fully offline, without depending on the
 # PR or its diff still being fetchable at migration time (migration must stay network-free and
-# idempotent; see daemon_migrate_legacy_processed below). A connector-mode SHIP is rejected
-# outright: the live engine never lets a connector observation confer merge-eligibility authority
-# (oracle-review.sh ~576, "Connector observations never become merge handoff authority").
+# idempotent; see daemon_migrate_legacy_processed below). A SHIP recorded by
+# the removed connector delivery is rejected outright: it never carried merge authority.
 daemon_legacy_row_has_durable_evidence(){ # nwo num sha -> rc 0 when durable evidence binds EXACTLY this sha
   local nwo="$1" num="$2" sha="$3" owner repo_name ledger completed_dir round_key marker artifact binding found=1
   local result input_digest artifact_digest mode
@@ -1064,7 +1041,7 @@ daemon_legacy_row_has_durable_evidence(){ # nwo num sha -> rc 0 when durable evi
             .ship_proof.head_oid==$binding.evidence.proof.end_oid and
             .ship_proof.diff_digest==$binding.evidence.proof.raw_digest
           ' <<<"$result" >/dev/null 2>&1 || continue ;;
-      *) continue ;; # connector: never SHIP merge-eligibility authority
+      *) continue ;; # any other recorded mode carries no merge authority
     esac
     found=0; break
   done < <(jq -r --arg rk "$round_key" 'select(.outcome=="clean" and .names_nothing!=true and (.round_key // "")==$rk) | .marker // empty' "$ledger" 2>/dev/null)
@@ -1386,7 +1363,7 @@ process_pr(){
   # Resolve and validate the runtime's one action before any review worker can start. The decision
   # is advisory; the matching effect re-reduces under runtime protections at execution time.
   local decision="$lg.decision" engine="${PRO_GATE_HOME:-$HOME/.pro-review-daemon}/oracle-review.sh"
-  if ! PRO_GATE_REVIEW_PR_EVIDENCE="${evidence_file:+$evidence_file.pr-evidence.json}" PRO_GATE_REVIEW_ENDPOINT_PATCH="$evidence_file" "$engine" --review-decision --json --pr "$num" --repo "$wt" ${DD_INPUT_ARGS[@]+"${DD_INPUT_ARGS[@]}"} ${evidence_args[@]+"${evidence_args[@]}"} >"$decision" 2>>"$lg" \
+  if ! PRO_GATE_REVIEW_PR_EVIDENCE="${evidence_file:+$evidence_file.pr-evidence.json}" PRO_GATE_REVIEW_ENDPOINT_PATCH="$evidence_file" "$engine" --review-decision --json --pr "$num" --repo "$wt" ${evidence_args[@]+"${evidence_args[@]}"} >"$decision" 2>>"$lg" \
       || ! daemon_decision_valid "$decision" || ! daemon_decision_target_matches "$decision" "$nwo" "$num" "$sha"; then
     git -C "$repodir" worktree remove --force "$wt" 2>/dev/null || true
     daemon_reject_decision "$decision" "initial query failed or returned an invalid or stale envelope"
@@ -1474,7 +1451,7 @@ process_pr(){
   # of process_pr -- $sha (and therefore the evidence file) is unchanged for the whole call, even
   # though the worker may have pushed a new (unreviewed) commit; see daemon_prepare_review_evidence.
   local redecision="$lg.redecision"
-  if PRO_GATE_REVIEW_PR_EVIDENCE="${evidence_file:+$evidence_file.pr-evidence.json}" PRO_GATE_REVIEW_ENDPOINT_PATCH="$evidence_file" "$engine" --review-decision --json --pr "$num" --repo "$wt" ${DD_INPUT_ARGS[@]+"${DD_INPUT_ARGS[@]}"} ${evidence_args[@]+"${evidence_args[@]}"} >"$redecision" 2>>"$lg" \
+  if PRO_GATE_REVIEW_PR_EVIDENCE="${evidence_file:+$evidence_file.pr-evidence.json}" PRO_GATE_REVIEW_ENDPOINT_PATCH="$evidence_file" "$engine" --review-decision --json --pr "$num" --repo "$wt" ${evidence_args[@]+"${evidence_args[@]}"} >"$redecision" 2>>"$lg" \
       && daemon_decision_valid "$redecision" \
       && daemon_decision_target_matches "$redecision" "$nwo" "$num" "$sha"; then
     if daemon_decision_completes_current_head "$redecision"; then

@@ -72,7 +72,7 @@ First ask what they want Claude to help with: one multi-select question with the
 
 Then, for each group they picked, show a card for each `absent` entry in it, taken from its section below, in the detector's order. Leave out `not-applicable` ones without comment. Then ask which to install, with multi-select questions. A question holds at most four options, so split a group with more than four absent entries into two questions in the detector's order, and give a question with one option a "Not now" option too.
 
-Recommend from what the user has told you in this conversation. The CLAUDE.md and rules this session loaded came with hov-stack, so they say nothing about the user: never read them as a sign of what the user knows or does. With nothing else to go on, recommend sign-it in the everyday group and gh in the code group, and nothing in the tuning group. Recommend pro-gate only to someone who already pays for ChatGPT Pro, codex only to someone with a ChatGPT plan, and jeffreys-skills only to someone who says they want to pay for it. Some go together: token-eater and pro-gate need gh, so when someone picks either without gh, say gh comes with it. Tell them they can type `/hov-setup` again any time to add the rest.
+Recommend from what the user has told you in this conversation. The CLAUDE.md and rules this session loaded came with hov-stack, so they say nothing about the user: never read them as a sign of what the user knows or does. With nothing else to go on, recommend sign-it in the everyday group and gh in the code group, and nothing in the tuning group. Recommend pro-gate only to someone who already pays for Google AI Ultra, codex only to someone with a ChatGPT plan, and jeffreys-skills only to someone who says they want to pay for it. Some go together: token-eater and pro-gate need gh, so when someone picks either without gh, say gh comes with it. Tell them they can type `/hov-setup` again any time to add the rest.
 
 On the card of an `other-plugin` whose `autoUpdate.next` is set, add one line: installing it also turns on auto-update for its publisher's list, so it stays current. The user's OK to install covers that.
 
@@ -95,7 +95,7 @@ Take the picked and installed entries in the detector's order, one at a time:
 2. If it passes, say so in one line and move on.
 3. If not, say in one sentence what's missing and what happens next. Then do the first step yourself, or hand the user the one step that's theirs and wait. Check again. Move on only when the check passes or they say skip.
 
-In the commands below, `<install-path>` is the entry's `installPath`, `<version>` is its `version` and `<skill-dir>` is the directory that holds this `SKILL.md`.
+In the commands below, `<install-path>` is the entry's `installPath`, `<version>` is its `version` and `<skill-dir>` is the directory that holds this `SKILL.md`. Installing or updating a plugin changes the first two, so run the detector again after either one and use the new values.
 
 Programs: a program's `next` line installs it into `~/.local/bin` without a password. Either it runs `install-release.sh` from this skill, which downloads the one version hov-stack checked, compares it with the checksum written in that file, installs nothing if they differ and removes what it installed if the program then fails to start; or it runs uv. Two have their own line: wacli runs `wacli-install.sh` from this skill, which checks its one release the same way, and vercel runs `pnpm add -g vercel`, which puts it in pnpm's global folder, `~/.local/bin` once pnpm is set up as the vercel section says. gsc, ga4 and vastai are hov-stack's own commands, which `./setup` links into `~/.local/bin`; their `next` line runs `venv-install.sh` from this skill, which builds the Python environment each one runs from with uv and the package versions written in that file, and removes what it built if that fails. If an entry's `needs` names a helper whose `path` is null, install the helper first with that helper's `next` line, after one line saying what it is: uv installs Python programs, and Python itself, without touching the system's own copy. Then run the detector again, so the program's `next` line names the uv it found. When `install-release.sh` prints `on PATH: no`, or uv warns that `~/.local/bin` is not on PATH, use full paths in this session's commands. Tell the user once that new terminal windows won't find these programs by name until that folder is on their PATH, and offer to add it to their shell's startup file; change that file only after a yes.
 
@@ -422,12 +422,11 @@ PRO_GATE_EXPECTED_VERSION="<version>" ~/.pro-review-daemon/pro-gate-doctor.sh
 
 Ready means exit 0 and a closing line that reads `0 blocking`. The check covers the helper program, its version and the browser. It cannot see whether Google is signed in.
 
-1. GitHub: run `gh auth status`. If gh is missing, install it as in the gh section; if it is not logged in, give them the GitHub login line there.
-2. The helper program is installed separately from the plugin, at the plugin's exact version. On macOS, run it yourself after a yes. On Linux it can ask for a password (sudo), so the user pastes it into a separate terminal window:
+1. GitHub: run `gh auth status`. If gh is missing, install it as in the gh section; if it is not logged in, give them the GitHub login line there. The helper also needs `jq`: if `jq --version` fails, run `brew install jq` on macOS after a yes, or have the user run `sudo apt install jq` in a separate terminal window on Debian or Ubuntu.
+2. The helper program comes with the plugin, so the line below installs the copy that matches it and downloads nothing. Run it when the helper is missing or the check says it is behind the plugin. If the check says it is ahead, update the plugin instead (`claude plugin update pro-gate@hov`). If they already run pro-gate as a background service, add `--daemon`, or this turns the service off. On macOS, run it yourself after a yes. On Linux it can ask for a password (sudo), so the user pastes it into a separate terminal window:
 
    ```bash
-   VERSION=<version>
-   curl -fsSL "https://raw.githubusercontent.com/StartupBros-com/pro-gate/v${VERSION}/install.sh?$(date +%s)" | bash -s -- --version "$VERSION"
+   bash "<install-path>/install.sh" --local-source
    ```
 
 3. Run the check. Explain each problem it reports in plain words, with the fix it names. A fix that needs a password is the user's.

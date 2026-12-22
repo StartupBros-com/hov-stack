@@ -121,12 +121,11 @@ describe('agent-radar delegated work', () => {
     expect(classify('node /home/user/.claude/plugins/cache/openai-codex/codex/1.0.4/scripts/codex-companion.mjs task-worker --job j1')).toBe('Codex rescue')
     expect(classify('node /x/codex-companion.mjs task --background "fix it"')).toBe('Codex rescue')
     expect(classify('node /x/codex-companion.mjs status')).toBeNull()
-    // CE's peer, Pro reviews and the Pro gate loop, with the PR number when the command gives one.
+    // CE's peer and Pro reviews, with the PR number when the command gives one.
     expect(classify('bash /home/user/.claude/plugins/cache/every-marketplace/compound-engineering/3.30.4/skills/ce-code-review/scripts/cross-model-adversarial-review.sh claude codex 8747a81')).toBe('CE cross-model review')
     expect(classify(`${ORACLE} --pr 1660 --repo /home/user/dotfiles`)).toBe('Pro review #1660')
     expect(classify('bash -x /opt/oracle-review.sh --pr 7')).toBe('Pro review #7') // an interpreter's flags are skipped
     expect(classify(`${ORACLE} --recover marker-1`)).toBe('Pro review')
-    expect(classify('bash /home/user/dotfiles/scripts/pro-gate-loop.sh /home/user/SITES/announce-bot/.claude/worktrees/w 4332 --owner-state /s')).toBe('Pro gate #4332')
     // A headless Claude; an interactive or background one is not delegated work.
     expect(classify('/home/user/.local/share/mise/installs/node/24.12.0/bin/claude -p GOAL: implement issue 449')).toBe('headless Claude')
     expect(classify('claude --model sonnet --print hello')).toBe('headless Claude')

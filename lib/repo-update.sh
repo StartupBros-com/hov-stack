@@ -67,6 +67,34 @@ repo_fetch_origin() {
   return "$rc"
 }
 
+# Emit NUL-separated ignored paths obstructing the transition from HEAD to
+# the specified tree. An empty record means the probe failed, not that the
+# coast is clear: process substitution doesn't propagate Git's exit status.
+repo_ignored_collisions() {
+  # --no-overwrite-ignore protects the merge. For diagnosis, look only
+  # where a new path meets local state. Stop at a file or symlink in the
+  # way; an incoming file can also replace a directory with ignored drafts.
+  local repo=$1 target=$2 git_bin=${3:-git} p entry rest matches
+  local -A checked=()
+  while IFS= read -r -d '' p; do
+    if [ -z "$p" ]; then printf '\0'; return; fi
+    entry=${p%%/*}
+    while [[ "$entry" != "$p" && ! -L "$repo/$entry" && -d "$repo/$entry" ]]; do
+      rest=${p#"$entry"/}
+      entry+=/${rest%%/*}
+    done
+    [ -L "$repo/$entry" ] || [ -e "$repo/$entry" ] || continue
+    [ -z "${checked[$entry]:-}" ] || continue
+    checked["$entry"]=1
+    if ! matches=$("$git_bin" -C "$repo" --literal-pathspecs ls-files --others \
+        --ignored --exclude-standard --directory --no-empty-directory -- "$entry"); then
+      printf '\0'
+      return
+    fi
+    if [ -n "$matches" ]; then printf '%s\0' "$entry"; fi
+  done < <("$git_bin" -C "$repo" diff --no-renames --name-only --diff-filter=A -z HEAD "$target" -- || printf '\0')
+}
+
 # repo_ff_blockers <repo_dir> <default_branch>
 #
 # Emits one NUL-terminated "<kind><TAB><path>" record per working-tree path that
@@ -76,6 +104,7 @@ repo_fetch_origin() {
 #                   differs from the incoming blob — look before deleting
 #   untracked-same  the same, but byte-identical to the incoming blob, so
 #                   deleting it loses nothing
+#   ignored         local state at a path being added — never hash or auto-restore it
 #   modified        a tracked file with local modifications the update would
 #                   overwrite — commit or revert it
 #
@@ -102,11 +131,10 @@ repo_ff_blockers() {
     return 0
   fi
 
-  # --exclude-standard below is deliberate, not an oversight: git does not refuse
-  # a fast-forward over an IGNORED file, it silently overwrites it (measured
-  # 2026-08-26). An ignored path therefore can never be the cause of the refusal
-  # this function explains, and listing one would send the operator after a file
-  # that was never in the way.
+  while IFS= read -r -d '' p; do
+    printf 'ignored\t%s\0' "$p"
+  done < <(repo_ignored_collisions "$repo" "origin/$default")
+
   while IFS= read -r -d '' p; do
     [ -n "${incoming[$p]:-}" ] || continue
     # No blob at that path means the update DELETES it, so an untracked file
@@ -210,7 +238,7 @@ repo_ff_merge_staging_identical() {
     staged+=("$p")
   done
   if [ "$stage_ok" -eq 1 ] &&
-    REPO_FF_STAGE_ERR=$(git -C "$repo" -c merge.autostash=false merge --ff-only --quiet "origin/$default" 2>&1); then
+    REPO_FF_STAGE_ERR=$(git -C "$repo" -c merge.autostash=false merge --ff-only --no-overwrite-ignore --quiet "origin/$default" 2>&1); then
     REPO_FF_STAGED=${#staged[@]}
     return 0
   fi
@@ -232,7 +260,7 @@ repo_ff_merge_staging_identical() {
 # hide the entries that are safe to delete unexamined.
 repo_ff_explain() {
   local repo=$1 default=$2 pad=$3 mergeerr=${4:-}
-  local -a blockers=() differs=() same=() modified=()
+  local -a blockers=() differs=() same=() modified=() ignored=()
   local rec kind path cap shown
 
   # A junk override must not turn the diagnosis into an arithmetic error — this
@@ -248,8 +276,21 @@ repo_ff_explain() {
       untracked-diff) differs+=("$path") ;;
       untracked-same) same+=("$path") ;;
       modified)       modified+=("$path") ;;
+      ignored)        if [ -n "$path" ]; then ignored+=("$path")
+                      else echo "${pad}WARN: could not check ignored paths; no automatic recovery."
+                      fi ;;
     esac
   done
+
+  if [ "${#ignored[@]}" -gt 0 ]; then
+    echo "${pad}WARN: ${#ignored[@]} ignored path(s) collide with this update. Keep the local copy; move it aside before retrying."
+    for path in "${ignored[@]:0:cap}"; do
+      printf '%s        %s\n' "$pad" "$path"
+    done
+    if [ "${#ignored[@]}" -gt "$cap" ]; then
+      echo "${pad}        ... $(( ${#ignored[@]} - cap )) more not listed (raise REPO_FF_LIST_CAP to see them)"
+    fi
+  fi
 
   if [ "${#differs[@]}" -gt 0 ] || [ "${#same[@]}" -gt 0 ]; then
     echo "${pad}WARN: $(( ${#differs[@]} + ${#same[@]} )) untracked file(s) occupy paths this update writes."
@@ -311,7 +352,7 @@ repo_ff_explain() {
 # it, never rewritten; repo_ff_merge_staging_identical says why that is lossless.
 #
 # <auto_restore_prefix> is optional and opt-in (only dotup passes it, for
-# memory/): when given, and EVERY blocker repo_ff_blockers reports sits
+# memory/): when given, and EVERY blocker is non-ignored and sits
 # under that prefix (modified, untracked-diff, or untracked-same alike), the
 # blocking paths are backed up and restored — `git checkout HEAD --` (after a
 # `cp -p` backup) for a modified path, `mv` into the backup for an untracked
@@ -415,7 +456,7 @@ repo_ff_update() {
   # stderr is captured rather than discarded: when the refusal is one this
   # function cannot name, git's own message is the only actionable thing left,
   # and throwing it away is half of why #484 went four days unexplained.
-  if mergeerr=$(git -C "$repo" -c merge.autostash=false merge --ff-only "origin/$default" --quiet 2>&1); then
+  if mergeerr=$(git -C "$repo" -c merge.autostash=false merge --ff-only --no-overwrite-ignore "origin/$default" --quiet 2>&1); then
     after=$(git -C "$repo" rev-parse --short HEAD)
     if [ "$before" = "$after" ]; then
       echo "  already current at $after"
@@ -471,7 +512,8 @@ repo_ff_update() {
           esac
           ;;
       esac
-      if [ "$safe" -eq 1 ]; then
+      # Ignored state isn't a mirror dropping, even inside the prefix.
+      if [ "$safe" -eq 1 ] && [ "$kind" != ignored ]; then
         mem+=("$kind"$'\t'"$path")
       else
         other+=("$kind"$'\t'"$path")
@@ -626,7 +668,7 @@ repo_ff_update() {
         fi
 
         if [ "$ok" -eq 1 ] &&
-          mergeerr=$(git -C "$repo" -c merge.autostash=false merge --ff-only "origin/$default" --quiet 2>&1); then
+          mergeerr=$(git -C "$repo" -c merge.autostash=false merge --ff-only --no-overwrite-ignore "origin/$default" --quiet 2>&1); then
           after=$(git -C "$repo" rev-parse --short HEAD) || after="?"
           if rm -rf -- "$backup"; then
             echo "  $before -> $after (recovered from a $restore_prefix collision)"

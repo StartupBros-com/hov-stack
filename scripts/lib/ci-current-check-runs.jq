@@ -27,8 +27,8 @@
 # another gets its check run only once that job is done, so a finished green
 # setup job alone would otherwise read as a green head while the jobs it gates
 # are still to come. While a listed check run is pending it holds the head
-# itself and no stand-in joins it, so a caller's stall clock (pr-owner-state.sh
-# pr_owner_ci_track) follows rows that change as jobs move, not one row held
+# itself and no stand-in joins it, so a caller that times stalls follows rows
+# that change as jobs move, not one row held
 # constant for as long as the run lasts.
 #
 # A finished deciding run with no check run stands in too: pending when it

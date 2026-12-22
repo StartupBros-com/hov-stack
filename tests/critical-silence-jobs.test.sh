@@ -586,7 +586,7 @@ if [ -f "$MCP_SCRIPT" ]; then
   contains "$TMP/mcp-calls" "git <-C> <$TMP/mcp-home/SITES/discord-mcp> <remote> <get-url> <origin>" \
     && ok || bad "MCP updater did not use the exact production default target"
   contains "$TMP/mcp-calls" '<fetch> <origin>' \
-    && contains "$TMP/mcp-calls" '<merge> <--ff-only> <--no-autostash> <origin/main>' \
+    && contains "$TMP/mcp-calls" '<merge> <--ff-only> <--no-autostash> <--no-overwrite-ignore> <origin/main>' \
     && ok || bad "MCP updater omitted the required fetch + fast-forward merge onto the resolved origin upstream"
   # Planted negative for dotfiles#481: under the global pull.rebase=true and
   # autoStash keys, `pull --ff-only` (and a merge without --no-autostash)

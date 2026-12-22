@@ -53,7 +53,7 @@ grep -qx 'independent unique work' "$TMP/independent-worktree/keep.txt"
 }
 grep -F -- "-C $TMP/sites/canonical worktree prune" "$TMP/git.log" >/dev/null
 if grep -F -- "-C $TMP/sites/independent worktree prune" "$TMP/git.log" >/dev/null || \
-   grep -F -- "worktree remove --force $TMP/independent-worktree" "$TMP/git.log" >/dev/null; then
+   grep -F -e "worktree remove --force $TMP/independent-worktree" -e "worktree remove $TMP/independent-worktree" "$TMP/git.log" >/dev/null; then
   echo "FAIL: collision sweep mutated the independent lineage" >&2; exit 1
 fi
 grep -Fq 'removed:1  preserved-local:1  dropped:0  bundled:0  kept-in-place:0  skipped-active:0  stale-workspaces:0  skipped-route:1' "$TMP/sweep.out"
@@ -98,7 +98,7 @@ canonical_refs=$($REAL_GIT -C "$TMP/sites/canonical" show-ref)
 PATH="$TMP/bin:$PATH" ROOT="$TMP/sites" DRY_RUN=1 WT_SWEEP_ALLOW_TMP=1 ACTIVE_MIN=0 \
   "$HERE/scripts/wt-sweep.sh" >"$TMP/sweep-dry.out" 2>&1
 grep -Fq "would: git -C '$TMP/sites/canonical' worktree prune" "$TMP/sweep-dry.out"
-grep -Fq "would: git -C '$TMP/sites/canonical' worktree remove --force '$TMP/dry-worktree'" "$TMP/sweep-dry.out"
+grep -Fq "would: git -C '$TMP/sites/canonical' worktree remove '$TMP/dry-worktree'" "$TMP/sweep-dry.out"
 [ -d "$TMP/dry-worktree" ] || { echo "FAIL: dry run removed canonical worktree" >&2; exit 1; }
 [ -d "$prunable_gitdir" ] || { echo "FAIL: dry run pruned stale worktree metadata" >&2; exit 1; }
 [ "$canonical_registration" = "$($REAL_GIT -C "$TMP/sites/canonical" worktree list --porcelain)" ] || {
@@ -175,7 +175,7 @@ for proof_case in incomplete mismatch contradictory; do
     echo "FAIL: $proof_case proof reached canonical prune" >&2; exit 1
   fi
   if grep -F -- "-C $TMP/sites/independent worktree prune" "$TMP/git.log" >/dev/null || \
-     grep -F -- "worktree remove --force $TMP/independent-worktree" "$TMP/git.log" >/dev/null; then
+     grep -F -e "worktree remove --force $TMP/independent-worktree" -e "worktree remove $TMP/independent-worktree" "$TMP/git.log" >/dev/null; then
     echo "FAIL: $proof_case proof mutated the independent lineage" >&2; exit 1
   fi
 done

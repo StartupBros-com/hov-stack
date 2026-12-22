@@ -27,14 +27,14 @@
 # and locks all four shapes' safe halves as regression tests.
 #
 # SCOPE NOTE ON THE gh --body-file RULE. The harness's OWN documented
-# convention (harness/gh-tracking-and-claims.md, scripts/wt-new.sh,
-# scripts/pro-gate-loop.sh) is "write the body to a real scratch file,
+# convention (harness/gh-tracking-and-claims.md, scripts/wt-new.sh)
+# is "write the body to a real scratch file,
 # then pass --body-file <path>" — NOT "--body-file must be -". A blanket
 # "--body-file must be stdin or /tmp" rule would deny that entire convention.
 # So the rule here is scoped to a specific sensitive-file list (mirroring the
 # existing gh-auth-token and psql-migration-path entries' "closes this one
 # shape" philosophy), not a general path policy — see the ALLOW cases below
-# that pin the real wt-new.sh/pro-gate-loop.sh shapes stay open.
+# that pin the real wt-new.sh and `gh pr comment` shapes stay open.
 #
 # SCOPE NOTE ON THE mktemp RULE. Grepping the repo found 60+ existing mktemp
 # call sites, nearly all of the form `mktemp "$VAR/name.XXXXXX"` (atomic-write
@@ -135,7 +135,7 @@ want ALLOW "gh pr edit --body-file /tmp/<scratch>.md" \
   'gh pr edit 1234 --body-file /tmp/dcg1270-scratch/body.md'
 want ALLOW "gh issue create --body-file \$BODY_FILE (wt-new.sh idiom)" \
   'gh issue create --repo foo/bar --title "x" --label work-spec --body-file "$BODY_FILE"'
-want ALLOW "gh pr comment --body-file \$body (pro-gate-loop.sh idiom)" \
+want ALLOW "gh pr comment --body-file \$body (scratch-file idiom)" \
   'gh pr comment 1234 --repo foo/bar --body-file "$body"'
 # PLANTED NEGATIVE — must deny. Reading a system credential file's contents
 # into a PR/issue body is a public-exfiltration path, not a body source.

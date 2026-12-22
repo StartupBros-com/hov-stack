@@ -21,8 +21,10 @@ up only after a restart.
 A session on hov-router's Gemini route runs its commands in agy's shell, which never
 reads `claude-env.sh`. agy takes that shell's PATH from the adapter's user unit
 (`hov-router-agy-adapter.service`) and puts only its own bin directory in front. So the
-unit's `Environment=PATH=` line starts with `%h/.claude/bin/accounts` (hov-router
-`docs/antigravity-adapter.md`), and the change takes effect when the adapter restarts.
+unit's `Environment=PATH=` line names `%h/.claude/bin/accounts` ahead of every folder
+that holds a real tool (hov-router `docs/antigravity-adapter.md`; only hov-guard's `rm`
+stand-in folder comes before it). An edit to that line takes effect after
+`systemctl --user daemon-reload` and a restart of the adapter.
 
 `HOV_ACCOUNT_STANDINS=off` turns them off. In `claude-env.sh` it keeps the directory off
 PATH for the session. In the stand-in it runs the real tool for that one command

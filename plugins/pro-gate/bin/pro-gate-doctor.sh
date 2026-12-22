@@ -183,7 +183,7 @@ if have_bin "$ORACLE_BIN"; then
 else
   X "gemini-cdp driver missing or not executable: $ORACLE_BIN"
 fi
-# cdp-salvage helper (v0.15): without it the no-think probe cannot distinguish
+# cdp-salvage helper (v0.15): without it the pre-retry probe cannot distinguish
 # a live run from a dead submission — live runs get killed AND retried
 # (double-spend risk), and the last-resort tab salvage is disabled.
 CDP_HELPER=""
@@ -198,7 +198,7 @@ if [ -n "$CDP_HELPER" ]; then
     W "cdp-salvage present but node ${NODE_MAJ:-missing} < 21 — probe/tab-salvage disabled (needs built-in WebSocket)"
   fi
 else
-  W "cdp-salvage.mjs missing — no-think probe + tab salvage DISABLED; live runs can be misclassified as dead and retried (double-spend risk)"
+  W "cdp-salvage.mjs missing — pre-retry probe + tab salvage DISABLED; live runs can be misclassified as dead and retried (double-spend risk)"
 fi
 have_bin "$GH_BIN" && { "$GH_BIN" auth status >/dev/null 2>&1 && P "gh authenticated" || X "gh not authenticated — gh auth login"; } || X "gh (GitHub CLI) missing"
 pg_have git && P "git present" || X "git missing"

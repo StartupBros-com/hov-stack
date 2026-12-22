@@ -1,5 +1,6 @@
 """Black-box tests of release preparation. Only disposable local repositories."""
 
+import json
 import os
 import runpy
 import subprocess
@@ -32,6 +33,7 @@ class CandidateTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        self.env.pop("GITHUB_EVENT_PATH", None)  # CI's own PR title is not a fixture.
         self.git("init", "-q", "--template=", "-b", "topic")
         for script in ("plugin-tag.sh", "plugin-ci.sh", "check-release-notes.sh"):
             file = "release/scripts/" + script
@@ -62,7 +64,7 @@ class CandidateTests(unittest.TestCase):
             .strip()
         )
 
-    def commit(self) -> str:
+    def commit(self, subject: str = "fixture") -> str:
         self.git("add", "-A")
         self.git(
             "-c",
@@ -71,7 +73,7 @@ class CandidateTests(unittest.TestCase):
             "user.email=test@example.invalid",
             "commit",
             "-qm",
-            "fixture",
+            subject,
         )
         return self.git("rev-parse", "HEAD")
 
@@ -258,6 +260,127 @@ class CandidateTests(unittest.TestCase):
             result.returncode, 0 if success else 1, result.stdout + result.stderr
         )
         return result.stderr
+
+    def pr_title(self, title: str) -> None:
+        event = self.root.with_name(self.root.name + "-event.json")
+        self.addCleanup(event.unlink, missing_ok=True)
+        event.write_text(json.dumps({"pull_request": {"title": title}}))
+        self.env["GITHUB_EVENT_PATH"] = str(event)
+
+    def test_a_shipped_fix_needs_its_own_note_before_the_merge(self) -> None:
+        self.queued_repo()
+        skill = PLUGIN + "/skills/lantern/SKILL.md"
+        queued = f"## Highlights\n- {EXTRA}\n"
+        self.put(NOTES + "pending/other.patch.md", queued)
+        base = self.commit("feat: somebody else's queued change")
+
+        self.put(skill, "# Lantern\nNew step.\n")
+        fix = self.commit("fix(lantern): Keep the wick lit, even in rain")
+        error = self.plugin_ci(base, success=False)
+        self.assertIn(NOTES + "pending/keep-the-wick-lit-even.patch.md", error)
+        self.assertIn("lantern release note check failed", error)
+        # The same commit is what the release bot stops on after the merge.
+        self.assertIn(fix, self.plan(success=False))
+
+        # Rewording somebody else's queued note does not announce this fix.
+        self.put(NOTES + "pending/other.patch.md", queued + f"- {FEATURE}\n")
+        self.commit("docs: reword")
+        self.plugin_ci(base, success=False)
+
+        # The printed example is not a note: somebody has to write the sentence.
+        example = error.partition("## Highlights")[2].partition("Format:")[0]
+        note = NOTES + "pending/wick.patch.md"
+        self.put(note, "## Highlights" + example)
+        self.commit("docs: paste the example")
+        self.plugin_ci(base, success=False)
+
+        self.put(note, f"## Highlights\n- {FEATURE}\n")
+        self.commit("docs: add the note")
+        self.plugin_ci(base, success=True)
+
+    def test_the_suggested_note_is_never_somebody_elses(self) -> None:
+        self.queued_repo()
+        for name in ("mend.patch.md", "mend-2.patch.md"):
+            self.put(NOTES + "pending/" + name, f"## Highlights\n- {EXTRA}\n")
+        base = self.commit("fix: queued")
+        self.put(PLUGIN + "/skills/lantern/SKILL.md", "# Lantern\nNew step.\n")
+        self.put(VERSION, "1.0.1\n\n")  # Not a version bump.
+        self.commit("fix: Mend")
+        self.assertIn("pending/mend-3.patch.md", self.plugin_ci(base, success=False))
+
+    def test_a_fix_with_an_empty_queue_is_not_left_waiting_unseen(self) -> None:
+        self.queued_repo()
+        base = self.git("rev-parse", "HEAD")
+        self.put(PLUGIN + "/skills/lantern/SKILL.md", "# Lantern\nNew step.\n")
+        self.commit("feat!: New step")
+        self.assertIn("pending/new-step.minor.md", self.plugin_ci(base, success=False))
+        self.assertEqual(self.plan(), "")  # The bot sees nothing to do.
+        self.put(VERSION, "2.0.0\n")
+        self.put(MANIFEST, META.replace('"1.0.1"', '"2.0.0"', 1))
+        self.put(NOTES + "v2.0.0.md", f"## Highlights\n- {FEATURE}\n")
+        self.commit("chore: explicit major")
+        self.plugin_ci(base, success=True)
+
+    def test_the_pr_title_decides_not_the_commits_under_it(self) -> None:
+        self.queued_repo()
+        base = self.git("rev-parse", "HEAD")
+        self.put(PLUGIN + "/skills/lantern/SKILL.md", "# Lantern\nReworded.\n")
+        self.commit("wip")
+        self.pr_title("perf: Load the skill faster")
+        self.assertIn(
+            "load-the-skill-faster.patch.md", self.plugin_ci(base, success=False)
+        )
+        self.pr_title("refactor(lantern): same skill, fewer words")
+        self.plugin_ci(base, success=True)
+
+    def test_an_instruction_change_needs_a_note_whatever_its_title(self) -> None:
+        # The rule text agents read is what a plugin does (#1547 was a docs PR).
+        self.queued_repo()
+        base = self.git("rev-parse", "HEAD")
+        self.put(PLUGIN + "/skills/lantern/SKILL.md", "# Lantern\nNever at noon.\n")
+        self.commit("chore: draft")
+        for title, name in {
+            "docs(lantern rule): never light it at noon": "never-light-it-at-noon",
+            "Fix: Light it later": "light-it-later",
+            "Never light it at noon": "never-light-it-at-noon",
+            "chore!: drop noon": "drop-noon",
+            'Revert "feat: noon"': "revert-feat-noon",
+            "Merge the noon rules": "merge-the-noon-rules",
+            "Featured skill rename": "featured-skill-rename",
+        }.items():
+            self.pr_title(title)
+            error = self.plugin_ci(base, success=False)
+            self.assertIn(f"pending/{name}.patch.md", error, title)
+        self.pr_title("feat(lantern)!: noon")
+        self.assertIn("pending/noon.minor.md", self.plugin_ci(base, success=False))
+        for kind in ("chore", "refactor", "test", "ci(plugins)", "build", "style"):
+            self.pr_title(f"{kind}: nothing to see")
+            self.plugin_ci(base, success=True)
+
+    def test_changes_nobody_receives_need_no_note(self) -> None:
+        self.queued_repo()
+        base = self.git("rev-parse", "HEAD")
+        self.put(PLUGIN + "/tests/test_wick.py", "assert True\n")
+        self.put(PLUGIN + "/README.md", "# Lantern\n")
+        self.commit("fix: flaky wick test")
+        self.plugin_ci(base, success=True)
+        # A plugin the marketplace does not list yet has nobody to tell.
+        self.put(CARD, '{"plugins":[]}\n')
+        base = self.commit("chore: unlist")
+        self.put(PLUGIN + "/skills/lantern/SKILL.md", "# Lantern\nNew step.\n")
+        self.commit("fix: step")
+        self.plugin_ci(base, success=True)
+
+    def test_a_branch_behind_main_is_judged_on_its_own_changes(self) -> None:
+        self.queued_repo()
+        fork = self.git("rev-parse", "HEAD")
+        self.put(PLUGIN + "/skills/lantern/SKILL.md", "# Lantern\nMain moved.\n")
+        self.put(NOTES + "pending/main.patch.md", f"## Highlights\n- {EXTRA}\n")
+        moved = self.commit("fix: main moved")
+        self.git("switch", "-q", "--detach", fork)
+        self.put("README.md", "unrelated\n")
+        self.commit("fix: something outside the plugin")
+        self.plugin_ci(moved, success=True)
 
     def test_queued_migration_links_are_local_to_their_own_note(self) -> None:
         self.queued_repo()

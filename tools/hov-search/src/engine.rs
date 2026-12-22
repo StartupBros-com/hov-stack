@@ -15,8 +15,7 @@ use crate::cards::{
     score_cards, CardAccumulator,
 };
 use crate::db::{
-    archive_path_for, format_utc_ts, is_helper_file, DriverDb, IndexStats, ResolvedFileFilter,
-    SessionSummary, StreamMeta,
+    archive_path_for, format_utc_ts, is_helper_file, DriverDb, IndexStats, SessionSummary, StreamMeta,
 };
 use crate::evidence::{
     excerpt, extract_jobs_inproc, parse_record_blocks, query_words, ExtractJob, LINE_CAP, WIDTH,
@@ -81,6 +80,16 @@ pub struct SearchRequest {
     pub embed_provider: Option<String>,
     pub rrf_k: Option<f64>,
     pub sem_weight: Option<f64>,
+}
+
+impl SearchRequest {
+    fn has_filters(&self) -> bool {
+        !self.agents.is_empty()
+            || !self.workspaces.is_empty()
+            || self.since.is_some()
+            || self.until.is_some()
+            || !self.exclude_sessions.is_empty()
+    }
 }
 
 impl Default for SearchRequest {
@@ -248,6 +257,11 @@ pub struct TimelineDay {
     pub top_workspaces: Vec<String>,
 }
 
+struct VectorHits {
+    ranked: Vec<(String, f32)>,
+    metas: HashMap<String, StreamMeta>,
+}
+
 pub struct SearchEngine {
     pub index_dir: PathBuf,
     pub archive_dir: PathBuf,
@@ -402,6 +416,14 @@ impl SearchEngine {
             None
         };
 
+        // Hybrid search shares one filter with lexical retries and session backfill.
+        let filter = if req.semantic_only {
+            None
+        } else {
+            self.file_filter(req)?
+        };
+        let file_filter = filter.as_ref();
+
         if !req.semantic_only {
             let _ = self.ensure_index()?;
             let query_group = if by_doc {
@@ -417,6 +439,7 @@ impl SearchEngine {
                 files_wanted,
                 req,
                 own_session.as_deref(),
+                file_filter,
             )?;
             wildcard_truncated |= trunc;
             echoes_suppressed += dropped;
@@ -430,6 +453,7 @@ impl SearchEngine {
                         files_wanted,
                         req,
                         own_session.as_deref(),
+                        file_filter,
                     )?;
                     wildcard_truncated |= or_trunc;
                     echoes_suppressed += or_dropped;
@@ -482,7 +506,11 @@ impl SearchEngine {
                         .and_then(|r| r);
                     match qvec_res {
                         Ok(qvec) => match self.vectors.as_ref() {
-                            Some(vidx) => Ok(vidx.search(&qvec, top_k)),
+                            Some(vidx) => {
+                                let lexical =
+                                    collected.iter().map(|c| c.meta.file.as_str()).collect();
+                                self.vector_hits(vidx, &qvec, top_k, req, file_filter, &lexical)
+                            }
                             None => Err("vector index unloaded".to_string()),
                         },
                         Err(e) => Err(e),
@@ -490,18 +518,19 @@ impl SearchEngine {
                 }
             };
             match sem_res {
-                Ok(sem_hits) => {
+                Ok(VectorHits {
+                    ranked: sem_hits,
+                    metas: sem_metas,
+                }) => {
                     for (f, sc) in &sem_hits {
                         sem_scores.insert(f.clone(), *sc);
                     }
                     if req.semantic_only {
                         mode = "semantic".to_string();
                         ranking = "semantic-cards".to_string();
-                        let files: Vec<String> = sem_hits.iter().map(|(f, _)| f.clone()).collect();
-                        let metas = self.db.get_streams(&files).unwrap_or_default();
                         collected.clear();
                         for (f, sc) in sem_hits {
-                            if let Some(meta) = metas.get(&f) {
+                            if let Some(meta) = sem_metas.get(&f) {
                                 if passes_filters(meta, req) {
                                     collected.push(CandidateHit {
                                         raw: RawHit {
@@ -526,12 +555,6 @@ impl SearchEngine {
                             .into_iter()
                             .map(|c| (c.meta.file.clone(), c))
                             .collect();
-                        let sem_only_files: Vec<String> = sem_hits
-                            .iter()
-                            .filter(|(f, _)| !by_file.contains_key(f))
-                            .map(|(f, _)| f.clone())
-                            .collect();
-                        let sem_metas = self.db.get_streams(&sem_only_files).unwrap_or_default();
                         let filtered_sem: Vec<(String, f32)> = sem_hits
                             .into_iter()
                             .filter(|(f, _)| {
@@ -605,6 +628,7 @@ impl SearchEngine {
                     need_total,
                     req,
                     own_session.as_deref(),
+                    file_filter,
                 )?;
                 wildcard_truncated |= trunc;
                 echoes_suppressed += dropped;
@@ -839,6 +863,65 @@ impl SearchEngine {
         }
     }
 
+    fn file_filter(&self, req: &SearchRequest) -> Result<Option<FileFilter>, String> {
+        self.db
+            .resolve_file_filter(
+                &req.agents,
+                &req.workspaces,
+                req.since,
+                req.until,
+                &req.exclude_sessions,
+            )
+            .map_err(|e| format!("filter resolution failed: {e}"))
+    }
+
+    fn vector_hits(
+        &self,
+        index: &CardVectorIndex,
+        query: &[f32],
+        top_k: usize,
+        req: &SearchRequest,
+        filter: Option<&FileFilter>,
+        lexical: &HashSet<&str>,
+    ) -> Result<VectorHits, String> {
+        let scan = |limit, filter: Option<&FileFilter>| -> Result<VectorHits, String> {
+            let ranked = index.search(query, limit, filter);
+            let files: Vec<_> = ranked
+                .iter()
+                .filter(|(f, _)| !lexical.contains(f.as_str()))
+                .map(|(f, _)| f.clone())
+                .collect();
+            let metas = self.db.get_streams(&files).map_err(|e| e.to_string())?;
+            Ok(VectorHits { ranked, metas })
+        };
+        if !req.has_filters() || matches!(filter, Some(FileFilter::Allow(_))) {
+            return scan(top_k, filter);
+        }
+        // One extra slot per excluded session usually covers singleton sessions.
+        // Refill against current streams if stale or ineligible rows still hide hits.
+        let limit = top_k + req.exclude_sessions.len().min(top_k);
+        let mut hits = scan(limit, filter)?;
+        hits.ranked.retain(|(f, _)| {
+            lexical.contains(f.as_str())
+                || hits.metas.get(f).is_some_and(|m| passes_filters(m, req))
+        });
+        if hits.ranked.len() >= top_k || index.len() <= limit {
+            hits.ranked.truncate(top_k);
+            return Ok(hits);
+        }
+        let current = self
+            .db
+            .matching_files(
+                &req.agents,
+                &req.workspaces,
+                req.since,
+                req.until,
+                &req.exclude_sessions,
+            )
+            .map_err(|e| format!("filter resolution failed: {e}"))?;
+        scan(top_k, Some(&current))
+    }
+
     fn collect_filtered(
         &self,
         query: &str,
@@ -846,44 +929,14 @@ impl SearchEngine {
         need: usize,
         req: &SearchRequest,
         own_session: Option<&str>,
+        file_filter: Option<&FileFilter>,
     ) -> Result<(Vec<CandidateHit>, bool, usize, bool), String> {
         let Some(ref idx) = self.index else {
             return Ok((Vec::new(), false, 0, true));
         };
-        if need == 0 {
+        if need == 0 || matches!(file_filter, Some(FileFilter::Allow(files)) if files.is_empty()) {
             return Ok((Vec::new(), false, 0, true));
         }
-
-        let narrows = !req.agents.is_empty()
-            || !req.workspaces.is_empty()
-            || req.since.is_some()
-            || req.until.is_some()
-            || !req.exclude_sessions.is_empty();
-
-        let file_filter: Option<FileFilter> = if narrows {
-            match self
-                .db
-                .resolve_file_filter(
-                    &req.agents,
-                    &req.workspaces,
-                    req.since,
-                    req.until,
-                    &req.exclude_sessions,
-                )
-                .map_err(|e| format!("filter resolution failed: {e}"))?
-            {
-                Some(ResolvedFileFilter::Allow(allowed)) => {
-                    if allowed.is_empty() {
-                        return Ok((Vec::new(), false, 0, true));
-                    }
-                    Some(FileFilter::Allow(allowed))
-                }
-                Some(ResolvedFileFilter::Deny(denied)) => Some(FileFilter::Deny(denied)),
-                None => None,
-            }
-        } else {
-            None
-        };
 
         // Filters are pushed straight into Tantivy's fast-field segment collectors,
         // so only echo padding is needed on the initial fetch (no 10x..1024x overfetch).
@@ -896,7 +949,7 @@ impl SearchEngine {
 
         loop {
             let (raw_hits, trunc) = idx
-                .search_raw_filtered(query, ask, group_by, file_filter.as_ref())
+                .search_raw_filtered(query, ask, group_by, file_filter)
                 .map_err(|e| format!("Tantivy query failed: {e}"))?;
             wildcard_truncated |= trunc;
             let raw_count = raw_hits.len();
@@ -1035,12 +1088,7 @@ impl SearchEngine {
         } else {
             req.query.clone()
         };
-        let has_filters = !req.agents.is_empty()
-            || !req.workspaces.is_empty()
-            || req.since.is_some()
-            || req.until.is_some()
-            || !req.exclude_sessions.is_empty();
-        let top_k = if has_filters { 1000 } else { 200 };
+        let top_k = if req.has_filters() { 1000 } else { 200 };
         Ok(QueryEmbedPlan {
             provider,
             endpoint,
@@ -2254,6 +2302,85 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vector_refill_only_counts_matching_current_streams() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE streams (file TEXT PRIMARY KEY, agent, key, version, session, cwd,
+                store_off, content_off, lines, first_ts, last_ts, docs);
+             INSERT INTO streams VALUES ('a','claude','a',1,'skip','/other',0,0,1,0,0,1),
+                                         ('b','claude','b',1,'keep','/wanted',0,0,1,0,0,1);",
+        )
+        .unwrap();
+        let engine = SearchEngine {
+            index_dir: Default::default(),
+            archive_dir: Default::default(),
+            index: None,
+            index_loaded: true,
+            db: DriverDb { conn },
+            vectors: None,
+            vectors_mtime: None,
+            echo_cache: None,
+        };
+        let index = CardVectorIndex::from_owned(
+            "test".into(),
+            "test".into(),
+            String::new(),
+            2,
+            vec!["gone".into(), "a".into(), "b".into()],
+            vec![[0; 32]; 3],
+            vec![1.0; 3],
+            vec![100, 0, 80, 60, 0, 100],
+        );
+        let check = |req: SearchRequest, expected: &str| {
+            let filter = engine.file_filter(&req).unwrap();
+            for prefilter in [None, filter.as_ref()] {
+                let hits = engine
+                    .vector_hits(&index, &[1.0, 0.0], 1, &req, prefilter, &HashSet::new())
+                    .unwrap();
+                assert_eq!(hits.ranked[0].0, expected);
+                assert!(passes_filters(&hits.metas[expected], &req));
+            }
+        };
+        for (session, expected) in [("skip", "b"), ("absent", "a")] {
+            check(
+                SearchRequest {
+                    exclude_sessions: vec![session.into()],
+                    ..Default::default()
+                },
+                expected,
+            );
+        }
+        // The lexical leg already supplied metadata for this hybrid hit.
+        let req = SearchRequest {
+            workspaces: vec!["wanted".into()],
+            ..Default::default()
+        };
+        let filter = engine.file_filter(&req).unwrap();
+        let hits = engine
+            .vector_hits(
+                &index,
+                &[1.0, 0.0],
+                1,
+                &req,
+                filter.as_ref(),
+                &HashSet::from(["b"]),
+            )
+            .unwrap();
+        assert_eq!(hits.ranked[0].0, "b");
+        assert!(hits.metas.is_empty());
+
+        let mut workspaces = vec!["absent".to_string(); 1000];
+        workspaces.push("wanted".into());
+        check(
+            SearchRequest {
+                workspaces,
+                ..Default::default()
+            },
+            "b",
+        );
+    }
 
     #[test]
     fn wanted_evidence_skips_blocks_for_minimal_and_summary() {

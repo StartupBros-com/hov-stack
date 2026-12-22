@@ -25,7 +25,6 @@ trap 'rm -rf "$TDIR"' EXIT
 
 HOME_D="$TDIR/home"; mkdir -p "$HOME_D"
 export PRO_GATE_HOME="$HOME_D" PRO_GATE_DAEMON_LIB_ONLY=1
-unset PRO_REVIEW_INPUT
 . "$HERE/../daemon/daemon.sh"
 unset PRO_GATE_DAEMON_LIB_ONLY
 

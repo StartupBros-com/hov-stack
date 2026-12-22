@@ -53,13 +53,10 @@ check 'installer does not copy plugin-owned agent' "$([ ! -e "$SBI/cdir/agents/o
 
 echo '# U4: daemon consumes all typed actions without legacy policy inference'
 TYPED_HOME="$TDIR/typed-runtime"; mkdir -p "$TYPED_HOME"
-unset PRO_REVIEW_INPUT
+export PRO_REVIEW_INPUT=connector   # a leftover of the removed delivery modes: ignored, never passed on
 export PRO_GATE_HOME="$TYPED_HOME" PRO_GATE_DAEMON_LIB_ONLY=1
 . "$HERE/../daemon/daemon.sh"
 unset PRO_GATE_DAEMON_LIB_ONLY
-check 'daemon defaults PRO_REVIEW_INPUT to empty/inherit-engine' "$([ -z "$DD_INPUT" ] && [ "${#DD_INPUT_ARGS[@]}" -eq 0 ]; echo $?)" "input=$DD_INPUT args=${DD_INPUT_ARGS[*]}"
-PRO_GATE_HOME="$TYPED_HOME" PRO_REVIEW_INPUT=invalid bash "$HERE/../daemon/daemon.sh" >"$TYPED_HOME/invalid-input.log" 2>&1; input_rc=$?
-check 'invalid PRO_REVIEW_INPUT fails closed at startup' "$([ "$input_rc" -ne 0 ] && grep -Fq 'must be one of: empty, both, bundle, connector' "$TYPED_HOME/invalid-input.log"; echo $?)" "rc=$input_rc"
 # TYPED_STATE tracks daemon.sh's real $STATE ledger (processed-v2.tsv), not $STATE_LEGACY's
 # processed.tsv -- #184 finding 1 (round 5): before that fix, allow-existing-merge-workflow never
 # reached mark_processed_heads, so pointing this at the wrong file was silently inert; now that a
@@ -90,13 +87,13 @@ RUN_PROMPT="$TYPED_HOME/run.prompt"
 # review. Same rule as the r1 P2 recovery path below.
 printf -v EXPECTED_EFFECT '%q ' "$TYPED_ENGINE" --review-decision --review-decision-effect "$RUN_DECISION" --pr 1983 --repo "$TYPED_HOME" --out "$TYPED_LOG.review"
 MOCK_PROMPT="$RUN_PROMPT" DD_ENGINE="$TYPED_ENGINE" DD_NWO=acme/widgets DD_NUM=1983 DD_SHA=1111111111111111111111111111111111111111 DD_WORKTREE="$TYPED_HOME" DD_LOG="$TYPED_LOG" daemon_run_review_worker "$RUN_DECISION"; worker_rc=$?
-check 'empty daemon input omits --input from the guarded effect worker argv' "$(grep -Fqx 'First action: execute this exact argv-quoted guarded runtime effect; it rechecks the saved review-decision/v1 before any charge or submission:' "$RUN_PROMPT" && grep -Fq "$EXPECTED_EFFECT" "$RUN_PROMPT" && ! grep -Fq -- '--input ' "$RUN_PROMPT"; echo $?)" "rc=$worker_rc"
+check 'daemon passes no --input in the guarded effect worker argv' "$(grep -Fqx 'First action: execute this exact argv-quoted guarded runtime effect; it rechecks the saved review-decision/v1 before any charge or submission:' "$RUN_PROMPT" && grep -Fq "$EXPECTED_EFFECT" "$RUN_PROMPT" && ! grep -Fq -- '--input ' "$RUN_PROMPT"; echo $?)" "rc=$worker_rc"
 check 'run worker prompt restores fix/test/commit/push/comment lifecycle and no-merge guard' "$(grep -Fq '/pro-gate skill' "$RUN_PROMPT" && grep -Fq 'sanity-check every P0/P1' "$RUN_PROMPT" && grep -Fq 'tests and lint' "$RUN_PROMPT" && grep -Fq 'commit the fixes' "$RUN_PROMPT" && grep -Fq 'push this branch to origin' "$RUN_PROMPT" && grep -Fq 'exactly one audit PR comment' "$RUN_PROMPT" && grep -Fq 'Never merge' "$RUN_PROMPT"; echo $?)"
 AGENT_DECISION="$TYPED_HOME/agent-decision.json"; typed_decision 3 "$AGENT_DECISION"
 AGENT_PROMPT="$TYPED_HOME/agent.prompt"; raw_marker="$(jq -r '.facts.prior_review.marker' "$AGENT_DECISION")"
 MOCK_PROMPT="$AGENT_PROMPT" DD_ENGINE="$TYPED_ENGINE" DD_NWO=acme/widgets DD_NUM=1983 DD_SHA=1111111111111111111111111111111111111111 DD_WORKTREE="$TYPED_HOME" DD_LOG="$TYPED_LOG" daemon_run_agent_task "$AGENT_DECISION" fix-review-findings; agent_rc=$?
 check 'successful typed agent task returns completion' "$([ "$agent_rc" -eq 0 ]; echo $?)" "rc=$agent_rc"
-check 'empty daemon input omits --input from query-only agent re-entry' "$(grep -Fq 'Control-safe typed action: fix-review-findings.' "$AGENT_PROMPT" && grep -Fq "PR #1983 (acme/widgets), local repository $TYPED_HOME." "$AGENT_PROMPT" && grep -Fq "$AGENT_DECISION" "$AGENT_PROMPT" && grep -Fq -- '--review-decision --json --pr 1983' "$AGENT_PROMPT" && ! grep -Fq -- '--input ' "$AGENT_PROMPT" && ! grep -F -- '--review-decision --json' "$AGENT_PROMPT" | grep -Fq -- '--out'; echo $?)"
+check 'daemon passes no --input in query-only agent re-entry' "$(grep -Fq 'Control-safe typed action: fix-review-findings.' "$AGENT_PROMPT" && grep -Fq "PR #1983 (acme/widgets), local repository $TYPED_HOME." "$AGENT_PROMPT" && grep -Fq "$AGENT_DECISION" "$AGENT_PROMPT" && grep -Fq -- '--review-decision --json --pr 1983' "$AGENT_PROMPT" && ! grep -Fq -- '--input ' "$AGENT_PROMPT" && ! grep -F -- '--review-decision --json' "$AGENT_PROMPT" | grep -Fq -- '--out'; echo $?)"
 check 'agent-task prompt excludes raw decision-envelope content' "$(! grep -Fq "$raw_marker" "$AGENT_PROMPT"; echo $?)" "marker=$raw_marker"
 daemon_agent_task_available(){ return 1; }
 MOCK_PROMPT="$AGENT_PROMPT" DD_ENGINE="$TYPED_ENGINE" DD_NWO=acme/widgets DD_NUM=1983 DD_SHA=1111111111111111111111111111111111111111 DD_WORKTREE="$TYPED_HOME" DD_LOG="$TYPED_LOG" daemon_run_agent_task "$AGENT_DECISION" fix-review-findings; agent_rc=$?
@@ -106,14 +103,7 @@ MOCK_CLAUDE_RC=1 MOCK_PROMPT="$AGENT_PROMPT" DD_ENGINE="$TYPED_ENGINE" DD_NWO=ac
 check 'failed typed agent task is deferred, not completed' "$([ "$agent_rc" -eq 1 ]; echo $?)" "rc=$agent_rc"
 : > "$TYPED_ENGINE_CALLS"
 MOCK_ENGINE_CALLS="$TYPED_ENGINE_CALLS" MOCK_FRESH="$RUN_DECISION" DD_ENGINE="$TYPED_ENGINE" DD_NWO=acme/widgets DD_NUM=1983 DD_SHA=1111111111111111111111111111111111111111 DD_WORKTREE="$TYPED_HOME" DD_LOG="$TYPED_LOG" daemon_handle_review_worker_failure 124; default_query_rc=$?
-check 'empty daemon input omits --input from replacement query argv' "$([ "$default_query_rc" -eq 1 ] && grep -Fq -- '--review-decision --json --pr 1983' "$TYPED_ENGINE_CALLS" && ! grep -Fq -- '--input ' "$TYPED_ENGINE_CALLS"; echo $?)" "rc=$default_query_rc calls=$(cat "$TYPED_ENGINE_CALLS")"
-
-# An explicit daemon value stays byte-identical across every subsequent command.
-DD_INPUT=connector; DD_INPUT_ARGS=(--input "$DD_INPUT")
-EXPLICIT_RUN_PROMPT="$TYPED_HOME/run-explicit.prompt"
-printf -v EXPLICIT_EFFECT '%q ' "$TYPED_ENGINE" --review-decision --review-decision-effect "$RUN_DECISION" --pr 1983 --repo "$TYPED_HOME" --input connector --out "$TYPED_LOG.review"
-MOCK_PROMPT="$EXPLICIT_RUN_PROMPT" DD_ENGINE="$TYPED_ENGINE" DD_NWO=acme/widgets DD_NUM=1983 DD_SHA=1111111111111111111111111111111111111111 DD_WORKTREE="$TYPED_HOME" DD_LOG="$TYPED_LOG" daemon_run_review_worker "$RUN_DECISION"; explicit_worker_rc=$?
-check 'explicit connector input is preserved byte-identically in worker argv' "$([ "$explicit_worker_rc" -eq 0 ] && grep -Fq "$EXPLICIT_EFFECT" "$EXPLICIT_RUN_PROMPT"; echo $?)" "rc=$explicit_worker_rc"
+check 'daemon passes no --input in replacement query argv' "$([ "$default_query_rc" -eq 1 ] && grep -Fq -- '--review-decision --json --pr 1983' "$TYPED_ENGINE_CALLS" && ! grep -Fq -- '--input ' "$TYPED_ENGINE_CALLS"; echo $?)" "rc=$default_query_rc calls=$(cat "$TYPED_ENGINE_CALLS")"
 
 # #151: the FRESH-review worker obeys the same rule as the r1 P2 recovery path. It used to send a
 # fixed 60m whenever PRO_REVIEW_ENGINE_TIMEOUT was unset, and because the engine treats any
@@ -131,20 +121,19 @@ FRESH_TIMEOUT_SET_PROMPT="$TYPED_HOME/run-timeout-set.prompt"
 check '#151: daemon fresh review passes an explicit PRO_REVIEW_ENGINE_TIMEOUT through as --timeout' \
   "$([ -s "$FRESH_TIMEOUT_SET_PROMPT" ] && grep -Fq -- '--timeout 9m' "$FRESH_TIMEOUT_SET_PROMPT"; echo $?)" "prompt=$(head -c 200 "$FRESH_TIMEOUT_SET_PROMPT" 2>/dev/null | tr '\n' ' ')"
 
-# A nonzero run worker must re-query with the same input before it can consume the wrapper budget.
+# A nonzero run worker must re-query before it can consume the wrapper budget.
 FAIL_NOTES=0
 note_fail(){ FAIL_NOTES=$((FAIL_NOTES + 1)); }
 for fresh_index in 0 1; do
   FRESH_DECISION="$TYPED_HOME/fresh-$fresh_index.json"; typed_decision "$fresh_index" "$FRESH_DECISION"
   FAIL_NOTES=0
-  MOCK_ENGINE_CALLS="$TYPED_ENGINE_CALLS" MOCK_FRESH="$FRESH_DECISION" DD_ENGINE="$TYPED_ENGINE" DD_INPUT=both DD_NWO=acme/widgets DD_NUM=1983 DD_SHA=1111111111111111111111111111111111111111 DD_WORKTREE="$TYPED_HOME" DD_LOG="$TYPED_LOG" daemon_handle_review_worker_failure 124; failure_rc=$?
+  MOCK_ENGINE_CALLS="$TYPED_ENGINE_CALLS" MOCK_FRESH="$FRESH_DECISION" DD_ENGINE="$TYPED_ENGINE" DD_NWO=acme/widgets DD_NUM=1983 DD_SHA=1111111111111111111111111111111111111111 DD_WORKTREE="$TYPED_HOME" DD_LOG="$TYPED_LOG" daemon_handle_review_worker_failure 124; failure_rc=$?
   fresh_action="$(jq -r .action "$FRESH_DECISION")"
   check "nonzero run worker + fresh typed $fresh_action leaves wrapper failure budget untouched" "$([ "$failure_rc" -eq 2 ] && [ "$FAIL_NOTES" -eq 0 ]; echo $?)" "rc=$failure_rc notes=$FAIL_NOTES"
 done
 NONRECOVERABLE_DECISION="$TYPED_HOME/fresh-run.json"; typed_decision 2 "$NONRECOVERABLE_DECISION"; FAIL_NOTES=0
-MOCK_ENGINE_CALLS="$TYPED_ENGINE_CALLS" MOCK_FRESH="$NONRECOVERABLE_DECISION" DD_ENGINE="$TYPED_ENGINE" DD_INPUT=both DD_NWO=acme/widgets DD_NUM=1983 DD_SHA=1111111111111111111111111111111111111111 DD_WORKTREE="$TYPED_HOME" DD_LOG="$TYPED_LOG" daemon_handle_review_worker_failure 124; failure_rc=$?
+MOCK_ENGINE_CALLS="$TYPED_ENGINE_CALLS" MOCK_FRESH="$NONRECOVERABLE_DECISION" DD_ENGINE="$TYPED_ENGINE" DD_NWO=acme/widgets DD_NUM=1983 DD_SHA=1111111111111111111111111111111111111111 DD_WORKTREE="$TYPED_HOME" DD_LOG="$TYPED_LOG" daemon_handle_review_worker_failure 124; failure_rc=$?
 check 'nonrecoverable fresh typed replacement retains note_fail behavior' "$([ "$failure_rc" -eq 1 ] && [ "$FAIL_NOTES" -eq 1 ]; echo $?)" "rc=$failure_rc notes=$FAIL_NOTES"
-check 'explicit connector input is reused by fresh query' "$(grep -F -- '--review-decision --json' "$TYPED_ENGINE_CALLS" | grep -Fq -- '--input connector'; echo $?)"
 
 REVIEW_WORKERS=0; AGENT_TASKS=0
 daemon_run_review_worker(){ REVIEW_WORKERS=$((REVIEW_WORKERS + 1)); return 0; }
@@ -181,7 +170,6 @@ check 'gate #148 r1 P2: daemon recovery sends no --timeout when PRO_REVIEW_ENGIN
 RECOVER_CALL="$(grep -F -- '--recover ' "$TYPED_ENGINE_CALLS" | tail -1)"
 check 'gate #148 r1 P2: daemon recovery passes an explicit PRO_REVIEW_ENGINE_TIMEOUT through as --timeout' \
   "$(grep -Fq -- '--timeout 7m' <<<"$RECOVER_CALL"; echo $?)" "call=$RECOVER_CALL"
-check 'explicit connector input is reused by guarded effect rechecks' "$(grep -F -- '--review-decision-effect' "$TYPED_ENGINE_CALLS" | grep -Fq -- '--input connector'; echo $?)"
 
 # #184/#184c: completion requires a typed current-head outcome, not a subprocess exit code. A
 # successful agent task is progress -- it never marks the SHA. A completed run-granted-review

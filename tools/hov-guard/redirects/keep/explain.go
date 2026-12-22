@@ -46,7 +46,7 @@ func Explain(v Verdict) []string {
 	case v.Fixed:
 		lines = append(lines, "This one has no override. If it really is meant, stop and ask the person you work for; do not reach for another rm or another tool.")
 	case v.Reason == Worktree:
-		lines = append(lines, fmt.Sprintf("`git worktree remove %s` removes it, and refuses while it holds uncommitted work.", v.Path))
+		lines = append(lines, fmt.Sprintf("Check populated submodules and paths marked h, s or S by `git ls-files -v`. Even `git worktree remove %s` can discard edits hidden from status.", v.Path))
 		fallthrough
 	default:
 		lines = append(lines, fmt.Sprintf("To remove it on purpose, set %s=%s on the command you ran: it reaches an rm inside a script too. Several folders are separated by ':'.", Named, v.Path))

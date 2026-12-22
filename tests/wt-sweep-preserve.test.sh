@@ -97,6 +97,75 @@ out=$(sweep "$TMP/control" 0 "$EMPTY")
 gone "control: removed when nothing holds it" "$TMP/control/repo-wt"
 hasnot "control: no deliverable copy reported" "$out" "deliverable"
 
+# A skipped tracked file is not in status or the archive of visible edits.
+mkfix hidden
+WT="$TMP/hidden/repo-wt"
+git -C "$WT" update-index --skip-worktree -- base.txt || exit 1
+printf 'only here\n' >"$WT/base.txt"
+out=$(sweep "$TMP/hidden" 1 "$EMPTY")
+hasnot "hidden edit: no removal planned" "$out" 'worktree remove'
+out=$(sweep "$TMP/hidden" 0 "$EMPTY")
+kept "hidden edit: apply kept the worktree" "$WT"
+grep -qx 'only here' "$WT/base.txt" && ok "hidden bytes survived" || no "hidden bytes lost"
+if [ -d "$WT" ]; then
+  printf 'base\n' >"$WT/base.txt"
+  out=$(sweep "$TMP/hidden" 0 "$EMPTY")
+  gone "unchanged skip-worktree file does not block cleanup" "$WT"
+fi
+
+mkfix nested
+WT="$TMP/nested/repo-wt"
+git clone -q "$TMP/nested/repo" "$WT/sub/vendor" || exit 1
+printf 'parent edit\n' >"$WT/base.txt"
+before=$(git -C "$WT" rev-parse HEAD)
+out=$(FRESH_WORK_HOURS=0 sweep "$TMP/nested" 0 "$EMPTY")
+has "nested checkout: refuse before staging" "$out" 'nested checkout'
+[ "$(git -C "$WT" rev-parse HEAD)" = "$before" ] && git -C "$WT" diff --cached --quiet && ok "nested checkout: no gitlink committed or staged" || no "nested checkout: changed parent"
+
+mkfix untracked
+WT="$TMP/untracked/repo-wt"
+git -C "$WT" config status.showUntrackedFiles no
+printf 'unique\n' >"$WT/private.txt"
+out=$(sweep "$TMP/untracked" 0 "$EMPTY")
+grep -qx unique "$WT/private.txt" && ok "hidden untracked file holds the fresh tree" || no "hidden untracked file lost"
+
+mkfix module
+WT="$TMP/module/repo-wt"
+git -C "$WT" -c protocol.file.allow=always submodule add -q -- "$TMP/module/repo" dep || exit 1
+git -C "$WT" commit -qm 'local submodule' || exit 1
+git -C "$WT" push -q origin module || exit 1
+out=$(sweep "$TMP/module" 1 "$EMPTY")
+hasnot "populated module: no impossible removal planned" "$out" 'worktree remove'
+out=$(sweep "$TMP/module" 0 "$EMPTY")
+hasnot "populated module: skip rather than failing during removal" "$out" '!! FAILED'
+kept "populated module: worktree kept" "$WT"
+git -C "$WT/dep" update-index --assume-unchanged -- base.txt || exit 1
+printf 'private work\n' >"$WT/dep/base.txt"
+out=$(sweep "$TMP/module" 0 "$EMPTY")
+grep -qx 'private work' "$WT/dep/base.txt" && ok "hidden submodule bytes survived" || no "hidden submodule bytes lost"
+
+# Save an ordinary edit after the sweeper's last probe, just as Git receives
+# the removal. Only the fixture path is touched. Git makes the real decision.
+mkfix lastwrite
+WT="$TMP/lastwrite/repo-wt"
+mkdir -p "$TMP/last-bin"
+cat >"$TMP/last-bin/git" <<'STUB'
+#!/usr/bin/env bash
+# A worktree path in the sweep's environment would trip its live-process check.
+if [ "${3-} ${4-}" = 'worktree remove' ] && [ "${!#}" = "${ROOT:?}/repo-wt" ]; then
+  printf 'late save\n' >"$ROOT/repo-wt/base.txt" || exit 1
+  printf '%s\n' "$*" >"$ROOT/removal" || exit 1
+fi
+exec "$REAL_GIT" "$@"
+STUB
+chmod +x "$TMP/last-bin/git"
+REAL_GIT=$(command -v git)
+out=$(REAL_GIT="$REAL_GIT" PATH="$TMP/last-bin:$PATH" sweep "$TMP/lastwrite" 0 "$EMPTY")
+grep -Fxq -- "-C $TMP/lastwrite/repo worktree remove $WT" "$TMP/lastwrite/removal" && ok "late save reached unforced removal" || no "late save did not reach unforced removal"
+has "Git refused the changed worktree" "$out" "!! FAILED: git -C '$TMP/lastwrite/repo' worktree remove '$WT'"
+grep -qx 'late save' "$WT/base.txt" && ok "Git kept a last-moment edit" || no "last-moment edit lost"
+has "a refused removal isn't counted as removed" "$out" 'removed:0'
+
 # --- 2. a working job whose transcript lives under the worktree holds it ---------
 mkfix jobwork
 H="$TMP/h-jobwork"; WT="$TMP/jobwork/repo-wt"

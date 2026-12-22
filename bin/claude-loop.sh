@@ -28,7 +28,7 @@
 # pre-flight, claude -p, and the final push. It opens no PR: the
 # pr-open-if-missing.sh helper that did is retired (fleet teardown move 7,
 # 2026-10-17), so the run log names the pushed branch and the caller opens
-# the PR with `gh pr create`. The review gate still finds a PR that exists.
+# the PR with `gh pr create`.
 # Both flags are required together: one without the other is a usage error,
 # not a silently different mode.
 #
@@ -92,11 +92,7 @@ notify() {
 # registry (mirrors DISPATCHER_LEDGER_FILE elsewhere in this harness).
 DISPATCHER_COST_BIN="${DISPATCHER_COST_BIN:-$SCRIPTS_DIR/dispatcher-cost.py}"
 DISPATCHER_LEDGER_BIN="${DISPATCHER_LEDGER_BIN:-$SCRIPTS_DIR/dispatcher-ledger.sh}"
-PRO_GATE_LOOP_BIN="${PRO_GATE_LOOP_BIN:-$SCRIPTS_DIR/pro-gate-loop.sh}"
 LIVE_SESSIONS_BIN="${LIVE_SESSIONS_BIN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../hooks/lib" 2>/dev/null && pwd)/live-sessions.js}"
-# owner_repo_of, for the review gate's repo identity check.
-# shellcheck source=../scripts/lib/gh-repo-helpers.sh
-. "$SCRIPTS_DIR/lib/gh-repo-helpers.sh"
 # shellcheck source=../scripts/lib/headless-gateway-model.sh
 . "$SCRIPTS_DIR/lib/headless-gateway-model.sh"
 
@@ -141,17 +137,11 @@ EMPTY=""         # set post-run when the branch gained no commits beyond the
                  # carried as empty:true on the ledger's ended row.
 START_SHA=""     # worktree HEAD captured immediately before claude launches;
                  # the empty-delivery check compares the end HEAD against it.
-GATE_RESULT=""   # what the wrapper-driven pro-gate loop ended with
-                 # (dotfiles#985), or empty when it did not run; named on the
-                 # run-end notify so a gated run is never reported as a bare
-                 # "finished OK".
 FAILURE_REASON=""
 TRACKING_FAILED=""
 FINAL_STATE_UNKNOWN=""
-GATE_NONCRITICAL=""
 
-# Query failures must not turn into a clean worktree. Called again after the
-# terminal gate, whose fixer may have changed both the tree and its HEAD.
+# Query failures must not turn into a clean worktree.
 capture_worktree_state() {
   local status
   DIRTY_N="" END_SHA="" FINAL_STATE_UNKNOWN=""
@@ -160,50 +150,6 @@ capture_worktree_state() {
   fi
   END_SHA=$(git -C "$WT" rev-parse HEAD 2>>"${LOG:-/dev/null}") || END_SHA=""
   [ -n "$DIRTY_N" ] && [ -n "$END_SHA" ] || FINAL_STATE_UNKNOWN="worktree state unknown"
-}
-
-# Only the current invocation's latest validated runtime decision can prove
-# a handled stop. SHIP with applicable/bound/provenance-valid completed facts
-# (marker, artifact digest and evidence mode all present and canonical)
-# is positive noncritical proof; FIX-FIRST has no severity counts in this
-# contract and stays unknown. The rounds .last sidecar has no head binding.
-gate_noncritical() {
-  local work=$1 head=$2 pr=$3 dir n latest=0 decision="" slug
-  [ -n "$work" ] && [ -n "$head" ] || return 1
-  for dir in "$work"/q*; do
-    n=${dir##*/q}
-    case "$n" in ''|*[!0-9]*) continue ;; esac
-    if [ "$n" -gt "$latest" ]; then latest=$n; decision="$dir/decision.json"; fi
-  done
-  [ -f "$decision" ] && [ ! -L "$decision" ] || return 1
-  slug=$(owner_repo_of "$WT")
-  [ -n "$slug" ] || return 1
-  jq -e --arg head "$head" --argjson pr "$pr" --arg slug "$slug" '
-    def result:
-      type == "object"
-      and (.canonical_identity | type == "string" and length > 0
-        and length <= 256 and test("^[A-Za-z0-9._:/+-]+$"))
-      and (.charged_spend_epoch | type == "number" and floor == .)
-      and (all(.applicable, .legacy, .binding_valid, .provenance_valid,
-        .bindable, .collected; type == "boolean"))
-      and (.verdict | IN("SHIP", "FIX-FIRST", "NEEDS-DISCUSSION", "NONE"))
-      and (.marker | type == "string" and test("^pg-run-[A-Za-z0-9.-]+$"))
-      and (.artifact_digest | type == "string" and test("^[0-9a-f]{64}$"))
-      and (.evidence_mode |
-        IN("full-pr", "scoped-delta", "connector", "caller-patch", "none"));
-    (.facts.completed_results | type == "array" and length > 0
-      and all(.[]; result)) as $valid
-    | ([.facts.completed_results[]? | select(.applicable == true or .legacy == true)]
-      | sort_by(.charged_spend_epoch)) as $results
-    | $results[-1] as $last
-    | $valid and .contract.contract_id == "review-decision/v1" and .contract.contract_version == 1
-      and .facts.target.head_oid == $head and .facts.target.pr == $pr
-      and (.facts.target.owner + "/" + .facts.target.repo) == $slug
-      and ($results | map(select(.charged_spend_epoch == $last.charged_spend_epoch)) | length) == 1
-      and $last.verdict == "SHIP" and $last.applicable == true and $last.legacy == false
-      and $last.binding_valid == true and $last.provenance_valid == true
-      and $last.bindable == true and $last.collected == true
-  ' "$decision" >/dev/null 2>&1
 }
 
 finish() {
@@ -227,12 +173,7 @@ finish() {
   # catches kill paths nobody has enumerated yet.
   local empty_warn=""
   [ -n "${EMPTY:-}" ] && empty_warn=" [no commits produced]"
-  local gate_note=""
-  [ -n "${GATE_RESULT:-}" ] && gate_note=" [pro-gate: $GATE_RESULT]"
   local summary action="Next: inspect the run log and resume the affected work after fixing the failure."
-  case "${GATE_RESULT:-}" in
-    ask-named-product-choice*) action="Next: answer the product decision in the PR comment." ;;
-  esac
   if [ -n "${CUT_SHORT:-}" ]; then
     # Stopped-not-done, never "finished OK": something killed the run mid-task
     # (issue #562 for the budget fence, #583 generalized; the #558 and
@@ -249,9 +190,9 @@ finish() {
     fi
     summary="$stop_label (exit $rc) — $stop_why, NOT done — repo=$repo_name branch=${BRANCH:-?} worktree=${WT:-?} ($wt_state)$empty_warn${PR_URL:+ pr=$PR_URL} log=${LOG:-?}$push_warn"
   elif [ "$rc" = 0 ]; then
-    summary="finished OK — repo=$repo_name branch=${BRANCH:-?}${PR_URL:+ pr=$PR_URL} log=${LOG:-?}$push_warn$dirty_warn$empty_warn$gate_note"
+    summary="finished OK — repo=$repo_name branch=${BRANCH:-?}${PR_URL:+ pr=$PR_URL} log=${LOG:-?}$push_warn$dirty_warn$empty_warn"
   else
-    summary="FAILED (exit $rc) — ${FAILURE_REASON:-the automated worker stopped unexpectedly} — repo=$repo_name branch=${BRANCH:-?}${PR_URL:+ pr=$PR_URL} log=${LOG:-?}$push_warn$dirty_warn$empty_warn$gate_note"
+    summary="FAILED (exit $rc) — ${FAILURE_REASON:-the automated worker stopped unexpectedly} — repo=$repo_name branch=${BRANCH:-?}${PR_URL:+ pr=$PR_URL} log=${LOG:-?}$push_warn$dirty_warn$empty_warn"
   fi
   # Routine success and classified, handled stops stay in the run log. Keep
   # stranded/empty work, failed monitoring, and human decisions visible.
@@ -259,10 +200,6 @@ finish() {
   [ "$rc" = 0 ] || actionable=true
   [ -z "$push_warn$dirty_warn$empty_warn" ] || actionable=true
   [ -z "${TRACKING_FAILED:-}${FINAL_STATE_UNKNOWN:-}" ] || actionable=true
-  case "${GATE_RESULT:-}" in
-    ask-named-product-choice*|failed*) actionable=true ;;
-    bounded*|stop-without-new-review*) [ "${GATE_NONCRITICAL:-}" = 1 ] || actionable=true ;;
-  esac
   local_event "$summary"
   if [ "$actionable" = true ]; then
     local observed="finished OK, but work needs attention"
@@ -271,15 +208,6 @@ finish() {
     elif [ "$rc" != 0 ]; then
       observed="FAILED (exit $rc): ${FAILURE_REASON:-the automated worker stopped unexpectedly}"
     fi
-    case "${GATE_RESULT:-}" in
-      ask-named-product-choice*) observed="$observed; a product decision is needed in the PR" ;;
-      failed-pr-lookup*) observed="$observed; review/monitoring unavailable: could not look up the open PR for review; review status unknown"
-        action="Next: check the PR and run its review before merging." ;;
-      failed*) observed="$observed; automatic review failed"
-        action="Next: inspect the review failure in the PR and run log; restore review before merging." ;;
-      bounded*|stop-without-new-review*) observed="$observed; review stopped without current noncritical proof"
-        action="Next: inspect the remaining review findings and evidence in the PR before merging; no review retry is implied." ;;
-    esac
     [ -z "${TRACKING_FAILED:-}" ] || observed="$observed; $TRACKING_FAILED"
     [ -z "${FINAL_STATE_UNKNOWN:-}" ] || observed="$observed; $FINAL_STATE_UNKNOWN"
     if [ -n "${FAILURE_REASON:-}" ]; then
@@ -510,10 +438,7 @@ rm -f "$CLAUDE_LOOP_STOP_MARKER" "$STOP_MARKER_FALLBACK" 2>/dev/null || true
 # default so it only catches a true runaway; override per-run with CLAUDE_LOOP_MAX_USD.
 # Default $20 -> $60 (issue #562 amendment, operator decision 2026-08-28): the
 # first feature-sized dispatched run died ~90% done near $20 — as shipped, the
-# fence was killing legitimate work. Until the dispatcher retired
-# (2026-10-17, dotfiles#1872), dispatcher-tick.sh exported
-# config/dispatcher.env's MAX_USD key as CLAUDE_LOOP_MAX_USD at launch.
-# Nothing reads that key now: this default and CLAUDE_LOOP_MAX_USD decide.
+# fence was killing legitimate work. This default and CLAUDE_LOOP_MAX_USD decide.
 MAX_USD="${CLAUDE_LOOP_MAX_USD:-60}"
 
 # Background-task wait ceiling (issue #583): in -p mode the SDK waits for
@@ -740,73 +665,6 @@ if [ -n "$CUT_SHORT" ]; then
   [ "$CUT_SHORT" = budget ] && exit "$BUDGET_STOP_EXIT"
   exit "$CUT_SHORT_EXIT"
 fi
-# Terminal review gate (dotfiles#985): the pro-gate loop runs HERE, in the
-# wrapper, after the child has pushed -- never in the child. A headless
-# session ends the moment the model stops to wait, and the loop is mostly
-# waiting (CI, a 30-minute Oracle round, CI again after each fix); the first
-# child told to run the skill itself (a private research repository's #158, 2026-09-04)
-# ended on "wait for CI before running pro-gate" with zero skill calls. Only a
-# clean, delivered, pushed run is gated: cut-short runs exited above, and a
-# dirty or empty branch has nothing a reviewer should be charged for. The
-# switch rides in from the dispatcher (DISPATCHER_PRO_GATE -> PRO_GATE_LOOP);
-# a bare interactive run never gates unless its caller asks. The loop has no
-# merge authority, and this wrapper still ends at "review the work, then
-# merge or discard" -- an allow is the gate's word, the merge is not.
-# DIRTY_N is read as `${DIRTY_N:-}` on purpose: an unreadable `git status`
-# leaves it empty, and empty must read as "unknown, do not gate", never as
-# clean. `do_push` is required too, so "push never attempted" cannot pass
-# for "push succeeded" (inward vet, 2026-09-04).
-if [ "${PRO_GATE_LOOP:-0}" = 1 ] && [ -z "$EMPTY" ] \
-   && [ "${DIRTY_N:-}" = 0 ] && [ "$do_push" = 1 ] && [ -z "$PUSH_FAILED" ]; then
-  if ! GATE_PR_INFO=$(gh pr list --head "$BRANCH" --state open --json number,url --jq '.[0] | select(. != null) | [.number, .url] | @tsv' 2>>"${LOG:-/dev/null}"); then
-    GATE_RESULT="failed-pr-lookup: could not look up the open PR for review; review status unknown"
-    echo "==> pro-gate loop $GATE_RESULT" | tee -a "${LOG:-/dev/null}" || true
-  elif [ -z "$GATE_PR_INFO" ]; then
-    GATE_RESULT="skipped: no open PR for $BRANCH"
-    echo "==> pro-gate loop $GATE_RESULT" | tee -a "${LOG:-/dev/null}" || true
-  else
-    # Keep the number and URL from that same result (#1732).
-    IFS=$'\t' read -r GATE_PR PR_URL <<<"$GATE_PR_INFO"
-    echo "==> pro-gate loop on PR #$GATE_PR (wrapper-driven, dotfiles#985)" | tee -a "${LOG:-/dev/null}" || true
-    # The `||` is load-bearing under pipefail: every non-allow outcome is a
-    # nonzero exit, and each is a classified result, not a wrapper crash.
-    # PIPESTATUS[0], not $?: under pipefail $? is the rightmost failing stage,
-    # so a log-append failure in tee would otherwise overwrite the gate's own
-    # verdict. PIPESTATUS[0] preserves the gate command's exit status.
-    GATE_RC=0
-    GATE_WORK=$(mktemp -d "${TMPDIR:-/tmp}/claude-loop-gate-XXXXXX") || GATE_WORK=""
-    GATE_ARGS=("$WT" "$GATE_PR")
-    [ -z "$GATE_WORK" ] || GATE_ARGS+=("$GATE_WORK")
-    "$PRO_GATE_LOOP_BIN" "${GATE_ARGS[@]}" 2>&1 | tee -a "${LOG:-/dev/null}" || GATE_RC=${PIPESTATUS[0]}
-    capture_worktree_state
-    # Read the published branch, not a possibly stale remote-tracking ref.
-    # A fixer may commit without pushing; query failure is unknown, not clean.
-    if PUBLISHED=$(timeout 30 git -C "$WT" ls-remote --exit-code origin "refs/heads/$BRANCH" 2>>"${LOG:-/dev/null}"); then
-      read -r PUBLISHED_SHA PUBLISHED_REF <<<"$PUBLISHED"
-      if [ -z "$END_SHA" ] || [ "$PUBLISHED_REF" != "refs/heads/$BRANCH" ]; then
-        FINAL_STATE_UNKNOWN="publication state unknown"
-      elif [ "$PUBLISHED_SHA" != "$END_SHA" ]; then
-        PUSH_FAILED=1
-      fi
-    else
-      FINAL_STATE_UNKNOWN="${FINAL_STATE_UNKNOWN:+$FINAL_STATE_UNKNOWN; }publication state unknown"
-    fi
-    if [ -z "$FINAL_STATE_UNKNOWN$PUSH_FAILED" ] && [ "$DIRTY_N" = 0 ] \
-       && gate_noncritical "$GATE_WORK" "$END_SHA" "$GATE_PR"; then
-      GATE_NONCRITICAL=1
-    fi
-    case "$GATE_RC" in
-      0) GATE_RESULT="allow at PR #$GATE_PR" ;;
-      2) GATE_RESULT="stop-without-new-review at PR #$GATE_PR" ;;
-      3) GATE_RESULT="ask-named-product-choice at PR #$GATE_PR (operator decision)" ;;
-      4) GATE_RESULT="bounded at PR #$GATE_PR (see the PR comment)" ;;
-      5) GATE_RESULT="exempt (ordinary prose; no Pro review) at PR #$GATE_PR" ;;
-      *) GATE_RESULT="failed (rc=$GATE_RC) at PR #$GATE_PR" ;;
-    esac
-    echo "==> pro-gate loop: $GATE_RESULT" | tee -a "${LOG:-/dev/null}" || true
-  fi
-fi
-
 if [ -n "$FINAL_STATE_UNKNOWN" ]; then
   echo "==> ended — $FINAL_STATE_UNKNOWN in $WT. Inspect before merging:" | tee -a "${LOG:-/dev/null}" || true
 elif [ -n "$PUSH_FAILED" ]; then

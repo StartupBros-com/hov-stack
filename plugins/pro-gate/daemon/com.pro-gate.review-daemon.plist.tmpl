@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- macOS launchd agent for the pro-review daemon. Rendered + installed by install.sh into
-     ~/Library/LaunchAgents/. macOS uses oracle's native browser mode, so there is no
-     oracle-chrome counterpart (Chrome is driven per-run). -->
+     ~/Library/LaunchAgents/. There is no oracle-chrome counterpart: on macOS you start Chrome with
+     its debugging port yourself (README, "Browser session"). -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.pro-gate.review-daemon</string>

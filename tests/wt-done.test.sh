@@ -288,11 +288,41 @@ has "refusal names the reason" "$out" "content differs from"
 # --- 4. PLANTED NEGATIVE: a dirty worktree must refuse -------------------------
 S=$(mkfix dirty); export STUB_GH_OUT="7 $S"
 echo scratch >"$TMP/dirty/wt/scratch.txt"
+git -C "$TMP/dirty/wt" config status.showUntrackedFiles no
 before=$(git -C "$TMP/dirty/wt" rev-parse HEAD)
 out=$(DRY_RUN=0 bash "$SCRIPT" --reconcile-only "$TMP/dirty/wt" 2>&1); rc=$?
 chk "refuses on local changes" 1 "$rc"
 chk "pointer unmoved" "$before" "$(git -C "$TMP/dirty/wt" rev-parse HEAD)"
 [ -f "$TMP/dirty/wt/scratch.txt" ] && ok "the local file survives" || no "the local file survives"
+
+# A merge proves the branch tip, not edits hidden from git status.
+S=$(mkfix hidden); export STUB_GH_OUT="7 $S"
+WT="$TMP/hidden/wt"
+git -C "$WT" update-index --assume-unchanged -- base.txt || exit 1
+printf 'only here\n' >"$WT/base.txt"
+before=$(git -C "$WT" rev-parse HEAD)
+out=$(DRY_RUN=0 bash "$SCRIPT" --reconcile-only "$WT" 2>&1); rc=$?
+chk "hidden edit: refuse even reconciliation" 1 "$rc"
+chk "hidden edit: keep branch tip" "$before" "$(git -C "$WT" rev-parse HEAD)"
+out=$(DRY_RUN=1 bash "$SCRIPT" "$WT" 2>&1); rc=$?
+chk "hidden edit: refuse closeout" 1 "$rc"
+hasnot "hidden edit: no removal planned" "$out" 'would: remove worktree'
+printf 'base\n' >"$WT/base.txt"
+out=$(DRY_RUN=1 bash "$SCRIPT" "$WT" 2>&1); rc=$?
+chk "identical assumed file: closeout still available" 0 "$rc"
+
+S=$(mkfix populated); export STUB_GH_OUT="7 $S"
+WT="$TMP/populated/wt"
+git -C "$WT" -c protocol.file.allow=always submodule add -q -- "$TMP/populated/repo" dep || exit 1
+git -C "$WT" commit -qm 'local submodule' || exit 1
+git -C "$WT" push -q origin HEAD || exit 1
+out=$(DRY_RUN=1 bash "$SCRIPT" --reconcile-only "$WT" 2>&1); rc=$?
+chk "populated submodule: allow reconciliation" 0 "$rc"
+out=$(cd "$WT" && DRY_RUN=1 bash "$SCRIPT" 2>&1); rc=$?
+chk "populated submodule: inside closeout may activate" 0 "$rc"
+hasnot "populated submodule: do not promise disposal" "$out" 'safe to close ('
+out=$(DRY_RUN=1 bash "$SCRIPT" "$WT" 2>&1); rc=$?
+chk "populated submodule: refuse removal from outside" 1 "$rc"
 
 # --- 5. PLANTED NEGATIVE: no merged PR must refuse -----------------------------
 S=$(mkfix nopr); export STUB_GH_OUT=""
@@ -969,7 +999,8 @@ chk "checkout now includes the merge" "$(git -C "$TMP/actrecdesc/repo" rev-parse
 # A temporary installed layout lets a logging sibling delegate to the REAL helper.
 # Only the no-op/timeout negative controls substitute it; neither is live proof.
 INSTALLED="$TMP/installed/scripts"
-mkdir -p "$INSTALLED/lib"
+mkdir -p "$INSTALLED/lib" "$INSTALLED/../tools/hov-guard/redirects/keep"
+cp "$HERE/../tools/hov-guard/redirects/keep/skipped.py" "$INSTALLED/../tools/hov-guard/redirects/keep/"
 cp "$SCRIPT" "$INSTALLED/wt-done.sh"
 cp "$HERE/../scripts/lib/wt-anchor.sh" "$INSTALLED/lib/wt-anchor.sh"
 cp "$HERE/../scripts/lib/wt-preserve.sh" "$HERE/../scripts/lib/wt_session_hold.py" "$HERE/../scripts/lib/docker_mounts.py" "$INSTALLED/lib/"

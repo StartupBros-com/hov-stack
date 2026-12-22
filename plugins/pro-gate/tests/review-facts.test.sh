@@ -29,7 +29,7 @@ pg_pr_metadata_fetch() { pg_facts_forbidden network-metadata; }
 pg_review_decision_reduce() { pg_facts_forbidden decision; }
 TRAPS
 export PG_FACTS_EFFECT_LOG="$TDIR/effects" PATH="$HOME/.local/bin:$PATH"
-export PRO_GATE_INPUT_POLICY=invalid-for-fresh PRO_GATE_BROWSER_ATTACHMENTS=invalid-for-fresh
+export PRO_GATE_BROWSER_ATTACHMENTS=invalid-for-fresh
 export PRO_GATE_GH_BIN="$HOME/.local/bin/gh" PRO_GATE_ORACLE_BIN="$HOME/.local/bin/oracle"
 export PRO_GATE_TIMEOUT_BIN="$HOME/.local/bin/timeout"
 . "$ROOT/lib/pro-gate-lib.sh"
@@ -83,7 +83,7 @@ typed_query() {
   local before
   before="$(snapshot)"
   TYPED_RC=0
-  env PRO_GATE_INPUT_POLICY=bundle-only PRO_GATE_BROWSER_ATTACHMENTS=auto \
+  env PRO_GATE_BROWSER_ATTACHMENTS=auto \
     PRO_GATE_REVIEW_PR_EVIDENCE="$TDIR/pr-evidence.json" PRO_GATE_REVIEW_ENDPOINT_PATCH="$TDIR/endpoint.patch" \
     bash "$ROOT/bin/oracle-review.sh" --review-decision --repo "$TDIR/checkout" --pr 1983 \
       --diff "$TDIR/endpoint.patch" --input bundle --json > "$TDIR/decision.json" 2> "$TDIR/decision.err" || TYPED_RC=$?
@@ -630,16 +630,16 @@ CONNECTOR_RESULT="$(jq -cS --arg ib "$(pg_review_sha256_text "$CONNECTOR_INPUT")
 printf '%s' "$CONNECTOR_INPUT" > "$PRO_GATE_HOME/review-input-bindings/$MARKER"
 printf '%s' "$CONNECTOR_RESULT" > "$PRO_GATE_HOME/review-result-bindings/$MARKER"
 query
-check 'producer-supported connector FIX-FIRST remains accepted historical facts without current proof' '.status=="accepted" and .review.verdict=="FIX-FIRST" and .review.open_p1==1 and .applicable==null'
-query --input connector
-check 'matching connector progress proof remains applicable without SHIP handoff authority' '.status=="accepted" and .review.verdict=="FIX-FIRST" and .applicable==true'
+check 'an old connector FIX-FIRST stays readable as accepted facts without current proof' '.status=="accepted" and .review.verdict=="FIX-FIRST" and .review.open_p1==1 and .applicable==null'
+query --input bundle
+check 'an old connector review never applies to a review that sends the diff' '.status=="accepted" and .review.verdict=="FIX-FIRST" and .applicable==false'
 for mode in connector caller-patch; do
   new_case "fabricated-$mode-ship"
   FABRICATED_INPUT="$(jq -cS --arg mode "$mode" --arg head "$HEAD" '.evidence.mode=$mode | .evidence.identity=($mode+":github.com/acme/widgets:"+$head)' <<<"$CONNECTOR_INPUT")"
   FABRICATED_RESULT="$(jq -cS --arg ib "$(pg_review_sha256_text "$FABRICATED_INPUT")" '.input_binding_digest=$ib' <<<"$RESULT")"
   printf '%s' "$FABRICATED_INPUT" > "$PRO_GATE_HOME/review-input-bindings/$MARKER"
   printf '%s' "$FABRICATED_RESULT" > "$PRO_GATE_HOME/review-result-bindings/$MARKER"
-  query --input connector
+  query
   check "fabricated $mode SHIP binding is unaccepted because the real producer refuses that mode" '.status=="invalid" and .review==null and .applicable==null'
 done
 new_case scoped
@@ -709,9 +709,11 @@ done
 query --out ''
 CHECKS=$((CHECKS + 1))
 [ "$RC" -eq 2 ] || { printf 'FAIL - empty incompatible flag silently accepted\n' >&2; FAILS=$((FAILS + 1)); }
-query --input typo
-CHECKS=$((CHECKS + 1))
-[ "$RC" -eq 2 ] || { printf 'FAIL - invalid explicit proof mode accepted\n' >&2; FAILS=$((FAILS + 1)); }
+for removed_input in typo connector both; do
+  query --input "$removed_input"
+  CHECKS=$((CHECKS + 1))
+  [ "$RC" -eq 2 ] || { printf 'FAIL - --input %s accepted\n' "$removed_input" >&2; FAILS=$((FAILS + 1)); }
+done
 for candidate in '' short not-a-sha; do
   query --candidate-head "$candidate"
   CHECKS=$((CHECKS + 1))

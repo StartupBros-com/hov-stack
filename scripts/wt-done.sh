@@ -340,7 +340,9 @@ still_proven() {
   local wt="$1" br="$2" tip="$3" now_br now
   now_br=$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null)
   now=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null)
-  if [ "$now_br" != "$br" ] || [ "$now" != "$tip" ] || [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+  local changes
+  if [ "$now_br" != "$br" ] || [ "$now" != "$tip" ] || ! changes=$(git -C "$wt" status --porcelain --untracked-files=normal) ||
+     [ -n "$changes" ] || ! wt_skipped_clean "$wt" reconcile; then
     echo "      => REFUSE (worktree changed during closeout: ${tip:0:12} on $br was proven, now ${now:0:12} on ${now_br:-detached}, or it has local changes)"
     return 1
   fi
@@ -352,7 +354,9 @@ pointer_kept() { case "$1" in head|contained) return 0 ;; esac; return 1; }
 # The dry-run line for the removal step. Only an inside run reaches it with a
 # container hold, and remove_worktree then keeps the worktree.
 plan_removal() {
-  if [ -n "${CONTAINER_HOLD:-}" ]; then
+  if [ "$module_hold" = 1 ]; then
+    echo "      would: keep worktree + branch $1 (populated submodule)"
+  elif [ -n "${CONTAINER_HOLD:-}" ]; then
     echo "      would: keep worktree + branch $1 (containers bind-mount it)"
   else
     echo "      would: remove worktree + delete branch $1"
@@ -382,10 +386,19 @@ close_one() {
   # Refuse on ANY local modification. A merged PR says nothing about files
   # written after the merge, and this script must never be the reason an edit
   # disappears. wt-sweep's WIP-commit path exists for that case; this one stops.
-  porc=$(git -C "$wt" status --porcelain 2>/dev/null)
-  if [ -n "$porc" ]; then
+  local module_hold=0
+  if ! porc=$(git -C "$wt" status --porcelain --untracked-files=normal) || [ -n "$porc" ]; then
     echo "      => REFUSE (worktree has local changes; wt-done never discards)"
     return 1
+  fi
+  if ! wt_skipped_clean "$wt"; then
+    # A populated module prevents disposal, not a pointer-only reconciliation.
+    if { [ "$RECONCILE_ONLY" = 1 ] || run_from_inside "$wt"; } && wt_skipped_clean "$wt" reconcile; then
+      module_hold=1
+    else
+      echo "      => REFUSE (hidden edits, populated submodule or index check failed; worktree kept)"
+      return 1
+    fi
   fi
 
   # Run from outside, this moves the worktree's branch and then removes it, so a
@@ -602,10 +615,15 @@ close_one() {
   # Verify, then roll back on any surprise. --soft cannot lose a file, so a
   # non-empty status here means the equality proof was wrong and the honest move
   # is to put the pointer back and refuse rather than to remove anything.
-  porc=$(git -C "$wt" status --porcelain 2>/dev/null)
-  unp=$(git -C "$wt" rev-list --count HEAD --not --remotes 2>/dev/null); unp="${unp:-0}"
-  if [ -n "$porc" ] || [ "$unp" != 0 ]; then
-    echo "      !! post-reset check failed (dirty:$([ -n "$porc" ] && echo yes || echo no) unpushed:$unp) — rolling back to $orig"
+  local dirty=no
+  if ! porc=$(git -C "$wt" status --porcelain --untracked-files=normal) || ! wt_skipped_clean "$wt" reconcile; then
+    dirty=unverified
+  elif [ -n "$porc" ]; then
+    dirty=yes
+  fi
+  unp=$(git -C "$wt" rev-list --count HEAD --not --remotes) || unp=unknown
+  if [ "$dirty" != no ] || [ "$unp" != 0 ]; then
+    echo "      !! post-reset check failed (dirty:$dirty unpushed:$unp) — rolling back to $orig"
     git -C "$wt" reset --soft "$orig" >/dev/null 2>&1
     return 1
   fi
@@ -994,6 +1012,10 @@ run_from_inside() {
 remove_worktree() {
   local repo="$1" wt="$2" br="$3" def="$4" proof="${5:-}" tip="${6:-}"
   if run_from_inside "$wt"; then
+    if [ "$module_hold" = 1 ] || ! wt_skipped_clean "$wt"; then
+      echo "      => shipped; kept open (populated submodule or unverified index)"
+      return 0
+    fi
     # close_one found containers that bind-mount it and has said so (hov-stack#1413):
     # wt-sweep keeps it while they exist, and Agent View must not be told it can close it.
     if [ -n "${CONTAINER_HOLD:-}" ]; then
@@ -1024,6 +1046,12 @@ remove_worktree() {
   # .claude/deliverables/ is ignored: copy those out first (hov-stack#384).
   if ! wt_rescue_deliverables "$repo" "$wt" "$DRY_RUN" "$(date +%Y%m%d)"; then
     echo "      => REFUSE (ignored deliverables could not be copied out; worktree kept)"
+    return 1
+  fi
+  # Copying ignored deliverables may take time. Git's own removal check
+  # cannot see a flagged edit made since still_proven.
+  if ! wt_skipped_clean "$wt"; then
+    echo "      => REFUSE (hidden edits or index check failed; worktree kept)"
     return 1
   fi
   run "git -C '$repo' worktree remove '$wt'" || return 1
