@@ -252,7 +252,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             let t0 = Instant::now();
             let stats = compiler::compile_all(&manifest, &tools, &retired, true, false)?;
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let in_sync = stats.drifted.is_empty() && stats.anchor_errors.is_empty();
+            let in_sync = stats.drifted.is_empty()
+                && stats.anchor_errors.is_empty()
+                && stats.refused.is_empty();
             if json {
                 println!(
                     "{}",
@@ -262,6 +264,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                         "drifted": stats.drifted,
                         "anchor_errors": stats.anchor_errors,
                         "collisions": stats.collisions,
+                        "refused": stats.refused,
                     }))
                     .unwrap()
                 );
@@ -272,12 +275,13 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 );
             } else {
                 println!(
-                    "hov-skills check ({:.1}ms): DRIFT ({} drifted, {} anchor errors)",
+                    "hov-skills check ({:.1}ms): DRIFT ({} drifted, {} anchor errors, {} refused)",
                     elapsed_ms,
                     stats.drifted.len(),
-                    stats.anchor_errors.len()
+                    stats.anchor_errors.len(),
+                    stats.refused.len()
                 );
-                for d in &stats.drifted {
+                for d in stats.drifted.iter().chain(&stats.refused) {
                     println!("  DRIFT: {d}");
                 }
                 for err in &stats.anchor_errors {
