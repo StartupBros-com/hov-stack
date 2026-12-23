@@ -753,12 +753,19 @@ test('blocks bare `+refspec` force-push on non-protected branches; ALLOW_DESTRUC
 test('what nothing brings back stays refused with ALLOW_DESTRUCTIVE_GIT=1, and says who can run it', async () => {
   const repo = mkTmp('gg-permanent-');
   try {
-    for (const c of ['git gc --prune=now', 'git prune', 'git reflog expire --expire=now --all']) {
+    for (const c of ['git gc --prune=now', 'git prune', 'git reflog expire --expire=now --all', 'git clean -fdx', 'git clean -fdX', 'git clean --force -d -x']) {
       for (const [text, env] of [[c, {}], ['ALLOW_DESTRUCTIVE_GIT=1 ' + c, {}], [c, { ALLOW_DESTRUCTIVE_GIT: '1' }]]) {
         const r = await runHook(HOOK, cmd(text), { cwd: repo, env });
         assert.strictEqual(decisionOf(r), 'block', text);
-        assert.match(r.stdout + r.stderr, /does not clear it: ask the operator to run it/, text);
+        assert.match(r.stdout + r.stderr, /does not clear this one.*ask the operator to run it/, text);
       }
+    }
+    for (const c of ['git clean -fd', 'git clean --force -d', 'git clean -fd -e notes']) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo })), 'block', c);
+      assertQuietPassThrough(await runHook(HOOK, cmd('ALLOW_DESTRUCTIVE_GIT=1 ' + c), { cwd: repo }));
+    }
+    for (const c of ['git clean -ndx', 'git clean -fdxn', 'git clean --dry-run -fdX']) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo }));
     }
     const other = await runHook(HOOK, cmd('git reset --hard'), { cwd: repo });
     assert.match(other.stdout + other.stderr, /put ALLOW_DESTRUCTIVE_GIT=1 in front of the command/);

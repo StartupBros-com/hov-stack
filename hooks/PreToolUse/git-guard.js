@@ -226,6 +226,11 @@ const optionWords = (words) => {
 // A short-option word that carries the letter: `-n`, `-rn`.
 const hasShortFlag = (word, letter) => /^-[A-Za-z]+$/.test(word) && word.includes(letter);
 const dryRun = (opts) => opts.some((w) => hasShortFlag(w, 'n') || abbreviates(w, '--dry-run', 4));
+// The options of a `git clean` that deletes, or null.
+const forcedClean = (c) => {
+  const opts = optionWords(subWords(c, 'clean') || []);
+  return opts.some((w) => hasShortFlag(w, 'f') || abbreviates(w, '--force', 3)) && !dryRun(opts) ? opts : null;
+};
 // An expiry age that spares nothing. git reads `0` as this moment, so it acts
 // as `now` does.
 const expiresEverything = (age) => /^(?:now|all|0)$/.test(age.replace(/["']/g, ''));
@@ -330,8 +335,9 @@ const showOverwritesSource = (c, expand = (s) => s, cwd = '') => {
 // `recoverable: true` marks the documented mid-rebase recovery path
 // (the path forms of checkout, restore), which is allowed while a rebase is in
 // progress.
-// `permanent` marks the commands that erase what git would recover other losses from, or
-// everyone's branches on the remote. ALLOW_DESTRUCTIVE_GIT=1 does not clear those.
+// `permanent` marks the commands that erase what git would recover other losses from,
+// everyone's branches on the remote, or ignored files the caller never named.
+// ALLOW_DESTRUCTIVE_GIT=1 does not clear those.
 const DESTRUCTIVE_GIT = [
   {
     label: 'git reset --hard',
@@ -428,12 +434,18 @@ const DESTRUCTIVE_GIT = [
     safe: '`git push <remote> <branch>` for the branch you mean; the same command with --dry-run lists what would go',
   },
   {
+    label: 'git clean -x / -X',
+    danger: (c) => {
+      const opts = forcedClean(c);
+      return !!opts && opts.some((w) => hasShortFlag(w, 'x') || hasShortFlag(w, 'X'));
+    },
+    permanent: true,
+    why: 'deletes every ignored file and folder as well: local databases, .env files and saved results that no commit holds',
+    safe: '`git clean -ndx` lists what would go; then remove the build folders you mean by name, such as `rm -r node_modules`',
+  },
+  {
     label: 'git clean -f',
-    danger: (c) =>
-      reGit(String.raw`clean\b`).test(c) &&
-      /(?:^|\s)-[a-z]*f[a-z]*\b/.test(c) &&
-      !/(?:^|\s)-[a-z]*n[a-z]*\b/.test(c) &&
-      !/--dry-run\b/.test(c),
+    danger: (c) => !!forcedClean(c),
     why: 'permanently deletes untracked files',
     safe: 'git clean -fdn (preview first)',
   },
@@ -969,7 +981,7 @@ function run(rawInput, ctx) {
           return deny(
             'Blocked: `' + rule.label + '` — ' + rule.why + '. Safer: ' + rule.safe + '. ' +
               (rule.permanent
-                ? 'Nothing brings this back, so ALLOW_DESTRUCTIVE_GIT=1 does not clear it: ask the operator to run it.'
+                ? 'ALLOW_DESTRUCTIVE_GIT=1 does not clear this one, because nothing here can bring all of it back: ask the operator to run it.'
                 : 'If the loss is meant and the work is your own, put ALLOW_DESTRUCTIVE_GIT=1 in front of the command; ' +
                   "for anyone else's work, or if dcg then refuses it, ask the operator.")
           );
