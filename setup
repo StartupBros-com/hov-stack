@@ -779,7 +779,7 @@ guard_facts() {
     3) guard_state=disabled guard_why="hov-stack's git guard is not running: disableAllHooks in $CFG/settings.json stops every hook, plugins' too; take it out to turn the guard on"; return 0 ;;
   esac
   why="no PreToolUse hook in $CFG/settings.json runs it for Bash"
-  [ "$rc" != 4 ] || why="HOOK_DISABLED or HOOK_PROFILE, set in $CFG/settings.json's env or in this shell, turns its hook off"
+  [ "$rc" != 4 ] || fix="take that out, or $fix" why="HOOK_DISABLED or HOOK_PROFILE, set in $CFG/settings.json's env or in this shell, turns its hook off"
   if claude_usable; then
     have=$(installed_plugins 2>/dev/null) || p_rc=$?
     if [ "$p_rc" != 0 ]; then
@@ -2381,6 +2381,7 @@ if [ "$check" = 1 ]; then
 
   hooked=0
   if [ -e "$CFG/settings.json" ] && [ -n "$dcg_path" ]; then dcg_hooked "$CFG/settings.json" || hooked=$?; fi
+  sync_route_find  # what guard_facts may point at differs by route
   if [ ! -e "$CFG/settings.json" ]; then row settings missing "no settings.json: run ./setup to seed it"
   elif check_role=$(owner_first); then
     row settings behind "this host has the $check_role role and sync.sh keeps no record of $CFG/settings.json: run ./setup, which makes sync.sh's first merge (it adds the template's settings the file lacks and keeps every value it sets)"
