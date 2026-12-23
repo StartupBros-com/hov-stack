@@ -23,7 +23,7 @@ var valued = words("-C -c --git-dir --work-tree --namespace --config-env --super
 var own = words(`add am apply archive bisect blame branch cat-file check-ignore checkout checkout-index
 	cherry cherry-pick clean clone commit commit-tree config count-objects describe diff diff-files
 	diff-index diff-tree fetch for-each-ref format-patch fsck gc grep hash-object help init log
-	ls-files ls-remote ls-tree merge merge-base merge-tree mv name-rev notes pull push range-diff
+	ls-files ls-remote ls-tree merge merge-base merge-tree mv name-rev notes prune pull push range-diff
 	read-tree rebase reflog remote reset restore rev-list rev-parse revert rm shortlog show show-ref
 	sparse-checkout stash status submodule switch symbolic-ref tag update-index update-ref var
 	version worktree write-tree`)

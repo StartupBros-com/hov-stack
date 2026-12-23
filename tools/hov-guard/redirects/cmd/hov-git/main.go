@@ -3,8 +3,13 @@
 // hov-git is a stand-in for git. Installed under the name git in the folder that holds
 // the rm stand-in, it is reached by a script that calls git and by every script that
 // script starts. Before a command that can throw away changes no commit holds, it has
-// scripts/work-copies.py copy that checkout, and prints how to get the copy back. It
-// refuses nothing: whatever happens to the copy, git runs with its arguments unchanged.
+// scripts/work-copies.py copy that checkout, and prints how to get the copy back.
+// Whatever happens to the copy, git then runs with its arguments unchanged.
+//
+// A few commands erase what every other loss is recovered from, or what no copy holds:
+// a prune of every age, an emptied reflog, a push that makes the remote match this
+// clone, a clean that takes ignored files. For those it asks git what would go, and
+// refuses the ones that lose something.
 package main
 
 import (
@@ -18,7 +23,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/standin"
 )
 
@@ -38,17 +42,27 @@ var (
 func main() {
 	args := os.Args[1:]
 	if os.Getenv(switchVar) != "off" {
-		before(args)
+		// A reader of standard error that has gone must not end this process.
+		signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+		c := resolve(args)
+		lost, files := c.erases()
+		if lost != nil {
+			refuse(lost)
+		}
+		if copied := before(c); copied {
+			// Another agent may have written something while the copy was made.
+			if lost, _ = c.erases(); lost != nil {
+				refuse(lost)
+			}
+		} else if files {
+			refuse(ignoredLoss("", "It would delete ignored files that no commit holds, and no work copy of them could be made first."))
+		}
 	}
 	standin.Next("git", depthVar, args)
 }
 
-// before copies the checkout this call could take changes from.
-func before(args []string) {
-	// Nothing that goes wrong here may hold git back: not a fault, and not a reader of
-	// standard error that has gone, whose signal would end this process.
-	defer func() { _ = recover() }()
-	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+// resolve reads a call, and an alias as what it stands for.
+func resolve(args []string) call {
 	c := read(args)
 	for range 5 { // an alias may name another alias
 		if c.command == "" || own[c.command] {
@@ -56,26 +70,33 @@ func before(args []string) {
 		}
 		words := strings.Fields(ask(c.global, "config", "--get", "alias."+c.command))
 		if len(words) == 0 || strings.HasPrefix(words[0], "!") {
-			return
+			break
 		}
 		for i, word := range words {
 			words[i] = strings.Trim(word, `'"`)
 		}
 		c = read(append(append(append([]string{}, c.global...), words...), c.rest...))
 	}
+	return c
+}
+
+// before copies the checkout this call could take changes from, and reports a copy that
+// was made. Nothing that goes wrong here may hold git back.
+func before(c call) (copied bool) {
+	defer func() { _ = recover() }()
 	loses, ignored, tree := c.discards()
 	if !loses {
-		return
+		return false
 	}
 	at := c.global
 	if tree != "" {
 		at = append(append([]string{}, at...), "-C", worktree(ask(at, "worktree", "list", "--porcelain"), tree))
 	}
 	top := ask(at, "rev-parse", "--show-toplevel")
-	if top == "" || (everywhere == "" && keep.Here().Temporary(top)) {
-		return
+	if top == "" || temporary(top) {
+		return false
 	}
-	copyFirst(top, ignored)
+	return copyFirst(top, ignored)
 }
 
 // worktree is the folder `git worktree remove` takes for name: the one worktree whose
@@ -109,7 +130,8 @@ func ask(global []string, args ...string) string {
 	return strings.TrimSuffix(string(out), "\n")
 }
 
-func copyFirst(top string, ignored bool) {
+// copyFirst has the copier save a checkout, and reports that there is a way back.
+func copyFirst(top string, ignored bool) bool {
 	saver := os.Getenv("HOV_GUARD_SAVER")
 	for _, config := range []string{os.Getenv("CLAUDE_CONFIG_DIR"), filepath.Join(os.Getenv("HOME"), ".claude")} {
 		if path := filepath.Join(config, "scripts", "work-copies.py"); saver == "" && config != "" && exists(path) {
@@ -117,7 +139,7 @@ func copyFirst(top string, ignored bool) {
 		}
 	}
 	if !exists(saver) {
-		return // this machine keeps no work copies
+		return false // this machine keeps no work copies
 	}
 	args := []string{"-IB", saver, "save", "--worktree", top}
 	if ignored {
@@ -134,6 +156,7 @@ func copyFirst(top string, ignored bool) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hov-guard: the changed files in %s were not copied before this git command (%v)\n", top, err)
 	}
+	return err == nil && strings.Contains(string(said), "To get them back: ")
 }
 
 func exists(path string) bool {
