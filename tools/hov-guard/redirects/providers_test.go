@@ -99,3 +99,30 @@ func TestDecideClusterInUse(t *testing.T) {
 	use(`"docker-desktop"`)
 	l.check(t, []decideCase{{"a quoted name", "", "kubectl delete ns staging", "", "", ""}})
 }
+
+// Copying an empty folder over a place deletes what is stored there. One that a build in
+// the same command fills first is another matter.
+func TestDecideEmptySource(t *testing.T) {
+	l := newLab(t)
+	for _, folder := range []string{"empty", "full/of"} {
+		if err := os.MkdirAll(filepath.Join(l.root, folder), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.check(t, []decideCase{
+		{"aws s3 sync ROOT/empty s3://site --delete", "", strings.ReplaceAll("aws s3 sync ROOT/empty s3://site --delete", "ROOT", l.root), ruleCloud, "", "override"},
+		{"cd ROOT && aws s3 sync ./empty s3://site/a --delete", "", strings.ReplaceAll("cd ROOT && aws s3 sync ./empty s3://site/a --delete", "ROOT", l.root), ruleCloud, "", "override"},
+		{"rclone sync ROOT/empty remote:site", "", strings.ReplaceAll("rclone sync ROOT/empty remote:site", "ROOT", l.root), ruleCloud, "", "override"},
+		{"rsync -a --delete ROOT/empty/ web@web-1.example.com:/srv/uploads/", "", strings.ReplaceAll("rsync -a --delete ROOT/empty/ web@web-1.example.com:/srv/uploads/", "ROOT", l.root), ruleCloud, "", "override"},
+		{"HOV_GUARD_REMOVE=//site aws s3 sync ROOT/empty s3://site --delete", "", strings.ReplaceAll("HOV_GUARD_REMOVE=//site aws s3 sync ROOT/empty s3://site --delete", "ROOT", l.root), "", "", ""},
+		{"aws s3 sync ROOT/empty s3://site", "", strings.ReplaceAll("aws s3 sync ROOT/empty s3://site", "ROOT", l.root), "", "", ""},
+		{"aws s3 sync ROOT/empty s3://site --delete --dryrun", "", strings.ReplaceAll("aws s3 sync ROOT/empty s3://site --delete --dryrun", "ROOT", l.root), "", "", ""},
+		{"aws s3 sync ROOT/full s3://site --delete", "", strings.ReplaceAll("aws s3 sync ROOT/full s3://site --delete", "ROOT", l.root), "", "", ""},
+		{"aws s3 sync ROOT/missing s3://site --delete", "", strings.ReplaceAll("aws s3 sync ROOT/missing s3://site --delete", "ROOT", l.root), "", "", ""},
+		{"npm run build && aws s3 sync ROOT/empty s3://site --delete", "", strings.ReplaceAll("npm run build && aws s3 sync ROOT/empty s3://site --delete", "ROOT", l.root), "", "", ""},
+		{"rclone copy ROOT/empty remote:site", "", strings.ReplaceAll("rclone copy ROOT/empty remote:site", "ROOT", l.root), "", "", ""},
+		{"rsync -a --delete ROOT/empty web@web-1.example.com:/srv/uploads/", "", strings.ReplaceAll("rsync -a --delete ROOT/empty web@web-1.example.com:/srv/uploads/", "ROOT", l.root), "", "", ""},
+		{"rsync -a --delete ROOT/full/ web@web-1.example.com:/srv/uploads/", "", strings.ReplaceAll("rsync -a --delete ROOT/full/ web@web-1.example.com:/srv/uploads/", "ROOT", l.root), "", "", ""},
+		{"rsync -an --delete ROOT/empty/ web@web-1.example.com:/srv/uploads/", "", strings.ReplaceAll("rsync -an --delete ROOT/empty/ web@web-1.example.com:/srv/uploads/", "ROOT", l.root), "", "", ""},
+	})
+}

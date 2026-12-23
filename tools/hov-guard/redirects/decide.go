@@ -1212,7 +1212,7 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		d.kubectl(run, d.input(st, sh))
 	case redisClients[run.name]:
 		d.redis(d.spelled(run), d.input(st, sh), d.away)
-	case run.name == "mongosh" || run.name == "mongo":
+	case run.name == "mongosh" || run.name == "mongo" || run.name == "mongorestore":
 		d.mongo(run, run.name, d.spelled(run), d.input(st, sh))
 	}
 }

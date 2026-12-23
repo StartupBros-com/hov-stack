@@ -200,6 +200,14 @@ func (d *decider) rsync(run running) {
 	}
 	last := m.operands[len(m.operands)-1]
 	if remote(spelled[last]) {
+		var from []string
+		for _, i := range m.operands[:len(m.operands)-1] {
+			if remote(spelled[i]) || !strings.HasSuffix(spelled[i], "/") {
+				return
+			}
+			from = append(from, spelled[i])
+		}
+		d.mirrored(run, "rsync --delete", from, spelled[last])
 		return
 	}
 	into, unknown := place(run, []word{run.args[last]}, true)

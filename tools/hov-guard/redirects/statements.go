@@ -139,6 +139,9 @@ func destructiveStatement(s []string, tool string, strict bool) bool {
 			}
 			target = target[2:]
 		}
+		if len(target) == 5 && s[1] == "DATABASE" && strings.Join(target[1:], " ") == "WITH ( FORCE )" {
+			target = target[:1]
+		}
 	case len(s) >= 2 && s[0] == "TRUNCATE":
 		target = s[1:]
 		if target[0] == "TABLE" {

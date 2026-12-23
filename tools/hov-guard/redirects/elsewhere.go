@@ -238,6 +238,8 @@ func (d *decider) volumes(run running) {
 		}
 	case tool == "podman" && args[0] == "system" && args[1] == "reset":
 		refuse("`podman system reset` deletes every container, image and volume there is.")
+	case tool == "podman" && args[0] == "volume" && args[1] == "rm" && readLine(args[2:], nil).has("--all -a"):
+		refuse("`podman volume rm --all` deletes every volume there is.")
 	case args[0] == "volume" && (args[1] == "rm" || args[1] == "remove"):
 		names := slices.DeleteFunc(slices.Clone(args[2:]), func(arg string) bool { return strings.HasPrefix(arg, "-") })
 		if !d.onlyAsked(run, names) {

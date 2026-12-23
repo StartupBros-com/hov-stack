@@ -122,8 +122,29 @@ mysqladmin -u root -p drop shop
 HOV_GUARD_REMOVE=i-1 aws ec2 terminate-instances --instance-ids i-1 i-2
 HOV_GUARD_REMOVE=app aws rds delete-db-instance --db-instance-identifier app
 aws ec2 describe-instances --output text | HOV_GUARD_REMOVE=i-1 xargs aws ec2 terminate-instances --instance-ids i-1
+aws kms schedule-key-deletion --key-id 1234 --pending-window-in-days 7
+gcloud kms keys versions destroy 1 --key k --keyring r --location global
+aws logs delete-log-group --log-group-name /app/audit
+aws s3api delete-object --bucket logs --key a.json --version-id v1
+fly redis destroy cache --yes
+podman volume rm --all --force
+podman volume rm -af
+mongorestore --uri "$PROD_MONGO_URI" --drop dump/
+mongorestore --host db.example.com:27017 --drop dump/
+psql prod -c 'DROP DATABASE orders WITH (FORCE)'
+kubectl -n prod exec sts/postgres -- psql -U postgres -c 'DROP DATABASE orders WITH (FORCE);'
 
 == allowed
+HOV_GUARD_REMOVE=/app/audit aws logs delete-log-group --log-group-name /app/audit
+aws s3api delete-object --bucket logs --key a.json
+aws kms cancel-key-deletion --key-id 1234
+mongorestore --drop dump/
+mongorestore --uri mongodb://localhost:27017 --drop dump/
+mongorestore --host 127.0.0.1 --drop dump/
+mongorestore --uri "$PROD_MONGO_URI" dump/
+podman volume rm --help
+aws s3 sync dist s3://site --delete
+rclone sync dist remote:site
 HOV_GUARD_REMOVE=pool-me-1 az group delete --name pool-me-1 --yes --no-wait
 HOV_GUARD_REMOVE=pool-me-1 az group delete --name=pool-me-1 --yes
 HOV_GUARD_REMOVE=i-1:i-2 aws --region us-east-1 ec2 terminate-instances --instance-ids i-1 i-2

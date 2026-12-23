@@ -54,6 +54,7 @@ const (
 	aDatabase  = "deletes a hosted database with everything in it"
 	aCluster   = "deletes a whole cluster and what runs on it"
 	aProject   = "deletes a whole project and everything in it"
+	aKey       = "ends a key: nothing encrypted with it can be read again"
 	aFolder    = "deletes every file below a folder of a hosted bucket"
 	aBucket    = "deletes a hosted bucket with every file in it"
 	everything = "deletes every resource this configuration manages: servers, databases, their disks and the data on them"
@@ -93,6 +94,9 @@ var providerTable = []provider{
 			{words: "lightsail delete-disk", does: aDisk, rented: true},
 			{words: "kinesis delete-stream", does: "deletes a stream with the records in it"},
 			{words: "organizations close-account", does: "closes a whole AWS account"},
+			{words: "kms schedule-key-deletion", does: aKey},
+			{words: "logs delete-log-group", does: "deletes a log with every record in it", named: true},
+			{words: "s3api delete-object", does: "deletes a stored version of a file, the copy that versions are kept for", with: "--version-id", named: true},
 		},
 	},
 	{
@@ -115,6 +119,8 @@ var providerTable = []provider{
 			{words: "filestore instances delete", does: "deletes a file system and every file in it"},
 			{words: "container clusters delete", does: aCluster},
 			{words: "secrets delete", does: "deletes a secret and every version of it"},
+			{words: "kms keys versions destroy", does: aKey},
+			{words: "logging buckets|logs delete", does: "deletes a log with every record in it", named: true},
 			{words: "storage rm", does: aFolder, with: "-r -R --recursive", named: true},
 		},
 	},
@@ -231,6 +237,7 @@ var providerTable = []provider{
 			{words: "destroy", does: "deletes a whole app with its machines and volumes"},
 			{words: "volumes|volume|vol|v destroy|delete|rm", does: aDisk},
 			{words: "mpg destroy|delete|remove|rm", does: aDatabase},
+			{words: "redis destroy|delete|remove|rm", does: aDatabase},
 		},
 	},
 	{
@@ -578,6 +585,11 @@ func (d *decider) provider(run running, input shellInputData) {
 	if l.rehearsed(p) || onThisMachine(l.value("--endpoint-url")) {
 		return
 	}
+	if at := l.follows("s3 sync"); name == "aws" && at > 0 && l.has("--delete") && len(l.words) == at+2 {
+		d.mirrored(run, "aws s3 sync --delete", l.words[at:at+1], l.words[at+1])
+	} else if at := l.follows("sync"); name == "rclone" && at > 0 && len(l.words) == at+2 {
+		d.mirrored(run, "rclone sync", l.words[at:at+1], l.words[at+1])
+	}
 	for _, r := range p.removals {
 		n := l.follows(r.words)
 		if n == 0 || r.with != "" && !l.has(r.with) || r.unless != "" && l.has(r.unless) {
@@ -608,6 +620,26 @@ func (d *decider) provider(run running, input shellInputData) {
 		d.refuse(answer{Rule: ruleCloud, Fixed: true}, refused, fmt.Sprintf("`%s` %s.", command, r.does), askFirst)
 		return
 	}
+}
+
+// mirrored refuses copying nothing over what is stored elsewhere, which empties it. A
+// folder that an earlier part of the command may still fill is not judged.
+func (d *decider) mirrored(run running, command string, from []string, to string) {
+	if d.busy || run.cwd == "" || d.away {
+		return
+	}
+	for _, folder := range from {
+		if strings.ContainsAny(folder, dynamic+string(rune(elsewhere))) {
+			return
+		}
+		if !filepath.IsAbs(folder) {
+			folder = filepath.Join(run.cwd, folder)
+		}
+		if held, err := os.ReadDir(folder); err != nil || len(held) > 0 {
+			return
+		}
+	}
+	d.byName(run, command, "makes the destination the same as its source, and the source is an empty folder: everything there is deleted", "the destination", []string{to})
 }
 
 // byName refuses a removal unless HOV_GUARD_REMOVE names each thing it is about. That
@@ -816,12 +848,27 @@ var (
 	mongoSibling = regexp.MustCompile("\\bgetSiblingDB\\(\\s*[\"'`]([^\"'`]+)[\"'`]")
 )
 
-const mongoValued = "--eval --file -f --host --port --username -u --password -p --authenticationDatabase --authenticationMechanism --apiVersion --tlsCertificateKeyFile --tlsCertificateKeyFilePassword --tlsCAFile --tlsCRLFile --awsAccessKeyId --awsSecretAccessKey --awsSessionToken"
+const mongoValued = "--uri --eval --file -f --host --port --username -u --password -p --authenticationDatabase --authenticationMechanism --apiVersion --tlsCertificateKeyFile --tlsCertificateKeyFilePassword --tlsCAFile --tlsCRLFile --awsAccessKeyId --awsSecretAccessKey --awsSessionToken"
 
 // mongo refuses dropping a database or emptying a collection unless the command names
 // the database a second time.
 func (d *decider) mongo(run running, tool string, args []string, input shellInputData) {
 	l := readLine(args, strings.Fields(mongoValued))
+	if tool == "mongorestore" { // on this machine when it names no other
+		address := l.value("--uri")
+		if host := l.value("--host", "-h"); host != "" {
+			address = "mongodb://" + host[strings.LastIndex(host, "/")+1:]
+		}
+		for _, word := range l.words {
+			if strings.Contains(word, "://") {
+				address = word
+			}
+		}
+		if (address != "" || d.away) && l.has("--drop") && !l.has("--help --dryRun") && !onThisMachine(address) {
+			d.refuse(answer{Rule: ruleDatabase, Fixed: true}, refused, "`mongorestore --drop` deletes each collection of a hosted database before it puts the older one in its place.", askFirst)
+		}
+		return
+	}
 	if l.has("--help -h") {
 		return
 	}
