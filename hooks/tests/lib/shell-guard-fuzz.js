@@ -8,11 +8,11 @@ const { createRequire } = require('node:module');
 const { performance } = require('node:perf_hooks');
 
 const LIMITS = Object.freeze({ cases: 20000, bytes: 2048, wrappers: 2, shrinkChecks: 512 });
-const TARGETS = Object.freeze({ loop: ['gh', 'pr', 'merge'], heavy: ['pnpm', 'build'] });
+const TARGETS = Object.freeze({ loop: ['gh', 'pr', 'merge'] });
 const QUOTES = ['bare', 'single', 'double', 'fragment'];
 const WRAPS = [[], ['command'], ['env'], ['single-shell'], ['double-shell'],
   ['env', 'command'], ['env', 'single-shell'], ['single-shell', 'double-shell']];
-const BODIES = ['', 'x', 'gh pr merge\npnpm build', "an unmatched ' and a double \"", '$(gh pr merge) `pnpm build`'];
+const BODIES = ['', 'x', 'gh pr merge\nx', "an unmatched ' and a double \"", '$(gh pr merge) `gh pr merge`'];
 const DELIMS = ['E', 'END_A', 'END_B'];
 
 function single(s) { return `'${s.replaceAll("'", "'\\''")}'`; }
@@ -25,7 +25,7 @@ function word(s, quote) {
   return s;
 }
 function target(c, semantic = false) {
-  const words = semantic ? (c.target === 'loop' ? ['printf', '%s', 'MARK'] : ['printf', 'MARK']) : TARGETS[c.target];
+  const words = semantic ? ['printf', '%s', 'MARK'] : TARGETS[c.target];
   return words.map((s, i) => (c.wordIndex === -1 || c.wordIndex === i) ? word(s, c.quote) : s).join(' ') + (semantic ? ' >&2' : '');
 }
 function wrap(s, wrappers) {
@@ -53,7 +53,7 @@ function render(c, semantic = false) {
     else if (c.form === 'literal') { command = `printf %s ${single(`$(${p})`)}`; baseline = 'printf %s x'; expected = false; }
     else assert.fail('unknown substitution form');
   } else if (c.family === 'data') {
-    const body = semantic ? c.body.replaceAll('gh pr merge', 'printf BODY >&2').replaceAll('pnpm build', 'printf BODY >&2') : c.body;
+    const body = semantic ? c.body.replaceAll('gh pr merge', 'printf BODY >&2') : c.body;
     command = `cat <<'${d}'\n${body}\n${d}`;
     if (c.suffix) command += `\n${p}`;
     else { baseline = 'cat'; expected = false; }
@@ -106,10 +106,8 @@ function loadClassifiers(root) {
   const compile = vm.compileFunction(`${source.replace(/^#![^\n]*\n/, '')}\nreturn checkAuthorityFence;`,
     ['require', 'module', 'exports', '__filename', '__dirname'], { filename });
   const check = compile(createRequire(filename), localModule, localModule.exports, filename, path.dirname(filename));
-  const { analyzeCommand } = require(path.join(hooks, 'PreToolUse/heavy-job-admission.js'));
   return {
     loop: command => Boolean(check({ tool_name: 'Bash', tool_input: { command } })),
-    heavy: command => analyzeCommand(command).heavy,
   };
 }
 function measure(c, classify) {

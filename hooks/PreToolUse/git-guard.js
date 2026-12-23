@@ -709,6 +709,15 @@ const LEAD =
   String.raw`(?:[({!]\s*|(?:if|then|elif|else|while|until|do)(?:\s+|$)|[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+|` +
   RUNNER + String.raw`\s*(?:-\S+\s+(?:(?!-|\S*git\s|[A-Za-z_]\w*=|` + RUNNER + String.raw`)\S+\s+)?)*(?:[0-9][0-9.]*[smhd]?\s+)?)`;
 const LEADS_RE = new RegExp('^' + LEAD + '+');
+// A `case` pattern (`in a|b)`, `;; *)`) or the head of a function (`f() {`): the places a
+// command starts that are not the start of a segment.
+const BODY_START =
+  String.raw`(?:(?:\bcase\s+\S+\s+in\b|;;&?|;&)\s*(?:\(\s*)?[^\s()|;]+(?:\s*\|\s*[^\s()|;]+)*\s*\)\s*|` +
+  String.raw`(?:^|[;&|\n({]|\b(?:then|do|else)\s)[ \t]*(?:function\s+[\w.:-]+(?:\s*\(\s*\))?|[\w.:-]+\s*\(\s*\))\s*(?=[({]))`;
+const BODY_GIT_RE = new RegExp(
+  BODY_START + LEAD + String.raw`*(?:[^\s;&|()]*\/)?(git\s(?:[^;&|\n]|[<>]&|&>)*)`,
+  'g'
+);
 
 // An ALLOW_* escape counts only as a real environment variable or as an env
 // assignment leading a segment (the shape stripEnv() removes) — or `export`ed
@@ -725,7 +734,8 @@ function escapeLeads(command, name, scrubbedTrimmed) {
   let re = ESCAPE_RE_CACHE.get(name);
   if (!re) {
     re = new RegExp(
-      SEG_START + String.raw`(?:export\s+)?` + LEAD + '*' + name + String.raw`=1(?:\s|$)`
+      SEG_START + String.raw`(?:export\s+)?` + LEAD + '*' + name + String.raw`=1(?:\s|$)|` +
+        BODY_START + LEAD + '*' + name + String.raw`=1\s+` + LEAD + String.raw`*\S*git\s`
     );
     ESCAPE_RE_CACHE.set(name, re);
   }
@@ -915,6 +925,12 @@ function gitCommands(command, baseCwd = process.cwd()) {
       }
     } else if (/^git\s/.test(bare)) hits.push({ command: bare, cwd, expand });
     for (; depth < 0; depth++) close('(');
+  }
+  // The first command of a `case` arm or a function body. Where a `cd` stands anywhere
+  // in the command its folder is not known here, which leaves the branch rules quiet.
+  const moves = /\bcd\s/.test(scrub);
+  for (const m of scrub.matchAll(BODY_GIT_RE)) {
+    hits.push({ command: m[1].replace(/[\s)}]+$/, ''), cwd: moves ? '' : baseCwd || process.cwd(), expand });
   }
   return hits;
 }

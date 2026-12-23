@@ -806,6 +806,61 @@ test('a git command is seen behind a bracket, a shell keyword, a wrapper program
   }
 });
 
+test('a git command is seen inside a case arm and a function body', async () => {
+  const repo = tmpRepoOnBranch();
+  try {
+    const reset = 'git reset --hard';
+    const seen = [
+      `case x in x) ${reset} ;; esac`, `case "$1" in a|b) ${reset};; esac`, `case $x in (a | b) ${reset} ;; esac`,
+      `case x in a) echo a ;; *) ${reset} ;; esac`, `case x in\n  a)\n    ${reset}\n    ;;\nesac`, `case x in a) echo a ;;\n  b) ${reset} ;; esac`,
+      `if true; then case x in x) ${reset} ;; esac; fi`,
+      `f() { ${reset}; }; f`, `f () { ${reset}; }`, `function f { ${reset}; }; f`, `function f() { ${reset}; }; f`, `f() ( ${reset} ); f`,
+      `f()\n{\n  ${reset}\n}\nf`, `cd . && f() { ${reset}; }; f`,
+    ];
+    for (const c of seen) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo })), 'block', c);
+    }
+    const quiet = [
+      `case x in x) git status ;; esac`, `f() { git -C "$1" log -1; }; f .`, `case x in x) ALLOW_DESTRUCTIVE_GIT=1 ${reset} ;; esac`,
+      `f() { ALLOW_DESTRUCTIVE_GIT=1 ${reset}; }; f`, `echo "case x in x) ${reset} ;; esac"`, `echo 'f() { ${reset}; }'`,
+      `cat <<'EOF'\ncase x in x) ${reset} ;; esac\nEOF`, `(for x in a b; do echo in; done) && git status`,
+    ];
+    for (const c of quiet) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo }));
+    }
+  } finally {
+    rmTmp(repo);
+  }
+});
+
+test('what is inside a case arm or a function body does not hide the command after it', async () => {
+  const main = tmpRepoOnBranch('main');
+  const branch = tmpRepoOnBranch();
+  try {
+    const commit = 'git commit -m x';
+    const reset = 'git reset --hard';
+    for (const c of [
+      `(cd ${branch}; case x in a) true ;; esac); ${commit}`, `f() { cd ${branch}; (make) }; ${commit}`, `f() { cd ${branch}; if true; then make; fi }; ${commit}`,
+      `case "$1" in wt) cd ${branch}; ${commit} ;; main) ${reset} ;; esac`, `wt=${main}; case $1 in x) wt=${branch} ;; esac; git -C "$wt" commit -m x`,
+      `(cd ${branch}; echo upper case is in caps); ${commit}`, `(cd ${branch}; for ((i=0;;i++)); do break; done); ${commit}`,
+      `f() { ALLOW_DESTRUCTIVE_GIT=1 echo ok; }; ${reset}`, `case x in y) ALLOW_MAIN_COMMIT=1 true ;; esac; ${commit}`,
+      `case x in x) ${commit} ;; esac`, `f() { ${commit}; }; f`,
+    ]) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: main })), 'block', c);
+    }
+    assert.strictEqual(decisionOf(await runHook(HOOK, cmd(`go() {\ncd ${main}\n}\ngo\n${commit}`), { cwd: branch })), 'block');
+    for (const c of [
+      `(cd ${main}; case x in a) true ;; esac); ${commit}`, `f() { cd ${main}; (make) }; ${commit}`, `case "$1" in a) cd ${main} ;; b) ${commit} ;; esac`,
+      `(cd ${main}; echo case a in b); ${commit}`, `case x in x) ${commit} ;; esac`, `f() { ${commit}; }; f`,
+    ]) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: branch }));
+    }
+  } finally {
+    rmTmp(main);
+    rmTmp(branch);
+  }
+});
+
 test('a quote that never ends does not slow the guard down', async () => {
   const repo = tmpRepoOnBranch();
   try {
