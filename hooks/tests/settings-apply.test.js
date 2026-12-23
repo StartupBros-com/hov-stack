@@ -397,7 +397,7 @@ test("added hooks keep desired's grouping and order", () => {
 });
 
 // ---- ./setup --sync: the member gate, the trigger and the shown result ----------------------
-const { gateHash } = require("../../lib/settings-apply");
+const { gateHash, linkedWorktree } = require("../../lib/settings-apply");
 // A fixture checkout holding the hook, the library, a sync.sh and a setup that log their calls.
 function syncFixture() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "settings-sync-"));
@@ -544,6 +544,51 @@ test("gate: the inputs hash covers setup's record, and the CLI form writes the s
     );
     assert.notEqual(bad.status, 0);
     assert.equal(fs.existsSync(f.state("settings-apply.stamp")), false);
+  } finally {
+    fs.rmSync(f.tmp, { recursive: true, force: true });
+  }
+});
+test("an overlay inside a linked git worktree neither merges the shared settings.json nor starts a sync", () => {
+  const f = syncFixture();
+  try {
+    const { run, calls, state, tmp, waitFor, settle, forget } = f;
+    const git = (...args) => {
+      const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    const main = path.join(tmp, "private");
+    const trial = path.join(tmp, "trial");
+    git("init", "-q", main);
+    fs.mkdirSync(path.join(main, "overlay"));
+    fs.writeFileSync(path.join(main, "overlay/settings.json"), "{}");
+    git("-C", main, "add", "overlay");
+    git("-C", main, "commit", "-qm", "x");
+    git("-C", main, "worktree", "add", "-q", "--detach", trial);
+    const link = path.join(tmp, "link");
+    fs.symlinkSync(path.join(trial, "overlay"), link);
+    const on = { HOV_UPDATE: "", HOV_SYNC_INTERVAL: "0" };
+    for (const record of ["setup-settings-base.json", "settings-base.json"]) {
+      fs.writeFileSync(state(record), "{}");
+      for (const overlay of [path.join(trial, "overlay"), path.join(trial, "not-there-yet"), link]) {
+        const r = run({ ...on, HOV_STACK_OVERLAY: overlay });
+        assert.match(r.stdout, /^\[settings-apply\] settings\.json left as it is: .*\n$/, overlay);
+        assert.ok(r.stdout.includes(fs.realpathSync(trial)));
+      }
+      settle();
+      assert.equal(calls(), "");
+      // The same overlay in the main checkout merges and syncs as before.
+      run({ ...on, HOV_STACK_OVERLAY: path.join(main, "overlay") });
+      assert.ok(waitFor(() => /^setup --sync\|/m.test(calls())), calls());
+      assert.match(calls(), record.startsWith("setup") ? /^setup --sync --no-pull/m : /^sync\.sh apply-settings/m);
+      forget();
+    }
+    assert.equal(linkedWorktree(undefined), "");
+    assert.equal(linkedWorktree("overlay"), "");
+    // A submodule's .git is a file too, and is not a trial copy.
+    const sub = path.join(tmp, "sub");
+    fs.mkdirSync(sub);
+    fs.writeFileSync(path.join(sub, ".git"), "gitdir: ../private/.git/modules/sub\n");
+    assert.equal(linkedWorktree(sub), "");
   } finally {
     fs.rmSync(f.tmp, { recursive: true, force: true });
   }

@@ -132,7 +132,14 @@ try {
     };
     showResult();
 
-    const hash = require(path.join(root, "lib/settings-apply.js")).gateHash({
+    // settings.json is shared: a change to its env reaches every running session within seconds.
+    // A session told to use an overlay inside a linked git worktree is trying out a change that
+    // is not merged, so it neither merges settings.json nor starts a sync. ./setup run by hand
+    // still takes any overlay.
+    const { linkedWorktree, gateHash } = require(path.join(root, "lib/settings-apply.js"));
+    const trial = linkedWorktree(process.env.HOV_STACK_OVERLAY);
+
+    const hash = gateHash({
       cfg,
       home,
       env: process.env,
@@ -143,7 +150,11 @@ try {
         .readFileSync(path.join(cfg, ".hov-stack/settings-apply.stamp"), "utf8")
         .trim();
     } catch {}
-    if (stamp !== hash) {
+    if (stamp !== hash && trial) {
+      say(
+        `[settings-apply] settings.json left as it is: HOV_STACK_OVERLAY names a folder in the git worktree ${trial}, and every session shares this file`,
+      );
+    } else if (stamp !== hash) {
       const timeout = Number(process.env.HOV_SETTINGS_APPLY_TIMEOUT_MS) || 15000;
       if (!syncBase && seedBase && exists(setupFile)) {
         // An install ./setup keeps a record for: the merge ./setup --sync makes, without a
@@ -219,6 +230,7 @@ try {
     // 5 minutes where sync.sh keeps the record (an owner host), a day for a member.
     try {
       if (
+        !trial &&
         process.env.HOV_UPDATE !== "off" &&
         exists(setupFile) &&
         (syncBase || seedBase)
