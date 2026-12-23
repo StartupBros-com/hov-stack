@@ -20,7 +20,8 @@ machine can see what it would have to copy.
       send and keep back, and commits and pushes nothing. It ends by naming what
       BOARD.md leaves unsaid: a missing `public:` line (the best result anyone can
       download) or `held:` line (each better result that is not filed), and each
-      hold that quotes neither a rule with its link nor the operator with a date.
+      hold that quotes neither a rule with its link nor the operator's dated words
+      against filing it.
   record.py list <checkout>
       Print the campaigns that exist on the checkout's remote.
   record.py try <root> <candidate> [--line <name>] [--parent <id>] [--scorer <name>]
@@ -1343,17 +1344,38 @@ def board_entries(board: str, name: str) -> list[str]:
     return [entry for entry in entries if entry]
 
 
+# An operator's words that keep a result back: "don't send that one", "sit on it", "not yet". A quote
+# with none of them approved something else, and "go ahead, no problem" holds nothing.
+KEEP_BACK = re.compile(
+    r"\b(?:not|never|no|nothing|don.?t|cannot|can.?t|won.?t|nah)\b[^.;,!?]{0,30}\b(?:fil|submi|send|post|publish|upload|ent(?:er|r)|shar)"
+    r"|\bnot (?:yet|now|until|before)\b|\bstop (?:fil|submitt|send|post)ing\b"
+    r"|(?<!don't )(?<!don\u2019t )(?<!dont )(?<!not )\b(?:hold|wait|pause|skip|sit on|hang on|leave (?:it|that|this|them)|"
+    r"keep (?:it|that|this|them|the|our)|save (?:it|that|this|them)|private)\b", re.I)
+# What only the operator can answer, so asking them does keep a result back while they decide.
+OPERATORS_CALL = re.compile(r"(?<!\bno )(?<!\bno new )\b(?:fees?|stak(?:e|es|ing)|paid entry|accounts?|team up|(?:join|merge)\w* a team|discovery)\b", re.I)
+
+
 def held_for_a_reason(hold: str) -> bool:
-    """Whether a `held:` entry holds nothing, quotes who set the limit, went to the operator or has no truthful wording."""
+    """Whether a `held:` entry holds nothing, or names a limit somebody outside the campaign set.
+
+    Telling the operator about a hold does not settle it: a campaign once kept its best result off
+    the board that way for a day of new bests. Neither does the operator's yes to an earlier entry,
+    so their words count only when they say to keep it back.
+    """
     if re.match(r"(none|nothing)(\s+(is|held|yet|now|today))*\s*($|[^\w\s]|as of\b|since\b)", hold, re.I):
         return True
-    if re.search(r"told the operator \d{4}-\d\d-\d\d|\bno truthful wording\b", hold, re.I):
+    if re.search(r"\bno truthful wording\b", hold, re.I):
         return True
     if re.search(r"\bown choice\b", hold, re.I):
         return False
-    quotes = re.findall(r'"([^"]*)"|\u201c([^\u201d]*)\u201d', hold)
-    source = re.search(r"https?://|\boperator[\s,:(]+(?:on\s+)?\d{4}-\d\d-\d\d", hold, re.I)
-    return bool(source) and any(len(straight or curly) >= 12 for straight, curly in quotes)
+    if re.search(r"\basked the operator \d{4}-\d\d-\d\d", hold, re.I) and OPERATORS_CALL.search(hold):
+        return True
+    quotes = [q for pair in re.findall(r'"([^"]*)"|\u201c([^\u201d]*)\u201d', hold) for q in pair]
+    if re.search(r"https?://", hold) and any(len(q) >= 12 for q in quotes):
+        return True
+    if re.search(r"\boperator[\s,:(]+(?:on\s+)?\d{4}-\d\d-\d\d", hold, re.I):
+        return any(KEEP_BACK.search(q) for q in quotes)
+    return False
 
 
 def board_reminders(root) -> list[str]:
@@ -1361,7 +1383,7 @@ def board_reminders(root) -> list[str]:
 
     A campaign can sit on a better result, its own or a public one, because of a limit nobody
     outside it set. Two board lines say so, `public:` and `held:`. This names a missing line and
-    each hold that quotes neither a rule with its link nor the operator's words with their date.
+    each hold that quotes neither a rule with its link nor the operator's dated words against it.
     It reads words only: a board's figures are free text.
     """
     try:
@@ -1382,9 +1404,11 @@ def board_reminders(root) -> list[str]:
             continue
         lines.append("  held back with no quoted rule and link: %s"
                      % (hold if len(hold) <= 240 else hold[:240].rstrip() + "..."))
-        lines.append("    quote the rule with its link, or the operator's words with their date. If neither exists the "
-                     "hold is the campaign's own choice: file the result where the rules allow it, or tell the operator "
-                     "today what holding it costs and add `told the operator <YYYY-MM-DD>`")
+        lines.append("    see what really keeps it back. It waits for a rule, quoted with its link; the operator's "
+                     "words against filing it, quoted with `operator, <YYYY-MM-DD>`; a fee, a stake, an account, a team "
+                     "or a possible discovery they are deciding on (`asked the operator <YYYY-MM-DD>`); or a question "
+                     "the hosts have not answered, so look for their answer now. With none of these, file it now: a yes "
+                     "to an earlier entry is no limit on this one, and neither is having told the operator")
     return lines
 
 
