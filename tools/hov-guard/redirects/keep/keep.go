@@ -138,7 +138,37 @@ func realDir(path string) (string, bool) {
 		return "", false
 	}
 	info, err := os.Stat(dir)
-	return dir, err == nil && info.IsDir()
+	return spelled(dir), err == nil && info.IsDir()
+}
+
+// spelled gives a path without links the names its parts have on disk. Where the file
+// system ignores case, as on a Mac, ~/documents opens ~/Documents.
+func spelled(path string) string {
+	out := "/"
+	for _, name := range strings.Split(strings.Trim(path, "/"), "/") {
+		dir := out
+		out = filepath.Join(dir, name)
+		other := strings.ToUpper(name)
+		if other == name {
+			other = strings.ToLower(name)
+		}
+		a, errA := os.Lstat(out)
+		b, errB := os.Lstat(filepath.Join(dir, other))
+		if other == name || errA != nil || errB != nil || !os.SameFile(a, b) {
+			continue
+		}
+		entries, _ := os.ReadDir(dir)
+		for _, entry := range entries {
+			if entry.Name() == name {
+				out = filepath.Join(dir, name)
+				break
+			}
+			if strings.EqualFold(entry.Name(), name) {
+				out = filepath.Join(dir, entry.Name())
+			}
+		}
+	}
+	return out
 }
 
 func system(path string) bool {
@@ -758,7 +788,7 @@ func locate(cwd, operand string) (full string, dir, ok bool) {
 			return "", false, false
 		}
 	}
-	return full, info.IsDir(), true
+	return spelled(full), info.IsDir(), true
 }
 
 func sample(names []string) []string {

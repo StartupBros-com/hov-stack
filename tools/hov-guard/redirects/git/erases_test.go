@@ -33,7 +33,7 @@ const (
 	remote  = "git init -q --bare ../remote.git; git push -q ../remote.git main main:theirs; git remote add origin ../remote.git\n"
 )
 
-var held = regexp.MustCompile(`(newest: |; )[0-9a-f]+ base[.;]`)
+var entry = regexp.MustCompile(`(newest: |; )[0-9a-f]+ base[.;]`)
 
 // Each case runs twice from the same start. With the check on, the call is refused and
 // what probe prints is unchanged. With it off, the same call changes it: a case that
@@ -104,6 +104,9 @@ func TestWhatNothingBringsBackIsKept(t *testing.T) {
 			"git worktree remove --force side", files, "lib: a repository"},
 		{"reset, work in a submodule", module + "echo mine >lib/lib.txt\n", "git reset -q --hard --recurse-submodules", "cat lib/lib.txt", "lib: a repository"},
 		{"checkout, work in a submodule, by setting", module + "echo mine >lib/lib.txt; git config submodule.recurse true\n", "git checkout -q -f main", "cat lib/lib.txt", "lib: a repository"},
+		{"rm, a submodule", module + "echo mine >lib/new.txt\n", "git rm -q -f lib", "cat lib/new.txt", "lib: a repository"},
+		{"submodule update", module + "echo mine >lib/lib.txt\n", "git submodule --quiet update --force", "cat lib/lib.txt", "lib: a repository"},
+		{"submodule deinit", module + "echo mine >lib/new.txt\n", "git submodule --quiet deinit -f lib", "cat lib/new.txt", "lib: a repository"},
 		{"clean, an odd name", "echo 'my \"d*' >>.git/info/exclude; mkdir 'my \"db é'; echo 1 >'my \"db é/1'\n", "git clean -qfdx", files, `my "db é/`},
 		{"clean, no-dry-run", data, "git clean -qfdx --no-dry-run", files, "var/"},
 
@@ -124,7 +127,7 @@ func TestWhatNothingBringsBackIsKept(t *testing.T) {
 			if code == 0 || !strings.Contains(stderr, refusal) || !strings.Contains(stderr, c.says) {
 				t.Errorf("exit %d, stderr %q, want a refusal that says %q", code, stderr, c.says)
 			}
-			if held.MatchString(stderr) {
+			if entry.MatchString(stderr) {
 				t.Errorf("names a commit that main holds: %q", stderr)
 			}
 			if after, _, _ := b.run(b.repo, c.probe); after != before {
@@ -170,6 +173,8 @@ func TestWhatLosesNothingRuns(t *testing.T) {
 		{"clean, a repository elsewhere", "git init -q other/clone; mkdir sub; echo x >sub/x\n", "git clean -qffdx sub && ls other/clone >/dev/null"},
 		{"reset, work in a submodule that git leaves", "git init -q ../lib; (cd ../lib; echo lib >lib.txt; git add .; git commit -qm lib); git -c protocol.file.allow=always submodule --quiet add ../lib lib; git commit -qm lib; echo mine >lib/lib.txt\n",
 			"git reset -q --hard && grep -q mine lib/lib.txt"},
+		{"beside work in a submodule, by setting", "git init -q ../lib; (cd ../lib; echo lib >lib.txt; git add .; git commit -qm lib); git -c protocol.file.allow=always submodule --quiet add ../lib lib; git commit -qm lib; echo mine >lib/lib.txt; echo x >tracked.txt; git config submodule.recurse true\n",
+			"git reset -q; git checkout -q -- tracked.txt && git restore tracked.txt && git checkout -q -b other && git switch -q main && git rm -q -f tracked.txt && grep -q mine lib/lib.txt"},
 		{"clean, left alone", "mkdir var; echo 1 >var/1; echo var >>.git/info/exclude\n", "git clean -qfdx -e var && git clean -qfd && git clean -nfdx && ls var >/dev/null"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

@@ -3,8 +3,9 @@
 // Package git is the stand-in for git. A program installed under that name, in the folder
 // that holds the rm stand-in, is reached by a script that calls git and by every script
 // that script starts. Before a command that can throw away changes no commit holds, it
-// copies them, with scripts/work-copies.py where the harness has put it and otherwise with
-// git itself, and prints how to get them back. Then git runs with its arguments unchanged.
+// copies them with scripts/work-copies.py where the harness has put it, and otherwise sets
+// them aside in the repository's own folder, and prints how to get them back. Git runs with
+// its arguments unchanged.
 //
 // A few commands erase what every other loss is recovered from, or what no copy holds:
 // a prune of every age, an emptied reflog, a push over commits this clone does not have,
@@ -14,6 +15,7 @@ package git
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -49,15 +51,24 @@ func Main(args []string) {
 		if lost != nil {
 			refuse(lost)
 		}
-		if copied := before(c); copied {
+		copied, held := before(c)
+		if copied {
 			// Another agent may have written something while the copy was made.
 			if lost, _ = c.erases(); lost != nil {
+				if held != nil {
+					held.settle()
+				}
 				refuse(lost)
 			}
 		} else if files {
 			refuse(ignoredLoss("", "It would delete ignored files that no commit holds, and no work copy of them could be made first."))
 		}
 		c.clears()
+		if held != nil {
+			end := standin.Run("git", depthVar, args)
+			held.settle()
+			end()
+		}
 	}
 	standin.Next("git", depthVar, args)
 }
@@ -119,7 +130,7 @@ func split(alias string) (words []string) {
 // before copies the checkout this call could take changes from, and reports a copy that
 // was made. Where the harness keeps work copies there is an earlier one to go back to, and
 // nothing that goes wrong with this one may hold git back. Elsewhere it is the only one.
-func before(c call) (copied bool) {
+func before(c call) (copied bool, held *hold) {
 	saver := copier()
 	unsaved := func(where string, err error) {
 		lost := unknown(err)
@@ -136,7 +147,7 @@ func before(c call) (copied bool) {
 	}()
 	loses, ignored, tree := c.discards()
 	if !loses {
-		return false
+		return false, nil
 	}
 	at := c.global
 	if tree != "" {
@@ -147,16 +158,20 @@ func before(c call) (copied bool) {
 		unsaved("this checkout", err)
 	}
 	if err != nil || top == "" || temporary(top) {
-		return false
+		return false, nil
 	}
 	if saver != "" {
-		return copyFirst(saver, top, ignored)
+		return copyFirst(saver, top, ignored), nil
 	}
-	copied, err = keepInGit(c, at, top, ignored)
-	if err != nil {
+	held, err = setAside(c, at, top, ignored)
+	var other nested
+	if errors.As(err, &other) {
+		path, _ := filepath.Rel(top, string(other))
+		refuse(apart(top, []string{path + "/"}))
+	} else if err != nil {
 		unsaved(top, err)
 	}
-	return copied
+	return held != nil, held
 }
 
 // worktree is the folder `git worktree remove` takes for name: the one worktree whose

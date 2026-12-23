@@ -92,29 +92,45 @@ func (c call) erases() (lost *loss, files bool) {
 // others is the work a call would take that is in a submodule, or in another repository or
 // worktree inside the one it removes. A clean looks for these itself.
 func (c call) others() *loss {
-	loses, _, tree := c.discards()
-	if !loses {
-		return nil
-	}
+	at, list := call{global: c.global}, ""
 	o := options(c.rest, "")
-	untracked, submodules := false, false
+	var paths []string // what the call names, when it is about no more than that
+	untracked := false // whether it removes folders whole; else a new file in a submodule stays
 	switch c.command {
 	case "worktree":
-		untracked = o.forced > 0 // else git does not remove one that has any
-		submodules = untracked
-	case "reset", "checkout", "switch", "restore", "read-tree":
-		if submodules = o.has("--recurse-submodules"); !submodules {
-			on, _ := c.git("", "config", "--type=bool", "--get", "submodule.recurse")
-			submodules = on == "true"
+		loses, _, tree := c.discards()
+		if !loses {
+			return nil
 		}
-	}
-	if !untracked && !submodules && c.command != "worktree" {
-		return nil
-	}
-	at, list := call{global: c.global}, ""
-	if tree != "" {
+		untracked = o.forced > 0 // else git does not remove one that has any
 		list, _ = at.git("", "worktree", "list", "--porcelain")
 		at.global = append(at.global[:len(at.global):len(at.global)], "-C", worktree(list, tree))
+	case "rm":
+		if loses, _, _ := c.discards(); !loses {
+			return nil
+		}
+		untracked, paths = true, o.operands
+	case "submodule":
+		if len(o.operands) == 0 || o.forced == 0 || o.operands[0] != "update" && o.operands[0] != "deinit" {
+			return nil
+		}
+		untracked, paths = o.operands[0] == "deinit", o.operands[1:]
+	case "reset", "checkout", "switch", "restore", "read-tree":
+		if loses, _, _ := c.discards(); !loses || o.has("--no-recurse-submodules") {
+			return nil
+		}
+		if !o.has("--recurse-submodules") {
+			if on, _ := c.git("", "config", "--type=bool", "--get", "submodule.recurse"); on != "true" {
+				return nil
+			}
+		}
+		if c.command == "restore" {
+			paths = options(c.rest, "sU", "--source").operands
+		} else if i := slices.Index(c.rest, "--"); i >= 0 {
+			paths = c.rest[i+1:]
+		}
+	default:
+		return nil
 	}
 	top, err := at.git("", "rev-parse", "--show-toplevel")
 	if err != nil && !said(err) {
@@ -129,16 +145,18 @@ func (c call) others() *loss {
 			found = append(found, path+"/")
 		}
 	}
-	if untracked || submodules {
-		out, err := at.git("", "status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none")
+	if c.command != "worktree" || untracked {
+		args := []string{"--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none", "--"}
+		out, err := at.git("", "status", append(args, paths...)...)
 		if err != nil {
 			return unknown(err)
 		}
 		for _, entry := range strings.Split(out, "\x00") {
 			path, ok := strings.CutPrefix(entry, "? ")
-			if part := strings.SplitN(entry, " ", 9); ok && untracked && strings.HasSuffix(path, "/") {
+			if ok && c.command == "worktree" && strings.HasSuffix(path, "/") {
 				found = append(found, path)
-			} else if submodules && len(part) == 9 && part[0] == "1" && part[2][0] == 'S' && part[2] != "S..." {
+			} else if part := strings.SplitN(entry, " ", 9); len(part) == 9 && part[0] == "1" && part[2][0] == 'S' &&
+				(part[2][2] == 'M' || untracked && part[2] != "S...") {
 				found = append(found, part[8]) // 1 .M S.M. <three modes> <two hashes> <path>
 			}
 		}
@@ -457,11 +475,11 @@ func (c call) remote(o parsed) string {
 // Folders and files a build, an install or a test run makes again. scripts/lib/
 // wt-preserve.sh keeps a shorter list for closing a worktree nobody is asked about.
 var remade = words(`node_modules __pycache__ .pytest_cache .mypy_cache .ruff_cache .turbo .next .velite
-	.svelte-kit .nuxt .parcel-cache .eslintcache dist build target coverage .venv venv next-env.d.ts .DS_Store`)
+	.svelte-kit .nuxt .parcel-cache .eslintcache dist build target coverage htmlcov .tox .venv venv next-env.d.ts .DS_Store`)
 
 func rebuilt(path string) bool {
 	for _, part := range strings.Split(path, "/") {
-		if remade[part] {
+		if remade[part] || strings.HasSuffix(part, ".egg-info") {
 			return true
 		}
 	}
@@ -556,6 +574,9 @@ func (c call) cleaned() (lost *loss, files bool) {
 	})
 	if len(nested) > 0 {
 		return apart(top, nested), false
+	}
+	if copier() == "" {
+		return nil, false // a hold takes all of it
 	}
 	for path, room := range ignored {
 		if !within(path, taken) || within(path, named) || rebuilt(path) {

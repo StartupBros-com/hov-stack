@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // The hov-guard plugin (plugins/hov-guard) runs this program as its hook, so an install
@@ -53,7 +55,7 @@ func hook(in io.Reader, out io.Writer) error {
 		return d, d.decide(req)
 	}
 	d, a := judge()
-	if a.Rule == ruleUnchecked && standInComing(ev.Session, req.Command) {
+	if (a.Rule == ruleUnchecked || a.Rule == ruleUnread) && standInComing(ev.Session, req.Command) {
 		req.NoStandIn = false
 		d, a = judge()
 	}
@@ -193,7 +195,13 @@ func isThisProgram(path string) bool {
 // session older than that only loses the check when a script runs: its commands are
 // still read.
 func tidy(sessions, self string) {
-	used := map[string]bool{filepath.Dir(self): true}
+	folderOf := func(program string) string { // whatever links lead to it
+		if real, err := filepath.EvalSymlinks(program); err == nil {
+			program = real
+		}
+		return filepath.Dir(program)
+	}
+	used := map[string]bool{folderOf(self): true}
 	entries, _ := os.ReadDir(sessions)
 	for _, entry := range entries {
 		folder := filepath.Join(sessions, entry.Name())
@@ -201,24 +209,103 @@ func tidy(sessions, self string) {
 		if err == nil && time.Since(info.ModTime()) > 30*24*time.Hour {
 			os.RemoveAll(folder)
 		} else if to, err := os.Readlink(filepath.Join(folder, links, "rm")); err == nil {
-			used[filepath.Dir(to)] = true
+			used[folderOf(to)] = true
 		}
 	}
 	programs, _ := filepath.Glob(filepath.Join(filepath.Dir(sessions), "*", filepath.Base(self)))
 	for _, program := range programs {
-		if info, err := os.Stat(program); err == nil && time.Since(info.ModTime()) > 24*time.Hour && !used[filepath.Dir(program)] {
+		if info, err := os.Stat(program); err == nil && time.Since(info.ModTime()) > 24*time.Hour && !used[folderOf(program)] {
 			os.Remove(program)
 			os.Remove(filepath.Dir(program))
 		}
 	}
 }
 
-// Ways a command can stop finding the stand-in under the name rm: changing PATH, or
-// giving the name another meaning. Reading $PATH changes nothing, and `enable` has to be
-// where a command is.
-var movesRm = regexp.MustCompile("(^|[^$\\w{])PATH\\b" +
-	"|(^|[;&|(){}!`\n]|\\b(if|then|else|elif|while|until|do|time|eval|builtin|command)\\s)\\s*(hash|alias|enable)\\b" +
-	`|\brm\s*\(|\bfunction\s+rm\b`)
+// Ways a text that cannot be read as a script can stop finding the stand-in under the name
+// rm: changing PATH, or giving the name another meaning.
+var mayMoveRm = regexp.MustCompile(`\b(PATH|BASH_CMDS|BASH_ALIASES|hash|alias|enable)\b|\brm\s*\(|\bfunction\s+rm\b`)
+
+// movesRm reports a command that does so.
+func movesRm(command string) bool {
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
+	if err != nil {
+		return mayMoveRm.MatchString(joinParts.Replace(command))
+	}
+	moves := false
+	syntax.Walk(file, func(node syntax.Node) bool {
+		switch x := node.(type) {
+		case *syntax.Assign:
+			if x.Name != nil {
+				switch x.Name.Value {
+				case "PATH":
+					moves = moves || !x.Append && !keepsPath(x.Value)
+				case "BASH_CMDS", "BASH_ALIASES":
+					moves = true
+				}
+			}
+		case *syntax.FuncDecl:
+			moves = moves || x.Name != nil && x.Name.Value == "rm"
+		case *syntax.WordIter:
+			moves = moves || x.Name.Value == "PATH"
+		case *syntax.CallExpr:
+			for i, arg := range x.Args {
+				switch name := arg.Lit(); name {
+				case "command", "builtin":
+					continue
+				case "hash", "alias", "enable":
+					moves = true
+				case "eval", "read", "printf", "unset", "mapfile", "readarray", "getopts":
+					for _, arg := range x.Args[i+1:] {
+						text := command[arg.Pos().Offset():arg.End().Offset()]
+						moves = moves || (name == "eval" || arg.Lit() == "PATH") && mayMoveRm.MatchString(joinParts.Replace(text))
+					}
+				}
+				break
+			}
+		}
+		return !moves
+	})
+	return moves
+}
+
+// keepsPath reports a new PATH that has the old one, with no folder ahead of it that holds
+// an rm: "$HOME/go/bin:$PATH".
+func keepsPath(value *syntax.Word) bool {
+	if value == nil {
+		return false
+	}
+	parts := value.Parts
+	if len(parts) == 1 {
+		if quoted, ok := parts[0].(*syntax.DblQuoted); ok {
+			parts = quoted.Parts
+		}
+	}
+	ahead := ""
+	for _, part := range parts {
+		switch x := part.(type) {
+		case *syntax.Lit:
+			ahead += x.Value
+		case *syntax.ParamExp:
+			switch {
+			case plainParam(x, "HOME"):
+				ahead += os.Getenv("HOME")
+			case plainParam(x, "PATH"):
+				return !slices.ContainsFunc(strings.Split(strings.TrimSuffix(ahead, ":"), ":"), func(dir string) bool {
+					if strings.HasPrefix(dir, "~/") {
+						dir = os.Getenv("HOME") + dir[1:]
+					}
+					_, err := os.Stat(filepath.Join(dir, "rm"))
+					return ahead != "" && (err == nil || !filepath.IsAbs(dir))
+				})
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return false
+}
 
 // otherVersion reports this program as another version of the plugin has it. After an
 // update, a session keeps the links it started with, and they check a removal just as well.
@@ -232,7 +319,7 @@ func otherVersion(real string) bool {
 // session's shells still find it first, and the command does not change that.
 func standInComing(session, command string) bool {
 	folder := sessionFolder(session)
-	if folder == "" || os.Getenv("HOV_GUARD_RM") == "off" || movesRm.MatchString(joinParts.Replace(command)) {
+	if folder == "" || os.Getenv("HOV_GUARD_RM") == "off" || movesRm(command) {
 		return false
 	}
 	standIn := filepath.Join(folder, links, "rm")

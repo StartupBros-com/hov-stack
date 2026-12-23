@@ -836,7 +836,7 @@ const (
 // unhooked says why an assignment takes the stand-in out of the way of the commands
 // it reaches: a PATH that does not carry the old one along, or the stand-in's switch.
 func unhooked(a *syntax.Assign) string {
-	if a.Name == nil {
+	if a.Name == nil || a.Append { // PATH+=:/opt/x adds to the end
 		return ""
 	}
 	return unhooks(a.Name.Value, a.Value)

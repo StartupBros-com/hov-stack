@@ -119,14 +119,23 @@ func TestHook(t *testing.T) {
 	if p.refusal("PATH=/usr/bin:$PATH; "+later) == "" {
 		t.Error("let through a command that moves the stand-in")
 	}
-	for _, first := range []string{"alias rm=/bin/rm; ", "if enable -f x y; then :; fi; ", "eval 'hash -p /bin/rm rm'; ", "export PATH=/bin; "} {
+	for _, first := range []string{"alias rm=/bin/rm; ", "if enable -f x y; then :; fi; ", "eval 'hash -p /bin/rm rm'; ", "export PATH=/bin; ",
+		"BASH_CMDS[rm]=/bin/rm; ", "BASH_ALIASES[rm]=/bin/rm; ", "X=1 hash -p /bin/rm rm; ", "builtin hash -p /bin/rm rm; ", "rm() { /bin/rm \"$@\"; }; ",
+		"export PATH=\"/usr/bin:$PATH\"; ", "read -r PATH </tmp/p; ", "for PATH in /bin; do :; done; ", "PATH=$OTHER:$PATH; ", "unset PATH; "} {
 		if p.refusal(first+later) == "" {
 			t.Errorf("let through a command that starts with %s", first)
 		}
 	}
-	for _, first := range []string{"cmake --enable-shared . && ", "echo $PATH; ", "systemctl --user enable x; "} {
+	for _, first := range []string{"cmake --enable-shared . && ", "echo $PATH; ", "systemctl --user enable x; ",
+		"git commit -m \"fix (hash) lookup\"; ", "export PATH=\"$HOME/go/bin:$PATH\"; ", "echo \"see the PATH docs\"; ", "PATH+=:/opt/x; ", "export PATH=\"$PATH:/usr/bin\"; "} {
 		if got := p.refusal(first + later); got != "" {
 			t.Errorf("%s: %s", first, got)
+		}
+	}
+	// What this parser cannot read is no reason to refuse where the stand-in is in place.
+	for _, command := range []string{"echo ${(f)x}", "declare -A m=([a b]=1)"} {
+		if got := p.refusal(command); got != "" {
+			t.Errorf("%s: %s", command, got)
 		}
 	}
 	// After an update the session still has the links it started with.
@@ -269,5 +278,36 @@ func TestSessionStart(t *testing.T) {
 	}
 	if _, err := os.Stat(p.program); err != nil {
 		t.Errorf("removed the version in use: %v", err)
+	}
+}
+
+// Claude Code may name the plugin's folder through a link. The program that is running, and
+// one a session still uses, stay whatever the name is.
+func TestTidyKeepsProgramsInUse(t *testing.T) {
+	p := install(t)
+	program, _ := os.ReadFile(p.program)
+	named := filepath.Join(t.TempDir(), "named")
+	used, unused := p.data+"/0.0.2/hov-guard", p.data+"/0.0.1/hov-guard"
+	links := p.data + "/sessions/s-0/bin"
+	if err := errors.Join(os.Symlink(p.data, named), os.Mkdir(filepath.Dir(used), 0o755), os.Mkdir(filepath.Dir(unused), 0o755),
+		os.WriteFile(used, program, 0o755), os.WriteFile(unused, program, 0o755), os.MkdirAll(links, 0o755), os.Symlink(used, links+"/rm"),
+		os.WriteFile(p.data+"/sessions/s-0/env-file", nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	for _, program := range []string{p.program, used, unused} {
+		if err := os.Chtimes(program, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	real := p.program
+	p.data, p.program = named, named+"/1.0.0/hov-guard"
+	if out, err := p.run("--session-start", map[string]any{"session_id": "s-1"}); err != nil {
+		t.Fatalf("%s %v", out, err)
+	}
+	for path, stays := range map[string]bool{real: true, used: true, unused: false} {
+		if _, err := os.Stat(path); (err == nil) != stays {
+			t.Errorf("%s: %v", path, err)
+		}
 	}
 }

@@ -122,13 +122,23 @@ It copies before:
 
 `git push --delete` goes ahead. The stand-in first fetches the branch's commits when this clone lacks them, and prints the command that brings it back. `git stash clear` goes ahead too, after the commits of the stashes are printed.
 
-**Without `work-copies.py`**, as in a program built for a machine that does not have this repository, git makes the copy itself: a commit of the changed files that no branch leads to. No push sends it, and git deletes it after two weeks. The line it prints puts the files back and stages what was staged. The commit also holds an untracked or ignored file that a reset, a checkout or a `mv -f` is about to write over, and files marked "assume unchanged" or left out of a sparse checkout. A filter that drops part of a file (`nbstripout`) is off for the copy; `git-lfs` stays on. For a `clean -x` or a `worktree remove`, ignored folders and ignored files over 5 MB are left out and named. It is the only copy there is, so when it fails, or a file over 50 MB would go, the command is refused; `HOV_GUARD_GIT=off` in front of it runs it without a copy.
+**Without `work-copies.py`**, as in a program built for a machine that does not have this repository, the stand-in keeps the files itself, in `hov-guard/<time>-<pid>/` inside the repository's own Git folder, where no push sends them and the checkout does not show them. It copies what the call could take before git runs, waits for git, drops what git left alone and prints one line:
 
-An alias is read as what it stands for, and `-C`, `--git-dir` and `--work-tree` are followed. The copy holds modified, staged and untracked files. Ignored files are in it only for `clean -x`, `clean -X` and `worktree remove`, which take them too, and then not the ones inside an ignored folder such as `node_modules`. Such a file can hold a secret (`.env`); the store is readable by its owner only and drops a copy after seven days.
+```text
+hov-guard: git reset took uncommitted work in <checkout>: <files>. It is kept for two weeks. To get it back: sh '<git folder>/hov-guard/<time>-<pid>/restore'
+```
+
+- `restore` is a plain shell script that works without this program. It puts back only the files the call took, byte for byte, with what was staged, an unfinished merge and a removed worktree. What stands in their place by then is moved to a folder beside the script.
+- Besides changed and staged files, it keeps untracked or ignored files that the call is about to write over, files marked "assume unchanged" or left out of a sparse checkout, and files whose filter (`nbstripout`) or line endings make git's version differ from the one on disk. `git-lfs` files count as git's own.
+- For a `clean -x` or a `worktree remove`, folders that a build makes again are left out.
+- A file over 50 MB, or past the first 200 MB, is a second hard link and not a copy. It takes no time or extra room, but a program that still has that file open can go on writing to it. Over 1 GB, the line says how to free the space.
+- It is the only copy there is, so when it fails the command is refused; `HOV_GUARD_GIT=off` in front of it runs it without a copy.
+
+An alias is read as what it stands for, and `-C`, `--git-dir` and `--work-tree` are followed. A copy by `work-copies.py` holds modified, staged and untracked files. Ignored files are in it only for `clean -x`, `clean -X` and `worktree remove`, which take them too, and then not the ones inside an ignored folder such as `node_modules`. Such a file can hold a secret (`.env`); the store is readable by its owner only and drops a copy after seven days.
 
 **Install and switch on.** The installer above builds both stand-ins, and whatever puts the folder on `PATH` for `rm` puts `git` there too. `HOV_GUARD_GIT=off` in the environment turns this one off by itself. Where `work-copies.py` is installed it needs a store that `work-copies.timer` or one `work-copies.py save` has made; without one it copies nothing. `HOV_GUARD_SAVER` names another `work-copies.py`.
 
-**What it costs.** 2 to 4 ms on every `git` call (medians of 40 calls on one busy workstation: `rev-parse` 3.3 ms against 1.5 ms at one load, 6.0 ms against 2.2 ms at twice that), and 0.1 to 0.2 s more on a call that discards something. A prune of every age waits for `git fsck`, which took 2 to 5 s in three repositories with 700 to 21,000 loose ends. The first copy of a checkout with 978 changed files took 1.4 s.
+**What it costs.** 2 to 4 ms on every `git` call (medians of 40 calls on one busy workstation: `rev-parse` 3.3 ms against 1.5 ms at one load, 6.0 ms against 2.2 ms at twice that), and 0.1 to 0.2 s more on a call that discards something. A prune of every age waits for `git fsck`, which took 2 to 5 s in three repositories with 700 to 21,000 loose ends. The first copy of a checkout with 978 changed files took 1.4 s. Without `work-copies.py`, a call that discards something starts about 18 short git processes: 0.2 to 0.3 s in a checkout of 4,000 files on a machine at a load of 45 on 28 cores.
 
 **What it does not see.**
 
