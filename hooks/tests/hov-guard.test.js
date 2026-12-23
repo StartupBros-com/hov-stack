@@ -362,6 +362,13 @@ test('every family it refuses reaches the checker', () => {
   for (const command of reach) assert.strictEqual(hovGuard.shaped(command), true, command);
 });
 
+test('every cloud, hosting and database command the checker refuses is handed to it', () => {
+  const file = path.join(__dirname, '..', '..', 'tools', 'hov-guard', 'redirects', 'testdata', 'providers.txt');
+  const refused = fs.readFileSync(file, 'utf8').split('== refused\n')[1].split('\n== ')[0].split('\n').filter(Boolean);
+  assert.ok(refused.length > 100, `${refused.length} commands`);
+  for (const command of refused) assert.strictEqual(hovGuard.shaped(command), true, command);
+});
+
 test('the gh test wants `repo` and then `delete`, as whole words', () => {
   for (const command of [
     'gh pr merge 12 --delete-branch --repo owner/repo',

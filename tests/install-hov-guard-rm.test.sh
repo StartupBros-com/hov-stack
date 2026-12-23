@@ -60,7 +60,7 @@ DEST="$TMP/lib/bin"
 DECIDE="$TMP/lib/decide"
 run() { bash "$SCRIPT" --repo "$FAKE_REPO" --go "$FAKE_GO" "$@" 2>&1; }
 # What is in a stand-in folder, the links to cloud tools of this machine's own aside.
-listed() { ls -A "$1" | grep -vxE 'hcloud|terraform|tofu'; }
+listed() { ls -A "$1" | grep -vxE 'hcloud|terraform|tofu|pulumi|aws|gcloud|gsutil|az|doctl|kubectl|helm|eksctl|fly|flyctl|heroku|vercel'; }
 
 rc=0; out=$(run --check --dir "$DEST") || rc=$?
 chk 'check before install exits 1' 1 "$rc"

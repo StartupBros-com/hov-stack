@@ -128,7 +128,7 @@ func destructiveStatement(s []string, tool string, strict bool) bool {
 	switch {
 	case len(s) >= 3 && s[0] == "DROP":
 		switch s[1] {
-		case "TABLE", "SCHEMA", "DATABASE":
+		case "TABLE", "SCHEMA", "DATABASE", "KEYSPACE":
 			target = s[2:]
 		default:
 			return false
