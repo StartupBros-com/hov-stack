@@ -959,6 +959,15 @@ class BuiltinArchiveCheck(RecordCase):
         self.assertNotIn("tries/a/config.txt", self.remote_files())
         self.assertFalse(os.path.exists(fake + ".ran"), "the default check started gitleaks")
 
+    def test_a_token_straight_after_an_encoded_separator_is_held(self):
+        module = load_module()
+        hit = lambda text: [rule for rule, p in module.SECRET_PATTERNS if p.search(text.encode())]
+        for sep in ("\\n", "\\u000a", "\\x0a", "%0A", "\x1b[32m", "\\u001b[1;31m"):
+            self.assertTrue(hit('{"out": "line%s%s"}' % (sep, FAKE_TOKEN)), sep)
+        self.assertTrue(hit("\\n" + "authori" + "zation: bearer " + "0FAKE" * 6))
+        self.assertFalse(hit("x" + FAKE_TOKEN), "a token's shape inside a longer word is not one")
+        self.assertNotIn(FAKE_TOKEN, module.mask("tries/x%0A" + FAKE_TOKEN))
+
     def test_a_token_across_a_read_chunk_edge_is_held_at_its_line(self):
         chunk = load_module().SCAN_CHUNK
         filler_lines = (chunk - 10) // 100

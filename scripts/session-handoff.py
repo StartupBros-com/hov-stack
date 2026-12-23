@@ -137,6 +137,12 @@ ERROR_SIGNAL_RE = re.compile(
 
 # Standalone secret redaction fallback if session-search.py / papercut cannot load.
 _KB = "PRIV" + "ATE KEY-----"
+# Where a token can start: a word boundary, or straight after an encoded separator (a
+# literal \n, \u000a, %0A, a colour code), whose last character hides the boundary.
+_START = (
+    r"(?:\b|(?<=\\[bfnrtv0])|(?<=\\u[0-9a-fA-F]{4})|(?<=\\x[0-9a-fA-F]{2})|(?<=%[0-7][0-9a-fA-F])"
+    r"|(?<=\[m)|(?<=\[[0-9;]m)|(?<=[0-9;][0-9]m))"
+)
 _FALLBACK_REDACTIONS = [
     (
         re.compile(r"(-----BEGIN [A-Z ]*" + _KB + r")[\s\S]*?(?:-----END [A-Z ]*" + _KB + r"|\Z)"),
@@ -144,7 +150,7 @@ _FALLBACK_REDACTIONS = [
     ),
     (
         re.compile(
-            r"\b((?:sk-|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|ASIA|glpat-|"
+            _START + r"((?:sk-|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|ASIA|glpat-|"
             r"[spr]k_(?:live|test)_|AIza|btr-)[A-Za-z0-9._-]{6,})\b"
         ),
         "<redacted>",
@@ -166,7 +172,7 @@ _FALLBACK_REDACTIONS = [
         r"\1<redacted>",
     ),
     (
-        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+        re.compile(_START + r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
         "<redacted>",
     ),
 ]

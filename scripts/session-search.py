@@ -326,16 +326,22 @@ PAPERCUT_SCRIPT = os.path.join(HERE, os.pardir, "bin", "papercut.py")
 WITHHELD = "[text withheld: the credential redaction rules did not load]"
 _KB = "PRIV" + "ATE KEY-----"  # split so secret scanners do not flag this file
 _PREFIXES = r"sk-|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|ASIA|glpat-|[spr]k_(?:live|test)_|AIza"
+# papercut's _EDGE: where a token may begin, straight after an encoded separator included.
+_EDGE = (
+    r"(?:\b|\\[bfnrtv0]|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|%[0-7][0-9a-fA-F]"
+    r"|(?:\x1b|\\(?:u001[bB]|x1[bB]|033|e))\[[0-9;]*[A-Za-z])"
+)
 _NAME = (
     r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)"
 )
 # One cheap search decides whether a text needs the rules at all. It must match
 # wherever a rule below or in papercut's table would change the text (the tests
 # check that on every fixture): the key-block header, URL userinfo, a webhook
-# path, a token prefix, a JWT, or a secret-bearing name next to : or =.
+# path, a token prefix, a JWT, or a secret-bearing name next to : or =. The prefixes
+# carry no edge here: the rules decide where a token may begin.
 TRIGGER = re.compile(
-    _KB + r"|://[^\s:@/]+:[^\s@/]+(?:@|\Z)|webhooks/\d|(?:\b|(?<=\\[nrt]))(?:" + _PREFIXES + r"|eyJ)"
-    r"|(?i:bearer\s|authorization(?:\\?[\"'])?\s*[:=]|" + _NAME + r"\\?[\"']?\s*[:=])"
+    _KB + r"|://[^\s:@/]+:[^\s@/]+(?:@|\Z)|webhooks/\d|" + _PREFIXES + r"|eyJ"
+    r"|(?i:bearer\s|authorization(?:\\?[\"'])?\s*[:=]|" + _NAME + r"(?:\\*[\"'])?\s*[:=])"
 )
 # Cases papercut's capture text never needed, run after its table:
 EXTRA_REDACTIONS = [
@@ -345,12 +351,16 @@ EXTRA_REDACTIONS = [
         r"\1<redacted>",
     ),
     # a token cut off at the end of a preview, too short for papercut's {8,}
-    (re.compile(r"\b(" + _PREFIXES + r")[\w-]{1,7}\Z"), r"\1<redacted>"),
+    (
+        re.compile(r"(" + _EDGE + r"(?:" + _PREFIXES + r"))[\w-]{1,7}\Z"),
+        r"\1<redacted>",
+    ),
     # a URL's password cut off at the end of a preview, before the @ papercut's rule
     # needs. A host and port ending the text look the same, so up to five digits are
     # left alone: a password's first five digits, cut there, stay visible.
     (re.compile(r"(://[^\s:@/]+:)(?!\d{1,5}\Z)[^\s@/]+\Z"), r"\1<redacted>"),
-    (re.compile(r"\b(ASIA)[0-9A-Z]{16}\b"), r"\1<redacted>"),  # AWS STS key id
+    # AWS STS key id
+    (re.compile(r"(" + _EDGE + r"ASIA)[0-9A-Z]{16}\b"), r"\1<redacted>"),
     (
         re.compile(r"(discord(?:app)?\.com/api/webhooks/\d+/)[\w-]{20,}"),
         r"\1<redacted>",

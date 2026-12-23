@@ -61,10 +61,12 @@ SENSITIVE_KEY_RE = re.compile(r"(?i)(secret|credential|password|passwd|token|api
 TRUNCATED_DESCRIPTION_RE = re.compile(
     r"(?:[(,;:]|\bPRs?|\bissues?|\s(?:the|an?|and|with|via|after|as|for|to|of|on|by|at))$"
 )
+# \b alone misses a token right after an escaped newline, a percent escape or a colour code.
+_EDGE = r"(?:\b|\\[nrt]|\\u[0-9a-fA-F]{4}|%[0-7][0-9a-fA-F]|\[[0-9;]*m)"
 CONTENT_SIGNATURES = (
     re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
-    re.compile(r"\b(?:ghp|github_pat|sk_live|sk_test)_[A-Za-z0-9_\-]{16,}\b"),
-    re.compile(r"(?i)\b(?:api[_-]?key|access[_-]?token|client[_-]?secret)\s*[:=]\s*['\"]?[A-Za-z0-9_./+\-=]{16,}"),
+    re.compile(_EDGE + r"(?:ghp|github_pat|sk_live|sk_test)_[A-Za-z0-9_\-]{16,}\b"),
+    re.compile(r"(?i)" + _EDGE + r"(?:api[_-]?key|access[_-]?token|client[_-]?secret)\s*[:=]\s*['\"]?[A-Za-z0-9_./+\-=]{16,}"),
 )
 
 

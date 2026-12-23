@@ -69,13 +69,15 @@ const NOT_TYPED = [
   'hov restarted this finished session',
 ];
 
+// A token starts at a word boundary, or straight after an encoded separator (a literal \n,
+// \u000a, %0A, a colour code), whose last character hides the boundary.
 const BUILTIN_SECRET_PATTERNS = [
   /\b(?:password|passphrase|passwd)\b/i,
   /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key)\b/i,
   /\bbearer\s+[A-Za-z0-9._~+/-]{12,}/i,
-  /\b(?:sk|pk|rk)-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}/,
-  /\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}/,
-  /\bxox[bpoa]-[A-Za-z0-9-]{10,}/,
+  /(?:\b|(?<=\\[bfnrtv0]|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|%[0-7][0-9a-fA-F]|\[[0-9;]*m))(?:sk|pk|rk)-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}/,
+  /(?:\b|(?<=\\[bfnrtv0]|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|%[0-7][0-9a-fA-F]|\[[0-9;]*m))(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}/,
+  /(?:\b|(?<=\\[bfnrtv0]|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|%[0-7][0-9a-fA-F]|\[[0-9;]*m))xox[bpoa]-[A-Za-z0-9-]{10,}/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\bsudo\b/i,
   /\bdcg\s+allow-once\b/i,

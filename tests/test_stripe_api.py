@@ -488,7 +488,7 @@ class StripeTests(unittest.TestCase):
     def test_provider_error_fields_and_key_scrubbing(self):
         self.keys()
         body = {"error": {"type": "invalid_request_error", "code": "resource_missing", "param": "id",
-                          "message": "No such customer; key rk_live_****abcd", "doc_url": "https://stripe.com/docs/x"}}
+                          "message": "No such customer; key rk_live_****abcd\\nrk_live_0abcd", "doc_url": "https://stripe.com/docs/x"}}
         self.opener([self.http_error(404, body, {"Request-Id": "req_404"})])
         code, out = self.main("prbot", "GET", "/v1/customers/cus_x")
         self.assertEqual(code, 1)

@@ -52,6 +52,28 @@ const SECRET_TEXTS = [
   '{"Author' + 'ization": "Basic ZmFrZTpmYWtl"}',
 ];
 
+// One credential each, straight after an encoded separator, or on the escaped line after a named value.
+const FAKE = '0FAKE'.repeat(6);
+const ESCAPED_TEXTS = [
+  ...['\\n', '\\t', '\\u000a', '\\x0a', '\\\\n', '%0A', '\x1b[32m', '\\u001b[1;31m', '\\x1b[0m', '\\033[K'].flatMap((sep) => [
+    `line${sep}${'gh' + 'p_'}${FAKE}`, `line${sep}${'sk' + '_live_'}${FAKE}`, `line${sep}${'Bear' + 'er '}${FAKE}`]),
+  ...['\\n', '\\r\\n', '\\\\n'].flatMap((nl) => ['a', 'a'.repeat(20)].flatMap((first) => [
+    `${'Author' + 'ization'}: Bearer ${first}${nl}X-Api-Key: ${FAKE}`,
+    `${'Author' + 'ization'}: ${first}${nl}X-Api-Key: ${FAKE}`,
+    `password: ${first}${nl}api_key: ${FAKE}`])),
+  `{\\"token\\": \\"${FAKE}\\"}`,
+  `${'Author' + 'ization'}: Basic abcd\\nCookie: sid=${FAKE}`,
+  // The first value swallows the second field's name, so it has to take that field's value too.
+  ...['"', '\\"', '\\\\\\"', "'"].flatMap((q) => ['\\n\\t', '\\r\\n', '%0A%09', '\\nclient.', '\\n[prod]', '\\nexport x.'].flatMap((gap) =>
+    ['token', 'Author' + 'ization'].flatMap((name) => [': ', '= ', ' = ', `${q}: ${q}`].map((eq) =>
+      `{${q}${name}${q}: ${q}abcd${gap}api_key${eq}${FAKE}`)))),
+  `password: abcd\\n${'Author' + 'ization'}: Digest ${FAKE}`.replace('Digest', 'Basic'),
+  // A backslash inside the value, which a literal \n is too: the rest of it must not show.
+  ...['\\n', '\\r', '\\\\n', '\\q', '\\'].flatMap((mark) => ['a', 'abcdef'].flatMap((first) => [
+    `password=${first}${mark}${FAKE}`, `PGPASSWORD='${first}${mark}${FAKE}'`, `{"password": "${first}${mark}${FAKE}"}`,
+    `${'Author' + 'ization'}=${mark}${FAKE}`, `${'Author' + 'ization'}: ApiKey ${first}${mark}${FAKE}`])),
+];
+
 const PLAIN_TEXTS = [
   '',
   '   ',
@@ -67,11 +89,12 @@ const PLAIN_TEXTS = [
   "Output does not match required schema: root: must have required property 'refuted'",
   'API Error: 400 the requested server-tool options are invalid.',
   'error at 2026-11-19T10:22:33Z in /srv/app/build/out-4f9a2c1e/index.js:120:7 (pid 48213)',
+  'C:\\repo\\disk-usage-report task-management-dashboard highs_and_lows_total desk-booking-2',
   'boom ' + 'x'.repeat(20000),
   'x'.repeat(5000) + ' token ghp_AbCdEfGhIjKlMnOpQrStUvWxYz012345', // gitleaks:allow
 ];
 
-const TEXTS = [...SECRET_TEXTS, ...PLAIN_TEXTS];
+const TEXTS = [...SECRET_TEXTS, ...ESCAPED_TEXTS, ...PLAIN_TEXTS];
 
 const failure = (over = {}) => ({
   hook_event_name: 'PostToolUseFailure',
@@ -187,6 +210,11 @@ test('the corpus reaches the redaction rules it is meant to compare', () => {
   for (const text of SECRET_TEXTS) {
     assert.match(harness.redact(text), /<redacted>/, `no rule fired on ${text}`);
   }
+});
+
+test('no credential survives after an encoded separator, and plain words do', () => {
+  for (const text of ESCAPED_TEXTS) assert.ok(!harness.redact(text).includes(FAKE), harness.redact(text));
+  for (const text of PLAIN_TEXTS.slice(0, -1)) assert.strictEqual(harness.redact(text), text);
 });
 
 test('both Python copies redact and pick the signal line as the hook does', () => {

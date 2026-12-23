@@ -66,7 +66,7 @@ BWS_TIMEOUT = 30
 MAX_BODY = 16 * 1024 * 1024
 MAX_RETRIES = 2
 KEY_PATTERN = re.compile(r"(?:rk|sk)_(?:live|test)_[A-Za-z0-9]{10,250}\Z")
-KEY_SCRUB = re.compile(r"\b(?:rk|sk|pk)_(?:live|test)_[A-Za-z0-9*]+")
+KEY_SCRUB = re.compile(r"(?:\b|(?<=\\[nrt])|(?<=%0[aA]))(?:rk|sk|pk)_(?:live|test)_[A-Za-z0-9*]+")
 PATH_PATTERN = re.compile(r"/v[12]/[A-Za-z0-9_./\-]+\Z")
 
 # Matched against the path without its query string, for POST and DELETE.

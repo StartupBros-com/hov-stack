@@ -103,12 +103,14 @@ const ADVICE_CAP = 4_000;
 const MAIL_RE = /[\w.+-]+@[\w-]+\.[\w.]+/g;
 const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
+// A token starts at a word boundary, or straight after an encoded separator (a literal \n,
+// \u000a, %0A, a colour code), whose last character hides the boundary.
 const SECRET_LINE_RES = [
-  /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|xapp-[A-Za-z0-9-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|sbp_[A-Za-z0-9]{20,}|re_[A-Za-z0-9_]{20,}|phx_[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,})\b/,
+  /(?:\b|(?<=\\[bfnrtv0]|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|%[0-7][0-9a-fA-F]|\[[0-9;]*m))(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|xapp-[A-Za-z0-9-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|sbp_[A-Za-z0-9]{20,}|re_[A-Za-z0-9_]{20,}|phx_[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,})\b/,
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/i,
   /\b(?:X-Api-Key|Authorization|Cookie|Set-Cookie)\s*:\s*\S[^\r\n]{7,}/i,
   /(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^/\s:@]+:[^@\s]+@/i,
-  /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
+  /(?:\b|(?<=\\[bfnrtv0]|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|%[0-7][0-9a-fA-F]|\[[0-9;]*m))eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
   /(?:^|[\s,{'"`+-])(?:(?:export|const|let|var|env)\s+)*(?:["'])?(?:[A-Za-z0-9_.-]*?(?:API[_-]?KEY|SECRET(?:[_-]?KEY)?|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|AUTH[_-]?TOKEN|SESSION[_-]?TOKEN|API[_-]?TOKEN|MY[_-]?TOKEN|BEARER[_-]?TOKEN|PRIVATE[_-]?KEY|PASSWORD|PASSWD|DATABASE[_-]?URL|CONNECTION[_-]?STRING|DSN|CREDENTIAL[S]?|CUSTOM[_-]?HEADERS)|(?:DB|APP|AWS|GCP|STRIPE|GITHUB|OPENAI|ANTHROPIC|SUPABASE|REDIS|SMTP|JWT|OAUTH|WEBHOOK)[_-](?:KEY|SECRET|TOKEN|AUTH|PASS(?:WORD)?))(?:["'])?\s*[:=]\s*(?:["'][^"'\r\n]{8,}["']|(?![A-Za-z_][A-Za-z0-9_.$]*\s*\()[^\s,;'"`{}()[\]]{8,})/i,
 ];
 
@@ -1042,25 +1044,19 @@ function readAttachedFiles(fileSpecs, cwd, dropAgentLines, opts = {}) {
   };
 }
 
-function filterDiffSections(rawDiff, cwd, skipPaths = []) {
+function filterDiffSections(rawDiff, cwd, root, skipPaths = []) {
   const lines = String(rawDiff || '').split('\n');
   const out = [];
   let dropping = false;
   for (const line of lines) {
-    if (line.startsWith('diff --git ')) {
-      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+    if (/^diff --(?:git|cc|combined) /.test(line)) {
+      // A merge or conflict names its one path bare: `diff --cc x`.
+      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line) || /^diff --(?:cc|combined) ([^"].*)$/.exec(line);
       if (m) {
-        const p1 = m[1];
-        const p2 = m[2];
-        const abs1 = path.resolve(cwd, p1);
-        const abs2 = path.resolve(cwd, p2);
-        dropping = (
-          matchesSkipPath(p1, skipPaths) || matchesSkipPath(p2, skipPaths)
-          || matchesSkipPath(abs1, skipPaths) || matchesSkipPath(abs2, skipPaths)
-          || isSecretPath(abs1) || isSecretPath(abs2)
-        );
+        dropping = [m[1], m[2] || m[1]].some((p) => matchesSkipPath(p, skipPaths)
+          || [path.resolve(root, p), path.resolve(cwd, p)].some((abs) => matchesSkipPath(abs, skipPaths) || isSecretPath(abs)));
       } else {
-        dropping = false;
+        dropping = true; // a header this cannot read (a quoted name) may be a private file's
       }
     }
     if (!dropping) out.push(line);
@@ -1070,7 +1066,10 @@ function filterDiffSections(rawDiff, cwd, skipPaths = []) {
 
 function readGitDiff(diffSpec, cwd, dropAgentLines, skipPaths = []) {
   if (!diffSpec) return { text: '', error: null };
-  const args = ['--no-optional-locks', '-C', cwd, 'diff', '--no-color', '--no-ext-diff', '--no-textconv'];
+  // filterDiffSections reads `diff --git a/x b/x` with paths from the repository root, which the user's diff.* and
+  // core.quotePath settings change.
+  const args = ['--no-optional-locks', '-C', cwd, '-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff',
+    '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '--submodule=short', '--no-relative', '--find-renames'];
   const explicitRef = diffSpec.mode === 'ref';
   if (explicitRef) {
     if (!diffSpec.ref || diffSpec.ref.startsWith('-')) {
@@ -1111,7 +1110,9 @@ function readGitDiff(diffSpec, cwd, dropAgentLines, skipPaths = []) {
     return { text: '', error: null };
   }
   if (!res.stdout || !res.stdout.trim()) return { text: '', error: null };
-  const filtered = filterDiffSections(res.stdout, cwd, skipPaths);
+  const top = spawnSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', timeout: 10_000 });
+  const root = (top.status === 0 && top.stdout.replace(/\n$/, '')) || cwd;
+  const filtered = filterDiffSections(res.stdout, cwd, root, skipPaths);
   if (!filtered) return { text: '', error: null };
   const clean = sanitizeText(filtered, dropAgentLines);
   const body = points(clean) > DIFF_CHARS_CAP
@@ -3009,6 +3010,7 @@ module.exports = {
   readAttachedFiles,
   readGatewayCatalog,
   readGatewayModels,
+  readGitDiff,
   readPriorSessionNotes,
   resolveClaudeAuthEnv,
   resolveRoute,

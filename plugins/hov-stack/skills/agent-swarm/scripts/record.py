@@ -210,7 +210,7 @@ SECRET_PATTERNS = [
     ("google-api-key", re.compile(rb"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("google-oauth-token", re.compile(rb"\bya29\.[A-Za-z0-9_-]{20,}")),
     ("url-password", re.compile(rb"\b[a-z][a-z0-9+.-]{1,20}://[^\s/:@'\"<>]{1,64}:[^\s/@'\"<>]{3,}@[A-Za-z0-9.-]+")),
-    ("bearer-token", re.compile(rb"(?i)\bauthorization[\"']?\s*[:=]\s*[\"']?bearer\s+[A-Za-z0-9._~+/=-]{20,}")),
+    ("bearer-token", re.compile(rb"\b(?i:authorization[\"']?\s*[:=]\s*[\"']?bearer)\s+[A-Za-z0-9._~+/=-]{20,}")),
     ("jwt", re.compile(rb"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
     ("supabase-token", re.compile(rb"\b(?:sbp|sb_secret)_[A-Za-z0-9_-]{30,}")),
     ("resend-key", re.compile(rb"\bre_[A-Za-z0-9]{8,}_[A-Za-z0-9]{16,}")),
@@ -220,6 +220,12 @@ SECRET_PATTERNS = [
     ("npm-token", re.compile(rb"\bnpm_[A-Za-z0-9]{36}\b|_authToken\s*=\s*\S{8,}")),
     ("fal-key", re.compile(rb"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{32}\b")),
 ]
+# An encoded separator (a literal \n, \u000a, %0A, a colour code) ends in a word character,
+# so \b sees no edge between it and the token it precedes. One more rule reads the same
+# shapes straight after one; giving each rule both starts made a scan six times slower.
+SECRET_PATTERNS.append(("escaped-token", re.compile(
+    rb"(?:\\(?:[bfnrtv0]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})|%[0-7][0-9a-fA-F]|\[[0-9;]*m)(?:"
+    + b"|".join(b"(?:" + p.pattern[2:] + b")" for _rule, p in SECRET_PATTERNS if p.pattern.startswith(rb"\b")) + b")")))
 
 # Files that hold credentials by convention. Kept on the machine whatever they contain.
 CREDENTIAL_NAME = re.compile(

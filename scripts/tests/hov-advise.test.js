@@ -405,7 +405,7 @@ test('runAdvise end-to-end: auth stripping, icase diff secrets, disabled-host pr
     const fakeKey = 'sk-' + 'ant-' + '1234567890abcdefghijklmnop';
     fs.writeFileSync(
       path.join(repo, 'app.js'),
-      `const port = 4000;\n// contact owner@example.com\n// codename-drop-me\nconst API_KEY = "${fakeKey}";\nmodule.exports = { port };\n`
+      `const port = 4000;\n// contact owner@example.com\n// codename-drop-me\nconst API_KEY = "${fakeKey}";\nlog("x\\n${fakeKey}");\nmodule.exports = { port };\n`
     );
     fs.writeFileSync(path.join(repo, 'sub', '.ENV'), 'UPPER_ENV_SECRET=should_never_leak\n');
     fs.writeFileSync(path.join(repo, 'Secrets.json'), '{"SECRET_JSON":"should_never_leak_either"}\n');
@@ -820,6 +820,83 @@ test('CLI edge cases: chunked async piped stdin (no EAGAIN loss), binary stdin r
     });
     assert.equal(binRes.status, 2);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readGitDiff keeps a skipped path out of the diff whatever the git settings or the file name', () => {
+  const dir = mkTempDir();
+  const saved = { ...process.env };
+  try {
+    const inner = path.join(dir, 'inner');
+    const repo = path.join(dir, 'repo');
+    const git = (cwd, ...args) => {
+      const r = spawnSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
+        '-c', 'protocol.file.allow=always', ...args], { encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    const write = (name, text) => {
+      fs.mkdirSync(path.dirname(path.join(repo, name)), { recursive: true });
+      fs.writeFileSync(path.join(repo, name), text);
+    };
+    for (const d of [inner, repo]) {
+      fs.mkdirSync(d);
+      git(d, 'init', '-q');
+      git(d, 'commit', '-q', '--allow-empty', '-m', 'init');
+    }
+    git(repo, 'submodule', '--quiet', 'add', inner, 'private-client-sub');
+    const secret = ['private-client/plan.md', 'private-client/caf\u00e9.md', 'private-client/tab\tname.md'];
+    const open = ['public.md', 'caf\u00e9.md'];
+    for (const name of [...secret, ...open]) write(name, 'old\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-q', '-m', 'base');
+    for (const name of secret) write(name, 'CONFIDENTIAL\n');
+    for (const name of open) write(name, `new ${name}\n`);
+    git(path.join(repo, 'private-client-sub'), 'commit', '-q', '--allow-empty', '-m', 'CONFIDENTIAL subject');
+
+    for (const [key, value] of [['user.name', 't'], ['diff.noprefix', 'true'], ['diff.mnemonicPrefix', 'true'],
+      ['diff.submodule', 'log'], ['diff.relative', 'true'], ['core.quotePath', 'true']]) {
+      Object.assign(process.env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: key, GIT_CONFIG_VALUE_0: value });
+      const { text, error } = advise.readGitDiff({ mode: 'auto' }, repo, [], ['private-client']);
+      assert.equal(error, null);
+      assert.doesNotMatch(text, /CONFIDENTIAL/, `${key}=${value} let a skipped path through`);
+      for (const name of open) assert.ok(text.includes(`new ${name}`), `${key}=${value} dropped ${name}`);
+    }
+
+    // A conflict and a merge print `diff --cc x`, and paths come from the root even when cwd is a subfolder.
+    const nested = path.join(dir, 'nested');
+    fs.mkdirSync(path.join(nested, 'sub', 'private-client'), { recursive: true });
+    const commitAll = (tag) => {
+      fs.writeFileSync(path.join(nested, 'sub', 'private-client', 'plan.md'), `CONFIDENTIAL ${tag}\n`);
+      fs.writeFileSync(path.join(nested, 'sub', 'public.md'), `open ${tag}\n`);
+      git(nested, 'add', '-A');
+      git(nested, 'commit', '-q', '-m', tag);
+    };
+    git(nested, 'init', '-q', '-b', 'main');
+    commitAll('base');
+    git(nested, 'checkout', '-q', '-b', 'other');
+    commitAll('theirs');
+    git(nested, 'checkout', '-q', 'main');
+    commitAll('ours');
+    const sub = path.join(nested, 'sub');
+    const check = (label, spec) => {
+      for (const skip of ['private-client', path.join(fs.realpathSync(sub), 'private-client')]) {
+        const { text } = advise.readGitDiff(spec, sub, [], [skip]);
+        assert.doesNotMatch(text, /CONFIDENTIAL/, `${label}: ${skip} was sent`);
+        assert.match(text, /open ours/, `${label}: the public file was dropped`);
+      }
+    };
+    check('plain diff from a subfolder', { mode: 'ref', ref: 'HEAD~' });
+    spawnSync('git', ['-C', nested, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'merge', '-q', 'other']);
+    assert.match(spawnSync('git', ['-C', nested, 'ls-files', '-u'], { encoding: 'utf8' }).stdout, /public\.md/, 'the merge conflicts');
+    check('conflict', { mode: 'auto' });
+    commitAll('merged');
+    check('merge commit', { mode: 'ref', ref: 'HEAD^!' });
+  } finally {
+    for (const key of ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0']) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

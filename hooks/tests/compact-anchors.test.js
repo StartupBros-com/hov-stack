@@ -140,6 +140,7 @@ test('drops secrets, respects host overlay drop patterns, and strips ANSI/bidi/s
       human('2026-12-01T10:00:00.000Z', '<system-reminder>internal</system-reminder>Keep \x1b[31mred\x1b[0m\u202e safe.'),
       human('2026-12-01T10:01:00.000Z', 'my password is hunter2'),
       human('2026-12-01T10:02:00.000Z', 'use token ghp_1234567890abcdef1234567890'),
+      human('2026-12-01T10:02:30.000Z', 'it printed line one\\nghp_1234567890abcdef1234567890'),
       human('2026-12-01T10:03:00.000Z', 'run sudo systemctl restart foo'),
       human('2026-12-01T10:03:30.000Z', 'hov restarted this finished session because another agent sent it mail.'),
       human('2026-12-01T10:04:00.000Z', 'project secret-codename details here'),
