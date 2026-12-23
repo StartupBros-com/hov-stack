@@ -15,13 +15,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/token-eater",
-        "sha": "fd99fc70bc5a82156f298a39bd1fb4e7afd33873"
+        "sha": "a0058473a0db83e6b97af29d5bcf9552117a6159"
       },
       "description": "Spend expiring AI credit on maintenance your repos need: cheap Grok sessions do the work, your session checks every result, and what passes lands as a pull request.",
       "metadata": {
-        "version": "0.4.3",
-        "releaseId": 495290933,
-        "releaseTag": "token-eater--v0.4.3"
+        "version": "0.4.4",
+        "releaseId": 495361325,
+        "releaseTag": "token-eater--v0.4.4"
       },
       "card": {
         "rows": [
@@ -294,13 +294,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "8b1c8e5a2734e0fd3a4d911249c40fa1a4fe9002"
+        "sha": "afced06573d5b5419890abbc89c0ecc2fc3c4a51"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.18.0",
-        "releaseId": 495304053,
-        "releaseTag": "hov-stack--v0.18.0"
+        "version": "0.18.1",
+        "releaseId": 495374856,
+        "releaseTag": "hov-stack--v0.18.1"
       },
       "card": {
         "rows": [
