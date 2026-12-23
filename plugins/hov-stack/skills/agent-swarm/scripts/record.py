@@ -17,7 +17,10 @@ machine can see what it would have to copy.
   record.py sync <root> [-m <message>] [--plan]
       Commit what changed, merge what other writers pushed, push. Safe to run
       while workers are still writing files. --plan prints what the sync would
-      send and keep back, and commits and pushes nothing.
+      send and keep back, and commits and pushes nothing. It ends by naming what
+      BOARD.md leaves unsaid: a missing `public:` line (the best result anyone can
+      download) or `held:` line (each better result that is not filed), and each
+      hold that quotes neither a rule with its link nor the operator with a date.
   record.py list <checkout>
       Print the campaigns that exist on the checkout's remote.
   record.py try <root> <candidate> [--line <name>] [--parent <id>] [--scorer <name>]
@@ -1316,6 +1319,69 @@ def print_plan(branch, added, removed, sizes, rows, off_note, extra) -> None:
               % human(MAX_COMMIT_BYTES))
 
 
+def board_entries(board: str, name: str) -> list[str]:
+    """What a board says under each `<name>:` header, one entry per bullet, wrapped lines joined."""
+    entries, inside, bare = [], False, False
+    for line in board.splitlines():
+        words = line.lstrip(" \t>*_`#-")
+        bullet = re.match(r"\s*(?:[-*\u2022]|\d+[.)])\s+(.*)", line)
+        if words.lower().startswith(name) and words[len(name):].lstrip("*_` ").startswith(":"):
+            entries.append(words.split(":", 1)[1].strip("*_` "))
+            inside, bare = True, not entries[-1]
+        elif inside and bullet and (bare or line[:1] in (" ", "\t")):
+            entries.append(bullet.group(1).strip())
+        elif inside and line[:1] in (" ", "\t") and line.strip():
+            entries[-1] = (entries[-1] + " " + line.strip()).strip()
+        else:
+            inside = False
+    return [entry for entry in entries if entry]
+
+
+def held_for_a_reason(hold: str) -> bool:
+    """Whether a `held:` entry holds nothing, quotes who set the limit, went to the operator or has no truthful wording."""
+    if re.match(r"(none|nothing)(\s+(is|held|yet|now|today))*\s*($|[^\w\s]|as of\b|since\b)", hold, re.I):
+        return True
+    if re.search(r"told the operator \d{4}-\d\d-\d\d|\bno truthful wording\b", hold, re.I):
+        return True
+    if re.search(r"\bown choice\b", hold, re.I):
+        return False
+    quotes = re.findall(r'"([^"]*)"|\u201c([^\u201d]*)\u201d', hold)
+    source = re.search(r"https?://|\boperator[\s,:(]+(?:on\s+)?\d{4}-\d\d-\d\d", hold, re.I)
+    return bool(source) and any(len(straight or curly) >= 12 for straight, curly in quotes)
+
+
+def board_reminders(root) -> list[str]:
+    """What the board leaves unsaid about results that are not filed.
+
+    A campaign can sit on a better result, its own or a public one, because of a limit nobody
+    outside it set. Two board lines say so, `public:` and `held:`. This names a missing line and
+    each hold that quotes neither a rule with its link nor the operator's words with their date.
+    It reads words only: a board's figures are free text.
+    """
+    try:
+        with open(os.path.join(root, "BOARD.md"), encoding="utf-8-sig", errors="replace") as handle:
+            board = handle.read()
+    except OSError:
+        return []
+    lines = []
+    if not board_entries(board, "public"):
+        lines.append("  BOARD.md has no `public:` line: the best result anyone can download, as the frozen scorer "
+                     "printed it, and the quoted rule on using it (`public: none` when there is none)")
+    holds = board_entries(board, "held")
+    if not holds:
+        lines.append("  BOARD.md has no `held:` line: each result better than what is filed, and what keeps it back "
+                     "(`held: none` when nothing is)")
+    for hold in holds:
+        if held_for_a_reason(hold):
+            continue
+        lines.append("  held back with no quoted rule and link: %s"
+                     % (hold if len(hold) <= 240 else hold[:240].rstrip() + "..."))
+        lines.append("    quote the rule with its link, or the operator's words with their date. If neither exists the "
+                     "hold is the campaign's own choice: file the result where the rules allow it, or tell the operator "
+                     "today what holding it costs and add `told the operator <YYYY-MM-DD>`")
+    return lines
+
+
 def cmd_sync(args) -> int:
     root = os.path.abspath(args.root)
     if not is_record_top(root):
@@ -1397,7 +1463,7 @@ def cmd_sync(args) -> int:
         if off_note:
             parts.append(off_note)
         print(" · ".join(parts))
-        for line in extra:
+        for line in extra + board_reminders(root):
             print(line)
         link = web_url(url, branch)
         if link:
