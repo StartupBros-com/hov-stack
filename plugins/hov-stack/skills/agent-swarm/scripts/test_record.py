@@ -201,6 +201,38 @@ class OpenAndSync(RecordCase):
         self.assertIn("kept on this machine only", out)
         self.assertEqual(self.sh("git", "-C", root, "rev-list", "--count", "HEAD").stdout.strip(), "1")
 
+    def sync_board(self, board):
+        """What a sync prints after its first line, with this board in checkout a."""
+        self.write(self.a, "BOARD.md", board)
+        return self.record("sync", self.a).stdout.split("\n", 1)[1]
+
+    def test_sync_names_the_board_lines_that_are_missing(self):
+        self.open_a()
+        out = self.sync_board("# x\ntarget: 10\n")
+        self.assertIn("no `public:` line", out)
+        self.assertIn("no `held:` line", out)
+        out = self.sync_board("# x\ntarget: 10\npublic: none\nheld: none\n")
+        self.assertNotIn("line:", out)
+        self.assertNotIn("held back", out)
+        self.assertNotIn("no `public:` line", self.record("sync", self.a, "--plan").stdout)
+
+    def test_sync_prints_back_a_hold_that_quotes_no_rule(self):
+        self.open_a()
+        rule = 'the rules say "you may not submit code from others" https://example.org/rules'
+        out = self.sync_board(
+            "public: 9 by someone\n"
+            "**held:** 8.5, file seven, 0.2 ahead of the leader\n"
+            "        two of our names on one board, since 2026-01-04\n"
+            "gates: none\n"
+            "- held: 9, the public merge, " + rule + "\n"
+            "held: 8.7, waiting on a yes, told the operator 2026-01-05\n")
+        self.assertIn("own choice: 8.5, file seven, 0.2 ahead of the leader two of our names on one board", out)
+        self.assertEqual(out.count("held back with no quoted rule"), 1)
+        self.assertNotIn("public merge", out)
+        self.assertNotIn("8.7", out)
+        out = self.sync_board('public: none\nheld: 8.5, "two of our names on one board"\n')
+        self.assertIn("own choice: 8.5", out)  # quotation marks without a source are not a rule
+
     def test_list_names_the_campaigns_on_the_remote(self):
         self.assertIn("no campaigns", self.record("list", self.repo).stdout)
         self.open_a()

@@ -17,7 +17,10 @@ machine can see what it would have to copy.
   record.py sync <root> [-m <message>] [--plan]
       Commit what changed, merge what other writers pushed, push. Safe to run
       while workers are still writing files. --plan prints what the sync would
-      send and keep back, and commits and pushes nothing.
+      send and keep back, and commits and pushes nothing. It ends by naming what
+      BOARD.md leaves unsaid: a missing `public:` line (the best result anyone can
+      download) or `held:` line (each better result that is not filed), and each
+      hold that quotes no rule.
   record.py list <checkout>
       Print the campaigns that exist on the checkout's remote.
   record.py try <root> <candidate> [--line <name>] [--parent <id>] [--scorer <name>]
@@ -1316,6 +1319,53 @@ def print_plan(branch, added, removed, sizes, rows, off_note, extra) -> None:
               % human(MAX_COMMIT_BYTES))
 
 
+def board_entries(board: str, name: str) -> list[str]:
+    """Each `<name>:` line of a board joined with the indented lines under it."""
+    entries, inside = [], False
+    for line in board.splitlines():
+        words = line.lstrip(" \t>*_`-")
+        if words.lower().startswith(name) and words[len(name):].lstrip("*_` ").startswith(":"):
+            entries.append(words.split(":", 1)[1].strip("*_` "))
+            inside = True
+        elif inside and line[:1] in (" ", "\t") and line.strip():
+            entries[-1] += " " + line.strip()
+        else:
+            inside = False
+    return entries
+
+
+def board_reminders(root) -> list[str]:
+    """What the board leaves unsaid about results that are not filed.
+
+    A campaign can sit on a better result, its own or a public one, because of a limit nobody
+    outside it set. Two board lines say so, `public:` and `held:`. This names a missing line and
+    each hold that quotes no rule. It reads words only: a board's figures are free text.
+    """
+    try:
+        with open(os.path.join(root, "BOARD.md"), encoding="utf-8", errors="replace") as handle:
+            board = handle.read()
+    except OSError:
+        return []
+    lines = []
+    if not board_entries(board, "public"):
+        lines.append("  BOARD.md has no `public:` line: the best result anyone can download, as the frozen scorer "
+                     "printed it, and the quoted rule on using it (`public: none` when there is none)")
+    holds = board_entries(board, "held")
+    if not holds:
+        lines.append("  BOARD.md has no `held:` line: each result better than what is filed, and what keeps it back "
+                     "(`held: none` when nothing is)")
+    for hold in holds:
+        if re.match(r"(none|nothing)\b", hold, re.I) or re.search(r"told the operator \d{4}-\d\d-\d\d", hold, re.I):
+            continue
+        if re.search(r'["\u201c][^"\u201c\u201d]{12,}["\u201d]', hold) and re.search(r"https?://", hold):
+            continue
+        lines.append("  held back with no quoted rule and link, so by the campaign's own choice: %s"
+                     % (hold if len(hold) <= 240 else hold[:240].rstrip() + "..."))
+        lines.append("    file it today, or tell the operator what holding it costs and add "
+                     "`told the operator <YYYY-MM-DD>` to the line")
+    return lines
+
+
 def cmd_sync(args) -> int:
     root = os.path.abspath(args.root)
     if not is_record_top(root):
@@ -1397,7 +1447,7 @@ def cmd_sync(args) -> int:
         if off_note:
             parts.append(off_note)
         print(" · ".join(parts))
-        for line in extra:
+        for line in extra + board_reminders(root):
             print(line)
         link = web_url(url, branch)
         if link:
