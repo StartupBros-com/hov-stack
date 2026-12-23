@@ -95,6 +95,7 @@ type decider struct {
 	typed    string             // the whole command, as the agent wrote it
 	moves    *bool              // whether it may change the Kubernetes cluster in use, once asked
 	scripted bool               // the call comes from a script, not from what the agent typed
+	plugin   bool               // the plugin asks: rules that lead to this repository's own tools do not hold
 	rules    []houseRule        // the house rules that hold for the agent asking
 	purpose  []string           // HOV_GUARD_REMOVE values written in the command
 	homeless bool               // the script sets HOME itself, so ~ and $HOME are not known
@@ -446,7 +447,7 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 	}
 	// Redirects open in the shell's current directory, before even a cd takes effect.
 	for _, r := range st.Redirs {
-		if !d.away && sensitiveTruncation(r, sh.cwd) {
+		if !d.away && d.sensitiveTruncation(r, sh.cwd) {
 			d.refuse(answer{Rule: "protected_write", Fixed: true}, unwritten,
 				"This redirect can erase Git metadata or a credential file. Write to a separate file instead.", askFirst)
 			return
@@ -835,7 +836,7 @@ const (
 // unhooked says why an assignment takes the stand-in out of the way of the commands
 // it reaches: a PATH that does not carry the old one along, or the stand-in's switch.
 func unhooked(a *syntax.Assign) string {
-	if a.Name == nil {
+	if a.Name == nil || a.Append || a.Naked { // PATH+=:/opt/x adds to the end, export PATH changes nothing
 		return ""
 	}
 	return unhooks(a.Name.Value, a.Value)
@@ -2257,17 +2258,21 @@ func decisions(in io.Reader, out io.Writer) error {
 func answered(req request, via string) answer {
 	d := newDecider()
 	a := d.decide(req)
+	d.note(a, req.Cwd, via)
+	return a
+}
+
+func (d *decider) note(a answer, cwd, via string) {
 	switch {
 	case a.Decision == "deny":
-		keep.Record(map[string]any{"via": via, "reason": a.Rule, "path": a.Target, "fixed": a.Fixed, "cwd": req.Cwd})
+		keep.Record(map[string]any{"via": via, "reason": a.Rule, "path": a.Target, "fixed": a.Fixed, "cwd": cwd})
 	case a.Rule == ruleSlow || a.Rule == ruleFault:
 		// The check did not finish and the command went ahead. While the search may
 		// still be running, what it cleared is not read.
-		keep.Record(map[string]any{"via": via, "reason": "unfinished", "why": a.Rule, "cwd": req.Cwd})
+		keep.Record(map[string]any{"via": via, "reason": "unfinished", "why": a.Rule, "cwd": cwd})
 	default:
 		for _, v := range d.cleared {
-			keep.Record(map[string]any{"via": via, "reason": "override", "cleared": v.Reason, "path": v.Path, "cwd": req.Cwd})
+			keep.Record(map[string]any{"via": via, "reason": "override", "cleared": v.Reason, "path": v.Path, "cwd": cwd})
 		}
 	}
-	return a
 }

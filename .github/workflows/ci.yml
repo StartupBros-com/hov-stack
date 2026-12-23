@@ -178,7 +178,7 @@ jobs:
         with:
           go-version-file: tools/hov-guard/redirects/go.mod
           cache: false
-      # The rm stand-in's end-to-end run (cmd/hov-rm, TestIncidentInAThrowawayRoot) removes
+      # The rm stand-in's end-to-end run (package rm, TestIncidentInAThrowawayRoot) removes
       # real files, so it runs only inside a root bubblewrap builds from nothing. Where
       # the image stops an unprivileged program from making that root, lift the limit for
       # this job's machine. HOV_GUARD_TEST_NEEDS_ROOT=1 below turns "could not build the

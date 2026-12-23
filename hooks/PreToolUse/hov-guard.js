@@ -257,7 +257,7 @@ function ask(command, cwd, noStandIn, rules, agent, env = process.env) {
 
 // Ways a command can stop finding the stand-in under the name rm: changing PATH, or
 // giving the name another meaning. Any mention counts.
-const MOVES_RM = /\bPATH\b|\b(hash|alias|enable)\b|\brm\s*\(|\bfunction\s+rm\b/;
+const MOVES_RM = /\b(PATH|BASH_CMDS|BASH_ALIASES|hash|alias|enable)\b|\brm\s*\(|\bfunction\s+rm\b/;
 
 function runnable(program) {
   try {

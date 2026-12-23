@@ -483,6 +483,8 @@ test('a removal is refused as unchecked only when no stand-in will check it', as
       'env -u PATH rm -rf "$DIR"',
       'hash -p /usr/bin/rm rm; rm -rf "$DIR"',
       'alias rm=/usr/bin/rm; rm -rf "$DIR"',
+      'BASH_CMDS[rm]=/usr/bin/rm; rm -rf "$DIR"',
+      'BASH_ALIASES[rm]=/usr/bin/rm; rm -rf "$DIR"',
       'rm() { /usr/bin/rm "$@"; }; rm -rf "$DIR"',
       'function rm { /usr/bin/rm "$@"; }; rm -rf "$DIR"',
       'read P"A"TH <f; rm -rf "$DIR"',

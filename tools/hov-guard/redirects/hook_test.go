@@ -1,0 +1,325 @@
+//go:build unix
+
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// installed is the program as the plugin has it: fetched into the plugin's data folder,
+// started by Claude Code's hooks, on a machine that has kubectl and no other cloud tool.
+type installed struct {
+	t                  *testing.T
+	data, program, env string
+	path               string
+}
+
+func (p installed) run(mode string, ev map[string]any) (string, error) {
+	p.t.Helper()
+	in, err := json.Marshal(ev)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	cmd := exec.Command(p.program, mode)
+	cmd.Stdin = strings.NewReader(string(in))
+	cmd.Env = append(os.Environ(), "CLAUDE_PLUGIN_DATA="+p.data, "PATH="+p.path, "HOME="+p.data, "HOV_GUARD_RM=", "XDG_STATE_HOME="+p.data+"/state")
+	if mode == "--session-start" {
+		cmd.Env = append(cmd.Env, "CLAUDE_ENV_FILE="+p.env)
+	}
+	out, err := cmd.Output()
+	return string(out), err
+}
+
+// refusal is what the hook tells the agent, "" when the command may run.
+func (p installed) refusal(command string) string {
+	p.t.Helper()
+	out, err := p.run("--hook", map[string]any{"session_id": "s-1", "tool_name": "Bash", "cwd": "/home/user/work", "tool_input": map[string]any{"command": command}})
+	if err != nil {
+		p.t.Fatalf("%q: %v", command, err)
+	}
+	if out == "" {
+		return ""
+	}
+	var answer struct {
+		Hook struct {
+			Event    string `json:"hookEventName"`
+			Decision string `json:"permissionDecision"`
+			Reason   string `json:"permissionDecisionReason"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(out), &answer); err != nil || answer.Hook.Event != "PreToolUse" || answer.Hook.Decision != "deny" || answer.Hook.Reason == "" {
+		p.t.Fatalf("%q: not a refusal Claude Code reads: %s", command, out)
+	}
+	return answer.Hook.Reason
+}
+
+func install(t *testing.T) installed {
+	t.Helper()
+	data := t.TempDir()
+	p := installed{t: t, data: data, program: data + "/1.0.0/hov-guard", env: data + "/env/sessionstart-hook-1.sh", path: data + "/tools:/usr/bin:/bin"}
+	for _, dir := range []string{"tools", "env"} {
+		if err := os.Mkdir(filepath.Join(data, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(data+"/tools/kubectl", []byte("#!/bin/sh\necho reached\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("go", "build", "-o", p.program, ".").CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	return p
+}
+
+func TestHook(t *testing.T) {
+	p := install(t)
+	const later = `rm -rf "$(cat target)"` // what it removes is known only when it runs
+	for command, refused := range map[string]bool{
+		"ls -la && make test":           false,
+		"rm -rf /home/user/work/build":  false,
+		"rm -rf /":                      true,
+		"kubectl delete namespace shop": true,
+		"terraform destroy":             true,
+		later:                           true, // the session has no stand-in yet
+		// Only this repository has another way to do these.
+		"supabase db push": false,
+		"psql \"$DATABASE_URL\" -f supabase/migrations/20260101000000_init.sql": false,
+	} {
+		if got := p.refusal(command); (got != "") != refused {
+			t.Errorf("%s: %q", command, got)
+		}
+	}
+	for _, ev := range []map[string]any{
+		{"tool_name": "Read", "tool_input": map[string]any{"command": "rm -rf /"}},
+		{"tool_name": "Bash", "tool_input": map[string]any{}},
+	} {
+		if out, err := p.run("--hook", ev); out != "" || err != nil {
+			t.Errorf("%v: %q %v", ev, out, err)
+		}
+	}
+	bad := exec.Command(p.program, "--hook")
+	bad.Stdin = strings.NewReader("{")
+	if bad.Run() == nil {
+		t.Error("an event that cannot be read passed for one that was checked")
+	}
+
+	if out, err := p.run("--session-start", map[string]any{"session_id": "s-1"}); err != nil {
+		t.Fatalf("%s %v", out, err)
+	}
+	if got := p.refusal(later); got != "" {
+		t.Errorf("refused, though the stand-in checks it: %s", got)
+	}
+	if p.refusal("PATH=/bin:$PATH; "+later) == "" {
+		t.Error("let through a command that moves the stand-in")
+	}
+	for _, first := range []string{"alias rm=/bin/rm; ", "if enable -f x y; then :; fi; ", "eval 'hash -p /bin/rm rm'; ", "export PATH=/bin; ",
+		"BASH_CMDS[rm]=/bin/rm; ", "BASH_ALIASES[rm]=/bin/rm; ", "X=1 hash -p /bin/rm rm; ", "builtin hash -p /bin/rm rm; ", "rm() { /bin/rm \"$@\"; }; ",
+		"export PATH=\"/bin:$PATH\"; ", "read -r PATH </tmp/p; ", "for PATH in /bin; do :; done; ", "PATH=$OTHER:$PATH; ", "unset PATH; ",
+		`export "PATH=/x:$PATH"; `, `declare "PATH=/x"; `, `printf -v "PATH" /x; `, "declare -n p=PATH; p=/x; ", "x=PATH; export $x=/x; ",
+		"trap 'PATH=/x' DEBUG; set -T; ", `source /dev/stdin <<<"PATH=/x"; `, "source /dev/stdin <<'X'\nPATH=/x\nX\n",
+		`\hash -p /x/rm rm; `, "'hash' -p /x/rm rm; ", `builtin "hash" -p /x/rm rm; `, "printf -v BASH_CMDS[rm] /x/rm; ", "read BASH_CMDS[rm] </tmp/p; ",
+		"env PATH=/x true; ", "bash -c 'PATH=/x true'; "} {
+		if p.refusal(first+later) == "" {
+			t.Errorf("let through a command that starts with %s", first)
+		}
+	}
+	for _, first := range []string{"cmake --enable-shared . && ", "echo $PATH; ", "systemctl --user enable x; ",
+		"git commit -m \"fix (hash) lookup\"; ", "export PATH=\"$HOME/go/bin:$PATH\"; ", "echo \"see the PATH docs\"; ", "PATH+=:/opt/x; ", "export PATH=\"$PATH:/usr/bin\"; ",
+		"export PATH; ", "bash -c 'echo \"$PATH\"'; ", "grep -c PATH .env; ", "cat >run.sh <<'X'\nexport PATH=/x\nX\n", "trap 'echo done' EXIT; "} {
+		if got := p.refusal(first + later); got != "" {
+			t.Errorf("%s: %s", first, got)
+		}
+	}
+	// What this parser cannot read is no reason to refuse where the stand-in is in place.
+	for _, command := range []string{"echo ${(f)x}", "declare -A m=([a b]=1)"} {
+		if got := p.refusal(command); got != "" {
+			t.Errorf("%s: %s", command, got)
+		}
+	}
+	// After an update the session still has the links it started with.
+	standIn := filepath.Join(p.data, "sessions/s-1/bin/rm")
+	earlier := filepath.Join(p.data, "0.0.1/hov-guard")
+	program, _ := os.ReadFile(p.program)
+	if err := errors.Join(os.Mkdir(filepath.Dir(earlier), 0o755), os.WriteFile(earlier, program, 0o755), os.Remove(standIn), os.Symlink(earlier, standIn)); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.refusal(later); got != "" {
+		t.Errorf("refused after an update: %s", got)
+	}
+	// A new file has nothing to erase, and one that is there does.
+	if got := p.refusal("cd " + p.data + " && echo A=1 > .env"); got != "" {
+		t.Errorf("a new .env: %s", got)
+	}
+	if err := os.WriteFile(p.data+"/.env", []byte("KEY=1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p.refusal("cd "+p.data+" && echo A=1 > .env") == "" {
+		t.Error("let a write over .env through")
+	}
+	if p.refusal("rm -rf /") == "" {
+		t.Error("let rm -rf / through")
+	}
+	// Another plugin's variables, loaded by the same shells.
+	other := filepath.Join(filepath.Dir(p.env), "sessionstart-hook-2.sh")
+	for text, refused := range map[string]bool{
+		"export PATH=\"$PATH:/usr/bin\"\n": false,
+		"export PATH=\"/bin:$PATH\"\n":     true,
+	} {
+		if err := os.WriteFile(other, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.refusal(later); (got != "") != refused {
+			t.Errorf("with %q: %q", text, got)
+		}
+	}
+	os.Remove(other)
+	if err := os.WriteFile(p.env, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p.refusal(later) == "" {
+		t.Error("counted on a stand-in the session no longer has")
+	}
+}
+
+func TestSessionStart(t *testing.T) {
+	p := install(t)
+	if err := os.WriteFile(p.env, []byte("export KEPT=yes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := func(session string) error {
+		_, err := p.run("--session-start", map[string]any{"session_id": session})
+		return err
+	}
+	for range 2 { // started, then resumed
+		if err := start("s-1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	text, _ := os.ReadFile(p.env)
+	if strings.Count(string(text), "export PATH=") != 1 || !strings.HasPrefix(string(text), "export KEPT=yes\n") {
+		t.Errorf("env file: %q", text)
+	}
+	// A tool this machine lacks has no link. Which ones it has depends on the machine.
+	t.Setenv("PATH", p.path)
+	t.Setenv("HOME", p.data)
+	for name := range cloudTools {
+		_, link := os.Lstat(p.data + "/sessions/s-1/bin/" + name)
+		if here := name == "kubectl" || onThisHost(name); here != (link == nil) {
+			t.Errorf("%s: on this machine %v, link %v", name, here, link)
+		}
+	}
+	for _, name := range []string{"git", "kubectl", "rm"} {
+		if _, err := os.Stat(p.data + "/sessions/s-1/bin/" + name); err != nil {
+			t.Error(err)
+		}
+	}
+
+	// A script the agent runs reaches the check by plain name.
+	shell := func(line string) (string, error) {
+		cmd := exec.Command("bash", "--noprofile", "--norc", "-c", `. "$1"; eval "$2"`, "bash", p.env, line)
+		cmd.Env = []string{"PATH=" + p.path, "HOME=" + p.data, "XDG_STATE_HOME=" + p.data + "/state"}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	if out, err := shell("sh -c 'kubectl delete namespace shop'"); err == nil || strings.Contains(out, "reached") || !strings.Contains(out, "hov-guard") {
+		t.Errorf("a script deleted a namespace: %q %v", out, err)
+	}
+	if out, err := shell("sh -c 'kubectl get pods'"); err != nil || out != "reached\n" {
+		t.Errorf("kubectl get pods: %q %v", out, err)
+	}
+	if out, err := shell("mkdir -p " + p.data + "/junk/a && rm -r " + p.data + "/junk && echo gone"); err != nil || out != "gone\n" {
+		t.Errorf("rm: %q %v", out, err)
+	}
+
+	if out, err := shell("git version"); err != nil || !strings.HasPrefix(out, "git version ") {
+		t.Errorf("git version: %q %v", out, err)
+	}
+
+	for _, session := range []string{"", "../s", "a/b", ".."} {
+		if start(session) == nil {
+			t.Errorf("took %q for a session", session)
+		}
+	}
+
+	// A month on: the session's folder goes, and with it the version only it used.
+	old := p.data + "/0.9.0/hov-guard"
+	if err := os.Mkdir(filepath.Dir(old), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := p.data + "/sessions/s-1/bin/rm"
+	os.Remove(link)
+	if err := os.Symlink(old, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := start("s-2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Errorf("removed a version a session still uses: %v", err)
+	}
+	before := time.Now().Add(-31 * 24 * time.Hour)
+	if err := os.Chtimes(p.data+"/sessions/s-1/env-file", before, before); err != nil {
+		t.Fatal(err)
+	}
+	if err := start("s-2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Errorf("removed a version that came today: %v", err)
+	}
+	if err := os.Chtimes(old, before, before); err != nil {
+		t.Fatal(err)
+	}
+	if err := start("s-2"); err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{p.data + "/sessions/s-1", p.data + "/0.9.0"} {
+		if _, err := os.Stat(gone); err == nil {
+			t.Errorf("%s is still there", gone)
+		}
+	}
+	if _, err := os.Stat(p.program); err != nil {
+		t.Errorf("removed the version in use: %v", err)
+	}
+}
+
+// Claude Code may name the plugin's folder through a link. The program that is running, and
+// one a session still uses, stay whatever the name is.
+func TestTidyKeepsProgramsInUse(t *testing.T) {
+	p := install(t)
+	program, _ := os.ReadFile(p.program)
+	named := filepath.Join(t.TempDir(), "named")
+	used, unused := p.data+"/0.0.2/hov-guard", p.data+"/0.0.1/hov-guard"
+	links := p.data + "/sessions/s-0/bin"
+	if err := errors.Join(os.Symlink(p.data, named), os.Mkdir(filepath.Dir(used), 0o755), os.Mkdir(filepath.Dir(unused), 0o755),
+		os.WriteFile(used, program, 0o755), os.WriteFile(unused, program, 0o755), os.MkdirAll(links, 0o755), os.Symlink(used, links+"/rm"),
+		os.WriteFile(p.data+"/sessions/s-0/env-file", nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	for _, program := range []string{p.program, used, unused} {
+		if err := os.Chtimes(program, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	real := p.program
+	p.data, p.program = named, named+"/1.0.0/hov-guard"
+	if out, err := p.run("--session-start", map[string]any{"session_id": "s-1"}); err != nil {
+		t.Fatalf("%s %v", out, err)
+	}
+	for path, stays := range map[string]bool{real: true, used: true, unused: false} {
+		if _, err := os.Stat(path); (err == nil) != stays {
+			t.Errorf("%s: %v", path, err)
+		}
+	}
+}
