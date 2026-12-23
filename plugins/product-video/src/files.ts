@@ -6,7 +6,6 @@ export const packageRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '..',
 );
-export const repositoryRoot = path.resolve(packageRoot, '..', '..');
 export const publicDirectory = path.join(packageRoot, 'public');
 export const fixtureManifestPath = path.join(
   packageRoot,
