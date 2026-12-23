@@ -45,7 +45,8 @@ type hold struct {
 	merge  []string // the files in which git keeps a merge that is not finished
 	seen   map[string]bool
 	copied int64
-	staged string // the entries of the index that are not in HEAD, for git update-index
+	absent []string // what is staged as deleted and is not there
+	staged string   // the entries of the index that are not in HEAD, for git update-index
 }
 
 type held struct {
@@ -117,9 +118,11 @@ func setAside(c call, at []string, top string, ignored bool) (h *hold, err error
 		// A file that is as it was staged is only in the index and the checkout, and the
 		// call can take it from both.
 		for _, entry := range strings.Split(h.staged, "\x00") {
-			_, path, _ := strings.Cut(entry, "\t")
+			about, path, _ := strings.Cut(entry, "\t")
 			if info, gone := os.Lstat(filepath.Join(top, path)); path != "" && gone == nil && err == nil {
 				err = h.take(held{path: path}, info)
+			} else if gone != nil && strings.HasPrefix(about, "000000 ") {
+				h.absent = append(h.absent, path)
 			}
 		}
 		if err == nil {
@@ -351,7 +354,18 @@ func (h *hold) script() error {
 # What stands in its place now is moved to a folder beside this file.
 set -e
 kept=%s
-export top=%s instead="../replaced-$$"
+export top=%s instead="$kept/replaced-$$"
+aside='
+  aside() {
+    if [ ! -e "$top/$1" ] && [ ! -L "$top/$1" ]; then return; fi
+    over=$1
+    while [ "$over" != "${over%%/*}" ]; do
+      over=${over%%/*}
+      if [ -L "$top/$over" ]; then return; fi # it is not in this checkout
+    done
+    case $1 in */*) mkdir -p "$instead/${1%%/*}" ;; *) mkdir -p "$instead" ;; esac
+    mv "$top/$1" "$instead/$1"
+  }'
 `, h.call.command, time.Now().Format("2 January 2006 at 15:04"), quoted(h.dir), quoted(h.top))
 	if h.linked && h.head != "" { // the worktree may be gone by then, by this call or a later one
 		fmt.Fprintf(&s, "if [ ! -e \"$top\" ]; then\n  git -C %s worktree add -f --detach \"$top\" %s\n", quoted(h.common), h.head)
@@ -362,24 +376,26 @@ export top=%s instead="../replaced-$$"
 	}
 	if len(h.files) > 0 {
 		s.WriteString(`cd "$kept/files"
-find . ! -type d -exec sh -ec '
-  aside() {
-    mkdir -p "$instead/${1%/*}"
-    mv "$top/$1" "$instead/$1"
-  }
+find . ! -type d -exec sh -ec "$aside"'
   for file; do
-    if [ -e "$top/$file" ] || [ -L "$top/$file" ]; then aside "$file"; fi
-    up=${file%/*}
-    while [ "$up" != . ]; do
-      if [ ! -d "$top/$up" ] && { [ -e "$top/$up" ] || [ -L "$top/$up" ]; }; then aside "$up"; fi
-      up=${up%/*}
+    up=. rest=${file#./}
+    while [ "$rest" != "${rest#*/}" ]; do
+      up=$up/${rest%%/*} rest=${rest#*/}
+      if [ -L "$top/$up" ] || [ ! -d "$top/$up" ]; then aside "$up"; fi
     done
+    aside "$file"
     mkdir -p "$top/${file%/*}"
     cp -Pp "$file" "$top/$file"
   done' sh {} +
 `)
 	}
 	if h.staged != "" {
+		if len(h.absent) > 0 {
+			s.WriteString("eval \"$aside\" # what was staged as deleted\n")
+		}
+		for _, path := range h.absent {
+			fmt.Fprintf(&s, "aside %s\n", quoted(path))
+		}
 		if from := os.Getenv("GIT_INDEX_FILE"); from != "" {
 			fmt.Fprintf(&s, "export GIT_INDEX_FILE=%s\n", quoted(index("", h.top)))
 		}

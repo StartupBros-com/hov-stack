@@ -106,6 +106,7 @@ func TestWhatNothingBringsBackIsKept(t *testing.T) {
 		{"checkout, work in a submodule, by setting", module + "echo mine >lib/lib.txt; git config submodule.recurse true\n", "git checkout -q -f main", "cat lib/lib.txt", "lib: a repository"},
 		{"rm, a submodule", module + "echo mine >lib/new.txt\n", "git rm -q -f lib", "cat lib/new.txt", "lib: a repository"},
 		{"submodule update", module + "echo mine >lib/lib.txt\n", "git submodule --quiet update --force", "cat lib/lib.txt", "lib: a repository"},
+		{"submodule update, an option with a value", module + "echo mine >lib/lib.txt\n", "git submodule --quiet update --init --force --depth 1 -j 4", "cat lib/lib.txt", "lib: a repository"},
 		{"submodule deinit", module + "echo mine >lib/new.txt\n", "git submodule --quiet deinit -f lib", "cat lib/new.txt", "lib: a repository"},
 		{"clean, an odd name", "echo 'my \"d*' >>.git/info/exclude; mkdir 'my \"db é'; echo 1 >'my \"db é/1'\n", "git clean -qfdx", files, `my "db é/`},
 		{"clean, no-dry-run", data, "git clean -qfdx --no-dry-run", files, "var/"},

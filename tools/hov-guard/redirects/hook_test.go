@@ -121,13 +121,18 @@ func TestHook(t *testing.T) {
 	}
 	for _, first := range []string{"alias rm=/bin/rm; ", "if enable -f x y; then :; fi; ", "eval 'hash -p /bin/rm rm'; ", "export PATH=/bin; ",
 		"BASH_CMDS[rm]=/bin/rm; ", "BASH_ALIASES[rm]=/bin/rm; ", "X=1 hash -p /bin/rm rm; ", "builtin hash -p /bin/rm rm; ", "rm() { /bin/rm \"$@\"; }; ",
-		"export PATH=\"/bin:$PATH\"; ", "read -r PATH </tmp/p; ", "for PATH in /bin; do :; done; ", "PATH=$OTHER:$PATH; ", "unset PATH; "} {
+		"export PATH=\"/bin:$PATH\"; ", "read -r PATH </tmp/p; ", "for PATH in /bin; do :; done; ", "PATH=$OTHER:$PATH; ", "unset PATH; ",
+		`export "PATH=/x:$PATH"; `, `declare "PATH=/x"; `, `printf -v "PATH" /x; `, "declare -n p=PATH; p=/x; ", "x=PATH; export $x=/x; ",
+		"trap 'PATH=/x' DEBUG; set -T; ", `source /dev/stdin <<<"PATH=/x"; `, "source /dev/stdin <<'X'\nPATH=/x\nX\n",
+		`\hash -p /x/rm rm; `, "'hash' -p /x/rm rm; ", `builtin "hash" -p /x/rm rm; `, "printf -v BASH_CMDS[rm] /x/rm; ", "read BASH_CMDS[rm] </tmp/p; ",
+		"env PATH=/x true; ", "bash -c 'PATH=/x true'; "} {
 		if p.refusal(first+later) == "" {
 			t.Errorf("let through a command that starts with %s", first)
 		}
 	}
 	for _, first := range []string{"cmake --enable-shared . && ", "echo $PATH; ", "systemctl --user enable x; ",
-		"git commit -m \"fix (hash) lookup\"; ", "export PATH=\"$HOME/go/bin:$PATH\"; ", "echo \"see the PATH docs\"; ", "PATH+=:/opt/x; ", "export PATH=\"$PATH:/usr/bin\"; "} {
+		"git commit -m \"fix (hash) lookup\"; ", "export PATH=\"$HOME/go/bin:$PATH\"; ", "echo \"see the PATH docs\"; ", "PATH+=:/opt/x; ", "export PATH=\"$PATH:/usr/bin\"; ",
+		"export PATH; ", "bash -c 'echo \"$PATH\"'; ", "grep -c PATH .env; ", "cat >run.sh <<'X'\nexport PATH=/x\nX\n", "trap 'echo done' EXIT; "} {
 		if got := p.refusal(first + later); got != "" {
 			t.Errorf("%s: %s", first, got)
 		}
@@ -165,7 +170,7 @@ func TestHook(t *testing.T) {
 	other := filepath.Join(filepath.Dir(p.env), "sessionstart-hook-2.sh")
 	for text, refused := range map[string]bool{
 		"export PATH=\"$PATH:/usr/bin\"\n": false,
-		"export PATH=\"/bin:$PATH\"\n": true,
+		"export PATH=\"/bin:$PATH\"\n":     true,
 	} {
 		if err := os.WriteFile(other, []byte(text), 0o600); err != nil {
 			t.Fatal(err)

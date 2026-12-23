@@ -111,6 +111,7 @@ func (c call) others() *loss {
 		}
 		untracked, paths = true, o.operands
 	case "submodule":
+		o = options(c.rest, "j", "--jobs", "--depth", "--filter", "--reference")
 		if len(o.operands) == 0 || o.forced == 0 || o.operands[0] != "update" && o.operands[0] != "deinit" {
 			return nil
 		}

@@ -196,6 +196,33 @@ func TestTheWayBackLeavesNewerWork(t *testing.T) {
 	}
 }
 
+// A link that has taken the place of a folder is moved aside, not written through.
+func TestTheWayBackStaysInTheCheckout(t *testing.T) {
+	b := alone(t)
+	_, stderr := b.sh(b.repo, `mkdir -p d ../elsewhere; echo theirs >../elsewhere/f; echo d >d/f; git add .; git commit -qm d
+		git checkout -q -b link; git rm -rq d; ln -s ../elsewhere d; git add .; git commit -qm link; git checkout -q main; echo mine >d/f; git checkout -q -f link`)
+	b.sh("/", kept.FindStringSubmatch(stderr)[1])
+	b.holds(b.repo+"/d/f", "mine\n")
+	b.holds(b.repo+"/../elsewhere/f", "theirs\n")
+	// So is what was staged as deleted.
+	b.sh(b.repo, "git reset -q --hard; git clean -fdq; git checkout -q main; git rm -q d/f; echo mine >tracked.txt")
+	_, stderr = b.sh(b.repo, "git checkout -q -f link")
+	b.sh("/", kept.FindStringSubmatch(stderr)[1])
+	b.holds(b.repo+"/tracked.txt", "mine\n")
+	b.holds(b.repo+"/../elsewhere/f", "theirs\n")
+}
+
+func TestStagedDeletionsComeBack(t *testing.T) {
+	b := alone(t)
+	b.sh(b.repo, "mkdir -p d; echo a >d/a; echo b >b; echo c >c; git add .; git commit -qm more; git rm -q d/a c; echo new >c; git mv b b2")
+	want, _ := b.sh(b.repo, "git status --porcelain; cat c b2")
+	_, stderr := b.sh(b.repo, "git reset -q --hard")
+	b.sh("/", kept.FindStringSubmatch(stderr)[1])
+	if got, _ := b.sh(b.repo, "git status --porcelain; cat c b2"); got != want {
+		t.Errorf("after the way back:\n%swas\n%s", got, want)
+	}
+}
+
 // Whatever happens to the file after the call, the copy is of what was there before it.
 func TestACopyDoesNotChange(t *testing.T) {
 	b := alone(t)
