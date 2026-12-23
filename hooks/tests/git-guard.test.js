@@ -788,7 +788,8 @@ test('a git command is seen behind a bracket, a shell keyword, a wrapper program
     const led = [
       `(${reset})`, `true || { ${reset}; }`, `if true; then ${reset}; fi`, `for d in a b; do ${reset}; done`, `! ${reset}`,
       `env A=1 ${reset}`, `timeout 60 ${reset}`, `nice -n 10 ${reset}`, `sudo -u me ${reset}`, `/usr/bin/${reset}`,
-      `git fetch & ${reset}`, `${reset}&`, `# don't\n${reset}\necho 'x'`, `echo "it's"; ${reset}; echo "it's"`, `cat <<EOF > f && ${reset}\nx\nEOF`, `ls # see \\\n${reset}`, 'git -P reset --hard', 'git reset \\\n  --hard', 'git reset "--hard"',
+      `git fetch & ${reset}`, `${reset}&`, `# don't\n${reset}\necho 'x'`, `echo "it's"; ${reset}; echo "it's"`, `cat <<EOF > f && ${reset}\nx\nEOF`, `ls # see \\\n${reset}`,
+      `x="$(git log -1 --grep="fix #12")"; ${reset}`, `git commit -m "$(echo "fix (#12)")" && ${reset}`, `[[ $l =~ ^(#|x) ]] && ${reset}`, 'git -P reset --hard', 'git reset \\\n  --hard', 'git reset "--hard"',
     ];
     for (const c of led) {
       assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo })), 'block', c);
@@ -812,8 +813,8 @@ test('a cd is followed to the end of its block and no further', async () => {
   try {
     for (const [from, to, inside, after] of [[main, branch, 'pass', 'block'], [branch, main, 'block', 'pass']]) {
       const cases = [
-        [inside, [`cd ${to}; ${commit}`, `{ cd ${to}; ${commit}; }`, `if true; then cd ${to}; ${commit}; fi`, `(cd ${to} && ${commit})`, `(cd ${to} && x=$(git rev-parse HEAD) && if true; then env A=1 ${commit}; fi)`]],
-        [after, [`if [ -d x ]; then cd ${to}; fi; ${commit}`, `[ -d x ] || { cd ${to}; exit 1; }; ${commit}`, `(cd ${to} && ls); ${commit}`, `(cd ${to}); ${commit}`, `x=$(cd ${to} && pwd); ${commit}`, `if a; then cd ${to}; else ${commit}; fi`]],
+        [inside, [`cd ${to}; ${commit}`, `{ cd ${to}; ${commit}; }`, `if true; then cd ${to}; ${commit}; fi`, `{\ncd ${to}\n}\n${commit}`, `(\ncd ${to}\ncase $x in\n a) ls ;;\nesac\n${commit}\n)`, `(cd ${to} && ${commit})`, `(cd ${to} && x=$(git rev-parse HEAD) && if true; then env A=1 ${commit}; fi)`]],
+        [after, [`if [ -d x ]; then cd ${to}; fi; ${commit}`, `if [ -d x ]; then\ncd ${to}\nfi\n${commit}`, `for d in a; do\ncd ${to}\ndone\n${commit}`, `case $x in\n a)\ncd ${to}\n;;\nesac\n${commit}`, `[ -d x ] || { cd ${to}; exit 1; }; ${commit}`, `(cd ${to} && ls); ${commit}`, `(cd ${to}); ${commit}`, `x=$(cd ${to} && pwd); ${commit}`, `if a; then cd ${to}; else ${commit}; fi`]],
       ];
       for (const [want, commands] of cases) {
         for (const c of commands) {

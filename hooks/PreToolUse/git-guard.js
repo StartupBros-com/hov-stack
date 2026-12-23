@@ -638,7 +638,9 @@ function aiAttributionTrailer(cmd) {
 // `quote` says what stands for a quoted span. What follows `<<EOF` on its own line is
 // still command text.
 const HEREDOC_RE = /<<-?\s*\\?(['"]?)([A-Za-z_]\w*)\1([^\n]*)(?:\n[\s\S]*?)?\n[ \t]*\2\b/g;
-const SPAN_RE = /\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|(?:^|[\s;&|()])#[^\n]*/g;
+// A double-quoted span holds a whole `$( )`, the quotes in it included.
+const SPAN_RE =
+  /\\[\s\S]|'[^']*'|"(?:\\[\s\S]|\$\((?:\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*'|[^()"'\\])*\)|[^"\\])*"|(?:^|[\s;])#[^\n]*/g;
 function scanSpans(command, quote) {
   return command
     .replace(HEREDOC_RE, (_, q, name, rest) => ' ' + rest)
@@ -665,7 +667,7 @@ const SEG_START = String.raw`(?:^|&&|\|\||;|\||&|\n)\s*`;
 // (`env`, `timeout 60`, `nice -n 10`). An option's value is skipped with it.
 const RUNNER = String.raw`(?:env|sudo|time|command|exec|builtin|nohup|setsid|nice|ionice|stdbuf|timeout)\s`;
 const LEAD =
-  String.raw`(?:[({!]\s*|(?:if|then|elif|else|while|until|do)\s+|[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+|` +
+  String.raw`(?:[({!]\s*|(?:if|then|elif|else|while|until|do)(?:\s+|$)|[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+|` +
   RUNNER + String.raw`\s*(?:-\S+\s+(?:(?!-|\S*git\s|[A-Za-z_]\w*=|` + RUNNER + String.raw`)\S+\s+)?)*(?:[0-9][0-9.]*[smhd]?\s+)?)`;
 const LEADS_RE = new RegExp('^' + LEAD + '+');
 
@@ -819,7 +821,7 @@ function gitCommands(command, baseCwd = process.cwd()) {
   let cwd = typeof baseCwd === 'string' && baseCwd ? baseCwd : process.cwd();
   // The blocks open at this point and the folder each began in. A `cd` in a block is
   // followed to its end and no further: a subshell never moves the shell around it,
-  // and a branch may not have run.
+  // and a branch may not have run. A plain `{ }` ('group') does move it.
   const blocks = [];
   const began = [];
   const open = (kind) => {
@@ -827,13 +829,18 @@ function gitCommands(command, baseCwd = process.cwd()) {
     began.push(cwd);
   };
   const close = (kind) => {
-    if (!blocks.length || blocks[blocks.length - 1] !== kind) return;
+    const last = blocks.length ? blocks[blocks.length - 1] : '';
+    if (last !== kind && !(kind === '{' && last === 'group')) return;
     blocks.pop();
-    cwd = began.pop() || '';
+    const from = began.pop() || '';
+    if (last !== 'group') cwd = from;
   };
-  for (let segment of scrub.split(/\s*(?:&&|\|\||;|\||\n)\s*/)) {
-    segment = segment.trim();
+  // Even entries are segments, odd ones what separates them.
+  const parts = scrub.split(/\s*(&&|\|\||;|\||\n)\s*/);
+  for (let i = 0; i < parts.length; i += 2) {
+    const segment = parts[i].trim();
     if (/^(?:fi|done)\b/.test(segment)) close('then');
+    if (/^esac\b/.test(segment)) close('case');
     if (segment.startsWith('}')) close('{');
     const lead = LEADS_RE.exec(segment);
     let led = lead ? segment.slice(lead[0].length) : segment;
@@ -842,13 +849,15 @@ function gitCommands(command, baseCwd = process.cwd()) {
     for (const word of lead ? lead[0].match(/\S+=\S*|[({]|[a-z]+/g) || [] : []) {
       if (word === 'else' || word === 'elif') close('then');
       if (word === 'then' || word === 'do' || word === 'else') open('then');
-      if (word === '{') open('{');
+      if (word === '{') open(i > 0 && /^(?:&&|\|\|)$/.test(parts[i - 1]) ? '{' : 'group');
       if (word === '(') {
         open('(');
         depth--;
       }
     }
     for (; depth > 0; depth--) open('(');
+    // The `)` after a pattern closes nothing.
+    if (/^case\s/.test(led)) open('case');
     // A `)` that closes a subshell is not part of its last word.
     let end = led.length;
     for (let n = depth; n < 0 && end > 0 && /[\s)]/.test(led[end - 1]); end--) if (led[end - 1] === ')') n++;
