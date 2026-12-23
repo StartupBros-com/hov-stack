@@ -868,8 +868,9 @@ test('a chain is judged by the branch it has put itself on', async () => {
   try {
     for (const c of [
       `git switch -c new && ${commit}`, `git checkout -b new origin/main && git add a && ${commit} && git push -u origin new 2>&1 | tail -1`,
-      `git switch -q -c "new" 2>&1 && ${commit} && git push -u origin HEAD`, `b=new; git switch -c "$b" && ${commit}`, `git switch other && ${commit}`,
+      `git switch -q -c "new" 2>&1 && ${commit} && git push -u origin HEAD`, `b=new; git switch -c "$b" && ${commit}`, `b=new; git checkout -b "$b" && ${commit}`, `git switch other && ${commit}`,
       'git push origin other', 'git push -u origin other 2>&1 | tail -3', 'git push origin main:other', 'git push origin tag v1',
+      'git push --tags', 'git push origin --tags', 'git push --dry-run', 'b=other; git push origin $b',
     ]) {
       assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: main }));
     }
@@ -879,8 +880,18 @@ test('a chain is judged by the branch it has put itself on', async () => {
       `git switch -c "$unknown" && ${commit}`, `git switch -c main && ${commit}`, `git checkout notes.md && ${commit}`, `git switch -c new && git -C ${main} commit -m x`,
       `git -C ${branch} switch -c new && ${commit}`, 'git switch -c new origin/main && git push', 'git switch -c new && git push origin',
       'git push origin HEAD', 'git push origin @', 'git push -o ci.skip origin', 'git push origin "$unknown"', 'git push origin :', "git push origin 'refs/heads/*'", 'git push --all origin',
+      'git push $OPTS origin', 'o=-q; git push $o origin', 'git push "--repo=origin" origin', 'git push --follow-tags',
+      'b=main; git push origin $b; b=other', 'b=other; for b in main; do git push origin $b; done', 'b=other; read b <<< main; git push origin $b',
     ]) {
       assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: main })), 'block', c);
+    }
+    // Git's own settings can send a branch pushed by name to main.
+    for (const [key, value, want] of [['push.default', 'upstream', 'block'], ['push.default', 'current', 'pass'], ['remote.origin.push', 'refs/heads/other:refs/heads/main', 'block']]) {
+      execFileSync('git', ['config', key, value], { cwd: main });
+      const r = await runHook(HOOK, cmd('git push -u origin other'), { cwd: main });
+      if (want === 'block') assert.strictEqual(decisionOf(r), 'block', value);
+      else assertQuietPassThrough(r);
+      execFileSync('git', ['config', '--unset', key], { cwd: main });
     }
     for (const c of [
       `git switch main && ${commit}`, `git checkout main && git pull && git push`, `git checkout main\ngit pull\n${commit}`, 'git push "origin" "HEAD:main"', "git push origin 'main'",
@@ -888,7 +899,7 @@ test('a chain is judged by the branch it has put itself on', async () => {
     ]) {
       assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: branch })), 'block', c);
     }
-    for (const c of [`git checkout main && git pull && git switch -c new && ${commit}`, `git checkout main && git checkout - && ${commit}`, 'b=main; git push origin "fix/$b"']) {
+    for (const c of [`git checkout main && git pull && git switch -c new && ${commit}`, `git checkout main && git checkout - && ${commit}`, 'git checkout main && git pull -q && git tag v1 && git push --tags', 'b=main; git push origin "fix/$b"']) {
       assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: branch }));
     }
   } finally {
