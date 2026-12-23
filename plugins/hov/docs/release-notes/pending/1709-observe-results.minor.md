@@ -1,7 +1,7 @@
 ## Highlights
 
-- `hov observe` can send each result to the trace viewer you already use, so a failed check shows up next to the model calls it judged.
-- Inside a Claude Code session, `hov observe verify -- COMMAND` records the check on the tool call that ran it. Agents that share a trace keep separate verdicts.
+- hov observe can now send each result to the trace viewer you already use, so a failed check shows up next to the model calls it judged. It is off until you set an address.
+- A check you run inside a Claude Code session is recorded on the step that ran it, and can name the helper agent whose work it judged, so each agent keeps its own result.
 
 ## Details
 
