@@ -29,5 +29,6 @@ fi
 
 python3 tests/session-banner.test.py
 bash tests/consent-preflight.sh
+bash tests/worktree-cleanup.test.sh
 python3 tests/delegate-scope.test.py
 python3 tests/eat.test.py

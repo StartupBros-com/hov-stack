@@ -15,6 +15,8 @@
 #   create  <repo> <run-id> <chore-slug> [base-ref]   -> prints the new worktree path
 #   cleanup <repo> <worktree> keep|drop                -> remove worktree; keep or drop the branch
 #   sweep   <repo>                                      -> remove orphaned te worktrees (DRY_RUN=1 default)
+# Both keep a worktree that holds uncommitted changes, a .env, commits on no branch or another
+# worktree, and list them; cleanup then exits 1.
 set -euo pipefail
 
 WORKTREE_SUBDIR=".claude/worktrees"          # the user's on-disk convention
@@ -80,11 +82,32 @@ cmd_create() {
   echo "$wt"
 }
 
+# Remove a worktree only when nothing in it would be lost. Never --force: another session may have
+# worked there since the run. Files git ignores go with it, as with git's own `worktree remove`,
+# except a .env: nobody can rebuild that one, and `create` never puts one there.
+remove_wt() {  # <repo> <worktree>
+  local left
+  [ -d "$2" ] || return 0
+  if left="$(git -C "$2" status --porcelain --untracked-files=all --ignored=matching | awk '!/^!! / || /[ \/"]\.env[^\/]*$/' \
+      && git -C "$2" log --format='commit on no branch: %h %s' HEAD --not --branches --tags --remotes \
+      && git -C "$1" worktree list --porcelain | awk -v p="worktree $2/" 'index($0, p) == 1 { print "another " $0 }')" \
+    && [ -z "$left" ]; then
+    with_lock "$1" git -C "$1" worktree remove "$2" && return 0
+    left="(git would not remove it, see above)"
+  fi
+  {
+    echo "wt.sh: kept $2, removing it could lose this:"
+    printf '%s\n' "${left:-(git could not read it, see above)}" | head -10 | sed 's/^/  /'
+    echo "  Commit what is needed, or if nobody needs it: git -C $1 worktree remove --force $2"
+  } >&2
+  return 1
+}
+
 cmd_cleanup() {
   local repo wt mode
   repo="$(repo_root "${1:?repo}")"; wt="${2:?worktree}"; mode="${3:?keep|drop}"
   local branch; branch="$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null || echo "")"
-  with_lock "$repo" git -C "$repo" worktree remove --force "$wt" 2>/dev/null || true
+  remove_wt "$repo" "$wt" || return 1
   if [ "$mode" = drop ] && [ -n "$branch" ] && [ "$branch" != "$(default_branch "$repo")" ]; then
     # never force-delete a branch holding real unpushed work (wt-sweep rule)
     local unpushed; unpushed="$(git -C "$repo" rev-list --count "$branch" --not --remotes 2>/dev/null || echo 0)"
@@ -123,13 +146,12 @@ cmd_sweep() {
     branch="$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null || echo "")"
     unpushed="$(git -C "$wt" rev-list --count HEAD --not --remotes 2>/dev/null || echo 0)"
     if [ "$dry" = 1 ]; then
-      echo "would remove orphan worktree: $wt (branch $branch, $unpushed unpushed — branch kept)"
+      echo "would remove orphan worktree, unless it holds unsaved work: $wt (branch $branch, $unpushed unpushed — branch kept)"
     else
-      with_lock "$repo" git -C "$repo" worktree remove --force "$wt" 2>/dev/null \
-        && echo "removed: $wt (branch $branch preserved)"
+      if remove_wt "$repo" "$wt"; then echo "removed: $wt (branch $branch preserved)"; fi
     fi
   done
-  [ "$dry" = 1 ] && echo "(DRY_RUN — re-run with DRY_RUN=0 to apply)"
+  if [ "$dry" = 1 ]; then echo "(DRY_RUN — re-run with DRY_RUN=0 to apply)"; fi
 }
 
 case "${1:-}" in

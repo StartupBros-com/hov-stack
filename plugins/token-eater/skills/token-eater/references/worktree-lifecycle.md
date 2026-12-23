@@ -34,7 +34,7 @@ wt.sh sweep   <repo>                                     # remove orphaned te wo
 ```
 
 `create` also sets the worktree up to actually run the gate (the lessons from earlier runs):
-copies `.env*` (skipping `.env.example`), symlinks `node_modules` / `.venv` so `tsc` /
+symlinks `node_modules` / `.venv` (never copies `.env*`, which may hold secrets) so `tsc` /
 `vitest` / `pytest` resolve, excludes those injected deps from change detection via
 `$(git rev-parse --git-path info/exclude)`, and gitignores the worktree dir.
 
@@ -55,6 +55,9 @@ planned fix.
 
 - On chore completion: `wt.sh cleanup <repo> <wt> keep` (gate passed -> branch is the PR) or
   `... drop` (rolled back -> remove the branch too).
+- **A worktree with unsaved work is never removed**: uncommitted changes, a `.env`, commits on no
+  branch, or another worktree inside it. `cleanup` and `sweep` keep it, list what is there and
+  say how to remove it on purpose. `cleanup` then exits 1. Other files git ignores go with it.
 - **Removing a worktree never deletes commits**; a kept branch persists in the repo.
 - **A branch holding >= 2 unpushed commits is never force-deleted** — `cleanup drop` keeps
   it and warns instead.
