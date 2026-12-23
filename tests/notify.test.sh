@@ -227,7 +227,7 @@ orphan() {
     cd "$PLAIN" || exit 1
     launcher=$BASHPID
     env -u NOTIFY_POWERSHELL_BIN PATH="$STUBS:$PATH" TIMEOUT_LOG="$out.log" "$@" \
-      setsid bash "$TMP/orphan.sh" "$launcher" "$out" "$form" "$TMP/middle.sh" "$SCRIPT" "guard $name" \
+      setsid bash "$TMP/${ORPHAN:-orphan.sh}" "$launcher" "$out" "$form" "$TMP/middle.sh" "$SCRIPT" "guard $name" \
       </dev/null >/dev/null 2>&1 &
   )
   for _ in $(seq 1 100); do [ -s "$out.rc" ] && break; sleep 0.1; done
@@ -258,6 +258,18 @@ if grep -qF "$REAL_PS" "$TMP/control.log" && ! grep -qF 'suppressed' "$TMP/contr
 else
   bad "an orphan with no runner form did not reach the interop launch, so case 10 proves nothing :: rc=$(cat "$TMP/control.rc" 2>/dev/null) err=$(cat "$TMP/control.err" 2>/dev/null)"
 fi
+
+# 11b. claude-loop.sh takes a branch name, so a loop on a branch named like a runner still alerts.
+cp "$TMP/orphan.sh" "$TMP/claude-loop.sh"
+for branch in fix/tests tests/flaky-login feat/pytest; do
+  ORPHAN=claude-loop.sh orphan branch "$branch"
+  if grep -qF "$REAL_PS" "$TMP/branch.log" && ! grep -qF 'suppressed' "$TMP/branch.err" 2>/dev/null; then
+    ok
+  else
+    bad "a loop on branch $branch lost its alert :: rc=$(cat "$TMP/branch.rc" 2>/dev/null) err=$(cat "$TMP/branch.err" 2>/dev/null)"
+  fi
+  rm -f "$TMP/branch.rc"
+done
 
 # 12. A caller that sets NOTIFY_POWERSHELL_BIN keeps its stub, even under a runner.
 orphan override notify.test.sh NOTIFY_POWERSHELL_BIN="$TMP/ps-stub"

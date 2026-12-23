@@ -16,7 +16,8 @@
 # Webhook resolution: $DISCORD_WEBHOOK_URL (or $VAR via --webhook-env), else
 # sourcing ~/.secrets IN A SUBSHELL, else exit 3. The URL is never echoed on
 # any path.
-# Exit: 0 sent (HTTP 2xx) · 1 send failed · 2 usage · 3 no webhook.
+# Exit: 0 sent (HTTP 2xx) · 1 send failed · 2 usage · 3 no webhook ·
+#       4 refused: a test suite was about to post to the real Discord.
 set -uo pipefail
 
 # Length and slice ops below must count CODEPOINTS, not bytes: under a byte
@@ -61,6 +62,18 @@ if [ -z "$URL" ] && [ -f "$HOME/.secrets" ]; then
   URL=$(set +u; . "$HOME/.secrets" >/dev/null 2>&1; printf '%s' "${!WEBHOOK_ENV:-}" 2>/dev/null) || URL=""
 fi
 [ -n "$URL" ] || { echo "discord-notify: no webhook (\$$WEBHOOK_ENV unset and ~/.secrets did not provide it)" >&2; exit 3; }
+
+# The operator's shell exports the real webhook, so a suite that forgets to stub it
+# pages for real: on 2026-10-28 one posted a false "jsm fork check blind" alert. A
+# stubbed address is the suite's own business. Not exit 0, which a caller reads as
+# delivered and may start a cooldown on.
+case $URL in
+  *://discord.com/*|*://*.discord.com/*|*://discordapp.com/*|*://*.discordapp.com/*)
+    if . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/test-ancestor.sh" && RUNNER=$(under_test_suite); then
+      echo "discord-notify: refused under a test suite ($RUNNER)" >&2
+      exit 4
+    fi ;;
+esac
 
 CONTENT="$MSG"
 [ -n "$TITLE" ] && CONTENT="**${TITLE}** — ${MSG}"
