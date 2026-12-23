@@ -1,10 +1,17 @@
 """Exercise the local receiver and CLI as separate processes; no model account required."""
+import contextlib
+import hashlib
 import json
 import select
 import subprocess
 import sys
+import threading
+import time
+import unittest
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from test_hov import HOV, HovFixture
 
@@ -158,7 +165,6 @@ class ObserveCase(HovFixture):
         self.assertEqual(self.explain(tid), before)
 
     def test_snapshot_recovers_all_acknowledged_spans_and_local_verdicts(self):
-        import hashlib
 
         run = self.hov('observe', 'run', '--', sys.executable, '-c', 'import os; print(os.environ["TRACEPARENT"])')
         _, tid, parent, _ = run.stdout.strip().split('-')
@@ -472,3 +478,220 @@ except ValueError as exc:
             self.assertIn('full', str(err.exception))
             self.assertEqual(db.execute('SELECT * FROM spans').fetchall(), rows)
             self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+
+
+class Endpoint(BaseHTTPRequestHandler):
+    """A trace endpoint that answers as the test's `plan` says."""
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers['Content-Length']))
+        self.server.got.append((self.path, self.headers['Content-Type'], json.loads(body)))
+        status, answer, pause = self.server.plan
+        time.sleep(pause)
+        self.send_response(status)
+        if status == 302:
+            self.send_header('Location', '/elsewhere')
+        self.send_header('Content-Length', str(len(answer)))
+        self.end_headers()
+        with contextlib.suppress(ConnectionError):  # the sender has given up on a slow answer
+            for piece in ([bytes([byte]) for byte in answer] if self.server.drip else [answer]):
+                time.sleep(self.server.drip)
+                self.wfile.write(piece)
+
+    def do_GET(self):
+        self.server.got.append((self.path, None, None))
+        self.send_error(404)
+
+    def log_message(self, *args):
+        pass
+
+
+class SendCase(HovFixture):
+    def setUp(self):
+        super().setUp()
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Endpoint)
+        self.server.daemon_threads = True
+        self.server.got, self.server.plan, self.server.drip = [], (200, b'{}', 0), 0
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f'http://127.0.0.1:{self.server.server_port}/v1/traces'
+        self.dir = Path(self.tmp.name)
+        self.env['HOV_OBSERVE_OTLP_ENDPOINT'] = self.url
+
+    def sent(self):
+        (path, kind, batch), = self.server.got
+        self.assertEqual((path, kind), ('/v1/traces', 'application/json'))
+        resource, = batch['resourceSpans']
+        self.assertEqual(resource['resource']['attributes'], [{'key': 'service.name', 'value': {'stringValue': 'hov-observe'}}])
+        scope, = resource['scopeSpans']
+        self.assertEqual(scope['scope']['name'], 'hov.observe')
+        item, = scope['spans']
+        return item, {a['key']: next(iter(a['value'].values())) for a in item['attributes']}
+
+    def test_a_check_lands_on_the_tool_call_that_ran_it_without_its_command(self):
+        self.env['TRACEPARENT'] = f"00-{TRACE}-{'b' * 16}-01"
+        code = f"import os,sys; print('{SECRET}', os.environ.get('TRACEPARENT')); sys.exit(3)"
+        ran = self.hov('observe', 'verify', '--name', 'unit-tests', '--agent=a11636c1b01214a7c', '--',
+                       sys.executable, '-c', code, check=False)
+        self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (3, f'{SECRET} None\n', ''))
+        item, attrs = self.sent()
+        self.assertEqual((item['traceId'], item['parentSpanId'], item['name']), (TRACE, 'b' * 16, 'hov.verify'))
+        self.assertEqual(item['status'], {'code': 2, 'message': 'exit 3'})
+        self.assertEqual(attrs, {'exit': '3', 'hov.exit': '3', 'hov.result': 'failed', 'hov.check': 'unit-tests',
+                                 'hov.checked_agent': 'a11636c1b01214a7c'})
+        self.assertNotIn(SECRET, json.dumps(self.server.got))
+        self.assertNotIn(sys.executable, json.dumps(self.server.got))
+        kept, = json.loads(self.hov('observe', 'explain', TRACE).stdout)['spans']
+        self.assertEqual((kept['id'], kept['parent'], kept['fields']), (item['spanId'], 'b' * 16,
+                         {'agent': 'a11636c1b01214a7c', 'check': 'unit-tests', 'exit': 3}))
+
+    def test_a_run_and_its_check_share_the_new_trace(self):
+        self.env['TRACEPARENT'] = f"00-{TRACE}-{'b' * 16}-01"
+        ran = self.hov('observe', 'run', '--', 'printenv', 'TRACEPARENT')
+        item, attrs = self.sent()
+        self.assertEqual(ran.stdout, f"00-{item['traceId']}-{item['spanId']}-01\n")
+        self.assertEqual(ran.stderr, f"observe: trace {item['traceId']}\n")
+        self.assertNotEqual(item['traceId'], TRACE)
+        self.assertNotIn('parentSpanId', item)
+        self.assertNotIn('status', item)
+        self.assertEqual(attrs, {'exit': '0', 'hov.exit': '0', 'hov.result': 'passed'})
+        self.server.got.clear()
+        self.hov('observe', 'verify', item['traceId'], '--name=ok', '--agent', 'a1', 'true')
+        check, attrs = self.sent()
+        self.assertEqual((check['traceId'], check['parentSpanId'], attrs['hov.check'], attrs['hov.checked_agent']),
+                         (item['traceId'], item['spanId'], 'ok', 'a1'))
+        view = json.loads(self.hov('observe', 'explain', item['traceId']).stdout)
+        self.assertEqual((view['execution'], view['verification'], view['orphans']), ('completed', 'passed', 0))
+
+    def test_an_undelivered_result_is_said_and_never_changes_the_exit_status(self):
+        plans = {'http 503': (503, b'', 0), 'http 302': (302, b'', 0), 'the endpoint rejected it':
+                 (200, b'{"partialSuccess":{"rejectedSpans":"1"}}', 0), 'no answer in time': (200, b'{}', 6),
+                 'not an OTLP/HTTP JSON endpoint': (200, b'<html>', 0)}
+        cases = [*plans.items(), ('not an OTLP/HTTP JSON endpoint', (200, b'[' * 60000, 0)),
+                 ('not an OTLP/HTTP JSON endpoint', (200, b'{"partialSuccess":{"rejectedSpans":1e999}}', 0))]
+        for why, plan in cases:
+            with self.subTest(why, answer=plan[1][:40]):
+                self.server.got.clear()
+                self.server.plan = plan
+                began = time.monotonic()
+                ran = self.hov('observe', 'run', '--', sys.executable, '-c', 'raise SystemExit(5)', check=False)
+                self.assertLess(time.monotonic() - began, 5)
+                self.assertEqual(ran.returncode, 5)
+                self.assertIn(f'observe: result not sent to HOV_OBSERVE_OTLP_ENDPOINT: {why}\n', ran.stderr)
+                self.assertNotIn('terminal evidence was lost', ran.stderr)
+                self.assertEqual(len(self.server.got), 1)
+                tid = ran.stderr.split()[2]
+                self.assertEqual(json.loads(self.hov('observe', 'explain', tid).stdout)['execution'], 'failed')
+        for url in ('file:///etc/passwd', 'http://127.0.0.1:1/v1/traces', 'http://[bad', 'nonsense'):
+            with self.subTest(url):
+                self.env['HOV_OBSERVE_OTLP_ENDPOINT'] = url
+                ran = self.hov('observe', 'run', '--', 'true')
+                self.assertIn('observe: result not sent to', ran.stderr)
+                self.assertNotIn(url, ran.stderr)
+
+    def test_an_endpoint_that_trickles_cannot_hold_the_command(self):
+        self.server.plan, self.server.drip = (200, b' ' * 40, 0), 0.25
+        began = time.monotonic()
+        ran = self.hov('observe', 'run', '--', 'true')
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertIn('no answer in time', ran.stderr)
+
+    @unittest.skipUnless(Path('/dev/full').exists(), 'needs /dev/full')
+    def test_an_unwritable_stderr_does_not_change_the_exit_status(self):
+        self.env['TRACEPARENT'] = f"00-{TRACE}-{'b' * 16}-01"
+        self.env['HOV_OBSERVE_OTLP_ENDPOINT'] = 'http://127.0.0.1:1/v1/traces'
+        for state in (self.env['HOV_STATE_DIR'], '/dev/null'):
+            with open('/dev/full', 'w') as full:
+                ran = subprocess.run([sys.executable, '-I', str(HOV), 'observe', 'verify', '--', 'true'],
+                                     env={**self.env, 'HOV_STATE_DIR': state}, stderr=full, timeout=20, check=False)
+            self.assertEqual(ran.returncode, 0)
+
+    def test_the_command_gets_its_own_arguments_unread(self):
+        code = 'import sys; print(sys.argv[1:])'
+        own = ['--name', 'x', '--', '--agent', 'y', '--help']
+        for ours in (['run', '--'], ['run'], ['verify', '--name', 'n', '--']):
+            with self.subTest(ours):
+                self.env['TRACEPARENT'] = f"00-{TRACE}-{'b' * 16}-01"
+                ran = self.hov('observe', *ours, sys.executable, '-c', code, *own)
+                self.assertEqual(ran.stdout, f'{own}\n')
+
+    def test_a_certificate_error_does_not_name_the_host(self):
+        import runpy
+        import ssl
+        import urllib.request
+        from unittest import mock
+        observe = runpy.run_path(str(HOV.with_name('observe.py')))
+        wrong = ssl.SSLCertVerificationError(1, "certificate is not valid for 'private-host'")
+        with mock.patch.object(urllib.request.OpenerDirector, 'open', side_effect=urllib.error.URLError(wrong)):
+            self.assertEqual(observe['post']('https://private-host/v1/traces', {}), 'SSLCertVerificationError')
+
+    def test_nothing_is_sent_without_an_endpoint_and_a_proxy_is_not_used(self):
+        self.env['http_proxy'] = 'http://127.0.0.1:1'
+        self.hov('observe', 'run', '--', 'true')
+        self.assertEqual(len(self.server.got), 1)
+        self.server.got.clear()
+        for value in (None, ''):
+            self.env.pop('HOV_OBSERVE_OTLP_ENDPOINT', None)
+            if value is not None:
+                self.env['HOV_OBSERVE_OTLP_ENDPOINT'] = value
+            self.env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'] = self.url
+            self.assertEqual(self.hov('observe', 'run', '--', 'true').stderr.count('\n'), 1)
+        self.assertEqual(self.server.got, [])
+
+    def test_a_full_store_still_sends(self):
+        self.env['TRACEPARENT'] = f"00-{TRACE}-{'b' * 16}-01"
+        self.env['HOV_STATE_DIR'] = '/dev/null'
+        ran = self.hov('observe', 'verify', '--', 'true')
+        self.assertIn('terminal evidence was lost', ran.stderr)
+        self.assertEqual(self.sent()[1]['hov.result'], 'passed')
+
+    def test_a_session_verdict_survives_a_snapshot_and_a_forged_one_does_not(self):
+        self.env['TRACEPARENT'] = f"00-{TRACE}-{'b' * 16}-01"
+        self.hov('observe', 'verify', '--agent', 'a1', '--name', 'unit-tests', '--', 'false', check=False)
+        receipt = json.loads(self.hov('observe', 'snapshot', str(self.dir / 'good')).stdout)
+        before = self.hov('observe', 'explain', TRACE).stdout
+        self.env['HOV_STATE_DIR'] = str(self.dir / 'other')
+        self.hov('observe', 'replay', str(self.dir / 'good'), '--sha256', receipt['sha256'])
+        self.assertEqual(self.hov('observe', 'explain', TRACE).stdout, before)
+        import hashlib
+        for wrong in (b'"check":"unit tests"', b'"check":7', b'"note":"x"'):
+            data = (self.dir / 'good').read_bytes().replace(b'"check":"unit-tests"', wrong)
+            (self.dir / 'bad').write_bytes(data)
+            ran = self.hov('observe', 'replay', str(self.dir / 'bad'), '--sha256', hashlib.sha256(data).hexdigest(), check=False)
+            self.assertIn('invalid snapshot; no rows replayed', ran.stderr)
+
+    def test_a_wrong_guess_runs_nothing_and_names_the_right_command(self):
+        marker = self.dir / 'ran'
+        for args, hint in {
+            ('show', TRACE): 'did you mean: hov observe explain',
+            ('verfy', '--', 'touch', str(marker)): 'did you mean: hov observe verify',
+            ('list', '--limt', '3'): 'did you mean --limit?',
+            ('run', '--name', 'x', '--', 'touch', str(marker)): '--name is an option of: hov observe verify',
+            ('verify', '--nam', 'x', TRACE, '--', 'touch', str(marker)): 'did you mean --name?',
+            ('verify', 'touch', str(marker)): "'touch' is not a trace ID",
+            ('verify', 'touch', '-c', str(marker)): "'touch' is not a trace ID",
+            ('verify', '--name', 'two words', '--', 'touch', str(marker)): '--name takes up to 64',
+            ('verify', '--agent', 'the helper', '--', 'touch', str(marker)): '--agent takes up to 64',
+            ('verify', '--', 'touch', str(marker)): 'hov observe run -- COMMAND',
+            ('verify', TRACE, '--', 'touch', str(marker)): 'hov observe list',
+            ('verify', '--name', 'x'): 'expected a command after --',
+            ('run',): 'expected a command after --',
+            (): 'hov observe verify --name unit-tests',
+        }.items():
+            with self.subTest(args):
+                ran = self.hov('observe', *args, check=False)
+                self.assertEqual((ran.returncode, ran.stdout), (2, ''))
+                self.assertIn(hint, ran.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.server.got, [])
+
+    def test_help_explains_every_command_and_an_empty_store_says_so(self):
+        text = self.hov('observe', '--help').stdout
+        for name in ('run', 'verify', 'list', 'failures', 'explain', 'export', 'listen', 'snapshot', 'replay'):
+            self.assertRegex(text, rf'\n    {name} +[a-z]')
+            self.assertIn(f'usage: hov observe {name}', self.hov('observe', name, '--help').stdout)
+        self.assertIn('HOV_OBSERVE_OTLP_ENDPOINT', text)
+        ran = self.hov('observe', 'list')
+        self.assertEqual(ran.stdout, '[]\n')
+        self.assertIn('holds no traces', ran.stderr)

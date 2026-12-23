@@ -5126,10 +5126,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"hov {VERSION}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    observe = sub.add_parser("observe", help="capture and explain a local agent trace (opt-in)",
-                             description="Run observe listen, run, verify, list, failures, explain, export, snapshot or replay. Each accepts --help.")
-    observe.add_argument("rest", nargs=argparse.REMAINDER)
-    observe.set_defaults(fn=cmd_observe)
+    # Listed here for `hov --help`; main() hands its arguments to observe.py unread.
+    sub.add_parser("observe", help="record whether agent work succeeded and whether a separate check passed (opt-in)")
 
     s = sub.add_parser("send", help="send a message",
                        epilog="A session on this host that has finished and has no running process is restarted to read the "
@@ -5757,7 +5755,9 @@ def main(argv: list[str] | None = None) -> int:
         args: object = _HookArgs(raw_argv[1])
     else:
         _load_full()
-        args = build_parser().parse_args(argv)
+        # observe reads its own arguments, --help included; argparse would answer that one here.
+        args = (argparse.Namespace(cmd="observe", fn=cmd_observe, rest=raw_argv[1:]) if raw_argv[:1] == ["observe"]
+                else build_parser().parse_args(argv))
     why = python_problem()
     if why is None:
         # Not for hooks (they run per tool call; SessionStart's does it once a session), nor for a link or a relay:

@@ -1,6 +1,6 @@
-# Trace one command locally
+# Record whether work succeeded
 
-`hov observe` is opt-in. It records the command's exit status, not its arguments, input or output. A separate command can check the result. No account, hosted viewer, mail link or running service is required for those two steps.
+`hov observe` is opt-in. It records a command's exit status, not its arguments, input or output. A separate command can check the result. No account, hosted viewer, mail link or running service is required for those two steps. Results stay in a local store unless you [name a trace endpoint](#send-results-to-your-trace-viewer).
 
 ```sh
 hov observe run -- python3 -m unittest discover
@@ -12,9 +12,42 @@ hov observe failures --limit 10
 hov observe export TRACE_ID
 ```
 
-`run` creates a sampled W3C `TRACEPARENT` for its child. Use one invocation per task. A successful exit is `execution: completed`, not proof the answer was good. `verification` is the exit of the checks you chose: `unknown` without a check, `passed` for zero, `failed` for nonzero, `mixed` for both. We store neither the check's identity nor its output. Pick an independent check that can fail. A missing exit record stays unknown, even if all the model spans say `success: true`. A storage failure after execution warns on stderr and preserves the child's status.
+`run` creates a sampled W3C `TRACEPARENT` for its child. Use one invocation per task. A successful exit is `execution: completed`, not proof the answer was good. `verification` is the exit of the checks you chose: `unknown` without a check, `passed` for zero, `failed` for nonzero, `mixed` for both. We store the labels you give a check, never its command or its output. Pick an independent check that can fail. A missing exit record stays unknown, even if all the model spans say `success: true`. A storage failure after execution warns on stderr and preserves the child's status.
 
 `export` prints the filtered trace as OTLP/HTTP JSON for any OTLP backend. A span that failed gets the OTel status ERROR (`code` 2) and a fixed message built from stored fields: `exit N` for a nonzero `run` or `verify`, `http N` or `terminal error` for a gateway request or attempt, `success=false` for a model call. Viewers that map span status to a level, such as Langfuse, show those spans as errors, so a failed check can be found by level without knowing its trace ID. A cancelled request is not an error, though `failures` still lists its trace. Status is derived on export and never stored.
+
+## Check work inside a Claude Code session
+
+```sh
+hov observe verify --name unit-tests -- python3 -m unittest discover
+```
+
+Without a trace ID, `verify` records the check on the tool call that ran it. It reads that call's ID from `TRACEPARENT`, which Claude Code sets for each Bash command when it propagates trace context. A session's trace can hold several agents, each with its own tool calls, so their verdicts stay apart: read each `hov.verify` span with its `parent`. `verification` in `explain` still sums up the whole trace. Where `TRACEPARENT` is not set, `verify` runs nothing and says how to check a recorded run instead. The check itself does not inherit the trace.
+
+When you check work that a helper agent did, name the helper too. The check hangs from your own tool call, so without this nothing says whose work it judged:
+
+```sh
+hov observe verify --name unit-tests --agent AGENT_ID -- python3 -m unittest discover
+```
+
+`AGENT_ID` is the ID that starting the helper returned. Claude Code puts the same ID on the helper's own spans as `agent_id`.
+
+Both labels take up to 64 letters, digits and `. _ : -`.
+
+## Send results to your trace viewer
+
+If Claude Code or HoV Router already sends its spans to an OpenTelemetry endpoint, send these results there too:
+
+```sh
+export HOV_OBSERVE_OTLP_ENDPOINT=http://127.0.0.1:4318/v1/traces
+```
+
+Each `run` and `verify` then also posts one OTLP/HTTP JSON span, `hov.run` or `hov.verify`, in the scope `hov.observe`. It carries `hov.exit`, `hov.result` (`passed` or `failed`), `hov.check` and `hov.checked_agent` when you gave them, and the OTel status ERROR when it failed. The command, its arguments and its output are never sent.
+
+- Give the full traces URL. No other variable turns sending on, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` included. No key is sent, so point it at a collector that holds one. Proxies and redirects are not followed.
+- Sending waits at most two seconds and never changes the exit status. A result that did not arrive prints `observe: result not sent to HOV_OBSERVE_OTLP_ENDPOINT:` and the reason. It is not retried; the local store still has it.
+- A collector that filters spans must let these names through. `hov observe listen` refuses them, because a verdict that arrives over the network proves nothing about the check.
+- Anything that can post to the endpoint can post a false verdict. Use these spans to find failed work, not as a gate.
 
 ## Add model calls and gateway attempts
 
@@ -50,7 +83,7 @@ hov observe failures
 hov observe explain TRACE_ID
 ```
 
-`snapshot` takes one consistent cut, including incomplete traces, failed checks and late records already committed. It returns `traces`, `spans` and `sha256`. An empty journal is an error. Writes can restart the copy. If `snapshot` reports a busy journal, retry when writes slow down. The destination directory must already exist and support hard links and directory sync. A private file is synced before publication; an existing file is never replaced. Keep only copies with a successful receipt. Nothing schedules or uploads copies. Anything committed after the cut needs the next snapshot. Keep these files private and apply your own retention policy.
+`snapshot` takes one consistent cut, including incomplete traces, failed checks and late records already committed. It returns `traces`, `spans` and `sha256`. An empty journal is an error. An hov from before results could be sent refuses a journal that holds any check recorded since. Writes can restart the copy. If `snapshot` reports a busy journal, retry when writes slow down. The destination directory must already exist and support hard links and directory sync. A private file is synced before publication; an existing file is never replaced. Keep only copies with a successful receipt. Nothing schedules or uploads copies. Anything committed after the cut needs the next snapshot. Keep these files private and apply your own retention policy.
 
 Use only snapshots you trust: SHA-256 checks bytes against the receipt, not who wrote them. Unlike the HTTP receiver, `replay` can restore local verdicts. It checks the digest and schema, adds missing rows in one transaction and reports `inserted`. Identical spans are no-ops. A malformed row, conflicting ID or full destination rolls back the batch. Replay into an offline directory, not an active listener: a long restore can hold the writer lock. SQLite can use more pages for identical rows in a different order. Only offline replay allows up to 128 MiB for this reason. A restored journal above 64 MiB remains readable but cannot record new spans. Use a fresh directory for new recordings. Check `orphans` and `unlinked_calls` before treating a trace as complete. Replaying the same file cannot fill a gap already present at capture.
 
@@ -62,7 +95,7 @@ IDs, not clocks, link `hov.run` → `claude_code.interaction` → `claude_code.l
 
 `advisor_retries` identifies the specific 400 that triggered an Advisor result repair, the replay status and the request's terminal state. A retry HTTP 200 alone does not prove recovery. `retry_elapsed_ns` measures the interval from rejected headers through the replay's headers or transport failure, including repair work; it excludes subsequent streaming and is not a counterfactual latency estimate. A missing or inconsistent rejected attempt gives null timing. A missing client parent gives a null `call`, even if a sibling ran at the same time.
 
-`orphans` counts references to missing parents in that trace. `unlinked_calls` counts calls with no directly linked router request. `requests_without_attempts` can mean a local refusal or a missing export. An absent client span, direct provider path, unsupported transport or dropped batch cannot be reconstructed by matching timestamps. Re-run `explain` after late spans arrive. A repeated trace/span ID with identical normalized data is a no-op. A conflicting replay rejects the whole batch (409).
+`orphans` counts references to missing parents in that trace. A check made inside a session counts as one here, because the tool call it hangs from is in the session's own trace viewer, not in this store. `unlinked_calls` counts calls with no directly linked router request. `requests_without_attempts` can mean a local refusal or a missing export. An absent client span, direct provider path, unsupported transport or dropped batch cannot be reconstructed by matching timestamps. Re-run `explain` after late spans arrive. A repeated trace/span ID with identical normalized data is a no-op. A conflicting replay rejects the whole batch (409).
 
 The receiver accepts uncompressed OTLP/HTTP JSON at `/v1/traces` up to 2 MiB per POST. It retains only known span names, hex IDs, nanosecond timestamps, integer counters and status codes, boolean success and selected provider and terminal categories. Router spans require integer `hov.schema=1`. Unknown spans count as partial rejection. Free text, models, account and session names, prompts, tools' arguments, errors, events and resource attributes are not stored. This filters telemetry, not the client's own logs or the gateway's usage accounting.
 
