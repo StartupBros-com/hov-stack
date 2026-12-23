@@ -206,12 +206,19 @@ func TestSessionStart(t *testing.T) {
 	if strings.Count(string(text), "export PATH=") != 1 || !strings.HasPrefix(string(text), "export KEPT=yes\n") {
 		t.Errorf("env file: %q", text)
 	}
-	links, _ := filepath.Glob(p.data + "/sessions/s-1/bin/*")
-	for i, link := range links {
-		links[i] = filepath.Base(link)
+	// A tool this machine lacks has no link. Which ones it has depends on the machine.
+	t.Setenv("PATH", p.path)
+	t.Setenv("HOME", p.data)
+	for name := range cloudTools {
+		_, link := os.Lstat(p.data + "/sessions/s-1/bin/" + name)
+		if here := name == "kubectl" || onThisHost(name); here != (link == nil) {
+			t.Errorf("%s: on this machine %v, link %v", name, here, link)
+		}
 	}
-	if strings.Join(links, " ") != "git kubectl rm" {
-		t.Errorf("links: %v", links)
+	for _, name := range []string{"git", "kubectl", "rm"} {
+		if _, err := os.Stat(p.data + "/sessions/s-1/bin/" + name); err != nil {
+			t.Error(err)
+		}
 	}
 
 	// A script the agent runs reaches the check by plain name.
